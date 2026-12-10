@@ -3,57 +3,145 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from itertools import accumulate
-from typing import TYPE_CHECKING, assert_never
+from typing import TYPE_CHECKING, assert_never, cast
 
-import torch
-from typing_extensions import override
 from vllm.v1.outputs import DraftTokenIds
-from vllm.v1.sample.ops.topk_topp_sampler import TopKTopPSampler
-from vllm.v1.sample.rejection_sampler import RejectionSampler
-from vllm.v1.sample.sampler import Sampler
-from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
-from vllm.v1.spec_decode.ngram_proposer import NgramProposer
-from vllm.v1.spec_decode.suffix_decoding import SuffixDecodingProposer
+from vllm.v1.worker.cpu.gumbel import gumbel_sample
 
 from furiosa_opt_vllm.admission import Draft, Method
 from furiosa_opt_vllm.device import read
 from furiosa_opt_vllm.drafting import Drafter, Drafting
-from furiosa_opt_vllm.watermark import Watermark
+from furiosa_opt_vllm.rejection import build_logprobs, reject
+from furiosa_opt_vllm.states import WatermarkSampler
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    import torch
+    from arctic_inference.suffix_decoding import SuffixDecodingCache  # type: ignore[import-untyped]
     from vllm.config import VllmConfig
-    from vllm.config.model import LogprobsMode
     from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
-    from vllm.v1.sample.metadata import SamplingMetadata
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
     import furiosa_opt_engine as engine
     from furiosa_opt_vllm.admission import Speculative
     from furiosa_opt_vllm.decoder import Decoder
     from furiosa_opt_vllm.replay import Replay
+    from furiosa_opt_vllm.states import CachedRequestState, InputBatch
+
+__all__ = [
+    "NgramProposer",
+    "Sampling",
+    "Speculation",
+    "SuffixDecodingProposer",
+    "accepted",
+    "choose",
+]
+
+
+class NgramProposer:
+    """Host n-gram match proposer over each request's token history."""
+
+    def __init__(self, config: VllmConfig) -> None:
+        spec = config.speculative_config
+        assert spec is not None
+        self.min_n: int = spec.prompt_lookup_min or 1
+        self.max_n: int = spec.prompt_lookup_max or 3
+
+    def propose(self, count: int, batch: InputBatch, sampled: list[list[int]]) -> list[list[int]]:
+        if count <= 0:
+            return [[] for _ in sampled]
+
+        def draft(seq: list[int]) -> list[int]:
+            total = len(seq)
+            return next(
+                (
+                    seq[pos + n : pos + n + count]
+                    for n in range(min(self.max_n, total - 1), self.min_n - 1, -1)
+                    for pos in range(total - n - 1, -1, -1)
+                    if seq[pos : pos + n] == seq[total - n :]
+                ),
+                [],
+            )
+
+        return [
+            draft(
+                cast(
+                    "list[int]",
+                    batch.token_ids_cpu[slot, : int(batch.num_tokens_no_spec[slot])].tolist(),
+                )
+            )
+            if tokens
+            else []
+            for req_id, tokens in zip(batch.req_ids, sampled, strict=True)
+            for slot in (batch.req_id_to_index[req_id],)
+        ]
+
+
+class SuffixDecodingProposer:
+    """Suffix-tree draft proposer backed by Arctic Inference's `SuffixDecodingCache`."""
+
+    def __init__(self, config: VllmConfig) -> None:
+        try:
+            from arctic_inference.suffix_decoding import SuffixDecodingCache
+        except ImportError as error:
+            raise ImportError(
+                "suffix decoding requires arctic-inference (install furiosa-opt-vllm[suffix])"
+            ) from error
+        spec = config.speculative_config
+        assert spec is not None
+        self.max_depth: int = spec.suffix_decoding_max_tree_depth
+        self.max_spec_factor: float = spec.suffix_decoding_max_spec_factor
+        self.min_token_prob: float = spec.suffix_decoding_min_token_prob
+        self.cache: SuffixDecodingCache = SuffixDecodingCache(
+            max_tree_depth=self.max_depth,
+            max_cached_requests=spec.suffix_decoding_max_cached_requests,
+        )
+
+    def propose(self, count: int, batch: InputBatch, sampled: list[list[int]]) -> list[list[int]]:
+        live = set(batch.req_ids)
+        for ended in tuple(self.cache.active_requests):
+            if ended not in live:
+                self.cache.stop_request(ended)
+        if count <= 0:
+            return [[] for _ in sampled]
+        drafts: list[list[int]] = []
+        for req_id, tokens in zip(batch.req_ids, sampled, strict=True):
+            slot = batch.req_id_to_index[req_id]
+            total = int(batch.num_tokens_no_spec[slot])
+            prompt_len = int(batch.num_prompt_tokens[slot])
+            if req_id not in self.cache.active_requests:
+                self.cache.start_request(req_id, batch.token_ids_cpu[slot, :prompt_len])
+                if total > prompt_len:
+                    self.cache.add_active_response(
+                        req_id, batch.token_ids_cpu[slot, prompt_len:total]
+                    )
+            elif tokens:
+                self.cache.add_active_response(req_id, tokens)
+            if not tokens:
+                drafts.append([])
+                continue
+            start = max(0, total - self.max_depth)
+            result = self.cache.speculate(
+                req_id,
+                batch.token_ids_cpu[slot, start:total],
+                max_spec_tokens=count,
+                max_spec_factor=self.max_spec_factor,
+                min_token_prob=self.min_token_prob,
+            )
+            drafts.append(result.token_ids[:count])
+        return drafts
 
 
 def choose(
     config: VllmConfig,
     speculative: Speculative | None,
     target: Decoder | None,
-    requests: Mapping[str, CachedRequestState],
+    _requests: Mapping[str, CachedRequestState],
 ) -> Sampling | Speculation:
     """Choose sampling or rejection; a draft model loads beside the target cache."""
-    model = config.model_config
-
-    def sampler() -> Sampler:
-        return Sampler(model.logprobs_mode, model.use_fp64_gumbel)
-
     match speculative:
-        case None if config.watermark_config is not None:
-            watermark = Watermark.parse(config.watermark_config, model.use_fp64_gumbel)
-            return Sampling(sampler(), (watermark, requests))
         case None:
-            return Sampling(sampler())
+            return Sampling()
         case Method.NGRAM:
             proposer: NgramProposer | SuffixDecodingProposer | Drafter = NgramProposer(config)
         case Method.SUFFIX:
@@ -62,77 +150,39 @@ def choose(
             proposer = Drafter.load(speculative, target)
         case _:
             assert_never(speculative)
-    return Speculation(RejectionSampler(sampler()), proposer)
+    return Speculation(proposer)
 
 
 @dataclass(frozen=True, slots=True)
 class Sampling:
-    """vLLM's sampler, which draws each request's next token from its one sampled row, or vLLM's
-    watermark token for a request that keeps a server's watermark."""
-
-    sampler: Sampler
-    watermark: tuple[Watermark, Mapping[str, CachedRequestState]] | None = None
+    """Host sampler drawing each request's next token through vLLM's `CPUSampler`."""
 
     def sample(
         self, logits: torch.Tensor, batch: InputBatch, replay: Replay
     ) -> tuple[list[list[int]], LogprobsLists | None, SamplingMaskLists | None]:
         """Each request's token from its one row of `logits`, in batch order, as `replay` forces
         or draws it, its logprobs, and the supports `replay` reports."""
-        masks = None
-        if self.watermark is None and not replay.forced and replay.supported is None:
-            result = self.sampler.forward(logits, batch.sampling_metadata)
+        ctx = batch.step_context()
+        processed = batch.process(logits, ctx)
+        if isinstance(batch.sampler, WatermarkSampler):
+            tokens, processed = batch.sampler.draw(processed, ctx)
         else:
-            marked = (
-                (self.watermark[0], self.watermark[0].mark(batch, self.watermark[1]))
-                if self.watermark is not None
-                else None
+            states = batch.sampler.sampling_states
+            tokens = gumbel_sample(
+                processed,
+                ctx.expanded_idx,
+                states.temperature,
+                states.seeds,
+                ctx.pos,
+                apply_temperature=False,
+                is_drafting=False,
+                use_fp64=batch.sampler.use_fp64_gumbel,
             )
-
-            class Scoped(Sampler):
-                @override
-                def sample(
-                    scoped,
-                    logits: torch.Tensor,
-                    sampling_metadata: SamplingMetadata,
-                    logprobs_mode_override: LogprobsMode | None = None,
-                ) -> tuple[torch.Tensor, torch.Tensor | None]:
-                    nonlocal masks
-                    tokens, distribution = super().sample(logits, sampling_metadata)
-                    processed = logits
-                    if not sampling_metadata.all_greedy:
-                        assert distribution is not None
-                        processed = distribution
-                        if marked is not None:
-                            tokens = marked[0].apply(processed, tokens, marked[1])
-                    for row, token in replay.forced.items():
-                        tokens[row] = token
-                    masks = replay.supports(processed)
-                    if (
-                        sampling_metadata.max_num_logprobs is None
-                        and not sampling_metadata.logprob_token_ids
-                    ):
-                        return tokens, None
-                    match logprobs_mode_override or scoped.logprobs_mode:
-                        case "raw_logits" | "raw_logprobs":
-                            return tokens, None
-                        case "processed_logits":
-                            return tokens, processed
-                        case "processed_logprobs":
-                            return tokens, Sampler.compute_logprobs(processed)
-                        case _:
-                            assert_never(scoped.logprobs_mode)
-
-            scoped = Scoped(self.sampler.logprobs_mode, self.sampler.use_fp64_gumbel)
-            scoped.topk_topp_sampler = TopKTopPSampler(
-                "processed_logits", self.sampler.use_fp64_gumbel
-            )
-            result = scoped.forward(logits, batch.sampling_metadata)
-        logprobs = result.logprobs_tensors
-        return (
-            result.sampled_token_ids.tolist(),
-            logprobs.tolists() if logprobs is not None else None,
-            masks,
-        )
+        for row, token in replay.forced.items():
+            tokens[row] = token
+        masks = replay.supports(processed)
+        logprobs = build_logprobs(batch, logits, processed, tokens, ctx)
+        return [[int(t)] for t in cast("list[int]", tokens.tolist())], logprobs, masks
 
     def capacity(self, blocks: int) -> int:
         """`blocks`, since sampling holds no cache."""
@@ -150,9 +200,8 @@ class Sampling:
 
 @dataclass(slots=True)
 class Speculation:
-    """Accept a draft prefix with vLLM rejection and propose the next step's drafts."""
+    """Accept a draft prefix with host rejection and propose the next step's drafts."""
 
-    rejection: RejectionSampler
     # A draft model proposes once `allocate` gives it a cache.
     proposer: NgramProposer | SuffixDecodingProposer | Drafter | Drafting
     # The drafts proposed after the last sampled step, until vLLM takes them.
@@ -166,8 +215,8 @@ class Speculation:
         its row there."""
         host = read(tokens)
         return {
-            req_id: accepted(host[req_id], batch.spec_token_ids[index])
-            for index, req_id in enumerate(batch.req_ids)
+            req_id: accepted(host[req_id], batch.spec_token_ids[batch.req_id_to_index[req_id]])
+            for req_id in batch.req_ids
             if req_id in host
         }
 
@@ -176,35 +225,7 @@ class Speculation:
     ) -> tuple[list[list[int]], LogprobsLists | None]:
         """Each request's tokens and their logprobs from its `rows` consecutive rows of
         `logits`, in batch order: one row per draft vLLM's batch holds for it, then one more."""
-        # vLLM keeps more draft lists than the batch has requests.
-        drafts = batch.spec_token_ids[: len(rows)]
-        if any(count != len(tokens) + 1 for count, tokens in zip(rows, drafts, strict=True)):
-            raise RuntimeError("a request's sampled rows must number one more than its drafts")
-        ends = list(accumulate(rows))
-        metadata = SpecDecodeMetadata(
-            draft_token_ids=torch.tensor(
-                [token for tokens in drafts for token in tokens], dtype=torch.int32
-            ),
-            num_draft_tokens=[count - 1 for count in rows],
-            cu_num_draft_tokens=torch.tensor(
-                list(accumulate(count - 1 for count in rows)), dtype=torch.int32
-            ),
-            cu_num_sampled_tokens=torch.tensor(ends, dtype=torch.int32),
-            target_logits_indices=torch.tensor(
-                [
-                    index
-                    for end, count in zip(ends, rows, strict=True)
-                    for index in range(end - count, end - 1)
-                ],
-                dtype=torch.int32,
-            ),
-            bonus_logits_indices=torch.tensor([end - 1 for end in ends], dtype=torch.int32),
-            logits_indices=torch.arange(ends[-1], dtype=torch.int32),
-        )
-        result = self.rejection.forward(metadata, None, logits, batch.sampling_metadata)
-        return RejectionSampler.parse_output(
-            result.sampled_token_ids, batch.vocab_size, logprobs_tensors=result.logprobs_tensors
-        )
+        return reject(logits, rows, batch)
 
     def capacity(self, blocks: int) -> int:
         """The target's cache `blocks`, or fewer when a draft model's cache must hold as many."""
@@ -241,13 +262,7 @@ class Speculation:
         """Draft up to `count` tokens after each request's `sampled` tokens, in batch order, from
         vLLM's batch rows, which hold the sampled tokens."""
         match self.proposer:
-            case NgramProposer():
-                drafts = self.proposer.propose(
-                    count, sampled, batch.num_tokens_no_spec, batch.token_ids_cpu
-                )
-            # Suffix decoding keys its cache by request ID: a request missing from the batch ends,
-            # and its response stays to draft for later requests.
-            case SuffixDecodingProposer():
+            case NgramProposer() | SuffixDecodingProposer():
                 drafts = self.proposer.propose(count, batch, sampled)
             case Drafting():
                 drafts = self.proposer.propose(batch, sampled, count)
@@ -255,7 +270,7 @@ class Speculation:
                 raise RuntimeError("initialize_kv_cache must precede drafting")
             case _:
                 assert_never(self.proposer)
-        self.drafts = DraftTokenIds(list(batch.req_ids), drafts)
+        self.drafts = DraftTokenIds(batch.req_ids, drafts)
 
 
 def accepted(targets: Sequence[int], drafts: Sequence[int]) -> list[int]:

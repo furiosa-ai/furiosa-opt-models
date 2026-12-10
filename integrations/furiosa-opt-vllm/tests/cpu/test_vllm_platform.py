@@ -16,13 +16,13 @@ from transformers import (
     WhisperConfig,
     XLMRobertaConfig,
 )
+from typing_extensions import override
 from vllm.config import (
     DeviceConfig,
     ECTransferConfig,
     KVTransferConfig,
     LoadConfig,
     VllmConfig,
-    speculative,
 )
 from vllm.config.cache import CacheDType, KVOffloadingBackend
 from vllm.config.speculative import DraftSampleMethod, RejectionSampleMethod, SpeculativeMethod
@@ -32,7 +32,7 @@ from vllm.inputs import EngineInput, embeds_input, tokens_input
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.models import ModelRegistry
 from vllm.sampling_params import SamplingParams
-from vllm.v1.sample.logits_processor.builtin import MinPLogitsProcessor
+from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext, LogitsProcessor
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm import offload
@@ -121,7 +121,6 @@ class Overrides(TypedDict, total=False):
     synthetic_acceptance_length: float
     num_speculative_tokens_per_batch_size: list[tuple[int, int, int]]
     draft_sample_method: DraftSampleMethod
-    use_heterogeneous_vocab: bool
     kv_cache_dtype: CacheDType
     draft_load_config: LoadConfig
 
@@ -170,11 +169,8 @@ def test_refuses_unserved_speculation(
     settings: Overrides,
     option: str,
     served: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Startup refuses a speculative setting the plugin would not honor and names its option."""
-    # vLLM checks for the suffix extra before the platform sees the configuration.
-    monkeypatch.setattr(speculative, "has_arctic_inference", lambda: True)
     arguments = EngineArgs(
         model=str(served),
         dtype="bfloat16",
@@ -209,7 +205,6 @@ def drafting(checkpoint: Path, settings: Overrides) -> EngineArgs:
             Overrides(draft_sample_method="probabilistic"),
             "speculative_config.draft_sample_method",
         ),
-        (Overrides(use_heterogeneous_vocab=True), "speculative_config.use_heterogeneous_vocab"),
         (Overrides(kv_cache_dtype="fp8_e5m2"), "speculative_config.kv_cache_dtype"),
         (
             Overrides(draft_load_config=LoadConfig(load_format="safetensors")),
@@ -358,21 +353,6 @@ def test_refuses_simple_offloading(served: Path, monkeypatch: pytest.MonkeyPatch
         "VLLM_USE_SIMPLE_KV_OFFLOAD",
         "offloads through RNGDOffloadingConnector, so it serves no VLLM_USE_SIMPLE_KV_OFFLOAD=1",
     )
-
-
-@pytest.mark.usefixtures("platform_env")
-def test_names_missing_package(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Suffix decoding without Arctic Inference stops startup with the package's name."""
-    arguments = EngineArgs(
-        model=str(served),
-        dtype="bfloat16",
-        skip_tokenizer_init=True,
-        speculative_config={"method": "suffix", "num_speculative_tokens": 3},
-    )
-    # vLLM refuses before the platform sees the configuration, so the plugin does not check.
-    monkeypatch.setattr(speculative, "has_arctic_inference", lambda: False)
-    with pytest.raises(ImportError, match="arctic-inference"):
-        _ = arguments.create_engine_config()
 
 
 class Ignored(TypedDict, total=False):
@@ -778,33 +758,31 @@ def test_refuses_families(config: PretrainedConfig, tmp_path: Path) -> None:
     )
 
 
+class _IdentityProcessor(LogitsProcessor):
+    @override
+    def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
+        del ctx
+        return logits
+
+
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.parametrize("runner", ["0", "1"], ids=["v1", "v2"])
-def test_admits_processors(served: Path, monkeypatch: pytest.MonkeyPatch, runner: str) -> None:
-    """Custom processors are accepted under V1 and explicitly refused under V2."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", runner)
+def test_admits_processors(served: Path) -> None:
+    """Custom V2 logits processors are accepted at configuration."""
     arguments = EngineArgs(
         model=str(served),
         dtype="bfloat16",
         skip_tokenizer_init=True,
-        logits_processors=[MinPLogitsProcessor],
+        logits_processors=[_IdentityProcessor],
     )
-    if runner == "1":
-        assert refusal(arguments) == "logits_processors"
-    else:
-        config = arguments.create_engine_config()
-        assert not config.use_v2_model_runner
-        assert config.model_config.logits_processors == [MinPLogitsProcessor]
+    config = arguments.create_engine_config()
+    assert config.model_config.logits_processors == [_IdentityProcessor]
 
 
 @pytest.mark.usefixtures("platform_env")
 @pytest.mark.parametrize("method", list(Method))
 @pytest.mark.parametrize("drafting", ["greedy", "probabilistic"])
-def test_refuses_watermarked(
-    method: Method, drafting: DraftSampleMethod, served: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_refuses_watermarked(method: Method, drafting: DraftSampleMethod, served: Path) -> None:
     """Watermarked speculation preserves upstream refusal reasons for each draft policy."""
-    monkeypatch.setattr(speculative, "has_arctic_inference", lambda: True)
     arguments = EngineArgs(
         model=str(served),
         dtype="bfloat16",
@@ -824,7 +802,11 @@ def test_refuses_watermarked(
     reason = (
         "Speculative decoding with watermarking requires draft_sample_method='probabilistic'."
         if drafting == "greedy"
-        else "Watermarking supports only autoregressive model-based speculative decoding."
+        else (
+            "Watermarking supports only dflash, dspark, eagle, eagle3 and "
+            "mtp speculative decoding, and not DFlash2 and LiLiCorr "
+            "candidate-head drafters yet."
+        )
     )
     assert str(refused) == reason
     arguments.watermark_config = None

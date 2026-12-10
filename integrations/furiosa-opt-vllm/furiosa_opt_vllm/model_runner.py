@@ -16,7 +16,7 @@ from furiosa_opt_vllm.runner import Runner
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, KVCacheSpec
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 
@@ -29,8 +29,11 @@ class FuriosaModelRunner(Runner):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         load.bind(self, load_dummy_weights=load_dummy_weights)
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         return paging.describe(self)
+
+    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        return {name: layer.spec for name, layer in paging.describe(self).items()}
 
     def available_memory(self) -> int:
         return paging.available(self)

@@ -3,22 +3,22 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, assert_never, cast
 
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
-from vllm.v1.sample.logits_processor import build_logitsprocs
-from vllm.v1.worker.gpu_input_batch import InputBatch
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, ManagerConfig
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.cache import assigned
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
 from furiosa_opt_vllm.multimodal import Media
+from furiosa_opt_vllm.states import InputBatch
 
 if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from furiosa_opt_vllm.runner import Runner
 
 
-def describe(runner: Runner) -> dict[str, KVCacheSpec]:
+def describe(runner: Runner) -> dict[str, KVCacheLayerConfig]:
     match runner.model:
         case None:
             raise RuntimeError("load_model must precede cache configuration")
@@ -33,16 +33,22 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
     config = runner.vllm_config.model_config
     # PyTorch exposes its named dtypes through an untyped module lookup.
     dtype = cast("torch.dtype", getattr(torch, loaded.kv_cache))
-    specs: dict[str, KVCacheSpec] = {}
+    layers: dict[str, KVCacheLayerConfig] = {}
     for group in cache.groups:
         pool = cache.pools[group.pool]
         match group.kind:
             case engine.decoder.Kind.Paged() if group.window is None:
-                spec = FullAttentionSpec(
+                spec = AttentionSpec(
                     block_size=pool.block,
                     num_kv_heads=config.get_num_kv_heads(runner.vllm_config.parallel_config),
                     head_size=config.get_head_size(),
                     dtype=dtype,
+                )
+                layer = KVCacheLayerConfig(
+                    manager_config=ManagerConfig(
+                        FullAttentionManager, FullAttentionManager.Params()
+                    ),
+                    spec=spec,
                 )
             case _:
                 raise NotImplementedError("the plugin pages only full-history attention groups")
@@ -50,8 +56,8 @@ def describe(runner: Runner) -> dict[str, KVCacheSpec]:
             raise ValueError(
                 f"the engine pages {pool.bytes} bytes a block, vLLM {spec.page_size_bytes}"
             )
-        specs |= {f"layers.{index}": spec for index in group.layers}
-    return specs
+        layers |= {f"layers.{index}": layer for index in group.layers}
+    return layers
 
 
 def available(runner: Runner) -> int:
@@ -62,7 +68,7 @@ def available(runner: Runner) -> int:
     if not spec:
         return 0
     config = runner.vllm_config.cache_config
-    block_bytes = sum(layer.page_size_bytes for layer in spec.values())
+    block_bytes = sum(layer.spec.page_size_bytes for layer in spec.values())
     device = model.device
     memory = device.available - runner.state.workspace
     if config.kv_cache_memory_bytes is not None:
@@ -70,9 +76,9 @@ def available(runner: Runner) -> int:
             raise ValueError("requested KV memory exceeds available memory after workspace")
         memory = config.kv_cache_memory_bytes
     else:
-        memory -= int(device.capacity * (1 - config.gpu_memory_utilization))
+        memory -= int(device.capacity * (1 - config.resolved_gpu_memory_utilization))
     # A cache layer addresses its pages by I32 byte offsets.
-    max_blocks = min((2**31) // layer.page_size_bytes for layer in spec.values())
+    max_blocks = min((2**31) // layer.spec.page_size_bytes for layer in spec.values())
     match model:
         case Decoder():
             blocks = min(max(0, memory) // block_bytes, max_blocks)
@@ -89,28 +95,12 @@ def initialize(runner: Runner, config: KVCacheConfig) -> None:
         raise RuntimeError("load_model must precede cache configuration")
     settings = runner.vllm_config.model_config
     scheduler = runner.vllm_config.scheduler_config
-    capacity = settings.max_model_len
-    blocks = [group.kv_cache_spec.block_size for group in config.kv_cache_groups]
     batch = InputBatch(
         max_num_reqs=scheduler.max_num_seqs,
-        max_model_len=capacity,
-        max_num_batched_tokens=scheduler.max_num_batched_tokens,
-        device=torch.device("cpu"),
+        max_model_len=settings.max_model_len,
         vocab_size=settings.get_vocab_size(),
-        block_sizes=blocks,
-        kernel_block_sizes=blocks,
-        max_num_blocks_per_req=[(capacity + block - 1) // block for block in blocks],
-        logitsprocs=build_logitsprocs(
-            runner.vllm_config,
-            torch.device("cpu"),
-            False,
-            False,
-            custom_logitsprocs=settings.logits_processors or (),
-        ),
-        logitsprocs_need_output_token_ids=True,
+        vllm_config=runner.vllm_config,
         is_pooling_model=runner.pooler is not None,
-        reasoning_config=runner.vllm_config.reasoning_config,
-        num_spec_tokens=runner.vllm_config.num_speculative_tokens,
     )
     match model:
         case Media():
@@ -128,7 +118,8 @@ def initialize(runner: Runner, config: KVCacheConfig) -> None:
             if config.num_blocks <= 0:
                 raise ValueError("the scheduler must allocate at least one cache block")
             if any(
-                assigned(group, name) != expected[name]
+                assigned(group, name) != expected[name].spec
+                or group.manager_config != expected[name].manager_config
                 for group in config.kv_cache_groups
                 for name in group.layer_names
             ):

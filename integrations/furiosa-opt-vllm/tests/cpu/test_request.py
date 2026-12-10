@@ -2,19 +2,19 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from vllm import SamplingParams
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, SchedulerOutput
-from vllm.v1.sample.sampler import Sampler
-from vllm.v1.worker.gpu_input_batch import InputBatch
 
 from furiosa_opt_vllm.generation import draw, record, report
 from furiosa_opt_vllm.generation.sequence import prompt_prefix
 from furiosa_opt_vllm.request import update
 from furiosa_opt_vllm.runner import Runner
 from furiosa_opt_vllm.selection import Sampling
+from furiosa_opt_vllm.states import InputBatch
 
 
 @pytest.fixture
@@ -26,17 +26,8 @@ def runner(served: Path) -> Runner:
             model=str(served), dtype="bfloat16", skip_tokenizer_init=True
         ).create_engine_config()
     )
-    runner.selection = Sampling(Sampler())
-    runner.input_batch = InputBatch(
-        max_num_reqs=2,
-        max_model_len=16,
-        max_num_batched_tokens=8,
-        device=torch.device("cpu"),
-        vocab_size=32,
-        block_sizes=[4],
-        kernel_block_sizes=[4],
-        max_num_blocks_per_req=[4],
-    )
+    runner.selection = Sampling()
+    runner.input_batch = InputBatch(max_num_reqs=2, max_model_len=16, vocab_size=32)
     return runner
 
 
@@ -59,14 +50,13 @@ def schedule(
                 block_ids=([0],),
                 num_computed_tokens=0,
                 lora_request=None,
+                prefill_token_ids=prompt,
             )
             for req_id, prompt in new.items()
         ],
         scheduled_cached_reqs=CachedRequestData(
             req_ids=list(cached),
-            resumed_req_ids=set(),
             new_token_ids=[],
-            all_token_ids={},
             new_block_ids=[None for _ in cached],
             num_computed_tokens=[
                 runner.requests[req_id].num_prompt_tokens + outputs - 1
@@ -82,7 +72,6 @@ def schedule(
         + sum(1 + len(drafts.get(req_id, [])) for req_id in cached),
         scheduled_spec_decode_tokens=dict(drafts),
         scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[0],
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
     )
@@ -152,7 +141,6 @@ def resent(
         ),
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[0],
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
     )
@@ -202,7 +190,9 @@ def test_continues_stream(runner: Runner) -> None:
 
 def test_scores_prompt(runner: Runner) -> None:
     """The first output reports requested token scores from the named prompt row onward."""
-    params = SamplingParams(temperature=0, prompt_logprob_token_ids=[3, 5], prompt_logprob_start=1)
+    params = SamplingParams(
+        temperature=0, prompt_logprob_token_ids=np.array([3, 5]), prompt_logprob_start=1
+    )
     update(runner, resent({"a": ([1, 2, 3, 4], [])}, params))
     # Each prompt row but the last scores the vocabulary differently.
     rows = torch.arange(32, dtype=torch.float32) * torch.arange(1, 4, dtype=torch.float32)[:, None]
@@ -219,7 +209,7 @@ def test_omits_cached(runner: Runner) -> None:
     """A prefix hit past the requested start omits prompt scores, as vLLM does."""
     params = SamplingParams(
         temperature=0,
-        prompt_logprob_token_ids=[3, 5],
+        prompt_logprob_token_ids=np.array([3, 5]),
         prompt_logprob_start=1,
         skip_reading_prefix_cache=False,
     )

@@ -78,4 +78,6 @@ filterwarnings = [
     "ignore:builtin type Swig.* has no __module__ attribute:DeprecationWarning",
     # vLLM's engine client closes its sockets but never terminates its zmq context.
     "ignore:Unclosed context <zmq:ResourceWarning",
+    # vLLM-Omni pre-release commits targeting vLLM 0.35.0 still report 0.34 from git tags.
+    "ignore:vLLM and vLLM-Omni appear to have mismatched major/minor versions:RuntimeWarning:vllm_omni\\.version",
 ]

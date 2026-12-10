@@ -15,12 +15,11 @@ from vllm.config import VllmConfig
 from vllm.config.model import LogprobsMode
 from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.outputs import LogprobsLists
-from vllm.v1.sample.sampler import Sampler
 from vllm.v1.watermarking import DualKeyGumbelWatermarker, create_watermarker
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 from furiosa_opt_vllm.replay import Replay
 from furiosa_opt_vllm.selection import Sampling, choose
+from furiosa_opt_vllm.states import CachedRequestState
 
 VOCAB: Final = 32
 WIDTH: Final = 2
@@ -71,7 +70,7 @@ def drawn(
     its row of `logits`."""
     replay = Replay.of(requests, set(range(len(requests))), masks=False)
     tokens, logprobs, _ = selected(config, requests).sample(
-        logits.clone(), batch(requests, vocabulary=VOCAB), replay
+        logits.clone(), batch(requests, vocabulary=VOCAB, config=config), replay
     )
     return [token for (token,) in tokens], logprobs
 
@@ -79,10 +78,10 @@ def drawn(
 def unwatermarked(
     requests: Sequence[CachedRequestState], logits: torch.Tensor, mode: LogprobsMode
 ) -> tuple[list[int], LogprobsLists | None]:
-    """The token and logprobs vLLM's sampler draws for each of `requests` without a watermark."""
+    """The token and logprobs the host sampler draws for each of `requests` without a watermark."""
     replay = Replay.of(requests, set(range(len(requests))), masks=False)
-    tokens, logprobs, _ = Sampling(Sampler(logprobs_mode=mode)).sample(
-        logits.clone(), batch(requests, vocabulary=VOCAB), replay
+    tokens, logprobs, _ = Sampling().sample(
+        logits.clone(), batch(requests, vocabulary=VOCAB, logprobs_mode=mode), replay
     )
     return [token for (token,) in tokens], logprobs
 
@@ -202,7 +201,7 @@ def test_keeps_support(served: Path) -> None:
     logits = scores(4)
     replay = Replay.of(requests, set(range(4)), masks=True)
     tokens, _, masks = selected(config, requests).sample(
-        logits.clone(), batch(requests, vocabulary=VOCAB), replay
+        logits.clone(), batch(requests, vocabulary=VOCAB, config=config), replay
     )
     kept = logits.topk(3).indices.sort().values
     assert masks is not None and masks.to_nested_list() == kept.numpy().tolist()

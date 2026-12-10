@@ -5,7 +5,9 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from vllm.distributed.ec_transfer import has_ec_transfer
 from vllm.platforms import current_platform
+from vllm.v1.worker.cpu.ec_connector import NO_OP_EC_CONNECTOR, ActiveECConnector
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm import checkpoint, lora, selection
@@ -15,6 +17,8 @@ from furiosa_opt_vllm.multimodal import Media
 from furiosa_opt_vllm.runner import Labels, Vocabulary
 
 if TYPE_CHECKING:
+    import torch
+
     from furiosa_opt_vllm.runner import Runner
 
 
@@ -41,7 +45,13 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
         located = checkpoint.located(config.model_config, config.load_config.download_dir)
         match options(config).load(located.mapped(), device):
             case engine.Encoder() as encoder:
-                runner.model = Media(encoder, device)
+                transfers: dict[str, torch.Tensor] = {}
+                connector = (
+                    ActiveECConnector(config, transfers)
+                    if has_ec_transfer()
+                    else NO_OP_EC_CONNECTOR
+                )
+                runner.model = Media(encoder, device, transfers=transfers, connector=connector)
             case loaded:
                 raise NotImplementedError(f"{type(loaded).__name__} is no media encoder")
         runner.selection = selection.choose(config, runner.speculative, None, runner.requests)

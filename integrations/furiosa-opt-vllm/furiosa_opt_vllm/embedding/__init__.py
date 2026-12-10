@@ -11,6 +11,7 @@ from vllm.config import set_current_vllm_config
 from vllm.model_executor.layers.pooler import DispatchPooler
 from vllm.model_executor.layers.pooler.seqwise.poolers import pooler_for_classify
 from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.pool.metadata import PoolingMetadata
 
 from furiosa_opt_vllm.runner import Labels, Runner, Vocabulary
 
@@ -97,8 +98,28 @@ def pool(
     scheduled: Mapping[str, int],
     features: Mapping[str, list[torch.Tensor]],
 ) -> ModelRunnerOutput:
-    ids = list(runner.input_batch.req_ids)
-    metadata = runner.input_batch.get_pooling_metadata()
+    batch = runner.input_batch
+    ids = batch.req_ids
+    slots = list(batch.req_id_to_index.values())
+    pooling_params = [batch.pooling_params[s] for s in slots]
+    prompt_lens = batch.req_states.prompt_len[slots]
+    prompt_token_ids_cpu = None
+    if any(params.requires_token_ids for params in pooling_params):
+        max_prompt = int(prompt_lens.max().item()) if slots else 0
+        prompt_token_ids_cpu = torch.zeros((len(slots), max_prompt), dtype=torch.int64)
+        for row, (slot, params) in enumerate(zip(slots, pooling_params, strict=True)):
+            if params.requires_token_ids:
+                n = int(batch.num_prompt_tokens[slot])
+                prompt_token_ids_cpu[row, :n] = batch.req_states.all_token_ids[slot, :n].to(
+                    torch.int64
+                )
+    metadata = PoolingMetadata(
+        prompt_lens=prompt_lens,
+        prompt_token_ids=None,
+        prompt_token_ids_cpu=prompt_token_ids_cpu,
+        pooling_params=pooling_params,
+        pooling_states=[batch.pooling_states[s] for s in slots],
+    )
     lengths = torch.tensor([runner.requests[req_id].num_computed_tokens for req_id in ids])
     metadata.build_pooling_cursor(
         np.array([scheduled[req_id] for req_id in ids], dtype=np.int32),
@@ -110,7 +131,6 @@ def pool(
     pooled = cast("PoolerOutput", pooler(hidden, metadata))
     return ModelRunnerOutput(
         req_ids=ids,
-        req_id_to_index={req_id: index for index, req_id in enumerate(ids)},
         pooler_output=[
             pooled[index] if lengths[index] == metadata.prompt_lens[index] else None
             for index in range(len(ids))

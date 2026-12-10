@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from conftest import Options
     from integrations.conftest import Row
     from vllm import LLM
-    from vllm.entrypoints.pooling.scoring.typing import ScoreInput
+    from vllm.entrypoints.pooling.scoring.types import ScoreInput
 
 TASK = "classification"
 PROMPTS: Final = [
