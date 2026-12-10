@@ -44,6 +44,7 @@ from furiosa_opt_scheduler.machine import (
     kernel_laws as kl,
     laws,
     pacing_laws as plaws,
+    port_laws as ptlaws,
     redistribute_laws as xdlaws,
     routing_laws as rlaws,
     switch_laws as swlaws,
@@ -1159,6 +1160,62 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).scatter_us
             ),
         )
+    if law == "per_pe_hbm_port_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                ptlaws.per_pe_hbm_port_us(
+                    x,
+                    int(params["total_bytes"]),
+                    active_clusters=int(params.get("active_clusters", 2)),
+                    active_pes_per_cluster=int(params.get("active_pes_per_cluster", 4)),
+                ).latency_us
+            ),
+        )
+    if law == "inter_slice_reduce_linear_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                ptlaws.inter_slice_reduce_linear_us(
+                    x,
+                    int(params["reduced_f32_elements"]),
+                    slices=int(params.get("slices", 256)),
+                    calls=int(params.get("calls", 1)),
+                    unbatched_call_overhead_us=float(params.get("unbatched_call_overhead_us", 0.0)),
+                ).reduce_us
+            ),
+        )
+    if law == "indirect_token_gather_cliff_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                ptlaws.indirect_token_gather_cliff_us(
+                    x,
+                    int(params["entry_bytes"]),
+                    int(params["entries"]),
+                    concurrent_rows=int(params.get("concurrent_rows", 1)),
+                    contiguous_block_pool=bool(params.get("contiguous_block_pool", False)),
+                ).gather_us
+            ),
+        )
+    if law == "weight_gather_dequant_crossover_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                ptlaws.weight_gather_dequant_crossover_us(
+                    x,
+                    int(params["expanded_projs"]),
+                    groups=int(params.get("groups", 1)),
+                    gather_bw_gbps=float(
+                        params.get("gather_bw_gbps", ptlaws.DEFAULT_GATHER_BW_GBPS)
+                    ),
+                    restore_us_per_proj=float(
+                        params.get("restore_us_per_proj", ptlaws.RESTORE_OUTPACKET8_US)
+                    ),
+                    placement=params.get("placement", "loop_top"),
+                ).net_per_group_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -1828,6 +1885,60 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     scatters_per_layer=int(params.get("scatters_per_layer", 1)),
                     layers=int(params.get("layers", 1)),
                     base_step_us=float(params.get("base_step_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "weight_gather_dequant_crossover":
+        return eval_interval(
+            m,
+            lambda x: (
+                ptlaws.weight_gather_dequant_crossover_us(
+                    x,
+                    int(params["expanded_projs"]),
+                    groups=int(params.get("groups", 1)),
+                    gather_bw_gbps=float(
+                        params.get("gather_bw_gbps", ptlaws.DEFAULT_GATHER_BW_GBPS)
+                    ),
+                    restore_us_per_proj=float(
+                        params.get("restore_us_per_proj", ptlaws.RESTORE_OUTPACKET8_US)
+                    ),
+                    placement=params.get("placement", "loop_top"),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "chunk_wy_recurrence":
+        return eval_interval(
+            m,
+            lambda x: (
+                ptlaws.chunk_wy_recurrence_us(
+                    x,
+                    int(params["live_rows"]),
+                    include_chunk_wy=bool(params.get("include_chunk_wy", True)),
+                    chunks=int(params.get("chunks", 1)),
+                    chunk_len=int(params.get("chunk_len", 128)),
+                    batched_coeff=bool(params.get("batched_coeff", True)),
+                    dual_cluster_w8a8=bool(params.get("dual_cluster_w8a8", True)),
+                    dm_live_prefix=bool(params.get("dm_live_prefix", True)),
+                    indirect_entry_bytes=int(params.get("indirect_entry_bytes", 0)),
+                    indirect_entries=int(params.get("indirect_entries", 0)),
+                    aux_sparse_us=float(params.get("aux_sparse_us", 0.0)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "indirect_token_gather_cliff":
+        return eval_interval(
+            m,
+            lambda x: (
+                ptlaws.indirect_token_gather_cliff_us(
+                    x,
+                    int(params["entry_bytes"]),
+                    int(params["entries"]),
+                    concurrent_rows=int(params.get("concurrent_rows", 1)),
+                    contiguous_block_pool=bool(params.get("contiguous_block_pool", False)),
+                    aux_sparse_us=float(params.get("aux_sparse_us", 0.0)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
                 ).total_us
             ),
         )
@@ -3210,6 +3321,58 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             layers=int(params.get("layers", 1)),
             base_step_us=float(params.get("base_step_us", 0.0)),
         ).total_us
+    if law == "weight_gather_dequant_crossover":
+        return ptlaws.weight_gather_dequant_crossover_us(
+            m,
+            int(params["expanded_projs"]),
+            groups=int(params.get("groups", 1)),
+            gather_bw_gbps=float(params.get("gather_bw_gbps", ptlaws.DEFAULT_GATHER_BW_GBPS)),
+            restore_us_per_proj=float(
+                params.get("restore_us_per_proj", ptlaws.RESTORE_OUTPACKET8_US)
+            ),
+            placement=params.get("placement", "loop_top"),
+            base_step_us=float(params.get("base_step_us", 0.0)),
+        ).total_us
+    if law == "per_pe_hbm_port":
+        return ptlaws.per_pe_hbm_port_us(
+            m,
+            int(params["total_bytes"]),
+            active_clusters=int(params.get("active_clusters", 2)),
+            active_pes_per_cluster=int(params.get("active_pes_per_cluster", 4)),
+        ).latency_us
+    if law == "inter_slice_reduce_linear":
+        return ptlaws.inter_slice_reduce_linear_us(
+            m,
+            int(params["reduced_f32_elements"]),
+            slices=int(params.get("slices", 256)),
+            calls=int(params.get("calls", 1)),
+            unbatched_call_overhead_us=float(params.get("unbatched_call_overhead_us", 0.0)),
+        ).total_us
+    if law == "indirect_token_gather_cliff":
+        return ptlaws.indirect_token_gather_cliff_us(
+            m,
+            int(params["entry_bytes"]),
+            int(params["entries"]),
+            concurrent_rows=int(params.get("concurrent_rows", 1)),
+            contiguous_block_pool=bool(params.get("contiguous_block_pool", False)),
+            aux_sparse_us=float(params.get("aux_sparse_us", 0.0)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "chunk_wy_recurrence":
+        return ptlaws.chunk_wy_recurrence_us(
+            m,
+            int(params["live_rows"]),
+            include_chunk_wy=bool(params.get("include_chunk_wy", True)),
+            chunks=int(params.get("chunks", 1)),
+            chunk_len=int(params.get("chunk_len", 128)),
+            batched_coeff=bool(params.get("batched_coeff", True)),
+            dual_cluster_w8a8=bool(params.get("dual_cluster_w8a8", True)),
+            dm_live_prefix=bool(params.get("dm_live_prefix", True)),
+            indirect_entry_bytes=int(params.get("indirect_entry_bytes", 0)),
+            indirect_entries=int(params.get("indirect_entries", 0)),
+            aux_sparse_us=float(params.get("aux_sparse_us", 0.0)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -3389,12 +3552,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 180 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 114
+    assert len(spans) == 191 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 125
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 204
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 219
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
