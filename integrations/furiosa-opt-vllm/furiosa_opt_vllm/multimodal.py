@@ -10,40 +10,21 @@ encoder cache connector, which another instance's language model reads.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, ClassVar
 
 import torch
-from vllm.distributed.ec_transfer import get_ec_transfer, has_ec_transfer
 from vllm.v1.outputs import make_empty_encoder_model_runner_output
+from vllm.v1.worker.cpu.ec_connector import NO_OP_EC_CONNECTOR, ECConnector
 
 import furiosa_opt_engine as engine
 
 if TYPE_CHECKING:
-    from collections.abc import Generator
-
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ModelRunnerOutput
 
     from furiosa_opt_vllm.states import CachedRequestState
-
-
-@contextmanager
-def _ec_transfer(
-    scheduler: SchedulerOutput, encoder_cache: dict[str, torch.Tensor]
-) -> Generator[None]:
-    if not has_ec_transfer() or scheduler.ec_connector_metadata is None:
-        yield
-        return
-    connector = get_ec_transfer()
-    connector.bind_connector_metadata(scheduler.ec_connector_metadata)
-    connector.start_load_caches(encoder_cache)
-    try:
-        yield
-    finally:
-        connector.clear_connector_metadata()
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -55,6 +36,7 @@ class Media:
     features: dict[str, engine.HbmTensor] = field(default_factory=dict)
     # Host rows by hash: what the encoder cache connector saves from.
     transfers: dict[str, torch.Tensor] = field(default_factory=dict)
+    connector: ECConnector = NO_OP_EC_CONNECTOR
     # An encoder-only instance holds no cache and allocates as it runs.
     workspace: ClassVar[int] = 0
 
@@ -67,7 +49,7 @@ def step(
     for identifier in scheduler.free_encoder_mm_hashes:
         _ = model.features.pop(identifier, None)
         _ = model.transfers.pop(identifier, None)
-    with _ec_transfer(scheduler, model.transfers):
+    with model.connector.maybe_get_output(scheduler) as ec_output:
         for req_id, indices in scheduler.scheduled_encoder_inputs.items():
             for index in indices:
                 feature = requests[req_id].mm_features[index]
@@ -78,14 +60,8 @@ def step(
                 model.transfers[feature.identifier] = torch.as_tensor(rows.to_host().numpy()).to(
                     torch.bfloat16
                 )
-                if has_ec_transfer():
-                    connector = get_ec_transfer()
-                    if connector.has_cache_item(feature.identifier) is False:
-                        connector.save_caches(
-                            encoder_cache=model.transfers,
-                            mm_hash=feature.identifier,
-                        )
-        return make_empty_encoder_model_runner_output(scheduler)
+    output = make_empty_encoder_model_runner_output(scheduler)
+    return output if ec_output is None else replace(output, ec_connector_output=ec_output)
 
 
 def embed(model: Media, feature: MultiModalFeatureSpec) -> engine.HbmTensor:

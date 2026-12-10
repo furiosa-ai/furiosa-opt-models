@@ -44,7 +44,7 @@ class TargetToken(LogitsProcessor):
 
     @override
     def __init__(self, vllm_config: VllmConfig, req_states: LogitsProcRequestState) -> None:
-        del vllm_config, req_states
+        super().__init__(vllm_config, req_states)
         # Request slot -> the token its request generates.
         self.targets: dict[int, int] = {}
 

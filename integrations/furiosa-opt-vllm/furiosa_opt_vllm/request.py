@@ -76,8 +76,6 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
     for req_id in scheduled:
         if req_id not in runner.input_batch.req_id_to_index:
             _ = runner.input_batch.add_request(runner.requests[req_id])
-    # Adding first fills removed indices; condensing an emptied batch keeps stale ones.
-    runner.input_batch.condense()
     # vLLM's batch rows, which the samplers and proposers read, hold the tokens `Runner.extend`
     # writes; a rolled back output only shortens its row, and each step brings its drafts.
     for req_id in scheduled:

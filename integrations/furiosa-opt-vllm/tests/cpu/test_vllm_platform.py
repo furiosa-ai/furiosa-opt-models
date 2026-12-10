@@ -16,6 +16,7 @@ from transformers import (
     WhisperConfig,
     XLMRobertaConfig,
 )
+from typing_extensions import override
 from vllm.config import (
     DeviceConfig,
     ECTransferConfig,
@@ -758,6 +759,7 @@ def test_refuses_families(config: PretrainedConfig, tmp_path: Path) -> None:
 
 
 class _IdentityProcessor(LogitsProcessor):
+    @override
     def apply(self, logits: torch.Tensor, ctx: LogitsContext) -> torch.Tensor:
         del ctx
         return logits
