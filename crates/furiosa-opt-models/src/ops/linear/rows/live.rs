@@ -13,7 +13,7 @@ use furiosa_opt_std::prelude::*;
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chips>, Out, W>
     Projection<'_, I, O, R, Chips, Bias, Out, W>
 where
-    W: Slab<I, O, R, Chips>,
+    W: Slab<I, O, R, Chips, Loaded = Weight<I, O, R, Chips>>,
 {
     /// Loads the DM weight slab for `pass` so callers can stage it ahead of [`Self::contract_pass`].
     pub(crate) fn load_slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips> {

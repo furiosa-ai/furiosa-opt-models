@@ -10,7 +10,7 @@ use core::marker::PhantomData;
 
 use super::{
     B, Blocked, Bs, Cluster, Hr, InDm, Lines, Np, Offset, Parts, Passes, Projection, Register,
-    Result, Rounding, RowBlock, Rows, Sink, Slab, Source,
+    Result, Rounding, RowBlock, Rows, Sink, Slab, Source, Weight,
 };
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
 use furiosa_opt_std::prelude::*;
@@ -27,7 +27,7 @@ type Staged<D, I, O, R, Chips> =
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chips>, Out, W>
     Projection<'_, I, O, R, Chips, Bias, Out, W>
 where
-    W: Slab<I, O, R, Chips>,
+    W: Slab<I, O, R, Chips, Loaded = Weight<I, O, R, Chips>>,
 {
     /// Every pass over rows that arrive [`InTiles`](crate::ops::collective::InTiles), the
     /// pass's slab landed once: the first tile's `HEAD` rows of each part, one block a part's slot,
@@ -334,7 +334,9 @@ pub(super) fn trips_into<Blocks, I, O, R, Chips, D, LE, RE, S, Place, P, Next, C
     pending.store(device, store);
     if const { Blocks::SIZE > 1 } {
         let mut next_register = super::fill(device, second);
-        rows.to_dm(device, 2.min(end), first);
+        if const { Blocks::SIZE > 2 } {
+            rows.to_dm(device, 2, first);
+        }
         for pair in 0..end / 2 {
             let block = 2 * pair + 1;
             contract(device, &next_register, held);
