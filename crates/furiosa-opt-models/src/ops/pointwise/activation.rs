@@ -29,11 +29,24 @@ pub enum Activation {
 #[derive(Default, Clone, Copy, DeviceSend, Load)]
 pub struct Relu;
 
-impl<D: Scalar, S: M, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for Relu {
+impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> for Relu {
     type Output = HbmTensor<D, Chips, S>;
 
-    fn forward(&self, _: &mut Device, _: &HbmTensor<D, Chips, S>) -> Self::Output {
-        todo!("NPU rectified linear unit")
+    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+        Window::<S>::map(device, input, |device, input| {
+            device
+                .main
+                .begin(input.view())
+                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Max, 0.0_f32)
+                .vector_final()
+                .commit_trim::<m![{ Width<S> } % 8]>()
+                .commit()
+        })
     }
 }
 
