@@ -28,6 +28,7 @@ pub mod single;
 mod softmax {
     pub(super) mod merge;
 }
+pub mod sparse;
 mod split;
 
 /// Scaled dot-product attention `softmax(scale * QK^T) V` over the keys each query sees, query
