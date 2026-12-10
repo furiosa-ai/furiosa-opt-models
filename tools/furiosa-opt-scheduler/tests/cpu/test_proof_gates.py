@@ -41,6 +41,7 @@ from furiosa_opt_scheduler.machine import (
     hbm_laws as hlaws,
     kernel_laws as kl,
     laws,
+    pacing_laws as plaws,
     redistribute_laws as xdlaws,
     routing_laws as rlaws,
     switch_laws as swlaws,
@@ -932,6 +933,71 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).total_delta_us
             ),
         )
+    if law == "dm_noc_timeout_trip":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.dm_noc_timeout_us(
+                    x,
+                    int(params["main_dmn_util_pct"]),
+                    int(params["sub_dmn_util_pct"]),
+                    float(params.get("sub_us", 0.70)),
+                    sram_dma_in_flight=bool(params.get("sram_dma_in_flight", True)),
+                    inner_stride_bytes=int(params.get("inner_stride_bytes", 0)),
+                    base_trip_us=float(params.get("base_trip_us", 35.15)),
+                ).trip_us
+            ),
+        )
+    if law == "slab_quarter_stretch":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.slab_quarter_pacing_us(
+                    x,
+                    int(params["passes"]),
+                    int(params["slab_kib"]),
+                    float(params["contraction_us"]),
+                    quarter0_on_block0=bool(params.get("quarter0_on_block0", True)),
+                ).total_stretch_us
+            ),
+        )
+    if law == "dm_elementwise_fusion":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.dm_elementwise_fusion_us(
+                    x, float(params["hbm_mb"]), int(params.get("passes", 1))
+                ).total_us
+            ),
+        )
+    if law == "pdma_split_overhead":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.pdma_split_pipeline_us(
+                    x,
+                    int(params["pdma_transfers"]),
+                    baseline_transfers=int(params.get("baseline_transfers", 1)),
+                    extra_multichip_buffers=int(params.get("extra_multichip_buffers", 0)),
+                    cross_branch_pdma=bool(params.get("cross_branch_pdma", False)),
+                    pdma_tdma_shared_buffer=bool(params.get("pdma_tdma_shared_buffer", False)),
+                    layers=int(params.get("layers", 43)),
+                ).total_overhead_us
+            ),
+        )
+    if law == "single_cluster_prefix_load":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.single_cluster_prefix_load_us(
+                    x,
+                    int(params["total_bytes"]),
+                    single_cluster=bool(params.get("single_cluster", False)),
+                    layers=int(params.get("layers", 1)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
+                ).total_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -1387,6 +1453,93 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     straggler_tail_tiles=int(params.get("straggler_tail_tiles", 0)),
                     hoist_branch_syncs=bool(params.get("hoist_branch_syncs", False)),
                     base_step_us=float(params.get("base_step_us", 144_031.0)),
+                ).total_us
+            ),
+        )
+    if law == "dm_noc_timeout_total":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.dm_noc_timeout_us(
+                    x,
+                    int(params["main_dmn_util_pct"]),
+                    int(params["sub_dmn_util_pct"]),
+                    float(params.get("sub_us", 0.70)),
+                    sram_dma_in_flight=bool(params.get("sram_dma_in_flight", True)),
+                    inner_stride_bytes=int(params.get("inner_stride_bytes", 0)),
+                    trips=int(params.get("trips", 105)),
+                    base_total_us=float(params.get("base_total_us", 4637.0)),
+                    step0_after_branch=bool(params.get("step0_after_branch", False)),
+                ).total_us
+            ),
+        )
+    if law == "slab_quarter_pacing":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.slab_quarter_pacing_us(
+                    x,
+                    int(params["passes"]),
+                    int(params["slab_kib"]),
+                    float(params["contraction_us"]),
+                    quarter0_on_block0=bool(params.get("quarter0_on_block0", False)),
+                ).total_us
+            ),
+        )
+    if law == "ve_epilogue_order":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.ve_epilogue_order_us(
+                    x,
+                    int(params["blocks"]),
+                    float(params["contraction_us"]),
+                    float(params["ve_sink_us"]),
+                    fused=bool(params.get("fused", True)),
+                    sink_before_fill=bool(params.get("sink_before_fill", False)),
+                    prefetch_blocks=int(params.get("prefetch_blocks", 24)),
+                ).total_us
+            ),
+        )
+    if law == "pdma_split_pipeline":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.pdma_split_pipeline_us(
+                    x,
+                    int(params["pdma_transfers"]),
+                    baseline_transfers=int(params.get("baseline_transfers", 1)),
+                    extra_multichip_buffers=int(params.get("extra_multichip_buffers", 0)),
+                    cross_branch_pdma=bool(params.get("cross_branch_pdma", False)),
+                    pdma_tdma_shared_buffer=bool(params.get("pdma_tdma_shared_buffer", False)),
+                    layers=int(params.get("layers", 43)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "single_cluster_prefix_load":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.single_cluster_prefix_load_us(
+                    x,
+                    int(params["total_bytes"]),
+                    single_cluster=bool(params.get("single_cluster", False)),
+                    layers=int(params.get("layers", 43)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "ring_tail_prefix":
+        return eval_interval(
+            m,
+            lambda x: (
+                plaws.ring_tail_prefix_us(
+                    x,
+                    params["mode"],
+                    ring_depth=int(params.get("ring_depth", 3)),
+                    layers=int(params.get("layers", 43)),
+                    base_step_us=float(params.get("base_step_us", 99_545.0)),
                 ).total_us
             ),
         )
@@ -2558,6 +2711,67 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             hoist_branch_syncs=bool(params.get("hoist_branch_syncs", False)),
             base_step_us=float(params.get("base_step_us", 144_031.0)),
         ).total_us
+    if law == "dm_noc_timeout_total":
+        return plaws.dm_noc_timeout_us(
+            m,
+            int(params["main_dmn_util_pct"]),
+            int(params["sub_dmn_util_pct"]),
+            float(params.get("sub_us", 0.70)),
+            sram_dma_in_flight=bool(params.get("sram_dma_in_flight", True)),
+            inner_stride_bytes=int(params.get("inner_stride_bytes", 0)),
+            trips=int(params.get("trips", 105)),
+            base_total_us=float(params.get("base_total_us", 4637.0)),
+            step0_after_branch=bool(params.get("step0_after_branch", False)),
+        ).total_us
+    if law == "slab_quarter_pacing":
+        return plaws.slab_quarter_pacing_us(
+            m,
+            int(params["passes"]),
+            int(params["slab_kib"]),
+            float(params["contraction_us"]),
+            quarter0_on_block0=bool(params.get("quarter0_on_block0", False)),
+        ).total_us
+    if law == "ve_epilogue_order":
+        return plaws.ve_epilogue_order_us(
+            m,
+            int(params["blocks"]),
+            float(params["contraction_us"]),
+            float(params["ve_sink_us"]),
+            fused=bool(params.get("fused", True)),
+            sink_before_fill=bool(params.get("sink_before_fill", False)),
+            prefetch_blocks=int(params.get("prefetch_blocks", 24)),
+        ).total_us
+    if law == "dm_elementwise_fusion":
+        return plaws.dm_elementwise_fusion_us(
+            m, float(params["hbm_mb"]), int(params.get("passes", 1))
+        ).total_us
+    if law == "pdma_split_pipeline":
+        return plaws.pdma_split_pipeline_us(
+            m,
+            int(params["pdma_transfers"]),
+            baseline_transfers=int(params.get("baseline_transfers", 1)),
+            extra_multichip_buffers=int(params.get("extra_multichip_buffers", 0)),
+            cross_branch_pdma=bool(params.get("cross_branch_pdma", False)),
+            pdma_tdma_shared_buffer=bool(params.get("pdma_tdma_shared_buffer", False)),
+            layers=int(params.get("layers", 43)),
+            base_step_us=float(params.get("base_step_us", 0.0)),
+        ).total_us
+    if law == "single_cluster_prefix_load":
+        return plaws.single_cluster_prefix_load_us(
+            m,
+            int(params["total_bytes"]),
+            single_cluster=bool(params.get("single_cluster", False)),
+            layers=int(params.get("layers", 43)),
+            base_step_us=float(params.get("base_step_us", 0.0)),
+        ).total_us
+    if law == "ring_tail_prefix":
+        return plaws.ring_tail_prefix_us(
+            m,
+            params["mode"],
+            ring_depth=int(params.get("ring_depth", 3)),
+            layers=int(params.get("layers", 43)),
+            base_step_us=float(params.get("base_step_us", 99_545.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -2737,12 +2951,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 146 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 86
+    assert len(spans) == 156 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 96
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 160
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 176
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
