@@ -12,6 +12,7 @@ use crate::Begin;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
+use crate::ops::vector::Silu as _;
 use crate::tensor::form::Projections;
 use crate::tensor::live::Live;
 use crate::{Module, Op};
@@ -206,6 +207,60 @@ impl<'x, I: AxisName, R: AxisName, Chips: M>
         Op::forward(&SwiGlu, device, (input, &mut output));
         output
     }
+}
+
+pub(crate) fn silu_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M, Narrow: M>(
+    device: &mut Device,
+    gate: &DmTensor<bf16, Chips, Cluster, Slice, E>,
+) -> DmTensor<bf16, Chips, Cluster, Slice, E> {
+    device
+        .main
+        .begin(gate.view())
+        .fetch::<Time, m![O % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<Time, m![O % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Narrow, m![O % 4]>()
+        .vector_silu()
+        .vector_widen_concat::<Time, m![O % 8]>()
+        .vector_final()
+        .cast::<bf16, m![O % 8 # 16]>()
+        .commit_trim::<m![O % 8]>()
+        .commit()
+}
+
+pub(crate) fn product_dm<O: AxisName, Chips: M, Cluster: M, Slice: M, E: M, Time: M, Narrow: M>(
+    device: &mut Device,
+    (gate, up): (
+        &DmTensor<bf16, Chips, Cluster, Slice, E>,
+        &DmTensor<bf16, Chips, Cluster, Slice, E>,
+    ),
+    output: &mut DmTensor<bf16, Chips, Cluster, Slice, E>,
+) {
+    let active = silu_dm::<O, Chips, Cluster, Slice, E, Time, Narrow>(device, gate);
+    let up = device
+        .sub
+        .begin(up.view())
+        .fetch::<Time, m![O % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<Time, m![O % 8]>()
+        .to_vrf::<E>();
+    device
+        .main
+        .begin(active.view())
+        .fetch::<Time, m![O % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<Time, m![O % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Narrow, m![O % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &up)
+        .vector_widen_concat::<Time, m![O % 8]>()
+        .vector_final()
+        .cast::<bf16, m![O % 8 # 16]>()
+        .commit_trim::<m![O % 8]>()
+        .commit_view(output.view_mut());
 }
 
 #[cfg(test)]
