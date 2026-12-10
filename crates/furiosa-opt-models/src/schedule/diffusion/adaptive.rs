@@ -14,7 +14,8 @@ use crate::schedule::decoder::block::{
     BlockRows, BlockState, Rows, SelfAttention, StageIn, StageOut,
 };
 use crate::schedule::encoder::{
-    EncoderGroups, EncoderHidden, EncoderIntermediate, EncoderLayerNorm, EncoderMlp,
+    EncoderGroups, EncoderHidden, EncoderIntermediate, EncoderKvWidth, EncoderLayerNorm,
+    EncoderMlp, EncoderQueries,
 };
 use crate::tensor::live::Live;
 use crate::{Module, Op};
@@ -22,9 +23,9 @@ use crate::{Module, Op};
 const SCALE: usize = geometry::scale(Head::SIZE);
 
 pub type DitLargeBlock = DitBlock<EncoderHidden, EncoderIntermediate>;
-pub type DitLayerState<'a> = AdaptiveState<'a, EncoderHidden, KvHeads, Head, EncoderHidden>;
+pub type DitLayerState<'a> = AdaptiveState<'a, EncoderHidden, KvHeads, Head, EncoderKvWidth>;
 pub type FluxDualBlock = FluxBlock<EncoderHidden, EncoderIntermediate>;
-pub type FluxLayerState<'a> = FluxState<'a, EncoderHidden, KvHeads, Head, EncoderHidden>;
+pub type FluxLayerState<'a> = FluxState<'a, EncoderHidden, KvHeads, Head, EncoderKvWidth>;
 
 type SpreadRows<W> = Live<Spread<W, Rows>, Rows>;
 
@@ -41,11 +42,17 @@ pub struct AdaptiveState<'a, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisNa
 
 /// DiT adaptive-norm single-stream diffusion transformer block.
 #[derive(DeviceSend, Load)]
-pub struct DitBlock<H: AxisName, I: AxisName, const SCORE_SCALE: usize = SCALE> {
+pub struct DitBlock<
+    H: AxisName,
+    I: AxisName,
+    Q: AxisName = EncoderQueries,
+    KW: AxisName = EncoderKvWidth,
+    const SCORE_SCALE: usize = SCALE,
+> {
     pub stage_in: StageIn,
     pub norm1: EncoderLayerNorm<H>,
     pub mod_attn: ModulateMsa,
-    pub self_attn: SelfAttention<H, H, H, EncoderGroups, SCORE_SCALE>,
+    pub self_attn: SelfAttention<H, Q, KW, EncoderGroups, SCORE_SCALE>,
     pub gate_attn: GateAddMsa,
     pub norm2: EncoderLayerNorm<H>,
     pub mod_mlp: ModulateMlp,
@@ -56,9 +63,15 @@ pub struct DitBlock<H: AxisName, I: AxisName, const SCORE_SCALE: usize = SCALE> 
 
 /// FLUX dual-stream (image + text) adaptive-norm diffusion transformer block.
 #[derive(DeviceSend, Load)]
-pub struct FluxBlock<H: AxisName, I: AxisName, const SCORE_SCALE: usize = SCALE> {
-    pub img: DitBlock<H, I, SCORE_SCALE>,
-    pub txt: DitBlock<H, I, SCORE_SCALE>,
+pub struct FluxBlock<
+    H: AxisName,
+    I: AxisName,
+    Q: AxisName = EncoderQueries,
+    KW: AxisName = EncoderKvWidth,
+    const SCORE_SCALE: usize = SCALE,
+> {
+    pub img: DitBlock<H, I, Q, KW, SCORE_SCALE>,
+    pub txt: DitBlock<H, I, Q, KW, SCORE_SCALE>,
 }
 
 /// Dual-stream attention and adaLN-Zero modulation state for one FLUX layer call.
