@@ -33,6 +33,7 @@ use crate::ops::{
     recurrent::Length,
     rotary::prefix,
 };
+pub use crate::schedule::decoder::recurrent::BambaScheduledBlock as ScheduledBlock;
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
 use crate::{Branch, Interleave, Module};

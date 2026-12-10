@@ -29,6 +29,7 @@ use crate::ops::{
     normalization::RmsNorm,
     rotary,
 };
+pub use crate::schedule::decoder::moe::MoeDecoderBlock as Block;
 use crate::tensor::axis::Single;
 use crate::tensor::form::Weight;
 use crate::tensor::mapping::Reshape;

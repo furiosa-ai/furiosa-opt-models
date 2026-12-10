@@ -9,20 +9,38 @@ pub use mappings::{
     Step, SubBf16, SwitchTransfer, TdmaTransfer,
 };
 
+#[allow(clippy::let_and_return)]
+pub mod bamba_block;
+#[allow(clippy::let_and_return)]
+pub mod bert_block;
 pub mod catalog;
 pub mod deepseek_v4;
 mod dispatch;
 #[allow(clippy::let_and_return)]
+pub mod dit_block;
+#[allow(clippy::let_and_return)]
+pub mod encoder_block;
+#[allow(clippy::let_and_return)]
+pub mod flux_block;
+#[allow(clippy::let_and_return)]
 pub mod gemma4_block;
 #[allow(clippy::let_and_return)]
 pub mod llama_block;
+#[allow(clippy::let_and_return)]
+pub mod mamba_block;
 mod mappings;
 #[allow(clippy::let_and_return)]
 pub mod minimax_h3_block;
 #[allow(clippy::let_and_return)]
 pub mod mistral_block;
 #[allow(clippy::let_and_return)]
+pub mod moe_decoder_block;
+#[allow(clippy::let_and_return)]
 pub mod qwen3_block;
+#[allow(clippy::let_and_return)]
+pub mod t5_block;
+#[allow(clippy::let_and_return)]
+pub mod whisper_block;
 
 #[cfg(test)]
 mod tests {
@@ -284,6 +302,33 @@ mod tests {
             || GroupedMoe::<8, 2, _, _>::new((), (), ()),
             || GatedDelta::<4, 16, 128, 4, _, _, _>::new((), (), ()),
             || WindowedConv::<7, 1, 1, _>::new((), PadMode::Causal),
+        );
+    }
+
+    /// All verbatim generated block schedules across decoder, encoder, encoder-decoder, diffusion,
+    /// MoE, and recurrent/hybrid families satisfy mapping legality and typecheck over real leaves.
+    #[test]
+    fn all_generated_family_blocks_typecheck_and_satisfy_mappings() {
+        assert!(is_legal_mapping::<bert_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<encoder_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<t5_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<whisper_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<dit_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<flux_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<moe_decoder_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<mamba_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<bamba_block::DmSpreadMap>());
+
+        let _steps = (
+            bert_block::bert_block_step as fn(_, _, _, _) -> _,
+            encoder_block::encoder_block_step as fn(_, _, _, _) -> _,
+            t5_block::t5_block_step as fn(_, _, _, _) -> _,
+            whisper_block::whisper_block_step as fn(_, _, _, _) -> _,
+            dit_block::dit_block_step as fn(_, _, _, _) -> _,
+            flux_block::flux_block_step as fn(_, _, _, _, _) -> _,
+            moe_decoder_block::moe_decoder_block_step as fn(_, _, _, _) -> _,
+            mamba_block::mamba_block_step as fn(_, _, _, _) -> _,
+            bamba_block::bamba_block_step as fn(_, _, _, _) -> _,
         );
     }
 }

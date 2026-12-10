@@ -27,6 +27,9 @@ use serde::Deserialize;
 use std::borrow::Borrow;
 use std::{io, marker::PhantomData};
 
+pub use crate::schedule::diffusion::adaptive::{
+    DitLargeBlock as Block, DitLayerState as BlockState,
+};
 pub use crate::tensor::axis::Single;
 
 pub mod pipeline;

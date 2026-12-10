@@ -17,6 +17,7 @@ use crate::ops::{
         add::Add,
     },
 };
+pub use crate::schedule::encoder::{EncoderState as BlockState, VisionLargeBlock as Block};
 use crate::tensor::axis::Single;
 use crate::tensor::image;
 use crate::tensor::image::Grid;

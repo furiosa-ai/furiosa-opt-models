@@ -24,6 +24,7 @@ use crate::ops::{
     pointwise::{add::Add, cast::Convert as Cast, softplus::Softplus},
     recurrent::SelectiveScan,
 };
+pub use crate::schedule::decoder::recurrent::MambaScheduledBlock as Block;
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Memory;
 use crate::{Fork, Layers, Then, Unrolled};
