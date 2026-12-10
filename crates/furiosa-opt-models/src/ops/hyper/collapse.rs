@@ -755,6 +755,11 @@ impl<
                 device, streams, weights,
             )
         } else if const {
+            Rows::SIZE <= WAVE_MAX_ROWS && Rows::SIZE > 16 && Rows::SIZE.is_multiple_of(16)
+        } && live <= 16
+        {
+            Self::single_wave_prefix::<Chips, Rows, Hidden, WeightPad, 16>(device, streams, weights)
+        } else if const {
             Rows::SIZE <= WAVE_MAX_ROWS && Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64)
         } && live <= 64
         {

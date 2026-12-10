@@ -270,6 +270,8 @@ impl<
         let live = count.extent::<m![R]>();
         if const { R::SIZE > 8 && R::SIZE.is_multiple_of(8) } && live <= 8 {
             self.reduce_prefix::<D, R, W, 8, CONTEXT, TRANSFER, QUANT>(device, method, input)
+        } else if const { R::SIZE > 16 && R::SIZE.is_multiple_of(16) } && live <= 16 {
+            self.reduce_prefix::<D, R, W, 16, CONTEXT, TRANSFER, QUANT>(device, method, input)
         } else if const { R::SIZE > 64 && R::SIZE.is_multiple_of(64) } && live <= 64 {
             self.reduce_prefix::<D, R, W, 64, CONTEXT, TRANSFER, QUANT>(device, method, input)
         } else {

@@ -1087,6 +1087,23 @@ impl<
                 GqaPrefix<8>,
                 Chips,
             >(device, scale, count, query, cache, selection, &mut output);
+        } else if const {
+            Rows::SIZE > 16
+                && Rows::SIZE.is_multiple_of(16)
+                && 16 <= GqaBlockRowWave::<Rows, KvHeads, TOP_K>::SIZE
+        } && count <= 16
+        {
+            attend_gqa_blocks_prefix::<
+                Rows,
+                Pages,
+                Block,
+                Heads,
+                KvHeads,
+                Head,
+                TOP_K,
+                GqaPrefix<16>,
+                Chips,
+            >(device, scale, count, query, cache, selection, &mut output);
         } else {
             type W<Rows, KvHeads, const K: usize> = GqaBlockRowWave<Rows, KvHeads, K>;
             type Ws<Rows, KvHeads, const K: usize> = Symbol<W<Rows, KvHeads, K>>;

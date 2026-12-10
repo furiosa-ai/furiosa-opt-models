@@ -15,7 +15,14 @@ use furiosa_opt_std::prelude::*;
 use super::DIRECT_SMALL_MAX_ROWS;
 use crate::Op;
 use crate::load::Load;
-use crate::ops::linear::{Linear, PackedTile};
+use crate::ops::linear::{
+    KeptDm, KeptOutputs, Linear, PackedTile, SliceOutputs,
+    rows::{
+        Cluster as KeptCluster, Half as KeptHalf, Kept as KeptSlices, Passes as LinearPasses,
+        RowBlock as LinearRowBlock, RowBlocks as LinearRowBlocks,
+        grouped::{C0Cluster, C0Kept, C0KeptDm, C0Rows, can_c0_shard},
+    },
+};
 use crate::ops::normalization::{Chunk, FeatureSlices};
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::routing::{Compaction, Routes};
@@ -1115,8 +1122,9 @@ impl_plain_env!(
 impl<
     W,
     S,
+    WD,
+    SD,
     Tile: AxisName,
-    DownProj,
     LocalExperts: AxisName,
     Rows: AxisName,
     Hidden: AxisName,
@@ -1139,7 +1147,12 @@ impl<
                 Chips,
                 fp8::Rows<m![Hidden], m![{ Symbol<GateUp<Intermediate>> }], W, S, PackedTile<Tile>>,
             >,
-            DownProj,
+            Linear<
+                Intermediate,
+                Hidden,
+                Chips,
+                fp8::Rows<m![Intermediate], m![Hidden], WD, SD, PackedTile<Tile>>,
+            >,
             Hidden,
             Intermediate,
             Chips,
@@ -1203,23 +1216,8 @@ impl<
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<Hidden, GateUp<Intermediate>, Tile>>>,
     S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<Intermediate>> }]>>,
-    DownProj: for<'a> Op<
-            (
-                &'a HbmTensor<
-                    bf16,
-                    Chips,
-                    m![
-                        Intermediate
-                            / ({ Symbol<crate::ops::linear::SliceOutputs<Hidden, GateUp<Intermediate>, Rows>> }),
-                        Rows,
-                        Intermediate
-                            % ({ Symbol<crate::ops::linear::SliceOutputs<Hidden, GateUp<Intermediate>, Rows>> })
-                    ],
-                >,
-                &'a Value<Chips>,
-            ),
-            Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-        >,
+    WD: Borrow<HbmTensor<f8e4m3, Chips, Packets<Intermediate, Hidden, Tile>>>,
+    SD: Borrow<HbmTensor<f32, Chips, m![Hidden]>>,
 {
     type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
 
@@ -1279,100 +1277,28 @@ where
         }
 
         let live = count.extent::<m![Rows]>();
-        if const {
-            crate::ops::linear::rows::grouped::can_c0_shard::<
-                Hidden,
-                GateUp<Intermediate>,
-                Rows,
-                Tile,
-            >() && Rows::SIZE > 64
+        let c0_ready = const {
+            crate::ops::linear::rows::grouped::can_c0_shard::<Hidden, GateUp<Intermediate>, Rows, Tile>()
+                && crate::ops::linear::rows::grouped::can_c0_shard::<Intermediate, Hidden, Rows, Tile>()
+                && Rows::SIZE > 64
                 && Rows::SIZE.is_multiple_of(64)
-        } && live <= 8
-        {
-            let operand = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_w8a8_c0::<
-                Rows,
-                32,
-            >(device, activations);
-            let e0 =
-                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
-            let gu0 = self.experts[e0]
-                .gate_up
-                .forward_w8a8_c0_kept_dm::<Rows, 32>(&mut *device, &operand);
-            let mid0 = Op::forward(&SwiGlu, &mut *device, &gu0);
-            let out0 = self.experts[e0].down.forward(&mut *device, (&mid0, count));
-            let mut accum = scale_to_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 8>(
-                device,
-                &out0,
-                &compaction.row_weights,
-                e0,
-            );
-            for idx in 1..active {
-                let e = read_active_expert::<LocalExperts, Chips>(
-                    device,
-                    &compaction.active_experts,
-                    idx,
-                );
-                let gu = self.experts[e]
-                    .gate_up
-                    .forward_w8a8_c0_kept_dm::<Rows, 32>(&mut *device, &operand);
-                let mid = Op::forward(&SwiGlu, &mut *device, &gu);
-                let out = self.experts[e].down.forward(&mut *device, (&mid, count));
-                accum = fma_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 8>(
-                    device,
-                    &out,
-                    &compaction.row_weights,
-                    e,
-                    &accum,
-                );
-            }
-            round_accum_prefix_to_bf16::<Rows, Hidden, Chips, 8>(device, &accum)
+                && 8 * KeptOutputs::<Intermediate, Hidden, Rows>::SIZE * 4 + 256
+                    <= crate::specialize::VRF
+        };
+        if c0_ready && live <= 8 {
+            self.forward_c0::<LocalExperts, Rows, 8>(device, activations, compaction, active)
+        } else if c0_ready && live <= 16 {
+            self.forward_c0::<LocalExperts, Rows, 16>(device, activations, compaction, active)
+        } else if c0_ready && live <= 64 {
+            self.forward_c0::<LocalExperts, Rows, 64>(device, activations, compaction, active)
         } else if const {
-            crate::ops::linear::rows::grouped::can_c0_shard::<
-                Hidden,
-                GateUp<Intermediate>,
-                Rows,
-                Tile,
-            >() && Rows::SIZE > 64
-                && Rows::SIZE.is_multiple_of(64)
-        } && live <= 64
-        {
-            let operand = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_w8a8_c0::<
-                Rows,
-                64,
-            >(device, activations);
-            let e0 =
-                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
-            let gu0 = self.experts[e0]
-                .gate_up
-                .forward_w8a8_c0_kept_dm::<Rows, 64>(&mut *device, &operand);
-            let mid0 = Op::forward(&SwiGlu, &mut *device, &gu0);
-            let out0 = self.experts[e0].down.forward(&mut *device, (&mid0, count));
-            let mut accum = scale_to_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 64>(
-                device,
-                &out0,
-                &compaction.row_weights,
-                e0,
-            );
-            for idx in 1..active {
-                let e = read_active_expert::<LocalExperts, Chips>(
-                    device,
-                    &compaction.active_experts,
-                    idx,
-                );
-                let gu = self.experts[e]
-                    .gate_up
-                    .forward_w8a8_c0_kept_dm::<Rows, 64>(&mut *device, &operand);
-                let mid = Op::forward(&SwiGlu, &mut *device, &gu);
-                let out = self.experts[e].down.forward(&mut *device, (&mid, count));
-                accum = fma_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 64>(
-                    device,
-                    &out,
-                    &compaction.row_weights,
-                    e,
-                    &accum,
-                );
-            }
-            round_accum_prefix_to_bf16::<Rows, Hidden, Chips, 64>(device, &accum)
+            <LinearRowBlocks<Rows> as AxisName>::SIZE == 1
+                && <LinearPasses<Intermediate, Hidden, Rows> as AxisName>::SIZE == 1
+                && crate::tensor::form::grouped::PacketK::<Intermediate, Hidden, Tile>::SIZE == 8
+                && 8 * KeptOutputs::<Intermediate, Hidden, Rows>::SIZE * 4 + 256
+                    <= crate::specialize::VRF
+        } {
+            self.forward_kept_dm::<LocalExperts, Rows>(device, activations, compaction, active)
         } else {
             let operand = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_w8a8::<Rows>(
                 device,
@@ -1592,170 +1518,633 @@ impl_plain_env!(
 #[derive(Clone, Debug)]
 struct MoePrefixRows<const P: usize>;
 
-impl<const P: usize> AxisName for MoePrefixRows<P> {
-    const NAME: Ident = Ident::new("MoePrefixRows");
-    const SIZE: usize = P;
+impl<
+    W,
+    S,
+    WD,
+    SD,
+    Tile: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    const LOCAL_EXPERTS: usize,
+    TopK: AxisName,
+    Chips: M,
+    First,
+>
+    GroupedSwiGlu<
+        ExpertBatched<
+            Linear<
+                Hidden,
+                GateUp<Intermediate>,
+                Chips,
+                fp8::Rows<m![Hidden], m![{ Symbol<GateUp<Intermediate>> }], W, S, PackedTile<Tile>>,
+            >,
+            Linear<
+                Intermediate,
+                Hidden,
+                Chips,
+                fp8::Rows<m![Intermediate], m![Hidden], WD, SD, PackedTile<Tile>>,
+            >,
+            Hidden,
+            Intermediate,
+            Chips,
+        >,
+        Hidden,
+        Intermediate,
+        LOCAL_EXPERTS,
+        TopK,
+        Chips,
+        First,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<Hidden, GateUp<Intermediate>, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<Intermediate>> }]>>,
+    WD: Borrow<HbmTensor<f8e4m3, Chips, Packets<Intermediate, Hidden, Tile>>>,
+    SD: Borrow<HbmTensor<f32, Chips, m![Hidden]>>,
+{
+    fn forward_c0<LocalExperts: AxisName, Rows: AxisName, const C0: usize>(
+        &self,
+        device: &mut Device,
+        activations: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        compaction: &Compaction<LocalExperts, Rows, TopK, Chips>,
+        active: usize,
+    ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+        type GuLinear<H, I, C, W, S, T> = Linear<
+            H,
+            GateUp<I>,
+            C,
+            fp8::Rows<m![H], m![{ Symbol<GateUp<I>> }], W, S, PackedTile<T>>,
+        >;
+        type DownLinear<I, H, C, WD, SD, T> =
+            Linear<I, H, C, fp8::Rows<m![I], m![H], WD, SD, PackedTile<T>>>;
+        type MidGroup<H, I, R> = SliceOutputs<H, GateUp<I>, R>;
+
+        let operand = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_w8a8_c0::<Rows, C0>(
+            device,
+            activations,
+        );
+        let e0 = read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
+        let gu0 = self.experts[e0]
+            .gate_up
+            .forward_w8a8_c0_kept_dm::<Rows, C0>(&mut *device, &operand);
+        let mid0 = SwiGlu.forward(&mut *device, &gu0);
+        let out0 = self.experts[e0]
+            .down
+            .forward_w8a8_c0_grouped_kept_dm::<Rows, MidGroup<Hidden, Intermediate, Rows>, C0>(
+                &mut *device,
+                &mid0,
+            );
+        let mut accum = scale_c0_accum::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
+            device,
+            &out0,
+            &compaction.row_weights,
+            e0,
+        );
+        for idx in 1..active {
+            let e =
+                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, idx);
+            let gu = self.experts[e]
+                .gate_up
+                .forward_w8a8_c0_kept_dm::<Rows, C0>(&mut *device, &operand);
+            let mid = SwiGlu.forward(&mut *device, &gu);
+            let out = self.experts[e]
+                .down
+                .forward_w8a8_c0_grouped_kept_dm::<Rows, MidGroup<Hidden, Intermediate, Rows>, C0>(
+                    &mut *device,
+                    &mid,
+                );
+            accum = fma_c0_accum::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
+                device,
+                &out,
+                &compaction.row_weights,
+                e,
+                &accum,
+            );
+        }
+        let rounded = round_c0_accum::<Intermediate, Hidden, Rows, Chips, C0>(device, &accum);
+        DownLinear::<Intermediate, Hidden, Chips, WD, SD, Tile>::store_c0_hbm::<Rows, C0>(
+            device, &rounded,
+        )
+    }
+
+    fn forward_kept_dm<LocalExperts: AxisName, Rows: AxisName>(
+        &self,
+        device: &mut Device,
+        activations: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        compaction: &Compaction<LocalExperts, Rows, TopK, Chips>,
+        active: usize,
+    ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+        type GuLinear<H, I, C, W, S, T> = Linear<
+            H,
+            GateUp<I>,
+            C,
+            fp8::Rows<m![H], m![{ Symbol<GateUp<I>> }], W, S, PackedTile<T>>,
+        >;
+        type DownLinear<I, H, C, WD, SD, T> =
+            Linear<I, H, C, fp8::Rows<m![I], m![H], WD, SD, PackedTile<T>>>;
+        type MidGroup<H, I, R> = SliceOutputs<H, GateUp<I>, R>;
+
+        let operand = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_w8a8::<Rows>(
+            device,
+            activations,
+        );
+        let e0 = read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
+        let gu0 = self.experts[e0]
+            .gate_up
+            .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
+        let mid0 = SwiGlu.forward(&mut *device, &gu0);
+        let out0 = self.experts[e0]
+            .down
+            .forward_w8a8_grouped_kept_dm::<Rows, MidGroup<Hidden, Intermediate, Rows>>(
+                &mut *device,
+                &mid0,
+            );
+        let mut accum = scale_kept_accum::<LocalExperts, Intermediate, Hidden, Rows, Chips>(
+            device,
+            &out0,
+            &compaction.row_weights,
+            e0,
+        );
+        for idx in 1..active {
+            let e =
+                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, idx);
+            let gu = self.experts[e]
+                .gate_up
+                .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
+            let mid = SwiGlu.forward(&mut *device, &gu);
+            let out = self.experts[e]
+                .down
+                .forward_w8a8_grouped_kept_dm::<Rows, MidGroup<Hidden, Intermediate, Rows>>(
+                    &mut *device,
+                    &mid,
+                );
+            accum = fma_kept_accum::<LocalExperts, Intermediate, Hidden, Rows, Chips>(
+                device,
+                &out,
+                &compaction.row_weights,
+                e,
+                &accum,
+            );
+        }
+        let rounded = round_kept_accum::<Intermediate, Hidden, Rows, Chips>(device, &accum);
+        DownLinear::<Intermediate, Hidden, Chips, WD, SD, Tile>::store_kept_dm_hbm::<Rows>(
+            device, rounded,
+        )
+    }
 }
 
-fn load_expert_weights_prefix_vrf<
+fn load_kept_expert_weights_vrf<
     LocalExperts: AxisName,
-    Rows: AxisName,
+    Intermediate: AxisName,
     Hidden: AxisName,
+    Rows: AxisName,
     Chips: M,
-    const P: usize,
 >(
     device: &mut Device,
     row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
     expert: usize,
-) -> BatchWeightVrf<MoePrefixRows<P>, Hidden, Chips> {
-    type Pr<const P: usize> = Symbol<MoePrefixRows<P>>;
-    // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots; `Pr # Rows` selects the first `P` rows.
+) -> VrfTensor<
+    f32,
+    Chips,
+    KeptCluster<Rows>,
+    KeptSlices<Intermediate, Hidden, Rows>,
+    m![{ Symbol<LinearRowBlock<Rows>> } % 8, 1 # 8],
+> {
+    type B<R> = Symbol<LinearRowBlock<R>>;
+    type Hr<R> = Symbol<KeptHalf<R>>;
+    // SAFETY: `Rows == B<Rows>` splits into `[cluster, row_group, row % 8]` matching `KeptDm`.
     let wt_pair: DmTensor<
         f32,
         Chips,
-        BatchCluster<MoePrefixRows<P>>,
-        BatchSlice<MoePrefixRows<P>, Hidden>,
-        m![Lane],
+        KeptCluster<Rows>,
+        KeptSlices<Intermediate, Hidden, Rows>,
+        m![{ B<Rows> } % 8, Lane],
     > = unsafe {
         row_weights
             .view()
-            .reshape::<Chips, m![LocalExperts, { Pr<P> } # Rows, Lane]>()
+            .reshape::<Chips, m![LocalExperts, { B<Rows> } / ({ Hr<Rows> }), { B<Rows> } % ({ Hr<Rows> }) / 8, { B<Rows> } % 8, Lane]>()
             .tile::<m![LocalExperts], 1, m![
                 LocalExperts = 1 # (LocalExperts),
-                { Pr<P> } # Rows,
+                { B<Rows> } / ({ Hr<Rows> }),
+                { B<Rows> } % ({ Hr<Rows> }) / 8,
+                { B<Rows> } % 8,
                 Lane
             ]>(expert)
             .to_dm(&mut device.tdma)
     };
     // SAFETY: Inverse of the contiguous pair reshape above; lane 0 holds each row's weight.
-    let wt_dm: BatchWeightDm<MoePrefixRows<P>, Hidden, Chips> = unsafe { wt_pair.reshape() };
+    let wt_dm: DmTensor<
+        f32,
+        Chips,
+        KeptCluster<Rows>,
+        KeptSlices<Intermediate, Hidden, Rows>,
+        m![{ B<Rows> } % 8, 1 # 2],
+    > = unsafe { wt_pair.reshape() };
     device
         .sub
         .begin(wt_dm.view())
-        .fetch::<m![1], m![1 # 2]>()
-        .collect::<m![1], m![1 # 8]>()
+        .fetch::<m![{ B<Rows> } % 8], m![1 # 2]>()
+        .collect::<m![{ B<Rows> } % 8], m![1 # 8]>()
         .to_vrf()
 }
 
-fn scale_to_accum_prefix<
+fn scale_kept_accum<
     LocalExperts: AxisName,
-    Rows: AxisName,
+    Intermediate: AxisName,
     Hidden: AxisName,
+    Rows: AxisName,
     Chips: M,
-    const P: usize,
 >(
     device: &mut Device,
-    expert_out: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    out_dm: &KeptDm<bf16, Intermediate, Hidden, Rows, Chips>,
     row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
     expert: usize,
-) -> BatchDm<f32, MoePrefixRows<P>, Hidden, Chips> {
-    type Pr<const P: usize> = Symbol<MoePrefixRows<P>>;
-    // SAFETY: padded outer `Rows` selects the first `P` contiguous rows.
-    let out_dm: BatchDm<bf16, MoePrefixRows<P>, Hidden, Chips> = unsafe {
-        expert_out
-            .view()
-            .reshape::<Chips, m![{ Pr<P> } # Rows, Hidden]>()
-    }
-    .to_dm(&mut device.tdma);
-    let wt_vrf = load_expert_weights_prefix_vrf::<LocalExperts, Rows, Hidden, Chips, P>(
+) -> KeptDm<f32, Intermediate, Hidden, Rows, Chips> {
+    type B<R> = Symbol<LinearRowBlock<R>>;
+    type Nr<I, H, R> = Symbol<KeptOutputs<I, H, R>>;
+    let wt_vrf = load_kept_expert_weights_vrf::<LocalExperts, Intermediate, Hidden, Rows, Chips>(
         device,
         row_weights,
         expert,
     );
-    device
+    // SAFETY: `Passes == 1` (`Hidden / PassOutputs == 1`), dropping the unit outer axis for VE.
+    let flat: DmTensorView<
+        '_,
+        bf16,
+        Chips,
+        KeptCluster<Rows>,
+        KeptSlices<Intermediate, Hidden, Rows>,
+        m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> })],
+    > = unsafe { out_dm.view().reshape() };
+    let res: DmTensor<
+        f32,
+        Chips,
+        KeptCluster<Rows>,
+        KeptSlices<Intermediate, Hidden, Rows>,
+        m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> })],
+    > = device
         .main
-        .begin(out_dm.view())
-        .fetch::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 16], m![Hidden % 16]>()
+        .begin(flat)
+        .fetch::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
         .fetch_cast::<f32>()
-        .collect::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
+        .collect::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 4], m![Hidden % 4]>(
-        )
+        .vector_narrow_split::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 4],
+            m![Hidden % 4],
+        >()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wt_vrf)
-        .vector_widen_concat::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>(
-        )
+        .vector_widen_concat::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
         .vector_final()
         .commit_trim::<m![Hidden % 8]>()
-        .commit()
+        .commit();
+    // SAFETY: Restore unit `Hidden / PassOutputs` axis of `KeptDm`.
+    unsafe { res.reshape() }
 }
 
-fn fma_accum_prefix<
+fn fma_kept_accum<
     LocalExperts: AxisName,
-    Rows: AxisName,
+    Intermediate: AxisName,
     Hidden: AxisName,
+    Rows: AxisName,
     Chips: M,
-    const P: usize,
 >(
     device: &mut Device,
-    expert_out: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    out_dm: &KeptDm<bf16, Intermediate, Hidden, Rows, Chips>,
     row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
     expert: usize,
-    prev_dm: &BatchDm<f32, MoePrefixRows<P>, Hidden, Chips>,
-) -> BatchDm<f32, MoePrefixRows<P>, Hidden, Chips> {
-    type Pr<const P: usize> = Symbol<MoePrefixRows<P>>;
-    // SAFETY: padded outer `Rows` selects the first `P` contiguous rows.
-    let out_dm: BatchDm<bf16, MoePrefixRows<P>, Hidden, Chips> = unsafe {
-        expert_out
-            .view()
-            .reshape::<Chips, m![{ Pr<P> } # Rows, Hidden]>()
-    }
-    .to_dm(&mut device.tdma);
-    let wt_vrf = load_expert_weights_prefix_vrf::<LocalExperts, Rows, Hidden, Chips, P>(
+    prev_dm: &KeptDm<f32, Intermediate, Hidden, Rows, Chips>,
+) -> KeptDm<f32, Intermediate, Hidden, Rows, Chips> {
+    type B<R> = Symbol<LinearRowBlock<R>>;
+    type Nr<I, H, R> = Symbol<KeptOutputs<I, H, R>>;
+    let wt_vrf = load_kept_expert_weights_vrf::<LocalExperts, Intermediate, Hidden, Rows, Chips>(
         device,
         row_weights,
         expert,
     );
-    let prev_vrf: BatchVrf<f32, MoePrefixRows<P>, Hidden, Chips> = device
+    // SAFETY: `Passes == 1`, dropping the unit outer axis for VE.
+    let flat_out: DmTensorView<
+        '_,
+        bf16,
+        Chips,
+        KeptCluster<Rows>,
+        KeptSlices<Intermediate, Hidden, Rows>,
+        m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> })],
+    > = unsafe { out_dm.view().reshape() };
+    let flat_prev: DmTensorView<
+        '_,
+        f32,
+        Chips,
+        KeptCluster<Rows>,
+        KeptSlices<Intermediate, Hidden, Rows>,
+        m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> })],
+    > = unsafe { prev_dm.view().reshape() };
+    let prev_vrf: VrfTensor<
+        f32,
+        Chips,
+        KeptCluster<Rows>,
+        KeptSlices<Intermediate, Hidden, Rows>,
+        m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> })],
+    > = device
         .sub
-        .begin(prev_dm.view())
-        .fetch::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
-        .collect::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
+        .begin(flat_prev)
+        .fetch::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .collect::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
         .to_vrf();
-    device
+    let res: DmTensor<
+        f32,
+        Chips,
+        KeptCluster<Rows>,
+        KeptSlices<Intermediate, Hidden, Rows>,
+        m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> })],
+    > = device
         .main
-        .begin(out_dm.view())
-        .fetch::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 16], m![Hidden % 16]>()
+        .begin(flat_out)
+        .fetch::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
         .fetch_cast::<f32>()
-        .collect::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
+        .collect::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 4], m![Hidden % 4]>(
-        )
+        .vector_narrow_split::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 4],
+            m![Hidden % 4],
+        >()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wt_vrf)
         .vector_fp_binary(FpBinaryOp::AddF, &prev_vrf)
-        .vector_widen_concat::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>(
-        )
+        .vector_widen_concat::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
         .vector_final()
         .commit_trim::<m![Hidden % 8]>()
-        .commit()
+        .commit();
+    // SAFETY: Restore unit `Hidden / PassOutputs` axis of `KeptDm`.
+    unsafe { res.reshape() }
 }
 
-fn round_accum_prefix_to_bf16<Rows: AxisName, Hidden: AxisName, Chips: M, const P: usize>(
+fn round_kept_accum<Intermediate: AxisName, Hidden: AxisName, Rows: AxisName, Chips: M>(
     device: &mut Device,
-    acc_dm: &BatchDm<f32, MoePrefixRows<P>, Hidden, Chips>,
-) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
-    type Pr<const P: usize> = Symbol<MoePrefixRows<P>>;
-    let rounded: BatchDm<bf16, MoePrefixRows<P>, Hidden, Chips> = device
+    acc_dm: &KeptDm<f32, Intermediate, Hidden, Rows, Chips>,
+) -> KeptDm<bf16, Intermediate, Hidden, Rows, Chips> {
+    type B<R> = Symbol<LinearRowBlock<R>>;
+    type Nr<I, H, R> = Symbol<KeptOutputs<I, H, R>>;
+    // SAFETY: `Passes == 1`, dropping the unit outer axis for VE.
+    let flat: DmTensorView<
+        '_,
+        f32,
+        Chips,
+        KeptCluster<Rows>,
+        KeptSlices<Intermediate, Hidden, Rows>,
+        m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> })],
+    > = unsafe { acc_dm.view().reshape() };
+    let res: DmTensor<
+        bf16,
+        Chips,
+        KeptCluster<Rows>,
+        KeptSlices<Intermediate, Hidden, Rows>,
+        m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> })],
+    > = device
         .main
-        .begin(acc_dm.view())
-        .fetch::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
-        .collect::<m![Hidden % ({ Bw<MoePrefixRows<P>, Hidden> }) / 8], m![Hidden % 8]>()
+        .begin(flat)
+        .fetch::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .collect::<
+            m![{ B<Rows> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_final()
         .cast::<bf16, m![Hidden % 8 # 16]>()
         .commit_trim::<m![Hidden % 8]>()
         .commit();
-    let mut output: HbmTensor<bf16, Chips, m![Rows, Hidden]> = HbmTensor::new();
-    // SAFETY: padded outer `Rows` targets the first `P` contiguous output rows.
-    let dst = unsafe {
-        output
-            .view_mut()
-            .reshape::<Chips, m![{ Pr<P> } # Rows, Hidden]>()
+    // SAFETY: Restore unit `Hidden / PassOutputs` axis of `KeptDm`.
+    unsafe { res.reshape() }
+}
+
+fn load_c0_expert_weights_vrf<
+    LocalExperts: AxisName,
+    Intermediate: AxisName,
+    Hidden: AxisName,
+    Rows: AxisName,
+    Chips: M,
+    const C0: usize,
+>(
+    device: &mut Device,
+    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
+    expert: usize,
+) -> VrfTensor<
+    f32,
+    Chips,
+    C0Cluster<Intermediate, Hidden, Rows>,
+    C0Kept<Intermediate, Hidden, Rows, C0>,
+    m![{ Symbol<C0Rows<Intermediate, Hidden, Rows, C0>> } % 8, 1 # 8],
+> {
+    type Cr<I, H, R, const C0: usize> = Symbol<C0Rows<I, H, R, C0>>;
+    // SAFETY: `1 # 2` and `Lane` (= 2) share 8-byte slots; `[C0 / 8 # (Rows / 8), C0 % 8]` selects the first `C0` rows.
+    let wt_pair: DmTensor<
+        f32,
+        Chips,
+        C0Cluster<Intermediate, Hidden, Rows>,
+        C0Kept<Intermediate, Hidden, Rows, C0>,
+        m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Lane],
+    > = unsafe {
+        row_weights
+            .view()
+            .reshape::<Chips, m![LocalExperts, { Cr<Intermediate, Hidden, Rows, C0> } / 8 # (Rows / 8), { Cr<Intermediate, Hidden, Rows, C0> } % 8, Lane]>()
+            .tile::<m![LocalExperts], 1, m![
+                LocalExperts = 1 # (LocalExperts),
+                { Cr<Intermediate, Hidden, Rows, C0> } / 8 # (Rows / 8),
+                { Cr<Intermediate, Hidden, Rows, C0> } % 8,
+                Lane
+            ]>(expert)
+            .to_dm(&mut device.tdma)
     };
-    rounded.view().to_hbm_view(&mut device.tdma, dst);
-    output
+    // SAFETY: Inverse of the contiguous pair reshape above; lane 0 holds each row's weight.
+    let wt_dm: DmTensor<
+        f32,
+        Chips,
+        C0Cluster<Intermediate, Hidden, Rows>,
+        C0Kept<Intermediate, Hidden, Rows, C0>,
+        m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, 1 # 2],
+    > = unsafe { wt_pair.reshape() };
+    device
+        .sub
+        .begin(wt_dm.view())
+        .fetch::<m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8], m![1 # 2]>()
+        .collect::<m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8], m![1 # 8]>()
+        .to_vrf()
+}
+
+fn scale_c0_accum<
+    LocalExperts: AxisName,
+    Intermediate: AxisName,
+    Hidden: AxisName,
+    Rows: AxisName,
+    Chips: M,
+    const C0: usize,
+>(
+    device: &mut Device,
+    out_dm: &C0KeptDm<Intermediate, Hidden, Rows, Chips, C0>,
+    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
+    expert: usize,
+) -> C0KeptDm<Intermediate, Hidden, Rows, Chips, C0, f32> {
+    type Cr<I, H, R, const C0: usize> = Symbol<C0Rows<I, H, R, C0>>;
+    type Nr<I, H, R> = Symbol<KeptOutputs<I, H, R>>;
+    let wt_vrf = load_c0_expert_weights_vrf::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
+        device,
+        row_weights,
+        expert,
+    );
+    device
+        .main
+        .begin(out_dm.view())
+        .fetch::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .fetch_cast::<f32>()
+        .collect::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 4],
+            m![Hidden % 4],
+        >()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wt_vrf)
+        .vector_widen_concat::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+fn fma_c0_accum<
+    LocalExperts: AxisName,
+    Intermediate: AxisName,
+    Hidden: AxisName,
+    Rows: AxisName,
+    Chips: M,
+    const C0: usize,
+>(
+    device: &mut Device,
+    out_dm: &C0KeptDm<Intermediate, Hidden, Rows, Chips, C0>,
+    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
+    expert: usize,
+    prev_dm: &C0KeptDm<Intermediate, Hidden, Rows, Chips, C0, f32>,
+) -> C0KeptDm<Intermediate, Hidden, Rows, Chips, C0, f32> {
+    type Cr<I, H, R, const C0: usize> = Symbol<C0Rows<I, H, R, C0>>;
+    type Nr<I, H, R> = Symbol<KeptOutputs<I, H, R>>;
+    let wt_vrf = load_c0_expert_weights_vrf::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
+        device,
+        row_weights,
+        expert,
+    );
+    let prev_vrf: VrfTensor<
+        f32,
+        Chips,
+        C0Cluster<Intermediate, Hidden, Rows>,
+        C0Kept<Intermediate, Hidden, Rows, C0>,
+        m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> })],
+    > = device
+        .sub
+        .begin(prev_dm.view())
+        .fetch::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .collect::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .to_vrf();
+    device
+        .main
+        .begin(out_dm.view())
+        .fetch::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .fetch_cast::<f32>()
+        .collect::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 4],
+            m![Hidden % 4],
+        >()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wt_vrf)
+        .vector_fp_binary(FpBinaryOp::AddF, &prev_vrf)
+        .vector_widen_concat::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .vector_final()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
+}
+
+fn round_c0_accum<
+    Intermediate: AxisName,
+    Hidden: AxisName,
+    Rows: AxisName,
+    Chips: M,
+    const C0: usize,
+>(
+    device: &mut Device,
+    acc_dm: &C0KeptDm<Intermediate, Hidden, Rows, Chips, C0, f32>,
+) -> C0KeptDm<Intermediate, Hidden, Rows, Chips, C0> {
+    type Cr<I, H, R, const C0: usize> = Symbol<C0Rows<I, H, R, C0>>;
+    type Nr<I, H, R> = Symbol<KeptOutputs<I, H, R>>;
+    device
+        .main
+        .begin(acc_dm.view())
+        .fetch::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .collect::<
+            m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, Hidden % ({ Nr<Intermediate, Hidden, Rows> }) / 8],
+            m![Hidden % 8],
+        >()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_final()
+        .cast::<bf16, m![Hidden % 8 # 16]>()
+        .commit_trim::<m![Hidden % 8]>()
+        .commit()
 }
 
 fn read_active_expert<LocalExperts: AxisName, Chips: M>(

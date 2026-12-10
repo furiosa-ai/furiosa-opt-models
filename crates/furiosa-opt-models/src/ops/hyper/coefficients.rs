@@ -1584,6 +1584,19 @@ where
             let dst = unsafe { pre.view_mut().reshape::<Chips, m![{ Pr } # Rows, Eight]>() };
             small_pre.view().to_hbm_view(&mut device.tdma, dst);
             pre
+        } else if const { Rows::SIZE > 16 && Rows::SIZE.is_multiple_of(16) } && live <= 16 {
+            type Pr = Symbol<PrefixRows<16>>;
+            // SAFETY: aliasing outer `Rows` as padded `16 # Rows` and then compact `16` views the first 16 contiguous rows without copying.
+            let s_pad: HbmTensor<bf16, Chips, m![{ Pr } # Rows, Streams, Hidden]> =
+                unsafe { streams.view().alias() };
+            let s_compact: StreamsHbm<Chips, PrefixRows<16>, Streams, Hidden> =
+                unsafe { s_pad.view().alias() };
+            let small_pre = self.run_tiles_view::<PrefixRows<16>>(device, s_compact.view(), 1);
+            let mut pre: RowVecHbm<Chips, Rows, Eight> = HbmTensor::new();
+            // SAFETY: padded outer `Rows` targets the first 16 contiguous output rows.
+            let dst = unsafe { pre.view_mut().reshape::<Chips, m![{ Pr } # Rows, Eight]>() };
+            small_pre.view().to_hbm_view(&mut device.tdma, dst);
+            pre
         } else {
             let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
             self.run_tiles(device, streams, tiles)

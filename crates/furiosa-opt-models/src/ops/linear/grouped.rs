@@ -260,6 +260,27 @@ where
         weight.forward_w8a8_kept_dm::<R>(device, operand)
     }
 
+    pub(crate) fn forward_w8a8_grouped_kept_dm<R: AxisName, H: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), R, In % ({ Symbol<H> })]>,
+    ) -> KeptDm<bf16, In, Out, R, Chips> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_w8a8_grouped_kept_dm::<R, H>(device, input)
+    }
+
+    pub(crate) fn store_kept_dm_hbm<R: AxisName>(
+        device: &mut Device,
+        kept: KeptDm<bf16, In, Out, R, Chips>,
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        super::rows::grouped::PackedFp8::<In, Out, Chips, Tile>::store_kept_dm_hbm::<R>(
+            device, kept,
+        )
+    }
+
     pub(crate) fn load_w8a8_c0<R: AxisName, const C0: usize>(
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![R, In]>,
@@ -277,6 +298,25 @@ where
             scales: self.affine.weight.1.borrow(),
         };
         weight.forward_w8a8_c0_kept_dm::<R, C0>(device, operand)
+    }
+
+    pub(crate) fn forward_w8a8_c0_grouped_kept_dm<R: AxisName, H: AxisName, const C0: usize>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), R, In % ({ Symbol<H> })]>,
+    ) -> super::rows::grouped::C0KeptDm<In, Out, R, Chips, C0> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_w8a8_c0_grouped_kept_dm::<R, H, C0>(device, input)
+    }
+
+    pub(crate) fn store_c0_hbm<R: AxisName, const C0: usize>(
+        device: &mut Device,
+        kept: &super::rows::grouped::C0KeptDm<In, Out, R, Chips, C0>,
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        super::rows::grouped::PackedFp8::<In, Out, Chips, Tile>::store_c0_hbm::<R, C0>(device, kept)
     }
 }
 
@@ -308,8 +348,10 @@ where
             scales: self.0.affine.weight.1.borrow(),
         };
         if const { super::rows::grouped::can_c0_shard::<In, Out, R, Tile>() } {
-            if live <= 32 {
-                weight.forward_w8a8_c0_heads::<R, super::KeptOutputs<In, Out, R>, 32>(device, input)
+            if live <= 8 {
+                weight.forward_w8a8_c0_heads::<R, super::KeptOutputs<In, Out, R>, 8>(device, input)
+            } else if live <= 16 {
+                weight.forward_w8a8_c0_heads::<R, super::KeptOutputs<In, Out, R>, 16>(device, input)
             } else if live <= 64 {
                 weight.forward_w8a8_c0_heads::<R, super::KeptOutputs<In, Out, R>, 64>(device, input)
             } else {
@@ -347,8 +389,10 @@ where
             scales: self.affine.weight.1.borrow(),
         };
         if const { super::rows::grouped::can_c0_shard::<In, Out, R, Tile>() } {
-            if live <= 32 {
-                weight.forward_w8a8_c0::<R, 32>(device, input)
+            if live <= 8 {
+                weight.forward_w8a8_c0::<R, 8>(device, input)
+            } else if live <= 16 {
+                weight.forward_w8a8_c0::<R, 16>(device, input)
             } else if live <= 64 {
                 weight.forward_w8a8_c0::<R, 64>(device, input)
             } else {
@@ -385,8 +429,10 @@ where
             scales: self.affine.weight.1.borrow(),
         };
         if const { super::rows::grouped::can_c0_shard::<In, Out, R, Tile>() } {
-            if live <= 32 {
-                weight.forward_w8a8_c0_grouped::<R, H, 32>(device, input)
+            if live <= 8 {
+                weight.forward_w8a8_c0_grouped::<R, H, 8>(device, input)
+            } else if live <= 16 {
+                weight.forward_w8a8_c0_grouped::<R, H, 16>(device, input)
             } else if live <= 64 {
                 weight.forward_w8a8_c0_grouped::<R, H, 64>(device, input)
             } else {
@@ -708,8 +754,10 @@ where
             scales: self.0.affine.weight.1.borrow(),
         };
         if const { super::rows::grouped::can_c0_shard::<In, Out, R, Tile>() } {
-            if live <= 32 {
-                weight.forward_w8a8_c0_into_kept_dm::<R, 32>(device, input)
+            if live <= 8 {
+                weight.forward_w8a8_c0_into_kept_dm::<R, 8>(device, input)
+            } else if live <= 16 {
+                weight.forward_w8a8_c0_into_kept_dm::<R, 16>(device, input)
             } else if live <= 64 {
                 weight.forward_w8a8_c0_into_kept_dm::<R, 64>(device, input)
             } else {

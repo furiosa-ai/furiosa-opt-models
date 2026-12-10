@@ -394,6 +394,36 @@ impl<
                     );
             }
             output
+        } else if const { Rows::SIZE > 16 && Rows::SIZE.is_multiple_of(16) } && live <= 16 {
+            type Pr = Symbol<PrefixRows<16>>;
+            let mut output: StreamsHbm<Chips, Rows, Streams, Hidden> = HbmTensor::new();
+            #[unroll]
+            for stream in 0..Streams::SIZE {
+                rows.view()
+                    .tile::<m![Rows / ({ Pr })], 1, m![
+                        Rows / ({ Pr }) = 1 # (Rows / ({ Pr })),
+                        Rows % ({ Pr }),
+                        Hidden
+                    ]>(0)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        output
+                            .view_mut()
+                            .tile::<m![Rows / ({ Pr })], 1, m![
+                                Rows / ({ Pr }) = 1 #{!} (Rows / ({ Pr })),
+                                Rows % ({ Pr }),
+                                Streams,
+                                Hidden
+                            ]>(0)
+                            .tile::<m![Streams], 1, m![
+                                Rows / ({ Pr }) = 1 #{!} (Rows / ({ Pr })),
+                                Rows % ({ Pr }),
+                                Streams = 1 #{!} Streams,
+                                Hidden
+                            ]>(stream),
+                    );
+            }
+            output
         } else {
             let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
             if tiles == const { Rows::SIZE / TileHeight::<Rows>::SIZE } {

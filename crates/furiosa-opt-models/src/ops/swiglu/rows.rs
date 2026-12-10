@@ -557,14 +557,14 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>
             I / ({ Peo<In, I, R> }),
             I % ({ Peo<In, I, R> }) / ({ Ns<In, I, R> }) # ({ Pgp<In, I, R> }),
             I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
-            { Symbol<C0Rows<C0>> } / 8 # ({ Rpad<R> })
+            { Symbol<C0Rows<In, GateUp<I>, R, C0>> } / 8 # ({ Rpad<R> })
         ];
         type HalfDm<In, I, R, Chips, const C0: usize> = DmTensor<
             bf16,
             Chips,
             m![Term = 1 # 2],
             HalfSlice<In, I, R, C0>,
-            m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> })],
+            m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> })],
         >;
 
         const {
@@ -585,7 +585,7 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>
                 Chips,
                 m![Term],
                 HalfSlice<In, I, R, C0>,
-                m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> })],
+                m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> })],
             >()
         };
         let gate = paired.cluster_tile::<m![Term], 1, m![Term = 1 # 2]>(0);
@@ -595,18 +595,18 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>
         let activated: HalfDm<In, I, R, Chips, C0> = device
             .main
             .begin(gate)
-            .fetch::<m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .fetch::<m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
             .fetch_cast::<f32>()
-            .collect::<m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .collect::<m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split::<
-                m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> }) / 4],
+                m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> }) / 4],
                 m![I % 4],
             >()
             .vector_silu()
             .vector_widen_concat::<
-                m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> }) / 8],
+                m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> }) / 8],
                 m![I % 8],
             >()
             .vector_final()
@@ -616,14 +616,14 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>
         let product: HalfDm<In, I, R, Chips, C0> = device
             .main
             .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up_buf.view())
-            .fetch::<m![{ Symbol<C0Rows<C0>> } % 8, Term, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .fetch::<m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, Term, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
             .fetch_cast::<f32>()
-            .collect::<m![{ Symbol<C0Rows<C0>> } % 8, Term, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+            .collect::<m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, Term, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
             .vector_init()
             .vector_zip::<
                 Term,
-                m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> }) / 8],
-                m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Nr<In, I, R> }) / 4],
+                m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> }) / 8],
+                m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> }) / 4],
                 m![I % 4],
             >(FpBinaryOp::MulF(FpMulAlu::Mul0))
             .vector_final()
@@ -645,9 +645,9 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>
             m![Term = 1 # 2],
             m![
                 I / ({ Ns<In, I, R> }),
-                { Symbol<C0Rows<C0>> } / 8 # ({ Symbol<C0RowGroupPad<In, I, R>> })
+                { Symbol<C0Rows<In, GateUp<I>, R, C0>> } / 8 # ({ Symbol<C0RowGroupPad<In, I, R>> })
             ],
-            m![{ Symbol<C0Rows<C0>> } % 8, I % ({ Ns<In, I, R> })],
+            m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Ns<In, I, R> })],
         > = DmTensor::new();
         product
             .view()
@@ -657,7 +657,7 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>
         let dst = unsafe {
             output.view_mut().reshape::<Chips, m![
                 I / ({ Ns<In, I, R> }),
-                { Symbol<C0Rows<C0>> } # R,
+                { Symbol<C0Rows<In, GateUp<I>, R, C0>> } # R,
                 I % ({ Ns<In, I, R> })
             ]>()
         };
@@ -691,6 +691,14 @@ impl<'x, I: AxisName, R: AxisName, Chips: M>
         } && live <= 8
         {
             prefix_swiglu::<I, R, Chips, 8>(device, input)
+        } else if const {
+            R::SIZE > 16
+                && R::SIZE.is_multiple_of(16)
+                && I::SIZE.is_multiple_of(16)
+                && (I::SIZE / 2) * 4 <= crate::specialize::VRF
+        } && live <= 16
+        {
+            prefix_swiglu::<I, R, Chips, 16>(device, input)
         } else if const {
             R::SIZE > 64
                 && R::SIZE.is_multiple_of(64)

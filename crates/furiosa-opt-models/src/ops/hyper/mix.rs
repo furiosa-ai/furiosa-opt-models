@@ -1539,6 +1539,37 @@ where
             // SAFETY: `Dest<Streams>::SIZE == Streams::SIZE`.
             unsafe { out.reshape() }
         } else if const {
+            Rows::SIZE <= WAVE_MAX_ROWS && Rows::SIZE > 16 && Rows::SIZE.is_multiple_of(16)
+        } && live <= 16
+        {
+            type Pr = Symbol<PrefixRows<16>>;
+            // SAFETY: aliasing outer `Rows` as padded `16 # Rows` and then compact `16` views the first 16 contiguous rows without copying.
+            let s_pad: HbmTensor<bf16, Chips, m![{ Pr } # Rows, Streams, Hidden]> =
+                unsafe { streams.view().alias() };
+            let s_compact: StreamsHbm<Chips, PrefixRows<16>, Streams, Hidden> =
+                unsafe { s_pad.view().alias() };
+            let b_pad: HbmTensor<bf16, Chips, m![{ Pr } # Rows, Hidden]> =
+                unsafe { branch.view().alias() };
+            let b_compact: RowsHbm<Chips, PrefixRows<16>, Hidden> = unsafe { b_pad.view().alias() };
+            let weights = self
+                .params
+                .run_mix_view::<PrefixRows<16>>(device, s_compact.view(), 1);
+            let mut out: StreamsHbm<Chips, Rows, super::Dest<Streams>, Hidden> = HbmTensor::new();
+            let dst = unsafe {
+                out.view_mut()
+                    .reshape::<Chips, m![{ Pr } # Rows, { Symbol<super::Dest<Streams>> }, Hidden]>()
+            };
+            Self::single_wave_view::<Chips, PrefixRows<16>, Hidden, super::Dest<Streams>, _>(
+                device,
+                s_compact.view(),
+                b_compact.view(),
+                weights.residual.view(),
+                weights.post.view(),
+                dst,
+            );
+            // SAFETY: `Dest<Streams>::SIZE == Streams::SIZE`.
+            unsafe { out.reshape() }
+        } else if const {
             Rows::SIZE <= WAVE_MAX_ROWS && Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64)
         } && live <= 64
         {
