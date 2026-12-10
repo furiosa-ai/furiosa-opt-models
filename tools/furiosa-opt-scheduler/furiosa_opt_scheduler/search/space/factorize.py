@@ -67,10 +67,11 @@ def chip_only(cuts: tuple[AxisCut, ...]) -> tuple[AxisCut, ...]:
 def enumerate_slice_factors(
     ml: int, kl: int, nl: int, pcl: int, clf: int, m: Machine, aeb: float, oeb: float
 ) -> tuple[SliceFactor, ...]:
-    ku, nu, er, kept, c1 = max(1, kl // 16), max(1, nl // 8), 64, [], ClusterSplit("M", 1)
+    ku = max(1, kl // max(4, round(8 / max(0.5, aeb))))
+    nu, er, kept, c1 = max(1, nl // 8), 64, [], ClusterSplit("M", 1)
     for pm in (p for p in (1, 2, 4, 8, 16) if p <= pcl and (p == 1 or p <= ml)):
         rem = max(1, pcl // pm)
-        pks = pow2_divs(ku, min(32, rem))
+        pks = pow2_divs(ku, min(128, rem))
         legal = [
             SliceFactor(pm, pk, pn)
             for pk in pks
@@ -126,7 +127,7 @@ def kn_tiles(
     kts = tuple(t for t in (1, 2, 4) if t == 1 or t <= max(1, kl // max(1, 16 * sl.pk)))
     nts = tuple(t for t in (1, 2, 4, 8, 16) if t == 1 or t <= max(1, nl // max(1, 8 * sl.pn)))
     out: list[KnTileSpec] = []
-    multi_n = stat == "wei" and sl.pm == 1 and wpg > m.trf_total_kib * 4.0
+    multi_n = sl.pm == 1 and wpg > m.trf_total_kib * 4.0
     for kt in kts:
         for nt in nts:
             vr = (er * (nl / nt) * oeb) / max(1, sl.pm * sl.pn * 1024.0)
@@ -135,22 +136,20 @@ def kn_tiles(
             vrf = min(m.vrf_kib, max(1.0, vr))
             if stat == "act":
                 tr = (er * (kl / kt) * aeb) / max(1, sl.pm * sl.pk * 1024.0)
-                if tr <= m.trf_total_kib + 1e-6:
-                    return (KnTileSpec(kt, nt, max(2.0, tr), vrf),)
+                if tr > m.trf_total_kib + 1e-6:
+                    continue
+                trf = max(2.0, tr)
             else:
                 trf = min(float(m.trf_total_kib), max(2.0, (wpg * gt) / (kt * nt)))
-                out.append(KnTileSpec(kt, nt, trf, vrf))
-                if not multi_n:
-                    return tuple(out)
+            out.append(KnTileSpec(kt, nt, trf, vrf))
+            if not multi_n:
+                return tuple(out)
         if out:
             return tuple(out)
     kt, nt = (kts[-1], nts[-1]) if stat == "act" else (1, nts[-1])
     vrf = min(m.vrf_kib, max(1.0, (er * (nl / nt) * oeb) / max(1, sl.pm * sl.pn * 1024.0)))
-    tv = (
-        (er * (kl / kt) * aeb) / max(1, sl.pm * sl.pk * 1024.0)
-        if stat == "act"
-        else (wpg * gt) / (kt * nt)
-    )
+    den = max(1, sl.pm * sl.pk * 1024.0)
+    tv = (er * (kl / kt) * aeb) / den if stat == "act" else (wpg * gt) / (kt * nt)
     return (KnTileSpec(kt, nt, min(float(m.trf_total_kib), max(2.0, tv)), vrf),)
 
 

@@ -101,6 +101,7 @@ def build_sp_collective_variants(
     if sp.eff_c < 2 or base.sram_pages + 1 > m.sram_pages:
         return []
     out: list[CutCandidate] = []
+    sfx = base.name.removeprefix(base.policy_key)
     if sp.ctag == "tp_k" and sp.n_c >= 512:
         ch = panel_reduce_scatter_steps(
             m, sp.base_steps, sp.o_bytes, sp.eff_c, min(5, max(2, sp.n_c // 1024))
@@ -109,7 +110,7 @@ def build_sp_collective_variants(
         out.append(
             replace(
                 base,
-                name=f"{base.policy_key}_pipe_r{base.tile_rows}",
+                name=f"{base.policy_key}_pipe{sfx}",
                 out_cuts=oc,
                 steps=ch.steps,
                 output_steps=tuple(ch.out_idx for _ in oc),
@@ -124,7 +125,7 @@ def build_sp_collective_variants(
         out.append(
             replace(
                 base,
-                name=f"{base.policy_key}_spag_r{base.tile_rows}",
+                name=f"{base.policy_key}_spag{sfx}",
                 in_cuts=ic,
                 steps=ch.steps,
                 output_steps=tuple(ch.out_idx for _ in base.out_cuts),

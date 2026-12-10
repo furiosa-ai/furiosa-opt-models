@@ -101,6 +101,11 @@ def emit_slice(
             nc=nc,
             web=web,
         )
+        w_res_fetch = (
+            kl_laws.weight_repl_fetch_us(m, wb, wb, wrepl, sl.pk, sl.pn, asl, kc=kc, nc=nc, web=web)
+            if (stat == "act" and w.sh.groups == 1 and w.whbm and rb.m_waves > 1)
+            else (wdb, wdu, w_bc)
+        )
         sot, s0 = ("_ni", 1) if so == "n_inner" else ("", sl.pk)
         kbt = "_kb" if (sl.pk >= 16 and sl.pk > sl.pn and so == "k_inner") else ""
         io_m = io_by[so]
@@ -169,20 +174,31 @@ def emit_slice(
                     rb.eff_rows * (kl / kt) * aeb * pen.tile_bytes_mult / max(1, asl)
                 )
                 out_ps = math.ceil(rb.eff_rows * (nl / nt) * oeb / max(1, asl))
-                w_ps = (
-                    min(m.sram_page_bytes, math.ceil(wb / max(1, asl * max(1, gc) * kt * nt)))
-                    if w.whbm
-                    else 0
+                w_pass_ps = math.ceil(wb / max(1, asl * max(1, gc) * kt * nt)) if w.whbm else 0
+                dm_w_slot = (
+                    kl_laws.sram_page_slots(
+                        m, (act_ps, out_ps), buffering=buf, static_per_slice_bytes=(w_pass_ps,)
+                    )
+                    if (stat == "act" and w.sh.groups == 1 and w_pass_ps > 0)
+                    else None
                 )
-                slot_c = kl_laws.sram_page_slots(
-                    m,
-                    (act_ps, out_ps),
-                    buffering=buf,
-                    static_per_slice_bytes=(w_ps,) if w_ps else (),
-                )
-                if not slot_c.fits:
-                    continue
+                if dm_w_slot is not None and dm_w_slot.fits:
+                    slot_c = dm_w_slot
+                    wdb_k, wdu_k, w_bc_k = w_res_fetch
+                else:
+                    w_ps = min(m.sram_page_bytes, w_pass_ps)
+                    slot_c = kl_laws.sram_page_slots(
+                        m,
+                        (act_ps, out_ps),
+                        buffering=buf,
+                        static_per_slice_bytes=(w_ps,) if w_ps else (),
+                    )
+                    if not slot_c.fits:
+                        continue
+                    wdb_k, wdu_k, w_bc_k = wdb, wdu, w_bc
                 sram = slot_c.total_pages
+                w_ovf = w_trf_ovf and stat == "wei"
+                mac_k = mac0 - w_bc + w_bc_k
                 lt, pt = (f"_e{lk}" if lk > 1 else ""), (f"_p{ppc}" if ppc > 1 else "")
                 kn_s = f"k{sl.pk}_n{sl.pn}{kbt}{sot}_c{cl.axis}"
                 pfx = f"{stat}_{mt}_{kn_s}_t{tr}{lt}{pt}{w.ptag}_b{buf}"
@@ -203,18 +219,16 @@ def emit_slice(
                         else 0.0
                     )
                     adb = (ab * nrepl if brst else ab) if has_a else 0
-                    ovf_c = max(1, math.ceil(mc / 256)) if w_trf_ovf else 1
+                    ovf_c = max(1, math.ceil(mc / 256)) if w_ovf else 1
                     sub_u = (
-                        laws.sto_trf(m, slabs * ovf_c, stationary=False)
-                        if w_trf_ovf
-                        else sub_m[stat]
+                        laws.sto_trf(m, slabs * ovf_c, stationary=False) if w_ovf else sub_m[stat]
                     )
-                    mac_eff = (mac0 * 1.95 if w_trf_ovf else mac0) + badd + pen.extra_main_us
+                    mac_eff = (mac_k * 1.95 if w_ovf else mac_k) + badd + pen.extra_main_us
                     bch = build_steps(
                         buf,
                         tw,
-                        wdu * ovf_c,
-                        wdb * ovf_c,
+                        wdu_k * ovf_c,
+                        wdb_k * ovf_c,
                         au,
                         adb,
                         sub_u,
@@ -226,7 +240,7 @@ def emit_slice(
                         tr,
                         moe_pre,
                         moe_post,
-                        w_trf_ovf,
+                        w_ovf,
                     )
                     ch = monolithic_allreduce_steps(m, bch.steps, ob, w.eff_c) if need_ar else bch
                     inc, outc = io_m[(asp, osp)]

@@ -141,16 +141,16 @@ def attend_softmax_bcast_us(
     else:
         hd = max(64, q_dim)
     qh = max(1, q_dim // hd)
-    kvh = max(1, kv_dim // (2 * hd)) if has_kv_dim else qh
-    gqa = max(1, qh // kvh)
-    kv_tile = 512 if absorbed else 64
+    gqa = max(1, qh // (max(1, kv_dim // (2 * hd)) if has_kv_dim else qh))
+    long_seq = not absorbed and rows >= 256 and ctx >= 512
+    kv_tile = 512 if absorbed else (2048 if long_seq else 64)
     kt = max(1, math.ceil(ctx / kv_tile))
     kt_eff = max(1.0, (kt + 1) / 2.0) if causal else float(kt)
     tile_steps = waves * kt_eff
     eff_scores = rows * qh * ctx * (0.125 if absorbed else (0.5 if causal else 1.0))
     sc_psl = max(1, math.ceil(eff_scores / m.slices_per_chip))
     ve_u = laws.ve(m, sc_psl * 4, tu_cmds=round(tile_steps))
-    sfu_u = laws.ve(m, sc_psl * 2, sfu=True, tu_cmds=round(tile_steps))
+    sfu_u = laws.ve(m, sc_psl * (1 if long_seq else 2), sfu=True, tu_cmds=round(tile_steps))
     bcast_tiles = max(1, math.ceil(min(hd, 256) / 64))
     bc_u = tile_steps * (
         laws.broadcast(m, 1, 32, 4, mode="tiles")

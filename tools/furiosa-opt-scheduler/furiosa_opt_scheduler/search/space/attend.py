@@ -130,7 +130,9 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
         else 0.0
     )
     res: list[CutCandidate] = []
-    for tr in (32, 64):
+    long_flash = not is_idx and qd < 16384 and rows >= 256 and ctx >= 512
+    tr_opts = (32, 64, *(t for t in (512, 1024, 4096) if t <= rows)) if long_flash else (32, 64)
+    for tr in tr_opts:
         w, er = max(1, math.ceil(rows / tr)), min(rows, tr)
         pad_r = (w * tr) / max(1, rows) if rows >= tr else 1.0
         wave_sync = (w - 1) * (m.gather_issuer_hold_us + m.sync_us) if (kv_b > 0 and w > 1) else 0.0
@@ -196,14 +198,14 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                 continue
             qk, pv = ops_eff // 2, ops_eff - ops_eff // 2
             ve_bc = kl.attend_softmax_bcast_us(m, rows, qd, ctx, kv_dim, w, causal=causal)
-            mb = (
-                laws.mac(m, qk, fp8=bool(ot and ot.fp8), tu_cmds=w)
-                + laws.mac(m, pv, tu_cmds=w)
-                + ve_bc
-                + laws.fp4_restore(m, rest)
-                + te_rest
-                + vho
+            mac_b = laws.mac(m, qk, fp8=bool(ot and ot.fp8), tu_cmds=w) + laws.mac(m, pv, tu_cmds=w)
+            pipe_n = max(2, w * max(1, math.ceil(ctx / 2048)))
+            core_b = (
+                max(mac_b, ve_bc) + min(mac_b, ve_bc) / pipe_n
+                if (long_flash and tr >= 256)
+                else mac_b + ve_bc
             )
+            mb = core_b + laws.fp4_restore(m, rest) + te_rest + vho
             s1 = (
                 [Step("kv_gather", Engine.DMA, dma.total, (), ip, 0, kv_b)] if dma.total > 0 else []
             )
@@ -235,16 +237,13 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                 m, math.ceil(max(qb, ob, 4096) / m.slices_per_chip), in_rows=8, tu_cmds=w
             )
             p2 = w * m.bank_conflict_512b_factor * (m.tu_start_us + m.core_sync_us)
-            mf = (
-                laws.mac(m, qk, fp8=True, tu_cmds=w)
-                + laws.mac(m, pv, fp8=True, tu_cmds=w)
-                + ve_bc
-                + laws.fp4_restore(m, rest)
-                + te_rest
-                + te_q
-                + p2
-                + vho
+            mac_f = laws.mac(m, qk, fp8=True, tu_cmds=w) + laws.mac(m, pv, fp8=True, tu_cmds=w)
+            core_f = (
+                max(mac_f, ve_bc) + min(mac_f, ve_bc) / pipe_n
+                if (long_flash and tr >= 256)
+                else mac_f + ve_bc
             )
+            mf = core_f + laws.fp4_restore(m, rest) + te_rest + te_q + p2 + vho
             pp = dma.total > 0 and w > 1
             emit(
                 f"attend_fp8_pv_ppc2_t{tr}_{s}",
