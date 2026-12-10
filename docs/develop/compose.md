@@ -11,7 +11,7 @@ A module computes in one `forward`.
 An op, a leaf operation that reads no env and holds no state, implements `Op` instead, and the blanket impl makes it a module of any env with the `&mut ()` state:
 
 ```rust
---8<-- "crates/furiosa-opt-models/src/module.rs:module"
+--8<-- "crates/furiosa-opt-core/src/module.rs:module"
 ```
 
 Each argument has one role:

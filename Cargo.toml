@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/furiosa-opt-core",
     "crates/furiosa-opt-engine",
     "crates/furiosa-opt-models",
     "crates/furiosa-opt-models/macros",

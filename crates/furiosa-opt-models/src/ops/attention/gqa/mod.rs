@@ -110,10 +110,16 @@ type Chunk<Rows, KvHeads, Head, Count = RowGroups<Rows>> = DmTensor<
     m![{ Count }, KeyValue, Cache % 64, Head],
 >;
 
+#[cfg(test)]
+type EnvelopeTensor<Rows, KvHeads, Head, Windows> =
+    HbmTensor<bf16, Chip, m![Rows, Windows, Cache, KeyValue, KvHeads, Head]>;
+
 /// Every window of every row's history, for rows that carry it outright; in DRAM, since a slice's
 /// sixteen-chunk data memory would otherwise bound the windows a history spans.
-pub(super) type Envelope<Rows, KvHeads, Head, Windows> =
-    HbmTensor<bf16, Chip, m![Rows, Windows, Cache, KeyValue, KvHeads, Head]>;
+#[cfg(test)]
+pub(super) struct Envelope<'a, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName>(
+    pub &'a EnvelopeTensor<Rows, KvHeads, Head, Windows>,
+);
 
 /// One chunk as the gather writes it, needing no repartition: each table entry's token block on its
 /// shard and its heads over their eight slices, the cells of [`Chunk`].
@@ -139,29 +145,33 @@ pub struct Paged<'l, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows:
     pub lengths: &'l BlockCounts<Rows, Windows>,
 }
 
+#[cfg(test)]
 impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Op<usize>
-    for Envelope<Rows, KvHeads, Head, Windows>
+    for Envelope<'_, Rows, KvHeads, Head, Windows>
 {
     type Output = Chunk<Rows, KvHeads, Head>;
 
     fn forward(&self, device: &mut Device, at: usize) -> Self::Output {
         let mut chunk = Chunk::<Rows, KvHeads, Head>::new();
-        self.view()
+        self.0
+            .view()
             .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head]>(at)
             .to_dm_view(&mut device.tdma, chunk.view_mut());
         chunk
     }
 }
 
+#[cfg(test)]
 impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize>
-    Op<(usize, Pass<N>)> for Envelope<Rows, KvHeads, Head, Windows>
+    Op<(usize, Pass<N>)> for Envelope<'_, Rows, KvHeads, Head, Windows>
 {
     type Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>>;
 
     /// Window `at` of the row groups of `pass` alone.
     fn forward(&self, device: &mut Device, (at, pass): (usize, Pass<N>)) -> Self::Output {
         let mut chunk = Chunk::<Rows, KvHeads, Head, TileRows<Rows, N>>::new();
-        self.view()
+        self.0
+            .view()
             .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache, KeyValue, KvHeads, Head]>(at)
             .tile::<Tiles<Rows, N>, 1, m![
                 { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> },
@@ -593,7 +603,10 @@ mod tests {
     ) {
         let query: super::Heads<Eight, KvHeads, Groups, Head> = query.to_dm(&mut device.tdma);
         attention
-            .forward(&mut *device, (&query, source, bias, rest, Live::all()))
+            .forward(
+                &mut *device,
+                (&query, &super::Envelope(source), bias, rest, Live::all()),
+            )
             .view()
             .to_hbm_view(&mut device.tdma, output.view_mut());
     }
@@ -609,7 +622,10 @@ mod tests {
     ) {
         let query: super::Heads<Single, KvHeads, Groups, Head> = query.to_dm(&mut device.tdma);
         Windowed::<KvHeads, Groups, Head, INVERSE_ROOT>::default()
-            .forward(&mut *device, (&query, source, bias, rest, Live::all()))
+            .forward(
+                &mut *device,
+                (&query, &super::Envelope(source), bias, rest, Live::all()),
+            )
             .view()
             .to_hbm_view(&mut device.tdma, output.view_mut());
     }

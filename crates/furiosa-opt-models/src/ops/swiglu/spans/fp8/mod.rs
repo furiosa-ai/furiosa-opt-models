@@ -96,15 +96,15 @@ type StoredPanel<H, I> = m![{ Out<I> } / 64 = 1 # ({ Out<I> } / 64), { Cluster<I
     H / (H / 8), { Blocks<I> }, H % (H / 8), I % 64];
 pub type Blocked<H, I> = m![Term, H / 1024, I / (I / 64), H % 1024 / 128, { Out<I> }, H % 128];
 /// The packed gate/up weights, E4M3 blocks of 128 inputs, and their FP32 channel scales.
-pub type GateUpWeights<H, I> = (
+pub type GateUpWeights<H, I> = fp8::Rows<
+    m![H],
+    m![Term, I],
     HbmTensor<f8e4m3, Chip, Blocked<H, I>>,
     HbmTensor<f32, Chip, m![Term, I]>,
-);
+>;
 /// The down weights, E4M3 panels of 64 inputs, and their FP32 channel scales.
-pub type DownWeights<H, I> = (
-    HbmTensor<f8e4m3, Chip, Stored<H, I>>,
-    HbmTensor<f32, Chip, m![H]>,
-);
+pub type DownWeights<H, I> =
+    fp8::Rows<m![I], m![H], HbmTensor<f8e4m3, Chip, Stored<H, I>>, HbmTensor<f32, Chip, m![H]>>;
 pub type QuantizedMlp<H, I> = Mlp<H, I, GateUpWeights<H, I>, DownWeights<H, I>>;
 
 /// The gate and up projections of a block-FP8 checkpoint, each row's block scales folded under its
@@ -122,7 +122,7 @@ impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 2>> for GateUpWeights<H,
         let scales = HostTensor::<f32, m![{ Chip }, { m![Term, I] }]>::from_vec(
             [gates, ups].concat().repeat(Chip::SIZE),
         );
-        Ok((
+        Ok(Self::new(
             context.field("0", "", |cx| Load::load(cx, codes))?,
             context.field("1", "", |cx| Load::load(cx, scales))?,
         ))
@@ -142,7 +142,7 @@ impl<'a, H: AxisName, I: AxisName> Load<Projections<'a, 1>> for DownWeights<H, I
             HostTensor::<f8e4m3, m![{ Chip }, { m![H, I] }]>::from_vec(codes.repeat(Chip::SIZE));
         let scales =
             HostTensor::<f32, m![{ Chip }, { m![H] }]>::from_vec(scales.repeat(Chip::SIZE));
-        Ok((
+        Ok(Self::new(
             context.field("0", "", |cx| Load::load(cx, codes))?,
             context.field("1", "", |cx| Load::load(cx, scales))?,
         ))

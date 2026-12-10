@@ -174,7 +174,10 @@ mod tests {
             .to_hbm::<Chip, m![H]>(&mut device.pdma)
             .await
             .unwrap();
-        Mlp::new((gate_up, channels), (down, scales))
+        Mlp::new(
+            fp8::GateUpWeights::new(gate_up, channels),
+            fp8::DownWeights::new(down, scales),
+        )
     }
 
     /// The BF16 MLP of the same logical weights.

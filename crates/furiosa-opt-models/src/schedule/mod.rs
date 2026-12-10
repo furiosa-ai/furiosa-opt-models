@@ -6,8 +6,8 @@
 //!   leaves over [`Mapping`] and [`Method`].
 //! - [`decoder`]: attention-to-attention schedules for dense, FP8, and NVFP4 decoders.
 
+pub use algebra::{Context, Mapping, Method, Quant, Quantization, Transfer};
+
 pub mod algebra;
 pub mod decoder;
 pub mod generated;
-
-pub use algebra::{Context, Mapping, Method, Quant, Quantization, Transfer};

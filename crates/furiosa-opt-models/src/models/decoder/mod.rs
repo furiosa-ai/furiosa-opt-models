@@ -717,7 +717,7 @@ pub mod form {
         type Query<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             query::matrix::ChannelScaled<Hidden, Heads, Head, X>;
         type Key<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
-            (Self::Query<Hidden, Heads, Head, X>, ());
+            Self::Query<Hidden, Heads, Head, X>;
         type Value<Hidden: AxisName, Heads: AxisName, Head: AxisName, X: Memory> =
             Self::Key<Hidden, Heads, Head, X>;
         type Output<Queries: AxisName, Hidden: AxisName, X: Memory> =

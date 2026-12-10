@@ -13,29 +13,6 @@ use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::{Device, DeviceSend, unroll};
 
-/// Apply each layer in order with its own state slot, unrolled.
-impl<'s, X, LayerState, L, const N: usize, Env: Copy> Module<X, Env, &'s mut [LayerState; N]>
-    for [L; N]
-where
-    L: Module<X, Env, &'s mut LayerState, Output = X>,
-{
-    type Output = X;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        env: Env,
-        state: &'s mut [LayerState; N],
-        hidden: X,
-    ) -> X {
-        Layers {
-            layers: self,
-            kind: Unrolled,
-        }
-        .forward(device, env, state, hidden)
-    }
-}
-
 /// The layers of a collection applied in order, each with its own state slot; the kind `K` rolls
 /// or unrolls the loop.
 #[derive(DeviceSend, Load, Residency)]

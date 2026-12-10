@@ -216,3 +216,59 @@ def test_proof3_ten_catalog_families_are_plain_rust_and_under_loc_ceiling(
     for family in EXPECTED_CATALOG_FAMILIES:
         fn_loc = _extract_fn_pure_loc(catalog_src, family)
         assert 0 < fn_loc < 40, f"{family} pure LOC {fn_loc} must be compact plain Rust"
+
+
+def test_proof4_furiosa_opt_emit_cli_emits_schema_and_plain_rust() -> None:
+    """Proof 4: furiosa-opt-emit CLI exports the exact closed schema and emits plain ANF Rust."""
+    schema_proc = subprocess.run(
+        ["cargo", "run", "-q", "-p", "furiosa-opt-core", "--bin", "furiosa-opt-emit", "--", "--schema"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert schema_proc.returncode == 0, schema_proc.stderr
+    assert json.loads(schema_proc.stdout) == EXPECTED_SCHEMA
+
+    payload = json.dumps(
+        {
+            "fn_name": "cli_step",
+            "model_type": "Model",
+            "state_type": "State",
+            "params": [{"name": "x", "ty": "H"}],
+            "mappings": [
+                {
+                    "name": "DmAct",
+                    "sequence": "1",
+                    "chip": "1",
+                    "cluster": "2",
+                    "slice": "256",
+                    "in_slice": "256",
+                }
+            ],
+            "stmts": [
+                {
+                    "kind": "Run",
+                    "bind": "y",
+                    "path": "attn",
+                    "context": "Main",
+                    "transfer": "Noop",
+                    "quantization": "Fp8",
+                    "state_expr": "state",
+                    "args": ["x"],
+                }
+            ],
+            "result": "y",
+        }
+    )
+    emit_proc = subprocess.run(
+        ["cargo", "run", "-q", "-p", "furiosa-opt-core", "--bin", "furiosa-opt-emit"],
+        cwd=REPO_ROOT,
+        input=payload,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert emit_proc.returncode == 0, emit_proc.stderr
+    assert "impl Mapping for DmAct" in emit_proc.stdout
+    assert "Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>" in emit_proc.stdout
