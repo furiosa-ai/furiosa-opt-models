@@ -1349,6 +1349,52 @@ where
     }
 }
 
+impl<
+    Chips: M,
+    P: AxisName,
+    Rows: AxisName,
+    Streams: AxisName,
+    LowRank: AxisName,
+    Hidden: AxisName,
+    const EPS: usize,
+    Norm,
+    Down,
+    Up,
+>
+    Op<(
+        &crate::tensor::live::Small<StreamsHbm<Chips, P, Streams, Hidden>>,
+        &Value<Chips>,
+        PhantomData<Rows>,
+    )> for GatedResidualRead<Streams, LowRank, Hidden, EPS, Chips, Norm, Down, Up>
+where
+    Norm: Borrow<NormWeightHbm<Chips, Streams, Hidden>>,
+    Down: Borrow<DownWeightHbm<Chips, Streams, LowRank, Hidden>>,
+    Up: Borrow<UpWeightHbm<Chips, Streams, LowRank, Hidden>>,
+{
+    type Output = RowsHbm<Chips, Rows, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, count, _): (
+            &crate::tensor::live::Small<StreamsHbm<Chips, P, Streams, Hidden>>,
+            &Value<Chips>,
+            PhantomData<Rows>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(P::SIZE <= Rows::SIZE);
+        }
+        let small_out = self.forward(device, (&streams.0, count));
+        let out: RowsHbm<Chips, Rows, Hidden> = HbmTensor::new();
+        let mut dst: HbmTensor<bf16, Chips, m![P # Rows, Hidden]> = unsafe { out.reshape() };
+        small_out
+            .view()
+            .to_hbm_view(&mut device.tdma, dst.view_mut());
+        unsafe { dst.reshape() }
+    }
+}
+
 /// Low-rank gated hyper-connection write: per-stream RMS norm, injection gate `2 * sigmoid(/S)`,
 /// and fused `streams + gate * branch` residual update with 256-byte-aligned burst HBM stores.
 #[derive(DeviceSend, Load, Residency)]

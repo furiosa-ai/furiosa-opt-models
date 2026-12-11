@@ -40,14 +40,36 @@ use crate::tensor::memory::Memory;
 use crate::tensor::parallel::{Parallel, Shard};
 use crate::tensor::scalar::F32;
 
+#[allow(
+    clippy::let_and_return,
+    unused_variables,
+    unused_assignments,
+    clippy::too_many_arguments
+)]
+pub mod full_step_40l_r512_schedule;
+#[allow(
+    clippy::let_and_return,
+    unused_variables,
+    unused_assignments,
+    clippy::too_many_arguments
+)]
+pub mod full_step_40l_schedule;
 #[allow(clippy::let_and_return, unused_variables)]
 pub mod gdn_block_r512_schedule;
 #[allow(clippy::let_and_return, unused_variables)]
 pub mod gdn_block_schedule;
 #[allow(clippy::let_and_return, unused_variables)]
+pub mod gdn_full_block_r512_schedule;
+#[allow(clippy::let_and_return, unused_variables)]
+pub mod gdn_full_block_schedule;
+#[allow(clippy::let_and_return, unused_variables)]
+pub mod gdn_full_small_schedule;
+#[allow(clippy::let_and_return, unused_variables)]
 pub mod gdn_r512_schedule;
 #[allow(clippy::let_and_return, unused_variables)]
 pub mod gdn_schedule;
+#[allow(clippy::let_and_return, unused_variables)]
+pub mod gdn_small_schedule;
 pub mod layers;
 #[allow(clippy::let_and_return, unused_variables, clippy::too_many_arguments)]
 pub mod qsa_block_r512_schedule;
@@ -57,9 +79,11 @@ pub mod qsa_block_schedule;
 pub mod qsa_r512_schedule;
 #[allow(clippy::let_and_return, unused_variables, clippy::too_many_arguments)]
 pub mod qsa_schedule;
-#[allow(clippy::let_and_return, clippy::too_many_arguments)]
+#[allow(clippy::let_and_return, unused_variables, clippy::too_many_arguments)]
+pub mod qsa_small_schedule;
+#[allow(clippy::let_and_return, unused_assignments, clippy::too_many_arguments)]
 pub mod step_40l_r512_schedule;
-#[allow(clippy::let_and_return, clippy::too_many_arguments)]
+#[allow(clippy::let_and_return, unused_assignments, clippy::too_many_arguments)]
 pub mod step_40l_schedule;
 
 pub const CLASS: Class = Class {

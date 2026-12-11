@@ -4531,61 +4531,58 @@ fn is_shared_page_table<W: AxisName, Tkb: AxisName, Chips: M + 'static>(
     device: &mut Device,
     idx_wave: HbmTensorView<'_, i32, Chips, m![W, Tkb]>,
 ) -> bool {
-    let mut tab_dm: DmTensor<i32, Chips, Cluster, m![Tkb / 8 # 256], m![W, Tkb % 8]> =
-        DmTensor::new();
+    let mut tab_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![W, Tkb]> = DmTensor::new();
     idx_wave.to_dm_view(&mut device.tdma, tab_dm.view_mut());
-    let tab_hi: DmTensor<i32, Chips, Cluster, m![Tkb / 8 # 256], m![Tkb % 8]> = device
+    let tab_hi: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Tkb]> = device
         .main
         .begin(tab_dm.view())
-        .fetch::<m![W], m![Tkb % 8]>()
-        .collect::<m![W], m![Tkb % 8]>()
+        .fetch::<m![W, Tkb / 8], m![Tkb % 8]>()
+        .collect::<m![W, Tkb / 8], m![Tkb % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![W, Tkb % 8 / 4], m![Tkb % 4]>()
-        .vector_intra_slice_reduce::<W, m![Tkb % 8 / 4], m![Tkb % 4]>(IntraSliceReduceOpI32::Max)
-        .vector_widen_concat::<m![1], m![Tkb % 8]>()
+        .vector_narrow_split::<m![W, Tkb / 4], m![Tkb % 4]>()
+        .vector_intra_slice_reduce::<W, m![Tkb / 4], m![Tkb % 4]>(IntraSliceReduceOpI32::Max)
+        .vector_widen_concat::<m![Tkb / 8], m![Tkb % 8]>()
         .vector_final()
         .commit_trim::<m![Tkb % 8]>()
         .commit();
-    let tab_neg_lo: DmTensor<i32, Chips, Cluster, m![Tkb / 8 # 256], m![Tkb % 8]> = device
+    let tab_neg_lo: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Tkb]> = device
         .main
         .begin(tab_dm.view())
-        .fetch::<m![W], m![Tkb % 8]>()
-        .collect::<m![W], m![Tkb % 8]>()
+        .fetch::<m![W, Tkb / 8], m![Tkb % 8]>()
+        .collect::<m![W, Tkb / 8], m![Tkb % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::MulInt, -1)
-        .vector_narrow_split::<m![W, Tkb % 8 / 4], m![Tkb % 4]>()
-        .vector_intra_slice_reduce::<W, m![Tkb % 8 / 4], m![Tkb % 4]>(IntraSliceReduceOpI32::Max)
-        .vector_widen_concat::<m![1], m![Tkb % 8]>()
+        .vector_narrow_split::<m![W, Tkb / 4], m![Tkb % 4]>()
+        .vector_intra_slice_reduce::<W, m![Tkb / 4], m![Tkb % 4]>(IntraSliceReduceOpI32::Max)
+        .vector_widen_concat::<m![Tkb / 8], m![Tkb % 8]>()
         .vector_final()
         .commit_trim::<m![Tkb % 8]>()
         .commit();
-    let tab_neg_vrf: VrfTensor<i32, Chips, Cluster, m![Tkb / 8 # 256], m![Tkb % 8]> = device
+    let tab_neg_vrf: VrfTensor<i32, Chips, Cluster, m![1 # 256], m![Tkb]> = device
         .sub
         .begin(tab_neg_lo.view())
-        .fetch::<m![1], m![Tkb % 8]>()
-        .collect::<m![1], m![Tkb % 8]>()
+        .fetch::<m![Tkb / 8], m![Tkb % 8]>()
+        .collect::<m![Tkb / 8], m![Tkb % 8]>()
         .to_vrf();
-    let tab_span: DmTensor<i32, Chips, Cluster, Slices, m![1 # 8]> = device
+    let tab_span: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 8]> = device
         .main
         .begin(tab_hi.view())
-        .fetch::<m![1], m![Tkb % 8]>()
-        .collect::<m![1], m![Tkb % 8]>()
+        .fetch::<m![Tkb / 8], m![Tkb % 8]>()
+        .collect::<m![Tkb / 8], m![Tkb % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::AddFxp, &tab_neg_vrf)
-        .vector_narrow_split::<m![Tkb % 8 / 4], m![Tkb % 4]>()
+        .vector_narrow_split::<m![Tkb / 4], m![Tkb % 4]>()
         .vector_intra_slice_reduce::<Tkb, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
         .vector_widen_pad::<m![1 # 8]>()
-        .vector_inter_slice_reduce::<Slices, m![1]>(InterSliceReduceOpI32::Max)
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
     let mut diff_hbm: Value<Chips> = HbmTensor::new();
     tab_span
         .view()
-        .slice_tile::<Slices, 1, m![1 # 256]>(0)
         .to_hbm_view(&mut device.tdma, diff_hbm.view_mut());
     diff_hbm.view().to_spm(&mut device.tdma) == 0
 }
@@ -4617,11 +4614,12 @@ fn attend_gqa_blocks_shared<
     type Rg<W, Kv, Bk, const K: usize> = Symbol<ShRowGroups<W, Kv, Bk, K>>;
     type Lr<W, Kv, Bk, const K: usize> = Symbol<ShLocalRows<W, Kv, Bk, K>>;
     type SharedSl<W, Kv, Bk, const K: usize> =
-        m![Kv, { Tkb<K, Bk> }, W % ({ Wh<W> }) / ({ Lr<W, Kv, Bk, K> })];
+        m![W % ({ Wh<W> }) / ({ Lr<W, Kv, Bk, K> }), Kv, { Tkb<K, Bk> }];
     type SharedOnceSl<W, Kv, Bk, const K: usize> =
-        m![Kv, { Tkb<K, Bk> }, 1 # ({ Rg<W, Kv, Bk, K> })];
+        m![1 # ({ Rg<W, Kv, Bk, K> }), Kv, { Tkb<K, Bk> }];
     type SharedBcastSl<W, Kv, Bk, const K: usize> =
-        m![Kv, { TkbBc<K, Bk> }, W % ({ Wh<W> }) / ({ Lr<W, Kv, Bk, K> })];
+        m![W % ({ Wh<W> }) / ({ Lr<W, Kv, Bk, K> }), Kv, { TkbBc<K, Bk> }];
+    type SharedRgBcastSl<W, Kv, Bk, const K: usize> = m![{ Rg<W, Kv, Bk, K> }, Kv, { Tkb<K, Bk> }];
 
     let page_bytes = const { (Block::SIZE * KvHeads::SIZE * Head::SIZE * bf16::BITS / 8) as i32 };
     let row0_idx_dm: DmTensor<
@@ -4665,27 +4663,18 @@ fn attend_gqa_blocks_shared<
         .gather::<m![Pages], m![Block, KvHeads, Head]>()
         .by_byte_offsets(&row0_offsets)
         .to_dm(&mut device.tdma);
-    // SAFETY: `BroadcastClusters` and `GqaCl<W>` both span the chip's 2 clusters identically.
-    let k_once_cl: DmTensor<
+    let k_hbm: HbmTensor<bf16, Chips, m![KvHeads, { Tkb<TOP_K, Block> }, Block, Head]> =
+        k_once.to_hbm(&mut device.tdma);
+    let k_bc: DmTensor<
         bf16,
         Chips,
         GqaCl<W>,
-        SharedOnceSl<W, KvHeads, Block, TOP_K>,
+        SharedRgBcastSl<W, KvHeads, Block, TOP_K>,
         m![Block, Head],
-    > = unsafe { k_once.reshape() };
+    > = k_hbm.to_dm(&mut device.tdma);
+    // SAFETY: replicated `K` pages across `ShRowGroups` match `SharedSl` slice-for-slice.
     let k_dm: DmTensor<bf16, Chips, GqaCl<W>, SharedSl<W, KvHeads, Block, TOP_K>, m![Block, Head]> =
-        device
-            .sub
-            .begin(k_once_cl.view())
-            .fetch::<m![Block, Head / 16], m![Head % 16]>()
-            .switch::<SharedSl<W, KvHeads, Block, TOP_K>, m![Block, Head / 16]>(
-                SwitchConfig::CustomBroadcast {
-                    ring_size: ShRowGroups::<W, KvHeads, Block, TOP_K>::SIZE,
-                },
-            )
-            .collect::<m![Block, Head / 16], m![Head % 16]>()
-            .commit_trim::<m![Head % 16]>()
-            .commit();
+        unsafe { k_bc.reshape() };
 
     // SAFETY: `Heads == KvHeads * GqaGroups` in contiguous head order.
     let q_grouped =
@@ -4737,13 +4726,48 @@ fn attend_gqa_blocks_shared<
         >()
         .to_trf();
 
-    let mask_dm: DmTensor<
+    let mut mask_dm: DmTensor<
         f32,
         Chips,
         GqaCl<W>,
         SharedSl<W, KvHeads, Block, TOP_K>,
         m![W % ({ Lr<W, KvHeads, Block, TOP_K> }), 1 # 8],
-    > = mask_wave.to_dm(&mut device.tdma);
+    > = DmTensor::new();
+    // SAFETY: `W == (W / Wh) * (Wh / Lr) * Lr` in contiguous row order; tiling `W % Lr` keeps each
+    // slice transfer an aligned `1 # 8` scalar so TDMA tail padding is legal.
+    let mask_split = unsafe {
+        mask_wave.reshape::<Chips, m![
+            W / ({ Wh<W> }),
+            W % ({ Wh<W> }) / ({ Lr<W, KvHeads, Block, TOP_K> }),
+            W % ({ Lr<W, KvHeads, Block, TOP_K> }),
+            { Tkb<TOP_K, Block> }
+        ]>()
+    };
+    #[unroll]
+    for r in 0..ShLocalRows::<W, KvHeads, Block, TOP_K>::SIZE {
+        let mut mask_r: DmTensor<
+            f32,
+            Chips,
+            GqaCl<W>,
+            SharedSl<W, KvHeads, Block, TOP_K>,
+            m![1 # 8],
+        > = DmTensor::new();
+        mask_split
+            .tile::<m![W % ({ Lr<W, KvHeads, Block, TOP_K> })], 1, m![
+                W / ({ Wh<W> }),
+                W % ({ Wh<W> }) / ({ Lr<W, KvHeads, Block, TOP_K> }),
+                W % ({ Lr<W, KvHeads, Block, TOP_K> }) = 1 # ({ Lr<W, KvHeads, Block, TOP_K> }),
+                { Tkb<TOP_K, Block> }
+            ]>(r)
+            .to_dm_view(&mut device.tdma, mask_r.view_mut());
+        mask_r.view().to_dm_view(
+            &mut device.tdma,
+            mask_dm.view_mut().tile::<m![W % ({ Lr<W, KvHeads, Block, TOP_K> })], 1, m![
+                W % ({ Lr<W, KvHeads, Block, TOP_K> }) = 1 #{!} ({ Lr<W, KvHeads, Block, TOP_K> }),
+                1 # 8
+            ]>(r),
+        );
+    }
     let mask_vrf: VrfTensor<
         f32,
         Chips,
@@ -4906,27 +4930,18 @@ fn attend_gqa_blocks_shared<
         .gather::<m![Pages], m![Block, KvHeads, Head]>()
         .by_byte_offsets(&row0_offsets)
         .to_dm(&mut device.tdma);
-    // SAFETY: `BroadcastClusters` and `GqaCl<W>` both span the chip's 2 clusters identically.
-    let v_once_cl: DmTensor<
+    let v_hbm: HbmTensor<bf16, Chips, m![KvHeads, { Tkb<TOP_K, Block> }, Block, Head]> =
+        v_once.to_hbm(&mut device.tdma);
+    let v_bc: DmTensor<
         bf16,
         Chips,
         GqaCl<W>,
-        SharedOnceSl<W, KvHeads, Block, TOP_K>,
+        SharedRgBcastSl<W, KvHeads, Block, TOP_K>,
         m![Block, Head],
-    > = unsafe { v_once.reshape() };
+    > = v_hbm.to_dm(&mut device.tdma);
+    // SAFETY: replicated `V` pages across `ShRowGroups` match `SharedSl` slice-for-slice.
     let v_dm: DmTensor<bf16, Chips, GqaCl<W>, SharedSl<W, KvHeads, Block, TOP_K>, m![Block, Head]> =
-        device
-            .sub
-            .begin(v_once_cl.view())
-            .fetch::<m![Block, Head / 16], m![Head % 16]>()
-            .switch::<SharedSl<W, KvHeads, Block, TOP_K>, m![Block, Head / 16]>(
-                SwitchConfig::CustomBroadcast {
-                    ring_size: ShRowGroups::<W, KvHeads, Block, TOP_K>::SIZE,
-                },
-            )
-            .collect::<m![Block, Head / 16], m![Head % 16]>()
-            .commit_trim::<m![Head % 16]>()
-            .commit();
+        unsafe { v_bc.reshape() };
 
     let probs_trf: TrfTensor<
         bf16,
@@ -5043,16 +5058,22 @@ fn attend_gqa_blocks_shared<
     // SAFETY: slice 0 of `ShTkbBcast` holds the finalized output; `Heads == KvHeads * GqaGroups`.
     let out_grouped =
         unsafe { out_wave.reshape::<Chips, m![W, KvHeads, { G<Heads, KvHeads> }, Head]>() };
-    let first_tkb = attended.view().slice_tile::<
-        m![{ TkbBc<TOP_K, Block> }],
-        1,
-        m![KvHeads, { TkbBc<TOP_K, Block> } = 1 # ({ TkbBc<TOP_K, Block> }), W % ({ Wh<W> }) / ({ Lr<W, KvHeads, Block, TOP_K> })],
-    >(0);
+    let first_tkb = attended
+        .view()
+        .slice_tile::<m![{ TkbBc<TOP_K, Block> }], 1, m![
+            W % ({ Wh<W> }) / ({ Lr<W, KvHeads, Block, TOP_K> }),
+            KvHeads,
+            { TkbBc<TOP_K, Block> } = 1 # ({ TkbBc<TOP_K, Block> })
+        ]>(0);
     unsafe {
         first_tkb.reshape::<
             Chips,
             GqaCl<W>,
-            m![KvHeads, 1 # ({ TkbBc<TOP_K, Block> }), W % ({ Wh<W> }) / ({ Lr<W, KvHeads, Block, TOP_K> })],
+            m![
+                W % ({ Wh<W> }) / ({ Lr<W, KvHeads, Block, TOP_K> }),
+                KvHeads,
+                1 # ({ TkbBc<TOP_K, Block> })
+            ],
             m![W % ({ Lr<W, KvHeads, Block, TOP_K> }), { G<Heads, KvHeads> } # ({ Gp<Heads, KvHeads> }), Head],
         >()
     }

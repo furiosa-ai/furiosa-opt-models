@@ -2065,6 +2065,48 @@ impl<
     }
 }
 
+impl<
+    K: AxisName,
+    G: AxisName,
+    Dk: AxisName,
+    Dv: AxisName,
+    Chunks: AxisName,
+    ChunkLen: AxisName,
+    ValW: AxisName,
+    R: AxisName,
+    QkvzW: AxisName,
+    Chips: M,
+    Env: Copy,
+    const GROUPS: usize,
+>
+    Module<
+        (
+            HbmTensor<bf16, Chips, m![R, QkvzW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+            PhantomData<crate::tensor::live::Small<()>>,
+        ),
+        Env,
+        &mut GdnState<K, G, Dk, Dv, Chips>,
+    > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW, GROUPS>
+{
+    type Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, ValW]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        state: &mut GdnState<K, G, Dk, Dv, Chips>,
+        (qkvz_in, gates, _): (
+            HbmTensor<bf16, Chips, m![R, QkvzW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+            PhantomData<crate::tensor::live::Small<()>>,
+        ),
+    ) -> Self::Output {
+        let wrapped = crate::tensor::live::Small(qkvz_in);
+        self.forward(device, env, state, (&wrapped, gates))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
