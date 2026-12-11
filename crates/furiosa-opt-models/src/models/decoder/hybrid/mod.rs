@@ -5,9 +5,11 @@ use crate::modules::{
     attention, feedforward, language, mixing, recurrent, residual, sharing, speculative,
     transformer,
 };
-use crate::{Either, Fork, Interleave};
+use crate::{Either, Fork, Interleave, Module, Op};
+use furiosa_opt_std::prelude::Device;
 
 pub mod bamba;
+pub mod qwen3_5;
 
 /// Source: vLLM `vllm/model_executor/models/bailing_moe_v3.py`.
 pub type BailingMoeV3ForCausalLM<
@@ -1110,3 +1112,71 @@ pub type Zamba2ForCausalLM<
     Norm,
     Head,
 >;
+
+pub type StepValue = usize;
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct StepState {
+    pub counts: [usize; 6],
+    pub value: StepValue,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct StepLeaf(pub u8);
+
+impl Op<StepValue> for StepLeaf {
+    type Output = StepValue;
+    fn forward(&self, _: &mut Device, x: StepValue) -> StepValue {
+        x
+    }
+}
+
+impl Op<&StepValue> for StepLeaf {
+    type Output = StepValue;
+    fn forward(&self, _: &mut Device, x: &StepValue) -> StepValue {
+        *x
+    }
+}
+
+impl Op<(&StepValue, &StepValue)> for StepLeaf {
+    type Output = StepValue;
+    fn forward(&self, _: &mut Device, (a, b): (&StepValue, &StepValue)) -> StepValue {
+        a.wrapping_add(*b)
+    }
+}
+
+impl<E> Module<StepValue, E, &mut StepState> for StepLeaf {
+    type Output = StepValue;
+    fn forward(&self, _: &mut Device, _: E, s: &mut StepState, x: StepValue) -> StepValue {
+        if let Some(slot) = self
+            .0
+            .checked_sub(1)
+            .and_then(|i| s.counts.get_mut(i as usize))
+        {
+            *slot += 1;
+        }
+        s.value = s.value.wrapping_add(x).wrapping_add(1);
+        s.value
+    }
+}
+
+impl<E> Module<(), E, &mut StepState> for StepLeaf {
+    type Output = StepValue;
+    fn forward(&self, _: &mut Device, _: E, s: &mut StepState, _: ()) -> StepValue {
+        s.value
+    }
+}
+
+impl<E> Module<(&StepValue, &StepValue), E, &mut StepState> for StepLeaf {
+    type Output = StepValue;
+    fn forward(&self, d: &mut Device, e: E, s: &mut StepState, (a, _): (&usize, &usize)) -> usize {
+        Module::forward(self, d, e, s, *a)
+    }
+}
+
+impl<E> Module<&StepValue, E, &mut StepState> for StepLeaf {
+    type Output = StepValue;
+    fn forward(&self, d: &mut Device, e: E, s: &mut StepState, x: &StepValue) -> StepValue {
+        Module::forward(self, d, e, s, *x)
+    }
+}
