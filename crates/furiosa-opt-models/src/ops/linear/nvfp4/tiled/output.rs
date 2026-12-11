@@ -348,7 +348,7 @@ impl<I: AxisName, O: AxisName> Output<I, O> {
                 next
             } else {
                 // Round coverage to 32 rows, then pack four such groups into a
-                // 128-row pass, matching Qwen's granularity without extra launches.
+                // 128-row pass without extra launches.
                 let full = groups / 4;
                 let next = if full > 0 {
                     self.compact_pass::<R, All, 128, _>(

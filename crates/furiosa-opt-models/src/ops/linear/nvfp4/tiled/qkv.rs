@@ -1,4 +1,4 @@
-//! Qwen-style input partitioning with BF16 operands: four output groups and
+//! Split-group input partitioning with BF16 operands: four output groups and
 //! 64 input slices per cluster. Paired waves fill a 32-KiB TRF operand, with
 //! the next pair or final single wave prefetched into a separate TRF half.
 //! Direct launches use 16/32-row tiles; larger launches restore BF16 weights once.
@@ -10,7 +10,7 @@ use crate::ops::normalization::span::Owned;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 type Cluster<O> = m![O / (O / 2)];
-/// Heads in the layout consumed by Llama's RoPE/cache path.
+/// Heads in the layout consumed by the RoPE/cache path.
 /// Only the live prefix is valid within this 128-row allocation.
 pub(crate) type WaveOutput<O, R> =
     DmTensor<bf16, Chip, Cluster<O>, m![O % (O / 2) / 128 # 16, R % 128 / 8], m![R % 8, O % 128]>;
@@ -60,7 +60,7 @@ type Restored<H, O> = DmTensor<bf16, Chip, Cl, Sl<H>, m![O % (O / 8), H % 64]>;
 type Input<H, R, const W: usize> = DmTensor<bf16, Chip, Cl, Sl<H>, m![R % { W }, H % 64]>;
 type Operand<H, R, const W: usize> =
     TrfTensor<bf16, Chip, Cl, Sl<H>, m![R % 8], m![R % { W } / 8, H % 64]>;
-// Reduce input slices into row and output ownership, as in Qwen's QKV path.
+// Reduce input slices into row and output ownership.
 type RowGroups<R, const W: usize> = m![R % { W } / 8];
 type LocalWidth<O, R, const W: usize> = m![O / (512 / ({RowGroups<R, W>}))];
 type Reduced<O, R, const W: usize> =

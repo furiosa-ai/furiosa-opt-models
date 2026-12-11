@@ -324,16 +324,16 @@ mod tests {
         }
     }
 
-    /// Gemma-4 12B's MLP projections: the up and gate projections keep a row's inputs whole in a
+    /// Wide MLP projections: the up and gate projections keep a row's inputs whole in a
     /// slice, the down projection splits them in four.
     #[tokio::test(flavor = "current_thread")]
-    async fn projects_gemma4_mlp_rows() {
+    async fn projects_wide_mlp_rows() {
         let mut device = crate::tests::open(projected.topology());
         rounds_the_product::<Hidden, Intermediate>(&mut device, 1).await;
         rounds_the_product::<Intermediate, Hidden>(&mut device, 4).await;
     }
 
-    /// A Gemma 4 row stays whole beside 128 blocks a cluster, and its down projection's splits in
+    /// A wide row stays whole beside 128 blocks a cluster, and its down projection's splits in
     /// four beside 32; an output that 128 blocks of whole passes do not split takes fewer blocks,
     /// and one that 256 split takes every slice.
     #[test]
@@ -346,7 +346,7 @@ mod tests {
         assert_eq!(tiling(2560, 9728), (1, 64));
     }
 
-    /// Qwen3 8B's and 4B's up projections: a block in every slice, and blocks that leave three of a
+    /// Up projections with a block in every slice, and blocks that leave three of a
     /// cluster's four slices idle.
     #[tokio::test(flavor = "current_thread")]
     async fn projects_rows_over_each_derived_tiling() {

@@ -21,7 +21,7 @@ pub struct SelectiveScan<Decay, Skip> {
     pub skip: Skip,
 }
 
-/// Mamba's scan: a time step and an `A_log` per feature, `B` and `C` per state.
+/// Selective state-space scan: a time step and an `A_log` per feature, `B` and `C` per state.
 impl<Width: AxisName, State: AxisName, Count: AxisName>
     Op<(
         (
@@ -55,7 +55,7 @@ impl<Width: AxisName, State: AxisName, Count: AxisName>
     }
 }
 
-/// Mamba2's scan: a time step, an `A_log` and a `D` per head, `B` and `C` per group of heads, the
+/// Grouped selective state-space scan: a time step, an `A_log` and a `D` per head, `B` and `C` per group of heads, the
 /// state per head, head feature and state.
 impl<
     Width: AxisName,

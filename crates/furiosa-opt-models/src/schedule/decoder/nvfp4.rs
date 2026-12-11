@@ -345,3 +345,189 @@ pub(crate) fn inspect_transition(
     );
     (query, key, value)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::linear::nvfp4::tiled::{
+        Blocks, panels::Panels, qkv::QkvProjection, tests as fixtures,
+    };
+    use crate::tensor::{
+        form::{BlockScaled, Weight},
+        scalar::Value as Count,
+    };
+    use furiosa_opt_std::runtime::launch;
+
+    type Rows = crate::tensor::axis::Rows<512>;
+
+    #[device(chip = 1)]
+    fn transition(
+        device: &mut Device,
+        mlp: &mlp::Mlp<Hidden, Intermediate>,
+        norm: &Norm,
+        qkv: &Qkv,
+        count: &Count,
+        input: &HbmTensor<bf16, m![1], m![Rows, Hidden]>,
+    ) -> HbmTensor<bf16, m![1], m![Rows, QWidth]> {
+        let rows = Live::<(), Rows>::read(count).rows();
+        let input = input.to_dm(&mut device.tdma);
+        let (q, _, _) = inspect_transition(device, mlp, norm, qkv, &input, rows);
+        let mut output = HbmTensor::<bf16, m![1], m![Rows, QWidth]>::new();
+        q.view().to_hbm_view(&mut device.tdma, output.view_mut());
+        output
+    }
+
+    fn input(row: usize, feature: usize) -> f32 {
+        let values = [
+            6.0, 0.0, 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0, -0.25, -0.75, -1.25, -1.75, -2.5,
+            -3.5, -5.0,
+        ];
+        values[(row + feature) % 16] * [0.0, 0.25, 0.5, 1.0, 2.0][(row + feature / 16) % 5]
+    }
+
+    fn scalar_code(output: usize) -> f32 {
+        let codes = [
+            0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+        ];
+        codes[output % 16]
+    }
+
+    fn scalar_weight(output: usize, feature: usize) -> f32 {
+        scalar_code(output) * [0.5, 1.0, 1.5, 2.0][(output + feature / 16) % 4]
+    }
+
+    fn up_weight(output: usize, feature: usize) -> f32 {
+        scalar_code(output) * [2.0, 1.5, 1.0, 0.5][(output + feature / 16) % 4]
+    }
+
+    fn reference(row: usize) -> Vec<f32> {
+        let hidden = (0..4096).map(|i| input(row, i)).collect::<Vec<_>>();
+        let product = (0..14336)
+            .map(|out| {
+                let feature = out * 97 % 4096;
+                let dot = hidden[feature] * scalar_weight(out, feature);
+                let gate = bf16::from_f32(dot * 0.5).to_f32();
+                let up = bf16::from_f32(hidden[feature] * up_weight(out, feature) * 0.25).to_f32();
+                let silu = bf16::from_f32(gate * (1.0 / (1.0 + (-gate).exp()))).to_f32();
+                bf16::from_f32(silu * up).to_f32()
+            })
+            .collect::<Vec<_>>();
+        (0..4096)
+            .map(|out| {
+                let sum = (0..7)
+                    .map(|term| {
+                        let feature =
+                            ((out % 16 + 8 * (term % 2)) % 16) * 896 + term * 128 + out % 128;
+                        product[feature] * scalar_weight(out, feature)
+                    })
+                    .sum::<f32>();
+                bf16::from_f32(sum * 0.5).to_f32()
+            })
+            .collect()
+    }
+
+    async fn projection<O: AxisName>(device: &mut Device) -> QkvProjection<Hidden, O> {
+        let (weight, weight_scale, scales) = fixtures::weights::<Hidden, O, _, _>(
+            device,
+            QkvProjection::<Hidden, O>::reorder::<1, _>,
+            QkvProjection::<Hidden, O>::reorder::<16, _>,
+        )
+        .await;
+        QkvProjection {
+            weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+        }
+    }
+
+    /// Prefetched next-layer norm and QKV weights produce matching projections after the MLP.
+    #[tokio::test(flavor = "current_thread")]
+    async fn consumes_prefetched_norm_and_qkv_after_mlp() {
+        let _lease = crate::tests::DEVICE.lock().await;
+        let mut device = crate::tests::open(transition.topology());
+        let (weight, weight_scale, scales) = fixtures::weights::<Hidden, Intermediate, _, _>(
+            &mut device,
+            Panels::<Hidden, Intermediate>::reorder::<1, _>,
+            Panels::<Hidden, Intermediate>::reorder::<16, _>,
+        )
+        .await;
+        let gate = Panels {
+            weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+        };
+        let (weight, weight_scale, mut scales) = fixtures::weights::<Hidden, Intermediate, _, _>(
+            &mut device,
+            Panels::<Hidden, Intermediate>::reorder::<1, _>,
+            |scales| {
+                let scales = scales
+                    .iter()
+                    .map(|scale| f8e4m3::from_f32(2.5 - scale.to_f32()))
+                    .collect::<Vec<_>>();
+                Panels::<Hidden, Intermediate>::reorder::<16, _>(&scales)
+            },
+        )
+        .await;
+        scales.output = fixtures::upload::<f32, m![1 # 8]>(&mut device.pdma, vec![0.25; 8]).await;
+        let up = Panels {
+            weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+        };
+        let (weight, weight_scale, scales) = fixtures::weights_with::<Intermediate, Hidden, _, _>(
+            &mut device,
+            mlp::Down::<Intermediate, Hidden>::reorder::<1, _>,
+            mlp::Down::<Intermediate, Hidden>::reorder::<16, _>,
+            |out, term| ((out % 16 + 8 * (term % 2)) % 16) * 896 + term * 128 + out % 128,
+        )
+        .await;
+        let mlp = mlp::Mlp {
+            gate_proj: gate,
+            up_proj: up,
+            down_proj: mlp::Down {
+                weights: BlockScaled::new(weight, Blocks::new(weight_scale), scales),
+            },
+        };
+        let expected = (0..512).map(reference).collect::<Vec<_>>();
+        let qkv = Qkv {
+            query: Named(projection(&mut device).await),
+            key: Named(projection(&mut device).await),
+            value: Named(projection(&mut device).await),
+        };
+        let norm = Norm::new(Weight::new(
+            fixtures::upload::<bf16, m![Hidden]>(&mut device.pdma, vec![bf16::from_f32(1.0); 4096])
+                .await,
+        ));
+        for rows in [8, 17, 33, 257] {
+            let input = fixtures::upload::<bf16, m![Rows, Hidden]>(
+                &mut device.pdma,
+                (0..512 * 4096).map(|at| {
+                    bf16::from_f32(if at / 4096 < rows {
+                        input(at / 4096, at % 4096)
+                    } else {
+                        f32::NAN
+                    })
+                }),
+            )
+            .await;
+            let count = fixtures::count(&mut device, rows).await;
+            let output = launch(transition, (&mut device, &mlp, &norm, &qkv, &count, &input))
+                .await
+                .unwrap()
+                .to_host::<m![Rows, QWidth]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            for row in 0..rows {
+                let scale = (expected[row].iter().map(|x| x * x).sum::<f32>() / 4096.0 + 1e-5)
+                    .sqrt()
+                    .recip();
+                for out in 0..4096 {
+                    let feature = out * 97 % 4096;
+                    let normalized = bf16::from_f32(expected[row][feature] * scale).to_f32();
+                    let want =
+                        bf16::from_f32(normalized * scalar_weight(out, feature) * 0.5).to_f32();
+                    let got = output[row * 4096 + out].to_f32();
+                    assert!(
+                        got.is_finite() && (got - want).abs() <= 0.02_f32.max(want.abs() * 0.015),
+                        "prefetched MLP rows={rows} row={row} feature={out} got={got} want={want}"
+                    );
+                }
+            }
+        }
+    }
+}

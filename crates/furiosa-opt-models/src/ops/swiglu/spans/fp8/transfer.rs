@@ -194,7 +194,7 @@ impl<'a, Intermediate: AxisName, Rows: AxisName>
 }
 
 /// A product store's owner, optional panel digit, canonical row digits and local features.
-/// The panel digit is one for a native-width owner, or three for Qwen's packed 64-feature bands.
+/// The panel digit is one for a native-width owner, or three for packed 64-feature bands.
 pub(super) type ProductStore<I, R, Outer, Inner> = m![
     {Cluster<I>}, {Blocks<I>}, {Outer},
     R % (R / 8) / 16, R % 16 / 8, R / (R / 8), R % 8, {Inner}
@@ -244,7 +244,7 @@ impl<'a, Hidden: AxisName, Intermediate: AxisName, Rows: AxisName>
     }
 }
 
-/// Qwen's live-row transfer windows, shared by packed panels and native-width products.
+/// Live-row transfer windows, shared by packed panels and native-width products.
 pub(super) fn store_rows<Intermediate: AxisName, Rows: AxisName, Outer: M, Inner: M>(
     context: &mut Device,
     packed: DmTensorView<

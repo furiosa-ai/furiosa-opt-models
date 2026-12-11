@@ -88,7 +88,7 @@ type Landed<H, I, Rows> = (
 /// What a tile's product leaves the down projection between its two steps, all of it in
 /// HBM but the first down panel `F`, unless that lands elsewhere: the product of at most two waves
 /// as it is, of more waves its three quantized panels and their row scales.
-pub struct Staging<Intermediate: AxisName, Rows: AxisName, F> {
+pub struct BlockStaging<Intermediate: AxisName, Rows: AxisName, F> {
     products: HbmTensor<bf16, Chip, Stores<Intermediate, Rows>>,
     panels: (
         Staged<Intermediate, Rows>,
@@ -99,7 +99,7 @@ pub struct Staging<Intermediate: AxisName, Rows: AxisName, F> {
     first: F,
 }
 
-/// A [`Staging`] but its first down panel.
+/// A [`BlockStaging`] but its first down panel.
 type Spilled<Intermediate, Rows> = (
     HbmTensor<bf16, Chip, Stores<Intermediate, Rows>>,
     (
@@ -114,7 +114,7 @@ type Spilled<Intermediate, Rows> = (
 impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
     Op<Begin<Live<Halves<Intermediate, Rows>, Capacity>>> for DownWeights<Hidden, Intermediate>
 {
-    type Output = Staging<Intermediate, Rows, Down<Hidden, Intermediate>>;
+    type Output = BlockStaging<Intermediate, Rows, Down<Hidden, Intermediate>>;
 
     fn forward(
         &self,
@@ -123,7 +123,7 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisNam
     ) -> Self::Output {
         let (products, panels, scales) = spill(&mut *context, product);
         let first = self.forward(&mut *context, Begin(0));
-        Staging {
+        BlockStaging {
             products,
             panels,
             scales,
@@ -138,7 +138,7 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisNam
     Op<Begin<(Live<Halves<Intermediate, Rows>, Capacity>, ())>>
     for DownWeights<Hidden, Intermediate>
 {
-    type Output = Staging<Intermediate, Rows, ()>;
+    type Output = BlockStaging<Intermediate, Rows, ()>;
 
     fn forward(
         &self,
@@ -146,7 +146,7 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisNam
         Begin((product, ())): Begin<(Live<Halves<Intermediate, Rows>, Capacity>, ())>,
     ) -> Self::Output {
         let (products, panels, scales) = spill(context, product);
-        Staging {
+        BlockStaging {
             products,
             panels,
             scales,
@@ -181,7 +181,7 @@ pub struct Ready<
 /// The down projection of a staged product, its second and third down panels landing between its
 /// first panels' work, and its row halves summed once exchanged.
 impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName>
-    Op<Live<Staging<Intermediate, Rows, Down<Hidden, Intermediate>>, Capacity>>
+    Op<Live<BlockStaging<Intermediate, Rows, Down<Hidden, Intermediate>>, Capacity>>
     for DownWeights<Hidden, Intermediate>
 {
     type Output = Owned<Hidden, Rows>;
@@ -189,11 +189,11 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisNam
     fn forward(
         &self,
         context: &mut Device,
-        staging: Live<Staging<Intermediate, Rows, Down<Hidden, Intermediate>>, Capacity>,
+        staging: Live<BlockStaging<Intermediate, Rows, Down<Hidden, Intermediate>>, Capacity>,
     ) -> Self::Output {
         const { assert!(<m![{ Out<Intermediate> } / 64]>::SIZE == Panels::SIZE) };
         let (live, rows) = (staging.count::<axis::Rows<128>>(), staging.rows());
-        let Staging {
+        let BlockStaging {
             products,
             panels: (h0, h1, h2),
             scales,
@@ -236,8 +236,15 @@ type Pending<Intermediate, Rows> = (
 /// landed beforehand and its third still to land, and with it a larger product's third input:
 /// that copy's cluster sync would hold back the third panel's transfer behind it.
 impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisName, F>
-    Op<Live<(Staging<Intermediate, Rows, F>, Down<Hidden, Intermediate>), Capacity>>
-    for DownWeights<Hidden, Intermediate>
+    Op<
+        Live<
+            (
+                BlockStaging<Intermediate, Rows, F>,
+                Down<Hidden, Intermediate>,
+            ),
+            Capacity,
+        >,
+    > for DownWeights<Hidden, Intermediate>
 {
     type Output = (
         Ready<Hidden, Intermediate, Rows, (), F>,
@@ -247,12 +254,18 @@ impl<Hidden: AxisName, Intermediate: AxisName, Rows: AxisName, Capacity: AxisNam
     fn forward(
         &self,
         context: &mut Device,
-        staged: Live<(Staging<Intermediate, Rows, F>, Down<Hidden, Intermediate>), Capacity>,
+        staged: Live<
+            (
+                BlockStaging<Intermediate, Rows, F>,
+                Down<Hidden, Intermediate>,
+            ),
+            Capacity,
+        >,
     ) -> Self::Output {
         const { assert!(<m![{ Out<Intermediate> } / 64]>::SIZE == Panels::SIZE) };
         let (live, rows) = (staged.count::<axis::Rows<128>>(), staged.rows());
         let (staging, second) = staged.into_value();
-        let Staging {
+        let BlockStaging {
             products,
             panels: (h0, h1, h2),
             scales,

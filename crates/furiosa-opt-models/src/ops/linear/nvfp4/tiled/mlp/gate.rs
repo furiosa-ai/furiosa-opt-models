@@ -253,7 +253,7 @@ fn last<H: AxisName, I: AxisName, R: AxisName>(
     let waves = rows.div_ceil(128);
     for wave in 0..waves {
         // Gate's final refill becomes up's first operand; the final up refill
-        // is unused, matching the existing Qwen sweep boundary.
+        // is unused, matching the sweep boundary.
         let last = (wave + 5 - waves) / 4;
         let next = lanes(device, input, 3, wave + 1 - last * waves, rows);
         let groups = rows.div_ceil(64) - (2 * wave).min(rows.div_ceil(64));
