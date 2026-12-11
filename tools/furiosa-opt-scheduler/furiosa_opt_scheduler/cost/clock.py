@@ -69,6 +69,42 @@ ALL_ENGINES: tuple[Engine, ...] = (
 
 
 @dataclass(frozen=True, slots=True)
+class StreamInterval:
+    start_us: float
+    end_us: float
+    nbytes: int = 0
+    trf_half: int = -1
+
+
+def pair_overlap_penalty(
+    lhs: Sequence[StreamInterval],
+    rhs: Sequence[StreamInterval],
+    penalty_us: float,
+    *,
+    match_trf_half: bool = False,
+) -> float:
+    if not lhs or not rhs or penalty_us <= 0.0:
+        return 0.0
+    total = 0.0
+    for a in lhs:
+        adur = a.end_us - a.start_us
+        if adur <= 0.0:
+            continue
+        for b in rhs:
+            bdur = b.end_us - b.start_us
+            if bdur <= 0.0:
+                continue
+            if match_trf_half and not (
+                a.trf_half == b.trf_half or a.trf_half == 2 or b.trf_half == 2
+            ):
+                continue
+            ov = min(a.end_us, b.end_us) - max(a.start_us, b.start_us)
+            if ov > 0.0:
+                total += penalty_us * min(1.0, ov / min(adur, bdur))
+    return total
+
+
+@dataclass(frozen=True, slots=True)
 class EngineJob:
     release_us: float
     work_us: float

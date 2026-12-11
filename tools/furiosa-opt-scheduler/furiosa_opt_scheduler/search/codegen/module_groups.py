@@ -7,9 +7,12 @@ from dataclasses import dataclass
 
 from ...ir import program as ir
 
-WEIGHT_LEAVES = frozenset(
-    ("tensor", "weight", "bias", "scale", "epsilon", "gamma", "beta", "alpha")
+STORAGE_LEAVES = frozenset("tensor weight bias scale epsilon gamma beta alpha".split())
+WEIGHT_LEAVES = STORAGE_LEAVES | frozenset(
+    "norm down up gate inject q_a kv_a wq_b wo_a wo_b gu dn shared_down "
+    "q_proj k_proj v_proj o_proj in_proj out_proj proj linear router embed lm_head".split()
 )
+WEIGHT_ROOTS = frozenset(("model", "weights", "params"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,9 +44,12 @@ def extract_weight_fields(program: ir.Program) -> dict[int, str]:
         if ts is None or "." not in ts.name:
             continue
         parts = [p for p in ts.name.split(".") if p]
-        if len(parts) < 2 or parts[-1] not in WEIGHT_LEAVES:
+        is_weight = len(parts) >= 2 and (
+            parts[-1] in WEIGHT_LEAVES or (len(parts) >= 3 and parts[0] in WEIGHT_ROOTS)
+        )
+        if not is_weight:
             continue
-        while len(parts) > 1 and parts[-1] in WEIGHT_LEAVES:
+        while len(parts) > 1 and parts[-1] in STORAGE_LEAVES:
             parts.pop()
         raw_paths[vid] = parts
     if not raw_paths:
@@ -201,18 +207,31 @@ def derive_call_path(
     return span[0].ops[0].name if span[0].ops else "op"
 
 
-def build_lifted_calls(program: ir.Program, wfields: Mapping[int, str]) -> list[LiftedCall]:
-    entry_ins = set(ir.collect_ops((program.nodes[0],))[0].inputs) if program.nodes else set()
-    act_in = frozenset(v for v in program.inputs if v not in wfields and v in entry_ins)
-    if not act_in:
-        act_in = frozenset(v for v in program.inputs if v not in wfields)
-    state_vids = frozenset(v for v in program.inputs if v not in wfields and v not in act_in)
-    prog_outs = frozenset(program.outputs)
-    sums = [summarize_node(i, nd, wfields, state_vids) for i, nd in enumerate(program.nodes)]
+def is_structural_fold(node: ir.Node, wfields: Mapping[int, str]) -> bool:
+    if not isinstance(node, ir.Fold) or node.count < 2:
+        return False
+    if any(not isinstance(b, ir.Op) for b in node.body):
+        return True
+    ops = ir.collect_ops(node.body)
+    wfs = {wfields[v] for o in ops for v in o.inputs if v in wfields}
+    return len(wfs) >= 2 or len(ops) > 8
+
+
+def build_node_calls(
+    nodes: Sequence[ir.Node],
+    wfields: Mapping[int, str],
+    act_in: frozenset[int],
+    state_vids: frozenset[int],
+    prog_outs: frozenset[int],
+    prod_rank: dict[int, int],
+    prod_path: dict[int, str],
+) -> list[LiftedCall]:
+    if not nodes:
+        return []
+    sums = [summarize_node(i, nd, wfields, state_vids) for i, nd in enumerate(nodes)]
     raw_groups = partition_spans(sums, act_in, prog_outs)
     calls: list[LiftedCall] = []
-    prod_rank: dict[int, int] = {v: -1 for v in act_in}
-    prod_path: dict[int, str] = {}
+    rank_base = max(prod_rank.values(), default=-1) + 1
     for gi, idxs in enumerate(raw_groups):
         span = [sums[i] for i in idxs]
         ops = [o for s in span for o in s.ops]
@@ -225,10 +244,25 @@ def build_lifted_calls(program: ir.Program, wfields: Mapping[int, str]) -> list[
         ext = sorted(ext, key=lambda v: prod_rank[v])
         stateful = any(s.stateful for s in span)
         path = derive_call_path(span, ext, prod_path, act_in, prog_outs)
-        out_vid = next((v for v in program.outputs if v in outs), ops[-1].outputs[-1])
+        fallback_v = next((v for o in reversed(ops) for v in reversed(o.outputs)), -1)
+        out_vid = next((v for v in prog_outs if v in outs), fallback_v)
         calls.append(
             LiftedCall(path, ops, pick_primary_op(ops, stateful), ext, outs, out_vid, stateful)
         )
         for v in outs:
-            prod_rank[v], prod_path[v] = gi, path
+            prod_rank[v], prod_path[v] = rank_base + gi, path
     return calls
+
+
+def build_lifted_calls(program: ir.Program, wfields: Mapping[int, str]) -> list[LiftedCall]:
+    first_ops = ir.collect_ops((program.nodes[0],)) if program.nodes else ()
+    entry_ins = set(first_ops[0].inputs) if first_ops else set()
+    act_in = frozenset(v for v in program.inputs if v not in wfields and v in entry_ins)
+    if not act_in:
+        act_in = frozenset(v for v in program.inputs if v not in wfields)
+    state_vids = frozenset(v for v in program.inputs if v not in wfields and v not in act_in)
+    prod_rank: dict[int, int] = {v: -1 for v in act_in}
+    prod_path: dict[int, str] = {}
+    return build_node_calls(
+        program.nodes, wfields, act_in, state_vids, frozenset(program.outputs), prod_rank, prod_path
+    )

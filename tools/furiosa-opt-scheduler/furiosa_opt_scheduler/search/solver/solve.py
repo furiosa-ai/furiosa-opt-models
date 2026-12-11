@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
 
 from ...ir import program as pr
 from ...machine.spec import Machine
@@ -15,7 +14,9 @@ from ..space.cuts import CutCandidate, DominanceWitness
 from .cpsat import SolveBudget
 from .cpsat_constraints import enforce_global_code_budget
 from .polish import polish_region, solve_region_cpsat
+from .regions import RegionPlan, build_regions
 from .repair import fallback_feasible, repair_sram_liveness
+from .seam import FLAT_CHUNK_LIMIT, polish_seams, run_failfast, solve_chunked, wrap_hier_cert
 
 
 def solve_flat_exact(
@@ -59,58 +60,59 @@ def solve_flat_exact(
     )
     budget = SolveBudget(time_limit_s=tl_s)
     bc, bo, bb, bu = None, ir_ord, {}, float("inf")
-    for slim in (machine.sram_pages, max(1, machine.sram_pages - 4)):
-        out = solve_region_cpsat(
-            program,
-            ops,
-            domains,
-            machine,
-            order_mode=order_mode,
-            carry_limits=carry_limits,
-            budget=budget,
-            sram_cap=slim,
+    if len(ops) > FLAT_CHUNK_LIMIT:
+        bc = solve_chunked(
+            program, ops, domains, machine, carry_limits=carry_limits, time_limit_s=tl_s
         )
-        if out is None:
-            continue
-        res = replay_program_primal(
-            program,
-            out.chosen,
-            domains,
-            machine,
-            op_order=out.op_order,
-            edge_bridges=out.edge_bridges or None,
+        res = replay_program_primal(program, bc, domains, machine)
+        bu = res.timeline.makespan_us if (res.timeline is not None and not res.errors) else bu
+    else:
+        for slim in (machine.sram_pages, max(1, machine.sram_pages - 4)):
+            out = solve_region_cpsat(
+                program,
+                ops,
+                domains,
+                machine,
+                order_mode=order_mode,
+                carry_limits=carry_limits,
+                budget=budget,
+                sram_cap=slim,
+            )
+            if out is None:
+                continue
+            res = replay_program_primal(
+                program,
+                out.chosen,
+                domains,
+                machine,
+                op_order=out.op_order,
+                edge_bridges=out.edge_bridges or None,
+            )
+            if res.timeline is not None and not res.errors and res.timeline.makespan_us < bu:
+                bc, bo, bb, bu = (
+                    out.chosen,
+                    out.op_order,
+                    out.edge_bridges,
+                    res.timeline.makespan_us,
+                )
+                break
+            if any("peak SRAM liveness" in e for e in res.errors):
+                if rep := repair_sram_liveness(
+                    program, ops, out.chosen, out.op_order, domains, machine, carry_limits
+                ):
+                    if rep[1] < bu:
+                        bc, bo, bb, bu = rep[0], out.op_order, {}, rep[1]
+                        break
+        if bc is None:
+            bc, bu = fallback_feasible(program, ops, domains, machine, carry_limits)
+        bc, bb, bu = polish_region(
+            program, ops, bc, bo, bb, domains, machine, carry_limits, max_iters=2
         )
-        if res.timeline is not None and not res.errors and res.timeline.makespan_us < bu:
-            bc, bo, bb, bu = out.chosen, out.op_order, out.edge_bridges, res.timeline.makespan_us
-            break
-        if any("peak SRAM liveness" in e for e in res.errors):
-            if rep := repair_sram_liveness(
-                program, ops, out.chosen, out.op_order, domains, machine, carry_limits
-            ):
-                if rep[1] < bu:
-                    bc, bo, bb, bu = rep[0], out.op_order, {}, rep[1]
-                    break
-    if bc is None:
-        bc, bu = fallback_feasible(program, ops, domains, machine, carry_limits)
-    bc, bb, bu = polish_region(
-        program, ops, bc, bo, bb, domains, machine, carry_limits, max_iters=2
-    )
     lb0 = bu if dual_lb > bu and dual_lb <= bu + 1e-4 else dual_lb
     co, cb = (None if bo == ir_ord else bo), (pr.FrozenMapping(bb) if bb else None)
     head = (program.name, pr.FrozenMapping(bc), lb0, bu, pr.FrozenMapping(elbs), duals)
     tail = ((ct.LeafRecord((), lb0, "pruned"),), tuple(witnesses), False, chips, co, order_mode, cb)
     return ct.ProofCertificate(*head, *tail)
-
-
-@dataclass(frozen=True, slots=True)
-class RegionSpec:
-    name: str
-    kind: str
-    trips: int
-    arm: int | None
-    fops: Sequence[pr.Op]
-    sub: pr.Program
-    clim: Mapping[int, int] | None
 
 
 def solve_hierarchical_exact(
@@ -130,63 +132,24 @@ def solve_hierarchical_exact(
     multi = len(program.nodes) > 1 or any(
         isinstance(n, pr.Fold) and n.count > 1 for n in program.nodes
     )
-    specs: list[RegionSpec] = []
-    fallbacks: dict[str, str] = {}
-    top_ops: list[pr.Op] = []
-    meta = (program.tensors, program.counts, program.source_kind, program.chips_hint)
+    specs, fallbacks = build_regions(program, domains)
 
-    def add(
-        rname: str,
-        kind: str,
-        cnt: int,
-        arm: int | None,
-        nodes: Sequence[pr.Node],
-        ins: Sequence[int],
-        outs: Sequence[int],
-        clim: Mapping[int, int] | None = None,
-    ) -> None:
-        if fops := pr.collect_ops(nodes):
-            sub = pr.Program(rname, tuple(ins), tuple(outs), tuple(fops), *meta)
-            specs.append(RegionSpec(rname, kind, cnt, arm, fops, sub, clim))
-
-    def flush(tag: int) -> None:
-        if top_ops:
-            add(
-                f"{program.name}.seq_{tag}",
-                "seq",
-                1,
-                None,
-                top_ops,
-                top_ops[0].inputs,
-                top_ops[-1].outputs,
-            )
-            top_ops.clear()
-
-    for idx, node in enumerate(program.nodes):
-        if isinstance(node, pr.Op):
-            top_ops.append(node)
-            continue
-        flush(idx)
-        if isinstance(node, pr.Fold):
-            cl = (
-                dict.fromkeys(node.carry_out, node.max_back_edge_pages) if node.count >= 2 else None
-            )
-            add(node.name, "fold", node.count, None, node.body, node.carry_in, node.carry_out, cl)
-        elif isinstance(node, pr.Branch):
-            ai = node.active_arm if node.active_arm is not None else 0
-            arm_n = node.arms[ai]
-            add(f"{node.name}.{arm_n.name}", "branch", 1, ai, arm_n.body, (), arm_n.outputs)
-            for oi, other in enumerate(node.arms):
-                if oi != ai:
-                    for op in pr.collect_ops(other.body):
-                        fallbacks.setdefault(op.name, domains[op.name][0].name)
-        elif isinstance(node, pr.Window):
-            wb = (*node.prologue, *node.body, *node.epilogue)
-            add(node.name, "window", 1, None, wb, (), node.outputs)
-    flush(len(program.nodes))
-
-    def run_spec(sp: RegionSpec) -> ct.ProofCertificate:
+    def run_spec(sp: RegionPlan, cancel: threading.Event) -> ct.ProofCertificate:
+        if cancel.is_set():
+            raise pr.SsaError("cancelled after sibling region failure")
         sub_d = {o.name: domains[o.name] for o in sp.fops}
+        if sp.sub.has_hierarchy():
+            hc = solve_hierarchical_exact(
+                sp.sub,
+                sub_d,
+                machine,
+                max_plans=max_plans,
+                max_expansions=max_expansions,
+                chips=chips,
+                order_mode=order_mode,
+                time_limit_s=time_limit_s,
+            )
+            return wrap_hier_cert(hc, chips, order_mode)
         return solve_flat_exact(
             sp.sub,
             sub_d,
@@ -200,11 +163,7 @@ def solve_hierarchical_exact(
             time_limit_s=time_limit_s,
         )
 
-    if len(specs) > 1:
-        with ThreadPoolExecutor(max_workers=min(len(specs), 8)) as ex:
-            certs = list(ex.map(run_spec, specs))
-    else:
-        certs = [run_spec(sp) for sp in specs]
+    certs = run_failfast(run_spec, specs, max_workers=8)
 
     regions, comb_c, comb_b, ord_p, any_ro = [], {}, {}, [], False
     outer_e = {e.value: 0.0 for e in (pr.Engine.MAIN, pr.Engine.DMA, pr.Engine.COLLECTIVE)}
@@ -246,6 +205,12 @@ def solve_hierarchical_exact(
             raise pr.SsaError(
                 f"hierarchical primal illegal for {program.name!r}: {'; '.join(out.errors)}"
             )
+    if len(specs) > 1:
+        seamed = polish_seams(
+            program, [sp.fops for sp in specs], comb_c, c_ord, c_br, domains, machine, out
+        )
+        comb_c, c_br, out = seamed.chosen, seamed.bridges, seamed.outcome
+    assert out.timeline is not None
 
     tl_lb = compute_timeline_lb(program, domains, machine, order_mode=order_mode)
     olb = max(max(outer_e.values(), default=0.0), tl_lb)

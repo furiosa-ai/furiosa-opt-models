@@ -10,7 +10,14 @@ from ...ir import program as ir
 from ..space.cuts import CutCandidate, infer_rows
 from . import schedule_ir as si
 from .mapping_expr import LogicalTensorSig, logical_tensor_sig, same_logical_tensor
-from .module_groups import build_lifted_calls, extract_weight_fields
+from .module_blocks import (
+    LiftEnv,
+    any_stateful,
+    collect_item_vids,
+    emit_lifted_items,
+    lift_program_items,
+)
+from .module_groups import LiftedCall, extract_weight_fields
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,16 +183,13 @@ def lift_module_schedule(
     if not opts.module_lift or not program.nodes:
         return None
     wfields = extract_weight_fields(program)
-    if not wfields or not (calls := build_lifted_calls(program, wfields)):
+    if not wfields or not (items := lift_program_items(program, wfields)):
         return None
     by_op = {nm: {c.name: c for c in cs} for nm, cs in domains.items()}
     mappings: dict[str, si.ScheduleMapping] = {}
     params: list[si.ScheduleParam] = []
     used: set[str] = set()
-    env_name: dict[int, str] = {}
-    env_map: dict[int, si.ScheduleMapping] = {}
-    env_sig: dict[int, LogicalTensorSig] = {}
-    is_ref: dict[int, bool] = {}
+    env = LiftEnv({}, {}, {}, {})
 
     def map_spec(
         tpl: ir.ShapeTemplate, tr: int, ts: ir.TensorSpec | None = None
@@ -196,43 +200,37 @@ def lift_module_schedule(
     def fresh(raw: str, fb: str, *, unused: bool = False) -> str:
         return fresh_ident(used, raw, fb, unused=unused)
 
-    used_vids = {v for c in calls for v in c.in_vids} | set(program.outputs)
+    used_vids: set[int] = set(program.outputs)
+    collect_item_vids(items, used_vids)
     for vid in (v for v in program.inputs if v not in wfields and v in used_vids):
         ts = program.tensors.get(vid)
-        tpl = (
-            ir.ShapeTemplate(ir.Space.HBM)
-            if ts is None
-            else ir.ShapeTemplate(
-                ts.space, ts.dtype, tuple(ts.axes.items()), nbytes_override=ts.nbytes or None
-            )
-        )
+        tpl = input_shape_template(ts)
         pm = map_spec(tpl, infer_rows(ts), ts)
         p_name = fresh(ts.name if ts is not None else f"in_{vid}", f"in_{vid}")
         ty = opts.input_type if opts.input_type is not None else param_rust_type(tpl, pm, ts)
         params.append(si.ScheduleParam(name=p_name, ty=ty))
-        env_name[vid], env_map[vid] = p_name, pm
-        env_sig[vid], is_ref[vid] = logical_tensor_sig(tpl, ts), ty.lstrip().startswith("&")
+        env.names[vid], env.maps[vid] = p_name, pm
+        env.sigs[vid], env.refs[vid] = logical_tensor_sig(tpl, ts), ty.lstrip().startswith("&")
 
-    stmts: list[si.ScheduleStmt] = []
-    for call in calls:
+    def emit_call(call: LiftedCall, cur: LiftEnv) -> list[si.ScheduleStmt]:
         op = call.primary
         if (cand := by_op.get(op.name, {}).get(chosen.get(op.name, ""))) is None:
             raise ir.SsaError(f"missing chosen candidate for op {op.name!r}")
         tr = max(1, cand.tile_rows)
         out_tpl = cand.out_cuts[0] if cand.out_cuts else ir.ShapeTemplate(ir.Space.DM)
         out_ts = program.tensors.get(call.out_vid)
-        out_m = map_spec(out_tpl, tr, out_ts)
-        out_sig = logical_tensor_sig(out_tpl, out_ts)
+        out_m, out_sig = map_spec(out_tpl, tr, out_ts), logical_tensor_sig(out_tpl, out_ts)
         ctx, quant = op_context_and_quant(op, cand)
         pdma = op.role == ir.OpRole.PCIE or ctx == "Pdma"
+        out_s: list[si.ScheduleStmt] = []
         args: list[str] = []
         for port, vid in enumerate(call.in_vids):
-            src_var = env_name.get(vid, f"v_{vid}")
-            ref_expr = src_var if is_ref.get(vid, False) else f"&{src_var}"
+            src_var = cur.names.get(vid, f"v_{vid}")
+            ref_expr = src_var if cur.refs.get(vid, False) else f"&{src_var}"
             in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
             conv = build_edge_convert(
-                env_map.get(vid),
-                env_sig.get(vid),
+                cur.maps.get(vid),
+                cur.sigs.get(vid),
                 in_tpl,
                 program.tensors.get(vid),
                 tr=tr,
@@ -243,9 +241,9 @@ def lift_module_schedule(
             )
             if conv is not None:
                 cvar = fresh(f"{call.path}_in{port}", "conv")
-                stmts.append(
+                out_s.append(
                     make_convert(
-                        cvar, env_map[vid].name, conv.dst_map.name, conv.transfer, ref_expr
+                        cvar, cur.maps[vid].name, conv.dst_map.name, conv.transfer, ref_expr
                     )
                 )
                 args.append(cvar)
@@ -253,7 +251,7 @@ def lift_module_schedule(
                 args.append(ref_expr)
         op_xfer: si.ScheduleTransfer = "Pdma" if pdma else ("Tdma" if ctx == "Tdma" else "Noop")
         bind = fresh(call.path, "op", unused=not (call.out_vids & used_vids))
-        stmts.append(
+        out_s.append(
             si.RunStmt(
                 bind=bind,
                 path=si.sanitize_path(call.path),
@@ -265,13 +263,14 @@ def lift_module_schedule(
             )
         )
         for v in call.out_vids:
-            env_name[v], env_map[v], env_sig[v], is_ref[v] = bind, out_m, out_sig, False
+            cur.names[v], cur.maps[v], cur.sigs[v], cur.refs[v] = bind, out_m, out_sig, False
+        return out_s
 
+    stmts = emit_lifted_items(items, env, emit_call, fresh, params)
     fn = si.sanitize_ident(opts.fn_name or program.name, "schedule")
-    pascal = "".join(part.capitalize() for part in fn.split("_") if part) or "Program"
-    has_state = any(c.stateful for c in calls)
-    outs = [env_name.get(v, "()") for v in program.outputs]
-    res = "" if not outs else (outs[0] if len(outs) == 1 else f"({', '.join(outs)})")
+    pascal = default_type_stem(fn)
+    has_state = any_stateful(items)
+    res = format_schedule_result(program, env.names)
     return si.prune_unused_mappings(
         si.ScheduleIr(
             fn_name=fn,

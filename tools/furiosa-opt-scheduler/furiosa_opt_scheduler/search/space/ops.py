@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Mapping
 from typing import NamedTuple
 
@@ -28,6 +27,7 @@ from .loop_mapping import add_loop_mapping_candidates
 from .loop_steps import select_weight_spec
 from .recurrent import gdn_candidates as gdn_candidates
 from .topology import detect_moe_topologies
+from .transfer_modes import other_candidates
 
 
 class DomainPack(NamedTuple):
@@ -130,30 +130,7 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
                 make_candidate(f"gather_{sp.lower()}", op, ic, oc, st, 1 if sp == Space.HBM else 2)
             )
         return tuple(out_g)
-    eng, us = (Engine.SYNC, m.sync_us) if op.role == OpRole.SYNC else (Engine.MAIN, m.tu_start_us)
-    io = build_io_cuts(op, ins, outs, Space.DM)
-    out = [
-        make_candidate(
-            f"{op.role.value}_dm",
-            op,
-            io.in_cuts,
-            io.out_cuts,
-            (Step(op.role.value, eng, us, (), ip),),
-            1,
-        )
-    ]
-    if op.op_type == "mb_join":
-        ioh = build_io_cuts(op, ins, outs, Space.HBM)
-        out.append(
-            make_candidate(
-                "mb_join_hbm", op, ioh.in_cuts, ioh.out_cuts, (Step("sync", eng, us, (), ip),), 1
-            )
-        )
-    if op.role == OpRole.OTHER:
-        psl = max(1, math.ceil(nb / m.slices_per_chip))
-        st = (Step(f"{op.role.value}_sub", Engine.SUB, laws.ve(m, psl, sub=True), (), ip),)
-        out.append(make_candidate(f"{op.role.value}_sub_dm", op, io.in_cuts, io.out_cuts, st, 1))
-    return tuple(out)
+    return tuple(other_candidates(op, ins, outs, ip, nb, m))
 
 
 def populate_raw(

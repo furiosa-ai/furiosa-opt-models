@@ -21,6 +21,7 @@ from ...machine import (
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, make_candidate
 from .fusion import build_io_cuts
+from .transfer_modes import indirect_gather_modes, strided_dma_modes
 
 
 def attr_int(op: Op, key: str, default: int = 0) -> int:
@@ -120,6 +121,7 @@ def dma_hw_modes(
         hi_s = sblaws.pe_slice_occupancy_hbm_us(m, max(1, tb), active_slices_per_pe=sl_pe)
         emit("dma_full_slice_occ", "dma_full_sl", hi_s.latency_us)
         emit("dma_sparse_slice_occ", "dma_part_sl", lo_s.latency_us)
+    out.extend(strided_dma_modes(op, ins, outs, ip, tb, m))
     return tuple(out) if out else None
 
 
@@ -166,6 +168,7 @@ def gather_hw_modes(
         backp = rdlaws.listed_gather_backpressure_us(m, base_cp, q_ahead)
         emit("gather_unblocked", "g_unblk", unblk.total_us)
         emit("gather_listed_backpressure", "g_backp", backp.total_us)
+    out.extend(indirect_gather_modes(op, ins, outs, ip, gb, m))
     return tuple(out) if out else None
 
 

@@ -46,10 +46,21 @@ def detect_compiler_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefe
                     max(((mc.end - mc.begin) / 1000.0 for mc in long_mains), default=0.0),
                     main_ns / 1000.0,
                 )
-                stall = max(cmd_us, dep_u, defect_floor_us(DefectKind.SPM_REUSE_WAIT, machine))
-                sev = "severe>=5us" if stall * 1000.0 >= SPM_REUSE_SEVERE_NS else ">=3us"
+                raw_stall = max(cmd_us, dep_u, defect_floor_us(DefectKind.SPM_REUSE_WAIT, machine))
+                waiters = [u for u in graph.commands if cmd.path in u.deps]
+                blocks_non_main = (
+                    eng in (Engine.DMA, Engine.SUB)
+                    or "blocks_non_main" in hay
+                    or any(command_engine(u) in (Engine.DMA, Engine.SUB) for u in waiters)
+                )
+                main_sat = (not blocks_non_main) and ("main_saturated" in hay or bool(waiters))
+                stall = raw_stall * 0.25 if main_sat else raw_stall
+                sev = "severe>=5us" if raw_stall * 1000.0 >= SPM_REUSE_SEVERE_NS else ">=3us"
+                tag = "main_saturated" if main_sat else "non_main_blocked"
                 defects.append(
-                    RlirDefect(DefectKind.SPM_REUSE_WAIT, cmd.path, stall, f"{cmd.name} ({sev})")
+                    RlirDefect(
+                        DefectKind.SPM_REUSE_WAIT, cmd.path, stall, f"{cmd.name} ({sev}, {tag})"
+                    )
                 )
         req_b = parse_tag(hay, "spm_req_bytes") or parse_tag(hay, "req_bytes")
         gap_b = parse_tag(hay, "spm_largest_gap") or parse_tag(hay, "largest_gap")
@@ -72,6 +83,71 @@ def detect_compiler_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefe
                     DefectKind.SPM_FRAGMENTATION,
                     cmd.path,
                     max(cmd_us, defect_floor_us(DefectKind.SPM_FRAGMENTATION, machine)),
+                    why,
+                )
+            )
+        is_ret_sync = ("synctensordmadata" in hay or "multichipsync" in hay) and (
+            "is_returning=1" in hay or "is_returning: true" in hay or "returning" in hay
+        )
+        if is_ret_sync:
+            has_ic = (
+                any(
+                    (dp := by_path.get(d)) is not None and command_engine(dp) == Engine.COLLECTIVE
+                    for d in cmd.deps
+                )
+                or "interchiptransfer" in hay
+            )
+            ready_mains = [
+                u
+                for u in graph.commands
+                if command_engine(u) == Engine.MAIN
+                and u.begin >= cmd.end
+                and cmd.path not in u.deps
+                and not any(
+                    (dp := by_path.get(d)) is not None and command_engine(dp) == Engine.COLLECTIVE
+                    for d in u.deps
+                )
+            ]
+            if has_ic and (ready_mains or "blocks_ready_main" in hay):
+                blk_u = sum(price_rlir_command_us(machine, u) for u in ready_mains)
+                stall = max(cmd_us, blk_u, defect_floor_us(DefectKind.RETURNING_MC_SYNC, machine))
+                defects.append(
+                    RlirDefect(
+                        DefectKind.RETURNING_MC_SYNC,
+                        cmd.path,
+                        stall,
+                        cmd.name or "independent Main scheduled after returning multi-chip sync",
+                    )
+                )
+        hbm_rk = parse_tag(hay, "hbm_rank") or parse_tag(hay, "extent_rank")
+        if ("coreimpcmd" in hay or "extent(" in hay or "extent_rank" in hay) and (
+            (hbm_rk is not None and hbm_rk > 1) or "multidim_hbm_extent" in hay
+        ):
+            defects.append(
+                RlirDefect(
+                    DefectKind.EXTENT_RANK_HBM,
+                    cmd.path,
+                    max(cmd_us, defect_floor_us(DefectKind.EXTENT_RANK_HBM, machine)),
+                    f"hbm_rank={hbm_rk or 2} requires 1-D flatten before extent()",
+                )
+            )
+        sw_s0 = parse_tag(hay, "switch_slice0")
+        red_in = parse_tag(hay, "reduce_innermost")
+        bad_reduce = "vector_inter_slice_reduce" in hay and (red_in == 0 or "non_innermost" in hay)
+        bad_sw = (
+            ("switchconfig" in hay or "intertranspose" in hay) and sw_s0 is not None and sw_s0 != 1
+        )
+        if bad_reduce or bad_sw:
+            why = (
+                "vector_inter_slice_reduce requires innermost reduced slice axes"
+                if bad_reduce
+                else f"SwitchConfig requires slice0=1, got {sw_s0}"
+            )
+            defects.append(
+                RlirDefect(
+                    DefectKind.SLICE_MAPPING_ILLEGAL,
+                    cmd.path,
+                    max(cmd_us, defect_floor_us(DefectKind.SLICE_MAPPING_ILLEGAL, machine)),
                     why,
                 )
             )

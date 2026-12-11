@@ -20,6 +20,7 @@ from .cuts import CutCandidate
 from .loop_steps import align_resident_candidate, select_weight_spec
 from .pareto import pareto_filter_candidates
 from .topology import TopoMode
+from .transfer_modes import emit_scale_restore
 
 
 class PrecisionMode(NamedTuple):
@@ -84,15 +85,16 @@ def build_contractions(
     opts: ContractionOptions = DEFAULT_OPTS,
     target_names: frozenset[str] | None = None,
 ) -> tuple[CutCandidate, ...]:
-    attrs: dict[str, object] = {}
-    if mixed:
-        attrs["allow_mixed_precision"] = True
-    if rprec:
-        attrs["precisions"] = rprec
-    if allow_wp:
-        attrs["allow_weight_packing"] = True
-    if wp_mode:
-        attrs["weight_packing"] = wp_mode
+    attrs: dict[str, object] = {
+        k: v
+        for k, v in (
+            ("allow_mixed_precision", mixed),
+            ("precisions", rprec),
+            ("allow_weight_packing", allow_wp),
+            ("weight_packing", wp_mode),
+        )
+        if v
+    }
     dum = pr.Op(
         "__tmpl__",
         "mm",
@@ -136,10 +138,15 @@ def build_contractions(
             max(1, math.ceil(pm.shape.n / eff_c)) if tc is None and tm.tag == "tp_n" else pm.shape.n
         )
         gc = pm.shape.groups
-        use_k = eff_c == 1 and not pm.tag
+        is_sr = kc == 1 and nc == 1 and gc > 1
+        use_k = (eff_c == 1 or is_sr) and not pm.tag
         wb0 = wk[2] if wk and wk[2] > 0 and use_k else max(1, math.ceil(gc * kc * nc * web))
         ab = ak[1] if ak and ak[1] > 0 and use_k else max(1, math.ceil(gc * mc * kc * aeb))
-        ob = ok[1] if ok and ok[1] > 0 and eff_c == 1 else max(1, math.ceil(gc * mc * nc * oeb))
+        ob = (
+            ok[1]
+            if ok and ok[1] > 0 and (eff_c == 1 or is_sr)
+            else max(1, math.ceil(gc * mc * nc * oeb))
+        )
         qu = (
             laws.ve(m, max(1, math.ceil((gc * mc * kc) / m.slices_per_chip))) * 0.5
             if pm.inline_quant
@@ -167,6 +174,9 @@ def build_contractions(
             pm.tag,
             rskew,
         )
+        if kc == 1 and nc == 1 and gc > 1:
+            emit_scale_restore(w, seen, cands, sp_meta)
+            continue
         for cl in cl_opts:
             if {"M": mc, "K": kc, "N": nc, "G": gc}[cl.axis] < cl.factor:
                 continue
@@ -217,7 +227,7 @@ def contraction_candidates(
     eff_specs: Sequence[pr.TensorSpec | None] = in_specs or (
         (a_ts, eff_w) if eff_w is not None else ((a_ts,) if a_ts is not None else ())
     )
-    rp = op.attrs.get("precisions")
+    rp, raw_sk = op.attrs.get("precisions"), op.attrs.get("routing_skew", 1.0)
     ak = (a_ts.dtype, a_ts.nbytes) if a_ts else None
     wk = (eff_w.dtype, eff_w.space, eff_w.weight_bytes) if eff_w else None
     ok = (o_ts.dtype, o_ts.nbytes, o_ts.restore_elems) if o_ts else None
@@ -226,30 +236,14 @@ def contraction_candidates(
         bool(op.outputs and op.outputs[0] in tagged_vids),
     )
     rprec = tuple(str(x) for x in rp) if isinstance(rp, (list, tuple)) else None
-    mixed = bool(op.attrs.get("allow_mixed_precision", False))
-    raw_sk = op.attrs.get("routing_skew", 1.0)
-    rskew = max(1.0, float(raw_sk)) if isinstance(raw_sk, (int, float)) else 1.0
-    allow_wp = bool(op.attrs.get("allow_weight_packing", False))
-    wp_mode = str(op.attrs.get("weight_packing", "")).lower()
-    opts = parse_contraction_opts(op)
-    n_io = (len(op.inputs), len(op.outputs))
-    args = (
-        shape,
-        machine,
-        ak,
-        wk,
-        ok,
-        n_io,
-        chips,
-        has_explicit_collectives,
-        topo_modes,
-        tio,
-        mixed,
-        rprec,
-        rskew,
-        allow_wp,
-        wp_mode,
-        opts,
+    mixed, allow_wp = (
+        bool(op.attrs.get("allow_mixed_precision", False)),
+        bool(op.attrs.get("allow_weight_packing", False)),
     )
-    base = cached_contractions(*args, target_names=target_names)
+    rskew = max(1.0, float(raw_sk)) if isinstance(raw_sk, (int, float)) else 1.0
+    wp_mode, opts = str(op.attrs.get("weight_packing", "")).lower(), parse_contraction_opts(op)
+    n_io = (len(op.inputs), len(op.outputs))
+    h = (shape, machine, ak, wk, ok, n_io, chips, has_explicit_collectives)
+    t = (topo_modes, tio, mixed, rprec, rskew, allow_wp, wp_mode, opts)
+    base = cached_contractions(*h, *t, target_names=target_names)
     return tuple(align_resident_candidate(c, op.name, eff_specs) for c in base)

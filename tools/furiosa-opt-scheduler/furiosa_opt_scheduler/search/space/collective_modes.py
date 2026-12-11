@@ -22,6 +22,31 @@ class PairAlt(NamedTuple):
     wire_bytes: int = 0
 
 
+class ClusterImbalance(NamedTuple):
+    static_gap_us: float
+    balanced_gap_us: float
+
+
+def cluster_imbalance_us(
+    m: Machine, group_loads: Sequence[float], base_work_us: float
+) -> ClusterImbalance:
+    """Price skewed multi-cluster CoreSync dead gap for static split vs snake-paired packing."""
+    vals = [max(0.0, float(v)) for v in group_loads if float(v) > 0.0]
+    if len(vals) < 2 or base_work_us <= 0.0:
+        return ClusterImbalance(0.0, 0.0)
+    tot = sum(vals)
+    cl = max(2, m.clusters)
+    half = math.ceil(len(vals) / cl)
+    st_buckets = [sum(vals[i * half : (i + 1) * half]) for i in range(cl)]
+    st_gap = ((max(st_buckets) - min(st_buckets)) / tot) * base_work_us + m.core_sync_us
+    bal_buckets = [0.0] * cl
+    for v in sorted(vals, reverse=True):
+        idx = min(range(cl), key=lambda k: bal_buckets[k])
+        bal_buckets[idx] += v
+    bal_gap = ((max(bal_buckets) - min(bal_buckets)) / tot) * base_work_us + m.core_sync_us
+    return ClusterImbalance(st_gap, bal_gap)
+
+
 def pcie_floor_us(m: Machine, peer_bytes: int, *, peers: int = 3) -> float:
     """Price unidirectional multi-chip PCIe collective floor (~34 GB/s across peer copies)."""
     if peer_bytes <= 0 or peers <= 0:
@@ -46,7 +71,8 @@ def four_chip_alts(
     ci = int(raw_ci) if isinstance(raw_ci, (int, float)) else 0
     co = int(raw_co) if isinstance(raw_co, (int, float)) else 0
     can_commute = 0 < ci < co
-    if not use_floor and not can_commute:
+    wants_ov = bool(op.attrs.get("allow_mc_overlap", False)) or "tdma_ops_in_closure" in op.attrs
+    if not use_floor and not can_commute and not wants_ov:
         return ()
     sp = "hbm" if hbm else "dm"
     bounce = m.pdma_hbm_bounce_us if hbm else 0.0
@@ -70,6 +96,16 @@ def four_chip_alts(
         if use_floor:
             cp4 = packed_4bit_us(cpay)
             out.append(PairAlt(f"pcie_{tag}_commute_fp4_{sp}", cp4.us, cp4.wire_bytes))
+    if wants_ov:
+        raw_ov = op.attrs.get("overlap_main_us", 0.0)
+        ov_u = max(0.0, float(raw_ov)) if isinstance(raw_ov, (int, float)) else 0.0
+        raw_td = op.attrs.get("tdma_ops_in_closure", 0)
+        td_in = max(0, int(raw_td)) if isinstance(raw_td, (int, float)) else 0
+        base_f = pcie_floor_us(m, pay) + bounce
+        pre_u = max(base_f, ov_u) if td_in == 0 else (base_f + ov_u + m.multi_chip_once_us)
+        post_u = base_f + ov_u + m.multi_chip_once_us
+        out.append(PairAlt(f"pcie_{tag}_pre_acquire_{sp}", pre_u, 3 * pay))
+        out.append(PairAlt(f"pcie_{tag}_post_acquire_{sp}", post_u, 3 * pay))
     return out
 
 

@@ -34,6 +34,9 @@ class DefectKind(StrEnum):
     LOOP_PHI_COPY = "loop_phi_copy"
     VECTOR_FP_DIV = "vector_fp_div"
     SPM_FRAGMENTATION = "spm_fragmentation"
+    RETURNING_MC_SYNC = "returning_mc_sync"
+    EXTENT_RANK_HBM = "extent_rank_hbm"
+    SLICE_MAPPING_ILLEGAL = "slice_mapping_illegal"
 
 
 class RlirDefect(NamedTuple):
@@ -75,6 +78,12 @@ def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
             return VECTOR_FP_DIV_MIN_US
         case DefectKind.SPM_FRAGMENTATION:
             return machine.core_sync_us
+        case DefectKind.RETURNING_MC_SYNC:
+            return machine.multi_chip_once_us
+        case DefectKind.EXTENT_RANK_HBM:
+            return machine.core_imp_cmd_us
+        case DefectKind.SLICE_MAPPING_ILLEGAL:
+            return machine.sync_us
         case unreachable:
             assert_never(unreachable)
 

@@ -9,6 +9,7 @@ from ...ir.program import FrozenMapping, Program, SsaError
 from ...machine.spec import Machine
 from ..proof.replay import replay_program_primal
 from ..space.cuts import CutCandidate
+from ..space.ops import populate_raw
 from .multicell_branch import (
     BranchEvidence as BranchEvidence,
     HardwareConstraint as HardwareConstraint,
@@ -48,9 +49,11 @@ def solve_single_regime(
     op_names: list[str],
     max_plans: int,
     max_expansions: int,
+    raw_per_cell: Sequence[Mapping[str, Sequence[CutCandidate]]] | None = None,
 ) -> MulticellResult:
     lookup: list[dict[str, dict[str, CutCandidate]]] = []
-    for dom in domains_per_cell:
+    eff_doms: list[dict[str, Sequence[CutCandidate]]] = [dict(d) for d in domains_per_cell]
+    for dom in eff_doms:
         cm: dict[str, dict[str, CutCandidate]] = {}
         for op in op_names:
             bp: dict[str, CutCandidate] = {}
@@ -64,6 +67,24 @@ def solve_single_regime(
     for op in op_names:
         common = set.intersection(*(set(cm[op]) for cm in lookup))
         if not common:
+            raw_sets = (
+                [r[op] for r in raw_per_cell]
+                if raw_per_cell is not None
+                else [
+                    populate_raw(p, machine, chips=machine.chips, only_ops=frozenset({op}))[op]
+                    for p in cells
+                ]
+            )
+            raw_maps = [{(c.policy_key or c.name): c for c in rs} for rs in raw_sets]
+            if r_common := set.intersection(*(set(rm) for rm in raw_maps)):
+                for i, rm in enumerate(raw_maps):
+                    extra = [rm[pk] for pk in sorted(r_common) if pk not in lookup[i][op]]
+                    for c in extra:
+                        lookup[i][op][c.policy_key or c.name] = c
+                    if extra:
+                        eff_doms[i][op] = (*eff_doms[i][op], *extra)
+                common = r_common
+        if not common:
             raise SsaError(f"no shared policy_key across all cells for op {op!r}")
         shared[op] = sorted(common)
     lbs = {}
@@ -75,7 +96,7 @@ def solve_single_regime(
 
     def eval_pol(pa: Mapping[str, str]) -> PolicyEval | None:
         w_sum, ubs, ch_all = 0.0, {}, {}
-        for p, dom, cm, w in zip(cells, domains_per_cell, lookup, w_vec, strict=True):
+        for p, dom, cm, w in zip(cells, eff_doms, lookup, w_vec, strict=True):
             cc = {o: cm[o][pa[o]].name for o in op_names}
             res = replay_program_primal(p, cc, dom, machine)
             if res.timeline is None or res.errors:
@@ -124,6 +145,7 @@ def prove_multicell_optimal(
     max_expansions: int = 1500,
     max_regimes: int = 1,
     branch_drain_us: float | None = None,
+    raw_domains_per_cell: Sequence[Mapping[str, Sequence[CutCandidate]]] | None = None,
 ) -> MulticellResult:
     if not cells or len(cells) != len(domains_per_cell) or max_regimes < 1:
         raise SsaError(
@@ -155,7 +177,8 @@ def prove_multicell_optimal(
             [domains_per_cell[i] for i in ix],
             tuple(w_vec[i] for i in ix),
         )
-        return solve_single_regime(cs, ds, machine, ws, op_names, max_plans, max_expansions)
+        rs = [raw_domains_per_cell[i] for i in ix] if raw_domains_per_cell is not None else None
+        return solve_single_regime(cs, ds, machine, ws, op_names, max_plans, max_expansions, rs)
 
     all_ix = list(range(len(cells)))
     if max_regimes == 1 or len(cells) < 2:

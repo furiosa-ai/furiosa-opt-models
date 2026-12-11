@@ -1213,3 +1213,496 @@ def test_verify_rlir_detects_multichip_sync_phi_copy_fp_div_spm_frag_and_3us_gat
     assert DefectKind.SPM_REUSE_WAIT not in clean_kinds
     assert DefectKind.VECTOR_FP_DIV not in clean_kinds
     assert DefectKind.SPM_FRAGMENTATION not in clean_kinds
+
+
+def test_hbm_reshape_other_hbm_and_scale_restore_slice_parallel() -> None:
+    """HBM >16MiB LowLevelReshape uses 0-SRAM other_hbm and K=1,N=1 Tu restore scales by 512."""
+    m4 = Machine(chips=4)
+    w_in = 612_368_384
+    w_out = 153_092_096
+    ts = {
+        0: TensorSpec(0, "w_hbm", Space.HBM, "int8", FrozenMapping({"W": w_in}), w_in),
+        1: TensorSpec(1, "w_slice", Space.HBM, "int8", FrozenMapping({"W": w_out}), w_out),
+    }
+    op_r = Op("reshape0", "lowlevelreshape", OpRole.OTHER, (0,), (1,))
+    prog_r = Program("hbm_reshape_big", (0,), (1,), (op_r,), FrozenMapping(ts), chips_hint=4)
+    sol_r = fos.solve(prog_r, SearchSpec(machine=m4, chips=4))
+    assert sol_r.verdict.verified
+    assert sol_r.chosen["reshape0"] == "other_hbm"
+    assert sol_r.upper_bound_us == 0.0
+
+    sh = ContractionShape(16, 1, 1, groups=8192, fp8=True, sharded=True)
+    ts_sr = {
+        0: TensorSpec(0, "packed", Space.DM, "fp4", FrozenMapping({"E": 67_108_864}), 33_554_432),
+        1: TensorSpec(
+            1,
+            "scales",
+            Space.TRF,
+            "e4m3",
+            FrozenMapping({"S": 4_194_304}),
+            4_194_304,
+            weight_bytes=4_194_304,
+        ),
+        2: TensorSpec(
+            2,
+            "restored",
+            Space.DM,
+            "e4m3",
+            FrozenMapping({"E": 67_108_864}),
+            67_108_864,
+            contraction=sh,
+        ),
+    }
+    op_sr = Op("restore_gu", "tu", OpRole.PROJ, (0, 1), (2,), shape=sh)
+    prog_sr = Program("nvfp4_restore", (0, 1), (2,), (op_sr,), FrozenMapping(ts_sr), chips_hint=4)
+    sol_sr = fos.solve(prog_sr, SearchSpec(machine=m4, chips=4))
+    assert sol_sr.verdict.verified
+    assert sol_sr.chosen["restore_gu"].startswith("scale_restore_")
+    assert 5.0 < sol_sr.upper_bound_us < 30.0
+
+
+def test_failfast_parallel_cancel_and_cross_boundary_seam_polish() -> None:
+    """run_failfast exits <1s on first error and hierarchical seam polish aligns Fold boundaries."""
+    import threading
+    import time
+
+    from furiosa_opt_scheduler.ir.program import Fold, ShapeTemplate, SsaError
+    from furiosa_opt_scheduler.search.solver.seam import run_failfast
+    from furiosa_opt_scheduler.search.solver.solve import solve_hierarchical_exact
+    from furiosa_opt_scheduler.search.space.cuts import CutCandidate, Step
+
+    t0 = time.perf_counter()
+
+    def worker(idx: int, cancel: threading.Event) -> int:
+        if idx == 0:
+            raise SsaError("early region failure")
+        cancel.wait(timeout=5.0)
+        return idx
+
+    with pytest.raises(SsaError, match="early region failure"):
+        run_failfast(worker, [0, 1, 2, 3], max_workers=4)
+    assert time.perf_counter() - t0 < 0.5
+
+    m = Machine(chips=1)
+    ts = {
+        i: TensorSpec(i, f"t{i}", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 65536)
+        for i in range(6)
+    }
+    t_dm = ShapeTemplate(
+        Space.DM, "bf16", (("Rows", 64), ("N", 64)), (), 512, 256, nbytes_override=65536
+    )
+    t_hbm = ShapeTemplate(
+        Space.HBM, "bf16", (("Rows", 64), ("N", 64)), (), 512, 256, nbytes_override=65536
+    )
+    pro = Op("pro", "ve", OpRole.VE, (0,), (1,))
+    body = Op("body", "ve", OpRole.VE, (2,), (3,))
+    epi = Op("epi", "ve", OpRole.VE, (4,), (5,))
+    fold = Fold("layers", "L", 2, (1,), (2,), (3,), (4,), (body,), max_back_edge_pages=4)
+    prog = Program("seam_1n1", (0,), (5,), (pro, fold, epi), FrozenMapping(ts))
+
+    doms = {
+        "pro": (
+            CutCandidate(
+                "pro_hbm",
+                "pro",
+                (t_dm,),
+                (t_hbm,),
+                (Step("m", Engine.MAIN, 2.0, (), (0,)),),
+                (0,),
+                1,
+                0.0,
+                1.0,
+            ),
+            CutCandidate(
+                "pro_dm",
+                "pro",
+                (t_dm,),
+                (t_dm,),
+                (Step("m", Engine.MAIN, 2.5, (), (0,)),),
+                (0,),
+                1,
+                0.0,
+                1.0,
+            ),
+        ),
+        "body": (
+            CutCandidate(
+                "body_dm",
+                "body",
+                (t_dm,),
+                (t_dm,),
+                (Step("m", Engine.MAIN, 3.0, (), (0,)),),
+                (0,),
+                1,
+                0.0,
+                1.0,
+            ),
+        ),
+        "epi": (
+            CutCandidate(
+                "epi_dm",
+                "epi",
+                (t_dm,),
+                (t_dm,),
+                (Step("m", Engine.MAIN, 2.0, (), (0,)),),
+                (0,),
+                1,
+                0.0,
+                1.0,
+            ),
+        ),
+    }
+    cert = solve_hierarchical_exact(prog, doms, m)
+    ver = verify_certificate(prog, cert, doms, m)
+    assert ver.verified
+    assert cert.chosen["pro"] == "pro_dm"
+    assert cert.upper_bound_us == pytest.approx(2.5 + 3.0 * 2 + 2.0, rel=1e-4)
+
+
+def test_module_lift_extracts_model_leaves_and_preserves_for_stmt() -> None:
+    """extract_weight_fields lifts .norm/.q_a/.down/.inject and module lift preserves ForStmt."""
+    from furiosa_opt_scheduler.ir.program import Fold
+    from furiosa_opt_scheduler.search.codegen.module_groups import extract_weight_fields
+    from furiosa_opt_scheduler.search.codegen.module_lift import lift_module_schedule
+    from furiosa_opt_scheduler.search.codegen.schedule_ir import ForStmt, RunStmt
+
+    ts = {
+        0: TensorSpec(0, "model.read.norm", Space.HBM, "bf16", FrozenMapping({"N": 64}), 128),
+        1: TensorSpec(1, "model.proj.q_a", Space.HBM, "bf16", FrozenMapping({"N": 64}), 128),
+        2: TensorSpec(2, "model.mlp.down", Space.HBM, "bf16", FrozenMapping({"N": 64}), 128),
+        3: TensorSpec(3, "model.write.inject", Space.HBM, "bf16", FrozenMapping({"N": 64}), 128),
+        4: TensorSpec(4, "state.buf", Space.HBM, "bf16", FrozenMapping({"N": 64}), 128),
+        5: TensorSpec(5, "x", Space.DM, "bf16", FrozenMapping({"Rows": 16, "N": 64}), 2048),
+        6: TensorSpec(6, "h0", Space.DM, "bf16", FrozenMapping({"Rows": 16, "N": 64}), 2048),
+        7: TensorSpec(7, "c_in", Space.DM, "bf16", FrozenMapping({"Rows": 16, "N": 64}), 2048),
+        8: TensorSpec(8, "h1", Space.DM, "bf16", FrozenMapping({"Rows": 16, "N": 64}), 2048),
+        9: TensorSpec(9, "c_out", Space.DM, "bf16", FrozenMapping({"Rows": 16, "N": 64}), 2048),
+        10: TensorSpec(10, "f_out", Space.DM, "bf16", FrozenMapping({"Rows": 16, "N": 64}), 2048),
+        11: TensorSpec(11, "y", Space.DM, "bf16", FrozenMapping({"Rows": 16, "N": 64}), 2048),
+    }
+    p_op = Op(
+        "n0",
+        "tu",
+        OpRole.NORM,
+        (5, 0),
+        (6,),
+        attrs=FrozenMapping({"source": "ops/normalization/rms.rs:1"}),
+    )
+    b1 = Op(
+        "b1", "tu", OpRole.VE, (7, 1), (8,), attrs=FrozenMapping({"source": "ops/linear/mod.rs:1"})
+    )
+    b2 = Op(
+        "b2", "tu", OpRole.VE, (8, 2), (9,), attrs=FrozenMapping({"source": "ops/linear/mod.rs:2"})
+    )
+    e_op = Op(
+        "e0",
+        "tu",
+        OpRole.ADD,
+        (10, 3),
+        (11,),
+        attrs=FrozenMapping({"source": "ops/pointwise/add.rs:1"}),
+    )
+    fold = Fold("mid_layers", "L", 2, (6,), (7,), (9,), (10,), (b1, b2))
+    prog = Program("lift_1n1", (0, 1, 2, 3, 4, 5), (11,), (p_op, fold, e_op), FrozenMapping(ts))
+
+    wfs = extract_weight_fields(prog)
+    assert wfs == {0: "read.norm", 1: "proj.q_a", 2: "mlp.down", 3: "write.inject"}
+    m = Machine(chips=1)
+    pack = populate_all(prog, m, chips=1)
+    sol = fos.solve(prog, SearchSpec(machine=m, chips=1))
+    assert sol.verdict.verified
+    ir_s = lift_module_schedule(prog, sol.chosen, pack.pruned, chips=1)
+    assert ir_s is not None
+    fors = [s for s in ir_s.stmts if isinstance(s, ForStmt)]
+    assert len(fors) == 1 and fors[0].bound == "2"
+    body_paths = [s.path for s in fors[0].body if isinstance(s, RunStmt)]
+    assert "proj.q_a" in body_paths and "mlp.down" in body_paths
+
+
+def test_active_engine_indirect_gather_strided_dma_multicast_sram_skew_and_multicell() -> None:
+    """Active engine enforces gather/strided cliffs, SRAM write amp, MC fence, skew, multicell."""
+    m = Machine(chips=1)
+    m4 = Machine(chips=4)
+
+    gb = 4_194_304
+    ts_g = {
+        0: TensorSpec(0, "tbl", Space.HBM, "bf16", FrozenMapping({"T": 67_108_864}), 134_217_728),
+        1: TensorSpec(1, "idx", Space.HBM, "i32", FrozenMapping({"I": 16_384}), 65_536),
+        2: TensorSpec(2, "out", Space.DM, "bf16", FrozenMapping({"V": gb // 2}), gb),
+    }
+    op_g = Op(
+        "g_ind",
+        "dmagather",
+        OpRole.GATHER,
+        (0, 1),
+        (2,),
+        attrs=FrozenMapping(
+            {"indirect_burst_bytes": 256, "rows_per_wave": 64, "by_byte_offsets": True}
+        ),
+    )
+    prog_g = Program("ind_gather_256b", (0, 1), (2,), (op_g,), FrozenMapping(ts_g))
+    pack_g = populate_all(prog_g, m)
+    c_ind = next(c for c in pack_g.raw["g_ind"] if c.name == "gather_indirect_256b")
+    c_sh = next(c for c in pack_g.raw["g_ind"] if c.name == "gather_row_shared")
+    assert c_ind.cp_us() > 13.0 and c_sh.cp_us() < c_ind.cp_us() * 0.25
+    assert fos.solve(prog_g, SearchSpec(machine=m)).chosen["g_ind"] == "gather_row_shared"
+
+    tb = 1_048_576
+    ts_s = {
+        0: TensorSpec(0, "x_hbm", Space.HBM, "fp8", FrozenMapping({"B": tb}), tb),
+        1: TensorSpec(1, "x_dm", Space.DM, "fp8", FrozenMapping({"B": tb}), tb),
+    }
+    op_s = Op(
+        "x_load",
+        "dma",
+        OpRole.GATHER,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"strided_burst_bytes": 64, "multicast_factor": 4}),
+    )
+    prog_s = Program("strided_64b_cliff", (0,), (1,), (op_s,), FrozenMapping(ts_s))
+    pack_s = populate_all(prog_s, m)
+    c_64 = next(c for c in pack_s.raw["x_load"] if c.name == "dma_strided_64b")
+    c_256 = next(c for c in pack_s.raw["x_load"] if c.name == "dma_wide256_transpose")
+    assert c_64.cp_us() > c_256.cp_us()
+    assert fos.solve(prog_s, SearchSpec(machine=m)).chosen["x_load"] == "dma_wide256_transpose"
+
+    tl_amp = simulate_timeline(
+        (
+            TimelineStep(
+                "mcast_kv", Engine.DMA, 2.0, (), 0, 1_048_576, 2, sram_write_bytes=64 * 1_048_576
+            ),
+        ),
+        m,
+    )
+    assert tl_amp.makespan_us > 50.0
+    tl_pre = simulate_timeline(
+        (
+            TimelineStep(
+                "bcast4",
+                Engine.COLLECTIVE,
+                180.0,
+                (),
+                3 * 1_048_576,
+                pcie_floor=PcieFloorMode.UNIDIR_4CHIP,
+            ),
+            TimelineStep("indep_main", Engine.MAIN, 150.0, ()),
+            TimelineStep("mc_acq", Engine.SYNC, 5.0, (0,), barrier=BarrierKind.MULTICHIP_ACQUIRE),
+        ),
+        m4,
+    )
+    tl_post = simulate_timeline(
+        (
+            TimelineStep(
+                "bcast4",
+                Engine.COLLECTIVE,
+                180.0,
+                (),
+                3 * 1_048_576,
+                pcie_floor=PcieFloorMode.UNIDIR_4CHIP,
+            ),
+            TimelineStep("mc_acq", Engine.SYNC, 5.0, (0,), barrier=BarrierKind.MULTICHIP_ACQUIRE),
+            TimelineStep("indep_main", Engine.MAIN, 150.0, ()),
+        ),
+        m4,
+    )
+    assert tl_pre.makespan_us < tl_post.makespan_us - 100.0
+
+    skew_p = proj_prog(
+        "moe_skew",
+        128,
+        2048,
+        512,
+        groups=16,
+        fp8=True,
+        attrs={"active_experts": 8, "active_groups": 12, "cluster_group_rows": [384, 155, 60, 13]},
+    )
+    unif_p = proj_prog(
+        "moe_unif",
+        128,
+        2048,
+        512,
+        groups=16,
+        fp8=True,
+        attrs={"active_experts": 8, "active_groups": 8},
+    )
+    from furiosa_opt_scheduler.search.space.collective_modes import cluster_imbalance_us
+
+    imb = cluster_imbalance_us(m4, (384.0, 155.0, 60.0, 13.0), 171.0)
+    assert imb.balanced_gap_us < imb.static_gap_us and imb.static_gap_us > 100.0
+    sk_pack, un_pack = populate_all(skew_p, m4, chips=4), populate_all(unif_p, m4, chips=4)
+    c_bal = [c for c in sk_pack.raw["proj"] if c.name.startswith("cluster_balanced_moe_")]
+    c_sta = [c for c in sk_pack.raw["proj"] if c.name.startswith("cluster_static_moe_")]
+    assert c_bal and not c_sta
+    sg_sk = min(
+        (c for c in sk_pack.raw["proj"] if c.name.startswith("supergroup_")),
+        key=lambda c: c.engine_us(Engine.DMA),
+    )
+    sg_un = min(
+        (c for c in un_pack.raw["proj"] if c.name.startswith("supergroup_")),
+        key=lambda c: c.engine_us(Engine.DMA),
+    )
+    assert sg_sk.engine_us(Engine.DMA) > sg_un.engine_us(Engine.DMA)
+
+    from furiosa_opt_scheduler.search.solver.multicell import prove_multicell_optimal
+
+    c1 = attend_prog("cell_b16", 16, 1024, 4096, 1024)
+    c2 = attend_prog("cell_4p", 1024, 8192, 4096, 1024)
+    p1, p2 = populate_all(c1, m), populate_all(c2, m)
+    k1 = next(iter(p1.pruned["attn"]))
+    disjoint_d1 = {"attn": (k1,)}
+    disjoint_d2 = {
+        "attn": tuple(
+            c for c in p2.pruned["attn"] if (c.policy_key or c.name) != (k1.policy_key or k1.name)
+        )
+    }
+    mc_res = prove_multicell_optimal(
+        (c1, c2), (disjoint_d1, disjoint_d2), m, raw_domains_per_cell=(p1.raw, p2.raw)
+    )
+    assert mc_res.verified
+
+
+def test_verify_rlir_detects_returning_mc_sync_spm_weighting_extent_rank_and_slice_mapping() -> (
+    None
+):
+    """TCB verify_rlir flags returning sync, SPM weighting, HBM extent rank, and slice maps."""
+    m = Machine(chips=4)
+    prog = proj_prog("rlir_sync_ref", 64, 1024, 1024, fp8=True)
+    sol = fos.solve(prog, SearchSpec(machine=m, chips=4))
+
+    bad = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(0, "root/ic0", "AllToAll", "Collective", "a2a", 0, 180_000),
+            make_cmd(
+                1,
+                "root/rs0",
+                "Sync",
+                "Sync",
+                "ret_sync",
+                180_000,
+                185_000,
+                deps=["root/ic0"],
+                detail="MultiChipSync is_returning=1 InterChipTransfer",
+            ),
+            make_cmd(2, "root/m_ind", "TuExec", "Main", "ready_mlp", 185_000, 320_000),
+            make_cmd(3, "root/m_long", "TuExec", "Main", "long_tu", 320_000, 330_000),
+            make_cmd(
+                4,
+                "root/w_dma",
+                "Wait",
+                "Sync",
+                "reuse_blocks_dma",
+                330_000,
+                330_200,
+                deps=["root/m_long"],
+                detail="reason=reuse storage.space=spm target=MainContext",
+            ),
+            make_cmd(
+                5, "root/d_after", "Dma", "DMA", "dma_waiter", 330_200, 340_000, deps=["root/w_dma"]
+            ),
+            make_cmd(
+                6,
+                "root/w_sat",
+                "Wait",
+                "Sync",
+                "reuse_main_sat",
+                330_000,
+                330_200,
+                deps=["root/m_long"],
+                detail="reason=reuse storage.space=spm target=MainContext main_saturated",
+            ),
+            make_cmd(
+                7,
+                "root/m_after",
+                "TuExec",
+                "Main",
+                "main_waiter",
+                330_200,
+                340_000,
+                deps=["root/w_sat"],
+            ),
+            make_cmd(
+                8,
+                "root/ext0",
+                "CoreImpCmd",
+                "DMA",
+                "bad_extent",
+                340_000,
+                341_000,
+                detail="extent() hbm_rank=2",
+            ),
+            make_cmd(
+                9,
+                "root/red0",
+                "TuExec",
+                "Main",
+                "bad_reduce",
+                341_000,
+                343_000,
+                detail="vector_inter_slice_reduce reduce_innermost=0",
+            ),
+            make_cmd(
+                10,
+                "root/sw0",
+                "TuExec",
+                "Sub",
+                "bad_sw",
+                343_000,
+                344_000,
+                detail="SwitchConfig InterTranspose switch_slice0=4",
+            ),
+        ),
+    )
+    res = verify_rlir(sol.certificate, bad, m, tol=0.05)
+    kinds = {d.kind for d in res.defects}
+    assert DefectKind.RETURNING_MC_SYNC in kinds
+    assert DefectKind.EXTENT_RANK_HBM in kinds
+    assert DefectKind.SLICE_MAPPING_ILLEGAL in kinds
+    spm_ds = [d for d in res.defects if d.kind == DefectKind.SPM_REUSE_WAIT]
+    d_non_main = next(d for d in spm_ds if "non_main_blocked" in d.detail)
+    d_main_sat = next(d for d in spm_ds if "main_saturated" in d.detail)
+    assert d_non_main.us > d_main_sat.us
+
+    clean = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(0, "root/ic0", "Broadcast", "Collective", "bcast4", 0, 180_000),
+            make_cmd(1, "root/m_ov", "TuExec", "Main", "overlapped_tu", 1_000, 175_000),
+            make_cmd(
+                2,
+                "root/rs0",
+                "Sync",
+                "Sync",
+                "ret_sync",
+                180_000,
+                181_000,
+                deps=["root/ic0"],
+                detail="MultiChipSync is_returning=1 InterChipTransfer",
+            ),
+            make_cmd(
+                3,
+                "root/ext_ok",
+                "CoreImpCmd",
+                "DMA",
+                "flat_extent",
+                181_000,
+                182_000,
+                detail="extent() hbm_rank=1",
+            ),
+            make_cmd(
+                4,
+                "root/sw_ok",
+                "TuExec",
+                "Sub",
+                "ok_sw",
+                182_000,
+                183_000,
+                detail="SwitchConfig InterTranspose switch_slice0=1",
+            ),
+        ),
+    )
+    clean_kinds = {d.kind for d in verify_rlir(sol.certificate, clean, m, tol=0.05).defects}
+    assert DefectKind.RETURNING_MC_SYNC not in clean_kinds
+    assert DefectKind.EXTENT_RANK_HBM not in clean_kinds
+    assert DefectKind.SLICE_MAPPING_ILLEGAL not in clean_kinds

@@ -108,7 +108,14 @@ def unroll_program(program: Program, nodes: Sequence[Node] | None = None) -> Unr
         for node in seq:
             if isinstance(node, Op):
                 rs = len(out_ops) if rs is None else rs
-                ins = tuple(vm.get(v, v) for v in node.inputs)
+                ins_l: list[int] = []
+                for v in node.inputs:
+                    if v not in vm and depth > 0:
+                        nv = nvid[0]
+                        nvid[0] += 1
+                        vm[v], orig_of[nv] = nv, v
+                    ins_l.append(vm.get(v, v))
+                ins = tuple(ins_l)
                 outs = []
                 for v in node.outputs:
                     nv = nvid[0]

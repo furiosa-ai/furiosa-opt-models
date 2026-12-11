@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ...ir import program as pr
@@ -17,6 +18,7 @@ from ...machine import (
 )
 from . import factorize as fac
 from .collective import SpCollectiveSpec, StepChain
+from .collective_modes import cluster_imbalance_us
 from .contraction_hw import DEFAULT_HW, CandSink, HwOptions, parse_hw_opts
 from .cuts import CutCandidate, Step
 from .loop_steps import SP_PAIRS, SliceWork, build_contraction_steps, build_io
@@ -30,6 +32,8 @@ class ContractionOptions:
     allow_row_groups: bool = False
     in_dm_fanout: int = 0
     hw: HwOptions = DEFAULT_HW
+    active_groups: int = 0
+    cluster_loads: Sequence[float] = ()
 
 
 DEFAULT_OPTS = ContractionOptions()
@@ -40,6 +44,12 @@ def parse_contraction_opts(op: pr.Op) -> ContractionOptions:
         v = op.attrs.get(key)
         return int(v) if isinstance(v, (int, float)) else default
 
+    raw_cl = op.attrs.get("cluster_group_rows")
+    cl_loads = (
+        tuple(float(x) for x in raw_cl if isinstance(x, (int, float)))
+        if isinstance(raw_cl, (list, tuple))
+        else ()
+    )
     return ContractionOptions(
         routing_mode=str(op.attrs.get("routing", "")).lower(),
         passes_override=ai("passes"),
@@ -47,6 +57,8 @@ def parse_contraction_opts(op: pr.Op) -> ContractionOptions:
         allow_row_groups=bool(op.attrs.get("allow_row_groups", False)),
         in_dm_fanout=ai("in_dm_fanout"),
         hw=parse_hw_opts(op),
+        active_groups=ai("active_groups"),
+        cluster_loads=cl_loads,
     )
 
 
@@ -85,6 +97,7 @@ def emit_moe_dispatch(
     _, web, oeb = (pr.dtype_bytes(d) for d in w.dts)
     fp8 = w.sh.fp8 or w.dts[1].lower() == "fp8"
     act_e = min(gc, max(1, opts.active_experts)) if opts.active_experts > 0 else gc
+    act_g = max(act_e, opts.active_groups) if opts.active_groups > 0 else act_e
     d_sc, pcl = 1.005 / m.gather_tbps, m.slices_per_chip // m.clusters
     pn = fac.pow2_divs(max(1, nc // 32), min(32, pcl))[-1]
     pm = fac.pow2_divs(max(1, mc // 16), max(1, min(8, pcl // pn)))[-1]
@@ -95,9 +108,9 @@ def emit_moe_dispatch(
     io_m = build_io(
         w, fac.split_cuts(cl_g, sl, w.tm.tag, w.eff_c, w.tcut, w.tag_io), asl, oact, orun
     )
-    act_wdb, act_ab = max(1, round(wb * act_e / gc)), (max(1, round(ab * act_e / gc)) if ab else 0)
+    act_wdb, act_ab = max(1, round(wb * act_g / gc)), (max(1, round(ab * act_e / gc)) if ab else 0)
     act_ob = max(1, round(ob * act_e / gc)) if ob else 0
-    w_base = kl_laws.grouped_weight_us(m, act_wdb, groups=act_e, kc=kc, nc=nc, web=web)
+    w_base = kl_laws.grouped_weight_us(m, act_wdb, groups=act_g, kc=kc, nc=nc, web=web)
     mcomp = max(mc, m.tu_min_m_rows) if mc < m.tu_min_m_rows else mc
     uops = round(act_e * mcomp * kc * nc * (m.slices_per_chip / max(1, asl)))
     dpe_f = fp8_dpe_factor(max(1, kc // pk), max(1, nc // pn), fp8=fp8)
@@ -127,10 +140,14 @@ def emit_moe_dispatch(
         + m.core_sync_us
         + se_tax
     )
-    specs = (
+    specs = [
         ("supergroup", max(2, pg), w_base + pg * m.sync_us, sg_mac, 2),
         ("single_expert_tospm", max(1, act_e), w_base, se_mac, 2 if act_e >= 2 else 1),
-    )
+    ]
+    if len(opts.cluster_loads) >= 2:
+        imb = cluster_imbalance_us(m, opts.cluster_loads, max(sg_mac, w_base))
+        specs.append(("cluster_balanced_moe", max(2, pg), w_base, sg_mac + imb.balanced_gap_us, 2))
+        specs.append(("cluster_static_moe", max(2, pg), w_base, sg_mac + imb.static_gap_us, 2))
     for mode, tw, wdu, mac_u, buf in specs:
         for asp, osp in SP_PAIRS:
             cn = (

@@ -18,6 +18,7 @@ from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .dma_modes import multicast_hw_modes
 from .fusion import build_io_cuts
+from .transfer_modes import multicast_sram_us
 
 
 def attr_int(op: Op, key: str, default: int = 0) -> int:
@@ -159,7 +160,7 @@ def multicast_candidates(
         dst_dm_bytes_per_cluster=max(1, dst_cl),
         broadcast_replicas=rep_n,
     )
-    tdma_u = max(bc.broadcast_us, rep_c.bcast_us)
+    tdma_u = max(bc.broadcast_us, rep_c.bcast_us, multicast_sram_us(m, src_b, fanout))
     c_tdma = make_candidate(
         "multicast_tdma",
         op,

@@ -10,10 +10,15 @@ from typing import Final, assert_never
 from ..ir.program import Engine, FrozenMapping
 from ..machine.redistribute_laws import sram_to_sram_main_contention_us
 from ..machine.spec import Machine
-from .clock import ZERO_CLOCK
+from .clock import (
+    ZERO_CLOCK,
+    StreamInterval as StreamInterval,
+    pair_overlap_penalty as pair_overlap_penalty,
+)
 
 PCIE_UNIDIR_4CHIP_GBPS: Final[float] = 34.0
 PCIE_UNIDIR_SETUP_US: Final[float] = 5.0
+SRAM_WRITE_TBPS: Final[float] = 1.22
 
 
 class FifoShare(StrEnum):
@@ -24,6 +29,8 @@ class FifoShare(StrEnum):
 class BarrierKind(StrEnum):
     NONE = "none"
     GATHER_DRAIN = "gather_drain"
+    MULTICHIP_ACQUIRE = "multichip_acquire"
+    MULTICHIP_TDMA_LOCK = "multichip_tdma_lock"
 
 
 class DmPortMode(StrEnum):
@@ -52,42 +59,7 @@ class TimelineStep:
     barrier: BarrierKind = BarrierKind.NONE
     dm_port: DmPortMode = DmPortMode.NONE
     pcie_floor: PcieFloorMode = PcieFloorMode.NONE
-
-
-@dataclass(frozen=True, slots=True)
-class StreamInterval:
-    start_us: float
-    end_us: float
-    nbytes: int = 0
-    trf_half: int = -1
-
-
-def pair_overlap_penalty(
-    lhs: Sequence[StreamInterval],
-    rhs: Sequence[StreamInterval],
-    penalty_us: float,
-    *,
-    match_trf_half: bool = False,
-) -> float:
-    if not lhs or not rhs or penalty_us <= 0.0:
-        return 0.0
-    total = 0.0
-    for a in lhs:
-        adur = a.end_us - a.start_us
-        if adur <= 0.0:
-            continue
-        for b in rhs:
-            bdur = b.end_us - b.start_us
-            if bdur <= 0.0:
-                continue
-            if match_trf_half and not (
-                a.trf_half == b.trf_half or a.trf_half == 2 or b.trf_half == 2
-            ):
-                continue
-            ov = min(a.end_us, b.end_us) - max(a.start_us, b.start_us)
-            if ov > 0.0:
-                total += penalty_us * min(1.0, ov / min(adur, bdur))
-    return total
+    sram_write_bytes: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,7 +98,7 @@ def simulate_timeline(
     if n == 0:
         return TimelineResult(0.0, ZERO_CLOCK.to_mapping(), 0.0, 0, (), ())
     starts, ends = [0.0] * n, [0.0] * n
-    free, busy, prev_issue = ZERO_CLOCK, ZERO_CLOCK, 0.0
+    free, busy, prev_issue, mc_fence = ZERO_CLOCK, ZERO_CLOCK, 0.0, 0.0
     dma_spans: list[StreamInterval] = []
     pcie_spans: list[StreamInterval] = []
     main_sw: list[StreamInterval] = []
@@ -138,6 +110,8 @@ def simulate_timeline(
     for i, st in enumerate(steps):
         fifo = step_fifo(st)
         ready = max(free.at(st.engine), prev_issue) if in_order else free.at(st.engine)
+        if mc_fence > ready and st.engine in (Engine.MAIN, Engine.SUB, Engine.DMA):
+            ready = mc_fence
         match fifo:
             case FifoShare.NONE:
                 pass
@@ -145,18 +119,25 @@ def simulate_timeline(
                 ready = max(ready, free.at(Engine.DMA), free.at(Engine.COLLECTIVE))
             case unreachable:
                 assert_never(unreachable)
-        if in_order:
-            match st.barrier:
-                case BarrierKind.NONE:
-                    pass
-                case BarrierKind.GATHER_DRAIN:
+        match st.barrier:
+            case BarrierKind.NONE:
+                pass
+            case BarrierKind.GATHER_DRAIN:
+                if in_order:
                     ready = max(ready, free.at(Engine.DMA), free.at(Engine.MAIN))
-                case unreachable:
-                    assert_never(unreachable)
+            case BarrierKind.MULTICHIP_ACQUIRE:
+                ready = max(ready, free.at(Engine.COLLECTIVE))
+            case BarrierKind.MULTICHIP_TDMA_LOCK:
+                ready = max(ready, free.at(Engine.DMA), free.at(Engine.MAIN), free.at(Engine.SUB))
+            case unreachable:
+                assert_never(unreachable)
         for dep in st.deps:
             if 0 <= dep < i and ends[dep] > ready:
                 ready = ends[dep]
         dur = max(0.0, st.us)
+        if st.engine == Engine.DMA and st.sram_write_bytes > 0:
+            sw_tbps = SRAM_WRITE_TBPS * (machine.stream_tbps / 1.40)
+            dur = max(dur, st.sram_write_bytes / (sw_tbps * 1e6))
         if st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
             match st.pcie_floor:
                 case PcieFloorMode.NONE:
@@ -169,6 +150,8 @@ def simulate_timeline(
         end = ready + dur
         starts[i], ends[i] = ready, end
         free, busy = free.with_engine(st.engine, end), busy.add(st.engine, dur)
+        if st.barrier in (BarrierKind.MULTICHIP_ACQUIRE, BarrierKind.MULTICHIP_TDMA_LOCK):
+            mc_fence = max(mc_fence, end)
         match fifo:
             case FifoShare.NONE:
                 pass
@@ -242,19 +225,28 @@ def peak_sram_liveness(
     *,
     external_outputs: Iterable[int] = (),
     cross_stage_pairs: Sequence[tuple[int, int]] = (),
+    external_inputs: Iterable[int] | None = None,
 ) -> int:
     n = len(op_working_pages)
     if n == 0:
         return 0
     ext_out = set(external_outputs)
+    ext_in = set(external_inputs) if external_inputs is not None else None
     last_use = {v: i for i, ins in enumerate(op_inputs) for v in ins}
     for v in ext_out:
         last_use[v] = n
     produced = {v for outs in op_outputs for v in outs}
-    live = {v for ins in op_inputs for v in ins if v not in produced and tensor_pages.get(v, 0) > 0}
+    live = {
+        v
+        for ins in op_inputs
+        for v in ins
+        if v not in produced and tensor_pages.get(v, 0) > 0 and (ext_in is None or v in ext_in)
+    }
     snaps: list[set[int]] = []
     peak = sum(tensor_pages.get(v, 0) for v in live)
     for i in range(n):
+        if ext_in is not None:
+            live.update(v for v in op_inputs[i] if v not in produced and tensor_pages.get(v, 0) > 0)
         live.update(v for v in op_outputs[i] if tensor_pages.get(v, 0) > 0)
         snaps.append(set(live))
         peak = max(peak, op_working_pages[i] + sum(tensor_pages.get(v, 0) for v in live))
