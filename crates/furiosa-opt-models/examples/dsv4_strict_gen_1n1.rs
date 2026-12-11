@@ -12,10 +12,10 @@ use std::time::Instant;
 use furiosa_opt_models::models::decoder::attention::deepseek_v4::{
     Chips,
     tp4_c4_1n1::{
-        C4CandIters, C4Experts, C4HeadDim, C4Hidden, C4IndexDim, C4IndexHeads, C4Inter,
-        C4Key4Pages, C4Key4Pairs, C4LocalHeads, C4LocalRows, C4LowRank, C4MaxGroups, C4MaxRows,
-        C4OLora, C4OaIn, C4Pages8k7, C4QLora, C4QOut, C4SlotRows, C4Slots, C4SlotsPerRow,
-        C4Streams, C4TopKBlocks, StrictAttendLeaf, StrictC4State, StrictDispatchPlan, StrictGrRead,
+        C4Experts, C4FullIters, C4HeadDim, C4Hidden, C4IndexDim, C4IndexHeads, C4Inter,
+        C4Key4Pairs, C4LocalHeads, C4LocalRows, C4LowRank, C4MaxGroups, C4MaxRows, C4OLora, C4OaIn,
+        C4Pages8k7, C4QLora, C4QOut, C4SlotRows, C4Slots, C4SlotsPerRow, C4Streams, C4TopKBlocks,
+        StrictAttendLeaf, StrictC4State, StrictDispatchPlan, StrictGrBridge, StrictGrRead,
         StrictGrWrite, StrictIndexerLeaf, StrictKvCodecLeaf, StrictLayerAxis, StrictLive,
         StrictMlaOut, StrictMlaQkv, StrictMoeCombineA2a, StrictRouteWeights, StrictRoutedMoe,
         StrictSharedExpert, Tp4StrictC4Stack, dsv4_tp4_strict_c4_1_1_1, dsv4_tp4_strict_c4_1n1,
@@ -25,14 +25,15 @@ use furiosa_opt_models::ops::{
     attention::{
         compressed::codec::Key4PairAxis,
         sparse::{
-            IndexPageOffsets, IndexQueryFp8, PageBlockOffsets, PagedLatentBlocks,
-            batched::{IdxGrp, Kblk, KvPage32, Rw},
+            IndexQueryFp8, IndexSuper256Offsets, IndexTail32Offsets, PageBlockOffsets,
+            PagedLatentBlocks,
+            batched::{IdxGrp, Kblk, Key4Page, Key4Super256, KvPage32, Rw},
         },
     },
     collective::{O4, Pieces},
     hyper::{Dest, GatedDownLayout, GatedUpLayout, Joined},
     linear::{
-        fp8_batched::{LayeredFp8Weight, LowMulticastWeight, WideDownWeight, WideFp8Weight},
+        fp8_batched::{LayeredFp8Weight, WideDownWeight, WideFp8Weight},
         grouped_moe::cluster_nvfp4_e8::{
             B1, E8, Fh512, FlatGroupE8, FlatLayersE8, Kh, Out, Own, Q18, Q37,
         },
@@ -380,38 +381,6 @@ async fn upload_wide_fp8<const L: usize, In: AxisName, OutA: AxisName>(
             In / (In / 64),
             OutA % (OutA / 4),
             In % (In / 64)
-        ],
-    >::from_vec(host)
-    .to_hbm(&mut device.pdma)
-    .await
-    .unwrap()
-}
-
-async fn upload_low_mc_fp8<const L: usize, In: AxisName, OutA: AxisName>(
-    device: &mut Device,
-    seed: usize,
-) -> LowMulticastWeight<StrictLayerAxis<L>, In, OutA, Chips> {
-    let vals = [
-        f8e4m3::from_f32(0.125),
-        f8e4m3::from_f32(-0.125),
-        f8e4m3::from_f32(0.25),
-        f8e4m3::from_f32(-0.25),
-    ];
-    let n = In::SIZE * OutA::SIZE;
-    let base: Vec<f8e4m3> = (0..n).map(|i| vals[(i + seed) % 4]).collect();
-    let mut host = Vec::with_capacity(NUM_CHIPS * L * n);
-    for _ in 0..(NUM_CHIPS * L) {
-        host.extend_from_slice(&base);
-    }
-    HostTensor::<
-        f8e4m3,
-        m![
-            { Chips },
-            { Symbol<StrictLayerAxis<L>> },
-            OutA / (OutA / 8),
-            In / (In / 16),
-            OutA % (OutA / 8),
-            In % (In / 16)
         ],
     >::from_vec(host)
     .to_hbm(&mut device.pdma)
@@ -944,20 +913,37 @@ async fn init_state(device: &mut Device, init_streams: &[bf16]) -> StrictC4State
             .to_hbm(&mut device.pdma)
             .await
             .unwrap(),
-        idx_scores: HostTensor::<
+        idx_scores_256: HostTensor::<
             bf16,
-            m![{ Chips }, C4LocalRows / 128, C4CandIters, Rw, IdxGrp, Kblk],
+            m![
+                { Chips },
+                C4LocalRows / 128,
+                C4FullIters,
+                Rw,
+                IdxGrp,
+                Key4Super256
+            ],
         >::from_vec(vec![
             bf16::from_f32(0.0);
             NUM_CHIPS
                 * C4LocalRows::SIZE
-                * C4CandIters::SIZE
+                * C4FullIters::SIZE
                 * IdxGrp::SIZE
-                * Kblk::SIZE
+                * Key4Super256::SIZE
         ])
         .to_hbm(&mut device.pdma)
         .await
         .unwrap(),
+        idx_scores_32:
+            HostTensor::<bf16, m![{ Chips }, C4LocalRows / 128, Rw, IdxGrp, Key4Page]>::from_vec(
+                vec![
+                    bf16::from_f32(0.0);
+                    NUM_CHIPS * C4LocalRows::SIZE * IdxGrp::SIZE * Key4Page::SIZE
+                ],
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
     }
 }
 
@@ -1066,10 +1052,17 @@ fn main() {
             attend: StrictAttendLeaf,
             mla_out: StrictMlaOut {
                 wo_a: upload_wide_fp8::<4, C4OaIn, C4OLora>(&mut device, 4).await,
-                wo_b: upload_low_mc_fp8::<4, C4OLora, C4Hidden>(&mut device, 5).await,
+                wo_b: upload_layered_fp8::<4, C4OLora, C4Hidden>(&mut device, 5).await,
             },
-            gr_attn_write: upload_gr_write::<4, true>(&mut device).await,
-            gr_moe_read: upload_gr_read::<4, true>(&mut device).await,
+            gr_attn_bridge: {
+                let w = upload_gr_write::<4, true>(&mut device).await;
+                let r = upload_gr_read::<4, true>(&mut device).await;
+                StrictGrBridge {
+                    norm: w.norm,
+                    inject: w.inject,
+                    read_norm: r.norm,
+                }
+            },
             moe_shared: StrictSharedExpert {
                 gate: upload_wide_fp8::<4, C4Hidden, C4Inter>(&mut device, 6).await,
                 up: upload_wide_fp8::<4, C4Hidden, C4Inter>(&mut device, 7).await,
@@ -1077,6 +1070,15 @@ fn main() {
             moe_routed: StrictRoutedMoe { gu, dn },
             moe_combine_a2a: StrictMoeCombineA2a {
                 shared_down: upload_wide_down_fp8::<4, C4Inter, C4Hidden>(&mut device, 8).await,
+            },
+            gr_moe_bridge: {
+                let w = upload_gr_write::<4, false>(&mut device).await;
+                let r = upload_gr_read::<4, false>(&mut device).await;
+                StrictGrBridge {
+                    norm: w.norm,
+                    inject: w.inject,
+                    read_norm: r.norm,
+                }
             },
             gr_moe_write: upload_gr_write::<4, false>(&mut device).await,
         };
@@ -1148,45 +1150,44 @@ fn main() {
                 .await
                 .unwrap();
 
-        let mut cand_off = vec![
-            0i32;
-            NUM_CHIPS * waves * C4CandIters::SIZE * Rw::SIZE * IdxGrp::SIZE * (Kblk::SIZE / 32)
-        ];
-        let k4_pages32 = C4Key4Pages::SIZE / 32;
+        let mut off256 = vec![0i32; NUM_CHIPS * waves * C4FullIters::SIZE * Rw::SIZE * IdxGrp::SIZE];
+        let mut off32 = vec![0i32; NUM_CHIPS * waves * Rw::SIZE * IdxGrp::SIZE];
         for c in 0..NUM_CHIPS {
             for w in 0..waves {
-                for it in 0..C4CandIters::SIZE {
-                    for r in 0..Rw::SIZE {
-                        for g in 0..IdxGrp::SIZE {
-                            for p32 in 0..(Kblk::SIZE / 32) {
-                                let pg = (it * 16 + g * 4 + p32) % k4_pages32;
-                                let idx = (((((c * waves + w) * C4CandIters::SIZE + it)
-                                    * Rw::SIZE
-                                    + r)
-                                    * IdxGrp::SIZE
-                                    + g)
-                                    * (Kblk::SIZE / 32))
-                                    + p32;
-                                cand_off[idx] = (pg * 2048) as i32;
-                            }
+                for r in 0..Rw::SIZE {
+                    for g in 0..IdxGrp::SIZE {
+                        for it in 0..C4FullIters::SIZE {
+                            let blk = (it * 4 + g + r) % 8;
+                            let idx = (((c * waves + w) * C4FullIters::SIZE + it) * Rw::SIZE + r)
+                                * IdxGrp::SIZE
+                                + g;
+                            off256[idx] = (blk * 16384) as i32;
                         }
+                        let pg32 = 64 + ((g + r) % 4);
+                        let idx32 = ((c * waves + w) * Rw::SIZE + r) * IdxGrp::SIZE + g;
+                        off32[idx32] = (pg32 * 2048) as i32;
                     }
                 }
             }
         }
-        let idx_cand_offsets: IndexPageOffsets<C4LocalRows, C4CandIters, Chips> =
-            HostTensor::<i32, m![{ Chips }, C4LocalRows / 128, C4CandIters, Rw, IdxGrp, Kblk / 32]>::from_vec(
-                cand_off,
+        let idx_off_256: IndexSuper256Offsets<C4LocalRows, C4FullIters, Chips> =
+            HostTensor::<i32, m![{ Chips }, C4LocalRows / 128, C4FullIters, Rw, IdxGrp]>::from_vec(
+                off256,
             )
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
+        let idx_off_32: IndexTail32Offsets<C4LocalRows, Chips> =
+            HostTensor::<i32, m![{ Chips }, C4LocalRows / 128, Rw, IdxGrp]>::from_vec(off32)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
 
         let init_streams =
             vec![bf16::from_f32(0.25); NUM_CHIPS * C4LocalRows::SIZE * C4Streams::SIZE * C4Hidden::SIZE];
         let mut state = init_state(&mut device, &init_streams).await;
         println!(
-            "SETUP uploaded 4L C4 (8.7K KV + 2,176 C4 Key4 2048-B pages + TP4 E8 REAP64) in {:.2}s",
+            "SETUP uploaded 4L C4 (8.7K KV + exact 2,176 C4 Key4 [2x1024+128] + TP4 E8 REAP64) in {:.2}s",
             t0.elapsed().as_secs_f64()
         );
 
@@ -1202,7 +1203,8 @@ fn main() {
                 &idx_queries,
                 &key4_in_bf16,
                 &key4_pair_offsets,
-                &idx_cand_offsets,
+                &idx_off_256,
+                &idx_off_32,
                 &uniform_cell.moe_plan,
                 &uniform_cell.moe_weights,
                 &uniform_cell.live_local,
@@ -1248,7 +1250,8 @@ fn main() {
                         &idx_queries,
                         &key4_in_bf16,
                         &key4_pair_offsets,
-                        &idx_cand_offsets,
+                        &idx_off_256,
+                        &idx_off_32,
                         &cell.moe_plan,
                         &cell.moe_weights,
                         &cell.live_local,
@@ -1307,7 +1310,8 @@ fn main() {
                         &idx_queries,
                         &key4_in_bf16,
                         &key4_pair_offsets,
-                        &idx_cand_offsets,
+                        &idx_off_256,
+                        &idx_off_32,
                         &cell.moe_plan,
                         &cell.moe_weights,
                         &cell.live_local,

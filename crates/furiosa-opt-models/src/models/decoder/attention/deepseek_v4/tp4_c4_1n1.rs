@@ -15,9 +15,10 @@ use crate::ops::{
     attention::{
         compressed::{Key4, RecordCodec, codec::Key4PairAxis as CodecHalves},
         sparse::{
-            AttnOutFp8, BatchedIndexSelect, BatchedSparseLatentAttend, IndexPageOffsets,
-            IndexQueryFp8, IndexScoresBf16, PageBlockOffsets, PagedKey4Blocks, PagedLatentBlocks,
-            QueryFp8, batched::Key4Page,
+            AttnOutFp8, BatchedIndexSelect, BatchedSparseLatentAttend, IndexQueryFp8,
+            IndexScores32Bf16, IndexScores256Bf16, IndexSuper256Offsets, IndexTail32Offsets,
+            PageBlockOffsets, PagedKey4Blocks, PagedKey4Blocks256, PagedLatentBlocks, QueryFp8,
+            batched::{Key4Page, Key4Super256},
         },
     },
     collective::{ExchangedFp4, FastAllReduceFp8, FastEpSlotCombine, Pieces},
@@ -27,8 +28,8 @@ use crate::ops::{
     },
     linear::{
         fp8::{
-            Bf16Rows, Fp8Rows, LayeredFp8Weight, LowMulticastWeight, WideDownWeight, WideFp8Linear,
-            WideFp8Weight, forward_wide_qkv_pair, forward_wide_wob_bf16, forward_wide_wqb_fp8,
+            Bf16Rows, Fp8Rows, LayeredFp8Weight, WideDownWeight, WideFp8Linear, WideFp8Weight,
+            forward_wide_qkv_pair, forward_wide_wob_bf16, forward_wide_wqb_fp8,
             run_shared_down_wide_and_alltoall, run_wide_shared_gate_up_raw4,
         },
         grouped_moe::{
@@ -63,10 +64,10 @@ axes![
     C4SlotsPerRow = 6,
     C4Slots = 24960,
     C4Pages8k7 = 8704,
-    C4Key4Pages = 2176,
-    C4Key4Pairs = 1088,
+    C4Key4Pages = 2304,
+    C4Key4Pairs = 1152,
     C4TopKBlocks = 4,
-    C4CandIters = 5
+    C4FullIters = 2
 ];
 
 /// Compile-time layer-count axis for indexed per-layer weight arrays (`4` for `1 + 2 + 1`).
@@ -199,6 +200,13 @@ pub struct StrictGrWrite<const L: usize, const TO_MID: bool = false> {
 }
 
 #[derive(DeviceSend)]
+pub struct StrictGrBridge<const L: usize, const TO_MID: bool = true> {
+    pub norm: StrictNorm<L>,
+    pub inject: StrictInject<L>,
+    pub read_norm: StrictNorm<L>,
+}
+
+#[derive(DeviceSend)]
 pub struct StrictMlaQkv<const L: usize> {
     pub q_a: WideFp8Weight<StrictLayerAxis<L>, C4Hidden, C4QLora, Chips>,
     pub kv_a: WideFp8Weight<StrictLayerAxis<L>, C4Hidden, C4HeadDim, Chips>,
@@ -208,7 +216,7 @@ pub struct StrictMlaQkv<const L: usize> {
 #[derive(DeviceSend)]
 pub struct StrictMlaOut<const L: usize> {
     pub wo_a: WideFp8Weight<StrictLayerAxis<L>, C4OaIn, C4OLora, Chips>,
-    pub wo_b: LowMulticastWeight<StrictLayerAxis<L>, C4OLora, C4Hidden, Chips>,
+    pub wo_b: LayeredFp8Weight<StrictLayerAxis<L>, C4OLora, C4Hidden, Chips>,
 }
 
 #[derive(DeviceSend)]
@@ -260,7 +268,8 @@ pub struct StrictC4State {
     pub local_global_4: HbmTensor<i8, Chips, m![{ Symbol<Pieces<C4LocalRows, 4>> }, C4Hidden / 2]>,
     pub exchanged_4: StrictExchanged4,
     pub key4_pages: HbmTensor<i8, Chips, m![C4Key4Pairs, CodecHalves, C4IndexDim / 2]>,
-    pub idx_scores: IndexScoresBf16<C4LocalRows, C4CandIters, Chips>,
+    pub idx_scores_256: IndexScores256Bf16<C4LocalRows, C4FullIters, Chips>,
+    pub idx_scores_32: IndexScores32Bf16<C4LocalRows, Chips>,
 }
 
 /// Borrowed per-step inputs (real `8.7K` paged KV, `16`-block TopK=512, `C4` `2,176`-key pages, `TP4 E8` plan).
@@ -270,7 +279,8 @@ pub struct StrictC4Input<'a, const L: usize> {
     pub idx_queries: &'a IndexQueryFp8<C4LocalRows, C4IndexHeads, C4IndexDim, Chips>,
     pub key4_in_bf16: &'a HbmTensor<bf16, Chips, m![C4LocalRows, C4IndexDim]>,
     pub key4_pair_offsets: &'a HbmTensor<i32, Chips, m![C4LocalRows / 2]>,
-    pub idx_cand_offsets: &'a IndexPageOffsets<C4LocalRows, C4CandIters, Chips>,
+    pub idx_off_256: &'a IndexSuper256Offsets<C4LocalRows, C4FullIters, Chips>,
+    pub idx_off_32: &'a IndexTail32Offsets<C4LocalRows, Chips>,
     pub moe_plan: &'a StrictDispatchPlan<L>,
     pub moe_weights: &'a StrictRouteWeights,
     pub live_local: &'a StrictLive,
@@ -444,6 +454,105 @@ impl<
     }
 }
 
+impl<
+    const L: usize,
+    const TO_MID: bool,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (usize, usize, &StrictC4Input<'_, L>),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut StrictC4State,
+    > for StrictGrBridge<L, TO_MID>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut StrictC4State,
+        (write_layer, read_layer, input): (usize, usize, &StrictC4Input<'_, L>),
+    ) {
+        let _ = method;
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StrictGrBridge executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Hbm | Transfer::Tdma),
+                "StrictGrBridge requires local Hbm/Tdma/Noop transfer"
+            );
+            assert!(
+                matches!(QUANT, Quant::Fp8 | Quant::Inherit),
+                "StrictGrBridge updates BF16 streams and outputs FP8 activations"
+            );
+            assert!(is_legal_mapping::<StrictStreamsHbmMap>());
+            assert!(fits_sram::<f8e4m3, StrictFp8DmMap>());
+        }
+        let norm: HbmTensor<bf16, Chips, m![C4Streams, C4Hidden]> = unsafe {
+            self.norm
+                .view()
+                .tile::<m![{ LA<L> }], 1, m![{ LA<L> } = 1 # ({ LA<L> }), C4Streams, C4Hidden]>(
+                    write_layer,
+                )
+                .alias()
+        };
+        let inject: HbmTensor<
+            bf16,
+            Chips,
+            m![{ Symbol<Dest<C4Streams>> }, { Symbol<Joined<C4Streams, C4Hidden>> }],
+        > = unsafe {
+            self.inject
+                .view()
+                .tile::<m![{ LA<L> }], 1, m![
+                    { LA<L> } = 1 # ({ LA<L> }),
+                    { Symbol<Dest<C4Streams>> },
+                    { Symbol<Joined<C4Streams, C4Hidden>> }
+                ]>(write_layer)
+                .alias()
+        };
+        let read_norm: HbmTensor<bf16, Chips, m![C4Streams, C4Hidden]> = unsafe {
+            self.read_norm
+                .view()
+                .tile::<m![{ LA<L> }], 1, m![{ LA<L> } = 1 # ({ LA<L> }), C4Streams, C4Hidden]>(
+                    read_layer,
+                )
+                .alias()
+        };
+        let writer =
+            GatedResidualWrite::<C4Streams, C4Hidden, { super::EPSILON }, Chips, _, _>::new(
+                &norm, &inject,
+            );
+        if const { TO_MID } {
+            writer.forward_write_and_read_fp8(
+                device,
+                &state.streams,
+                &state.branch_bf16,
+                &read_norm,
+                input.live_local,
+                QUANT_INV_SCALE,
+                &mut state.streams_mid,
+                &mut state.act_fp8,
+            );
+        } else {
+            writer.forward_write_and_read_fp8(
+                device,
+                &state.streams_mid,
+                &state.branch_bf16,
+                &read_norm,
+                input.live_local,
+                QUANT_INV_SCALE,
+                &mut state.streams,
+                &mut state.act_fp8,
+            );
+        }
+    }
+}
+
 impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictMlaQkv<L>
@@ -561,10 +670,17 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
                 matches!(QUANT, Quant::Nvfp4 | Quant::Fp8 | Quant::Inherit),
                 "StrictIndexerLeaf decodes Key4 E2M1 into FP8 DPE"
             );
-            assert!(C4Key4Pages::SIZE * 4 == C4Pages8k7::SIZE);
-            assert!(C4CandIters::SIZE * 512 >= C4Key4Pages::SIZE);
+            assert!(C4Key4Pages::SIZE * 4 >= C4Pages8k7::SIZE);
+            assert!(C4FullIters::SIZE * 1024 + 128 == C4Pages8k7::SIZE / 4);
         }
-        let key4_blocks: PagedKey4Blocks<C4Key4Pages, C4IndexDim, Chips> = unsafe {
+        let keys_256: PagedKey4Blocks256<C4Key4Pages, C4IndexDim, Chips> = unsafe {
+            state
+                .key4_pages
+                .view()
+                .reshape::<Chips, m![C4Key4Pages / 256, Key4Super256, C4IndexDim / 2]>()
+                .alias()
+        };
+        let keys_32: PagedKey4Blocks<C4Key4Pages, C4IndexDim, Chips> = unsafe {
             state
                 .key4_pages
                 .view()
@@ -572,15 +688,17 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
                 .alias()
         };
         BatchedIndexSelect::<C4IndexHeads, C4IndexDim, C4LocalRows, Chips>::new()
-            .score_key4_pages::<C4Key4Pages, C4CandIters, C4Rotary>(
+            .score_key4_256_plus_tail::<C4Key4Pages, C4FullIters, C4Rotary>(
                 device,
                 input.idx_queries,
-                &key4_blocks,
-                input.idx_cand_offsets,
+                &keys_256,
+                &keys_32,
+                input.idx_off_256,
+                input.idx_off_32,
                 input.live_local,
-                C4CandIters::SIZE,
                 0.0625f32,
-                &mut state.idx_scores,
+                &mut state.idx_scores_256,
+                &mut state.idx_scores_32,
             );
     }
 }
@@ -870,29 +988,22 @@ pub struct Tp4StrictC4Stack<const L: usize> {
     pub indexer: StrictIndexerLeaf,
     pub attend: StrictAttendLeaf,
     pub mla_out: StrictMlaOut<L>,
-    pub gr_attn_write: StrictGrWrite<L, true>,
-    pub gr_moe_read: StrictGrRead<L, true>,
+    pub gr_attn_bridge: StrictGrBridge<L, true>,
     pub moe_shared: StrictSharedExpert<L>,
     pub moe_routed: StrictRoutedMoe<L>,
     pub moe_combine_a2a: StrictMoeCombineA2a<L>,
+    pub gr_moe_bridge: StrictGrBridge<L, false>,
     pub gr_moe_write: StrictGrWrite<L, false>,
 }
 
-/// Executes one layer `layer` through all `Method<Context, Transfer, Quant>`-typed atomic leaves.
 #[inline(always)]
-pub fn run_strict_c4_layer<const L: usize>(
+fn run_strict_c4_body<const L: usize>(
     device: &mut Device,
     model: &Tp4StrictC4Stack<L>,
     state: &mut StrictC4State,
     layer: usize,
     input: &StrictC4Input<'_, L>,
 ) {
-    model.gr_attn_read.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
-        state,
-        (layer, input),
-    );
     model.mla_qkv.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
@@ -923,17 +1034,11 @@ pub fn run_strict_c4_layer<const L: usize>(
         state,
         (layer, input),
     );
-    model.gr_attn_write.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
-        state,
-        (layer, input),
-    );
-    model.gr_moe_read.forward(
+    model.gr_attn_bridge.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
         state,
-        (layer, input),
+        (layer, layer, input),
     );
     model.moe_shared.forward(
         device,
@@ -953,6 +1058,24 @@ pub fn run_strict_c4_layer<const L: usize>(
         state,
         (layer, input),
     );
+}
+
+/// Executes one standalone layer `layer` through all `Method<Context, Transfer, Quant>`-typed atomic leaves.
+#[inline(always)]
+pub fn run_strict_c4_layer<const L: usize>(
+    device: &mut Device,
+    model: &Tp4StrictC4Stack<L>,
+    state: &mut StrictC4State,
+    layer: usize,
+    input: &StrictC4Input<'_, L>,
+) {
+    model.gr_attn_read.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    run_strict_c4_body(device, model, state, layer, input);
     model.gr_moe_write.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
@@ -973,7 +1096,8 @@ pub fn dsv4_tp4_strict_c4_1n1(
     idx_queries: &IndexQueryFp8<C4LocalRows, C4IndexHeads, C4IndexDim, Chips>,
     key4_in_bf16: &HbmTensor<bf16, Chips, m![C4LocalRows, C4IndexDim]>,
     key4_pair_offsets: &HbmTensor<i32, Chips, m![C4LocalRows / 2]>,
-    idx_cand_offsets: &IndexPageOffsets<C4LocalRows, C4CandIters, Chips>,
+    idx_off_256: &IndexSuper256Offsets<C4LocalRows, C4FullIters, Chips>,
+    idx_off_32: &IndexTail32Offsets<C4LocalRows, Chips>,
     moe_plan: &StrictDispatchPlan<4>,
     moe_weights: &StrictRouteWeights,
     live_local: &StrictLive,
@@ -984,16 +1108,41 @@ pub fn dsv4_tp4_strict_c4_1n1(
         idx_queries,
         key4_in_bf16,
         key4_pair_offsets,
-        idx_cand_offsets,
+        idx_off_256,
+        idx_off_32,
         moe_plan,
         moe_weights,
         live_local,
     };
-    run_strict_c4_layer(device, model, state, 0, &input);
+    model.gr_attn_read.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (0, &input),
+    );
+    run_strict_c4_body(device, model, state, 0, &input);
+    model.gr_moe_bridge.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (0, 1, &input),
+    );
     for l in 0..2 {
-        run_strict_c4_layer(device, model, state, l + 1, &input);
+        run_strict_c4_body(device, model, state, l + 1, &input);
+        model.gr_moe_bridge.forward(
+            device,
+            Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+            state,
+            (l + 1, l + 2, &input),
+        );
     }
-    run_strict_c4_layer(device, model, state, 3, &input);
+    run_strict_c4_body(device, model, state, 3, &input);
+    model.gr_moe_write.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
+        state,
+        (3, &input),
+    );
 }
 
 /// Real 4-chip DeepSeek-V4 `1 + 1 + 1` (`3L`) `C4` reference step for exact steady-state slope (`4L - 3L`).
@@ -1008,7 +1157,8 @@ pub fn dsv4_tp4_strict_c4_1_1_1(
     idx_queries: &IndexQueryFp8<C4LocalRows, C4IndexHeads, C4IndexDim, Chips>,
     key4_in_bf16: &HbmTensor<bf16, Chips, m![C4LocalRows, C4IndexDim]>,
     key4_pair_offsets: &HbmTensor<i32, Chips, m![C4LocalRows / 2]>,
-    idx_cand_offsets: &IndexPageOffsets<C4LocalRows, C4CandIters, Chips>,
+    idx_off_256: &IndexSuper256Offsets<C4LocalRows, C4FullIters, Chips>,
+    idx_off_32: &IndexTail32Offsets<C4LocalRows, Chips>,
     moe_plan: &StrictDispatchPlan<4>,
     moe_weights: &StrictRouteWeights,
     live_local: &StrictLive,
@@ -1019,14 +1169,39 @@ pub fn dsv4_tp4_strict_c4_1_1_1(
         idx_queries,
         key4_in_bf16,
         key4_pair_offsets,
-        idx_cand_offsets,
+        idx_off_256,
+        idx_off_32,
         moe_plan,
         moe_weights,
         live_local,
     };
-    run_strict_c4_layer(device, model, state, 0, &input);
+    model.gr_attn_read.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (0, &input),
+    );
+    run_strict_c4_body(device, model, state, 0, &input);
+    model.gr_moe_bridge.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (0, 1, &input),
+    );
     for l in 0..1 {
-        run_strict_c4_layer(device, model, state, l + 1, &input);
+        run_strict_c4_body(device, model, state, l + 1, &input);
+        model.gr_moe_bridge.forward(
+            device,
+            Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+            state,
+            (l + 1, l + 2, &input),
+        );
     }
-    run_strict_c4_layer(device, model, state, 2, &input);
+    run_strict_c4_body(device, model, state, 2, &input);
+    model.gr_moe_write.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
+        state,
+        (2, &input),
+    );
 }
