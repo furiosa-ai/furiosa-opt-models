@@ -70,6 +70,37 @@ pub mod tp4;
 pub mod tp4_c128_routed_schedule;
 #[allow(clippy::let_and_return, clippy::too_many_arguments)]
 pub mod tp4_c4_routed_schedule;
+#[allow(
+    clippy::let_and_return,
+    clippy::too_many_arguments,
+    clippy::unused_unit
+)]
+pub mod tp4_full_c128_routed_schedule;
+#[allow(
+    clippy::let_and_return,
+    clippy::too_many_arguments,
+    clippy::unused_unit
+)]
+pub mod tp4_full_c4_hash_schedule;
+#[allow(
+    clippy::let_and_return,
+    clippy::too_many_arguments,
+    clippy::unused_unit
+)]
+pub mod tp4_full_c4_routed_schedule;
+pub mod tp4_full_step;
+#[allow(
+    clippy::let_and_return,
+    clippy::too_many_arguments,
+    clippy::unused_unit
+)]
+pub mod tp4_full_step_43l_schedule;
+#[allow(
+    clippy::let_and_return,
+    clippy::too_many_arguments,
+    clippy::unused_unit
+)]
+pub mod tp4_full_swa_hash_schedule;
 pub mod tp4_moe_e4;
 #[allow(
     clippy::let_and_return,

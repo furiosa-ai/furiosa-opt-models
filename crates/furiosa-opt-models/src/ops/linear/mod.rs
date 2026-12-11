@@ -35,6 +35,7 @@ pub mod affine;
 mod decode;
 pub(crate) mod experts;
 pub(crate) mod fp8;
+pub use fp8::batched as fp8_batched;
 mod grouped;
 pub mod grouped_moe;
 pub(crate) mod kernel;

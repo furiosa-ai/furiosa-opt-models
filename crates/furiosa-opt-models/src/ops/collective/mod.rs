@@ -15,6 +15,10 @@ use crate::{
     },
 };
 pub use alltoall::AllToAll;
+pub use ep4::{
+    Ep4AllToAllReduce, Ep4TokenDispatch, ExchangedFp4, ExchangedFp8, FastAllReduceFp8,
+    FastEpSlotCombine, O4, alltoall_4bit_and_add_shared, dispatch_4bit_overlapped,
+};
 use furiosa_opt_std::prelude::*;
 pub use gather::{
     AllGather, GatherLinear, GatherLinearPair, InTiles, Pieces, Tile as GatherTile, TileRows,
@@ -27,6 +31,7 @@ pub use scatter::{
 };
 
 mod alltoall;
+pub mod ep4;
 mod gather;
 pub mod prefix;
 mod scatter;
