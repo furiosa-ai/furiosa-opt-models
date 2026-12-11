@@ -346,6 +346,13 @@ impl KvScalar for f8e4m3 {
     }
 }
 
+pub(crate) type SharedValDm<G> = DmTensor<
+    bf16,
+    Chip<G>,
+    <G as Partition>::Cluster,
+    <G as Partition>::Slices,
+    m![{ <G as Partition>::Head }, { <G as Partition>::Keys }],
+>;
 /// Geometry and score scaling shared by shard-local attention and its softmax reduction.
 pub(crate) trait Partition: Sized {
     type Chip: M;
@@ -449,11 +456,17 @@ pub(crate) trait Partition: Sized {
         Kv::load_shared_key_trf::<Self, K>(device, key)
     }
 
-    fn load_shared_val<K: M, Kv: KvScalar>(
+    fn transpose_shared_val<K: M, Kv: KvScalar>(
         device: &mut Device,
         value: DmTensorView<'_, Kv, Chip<Self>, Self::Cluster, Self::Slices, K>,
+    ) -> SharedValDm<Self> {
+        Kv::transpose_shared_val::<Self, K>(device, value)
+    }
+
+    fn load_shared_val_trf(
+        device: &mut Device,
+        transposed: &SharedValDm<Self>,
     ) -> SharedValTrf<Self> {
-        let transposed = Kv::transpose_shared_val::<Self, K>(device, value);
         device
             .sub
             .begin(transposed.view())
@@ -464,6 +477,14 @@ pub(crate) trait Partition: Sized {
                 { Self::Keys } % 16
             ]>()
             .to_trf()
+    }
+
+    fn load_shared_val<K: M, Kv: KvScalar>(
+        device: &mut Device,
+        value: DmTensorView<'_, Kv, Chip<Self>, Self::Cluster, Self::Slices, K>,
+    ) -> SharedValTrf<Self> {
+        let transposed = Self::transpose_shared_val(device, value);
+        Self::load_shared_val_trf(device, &transposed)
     }
 
     fn qk_exp_shared<Count: M, Q: M, B: M, W: M>(
@@ -1641,6 +1662,495 @@ pub(crate) trait Partition: Sized {
             .commit();
         // SAFETY: every shard slice holds the merged output; `Merged` selects shard 0 (`1 # SHARDS`).
         unsafe { merged_raw.reshape() }
+    }
+
+    fn weighted_sum_fold_shared<W: M>(
+        device: &mut Device,
+        weight: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, W>,
+        sum: &Local<Self>,
+        lse: &Local<Self>,
+        val_trf: &SharedValTrf<Self>,
+        carry: &Partial<Self>,
+        running: &Local<Self>,
+    ) -> (Partial<Self>, Local<Self>) {
+        let shifted =
+            |device: &mut Device, statistic: &Local<Self>, top: &Statistics<Self>| -> Local<Self> {
+                device
+                    .main
+                    .begin(statistic.view())
+                    .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+                    .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, top))
+                    .vector_fp_unary(FpUnaryOp::Exp)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit()
+            };
+        let share = |device: &mut Device,
+                     shifted: &Local<Self>,
+                     divisor: &Statistics<Self>|
+         -> Statistics<Self> {
+            device
+                .main
+                .begin(shifted.view())
+                .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+                .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![1 # 4]>()
+                .vector_fp_div(divisor)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .to_vrf(&mut device.sub)
+        };
+        let held: Statistics<Self> = operand::<Self, _>(device, running);
+        let top: Statistics<Self> = device
+            .main
+            .begin(lse.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Max, &held)
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        let old = shifted(device, running, &top);
+        let new = shifted(device, lse, &top);
+        let new_operand: Statistics<Self> = operand::<Self, _>(device, &new);
+        let total: Local<Self> = device
+            .main
+            .begin(old.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, &new_operand)
+            .vector_clip(ClipBinaryOpF32::Max, 1e-6f32)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let divisor: Statistics<Self> = operand::<Self, _>(device, &total);
+        let statistic: Local<Self> = device
+            .main
+            .begin(total.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_unary(FpUnaryOp::Log)
+            .vector_fp_binary(FpBinaryOp::AddF, &top)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(top);
+        let mut terms = Terms::<Self>::new();
+        let old_share = share(device, &old, &divisor);
+        let sum_vrf: Statistics<Self> = operand::<Self, _>(device, sum);
+        device
+            .main
+            .begin(carry.view())
+            .fetch::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .collect::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![
+                    { Self::Rows },
+                    { Self::Groups },
+                    { Self::Head } / 8,
+                    { Self::Head } % 8 / 4
+                ],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &old_share)
+            .vector_widen_concat::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit_view(terms.view_mut().tile::<m![Summand], 1, m![
+                { Self::Rows },
+                { Self::Groups },
+                { Self::Head } / 8,
+                Summand = 1 #{!} 2,
+                { Self::Head } % 8
+            ]>(0));
+        let new_share = share(device, &new, &divisor);
+        device
+            .main
+            .begin(weight)
+            .fetch::<m![{ Self::Rows }, { Self::Groups }, { Self::Keys } / 16], m![
+                { Self::Keys } % 16
+            ]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }, { Self::Keys } / 16], m![
+                { Self::Keys } % 16
+            ]>()
+            .contract_outer::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Keys } / 16, { Self::Head } / 8],
+                m![{ Self::Keys } % 16],
+                _,
+                _,
+                _,
+            >(val_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8]>()
+            .contract_lane::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>(LaneMode::Interleaved)
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![
+                    { Self::Rows },
+                    { Self::Groups },
+                    { Self::Head } / 8,
+                    { Self::Head } % 8 / 4
+                ],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &new_share)
+            .vector_fp_div(&sum_vrf)
+            .vector_widen_concat::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit_view(terms.view_mut().tile::<m![Summand], 1, m![
+                { Self::Rows },
+                { Self::Groups },
+                { Self::Head } / 8,
+                Summand = 1 #{!} 2,
+                { Self::Head } % 8
+            ]>(1));
+        let folded: Partial<Self> = device
+            .main
+            .begin(terms.view())
+            .fetch::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand],
+                m![{ Self::Head } % 8],
+            >()
+            .collect::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![
+                    { Self::Rows },
+                    { Self::Groups },
+                    { Self::Head } / 8,
+                    Summand,
+                    { Self::Head } % 8 / 4
+                ],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_intra_slice_reduce::<
+                Summand,
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, { Self::Head } % 8 / 4],
+                m![{ Self::Head } % 4],
+            >(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_concat::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit();
+        (folded, statistic)
+    }
+
+    fn attend_fold<Q: M, K: M, B: M, Kv: KvScalar>(
+        device: &mut Device,
+        query: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, Q>,
+        key: DmTensorView<'_, Kv, Chip<Self>, Self::Cluster, Self::Slices, K>,
+        value: DmTensorView<'_, Kv, Chip<Self>, Self::Cluster, Self::Slices, K>,
+        bias: DmTensorView<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, B>,
+        carry: &Partial<Self>,
+        running: &Local<Self>,
+    ) -> (Partial<Self>, Local<Self>) {
+        let logits: Slots<Self, Self::Rows> =
+            qk_logits::<Self, Self::Rows, _, _, _, Kv>(device, query, key, bias)
+                .cast::<bf16, m![{ Self::Keys } % 8 # 16]>()
+                .commit_trim::<m![{ Self::Keys } % 8]>()
+                .commit();
+        let mut lse = Local::<Self>::new();
+        let weight = softmax_weights_and_lse::<Self, Self::Rows, bf16, _, 16>(
+            device,
+            &logits,
+            lse.view_mut(),
+        );
+        let val_t = Kv::transpose_val::<Self, Self::Rows, K>(device, value);
+        let val_trf: TrfTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Head } % 8],
+            m![{ Self::Rows }, { Self::Head } / 8, { Self::Keys }],
+        > = device
+            .sub
+            .begin(val_t.view())
+            .fetch::<m![
+                { Self::Head } % 8,
+                { Self::Rows },
+                { Self::Head } / 8,
+                { Self::Keys } / 16
+            ], m![{ Self::Keys } % 16]>()
+            .collect::<m![
+                { Self::Head } % 8,
+                { Self::Rows },
+                { Self::Head } / 8,
+                { Self::Keys } / 16
+            ], m![{ Self::Keys } % 16]>()
+            .to_trf();
+        drop(val_t);
+        let shifted =
+            |device: &mut Device, statistic: &Local<Self>, top: &Statistics<Self>| -> Local<Self> {
+                device
+                    .main
+                    .begin(statistic.view())
+                    .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+                    .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, top))
+                    .vector_fp_unary(FpUnaryOp::Exp)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit()
+            };
+        let share = |device: &mut Device,
+                     shifted: &Local<Self>,
+                     divisor: &Statistics<Self>|
+         -> Statistics<Self> {
+            device
+                .main
+                .begin(shifted.view())
+                .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+                .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![1 # 4]>()
+                .vector_fp_div(divisor)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .to_vrf(&mut device.sub)
+        };
+        let held: Statistics<Self> = operand::<Self, _>(device, running);
+        let top: Statistics<Self> = device
+            .main
+            .begin(lse.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Max, &held)
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        let old = shifted(device, running, &top);
+        let new = shifted(device, &lse, &top);
+        let new_operand: Statistics<Self> = operand::<Self, _>(device, &new);
+        let total: Local<Self> = device
+            .main
+            .begin(old.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, &new_operand)
+            .vector_clip(ClipBinaryOpF32::Max, 1e-6f32)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let divisor: Statistics<Self> = operand::<Self, _>(device, &total);
+        let statistic: Local<Self> = device
+            .main
+            .begin(total.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_unary(FpUnaryOp::Log)
+            .vector_fp_binary(FpBinaryOp::AddF, &top)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(top);
+        let mut terms = Terms::<Self>::new();
+        let old_share = share(device, &old, &divisor);
+        device
+            .main
+            .begin(carry.view())
+            .fetch::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .collect::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![
+                    { Self::Rows },
+                    { Self::Groups },
+                    { Self::Head } / 8,
+                    { Self::Head } % 8 / 4
+                ],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &old_share)
+            .vector_widen_concat::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit_view(terms.view_mut().tile::<m![Summand], 1, m![
+                { Self::Rows },
+                { Self::Groups },
+                { Self::Head } / 8,
+                Summand = 1 #{!} 2,
+                { Self::Head } % 8
+            ]>(0));
+        drop(old_share);
+        let sum_vrf: Statistics<Self> = device
+            .main
+            .begin(weight.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }, { Self::Keys } / 16], m![
+                { Self::Keys } % 16
+            ]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }, { Self::Keys } / 8], m![
+                { Self::Keys } % 8
+            ]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Keys } / 4],
+                m![{ Self::Keys } % 4],
+            >()
+            .vector_intra_slice_reduce::<Self::Key, m![{ Self::Rows }, { Self::Groups }], m![1 # 4]>(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, 1e-6f32)
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        let new_share = share(device, &new, &divisor);
+        device
+            .main
+            .begin(weight.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }, { Self::Keys } / 16], m![
+                { Self::Keys } % 16
+            ]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }, { Self::Keys } / 16], m![
+                { Self::Keys } % 16
+            ]>()
+            .contract_outer::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Keys } / 16, { Self::Head } / 8],
+                m![{ Self::Keys } % 16],
+                _,
+                _,
+                _,
+            >(&val_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8]>()
+            .contract_lane::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>(LaneMode::Interleaved)
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![
+                    { Self::Rows },
+                    { Self::Groups },
+                    { Self::Head } / 8,
+                    { Self::Head } % 8 / 4
+                ],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &new_share)
+            .vector_fp_div(&sum_vrf)
+            .vector_widen_concat::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit_view(terms.view_mut().tile::<m![Summand], 1, m![
+                { Self::Rows },
+                { Self::Groups },
+                { Self::Head } / 8,
+                Summand = 1 #{!} 2,
+                { Self::Head } % 8
+            ]>(1));
+        let folded: Partial<Self> = device
+            .main
+            .begin(terms.view())
+            .fetch::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand],
+                m![{ Self::Head } % 8],
+            >()
+            .collect::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![
+                    { Self::Rows },
+                    { Self::Groups },
+                    { Self::Head } / 8,
+                    Summand,
+                    { Self::Head } % 8 / 4
+                ],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_intra_slice_reduce::<
+                Summand,
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, { Self::Head } % 8 / 4],
+                m![{ Self::Head } % 4],
+            >(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Head } % 8],
+            >()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit();
+        (folded, statistic)
     }
 }
 

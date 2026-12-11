@@ -1266,8 +1266,6 @@ impl<
         let s_next_trf = update_state(
             device, &k_c, &v_burst, &r_c, &decay_vrf, &beta_vrf, &mut s_dm, &mut s_t,
         );
-        emit_output(device, last, &q_c, &z_burst, &s_next_trf);
-
         // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
         unsafe {
             s_dm.view()
@@ -1279,6 +1277,7 @@ impl<
                 .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G # ({ Gp<K> }), Dv / 8], m![Dk, Dv % 8]>()
         }
         .to_hbm_view(&mut device.tdma, state.view_mut());
+        emit_output(device, last, &q_c, &z_burst, &s_next_trf);
     }
 }
 
@@ -1862,6 +1861,18 @@ impl<
             .commit_trim::<m![Dv % 8]>()
             .commit_view(s_dm.view_mut());
 
+        // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
+        unsafe {
+            s_dm.view()
+                .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                    K % ({ Hk<K> }),
+                    { Gp<K> } = { GROUPS } # ({ Gp<K> }),
+                    Dv / 8
+                ]>(0)
+                .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G # ({ Gp<K> }), Dv / 8], m![Dk, Dv % 8]>()
+        }
+        .to_hbm_view(&mut device.tdma, state.view_mut());
+
         let s_next_t = state_to_t(device, &s_dm);
         let s_next_trf: TrfTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8], m![Dk]> = device
             .sub
@@ -1936,18 +1947,6 @@ impl<
                     Dv
                 ]>(0)
         });
-
-        // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
-        unsafe {
-            s_dm.view()
-                .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
-                    K % ({ Hk<K> }),
-                    { Gp<K> } = { GROUPS } # ({ Gp<K> }),
-                    Dv / 8
-                ]>(0)
-                .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G # ({ Gp<K> }), Dv / 8], m![Dk, Dv % 8]>()
-        }
-        .to_hbm_view(&mut device.tdma, state.view_mut());
 
         crate::tensor::live::Small(out)
     }

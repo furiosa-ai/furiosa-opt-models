@@ -415,6 +415,10 @@ where
                         ]>()
                 });
 
+                let mut taps: TapsDm<Taps, GROUPS, SLICE_GROUPS, ROWS, Channels, Chips> =
+                    DmTensor::new();
+                Self::mul_tap_into::<GROUPS, SLICE_GROUPS, ROWS>(device, ext, 0, &w0, &mut taps);
+
                 // SAFETY: `state[0..3]` stores the trailing 3 live rows for the next call.
                 let state_dst = unsafe {
                     state
@@ -499,9 +503,6 @@ where
                     .to_hbm_view(&mut device.tdma, state_dst);
                 }
 
-                let mut taps: TapsDm<Taps, GROUPS, SLICE_GROUPS, ROWS, Channels, Chips> =
-                    DmTensor::new();
-                Self::mul_tap_into::<GROUPS, SLICE_GROUPS, ROWS>(device, ext, 0, &w0, &mut taps);
                 Self::mul_tap_into::<GROUPS, SLICE_GROUPS, ROWS>(device, ext, 1, &w1, &mut taps);
                 Self::mul_tap_into::<GROUPS, SLICE_GROUPS, ROWS>(device, ext, 2, &w2, &mut taps);
                 Self::mul_tap_into::<GROUPS, SLICE_GROUPS, ROWS>(device, ext, 3, &w3, &mut taps);
