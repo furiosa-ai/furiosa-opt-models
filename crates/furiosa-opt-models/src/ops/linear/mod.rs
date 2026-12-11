@@ -479,6 +479,23 @@ where
     }
 }
 
+/// Owned HBM rows delegate to the borrowed projection so `Convert::to_hbm` composes directly.
+impl<In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
+    Op<HbmTensor<bf16, Chips, m![Rows, In]>> for Linear<In, Out, Chips, T>
+where
+    T: Borrow<HbmTensor<bf16, Chips, m![Out, In]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: HbmTensor<bf16, Chips, m![Rows, In]>,
+    ) -> HbmTensor<bf16, Chips, m![Rows, Out]> {
+        self.forward(device, &input)
+    }
+}
+
 /// BF16 coefficients with an FP32 bias whose FP32 sums come out unrounded: its checkpoint's
 /// `weight` and `bias`, held as `W` and `B`, the HBM tensors or borrows of them.
 #[derive(DeviceSend, Load)]
