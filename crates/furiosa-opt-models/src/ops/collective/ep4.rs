@@ -436,14 +436,12 @@ pub fn dispatch_4bit_raw<MaxLocal: AxisName, Hidden: AxisName>(
 
 /// Runs 4-bit `AllToAll` overlapped with `work`, then decodes, sums peers, and adds `Shared`.
 #[allow(clippy::too_many_arguments)]
-pub fn alltoall_4bit_and_add_shared<MaxLocal: AxisName, Hidden: AxisName>(
+pub fn alltoall_4bit_raw<MaxLocal: AxisName, Hidden: AxisName>(
     device: &mut Device,
     local_global_4: &HbmTensor<i8, ChipMap<4>, m![{ Symbol<Pieces<MaxLocal, 4>> }, Hidden / 2]>,
     shared_bf16: &mut HbmTensor<bf16, ChipMap<4>, m![MaxLocal, Hidden]>,
     live_local: &Value<ChipMap<4>>,
-    fp8_scale: f32,
     exchanged_4: &mut ExchangedFp4<MaxLocal, Hidden>,
-    out_bf16: &mut HbmTensor<bf16, ChipMap<4>, m![MaxLocal, Hidden]>,
     mut work: impl FnMut(&mut Device, &mut HbmTensor<bf16, ChipMap<4>, m![MaxLocal, Hidden]>),
 ) {
     const {
@@ -454,8 +452,6 @@ pub fn alltoall_4bit_and_add_shared<MaxLocal: AxisName, Hidden: AxisName>(
     if n_local == 0 {
         return;
     }
-    let comb_blocks = (n_local + CombBlk::SIZE - 1) / CombBlk::SIZE;
-
     if n_local <= Pref128::SIZE {
         alltoall_prefix_extent_4bit::<Pref128, MaxLocal, Hidden>(
             device,
@@ -479,6 +475,26 @@ pub fn alltoall_4bit_and_add_shared<MaxLocal: AxisName, Hidden: AxisName>(
         src.to_hbm_view(&mut device.tdma, exchanged_4.view_mut());
         work(device, shared_bf16);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decode_exchanged_add<MaxLocal: AxisName, Hidden: AxisName>(
+    device: &mut Device,
+    exchanged_4: &ExchangedFp4<MaxLocal, Hidden>,
+    shared_bf16: &HbmTensor<bf16, ChipMap<4>, m![MaxLocal, Hidden]>,
+    live_local: &Value<ChipMap<4>>,
+    fp8_scale: f32,
+    out_bf16: &mut HbmTensor<bf16, ChipMap<4>, m![MaxLocal, Hidden]>,
+) {
+    const {
+        assert!(MaxLocal::SIZE == 1024);
+        assert!(Hidden::SIZE == 4096);
+    }
+    let n_local = live_local.extent::<m![MaxLocal]>();
+    if n_local == 0 {
+        return;
+    }
+    let comb_blocks = (n_local + CombBlk::SIZE - 1) / CombBlk::SIZE;
 
     let ex_view = unsafe {
         exchanged_4
@@ -609,6 +625,35 @@ pub fn alltoall_4bit_and_add_shared<MaxLocal: AxisName, Hidden: AxisName>(
     if comb_blocks % 2 == 1 {
         run_ps(device, comb_blocks - 1, &peers4_a, &sh_a, out_bf16);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn alltoall_4bit_and_add_shared<MaxLocal: AxisName, Hidden: AxisName>(
+    device: &mut Device,
+    local_global_4: &HbmTensor<i8, ChipMap<4>, m![{ Symbol<Pieces<MaxLocal, 4>> }, Hidden / 2]>,
+    shared_bf16: &mut HbmTensor<bf16, ChipMap<4>, m![MaxLocal, Hidden]>,
+    live_local: &Value<ChipMap<4>>,
+    fp8_scale: f32,
+    exchanged_4: &mut ExchangedFp4<MaxLocal, Hidden>,
+    out_bf16: &mut HbmTensor<bf16, ChipMap<4>, m![MaxLocal, Hidden]>,
+    work: impl FnMut(&mut Device, &mut HbmTensor<bf16, ChipMap<4>, m![MaxLocal, Hidden]>),
+) {
+    alltoall_4bit_raw(
+        device,
+        local_global_4,
+        shared_bf16,
+        live_local,
+        exchanged_4,
+        work,
+    );
+    decode_exchanged_add(
+        device,
+        exchanged_4,
+        shared_bf16,
+        live_local,
+        fp8_scale,
+        out_bf16,
+    );
 }
 
 fn broadcast_prefix_extent<S: AxisName, MaxLocal: AxisName, Hidden: AxisName>(
@@ -1083,23 +1128,24 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
             Sl256<Hidden>,
             m![Comb256 % 2, SlotsPerRow, Hidden % (Hidden / 4)],
         > = DmTensor::new();
-        let mut w_a: DmTensor<f32, Chips, Cl256, Sl256<Hidden>, m![Comb256 % 2, 16]> =
-            DmTensor::new();
-        let mut w_b: DmTensor<f32, Chips, Cl256, Sl256<Hidden>, m![Comb256 % 2, 16]> =
-            DmTensor::new();
+        let w_all: DmTensor<
+            f32,
+            Chips,
+            Cl256,
+            Sl256<Hidden>,
+            m![ActGlobal / 256, Comb256 % 2, 16],
+        > = w_flat.to_dm(&mut device.tdma);
 
-        let load_flat =
-            |dev: &mut Device,
-             gblk: usize,
-             xd: &mut DmTensor<
-                f8e4m3,
-                Chips,
-                Cl256,
-                Sl256<Hidden>,
-                m![Comb256 % 2, SlotsPerRow, Hidden % (Hidden / 4)],
-            >,
-             wd: &mut DmTensor<f32, Chips, Cl256, Sl256<Hidden>, m![Comb256 % 2, 16]>| {
-                s_flat
+        let load_flat = |dev: &mut Device,
+                         gblk: usize,
+                         xd: &mut DmTensor<
+            f8e4m3,
+            Chips,
+            Cl256,
+            Sl256<Hidden>,
+            m![Comb256 % 2, SlotsPerRow, Hidden % (Hidden / 4)],
+        >| {
+            s_flat
                 .clone()
                 .tile::<
                     m![ActGlobal / 256],
@@ -1107,15 +1153,7 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
                     m![ActGlobal / 256 = 1 # (ActGlobal / 256), Comb256, SlotsPerRow, Hidden],
                 >(gblk)
                 .to_dm_view(&mut dev.tdma, xd.view_mut());
-                w_flat
-                .clone()
-                .tile::<
-                    m![ActGlobal / 256],
-                    1,
-                    m![ActGlobal / 256 = 1 # (ActGlobal / 256), Comb256, 16],
-                >(gblk)
-                .to_dm_view(&mut dev.tdma, wd.view_mut());
-            };
+        };
         let run_flat =
             |dev: &mut Device,
              gblk: usize,
@@ -1126,7 +1164,6 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
                 Sl256<Hidden>,
                 m![Comb256 % 2, SlotsPerRow, Hidden % (Hidden / 4)],
             >,
-             ws: &DmTensor<f32, Chips, Cl256, Sl256<Hidden>, m![Comb256 % 2, 16]>,
              out_4bit: &mut HbmTensor<i8, Chips, m![OutRows, Hidden / 2]>| {
                 let w_vrf: VrfTensor<
                     f32,
@@ -1137,8 +1174,19 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
                 > = dev
                     .sub
                     .begin(unsafe {
-                        ws.view()
-                        .reshape::<Chips, Cl256, Sl256<Hidden>, m![Comb256 % 2, SlotsPerRow # 16]>()
+                        w_all
+                            .view()
+                            .tile::<
+                                m![ActGlobal / 256],
+                                1,
+                                m![ActGlobal / 256 = 1 # (ActGlobal / 256), Comb256 % 2, 16],
+                            >(gblk)
+                            .reshape::<
+                                Chips,
+                                Cl256,
+                                Sl256<Hidden>,
+                                m![ActGlobal / 256 = 1 # (ActGlobal / 256), Comb256 % 2, SlotsPerRow # 16],
+                            >()
                     })
                     .fetch::<m![Comb256 % 2, SlotsPerRow], m![1 # 8]>()
                     .collect::<m![Comb256 % 2, SlotsPerRow], m![1 # 8]>()
@@ -1238,34 +1286,39 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
             };
 
         if local_blocks == 4 {
-            load_flat(device, 0, &mut x_a, &mut w_a);
+            load_flat(device, 0, &mut x_a);
             for pair in 0..8usize {
                 let b0 = pair * 2;
                 let b1 = b0 + 1;
-                load_flat(device, b1, &mut x_b, &mut w_b);
-                run_flat(device, b0, &x_a, &w_a, out_4bit);
+                load_flat(device, b1, &mut x_b);
+                run_flat(device, b0, &x_a, out_4bit);
                 if b1 + 1 < 16 {
-                    load_flat(device, b1 + 1, &mut x_a, &mut w_a);
+                    load_flat(device, b1 + 1, &mut x_a);
                 }
-                run_flat(device, b1, &x_b, &w_b, out_4bit);
+                run_flat(device, b1, &x_b, out_4bit);
             }
         } else {
             let pairs = local_blocks / 2;
+            load_flat(device, 0, &mut x_a);
             for p in 0..4usize {
                 let base = p * 4;
-                load_flat(device, base, &mut x_a, &mut w_a);
+                if local_blocks % 2 == 1 && p > 0 {
+                    load_flat(device, base, &mut x_a);
+                }
                 for pair in 0..pairs {
                     let b0 = base + pair * 2;
                     let b1 = b0 + 1;
-                    load_flat(device, b1, &mut x_b, &mut w_b);
-                    run_flat(device, b0, &x_a, &w_a, out_4bit);
+                    load_flat(device, b1, &mut x_b);
+                    run_flat(device, b0, &x_a, out_4bit);
                     if pair * 2 + 2 < local_blocks {
-                        load_flat(device, b1 + 1, &mut x_a, &mut w_a);
+                        load_flat(device, b1 + 1, &mut x_a);
+                    } else if local_blocks % 2 == 0 && p + 1 < 4 {
+                        load_flat(device, (p + 1) * 4, &mut x_a);
                     }
-                    run_flat(device, b1, &x_b, &w_b, out_4bit);
+                    run_flat(device, b1, &x_b, out_4bit);
                 }
                 if local_blocks % 2 == 1 {
-                    run_flat(device, base + local_blocks - 1, &x_a, &w_a, out_4bit);
+                    run_flat(device, base + local_blocks - 1, &x_a, out_4bit);
                 }
             }
         }
@@ -1581,8 +1634,29 @@ impl<MaxLocal: AxisName, Hidden: AxisName> FastAllReduceFp8<MaxLocal, Hidden> {
         gathered: &mut HbmTensor<f8e4m3, ChipMap<4>, m![{ Symbol<Pieces<MaxLocal, 4>> }, Hidden]>,
         out_fp8: &mut HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>,
     ) {
+        self.reduce_into_overlap(
+            device,
+            local_fp8,
+            live_local,
+            fp8_scale,
+            gathered,
+            out_fp8,
+            |_| {},
+        );
+    }
+
+    pub fn reduce_into_overlap<F: FnMut(&mut Device)>(
+        &self,
+        device: &mut Device,
+        local_fp8: &HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>,
+        live_local: &Value<ChipMap<4>>,
+        fp8_scale: f32,
+        gathered: &mut HbmTensor<f8e4m3, ChipMap<4>, m![{ Symbol<Pieces<MaxLocal, 4>> }, Hidden]>,
+        out_fp8: &mut HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>,
+        work: F,
+    ) {
         Ep4TokenDispatch::<MaxLocal, Hidden>::new()
-            .dispatch_into(device, local_fp8, live_local, gathered);
+            .dispatch_with_overlap(device, local_fp8, live_local, gathered, work);
         let n_local = live_local.extent::<m![MaxLocal]>();
         let comb_blocks = (n_local + CombBlk::SIZE - 1) / CombBlk::SIZE;
         if comb_blocks == 0 {
@@ -1593,24 +1667,37 @@ impl<MaxLocal: AxisName, Hidden: AxisName> FastAllReduceFp8<MaxLocal, Hidden> {
                 .view()
                 .reshape::<ChipMap<4>, m![Peers4, MaxLocal / 128, CombBlk, Hidden]>()
         };
-        for blk in 0..comb_blocks {
-            let peers_dm: DmTensor<
-                f8e4m3,
-                ChipMap<4>,
-                Cl,
-                Sl<Hidden>,
-                m![Peers4, Hidden % (Hidden / 4)],
-            > = g_view
+        let load_p = |dev: &mut Device,
+                      b: usize,
+                      dst: &mut DmTensor<
+            f8e4m3,
+            ChipMap<4>,
+            Cl,
+            Sl<Hidden>,
+            m![Peers4, Hidden % (Hidden / 4)],
+        >| {
+            g_view
                 .clone()
                 .tile::<
                     m![MaxLocal / 128],
                     1,
                     m![Peers4, MaxLocal / 128 = 1 # (MaxLocal / 128), CombBlk, Hidden],
-                >(blk)
-                .to_dm(&mut device.tdma);
-            let sum_dm: DmTensor<f8e4m3, ChipMap<4>, Cl, Sl<Hidden>, m![Hidden % (Hidden / 4)]> =
-                device
-                    .main
+                >(b)
+                .to_dm_view(&mut dev.tdma, dst.view_mut());
+        };
+        let run_p =
+            |dev: &mut Device,
+             b: usize,
+             peers_dm: &DmTensor<
+                f8e4m3,
+                ChipMap<4>,
+                Cl,
+                Sl<Hidden>,
+                m![Peers4, Hidden % (Hidden / 4)],
+            >,
+             out_fp8: &mut HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>| {
+                let sum_dm: DmTensor<f8e4m3, ChipMap<4>, Cl, Sl<Hidden>, m![Hidden % (Hidden / 4)]> =
+                dev.main
                     .begin(peers_dm.view())
                     .fetch::<m![Hidden % (Hidden / 4) / 32, Peers4], m![Hidden % 32]>()
                     .fetch_cast::<f32>()
@@ -1628,15 +1715,46 @@ impl<MaxLocal: AxisName, Hidden: AxisName> FastAllReduceFp8<MaxLocal, Hidden> {
                         m![Hidden % 4],
                     >(IntraSliceReduceOpF32::Add)
                     .vector_widen_concat::<m![Hidden % (Hidden / 4) / 8], m![Hidden % 8]>()
+                    .vector_clip(ClipBinaryOpF32::Max, -448.0f32)
+                    .vector_clip(ClipBinaryOpF32::Min, 448.0f32)
                     .vector_final()
                     .cast::<f8e4m3, m![Hidden % 8 # 32]>()
                     .commit_trim::<m![Hidden % 8]>()
                     .commit();
-            sum_dm.view().to_hbm_view(
-                &mut device.tdma,
+                sum_dm.view().to_hbm_view(
+                &mut dev.tdma,
                 unsafe { out_fp8.view_mut().reshape::<ChipMap<4>, m![MaxLocal / 128, CombBlk, Hidden]>() }
-                    .tile::<m![MaxLocal / 128], 1, m![MaxLocal / 128 = 1 #{!} (MaxLocal / 128), CombBlk, Hidden]>(blk),
+                    .tile::<m![MaxLocal / 128], 1, m![MaxLocal / 128 = 1 #{!} (MaxLocal / 128), CombBlk, Hidden]>(b),
             );
+            };
+        let mut p_a: DmTensor<
+            f8e4m3,
+            ChipMap<4>,
+            Cl,
+            Sl<Hidden>,
+            m![Peers4, Hidden % (Hidden / 4)],
+        > = DmTensor::new();
+        let mut p_b: DmTensor<
+            f8e4m3,
+            ChipMap<4>,
+            Cl,
+            Sl<Hidden>,
+            m![Peers4, Hidden % (Hidden / 4)],
+        > = DmTensor::new();
+        load_p(device, 0, &mut p_a);
+        let pairs = comb_blocks / 2;
+        for pair in 0..pairs {
+            let b0 = pair * 2;
+            let b1 = b0 + 1;
+            load_p(device, b1, &mut p_b);
+            run_p(device, b0, &p_a, out_fp8);
+            if b1 + 1 < comb_blocks {
+                load_p(device, b1 + 1, &mut p_a);
+            }
+            run_p(device, b1, &p_b, out_fp8);
+        }
+        if comb_blocks % 2 == 1 {
+            run_p(device, comb_blocks - 1, &p_a, out_fp8);
         }
     }
 
@@ -1650,6 +1768,30 @@ impl<MaxLocal: AxisName, Hidden: AxisName> FastAllReduceFp8<MaxLocal, Hidden> {
         local_4: &mut HbmTensor<i8, ChipMap<4>, m![MaxLocal, Hidden / 2]>,
         gathered_4: &mut HbmTensor<i8, ChipMap<4>, m![{ Symbol<Pieces<MaxLocal, 4>> }, Hidden / 2]>,
         out_fp8: &mut HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>,
+    ) {
+        self.reduce_4bit_overlap(
+            device,
+            local_fp8,
+            live_local,
+            fp8_scale,
+            local_4,
+            gathered_4,
+            out_fp8,
+            |_| {},
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_4bit_overlap(
+        &self,
+        device: &mut Device,
+        local_fp8: &HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>,
+        live_local: &Value<ChipMap<4>>,
+        fp8_scale: f32,
+        local_4: &mut HbmTensor<i8, ChipMap<4>, m![MaxLocal, Hidden / 2]>,
+        gathered_4: &mut HbmTensor<i8, ChipMap<4>, m![{ Symbol<Pieces<MaxLocal, 4>> }, Hidden / 2]>,
+        out_fp8: &mut HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>,
+        mut work: impl FnMut(&mut Device),
     ) {
         type SlAr<H> = m![Comb256 % 128, H / (H / 2)];
         const {
@@ -1751,8 +1893,10 @@ impl<MaxLocal: AxisName, Hidden: AxisName> FastAllReduceFp8<MaxLocal, Hidden> {
 
         if n_local <= Pref128::SIZE {
             broadcast_prefix_extent_4bit::<Pref128, MaxLocal, Hidden>(device, local_4, gathered_4);
+            work(device);
         } else if n_local <= Pref448::SIZE {
             broadcast_prefix_extent_4bit::<Pref448, MaxLocal, Hidden>(device, local_4, gathered_4);
+            work(device);
         } else {
             let dst = unsafe {
                 gathered_4
@@ -1760,6 +1904,7 @@ impl<MaxLocal: AxisName, Hidden: AxisName> FastAllReduceFp8<MaxLocal, Hidden> {
                     .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, MaxLocal, Hidden / 2]>()
             };
             local_4.view().to_hbm_view(&mut device.tdma, dst);
+            work(device);
         }
 
         let g_view = unsafe {

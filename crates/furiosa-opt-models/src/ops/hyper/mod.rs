@@ -16,6 +16,10 @@ pub use gated_residual::{
 };
 pub use mix::{ManifoldMix, WeightedCollapse};
 pub use sinkhorn::Sinkhorn;
+pub use site::{
+    HcDst, HcMix, ManifoldSiteCache, ManifoldSiteWeights, run_manifold_site_read,
+    run_manifold_site_write,
+};
 
 use crate::modules::residual::hyper::{CHUNK_ROWS as HYPER_CHUNK_ROWS, SINGLE_WAVE_MAX_ROWS};
 use core::marker::PhantomData;
@@ -27,6 +31,7 @@ mod expand;
 mod gated_residual;
 mod mix;
 mod sinkhorn;
+mod site;
 
 /// Default FP32 bit pattern for hyper-connection normalization and Sinkhorn epsilon (`1e-6`).
 pub const EPSILON: usize = 1e-6_f32.to_bits() as usize;

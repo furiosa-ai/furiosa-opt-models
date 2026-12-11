@@ -30,7 +30,7 @@ pub const UNIT_SCALE: u32 = 1.0_f32.to_bits();
 /// FP32 bit pattern of the denominator floor preventing division by zero during renormalization.
 pub const NORM_FLOOR: u32 = 1e-20_f32.to_bits();
 
-axes![Lane = 2];
+axes![Lane = 2, DualRows = 512];
 
 const MATCHED: TagGuard = TagGuard::matches([One, Ignore, Ignore, Ignore]);
 const NEGATIVE: TagGuard = TagGuard::matches([One, Ignore, Ignore, Ignore]);
@@ -611,7 +611,59 @@ where
         } else if const { Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) } && live <= 64 {
             self.forward_prefix::<D, Rows, 64>(device, logits)
         } else {
-            Op::forward(self, device, logits)
+            type Tile<R> = RouterTile<R>;
+            type Ts<R> = Symbol<Tile<R>>;
+            let tiles = (live + Tile::<Rows>::SIZE - 1) / Tile::<Rows>::SIZE;
+            let mut indices: HbmTensor<
+                i32,
+                Chips,
+                m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, TopK, Lane],
+            > = HbmTensor::new();
+            let mut weights: HbmTensor<
+                f32,
+                Chips,
+                m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, TopK, Lane],
+            > = HbmTensor::new();
+            let tiled_logits = unsafe {
+                logits
+                    .view()
+                    .reshape::<Chips, m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, Experts]>()
+            };
+            for t in 0..tiles {
+                let tile_dm: PerExpert<D, Tile<Rows>, Experts, Chips> = tiled_logits
+                    .tile::<
+                        m![Rows / ({ Ts<Rows> })],
+                        1,
+                        m![Rows / ({ Ts<Rows> }) = 1 # (Rows / ({ Ts<Rows> })), { Ts<Rows> }, Experts],
+                    >(t)
+                    .to_dm(&mut device.tdma);
+                let dm = self.route_dm(device, &tile_dm);
+                unsafe {
+                    dm.indices
+                        .view()
+                        .reshape::<Chips, Cluster, m![{ Ts<Rows> } # 256], m![TopK, Lane]>()
+                        .to_hbm_view(
+                            &mut device.tdma,
+                            indices.view_mut().tile::<
+                                m![Rows / ({ Ts<Rows> })],
+                                1,
+                                m![Rows / ({ Ts<Rows> }) = 1 #{!} (Rows / ({ Ts<Rows> })), { Ts<Rows> }, TopK, Lane],
+                            >(t),
+                        );
+                    dm.weights
+                        .view()
+                        .reshape::<Chips, Cluster, m![{ Ts<Rows> } # 256], m![TopK, Lane]>()
+                        .to_hbm_view(
+                            &mut device.tdma,
+                            weights.view_mut().tile::<
+                                m![Rows / ({ Ts<Rows> })],
+                                1,
+                                m![Rows / ({ Ts<Rows> }) = 1 #{!} (Rows / ({ Ts<Rows> })), { Ts<Rows> }, TopK, Lane],
+                            >(t),
+                        );
+                }
+            }
+            unsafe { Routes::new(indices.reshape(), weights.reshape()) }
         }
     }
 }
@@ -669,6 +721,889 @@ where
                 );
             Routes::new(indices.reshape(), weights.reshape())
         }
+    }
+
+    pub fn forward_dual_into<D: Float, Rows: AxisName>(
+        &self,
+        device: &mut Device,
+        logits: &HbmTensor<D, Chips, m![Rows, Experts]>,
+        count: &Value<Chips>,
+        out_indices: &mut super::RouteSlots<i32, Rows, TopK, Chips>,
+        out_weights: &mut super::RouteSlots<f32, Rows, TopK, Chips>,
+    ) {
+        const {
+            assert!(Rows::SIZE >= DualRows::SIZE && Rows::SIZE.is_multiple_of(DualRows::SIZE));
+            assert!(Experts::SIZE > 0 && Experts::SIZE <= 512 && Experts::SIZE.is_multiple_of(8));
+            assert!(Groups::SIZE > 0 && Experts::SIZE.is_multiple_of(Groups::SIZE));
+            assert!(TopGroups::SIZE > 0 && TopGroups::SIZE <= Groups::SIZE);
+            assert!(TopK::SIZE > 0 && TopK::SIZE <= Experts::SIZE);
+            assert!(
+                TopGroups::SIZE == Groups::SIZE
+                    || (Experts::SIZE / Groups::SIZE >= 8
+                        && (Experts::SIZE / Groups::SIZE).is_multiple_of(8))
+            );
+        }
+        let live = count.extent::<m![Rows]>();
+        if live == 0 {
+            return;
+        }
+        if live <= 16 {
+            let routes = self.forward_prefix::<D, Rows, 16>(device, logits);
+            unsafe {
+                routes
+                    .indices
+                    .view()
+                    .reshape::<Chips, m![Rows / 16, 16, TopK, Lane]>()
+                    .tile::<m![Rows / 16], 1, m![Rows / 16 = 1 # (Rows / 16), 16, TopK, Lane]>(0)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        out_indices
+                            .view_mut()
+                            .reshape::<Chips, m![Rows / 16, 16, TopK, Lane]>()
+                            .tile::<m![Rows / 16], 1, m![Rows / 16 = 1 #{!} (Rows / 16), 16, TopK, Lane]>(0),
+                    );
+                routes
+                    .weights
+                    .view()
+                    .reshape::<Chips, m![Rows / 16, 16, TopK, Lane]>()
+                    .tile::<m![Rows / 16], 1, m![Rows / 16 = 1 # (Rows / 16), 16, TopK, Lane]>(0)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        out_weights
+                            .view_mut()
+                            .reshape::<Chips, m![Rows / 16, 16, TopK, Lane]>()
+                            .tile::<m![Rows / 16], 1, m![Rows / 16 = 1 #{!} (Rows / 16), 16, TopK, Lane]>(0),
+                    );
+            }
+            return;
+        }
+
+        type DCl = m![DualRows / 256];
+        type DSl = m![DualRows % 256];
+        let not_matched = TagGuard::matches([BitReq::Zero, Ignore, Ignore, Ignore]);
+        let tiles = (live + DualRows::SIZE - 1) / DualRows::SIZE;
+
+        let bias_dm: DmTensor<f32, Chips, DCl, DSl, m![Experts]> =
+            self.bias.borrow().to_dm(&mut device.tdma);
+        let bias_vrf: VrfTensor<f32, Chips, DCl, DSl, m![Experts]> = device
+            .sub
+            .begin(bias_dm.view())
+            .fetch::<m![Experts / 8], m![Experts % 8]>()
+            .collect::<m![Experts / 8], m![Experts % 8]>()
+            .to_vrf();
+        drop(bias_dm);
+
+        let ranks_dm: DmTensor<i32, Chips, DCl, DSl, m![Experts]> =
+            self.ranks.borrow().to_dm(&mut device.tdma);
+        let ranks_vrf: VrfTensor<i32, Chips, DCl, DSl, m![Experts]> = device
+            .sub
+            .begin(ranks_dm.view())
+            .fetch::<m![Experts / 8], m![Experts % 8]>()
+            .collect::<m![Experts / 8], m![Experts % 8]>()
+            .to_vrf();
+
+        let tiled_logits = unsafe {
+            logits
+                .view()
+                .reshape::<Chips, m![Rows / 512, DualRows, Experts]>()
+        };
+
+        for t in 0..tiles {
+            let log_dm: DmTensor<D, Chips, DCl, DSl, m![Experts]> = tiled_logits
+                .clone()
+                .tile::<m![Rows / 512], 1, m![Rows / 512 = 1 # (Rows / 512), DualRows, Experts]>(t)
+                .to_dm(&mut device.tdma);
+
+            let scores: DmTensor<f32, Chips, DCl, DSl, m![Experts]> = device
+                .main
+                .begin(log_dm.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                .vector_fp_unary(FpUnaryOp::Sigmoid)
+                .vector_widen_concat::<m![Experts / 8], m![Experts % 8]>()
+                .vector_final()
+                .commit_trim::<m![Experts % 8]>()
+                .commit();
+            drop(log_dm);
+
+            let biased: DmTensor<f32, Chips, DCl, DSl, m![Experts]> = device
+                .main
+                .begin(scores.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                .vector_fp_binary(FpBinaryOp::AddF, &bias_vrf)
+                .vector_widen_concat::<m![Experts / 8], m![Experts % 8]>()
+                .vector_final()
+                .commit_trim::<m![Experts % 8]>()
+                .commit();
+
+            let mut eligible: DmTensor<i32, Chips, DCl, DSl, m![Experts]> = device
+                .main
+                .begin(biased.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Less(0.0),
+                    Cmp::Equal(0.0),
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_reinterpret::<i32>()
+                .vector_logic(LogicBinaryOpI32::BitXor, Branched::imm(NEGATIVE, i32::MAX))
+                .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(ZERO, 0))
+                .vector_final()
+                .commit_trim::<m![Experts % 8]>()
+                .commit();
+
+            if const { TopGroups::SIZE < Groups::SIZE } {
+                let g_keys: DmTensor<i32, Chips, DCl, DSl, m![Groups, { Gw<Experts, Groups> }]> =
+                    unsafe { eligible.reshape() };
+                let g_ranks_dm: DmTensorView<
+                    '_,
+                    i32,
+                    Chips,
+                    DCl,
+                    DSl,
+                    m![Groups, { Gw<Experts, Groups> }],
+                > = unsafe { ranks_dm.view().reshape() };
+                let g_ranks_vrf: VrfTensor<
+                    i32,
+                    Chips,
+                    DCl,
+                    DSl,
+                    m![Groups, { Gw<Experts, Groups> }],
+                > = device
+                    .sub
+                    .begin(g_ranks_dm.clone())
+                    .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                    .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                    .to_vrf();
+                let g_biased_vrf: VrfTensor<
+                    f32,
+                    Chips,
+                    DCl,
+                    DSl,
+                    m![Groups, { Gw<Experts, Groups> }],
+                > = device
+                    .sub
+                    .begin(unsafe {
+                        biased
+                            .view()
+                            .reshape::<Chips, DCl, DSl, m![Groups, { Gw<Experts, Groups> }]>()
+                    })
+                    .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                    .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                    .to_vrf();
+
+                let mut g_elig = g_keys;
+                let mut g_sum: DmTensor<f32, Chips, DCl, DSl, m![Groups, 1 # 8]> = DmTensor::new();
+                for top2 in 0..2usize {
+                    let bk: DmTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                        .main
+                        .begin(g_elig.view())
+                        .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                        .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![Groups, { Gw<Experts, Groups> } / 4], m![{ Gw<Experts, Groups> } % 4]>()
+                        .vector_intra_slice_reduce::<GroupWidth<Experts, Groups>, m![Groups], m![1 # 4]>(
+                            IntraSliceReduceOpI32::Max,
+                        )
+                        .vector_widen_pad::<m![1 # 8]>()
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    let bk_vrf: VrfTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                        .sub
+                        .begin(bk.view())
+                        .fetch::<m![Groups], m![1 # 8]>()
+                        .collect::<m![Groups], m![1 # 8]>()
+                        .to_vrf();
+                    drop(bk);
+                    let kd: DmTensor<i32, Chips, DCl, DSl, m![Groups, { Gw<Experts, Groups> }]> =
+                        device
+                            .main
+                            .begin(g_elig.view())
+                            .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                            .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Zero)
+                            .vector_fxp(FxpBinaryOp::SubFxpSat, &bk_vrf)
+                            .vector_final()
+                            .commit_trim::<m![{ Gw<Experts, Groups> } % 8]>()
+                            .commit();
+                    drop(bk_vrf);
+                    let br: DmTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                        .main
+                        .begin(kd.view())
+                        .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                        .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Comparison([
+                            Cmp::Equal(0),
+                            Cmp::False,
+                            Cmp::False,
+                            Cmp::False,
+                        ]))
+                        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                        .vector_logic(
+                            LogicBinaryOpI32::BitOr,
+                            Branched::imm(not_matched, i32::MIN).rf(MATCHED, &g_ranks_vrf),
+                        )
+                        .vector_narrow_split::<m![Groups, { Gw<Experts, Groups> } / 4], m![{ Gw<Experts, Groups> } % 4]>()
+                        .vector_intra_slice_reduce::<GroupWidth<Experts, Groups>, m![Groups], m![1 # 4]>(
+                            IntraSliceReduceOpI32::Max,
+                        )
+                        .vector_widen_pad::<m![1 # 8]>()
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    drop(kd);
+                    let br_vrf: VrfTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                        .sub
+                        .begin(br.view())
+                        .fetch::<m![Groups], m![1 # 8]>()
+                        .collect::<m![Groups], m![1 # 8]>()
+                        .to_vrf();
+                    drop(br);
+                    let rd: DmTensor<i32, Chips, DCl, DSl, m![Groups, { Gw<Experts, Groups> }]> =
+                        device
+                            .main
+                            .begin(g_ranks_dm.clone())
+                            .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                            .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Zero)
+                            .vector_fxp(FxpBinaryOp::SubFxpSat, &br_vrf)
+                            .vector_final()
+                            .commit_trim::<m![{ Gw<Experts, Groups> } % 8]>()
+                            .commit();
+                    drop(br_vrf);
+                    let val: DmTensor<f32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                        .main
+                        .begin(rd.view())
+                        .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                        .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Comparison([
+                            Cmp::Equal(0),
+                            Cmp::False,
+                            Cmp::False,
+                            Cmp::False,
+                        ]))
+                        .vector_reinterpret::<f32>()
+                        .vector_logic(LogicBinaryOpF32::BitAnd, 0.0_f32)
+                        .vector_logic(LogicBinaryOpF32::BitOr, Branched::rf(MATCHED, &g_biased_vrf))
+                        .vector_narrow_split::<m![Groups, { Gw<Experts, Groups> } / 4], m![{ Gw<Experts, Groups> } % 4]>()
+                        .vector_intra_slice_reduce::<GroupWidth<Experts, Groups>, m![Groups], m![1 # 4]>(
+                            IntraSliceReduceOpF32::Add,
+                        )
+                        .vector_widen_pad::<m![1 # 8]>()
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    if top2 == 0 {
+                        g_sum = val;
+                        let prev_vrf: VrfTensor<
+                            i32,
+                            Chips,
+                            DCl,
+                            DSl,
+                            m![Groups, { Gw<Experts, Groups> }],
+                        > = device
+                            .sub
+                            .begin(g_elig.view())
+                            .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                            .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                            .to_vrf();
+                        g_elig = device
+                            .main
+                            .begin(rd.view())
+                            .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                            .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Comparison([
+                                Cmp::Equal(0),
+                                Cmp::False,
+                                Cmp::False,
+                                Cmp::False,
+                            ]))
+                            .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                            .vector_logic(
+                                LogicBinaryOpI32::BitOr,
+                                Branched::imm(MATCHED, i32::MIN).rf(not_matched, &prev_vrf),
+                            )
+                            .vector_final()
+                            .commit_trim::<m![{ Gw<Experts, Groups> } % 8]>()
+                            .commit();
+                        drop(prev_vrf);
+                    } else {
+                        let v2: VrfTensor<f32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                            .sub
+                            .begin(val.view())
+                            .fetch::<m![Groups], m![1 # 8]>()
+                            .collect::<m![Groups], m![1 # 8]>()
+                            .to_vrf();
+                        g_sum = device
+                            .main
+                            .begin(g_sum.view())
+                            .fetch::<m![Groups], m![1 # 8]>()
+                            .collect::<m![Groups], m![1 # 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Zero)
+                            .vector_narrow_trim::<m![1 # 4]>()
+                            .vector_fp_binary(FpBinaryOp::AddF, &v2)
+                            .vector_widen_pad::<m![1 # 8]>()
+                            .vector_final()
+                            .commit_trim::<m![1 # 8]>()
+                            .commit();
+                        drop(v2);
+                    }
+                    drop(rd);
+                }
+                drop(g_ranks_vrf);
+                drop(g_biased_vrf);
+                drop(g_elig);
+
+                let mut gs_keys: DmTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                    .main
+                    .begin(g_sum.view())
+                    .fetch::<m![Groups], m![1 # 8]>()
+                    .collect::<m![Groups], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Comparison([
+                        Cmp::Less(0.0),
+                        Cmp::Equal(0.0),
+                        Cmp::False,
+                        Cmp::False,
+                    ]))
+                    .vector_reinterpret::<i32>()
+                    .vector_logic(LogicBinaryOpI32::BitXor, Branched::imm(NEGATIVE, i32::MAX))
+                    .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(ZERO, 0))
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+                drop(g_sum);
+
+                let g_id_dm: DmTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                    .main
+                    .begin(g_ranks_dm.clone())
+                    .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                    .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![Groups, { Gw<Experts, Groups> } / 4], m![{ Gw<Experts, Groups> } % 4]>()
+                    .vector_intra_slice_reduce::<GroupWidth<Experts, Groups>, m![Groups], m![1 # 4]>(
+                        IntraSliceReduceOpI32::Max,
+                    )
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+                let g_id_vrf: VrfTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                    .sub
+                    .begin(g_id_dm.view())
+                    .fetch::<m![Groups], m![1 # 8]>()
+                    .collect::<m![Groups], m![1 # 8]>()
+                    .to_vrf();
+
+                for _ in 0..TopGroups::SIZE {
+                    let best_g: DmTensor<i32, Chips, DCl, DSl, m![1 # 8]> = device
+                        .main
+                        .begin(gs_keys.view())
+                        .fetch::<m![Groups], m![1 # 8]>()
+                        .collect::<m![Groups], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_trim::<m![1 # 4]>()
+                        .vector_intra_slice_reduce::<Groups, m![1], m![1 # 4]>(
+                            IntraSliceReduceOpI32::Max,
+                        )
+                        .vector_widen_pad::<m![1 # 8]>()
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    let best_g_vrf: VrfTensor<i32, Chips, DCl, DSl, m![1 # 8]> = device
+                        .sub
+                        .begin(best_g.view())
+                        .fetch::<m![1], m![1 # 8]>()
+                        .collect::<m![1], m![1 # 8]>()
+                        .to_vrf();
+                    drop(best_g);
+                    let gd: DmTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                        .main
+                        .begin(gs_keys.view())
+                        .fetch::<m![Groups], m![1 # 8]>()
+                        .collect::<m![Groups], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_fxp(FxpBinaryOp::SubFxpSat, &best_g_vrf)
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    drop(best_g_vrf);
+                    let win_gid: DmTensor<i32, Chips, DCl, DSl, m![1 # 8]> = device
+                        .main
+                        .begin(gd.view())
+                        .fetch::<m![Groups], m![1 # 8]>()
+                        .collect::<m![Groups], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Comparison([
+                            Cmp::Equal(0),
+                            Cmp::False,
+                            Cmp::False,
+                            Cmp::False,
+                        ]))
+                        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                        .vector_logic(
+                            LogicBinaryOpI32::BitOr,
+                            Branched::imm(not_matched, i32::MIN).rf(MATCHED, &g_id_vrf),
+                        )
+                        .vector_narrow_trim::<m![1 # 4]>()
+                        .vector_intra_slice_reduce::<Groups, m![1], m![1 # 4]>(
+                            IntraSliceReduceOpI32::Max,
+                        )
+                        .vector_widen_pad::<m![1 # 8]>()
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    drop(gd);
+                    let win_gid_vrf: VrfTensor<i32, Chips, DCl, DSl, m![1 # 8]> = device
+                        .sub
+                        .begin(win_gid.view())
+                        .fetch::<m![1], m![1 # 8]>()
+                        .collect::<m![1], m![1 # 8]>()
+                        .to_vrf();
+                    drop(win_gid);
+                    let gid_diff: DmTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                        .main
+                        .begin(g_id_dm.view())
+                        .fetch::<m![Groups], m![1 # 8]>()
+                        .collect::<m![Groups], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_fxp(FxpBinaryOp::SubFxpSat, &win_gid_vrf)
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    drop(win_gid_vrf);
+                    let prev_gs: VrfTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                        .sub
+                        .begin(gs_keys.view())
+                        .fetch::<m![Groups], m![1 # 8]>()
+                        .collect::<m![Groups], m![1 # 8]>()
+                        .to_vrf();
+                    gs_keys = device
+                        .main
+                        .begin(gid_diff.view())
+                        .fetch::<m![Groups], m![1 # 8]>()
+                        .collect::<m![Groups], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Comparison([
+                            Cmp::Equal(0),
+                            Cmp::False,
+                            Cmp::False,
+                            Cmp::False,
+                        ]))
+                        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                        .vector_logic(
+                            LogicBinaryOpI32::BitOr,
+                            Branched::imm(MATCHED, i32::MIN).rf(not_matched, &prev_gs),
+                        )
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    drop(gid_diff);
+                    drop(prev_gs);
+                }
+                drop(g_id_vrf);
+                drop(g_id_dm);
+
+                let g_mask: DmTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                    .main
+                    .begin(gs_keys.view())
+                    .fetch::<m![Groups], m![1 # 8]>()
+                    .collect::<m![Groups], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::SubFxpSat, i32::MIN)
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+                drop(gs_keys);
+
+                let raw_keys: DmTensor<i32, Chips, DCl, DSl, m![Experts]> = device
+                    .main
+                    .begin(biased.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Comparison([
+                        Cmp::Less(0.0),
+                        Cmp::Equal(0.0),
+                        Cmp::False,
+                        Cmp::False,
+                    ]))
+                    .vector_reinterpret::<i32>()
+                    .vector_logic(LogicBinaryOpI32::BitXor, Branched::imm(NEGATIVE, i32::MAX))
+                    .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(ZERO, 0))
+                    .vector_final()
+                    .commit_trim::<m![Experts % 8]>()
+                    .commit();
+                let g_mask_vrf: VrfTensor<i32, Chips, DCl, DSl, m![Groups, 1 # 8]> = device
+                    .sub
+                    .begin(g_mask.view())
+                    .fetch::<m![Groups], m![1 # 8]>()
+                    .collect::<m![Groups], m![1 # 8]>()
+                    .to_vrf();
+                drop(g_mask);
+                let raw_g: DmTensor<i32, Chips, DCl, DSl, m![Groups, { Gw<Experts, Groups> }]> =
+                    unsafe { raw_keys.reshape() };
+                let raw_g_vrf: VrfTensor<
+                    i32,
+                    Chips,
+                    DCl,
+                    DSl,
+                    m![Groups, { Gw<Experts, Groups> }],
+                > = device
+                    .sub
+                    .begin(raw_g.view())
+                    .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                    .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                    .to_vrf();
+                let expanded_mask: DmTensor<
+                    i32,
+                    Chips,
+                    DCl,
+                    DSl,
+                    m![Groups, { Gw<Experts, Groups> }],
+                > = device
+                    .main
+                    .begin(raw_g.view())
+                    .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                    .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                    .vector_logic(LogicBinaryOpI32::BitOr, &g_mask_vrf)
+                    .vector_final()
+                    .commit_trim::<m![{ Gw<Experts, Groups> } % 8]>()
+                    .commit();
+                drop(raw_g);
+                drop(g_mask_vrf);
+                let g_mask_bc: DmTensor<i32, Chips, DCl, DSl, m![Groups, { Gw<Experts, Groups> }]> =
+                    device
+                        .main
+                        .begin(expanded_mask.view())
+                        .fetch::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                        .collect::<m![Groups, { Gw<Experts, Groups> } / 8], m![{ Gw<Experts, Groups> } % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Comparison([
+                            Cmp::Equal(0),
+                            Cmp::False,
+                            Cmp::False,
+                            Cmp::False,
+                        ]))
+                        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                        .vector_logic(
+                            LogicBinaryOpI32::BitOr,
+                            Branched::imm(not_matched, i32::MIN).rf(MATCHED, &raw_g_vrf),
+                        )
+                        .vector_final()
+                        .commit_trim::<m![{ Gw<Experts, Groups> } % 8]>()
+                        .commit();
+                drop(expanded_mask);
+                drop(raw_g_vrf);
+                eligible = unsafe { g_mask_bc.reshape() };
+            }
+            drop(biased);
+
+            let scores_vrf: VrfTensor<f32, Chips, DCl, DSl, m![Experts]> = device
+                .sub
+                .begin(scores.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .to_vrf();
+            drop(scores);
+
+            let mut chosen_ids: DmTensor<i32, Chips, DCl, DSl, m![TopK, 1 # 2]> = DmTensor::new();
+            let mut chosen_scores: DmTensor<f32, Chips, DCl, DSl, m![TopK, 1 # 2]> =
+                DmTensor::new();
+
+            for at in 0..TopK::SIZE {
+                let bk: DmTensor<i32, Chips, DCl, DSl, m![1 # 8]> = device
+                    .main
+                    .begin(eligible.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                    .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(
+                        IntraSliceReduceOpI32::Max,
+                    )
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+                let bk_vrf: VrfTensor<i32, Chips, DCl, DSl, m![1 # 8]> = device
+                    .sub
+                    .begin(bk.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                drop(bk);
+                let kd: DmTensor<i32, Chips, DCl, DSl, m![Experts]> = device
+                    .main
+                    .begin(eligible.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::SubFxpSat, &bk_vrf)
+                    .vector_final()
+                    .commit_trim::<m![Experts % 8]>()
+                    .commit();
+                drop(bk_vrf);
+                device
+                    .main
+                    .begin(kd.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Comparison([
+                        Cmp::Equal(0),
+                        Cmp::False,
+                        Cmp::False,
+                        Cmp::False,
+                    ]))
+                    .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                    .vector_logic(
+                        LogicBinaryOpI32::BitOr,
+                        Branched::imm(not_matched, i32::MIN).rf(MATCHED, &ranks_vrf),
+                    )
+                    .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                    .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(
+                        IntraSliceReduceOpI32::Max,
+                    )
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit_view(
+                        chosen_ids
+                            .view_mut()
+                            .tile::<m![TopK], 1, m![TopK = 1 #{!} (TopK), 1 # 2]>(at),
+                    );
+                drop(kd);
+                let br_vrf: VrfTensor<i32, Chips, DCl, DSl, m![1 # 8]> = device
+                    .sub
+                    .begin(
+                        chosen_ids
+                            .view()
+                            .tile::<m![TopK], 1, m![TopK = 1 # (TopK), 1 # 2]>(at),
+                    )
+                    .fetch::<m![1], m![1 # 2]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                let rd: DmTensor<i32, Chips, DCl, DSl, m![Experts]> = device
+                    .main
+                    .begin(ranks_dm.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::SubFxpSat, &br_vrf)
+                    .vector_final()
+                    .commit_trim::<m![Experts % 8]>()
+                    .commit();
+                drop(br_vrf);
+                device
+                    .main
+                    .begin(rd.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Comparison([
+                        Cmp::Equal(0),
+                        Cmp::False,
+                        Cmp::False,
+                        Cmp::False,
+                    ]))
+                    .vector_reinterpret::<f32>()
+                    .vector_logic(LogicBinaryOpF32::BitAnd, 0.0_f32)
+                    .vector_logic(LogicBinaryOpF32::BitOr, Branched::rf(MATCHED, &scores_vrf))
+                    .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                    .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(
+                        IntraSliceReduceOpF32::Add,
+                    )
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit_view(
+                        chosen_scores
+                            .view_mut()
+                            .tile::<m![TopK], 1, m![TopK = 1 #{!} (TopK), 1 # 2]>(at),
+                    );
+                if at + 1 < TopK::SIZE {
+                    let prev_vrf: VrfTensor<i32, Chips, DCl, DSl, m![Experts]> = device
+                        .sub
+                        .begin(eligible.view())
+                        .fetch::<m![Experts / 8], m![Experts % 8]>()
+                        .collect::<m![Experts / 8], m![Experts % 8]>()
+                        .to_vrf();
+                    eligible = device
+                        .main
+                        .begin(rd.view())
+                        .fetch::<m![Experts / 8], m![Experts % 8]>()
+                        .collect::<m![Experts / 8], m![Experts % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Comparison([
+                            Cmp::Equal(0),
+                            Cmp::False,
+                            Cmp::False,
+                            Cmp::False,
+                        ]))
+                        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                        .vector_logic(
+                            LogicBinaryOpI32::BitOr,
+                            Branched::imm(MATCHED, i32::MIN).rf(not_matched, &prev_vrf),
+                        )
+                        .vector_final()
+                        .commit_trim::<m![Experts % 8]>()
+                        .commit();
+                    drop(prev_vrf);
+                }
+                drop(rd);
+            }
+            drop(scores_vrf);
+
+            let out_ids_dm: DmTensor<i32, Chips, DCl, DSl, m![TopK, 1 # 2]> = device
+                .main
+                .begin(chosen_ids.view())
+                .fetch::<m![TopK], m![1 # 2]>()
+                .collect::<m![TopK], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp_with_mode(
+                    FxpBinaryOp::SubFxp,
+                    BinaryArgMode::Mode10,
+                    (Experts::SIZE - 1) as i32,
+                )
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+            drop(chosen_ids);
+
+            let scale = f32::from_bits(SCALE);
+            let out_w_dm: DmTensor<f32, Chips, DCl, DSl, m![TopK, 1 # 2]> = if const { RENORMALIZE }
+            {
+                let total: DmTensor<f32, Chips, DCl, DSl, m![1 # 8]> = device
+                    .main
+                    .begin(chosen_scores.view())
+                    .fetch::<m![TopK], m![1 # 2]>()
+                    .collect::<m![TopK], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_intra_slice_reduce::<TopK, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_clip(ClipBinaryOpF32::Add, f32::from_bits(NORM_FLOOR))
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+                let total_vrf: VrfTensor<f32, Chips, DCl, DSl, m![1 # 8]> = device
+                    .sub
+                    .begin(total.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                drop(total);
+                let shares: DmTensor<f32, Chips, DCl, DSl, m![TopK, 1 # 2]> = device
+                    .main
+                    .begin(chosen_scores.view())
+                    .fetch::<m![TopK], m![1 # 2]>()
+                    .collect::<m![TopK], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_div(&total_vrf)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit();
+                drop(total_vrf);
+                device
+                    .main
+                    .begin(shares.view())
+                    .fetch::<m![TopK], m![1 # 2]>()
+                    .collect::<m![TopK], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit()
+            } else {
+                device
+                    .main
+                    .begin(chosen_scores.view())
+                    .fetch::<m![TopK], m![1 # 2]>()
+                    .collect::<m![TopK], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit()
+            };
+            drop(chosen_scores);
+
+            unsafe {
+                out_ids_dm
+                    .view()
+                    .reshape::<Chips, DCl, DSl, m![TopK, Lane]>()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        out_indices
+                            .view_mut()
+                            .reshape::<Chips, m![Rows / 512, DualRows, TopK, Lane]>()
+                            .tile::<
+                                m![Rows / 512],
+                                1,
+                                m![Rows / 512 = 1 #{!} (Rows / 512), DualRows, TopK, Lane],
+                            >(t),
+                    );
+                out_w_dm
+                    .view()
+                    .reshape::<Chips, DCl, DSl, m![TopK, Lane]>()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        out_weights
+                            .view_mut()
+                            .reshape::<Chips, m![Rows / 512, DualRows, TopK, Lane]>()
+                            .tile::<
+                                m![Rows / 512],
+                                1,
+                                m![Rows / 512 = 1 #{!} (Rows / 512), DualRows, TopK, Lane],
+                            >(t),
+                    );
+            }
+        }
+        drop(bias_vrf);
+        drop(ranks_vrf);
+        drop(ranks_dm);
     }
 }
 

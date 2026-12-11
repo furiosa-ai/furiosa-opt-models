@@ -497,22 +497,6 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
         if blocks == 0 {
             return;
         }
-        let w_dm: DmTensor<
-            f8e4m3,
-            Chips,
-            WideCl,
-            WideSl<In, Out>,
-            m![Out % (Out / 4), In % (In / 64)],
-        > = weights
-            .view()
-            .tile::<m![Layers], 1, m![
-                Layers = 1 # Layers,
-                Out / (Out / 4),
-                In / (In / 64),
-                Out % (Out / 4),
-                In % (In / 64)
-            ]>(layer)
-            .to_dm(&mut device.tdma);
         let x_blk = unsafe { x.view().reshape::<Chips, m![MaxRows / 256, WideRb, In]>() };
         let mut x_a: DmTensor<
             f8e4m3,
@@ -544,90 +528,128 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
                 )
                 .to_dm_view(&mut dev.tdma, dst.view_mut());
         };
-        let run_x = |dev: &mut Device,
-                     blk: usize,
-                     src: &DmTensor<
+        load_x(device, 0, &mut x_a);
+        let w_dm: DmTensor<
+            f8e4m3,
+            Chips,
+            WideCl,
+            WideSl<In, Out>,
+            m![Out % (Out / 4), In % (In / 64)],
+        > = weights
+            .view()
+            .tile::<m![Layers], 1, m![
+                Layers = 1 # Layers,
+                Out / (Out / 4),
+                In / (In / 64),
+                Out % (Out / 4),
+                In % (In / 64)
+            ]>(layer)
+            .to_dm(&mut device.tdma);
+        type WideOutRedSl<O> = m![
+            O / (O / 4),
+            O % (O / 4) / (O / 16),
+            WideRb % 64 / 8,
+            WideRb % 128 / 64
+        ];
+        let make_trf = |dev: &mut Device,
+                        src: &DmTensor<
             f8e4m3,
             Chips,
             WideCl,
             Wide256XLoadSl<In, Out>,
             m![WideRb % 64, In % 256],
-        >,
-                     out: &mut Fp8Rows<MaxRows, Out, Chips>| {
-            let x_wide: DmTensor<
-                f8e4m3,
-                Chips,
-                WideCl,
-                WideSl<In, Out>,
-                m![WideRb % 64, In % 128 / 32, WideRb % 128 / 64, In % 32],
-            > = dev
-                .sub
+        >|
+         -> TrfTensor<
+            f8e4m3,
+            Chips,
+            WideCl,
+            WideSl<In, Out>,
+            m![WideRb % 8],
+            m![In % 128 / 64, WideRb % 64 / 8, WideRb % 128 / 64, In % 64],
+        > {
+            dev.sub
                 .begin(src.view())
-                .fetch::<m![WideRb % 64, In % 128 / 32, In % 256 / 128], m![In % 32]>()
-                .switch::<WideSl<In, Out>, m![WideRb % 64, In % 128 / 32, WideRb % 128 / 64]>(
-                    SwitchConfig::InterTranspose {
-                        slice1: 2,
-                        slice0: 1,
-                        time0: 1,
-                    },
-                )
-                .collect::<m![WideRb % 64, In % 128 / 32, WideRb % 128 / 64], m![In % 32]>()
-                .commit_trim::<m![In % 32]>()
-                .commit();
-            let x_trf: TrfTensor<
-                f8e4m3,
-                Chips,
-                WideCl,
-                WideSl<In, Out>,
-                m![WideRb % 8],
-                m![WideRb % 128 / 8, In % (In / 64)],
-            > = dev
-                .sub
-                .begin(x_wide.view())
-                .fetch::<m![
+                .fetch::<m![WideRb % 8, In % 128 / 64, WideRb % 64 / 8, In % 256 / 128], m![
+                    In % 64
+                ]>()
+                .switch::<WideSl<In, Out>, m![
                     WideRb % 8,
-                    WideRb % 128 / 64,
+                    In % 128 / 64,
                     WideRb % 64 / 8,
-                    In % 128 / 32
+                    WideRb % 128 / 64
+                ]>(SwitchConfig::InterTranspose {
+                    slice1: 2,
+                    slice0: 1,
+                    time0: 1,
+                })
+                .collect::<m![
+                    WideRb % 8,
+                    In % 128 / 64,
+                    WideRb % 64 / 8,
+                    WideRb % 128 / 64,
+                    In % 64 / 32
                 ], m![In % 32]>()
-                .collect::<m![WideRb % 8, WideRb % 128 / 8, In % (In / 64) / 32], m![In % 32]>()
-                .to_trf();
-            drop(x_wide);
-
-            let y_dm: DmTensor<f8e4m3, Chips, WideCl, WideRedSl<Out>, m![WideRb % 8, Out % (Out / 16)]> =
-                dev.main
-                    .begin(w_dm.view())
-                    .fetch::<m![Out % (Out / 4), In % (In / 64) / 32], m![In % 32]>()
-                    .collect::<m![Out % (Out / 4), In % (In / 64) / 32], m![In % 32]>()
-                    .contract_outer::<
-                        m![Out % (Out / 4), In % (In / 64) / 64, WideRb % 128 / 8],
-                        m![In % 64],
-                        _,
-                        _,
-                        _,
-                    >(&x_trf)
-                    .contract_packet::<m![1]>()
-                    .contract_time::<m![Out % (Out / 4), WideRb % 128 / 8]>()
-                    .contract_lane::<m![Out % (Out / 4), WideRb % 128 / 8], m![WideRb % 8]>(
-                        LaneMode::Interleaved,
-                    )
-                    .vector_init()
-                    .vector_inter_slice_reduce::<WideRedSl<Out>, m![Out % (Out / 16)]>(
-                        InterSliceReduceOpF32::Add,
-                    )
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![Out % (Out / 16), WideRb % 8 / 4], m![WideRb % 4]>()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
-                    .vector_widen_concat::<m![Out % (Out / 16)], m![WideRb % 8]>()
-                    .vector_clip(ClipBinaryOpF32::Max, -f8e4m3::LARGEST)
-                    .vector_clip(ClipBinaryOpF32::Min, f8e4m3::LARGEST)
-                    .vector_final()
-                    .cast::<f8e4m3, m![WideRb % 8 # 32]>()
-                    .transpose::<m![Out % (Out / 16) / 8, WideRb % 8], m![Out % 8 # 32]>()
-                    .commit_trim::<m![Out % 8]>()
-                    .commit();
-            drop(x_trf);
-
+                .to_trf()
+        };
+        let run_main = |dev: &mut Device,
+                        x_trf: &TrfTensor<
+            f8e4m3,
+            Chips,
+            WideCl,
+            WideSl<In, Out>,
+            m![WideRb % 8],
+            m![In % 128 / 64, WideRb % 64 / 8, WideRb % 128 / 64, In % 64],
+        >|
+         -> DmTensor<
+            f8e4m3,
+            Chips,
+            WideCl,
+            WideOutRedSl<Out>,
+            m![WideRb % 8, Out % (Out / 16)],
+        > {
+            dev.main
+                .begin(w_dm.view())
+                .fetch::<m![Out % (Out / 4), In % (In / 64) / 32], m![In % 32]>()
+                .collect::<m![Out % (Out / 4), In % (In / 64) / 32], m![In % 32]>()
+                .contract_outer::<
+                    m![Out % (Out / 4), In % (In / 64) / 64, WideRb % 64 / 8, WideRb % 128 / 64],
+                    m![In % 64],
+                    _,
+                    _,
+                    _,
+                >(x_trf)
+                .contract_packet::<m![1]>()
+                .contract_time::<m![Out % (Out / 4), WideRb % 64 / 8, WideRb % 128 / 64]>()
+                .contract_lane::<
+                    m![Out % (Out / 4), WideRb % 64 / 8, WideRb % 128 / 64],
+                    m![WideRb % 8],
+                >(LaneMode::Interleaved)
+                .vector_init()
+                .vector_inter_slice_reduce::<WideOutRedSl<Out>, m![Out % (Out / 16)]>(
+                    InterSliceReduceOpF32::Add,
+                )
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Out % (Out / 16), WideRb % 8 / 4], m![WideRb % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+                .vector_widen_concat::<m![Out % (Out / 16)], m![WideRb % 8]>()
+                .vector_clip(ClipBinaryOpF32::Max, -f8e4m3::LARGEST)
+                .vector_clip(ClipBinaryOpF32::Min, f8e4m3::LARGEST)
+                .vector_final()
+                .cast::<f8e4m3, m![WideRb % 8 # 32]>()
+                .transpose::<m![Out % (Out / 16) / 8, WideRb % 8], m![Out % 8 # 32]>()
+                .commit_trim::<m![Out % 8]>()
+                .commit()
+        };
+        let store_y = |dev: &mut Device,
+                       blk: usize,
+                       y_dm: DmTensor<
+            f8e4m3,
+            Chips,
+            WideCl,
+            WideOutRedSl<Out>,
+            m![WideRb % 8, Out % (Out / 16)],
+        >,
+                       out: &mut Fp8Rows<MaxRows, Out, Chips>| {
             if const { Out::SIZE >= 2048 } {
                 y_dm.view().to_hbm_view(
                     &mut dev.tdma,
@@ -639,7 +661,12 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
                         >(blk),
                 );
             } else {
-                type OutBurstSl<O> = m![O / (O / 4), WideRb % 8 / 2, WideRb % 128 / 8];
+                type OutBurstSl<O> = m![
+                    O / (O / 4),
+                    WideRb % 8 / 2,
+                    WideRb % 64 / 8,
+                    WideRb % 128 / 64
+                ];
                 let y_burst: DmTensor<
                     f8e4m3,
                     Chips,
@@ -671,25 +698,237 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
                 );
             }
         };
-        load_x(device, 0, &mut x_a);
         let pairs = blocks / 2;
         for pair in 0..pairs {
             let b0 = pair * 2;
             let b1 = b0 + 1;
             load_x(device, b1, &mut x_b);
-            run_x(device, b0, &x_a, out);
+            let t0 = make_trf(device, &x_a);
+            let y0 = run_main(device, &t0);
+            let t1 = make_trf(device, &x_b);
+            drop(t0);
             if b1 + 1 < blocks {
                 load_x(device, b1 + 1, &mut x_a);
             }
-            run_x(device, b1, &x_b, out);
+            let y1 = run_main(device, &t1);
+            store_y(device, b0, y0, out);
+            drop(t1);
+            store_y(device, b1, y1, out);
         }
         if blocks % 2 == 1 {
-            run_x(device, blocks - 1, &x_a, out);
+            let tl = make_trf(device, &x_a);
+            let yl = run_main(device, &tl);
+            drop(tl);
+            store_y(device, blocks - 1, yl, out);
         }
     }
 }
 
 /// Fused `q_a` + `kv_a` (`In = 4096`, `Np = 4, Kp = 64`, `Rb = 256`) sharing ONE `x_cur`/`x_trf` load!
+/// Preloaded `16 x 16` FP8 weight in DM for overlapping weight DMA with prior compute or collectives.
+#[allow(clippy::too_many_arguments)]
+pub fn forward_wide_gate_bf16<
+    Layers: AxisName,
+    In: AxisName,
+    Out: AxisName,
+    MaxRows: AxisName,
+    Chips: M,
+>(
+    device: &mut Device,
+    weight: &WideFp8Weight<Layers, In, Out, Chips>,
+    layer: usize,
+    x: &Fp8Rows<MaxRows, In, Chips>,
+    live: &Value<Chips>,
+    scale: f32,
+    out: &mut Bf16Rows<MaxRows, Out, Chips>,
+) {
+    const {
+        assert!(In::SIZE == 4096);
+        assert!(Out::SIZE == 64);
+        assert!(MaxRows::SIZE >= WideRb::SIZE && MaxRows::SIZE.is_multiple_of(WideRb::SIZE));
+    }
+    let n_rows = live.extent::<m![MaxRows]>();
+    let blocks = (n_rows + WideRb::SIZE - 1) / WideRb::SIZE;
+    if blocks == 0 {
+        return;
+    }
+
+    let w_dm: DmTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        WideSl<In, Out>,
+        m![Out % (Out / 4), In % (In / 64)],
+    > = weight
+        .view()
+        .tile::<m![Layers], 1, m![
+            Layers = 1 # Layers,
+            Out / (Out / 4),
+            In / (In / 64),
+            Out % (Out / 4),
+            In % (In / 64)
+        ]>(layer)
+        .to_dm(&mut device.tdma);
+
+    let x_blk = unsafe { x.view().reshape::<Chips, m![MaxRows / 256, WideRb, In]>() };
+    let mut x_a: DmTensor<f8e4m3, Chips, WideCl, WideXLoadSl<In, Out>, m![WideRb % 32, In % 256]> =
+        DmTensor::new();
+    let mut x_b: DmTensor<f8e4m3, Chips, WideCl, WideXLoadSl<In, Out>, m![WideRb % 32, In % 256]> =
+        DmTensor::new();
+    let load_x = |dev: &mut Device,
+                  blk: usize,
+                  dst: &mut DmTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        WideXLoadSl<In, Out>,
+        m![WideRb % 32, In % 256],
+    >| {
+        x_blk
+            .clone()
+            .tile::<m![MaxRows / 256], 1, m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb, In]>(blk)
+            .to_dm_view(&mut dev.tdma, dst.view_mut());
+    };
+    let run_x = |dev: &mut Device,
+                 blk: usize,
+                 src: &DmTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        WideXLoadSl<In, Out>,
+        m![WideRb % 32, In % 256],
+    >,
+                 out: &mut Bf16Rows<MaxRows, Out, Chips>| {
+        let x_wide: DmTensor<
+            f8e4m3,
+            Chips,
+            WideCl,
+            WideSl<In, Out>,
+            m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32, In % 32],
+        > = dev
+            .sub
+            .begin(src.view())
+            .fetch::<m![WideRb % 32, In % 64 / 32, In % 256 / 64], m![In % 32]>()
+            .switch::<WideSl<In, Out>, m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32]>(
+                SwitchConfig::InterTranspose {
+                    slice1: 4,
+                    slice0: 1,
+                    time0: 1,
+                },
+            )
+            .collect::<m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32], m![In % 32]>()
+            .commit_trim::<m![In % 32]>()
+            .commit();
+        let x_trf: TrfTensor<
+            f8e4m3,
+            Chips,
+            WideCl,
+            WideSl<In, Out>,
+            m![WideRb % 8],
+            m![WideRb % 128 / 8, In % (In / 64)],
+        > = dev
+            .sub
+            .begin(x_wide.view())
+            .fetch::<m![WideRb % 8, WideRb % 128 / 32, WideRb % 32 / 8, In % 64 / 32], m![In % 32]>(
+            )
+            .collect::<m![WideRb % 8, WideRb % 128 / 8, In % (In / 64) / 32], m![In % 32]>()
+            .to_trf();
+        drop(x_wide);
+
+        let y_dm: DmTensor<bf16, Chips, WideCl, WideRedSl<Out>, m![WideRb % 8, Out % (Out / 16)]> =
+            dev.main
+                .begin(w_dm.view())
+                .fetch::<m![Out % (Out / 4), In % (In / 64) / 32], m![In % 32]>()
+                .collect::<m![Out % (Out / 4), In % (In / 64) / 32], m![In % 32]>()
+                .contract_outer::<
+                    m![Out % (Out / 4), In % (In / 64) / 64, WideRb % 128 / 8],
+                    m![In % 64],
+                    _,
+                    _,
+                    _,
+                >(&x_trf)
+                .contract_packet::<m![1]>()
+                .contract_time::<m![Out % (Out / 4), WideRb % 128 / 8]>()
+                .contract_lane::<m![Out % (Out / 4), WideRb % 128 / 8], m![WideRb % 8]>(
+                    LaneMode::Interleaved,
+                )
+                .vector_init()
+                .vector_inter_slice_reduce::<WideRedSl<Out>, m![Out % (Out / 16)]>(
+                    InterSliceReduceOpF32::Add,
+                )
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Out % (Out / 16), WideRb % 8 / 4], m![WideRb % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+                .vector_widen_concat::<m![Out % (Out / 16)], m![WideRb % 8]>()
+                .vector_final()
+                .cast::<bf16, m![WideRb % 8 # 16]>()
+                .transpose::<m![Out % (Out / 16) / 4, WideRb % 8], m![Out % 4 # 16]>()
+                .commit_trim::<m![Out % 4]>()
+                .commit();
+        drop(x_trf);
+
+        let y_burst: DmTensor<
+            bf16,
+            Chips,
+            WideCl,
+            m![WideRb % 128 / 2, 1 # 4],
+            m![WideRb % 2, Out],
+        > = y_dm.to_dm(&mut dev.tdma);
+        y_burst.view().to_hbm_view(
+            &mut dev.tdma,
+            unsafe {
+                out.view_mut()
+                    .reshape::<Chips, m![MaxRows / 256, WideRb, Out]>()
+            }
+            .tile::<m![MaxRows / 256], 1, m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb, Out]>(
+                blk,
+            ),
+        );
+    };
+    load_x(device, 0, &mut x_a);
+    let pairs = blocks / 2;
+    for pair in 0..pairs {
+        let b0 = pair * 2;
+        let b1 = b0 + 1;
+        load_x(device, b1, &mut x_b);
+        run_x(device, b0, &x_a, out);
+        if b1 + 1 < blocks {
+            load_x(device, b1 + 1, &mut x_a);
+        }
+        run_x(device, b1, &x_b, out);
+    }
+    if blocks % 2 == 1 {
+        run_x(device, blocks - 1, &x_a, out);
+    }
+}
+
+pub type WideProjWeightDm<In, Out, Chips = Chip> = DmTensor<
+    f8e4m3,
+    Chips,
+    WideCl,
+    m![Out / (Out / 16), In / (In / 16)],
+    m![Out % (Out / 16), In % (In / 16)],
+>;
+
+/// Loads layer `layer` of a `16 x 16` FP8 weight into a preallocated DM tensor.
+pub fn load_proj_weight<Layers: AxisName, In: AxisName, Out: AxisName, Chips: M>(
+    device: &mut Device,
+    weights: &LayeredFp8Weight<Layers, In, Out, Chips>,
+    layer: usize,
+    dst: &mut WideProjWeightDm<In, Out, Chips>,
+) {
+    weights
+        .view()
+        .tile::<m![Layers], 1, m![
+            Layers = 1 # Layers,
+            Out / (Out / 16),
+            In / (In / 16),
+            Out % (Out / 16),
+            In % (In / 16)
+        ]>(layer)
+        .to_dm_view(&mut device.tdma, dst.view_mut());
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn forward_wide_qkv_pair<
     Layers: AxisName,
@@ -709,6 +948,40 @@ pub fn forward_wide_qkv_pair<
     out_a: &mut Fp8Rows<MaxRows, OutA, Chips>,
     out_b: &mut Fp8Rows<MaxRows, OutB, Chips>,
 ) {
+    wide_pair_preload(
+        device,
+        w_a,
+        w_b,
+        layer,
+        x,
+        live,
+        scale,
+        out_a,
+        out_b,
+        |_| {},
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wide_pair_preload<
+    Layers: AxisName,
+    In: AxisName,
+    OutA: AxisName,
+    OutB: AxisName,
+    MaxRows: AxisName,
+    Chips: M,
+>(
+    device: &mut Device,
+    w_a: &WideFp8Weight<Layers, In, OutA, Chips>,
+    w_b: &WideFp8Weight<Layers, In, OutB, Chips>,
+    layer: usize,
+    x: &Fp8Rows<MaxRows, In, Chips>,
+    live: &Value<Chips>,
+    scale: f32,
+    out_a: &mut Fp8Rows<MaxRows, OutA, Chips>,
+    out_b: &mut Fp8Rows<MaxRows, OutB, Chips>,
+    mut preload: impl FnMut(&mut Device),
+) {
     const {
         assert!(In::SIZE == 4096);
         assert!(OutA::SIZE >= 512 && OutA::SIZE.is_multiple_of(512));
@@ -720,15 +993,6 @@ pub fn forward_wide_qkv_pair<
     if blocks == 0 {
         return;
     }
-    let wa_dm: DmTensor<f8e4m3, Chips, WideCl, WideSl<In, OutA>, m![OutA % (OutA / 4), In % (In / 64)]> =
-        w_a.view()
-            .tile::<m![Layers], 1, m![Layers = 1 # Layers, OutA / (OutA / 4), In / (In / 64), OutA % (OutA / 4), In % (In / 64)]>(layer)
-            .to_dm(&mut device.tdma);
-    let wb_dm: DmTensor<f8e4m3, Chips, WideCl, WideSl<In, OutB>, m![OutB % (OutB / 4), In % (In / 64)]> =
-        w_b.view()
-            .tile::<m![Layers], 1, m![Layers = 1 # Layers, OutB / (OutB / 4), In / (In / 64), OutB % (OutB / 4), In % (In / 64)]>(layer)
-            .to_dm(&mut device.tdma);
-
     let x_blk = unsafe { x.view().reshape::<Chips, m![MaxRows / 256, WideRb, In]>() };
     let mut x_a: DmTensor<f8e4m3, Chips, WideCl, WideXLoadSl<In, OutA>, m![WideRb % 32, In % 256]> =
         DmTensor::new();
@@ -748,63 +1012,98 @@ pub fn forward_wide_qkv_pair<
             .tile::<m![MaxRows / 256], 1, m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb, In]>(blk)
             .to_dm_view(&mut dev.tdma, dst.view_mut());
     };
-    let run_x = |dev: &mut Device,
-                 blk: usize,
-                 src: &DmTensor<
+    load_x(device, 0, &mut x_a);
+    let wa_dm: DmTensor<f8e4m3, Chips, WideCl, WideSl<In, OutA>, m![OutA % (OutA / 4), In % (In / 64)]> =
+        w_a.view()
+            .tile::<m![Layers], 1, m![Layers = 1 # Layers, OutA / (OutA / 4), In / (In / 64), OutA % (OutA / 4), In % (In / 64)]>(layer)
+            .to_dm(&mut device.tdma);
+    let wb_dm: DmTensor<f8e4m3, Chips, WideCl, WideSl<In, OutB>, m![OutB % (OutB / 4), In % (In / 64)]> =
+        w_b.view()
+            .tile::<m![Layers], 1, m![Layers = 1 # Layers, OutB / (OutB / 4), In / (In / 64), OutB % (OutB / 4), In % (In / 64)]>(layer)
+            .to_dm(&mut device.tdma);
+
+    type PairRedSl<O> = m![
+        O / (O / 4),
+        O % (O / 4) / (O / 16),
+        WideRb % 32 / 8,
+        WideRb % 128 / 32
+    ];
+    type PairBurstSl<O> = m![
+        O / (O / 4),
+        WideRb % 8 / 2,
+        WideRb % 32 / 8,
+        WideRb % 128 / 32
+    ];
+    let make_trf_a = |dev: &mut Device,
+                      src: &DmTensor<
         f8e4m3,
         Chips,
         WideCl,
         WideXLoadSl<In, OutA>,
         m![WideRb % 32, In % 256],
-    >,
-                 out_a: &mut Fp8Rows<MaxRows, OutA, Chips>,
-                 out_b: &mut Fp8Rows<MaxRows, OutB, Chips>| {
-        let x_wide: DmTensor<
-            f8e4m3,
-            Chips,
-            WideCl,
-            WideSl<In, OutA>,
-            m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32, In % 32],
-        > = dev
-            .sub
+    >|
+     -> TrfTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        WideSl<In, OutA>,
+        m![WideRb % 8],
+        m![WideRb % 32 / 8, WideRb % 128 / 32, In % (In / 64)],
+    > {
+        dev.sub
             .begin(src.view())
-            .fetch::<m![WideRb % 32, In % 64 / 32, In % 256 / 64], m![In % 32]>()
-            .switch::<WideSl<In, OutA>, m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32]>(
+            .fetch::<m![WideRb % 8, WideRb % 32 / 8, In % 256 / 64], m![In % 64]>()
+            .switch::<WideSl<In, OutA>, m![WideRb % 8, WideRb % 32 / 8, WideRb % 128 / 32]>(
                 SwitchConfig::InterTranspose {
                     slice1: 4,
                     slice0: 1,
                     time0: 1,
                 },
             )
-            .collect::<m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32], m![In % 32]>()
-            .commit_trim::<m![In % 32]>()
-            .commit();
-        let x_trf_a: TrfTensor<
-            f8e4m3,
-            Chips,
-            WideCl,
-            WideSl<In, OutA>,
-            m![WideRb % 8],
-            m![WideRb % 128 / 8, In % (In / 64)],
-        > = dev
-            .sub
-            .begin(x_wide.view())
-            .fetch::<m![WideRb % 8, WideRb % 128 / 32, WideRb % 32 / 8, In % 64 / 32], m![In % 32]>(
-            )
-            .collect::<m![WideRb % 8, WideRb % 128 / 8, In % (In / 64) / 32], m![In % 32]>()
-            .to_trf();
-
-        let ya_dm: DmTensor<f8e4m3, Chips, WideCl, WideRedSl<OutA>, m![WideRb % 8, OutA % (OutA / 16)]> =
+            .collect::<m![
+                WideRb % 8,
+                WideRb % 32 / 8,
+                WideRb % 128 / 32,
+                In % (In / 64) / 32
+            ], m![In % 32]>()
+            .to_trf()
+    };
+    let run_pair_main = |dev: &mut Device,
+                         blk: usize,
+                         src: &DmTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        WideXLoadSl<In, OutA>,
+        m![WideRb % 32, In % 256],
+    >,
+                         x_trf_a: TrfTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        WideSl<In, OutA>,
+        m![WideRb % 8],
+        m![WideRb % 32 / 8, WideRb % 128 / 32, In % (In / 64)],
+    >,
+                         out_a: &mut Fp8Rows<MaxRows, OutA, Chips>|
+     -> DmTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        PairRedSl<OutB>,
+        m![WideRb % 8, OutB % (OutB / 16)],
+    > {
+        let ya_dm: DmTensor<f8e4m3, Chips, WideCl, PairRedSl<OutA>, m![WideRb % 8, OutA % (OutA / 16)]> =
             dev.main
                 .begin(wa_dm.view())
                 .fetch::<m![OutA % (OutA / 4), In % (In / 64) / 32], m![In % 32]>()
                 .collect::<m![OutA % (OutA / 4), In % (In / 64) / 32], m![In % 32]>()
-                .contract_outer::<m![OutA % (OutA / 4), In % (In / 64) / 64, WideRb % 128 / 8], m![In % 64], _, _, _>(&x_trf_a)
+                .contract_outer::<m![OutA % (OutA / 4), In % (In / 64) / 64, WideRb % 32 / 8, WideRb % 128 / 32], m![In % 64], _, _, _>(&x_trf_a)
                 .contract_packet::<m![1]>()
-                .contract_time::<m![OutA % (OutA / 4), WideRb % 128 / 8]>()
-                .contract_lane::<m![OutA % (OutA / 4), WideRb % 128 / 8], m![WideRb % 8]>(LaneMode::Interleaved)
+                .contract_time::<m![OutA % (OutA / 4), WideRb % 32 / 8, WideRb % 128 / 32]>()
+                .contract_lane::<m![OutA % (OutA / 4), WideRb % 32 / 8, WideRb % 128 / 32], m![WideRb % 8]>(LaneMode::Interleaved)
                 .vector_init()
-                .vector_inter_slice_reduce::<WideRedSl<OutA>, m![OutA % (OutA / 16)]>(InterSliceReduceOpF32::Add)
+                .vector_inter_slice_reduce::<PairRedSl<OutA>, m![OutA % (OutA / 16)]>(InterSliceReduceOpF32::Add)
                 .vector_intra_slice_tag(TagMode::Zero)
                 .vector_narrow_split::<m![OutA % (OutA / 16), WideRb % 8 / 4], m![WideRb % 4]>()
                 .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
@@ -816,41 +1115,51 @@ pub fn forward_wide_qkv_pair<
                 .transpose::<m![OutA % (OutA / 16) / 8, WideRb % 8], m![OutA % 8 # 32]>()
                 .commit_trim::<m![OutA % 8]>()
                 .commit();
-        let x_wide_b: DmTensorView<
+        let src_b: DmTensorView<
             '_,
             f8e4m3,
             Chips,
             WideCl,
-            WideSl<In, OutB>,
-            m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32, In % 32],
-        > = unsafe { x_wide.view().reshape() };
+            WideXLoadSl<In, OutB>,
+            m![WideRb % 32, In % 256],
+        > = unsafe { src.view().reshape() };
         let x_trf_b: TrfTensor<
             f8e4m3,
             Chips,
             WideCl,
             WideSl<In, OutB>,
             m![WideRb % 8],
-            m![WideRb % 128 / 8, In % (In / 64)],
+            m![WideRb % 32 / 8, WideRb % 128 / 32, In % (In / 64)],
         > = dev
             .sub
-            .begin(x_wide_b)
-            .fetch::<m![WideRb % 8, WideRb % 128 / 32, WideRb % 32 / 8, In % 64 / 32], m![In % 32]>(
+            .begin(src_b)
+            .fetch::<m![WideRb % 8, WideRb % 32 / 8, In % 256 / 64], m![In % 64]>()
+            .switch::<WideSl<In, OutB>, m![WideRb % 8, WideRb % 32 / 8, WideRb % 128 / 32]>(
+                SwitchConfig::InterTranspose {
+                    slice1: 4,
+                    slice0: 1,
+                    time0: 1,
+                },
             )
-            .collect::<m![WideRb % 8, WideRb % 128 / 8, In % (In / 64) / 32], m![In % 32]>()
+            .collect::<m![
+                WideRb % 8,
+                WideRb % 32 / 8,
+                WideRb % 128 / 32,
+                In % (In / 64) / 32
+            ], m![In % 32]>()
             .to_trf();
-        drop(x_wide);
         drop(x_trf_a);
-        let yb_dm: DmTensor<f8e4m3, Chips, WideCl, WideRedSl<OutB>, m![WideRb % 8, OutB % (OutB / 16)]> =
+        let yb_dm: DmTensor<f8e4m3, Chips, WideCl, PairRedSl<OutB>, m![WideRb % 8, OutB % (OutB / 16)]> =
             dev.main
                 .begin(wb_dm.view())
                 .fetch::<m![OutB % (OutB / 4), In % (In / 64) / 32], m![In % 32]>()
                 .collect::<m![OutB % (OutB / 4), In % (In / 64) / 32], m![In % 32]>()
-                .contract_outer::<m![OutB % (OutB / 4), In % (In / 64) / 64, WideRb % 128 / 8], m![In % 64], _, _, _>(&x_trf_b)
+                .contract_outer::<m![OutB % (OutB / 4), In % (In / 64) / 64, WideRb % 32 / 8, WideRb % 128 / 32], m![In % 64], _, _, _>(&x_trf_b)
                 .contract_packet::<m![1]>()
-                .contract_time::<m![OutB % (OutB / 4), WideRb % 128 / 8]>()
-                .contract_lane::<m![OutB % (OutB / 4), WideRb % 128 / 8], m![WideRb % 8]>(LaneMode::Interleaved)
+                .contract_time::<m![OutB % (OutB / 4), WideRb % 32 / 8, WideRb % 128 / 32]>()
+                .contract_lane::<m![OutB % (OutB / 4), WideRb % 32 / 8, WideRb % 128 / 32], m![WideRb % 8]>(LaneMode::Interleaved)
                 .vector_init()
-                .vector_inter_slice_reduce::<WideRedSl<OutB>, m![OutB % (OutB / 16)]>(InterSliceReduceOpF32::Add)
+                .vector_inter_slice_reduce::<PairRedSl<OutB>, m![OutB % (OutB / 16)]>(InterSliceReduceOpF32::Add)
                 .vector_intra_slice_tag(TagMode::Zero)
                 .vector_narrow_split::<m![OutB % (OutB / 16), WideRb % 8 / 4], m![WideRb % 4]>()
                 .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
@@ -864,7 +1173,6 @@ pub fn forward_wide_qkv_pair<
                 .commit();
         drop(x_trf_b);
 
-        type PairBurstSl<O> = m![O / (O / 4), WideRb % 8 / 2, WideRb % 128 / 8];
         let ya_b: DmTensor<
             f8e4m3,
             Chips,
@@ -896,6 +1204,18 @@ pub fn forward_wide_qkv_pair<
                 blk,
             ),
         );
+        yb_dm
+    };
+    let store_b = |dev: &mut Device,
+                   blk: usize,
+                   yb_dm: DmTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        PairRedSl<OutB>,
+        m![WideRb % 8, OutB % (OutB / 16)],
+    >,
+                   out_b: &mut Fp8Rows<MaxRows, OutB, Chips>| {
         let yb_b: DmTensor<
             f8e4m3,
             Chips,
@@ -928,20 +1248,29 @@ pub fn forward_wide_qkv_pair<
             ),
         );
     };
-    load_x(device, 0, &mut x_a);
     let pairs = blocks / 2;
     for pair in 0..pairs {
         let b0 = pair * 2;
         let b1 = b0 + 1;
         load_x(device, b1, &mut x_b);
-        run_x(device, b0, &x_a, out_a, out_b);
+        if pair + 1 == pairs && blocks % 2 == 0 {
+            preload(device);
+        }
+        let ta0 = make_trf_a(device, &x_a);
+        let yb0 = run_pair_main(device, b0, &x_a, ta0, out_a);
+        let ta1 = make_trf_a(device, &x_b);
         if b1 + 1 < blocks {
             load_x(device, b1 + 1, &mut x_a);
         }
-        run_x(device, b1, &x_b, out_a, out_b);
+        let yb1 = run_pair_main(device, b1, &x_b, ta1, out_a);
+        store_b(device, b0, yb0, out_b);
+        store_b(device, b1, yb1, out_b);
     }
     if blocks % 2 == 1 {
-        run_x(device, blocks - 1, &x_a, out_a, out_b);
+        preload(device);
+        let tal = make_trf_a(device, &x_a);
+        let ybl = run_pair_main(device, blocks - 1, &x_a, tal, out_a);
+        store_b(device, blocks - 1, ybl, out_b);
     }
 }
 
@@ -1248,13 +1577,14 @@ pub fn run_wide_shared_gate_up_raw4<
         ]>(layer)
         .to_dm(&mut device.tdma);
 
+    type Wide1xSl<I> = m![WideRb % 4, I / 256, WideRb % 128 / 32];
     let x_blk = unsafe { x.view().reshape::<Chips, m![MaxRows / 256, WideRb, In]>() };
     let mut x_all: DmTensor<
         f8e4m3,
         Chips,
         WideCl,
-        WideXLoadSl<In, Inter>,
-        m![MaxRows / 256, WideRb % 32, In % 256],
+        Wide1xSl<In>,
+        m![MaxRows / 256, WideRb % 32 / 4, In % 256],
     > = DmTensor::new();
     for blk in 0..blocks {
         x_blk
@@ -1265,21 +1595,45 @@ pub fn run_wide_shared_gate_up_raw4<
                 x_all.view_mut().tile::<
                     m![MaxRows / 256],
                     1,
-                    m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb % 32, In % 256],
+                    m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb % 32 / 4, In % 256],
                 >(blk),
             );
     }
-    let mut act_all: DmTensor<
+    type MidBurstSl<I> = m![I / (I / 4), WideRb % 8 / 2, WideRb % 128 / 8];
+    let mut burst_all: DmTensor<
         f8e4m3,
         Chips,
         WideCl,
-        WideRedSl<Inter>,
-        m![MaxRows / 256, WideRb % 8, Inter % (Inter / 16)],
+        MidBurstSl<Inter>,
+        m![MaxRows / 256, WideRb % 2, Inter % (Inter / 4)],
     > = DmTensor::new();
 
     {
         let run_body = |dev: &mut Device| {
             for blk in 0..blocks {
+                let x_bcast: DmTensor<
+                    f8e4m3,
+                    Chips,
+                    WideCl,
+                    WideXLoadSl<In, Inter>,
+                    m![In % 256 / 64, WideRb % 32, In % 64],
+                > = dev
+                    .sub
+                    .begin(x_all.view().tile::<
+                        m![MaxRows / 256],
+                        1,
+                        m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb % 32 / 4, In % 256],
+                    >(blk))
+                    .fetch::<m![In % 256 / 64, WideRb % 32 / 4], m![In % 64]>()
+                    .switch::<WideXLoadSl<In, Inter>, m![In % 256 / 64, WideRb % 32 / 4, WideRb % 4]>(
+                        SwitchConfig::Broadcast1 {
+                            slice1: 4,
+                            slice0: 64,
+                        },
+                    )
+                    .collect::<m![In % 256 / 64, WideRb % 32, In % 64 / 32], m![In % 32]>()
+                    .commit_trim::<m![In % 32]>()
+                    .commit();
                 let x_wide: DmTensor<
                     f8e4m3,
                     Chips,
@@ -1288,11 +1642,7 @@ pub fn run_wide_shared_gate_up_raw4<
                     m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32, In % 32],
                 > = dev
                     .sub
-                    .begin(x_all.view().tile::<
-                        m![MaxRows / 256],
-                        1,
-                        m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb % 32, In % 256],
-                    >(blk))
+                    .begin(x_bcast.view())
                     .fetch::<m![WideRb % 32, In % 64 / 32, In % 256 / 64], m![In % 32]>()
                     .switch::<WideSl<In, Inter>, m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32]>(
                         SwitchConfig::InterTranspose {
@@ -1304,6 +1654,7 @@ pub fn run_wide_shared_gate_up_raw4<
                     .collect::<m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32], m![In % 32]>()
                     .commit_trim::<m![In % 32]>()
                     .commit();
+                drop(x_bcast);
                 let x_trf: TrfTensor<
                     f8e4m3,
                     Chips,
@@ -1407,24 +1758,46 @@ pub fn run_wide_shared_gate_up_raw4<
                     .fetch::<m![WideRb % 8, Inter % (Inter / 16) / 8], m![Inter % 8]>()
                     .collect::<m![WideRb % 8, Inter % (Inter / 16) / 8], m![Inter % 8]>()
                     .to_vrf();
-                dev.main
+                let act_dm: DmTensor<
+                    f8e4m3,
+                    Chips,
+                    WideCl,
+                    WideRedSl<Inter>,
+                    m![WideRb % 8, Inter % (Inter / 16)],
+                > = dev
+                    .main
                     .begin(gate_dm.view())
                     .fetch::<m![WideRb % 8, Inter % (Inter / 16) / 8], m![Inter % 8]>()
                     .collect::<m![WideRb % 8, Inter % (Inter / 16) / 8], m![Inter % 8]>()
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![WideRb % 8, Inter % (Inter / 16) / 4], m![Inter % 4]>()
+                    .vector_narrow_split::<m![WideRb % 8, Inter % (Inter / 16) / 4], m![Inter % 4]>(
+                    )
                     .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &up_vrf)
-                    .vector_widen_concat::<m![WideRb % 8, Inter % (Inter / 16) / 8], m![Inter % 8]>()
+                    .vector_widen_concat::<m![WideRb % 8, Inter % (Inter / 16) / 8], m![Inter % 8]>(
+                    )
                     .vector_clip(ClipBinaryOpF32::Max, -f8e4m3::LARGEST)
                     .vector_clip(ClipBinaryOpF32::Min, f8e4m3::LARGEST)
                     .vector_final()
                     .cast::<f8e4m3, m![Inter % 8 # 32]>()
                     .commit_trim::<m![Inter % 8]>()
-                    .commit_view(act_all.view_mut().tile::<
+                    .commit();
+                dev.sub
+                    .begin(act_dm.view())
+                    .fetch::<m![WideRb % 2, WideRb % 8 / 2], m![Inter % (Inter / 16)]>()
+                    .switch::<MidBurstSl<Inter>, m![WideRb % 2, Inter % (Inter / 4) / (Inter / 16)]>(
+                        SwitchConfig::InterTranspose {
+                            slice1: 4,
+                            slice0: 16,
+                            time0: 1,
+                        },
+                    )
+                    .collect::<m![WideRb % 2, Inter % (Inter / 4) / 32], m![Inter % 32]>()
+                    .commit_trim::<m![Inter % 32]>()
+                    .commit_view(burst_all.view_mut().tile::<
                         m![MaxRows / 256],
                         1,
-                        m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb % 8, Inter % (Inter / 16)],
+                        m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb % 2, Inter % (Inter / 4)],
                     >(blk));
             }
         };
@@ -1435,40 +1808,21 @@ pub fn run_wide_shared_gate_up_raw4<
     drop(x_all);
     drop(wg_dm);
     drop(wu_dm);
-    type MidBurstSl<I> = m![I / (I / 4), WideRb % 8 / 2, WideRb % 128 / 8];
     for blk in 0..blocks {
-        let act_b = act_all.view().tile::<
-            m![MaxRows / 256],
-            1,
-            m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb % 8, Inter % (Inter / 16)],
-        >(blk);
-        let burst_dm: DmTensor<
-            f8e4m3,
-            Chips,
-            WideCl,
-            MidBurstSl<Inter>,
-            m![WideRb % 2, Inter % (Inter / 4)],
-        > = device
-            .sub
-            .begin(act_b)
-            .fetch::<m![WideRb % 2, WideRb % 8 / 2], m![Inter % (Inter / 16)]>()
-            .switch::<MidBurstSl<Inter>, m![WideRb % 2, Inter % (Inter / 4) / (Inter / 16)]>(
-                SwitchConfig::InterTranspose {
-                    slice1: 4,
-                    slice0: 16,
-                    time0: 1,
-                },
-            )
-            .collect::<m![WideRb % 2, Inter % (Inter / 4) / 32], m![Inter % 32]>()
-            .commit_trim::<m![Inter % 32]>()
-            .commit();
-        burst_dm.view().to_hbm_view(
-            &mut device.tdma,
-            unsafe { mid.view_mut().reshape::<Chips, m![MaxRows / 256, WideRb, Inter]>() }
-                .tile::<m![MaxRows / 256], 1, m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb, Inter]>(
-                    blk,
-                ),
-        );
+        burst_all
+            .view()
+            .tile::<
+                m![MaxRows / 256],
+                1,
+                m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb % 2, Inter % (Inter / 4)],
+            >(blk)
+            .to_hbm_view(
+                &mut device.tdma,
+                unsafe { mid.view_mut().reshape::<Chips, m![MaxRows / 256, WideRb, Inter]>() }
+                    .tile::<m![MaxRows / 256], 1, m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb, Inter]>(
+                        blk,
+                    ),
+            );
     }
 }
 
@@ -1507,26 +1861,71 @@ pub fn run_shared_down_wide_and_alltoall<
     exchanged_4: &mut crate::ops::collective::ExchangedFp4<MaxRows, Out>,
     out_bf16: &mut Bf16Rows<MaxRows, Out, Chips4>,
 ) {
+    shared_down_a2a(
+        device,
+        down_w,
+        layer,
+        mid,
+        local_global_4,
+        shared_bf16,
+        live,
+        down_scale,
+        exchanged_4,
+    );
+    crate::ops::collective::decode_exchanged_add::<MaxRows, Out>(
+        device,
+        exchanged_4,
+        shared_bf16,
+        live,
+        fp8_scale,
+        out_bf16,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn shared_down_a2a<Layers: AxisName, In: AxisName, Out: AxisName, MaxRows: AxisName>(
+    device: &mut Device,
+    down_w: &WideDownWeight<Layers, In, Out, Chips4>,
+    layer: usize,
+    mid: &Fp8Rows<MaxRows, In, Chips4>,
+    local_global_4: &HbmTensor<
+        i8,
+        Chips4,
+        m![{ Symbol<crate::ops::collective::Pieces<MaxRows, 4>> }, Out / 2],
+    >,
+    shared_bf16: &mut Bf16Rows<MaxRows, Out, Chips4>,
+    live: &Value<Chips4>,
+    down_scale: f32,
+    exchanged_4: &mut crate::ops::collective::ExchangedFp4<MaxRows, Out>,
+) {
     type Chips = Chips4;
-    type WDnSl<I, O> = m![O / (O / 8), I / (I / 32)];
-    type WDnXLoadSl<I, O> = m![O / (O / 8), I / 256, WideRb % 128 / 32];
-    type WDnRedSl<O> = m![O / (O / 8), O % (O / 8) / (O / 16), WideRb % 128 / 8];
+    type OutCl<O> = m![O / (O / 2)];
+    type WDnSl<I, O> = m![O % (O / 2) / (O / 16), I / (I / 32)];
+    type WDnXLoadSl<I, O> = m![O % (O / 2) / (O / 16), I / 256, Rb / 32];
+    type WDn1xSl<I> = m![Rb % 8, I / 256, Rb / 32];
+    type WDnRedSl<O> = m![
+        O % (O / 2) / (O / 16),
+        O % (O / 16) / (O / 32),
+        Rb % 32 / 8,
+        Rb / 32
+    ];
     const {
         assert!(In::SIZE == 2048);
         assert!(Out::SIZE == 4096);
         assert!(MaxRows::SIZE == 1024);
     }
     let n_rows = live.extent::<m![MaxRows]>();
-    let blocks = (n_rows + WideRb::SIZE - 1) / WideRb::SIZE;
+    let blocks256 = (n_rows + WideRb::SIZE - 1) / WideRb::SIZE;
+    let blocks = (n_rows + Rb::SIZE - 1) / Rb::SIZE;
     if blocks == 0 {
         return;
     }
     let w_dm: DmTensor<
         f8e4m3,
         Chips,
-        WideCl,
+        OutCl<Out>,
         WDnSl<In, Out>,
-        m![Out % (Out / 8), In % (In / 32)],
+        m![Out % (Out / 16), In % (In / 32)],
     > = down_w
         .view()
         .tile::<
@@ -1536,137 +1935,171 @@ pub fn run_shared_down_wide_and_alltoall<
         >(layer)
         .to_dm(&mut device.tdma);
 
-    let x_blk = unsafe { mid.view().reshape::<Chips, m![MaxRows / 256, WideRb, In]>() };
+    let x_blk = unsafe {
+        mid.view()
+            .reshape::<Chips, m![MaxRows / 256, WideRb / 128, Rb, In]>()
+    };
     let mut x_all: DmTensor<
         f8e4m3,
         Chips,
-        WideCl,
-        WDnXLoadSl<In, Out>,
-        m![MaxRows / 256, WideRb % 32, In % 256],
+        OutCl<Out>,
+        WDn1xSl<In>,
+        m![MaxRows / 256, WideRb / 128, Rb % 32 / 8, In % 256],
     > = DmTensor::new();
-    for blk in 0..blocks {
+    for blk in 0..blocks256 {
         x_blk
             .clone()
-            .tile::<m![MaxRows / 256], 1, m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb, In]>(blk)
+            .tile::<
+                m![MaxRows / 256],
+                1,
+                m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb / 128, Rb, In],
+            >(blk)
             .to_dm_view(
                 &mut device.tdma,
                 x_all.view_mut().tile::<
                     m![MaxRows / 256],
                     1,
-                    m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb % 32, In % 256],
+                    m![
+                        MaxRows / 256 = 1 #{!} (MaxRows / 256),
+                        WideRb / 128,
+                        Rb % 32 / 8,
+                        In % 256
+                    ],
                 >(blk),
             );
     }
     let mut y_all: DmTensor<
         bf16,
         Chips,
-        WideCl,
+        OutCl<Out>,
         WDnRedSl<Out>,
-        m![MaxRows / 256, WideRb % 8, Out % (Out / 16)],
+        m![MaxRows / 128, Rb % 8, Out % (Out / 32)],
     > = DmTensor::new();
 
-    crate::ops::collective::alltoall_4bit_and_add_shared::<MaxRows, Out>(
+    let x_all_128: DmTensorView<
+        '_,
+        f8e4m3,
+        Chips,
+        OutCl<Out>,
+        WDn1xSl<In>,
+        m![MaxRows / 128, Rb % 32 / 8, In % 256],
+    > = unsafe { x_all.view().reshape() };
+    crate::ops::collective::alltoall_4bit_raw::<MaxRows, Out>(
         device,
         local_global_4,
         shared_bf16,
         live,
-        fp8_scale,
         exchanged_4,
-        out_bf16,
         |dev, sh_out| {
             for blk in 0..blocks {
-                let x_wide: DmTensor<
+                let x_bcast: DmTensor<
                     f8e4m3,
                     Chips,
-                    WideCl,
-                    WDnSl<In, Out>,
-                    m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32, In % 32],
+                    OutCl<Out>,
+                    WDnXLoadSl<In, Out>,
+                    m![In % 256 / 64, Rb % 32, In % 64],
                 > = dev
                     .sub
-                    .begin(x_all.view().tile::<
-                        m![MaxRows / 256],
+                    .begin(x_all_128.clone().tile::<
+                        m![MaxRows / 128],
                         1,
-                        m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb % 32, In % 256],
+                        m![MaxRows / 128 = 1 # (MaxRows / 128), Rb % 32 / 8, In % 256],
                     >(blk))
-                    .fetch::<m![WideRb % 32, In % 64 / 32, In % 256 / 64], m![In % 32]>()
-                    .switch::<WDnSl<In, Out>, m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32]>(
+                    .fetch::<m![In % 256 / 64, Rb % 32 / 8], m![In % 64]>()
+                    .switch::<WDnXLoadSl<In, Out>, m![In % 256 / 64, Rb % 32 / 8, Rb % 8]>(
+                        SwitchConfig::Broadcast1 {
+                            slice1: 8,
+                            slice0: 32,
+                        },
+                    )
+                    .collect::<m![In % 256 / 64, Rb % 32, In % 64 / 32], m![In % 32]>()
+                    .commit_trim::<m![In % 32]>()
+                    .commit();
+                let x_trf: TrfTensor<
+                    f8e4m3,
+                    Chips,
+                    OutCl<Out>,
+                    WDnSl<In, Out>,
+                    m![Rb % 8],
+                    m![Rb % 32 / 8, Rb / 32, In % (In / 32)],
+                > = dev
+                    .sub
+                    .begin(x_bcast.view())
+                    .fetch::<m![Rb % 8, Rb % 32 / 8, In % 256 / 64], m![In % 64]>()
+                    .switch::<WDnSl<In, Out>, m![Rb % 8, Rb % 32 / 8, Rb / 32]>(
                         SwitchConfig::InterTranspose {
                             slice1: 4,
                             slice0: 1,
                             time0: 1,
                         },
                     )
-                    .collect::<m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32], m![In % 32]>()
-                    .commit_trim::<m![In % 32]>()
-                    .commit();
-                let x_trf: TrfTensor<
-                    f8e4m3,
-                    Chips,
-                    WideCl,
-                    WDnSl<In, Out>,
-                    m![WideRb % 8],
-                    m![WideRb % 128 / 8, In % (In / 32)],
-                > = dev
-                    .sub
-                    .begin(x_wide.view())
-                    .fetch::<m![WideRb % 8, WideRb % 128 / 32, WideRb % 32 / 8, In % 64 / 32], m![In % 32]>()
-                    .collect::<m![WideRb % 8, WideRb % 128 / 8, In % (In / 32) / 32], m![In % 32]>()
+                    .collect::<m![Rb % 8, Rb % 32 / 8, Rb / 32, In % (In / 32) / 32], m![In % 32]>()
                     .to_trf();
-                drop(x_wide);
+                drop(x_bcast);
 
                 dev.main
                     .begin(w_dm.view())
-                    .fetch::<m![Out % (Out / 8), In % (In / 32) / 32], m![In % 32]>()
-                    .collect::<m![Out % (Out / 8), In % (In / 32) / 32], m![In % 32]>()
+                    .fetch::<m![Out % (Out / 16), In % (In / 32) / 32], m![In % 32]>()
+                    .collect::<m![Out % (Out / 16), In % (In / 32) / 32], m![In % 32]>()
                     .contract_outer::<
-                        m![Out % (Out / 8), In % (In / 32) / 64, WideRb % 128 / 8],
+                        m![Out % (Out / 16), In % (In / 32) / 64, Rb % 32 / 8, Rb / 32],
                         m![In % 64],
                         _,
                         _,
                         _,
                     >(&x_trf)
                     .contract_packet::<m![1]>()
-                    .contract_time::<m![Out % (Out / 8), WideRb % 128 / 8]>()
-                    .contract_lane::<m![Out % (Out / 8), WideRb % 128 / 8], m![WideRb % 8]>(
+                    .contract_time::<m![Out % (Out / 16), Rb % 32 / 8, Rb / 32]>()
+                    .contract_lane::<m![Out % (Out / 16), Rb % 32 / 8, Rb / 32], m![Rb % 8]>(
                         LaneMode::Interleaved,
                     )
                     .vector_init()
-                    .vector_inter_slice_reduce::<WDnRedSl<Out>, m![Out % (Out / 16)]>(
+                    .vector_inter_slice_reduce::<WDnRedSl<Out>, m![Out % (Out / 32)]>(
                         InterSliceReduceOpF32::Add,
                     )
                     .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![Out % (Out / 16), WideRb % 8 / 4], m![WideRb % 4]>()
+                    .vector_narrow_split::<m![Out % (Out / 32), Rb % 8 / 4], m![Rb % 4]>()
                     .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), down_scale)
-                    .vector_widen_concat::<m![Out % (Out / 16)], m![WideRb % 8]>()
+                    .vector_widen_concat::<m![Out % (Out / 32)], m![Rb % 8]>()
                     .vector_final()
-                    .cast::<bf16, m![WideRb % 8 # 16]>()
-                    .transpose::<m![Out % (Out / 16) / 4, WideRb % 8], m![Out % 4 # 16]>()
+                    .cast::<bf16, m![Rb % 8 # 16]>()
+                    .transpose::<m![Out % (Out / 32) / 4, Rb % 8], m![Out % 4 # 16]>()
                     .commit_trim::<m![Out % 4]>()
                     .commit_view(y_all.view_mut().tile::<
-                        m![MaxRows / 256],
+                        m![MaxRows / 128],
                         1,
-                        m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb % 8, Out % (Out / 16)],
+                        m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Rb % 8, Out % (Out / 32)],
                     >(blk));
                 drop(x_trf);
             }
-            for blk in 0..blocks {
-                y_all
-                    .view()
+            let y_256: DmTensorView<
+                '_,
+                bf16,
+                Chips,
+                OutCl<Out>,
+                WDnRedSl<Out>,
+                m![MaxRows / 256, WideRb / 128, Rb % 8, Out % (Out / 32)],
+            > = unsafe { y_all.view().reshape() };
+            for blk in 0..blocks256 {
+                y_256
+                    .clone()
                     .tile::<
                         m![MaxRows / 256],
                         1,
-                        m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb % 8, Out % (Out / 16)],
+                        m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb / 128, Rb % 8, Out % (Out / 32)],
                     >(blk)
                     .to_hbm_view(
                         &mut dev.tdma,
                         unsafe {
                             sh_out
                                 .view_mut()
-                                .reshape::<Chips, m![MaxRows / 256, WideRb, Out]>()
+                                .reshape::<Chips, m![MaxRows / 256, WideRb / 128, Rb, Out]>()
                         }
-                        .tile::<m![MaxRows / 256], 1, m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb, Out]>(
-                            blk,
-                        ),
+                        .tile::<
+                            m![MaxRows / 256],
+                            1,
+                            m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb / 128, Rb, Out],
+                        >(blk),
                     );
             }
         },
@@ -1701,9 +2134,23 @@ pub fn forward_wide_wqb_fp8<
     scale: f32,
     out: &mut Fp8Rows<MaxRows, Out, Chips>,
 ) {
+    let mut w_dm: WideProjWeightDm<In, Out, Chips> = DmTensor::new();
+    load_proj_weight(device, weights, layer, &mut w_dm);
+    wide_wqb_loaded(device, &w_dm, x, live, scale, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wide_wqb_loaded<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>(
+    device: &mut Device,
+    w_dm: &WideProjWeightDm<In, Out, Chips>,
+    x: &Fp8Rows<MaxRows, In, Chips>,
+    live: &Value<Chips>,
+    scale: f32,
+    out: &mut Fp8Rows<MaxRows, Out, Chips>,
+) {
     type QSl<I, O> = m![O / (O / 16), I / (I / 16)];
     type QXLoadSl<I, O> = m![O / (O / 16), I / 256, WideRb % 128 / 32];
-    type QRedSl<O> = m![O / (O / 16), WideRb % 128 / 8];
+    type QRedSl<O> = m![O / (O / 16), WideRb % 32 / 8, WideRb % 128 / 32];
     const {
         assert!(In::SIZE == 1024);
         assert!(Out::SIZE == 8192);
@@ -1714,15 +2161,6 @@ pub fn forward_wide_wqb_fp8<
     if blocks == 0 {
         return;
     }
-    let w_dm: DmTensor<f8e4m3, Chips, WideCl, QSl<In, Out>, m![Out % (Out / 16), In % (In / 16)]> =
-        weights
-            .view()
-            .tile::<
-                m![Layers],
-                1,
-                m![Layers = 1 # Layers, Out / (Out / 16), In / (In / 16), Out % (Out / 16), In % (In / 16)],
-            >(layer)
-            .to_dm(&mut device.tdma);
 
     let x_blk = unsafe { x.view().reshape::<Chips, m![MaxRows / 256, WideRb, In]>() };
     let mut x_a: DmTensor<f8e4m3, Chips, WideCl, QXLoadSl<In, Out>, m![WideRb % 32, In % 256]> =
@@ -1743,86 +2181,89 @@ pub fn forward_wide_wqb_fp8<
             .tile::<m![MaxRows / 256], 1, m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb, In]>(blk)
             .to_dm_view(&mut dev.tdma, dst.view_mut());
     };
-    let run_x = |dev: &mut Device,
-                 blk: usize,
-                 src: &DmTensor<
-        f8e4m3,
-        Chips,
-        WideCl,
-        QXLoadSl<In, Out>,
-        m![WideRb % 32, In % 256],
-    >,
-                 out: &mut Fp8Rows<MaxRows, Out, Chips>| {
-        let x_wide: DmTensor<
-            f8e4m3,
-            Chips,
-            WideCl,
-            QSl<In, Out>,
-            m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32, In % 32],
-        > = dev
-            .sub
-            .begin(src.view())
-            .fetch::<m![WideRb % 32, In % 64 / 32, In % 256 / 64], m![In % 32]>()
-            .switch::<QSl<In, Out>, m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32]>(
-                SwitchConfig::InterTranspose {
-                    slice1: 4,
-                    slice0: 1,
-                    time0: 1,
-                },
-            )
-            .collect::<m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32], m![In % 32]>()
-            .commit_trim::<m![In % 32]>()
-            .commit();
-        let x_trf: TrfTensor<
+    let make_trf =
+        |dev: &mut Device,
+         src: &DmTensor<f8e4m3, Chips, WideCl, QXLoadSl<In, Out>, m![WideRb % 32, In % 256]>|
+         -> TrfTensor<
             f8e4m3,
             Chips,
             WideCl,
             QSl<In, Out>,
             m![WideRb % 8],
-            m![WideRb % 128 / 8, In % (In / 16)],
-        > = dev
-            .sub
-            .begin(x_wide.view())
-            .fetch::<m![WideRb % 8, WideRb % 128 / 32, WideRb % 32 / 8, In % 64 / 32], m![In % 32]>(
+            m![WideRb % 32 / 8, WideRb % 128 / 32, In % (In / 16)],
+        > {
+            dev.sub
+                .begin(src.view())
+                .fetch::<m![WideRb % 8, WideRb % 32 / 8, In % 256 / 64], m![In % 64]>()
+                .switch::<QSl<In, Out>, m![WideRb % 8, WideRb % 32 / 8, WideRb % 128 / 32]>(
+                    SwitchConfig::InterTranspose {
+                        slice1: 4,
+                        slice0: 1,
+                        time0: 1,
+                    },
+                )
+                .collect::<m![
+                    WideRb % 8,
+                    WideRb % 32 / 8,
+                    WideRb % 128 / 32,
+                    In % (In / 16) / 32
+                ], m![In % 32]>()
+                .to_trf()
+        };
+    let run_main = |dev: &mut Device,
+                    x_trf: &TrfTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        QSl<In, Out>,
+        m![WideRb % 8],
+        m![WideRb % 32 / 8, WideRb % 128 / 32, In % (In / 16)],
+    >|
+     -> DmTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        QRedSl<Out>,
+        m![WideRb % 8, Out % (Out / 16)],
+    > {
+        dev.main
+            .begin(w_dm.view())
+            .fetch::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
+            .collect::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
+            .contract_outer::<
+                m![Out % (Out / 16), In % (In / 16) / 64, WideRb % 32 / 8, WideRb % 128 / 32],
+                m![In % 64],
+                _,
+                _,
+                _,
+            >(x_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![Out % (Out / 16), WideRb % 32 / 8, WideRb % 128 / 32]>()
+            .contract_lane::<m![Out % (Out / 16), WideRb % 32 / 8, WideRb % 128 / 32], m![WideRb % 8]>(
+                LaneMode::Interleaved,
             )
-            .collect::<m![WideRb % 8, WideRb % 128 / 8, In % (In / 16) / 32], m![In % 32]>()
-            .to_trf();
-        drop(x_wide);
-
-        let y_dm: DmTensor<f8e4m3, Chips, WideCl, QRedSl<Out>, m![WideRb % 8, Out % (Out / 16)]> =
-            dev.main
-                .begin(w_dm.view())
-                .fetch::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
-                .collect::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
-                .contract_outer::<
-                    m![Out % (Out / 16), In % (In / 16) / 64, WideRb % 128 / 8],
-                    m![In % 64],
-                    _,
-                    _,
-                    _,
-                >(&x_trf)
-                .contract_packet::<m![1]>()
-                .contract_time::<m![Out % (Out / 16), WideRb % 128 / 8]>()
-                .contract_lane::<m![Out % (Out / 16), WideRb % 128 / 8], m![WideRb % 8]>(
-                    LaneMode::Interleaved,
-                )
-                .vector_init()
-                .vector_inter_slice_reduce::<QRedSl<Out>, m![Out % (Out / 16)]>(
-                    InterSliceReduceOpF32::Add,
-                )
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Out % (Out / 16), WideRb % 8 / 4], m![WideRb % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
-                .vector_widen_concat::<m![Out % (Out / 16)], m![WideRb % 8]>()
-                .vector_clip(ClipBinaryOpF32::Max, -f8e4m3::LARGEST)
-                .vector_clip(ClipBinaryOpF32::Min, f8e4m3::LARGEST)
-                .vector_final()
-                .cast::<f8e4m3, m![WideRb % 8 # 32]>()
-                .transpose::<m![Out % (Out / 16) / 8, WideRb % 8], m![Out % 8 # 32]>()
-                .commit_trim::<m![Out % 8]>()
-                .commit();
-        drop(x_trf);
-        y_dm.view().to_hbm_view(
+            .vector_init()
+            .vector_inter_slice_reduce::<QRedSl<Out>, m![Out % (Out / 16)]>(
+                InterSliceReduceOpF32::Add,
+            )
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Out % (Out / 16), WideRb % 8 / 4], m![WideRb % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+            .vector_widen_concat::<m![Out % (Out / 16)], m![WideRb % 8]>()
+            .vector_clip(ClipBinaryOpF32::Max, -f8e4m3::LARGEST)
+            .vector_clip(ClipBinaryOpF32::Min, f8e4m3::LARGEST)
+            .vector_final()
+            .cast::<f8e4m3, m![WideRb % 8 # 32]>()
+            .transpose::<m![Out % (Out / 16) / 8, WideRb % 8], m![Out % 8 # 32]>()
+            .commit_trim::<m![Out % 8]>()
+            .commit()
+    };
+    let store_y =
+        |dev: &mut Device,
+         blk: usize,
+         y_dm: DmTensor<f8e4m3, Chips, WideCl, QRedSl<Out>, m![WideRb % 8, Out % (Out / 16)]>,
+         out: &mut Fp8Rows<MaxRows, Out, Chips>| {
+            y_dm.view().to_hbm_view(
             &mut dev.tdma,
             unsafe {
                 out.view_mut()
@@ -1832,21 +2273,30 @@ pub fn forward_wide_wqb_fp8<
                 blk,
             ),
         );
-    };
+        };
     load_x(device, 0, &mut x_a);
     let pairs = blocks / 2;
     for pair in 0..pairs {
         let b0 = pair * 2;
         let b1 = b0 + 1;
         load_x(device, b1, &mut x_b);
-        run_x(device, b0, &x_a, out);
+        let t0 = make_trf(device, &x_a);
+        let y0 = run_main(device, &t0);
+        let t1 = make_trf(device, &x_b);
+        drop(t0);
         if b1 + 1 < blocks {
             load_x(device, b1 + 1, &mut x_a);
         }
-        run_x(device, b1, &x_b, out);
+        let y1 = run_main(device, &t1);
+        store_y(device, b0, y0, out);
+        drop(t1);
+        store_y(device, b1, y1, out);
     }
     if blocks % 2 == 1 {
-        run_x(device, blocks - 1, &x_a, out);
+        let tl = make_trf(device, &x_a);
+        let yl = run_main(device, &tl);
+        drop(tl);
+        store_y(device, blocks - 1, yl, out);
     }
 }
 
@@ -1866,9 +2316,23 @@ pub fn forward_wide_wob_bf16<
     scale: f32,
     out: &mut Bf16Rows<MaxRows, Out, Chips>,
 ) {
+    let mut w_dm: WideProjWeightDm<In, Out, Chips> = DmTensor::new();
+    load_proj_weight(device, weights, layer, &mut w_dm);
+    wide_wob_loaded(device, &w_dm, x, live, scale, out);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn wide_wob_loaded<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>(
+    device: &mut Device,
+    w_dm: &WideProjWeightDm<In, Out, Chips>,
+    x: &Fp8Rows<MaxRows, In, Chips>,
+    live: &Value<Chips>,
+    scale: f32,
+    out: &mut Bf16Rows<MaxRows, Out, Chips>,
+) {
     type OSl<I, O> = m![O / (O / 16), I / (I / 16)];
     type OXLoadSl<I, O> = m![O / (O / 16), I / 256, WideRb % 128 / 32];
-    type ORedSl<O> = m![O / (O / 16), WideRb % 128 / 8];
+    type ORedSl<O> = m![O / (O / 16), WideRb % 32 / 8, WideRb % 128 / 32];
     const {
         assert!(In::SIZE == 1024);
         assert!(Out::SIZE == 4096);
@@ -1879,15 +2343,6 @@ pub fn forward_wide_wob_bf16<
     if blocks == 0 {
         return;
     }
-    let w_dm: DmTensor<f8e4m3, Chips, WideCl, OSl<In, Out>, m![Out % (Out / 16), In % (In / 16)]> =
-        weights
-            .view()
-            .tile::<
-                m![Layers],
-                1,
-                m![Layers = 1 # Layers, Out / (Out / 16), In / (In / 16), Out % (Out / 16), In % (In / 16)],
-            >(layer)
-            .to_dm(&mut device.tdma);
 
     let x_blk = unsafe { x.view().reshape::<Chips, m![MaxRows / 256, WideRb, In]>() };
     let mut x_a: DmTensor<f8e4m3, Chips, WideCl, OXLoadSl<In, Out>, m![WideRb % 32, In % 256]> =
@@ -1908,78 +2363,86 @@ pub fn forward_wide_wob_bf16<
             .tile::<m![MaxRows / 256], 1, m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb, In]>(blk)
             .to_dm_view(&mut dev.tdma, dst.view_mut());
     };
-    let run_x =
+    let make_trf =
         |dev: &mut Device,
-         blk: usize,
-         src: &DmTensor<f8e4m3, Chips, WideCl, OXLoadSl<In, Out>, m![WideRb % 32, In % 256]>,
-         out: &mut Bf16Rows<MaxRows, Out, Chips>| {
-            let x_wide: DmTensor<
-                f8e4m3,
-                Chips,
-                WideCl,
-                OSl<In, Out>,
-                m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32, In % 32],
-            > = dev
-                .sub
+         src: &DmTensor<f8e4m3, Chips, WideCl, OXLoadSl<In, Out>, m![WideRb % 32, In % 256]>|
+         -> TrfTensor<
+            f8e4m3,
+            Chips,
+            WideCl,
+            OSl<In, Out>,
+            m![WideRb % 8],
+            m![WideRb % 32 / 8, WideRb % 128 / 32, In % (In / 16)],
+        > {
+            dev.sub
                 .begin(src.view())
-                .fetch::<m![WideRb % 32, In % 64 / 32, In % 256 / 64], m![In % 32]>()
-                .switch::<OSl<In, Out>, m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32]>(
+                .fetch::<m![WideRb % 8, WideRb % 32 / 8, In % 256 / 64], m![In % 64]>()
+                .switch::<OSl<In, Out>, m![WideRb % 8, WideRb % 32 / 8, WideRb % 128 / 32]>(
                     SwitchConfig::InterTranspose {
                         slice1: 4,
                         slice0: 1,
                         time0: 1,
                     },
                 )
-                .collect::<m![WideRb % 32, In % 64 / 32, WideRb % 128 / 32], m![In % 32]>()
-                .commit_trim::<m![In % 32]>()
-                .commit();
-            let x_trf: TrfTensor<
-            f8e4m3,
-            Chips,
-            WideCl,
-            OSl<In, Out>,
-            m![WideRb % 8],
-            m![WideRb % 128 / 8, In % (In / 16)],
-        > = dev
-            .sub
-            .begin(x_wide.view())
-            .fetch::<m![WideRb % 8, WideRb % 128 / 32, WideRb % 32 / 8, In % 64 / 32], m![In % 32]>(
+                .collect::<m![
+                    WideRb % 8,
+                    WideRb % 32 / 8,
+                    WideRb % 128 / 32,
+                    In % (In / 16) / 32
+                ], m![In % 32]>()
+                .to_trf()
+        };
+    let run_main = |dev: &mut Device,
+                    x_trf: &TrfTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        OSl<In, Out>,
+        m![WideRb % 8],
+        m![WideRb % 32 / 8, WideRb % 128 / 32, In % (In / 16)],
+    >|
+     -> DmTensor<
+        bf16,
+        Chips,
+        WideCl,
+        ORedSl<Out>,
+        m![WideRb % 8, Out % (Out / 16)],
+    > {
+        dev.main
+            .begin(w_dm.view())
+            .fetch::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
+            .collect::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
+            .contract_outer::<
+                m![Out % (Out / 16), In % (In / 16) / 64, WideRb % 32 / 8, WideRb % 128 / 32],
+                m![In % 64],
+                _,
+                _,
+                _,
+            >(x_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![Out % (Out / 16), WideRb % 32 / 8, WideRb % 128 / 32]>()
+            .contract_lane::<m![Out % (Out / 16), WideRb % 32 / 8, WideRb % 128 / 32], m![WideRb % 8]>(
+                LaneMode::Interleaved,
             )
-            .collect::<m![WideRb % 8, WideRb % 128 / 8, In % (In / 16) / 32], m![In % 32]>()
-            .to_trf();
-            drop(x_wide);
-
-            let y_dm: DmTensor<bf16, Chips, WideCl, ORedSl<Out>, m![WideRb % 8, Out % (Out / 16)]> =
-                dev.main
-                    .begin(w_dm.view())
-                    .fetch::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
-                    .collect::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
-                    .contract_outer::<
-                        m![Out % (Out / 16), In % (In / 16) / 64, WideRb % 128 / 8],
-                        m![In % 64],
-                        _,
-                        _,
-                        _,
-                    >(&x_trf)
-                    .contract_packet::<m![1]>()
-                    .contract_time::<m![Out % (Out / 16), WideRb % 128 / 8]>()
-                    .contract_lane::<m![Out % (Out / 16), WideRb % 128 / 8], m![WideRb % 8]>(
-                        LaneMode::Interleaved,
-                    )
-                    .vector_init()
-                    .vector_inter_slice_reduce::<ORedSl<Out>, m![Out % (Out / 16)]>(
-                        InterSliceReduceOpF32::Add,
-                    )
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![Out % (Out / 16), WideRb % 8 / 4], m![WideRb % 4]>()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
-                    .vector_widen_concat::<m![Out % (Out / 16)], m![WideRb % 8]>()
-                    .vector_final()
-                    .cast::<bf16, m![WideRb % 8 # 16]>()
-                    .transpose::<m![Out % (Out / 16) / 4, WideRb % 8], m![Out % 4 # 16]>()
-                    .commit_trim::<m![Out % 4]>()
-                    .commit();
-            drop(x_trf);
+            .vector_init()
+            .vector_inter_slice_reduce::<ORedSl<Out>, m![Out % (Out / 16)]>(
+                InterSliceReduceOpF32::Add,
+            )
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Out % (Out / 16), WideRb % 8 / 4], m![WideRb % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+            .vector_widen_concat::<m![Out % (Out / 16)], m![WideRb % 8]>()
+            .vector_final()
+            .cast::<bf16, m![WideRb % 8 # 16]>()
+            .transpose::<m![Out % (Out / 16) / 4, WideRb % 8], m![Out % 4 # 16]>()
+            .commit_trim::<m![Out % 4]>()
+            .commit()
+    };
+    let store_y =
+        |dev: &mut Device,
+         blk: usize,
+         y_dm: DmTensor<bf16, Chips, WideCl, ORedSl<Out>, m![WideRb % 8, Out % (Out / 16)]>,
+         out: &mut Bf16Rows<MaxRows, Out, Chips>| {
             y_dm.view().to_hbm_view(
             &mut dev.tdma,
             unsafe {
@@ -1997,14 +2460,23 @@ pub fn forward_wide_wob_bf16<
         let b0 = pair * 2;
         let b1 = b0 + 1;
         load_x(device, b1, &mut x_b);
-        run_x(device, b0, &x_a, out);
+        let t0 = make_trf(device, &x_a);
+        let y0 = run_main(device, &t0);
+        let t1 = make_trf(device, &x_b);
+        drop(t0);
         if b1 + 1 < blocks {
             load_x(device, b1 + 1, &mut x_a);
         }
-        run_x(device, b1, &x_b, out);
+        let y1 = run_main(device, &t1);
+        store_y(device, b0, y0, out);
+        drop(t1);
+        store_y(device, b1, y1, out);
     }
     if blocks % 2 == 1 {
-        run_x(device, blocks - 1, &x_a, out);
+        let tl = make_trf(device, &x_a);
+        let yl = run_main(device, &tl);
+        drop(tl);
+        store_y(device, blocks - 1, yl, out);
     }
 }
 

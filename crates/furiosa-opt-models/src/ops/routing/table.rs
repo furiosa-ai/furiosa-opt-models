@@ -19,7 +19,7 @@ use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
 
-axes![Lane = 2];
+axes![Lane = 2, DualTableRows = 512];
 
 /// HBM layout `[Vocabulary, TopK, 2]` of a [`TableRouter`] lookup table.
 pub type TableMapping<Vocabulary, TopK> = m![Vocabulary, TopK, Lane];
@@ -133,6 +133,189 @@ where
         (_, tokens, _): &(Act, HbmTensor<i32, Chips, m![Rows]>, Value<Chips>),
     ) -> Self::Output {
         Op::forward(self, device, tokens)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TableTile<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for TableTile<Rows> {
+    const NAME: Ident = Ident::new("TableTile");
+    const SIZE: usize = if Rows::SIZE <= 256 {
+        Rows::SIZE
+    } else {
+        assert!(Rows::SIZE.is_multiple_of(256));
+        256
+    };
+}
+
+impl<Rows: AxisName, TopK: AxisName, Vocabulary: AxisName, const WEIGHT: u32, Chips: M, Table>
+    Op<(&HbmTensor<i32, Chips, m![Rows]>, &Value<Chips>)>
+    for TableRouter<TopK, Vocabulary, WEIGHT, Chips, Table>
+where
+    Table: Borrow<HbmTensor<i32, Chips, m![Vocabulary, TopK, Lane]>>,
+{
+    type Output = Routes<Rows, TopK, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (tokens, count): (&HbmTensor<i32, Chips, m![Rows]>, &Value<Chips>),
+    ) -> Self::Output {
+        type Tile<R> = TableTile<R>;
+        type Ts<R> = Symbol<Tile<R>>;
+        let live = count.extent::<m![Rows]>();
+        let tiles = (live + Tile::<Rows>::SIZE - 1) / Tile::<Rows>::SIZE;
+        let mut indices: HbmTensor<
+            i32,
+            Chips,
+            m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, TopK, Lane],
+        > = HbmTensor::new();
+        let mut weights: HbmTensor<
+            f32,
+            Chips,
+            m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, TopK, Lane],
+        > = HbmTensor::new();
+        let tiled_tokens = unsafe {
+            tokens
+                .view()
+                .reshape::<Chips, m![Rows / ({ Ts<Rows> }), { Ts<Rows> }]>()
+        };
+        for t in 0..tiles {
+            let tok_tile: HbmTensor<i32, Chips, m![{ Ts<Rows> }]> = unsafe {
+                tiled_tokens
+                    .tile::<
+                        m![Rows / ({ Ts<Rows> })],
+                        1,
+                        m![Rows / ({ Ts<Rows> }) = 1 # (Rows / ({ Ts<Rows> })), { Ts<Rows> }],
+                    >(t)
+                    .alias()
+            };
+            let chosen = self.lookup::<Tile<Rows>>(device, &tok_tile);
+            let w_dm: PerSelection<f32, Tile<Rows>, TopK, Chips> = device
+                .main
+                .begin(chosen.view())
+                .fetch::<m![TopK], m![1 # 2]>()
+                .collect::<m![TopK], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                .vector_logic(LogicBinaryOpI32::BitOr, WEIGHT as i32)
+                .vector_reinterpret::<f32>()
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+            unsafe {
+                chosen
+                    .view()
+                    .reshape::<Chips, Cluster, m![{ Ts<Rows> } # 256], m![TopK, Lane]>()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        indices.view_mut().tile::<
+                            m![Rows / ({ Ts<Rows> })],
+                            1,
+                            m![Rows / ({ Ts<Rows> }) = 1 #{!} (Rows / ({ Ts<Rows> })), { Ts<Rows> }, TopK, Lane],
+                        >(t),
+                    );
+                w_dm.view()
+                    .reshape::<Chips, Cluster, m![{ Ts<Rows> } # 256], m![TopK, Lane]>()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        weights.view_mut().tile::<
+                            m![Rows / ({ Ts<Rows> })],
+                            1,
+                            m![Rows / ({ Ts<Rows> }) = 1 #{!} (Rows / ({ Ts<Rows> })), { Ts<Rows> }, TopK, Lane],
+                        >(t),
+                    );
+            }
+        }
+        unsafe { Routes::new(indices.reshape(), weights.reshape()) }
+    }
+}
+
+impl<TopK: AxisName, Vocabulary: AxisName, const WEIGHT: u32, Chips: M, Table>
+    TableRouter<TopK, Vocabulary, WEIGHT, Chips, Table>
+where
+    Table: Borrow<HbmTensor<i32, Chips, m![Vocabulary, TopK, Lane]>>,
+{
+    pub fn forward_into<Rows: AxisName>(
+        &self,
+        device: &mut Device,
+        tokens: &HbmTensor<i32, Chips, m![Rows]>,
+        count: &Value<Chips>,
+        out_indices: &mut super::RouteSlots<i32, Rows, TopK, Chips>,
+        out_weights: &mut super::RouteSlots<f32, Rows, TopK, Chips>,
+    ) {
+        const {
+            assert!(
+                Rows::SIZE >= DualTableRows::SIZE && Rows::SIZE.is_multiple_of(DualTableRows::SIZE)
+            );
+            assert!(TopK::SIZE > 0 && Vocabulary::SIZE > 0);
+        }
+        type DualCl = m![DualTableRows / 256];
+        type DualSl = m![DualTableRows % 256];
+        let live = count.extent::<m![Rows]>();
+        let tiles = (live + DualTableRows::SIZE - 1) / DualTableRows::SIZE;
+        if tiles == 0 {
+            return;
+        }
+        let tiled_tokens = unsafe {
+            tokens
+                .view()
+                .reshape::<Chips, m![Rows / 512, DualTableRows]>()
+        };
+        for t in 0..tiles {
+            let tok_dm: DmTensor<i32, Chips, DualCl, DualSl, m![1 # 2]> = tiled_tokens
+                .clone()
+                .tile::<m![Rows / 512], 1, m![Rows / 512 = 1 # (Rows / 512), DualTableRows]>(t)
+                .to_dm(&mut device.tdma);
+            let gathered: DmTensor<i32, Chips, DualCl, DualSl, m![TopK, Lane]> =
+                self.table.borrow().dma_gather_unscaled(&tok_dm);
+            let chosen: DmTensor<i32, Chips, DualCl, DualSl, m![TopK, 1 # 2]> =
+                unsafe { gathered.reshape() };
+            let w_dm: DmTensor<f32, Chips, DualCl, DualSl, m![TopK, 1 # 2]> = device
+                .main
+                .begin(chosen.view())
+                .fetch::<m![TopK], m![1 # 2]>()
+                .collect::<m![TopK], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                .vector_logic(LogicBinaryOpI32::BitOr, WEIGHT as i32)
+                .vector_reinterpret::<f32>()
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+            unsafe {
+                chosen
+                    .view()
+                    .reshape::<Chips, DualCl, DualSl, m![TopK, Lane]>()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        out_indices
+                            .view_mut()
+                            .reshape::<Chips, m![Rows / 512, DualTableRows, TopK, Lane]>()
+                            .tile::<
+                                m![Rows / 512],
+                                1,
+                                m![Rows / 512 = 1 #{!} (Rows / 512), DualTableRows, TopK, Lane],
+                            >(t),
+                    );
+                w_dm.view()
+                    .reshape::<Chips, DualCl, DualSl, m![TopK, Lane]>()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        out_weights
+                            .view_mut()
+                            .reshape::<Chips, m![Rows / 512, DualTableRows, TopK, Lane]>()
+                            .tile::<
+                                m![Rows / 512],
+                                1,
+                                m![Rows / 512 = 1 #{!} (Rows / 512), DualTableRows, TopK, Lane],
+                            >(t),
+                    );
+            }
+        }
     }
 }
 

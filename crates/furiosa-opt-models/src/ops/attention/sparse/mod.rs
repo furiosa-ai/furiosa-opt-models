@@ -6,10 +6,10 @@ pub use attend::{
 };
 pub use batched::{
     AttnOutFp8, BatchedIndexSelect, BatchedSparseLatentAttend, BlockOffsets, IndexBlockOffsets,
-    IndexCandOffsets, IndexPageOffsets, IndexQueryFp8, IndexScores32Bf16, IndexScores256Bf16,
-    IndexScoresBf16, IndexSuper256Offsets, IndexTail32Offsets, PageBlockOffsets, PagedKey4,
-    PagedKey4Blocks, PagedKey4Blocks256, PagedKey4SuperBlocks, PagedLatentBlocks, PagedLatentFp8,
-    QueryFp8,
+    IndexCandKvPages, IndexCandOffsets, IndexPageOffsets, IndexQueryFp8, IndexScores32Bf16,
+    IndexScores256Bf16, IndexScoresBf16, IndexSuper256Offsets, IndexTail32Offsets,
+    PageBlockOffsets, PagedKey4, PagedKey4Blocks, PagedKey4Blocks256, PagedKey4SuperBlocks,
+    PagedLatentBlocks, PagedLatentFp8, QueryFp8,
 };
 pub use index::{
     BlockIndexTable, BlockSelection, IndexMap, IndexQuery, IndexSelect, IndexTable, PagedKeyBlocks,
