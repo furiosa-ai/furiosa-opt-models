@@ -1,14 +1,18 @@
 //! Elementwise products: of two tensors, of a tensor and a scalar, and of rows and per-row scalars.
 
 use super::{
-    Batch, BatchMut, Extent, Float, Rows, Segment, Slices, SpreadPacket, SpreadTime, Width, Window,
+    Batch, BatchMut, Extent, Flat, Float, Rows, Segment, Slices, SpreadPacket, SpreadTime, Width,
+    Window,
 };
-use crate::Op;
 use crate::load::Load;
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector::Zip;
+use crate::schedule::algebra::{
+    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
+};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, live::Live, scalar};
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use std::num::NonZeroUsize;
 
@@ -28,17 +32,225 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
 #[derive(Default, DeviceSend, Load, Residency)]
 pub struct Multiply;
 
-impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
+impl<D: Float, S: M + 'static, Chips: M> !Op<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
     for Multiply
+{
+}
+
+impl<
+    D: Float,
+    S: M + 'static,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Multiply
 {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
-        Window::<S>::combine::<_, true, Chips>(device, left, right)
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Multiply executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Multiply on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+        }
+        Window::<S>::combine_on::<CONTEXT, _, true, Chips>(device, left, right)
+    }
+}
+
+impl_plain_env!(
+    [D: Float, S: M + 'static, Chips: M]
+    for Multiply,
+    input = (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
+    output = HbmTensor<D, Chips, S>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<'x, 'y, D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<(
+        &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    )> for Multiply
+{
+}
+
+impl<D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<(
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    )> for Multiply
+{
+}
+
+impl<
+    'x,
+    'y,
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Multiply
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        (lhs, rhs): (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Multiply executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop),
+                "Multiply on DM preserves mapping and requires Transfer::Noop"
+            );
+        }
+        if const { matches!(CONTEXT, Context::Sub) } {
+            Self::dm_on(&mut device.sub, (lhs.view(), rhs.view()))
+        } else {
+            Self::dm_on(&mut device.main, (lhs.view(), rhs.view()))
+        }
+    }
+}
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Multiply
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        (lhs, rhs): (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, (&lhs, &rhs))
+    }
+}
+
+impl_plain_env!(
+    ['x, 'y ; D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for Multiply,
+    input = (
+        &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ),
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl_plain_env!(
+    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for Multiply,
+    input = (
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ),
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl Multiply {
+    pub(crate) fn dm_on<
+        const U: Tu,
+        D: Float,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        InSlice: M + 'static,
+    >(
+        tu: &mut TuContext<U>,
+        (left, right): (
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        const {
+            assert!(
+                is_legal_mapping::<DmTensor<D, Chips, Cluster, Slice, InSlice>>(),
+                "Multiply DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                InSlice::SIZE > 0 && InSlice::SIZE.is_multiple_of(8),
+                "Multiply DM input requires an eight-element-aligned InSlice"
+            );
+        }
+        type Elem<E> = Symbol<Flat<E>>;
+        // SAFETY: flattening local elements preserves cluster/slice ownership and wire order.
+        let left = unsafe { left.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let right = unsafe { right.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let stream = tu
+            .begin_interleaved::<Factors, _, _, _, _, _>(left, right)
+            .fetch::<m![{ Elem<InSlice> } / 8, Factors], m![{ Elem<InSlice> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Elem<InSlice> } / 8, Factors], m![{ Elem<InSlice> } % 8]>()
+            .vector_init()
+            .vector_zip::<
+                Factors,
+                m![{ Elem<InSlice> } / 8],
+                m![{ Elem<InSlice> } / 4],
+                m![{ Elem<InSlice> } % 4],
+            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_final();
+        let output = D::commit_dm::<U, Chips, Cluster, Slice, Flat<InSlice>>(stream);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
 }
 
@@ -207,7 +419,10 @@ impl<'x, 'y, W: AxisName, R: AxisName, Chips: M + 'static>
 
 #[cfg(test)]
 mod tests {
-    use super::Temperature;
+    use super::{Multiply, Temperature};
+    use crate::Module;
+    use crate::schedule::algebra::{Context, Method, Transfer};
+    use furiosa_opt_std::prelude::*;
     use std::num::NonZeroUsize;
 
     /// The scale steps at multiples of the original context and is BF16 in between.
@@ -219,5 +434,45 @@ mod tests {
         };
         let scales = [0, 16383, 16384, 32767, 32768].map(|at| temperature.at(at).to_f32());
         assert_eq!(scales, [1.0, 1.0, 1.0703125, 1.0703125, 1.109375]);
+    }
+
+    /// `Multiply` honors `Method<{ Context::Main | Sub }>` over arbitrary legal DM and HBM inputs.
+    #[test]
+    fn multiply_honors_method_main_and_sub() {
+        axes![DmSlice = 16, DmElem = 64, HbmElem = 512];
+        type Dm = DmTensor<bf16, m![1], m![1 # 2], m![DmSlice # 256], m![DmElem]>;
+        type Hbm = HbmTensor<bf16, m![1], m![HbmElem]>;
+        let _check: fn(&mut Device, &Dm, &Dm, &Hbm, &Hbm) -> (Dm, Hbm) =
+            |device, dl, dr, hl, hr| {
+                let dm_main = Module::forward(
+                    &Multiply,
+                    device,
+                    Method::<{ Context::Main }>,
+                    &mut (),
+                    (dl, dr),
+                );
+                let dm_sub = Module::forward(
+                    &Multiply,
+                    device,
+                    Method::<{ Context::Sub }>,
+                    &mut (),
+                    (&dm_main, dr),
+                );
+                let _ = Module::forward(
+                    &Multiply,
+                    device,
+                    Method::<{ Context::Main }, { Transfer::Tdma }>,
+                    &mut (),
+                    (hl, hr),
+                );
+                let hbm_sub = Module::forward(
+                    &Multiply,
+                    device,
+                    Method::<{ Context::Sub }, { Transfer::Tdma }>,
+                    &mut (),
+                    (hl, hr),
+                );
+                (dm_sub, hbm_sub)
+            };
     }
 }

@@ -6,22 +6,22 @@ use std::marker::PhantomData;
 
 use super::{
     C, ChipMap, Flat, LocalClusters, LocalSlices, O, OutputScalar, PCIE_THRESHOLD, Passes, Pieces,
-    Rows, Win,
+    Rows, Win, resolve_transfer,
 };
-use crate::Op;
 use crate::ops::linear::{KChunk, QuantizedRows};
 use crate::ops::normalization::{
     QuantScaleDm, QuantStagedDm, Tile as NormTile, TilePart, TileParts, TileRows, norm_f32_tile,
     quantize_f32_tile, tile_feature,
 };
 use crate::ops::vector::Zip;
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::form::Weight;
 use crate::tensor::{
     live::Live,
     parallel::{Parallel, Part, Shard},
     scalar::Value,
 };
-use furiosa_opt_core::{Context, Transfer};
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 const _: () = {
@@ -65,43 +65,121 @@ impl<const N: usize> ReduceScatter<Parallel<N>> {
     }
 }
 
-impl<D: Scalar, W: AxisName> Op<HbmTensor<D, m![1], m![W]>> for ReduceScatter<Parallel<1>> {
+impl<P, I> !Op<I> for ReduceScatter<P> {}
+
+impl<D: Scalar, W: AxisName, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<HbmTensor<D, m![1], m![W]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for ReduceScatter<Parallel<1>>
+{
     type Output = HbmTensor<D, m![1], m![W]>;
 
-    fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, W::SIZE * D::BITS / 8);
+        }
         input
     }
 }
 
-impl<D: Scalar, R: AxisName, W: AxisName> Op<HbmTensor<D, m![1], m![R, W]>>
+impl_plain_env!(
+    [D: Scalar, W: AxisName]
+    for ReduceScatter<Parallel<1>>,
+    input = HbmTensor<D, m![1], m![W]>,
+    output = HbmTensor<D, m![1], m![W]>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<
+    D: Scalar,
+    R: AxisName,
+    W: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<HbmTensor<D, m![1], m![R, W]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for ReduceScatter<Parallel<1>>
 {
     type Output = HbmTensor<D, m![1], m![R, W]>;
 
-    fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, R::SIZE * W::SIZE * D::BITS / 8);
+        }
         input
     }
 }
 
-impl<X, R> Op<Live<X, R>> for ReduceScatter<Parallel<1>> {
+impl_plain_env!(
+    [D: Scalar, R: AxisName, W: AxisName]
+    for ReduceScatter<Parallel<1>>,
+    input = HbmTensor<D, m![1], m![R, W]>,
+    output = HbmTensor<D, m![1], m![R, W]>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<Live<X, R>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()> for ReduceScatter<Parallel<1>>
+{
     type Output = Live<X, R>;
 
-    fn forward(&self, _: &mut Device, input: Live<X, R>) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Live<X, R>,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, 0);
+        }
         input
     }
 }
 
+impl_plain_env!(
+    [X, R]
+    for ReduceScatter<Parallel<1>>,
+    input = Live<X, R>,
+    output = Live<X, R>,
+    default_method = Method<{ Context::Main }>
+);
+
 /// Sum each chip's vector `V` in FP32 and leave chip `c` holding shard `Part<V, N>`.
-impl<D: OutputScalar, V: AxisName, const N: usize> Op<HbmTensor<D, ChipMap<N>, m![V]>>
+impl<
+    D: OutputScalar,
+    V: AxisName,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<HbmTensor<D, ChipMap<N>, m![V]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for ReduceScatter<Parallel<N>>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>;
 
-    fn forward(&self, device: &mut Device, input: HbmTensor<D, ChipMap<N>, m![V]>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: HbmTensor<D, ChipMap<N>, m![V]>,
+    ) -> Self::Output {
         type P<V, const N: usize> = Part<V, N>;
         type Gathered<D, V, const N: usize> =
             HbmTensor<D, m![{ O<N> }], m![{ Symbol<Shard<N>> }, { Symbol<P<V, N>> }]>;
-        const {
+        let use_pdma = const {
             assert!(N > 0);
             assert!(V::SIZE == P::<V, N>::SIZE * N);
             assert!(
@@ -109,7 +187,11 @@ impl<D: OutputScalar, V: AxisName, const N: usize> Op<HbmTensor<D, ChipMap<N>, m
                     && P::<V, N>::SIZE.is_multiple_of(512)
                     && P::<V, N>::SIZE <= 32768
             );
-        }
+            matches!(
+                resolve_transfer(CONTEXT, TRANSFER, V::SIZE * D::BITS / 8),
+                Transfer::Pdma
+            )
+        };
         // SAFETY: `V` splits evenly into `N` contiguous shards, one per destination chip.
         let parts = unsafe {
             input
@@ -117,28 +199,66 @@ impl<D: OutputScalar, V: AxisName, const N: usize> Op<HbmTensor<D, ChipMap<N>, m
                 .reshape::<ChipMap<N>, m![{ O<N> }, { Symbol<P<V, N>> }]>()
         };
         let mut gathered: Gathered<D, V, N> = HbmTensor::new();
-        parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+        if use_pdma {
+            parts.to_hbm_view(&mut device.pdma, gathered.view_mut());
+        } else {
+            parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+        }
         self.reduce_gathered::<D, P<V, N>>(device, gathered)
     }
 }
 
+impl_plain_env!(
+    [D: OutputScalar, V: AxisName, const N: usize]
+    for ReduceScatter<Parallel<N>>,
+    input = HbmTensor<D, ChipMap<N>, m![V]>,
+    output = HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
+    default_method = Method<{ Context::Main }>
+);
+
 /// Sum every row of `Pieces<S, N>` across chips in FP32 and leave chip `c` holding its `S` rows.
-impl<D: OutputScalar, S: AxisName, W: AxisName, const N: usize> Op<Rows<D, N, Pieces<S, N>, W>>
+impl<
+    D: OutputScalar,
+    S: AxisName,
+    W: AxisName,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<Rows<D, N, Pieces<S, N>, W>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for ReduceScatter<Parallel<N>>
 {
     type Output = Rows<D, N, S, W>;
 
-    fn forward(&self, device: &mut Device, input: Rows<D, N, Pieces<S, N>, W>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Rows<D, N, Pieces<S, N>, W>,
+    ) -> Self::Output {
         type Gathered<D, S, W, const N: usize> =
             HbmTensor<D, m![{ O<N> }], m![{ Symbol<Shard<N>> }, S, W]>;
-        const {
+        let use_pdma = const {
             assert!(N > 0);
             assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(512) && W::SIZE <= 32768);
-        }
+            matches!(
+                resolve_transfer(
+                    CONTEXT,
+                    TRANSFER,
+                    Pieces::<S, N>::SIZE * W::SIZE * D::BITS / 8
+                ),
+                Transfer::Pdma
+            )
+        };
         // SAFETY: `Pieces<S, N>` splits into `N` contiguous `S`-row blocks, one per destination chip.
         let parts = unsafe { input.view().reshape::<ChipMap<N>, m![{ O<N> }, S, W]>() };
         let mut gathered: Gathered<D, S, W, N> = HbmTensor::new();
-        parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+        if use_pdma {
+            parts.to_hbm_view(&mut device.pdma, gathered.view_mut());
+        } else {
+            parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+        }
 
         // SAFETY: flattening `[S, W]` preserves contiguous row-major element order per chip.
         let flat = unsafe {
@@ -150,14 +270,36 @@ impl<D: OutputScalar, S: AxisName, W: AxisName, const N: usize> Op<Rows<D, N, Pi
     }
 }
 
-impl<D: OutputScalar, S: AxisName, W: AxisName, const N: usize>
-    Op<(Rows<D, N, Pieces<S, N>, W>, &Value<ChipMap<N>>)> for ReduceScatter<Parallel<N>>
+impl_plain_env!(
+    [D: OutputScalar, S: AxisName, W: AxisName, const N: usize]
+    for ReduceScatter<Parallel<N>>,
+    input = Rows<D, N, Pieces<S, N>, W>,
+    output = Rows<D, N, S, W>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<
+    D: OutputScalar,
+    S: AxisName,
+    W: AxisName,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (Rows<D, N, Pieces<S, N>, W>, &Value<ChipMap<N>>),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for ReduceScatter<Parallel<N>>
 {
     type Output = Rows<D, N, S, W>;
 
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         (input, count): (Rows<D, N, Pieces<S, N>, W>, &Value<ChipMap<N>>),
     ) -> Self::Output {
         let live = count.extent::<m![{ Symbol<Pieces<S, N>> }]>();
@@ -165,10 +307,14 @@ impl<D: OutputScalar, S: AxisName, W: AxisName, const N: usize>
             type Pr = Symbol<super::PrefixRows<8>>;
             type Gathered<D, W, const N: usize> =
                 HbmTensor<D, m![{ O<N> }], m![{ Symbol<Shard<N>> }, { Pr }, W]>;
-            const {
+            let use_pdma = const {
                 assert!(N > 0);
                 assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(512) && W::SIZE <= 32768);
-            }
+                matches!(
+                    resolve_transfer(CONTEXT, TRANSFER, N * 8 * W::SIZE * D::BITS / 8),
+                    Transfer::Pdma
+                )
+            };
             // SAFETY: `Pieces<S, N>` splits into `N` contiguous `S`-row blocks; `Pr # S` selects each block's first 8 rows.
             let parts = unsafe {
                 input
@@ -176,7 +322,11 @@ impl<D: OutputScalar, S: AxisName, W: AxisName, const N: usize>
                     .reshape::<ChipMap<N>, m![{ O<N> }, { Pr } # S, W]>()
             };
             let mut gathered: Gathered<D, W, N> = HbmTensor::new();
-            parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+            if use_pdma {
+                parts.to_hbm_view(&mut device.pdma, gathered.view_mut());
+            } else {
+                parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+            }
             // SAFETY: flattening `[8, W]` preserves contiguous row-major element order per chip.
             let flat = unsafe {
                 gathered.reshape::<
@@ -193,10 +343,18 @@ impl<D: OutputScalar, S: AxisName, W: AxisName, const N: usize>
             reduced_rows.view().to_hbm_view(&mut device.tdma, dst);
             output
         } else {
-            self.forward(device, input)
+            Module::forward(self, device, method, state, input)
         }
     }
 }
+
+impl_plain_env!(
+    [D: OutputScalar, S: AxisName, W: AxisName, const N: usize]
+    for ReduceScatter<Parallel<N>>,
+    input = (Rows<D, N, Pieces<S, N>, W>, &Value<ChipMap<N>>),
+    output = Rows<D, N, S, W>,
+    default_method = Method<{ Context::Main }>
+);
 
 axes![ShardPair = 2];
 

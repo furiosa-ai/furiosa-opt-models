@@ -2088,7 +2088,12 @@ impl<Head: AxisName, Rotated: AxisName, Q: M, K: M, D: MaterializableScalar, Chi
     )> for Rotary<Head, Rotated, D, Chip>
 where
     f32: CastEngineCast<D>,
-    Convert<D>: Op<HeadTile<K, Head, bf16, Chip>, Output = HeadTile<K, Head, D, Chip>>,
+    Convert<D>: for<'s> crate::Module<
+            HeadTile<K, Head, bf16, Chip>,
+            (),
+            &'s mut (),
+            Output = HeadTile<K, Head, D, Chip>,
+        >,
 {
     type Output = (
         HbmTensor<bf16, Chip, m![{ Q }, Head]>,
@@ -2166,8 +2171,12 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chip: M> Rotary<Head, Rotated
     ) -> HbmTensor<Out, Chip, m![{ Heads }, Head]>
     where
         f32: CastEngineCast<Out>,
-        Convert<Out>:
-            Op<HeadTile<Heads, Head, bf16, Chip>, Output = HeadTile<Heads, Head, Out, Chip>>,
+        Convert<Out>: for<'s> crate::Module<
+                HeadTile<Heads, Head, bf16, Chip>,
+                (),
+                &'s mut (),
+                Output = HeadTile<Heads, Head, Out, Chip>,
+            >,
     {
         const {
             assert!(
@@ -2337,7 +2346,7 @@ impl<Head: AxisName, Rotated: AxisName, D: Scalar, Chip: M> Rotary<Head, Rotated
         > = unsafe { output.reshape() };
         // SAFETY: join the existing consecutive halves without changing their scalar type.
         let heads: HeadTile<Heads, Head, bf16, Chip> = unsafe { heads.reshape() };
-        let heads = Convert::<Out>::default().forward(device, heads);
+        let heads = crate::Module::forward(&Convert::<Out>::default(), device, (), &mut (), heads);
         // SAFETY: recover the same consecutive halves after element conversion.
         let mut heads: DmTensor<
             Out,

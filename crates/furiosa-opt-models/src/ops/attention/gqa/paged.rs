@@ -80,7 +80,12 @@ impl<
         &Read<Windows, Chip>,
     )> for Windowed<Heads, Groups, Head, SCALE>
 where
-    Convert<bf16>: Op<CacheTile<Heads, Head, D, Chip>, Output = CacheTile<Heads, Head, bf16, Chip>>,
+    Convert<bf16>: for<'s> crate::Module<
+            CacheTile<Heads, Head, D, Chip>,
+            (),
+            &'s mut (),
+            Output = CacheTile<Heads, Head, bf16, Chip>,
+        >,
 {
     type Output = Query<Queries, Head, Chip>;
 
@@ -129,7 +134,8 @@ where
                     .by_byte_offsets(&blocks)
                     .prefix::<m![BlockIndex], _>(&lengths, 0)
                     .to_dm(&mut device.tdma);
-                let in_dm = Convert::<bf16>::default().forward(device, in_dm);
+                let in_dm =
+                    crate::Module::forward(&Convert::<bf16>::default(), device, (), &mut (), in_dm);
                 // Two consecutive blocks fill each shard's 32 token slots.
                 let in_dm: DmTensor<
                     bf16,

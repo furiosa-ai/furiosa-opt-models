@@ -4,10 +4,10 @@
 
 use std::marker::PhantomData;
 
-use crate::schedule::algebra::{Context, Mapping, Transfer};
+use crate::schedule::algebra::{Context, Mapping, Method, Quant, Transfer, impl_plain_env};
 use crate::specialize::{SLICES, collective};
 use crate::{
-    Op,
+    Module, Op,
     tensor::{
         live::Live,
         parallel::{Parallel, Part, Shard},
@@ -55,61 +55,165 @@ impl<P> Default for AllReduce<P> {
     }
 }
 
-impl<D: Scalar, W: AxisName> Op<HbmTensor<D, m![1], m![W]>> for AllReduce<Parallel<1>> {
+impl<P, I> !Op<I> for AllReduce<P> {}
+
+impl<D: Scalar, W: AxisName, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<HbmTensor<D, m![1], m![W]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for AllReduce<Parallel<1>>
+{
     type Output = HbmTensor<D, m![1], m![W]>;
 
-    fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, W::SIZE * D::BITS / 8);
+        }
         input
     }
 }
 
+impl_plain_env!(
+    [D: Scalar, W: AxisName]
+    for AllReduce<Parallel<1>>,
+    input = HbmTensor<D, m![1], m![W]>,
+    output = HbmTensor<D, m![1], m![W]>,
+    default_method = Method<{ Context::Main }>
+);
+
 /// One chip's rows are already the sum.
-impl<D: Scalar, R: AxisName, W: AxisName> Op<HbmTensor<D, m![1], m![R, W]>>
+impl<
+    D: Scalar,
+    R: AxisName,
+    W: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<HbmTensor<D, m![1], m![R, W]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for AllReduce<Parallel<1>>
 {
     type Output = HbmTensor<D, m![1], m![R, W]>;
 
-    fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, R::SIZE * W::SIZE * D::BITS / 8);
+        }
         input
     }
 }
+
+impl_plain_env!(
+    [D: Scalar, R: AxisName, W: AxisName]
+    for AllReduce<Parallel<1>>,
+    input = HbmTensor<D, m![1], m![R, W]>,
+    output = HbmTensor<D, m![1], m![R, W]>,
+    default_method = Method<{ Context::Main }>
+);
 
 /// One chip's rows of a launch are already the sum.
-impl<X, R> Op<Live<X, R>> for AllReduce<Parallel<1>> {
+impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<Live<X, R>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()> for AllReduce<Parallel<1>>
+{
     type Output = Live<X, R>;
 
-    fn forward(&self, _: &mut Device, input: Live<X, R>) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Live<X, R>,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, 0);
+        }
         input
     }
 }
 
-impl<D: OutputScalar, W: AxisName, const N: usize> Op<HbmTensor<D, ChipMap<N>, m![W]>>
+impl_plain_env!(
+    [X, R]
+    for AllReduce<Parallel<1>>,
+    input = Live<X, R>,
+    output = Live<X, R>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<
+    D: OutputScalar,
+    W: AxisName,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<HbmTensor<D, ChipMap<N>, m![W]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for AllReduce<Parallel<N>>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![W]>;
 
-    fn forward(&self, device: &mut Device, input: Self::Output) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
         const {
             assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(512) && W::SIZE <= 32768);
+            let _ = resolve_transfer(CONTEXT, TRANSFER, W::SIZE * D::BITS / 8);
         }
         self.reduce_doubling::<D, W>(device, input)
     }
 }
 
+impl_plain_env!(
+    [D: OutputScalar, W: AxisName, const N: usize]
+    for AllReduce<Parallel<N>>,
+    input = HbmTensor<D, ChipMap<N>, m![W]>,
+    output = HbmTensor<D, ChipMap<N>, m![W]>,
+    default_method = Method<{ Context::Main }>
+);
+
 /// Every row summed over the chips as the vector sum is: FP32 pairwise rounds, then one narrowing.
-impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
-    Op<HbmTensor<D, ChipMap<N>, m![R, W]>> for AllReduce<Parallel<N>>
+impl<
+    D: OutputScalar,
+    R: AxisName,
+    W: AxisName,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<HbmTensor<D, ChipMap<N>, m![R, W]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for AllReduce<Parallel<N>>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
 
-    fn forward(&self, device: &mut Device, input: Self::Output) -> Self::Output {
-        const { assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(512) && W::SIZE <= 32768) };
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
+        const {
+            assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(512) && W::SIZE <= 32768);
+            let _ = resolve_transfer(CONTEXT, TRANSFER, Flat::<R, W>::SIZE * D::BITS / 8);
+        }
         // SAFETY: flattening `[R, W]` preserves contiguous row-major element order in HBM.
         let flat = unsafe { input.reshape::<ChipMap<N>, m![{ Symbol<Flat<R, W>> }]>() };
         let reduced = if const {
             N >= 2 && Flat::<R, W>::SIZE >= N * 4096 && Flat::<R, W>::SIZE.is_multiple_of(N * 512)
         } {
-            self.reduce_scattered::<D, Flat<R, W>>(device, flat)
+            self.reduce_scattered::<D, Flat<R, W>, CONTEXT, TRANSFER>(device, flat)
         } else {
             self.reduce_doubling::<D, Flat<R, W>>(device, flat)
         };
@@ -117,6 +221,14 @@ impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
         unsafe { reduced.reshape() }
     }
 }
+
+impl_plain_env!(
+    [D: OutputScalar, R: AxisName, W: AxisName, const N: usize]
+    for AllReduce<Parallel<N>>,
+    input = HbmTensor<D, ChipMap<N>, m![R, W]>,
+    output = HbmTensor<D, ChipMap<N>, m![R, W]>,
+    default_method = Method<{ Context::Main }>
+);
 
 #[derive(Clone, Debug)]
 struct PrefixRows<const P: usize>;
@@ -126,31 +238,62 @@ impl<const P: usize> AxisName for PrefixRows<P> {
     const SIZE: usize = P;
 }
 
-impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize>
-    Op<(HbmTensor<D, ChipMap<N>, m![R, W]>, &Value<ChipMap<N>>)> for AllReduce<Parallel<N>>
+impl<
+    D: OutputScalar,
+    R: AxisName,
+    W: AxisName,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (HbmTensor<D, ChipMap<N>, m![R, W]>, &Value<ChipMap<N>>),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for AllReduce<Parallel<N>>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
 
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         (input, count): (HbmTensor<D, ChipMap<N>, m![R, W]>, &Value<ChipMap<N>>),
     ) -> Self::Output {
         let live = count.extent::<m![R]>();
         if const { R::SIZE > 8 && R::SIZE.is_multiple_of(8) } && live <= 8 {
-            self.reduce_prefix::<D, R, W, 8>(device, input)
+            self.reduce_prefix::<D, R, W, 8, CONTEXT, TRANSFER, QUANT>(device, method, input)
         } else if const { R::SIZE > 64 && R::SIZE.is_multiple_of(64) } && live <= 64 {
-            self.reduce_prefix::<D, R, W, 64>(device, input)
+            self.reduce_prefix::<D, R, W, 64, CONTEXT, TRANSFER, QUANT>(device, method, input)
         } else {
-            self.forward(device, input)
+            Module::forward(self, device, method, state, input)
         }
     }
 }
 
+impl_plain_env!(
+    [D: OutputScalar, R: AxisName, W: AxisName, const N: usize]
+    for AllReduce<Parallel<N>>,
+    input = (HbmTensor<D, ChipMap<N>, m![R, W]>, &Value<ChipMap<N>>),
+    output = HbmTensor<D, ChipMap<N>, m![R, W]>,
+    default_method = Method<{ Context::Main }>
+);
+
 impl<const N: usize> AllReduce<Parallel<N>> {
-    fn reduce_prefix<D: OutputScalar, R: AxisName, W: AxisName, const P: usize>(
+    fn reduce_prefix<
+        D: OutputScalar,
+        R: AxisName,
+        W: AxisName,
+        const P: usize,
+        const CONTEXT: Context,
+        const TRANSFER: Transfer,
+        const QUANT: Quant,
+    >(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
         mut input: HbmTensor<D, ChipMap<N>, m![R, W]>,
     ) -> HbmTensor<D, ChipMap<N>, m![R, W]> {
         type Pr<const P: usize> = Symbol<PrefixRows<P>>;
@@ -158,7 +301,7 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         let src_pad: HbmTensor<D, ChipMap<N>, m![{ Pr<P> } # R, W]> =
             unsafe { input.view().alias() };
         let slice: HbmTensor<D, ChipMap<N>, m![{ Pr<P> }, W]> = unsafe { src_pad.view().alias() };
-        let reduced = self.forward(device, slice);
+        let reduced = Module::forward(self, device, method, &mut (), slice);
         // SAFETY: padded outer `R` targets the first `P` contiguous rows in place.
         let dst = unsafe {
             input
@@ -202,11 +345,22 @@ impl<const N: usize> AllReduce<Parallel<N>> {
     }
 
     /// Reduce-scatter in wire dtype `D`, sum shards in canonical FP32 order, then all-gather.
-    fn reduce_scattered<D: OutputScalar, F: AxisName>(
+    fn reduce_scattered<
+        D: OutputScalar,
+        F: AxisName,
+        const CONTEXT: Context,
+        const TRANSFER: Transfer,
+    >(
         &self,
         device: &mut Device,
         input: HbmTensor<D, ChipMap<N>, m![F]>,
     ) -> HbmTensor<D, ChipMap<N>, m![F]> {
+        let use_pdma = const {
+            matches!(
+                resolve_transfer(CONTEXT, TRANSFER, F::SIZE * D::BITS / 8),
+                Transfer::Pdma
+            )
+        };
         // SAFETY: `F` splits into `N` equal contiguous shards, one per destination chip.
         let parts = unsafe {
             input
@@ -218,7 +372,11 @@ impl<const N: usize> AllReduce<Parallel<N>> {
             m![{ O<N> }],
             m![{ Symbol<Shard<N>> }, { Symbol<Part<F, N>> }],
         > = HbmTensor::new();
-        parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+        if use_pdma {
+            parts.to_hbm_view(&mut device.pdma, gathered.view_mut());
+        } else {
+            parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
+        }
         let reduced = ReduceScatter::<Parallel<N>>::default()
             .reduce_gathered::<D, Part<F, N>>(device, gathered);
         let mut output: HbmTensor<
@@ -226,9 +384,15 @@ impl<const N: usize> AllReduce<Parallel<N>> {
             Broadcast<N>,
             m![{ Symbol<Shard<N>> }, { Symbol<Part<F, N>> }],
         > = HbmTensor::new();
-        reduced
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        if use_pdma {
+            reduced
+                .view()
+                .to_hbm_view(&mut device.pdma, output.view_mut());
+        } else {
+            reduced
+                .view()
+                .to_hbm_view(&mut device.tdma, output.view_mut());
+        }
         // SAFETY: every chip holds all `N` reduced shards in chip order, matching flat `F`.
         unsafe { output.reshape::<ChipMap<N>, m![F]>() }
     }
@@ -677,6 +841,46 @@ pub(crate) const fn context(payload_bytes: usize) -> Context {
     transfer(payload_bytes).context()
 }
 
+/// Validates collective `(context, transfer)` and resolves `Transfer::Noop` to the default
+/// threshold path (`PCIE_THRESHOLD`) on `Main` or the matching DMA engine on `Tdma`/`Pdma`.
+pub(crate) const fn resolve_transfer(
+    context: Context,
+    transfer: Transfer,
+    payload_bytes: usize,
+) -> Transfer {
+    assert!(
+        matches!(context, Context::Main | Context::Tdma | Context::Pdma),
+        "collective executes on Context::Main, Context::Tdma, or Context::Pdma"
+    );
+    assert!(
+        matches!(transfer, Transfer::Noop | Transfer::Tdma | Transfer::Pdma),
+        "collective requires Transfer::Noop, Transfer::Tdma, or Transfer::Pdma"
+    );
+    match transfer {
+        Transfer::Tdma => {
+            assert!(
+                matches!(context, Context::Tdma | Context::Main),
+                "Transfer::Tdma collective requires Context::Tdma or Context::Main"
+            );
+            Transfer::Tdma
+        }
+        Transfer::Pdma => {
+            assert!(
+                matches!(context, Context::Pdma | Context::Main),
+                "Transfer::Pdma collective requires Context::Pdma or Context::Main"
+            );
+            Transfer::Pdma
+        }
+        Transfer::Noop => match context {
+            Context::Tdma => Transfer::Tdma,
+            Context::Pdma => Transfer::Pdma,
+            Context::Main => self::transfer(payload_bytes),
+            Context::Sub => unreachable!(),
+        },
+        Transfer::Switch | Transfer::Hbm => unreachable!(),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -718,7 +922,13 @@ pub(crate) mod tests {
         device: &mut Device,
         input: HbmTensor<f32, ChipMap<2>, m![Hidden]>,
     ) -> HbmTensor<f32, ChipMap<2>, m![Hidden]> {
-        AllReduce::<Parallel<2>>::default().forward(device, input)
+        Module::forward(
+            &AllReduce::<Parallel<2>>::default(),
+            device,
+            (),
+            &mut (),
+            input,
+        )
     }
 
     #[device(chip = 4)]
@@ -726,7 +936,63 @@ pub(crate) mod tests {
         device: &mut Device,
         input: HbmTensor<bf16, ChipMap<4>, m![Hidden]>,
     ) -> HbmTensor<bf16, ChipMap<4>, m![Hidden]> {
-        AllReduce::<Parallel<4>>::default().forward(device, input)
+        Module::forward(
+            &AllReduce::<Parallel<4>>::default(),
+            device,
+            (),
+            &mut (),
+            input,
+        )
+    }
+
+    /// `AllReduce` honors `Method` transfer/context dispatch across `Tdma`, `Pdma`, `Main`, and `()`.
+    #[test]
+    fn all_reduce_honors_method_transfer_and_context() {
+        assert_eq!(
+            resolve_transfer(Context::Tdma, Transfer::Tdma, PCIE_THRESHOLD),
+            Transfer::Tdma
+        );
+        assert_eq!(
+            resolve_transfer(Context::Pdma, Transfer::Pdma, 64),
+            Transfer::Pdma
+        );
+        assert_eq!(
+            resolve_transfer(Context::Main, Transfer::Noop, PCIE_THRESHOLD - 1),
+            Transfer::Tdma
+        );
+        assert_eq!(
+            resolve_transfer(Context::Main, Transfer::Noop, PCIE_THRESHOLD),
+            Transfer::Pdma
+        );
+
+        let _check: fn(
+            &mut Device,
+            HbmTensor<bf16, ChipMap<4>, m![Small, Width]>,
+        ) -> HbmTensor<bf16, ChipMap<4>, m![Small, Width]> = |device, x| {
+            let op = AllReduce::<Parallel<4>>::default();
+            let x = Module::forward(
+                &op,
+                device,
+                Method::<{ Context::Tdma }, { Transfer::Tdma }>,
+                &mut (),
+                x,
+            );
+            let x = Module::forward(
+                &op,
+                device,
+                Method::<{ Context::Pdma }, { Transfer::Pdma }>,
+                &mut (),
+                x,
+            );
+            let x = Module::forward(
+                &op,
+                device,
+                Method::<{ Context::Main }, { Transfer::Pdma }>,
+                &mut (),
+                x,
+            );
+            Module::forward(&op, device, (), &mut (), x)
+        };
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -789,7 +1055,7 @@ pub(crate) mod tests {
         device: &mut Device,
         input: &Rows<bf16, 4, Pieces<Small, 4>, Local>,
     ) -> Rows<bf16, 4, Small, Attended> {
-        Exchange::<Parallel<4>>::default().forward(device, input)
+        Op::forward(&Exchange::<Parallel<4>>::default(), device, input)
     }
 
     /// The exchanged rows are the chip's part of the rows with every chip's columns in chip

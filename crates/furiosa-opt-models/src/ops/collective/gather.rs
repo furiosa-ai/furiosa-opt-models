@@ -1,9 +1,10 @@
 //! Every chip's part on every chip, the parts in chip order: chip-local vectors joined into one
 //! vector, or the rows of each chip stacked into the rows of all chips.
 
-use super::{ChipMap, Rows, Shard};
+use super::{ChipMap, Rows, Shard, resolve_transfer};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::{
-    Op,
+    Module, Op,
     ops::linear::{KChunk, QuantizedRows},
     tensor::{
         live::{BlockPrefix, Live, Partitioned},
@@ -66,37 +67,107 @@ pub struct Tiled<X, R, const P: usize, const T: usize, const K: usize, const HEA
     PhantomData<R>,
 );
 
-impl<D: Scalar, W: AxisName> Op<HbmTensor<D, m![1], m![W]>> for AllGather<Parallel<1>> {
+impl<P, I> !Op<I> for AllGather<P, Whole> {}
+
+impl<D: Scalar, W: AxisName, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<HbmTensor<D, m![1], m![W]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for AllGather<Parallel<1>>
+{
     type Output = HbmTensor<D, m![1], m![W]>;
 
-    fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, W::SIZE * D::BITS / 8);
+        }
         input
     }
 }
+
+impl_plain_env!(
+    [D: Scalar, W: AxisName]
+    for AllGather<Parallel<1>>,
+    input = HbmTensor<D, m![1], m![W]>,
+    output = HbmTensor<D, m![1], m![W]>,
+    default_method = Method<{ Context::Main }>
+);
 
 /// One chip's rows of a launch already hold every column.
-impl<X, R> Op<Live<X, R>> for AllGather<Parallel<1>> {
+impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<Live<X, R>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()> for AllGather<Parallel<1>>
+{
     type Output = Live<X, R>;
 
-    fn forward(&self, _: &mut Device, input: Live<X, R>) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Live<X, R>,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, 0);
+        }
         input
     }
 }
 
+impl_plain_env!(
+    [X, R]
+    for AllGather<Parallel<1>>,
+    input = Live<X, R>,
+    output = Live<X, R>,
+    default_method = Method<{ Context::Main }>
+);
+
 /// Each chip's part of the vector `V`, joined into `V` on every chip.
-impl<D: MaterializableScalar, V: AxisName, const N: usize>
-    Op<HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>> for AllGather<Parallel<N>>
+impl<
+    D: MaterializableScalar,
+    V: AxisName,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for AllGather<Parallel<N>>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![V]>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         input: HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
     ) -> Self::Output {
-        const {
+        let use_pdma = const {
             assert!(V::SIZE == Part::<V, N>::SIZE * N);
             assert!(Part::<V, N>::SIZE > 0 && Part::<V, N>::SIZE % 1024 == 0);
+            matches!(
+                resolve_transfer(CONTEXT, TRANSFER, V::SIZE * D::BITS / 8),
+                Transfer::Pdma
+            )
+        };
+        if use_pdma {
+            let mut output: HbmTensor<
+                D,
+                Broadcast<N>,
+                m![{ Symbol<Shard<N>> }, { Symbol<Part<V, N>> }],
+            > = HbmTensor::new();
+            input
+                .view()
+                .to_hbm_view(&mut device.pdma, output.view_mut());
+            // SAFETY: contiguous [Shard, W] has index shard * W::SIZE + local, exactly V order.
+            return unsafe { output.reshape::<ChipMap<N>, m![V]>() };
         }
         let input: DmTensor<
             D,
@@ -116,37 +187,99 @@ impl<D: MaterializableScalar, V: AxisName, const N: usize>
     }
 }
 
+impl_plain_env!(
+    [D: MaterializableScalar, V: AxisName, const N: usize]
+    for AllGather<Parallel<N>>,
+    input = HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
+    output = HbmTensor<D, ChipMap<N>, m![V]>,
+    default_method = Method<{ Context::Main }>
+);
+
 /// Each chip's `S` rows, stacked into the rows of all chips on every chip.
-impl<'x, D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize> Op<&'x Rows<D, N, S, W>>
+impl<
+    'x,
+    D: MaterializableScalar,
+    S: AxisName,
+    W: AxisName,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&'x Rows<D, N, S, W>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for AllGather<Parallel<N>>
 {
     type Output = Rows<D, N, Pieces<S, N>, W>;
 
-    fn forward(&self, device: &mut Device, input: &'x Rows<D, N, S, W>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &'x Rows<D, N, S, W>,
+    ) -> Self::Output {
+        let use_pdma = const {
+            matches!(
+                resolve_transfer(
+                    CONTEXT,
+                    TRANSFER,
+                    Pieces::<S, N>::SIZE * W::SIZE * D::BITS / 8
+                ),
+                Transfer::Pdma
+            )
+        };
         let mut output: HbmTensor<D, Broadcast<N>, m![{ Symbol<Shard<N>> }, S, W]> =
             HbmTensor::new();
-        input
-            .view()
-            .to_hbm_view(&mut device.tdma, output.view_mut());
+        if use_pdma {
+            input
+                .view()
+                .to_hbm_view(&mut device.pdma, output.view_mut());
+        } else {
+            input
+                .view()
+                .to_hbm_view(&mut device.tdma, output.view_mut());
+        }
         // SAFETY: every chip holds the parts in chip order, each its rows in order.
         unsafe { output.reshape() }
     }
 }
 
-impl<'x, S: AxisName, W: AxisName, const P: usize, const N: usize>
-    Op<&'x QuantizedRows<S, W, P, ChipMap<N>>> for AllGather<Parallel<N>>
+impl_plain_env!(
+    ['x ; D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize]
+    for AllGather<Parallel<N>>,
+    input = &'x Rows<D, N, S, W>,
+    output = Rows<D, N, Pieces<S, N>, W>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<
+    'x,
+    S: AxisName,
+    W: AxisName,
+    const P: usize,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&'x QuantizedRows<S, W, P, ChipMap<N>>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for AllGather<Parallel<N>>
 {
     type Output = QuantizedRows<Pieces<S, N>, W, P, ChipMap<N>>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         input: &'x QuantizedRows<S, W, P, ChipMap<N>>,
     ) -> Self::Output {
-        const {
+        let use_pdma = const {
             assert!(S::SIZE.is_multiple_of(128));
             assert!(W::SIZE.is_multiple_of(P));
-        }
+            matches!(
+                resolve_transfer(CONTEXT, TRANSFER, Pieces::<S, N>::SIZE * W::SIZE),
+                Transfer::Pdma
+            )
+        };
         let mut codes: HbmTensor<
             f8e4m3,
             Broadcast<N>,
@@ -158,16 +291,27 @@ impl<'x, S: AxisName, W: AxisName, const P: usize, const N: usize>
                 W % ({ Symbol<KChunk<W, P>> })
             ],
         > = HbmTensor::new();
-        input
-            .codes
-            .view()
-            .to_hbm_view(&mut device.tdma, codes.view_mut());
         let mut scales: HbmTensor<f32, Broadcast<N>, m![{ Symbol<Shard<N>> }, S]> =
             HbmTensor::new();
-        input
-            .scales
-            .view()
-            .to_hbm_view(&mut device.tdma, scales.view_mut());
+        if use_pdma {
+            input
+                .codes
+                .view()
+                .to_hbm_view(&mut device.pdma, codes.view_mut());
+            input
+                .scales
+                .view()
+                .to_hbm_view(&mut device.pdma, scales.view_mut());
+        } else {
+            input
+                .codes
+                .view()
+                .to_hbm_view(&mut device.tdma, codes.view_mut());
+            input
+                .scales
+                .view()
+                .to_hbm_view(&mut device.tdma, scales.view_mut());
+        }
         // SAFETY: `Shard<N>` outermost over `[S / 128, P, 128, W / P]` matches `[Pieces<S, N> / 128, P, 128, W / P]`.
         unsafe {
             QuantizedRows {
@@ -177,6 +321,14 @@ impl<'x, S: AxisName, W: AxisName, const P: usize, const N: usize>
         }
     }
 }
+
+impl_plain_env!(
+    ['x ; S: AxisName, W: AxisName, const P: usize, const N: usize]
+    for AllGather<Parallel<N>>,
+    input = &'x QuantizedRows<S, W, P, ChipMap<N>>,
+    output = QuantizedRows<Pieces<S, N>, W, P, ChipMap<N>>,
+    default_method = Method<{ Context::Main }>
+);
 
 impl<'x, D, S, W, const N: usize, const T: usize, const K: usize, const HEAD: usize>
     Op<&'x Rows<D, N, S, W>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>
@@ -315,7 +467,13 @@ mod tests {
         device: &mut Device,
         input: HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Part<Vocabulary, 2>> }]>,
     ) -> HbmTensor<bf16, ChipMap<2>, m![Vocabulary]> {
-        AllGather::<Parallel<2>>::default().forward(device, input)
+        Module::forward(
+            &AllGather::<Parallel<2>>::default(),
+            device,
+            (),
+            &mut (),
+            input,
+        )
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -351,7 +509,51 @@ mod tests {
         device: &mut Device,
         input: &Rows<bf16, 4, Small, Width>,
     ) -> Rows<bf16, 4, Pieces<Small, 4>, Width> {
-        AllGather::<Parallel<4>>::default().forward(device, input)
+        Module::forward(
+            &AllGather::<Parallel<4>>::default(),
+            device,
+            (),
+            &mut (),
+            input,
+        )
+    }
+
+    /// `AllGather` dispatches `Transfer::Tdma` vs `Transfer::Pdma` and plain `()` from `Method`.
+    #[test]
+    fn all_gather_honors_method_transfer() {
+        let _check: fn(
+            &mut Device,
+            &Rows<bf16, 4, Small, Width>,
+            HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Part<Vocabulary, 2>> }]>,
+        ) -> (
+            Rows<bf16, 4, Pieces<Small, 4>, Width>,
+            HbmTensor<bf16, ChipMap<2>, m![Vocabulary]>,
+        ) = |device, rows, vec| {
+            let op4 = AllGather::<Parallel<4>>::default();
+            let op2 = AllGather::<Parallel<2>>::default();
+            let _ = Module::forward(
+                &op4,
+                device,
+                Method::<{ Context::Tdma }, { Transfer::Tdma }>,
+                &mut (),
+                rows,
+            );
+            let r = Module::forward(
+                &op4,
+                device,
+                Method::<{ Context::Pdma }, { Transfer::Pdma }>,
+                &mut (),
+                rows,
+            );
+            let v = Module::forward(
+                &op2,
+                device,
+                Method::<{ Context::Pdma }, { Transfer::Pdma }>,
+                &mut (),
+                vec,
+            );
+            (r, v)
+        };
     }
 
     /// The gathered rows are every chip's part in chip order, on every chip.

@@ -4,10 +4,13 @@
 use super::super::kernel::Rounded;
 use super::super::projection::{Block, Cluster, Reduced, Rows as ProjRows};
 use super::Vector;
+use crate::schedule::algebra::{
+    Context, Method, Quant, Transfer, impl_plain_env, is_legal_convert, is_legal_mapping,
+};
 use crate::specialize::VRF;
 use crate::tensor::form::BlockScaled;
 use crate::tensor::form::fp8::{self, Blocks, GROUP, Group, InPart, InParts, Scales};
-use crate::{Op, ops::pointwise::cast::Finite};
+use crate::{Module, Op, ops::pointwise::cast::Finite};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -34,6 +37,7 @@ type PartSlices<I, O> = m![O / ({ Block<O> }) # 64, 1 # 2, I / ({ Symbol<InPart<
 
 type Input<I, O, D, Chips> =
     DmTensor<D, Chips, Cluster, PartSlices<I, O>, m![I % ({ Symbol<InPart<I>> })]>;
+type OutputDm<O, Chips> = DmTensor<bf16, Chips, Cluster, Reduced<O>, m![O % ({ Block<O> })]>;
 type Grouped<I, O, D, Chips> =
     DmTensor<D, Chips, Cluster, PartSlices<I, O>, m![{ Half<I> }, Group]>;
 type Register<I, O, Chips> =
@@ -179,19 +183,24 @@ type Halves<I> = Activations<
     m![{ Half<I> }, Group / 4],
 >;
 
-impl<I: AxisName, O: AxisName, Chips: M, K, V> Op<HbmTensorView<'_, bf16, Chips, m![I]>>
-    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+impl<I: AxisName, O: AxisName, Chips: M, K, V>
+    BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
 where
     K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
     V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
 {
-    type Output = Vector<O, bf16, Chips>;
-
-    fn forward(
+    fn forward_dm(
         &self,
         device: &mut Device,
-        input: HbmTensorView<'_, bf16, Chips, m![I]>,
-    ) -> Self::Output {
+        input: DmTensorView<
+            '_,
+            bf16,
+            Chips,
+            Cluster,
+            PartSlices<I, O>,
+            m![I % ({ Symbol<InPart<I>> })],
+        >,
+    ) -> OutputDm<O, Chips> {
         const {
             assert!(
                 I::SIZE > 0
@@ -202,17 +211,16 @@ where
                     && 2 * (InPart::<I>::SIZE / GROUP) * 32 <= VRF
             );
         }
-        let input: DmTensor<
+        let input: DmTensorView<
+            '_,
             bf16,
             Chips,
             Cluster,
-            m![64, 1 # 2, I / ({ Symbol<InPart<I>> }) # 2],
-            m![I % ({ Symbol<InPart<I>> })],
-        > = input.to_dm(&mut device.tdma);
-        let input: Input<I, O, bf16, Chips> = unsafe { input.reshape() };
-        let input: Grouped<I, O, bf16, Chips> = unsafe { input.reshape() };
+            PartSlices<I, O>,
+            m![{ Half<I> }, Group],
+        > = unsafe { input.reshape() };
         let scales: DmTensor<f32, Chips, Cluster, PartSlices<I, O>, m![{ Half<I> }, 1 # 8]> =
-            Halves::<I>::scales(&mut device.main, input.view())
+            Halves::<I>::scales(&mut device.main, input.clone())
                 .commit_trim::<m![1 # 8]>()
                 .commit();
         let activation: Register<I, O, Chips> = device
@@ -222,7 +230,7 @@ where
             .collect::<Half<I>, m![1 # 8]>()
             .to_vrf();
         let quantized: Grouped<I, O, f8e4m3, Chips> =
-            Halves::<I>::quantized(&mut device.main, input.view(), &activation).commit();
+            Halves::<I>::quantized(&mut device.main, input, &activation).commit();
         let quantized: Input<I, O, f8e4m3, Chips> = unsafe { quantized.reshape() };
         let quantized: TrfTensor<
             f8e4m3,
@@ -288,9 +296,7 @@ where
                 { Elements<O> } #{!} ({ Block<O> }), 1 # 8
             ]>(4 * tile));
         }
-        let output: DmTensor<bf16, Chips, Cluster, Reduced<O>, m![O % ({ Block<O> })]> = if const {
-            InParts::<I>::SIZE == 2
-        } {
+        if const { InParts::<I>::SIZE == 2 } {
             Totals::<O, m![O % ({ Block<O> })], m![1], Reduced<O>, m![O % ({ Block<O> }) / 4]>::of(
                 &mut device.main,
                 halves.view(),
@@ -317,10 +323,164 @@ where
                     .vector_final(),
             )
             .commit()
-        };
-        output.to_hbm(&mut device.tdma)
+        }
     }
 }
+
+impl<I: AxisName, O: AxisName, Chips: M, K, V> Op<HbmTensorView<'_, bf16, Chips, m![I]>>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+where
+    K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+    V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+{
+    type Output = Vector<O, bf16, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: HbmTensorView<'_, bf16, Chips, m![I]>,
+    ) -> Self::Output {
+        let input: DmTensor<
+            bf16,
+            Chips,
+            Cluster,
+            m![64, 1 # 2, I / ({ Symbol<InPart<I>> }) # 2],
+            m![I % ({ Symbol<InPart<I>> })],
+        > = input.to_dm(&mut device.tdma);
+        let input: Input<I, O, bf16, Chips> = unsafe { input.reshape() };
+        self.forward_dm(device, input.view())
+            .to_hbm(&mut device.tdma)
+    }
+}
+
+impl<I: AxisName, O: AxisName, Chips: M, K, V, Cl: M, Sl: M, E: M>
+    !Op<&DmTensor<bf16, Chips, Cl, Sl, E>>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+{
+}
+
+impl<I: AxisName, O: AxisName, Chips: M, K, V, Cl: M, Sl: M, E: M>
+    !Op<DmTensor<bf16, Chips, Cl, Sl, E>>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+{
+}
+
+impl<
+    I: AxisName,
+    O: AxisName,
+    Chips: M,
+    K,
+    V,
+    Cl: M,
+    Sl: M,
+    E: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&DmTensor<bf16, Chips, Cl, Sl, E>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+where
+    K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+    V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+{
+    type Output = OutputDm<O, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &DmTensor<bf16, Chips, Cl, Sl, E>,
+    ) -> Self::Output {
+        type InDm<C, Cl, Sl, E> = DmTensor<bf16, C, Cl, Sl, E>;
+        const {
+            assert!(
+                is_legal_mapping::<InDm<Chips, Cl, Sl, E>>(),
+                "FP8 BlockScaled DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "FP8 BlockScaled contraction executes on Main"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "FP8 BlockScaled requires Quant::Inherit or Quant::Fp8"
+            );
+            assert!(
+                is_legal_convert::<InDm<Chips, Cl, Sl, E>, Input<I, O, bf16, Chips>>(TRANSFER),
+                "FP8 BlockScaled DM input requires matching mapping for Transfer::Noop or an explicit Transfer"
+            );
+        }
+        if const { matches!(TRANSFER, Transfer::Noop) } {
+            // SAFETY: `is_legal_convert(..., Transfer::Noop)` enforces identical per-level sizes.
+            let view = unsafe {
+                input
+                    .view()
+                    .reshape::<Chips, Cluster, PartSlices<I, O>, m![I % ({ Symbol<InPart<I>> })]>()
+            };
+            self.forward_dm(device, view)
+        } else {
+            let staged: Input<I, O, bf16, Chips> = input
+                .to_dm::<Chips, Cluster, PartSlices<I, O>, m![I % ({ Symbol<InPart<I>> })]>(
+                    &mut device.tdma,
+                );
+            self.forward_dm(device, staged.view())
+        }
+    }
+}
+
+impl<
+    I: AxisName,
+    O: AxisName,
+    Chips: M,
+    K,
+    V,
+    Cl: M,
+    Sl: M,
+    E: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<DmTensor<bf16, Chips, Cl, Sl, E>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
+where
+    K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+    V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>,
+{
+    type Output = OutputDm<O, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        input: DmTensor<bf16, Chips, Cl, Sl, E>,
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, &input)
+    }
+}
+
+impl_plain_env!(
+    [I: AxisName, O: AxisName, Chips: M, K, V, Cl: M, Sl: M, E: M]
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>,
+    input = &DmTensor<bf16, Chips, Cl, Sl, E>,
+    output = OutputDm<O, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>
+    where
+        K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+        V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>
+);
+
+impl_plain_env!(
+    [I: AxisName, O: AxisName, Chips: M, K, V, Cl: M, Sl: M, E: M]
+    for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>,
+    input = DmTensor<bf16, Chips, Cl, Sl, E>,
+    output = OutputDm<O, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>
+    where
+        K: Borrow<HbmTensor<f8e4m3, Chips, m![O, I]>>,
+        V: Borrow<HbmTensor<f32, Chips, Scales<I, O>>>
+);
 
 impl<I: AxisName, O: AxisName, Chips: M, K, V> Op<&Vector<I, bf16, Chips>>
     for BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chips, K, V>
@@ -331,7 +491,7 @@ where
     type Output = Vector<O, bf16, Chips>;
 
     fn forward(&self, device: &mut Device, input: &Vector<I, bf16, Chips>) -> Self::Output {
-        self.forward(device, input.view())
+        Op::forward(self, device, input.view())
     }
 }
 
@@ -352,7 +512,7 @@ where
         const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
         // SAFETY: the heads of a row are its `I` inputs in order.
         let input: HbmTensorView<'_, bf16, Chips, m![I]> = unsafe { input.view().reshape() };
-        self.forward(device, input)
+        Op::forward(self, device, input)
     }
 }
 
@@ -380,7 +540,7 @@ pub(super) mod tests {
         linear: &BlockScaled<I, O, f8e4m3, f32, Scales<I, O>, fp8::Block, Chip>,
         input: &Vector<I>,
     ) -> Vector<O> {
-        linear.forward(device, input)
+        Op::forward(linear, device, input)
     }
 
     /// The reference quantizer's FP32 outputs (vLLM 0.24.0 `per_token_group_quant_fp8` and
@@ -638,5 +798,32 @@ pub(super) mod tests {
                 "row {row}: {got} vs {expected}"
             );
         }
+    }
+
+    /// FP8 `BlockScaled` honors `Method<Main, Noop|Tdma, Fp8|Inherit>` on DM-resident inputs.
+    #[test]
+    fn block_scaled_dm_honors_method_and_plain_env() {
+        type OpBlock =
+            BlockScaled<Wide, Narrow, f8e4m3, f32, Scales<Wide, Narrow>, fp8::Block, m![1]>;
+        type Matched = Input<Wide, Narrow, bf16, m![1]>;
+        type Other = DmTensor<bf16, m![1], m![1 # 2], m![1 # 256], m![Wide]>;
+        let _check: fn(&mut Device, &OpBlock, &Matched, &Other) -> OutputDm<Narrow, m![1]> =
+            |device, op, matched, other| {
+                let _ = Module::forward(
+                    op,
+                    device,
+                    Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+                    &mut (),
+                    matched,
+                );
+                let _ = Module::forward(
+                    op,
+                    device,
+                    Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>,
+                    &mut (),
+                    other,
+                );
+                Module::forward(op, device, (), &mut (), other)
+            };
     }
 }
