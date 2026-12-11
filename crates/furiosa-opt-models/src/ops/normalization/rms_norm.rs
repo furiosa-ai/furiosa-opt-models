@@ -758,6 +758,136 @@ where
     }
 }
 
+impl<Width: AxisName, const EPSILON: usize, T>
+    RmsNorm<
+        Width,
+        EPSILON,
+        m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        Weight<m![Width], m![{ Symbol<crate::tensor::parallel::Shard<2>> }], T>,
+    >
+where
+    T: Borrow<HbmTensor<bf16, m![{ Symbol<crate::tensor::parallel::Shard<2>> }], m![Width]>>,
+{
+    pub(crate) fn forward_small_pair<R: AxisName>(
+        &self,
+        device: &mut Device,
+        pair: &HbmTensor<
+            bf16,
+            m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+            m![{ Symbol<crate::ops::collective::ShardPair> }, R, Width],
+        >,
+    ) -> crate::tensor::live::Small<
+        HbmTensor<bf16, m![{ Symbol<crate::tensor::parallel::Shard<2>> }], m![R, Width]>,
+    > {
+        use crate::ops::collective::ShardPair;
+        use crate::ops::vector::Zip;
+        type Chips = m![{ Symbol<crate::tensor::parallel::Shard<2>> }];
+        const {
+            assert!(
+                R::SIZE < TileRows::<Width, VECTORS>::SIZE
+                    && R::SIZE.is_multiple_of(2)
+                    && R::SIZE / 2 <= Lines::<Width, VECTORS>::SIZE
+            );
+        }
+        type SmallTile<E, R, W> = DmTensor<
+            E,
+            Chips,
+            m![R / (R / 2)],
+            m![
+                R % (R / 2) # ({ Symbol<Lines<W, VECTORS>> }),
+                W / (W / ({ Symbol<TileParts<W, VECTORS>> }))
+            ],
+            TilePart<W, VECTORS>,
+        >;
+        let w_dm: SmallTile<bf16, R, Width> = self.weight.tensor().view().to_dm(&mut device.tdma);
+        let weight: VrfTensor<
+            f32,
+            Chips,
+            m![R / (R / 2)],
+            m![
+                R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }),
+                Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))
+            ],
+            TilePart<Width, VECTORS>,
+        > = device
+            .sub
+            .begin(w_dm.view())
+            .fetch::<m![{ TilePart<Width, VECTORS> } / 16], m![Width % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+            .to_vrf::<TilePart<Width, VECTORS>>();
+        let mut s0: SmallTile<bf16, R, Width> = DmTensor::new();
+        let mut s1: SmallTile<bf16, R, Width> = DmTensor::new();
+        pair.view()
+            .tile::<m![ShardPair], 1, m![ShardPair = 1 # 2, R, Width]>(0)
+            .to_dm_view(&mut device.tdma, s0.view_mut());
+        pair.view()
+            .tile::<m![ShardPair], 1, m![ShardPair = 1 # 2, R, Width]>(1)
+            .to_dm_view(&mut device.tdma, s1.view_mut());
+        let rows: SmallTile<bf16, R, Width> = device
+            .main
+            .begin_interleaved::<ShardPair, _, _, _, _, _>(s0.view(), s1.view())
+            .fetch::<m![{ TilePart<Width, VECTORS> } / 8, ShardPair], m![Width % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ TilePart<Width, VECTORS> } / 8, ShardPair], m![Width % 8]>()
+            .vector_init()
+            .vector_zip::<
+                ShardPair,
+                m![{ TilePart<Width, VECTORS> } / 8],
+                m![{ TilePart<Width, VECTORS> } / 8, Width % 8 / 4 % 2],
+                m![Width % 4],
+            >(FpBinaryOp::AddF)
+            .vector_final()
+            .cast::<bf16, m![Width % 8 # 16]>()
+            .commit_trim::<m![Width % 8]>()
+            .commit();
+        let mean: DmTensor<
+            f32,
+            Chips,
+            m![R / (R / 2)],
+            m![
+                R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }),
+                { Symbol<TileParts<Width, VECTORS>> }
+            ],
+            m![1 # 8],
+        > = Squares::<
+            TileLanes<Width>,
+            Width,
+            m![1],
+            m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
+            EPSILON,
+        >::of(&mut device.main, rows.view())
+        .vector_inter_slice_reduce::<m![
+            R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }),
+            { Symbol<TileParts<Width, VECTORS>> }
+        ], m![1]>(InterSliceReduceOpF32::Add)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+        // SAFETY: every slice of a row holds the same statistic.
+        let mean: DmTensor<
+            f32,
+            Chips,
+            m![R / (R / 2)],
+            m![
+                R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }),
+                Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))
+            ],
+            m![1 # 8],
+        > = unsafe { mean.reshape() };
+        let inverse =
+            Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |s| s).to_vrf::<m![1 # 8]>();
+        let mut normalized: SmallTile<bf16, R, Width> = DmTensor::new();
+        Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
+            .commit_view(normalized.view_mut());
+        let mut output: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
+        normalized
+            .view()
+            .to_hbm_view(&mut device.tdma, output.view_mut());
+        crate::tensor::live::Small(output)
+    }
+}
+
 impl<Width: AxisName, S: AxisName, P: AxisName, const EPSILON: usize, T>
     Op<(
         &HbmTensor<bf16, m![{ Symbol<crate::tensor::parallel::Shard<2>> }], m![S, Width]>,
