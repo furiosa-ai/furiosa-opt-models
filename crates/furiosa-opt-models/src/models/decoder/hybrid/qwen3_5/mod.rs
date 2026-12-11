@@ -61,6 +61,10 @@ pub mod attn_tail_schedule;
 #[allow(clippy::let_and_return)]
 pub mod attn_tail_small_schedule;
 #[allow(clippy::let_and_return)]
+pub mod full_step_64l_r1024_schedule;
+#[allow(clippy::let_and_return, unused_assignments)]
+pub mod full_step_64l_schedule;
+#[allow(clippy::let_and_return)]
 pub mod gdn_fused_r1024_schedule;
 #[allow(clippy::let_and_return)]
 pub mod gdn_fused_schedule;
