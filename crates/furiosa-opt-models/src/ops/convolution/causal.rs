@@ -309,12 +309,12 @@ where
         let w2 = Self::to_vrf(device, &w2_dm);
         let w3 = Self::to_vrf(device, &w3_dm);
 
-        let mut h0 = Self::load_row(device, state, 0);
-        let mut h1 = Self::load_row(device, state, 1);
-        let mut h2 = Self::load_row(device, state, 2);
         let mut output: HbmTensor<bf16, Chips, m![R, Channels]> = HbmTensor::new();
 
         for row in 0..live_rows {
+            let h0 = Self::load_row(device, state, 0);
+            let h1 = Self::load_row(device, state, 1);
+            let h2 = Self::load_row(device, state, 2);
             let cur = Self::load_row(device, input, row);
             let p0 = Self::mul_tap_row(device, &h0, &w0);
             let p1 = Self::mul_tap_row(device, &h1, &w1);
@@ -325,14 +325,20 @@ where
             let sum = Self::add_f32_row(device, &s012, &p3);
             let y = Self::cast_bf16_row(device, &sum);
             Self::store_row(device, &y, &mut output, row);
-            h0 = h1;
-            h1 = h2;
-            h2 = cur;
+            Self::store_row(device, &h1, state, 0);
+            Self::store_row(device, &h2, state, 1);
+            Self::store_row(device, &cur, state, 2);
         }
-
-        Self::store_row(device, &h0, state, 0);
-        Self::store_row(device, &h1, state, 1);
-        Self::store_row(device, &h2, state, 2);
+        if live_rows < R::SIZE {
+            let mut zero_row: RowDm<bf16, Channels, Chips> = DmTensor::new();
+            zero_row
+                .view_mut()
+                .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+            let rem = R::SIZE - live_rows;
+            for off in 0..rem {
+                Self::store_row(device, &zero_row, &mut output, live_rows + off);
+            }
+        }
         output
     }
 

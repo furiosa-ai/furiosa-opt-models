@@ -544,6 +544,48 @@ where
     }
 }
 
+axes![SmallPadFp8Rows = 256];
+
+impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M, W, S, Tile: AxisName>
+    Op<(
+        &'x Small<HbmTensor<bf16, Chips, m![P, In]>>,
+        core::marker::PhantomData<Small<()>>,
+    )> for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![P, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, _): (
+            &'x Small<HbmTensor<bf16, Chips, m![P, In]>>,
+            core::marker::PhantomData<Small<()>>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![P, Out]> {
+        const {
+            assert!(P::SIZE <= SmallPadFp8Rows::SIZE);
+        }
+        let pad_in: HbmTensor<bf16, Chips, m![SmallPadFp8Rows, In]> = HbmTensor::new();
+        let mut dst: HbmTensor<bf16, Chips, m![P # SmallPadFp8Rows, In]> =
+            unsafe { pad_in.reshape() };
+        input.0.view().to_hbm_view(&mut device.tdma, dst.view_mut());
+        let padded: HbmTensor<bf16, Chips, m![SmallPadFp8Rows, In]> = unsafe { dst.reshape() };
+        let full = self.forward(device, &padded);
+        let out_view: HbmTensor<bf16, Chips, m![P, Out]> = unsafe {
+            let pad: HbmTensor<bf16, Chips, m![P # SmallPadFp8Rows, Out]> = full.view().alias();
+            pad.view().alias()
+        };
+        let mut owned: HbmTensor<bf16, Chips, m![P, Out]> = HbmTensor::new();
+        out_view
+            .view()
+            .to_hbm_view(&mut device.tdma, owned.view_mut());
+        owned
+    }
+}
+
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
     Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
     for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>

@@ -2124,7 +2124,13 @@ impl<P: AxisName, S: AxisName, W: AxisName, Env>
             assert!(P::SIZE <= S::SIZE && S::SIZE <= 256);
         }
         let mut full: HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Full<S>> }, W]> = HbmTensor::new();
-        let mut zeros: DmTensor<bf16, ChipMap<2>, m![2], m![S # 256], m![W]> = DmTensor::new();
+        let mut zeros: DmTensor<
+            bf16,
+            ChipMap<2>,
+            m![{ Symbol<Full<S>> } / S],
+            m![{ Symbol<Full<S>> } % S # 256],
+            m![W],
+        > = DmTensor::new();
         zeros
             .view_mut()
             .memset(const { bf16::from_f32(0.0) }, &mut device.sub);

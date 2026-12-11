@@ -901,6 +901,97 @@ axes![SmallMoeRows = 64];
 
 impl<
     Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    Experts: AxisName,
+    TopK: AxisName,
+    Wave: AxisName,
+    Chips: M + 'static,
+    GuCodes,
+    GuScales,
+    DownCodes,
+    DownScales,
+    LocalIds,
+    RowRanks,
+>
+    StackedSwiGlu<
+        Rows,
+        Hidden,
+        Intermediate,
+        Experts,
+        TopK,
+        Wave,
+        Chips,
+        StackedFp8<Experts, Hidden, Intermediate, Chips, GuCodes, GuScales, DownCodes, DownScales>,
+        LocalIds,
+        RowRanks,
+    >
+where
+    GuCodes: Borrow<HbmTensor<f8e4m3, Chips, GuPackets<Experts, Hidden, Intermediate>>>,
+    GuScales: Borrow<HbmTensor<f32, Chips, GuScaleLayout<Experts, Intermediate>>>,
+    DownCodes: Borrow<HbmTensor<f8e4m3, Chips, DownPackets<Experts, Hidden, Intermediate>>>,
+    DownScales: Borrow<HbmTensor<f32, Chips, DownScaleLayout<Experts, Hidden, Intermediate>>>,
+    LocalIds: Borrow<HbmTensor<i32, Chips, m![Experts, 1 # 2]>>,
+    RowRanks: Borrow<HbmTensor<i32, Chips, m![Rows, 1 # 2]>>,
+{
+    fn forward_small_padded<P: AxisName>(
+        &self,
+        device: &mut Device,
+        x: &HbmTensor<bf16, Chips, m![P, Hidden]>,
+        live: &Value<Chips>,
+        routes: &Routes<P, TopK, Chips>,
+        residual: &HbmTensor<bf16, Chips, m![P, Hidden]>,
+    ) -> crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Hidden]>> {
+        const {
+            assert!(P::SIZE <= SmallMoeRows::SIZE && SmallMoeRows::SIZE <= Rows::SIZE);
+        }
+        let x_pad: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = HbmTensor::new();
+        let mut x_dst: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> =
+            unsafe { x_pad.reshape() };
+        x.view().to_hbm_view(&mut device.tdma, x_dst.view_mut());
+        let x_64: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = unsafe { x_dst.reshape() };
+
+        let res_pad: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = HbmTensor::new();
+        let mut res_dst: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> =
+            unsafe { res_pad.reshape() };
+        residual
+            .view()
+            .to_hbm_view(&mut device.tdma, res_dst.view_mut());
+        let res_64: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = unsafe { res_dst.reshape() };
+
+        let idx_pad: HbmTensor<i32, Chips, m![SmallMoeRows, TopK, 1 # 2]> = HbmTensor::new();
+        let mut idx_dst: HbmTensor<i32, Chips, m![P # SmallMoeRows, TopK, 1 # 2]> =
+            unsafe { idx_pad.reshape() };
+        routes
+            .indices
+            .view()
+            .to_hbm_view(&mut device.tdma, idx_dst.view_mut());
+        let w_pad: HbmTensor<f32, Chips, m![SmallMoeRows, TopK, 1 # 2]> = HbmTensor::new();
+        let mut w_dst: HbmTensor<f32, Chips, m![P # SmallMoeRows, TopK, 1 # 2]> =
+            unsafe { w_pad.reshape() };
+        routes
+            .weights
+            .view()
+            .to_hbm_view(&mut device.tdma, w_dst.view_mut());
+        let routes_64: Routes<SmallMoeRows, TopK, Chips> = Routes {
+            indices: unsafe { idx_dst.reshape() },
+            weights: unsafe { w_dst.reshape() },
+        };
+
+        let out_64 =
+            self.run_for::<SmallMoeRows>(device, &x_64, &routes_64, Some(&res_64), Some(*live));
+        let out_p: HbmTensor<bf16, Chips, m![P, Hidden]> = unsafe {
+            let pad: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> = out_64.view().alias();
+            pad.view().alias()
+        };
+        let mut owned: HbmTensor<bf16, Chips, m![P, Hidden]> = HbmTensor::new();
+        out_p.view().to_hbm_view(&mut device.tdma, owned.view_mut());
+        crate::tensor::live::Small(owned)
+    }
+}
+
+impl<
+    Rows: AxisName,
     P: AxisName,
     Hidden: AxisName,
     Intermediate: AxisName,
@@ -957,52 +1048,69 @@ where
             &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Hidden]>>,
         ),
     ) -> Self::Output {
-        const {
-            assert!(P::SIZE <= SmallMoeRows::SIZE && SmallMoeRows::SIZE <= Rows::SIZE);
-        }
-        let x_pad: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = HbmTensor::new();
-        let mut x_dst: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> =
-            unsafe { x_pad.reshape() };
-        x.0.view().to_hbm_view(&mut device.tdma, x_dst.view_mut());
-        let x_64: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = unsafe { x_dst.reshape() };
+        self.forward_small_padded(device, &x.0, live, routes, &residual.0)
+    }
+}
 
-        let res_pad: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = HbmTensor::new();
-        let mut res_dst: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> =
-            unsafe { res_pad.reshape() };
-        residual
-            .0
-            .view()
-            .to_hbm_view(&mut device.tdma, res_dst.view_mut());
-        let res_64: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = unsafe { res_dst.reshape() };
+impl<
+    Rows: AxisName,
+    P: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    Experts: AxisName,
+    TopK: AxisName,
+    Wave: AxisName,
+    Chips: M + 'static,
+    GuCodes,
+    GuScales,
+    DownCodes,
+    DownScales,
+    LocalIds,
+    RowRanks,
+>
+    Op<(
+        &(
+            crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Hidden]>>,
+            &Value<Chips>,
+        ),
+        &Routes<P, TopK, Chips>,
+        &HbmTensor<bf16, Chips, m![P, Hidden]>,
+    )>
+    for StackedSwiGlu<
+        Rows,
+        Hidden,
+        Intermediate,
+        Experts,
+        TopK,
+        Wave,
+        Chips,
+        StackedFp8<Experts, Hidden, Intermediate, Chips, GuCodes, GuScales, DownCodes, DownScales>,
+        LocalIds,
+        RowRanks,
+    >
+where
+    GuCodes: Borrow<HbmTensor<f8e4m3, Chips, GuPackets<Experts, Hidden, Intermediate>>>,
+    GuScales: Borrow<HbmTensor<f32, Chips, GuScaleLayout<Experts, Intermediate>>>,
+    DownCodes: Borrow<HbmTensor<f8e4m3, Chips, DownPackets<Experts, Hidden, Intermediate>>>,
+    DownScales: Borrow<HbmTensor<f32, Chips, DownScaleLayout<Experts, Hidden, Intermediate>>>,
+    LocalIds: Borrow<HbmTensor<i32, Chips, m![Experts, 1 # 2]>>,
+    RowRanks: Borrow<HbmTensor<i32, Chips, m![Rows, 1 # 2]>>,
+{
+    type Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Hidden]>>;
 
-        let idx_pad: HbmTensor<i32, Chips, m![SmallMoeRows, TopK, 1 # 2]> = HbmTensor::new();
-        let mut idx_dst: HbmTensor<i32, Chips, m![P # SmallMoeRows, TopK, 1 # 2]> =
-            unsafe { idx_pad.reshape() };
-        routes
-            .indices
-            .view()
-            .to_hbm_view(&mut device.tdma, idx_dst.view_mut());
-        let w_pad: HbmTensor<f32, Chips, m![SmallMoeRows, TopK, 1 # 2]> = HbmTensor::new();
-        let mut w_dst: HbmTensor<f32, Chips, m![P # SmallMoeRows, TopK, 1 # 2]> =
-            unsafe { w_pad.reshape() };
-        routes
-            .weights
-            .view()
-            .to_hbm_view(&mut device.tdma, w_dst.view_mut());
-        let routes_64: Routes<SmallMoeRows, TopK, Chips> = Routes {
-            indices: unsafe { idx_dst.reshape() },
-            weights: unsafe { w_dst.reshape() },
-        };
-
-        let out_64 =
-            self.run_for::<SmallMoeRows>(device, &x_64, &routes_64, Some(&res_64), Some(*live));
-        let out_p: HbmTensor<bf16, Chips, m![P, Hidden]> = unsafe {
-            let pad: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> = out_64.view().alias();
-            pad.view().alias()
-        };
-        let mut owned: HbmTensor<bf16, Chips, m![P, Hidden]> = HbmTensor::new();
-        out_p.view().to_hbm_view(&mut device.tdma, owned.view_mut());
-        crate::tensor::live::Small(owned)
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((x, live), routes, residual): (
+            &(
+                crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Hidden]>>,
+                &Value<Chips>,
+            ),
+            &Routes<P, TopK, Chips>,
+            &HbmTensor<bf16, Chips, m![P, Hidden]>,
+        ),
+    ) -> Self::Output {
+        self.forward_small_padded(device, &x.0, live, routes, residual)
     }
 }
 

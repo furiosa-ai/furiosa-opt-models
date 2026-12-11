@@ -13,154 +13,94 @@ impl Mapping for HbmIo {
     type InSlice = m![512, 2048];
 }
 
-pub struct HbmS1C2K1P1I1048576;
+pub struct HbmChipsPiecesCl1Sl1He2f5c4;
 
-impl Mapping for HbmS1C2K1P1I1048576 {
+impl Mapping for HbmChipsPiecesCl1Sl1He2f5c4 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![1048576];
+    type InSlice = m![2, 512, 2048];
 }
 
-pub struct HbmS1C2K1P1I4194304;
+pub struct HbmChipsLocalQWidthCl1Sl1H67b530;
 
-impl Mapping for HbmS1C2K1P1I4194304 {
+impl Mapping for HbmChipsLocalQWidthCl1Sl1H67b530 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![4194304];
+    type InSlice = m![2, 2048, 2048];
 }
 
-pub struct HbmS1C2K1P1I524288;
+pub struct HbmChipsHiddenCl1Sl1H4934cc;
 
-impl Mapping for HbmS1C2K1P1I524288 {
+impl Mapping for HbmChipsHiddenCl1Sl1H4934cc {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![524288];
+    type InSlice = m![2, 2048, 2048];
 }
 
-pub struct DmS1C2K2P256I8192;
+pub struct HbmChipsGateUpCl1Sl1H531dc1;
 
-impl Mapping for DmS1C2K2P256I8192 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![8192];
-}
-
-pub struct DmS1C2K2P256I2048;
-
-impl Mapping for DmS1C2K2P256I2048 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![2048];
-}
-
-pub struct DmS1C2K2P256I256;
-
-impl Mapping for DmS1C2K2P256I256 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![256];
-}
-
-pub struct DmS1C2K2P16I4096;
-
-impl Mapping for DmS1C2K2P16I4096 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![16];
-    type InSlice = m![4096];
-}
-
-pub struct HbmS1C2K1P1I2097152;
-
-impl Mapping for HbmS1C2K1P1I2097152 {
+impl Mapping for HbmChipsGateUpCl1Sl1H531dc1 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![2097152];
+    type InSlice = m![2, 512, 2048];
 }
 
-pub struct DmS1C2K2P256I4;
+pub struct HbmChipsHiddenCl1Sl1H65a89d;
 
-impl Mapping for DmS1C2K2P256I4 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![4];
-}
-
-pub struct DmS1C2K2P256I512;
-
-impl Mapping for DmS1C2K2P256I512 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![512];
-}
-
-pub struct DmS1C2K2P16I8192;
-
-impl Mapping for DmS1C2K2P16I8192 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![16];
-    type InSlice = m![8192];
-}
-
-pub struct DmS1C2K1P128I4096;
-
-impl Mapping for DmS1C2K1P128I4096 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![1];
-    type Slice = m![128];
-    type InSlice = m![4096];
-}
-
-pub struct DmS1C2K2P256I1024;
-
-impl Mapping for DmS1C2K2P256I1024 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![1024];
-}
-
-pub struct HbmS1C2K1P1I65536;
-
-impl Mapping for HbmS1C2K1P1I65536 {
+impl Mapping for HbmChipsHiddenCl1Sl1H65a89d {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![65536];
+    type InSlice = m![2, 2048, 256];
 }
 
-pub struct HbmS1C2K1P1I262144;
+pub struct HbmChipsMoeOutCl1Sl1Ha804cc;
 
-impl Mapping for HbmS1C2K1P1I262144 {
+impl Mapping for HbmChipsMoeOutCl1Sl1Ha804cc {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![262144];
+    type InSlice = m![2, 2048, 2048];
+}
+
+pub struct DmChipsPiecesCl2Sl256Hcc9f30;
+
+impl Mapping for DmChipsPiecesCl2Sl256Hcc9f30 {
+    type Sequence = m![1];
+    type Chip = m![2];
+    type Cluster = m![2];
+    type Slice = m![256];
+    type InSlice = m![2, 512, 2048];
+}
+
+pub struct HbmChipsPiecesCl1Sl1Hddd957;
+
+impl Mapping for HbmChipsPiecesCl1Sl1Hddd957 {
+    type Sequence = m![1];
+    type Chip = m![2];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![2, 512, 2048];
+}
+
+pub struct DmChipsPiecesCl2Sl256Hf191d1;
+
+impl Mapping for DmChipsPiecesCl2Sl256Hf191d1 {
+    type Sequence = m![1];
+    type Chip = m![2];
+    type Cluster = m![2];
+    type Slice = m![256];
+    type InSlice = m![2, 512, 2048];
 }
 
 pub fn qsa_step_r512(
@@ -175,9 +115,10 @@ pub fn qsa_step_r512(
     live: &crate::tensor::scalar::Value<super::Chips>,
 ) -> super::layers::ShardLayerRows512 {
     const {
-        assert!(is_legal_convert::<HbmS1C2K1P1I1048576, DmS1C2K2P256I2048>(
-            Transfer::Tdma
-        ));
+        assert!(is_legal_convert::<
+            HbmChipsPiecesCl1Sl1He2f5c4,
+            DmChipsPiecesCl2Sl256Hcc9f30,
+        >(Transfer::Tdma));
     }
     let c_0 = x;
     let v_0 = model.expand.forward(
@@ -187,7 +128,7 @@ pub fn qsa_step_r512(
         (c_0, live),
     );
     const {
-        assert!(is_legal_convert::<HbmIo, HbmS1C2K1P1I1048576>(
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
             Transfer::Hbm
         ));
     }
@@ -199,7 +140,7 @@ pub fn qsa_step_r512(
         (c_1, live),
     );
     const {
-        assert!(is_legal_convert::<HbmIo, HbmS1C2K1P1I1048576>(
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
             Transfer::Hbm
         ));
     }
@@ -211,7 +152,7 @@ pub fn qsa_step_r512(
         c_2,
     );
     const {
-        assert!(is_legal_convert::<HbmIo, HbmS1C2K1P1I1048576>(
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
             Transfer::Hbm
         ));
     }
@@ -223,8 +164,8 @@ pub fn qsa_step_r512(
         c_3,
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I2048, DmS1C2K2P16I4096>(
-            Transfer::Switch
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
+            Transfer::Hbm
         ));
     }
     let c_4 = index_query;
@@ -235,8 +176,8 @@ pub fn qsa_step_r512(
         (c_4, index_keys, index_table, live),
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I256, DmS1C2K2P256I4>(
-            Transfer::Switch
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
+            Transfer::Hbm
         ));
     }
     let c_5 = &v_3;
@@ -247,8 +188,8 @@ pub fn qsa_step_r512(
         (c_5, kv_cache, &v_4, live),
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I2048, DmS1C2K2P16I8192>(
-            Transfer::Switch
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
+            Transfer::Hbm
         ));
     }
     let c_6 = &v_5;
@@ -259,7 +200,7 @@ pub fn qsa_step_r512(
         c_6,
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I512, HbmS1C2K1P1I1048576>(
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
             Transfer::Pdma
         ));
     }
@@ -271,8 +212,8 @@ pub fn qsa_step_r512(
         c_7,
     );
     const {
-        assert!(is_legal_convert::<HbmS1C2K1P1I1048576, DmS1C2K2P256I2048>(
-            Transfer::Tdma
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
+            Transfer::Hbm
         ));
     }
     let c_8 = &v_0;
@@ -283,7 +224,7 @@ pub fn qsa_step_r512(
         (c_8, &v_7, live),
     );
     const {
-        assert!(is_legal_convert::<HbmIo, HbmS1C2K1P1I1048576>(
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
             Transfer::Hbm
         ));
     }
@@ -295,7 +236,7 @@ pub fn qsa_step_r512(
         (c_9, live),
     );
     const {
-        assert!(is_legal_convert::<HbmIo, HbmS1C2K1P1I1048576>(
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
             Transfer::Hbm
         ));
     }
@@ -307,32 +248,32 @@ pub fn qsa_step_r512(
         c_10,
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I2048, DmS1C2K1P128I4096>(
-            Transfer::Switch
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
+            Transfer::Hbm
         ));
     }
     let c_11 = &v_10;
     let v_11 = model.gate_up.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
         c_11,
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I2048, DmS1C2K2P16I4096>(
-            Transfer::Switch
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
+            Transfer::Hbm
         ));
     }
     let c_12 = &v_11;
     let v_12 = model.swiglu.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
         c_12,
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P16I4096, DmS1C2K2P256I512>(
-            Transfer::Switch
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
+            Transfer::Hbm
         ));
     }
     let c_13 = &v_12;
@@ -343,76 +284,65 @@ pub fn qsa_step_r512(
         c_13,
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I256, HbmS1C2K1P1I65536>(
-            Transfer::Tdma
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
+            Transfer::Hbm
         ));
     }
-    let c_14 = v_10;
+    let c_14 = (v_10, live);
     let v_14 = model.moe.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
-        (c_14, live),
+        (c_14, &v_13),
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I256, DmS1C2K2P256I4>(
-            Transfer::Switch
-        ));
-    }
-    let c_15 = &v_13;
-    let v_15 = model.add.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        (c_15, &v_14),
-    );
-    const {
-        assert!(is_legal_convert::<DmS1C2K2P256I2048, HbmS1C2K1P1I1048576>(
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
             Transfer::Pdma
         ));
     }
-    let c_16 = v_15;
-    let v_16 = model.moe_reduce.forward(
+    let c_15 = v_14;
+    let v_15 = model.moe_reduce.forward(
         device,
         Method::<{ Context::Pdma }, { Transfer::Pdma }, { Quant::Bf16 }>,
         &mut (),
-        c_16,
+        c_15,
     );
     const {
-        assert!(is_legal_convert::<HbmS1C2K1P1I1048576, DmS1C2K2P256I2048>(
-            Transfer::Tdma
-        ));
-    }
-    let c_17 = &v_8;
-    let v_17 = model.moe_mix.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        (c_17, &v_16, live),
-    );
-    const {
-        assert!(is_legal_convert::<HbmIo, HbmS1C2K1P1I1048576>(
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
             Transfer::Hbm
         ));
     }
-    let c_18 = &v_17;
-    let v_18 = model.collapse.forward(
+    let c_16 = &v_8;
+    let v_16 = model.moe_mix.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        (c_18, live),
+        (c_16, &v_15, live),
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I2048, HbmS1C2K1P1I1048576>(
-            Transfer::Pdma
+        assert!(is_legal_convert::<HbmIo, HbmChipsPiecesCl1Sl1He2f5c4>(
+            Transfer::Hbm
         ));
     }
-    let c_19 = v_18;
-    let v_19 = model.scatter.forward(
+    let c_17 = &v_16;
+    let v_17 = model.collapse.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        (c_17, live),
+    );
+    const {
+        assert!(is_legal_convert::<
+            DmChipsPiecesCl2Sl256Hcc9f30,
+            HbmChipsPiecesCl1Sl1He2f5c4,
+        >(Transfer::Pdma));
+    }
+    let c_18 = v_17;
+    let v_18 = model.scatter.forward(
         device,
         Method::<{ Context::Pdma }, { Transfer::Pdma }, { Quant::Bf16 }>,
         &mut (),
-        c_19,
+        c_18,
     );
-    v_19
+    v_18
 }
