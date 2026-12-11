@@ -12,7 +12,7 @@ pub use compact::{
 };
 pub use group_score::{GroupScoreRouter, NORM_FLOOR, UNIT_SCALE, route_group_score};
 pub use softmax::{SoftmaxTopKRouter, route_softmax_topk};
-pub use table::{TableRouter, route_table};
+pub use table::{TableMapping, TableRouter, route_table};
 
 use crate::tensor::mapping::BroadcastClusters;
 use crate::tensor::parallel::Chip;
