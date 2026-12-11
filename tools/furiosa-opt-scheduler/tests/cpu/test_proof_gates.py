@@ -37,6 +37,7 @@ from furiosa_opt_scheduler.machine import (
     alignment_laws as allaws,
     arbitration_laws as alaws,
     batch_tu_laws as btlaws,
+    branch_seam_laws as bslaws,
     collective_laws as claws,
     dispatch_laws as dlaws,
     engine_laws as el,
@@ -53,6 +54,7 @@ from furiosa_opt_scheduler.machine import (
     sync_laws as slaws,
     tile_laws as tl,
     vpu_laws as vl,
+    window_sweep_laws as wslaws,
 )
 from furiosa_opt_scheduler.search.space import translayout
 
@@ -1340,6 +1342,112 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).packed_gqa_staging_us
             ),
         )
+    if law == "tdma_replicated_fanout_span":
+        field = str(params.get("metric", "fanout_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    wslaws.tdma_replicated_fanout_us(
+                        x,
+                        int(params["input_dim"]),
+                        int(params["chunk"]),
+                        float(params.get("fanout_mib", 0.0)),
+                        routing=params.get("routing", "replicated"),
+                        fanout_ops=int(params.get("fanout_ops", 1)),
+                        passes=int(params.get("passes", 1)),
+                        bands=int(params.get("bands", 1)),
+                        slab_outer=bool(params.get("slab_outer", False)),
+                        xpe_stage_us=float(params.get("xpe_stage_us", 0.0)),
+                        conditioning_sites=int(params.get("conditioning_sites", 0)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "window_sweep_span":
+        field = str(params.get("metric", "per_window_wall_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    wslaws.windowed_prefix_and_narrow_sweep_us(
+                        x,
+                        params["mode"],
+                        int(params.get("prefix_windows", 1)),
+                        chunk_rows=int(params.get("chunk_rows", 1)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "shard_c0_envelope_span":
+        field = str(params.get("metric", "linear_c0_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    wslaws.shard_reduce_and_c0_envelope_us(
+                        x,
+                        passes=int(params.get("passes", 1)),
+                        shard_elems=int(params.get("shard_elems", 5_120)),
+                        elem_bytes=int(params.get("elem_bytes", 2)),
+                        fused_shard_reduce=bool(params.get("fused_shard_reduce", True)),
+                        calls=int(params.get("calls", 2)),
+                        c0_rows=int(params.get("c0_rows", 8)),
+                        chunked_k=int(params.get("chunked_k", 192)),
+                        epilogue_old_us=float(params.get("epilogue_old_us", 7.65)),
+                        epilogue_new_us=float(params.get("epilogue_new_us", 0.78)),
+                        shadow_us=float(params.get("shadow_us", 6.7)),
+                        epilogue_iters=int(params.get("epilogue_iters", 0)),
+                        eliminated_hbm_bytes=int(params.get("eliminated_hbm_bytes", 0)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "control_drain_scatter_span":
+        field = str(params.get("metric", "scatter_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    bslaws.control_drain_contention_scatter_us(
+                        x,
+                        pdma_uncontested_us=float(params.get("pdma_uncontested_us", 0.0)),
+                        pdma_overlaps_tdma=bool(params.get("pdma_overlaps_tdma", False)),
+                        bcast_op_us=float(params.get("bcast_op_us", 0.0)),
+                        concurrent_dma_us=float(params.get("concurrent_dma_us", 0.0)),
+                        scatter_entries=int(params.get("scatter_entries", 0)),
+                        scatter_coalesced_128b=bool(params.get("scatter_coalesced_128b", True)),
+                        layers=int(params.get("layers", 1)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "switch_ring_narrow_span":
+        return eval_interval(
+            m,
+            lambda x: (
+                bslaws.switch_ring_narrow_gather_us(
+                    x,
+                    params["mode"],
+                    flits=int(params.get("flits", 64)),
+                    ring_size=int(params.get("ring_size", 256)),
+                    slice1=int(params.get("slice1", 2)),
+                    slice0=int(params.get("slice0", 1)),
+                    bytes_per_slice=int(params.get("bytes_per_slice", 256)),
+                    calls=int(params.get("calls", 1)),
+                    bytes_per_cluster=int(params.get("bytes_per_cluster", 524_288)),
+                    transpose_in_slice=bool(params.get("transpose_in_slice", False)),
+                    entries=int(params.get("entries", 2_048)),
+                    burst_bytes=int(params.get("burst_bytes", 32)),
+                    groups=int(params.get("groups", 1)),
+                    use_dynamic_fp8=bool(params.get("use_dynamic_fp8", False)),
+                ).op_us
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -2178,6 +2286,146 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     live_rows=int(params.get("live_rows", 1)),
                     aux_saved_us=float(params.get("aux_saved_us", 0.0)),
                     base_step_us=float(params.get("base_step_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "tdma_replicated_fanout":
+        return eval_interval(
+            m,
+            lambda x: (
+                wslaws.tdma_replicated_fanout_us(
+                    x,
+                    int(params["input_dim"]),
+                    int(params["chunk"]),
+                    float(params.get("fanout_mib", 0.0)),
+                    routing=params.get("routing", "replicated"),
+                    fanout_ops=int(params.get("fanout_ops", 1)),
+                    passes=int(params.get("passes", 1)),
+                    bands=int(params.get("bands", 1)),
+                    slab_outer=bool(params.get("slab_outer", False)),
+                    xpe_stage_us=float(params.get("xpe_stage_us", 0.0)),
+                    conditioning_sites=int(params.get("conditioning_sites", 0)),
+                    base_block_us=float(params.get("base_block_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "window_sweep":
+        return eval_interval(
+            m,
+            lambda x: (
+                wslaws.windowed_prefix_and_narrow_sweep_us(
+                    x,
+                    params["mode"],
+                    int(params["prefix_windows"]),
+                    chunk_rows=int(params.get("chunk_rows", 1)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "shard_c0_envelope":
+        return eval_interval(
+            m,
+            lambda x: (
+                wslaws.shard_reduce_and_c0_envelope_us(
+                    x,
+                    passes=int(params.get("passes", 1)),
+                    shard_elems=int(params.get("shard_elems", 5_120)),
+                    elem_bytes=int(params.get("elem_bytes", 2)),
+                    fused_shard_reduce=bool(params.get("fused_shard_reduce", True)),
+                    calls=int(params.get("calls", 2)),
+                    c0_rows=int(params.get("c0_rows", 8)),
+                    chunked_k=int(params.get("chunked_k", 192)),
+                    epilogue_old_us=float(params.get("epilogue_old_us", 7.65)),
+                    epilogue_new_us=float(params.get("epilogue_new_us", 0.78)),
+                    shadow_us=float(params.get("shadow_us", 6.7)),
+                    epilogue_iters=int(params.get("epilogue_iters", 0)),
+                    eliminated_hbm_bytes=int(params.get("eliminated_hbm_bytes", 0)),
+                    adaptive_c0=bool(params.get("adaptive_c0", True)),
+                    layers=int(params.get("layers", 1)),
+                    live_rows=int(params.get("live_rows", 1)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "branch_exclusive_kv":
+        return eval_interval(
+            m,
+            lambda x: (
+                bslaws.branch_exclusive_and_shared_kv_us(
+                    x,
+                    float(params["taken_arm_us"]),
+                    float(params.get("untaken_arm_us", 0.0)),
+                    policy=params.get("policy", "taken_only"),
+                    rows=int(params.get("rows", 256)),
+                    owned_to_dm=bool(params.get("owned_to_dm", True)),
+                    base_layer_us=float(params.get("base_layer_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "linear_scatter_seam":
+        return eval_interval(
+            m,
+            lambda x: (
+                bslaws.linear_scatter_overlap_seam_us(
+                    x,
+                    float(params["main_half0_us"]),
+                    float(params["main_half1_us"]),
+                    float(params["rs_half0_us"]),
+                    float(params["rs_half1_us"]),
+                    rendezvous_us=float(params.get("rendezvous_us", 1.5)),
+                    split_2half=bool(params.get("split_2half", True)),
+                    preloaded_half1_slabs=bool(params.get("preloaded_half1_slabs", True)),
+                    post_send_slabs=int(params.get("post_send_slabs", 0)),
+                    layers=int(params.get("layers", 1)),
+                    rows=int(params.get("rows", 256)),
+                    fused_interlayer_seam=bool(params.get("fused_interlayer_seam", False)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "control_drain_scatter":
+        return eval_interval(
+            m,
+            lambda x: (
+                bslaws.control_drain_contention_scatter_us(
+                    x,
+                    main_before_dma_if=bool(params.get("main_before_dma_if", False)),
+                    main_op_us=float(params.get("main_op_us", 0.0)),
+                    if_dma_us=float(params.get("if_dma_us", 33.0)),
+                    if_main_us=float(params.get("if_main_us", 0.0)),
+                    inflight_before_cf_entry=bool(params.get("inflight_before_cf_entry", False)),
+                    inflight_drain_us=float(params.get("inflight_drain_us", 0.0)),
+                    pdma_uncontested_us=float(params.get("pdma_uncontested_us", 0.0)),
+                    pdma_overlaps_tdma=bool(params.get("pdma_overlaps_tdma", False)),
+                    bcast_op_us=float(params.get("bcast_op_us", 0.0)),
+                    concurrent_dma_us=float(params.get("concurrent_dma_us", 0.0)),
+                    scatter_entries=int(params.get("scatter_entries", 0)),
+                    scatter_coalesced_128b=bool(params.get("scatter_coalesced_128b", True)),
+                    layers=int(params.get("layers", 1)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "switch_ring_narrow":
+        return eval_interval(
+            m,
+            lambda x: (
+                bslaws.switch_ring_narrow_gather_us(
+                    x,
+                    params["mode"],
+                    flits=int(params.get("flits", 64)),
+                    ring_size=int(params.get("ring_size", 256)),
+                    slice1=int(params.get("slice1", 2)),
+                    slice0=int(params.get("slice0", 1)),
+                    bytes_per_slice=int(params.get("bytes_per_slice", 256)),
+                    calls=int(params.get("calls", 1)),
+                    bytes_per_cluster=int(params.get("bytes_per_cluster", 524_288)),
+                    transpose_in_slice=bool(params.get("transpose_in_slice", False)),
+                    entries=int(params.get("entries", 2_048)),
+                    burst_bytes=int(params.get("burst_bytes", 32)),
+                    groups=int(params.get("groups", 1)),
+                    use_dynamic_fp8=bool(params.get("use_dynamic_fp8", False)),
+                    base_us=float(params.get("base_us", 0.0)),
                 ).total_us
             ),
         )
@@ -3718,6 +3966,123 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             aux_saved_us=float(params.get("aux_saved_us", 0.0)),
             base_step_us=float(params.get("base_step_us", 0.0)),
         ).total_us
+    if law == "tdma_replicated_fanout":
+        return wslaws.tdma_replicated_fanout_us(
+            m,
+            int(params["input_dim"]),
+            int(params["chunk"]),
+            float(params.get("fanout_mib", 0.0)),
+            routing=params.get("routing", "replicated"),
+            fanout_ops=int(params.get("fanout_ops", 1)),
+            passes=int(params.get("passes", 1)),
+            bands=int(params.get("bands", 1)),
+            slab_outer=bool(params.get("slab_outer", False)),
+            xpe_stage_us=float(params.get("xpe_stage_us", 0.0)),
+            conditioning_sites=int(params.get("conditioning_sites", 0)),
+            base_block_us=float(params.get("base_block_us", 0.0)),
+        ).total_us
+    if law == "window_sweep":
+        return wslaws.windowed_prefix_and_narrow_sweep_us(
+            m,
+            params["mode"],
+            int(params["prefix_windows"]),
+            chunk_rows=int(params.get("chunk_rows", 1)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "shard_c0_envelope":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                wslaws.shard_reduce_and_c0_envelope_us(
+                    m,
+                    passes=int(params.get("passes", 1)),
+                    shard_elems=int(params.get("shard_elems", 5_120)),
+                    elem_bytes=int(params.get("elem_bytes", 2)),
+                    fused_shard_reduce=bool(params.get("fused_shard_reduce", True)),
+                    calls=int(params.get("calls", 2)),
+                    c0_rows=int(params.get("c0_rows", 8)),
+                    chunked_k=int(params.get("chunked_k", 192)),
+                    epilogue_old_us=float(params.get("epilogue_old_us", 7.65)),
+                    epilogue_new_us=float(params.get("epilogue_new_us", 0.78)),
+                    shadow_us=float(params.get("shadow_us", 6.7)),
+                    epilogue_iters=int(params.get("epilogue_iters", 0)),
+                    eliminated_hbm_bytes=int(params.get("eliminated_hbm_bytes", 0)),
+                    adaptive_c0=bool(params.get("adaptive_c0", True)),
+                    layers=int(params.get("layers", 1)),
+                    live_rows=int(params.get("live_rows", 1)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
+                ),
+                field,
+            )
+        )
+    if law == "branch_exclusive_kv":
+        return bslaws.branch_exclusive_and_shared_kv_us(
+            m,
+            float(params["taken_arm_us"]),
+            float(params.get("untaken_arm_us", 0.0)),
+            policy=params.get("policy", "taken_only"),
+            rows=int(params.get("rows", 256)),
+            owned_to_dm=bool(params.get("owned_to_dm", True)),
+            base_layer_us=float(params.get("base_layer_us", 0.0)),
+        ).total_us
+    if law == "linear_scatter_seam":
+        return bslaws.linear_scatter_overlap_seam_us(
+            m,
+            float(params["main_half0_us"]),
+            float(params["main_half1_us"]),
+            float(params["rs_half0_us"]),
+            float(params["rs_half1_us"]),
+            rendezvous_us=float(params.get("rendezvous_us", 1.5)),
+            split_2half=bool(params.get("split_2half", True)),
+            preloaded_half1_slabs=bool(params.get("preloaded_half1_slabs", True)),
+            post_send_slabs=int(params.get("post_send_slabs", 0)),
+            layers=int(params.get("layers", 1)),
+            rows=int(params.get("rows", 256)),
+            fused_interlayer_seam=bool(params.get("fused_interlayer_seam", False)),
+            base_step_us=float(params.get("base_step_us", 0.0)),
+        ).total_us
+    if law == "control_drain_scatter":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                bslaws.control_drain_contention_scatter_us(
+                    m,
+                    main_before_dma_if=bool(params.get("main_before_dma_if", False)),
+                    main_op_us=float(params.get("main_op_us", 0.0)),
+                    if_dma_us=float(params.get("if_dma_us", 33.0)),
+                    if_main_us=float(params.get("if_main_us", 0.0)),
+                    inflight_before_cf_entry=bool(params.get("inflight_before_cf_entry", False)),
+                    inflight_drain_us=float(params.get("inflight_drain_us", 0.0)),
+                    pdma_uncontested_us=float(params.get("pdma_uncontested_us", 0.0)),
+                    pdma_overlaps_tdma=bool(params.get("pdma_overlaps_tdma", False)),
+                    bcast_op_us=float(params.get("bcast_op_us", 0.0)),
+                    concurrent_dma_us=float(params.get("concurrent_dma_us", 0.0)),
+                    scatter_entries=int(params.get("scatter_entries", 0)),
+                    scatter_coalesced_128b=bool(params.get("scatter_coalesced_128b", True)),
+                    layers=int(params.get("layers", 1)),
+                    base_step_us=float(params.get("base_step_us", 0.0)),
+                ),
+                field,
+            )
+        )
+    if law == "switch_ring_narrow":
+        return bslaws.switch_ring_narrow_gather_us(
+            m,
+            params["mode"],
+            flits=int(params.get("flits", 64)),
+            ring_size=int(params.get("ring_size", 256)),
+            slice1=int(params.get("slice1", 2)),
+            slice0=int(params.get("slice0", 1)),
+            bytes_per_slice=int(params.get("bytes_per_slice", 256)),
+            calls=int(params.get("calls", 1)),
+            bytes_per_cluster=int(params.get("bytes_per_cluster", 524_288)),
+            transpose_in_slice=bool(params.get("transpose_in_slice", False)),
+            entries=int(params.get("entries", 2_048)),
+            burst_bytes=int(params.get("burst_bytes", 32)),
+            groups=int(params.get("groups", 1)),
+            use_dynamic_fp8=bool(params.get("use_dynamic_fp8", False)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -3897,12 +4262,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 223 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 150
+    assert len(spans) == 251 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 168
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 258
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 315
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

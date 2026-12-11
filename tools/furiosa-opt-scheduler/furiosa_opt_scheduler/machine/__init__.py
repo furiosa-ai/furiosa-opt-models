@@ -4,6 +4,7 @@ from . import (
     alignment_laws,
     arbitration_laws,
     batch_tu_laws,
+    branch_seam_laws,
     collective_laws,
     contention_laws,
     decode_laws,
@@ -27,6 +28,7 @@ from . import (
     sync_laws,
     tile_laws,
     vpu_laws,
+    window_sweep_laws,
 )
 from .spec import Machine, MachineInterval
 
@@ -36,6 +38,7 @@ __all__ = [
     "alignment_laws",
     "arbitration_laws",
     "batch_tu_laws",
+    "branch_seam_laws",
     "collective_laws",
     "contention_laws",
     "decode_laws",
@@ -59,4 +62,5 @@ __all__ = [
     "sync_laws",
     "tile_laws",
     "vpu_laws",
+    "window_sweep_laws",
 ]
