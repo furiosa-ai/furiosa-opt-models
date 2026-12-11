@@ -17,10 +17,10 @@ use crate::{
 pub use alltoall::AllToAll;
 use furiosa_opt_std::prelude::*;
 pub use gather::{
-    AllGather, GatherLinear, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole,
+    AllGather, GatherLinear, GatherLinearPair, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole,
 };
 pub use scatter::{
-    Canonical, LinearScatter, LinearScatterNorm, LocalRemote, ReduceScatter, ReduceScatterNorm,
+    Canonical, LinearScatter, LinearScatterNorm, LinearScatterRms, LocalRemote, ReduceScatter, ReduceScatterNorm,
     ReduceScatterRms,
 };
 

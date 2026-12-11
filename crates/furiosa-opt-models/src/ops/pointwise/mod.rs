@@ -146,6 +146,35 @@ type DualRegisters<S, Chips> = VrfTensor<
     m![{ Width<S> } % ({ Dc<S> })],
 >;
 
+#[derive(Clone, Debug)]
+pub(crate) struct DualWindow<S>(PhantomData<S>);
+
+impl<S: M + 'static> AxisName for DualWindow<S> {
+    const NAME: Ident = Ident::new("DualWindow");
+    const SIZE: usize = {
+        let w = Window::<S>::SIZE;
+        if S::SIZE >= w * 2 && (S::SIZE / w).is_multiple_of(2) {
+            w * 2
+        } else {
+            w
+        }
+    };
+}
+
+type DualExtent<S> = Symbol<DualWindow<Width<S>>>;
+type DualBatch<S> = m![
+    { Width<S> } / ({ DualExtent<S> }) = 1 # ({ Width<S> } / ({ DualExtent<S> })),
+    { Width<S> } % ({ DualExtent<S> })
+];
+type DualBatchMut<S> = m![
+    { Width<S> } / ({ DualExtent<S> }) = 1 #{!} ({ Width<S> } / ({ DualExtent<S> })),
+    { Width<S> } % ({ DualExtent<S> })
+];
+type DualCluster<S> = m![{ Width<S> } % ({ DualExtent<S> }) / ({ Extent<S> }) # 2];
+type DualWindowRows<D, S, Chips = m![1]> = DmTensor<D, Chips, DualCluster<S>, Slices<S>, Elements<S>>;
+type DualWindowRegisters<S, Chips = m![1]> =
+    VrfTensor<f32, Chips, DualCluster<S>, Slices<S>, Elements<S>>;
+
 /// Scalars widened to FP32 for arithmetic and converted back at the window boundary.
 pub(crate) trait Float: MaterializableScalar + FetchCast<f32> {
     fn commit_dm<const U: Tu, Chips: M, Cluster: M, Slice: M, Width: AxisName>(
@@ -168,6 +197,12 @@ pub(crate) trait Float: MaterializableScalar + FetchCast<f32> {
         device: &mut Device,
         input: DualRows<f32, S, Chips>,
     ) -> DualRows<Self, S, Chips>;
+
+    fn combine_dual<S: M + 'static, const MULTIPLY: bool, Chips: M>(
+        device: &mut Device,
+        lhs: &DualWindowRows<Self, S, Chips>,
+        rhs: &DualWindowRows<Self, S, Chips>,
+    ) -> DualWindowRows<Self, S, Chips>;
 }
 
 impl Float for f32 {
@@ -189,6 +224,41 @@ impl Float for f32 {
         input: DualRows<f32, S, Chips>,
     ) -> DualRows<Self, S, Chips> {
         input
+    }
+
+    fn combine_dual<S: M + 'static, const MULTIPLY: bool, Chips: M>(
+        device: &mut Device,
+        lhs: &DualWindowRows<Self, S, Chips>,
+        rhs: &DualWindowRows<Self, S, Chips>,
+    ) -> DualWindowRows<Self, S, Chips> {
+        let rhs: DualWindowRegisters<S, Chips> = device
+            .sub
+            .begin(rhs.view())
+            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(lhs.view())
+            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
+            .vector_fp_binary(
+                if MULTIPLY {
+                    FpBinaryOp::MulF(FpMulAlu::Mul0)
+                } else {
+                    FpBinaryOp::AddF
+                },
+                &rhs,
+            )
+            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .vector_final()
+            .commit_trim::<m![{ Width<S> } % 8]>()
+            .commit()
     }
 }
 
@@ -223,6 +293,42 @@ impl Float for bf16 {
             .begin(input.view())
             .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
             .collect::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+            .cast::<bf16, m![{ Width<S> } % 8 # 16]>()
+            .commit_trim::<m![{ Width<S> } % 8]>()
+            .commit()
+    }
+
+    fn combine_dual<S: M + 'static, const MULTIPLY: bool, Chips: M>(
+        device: &mut Device,
+        lhs: &DualRows<Self, S, Chips>,
+        rhs: &DualRows<Self, S, Chips>,
+    ) -> DualRows<Self, S, Chips> {
+        let rhs: DualRegisters<S, Chips> = device
+            .sub
+            .begin(rhs.view())
+            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(lhs.view())
+            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
+            .vector_fp_binary(
+                if MULTIPLY {
+                    FpBinaryOp::MulF(FpMulAlu::Mul0)
+                } else {
+                    FpBinaryOp::AddF
+                },
+                &rhs,
+            )
+            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .vector_final()
             .cast::<bf16, m![{ Width<S> } % 8 # 16]>()
             .commit_trim::<m![{ Width<S> } % 8]>()
             .commit()
@@ -430,6 +536,64 @@ impl<S: M + 'static> Window<S> {
             return unsafe { flat.reshape() };
         }
         let mut result = HbmTensor::<D, Chips, m![{ Width<S> }]>::new();
+        if const {
+            S::SIZE > 1
+                && (S::SIZE / Window::<S>::SIZE) >= 2
+                && (S::SIZE / Window::<S>::SIZE).is_multiple_of(2)
+        } {
+            let dual_wins = S::SIZE / DualWindow::<Width<S>>::SIZE;
+            let load_pair = |device: &mut Device,
+                             idx: usize,
+                             l_dst: &mut DualWindowRows<D, S, Chips>,
+                             r_dst: &mut DualWindowRows<D, S, Chips>| {
+                // SAFETY: flattening preserves contiguous element order.
+                unsafe { lhs.view().reshape::<Chips, m![{ Width<S> }]>() }
+                    .tile::<m![{ Width<S> } / ({ DualExtent<S> })], 1, DualBatch<S>>(idx)
+                    .to_dm_view(&mut device.tdma, l_dst.view_mut());
+                // SAFETY: flattening preserves contiguous element order.
+                unsafe { rhs.view().reshape::<Chips, m![{ Width<S> }]>() }
+                    .tile::<m![{ Width<S> } / ({ DualExtent<S> })], 1, DualBatch<S>>(idx)
+                    .to_dm_view(&mut device.tdma, r_dst.view_mut());
+            };
+            let mut store_win = |device: &mut Device, out: &DualWindowRows<D, S, Chips>, idx: usize| {
+                out.view().to_hbm_view(
+                    &mut device.tdma,
+                    result
+                        .view_mut()
+                        .tile::<m![{ Width<S> } / ({ DualExtent<S> })], 1, DualBatchMut<S>>(idx),
+                );
+            };
+            let (mut la, mut ra): (DualWindowRows<D, S, Chips>, DualWindowRows<D, S, Chips>) =
+                (DmTensor::new(), DmTensor::new());
+            load_pair(device, 0, &mut la, &mut ra);
+            if const { S::SIZE / DualWindow::<Width<S>>::SIZE == 1 } {
+                let out = D::combine_dual::<S, MULTIPLY, Chips>(device, &la, &ra);
+                store_win(device, &out, 0);
+            } else {
+                let (mut lb, mut rb): (DualWindowRows<D, S, Chips>, DualWindowRows<D, S, Chips>) =
+                    (DmTensor::new(), DmTensor::new());
+                load_pair(device, 1, &mut lb, &mut rb);
+                for pair in 0..dual_wins / 2 {
+                    let at = 2 * pair;
+                    let out_a = D::combine_dual::<S, MULTIPLY, Chips>(device, &la, &ra);
+                    if at + 2 < dual_wins {
+                        load_pair(device, at + 2, &mut la, &mut ra);
+                    }
+                    store_win(device, &out_a, at);
+                    let out_b = D::combine_dual::<S, MULTIPLY, Chips>(device, &lb, &rb);
+                    if at + 3 < dual_wins {
+                        load_pair(device, at + 3, &mut lb, &mut rb);
+                    }
+                    store_win(device, &out_b, at + 1);
+                }
+                if const { (S::SIZE / DualWindow::<Width<S>>::SIZE) % 2 == 1 } {
+                    let out = D::combine_dual::<S, MULTIPLY, Chips>(device, &la, &ra);
+                    store_win(device, &out, dual_wins - 1);
+                }
+            }
+            // SAFETY: flattening preserves the contiguous element order.
+            return unsafe { result.reshape() };
+        }
         for index in 0..S::SIZE / Window::<S>::SIZE {
             let lhs: Rows<D, S, Chips> = unsafe { lhs.view().reshape::<Chips, m![{ Width<S> }]>() }
                 .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index)
