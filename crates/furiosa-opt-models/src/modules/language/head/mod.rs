@@ -603,35 +603,6 @@ impl<'a, H: AxisName> Load<&'a Checkpoint> for Classifier<H> {
     }
 }
 
-/// The checkpoint's optional classifier bias padded as each label's four-element HBM row.
-fn classifier_bias(
-    from: &Checkpoint,
-    name: &str,
-    labels: usize,
-) -> Result<Option<Vec<[f32; 4]>>, LoadError> {
-    let Some(view) = from.get(name) else {
-        return Ok(None);
-    };
-    let invalid = |reason: String| LoadError::InvalidData {
-        name: name.into(),
-        reason,
-    };
-    if view.shape() != [labels] {
-        return Err(invalid(format!(
-            "shape {:?}, one bias per score label ({labels})",
-            view.shape()
-        )));
-    }
-    let values = Checkpoint::floats(&view)
-        .ok_or_else(|| invalid(format!("stored as {:?}, not a float", view.dtype())))?;
-    Ok(Some(
-        values
-            .into_iter()
-            .map(|value| [value, 0.0, 0.0, 0.0])
-            .collect(),
-    ))
-}
-
 /// A function of each row, applied to the live rows of a call one tile of up to sixteen rows a
 /// trip, for a call of at least one row; result rows past the live count are unspecified.
 #[derive(DeviceSend)]
@@ -685,6 +656,35 @@ where
         }
         output
     }
+}
+
+/// The checkpoint's optional classifier bias padded as each label's four-element HBM row.
+fn classifier_bias(
+    from: &Checkpoint,
+    name: &str,
+    labels: usize,
+) -> Result<Option<Vec<[f32; 4]>>, LoadError> {
+    let Some(view) = from.get(name) else {
+        return Ok(None);
+    };
+    let invalid = |reason: String| LoadError::InvalidData {
+        name: name.into(),
+        reason,
+    };
+    if view.shape() != [labels] {
+        return Err(invalid(format!(
+            "shape {:?}, one bias per score label ({labels})",
+            view.shape()
+        )));
+    }
+    let values = Checkpoint::floats(&view)
+        .ok_or_else(|| invalid(format!("stored as {:?}, not a float", view.dtype())))?;
+    Ok(Some(
+        values
+            .into_iter()
+            .map(|value| [value, 0.0, 0.0, 0.0])
+            .collect(),
+    ))
 }
 
 #[cfg(test)]
