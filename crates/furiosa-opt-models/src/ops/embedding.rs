@@ -54,6 +54,92 @@ impl<Vocabulary: AxisName, Hidden: AxisName, Chips: M, Parameter>
     }
 }
 
+/// Adds a host-gathered BF16 `[R, H]` tensor into the residual stream at configurable `LAYER`.
+#[derive(Clone, Copy, Debug, Default, DeviceSend, Load, Residency)]
+pub struct HostPleResidual<const LAYER: usize>;
+
+impl<const LAYER: usize> HostPleResidual<LAYER> {
+    pub const fn layer() -> usize {
+        LAYER
+    }
+
+    pub const fn applies_to(layer: usize) -> bool {
+        layer == LAYER
+    }
+}
+
+impl<'r, 'p, const LAYER: usize, R: M + 'static, H: AxisName, Chips: M>
+    Op<(
+        &'r HbmTensor<bf16, Chips, m![{ R }, H]>,
+        &'p HbmTensor<bf16, Chips, m![{ R }, H]>,
+    )> for HostPleResidual<LAYER>
+{
+    type Output = HbmTensor<bf16, Chips, m![{ R }, H]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (residual, host_features): (
+            &'r HbmTensor<bf16, Chips, m![{ R }, H]>,
+            &'p HbmTensor<bf16, Chips, m![{ R }, H]>,
+        ),
+    ) -> Self::Output {
+        Op::forward(&Add, device, (residual, host_features))
+    }
+}
+
+impl<'r, 'p, const LAYER: usize, R: AxisName, S: AxisName, H: AxisName, Chips: M>
+    Op<(
+        &'r HbmTensor<bf16, Chips, m![R, S, H]>,
+        &'p HbmTensor<bf16, Chips, m![R, S, H]>,
+    )> for HostPleResidual<LAYER>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, S, H]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (residual, host_features): (
+            &'r HbmTensor<bf16, Chips, m![R, S, H]>,
+            &'p HbmTensor<bf16, Chips, m![R, S, H]>,
+        ),
+    ) -> Self::Output {
+        // SAFETY: `[R, S, H]` flattens cleanly to `[(R, S), H]` in row-major order.
+        let r_flat: HbmTensor<bf16, Chips, m![(R, S), H]> = unsafe { residual.view().alias() };
+        let h_flat: HbmTensor<bf16, Chips, m![(R, S), H]> = unsafe { host_features.view().alias() };
+        let sum = Op::forward(&Add, device, (&r_flat, &h_flat));
+        unsafe { sum.reshape() }
+    }
+}
+
+impl<'r, 'p, const LAYER: usize, P: AxisName, R: AxisName, S: AxisName, H: AxisName, Chips: M>
+    Op<(
+        &'r crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, S, H]>>,
+        &'p HbmTensor<bf16, Chips, m![R, S, H]>,
+    )> for HostPleResidual<LAYER>
+{
+    type Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, S, H]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (residual, host_features): (
+            &'r crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, S, H]>>,
+            &'p HbmTensor<bf16, Chips, m![R, S, H]>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(P::SIZE <= R::SIZE);
+        }
+        // SAFETY: first `P` contiguous rows of `[R, S, H]` alias `[P, S, H]`.
+        let host_p: HbmTensor<bf16, Chips, m![P, S, H]> = unsafe {
+            let pad: HbmTensor<bf16, Chips, m![P # R, S, H]> = host_features.view().alias();
+            pad.view().alias()
+        };
+        crate::tensor::live::Small(Op::forward(self, device, (&residual.0, &host_p)))
+    }
+}
+
 /// A token table checked without its values, which reads them when a leaf calls it.
 pub type Table<'a, Vocabulary, Hidden, Chips> =
     dyn Fn() -> Result<HostTensor<bf16, m![{ Chips }, { m![Vocabulary, Hidden] }]>, LoadError> + 'a;
