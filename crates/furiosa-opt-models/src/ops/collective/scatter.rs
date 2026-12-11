@@ -2082,20 +2082,18 @@ where
         input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
     ) -> Self::Output {
         let partial = self.linear.forward_c0_dp(device, &input.0);
-        let reduced = Small(Module::forward(
-            &super::AllReduce::<Parallel<2>>::default(),
-            device,
-            (),
-            &mut (),
-            partial,
-        ));
-        Op::forward(
-            &crate::ops::normalization::RmsNorm::<Width, EPSILON, ChipMap<2>, _>::new(Weight::new(
-                self.weight.tensor(),
-            )),
-            device,
-            &reduced,
-        )
+        let mut gathered: HbmTensor<bf16, super::Broadcast<2>, m![{ Symbol<Shard<2>> }, P, Width]> =
+            HbmTensor::new();
+        partial
+            .view()
+            .to_hbm_view(&mut device.tdma, gathered.view_mut());
+        // SAFETY: both chips hold the identical two-shard buffer, matching `[ShardPair, P, Width]`.
+        let pair: HbmTensor<bf16, ChipMap<2>, m![ShardPair, P, Width]> =
+            unsafe { gathered.reshape() };
+        crate::ops::normalization::RmsNorm::<Width, EPSILON, ChipMap<2>, _>::new(Weight::new(
+            self.weight.tensor(),
+        ))
+        .forward_small_pair(device, &pair)
     }
 }
 

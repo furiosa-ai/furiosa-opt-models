@@ -20,6 +20,7 @@ pub use gather::{
     AllGather, GatherLinear, GatherLinearPair, InTiles, Pieces, Tile as GatherTile, TileRows,
     Tiled, Whole,
 };
+pub(crate) use scatter::ShardPair;
 pub use scatter::{
     Canonical, LinearScatter, LinearScatterNorm, LinearScatterRms, LocalRemote, ReduceScatter,
     ReduceScatterNorm, ReduceScatterRms,

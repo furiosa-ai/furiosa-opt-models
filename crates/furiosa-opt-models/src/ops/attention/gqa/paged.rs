@@ -720,8 +720,7 @@ impl<
         const {
             assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
             assert!(Head::SIZE > 128);
-            assert!(super::Pack::<PageRows, Heads, 8>::SIZE > 1);
-            assert!(super::PackedTileSpan::<PageRows, Heads, 8>::SIZE == Rows::SIZE);
+            assert!(Rows::SIZE == 8);
         }
         let history = Paged {
             blocks,
@@ -737,7 +736,7 @@ impl<
                 .reshape::<Chips, m![Rows, Heads, Groups, Head]>()
         };
         let rest = read.rest.extent::<m![{ Symbol<super::Rest<Windows>> }]>();
-        self.packed_tile0_hbm::<Rows, PageRows, Windows, _, Chips, 8>(
+        self.narrow_splitk_tile0_hbm::<Rows, PageRows, Windows, Chips>(
             device,
             (q_heads, &history, &read.bias, rest),
             &mut out,

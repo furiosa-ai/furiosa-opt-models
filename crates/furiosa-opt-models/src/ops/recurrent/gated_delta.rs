@@ -683,79 +683,15 @@ impl<
                 "ChunkWy requires Quant::Inherit or Quant::Bf16"
             );
         }
-        type Hk<K> = Symbol<HalfKeys<K>>;
-        type Gp<K> = Symbol<GroupPad<K>>;
-        type Slots<G> = Symbol<QkvzSlots<G>>;
-        type Cl<K> = m![K / ({ Hk<K> })];
-        type Sl<K, Dv> = m![K % ({ Hk<K> }), { Gp<K> }, Dv / 8];
-        type KeyShardSl<K, ChunkLen> = m![K % ({ Hk<K> }), ChunkLen];
-        type StateDm<K, Dk, Dv, Chips> = DmTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![Dk, Dv % 8]>;
-        type StateT<K, Dk, Dv, Chips> = DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8, Dk]>;
-        type ChunkKeyShardDm<K, Dk, ChunkLen, Chips> =
-            DmTensor<bf16, Chips, Cl<K>, KeyShardSl<K, ChunkLen>, m![Dk]>;
-        type ChunkKeyDm<K, Dk, Dv, ChunkLen, Chips> =
-            DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![ChunkLen, Dk]>;
-        type ChunkKeyT<K, Dk, Dv, ChunkLen, Chips> =
-            DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dk, ChunkLen]>;
-        type ChunkValDm<D, K, Dv, ChunkLen, Chips> =
-            DmTensor<D, Chips, Cl<K>, Sl<K, Dv>, m![ChunkLen, Dv % 8]>;
-        type ChunkValT<K, Dv, ChunkLen, Chips> =
-            DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8, ChunkLen]>;
-        type ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor<
-            bf16,
-            Chips,
-            Cl<K>,
-            m![K % ({ Hk<K> }), { Gp<K> }, ChunkLen % 16],
-            m![ChunkLen / 16, Dv],
-        >;
-        type GatesAllDm<Chunks, K, Dv, Chips> =
-            DmTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![Chunks, 1 # 8]>;
-
         const {
             assert!(R::SIZE == Chunks::SIZE * ChunkLen::SIZE);
-            assert!(Chunks::SIZE >= 1);
-            assert!(Dk::SIZE == Dv::SIZE && Dk::SIZE.is_multiple_of(32) && Dv::SIZE == 128);
             assert!(QkvzW::SIZE == QkvzSlots::<G>::SIZE * K::SIZE * Dk::SIZE);
             assert!(ValW::SIZE == K::SIZE * G::SIZE * Dv::SIZE);
-            assert!(G::SIZE == GROUPS);
-            assert!(G::SIZE <= GroupPad::<K>::SIZE);
-            assert!(ChunkLen::SIZE == GroupPad::<K>::SIZE * (Dv::SIZE / 8));
-            assert!(ChunkLen::SIZE * 8 * 4 <= crate::specialize::VRF);
         }
-
-        // SAFETY: `[R, QkvzW]` equals `[Chunks, ChunkLen, 2 + 2*G, K, Dk]` in row-major order.
-        let qk_chunks = unsafe {
-            qkvz_in
-                .view()
-                .reshape::<Chips, m![Chunks, ChunkLen, { Slots<G> }, K, Dk]>()
-        };
-        // SAFETY: `Dk == Dv`, preserving identical row-major cell layout for V and Z slices.
-        let vz_chunks = unsafe {
-            qkvz_in
-                .view()
-                .reshape::<Chips, m![Chunks, ChunkLen, { Slots<G> }, K, Dv]>()
-        };
-        let mut out = HbmTensor::<bf16, Chips, m![R, ValW]>::new();
-
-        let mut s_dm: StateDm<K, Dk, Dv, Chips> = DmTensor::new();
         let mut decay_all: GatesAllDm<Chunks, K, Dv, Chips> = DmTensor::new();
         let mut beta_all: GatesAllDm<Chunks, K, Dv, Chips> = DmTensor::new();
-        state.view().to_dm_view(
-            &mut device.tdma,
-            // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
-            unsafe {
-                s_dm.view_mut()
-                    .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
-                        K % ({ Hk<K> }),
-                        { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
-                        Dv / 8
-                    ]>(0)
-                    .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), Dv / 8], m![Dk, Dv % 8]>()
-            },
-        );
         gates.decay.view().to_dm_view(
             &mut device.tdma,
-            // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
             unsafe {
                 decay_all
                     .view_mut()
@@ -769,7 +705,6 @@ impl<
         );
         gates.beta.view().to_dm_view(
             &mut device.tdma,
-            // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
             unsafe {
                 beta_all
                     .view_mut()
@@ -779,6 +714,220 @@ impl<
                         Dv / 8
                     ]>(0)
                     .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), Dv / 8], m![Chunks, 1 # 8]>()
+            },
+        );
+        let qk_chunks = unsafe {
+            qkvz_in
+                .view()
+                .reshape::<Chips, m![Chunks, ChunkLen, { Slots<G> }, K, Dk]>()
+        };
+        let vz_chunks = unsafe {
+            qkvz_in
+                .view()
+                .reshape::<Chips, m![Chunks, ChunkLen, { Slots<G> }, K, Dv]>()
+        };
+        let mut out = HbmTensor::<bf16, Chips, m![R, ValW]>::new();
+        self.run_core(
+            device,
+            state,
+            &decay_all,
+            &beta_all,
+            |device, c| {
+                let mut q_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
+                let mut k_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
+                let mut v_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
+                let mut z_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
+                qk_chunks
+                    .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dk]>(c)
+                    .tile::<m![{ Slots<G> }], 1, m![
+                        Chunks = 1 # Chunks,
+                        ChunkLen,
+                        { Slots<G> } = 1 # ({ Slots<G> }),
+                        K,
+                        Dk
+                    ]>(0)
+                    .to_dm_view(&mut device.tdma, q_shard.view_mut());
+                qk_chunks
+                    .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dk]>(c)
+                    .tile::<m![{ Slots<G> }], 1, m![
+                        Chunks = 1 # Chunks,
+                        ChunkLen,
+                        { Slots<G> } = 1 # ({ Slots<G> }),
+                        K,
+                        Dk
+                    ]>(1)
+                    .to_dm_view(&mut device.tdma, k_shard.view_mut());
+                unsafe {
+                    vz_chunks
+                        .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dv]>(
+                            c,
+                        )
+                        .tile::<m![{ Slots<G> }], { GROUPS }, m![
+                            Chunks = 1 # Chunks,
+                            ChunkLen,
+                            { Slots<G> } = { GROUPS } # ({ Slots<G> }),
+                            K,
+                            Dv
+                        ]>(2)
+                        .reshape::<Chips, m![Chunks = 1 # Chunks, ChunkLen, G # ({ Slots<G> }), K, Dv]>(
+                        )
+                }
+                .to_dm_view(
+                    &mut device.tdma,
+                    unsafe {
+                        v_burst
+                            .view_mut()
+                            .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                                K % ({ Hk<K> }),
+                                { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
+                                ChunkLen % 16
+                            ]>(0)
+                            .reshape::<Chips, Cl<K>, m![
+                                K % ({ Hk<K> }),
+                                G #{!} ({ Gp<K> }),
+                                ChunkLen % 16
+                            ], m![ChunkLen / 16, Dv]>()
+                    },
+                );
+                unsafe {
+                    vz_chunks
+                        .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dv]>(
+                            c,
+                        )
+                        .tile::<m![{ Slots<G> }], { GROUPS }, m![
+                            Chunks = 1 # Chunks,
+                            ChunkLen,
+                            { Slots<G> } = { GROUPS } # ({ Slots<G> }),
+                            K,
+                            Dv
+                        ]>(2 + G::SIZE)
+                        .reshape::<Chips, m![Chunks = 1 # Chunks, ChunkLen, G # ({ Slots<G> }), K, Dv]>(
+                        )
+                }
+                .to_dm_view(
+                    &mut device.tdma,
+                    unsafe {
+                        z_burst
+                            .view_mut()
+                            .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                                K % ({ Hk<K> }),
+                                { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
+                                ChunkLen % 16
+                            ]>(0)
+                            .reshape::<Chips, Cl<K>, m![
+                                K % ({ Hk<K> }),
+                                G #{!} ({ Gp<K> }),
+                                ChunkLen % 16
+                            ], m![ChunkLen / 16, Dv]>()
+                    },
+                );
+                (q_shard, k_shard, v_burst, z_burst)
+            },
+            |device, c, o_burst| {
+                unsafe {
+                    o_burst
+                        .view()
+                        .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                            K % ({ Hk<K> }),
+                            { Gp<K> } = { GROUPS } # ({ Gp<K> }),
+                            ChunkLen % 16
+                        ]>(0)
+                        .reshape::<Chips, Cl<K>, m![
+                            K % ({ Hk<K> }),
+                            G # ({ Gp<K> }),
+                            ChunkLen % 16
+                        ], m![ChunkLen / 16, Dv]>()
+                }
+                .to_hbm_view(
+                    &mut device.tdma,
+                    unsafe {
+                        out.view_mut()
+                            .reshape::<Chips, m![Chunks, ChunkLen, K, G, Dv]>()
+                    }
+                    .tile::<m![Chunks], 1, m![Chunks = 1 #{!} Chunks, ChunkLen, K, G, Dv]>(c),
+                );
+            },
+        );
+        out
+    }
+}
+
+type Hk<K> = Symbol<HalfKeys<K>>;
+type Gp<K> = Symbol<GroupPad<K>>;
+type Slots<G> = Symbol<QkvzSlots<G>>;
+type Cl<K> = m![K / ({ Hk<K> })];
+type Sl<K, Dv> = m![K % ({ Hk<K> }), { Gp<K> }, Dv / 8];
+type KeyShardSl<K, ChunkLen> = m![K % ({ Hk<K> }), ChunkLen];
+type ChunkKeyShardDm<K, Dk, ChunkLen, Chips> =
+    DmTensor<bf16, Chips, Cl<K>, KeyShardSl<K, ChunkLen>, m![Dk]>;
+type ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor<
+    bf16,
+    Chips,
+    Cl<K>,
+    m![K % ({ Hk<K> }), { Gp<K> }, ChunkLen % 16],
+    m![ChunkLen / 16, Dv],
+>;
+type GatesAllDm<Chunks, K, Dv, Chips> = DmTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![Chunks, 1 # 8]>;
+
+impl<
+    K: AxisName,
+    G: AxisName,
+    Dk: AxisName,
+    Dv: AxisName,
+    Chunks: AxisName,
+    ChunkLen: AxisName,
+    ValW: AxisName,
+    const GROUPS: usize,
+> ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW, GROUPS>
+{
+    fn run_core<Chips: M>(
+        &self,
+        device: &mut Device,
+        state: &mut GdnState<K, G, Dk, Dv, Chips>,
+        decay_all: &GatesAllDm<Chunks, K, Dv, Chips>,
+        beta_all: &GatesAllDm<Chunks, K, Dv, Chips>,
+        mut load_chunk: impl FnMut(
+            &mut Device,
+            usize,
+        ) -> (
+            ChunkKeyShardDm<K, Dk, ChunkLen, Chips>,
+            ChunkKeyShardDm<K, Dk, ChunkLen, Chips>,
+            ChunkBurstDm<K, Dv, ChunkLen, Chips>,
+            ChunkBurstDm<K, Dv, ChunkLen, Chips>,
+        ),
+        mut store_output: impl FnMut(&mut Device, usize, &ChunkBurstDm<K, Dv, ChunkLen, Chips>),
+    ) {
+        type StateDm<K, Dk, Dv, Chips> = DmTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![Dk, Dv % 8]>;
+        type StateT<K, Dk, Dv, Chips> = DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8, Dk]>;
+        type ChunkKeyDm<K, Dk, Dv, ChunkLen, Chips> =
+            DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![ChunkLen, Dk]>;
+        type ChunkKeyT<K, Dk, Dv, ChunkLen, Chips> =
+            DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dk, ChunkLen]>;
+        type ChunkValDm<D, K, Dv, ChunkLen, Chips> =
+            DmTensor<D, Chips, Cl<K>, Sl<K, Dv>, m![ChunkLen, Dv % 8]>;
+        type ChunkValT<K, Dv, ChunkLen, Chips> =
+            DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8, ChunkLen]>;
+
+        const {
+            assert!(Chunks::SIZE >= 1);
+            assert!(Dk::SIZE == Dv::SIZE && Dk::SIZE.is_multiple_of(32) && Dv::SIZE == 128);
+            assert!(G::SIZE == GROUPS);
+            assert!(G::SIZE <= GroupPad::<K>::SIZE);
+            assert!(ChunkLen::SIZE == GroupPad::<K>::SIZE * (Dv::SIZE / 8));
+            assert!(ChunkLen::SIZE * 8 * 4 <= crate::specialize::VRF);
+        }
+
+        let mut s_dm: StateDm<K, Dk, Dv, Chips> = DmTensor::new();
+        state.view().to_dm_view(
+            &mut device.tdma,
+            unsafe {
+                s_dm.view_mut()
+                    .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                        K % ({ Hk<K> }),
+                        { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
+                        Dv / 8
+                    ]>(0)
+                    .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), Dv / 8], m![Dk, Dv % 8]>()
             },
         );
 
@@ -804,109 +953,6 @@ impl<
                     .commit_trim::<m![Dk % 4]>()
                     .commit()
             };
-
-        let load_chunk = |device: &mut Device,
-                          c: usize|
-         -> (
-            ChunkKeyShardDm<K, Dk, ChunkLen, Chips>,
-            ChunkKeyShardDm<K, Dk, ChunkLen, Chips>,
-            ChunkBurstDm<K, Dv, ChunkLen, Chips>,
-            ChunkBurstDm<K, Dv, ChunkLen, Chips>,
-        ) {
-            let mut q_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
-            let mut k_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
-            let mut v_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
-            let mut z_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
-            qk_chunks
-                .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dk]>(c)
-                .tile::<m![{ Slots<G> }], 1, m![
-                    Chunks = 1 # Chunks,
-                    ChunkLen,
-                    { Slots<G> } = 1 # ({ Slots<G> }),
-                    K,
-                    Dk
-                ]>(0)
-                .to_dm_view(&mut device.tdma, q_shard.view_mut());
-            qk_chunks
-                .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dk]>(c)
-                .tile::<m![{ Slots<G> }], 1, m![
-                    Chunks = 1 # Chunks,
-                    ChunkLen,
-                    { Slots<G> } = 1 # ({ Slots<G> }),
-                    K,
-                    Dk
-                ]>(1)
-                .to_dm_view(&mut device.tdma, k_shard.view_mut());
-            // SAFETY: `G` contiguous V slots inside `Slots<G>` match `G # Slots<G>` with identical stride.
-            unsafe {
-                vz_chunks
-                    .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dv]>(
-                        c,
-                    )
-                    .tile::<m![{ Slots<G> }], { GROUPS }, m![
-                        Chunks = 1 # Chunks,
-                        ChunkLen,
-                        { Slots<G> } = { GROUPS } # ({ Slots<G> }),
-                        K,
-                        Dv
-                    ]>(2)
-                    .reshape::<Chips, m![Chunks = 1 # Chunks, ChunkLen, G # ({ Slots<G> }), K, Dv]>(
-                    )
-            }
-            .to_dm_view(
-                &mut device.tdma,
-                // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
-                unsafe {
-                    v_burst
-                        .view_mut()
-                        .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
-                            K % ({ Hk<K> }),
-                            { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
-                            ChunkLen % 16
-                        ]>(0)
-                        .reshape::<Chips, Cl<K>, m![
-                            K % ({ Hk<K> }),
-                            G #{!} ({ Gp<K> }),
-                            ChunkLen % 16
-                        ], m![ChunkLen / 16, Dv]>()
-                },
-            );
-            // SAFETY: `G` contiguous Z slots inside `Slots<G>` match `G # Slots<G>` with identical stride.
-            unsafe {
-                vz_chunks
-                    .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dv]>(
-                        c,
-                    )
-                    .tile::<m![{ Slots<G> }], { GROUPS }, m![
-                        Chunks = 1 # Chunks,
-                        ChunkLen,
-                        { Slots<G> } = { GROUPS } # ({ Slots<G> }),
-                        K,
-                        Dv
-                    ]>(2 + G::SIZE)
-                    .reshape::<Chips, m![Chunks = 1 # Chunks, ChunkLen, G # ({ Slots<G> }), K, Dv]>(
-                    )
-            }
-            .to_dm_view(
-                &mut device.tdma,
-                // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
-                unsafe {
-                    z_burst
-                        .view_mut()
-                        .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
-                            K % ({ Hk<K> }),
-                            { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
-                            ChunkLen % 16
-                        ]>(0)
-                        .reshape::<Chips, Cl<K>, m![
-                            K % ({ Hk<K> }),
-                            G #{!} ({ Gp<K> }),
-                            ChunkLen % 16
-                        ], m![ChunkLen / 16, Dv]>()
-                },
-            );
-            (q_shard, k_shard, v_burst, z_burst)
-        };
 
         let silu_key = |device: &mut Device,
                         shard: &ChunkKeyShardDm<K, Dk, ChunkLen, Chips>|
@@ -1063,13 +1109,19 @@ impl<
                     .collect::<m![Dv % 8, Dk / 16], m![Dk % 16]>()
                     .to_trf()
             };
-        let emit_output =
-            |device: &mut Device,
-             c: usize,
-             q_c: &ChunkKeyDm<K, Dk, Dv, ChunkLen, Chips>,
-             z_burst: &ChunkBurstDm<K, Dv, ChunkLen, Chips>,
-             s_next_trf: &TrfTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8], m![Dk]>,
-             out: &mut HbmTensor<bf16, Chips, m![R, ValW]>| {
+
+        let mut emit_output = |device: &mut Device,
+                               c: usize,
+                               q_c: &ChunkKeyDm<K, Dk, Dv, ChunkLen, Chips>,
+                               z_burst: &ChunkBurstDm<K, Dv, ChunkLen, Chips>,
+                               s_next_trf: &TrfTensor<
+            bf16,
+            Chips,
+            Cl<K>,
+            Sl<K, Dv>,
+            m![Dv % 8],
+            m![Dk],
+        >| {
                 let z_silu_dm: ChunkValDm<f32, K, Dv, ChunkLen, Chips> = device
                     .main
                     .begin(z_burst.view())
@@ -1124,36 +1176,14 @@ impl<
                         slice1: 16,
                         slice0: 1,
                         time0: 1,
-                    })
-                    .collect::<m![ChunkLen / 16, Dv / 8], m![Dv % 8]>()
-                    .cast::<bf16, m![Dv % 8 # 16]>()
-                    .commit_trim::<m![Dv % 8]>()
-                    .commit();
-                // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
-                unsafe {
-                    o_burst
-                        .view()
-                        .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
-                            K % ({ Hk<K> }),
-                            { Gp<K> } = { GROUPS } # ({ Gp<K> }),
-                            ChunkLen % 16
-                        ]>(0)
-                        .reshape::<Chips, Cl<K>, m![
-                            K % ({ Hk<K> }),
-                            G # ({ Gp<K> }),
-                            ChunkLen % 16
-                        ], m![ChunkLen / 16, Dv]>()
-                }
-                .to_hbm_view(
-                    &mut device.tdma,
-                    // SAFETY: `[R, ValW]` equals `[Chunks, ChunkLen, K, G, Dv]` in row-major order.
-                    unsafe {
-                        out.view_mut()
-                            .reshape::<Chips, m![Chunks, ChunkLen, K, G, Dv]>()
-                    }
-                    .tile::<m![Chunks], 1, m![Chunks = 1 #{!} Chunks, ChunkLen, K, G, Dv]>(c),
-                );
-            };
+                    },
+                )
+                .collect::<m![ChunkLen / 16, Dv / 8], m![Dv % 8]>()
+                .cast::<bf16, m![Dv % 8 # 16]>()
+                .commit_trim::<m![Dv % 8]>()
+                .commit();
+            store_output(device, c, &o_burst);
+        };
 
         let chunk_prologue =
             |device: &mut Device,
@@ -1214,7 +1244,7 @@ impl<
                 device, &k_c, &v_burst, &r_c, &decay_vrf, &beta_vrf, &mut s_dm, &mut s_t,
             );
             let (nq, nk, nv, nz) = load_chunk(device, c + 1);
-            emit_output(device, c, &q_c, &z_burst, &s_next_trf, &mut out);
+            emit_output(device, c, &q_c, &z_burst, &s_next_trf);
             s_trf = s_next_trf;
             q_single = nq;
             k_single = nk;
@@ -1227,7 +1257,7 @@ impl<
         let s_next_trf = update_state(
             device, &k_c, &v_burst, &r_c, &decay_vrf, &beta_vrf, &mut s_dm, &mut s_t,
         );
-        emit_output(device, last, &q_c, &z_burst, &s_next_trf, &mut out);
+        emit_output(device, last, &q_c, &z_burst, &s_next_trf);
 
         // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
         unsafe {
@@ -1240,7 +1270,6 @@ impl<
                 .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G # ({ Gp<K> }), Dv / 8], m![Dk, Dv % 8]>()
         }
         .to_hbm_view(&mut device.tdma, state.view_mut());
-        out
     }
 }
 
@@ -1343,7 +1372,7 @@ pub const fn context(context: Context) -> Context {
     context
 }
 
-axes![OneChunk = 1];
+axes![OneChunk = 1, ChunkHalf = 2];
 
 impl<
     K: AxisName,
@@ -1373,7 +1402,7 @@ impl<
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
+        _env: Env,
         state: &mut GdnState<K, G, Dk, Dv, Chips>,
         (qkvz_in, gates): (
             &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, QkvzW]>>,
@@ -1381,82 +1410,303 @@ impl<
         ),
     ) -> Self::Output {
         const {
-            assert!(ChunkLen::SIZE == 2 * R::SIZE);
-            assert!(R::SIZE / 2 <= 64 && QkvzW::SIZE.is_multiple_of(32));
+            assert!(ChunkLen::SIZE.is_multiple_of(R::SIZE) && 16usize.is_multiple_of(R::SIZE));
+            assert!(QkvzW::SIZE == QkvzSlots::<G>::SIZE * K::SIZE * Dk::SIZE);
+            assert!(ValW::SIZE == K::SIZE * G::SIZE * Dv::SIZE);
         }
-        axes![ChunkHalf = 2];
-        let mut padded: HbmTensor<bf16, Chips, m![ChunkLen, QkvzW]> = HbmTensor::new();
-        qkvz_in.0.view().to_hbm_view(
-            &mut device.tdma,
-            // SAFETY: `ChunkLen == 2 * R` splits the single chunk into two `R`-row halves.
-            unsafe {
-                padded
-                    .view_mut()
-                    .reshape::<Chips, m![ChunkHalf, R, QkvzW]>()
-            }
-            .tile::<m![ChunkHalf], 1, m![ChunkHalf = 1 #{!} 2, R, QkvzW]>(0),
-        );
-        type ZeroDm<R, QkvzW, Chips> = DmTensor<
-            bf16,
-            Chips,
-            m![R / (R / 2)],
-            m![R % (R / 2) # 64, QkvzW / (QkvzW / 4)],
-            m![QkvzW % (QkvzW / 4)],
-        >;
-        let src: ZeroDm<R, QkvzW, Chips> = qkvz_in.0.view().to_dm(&mut device.tdma);
-        let zero_tile: ZeroDm<R, QkvzW, Chips> = device
-            .main
-            .begin(src.view())
-            .fetch::<m![QkvzW % (QkvzW / 4) / 8], m![QkvzW % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![QkvzW % (QkvzW / 4) / 8], m![QkvzW % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![QkvzW % (QkvzW / 4) / 4], m![QkvzW % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0)
-            .vector_widen_concat::<m![QkvzW % (QkvzW / 4) / 8], m![QkvzW % 8]>()
-            .vector_final()
-            .cast::<bf16, m![QkvzW % 8 # 16]>()
-            .commit_trim::<m![QkvzW % 8]>()
-            .commit();
-        // SAFETY: `ChunkLen == 2 * R`, writing zeros to the second `R`-row half.
-        let dst_zero = unsafe {
-            padded
-                .view_mut()
-                .reshape::<Chips, m![ChunkHalf, R, QkvzW]>()
-        }
-        .tile::<m![ChunkHalf], 1, m![ChunkHalf = 1 #{!} 2, R, QkvzW]>(1);
-        zero_tile.view().to_hbm_view(&mut device.tdma, dst_zero);
-
-        let mut decay0: HbmTensor<f32, Chips, m![OneChunk, K, G, 1 # 8]> = HbmTensor::new();
-        let mut beta0: HbmTensor<f32, Chips, m![OneChunk, K, G, 1 # 8]> = HbmTensor::new();
+        let mut decay_all: GatesAllDm<OneChunk, K, Dv, Chips> = DmTensor::new();
+        let mut beta_all: GatesAllDm<OneChunk, K, Dv, Chips> = DmTensor::new();
         gates
             .decay
             .view()
             .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
-            .to_hbm_view(&mut device.tdma, decay0.view_mut());
+            .to_dm_view(
+                &mut device.tdma,
+                unsafe {
+                    decay_all
+                        .view_mut()
+                        .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                            K % ({ Hk<K> }),
+                            { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
+                            Dv / 8
+                        ]>(0)
+                        .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), Dv / 8], m![OneChunk, 1 # 8]>()
+                },
+            );
         gates
             .beta
             .view()
             .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
-            .to_hbm_view(&mut device.tdma, beta0.view_mut());
-        let single_gates = GdnGates::<OneChunk, K, G, Chips> {
-            decay: decay0,
-            beta: beta0,
+            .to_dm_view(
+                &mut device.tdma,
+                unsafe {
+                    beta_all
+                        .view_mut()
+                        .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                            K % ({ Hk<K> }),
+                            { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
+                            Dv / 8
+                        ]>(0)
+                        .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), Dv / 8], m![OneChunk, 1 # 8]>()
+                },
+            );
+        let qk_half = unsafe {
+            qkvz_in
+                .0
+                .view()
+                .reshape::<Chips, m![R, { Slots<G> }, K, Dk]>()
         };
-        let _ = env;
-        let chunk_out: HbmTensor<bf16, Chips, m![ChunkLen, ValW]> = Module::forward(
-            &ChunkWy::<K, G, Dk, Dv, OneChunk, ChunkLen, ValW, GROUPS>::new(),
+        let vz_half = unsafe {
+            qkvz_in
+                .0
+                .view()
+                .reshape::<Chips, m![R, { Slots<G> }, K, Dv]>()
+        };
+        let mut out = HbmTensor::<bf16, Chips, m![R, ValW]>::new();
+        ChunkWy::<K, G, Dk, Dv, OneChunk, ChunkLen, ValW, GROUPS>::new().run_core(
             device,
-            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
             state,
-            (&padded, &single_gates),
+            &decay_all,
+            &beta_all,
+            |device, _c| {
+                let mut q_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
+                let mut k_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
+                let mut v_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
+                let mut z_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
+                let load_half_key = |device: &mut Device,
+                                     slot: usize,
+                                     dst: &mut ChunkKeyShardDm<K, Dk, ChunkLen, Chips>| {
+                    let mut lo: DmTensor<
+                        bf16,
+                        Chips,
+                        Cl<K>,
+                        m![K % ({ Hk<K> }), ChunkLen / R = 1 # (ChunkLen / R), R],
+                        m![Dk],
+                    > = DmTensor::new();
+                    qk_half
+                        .tile::<m![{ Slots<G> }], 1, m![
+                            R,
+                            { Slots<G> } = 1 # ({ Slots<G> }),
+                            K,
+                            Dk
+                        ]>(slot)
+                        .to_dm_view(&mut device.tdma, lo.view_mut());
+                    let zero_lo: DmTensor<
+                        bf16,
+                        Chips,
+                        Cl<K>,
+                        m![K % ({ Hk<K> }), ChunkLen / R = 1 # (ChunkLen / R), R],
+                        m![Dk],
+                    > = device
+                        .main
+                        .begin(lo.view())
+                        .fetch::<m![Dk / 8], m![Dk % 8]>()
+                        .fetch_cast::<f32>()
+                        .collect::<m![Dk / 8], m![Dk % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![Dk / 4], m![Dk % 4]>()
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0)
+                        .vector_widen_concat::<m![Dk / 8], m![Dk % 8]>()
+                        .vector_final()
+                        .cast::<bf16, m![Dk % 8 # 16]>()
+                        .commit_trim::<m![Dk % 8]>()
+                        .commit();
+                    lo.view().to_dm_view(
+                        &mut device.tdma,
+                        unsafe {
+                            dst.view_mut()
+                                .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), ChunkLen / R, R], m![Dk]>()
+                        }
+                        .slice_tile::<m![ChunkLen / R], 1, m![
+                            K % ({ Hk<K> }),
+                            ChunkLen / R = 1 #{!} (ChunkLen / R),
+                            R
+                        ]>(0),
+                    );
+                    #[unroll]
+                    for t in 1..ChunkLen::SIZE / R::SIZE {
+                        zero_lo.view().to_dm_view(
+                            &mut device.tdma,
+                            unsafe {
+                                dst.view_mut()
+                                    .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), ChunkLen / R, R], m![Dk]>()
+                            }
+                            .slice_tile::<m![ChunkLen / R], 1, m![
+                                K % ({ Hk<K> }),
+                                ChunkLen / R = 1 #{!} (ChunkLen / R),
+                                R
+                            ]>(t),
+                        );
+                    }
+                };
+                load_half_key(device, 0, &mut q_shard);
+                load_half_key(device, 1, &mut k_shard);
+                let load_half_burst = |device: &mut Device,
+                                       slot_base: usize,
+                                       dst: &mut ChunkBurstDm<K, Dv, ChunkLen, Chips>| {
+                    let mut lo_dm: DmTensor<
+                        bf16,
+                        Chips,
+                        Cl<K>,
+                        m![K % ({ Hk<K> }), { Gp<K> }, ChunkHalf = 1 # 2, R],
+                        m![Dv],
+                    > = DmTensor::new();
+                    unsafe {
+                        vz_half
+                            .tile::<m![{ Slots<G> }], { GROUPS }, m![
+                                R,
+                                { Slots<G> } = { GROUPS } # ({ Slots<G> }),
+                                K,
+                                Dv
+                            ]>(slot_base)
+                            .reshape::<Chips, m![R, G # ({ Slots<G> }), K, Dv]>()
+                    }
+                    .to_dm_view(
+                        &mut device.tdma,
+                        unsafe {
+                            lo_dm
+                                .view_mut()
+                                .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                                    K % ({ Hk<K> }),
+                                    { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
+                                    ChunkHalf = 1 # 2,
+                                    R
+                                ]>(0)
+                                .reshape::<Chips, Cl<K>, m![
+                                    K % ({ Hk<K> }),
+                                    G #{!} ({ Gp<K> }),
+                                    ChunkHalf = 1 # 2,
+                                    R
+                                ], m![Dv]>()
+                        },
+                    );
+                    let zero_dm: DmTensor<
+                        bf16,
+                        Chips,
+                        Cl<K>,
+                        m![K % ({ Hk<K> }), { Gp<K> }, ChunkHalf = 1 # 2, R],
+                        m![Dv],
+                    > = device
+                        .main
+                        .begin(lo_dm.view())
+                        .fetch::<m![Dv / 8], m![Dv % 8]>()
+                        .fetch_cast::<f32>()
+                        .collect::<m![Dv / 8], m![Dv % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![Dv / 4], m![Dv % 4]>()
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0)
+                        .vector_widen_concat::<m![Dv / 8], m![Dv % 8]>()
+                        .vector_final()
+                        .cast::<bf16, m![Dv % 8 # 16]>()
+                        .commit_trim::<m![Dv % 8]>()
+                        .commit();
+                    lo_dm.view().to_dm_view(
+                        &mut device.tdma,
+                        unsafe {
+                            dst.view_mut()
+                                .reshape::<Chips, Cl<K>, m![
+                                    K % ({ Hk<K> }),
+                                    { Gp<K> },
+                                    ChunkHalf,
+                                    R
+                                ], m![ChunkLen / 16, Dv]>()
+                        }
+                        .slice_tile::<m![ChunkHalf], 1, m![
+                            K % ({ Hk<K> }),
+                            { Gp<K> },
+                            ChunkHalf = 1 #{!} 2,
+                            R
+                        ]>(0)
+                        .tile::<m![ChunkLen / 16], 1, m![
+                            ChunkLen / 16 = 1 #{!} (ChunkLen / 16),
+                            Dv
+                        ]>(0),
+                    );
+                    zero_dm.view().to_dm_view(
+                        &mut device.tdma,
+                        unsafe {
+                            dst.view_mut()
+                                .reshape::<Chips, Cl<K>, m![
+                                    K % ({ Hk<K> }),
+                                    { Gp<K> },
+                                    ChunkHalf,
+                                    R
+                                ], m![ChunkLen / 16, Dv]>()
+                        }
+                        .slice_tile::<m![ChunkHalf], 1, m![
+                            K % ({ Hk<K> }),
+                            { Gp<K> },
+                            ChunkHalf = 1 #{!} 2,
+                            R
+                        ]>(1)
+                        .tile::<m![ChunkLen / 16], 1, m![
+                            ChunkLen / 16 = 1 #{!} (ChunkLen / 16),
+                            Dv
+                        ]>(0),
+                    );
+                    #[unroll]
+                    for t in 1..ChunkLen::SIZE / 16 {
+                        #[unroll]
+                        for h in 0..2 {
+                            zero_dm.view().to_dm_view(
+                                &mut device.tdma,
+                                unsafe {
+                                    dst.view_mut()
+                                        .reshape::<Chips, Cl<K>, m![
+                                            K % ({ Hk<K> }),
+                                            { Gp<K> },
+                                            ChunkHalf,
+                                            R
+                                        ], m![ChunkLen / 16, Dv]>()
+                                }
+                                .slice_tile::<m![ChunkHalf], 1, m![
+                                    K % ({ Hk<K> }),
+                                    { Gp<K> },
+                                    ChunkHalf = 1 #{!} 2,
+                                    R
+                                ]>(h)
+                                .tile::<m![ChunkLen / 16], 1, m![
+                                    ChunkLen / 16 = 1 #{!} (ChunkLen / 16),
+                                    Dv
+                                ]>(t),
+                            );
+                        }
+                    }
+                };
+                load_half_burst(device, 2, &mut v_burst);
+                load_half_burst(device, 2 + G::SIZE, &mut z_burst);
+                (q_shard, k_shard, v_burst, z_burst)
+            },
+            |device, _c, o_burst| {
+                unsafe {
+                    o_burst
+                        .view()
+                        .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                            K % ({ Hk<K> }),
+                            { Gp<K> } = { GROUPS } # ({ Gp<K> }),
+                            ChunkLen % 16
+                        ]>(0)
+                        .reshape::<Chips, Cl<K>, m![
+                            K % ({ Hk<K> }),
+                            G # ({ Gp<K> }),
+                            ChunkHalf,
+                            R
+                        ], m![ChunkLen / 16, Dv]>()
+                }
+                .slice_tile::<m![ChunkHalf], 1, m![
+                    K % ({ Hk<K> }),
+                    G # ({ Gp<K> }),
+                    ChunkHalf = 1 # 2,
+                    R
+                ]>(0)
+                .tile::<m![ChunkLen / 16], 1, m![ChunkLen / 16 = 1 # (ChunkLen / 16), Dv]>(0)
+                .to_hbm_view(&mut device.tdma, unsafe {
+                    out.view_mut().reshape::<Chips, m![R, K, G, Dv]>()
+                });
+            },
         );
-        let mut out: HbmTensor<bf16, Chips, m![R, ValW]> = HbmTensor::new();
-        // SAFETY: `ChunkLen == 2 * R`; tile 0 holds the first `R` contiguous rows.
-        unsafe { chunk_out.view().reshape::<Chips, m![ChunkHalf, R, ValW]>() }
-            .tile::<m![ChunkHalf], 1, m![ChunkHalf = 1 # 2, R, ValW]>(0)
-            .to_hbm_view(&mut device.tdma, out.view_mut());
         crate::tensor::live::Small(out)
     }
 }

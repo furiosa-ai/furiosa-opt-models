@@ -118,14 +118,90 @@ impl<'x, I: AxisName, R: AxisName, Chips: M>
         device: &mut Device,
         input: &'x Small<HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>>,
     ) -> Self::Output {
+        #[derive(Clone, Debug)]
+        struct SmallBurstPart<I, R>(PhantomData<(I, R)>);
+        impl<I: AxisName, R: AxisName> AxisName for SmallBurstPart<I, R> {
+            const NAME: Ident = Ident::new("SmallBurstPart");
+            const SIZE: usize = {
+                let max_parts = GateTile::<R, R>::PARTS;
+                let chunks = if I::SIZE.is_multiple_of(128) {
+                    I::SIZE / 128
+                } else {
+                    I::SIZE / 64
+                };
+                let mut parts = max_parts;
+                while parts > 1 && !chunks.is_multiple_of(parts) {
+                    parts /= 2;
+                }
+                I::SIZE / parts
+            };
+        }
+        type Sf<I, R> = Symbol<SmallBurstPart<I, R>>;
+        type SmallSlices<I, R> =
+            m![{ T<R, R> } % ({ H<R, R> }), I / ({ Sf<I, R> }) # ({ P<R, R> })];
+        type SmallPart<I, R, Chips> =
+            DmTensor<bf16, Chips, Cluster<R, R>, SmallSlices<I, R>, m![I % ({ Sf<I, R> })]>;
+
         let rows = tiled::<I, R, R, Chips>(&input.0);
-        let (mut gate, mut up): (Part<I, R, R, Chips>, Part<I, R, R, Chips>) =
+        let tile = rows
+            .tile::<m![{ Ts<R, R> }], 1, m![{ Ts<R, R> } = 1 # ({ Ts<R, R> }), { T<R, R> }, Term, I]>(
+                0,
+            );
+        let (mut gate, mut up): (SmallPart<I, R, Chips>, SmallPart<I, R, Chips>) =
             (DmTensor::new(), DmTensor::new());
-        let mut kept: Part<I, R, R, Chips> = DmTensor::new();
-        load::<I, R, R, Chips>(device, &rows, 0, (&mut gate, &mut up));
-        multiply::<I, R, R, Chips>(device, (&gate, &up), &mut kept);
-        let mut output = HbmTensor::new();
-        store::<I, R, R, Chips>(device, &kept, &mut output, 0);
+        tile.tile::<m![Term], 1, m![{ Ts<R, R> } = 1 # ({ Ts<R, R> }), { T<R, R> }, Term = 1 # 2, I]>(
+            0,
+        )
+        .to_dm_view(&mut device.tdma, gate.view_mut());
+        tile.tile::<m![Term], 1, m![{ Ts<R, R> } = 1 # ({ Ts<R, R> }), { T<R, R> }, Term = 1 # 2, I]>(
+            1,
+        )
+        .to_dm_view(&mut device.tdma, up.view_mut());
+        let activated: SmallPart<I, R, Chips> = device
+            .main
+            .begin(gate.view())
+            .fetch::<m![I % ({ Sf<I, R> }) / 8], m![I % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![I % ({ Sf<I, R> }) / 8], m![I % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![I % ({ Sf<I, R> }) / 8, I % 8 / 4], m![I % 4]>()
+            .vector_silu()
+            .vector_widen_concat::<m![I % ({ Sf<I, R> }) / 8], m![I % 8]>()
+            .vector_final()
+            .cast::<bf16, m![I % 8 # 16]>()
+            .commit_trim::<m![I % 8]>()
+            .commit();
+        let mut kept: SmallPart<I, R, Chips> = DmTensor::new();
+        device
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up.view())
+            .fetch::<m![I % ({ Sf<I, R> }) / 64, Term, I % 64 / 8], m![I % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![I % ({ Sf<I, R> }) / 64, Term, I % 64 / 8], m![I % 8]>()
+            .vector_init()
+            .vector_zip::<
+                Term,
+                m![I % ({ Sf<I, R> }) / 64, I % 64 / 8],
+                m![I % ({ Sf<I, R> }) / 64, I % 64 / 4],
+                m![I % 4],
+            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_final()
+            .cast::<bf16, m![I % 8 # 16]>()
+            .commit_trim::<m![I % 8]>()
+            .commit_view(kept.view_mut());
+        let mut output: HbmTensor<bf16, Chips, m![R, I]> = HbmTensor::new();
+        let dst = unsafe {
+            output
+                .view_mut()
+                .reshape::<Chips, m![{ Ts<R, R> }, { T<R, R> }, I]>()
+        };
+        kept.view().to_hbm_view(
+            &mut device.tdma,
+            dst.tile::<m![{ Ts<R, R> }], 1, m![{ Ts<R, R> } = 1 #{!} ({ Ts<R, R> }), { T<R, R> }, I]>(
+                0,
+            ),
+        );
         Small(output)
     }
 }
