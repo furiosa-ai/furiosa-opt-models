@@ -331,8 +331,8 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         device: &mut Device,
         operand: &W8A8Operand<I, O, R, Chips, Tile>,
     ) -> KeptDm<bf16, I, O, R, Chips> {
+        assert!(<Bs<R> as M>::SIZE == 1, "KeptDm holds a single row block");
         const {
-            assert!(<Bs<R> as M>::SIZE == 1, "KeptDm holds a single row block");
             assert!(PacketK::<I, O, Tile>::SIZE == 8);
             assert!(<Passes<I, O, R> as AxisName>::SIZE == 1);
         }
@@ -1071,9 +1071,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![I / ({ Symbol<H> }), R, I % ({ Symbol<H> })]>,
     ) -> C0KeptDm<I, O, R, Chips, C0> {
-        const {
-            assert!(H::SIZE == Chunked::<I, O, R>::SIZE);
-        }
+        assert!(H::SIZE == Chunked::<I, O, R>::SIZE);
         let mut in_dm: C0InDm<I, O, R, Chips, C0> = DmTensor::new();
         // SAFETY: `H == Ks`; padded `C0 # R` selects each K-group's first `C0` contiguous rows and broadcasts to both clusters.
         unsafe {
@@ -1745,8 +1743,8 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
             HbmTensor<bf16, Chips, m![I / ({ Symbol<H> }), R, I % ({ Symbol<H> })]>;
         type GroupedOrder<I, O, R, H, Chips> =
             <GroupedInput<I, R, H, Chips> as Source<I, O, R, Chips>>::Order;
+        assert!(<Bs<R> as M>::SIZE == 1, "KeptDm holds a single row block");
         const {
-            assert!(<Bs<R> as M>::SIZE == 1, "KeptDm holds a single row block");
             assert!(<Passes<I, O, R> as AxisName>::SIZE == 1);
             assert!(PacketK::<I, O, R>::SIZE == 8);
         }
@@ -1771,8 +1769,8 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         device: &mut Device,
         kept: KeptDm<bf16, I, O, R, Chips>,
     ) -> HbmTensor<bf16, Chips, m![R, O]> {
+        assert!(<Bs<R> as M>::SIZE == 1);
         const {
-            assert!(<Bs<R> as M>::SIZE == 1);
             assert!(<Passes<I, O, R> as AxisName>::SIZE == 1);
         }
         let mut output: HbmTensor<bf16, Chips, m![R, O]> = HbmTensor::new();
@@ -3265,60 +3263,56 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName> Slab<I, O,
         S: Source<I, O, R, Chips, Order = SourceOrder>,
         Store: FnMut(&mut Device, &Result<D, I, O, R, Chips, SinkOrder>, usize),
     {
-        if const { PacketK::<I, O, Tile>::SIZE == 8 && <Bs<R> as M>::SIZE == 1 } {
+        if const { PacketK::<I, O, Tile>::SIZE == 8 } {
             const {
                 assert!(
                     core::mem::size_of::<Bias::Pass>() == 0,
                     "FP8 grouped slab does not support bias"
                 );
             }
-            let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-            rows.to_dm(device, 0, &mut first);
-            let qscales = row_max_w8a8::<I, O, R, Chips, Tile, _>(device, &first);
-            let slab = self.slab(device, pass);
-            let operand = finish_w8a8::<I, O, R, Chips, Tile, _>(device, &first, &qscales);
-            let mut kept: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
-            contract_w8a8(device, &slab, (&operand.0, &operand.1), &mut kept);
-            store(device, &kept, 0);
-        } else if const { PacketK::<I, O, Tile>::SIZE == 8 && <Bs<R> as M>::SIZE.is_multiple_of(2) }
-        {
-            const {
-                assert!(
-                    core::mem::size_of::<Bias::Pass>() == 0,
-                    "FP8 grouped slab does not support bias"
-                );
+            if const { <Bs<R> as M>::SIZE == 1 } {
+                let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+                rows.to_dm(device, 0, &mut first);
+                let qscales = row_max_w8a8::<I, O, R, Chips, Tile, _>(device, &first);
+                let slab = self.slab(device, pass);
+                let operand = finish_w8a8::<I, O, R, Chips, Tile, _>(device, &first, &qscales);
+                let mut kept: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
+                contract_w8a8(device, &slab, &operand, &mut kept);
+                store(device, &kept, 0);
+            } else {
+                let blocks = <Bs<R> as M>::SIZE;
+                let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+                let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
+                let mut kept: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
+                let mut held: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
+                rows.to_dm(device, 0, &mut first);
+                let slab = self.slab(device, pass);
+                rows.to_dm(device, 1, &mut second);
+                #[unroll]
+                for pair in 0..blocks / 2 {
+                    let block = 2 * pair;
+                    let qs0 = row_max_w8a8::<I, O, R, Chips, Tile, _>(device, &first);
+                    let op0 = finish_w8a8::<I, O, R, Chips, Tile, _>(device, &first, &qs0);
+                    contract_w8a8(device, &slab, &op0, &mut kept);
+                    if block + 2 < blocks {
+                        rows.to_dm(device, block + 2, &mut first);
+                    }
+                    store(device, &kept, block);
+                    let qs1 = row_max_w8a8::<I, O, R, Chips, Tile, _>(device, &second);
+                    let op1 = finish_w8a8::<I, O, R, Chips, Tile, _>(device, &second, &qs1);
+                    contract_w8a8(device, &slab, &op1, &mut held);
+                    if block + 3 < blocks {
+                        rows.to_dm(device, block + 3, &mut second);
+                    }
+                    store(device, &held, block + 1);
+                }
+                if const { <Bs<R> as M>::SIZE % 2 == 1 } {
+                    let qs = row_max_w8a8::<I, O, R, Chips, Tile, _>(device, &first);
+                    let op = finish_w8a8::<I, O, R, Chips, Tile, _>(device, &first, &qs);
+                    contract_w8a8(device, &slab, &op, &mut kept);
+                    store(device, &kept, blocks - 1);
+                }
             }
-            let blocks = <Bs<R> as M>::SIZE;
-            let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-            let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
-            rows.to_dm(device, 0, &mut first);
-            let qscales_a = row_max_w8a8::<I, O, R, Chips, Tile, _>(device, &first);
-            let slab = self.slab(device, pass);
-            let mut op_a = finish_w8a8::<I, O, R, Chips, Tile, _>(device, &first, &qscales_a);
-            rows.to_dm(device, 1, &mut second);
-            let mut kept: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
-            let mut held: Result<D, I, O, R, Chips, SinkOrder> = DmTensor::new();
-            #[unroll]
-            for pair in 0..blocks / 2 - 1 {
-                let block = 2 * pair;
-                contract_w8a8(device, &slab, (&op_a.0, &op_a.1), &mut kept);
-                let qscales_b = row_max_w8a8::<I, O, R, Chips, Tile, _>(device, &second);
-                let op_b = finish_w8a8::<I, O, R, Chips, Tile, _>(device, &second, &qscales_b);
-                rows.to_dm(device, block + 2, &mut first);
-                store(device, &kept, block);
-                contract_w8a8(device, &slab, (&op_b.0, &op_b.1), &mut held);
-                rows.to_dm(device, block + 3, &mut second);
-                let qscales_n = row_max_w8a8::<I, O, R, Chips, Tile, _>(device, &first);
-                op_a = finish_w8a8::<I, O, R, Chips, Tile, _>(device, &first, &qscales_n);
-                store(device, &held, block + 1);
-            }
-            let last_even = blocks - 2;
-            contract_w8a8(device, &slab, (&op_a.0, &op_a.1), &mut kept);
-            let qscales_b = row_max_w8a8::<I, O, R, Chips, Tile, _>(device, &second);
-            let op_b = finish_w8a8::<I, O, R, Chips, Tile, _>(device, &second, &qscales_b);
-            store(device, &kept, last_even);
-            contract_w8a8(device, &slab, (&op_b.0, &op_b.1), &mut held);
-            store(device, &held, last_even + 1);
         } else {
             let mut first: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
             let mut second: InDm<I, O, R, Chips, SourceOrder> = DmTensor::new();
@@ -4286,8 +4280,8 @@ pub(crate) fn load_w8a8_c0<
     device: &mut Device,
     input: &HbmTensor<bf16, Chips, m![R, I]>,
 ) -> C0W8A8Operand<I, O, R, Chips, Tile, C0> {
+    assert!(<Bs<R> as M>::SIZE == 1);
     const {
-        assert!(<Bs<R> as M>::SIZE == 1);
         assert!(PacketK::<I, O, Tile>::SIZE == 8);
         assert!(C0 <= Half::<R>::SIZE && C0.is_multiple_of(8));
     }

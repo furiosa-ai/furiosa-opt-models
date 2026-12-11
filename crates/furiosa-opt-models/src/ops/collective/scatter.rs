@@ -2133,7 +2133,7 @@ impl<const N: usize> ReduceScatter<Parallel<N>> {
         type P<F> = Symbol<Passes<F>>;
         type AllPasses<F, const N: usize> = m![{ Symbol<ShardPasses<F, N>> }];
         if const { Passes::<F>::SIZE == 1 && F::SIZE <= FUSED_SHARD_MAX_ELEMS } {
-            // SAFETY: single-window reshape only renames the contiguous flat axis.
+            // SAFETY: `Passes * Win == F`; selecting pass 0 views the single contiguous window.
             let all: DmTensor<
                 D,
                 m![{ O<N> }],
@@ -2143,53 +2143,26 @@ impl<const N: usize> ReduceScatter<Parallel<N>> {
             > = unsafe {
                 gathered
                     .view()
-                    .reshape::<m![{ O<N> }], m![{ Symbol<Shard<N>> }, { Win<F> }]>()
+                    .reshape::<m![{ O<N> }], m![{ Symbol<Shard<N>> }, { P<F> }, { Win<F> }]>()
             }
+            .tile::<m![{ P<F> }], 1, m![
+                { Symbol<Shard<N>> },
+                { P<F> } = 1 # ({ P<F> }),
+                { Win<F> }
+            ]>(0)
             .to_dm(&mut device.tdma);
-            let output = D::sum_shards::<m![{ O<N> }], F, N>(device, all)
-                .to_hbm::<m![{ Win<F> }]>(&mut device.tdma);
-            // SAFETY: `Owners<N>` and `Shard<N>` both span the `N` chips in chip order.
-            return unsafe { output.reshape::<ChipMap<N>, m![F]>() };
-        }
-        if const { Passes::<F>::SIZE == 1 } {
-            // SAFETY: single-window reshape only renames the contiguous flat axis.
-            let gathered = unsafe {
-                gathered
-                    .view()
-                    .reshape::<m![{ O<N> }], m![{ Symbol<Shard<N>> }, { Win<F> }]>()
+            let mut output: HbmTensor<D, m![{ O<N> }], m![F]> = HbmTensor::new();
+            let target = unsafe {
+                output
+                    .view_mut()
+                    .reshape::<m![{ O<N> }], m![{ P<F> }, { Win<F> }]>()
             };
-            let load = |device: &mut Device, src: usize| -> Local<f32, m![{ O<N> }], F> {
-                let tile: Local<D, m![{ O<N> }], F> = gathered
-                    .tile::<ChipMap<N>, 1, m![
-                        { Symbol<Shard<N>> } = 1 # ({ Symbol<Shard<N>> }),
-                        { Win<F> }
-                    ]>(src)
-                    .to_dm(&mut device.tdma);
-                widen::<D, m![{ O<N> }], F>(device, tile)
-            };
-            let sum = if const { N == 4 } {
-                let low = {
-                    let s0 = load(device, 0);
-                    let s1 = load(device, 1);
-                    add_local::<m![{ O<N> }], F>(device, s0, s1)
-                };
-                let high = {
-                    let s2 = load(device, 2);
-                    let s3 = load(device, 3);
-                    add_local::<m![{ O<N> }], F>(device, s2, s3)
-                };
-                add_local::<m![{ O<N> }], F>(device, low, high)
-            } else {
-                let mut sum = load(device, 0);
-                #[unroll]
-                for src in 1..N {
-                    let next = load(device, src);
-                    sum = add_local::<m![{ O<N> }], F>(device, sum, next);
-                }
-                sum
-            };
-            let output = D::narrow::<m![{ O<N> }], F>(device, sum)
-                .to_hbm::<m![{ Win<F> }]>(&mut device.tdma);
+            D::sum_shards::<m![{ O<N> }], F, N>(device, all)
+                .view()
+                .to_hbm_view(
+                    &mut device.tdma,
+                    target.tile::<m![{ P<F> }], 1, m![{ P<F> } = 1 #{!} ({ P<F> }), { Win<F> }]>(0),
+                );
             // SAFETY: `Owners<N>` and `Shard<N>` both span the `N` chips in chip order.
             return unsafe { output.reshape::<ChipMap<N>, m![F]>() };
         }

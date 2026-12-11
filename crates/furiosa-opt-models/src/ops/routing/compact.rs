@@ -702,6 +702,7 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
     where
         First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
         LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+        PackSlotsDispatch<PACK_SLOTS>: PackSlotsRun,
     {
         if const { !PACK_SLOTS && Rows::SIZE > 1 } && live_rows == 1 {
             self.dispatch_prefix_single::<Rows, TopK>(device, routes)
@@ -735,11 +736,12 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
     where
         First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
         LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+        PackSlotsDispatch<PACK_SLOTS>: PackSlotsRun,
     {
         const {
             assert!(LocalExperts::SIZE > 0 && LocalExperts::SIZE <= 256);
             assert!(LocalExperts::SIZE.is_power_of_two());
-            assert!(Rows::SIZE > 0 && Rows::SIZE <= 256);
+            assert!(Rows::SIZE > 0 && (!PACK_SLOTS || Rows::SIZE <= 256));
             assert!(Rows::SIZE.is_power_of_two());
             assert!(TopK::SIZE > 0);
         }
@@ -953,42 +955,66 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
                     .vector_final()
                     .commit_trim::<m![1 # 2]>()
                     .commit();
-                let valid_vrf: VrfTensor<
-                    i32,
-                    Chips,
-                    Cluster,
-                    m![LocalExperts # ({ Sp<LocalExperts> })],
-                    m![Rows, 1 # 8],
-                > = device
-                    .sub
-                    .begin(valid_mask.view())
-                    .fetch::<m![Rows], m![1 # 2]>()
-                    .collect::<m![Rows], m![1 # 8]>()
-                    .to_vrf();
-                let masked_hit: RowTable<i32, LocalExperts, Rows, Chips> = device
-                    .main
-                    .begin(hit_raw.view())
-                    .fetch::<m![Rows], m![1 # 2]>()
-                    .collect::<m![Rows], m![1 # 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_logic(LogicBinaryOpI32::BitAnd, &valid_vrf)
-                    .vector_final()
-                    .commit_trim::<m![1 # 2]>()
-                    .commit();
-                let masked_wt: RowTable<f32, LocalExperts, Rows, Chips> = device
-                    .main
-                    .begin(wt_raw.view())
-                    .fetch::<m![Rows], m![1 # 2]>()
-                    .collect::<m![Rows], m![1 # 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_reinterpret::<i32>()
-                    .vector_logic(LogicBinaryOpI32::BitAnd, &valid_vrf)
-                    .vector_reinterpret::<f32>()
-                    .vector_final()
-                    .commit_trim::<m![1 # 2]>()
-                    .commit();
+                let mut masked_hit: RowTable<i32, LocalExperts, Rows, Chips> = DmTensor::new();
+                let mut masked_wt: RowTable<f32, LocalExperts, Rows, Chips> = DmTensor::new();
+                for chunk in 0..Rows::SIZE / MatchChunk::<Rows, TopK>::SIZE {
+                    let valid_vrf: VrfTensor<
+                        i32,
+                        Chips,
+                        Cluster,
+                        m![LocalExperts # ({ Sp<LocalExperts> })],
+                        m![Rows % ({ Mc<Rows, TopK> }), 1 # 8],
+                    > = device
+                        .sub
+                        .begin(valid_mask.view().tile::<
+                            m![Rows / ({ Mc<Rows, TopK> })],
+                            1,
+                            m![Rows / ({ Mc<Rows, TopK> }) = 1 # (Rows / ({ Mc<Rows, TopK> })), Rows % ({ Mc<Rows, TopK> }), 1 # 2],
+                        >(chunk))
+                        .fetch::<m![Rows % ({ Mc<Rows, TopK> })], m![1 # 2]>()
+                        .collect::<m![Rows % ({ Mc<Rows, TopK> })], m![1 # 8]>()
+                        .to_vrf();
+                    device
+                        .main
+                        .begin(hit_raw.view().tile::<
+                            m![Rows / ({ Mc<Rows, TopK> })],
+                            1,
+                            m![Rows / ({ Mc<Rows, TopK> }) = 1 # (Rows / ({ Mc<Rows, TopK> })), Rows % ({ Mc<Rows, TopK> }), 1 # 2],
+                        >(chunk))
+                        .fetch::<m![Rows % ({ Mc<Rows, TopK> })], m![1 # 2]>()
+                        .collect::<m![Rows % ({ Mc<Rows, TopK> })], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_logic(LogicBinaryOpI32::BitAnd, &valid_vrf)
+                        .vector_final()
+                        .commit_trim::<m![1 # 2]>()
+                        .commit_view(masked_hit.view_mut().tile::<
+                            m![Rows / ({ Mc<Rows, TopK> })],
+                            1,
+                            RMut<Rows, TopK>,
+                        >(chunk));
+                    device
+                        .main
+                        .begin(wt_raw.view().tile::<
+                            m![Rows / ({ Mc<Rows, TopK> })],
+                            1,
+                            m![Rows / ({ Mc<Rows, TopK> }) = 1 # (Rows / ({ Mc<Rows, TopK> })), Rows % ({ Mc<Rows, TopK> }), 1 # 2],
+                        >(chunk))
+                        .fetch::<m![Rows % ({ Mc<Rows, TopK> })], m![1 # 2]>()
+                        .collect::<m![Rows % ({ Mc<Rows, TopK> })], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_reinterpret::<i32>()
+                        .vector_logic(LogicBinaryOpI32::BitAnd, &valid_vrf)
+                        .vector_reinterpret::<f32>()
+                        .vector_final()
+                        .commit_trim::<m![1 # 2]>()
+                        .commit_view(masked_wt.view_mut().tile::<
+                            m![Rows / ({ Mc<Rows, TopK> })],
+                            1,
+                            RMut<Rows, TopK>,
+                        >(chunk));
+                }
                 (masked_hit, masked_wt)
             }
         } else {
@@ -1217,9 +1243,79 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
             };
         }
 
+        <PackSlotsDispatch<PACK_SLOTS> as PackSlotsRun>::run::<LocalExperts, Rows, Chips>(
+            device,
+            self.local_ids.borrow(),
+            &counts,
+            &local_vrf,
+            &hit,
+            &wt,
+            &mut offsets,
+            &mut gather_indices,
+            &mut combine_weights,
+        );
+
+        Compaction {
+            counts,
+            offsets,
+            gather_indices,
+            combine_weights,
+            active_count,
+            active_experts,
+            row_weights,
+            direct_indices,
+            direct_weights,
+        }
+    }
+}
+
+struct PackSlotsDispatch<const ENABLED: bool>;
+
+trait PackSlotsRun {
+    #[allow(clippy::too_many_arguments)]
+    fn run<LocalExperts: AxisName, Rows: AxisName, Chips: M>(
+        device: &mut Device,
+        local_ids: &HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>,
+        counts: &ExpertCounts<i32, LocalExperts, Chips>,
+        local_vrf: &ExpertOp<i32, LocalExperts, Chips>,
+        hit: &RowTable<i32, LocalExperts, Rows, Chips>,
+        wt: &RowTable<f32, LocalExperts, Rows, Chips>,
+        offsets: &mut ExpertCounts<i32, LocalExperts, Chips>,
+        gather_indices: &mut ExpertSlots<i32, LocalExperts, Rows, Chips>,
+        combine_weights: &mut ExpertSlots<f32, LocalExperts, Rows, Chips>,
+    );
+}
+
+impl PackSlotsRun for PackSlotsDispatch<false> {
+    fn run<LocalExperts: AxisName, Rows: AxisName, Chips: M>(
+        _: &mut Device,
+        _: &HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>,
+        _: &ExpertCounts<i32, LocalExperts, Chips>,
+        _: &ExpertOp<i32, LocalExperts, Chips>,
+        _: &RowTable<i32, LocalExperts, Rows, Chips>,
+        _: &RowTable<f32, LocalExperts, Rows, Chips>,
+        _: &mut ExpertCounts<i32, LocalExperts, Chips>,
+        _: &mut ExpertSlots<i32, LocalExperts, Rows, Chips>,
+        _: &mut ExpertSlots<f32, LocalExperts, Rows, Chips>,
+    ) {
+    }
+}
+
+impl PackSlotsRun for PackSlotsDispatch<true> {
+    fn run<LocalExperts: AxisName, Rows: AxisName, Chips: M>(
+        device: &mut Device,
+        local_ids: &HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>,
+        counts: &ExpertCounts<i32, LocalExperts, Chips>,
+        local_vrf: &ExpertOp<i32, LocalExperts, Chips>,
+        hit: &RowTable<i32, LocalExperts, Rows, Chips>,
+        wt: &RowTable<f32, LocalExperts, Rows, Chips>,
+        offsets: &mut ExpertCounts<i32, LocalExperts, Chips>,
+        gather_indices: &mut ExpertSlots<i32, LocalExperts, Rows, Chips>,
+        combine_weights: &mut ExpertSlots<f32, LocalExperts, Rows, Chips>,
+    ) {
         // Exclusive prefix sums across local experts in one slice-parallel reduction.
         let all_counts: RowTable<i32, LocalExperts, LocalExperts, Chips> =
-            load_vec_broadcast_dm(device, &counts);
+            load_vec_broadcast_dm(device, counts);
         let all_counts_vrf: VrfTensor<
             i32,
             Chips,
@@ -1233,7 +1329,7 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
             .collect::<m![LocalExperts], m![1 # 8]>()
             .to_vrf();
         let all_ids: RowTable<i32, LocalExperts, LocalExperts, Chips> =
-            load_vec_broadcast_dm(device, self.local_ids.borrow());
+            load_vec_broadcast_dm(device, local_ids);
         let id_diff: RowTable<i32, LocalExperts, LocalExperts, Chips> = device
             .main
             .begin(all_ids.view())
@@ -1241,7 +1337,7 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
             .collect::<m![LocalExperts], m![1 # 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxpSat, &local_vrf)
+            .vector_fxp(FxpBinaryOp::SubFxpSat, local_vrf)
             .vector_final()
             .commit_trim::<m![1 # 2]>()
             .commit();
@@ -1270,11 +1366,11 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
             .vector_final()
             .commit_trim::<m![1 # 2]>()
             .commit();
-        store_pairs_hbm(device, &offsets_pair, &mut offsets);
+        store_pairs_hbm(device, &offsets_pair, offsets);
 
         // Dense slot compaction per expert via O(log^2 Rows) slice-parallel bitonic sort.
         let row_ids =
-            build_iota::<Rows, m![LocalExperts # ({ Sp<LocalExperts> })], Chips>(device, &hit);
+            build_iota::<Rows, m![LocalExperts # ({ Sp<LocalExperts> })], Chips>(device, hit);
         let row_ids_vrf: VrfTensor<
             i32,
             Chips,
@@ -1335,20 +1431,8 @@ impl<LocalExperts: AxisName, Chips: M, const PACK_SLOTS: bool, First, LocalIds>
             .vector_final()
             .commit_trim::<m![1 # 2]>()
             .commit();
-        store_slots_hbm(device, &keys_dm, &mut gather_indices);
-        store_slots_hbm(device, &sorted_wt, &mut combine_weights);
-
-        Compaction {
-            counts,
-            offsets,
-            gather_indices,
-            combine_weights,
-            active_count,
-            active_experts,
-            row_weights,
-            direct_indices,
-            direct_weights,
-        }
+        store_slots_hbm(device, &keys_dm, gather_indices);
+        store_slots_hbm(device, &sorted_wt, combine_weights);
     }
 }
 
@@ -1642,6 +1726,8 @@ fn build_iota<N: AxisName, Sl: M, Chips: M>(
     add_bit::<N, Sl, Chips, 32>(device, &mut ids);
     add_bit::<N, Sl, Chips, 64>(device, &mut ids);
     add_bit::<N, Sl, Chips, 128>(device, &mut ids);
+    add_bit::<N, Sl, Chips, 256>(device, &mut ids);
+    add_bit::<N, Sl, Chips, 512>(device, &mut ids);
     ids
 }
 
@@ -1973,6 +2059,128 @@ fn bitonic_sort<N: AxisName, Sl: M, Chips: M>(
     bitonic_block::<N, Sl, Chips, 256>(device, keys, vals);
 }
 
+<<<<<<< HEAD
+||||||| parent of 84232aaf0d (ops: add GatedResidual leaves, multi-block W8A8, wide-tile routing, and ChunkWy tail zeroing)
+/// Runtime live-row compaction switching automatically between direct and wave-compacted paths.
+impl<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    const PACK_SLOTS: bool,
+    First,
+    LocalIds,
+> Op<(&Routes<Rows, TopK, Chips>, &Value<Chips>)>
+    for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+{
+    type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (routes, count): (&Routes<Rows, TopK, Chips>, &Value<Chips>),
+    ) -> Self::Output {
+        let live_rows = count.extent::<m![Rows]>();
+        self.dispatch(device, routes, live_rows, Some(count))
+    }
+}
+
+/// Full-envelope compaction over all `Rows::SIZE` rows.
+impl<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    const PACK_SLOTS: bool,
+    First,
+    LocalIds,
+> Op<&Routes<Rows, TopK, Chips>> for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+{
+    type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
+
+    fn forward(&self, device: &mut Device, routes: &Routes<Rows, TopK, Chips>) -> Self::Output {
+        self.dispatch(device, routes, Rows::SIZE, None)
+    }
+}
+
+/// Pure-Rust routing compaction plan matching [`RouteDispatch`] semantics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutePlan {
+    pub mode: DispatchMode,
+    pub counts: Vec<usize>,
+    pub offsets: Vec<usize>,
+    pub gather_indices: Vec<usize>,
+    pub combine_weights: Vec<f32>,
+}
+
+=======
+/// Runtime live-row compaction switching automatically between direct and wave-compacted paths.
+impl<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    const PACK_SLOTS: bool,
+    First,
+    LocalIds,
+> Op<(&Routes<Rows, TopK, Chips>, &Value<Chips>)>
+    for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+    PackSlotsDispatch<PACK_SLOTS>: PackSlotsRun,
+{
+    type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (routes, count): (&Routes<Rows, TopK, Chips>, &Value<Chips>),
+    ) -> Self::Output {
+        let live_rows = count.extent::<m![Rows]>();
+        self.dispatch(device, routes, live_rows, Some(count))
+    }
+}
+
+/// Full-envelope compaction over all `Rows::SIZE` rows.
+impl<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    const PACK_SLOTS: bool,
+    First,
+    LocalIds,
+> Op<&Routes<Rows, TopK, Chips>> for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+    PackSlotsDispatch<PACK_SLOTS>: PackSlotsRun,
+{
+    type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
+
+    fn forward(&self, device: &mut Device, routes: &Routes<Rows, TopK, Chips>) -> Self::Output {
+        self.dispatch(device, routes, Rows::SIZE, None)
+    }
+}
+
+/// Pure-Rust routing compaction plan matching [`RouteDispatch`] semantics.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RoutePlan {
+    pub mode: DispatchMode,
+    pub counts: Vec<usize>,
+    pub offsets: Vec<usize>,
+    pub gather_indices: Vec<usize>,
+    pub combine_weights: Vec<f32>,
+}
+
+>>>>>>> 84232aaf0d (ops: add GatedResidual leaves, multi-block W8A8, wide-tile routing, and ChunkWy tail zeroing)
 /// Selects direct vs wave-compacted dispatch for `live_rows`.
 pub const fn dispatch_mode(live_rows: u16) -> DispatchMode {
     if is_direct_small(live_rows) {

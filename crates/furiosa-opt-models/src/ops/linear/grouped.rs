@@ -236,8 +236,8 @@ where
         input: &HbmTensor<bf16, Chips, m![R, In]>,
     ) -> super::rows::grouped::W8A8Operand<In, Out, R, Chips, Tile> {
         use super::rows::{RowBlocks, Source};
+        assert!(<RowBlocks<R> as AxisName>::SIZE == 1);
         const {
-            assert!(<RowBlocks<R> as AxisName>::SIZE == 1);
             assert!(crate::tensor::form::grouped::PacketK::<In, Out, Tile>::SIZE == 8);
         }
         let mut dm = DmTensor::new();
