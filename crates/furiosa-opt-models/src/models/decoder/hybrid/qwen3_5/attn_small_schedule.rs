@@ -10,7 +10,7 @@ impl Mapping for HbmSmall {
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![32, 5120];
+    type InSlice = m![8, 5120];
 }
 
 pub fn attn_small_step(

@@ -28,7 +28,7 @@ pub fn step_64l(
         assert!(is_legal_convert::<HbmIo, HbmIo>(Transfer::Noop));
     }
     let mut out = furiosa_opt_std::prelude::HbmTensor::new();
-    if live_rows.extent::<m![256]>() <= 32 {
+    if live_rows.extent::<m![256]>() <= 8 {
         let mut s = model.entry_norm.0.forward(
             device,
             Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
