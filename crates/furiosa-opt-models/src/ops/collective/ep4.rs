@@ -1651,57 +1651,58 @@ impl<MaxLocal: AxisName, Hidden: AxisName> FastAllReduceFp8<MaxLocal, Hidden> {
         gathered_4: &mut HbmTensor<i8, ChipMap<4>, m![{ Symbol<Pieces<MaxLocal, 4>> }, Hidden / 2]>,
         out_fp8: &mut HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>,
     ) {
+        type SlAr<H> = m![Comb256 % 128, H / (H / 2)];
         const {
             assert!(MaxLocal::SIZE == 1024);
             assert!(Hidden::SIZE == 1024);
         }
         let n_local = live_local.extent::<m![MaxLocal]>();
-        let comb_blocks = (n_local + CombBlk::SIZE - 1) / CombBlk::SIZE;
+        let comb_blocks = (n_local + Comb256::SIZE - 1) / Comb256::SIZE;
         if comb_blocks == 0 {
             return;
         }
         let src_blk = unsafe {
             local_fp8
                 .view()
-                .reshape::<ChipMap<4>, m![MaxLocal / 128, CombBlk, Hidden]>()
+                .reshape::<ChipMap<4>, m![MaxLocal / 256, Comb256, Hidden]>()
         };
-        let mut x_a: DmTensor<f8e4m3, ChipMap<4>, Cl, Sl<Hidden>, m![Hidden % (Hidden / 4)]> =
+        let mut x_a: DmTensor<f8e4m3, ChipMap<4>, Cl256, SlAr<Hidden>, m![Hidden % (Hidden / 2)]> =
             DmTensor::new();
-        let mut x_b: DmTensor<f8e4m3, ChipMap<4>, Cl, Sl<Hidden>, m![Hidden % (Hidden / 4)]> =
+        let mut x_b: DmTensor<f8e4m3, ChipMap<4>, Cl256, SlAr<Hidden>, m![Hidden % (Hidden / 2)]> =
             DmTensor::new();
         let load_p = |dev: &mut Device,
                       blk_idx: usize,
                       dst: &mut DmTensor<
             f8e4m3,
             ChipMap<4>,
-            Cl,
-            Sl<Hidden>,
-            m![Hidden % (Hidden / 4)],
+            Cl256,
+            SlAr<Hidden>,
+            m![Hidden % (Hidden / 2)],
         >| {
             src_blk
                 .clone()
-                .tile::<m![MaxLocal / 128], 1, m![MaxLocal / 128 = 1 # (MaxLocal / 128), CombBlk, Hidden]>(blk_idx)
+                .tile::<m![MaxLocal / 256], 1, m![MaxLocal / 256 = 1 # (MaxLocal / 256), Comb256, Hidden]>(blk_idx)
                 .to_dm_view(&mut dev.tdma, dst.view_mut());
         };
         let run_p =
             |dev: &mut Device,
              blk_idx: usize,
-             src: &DmTensor<f8e4m3, ChipMap<4>, Cl, Sl<Hidden>, m![Hidden % (Hidden / 4)]>,
+             src: &DmTensor<f8e4m3, ChipMap<4>, Cl256, SlAr<Hidden>, m![Hidden % (Hidden / 2)]>,
              local_4: &mut HbmTensor<i8, ChipMap<4>, m![MaxLocal, Hidden / 2]>| {
-                let x_i8 = unsafe { src.view().reinterpret::<i8, m![2, HalfO % 128]>() };
-                let lo_vrf: VrfTensor<i32, ChipMap<4>, Cl, Sl<Hidden>, m![HalfO % 128]> = dev
+                let x_i8 = unsafe { src.view().reinterpret::<i8, m![2, HalfO % 256]>() };
+                let lo_vrf: VrfTensor<i32, ChipMap<4>, Cl256, SlAr<Hidden>, m![HalfO % 256]> = dev
                     .sub
-                    .begin(x_i8.clone().tile::<m![2], 1, m![2 = 1 # 2, HalfO % 128]>(0))
-                    .fetch::<m![HalfO % 128 / 32], m![HalfO % 32]>()
+                    .begin(x_i8.clone().tile::<m![2], 1, m![2 = 1 # 2, HalfO % 256]>(0))
+                    .fetch::<m![HalfO % 256 / 32], m![HalfO % 32]>()
                     .fetch_cast::<i32>()
-                    .collect::<m![HalfO % 128 / 8], m![HalfO % 8]>()
+                    .collect::<m![HalfO % 256 / 8], m![HalfO % 8]>()
                     .to_vrf();
-                let packed_dm: DmTensor<i8, ChipMap<4>, Cl, Sl<Hidden>, m![HalfO % 128]> = dev
+                let packed_dm: DmTensor<i8, ChipMap<4>, Cl256, SlAr<Hidden>, m![HalfO % 256]> = dev
                     .main
-                    .begin(x_i8.tile::<m![2], 1, m![2 = 1 # 2, HalfO % 128]>(1))
-                    .fetch::<m![HalfO % 128 / 32], m![HalfO % 32]>()
+                    .begin(x_i8.tile::<m![2], 1, m![2 = 1 # 2, HalfO % 256]>(1))
+                    .fetch::<m![HalfO % 256 / 32], m![HalfO % 32]>()
                     .fetch_cast::<i32>()
-                    .collect::<m![HalfO % 128 / 8], m![HalfO % 8]>()
+                    .collect::<m![HalfO % 256 / 8], m![HalfO % 8]>()
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
                     .vector_logic(LogicBinaryOpI32::BitAnd, 0x0fi32)
@@ -1714,17 +1715,21 @@ impl<MaxLocal: AxisName, Hidden: AxisName> FastAllReduceFp8<MaxLocal, Hidden> {
                 let packed_view = unsafe {
                     packed_dm
                         .view()
-                        .reshape::<ChipMap<4>, Cl, Sl<Hidden>, m![Hidden % (Hidden / 4) / 2]>()
+                        .reshape::<ChipMap<4>, Cl256, SlAr<Hidden>, m![Hidden % (Hidden / 2) / 2]>()
                 };
                 packed_view.to_hbm_view(
-                &mut dev.tdma,
-                unsafe {
-                    local_4
-                        .view_mut()
-                        .reshape::<ChipMap<4>, m![MaxLocal / 128, CombBlk, Hidden / 2]>()
-                }
-                .tile::<m![MaxLocal / 128], 1, m![MaxLocal / 128 = 1 #{!} (MaxLocal / 128), CombBlk, Hidden / 2]>(blk_idx),
-            );
+                    &mut dev.tdma,
+                    unsafe {
+                        local_4
+                            .view_mut()
+                            .reshape::<ChipMap<4>, m![MaxLocal / 256, Comb256, Hidden / 2]>()
+                    }
+                    .tile::<
+                        m![MaxLocal / 256],
+                        1,
+                        m![MaxLocal / 256 = 1 #{!} (MaxLocal / 256), Comb256, Hidden / 2],
+                    >(blk_idx),
+                );
             };
         load_p(device, 0, &mut x_a);
         let pairs = comb_blocks / 2;
@@ -1760,34 +1765,38 @@ impl<MaxLocal: AxisName, Hidden: AxisName> FastAllReduceFp8<MaxLocal, Hidden> {
         let g_view = unsafe {
             gathered_4
                 .view()
-                .reshape::<ChipMap<4>, m![Peers4, MaxLocal / 128, CombBlk, Hidden / 2]>()
+                .reshape::<ChipMap<4>, m![Peers4, MaxLocal / 256, Comb256, Hidden / 2]>()
         };
         let mut p_a: DmTensor<
             i8,
             ChipMap<4>,
-            Cl,
-            Sl<Hidden>,
-            m![Peers4, Hidden % (Hidden / 4) / 2],
+            Cl256,
+            SlAr<Hidden>,
+            m![Peers4, Hidden % (Hidden / 2) / 2],
         > = DmTensor::new();
         let mut p_b: DmTensor<
             i8,
             ChipMap<4>,
-            Cl,
-            Sl<Hidden>,
-            m![Peers4, Hidden % (Hidden / 4) / 2],
+            Cl256,
+            SlAr<Hidden>,
+            m![Peers4, Hidden % (Hidden / 2) / 2],
         > = DmTensor::new();
         let load_g = |dev: &mut Device,
                       blk_idx: usize,
                       dst: &mut DmTensor<
             i8,
             ChipMap<4>,
-            Cl,
-            Sl<Hidden>,
-            m![Peers4, Hidden % (Hidden / 4) / 2],
+            Cl256,
+            SlAr<Hidden>,
+            m![Peers4, Hidden % (Hidden / 2) / 2],
         >| {
             g_view
                 .clone()
-                .tile::<m![MaxLocal / 128], 1, m![Peers4, MaxLocal / 128 = 1 # (MaxLocal / 128), CombBlk, Hidden / 2]>(blk_idx)
+                .tile::<
+                    m![MaxLocal / 256],
+                    1,
+                    m![Peers4, MaxLocal / 256 = 1 # (MaxLocal / 256), Comb256, Hidden / 2],
+                >(blk_idx)
                 .to_dm_view(&mut dev.tdma, dst.view_mut());
         };
         let run_g =
@@ -1796,57 +1805,74 @@ impl<MaxLocal: AxisName, Hidden: AxisName> FastAllReduceFp8<MaxLocal, Hidden> {
              src: &DmTensor<
                 i8,
                 ChipMap<4>,
-                Cl,
-                Sl<Hidden>,
-                m![Peers4, Hidden % (Hidden / 4) / 2],
+                Cl256,
+                SlAr<Hidden>,
+                m![Peers4, Hidden % (Hidden / 2) / 2],
             >,
              out_fp8: &mut HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>| {
                 let f4_v = unsafe {
                     src.view()
-                        .reinterpret::<f4e2m1, m![Peers4, Hidden % (Hidden / 4)]>()
+                        .reinterpret::<f4e2m1, m![Peers4, Hidden % (Hidden / 2)]>()
                 };
                 let peers_dm: DmTensor<
                     f8e4m3,
                     ChipMap<4>,
-                    Cl,
-                    Sl<Hidden>,
-                    m![Peers4, Hidden % (Hidden / 4)],
+                    Cl256,
+                    SlAr<Hidden>,
+                    m![Peers4, Hidden % (Hidden / 2)],
                 > = dev
                     .main
                     .begin(f4_v)
-                    .fetch::<m![Peers4, Hidden % (Hidden / 4) / 32], m![Hidden % 32]>()
+                    .fetch::<m![Peers4, Hidden % (Hidden / 2) / 32], m![Hidden % 32]>()
                     .fetch_table_lookup::<f8e4m3>()
-                    .collect::<m![Peers4, Hidden % (Hidden / 4) / 32], m![Hidden % 32]>()
+                    .collect::<m![Peers4, Hidden % (Hidden / 2) / 32], m![Hidden % 32]>()
                     .commit_trim::<m![Hidden % 32]>()
                     .commit();
-                let sum_dm: DmTensor<f8e4m3, ChipMap<4>, Cl, Sl<Hidden>, m![Hidden % (Hidden / 4)]> =
-                dev.main
+                let sum_dm: DmTensor<
+                    f8e4m3,
+                    ChipMap<4>,
+                    Cl256,
+                    SlAr<Hidden>,
+                    m![Hidden % (Hidden / 2)],
+                > = dev
+                    .main
                     .begin(peers_dm.view())
-                    .fetch::<m![Hidden % (Hidden / 4) / 32, Peers4], m![Hidden % 32]>()
+                    .fetch::<m![Hidden % (Hidden / 2) / 32, Peers4], m![Hidden % 32]>()
                     .fetch_cast::<f32>()
-                    .collect::<m![Hidden % (Hidden / 4) / 32, Peers4, Hidden % 32 / 8], m![Hidden % 8]>()
+                    .collect::<
+                        m![Hidden % (Hidden / 2) / 32, Peers4, Hidden % 32 / 8],
+                        m![Hidden % 8],
+                    >()
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
                     .vector_narrow_split::<
-                        m![Hidden % (Hidden / 4) / 32, Peers4, Hidden % 32 / 4],
+                        m![Hidden % (Hidden / 2) / 32, Peers4, Hidden % 32 / 4],
                         m![Hidden % 4],
                     >()
                     .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), fp8_scale)
                     .vector_intra_slice_reduce::<
                         Peers4,
-                        m![Hidden % (Hidden / 4) / 32, Hidden % 32 / 4],
+                        m![Hidden % (Hidden / 2) / 32, Hidden % 32 / 4],
                         m![Hidden % 4],
                     >(IntraSliceReduceOpF32::Add)
-                    .vector_widen_concat::<m![Hidden % (Hidden / 4) / 8], m![Hidden % 8]>()
+                    .vector_widen_concat::<m![Hidden % (Hidden / 2) / 8], m![Hidden % 8]>()
                     .vector_final()
                     .cast::<f8e4m3, m![Hidden % 8 # 32]>()
                     .commit_trim::<m![Hidden % 8]>()
                     .commit();
                 sum_dm.view().to_hbm_view(
-                &mut dev.tdma,
-                unsafe { out_fp8.view_mut().reshape::<ChipMap<4>, m![MaxLocal / 128, CombBlk, Hidden]>() }
-                    .tile::<m![MaxLocal / 128], 1, m![MaxLocal / 128 = 1 #{!} (MaxLocal / 128), CombBlk, Hidden]>(blk_idx),
-            );
+                    &mut dev.tdma,
+                    unsafe {
+                        out_fp8
+                            .view_mut()
+                            .reshape::<ChipMap<4>, m![MaxLocal / 256, Comb256, Hidden]>()
+                    }
+                    .tile::<
+                        m![MaxLocal / 256],
+                        1,
+                        m![MaxLocal / 256 = 1 #{!} (MaxLocal / 256), Comb256, Hidden],
+                    >(blk_idx),
+                );
             };
         load_g(device, 0, &mut p_a);
         for pair in 0..pairs {

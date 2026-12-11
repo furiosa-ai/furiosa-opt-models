@@ -2463,6 +2463,345 @@ where
         }
     }
 
+    pub fn forward_write_and_read_fp8<Rows: AxisName>(
+        &self,
+        device: &mut Device,
+        streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        branch: &RowsHbm<Chips, Rows, Hidden>,
+        read_norm: &HbmTensor<bf16, Chips, m![Streams, Hidden]>,
+        count: &Value<Chips>,
+        inv_scale: f32,
+        out_streams: &mut StreamsHbm<Chips, Rows, Streams, Hidden>,
+        out_fp8: &mut HbmTensor<f8e4m3, Chips, m![Rows, Hidden]>,
+    ) {
+        type B<R> = BlockRows<R>;
+        type FastCl<R> = Cl<B<R>>;
+        type FastSl<R, H> = m![{ Br<R> } % 64 / 4, H / (H / 16)];
+        type FastRedSl<R, S> = m![{ Br<R> } % 64 / 4, { Br<R> } % 4, S];
+        const {
+            assert!(B::<Rows>::SIZE == 128);
+            assert!(Hidden::SIZE >= 512 && Hidden::SIZE.is_multiple_of(512));
+            assert!(Streams::SIZE == 4);
+        }
+        let live = count.extent::<m![Rows]>();
+        let active_blocks = (live + B::<Rows>::SIZE - 1) / B::<Rows>::SIZE;
+        if active_blocks == 0 {
+            return;
+        }
+        let eps = const { decode_eps::<EPS>() };
+        let inv_h = const { 1.0f32 / Hidden::SIZE as f32 };
+        let inv_s = const { 1.0f32 / Streams::SIZE as f32 };
+
+        let gain_dm: DmTensor<
+            bf16,
+            Chips,
+            FastCl<Rows>,
+            FastSl<Rows, Hidden>,
+            m![Streams, Hidden % (Hidden / 16)],
+        > = read_norm.view().to_dm(&mut device.tdma);
+        let gain_vrf: VrfTensor<
+            f32,
+            Chips,
+            FastCl<Rows>,
+            FastSl<Rows, Hidden>,
+            m![Streams, Hidden % (Hidden / 16)],
+        > = device
+            .sub
+            .begin(gain_dm.view())
+            .fetch::<m![Streams, Hidden % (Hidden / 16) / 16], m![Hidden % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Streams, Hidden % (Hidden / 16) / 8], m![Hidden % 8]>()
+            .to_vrf();
+        drop(gain_dm);
+
+        let streams_blk = unsafe {
+            streams
+                .view()
+                .reshape::<Chips, m![Rows / ({ Br<Rows> }), { Br<Rows> }, Streams, Hidden]>()
+        };
+        let branch_blk = unsafe {
+            branch
+                .view()
+                .reshape::<Chips, m![Rows / ({ Br<Rows> }), { Br<Rows> }, Hidden]>()
+        };
+        let mut x_a: DmTensor<
+            bf16,
+            Chips,
+            FastCl<Rows>,
+            FastSl<Rows, Hidden>,
+            m![{ Br<Rows> } % 4, Streams, Hidden % (Hidden / 16)],
+        > = DmTensor::new();
+        let mut x_b: DmTensor<
+            bf16,
+            Chips,
+            FastCl<Rows>,
+            FastSl<Rows, Hidden>,
+            m![{ Br<Rows> } % 4, Streams, Hidden % (Hidden / 16)],
+        > = DmTensor::new();
+        let mut b_a: DmTensor<
+            bf16,
+            Chips,
+            FastCl<Rows>,
+            FastSl<Rows, Hidden>,
+            m![{ Br<Rows> } % 4, Hidden % (Hidden / 16)],
+        > = DmTensor::new();
+        let mut b_b: DmTensor<
+            bf16,
+            Chips,
+            FastCl<Rows>,
+            FastSl<Rows, Hidden>,
+            m![{ Br<Rows> } % 4, Hidden % (Hidden / 16)],
+        > = DmTensor::new();
+        let load_xb = |dev: &mut Device,
+                       blk_idx: usize,
+                       xd: &mut DmTensor<
+            bf16,
+            Chips,
+            FastCl<Rows>,
+            FastSl<Rows, Hidden>,
+            m![{ Br<Rows> } % 4, Streams, Hidden % (Hidden / 16)],
+        >,
+                       bd: &mut DmTensor<
+            bf16,
+            Chips,
+            FastCl<Rows>,
+            FastSl<Rows, Hidden>,
+            m![{ Br<Rows> } % 4, Hidden % (Hidden / 16)],
+        >| {
+            streams_blk
+                .clone()
+                .tile::<m![Rows / ({ Br<Rows> })], 1, m![
+                    Rows / ({ Br<Rows> }) = 1 # (Rows / ({ Br<Rows> })),
+                    { Br<Rows> },
+                    Streams,
+                    Hidden
+                ]>(blk_idx)
+                .to_dm_view(&mut dev.tdma, xd.view_mut());
+            branch_blk
+                .clone()
+                .tile::<m![Rows / ({ Br<Rows> })], 1, m![
+                    Rows / ({ Br<Rows> }) = 1 # (Rows / ({ Br<Rows> })),
+                    { Br<Rows> },
+                    Hidden
+                ]>(blk_idx)
+                .to_dm_view(&mut dev.tdma, bd.view_mut());
+        };
+        let run_xb =
+            |dev: &mut Device,
+             blk_idx: usize,
+             xs: &DmTensor<
+                bf16,
+                Chips,
+                FastCl<Rows>,
+                FastSl<Rows, Hidden>,
+                m![{ Br<Rows> } % 4, Streams, Hidden % (Hidden / 16)],
+            >,
+             bs: &DmTensor<
+                bf16,
+                Chips,
+                FastCl<Rows>,
+                FastSl<Rows, Hidden>,
+                m![{ Br<Rows> } % 4, Hidden % (Hidden / 16)],
+            >,
+             out_streams: &mut StreamsHbm<Chips, Rows, Streams, Hidden>,
+             out_fp8: &mut HbmTensor<f8e4m3, Chips, m![Rows, Hidden]>| {
+                let b_vrf: VrfTensor<
+                    f32,
+                    Chips,
+                    FastCl<Rows>,
+                    FastSl<Rows, Hidden>,
+                    m![{ Br<Rows> } % 4, Hidden % (Hidden / 16)],
+                > = dev
+                    .sub
+                    .begin(bs.view())
+                    .fetch::<m![{ Br<Rows> } % 4, Hidden % (Hidden / 16) / 16], m![Hidden % 16]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![{ Br<Rows> } % 4, Hidden % (Hidden / 16) / 8], m![Hidden % 8]>()
+                    .to_vrf();
+                let next_dm: DmTensor<
+                bf16,
+                Chips,
+                FastCl<Rows>,
+                FastSl<Rows, Hidden>,
+                m![{ Br<Rows> } % 4, Streams, Hidden % (Hidden / 16)],
+            > = dev
+                .main
+                .begin(xs.view())
+                .fetch::<m![{ Br<Rows> } % 4, Streams, Hidden % (Hidden / 16) / 16], m![Hidden % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Br<Rows> } % 4, Streams, Hidden % (Hidden / 16) / 8], m![Hidden % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Add, &b_vrf)
+                .vector_final()
+                .cast::<bf16, m![Hidden % 8 # 16]>()
+                .commit_trim::<m![Hidden % 8]>()
+                .commit();
+                drop(b_vrf);
+
+                next_dm.view().to_hbm_view(
+                    &mut dev.tdma,
+                    unsafe {
+                        out_streams
+                        .view_mut()
+                        .reshape::<Chips, m![Rows / ({ Br<Rows> }), { Br<Rows> }, Streams, Hidden]>(
+                        )
+                    }
+                    .tile::<m![Rows / ({ Br<Rows> })], 1, m![
+                        Rows / ({ Br<Rows> }) = 1 #{!} (Rows / ({ Br<Rows> })),
+                        { Br<Rows> },
+                        Streams,
+                        Hidden
+                    ]>(blk_idx),
+                );
+
+                let part_sq: DmTensor<
+                f32,
+                Chips,
+                FastCl<Rows>,
+                FastSl<Rows, Hidden>,
+                m![{ Br<Rows> } % 4, Streams, 1 # 8],
+            > = dev
+                .main
+                .begin(next_dm.view())
+                .fetch::<m![{ Br<Rows> } % 4, Streams, Hidden % (Hidden / 16) / 16], m![Hidden % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ Br<Rows> } % 4, Streams, Hidden % (Hidden / 16) / 8], m![Hidden % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![{ Br<Rows> } % 4, Streams, Hidden % (Hidden / 16) / 4],
+                    m![Hidden % 4],
+                >()
+                .vector_fp_binary_with_mode(
+                    FpBinaryOp::MulF(FpMulAlu::Mul0),
+                    BinaryArgMode::Mode00,
+                    0.0f32,
+                )
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), inv_h)
+                .vector_intra_slice_reduce::<Hidden, m![{ Br<Rows> } % 4, Streams], m![1 # 4]>(
+                    IntraSliceReduceOpF32::Add,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+                let inv_rms_red: DmTensor<
+                    f32,
+                    Chips,
+                    FastCl<Rows>,
+                    FastRedSl<Rows, Streams>,
+                    m![1 # 8],
+                > = dev
+                    .main
+                    .begin(part_sq.view())
+                    .fetch::<m![{ Br<Rows> } % 4, Streams], m![1 # 8]>()
+                    .collect::<m![{ Br<Rows> } % 4, Streams], m![1 # 8]>()
+                    .vector_init()
+                    .vector_inter_slice_reduce::<FastRedSl<Rows, Streams>, m![1]>(
+                        InterSliceReduceOpF32::Add,
+                    )
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_binary(FpBinaryOp::AddF, eps)
+                    .vector_fp_unary(FpUnaryOp::Sqrt)
+                    .vector_fp_div_with_mode(BinaryArgMode::Mode10, inv_s * inv_scale)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+                let inv_rms_vrf: VrfTensor<
+                    f32,
+                    Chips,
+                    FastCl<Rows>,
+                    FastSl<Rows, Hidden>,
+                    m![{ Br<Rows> } % 4, Streams, 1 # 8],
+                > = dev
+                    .sub
+                    .begin(inv_rms_red.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .switch::<FastSl<Rows, Hidden>, m![{ Br<Rows> } % 4, Streams]>(
+                        SwitchConfig::Broadcast1 {
+                            slice1: 16,
+                            slice0: 1,
+                        },
+                    )
+                    .collect::<m![{ Br<Rows> } % 4, Streams], m![1 # 8]>()
+                    .to_vrf();
+                let out_dm: DmTensor<
+                f8e4m3,
+                Chips,
+                FastCl<Rows>,
+                FastSl<Rows, Hidden>,
+                m![{ Br<Rows> } % 4, Hidden % (Hidden / 16)],
+            > = dev
+                .main
+                .begin(next_dm.view())
+                .fetch::<
+                    m![{ Br<Rows> } % 4, Hidden % (Hidden / 16) / 16, Streams],
+                    m![Hidden % 16],
+                >()
+                .fetch_cast::<f32>()
+                .collect::<
+                    m![{ Br<Rows> } % 4, Hidden % (Hidden / 16) / 16, Streams, Hidden % 16 / 8],
+                    m![Hidden % 8],
+                >()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![{ Br<Rows> } % 4, Hidden % (Hidden / 16) / 16, Streams, Hidden % 16 / 4],
+                    m![Hidden % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &gain_vrf)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &inv_rms_vrf)
+                .vector_intra_slice_reduce::<
+                    Streams,
+                    m![{ Br<Rows> } % 4, Hidden % (Hidden / 16) / 16, Hidden % 16 / 4],
+                    m![Hidden % 4],
+                >(IntraSliceReduceOpF32::Add)
+                .vector_widen_concat::<
+                    m![{ Br<Rows> } % 4, Hidden % (Hidden / 16) / 8],
+                    m![Hidden % 8],
+                >()
+                .vector_final()
+                .cast::<f8e4m3, m![Hidden % 8 # 32]>()
+                .commit_trim::<m![Hidden % 8]>()
+                .commit();
+                drop(inv_rms_vrf);
+                drop(next_dm);
+
+                out_dm.view().to_hbm_view(
+                    &mut dev.tdma,
+                    unsafe {
+                        out_fp8
+                            .view_mut()
+                            .reshape::<Chips, m![Rows / ({ Br<Rows> }), { Br<Rows> }, Hidden]>()
+                    }
+                    .tile::<m![Rows / ({ Br<Rows> })], 1, m![
+                        Rows / ({ Br<Rows> }) = 1 #{!} (Rows / ({ Br<Rows> })),
+                        { Br<Rows> },
+                        Hidden
+                    ]>(blk_idx),
+                );
+            };
+
+        load_xb(device, 0, &mut x_a, &mut b_a);
+        let pairs = active_blocks / 2;
+        for pair in 0..pairs {
+            let b0 = pair * 2;
+            let b1 = b0 + 1;
+            load_xb(device, b1, &mut x_b, &mut b_b);
+            run_xb(device, b0, &x_a, &b_a, out_streams, out_fp8);
+            if b1 + 1 < active_blocks {
+                load_xb(device, b1 + 1, &mut x_a, &mut b_a);
+            }
+            run_xb(device, b1, &x_b, &b_b, out_streams, out_fp8);
+        }
+        if active_blocks % 2 == 1 {
+            run_xb(device, active_blocks - 1, &x_a, &b_a, out_streams, out_fp8);
+        }
+    }
+
     pub fn forward_into<Rows: AxisName>(
         &self,
         device: &mut Device,
