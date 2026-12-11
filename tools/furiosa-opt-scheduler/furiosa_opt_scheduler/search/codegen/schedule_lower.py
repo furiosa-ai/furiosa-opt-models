@@ -59,6 +59,7 @@ class SpecLowerer:
         pdma = op.role == ir.OpRole.PCIE or ctx == "Pdma"
         stmts: list[si.ScheduleStmt] = []
         args: list[str] = []
+        arg_refs: list[bool] = []
         for port, vid in enumerate(op.inputs):
             src_var = env_name.get(vid, f"v_{vid}")
             in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
@@ -74,17 +75,20 @@ class SpecLowerer:
                 pdma=pdma,
                 mappings=self.mappings,
             )
+            borrowed = vid not in self.is_ref and self.use_counts.get(vid, 0) > 1
+            arg_e = f"&{src_var}" if borrowed else src_var
             if conv is None:
-                args.append(src_var)
+                args.append(arg_e)
+                arg_refs.append(borrowed or vid in self.is_ref)
                 continue
-            arg_e = (
-                src_var if vid in self.is_ref or self.use_counts.get(vid, 0) <= 1 else f"&{src_var}"
-            )
             cvar = self.fresh(f"{op.name}_in{port}", "conv")
             stmts.append(
                 ml.make_convert(cvar, env_map[vid].name, conv.dst_map.name, conv.transfer, arg_e)
             )
             args.append(cvar)
+            arg_refs.append(False)
+        if len(args) > 1 and any(arg_refs):
+            args = [a if is_r else f"&{a}" for a, is_r in zip(args, arg_refs, strict=True)]
         op_xfer: si.ScheduleTransfer = "Pdma" if pdma else ("Tdma" if ctx == "Tdma" else "Noop")
         live = self.used_vids if self.scoped else (self.used_vids | self.top_outs)
         bind = self.fresh(op.name, "op", unused=not any(v in live for v in op.outputs))

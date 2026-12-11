@@ -47,6 +47,7 @@ from furiosa_opt_scheduler.machine import (
     hbm_laws as hlaws,
     kernel_laws as kl,
     laws,
+    merge_bcast_laws as mblaws,
     moe_repack_laws as mrlaws,
     pacing_laws as plaws,
     pdma_fifo_laws as pflaws,
@@ -1731,6 +1732,96 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 )
             ),
         )
+    if law == "packed_down_slice_merge":
+        field = str(params.get("metric", "total_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    mblaws.packed_down_and_slice_merge_us(
+                        x,
+                        dst_dm_bytes_per_cluster=int(
+                            params.get("dst_dm_bytes_per_cluster", 8_388_608)
+                        ),
+                        packed_down=bool(params.get("packed_down", True)),
+                        src_parts=int(params.get("src_parts", 32)),
+                        dst_parts=int(params.get("dst_parts", 16)),
+                        merge_bytes_per_cluster=int(params.get("merge_bytes_per_cluster", 262_144)),
+                        inner_bytes=int(params.get("inner_bytes", 256)),
+                        rows=int(params.get("rows", 256)),
+                        read_parts=int(params.get("read_parts", 32)),
+                        base_us=float(params.get("base_us", 0.0)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "tdma_replica_bcast":
+        field = str(params.get("metric", "bcast_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    mblaws.tdma_slice_bcast_replica_us(
+                        x,
+                        src_hbm_bytes=int(params["src_hbm_bytes"]),
+                        dst_dm_bytes_per_cluster=int(params["dst_dm_bytes_per_cluster"]),
+                        broadcast_replicas=int(params["broadcast_replicas"]),
+                        burst_bytes=int(params.get("burst_bytes", 32_768)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "index_select_tradeoff":
+        field = str(params.get("metric", "wave_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    mblaws.index_select_slice_tradeoff_us(
+                        x,
+                        active_slices=int(params.get("active_slices", 8)),
+                        tokens_per_slice=int(params.get("tokens_per_slice", 512)),
+                        rows_per_cluster=int(params.get("rows_per_cluster", 32)),
+                        heads=int(params.get("heads", 4)),
+                        head_dim=int(params.get("head_dim", 128)),
+                        q_src_bytes=int(params.get("q_src_bytes", 32_768)),
+                        w_src_bytes=int(params.get("w_src_bytes", 1_024)),
+                        waves=int(params.get("waves", 1)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "supergroup_hybrid_step":
+        field = str(params.get("metric", "total_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    mblaws.cluster_parallel_supergroup_and_hybrid_step_us(
+                        x,
+                        block_kind=params.get("block_kind", "rolled_hybrid_step"),
+                        rows=int(params.get("rows", 256)),
+                        live_rows=int(params["live_rows"]) if "live_rows" in params else None,
+                        min_waves=int(params.get("min_waves", 1)),
+                        max_waves=int(params.get("max_waves", 1)),
+                        active_experts=int(params.get("active_experts", 256)),
+                        pair_groups=int(params.get("pair_groups", 16)),
+                        monotone_supergroup_guard=bool(
+                            params.get("monotone_supergroup_guard", True)
+                        ),
+                        padding_keys_masked=bool(params.get("padding_keys_masked", True)),
+                        balanced_routing=bool(params.get("balanced_routing", True)),
+                        recurrence_layers=int(params.get("recurrence_layers", 30)),
+                        sparse_attn_layers=int(params.get("sparse_attn_layers", 10)),
+                        rolled_step=bool(params.get("rolled_step", True)),
+                    ),
+                    field,
+                )
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -2963,6 +3054,28 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     dense_history_layers=int(params.get("dense_history_layers", 0)),
                     window_table_layers=int(params.get("window_table_layers", 0)),
                     rolled_step=bool(params.get("rolled_step", False)),
+                ).total_us
+            ),
+        )
+    if law == "supergroup_hybrid_step":
+        return eval_interval(
+            m,
+            lambda x: (
+                mblaws.cluster_parallel_supergroup_and_hybrid_step_us(
+                    x,
+                    block_kind=params.get("block_kind", "rolled_hybrid_step"),
+                    rows=int(params.get("rows", 256)),
+                    live_rows=int(params["live_rows"]) if "live_rows" in params else None,
+                    min_waves=int(params.get("min_waves", 1)),
+                    max_waves=int(params.get("max_waves", 1)),
+                    active_experts=int(params.get("active_experts", 256)),
+                    pair_groups=int(params.get("pair_groups", 16)),
+                    monotone_supergroup_guard=bool(params.get("monotone_supergroup_guard", True)),
+                    padding_keys_masked=bool(params.get("padding_keys_masked", True)),
+                    balanced_routing=bool(params.get("balanced_routing", True)),
+                    recurrence_layers=int(params.get("recurrence_layers", 30)),
+                    sparse_attn_layers=int(params.get("sparse_attn_layers", 10)),
+                    rolled_step=bool(params.get("rolled_step", True)),
                 ).total_us
             ),
         )
@@ -4835,6 +4948,68 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             window_table_layers=int(params.get("window_table_layers", 0)),
             rolled_step=bool(params.get("rolled_step", False)),
         ).total_us
+    if law == "packed_down_slice_merge":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                mblaws.packed_down_and_slice_merge_us(
+                    m,
+                    dst_dm_bytes_per_cluster=int(params.get("dst_dm_bytes_per_cluster", 8_388_608)),
+                    packed_down=bool(params.get("packed_down", True)),
+                    src_parts=int(params.get("src_parts", 32)),
+                    dst_parts=int(params.get("dst_parts", 16)),
+                    merge_bytes_per_cluster=int(params.get("merge_bytes_per_cluster", 262_144)),
+                    inner_bytes=int(params.get("inner_bytes", 256)),
+                    rows=int(params.get("rows", 256)),
+                    read_parts=int(params.get("read_parts", 32)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ),
+                field,
+            )
+        )
+    if law == "tdma_replica_bcast":
+        return mblaws.tdma_slice_bcast_replica_us(
+            m,
+            src_hbm_bytes=int(params["src_hbm_bytes"]),
+            dst_dm_bytes_per_cluster=int(params["dst_dm_bytes_per_cluster"]),
+            broadcast_replicas=int(params["broadcast_replicas"]),
+            burst_bytes=int(params.get("burst_bytes", 32_768)),
+        ).bcast_us
+    if law == "index_select_tradeoff":
+        field = str(params.get("metric", "wave_us"))
+        return float(
+            getattr(
+                mblaws.index_select_slice_tradeoff_us(
+                    m,
+                    active_slices=int(params.get("active_slices", 8)),
+                    tokens_per_slice=int(params.get("tokens_per_slice", 512)),
+                    rows_per_cluster=int(params.get("rows_per_cluster", 32)),
+                    heads=int(params.get("heads", 4)),
+                    head_dim=int(params.get("head_dim", 128)),
+                    q_src_bytes=int(params.get("q_src_bytes", 32_768)),
+                    w_src_bytes=int(params.get("w_src_bytes", 1_024)),
+                    waves=int(params.get("waves", 1)),
+                ),
+                field,
+            )
+        )
+    if law == "supergroup_hybrid_step":
+        return mblaws.cluster_parallel_supergroup_and_hybrid_step_us(
+            m,
+            block_kind=params.get("block_kind", "rolled_hybrid_step"),
+            rows=int(params.get("rows", 256)),
+            live_rows=int(params["live_rows"]) if "live_rows" in params else None,
+            min_waves=int(params.get("min_waves", 1)),
+            max_waves=int(params.get("max_waves", 1)),
+            active_experts=int(params.get("active_experts", 256)),
+            pair_groups=int(params.get("pair_groups", 16)),
+            monotone_supergroup_guard=bool(params.get("monotone_supergroup_guard", True)),
+            padding_keys_masked=bool(params.get("padding_keys_masked", True)),
+            balanced_routing=bool(params.get("balanced_routing", True)),
+            recurrence_layers=int(params.get("recurrence_layers", 30)),
+            sparse_attn_layers=int(params.get("sparse_attn_layers", 10)),
+            rolled_step=bool(params.get("rolled_step", True)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -5014,12 +5189,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 293 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 201
+    assert len(spans) == 306 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 217
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 384
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 396
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

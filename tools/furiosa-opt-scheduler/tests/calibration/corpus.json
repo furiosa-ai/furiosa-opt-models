@@ -3659,6 +3659,173 @@
       "span": 30.4,
       "noise": 1.0,
       "wait_free": true
+    },
+    {
+      "name": "dma_hbm_to_dm_bcast_64rep_64kb_per_replica_floor",
+      "law": "tdma_replica_bcast",
+      "params": {
+        "src_hbm_bytes": 1024,
+        "dst_dm_bytes_per_cluster": 65536,
+        "broadcast_replicas": 64
+      },
+      "span": 25.9,
+      "noise": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "dma_hbm_to_dm_bcast_64rep_2mib_per_replica_floor",
+      "law": "tdma_replica_bcast",
+      "params": {
+        "src_hbm_bytes": 32768,
+        "dst_dm_bytes_per_cluster": 2097152,
+        "broadcast_replicas": 64
+      },
+      "span": 22.95,
+      "noise": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "dma_hbm_to_dm_bcast_8rep_256kb",
+      "law": "tdma_replica_bcast",
+      "params": {
+        "src_hbm_bytes": 32768,
+        "dst_dm_bytes_per_cluster": 262144,
+        "broadcast_replicas": 8
+      },
+      "span": 2.52,
+      "noise": 0.15,
+      "wait_free": true
+    },
+    {
+      "name": "dma_hbm_to_dm_bcast_8rep_8kb",
+      "law": "tdma_replica_bcast",
+      "params": {
+        "src_hbm_bytes": 1024,
+        "dst_dm_bytes_per_cluster": 8192,
+        "broadcast_replicas": 8
+      },
+      "span": 2.25,
+      "noise": 0.15,
+      "wait_free": true
+    },
+    {
+      "name": "dma_hbm_to_dm_packed_down_8mib_per_cluster_32kb_burst",
+      "law": "packed_down_slice_merge",
+      "params": {
+        "metric": "down_load_us",
+        "dst_dm_bytes_per_cluster": 8388608,
+        "packed_down": true
+      },
+      "span": 13.83,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "dma_hbm_to_dm_unpacked_down_8mib_per_cluster",
+      "law": "packed_down_slice_merge",
+      "params": {
+        "metric": "down_load_us",
+        "dst_dm_bytes_per_cluster": 8388608,
+        "packed_down": false
+      },
+      "span": 26.71,
+      "noise": 0.8,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_4to1_slice_merge_256kb_per_cluster",
+      "law": "packed_down_slice_merge",
+      "params": {
+        "metric": "dm_merge_us",
+        "src_parts": 64,
+        "dst_parts": 16,
+        "merge_bytes_per_cluster": 262144,
+        "inner_bytes": 128
+      },
+      "span": 9.0,
+      "noise": 0.4,
+      "wait_free": true
+    },
+    {
+      "name": "dm_to_dm_2to1_slice_merge_256kb_per_cluster",
+      "law": "packed_down_slice_merge",
+      "params": {
+        "metric": "dm_merge_us",
+        "src_parts": 32,
+        "dst_parts": 16,
+        "merge_bytes_per_cluster": 262144,
+        "inner_bytes": 256
+      },
+      "span": 3.43,
+      "noise": 0.2,
+      "wait_free": true
+    },
+    {
+      "name": "gated_residual_read_packed_down_r256",
+      "law": "packed_down_slice_merge",
+      "params": {
+        "metric": "total_us",
+        "rows": 256,
+        "read_parts": 32,
+        "packed_down": true
+      },
+      "span": 85.53,
+      "noise": 2.0,
+      "wait_free": true
+    },
+    {
+      "name": "gated_residual_read_parts64_4to1_merge_r256",
+      "law": "packed_down_slice_merge",
+      "params": {
+        "metric": "total_us",
+        "rows": 256,
+        "read_parts": 64,
+        "packed_down": true
+      },
+      "span": 108.95,
+      "noise": 2.5,
+      "wait_free": true
+    },
+    {
+      "name": "index_select_shared_k_8slice_tu_512tok_32row_4head",
+      "law": "index_select_tradeoff",
+      "params": {
+        "metric": "tu_us",
+        "active_slices": 8,
+        "tokens_per_slice": 512,
+        "rows_per_cluster": 32,
+        "heads": 4,
+        "head_dim": 128
+      },
+      "span": 37.62,
+      "noise": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "index_select_shared_k_64slice_tu_64tok_32row_4head",
+      "law": "index_select_tradeoff",
+      "params": {
+        "metric": "tu_us",
+        "active_slices": 64,
+        "tokens_per_slice": 64,
+        "rows_per_cluster": 32,
+        "heads": 4,
+        "head_dim": 128
+      },
+      "span": 4.67,
+      "noise": 0.3,
+      "wait_free": true
+    },
+    {
+      "name": "moe_cluster_parallel_pair_group_16e_fp8_r256",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "metric": "pair_group_us",
+        "pair_groups": 16
+      },
+      "span": 29.5,
+      "noise": 1.0,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -6705,6 +6872,198 @@
       },
       "measured": 149893.87,
       "noise": 400.0
+    },
+    {
+      "name": "hybrid_recurrence_cluster_parallel_moe_packed_residual_tp2_r256_bal",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "linear_recurrence",
+        "rows": 256,
+        "balanced_routing": true
+      },
+      "measured": 1379.1,
+      "noise": 30.0
+    },
+    {
+      "name": "hybrid_recurrence_cluster_parallel_moe_packed_residual_tp2_r256_unif",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "linear_recurrence",
+        "rows": 256,
+        "balanced_routing": false
+      },
+      "measured": 1289.2,
+      "noise": 30.0
+    },
+    {
+      "name": "hybrid_sparse_attn_cluster_parallel_moe_8slice_index_tp2_r256_bal",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "sparse_block_attn",
+        "rows": 256,
+        "balanced_routing": true
+      },
+      "measured": 2665.62,
+      "noise": 50.0
+    },
+    {
+      "name": "hybrid_sparse_attn_cluster_parallel_moe_8slice_index_tp2_r256_unif",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "sparse_block_attn",
+        "rows": 256,
+        "balanced_routing": false
+      },
+      "measured": 2573.34,
+      "noise": 50.0
+    },
+    {
+      "name": "hybrid_recurrence_cluster_parallel_moe_packed_residual_tp2_r512_bal",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "linear_recurrence",
+        "rows": 512,
+        "balanced_routing": true
+      },
+      "measured": 2050.08,
+      "noise": 40.0
+    },
+    {
+      "name": "hybrid_recurrence_cluster_parallel_moe_packed_residual_tp2_r512_unif",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "linear_recurrence",
+        "rows": 512,
+        "balanced_routing": false
+      },
+      "measured": 2077.55,
+      "noise": 40.0
+    },
+    {
+      "name": "hybrid_sparse_attn_cluster_parallel_moe_8slice_index_tp2_r512_bal",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "sparse_block_attn",
+        "rows": 512,
+        "balanced_routing": true
+      },
+      "measured": 4407.9,
+      "noise": 80.0
+    },
+    {
+      "name": "hybrid_sparse_attn_cluster_parallel_moe_8slice_index_tp2_r512_unif",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "sparse_block_attn",
+        "rows": 512,
+        "balanced_routing": false
+      },
+      "measured": 4436.39,
+      "noise": 80.0
+    },
+    {
+      "name": "hybrid_rolled_40l_tp2_r256_bal_packed_supergroup",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "rolled_hybrid_step",
+        "rows": 256,
+        "balanced_routing": true,
+        "rolled_step": true
+      },
+      "measured": 61312.94,
+      "noise": 500.0
+    },
+    {
+      "name": "hybrid_rolled_40l_tp2_r256_unif_packed_supergroup",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "rolled_hybrid_step",
+        "rows": 256,
+        "balanced_routing": false,
+        "rolled_step": true
+      },
+      "measured": 57552.07,
+      "noise": 500.0
+    },
+    {
+      "name": "hybrid_rolled_40l_tp2_r512_bal_packed_supergroup",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "rolled_hybrid_step",
+        "rows": 512,
+        "balanced_routing": true,
+        "rolled_step": true
+      },
+      "measured": 99485.31,
+      "noise": 800.0
+    },
+    {
+      "name": "hybrid_rolled_40l_tp2_r512_unif_packed_supergroup",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "rolled_hybrid_step",
+        "rows": 512,
+        "balanced_routing": false,
+        "rolled_step": true
+      },
+      "measured": 100581.41,
+      "noise": 800.0
+    },
+    {
+      "name": "hybrid_rolled_40l_tp2_r256_b1_live_masked_supergroup",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "rolled_hybrid_step",
+        "rows": 256,
+        "live_rows": 1,
+        "min_waves": 0,
+        "max_waves": 1,
+        "active_experts": 8
+      },
+      "measured": 31639.18,
+      "noise": 400.0
+    },
+    {
+      "name": "hybrid_rolled_40l_tp2_r256_b16_live_masked_supergroup",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "rolled_hybrid_step",
+        "rows": 256,
+        "live_rows": 16,
+        "min_waves": 0,
+        "max_waves": 1,
+        "active_experts": 128
+      },
+      "measured": 48185.61,
+      "noise": 500.0
+    },
+    {
+      "name": "hybrid_rolled_40l_tp2_r256_b64_live_masked_supergroup",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "rolled_hybrid_step",
+        "rows": 256,
+        "live_rows": 64,
+        "min_waves": 0,
+        "max_waves": 1,
+        "active_experts": 256
+      },
+      "measured": 48710.52,
+      "noise": 500.0
+    },
+    {
+      "name": "hybrid_rolled_40l_tp2_r256_b128_live_masked_supergroup",
+      "law": "supergroup_hybrid_step",
+      "params": {
+        "block_kind": "rolled_hybrid_step",
+        "rows": 256,
+        "live_rows": 128,
+        "min_waves": 0,
+        "max_waves": 1,
+        "active_experts": 256
+      },
+      "measured": 52682.67,
+      "noise": 600.0
     }
   ],
   "pairs": [
@@ -17602,6 +17961,318 @@
         }
       },
       "noise": 50.0
+    },
+    {
+      "id": "packed_down_weight_32kb_burst_beats_unpacked_strided",
+      "law": "packed_down_slice_merge",
+      "win": {
+        "tag": "packed_down_32kb_burst",
+        "silicon": 13.83,
+        "params": {
+          "metric": "down_load_us",
+          "dst_dm_bytes_per_cluster": 8388608,
+          "packed_down": true
+        }
+      },
+      "lose": {
+        "tag": "unpacked_down_strided",
+        "silicon": 26.71,
+        "params": {
+          "metric": "down_load_us",
+          "dst_dm_bytes_per_cluster": 8388608,
+          "packed_down": false
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "dm_to_dm_2to1_slice_merge_beats_4to1_cliff",
+      "law": "packed_down_slice_merge",
+      "win": {
+        "tag": "dm_merge_2to1_parts32",
+        "silicon": 3.43,
+        "params": {
+          "metric": "dm_merge_us",
+          "src_parts": 32,
+          "dst_parts": 16,
+          "merge_bytes_per_cluster": 262144,
+          "inner_bytes": 256
+        }
+      },
+      "lose": {
+        "tag": "dm_merge_4to1_parts64",
+        "silicon": 9.0,
+        "params": {
+          "metric": "dm_merge_us",
+          "src_parts": 64,
+          "dst_parts": 16,
+          "merge_bytes_per_cluster": 262144,
+          "inner_bytes": 128
+        }
+      },
+      "noise": 0.3
+    },
+    {
+      "id": "gated_residual_read_parts32_packed_beats_parts64_4to1_merge",
+      "law": "packed_down_slice_merge",
+      "win": {
+        "tag": "gated_residual_read_parts32_packed",
+        "silicon": 85.53,
+        "params": {
+          "metric": "total_us",
+          "rows": 256,
+          "read_parts": 32,
+          "packed_down": true
+        }
+      },
+      "lose": {
+        "tag": "gated_residual_read_parts64_4to1",
+        "silicon": 108.95,
+        "params": {
+          "metric": "total_us",
+          "rows": 256,
+          "read_parts": 64,
+          "packed_down": true
+        }
+      },
+      "noise": 1.0
+    },
+    {
+      "id": "tdma_bcast_8rep_beats_64rep_command_floor",
+      "law": "tdma_replica_bcast",
+      "win": {
+        "tag": "tdma_bcast_8rep_256kb",
+        "silicon": 2.52,
+        "params": {
+          "src_hbm_bytes": 32768,
+          "dst_dm_bytes_per_cluster": 262144,
+          "broadcast_replicas": 8
+        }
+      },
+      "lose": {
+        "tag": "tdma_bcast_64rep_2mib",
+        "silicon": 22.95,
+        "params": {
+          "src_hbm_bytes": 32768,
+          "dst_dm_bytes_per_cluster": 2097152,
+          "broadcast_replicas": 64
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "index_select_8slice_shared_beats_64slice_tdma_bcast_floor",
+      "law": "index_select_tradeoff",
+      "win": {
+        "tag": "index_select_8slice_wave",
+        "silicon": 54.1,
+        "params": {
+          "metric": "wave_us",
+          "active_slices": 8,
+          "tokens_per_slice": 512
+        }
+      },
+      "lose": {
+        "tag": "index_select_64slice_bcast_wave",
+        "silicon": 73.41,
+        "params": {
+          "metric": "wave_us",
+          "active_slices": 64,
+          "tokens_per_slice": 64
+        }
+      },
+      "noise": 1.0
+    },
+    {
+      "id": "recurrence_layer_faster_than_sparse_attn_layer_tp2_r256",
+      "law": "supergroup_hybrid_step",
+      "win": {
+        "tag": "hybrid_recurrence_tp2_r256",
+        "silicon": 1379.1,
+        "params": {
+          "block_kind": "linear_recurrence",
+          "rows": 256,
+          "balanced_routing": true
+        }
+      },
+      "lose": {
+        "tag": "hybrid_sparse_attn_tp2_r256",
+        "silicon": 2665.62,
+        "params": {
+          "block_kind": "sparse_block_attn",
+          "rows": 256,
+          "balanced_routing": true
+        }
+      },
+      "noise": 20.0
+    },
+    {
+      "id": "recurrence_layer_faster_than_sparse_attn_layer_tp2_r512",
+      "law": "supergroup_hybrid_step",
+      "win": {
+        "tag": "hybrid_recurrence_tp2_r512",
+        "silicon": 2050.08,
+        "params": {
+          "block_kind": "linear_recurrence",
+          "rows": 512,
+          "balanced_routing": true
+        }
+      },
+      "lose": {
+        "tag": "hybrid_sparse_attn_tp2_r512",
+        "silicon": 4407.9,
+        "params": {
+          "block_kind": "sparse_block_attn",
+          "rows": 512,
+          "balanced_routing": true
+        }
+      },
+      "noise": 30.0
+    },
+    {
+      "id": "decode_monotone_b1_beats_b16_live_masked",
+      "law": "supergroup_hybrid_step",
+      "win": {
+        "tag": "step_40l_r256_b1",
+        "silicon": 31639.18,
+        "params": {
+          "block_kind": "rolled_hybrid_step",
+          "rows": 256,
+          "live_rows": 1,
+          "min_waves": 0,
+          "max_waves": 1,
+          "active_experts": 8
+        }
+      },
+      "lose": {
+        "tag": "step_40l_r256_b16",
+        "silicon": 48185.61,
+        "params": {
+          "block_kind": "rolled_hybrid_step",
+          "rows": 256,
+          "live_rows": 16,
+          "min_waves": 0,
+          "max_waves": 1,
+          "active_experts": 128
+        }
+      },
+      "noise": 100.0
+    },
+    {
+      "id": "decode_monotone_b16_beats_b64_live_masked",
+      "law": "supergroup_hybrid_step",
+      "win": {
+        "tag": "step_40l_r256_b16",
+        "silicon": 48185.61,
+        "params": {
+          "block_kind": "rolled_hybrid_step",
+          "rows": 256,
+          "live_rows": 16,
+          "min_waves": 0,
+          "max_waves": 1,
+          "active_experts": 128
+        }
+      },
+      "lose": {
+        "tag": "step_40l_r256_b64",
+        "silicon": 48710.52,
+        "params": {
+          "block_kind": "rolled_hybrid_step",
+          "rows": 256,
+          "live_rows": 64,
+          "min_waves": 0,
+          "max_waves": 1,
+          "active_experts": 256
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "decode_monotone_b64_beats_b128_live_masked",
+      "law": "supergroup_hybrid_step",
+      "win": {
+        "tag": "step_40l_r256_b64",
+        "silicon": 48710.52,
+        "params": {
+          "block_kind": "rolled_hybrid_step",
+          "rows": 256,
+          "live_rows": 64,
+          "min_waves": 0,
+          "max_waves": 1,
+          "active_experts": 256
+        }
+      },
+      "lose": {
+        "tag": "step_40l_r256_b128",
+        "silicon": 52682.67,
+        "params": {
+          "block_kind": "rolled_hybrid_step",
+          "rows": 256,
+          "live_rows": 128,
+          "min_waves": 0,
+          "max_waves": 1,
+          "active_experts": 256
+        }
+      },
+      "noise": 100.0
+    },
+    {
+      "id": "decode_monotone_b128_live_masked_beats_r256_envelope",
+      "law": "supergroup_hybrid_step",
+      "win": {
+        "tag": "step_40l_r256_b128_live_masked",
+        "silicon": 52682.67,
+        "params": {
+          "block_kind": "rolled_hybrid_step",
+          "rows": 256,
+          "live_rows": 128,
+          "min_waves": 0,
+          "max_waves": 1,
+          "active_experts": 256
+        }
+      },
+      "lose": {
+        "tag": "step_40l_r256_full_envelope",
+        "silicon": 61312.94,
+        "params": {
+          "block_kind": "rolled_hybrid_step",
+          "rows": 256,
+          "balanced_routing": true,
+          "rolled_step": true
+        }
+      },
+      "noise": 200.0
+    },
+    {
+      "id": "supergroup_max_waves1_guard_b128_beats_unguarded_fallback",
+      "law": "supergroup_hybrid_step",
+      "win": {
+        "tag": "step_40l_b128_guarded_supergroup",
+        "silicon": 52682.67,
+        "params": {
+          "block_kind": "rolled_hybrid_step",
+          "rows": 256,
+          "live_rows": 128,
+          "min_waves": 0,
+          "max_waves": 1,
+          "active_experts": 256,
+          "monotone_supergroup_guard": true
+        }
+      },
+      "lose": {
+        "tag": "step_40l_b128_unguarded_fallback",
+        "silicon": 167420.0,
+        "params": {
+          "block_kind": "rolled_hybrid_step",
+          "rows": 256,
+          "live_rows": 128,
+          "min_waves": 0,
+          "max_waves": 1,
+          "active_experts": 256,
+          "monotone_supergroup_guard": false
+        }
+      },
+      "noise": 500.0
     }
   ]
 }

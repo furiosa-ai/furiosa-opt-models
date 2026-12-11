@@ -126,7 +126,7 @@ def finalize_schedule_ir(
         stmts=stmts,
         result=format_schedule_result(program, env_name),
     )
-    return apply_emit_options(base, opts)
+    return si.prune_unused_mappings(apply_emit_options(base, opts))
 
 
 def make_convert(
@@ -272,13 +272,15 @@ def lift_module_schedule(
     has_state = any(c.stateful for c in calls)
     outs = [env_name.get(v, "()") for v in program.outputs]
     res = "" if not outs else (outs[0] if len(outs) == 1 else f"({', '.join(outs)})")
-    return si.ScheduleIr(
-        fn_name=fn,
-        model_type=opts.model_type or f"{pascal}Model",
-        state_type=opts.state_type or (f"{pascal}State" if has_state else "()"),
-        result_type=opts.result_type,
-        params=params,
-        mappings=list(mappings.values()),
-        stmts=stmts,
-        result=res,
+    return si.prune_unused_mappings(
+        si.ScheduleIr(
+            fn_name=fn,
+            model_type=opts.model_type or f"{pascal}Model",
+            state_type=opts.state_type or (f"{pascal}State" if has_state else "()"),
+            result_type=opts.result_type,
+            params=params,
+            mappings=list(mappings.values()),
+            stmts=stmts,
+            result=res,
+        )
     )

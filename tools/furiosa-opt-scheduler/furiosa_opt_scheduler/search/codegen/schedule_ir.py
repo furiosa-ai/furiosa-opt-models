@@ -178,6 +178,37 @@ def resolve_transfer(
     return "Tdma" if src_hbm != dst_hbm else ("Hbm" if src_hbm else "Switch")
 
 
+def collect_referenced_mappings(
+    stmts: Sequence[ScheduleStmt],
+    params: Sequence[ScheduleParam],
+    result_type: str | None = None,
+) -> set[str]:
+    used: set[str] = set()
+    stack = list(stmts)
+    while stack:
+        st = stack.pop()
+        if isinstance(st, ConvertStmt):
+            used.add(st.from_map)
+            used.add(st.to_map)
+        elif isinstance(st, ForStmt):
+            stack.extend(st.body)
+        elif isinstance(st, BranchStmt):
+            stack.extend(st.then_body)
+            stack.extend(st.else_body)
+    texts = [p.ty for p in params]
+    if result_type:
+        texts.append(result_type)
+    for txt in texts:
+        used.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", txt))
+    return used
+
+
+def prune_unused_mappings(spec: ScheduleIr) -> ScheduleIr:
+    used = collect_referenced_mappings(spec.stmts, spec.params, spec.result_type)
+    kept = [m for m in spec.mappings if m.name in used]
+    return spec if len(kept) == len(spec.mappings) else spec.model_copy(update={"mappings": kept})
+
+
 def collect_used_vids(program: ir.Program) -> set[int]:
     used = {v for o in program.active_ops() for v in o.inputs}
     stack = list(program.nodes)

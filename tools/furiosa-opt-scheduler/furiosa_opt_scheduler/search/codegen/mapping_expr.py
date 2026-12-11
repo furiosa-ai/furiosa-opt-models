@@ -22,6 +22,16 @@ SPACE_PREFIX: Final[dict[ir.Space, str]] = {
 }
 
 
+class AxisExtent(NamedTuple):
+    axis: str
+    size: int
+
+
+class ResolvedAxes(NamedTuple):
+    dims: Sequence[AxisExtent]
+    cuts: Sequence[ir.AxisCut]
+
+
 class FormattedMapping(NamedTuple):
     name: str
     sequence: str
@@ -88,6 +98,53 @@ def same_logical_tensor(src: LogicalTensorSig, dst: LogicalTensorSig) -> bool:
     return True
 
 
+def resolve_domain_axes(tpl: ir.ShapeTemplate, ts: ir.TensorSpec | None) -> ResolvedAxes:
+    tpl_dims = [AxisExtent(ax, max(1, sz)) for ax, sz in tpl.dims if VALID_AXIS_RE.match(ax)]
+    ts_dims = (
+        [AxisExtent(ax, max(1, sz)) for ax, sz in ts.axes.items() if VALID_AXIS_RE.match(ax)]
+        if ts is not None
+        else []
+    )
+    if not tpl_dims:
+        return ResolvedAxes(ts_dims, tpl.cuts)
+    if (
+        not ts_dims
+        or len(ts_dims) != len(tpl_dims)
+        or sorted(d.size for d in ts_dims) != sorted(d.size for d in tpl_dims)
+        or not any(d.axis not in GENERIC_AXES for d in ts_dims)
+    ):
+        return ResolvedAxes(tpl_dims, tpl.cuts)
+    used_idx: set[int] = set()
+    rename: dict[str, str] = {}
+    for td in tpl_dims:
+        for i, sd in enumerate(ts_dims):
+            if i not in used_idx and sd.axis == td.axis and sd.size == td.size:
+                used_idx.add(i)
+                break
+    for i, td in enumerate(tpl_dims):
+        if (
+            td.axis in GENERIC_AXES
+            and td.axis not in rename
+            and i not in used_idx
+            and ts_dims[i].size == td.size
+            and ts_dims[i].axis not in GENERIC_AXES
+        ):
+            rename[td.axis] = ts_dims[i].axis
+            used_idx.add(i)
+    for td in tpl_dims:
+        if td.axis in GENERIC_AXES and td.axis not in rename:
+            for i, sd in enumerate(ts_dims):
+                if i not in used_idx and sd.size == td.size and sd.axis not in GENERIC_AXES:
+                    rename[td.axis] = sd.axis
+                    used_idx.add(i)
+                    break
+    if not rename:
+        return ResolvedAxes(tpl_dims, tpl.cuts)
+    dims = [AxisExtent(rename.get(d.axis, d.axis), d.size) for d in tpl_dims]
+    cuts = [ir.AxisCut(rename.get(c.axis, c.axis), c.factor, c.level) for c in tpl.cuts]
+    return ResolvedAxes(dims, cuts)
+
+
 def format_mapping_fields(
     tpl: ir.ShapeTemplate,
     tile_rows: int,
@@ -115,8 +172,8 @@ def format_mapping_fields(
             else (sl_p if sl_p > 1 else max(1, act // cluster)),
         )
         pfx = SPACE_PREFIX[tpl.space]
-    raw_dims = tpl.dims or (tuple(ts.axes.items()) if ts is not None else ())
-    dims = [(ax, max(1, sz)) for ax, sz in raw_dims if VALID_AXIS_RE.match(ax)]
+    resolved = resolve_domain_axes(tpl, ts)
+    dims, cuts = resolved.dims, resolved.cuts
     if not dims:
         nb = tpl.nbytes or (ts.nbytes if ts is not None else 0)
         total = max(1, int(nb / ir.dtype_bytes(tpl.dtype))) if nb > 0 else max(1, tile_rows)
@@ -132,18 +189,19 @@ def format_mapping_fields(
     chip_s = str(chip)
     if tpl.space == ir.Space.HBM:
         seq_s, cl_s, sl_s = str(seq), "1", "1"
-        in_s = ", ".join(ax for ax, _ in dims)
+        in_s = ", ".join(d.axis for d in dims)
     else:
         seq_parts: list[str] = []
         cl_parts: list[str] = []
         sl_parts: list[str] = []
         in_parts: list[str] = []
         sl_prod = 1
-        for ax, sz in dims:
+        for d in dims:
+            ax, sz = d.axis, d.size
             rem = sz
-            f_seq = axis_cut_factor(tpl.cuts, ax, "time")
-            f_cl = axis_cut_factor(tpl.cuts, ax, "cluster")
-            f_sl = axis_cut_factor(tpl.cuts, ax, "pe") * axis_cut_factor(tpl.cuts, ax, "slice")
+            f_seq = axis_cut_factor(cuts, ax, "time")
+            f_cl = axis_cut_factor(cuts, ax, "cluster")
+            f_sl = axis_cut_factor(cuts, ax, "pe") * axis_cut_factor(cuts, ax, "slice")
             if f_seq > 1 and rem >= f_seq and rem % f_seq == 0:
                 stride = rem // f_seq
                 seq_parts.append(f"{ax} / {stride}")
@@ -173,7 +231,15 @@ def format_mapping_fields(
         else:
             sl_s = str(sl)
         in_s = ", ".join(in_parts) if in_parts else "1"
-    stem = "".join(NON_ALNUM_RE.sub("", ax[:1].upper() + ax[1:]) for ax, _ in dims[:2]) or "Tensor"
+    stem = (
+        "".join(
+            "".join(p[:1].upper() + p[1:] for p in NON_ALNUM_RE.split(d.axis) if p)
+            for d in dims[:2]
+        )
+        or "Tensor"
+    )
     sig = f"{pfx}|{seq_s}|{chip_s}|{cl_s}|{sl_s}|{in_s}".encode()
     digest = hashlib.sha256(sig).hexdigest()[:6]
-    return FormattedMapping(f"{pfx}{stem}K{cluster}P{sl}_{digest}", seq_s, chip_s, cl_s, sl_s, in_s)
+    return FormattedMapping(
+        f"{pfx}{stem}Cl{cluster}Sl{sl}H{digest}", seq_s, chip_s, cl_s, sl_s, in_s
+    )
