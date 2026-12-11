@@ -1674,11 +1674,13 @@ pub(crate) mod heads {
             const SIZE: usize = Total::SIZE / (Width::SIZE / C);
         }
         #[derive(Clone, Debug)]
-        struct ColumnUnitHeads<Width, Head, const C: usize>(PhantomData<(Width, Head)>);
+        struct ColumnUnitGroups<Width, Head, const C: usize>(PhantomData<(Width, Head)>);
 
-        impl<Width: AxisName, Head: AxisName, const C: usize> AxisName for ColumnUnitHeads<Width, Head, C> {
-            const NAME: Ident = Ident::new("ColumnUnitHeads");
-            const SIZE: usize = (Width::SIZE / C) / Head::SIZE;
+        impl<Width: AxisName, Head: AxisName, const C: usize> AxisName
+            for ColumnUnitGroups<Width, Head, C>
+        {
+            const NAME: Ident = Ident::new("ColumnUnitGroups");
+            const SIZE: usize = (Width::SIZE / C) / (Head::SIZE * Kept::<Width, Head>::SIZE);
         }
 
         #[derive(Clone, Debug)]
@@ -1687,7 +1689,7 @@ pub(crate) mod heads {
         impl<Width: AxisName, Head: AxisName, const C: usize> AxisName for SlicePad<Width, Head, C> {
             const NAME: Ident = Ident::new("SlicePad");
             const SIZE: usize =
-                Slots::<Width, Head>::SIZE / ColumnUnitHeads::<Width, Head, C>::SIZE;
+                Slots::<Width, Head>::SIZE / ColumnUnitGroups::<Width, Head, C>::SIZE;
         }
 
         impl<Count: AxisName, Width: AxisName, Head: AxisName, Chips: M, PassFn>
@@ -1707,31 +1709,32 @@ pub(crate) mod heads {
             ) {
                 const {
                     assert!(Total::SIZE.is_multiple_of(Head::SIZE));
-                    assert!(Width::SIZE.is_multiple_of(COUNT * Head::SIZE));
+                    assert!(
+                        Width::SIZE.is_multiple_of(COUNT * Head::SIZE * Kept::<Width, Head>::SIZE)
+                    );
                     assert!(Total::SIZE.is_multiple_of(Width::SIZE / COUNT));
                     assert!(OFFSET.is_multiple_of(Width::SIZE / COUNT));
                     assert!(OFFSET + Width::SIZE <= Total::SIZE);
-                    assert!(Kept::<Width, Head>::SIZE == 1);
                 }
                 let unit_width = Width::SIZE / COUNT;
                 let unit_offset = OFFSET / unit_width;
                 type TotalUnits<Total, Width, const C: usize> =
                     Symbol<ColumnUnits<Total, Width, C>>;
-                type UnitHeads<Width, Head, const C: usize> =
-                    Symbol<ColumnUnitHeads<Width, Head, C>>;
+                type UnitGroups<Width, Head, const C: usize> =
+                    Symbol<ColumnUnitGroups<Width, Head, C>>;
                 type Sp<Width, Head, const C: usize> = Symbol<SlicePad<Width, Head, C>>;
                 run_pairs(
                     device,
                     (0, Strips::<Count, Width, Head>::SIZE),
                     || Tile::<bf16, Width, Head, Chips, Rows<Width, Head>>::new(),
                     |d, at, t| {
-                        // SAFETY: tiles split rows in order and each row splits into `Total / unit` units of `unit / Head` heads.
                         let banded = unsafe {
                             input.view().reshape::<Chips, m![
                                 { S<Count, Width, Head> },
                                 { T<Width, Head> },
                                 { TotalUnits<Total, Width, COUNT> },
-                                { UnitHeads<Width, Head, COUNT> },
+                                { UnitGroups<Width, Head, COUNT> },
+                                { K<Width, Head> },
                                 Head
                             ]>()
                         };
@@ -1739,19 +1742,56 @@ pub(crate) mod heads {
                             { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }),
                             { T<Width, Head> },
                             { TotalUnits<Total, Width, COUNT> },
-                            { UnitHeads<Width, Head, COUNT> },
+                            { UnitGroups<Width, Head, COUNT> },
+                            { K<Width, Head> },
                             Head
                         ]>(at);
+                        if const { COUNT == SlicePad::<Width, Head, COUNT>::SIZE } {
+                            #[unroll]
+                            for u in 0..COUNT {
+                                let dst = unsafe {
+                                    t.view_mut().reshape::<Chips, Half<Width, Head>, m![
+                                        { Sp<Width, Head, COUNT> },
+                                        { UnitGroups<Width, Head, COUNT> },
+                                        { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
+                                    ], m![{ T<Width, Head> } % ({ D<Width, Head> }), { K<Width, Head> }, Head]>()
+                                };
+                                strip
+                                    .tile::<m![{ TotalUnits<Total, Width, COUNT> }], 1, m![
+                                        { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }),
+                                        { T<Width, Head> },
+                                        { TotalUnits<Total, Width, COUNT> } =
+                                            1 # ({ TotalUnits<Total, Width, COUNT> }),
+                                        { UnitGroups<Width, Head, COUNT> },
+                                        { K<Width, Head> },
+                                        Head
+                                    ]>(unit_offset + u)
+                                    .to_dm_view(
+                                        &mut d.tdma,
+                                        dst.slice_tile::<
+                                            m![{ Sp<Width, Head, COUNT> }],
+                                            1,
+                                            m![
+                                                { Sp<Width, Head, COUNT> } =
+                                                    1 #{!} ({ Sp<Width, Head, COUNT> }),
+                                                { UnitGroups<Width, Head, COUNT> },
+                                                { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
+                                            ],
+                                        >(u),
+                                    );
+                            }
+                            return;
+                        }
                         let mut pad: DmTensor<
                             bf16,
                             Chips,
                             Half<Width, Head>,
                             m![
                                 { Sp<Width, Head, COUNT> },
-                                { UnitHeads<Width, Head, COUNT> },
+                                { UnitGroups<Width, Head, COUNT> },
                                 { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
                             ],
-                            m![{ T<Width, Head> } % ({ D<Width, Head> }), Head],
+                            m![{ T<Width, Head> } % ({ D<Width, Head> }), { K<Width, Head> }, Head],
                         > = DmTensor::new();
                         #[unroll]
                         for u in 0..COUNT {
@@ -1761,7 +1801,8 @@ pub(crate) mod heads {
                                     { T<Width, Head> },
                                     { TotalUnits<Total, Width, COUNT> } =
                                         1 # ({ TotalUnits<Total, Width, COUNT> }),
-                                    { UnitHeads<Width, Head, COUNT> },
+                                    { UnitGroups<Width, Head, COUNT> },
+                                    { K<Width, Head> },
                                     Head
                                 ]>(unit_offset + u)
                                 .to_dm_view(
@@ -1772,19 +1813,18 @@ pub(crate) mod heads {
                                         m![
                                             { Sp<Width, Head, COUNT> } =
                                                 1 #{!} ({ Sp<Width, Head, COUNT> }),
-                                            { UnitHeads<Width, Head, COUNT> },
+                                            { UnitGroups<Width, Head, COUNT> },
                                             { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
                                         ],
                                     >(u),
                                 );
                         }
-                        // SAFETY: first `COUNT` unit slots hold all `H<Width, Head>` heads matching `t`.
                         unsafe {
                             pad.view()
                                 .slice_tile::<m![{ Sp<Width, Head, COUNT> }], COUNT, m![
                                     { Sp<Width, Head, COUNT> } =
                                         { COUNT } # ({ Sp<Width, Head, COUNT> }),
-                                    { UnitHeads<Width, Head, COUNT> },
+                                    { UnitGroups<Width, Head, COUNT> },
                                     { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
                                 ]>(0)
                                 .reshape::<Chips, Half<Width, Head>, Slices<Width, Head>, m![

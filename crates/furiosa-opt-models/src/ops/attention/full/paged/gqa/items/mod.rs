@@ -17,12 +17,16 @@ use crate::tensor::memory::alias;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::runtime::HbmBuffer;
 
+pub use attend::ItemKvScalar;
 pub use plan::{Plan, Tiling};
+pub use slots::Records;
+pub use wide::{WideTime64, WideTime128};
 use std::io;
 
 mod attend;
 mod packed;
 mod plan;
+mod slots;
 mod wide;
 
 /// The `N` waves a domain's items are compiled for.
@@ -48,7 +52,7 @@ pub(crate) const SINKS: usize = if packed::SINKS > wide::SINKS {
 };
 
 /// A launch's rows of every (KV head, group): its query rows, and the rows attention returns.
-type HeadRows<R, KvHeads, G, Head> = HbmTensor<bf16, Chip, m![R, KvHeads, G, Head]>;
+type HeadRows<R, KvHeads, G, Head, Chips = Chip> = HbmTensor<bf16, Chips, m![R, KvHeads, G, Head]>;
 
 /// The query groups of one tile of `G`, at most four: an item attends a tile of each KV head.
 #[derive(Clone, Debug)]
@@ -73,25 +77,44 @@ impl<R: AxisName, G: AxisName> AxisName for Tiled<R, G> {
     const SIZE: usize = R::SIZE * GroupTile::<G>::TILES;
 }
 
-/// A launch's decode rows as items of its two domains, planned on the host: the rows, and each
+/// A launch's decode rows as items of its domains, planned on the host: the rows, and each
 /// domain's launch counts and tables, `Waves` wide waves. [`Plan`] makes the arrays.
 #[derive(DeviceSend)]
-pub struct Items<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName> {
-    rows: Value,
-    packed: packed::Packed<KvHeads, Head>,
-    wide: wide::Wide<KvHeads, Head, Waves>,
+pub struct Items<
+    KvHeads: AxisName,
+    G: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Chips: M + 'static = Chip,
+    Time: AxisName = WideTime64,
+    D: Records = bf16,
+> {
+    rows: Value<Chips>,
+    packed: packed::Packed<KvHeads, Head, Chips>,
+    wide: wide::Wide<KvHeads, Head, Waves, Chips, Time>,
+    slots: D::Slots<KvHeads, Head, Waves, Chips>,
     groups: PhantomData<G>,
 }
 
 /// The counts of an [`Items`], which a launch reads once, at its start.
 #[derive(Clone, Copy)]
-pub(crate) struct Shape {
+pub struct Shape<S = ()> {
     packed: packed::Shape,
     wide: wide::Shape,
+    slots: S,
 }
 
-impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
-    Items<KvHeads, G, Head, Waves>
+pub type ItemsShape<S = ()> = Shape<S>;
+
+impl<
+    KvHeads: AxisName,
+    G: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Chips: M + 'static,
+    Time: AxisName,
+    D: Records,
+> Items<KvHeads, G, Head, Waves, Chips, Time, D>
 {
     /// The items whose arrays [`Plan::reads`] lists, as `next` names each in turn.
     pub fn bind(mut next: impl FnMut() -> io::Result<HbmBuffer>) -> io::Result<Self> {
@@ -99,6 +122,7 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
             rows: alias(&next()?, ..)?,
             packed: packed::Packed::bind(&mut next)?,
             wide: wide::Wide::bind(&mut next)?,
+            slots: D::bind(&mut next)?,
             groups: PhantomData,
         })
     }
@@ -106,18 +130,19 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
     /// Bytes of each HBM allocation a layer's items make: every wide item's f32 output, and its
     /// log-sum-exp.
     pub(crate) const SCRATCH: [usize; 2] =
-        wide::Wide::<KvHeads, Head, Waves>::scratch::<GroupTile<G>>();
+        wide::Wide::<KvHeads, Head, Waves, Chips, Time>::scratch::<GroupTile<G>>();
 
     /// The rows the items attend, from row 0.
-    pub(crate) fn rows(&self) -> &Value {
+    pub fn rows(&self) -> &Value<Chips> {
         &self.rows
     }
 
     /// The launch's counts.
-    pub(crate) fn shape(&self) -> Shape {
+    pub fn shape(&self) -> Shape<D::Shape> {
         Shape {
             packed: self.packed.shape(),
             wide: self.wide.shape(),
+            slots: D::shape(&self.slots),
         }
     }
 }
@@ -125,7 +150,7 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
 /// The KV heads each of a chip's two clusters holds, at most four: half of a launch's heads, or its
 /// one head on the first cluster.
 #[derive(Clone, Debug)]
-pub(crate) struct LocalHeads<KvHeads>(PhantomData<KvHeads>);
+pub struct LocalHeads<KvHeads>(PhantomData<KvHeads>);
 
 impl<KvHeads: AxisName> AxisName for LocalHeads<KvHeads> {
     const NAME: Ident = Ident::new("LocalHeads");
@@ -150,21 +175,25 @@ impl<
     Groups: AxisName,
     Head: AxisName,
     Waves: AxisName,
-    Rows: AxisName,
+    QRows: AxisName,
+    ORows: AxisName,
     Q: AxisName,
+    Chips: M + 'static,
+    Kv: Records,
+    Time: AxisName,
     H,
     S,
     Env: Copy,
 >
     Module<
         (
-            &HeadRows<Rows, KvHeads, Q, Head>,
+            &HeadRows<QRows, KvHeads, Q, Head, Chips>,
             (
-                &Items<KvHeads, Groups, Head, Waves>,
-                Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+                Shape<Kv::Shape>,
+                (&Gather, Layer<&Blocks<KvHeads, Head, Kv, Chips>>),
             ),
-            &mut HeadRows<Rows, KvHeads, Q, Head>,
+            &mut HeadRows<ORows, KvHeads, Q, Head, Chips>,
             (&H, &mut S),
         ),
         Env,
@@ -181,13 +210,13 @@ where
         env: Env,
         _: &mut (),
         (query, (items, shape, pool), attended, (boundary, state)): (
-            &HeadRows<Rows, KvHeads, Q, Head>,
+            &HeadRows<QRows, KvHeads, Q, Head, Chips>,
             (
-                &Items<KvHeads, Groups, Head, Waves>,
-                Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+                Shape<Kv::Shape>,
+                (&Gather, Layer<&Blocks<KvHeads, Head, Kv, Chips>>),
             ),
-            &mut HeadRows<Rows, KvHeads, Q, Head>,
+            &mut HeadRows<ORows, KvHeads, Q, Head, Chips>,
             (&H, &mut S),
         ),
     ) {
@@ -209,7 +238,7 @@ where
             heads: PhantomData,
             scale: self.scale,
         };
-        let alone = 1 - shape.wide.waves.min(1);
+        let [packed_guests, wide_guests] = Kv::last(shape.wide.waves, shape.slots);
         let packed = (&items.packed, shape.packed, pool);
         tile.forward(
             &mut *context,
@@ -218,15 +247,29 @@ where
             (
                 (query, &mut *attended),
                 packed,
-                ((boundary, &mut *state), alone),
+                ((boundary, &mut *state), packed_guests),
             ),
         );
         let wide = (&items.wide, shape.wide, pool);
         tile.forward(
-            context,
+            &mut *context,
             env,
             &mut (),
-            ((query, attended), wide, ((boundary, state), 1)),
+            (
+                (query, &mut *attended),
+                wide,
+                ((boundary, &mut *state), wide_guests),
+            ),
+        );
+        Kv::attend(
+            &tile,
+            context,
+            env,
+            (
+                (query, attended),
+                (&items.slots, shape.slots, pool.1),
+                ((boundary, state), 1),
+            ),
         );
     }
 }
@@ -742,11 +785,205 @@ pub(crate) mod tests {
     }
 }
 
-impl Shape {
+impl<S> Shape<S> {
     pub(crate) fn single_wide(&self) -> bool {
         self.packed.waves == 0 && self.wide.waves == 1 && self.wide.merges == 0
     }
 }
+#[derive(Clone, Debug)]
+pub struct ReachRows<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for ReachRows<Rows> {
+    const NAME: Ident = Ident::new("ItemsReachRows");
+    const SIZE: usize = Rows::SIZE + SINKS;
+}
+
+/// Reads launch-constant item loop counts once outside a multi-layer loop.
+#[derive(Default, DeviceSend)]
+pub struct ReadItemsShape;
+
+impl<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Chips: M + 'static,
+    Time: AxisName,
+    D: Records,
+> crate::Op<&Items<KvHeads, Groups, Head, Waves, Chips, Time, D>> for ReadItemsShape
+{
+    type Output = Shape<D::Shape>;
+
+    fn forward(
+        &self,
+        _device: &mut Device,
+        items: &Items<KvHeads, Groups, Head, Waves, Chips, Time, D>,
+    ) -> Self::Output {
+        items.shape()
+    }
+}
+
+#[derive(Default, DeviceSend)]
+struct NoopBoundary;
+
+impl<Env: Copy> Module<&mut (), Env, &mut ()> for NoopBoundary {
+    type Output = ();
+
+    fn forward(&self, _: &mut Device, _: Env, _: &mut (), _: &mut ()) {}
+}
+
+#[derive(DeviceSend)]
+pub struct PagedItems<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> {
+    gather: Gather,
+    geometry: PhantomData<(KvHeads, Groups, Head)>,
+}
+
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize> Default
+    for PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    fn default() -> Self {
+        Self {
+            gather: Gather,
+            geometry: PhantomData,
+        }
+    }
+}
+
+impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
+    PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    fn run<
+        Waves: AxisName,
+        Rows: AxisName,
+        Queries: AxisName,
+        Chips: M + 'static,
+        Kv: Records,
+        Time: AxisName,
+    >(
+        &self,
+        device: &mut Device,
+        query: &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        blocks: &Blocks<KvHeads, Head, Kv, Chips>,
+        items: &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+        shape: Shape<Kv::Shape>,
+    ) -> HbmTensor<bf16, Chips, m![Rows, Queries]> {
+        const {
+            assert!(Queries::SIZE == KvHeads::SIZE * Groups::SIZE * Head::SIZE);
+            assert!(Groups::SIZE <= 4);
+        }
+        // SAFETY: `Queries == KvHeads * Groups * Head`; items only gather within `0..Rows`.
+        let q_heads: HeadRows<Rows, KvHeads, Groups, Head, Chips> = unsafe {
+            query
+                .view()
+                .reshape::<Chips, m![Rows, KvHeads, Groups, Head]>()
+                .alias()
+        };
+        let mut out_reach: HeadRows<ReachRows<Rows>, KvHeads, Groups, Head, Chips> =
+            HbmTensor::new();
+        let att: Attention<KvHeads, Groups, Head> = attention::Attention {
+            heads: PhantomData,
+            scale: f32::from_bits(SCALE as u32),
+        };
+        let pool = Layer { blocks, entry: 0 };
+        let boundary = NoopBoundary;
+        let mut bstate = ();
+        Module::forward(
+            &att,
+            device,
+            (),
+            &mut (),
+            (
+                &q_heads,
+                (items, shape, (&self.gather, pool)),
+                &mut out_reach,
+                (&boundary, &mut bstate),
+            ),
+        );
+        let mut out: HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]> = HbmTensor::new();
+        // SAFETY: read back the top `Rows` of `ReachRows<Rows>`.
+        let out_prefix = unsafe {
+            out_reach.view().reshape::<Chips, m![
+                Rows # ({ Symbol<ReachRows<Rows>> }),
+                KvHeads,
+                Groups,
+                Head
+            ]>()
+        };
+        out_prefix.to_hbm_view(&mut device.tdma, out.view_mut());
+        // SAFETY: inverse of `Queries == KvHeads * Groups * Head`.
+        unsafe { out.reshape() }
+    }
+}
+
+impl<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M + 'static,
+    Kv: Records,
+    Time: AxisName,
+    const SCALE: usize,
+>
+    crate::Op<(
+        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        &Blocks<KvHeads, Head, Kv, Chips>,
+        &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+    )> for PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, blocks, items): (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<KvHeads, Head, Kv, Chips>,
+            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+        ),
+    ) -> Self::Output {
+        let shape = items.shape();
+        self.run(device, query, blocks, items, shape)
+    }
+}
+
+impl<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M + 'static,
+    Kv: Records,
+    Time: AxisName,
+    const SCALE: usize,
+>
+    crate::Op<(
+        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        &Blocks<KvHeads, Head, Kv, Chips>,
+        &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+        &Shape<Kv::Shape>,
+    )> for PagedItems<KvHeads, Groups, Head, SCALE>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, blocks, items, shape): (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<KvHeads, Head, Kv, Chips>,
+            &Items<KvHeads, Groups, Head, Waves, Chips, Time, Kv>,
+            &Shape<Kv::Shape>,
+        ),
+    ) -> Self::Output {
+        self.run(device, query, blocks, items, *shape)
+    }
+}
+
 impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
     Items<KvHeads, G, Head, Waves>
 {
@@ -767,13 +1004,14 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
         const {
             assert!(G::SIZE == 4 && KvHeads::SIZE == 8 && Head::SIZE == 128 && Q::SIZE == 4096);
         }
-        let rounded = attention.run_wide::<Waves, Rows, H, S, Env, true>(
-            dev,
-            env,
-            (query, attended),
-            (&self.wide, plan.wide, pool),
-            (boundary.0, boundary.1, 1),
-        );
+        let rounded =
+            attention.run_wide::<Waves, Rows, Rows, Chip, bf16, WideTime64, H, S, Env, true>(
+                dev,
+                env,
+                (query, attended),
+                (&self.wide, plan.wide, pool),
+                (boundary.0, boundary.1, 1),
+            );
         // All physical slices keep their own column; row zero lives on physical slice zero.
         unsafe { rounded.reshape() }
     }

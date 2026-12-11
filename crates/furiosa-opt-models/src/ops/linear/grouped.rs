@@ -341,6 +341,101 @@ where
     }
 }
 
+impl<In: AxisName, Out: AxisName, Chips: M, W, S, Format>
+    Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, Format>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    pub(crate) fn forward_quantized_halves<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<R, In, P, Chips>,
+        on_half_ready: impl FnMut(
+            &mut Device,
+            usize,
+            &HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        ),
+    ) -> (
+        HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+    ) {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_quantized_halves(device, input, on_half_ready)
+    }
+
+    pub(crate) fn forward_quantized_halves_split<SRow: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<Pieces<SRow, 2>, In, P, Chips>,
+        on_half_ready: impl FnMut(
+            &mut Device,
+            usize,
+            &HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        ),
+    ) -> (
+        HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+    ) {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_quantized_halves_split(device, input, on_half_ready)
+    }
+    pub(crate) fn forward_quantized_quarters_split<SRow: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<Pieces<SRow, 2>, In, P, Chips>,
+        on_qtr_ready: impl FnMut(
+            &mut Device,
+            usize,
+            &HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 4>> }]>,
+        ),
+    ) -> [HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 4>> }]>; 4] {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_quantized_quarters_split(device, input, on_qtr_ready)
+    }
+}
+
+impl<In: AxisName, Out: AxisName, W, S, Format>
+    Linear<In, Out, m![{ Symbol<Shard<2>> }], fp8::Rows<m![In], m![Out], W, S, Format>>
+where
+    W: Borrow<HbmTensor<f8e4m3, m![{ Symbol<Shard<2>> }], Packets<In, Out>>>,
+    S: Borrow<HbmTensor<f32, m![{ Symbol<Shard<2>> }], m![Out]>>,
+{
+    pub(crate) fn forward_gathered<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<R, In, P, m![{ Symbol<Shard<2>> }]>,
+        output: &mut HbmTensor<bf16, m![{ Symbol<Shard<2>> }], m![{ Symbol<Pieces<R, 2>> }, Out]>,
+    ) {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, m![{ Symbol<Shard<2>> }]> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_gathered(device, input, output);
+    }
+
+    pub(crate) fn forward_gathered_kept_dm<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<R, In, P, m![{ Symbol<Shard<2>> }]>,
+    ) -> KeptDm<bf16, In, Out, Pieces<R, 2>, m![{ Symbol<Shard<2>> }]> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, m![{ Symbol<Shard<2>> }]> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_gathered_kept_dm(device, input)
+    }
+}
+
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
     Op<(&'x HbmTensor<bf16, Chips, m![R, In]>, &Value<Chips>)>
     for GroupedOut<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
@@ -488,6 +583,147 @@ where
             device,
             (input, &mut super::rows::grouped::Output(&mut output)),
         );
+        output
+    }
+}
+
+#[derive(DeviceSend)]
+pub struct C0Dp<L>(pub L);
+
+#[derive(DeviceSend)]
+pub struct C0DpBlocks<L>(pub L);
+
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
+    Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
+    for C0Dp<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x HbmTensor<bf16, Chips, m![R, In]>,
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.affine.weight.0.borrow(),
+            scales: self.0.affine.weight.1.borrow(),
+        };
+        let mut output = HbmTensor::new();
+        weight.forward_c0_dp(device, input, &mut output);
+        output
+    }
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    KvHeads: AxisName,
+    G: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Time: AxisName,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+>
+    Op<(
+        &'x HbmTensor<bf16, Chips, m![R, In]>,
+        &crate::ops::attention::full::paged::Items<KvHeads, G, Head, Waves, Chips, Time>,
+    )> for C0Dp<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, items): (
+            &'x HbmTensor<bf16, Chips, m![R, In]>,
+            &crate::ops::attention::full::paged::Items<KvHeads, G, Head, Waves, Chips, Time>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        type Eight = crate::tensor::axis::Eight;
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.affine.weight.0.borrow(),
+            scales: self.0.affine.weight.1.borrow(),
+        };
+        let mut output: HbmTensor<bf16, Chips, m![R, Out]> = HbmTensor::new();
+        let live = items.rows().extent::<m![R]>();
+        if const { R::SIZE > 8 && R::SIZE.is_multiple_of(8) } && live <= 8 {
+            let src_pad: HbmTensor<bf16, Chips, m![Eight # R, In]> =
+                unsafe { input.view().alias() };
+            let slice: HbmTensor<bf16, Chips, m![Eight, In]> = unsafe { src_pad.view().alias() };
+            let mut out8: HbmTensor<bf16, Chips, m![Eight, Out]> = HbmTensor::new();
+            weight.forward_c0_dp_small(device, &slice, &mut out8);
+            let dst = unsafe { output.view_mut().reshape::<Chips, m![Eight #{!} R, Out]>() };
+            out8.view().to_hbm_view(&mut device.tdma, dst);
+        } else {
+            weight.forward_c0_dp(device, input, &mut output);
+        }
+        output
+    }
+}
+
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct SmallRows;
+
+impl<'x, In: AxisName, Out: AxisName, Chips: M, W, S, Tile: AxisName>
+    Op<(
+        &'x HbmTensor<bf16, Chips, m![{ Symbol<crate::tensor::axis::Eight> }, In]>,
+        &SmallRows,
+    )> for C0Dp<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![{ Symbol<crate::tensor::axis::Eight> }, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, _): (
+            &'x HbmTensor<bf16, Chips, m![{ Symbol<crate::tensor::axis::Eight> }, In]>,
+            &SmallRows,
+        ),
+    ) -> Self::Output {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.affine.weight.0.borrow(),
+            scales: self.0.affine.weight.1.borrow(),
+        };
+        let mut output = HbmTensor::new();
+        weight.forward_c0_dp_small(device, input, &mut output);
+        output
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
+    Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
+    for C0DpBlocks<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x HbmTensor<bf16, Chips, m![R, In]>,
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.affine.weight.0.borrow(),
+            scales: self.0.affine.weight.1.borrow(),
+        };
+        let mut output = HbmTensor::new();
+        weight.forward_c0_dp_blocks(device, input, &mut output);
         output
     }
 }

@@ -25,11 +25,16 @@ use crate::tensor::cache::{Blocks, Layer};
 use gqa::items::SINKS;
 use gqa::items::Shape;
 use gqa::items::{GroupTile, Tiled};
-pub use gqa::items::{Items, Plan, Tiling, Waves};
+pub use causal_chunk::{CausalChunkAttend, CausalChunkMasks, CausalChunkPages, ChunkTiles};
+pub use gqa::items::{
+    ItemKvScalar, Items, ItemsShape, PagedItems, Plan, ReachRows, ReadItemsShape, Records, Tiling,
+    Waves, WideTime64, WideTime128,
+};
 
 pub(crate) use {Physical as OPhysical, Slot as OSlot};
 
 mod append;
+pub mod causal_chunk;
 pub mod chunks;
 mod gqa {
     use super::*;

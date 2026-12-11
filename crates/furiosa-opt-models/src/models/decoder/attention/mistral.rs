@@ -30,6 +30,8 @@ use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::{io, marker::PhantomData};
 
+pub mod sp2;
+
 // --8<-- [start:composition]
 /// Mistral's decoder: cache scalar `D`, placement `P`, geometry `G`, projection forms `F`, `N`
 /// layers, norm `EPSILON` and score `SCALE` as FP32 bits, query pass `Q` and call rows `R`.

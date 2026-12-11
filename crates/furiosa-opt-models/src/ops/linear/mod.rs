@@ -4,7 +4,7 @@ pub use affine::{Affine, Bias, output, query};
 pub(crate) use affine::{Coefficients, Inputs, Outputs};
 pub(crate) use decode::Matrix;
 pub use experts::{ExpertMap, Experts};
-pub use grouped::{GroupedFp8, GroupedOut, PackedTile};
+pub use grouped::{C0Dp, C0DpBlocks, GroupedFp8, GroupedOut, PackedTile, SmallRows};
 pub use grouped_moe::MoeGroupMap;
 pub use kernel::ContractionMap;
 pub use projection::Rows as ProjectionRows;

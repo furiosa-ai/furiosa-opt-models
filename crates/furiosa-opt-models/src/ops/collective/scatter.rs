@@ -1050,11 +1050,9 @@ where
             assert!(256usize.is_multiple_of(K));
             assert!(KChunk::<Width, K>::SIZE.is_multiple_of(8));
         }
-        // SAFETY: `Pieces<S, N>` splits into `N` contiguous `S`-row blocks, one per destination chip.
         let parts = unsafe { input.view().reshape::<ChipMap<N>, m![{ O<N> }, S, Width]>() };
         let mut gathered: Gathered<S, Width, N> = HbmTensor::new();
         parts.to_hbm_view(&mut device.tdma, gathered.view_mut());
-        // SAFETY: destination chip index `O<N>` equals `ChipMap<N>` on the owning chip.
         let gathered: HbmTensor<bf16, ChipMap<N>, m![{ Symbol<Shard<N>> }, S, Width]> =
             unsafe { gathered.reshape() };
 
@@ -1222,6 +1220,68 @@ fn load_gathered_pair<S: AxisName, Width: AxisName>(
 
 pub struct Canonical;
 pub struct LocalRemote<const BLOCKED: bool = false>;
+pub struct LocalRemoteQuarters;
+
+axes![ShardQuarter = 4];
+
+fn load_local_remote_quarters<S: AxisName, Width: AxisName>(
+    device: &mut Device,
+    (l0, l1, l2, l3): (
+        &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 4>> }]>,
+        &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 4>> }]>,
+        &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 4>> }]>,
+        &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 4>> }]>,
+    ),
+    (p0, p1, p2, p3): (
+        &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 4>> }]>,
+        &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 4>> }]>,
+        &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 4>> }]>,
+        &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 4>> }]>,
+    ),
+    at: usize,
+    s0: &mut NormTile<bf16, S, Width, 1, ChipMap<2>>,
+    s1: &mut NormTile<bf16, S, Width, 1, ChipMap<2>>,
+) {
+    type QtrW<W> = Symbol<Part<W, 4>>;
+    type Tp<W> = Symbol<TileParts<W, 1>>;
+    const {
+        assert!(TileParts::<Width, 1>::SIZE.is_multiple_of(4));
+        assert!(Width::SIZE.is_multiple_of(4 * TileParts::<Width, 1>::SIZE));
+    }
+    let load_qtr = |device: &mut Device,
+                    src: &HbmTensor<bf16, ChipMap<2>, m![S, { QtrW<Width> }]>,
+                    dst: &mut NormTile<bf16, S, Width, 1, ChipMap<2>>,
+                    q: usize| {
+        let src_tile = src.view().tile::<m![S / 128], 1, m![
+            S / 128 = 1 # (S / 128),
+            S % 128,
+            { QtrW<Width> }
+        ]>(at);
+        let dst_q = unsafe {
+            dst.view_mut()
+                .reshape::<ChipMap<2>, m![S % 128 / ({ Symbol<NormLines<Width, 1>> })], m![
+                    S % ({ Symbol<NormLines<Width, 1>> }),
+                    ShardQuarter,
+                    ({ QtrW<Width> }) / (Width / ({ Tp<Width> }))
+                ], m![({ QtrW<Width> }) % (Width / ({ Tp<Width> }))]>()
+        }
+        .slice_tile::<m![ShardQuarter], 1, m![
+            S % ({ Symbol<NormLines<Width, 1>> }),
+            ShardQuarter = 1 #{!} 4,
+            ({ QtrW<Width> }) / (Width / ({ Tp<Width> }))
+        ]>(q);
+        src_tile.to_dm_view(&mut device.tdma, dst_q);
+    };
+    load_qtr(device, l0, s0, 0);
+    load_qtr(device, l1, s0, 1);
+    load_qtr(device, l2, s0, 2);
+    load_qtr(device, l3, s0, 3);
+    load_qtr(device, p0, s1, 0);
+    load_qtr(device, p1, s1, 1);
+    load_qtr(device, p2, s1, 2);
+    load_qtr(device, p3, s1, 3);
+}
+
 
 fn load_local_remote_pair<S: AxisName, Width: AxisName>(
     device: &mut Device,
@@ -1609,6 +1669,53 @@ where
     }
 }
 
+impl<'x, In: AxisName, Width: AxisName, S: AxisName, const P: usize, W, Sc, Format>
+    Op<&'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>>
+    for LinearScatter<
+        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Parallel<2>,
+        LocalRemoteQuarters,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Width]>>,
+{
+    type Output = Rows<bf16, 2, S, Width>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>,
+    ) -> Self::Output {
+        const {
+            assert!(TileRows::<Width, 1>::SIZE == 128);
+            assert!(S::SIZE.is_multiple_of(128));
+            assert!(Width::SIZE.is_multiple_of(4));
+            assert!(TileParts::<Width, 1>::SIZE.is_multiple_of(4));
+        }
+        let (mut p0, mut p1, mut p2, mut p3) = (None, None, None, None);
+        let [l0, l1, l2, l3] =
+            self.linear
+                .forward_quantized_quarters_split(device, input, |device, q, remote| {
+                    let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+                    if q == 0 {
+                        p0 = Some(exchanged);
+                    } else if q == 1 {
+                        p1 = Some(exchanged);
+                    } else if q == 2 {
+                        p2 = Some(exchanged);
+                    } else {
+                        p3 = Some(exchanged);
+                    }
+                });
+        let (p0, p1, p2, p3) = (p0.unwrap(), p1.unwrap(), p2.unwrap(), p3.unwrap());
+        reduce_scatter_tiles(device, |device, at, s0, s1| {
+            load_local_remote_quarters(device, (&l0, &l1, &l2, &l3), (&p0, &p1, &p2, &p3), at, s0, s1);
+        })
+    }
+}
+
+
 #[derive(DeviceSend)]
 pub struct LinearScatterNorm<
     L,
@@ -1785,6 +1892,85 @@ where
         )
     }
 }
+
+impl<
+    'x,
+    In: AxisName,
+    Width: AxisName,
+    S: AxisName,
+    const P: usize,
+    const EPSILON: usize,
+    const K: usize,
+    W,
+    Sc,
+    Format,
+    T,
+> Op<&'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>>
+    for LinearScatterNorm<
+        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Parallel<2>,
+        Width,
+        EPSILON,
+        K,
+        ChipMap<2>,
+        T,
+        LocalRemoteQuarters,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Width]>>,
+    T: Borrow<HbmTensor<bf16, ChipMap<2>, m![Width]>>,
+{
+    type Output = QuantizedRows<S, Width, K, ChipMap<2>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>,
+    ) -> Self::Output {
+        const {
+            assert!(TileRows::<Width, 1>::SIZE == 128);
+            assert!(S::SIZE.is_multiple_of(128));
+            assert!(Width::SIZE.is_multiple_of(4));
+            assert!(TileParts::<Width, 1>::SIZE.is_multiple_of(4));
+            assert!(Width::SIZE.is_multiple_of(K));
+            assert!(K.is_multiple_of(TileParts::<Width, 1>::SIZE));
+            assert!(256usize.is_multiple_of(K));
+            assert!(KChunk::<Width, K>::SIZE.is_multiple_of(8));
+        }
+        let (mut p0, mut p1, mut p2, mut p3) = (None, None, None, None);
+        let [l0, l1, l2, l3] =
+            self.linear
+                .forward_quantized_quarters_split(device, input, |device, q, remote| {
+                    let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+                    if q == 0 {
+                        p0 = Some(exchanged);
+                    } else if q == 1 {
+                        p1 = Some(exchanged);
+                    } else if q == 2 {
+                        p2 = Some(exchanged);
+                    } else {
+                        p3 = Some(exchanged);
+                    }
+                });
+        let (p0, p1, p2, p3) = (p0.unwrap(), p1.unwrap(), p2.unwrap(), p3.unwrap());
+        reduce_scatter_norm_tiles::<S, Width, EPSILON, K>(
+            device,
+            self.weight.tensor(),
+            |device, at, s0, s1| {
+                load_local_remote_quarters(
+                    device,
+                    (&l0, &l1, &l2, &l3),
+                    (&p0, &p1, &p2, &p3),
+                    at,
+                    s0,
+                    s1,
+                );
+            },
+        )
+    }
+}
+
 
 #[derive(DeviceSend)]
 pub struct ReduceScatterRms<

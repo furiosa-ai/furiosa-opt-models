@@ -11,14 +11,14 @@ use crate::Op;
 use crate::ops::attention::softmax::merge::merge;
 
 /// A value a flit on slices `Slices`, `T` steps of them.
-type Values<Slices, T> = DmTensor<i32, Chip, m![1 # 2], Slices, m![{ T }, 1 # 8]>;
+type Values<Slices, T, Chips = Chip> = DmTensor<i32, Chips, m![1 # 2], Slices, m![{ T }, 1 # 8]>;
 /// A main-engine stream of [`Values`] at stage `S`.
-type Flits<'l, Slices, T, S = stage::Tag, Stash = Fresh> = VectorTensor<
+type Flits<'l, Slices, T, Chips = Chip, S = stage::Tag, Stash = Fresh> = VectorTensor<
     'l,
     { Tu::Main },
     S,
     i32,
-    Chip,
+    Chips,
     m![1 # 2],
     Slices,
     T,
@@ -30,17 +30,18 @@ type Flits<'l, Slices, T, S = stage::Tag, Stash = Fresh> = VectorTensor<
 /// Applies stages to every value of an input, from the tag stage on, and commits them.
 struct Map;
 
-impl<Slices: M, T: M, S: stage::Stage, Stash: StashState, F> Op<(&Values<Slices, T>, F)> for Map
+impl<Slices: M, T: M, Chips: M, S: stage::Stage, Stash: StashState, F>
+    Op<(&Values<Slices, T, Chips>, F)> for Map
 where
-    F: for<'l> FnOnce(Flits<'l, Slices, T>) -> Flits<'l, Slices, T, S, Stash>,
+    F: for<'l> FnOnce(Flits<'l, Slices, T, Chips>) -> Flits<'l, Slices, T, Chips, S, Stash>,
 {
-    type Output = Values<Slices, T>;
+    type Output = Values<Slices, T, Chips>;
 
     fn forward(
         &self,
         context: &mut Device,
-        (input, stages): (&Values<Slices, T>, F),
-    ) -> Values<Slices, T> {
+        (input, stages): (&Values<Slices, T, Chips>, F),
+    ) -> Values<Slices, T, Chips> {
         let stream = context.main.begin(input.view()).fetch::<T, m![1 # 8]>();
         let stream = stream.collect::<T, m![1 # 8]>().vector_init();
         stages(stream.vector_intra_slice_tag(TagMode::Zero))
@@ -51,19 +52,27 @@ where
 }
 
 /// One value a job, or a job's input, every job on every slice.
-type Jobs<T> = Values<m![1 # 256], T>;
+type Jobs<T, Chips = Chip> = Values<m![1 # 256], T, Chips>;
 
 /// Rows `8 tile .. 8 tile + 8` of `items`, each merged from its items' `partials` and `scales`
 /// into its row of `attended`.
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows: AxisName>
+impl<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Rows: AxisName,
+    Chips: M,
+    Time: AxisName,
+>
     Op<(
-        &Wide<KvHeads, Head, Waves>,
+        &Wide<KvHeads, Head, Waves, Chips, Time>,
         (
-            &HbmTensor<f32, Chip, m![Columns, KvHeads, Groups, Head]>,
-            &HbmTensor<f32, Chip, m![Columns, KvHeads, Groups, Lane]>,
+            &HbmTensor<f32, Chips, m![Columns, KvHeads, Groups, Head]>,
+            &HbmTensor<f32, Chips, m![Columns, KvHeads, Groups, Lane]>,
         ),
         usize,
-        HbmTensorViewMut<'_, bf16, Chip, m![Rows, KvHeads, Groups, Head]>,
+        HbmTensorViewMut<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
     )> for Attention<KvHeads, Groups, Head>
 {
     type Output = ();
@@ -72,25 +81,26 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         &self,
         context: &mut Device,
         (items, (partials, scales), tile, attended): (
-            &Wide<KvHeads, Head, Waves>,
+            &Wide<KvHeads, Head, Waves, Chips, Time>,
             (
-                &HbmTensor<f32, Chip, m![Columns, KvHeads, Groups, Head]>,
-                &HbmTensor<f32, Chip, m![Columns, KvHeads, Groups, Lane]>,
+                &HbmTensor<f32, Chips, m![Columns, KvHeads, Groups, Head]>,
+                &HbmTensor<f32, Chips, m![Columns, KvHeads, Groups, Lane]>,
             ),
             usize,
-            HbmTensorViewMut<'_, bf16, Chip, m![Rows, KvHeads, Groups, Head]>,
+            HbmTensorViewMut<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
         ),
     ) {
-        let mut rows = |table: &HbmTensor<i32, Chip, m![Decodes, 1 # 8]>| -> Jobs<m![Eight]> {
-            // SAFETY: a tile's eight rows of a table nothing writes once derived.
-            let rows: HbmTensor<i32, Chip, m![Eight, 1 # 8]> = unsafe {
-                let tile = table
-                    .view()
-                    .tile::<m![Decodes], 8, m![Decodes = 8 # Decodes, 1 # 8]>(8 * tile);
-                tile.reshape::<Chip, m![Eight # Decodes, 1 # 8]>().alias()
+        let mut rows =
+            |table: &HbmTensor<i32, Chips, m![Decodes, 1 # 8]>| -> Jobs<m![Eight], Chips> {
+                // SAFETY: a tile's eight rows of a table nothing writes once derived.
+                let rows: HbmTensor<i32, Chips, m![Eight, 1 # 8]> = unsafe {
+                    let tile = table
+                        .view()
+                        .tile::<m![Decodes], 8, m![Decodes = 8 # Decodes, 1 # 8]>(8 * tile);
+                    tile.reshape::<Chips, m![Eight # Decodes, 1 # 8]>().alias()
+                };
+                rows.to_dm(&mut context.tdma)
             };
-            rows.to_dm(&mut context.tdma)
-        };
         let jobs = &items.jobs;
         let (firsts, counts, indices) = (rows(&jobs.firsts), rows(&jobs.counts), rows(&jobs.rows));
         // A job's inputs: its row's items when it has two or more; else it writes the spare row.
@@ -105,8 +115,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
             }),
         );
         let operand = |context: &mut Device,
-                       input: &Jobs<m![Eight]>|
-         -> VrfTensor<i32, Chip, m![1 # 2], m![1 # 256], m![Eight, 1 # 8]> {
+                       input: &Jobs<m![Eight], Chips>|
+         -> VrfTensor<i32, Chips, m![1 # 2], m![1 # 256], m![Eight, 1 # 8]> {
             context
                 .sub
                 .begin(input.view())
@@ -144,7 +154,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         );
         let (firsts, limits) = (operand(context, &firsts), operand(context, &inputs));
         // Input `q` of job `j`: its row's item `first + q`, live while `q` is below its inputs.
-        let ordinals: Jobs<m![Eight, Input]> = jobs.inputs.to_dm(&mut context.tdma);
+        let ordinals: Jobs<m![Eight, Input], Chips> = jobs.inputs.to_dm(&mut context.tdma);
         let slots = Op::forward(
             &Map,
             &mut *context,
@@ -162,7 +172,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
             }),
         );
         // Each job input's slot as a byte offset, `size` bytes a slot.
-        let bytes = |context: &mut Device, size: i32| -> HbmTensor<i32, Chip, m![Eight, Input]> {
+        let bytes = |context: &mut Device, size: i32| -> HbmTensor<i32, Chips, m![Eight, Input]> {
             let bytes = Op::forward(
                 &Map,
                 &mut *context,
@@ -174,14 +184,15 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         };
         let pieces = bytes(context, Plan::partial_stride::<KvHeads, Groups, Head>());
         let parts = bytes(context, Plan::scale_stride::<KvHeads, Groups>());
-        let inputs: HbmTensor<i32, Chip, m![Eight]> = inputs.to_hbm(&mut context.tdma);
-        let targets: HbmTensor<i32, Chip, m![Eight]> = targets.to_hbm(&mut context.tdma);
-        let live: HbmTensor<i32, Chip, m![Eight, Input]> = live.to_hbm(&mut context.tdma);
-        let live: DmTensor<i32, Chip, Self::ItemCluster, m![Eight, Input / 2], m![Input % 2]> =
+        let inputs: HbmTensor<i32, Chips, m![Eight]> = inputs.to_hbm(&mut context.tdma);
+        let targets: HbmTensor<i32, Chips, m![Eight]> = targets.to_hbm(&mut context.tdma);
+        let live: HbmTensor<i32, Chips, m![Eight, Input]> = live.to_hbm(&mut context.tdma);
+        let live: DmTensor<i32, Chips, Self::ItemCluster, m![Eight, Input / 2], m![Input % 2]> =
             live.to_dm(&mut context.tdma);
         let pieces: Self::MergeDm<
             Input,
             m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups, Head],
+            Chips,
         > = partials
             .view()
             .gather::<m![Columns], m![KvHeads, Groups, Head]>()
@@ -191,6 +202,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         let terms: Self::MergeDm<
             Input,
             m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups, Lane],
+            Chips,
         > = scales
             .view()
             .gather::<m![Columns], m![KvHeads, Groups, Lane]>()
@@ -201,10 +213,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         let terms: Self::MergeDm<
             Input,
             m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups, 1 # 8],
+            Chips,
         > = unsafe { terms.reshape() };
         let tags: VrfTensor<
             i4,
-            Chip,
+            Chips,
             Self::ItemCluster,
             m![Eight, Input / 2],
             m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups, 1 # 8],
@@ -225,6 +238,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         let terms: Self::MergeDm<
             Input,
             m![Input % 2, KvHeads % ({ Local<KvHeads> }), Groups, 1 # 8],
+            Chips,
         > = context
             .main
             .begin(terms.view())
@@ -243,7 +257,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Waves: AxisName, Rows:
         // Each of a job's 32 slices adds its part of the epsilon, so it is added once.
         let merged: DmTensor<
             bf16,
-            Chip,
+            Chips,
             Self::ItemCluster,
             m![Eight, 1 # 32],
             m![KvHeads % ({ Local<KvHeads> }), Groups, Head],

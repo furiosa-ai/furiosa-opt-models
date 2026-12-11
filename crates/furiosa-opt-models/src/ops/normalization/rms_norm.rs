@@ -547,6 +547,308 @@ type TileLanes<W> = Lanes<
     m![W % 4],
 >;
 
+#[derive(DeviceSend)]
+pub struct SmallRmsNorm<
+    Width: AxisName,
+    const EPSILON: usize,
+    Chips: M = m![1],
+    W = Weight<m![Width], Chips, HbmTensor<bf16, Chips, m![Width]>>,
+>(pub RmsNorm<Width, EPSILON, Chips, W>);
+
+impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
+    Op<&HbmTensor<D, Chips, m![R, Width]>>
+    for SmallRmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<D, Chips, m![R, Width]>,
+    ) -> Self::Output {
+        use crate::ops::linear::rows::grouped::{
+            QuarterWidth, SmallHalfR, SmallQuarterDm, SmallQuarterParts, SmallQuarterSlices,
+            SmallRowSlots,
+        };
+        if const {
+            R::SIZE >= 16
+                && R::SIZE.is_multiple_of(2)
+                && (R::SIZE / 2) <= SmallRowSlots::SIZE
+                && Width::SIZE.is_multiple_of(4 * 256)
+                && QuarterWidth::<Width>::SIZE * 4 + 1024 <= crate::specialize::VRF
+        } {
+            type Qw<W> = Symbol<QuarterWidth<W>>;
+            type QuarterLanes<W> = Lanes<
+                m![W % ({ Qw<W> }) / 8],
+                m![W % 8],
+                m![W % ({ Qw<W> }) / 8, W % 8 / 4 % 2],
+                m![W % 4],
+            >;
+            let weight: VrfTensor<
+                f32,
+                Chips,
+                SmallHalfR<R>,
+                SmallQuarterSlices<R, Width>,
+                m![Width % ({ Qw<Width> }) / 8, Width % 8],
+            > = device
+                .sub
+                .begin(
+                    self.0
+                        .weight
+                        .tensor()
+                        .to_dm::<
+                            SmallHalfR<R>,
+                            SmallQuarterSlices<R, Width>,
+                            m![Width % ({ Qw<Width> })],
+                        >(&mut device.tdma)
+                        .view(),
+                )
+                .fetch::<m![Width % ({ Qw<Width> }) / 16], m![Width % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Width % ({ Qw<Width> }) / 8], m![Width % 8]>()
+                .to_vrf();
+            let rows: SmallQuarterDm<D, R, Width, Chips> = input.to_dm(&mut device.tdma);
+            let mean: DmTensor<
+                f32,
+                Chips,
+                SmallHalfR<R>,
+                m![R % (R / 2) # SmallRowSlots, SmallQuarterParts],
+                m![1 # 8],
+            > = Squares::<
+                QuarterLanes<Width>,
+                Width,
+                m![1],
+                m![Width / ({ Qw<Width> })],
+                EPSILON,
+            >::of(&mut device.main, rows.view())
+            .vector_inter_slice_reduce::<
+                m![R % (R / 2) # SmallRowSlots, SmallQuarterParts],
+                m![1],
+            >(InterSliceReduceOpF32::Add)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+            let mean: DmTensor<
+                f32,
+                Chips,
+                SmallHalfR<R>,
+                SmallQuarterSlices<R, Width>,
+                m![1 # 8],
+            > = unsafe { mean.reshape() };
+            let inverse =
+                Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+                    .to_vrf::<m![1 # 8]>();
+            let normalized: SmallQuarterDm<bf16, R, Width, Chips> =
+                Scale::<QuarterLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
+                    .commit();
+            return normalized.to_hbm(&mut device.tdma);
+        }
+        type HalfR<R> = m![R / (R / 2)];
+        type SmallSlices<R, W> = m![
+            R % (R / 2) # ({ Symbol<Lines<W, VECTORS>> }),
+            W / (W / ({ Symbol<TileParts<W, VECTORS>> }))
+        ];
+        const {
+            assert!(
+                R::SIZE >= 2
+                    && R::SIZE.is_multiple_of(2)
+                    && (R::SIZE / 2) <= Lines::<Width, VECTORS>::SIZE
+            );
+        }
+        let weight: VrfTensor<
+            f32,
+            Chips,
+            HalfR<R>,
+            SmallSlices<R, Width>,
+            m![{ TilePart<Width, VECTORS> } / 8, Width % 8],
+        > = device
+            .sub
+            .begin(
+                self.0
+                    .weight
+                    .tensor()
+                    .to_dm::<HalfR<R>, SmallSlices<R, Width>, TilePart<Width, VECTORS>>(
+                        &mut device.tdma,
+                    )
+                    .view(),
+            )
+            .fetch::<m![{ TilePart<Width, VECTORS> } / 16], m![Width % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+            .to_vrf();
+        let rows: DmTensor<D, Chips, HalfR<R>, SmallSlices<R, Width>, TilePart<Width, VECTORS>> =
+            input.to_dm(&mut device.tdma);
+        let mean: DmTensor<
+            f32,
+            Chips,
+            HalfR<R>,
+            m![
+                R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }),
+                { Symbol<TileParts<Width, VECTORS>> }
+            ],
+            m![1 # 8],
+        > = Squares::<
+            TileLanes<Width>,
+            Width,
+            m![1],
+            m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
+            EPSILON,
+        >::of(&mut device.main, rows.view())
+        .vector_inter_slice_reduce::<
+            m![R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+            m![1],
+        >(InterSliceReduceOpF32::Add)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+        let mean: DmTensor<f32, Chips, HalfR<R>, SmallSlices<R, Width>, m![1 # 8]> =
+            unsafe { mean.reshape() };
+        let inverse = Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+            .to_vrf::<m![1 # 8]>();
+        let normalized: DmTensor<
+            bf16,
+            Chips,
+            HalfR<R>,
+            SmallSlices<R, Width>,
+            TilePart<Width, VECTORS>,
+        > = Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
+            .commit();
+        normalized.to_hbm(&mut device.tdma)
+    }
+}
+
+impl<
+    D,
+    Width: AxisName,
+    R: AxisName,
+    KvHeads: AxisName,
+    G: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Time: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+    T,
+>
+    Op<(
+        &HbmTensor<D, Chips, m![R, Width]>,
+        &crate::ops::attention::full::paged::Items<KvHeads, G, Head, Waves, Chips, Time>,
+    )> for SmallRmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, items): (
+            &HbmTensor<D, Chips, m![R, Width]>,
+            &crate::ops::attention::full::paged::Items<KvHeads, G, Head, Waves, Chips, Time>,
+        ),
+    ) -> Self::Output {
+        type Eight = crate::tensor::axis::Eight;
+        let live = items.rows().extent::<m![R]>();
+        if const { R::SIZE > 8 && R::SIZE.is_multiple_of(8) } && live <= 8 {
+            let src_pad: HbmTensor<D, Chips, m![Eight # R, Width]> = unsafe { input.view().alias() };
+            let slice: HbmTensor<D, Chips, m![Eight, Width]> = unsafe { src_pad.view().alias() };
+            let normed = self.forward(device, &slice);
+            let mut out: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
+            let dst = unsafe { out.view_mut().reshape::<Chips, m![Eight #{!} R, Width]>() };
+            normed.view().to_hbm_view(&mut device.tdma, dst);
+            out
+        } else {
+            self.forward(device, input)
+        }
+    }
+}
+
+#[derive(DeviceSend)]
+pub struct TiledRmsNorm<
+    Width: AxisName,
+    const EPSILON: usize,
+    Chips: M = m![1],
+    W = Weight<m![Width], Chips, HbmTensor<bf16, Chips, m![Width]>>,
+>(pub RmsNorm<Width, EPSILON, Chips, W>);
+
+impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
+    Op<&HbmTensor<D, Chips, m![R, Width]>>
+    for TiledRmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<D, Chips, m![R, Width]>,
+    ) -> Self::Output {
+        type Tr<W> = Symbol<TileRows<W, VECTORS>>;
+        const {
+            assert!(R::SIZE.is_multiple_of(TileRows::<Width, VECTORS>::SIZE));
+        }
+        let weight = super::tile_feature::<R, Width, VECTORS, Chips>(device, self.0.weight.tensor());
+        let tiles = R::SIZE / TileRows::<Width, VECTORS>::SIZE;
+        let mut output: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
+        let mut rows: Tile<D, R, Width, VECTORS, Chips> = DmTensor::new();
+        let mut norm: Tile<bf16, R, Width, VECTORS, Chips> = DmTensor::new();
+        #[unroll]
+        for t in 0..tiles {
+            input
+                .view()
+                .tile::<m![R / ({ Tr<Width> })], 1, m![
+                    R / ({ Tr<Width> }) = 1 # (R / ({ Tr<Width> })),
+                    R % ({ Tr<Width> }),
+                    Width
+                ]>(t)
+                .to_dm_view(&mut device.tdma, rows.view_mut());
+            let mean: DmTensor<
+                f32,
+                Chips,
+                m![R % ({ Tr<Width> }) / ({ Symbol<Lines<Width, VECTORS>> })],
+                m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+                m![1 # 8],
+            > = Squares::<
+                TileLanes<Width>,
+                Width,
+                m![1],
+                m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
+                EPSILON,
+            >::of(&mut device.main, rows.view())
+            .vector_inter_slice_reduce::<
+                m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+                m![1],
+            >(InterSliceReduceOpF32::Add)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+            let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> = unsafe { mean.reshape() };
+            let inverse =
+                Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+                    .to_vrf::<m![1 # 8]>();
+            Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
+                .commit_view(norm.view_mut());
+            norm.view().to_hbm_view(
+                &mut device.tdma,
+                output
+                    .view_mut()
+                    .tile::<m![R / ({ Tr<Width> })], 1, m![
+                        R / ({ Tr<Width> }) = 1 #{!} (R / ({ Tr<Width> })),
+                        R % ({ Tr<Width> }),
+                        Width
+                    ]>(t),
+            );
+        }
+        output
+    }
+}
+
 /// Rows of `D` normalized by their RMS and the learned weight, rounded once to BF16, a tile at a
 /// time on `Main` or `Sub`: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
 impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
@@ -589,6 +891,106 @@ where
                 matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
                 "RmsNorm on HBM requires Transfer::Noop or Transfer::Tdma"
             );
+        }
+        if const {
+            R::SIZE < TileRows::<Width, VECTORS>::SIZE
+                && R::SIZE >= 2
+                && R::SIZE.is_multiple_of(2)
+                && (R::SIZE / 2) <= Lines::<Width, VECTORS>::SIZE
+        } {
+            type HalfR<R> = m![R / (R / 2)];
+            type SmallSlices<R, W> = m![
+                R % (R / 2) # ({ Symbol<Lines<W, VECTORS>> }),
+                W / (W / ({ Symbol<TileParts<W, VECTORS>> }))
+            ];
+            let weight: VrfTensor<
+                f32,
+                Chips,
+                HalfR<R>,
+                SmallSlices<R, Width>,
+                m![{ TilePart<Width, VECTORS> } / 8, Width % 8],
+            > = device
+                .sub
+                .begin(
+                    self.weight
+                        .tensor()
+                        .to_dm::<HalfR<R>, SmallSlices<R, Width>, TilePart<Width, VECTORS>>(
+                            &mut device.tdma,
+                        )
+                        .view(),
+                )
+                .fetch::<m![{ TilePart<Width, VECTORS> } / 16], m![Width % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+                .to_vrf();
+            let rows: DmTensor<D, Chips, HalfR<R>, SmallSlices<R, Width>, TilePart<Width, VECTORS>> =
+                input.to_dm(&mut device.tdma);
+            let mean: DmTensor<
+                f32,
+                Chips,
+                HalfR<R>,
+                m![
+                    R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }),
+                    { Symbol<TileParts<Width, VECTORS>> }
+                ],
+                m![1 # 8],
+            > = Squares::<
+                    TileLanes<Width>,
+                    Width,
+                    m![1],
+                    m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
+                    EPSILON,
+                >::of(&mut device.main, rows.view())
+                .vector_inter_slice_reduce::<
+                    m![R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+                    m![1],
+                >(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            // SAFETY: every slice of a row holds the same statistic.
+            let mean: DmTensor<f32, Chips, HalfR<R>, SmallSlices<R, Width>, m![1 # 8]> =
+                unsafe { mean.reshape() };
+            let inverse =
+                Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+                    .to_vrf::<m![1 # 8]>();
+            let normalized: DmTensor<
+                bf16,
+                Chips,
+                HalfR<R>,
+                SmallSlices<R, Width>,
+                TilePart<Width, VECTORS>,
+            > = Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
+                .commit();
+            return normalized.to_hbm(&mut device.tdma);
+        }
+        if const { R::SIZE < TileRows::<Width, VECTORS>::SIZE } {
+            let staged: DmTensor<
+                D,
+                Chips,
+                super::Cluster,
+                super::FeatureSlices<Width>,
+                super::Element<Width, R>,
+            > = input.to_dm(&mut device.tdma);
+            let variance: DmTensor<f32, Chips, super::Cluster, Reduced, m![R, 1 # 8]> =
+                Squares::<SpreadLanes<Width, m![R]>, Width, m![R], Parts<Width>, EPSILON>::of(
+                    &mut device.main,
+                    staged.view(),
+                )
+                .vector_inter_slice_reduce::<Reduced, m![R]>(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            let variance: DmTensor<f32, Chips, super::Cluster, super::FeatureSlices<Width>, m![R, 1 # 8]> =
+                unsafe { variance.reshape() };
+            let inverse: VrfTensor<f32, Chips, super::Cluster, super::FeatureSlices<Width>, m![R, 1 # 8]> =
+                Root::<m![R], m![1 # 8]>::of(&mut device.sub, variance.view(), |square| square)
+                    .to_vrf();
+            let scale = self.weight.lanes(device);
+            let normalized: super::Spread<Width, R, Chips> =
+                Scale::<SpreadLanes<Width, m![R]>>::of(&mut device.main, staged.view(), &inverse, &scale)
+                    .commit();
+            return normalized.to_hbm(&mut device.tdma);
         }
         let weight = super::tile_feature::<R, Width, VECTORS, Chips>(device, self.weight.tensor());
         super::tile_loop::<D, R, Width, VECTORS, Chips>(
