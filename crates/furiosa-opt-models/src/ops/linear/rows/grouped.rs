@@ -2867,7 +2867,13 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                     I % ({ Pk<I, O, DefaultTile> })
                 ],
             >,
-            DmTensor<f32, Chips, DpCluster, DpKept<I, O, DpPad32>, m![O % ({ Nr<I, O, DefaultTile> })]>,
+            DmTensor<
+                f32,
+                Chips,
+                DpCluster,
+                DpKept<I, O, DpPad32>,
+                m![O % ({ Nr<I, O, DefaultTile> })],
+            >,
         ) {
             // SAFETY: `O / Np == HalfPasses * 2`, grouping two consecutive passes across the two clusters.
             let codes = unsafe {
@@ -2916,12 +2922,13 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                 .view()
                 .reshape::<Chips, DpCluster, Slices<I, O, DefaultTile>, m![DpPad32]>()
         };
-        let factors: VrfTensor<f32, Chips, DpCluster, Slices<I, O, DefaultTile>, m![DpPad32]> = device
-            .sub
-            .begin(broadcast)
-            .fetch::<m![DpPad32 / 8], m![DpPad32 % 8]>()
-            .collect::<m![DpPad32 / 8], m![DpPad32 % 8]>()
-            .to_vrf();
+        let factors: VrfTensor<f32, Chips, DpCluster, Slices<I, O, DefaultTile>, m![DpPad32]> =
+            device
+                .sub
+                .begin(broadcast)
+                .fetch::<m![DpPad32 / 8], m![DpPad32 % 8]>()
+                .collect::<m![DpPad32 / 8], m![DpPad32 % 8]>()
+                .to_vrf();
         let mut coded: DmTensor<
             f8e4m3,
             Chips,
@@ -2950,12 +2957,14 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                 DpPad32 % 8,
                 I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> }),
                 DpPad32 / ({ Symbol<Fp8FillBlock<I, O>> })
-            ], m![DpPad32 % ({ Symbol<Fp8FillBlock<I, O>> }) / 8, I % ({ Pk<I, O, DefaultTile> })]>()
+            ], m![DpPad32 % ({ Symbol<Fp8FillBlock<I, O>> }) / 8, I % ({ Pk<I, O, DefaultTile> })]>(
+            )
             .collect::<m![
                 DpPad32 % 8,
                 I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> }),
                 DpPad32 / ({ Symbol<Fp8FillBlock<I, O>> })
-            ], m![DpPad32 % ({ Symbol<Fp8FillBlock<I, O>> }) / 8, I % ({ Pk<I, O, DefaultTile> })]>()
+            ], m![DpPad32 % ({ Symbol<Fp8FillBlock<I, O>> }) / 8, I % ({ Pk<I, O, DefaultTile> })]>(
+            )
             .to_trf();
         let mut act_scales_dm: DmTensor<
             f32,

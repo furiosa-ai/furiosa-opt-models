@@ -14,13 +14,13 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
 use crate::load::Load;
 use crate::ops::hyper::{RowVecHbm, RowsHbm, StreamCollapse, StreamsHbm};
 use crate::tensor::axis::Sixteen;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
+use crate::{Module, Op};
 
 axes![
     E4 = 4,
@@ -1072,6 +1072,12 @@ impl<SlotRows: AxisName, TopK2: AxisName, Hidden: AxisName, Slots: AxisName, Chi
                 .reshape::<Chips, m![SlotRows, TopK2, Hidden]>()
                 .alias()
         };
-        StreamCollapse::<TopK2>::new().forward(device, (&active, weights, live_rows))
+        Module::forward(
+            &StreamCollapse::<TopK2>::new(),
+            device,
+            (),
+            &mut (),
+            (&active, weights, live_rows),
+        )
     }
 }

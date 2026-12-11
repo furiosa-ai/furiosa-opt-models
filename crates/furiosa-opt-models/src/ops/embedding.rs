@@ -84,7 +84,7 @@ impl<'r, 'p, const LAYER: usize, R: M + 'static, H: AxisName, Chips: M>
             &'p HbmTensor<bf16, Chips, m![{ R }, H]>,
         ),
     ) -> Self::Output {
-        Op::forward(&Add, device, (residual, host_features))
+        Module::forward(&Add, device, (), &mut (), (residual, host_features))
     }
 }
 
@@ -107,7 +107,7 @@ impl<'r, 'p, const LAYER: usize, R: AxisName, S: AxisName, H: AxisName, Chips: M
         // SAFETY: `[R, S, H]` flattens cleanly to `[(R, S), H]` in row-major order.
         let r_flat: HbmTensor<bf16, Chips, m![(R, S), H]> = unsafe { residual.view().alias() };
         let h_flat: HbmTensor<bf16, Chips, m![(R, S), H]> = unsafe { host_features.view().alias() };
-        let sum = Op::forward(&Add, device, (&r_flat, &h_flat));
+        let sum = Module::forward(&Add, device, (), &mut (), (&r_flat, &h_flat));
         unsafe { sum.reshape() }
     }
 }
