@@ -40,8 +40,11 @@ from furiosa_opt_scheduler.machine import (
     branch_seam_laws as bslaws,
     broadcast_rmw_laws as brlaws,
     collective_laws as claws,
+    decode_skew_laws as dslaws,
     dispatch_laws as dlaws,
+    dpe_rate_laws as drlaws,
     engine_laws as el,
+    expert_dispatch_laws as edlaws,
     fifo_laws as fl,
     fusion_laws as fulaws,
     hbm_laws as hlaws,
@@ -1822,6 +1825,189 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 )
             ),
         )
+    if law == "fp8_dpe_trf":
+        field = str(params.get("metric", "total_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    drlaws.fp8_dpe_rate_and_trf_bank_us(
+                        x,
+                        k_slice=int(params.get("k_slice", 64)),
+                        rows=int(params.get("rows", 192)),
+                        trf_reuse=int(params.get("trf_reuse", 4)),
+                        trf_a_kib=float(params.get("trf_a_kib", 24.0)),
+                        trf_b_kib=float(params.get("trf_b_kib", 24.0)),
+                        land_burst_bytes=int(params.get("land_burst_bytes", 256)),
+                        is_down_proj=bool(params.get("is_down_proj", False)),
+                        use_pipe_state=bool(params.get("use_pipe_state", True)),
+                        groups_per_layer=int(params.get("groups_per_layer", 4)),
+                        layers=int(params.get("layers", 40)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "switch_slice0_hop":
+        field = str(params.get("metric", "switch_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    drlaws.switch_slice0_ring_hop_us(
+                        x,
+                        int(params["payload_bytes"]),
+                        slice0=int(params.get("slice0", 1)),
+                        groups_per_layer=int(params.get("groups_per_layer", 4)),
+                        layers=int(params.get("layers", 1)),
+                        base_us=float(params.get("base_us", 0.0)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "stos_fanout_multicast":
+        field = str(params.get("metric", "selected_expert_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    drlaws.stos_fanout_vs_hbm_multicast_us(
+                        x,
+                        fanout=int(params.get("fanout", 32)),
+                        src_slices=int(params.get("src_slices", 32)),
+                        live_rows=int(params.get("live_rows", 16)),
+                        active_experts=int(params.get("active_experts", 38)),
+                        use_hbm_multicast=bool(params.get("use_hbm_multicast", True)),
+                        layers=int(params.get("layers", 48)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "row_group_dup":
+        field = str(params.get("metric", "site_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    edlaws.row_group_weight_duplication_us(
+                        x,
+                        read_row_groups=int(params.get("read_row_groups", 2)),
+                        live_rows=int(params.get("live_rows", 1)),
+                        layers=int(params.get("layers", 48)),
+                        sites_per_layer=int(params.get("sites_per_layer", 2)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "expert_dispatch_sg":
+        field = str(params.get("metric", "per_expert_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    edlaws.single_expert_dispatch_vs_supergroup_us(
+                        x,
+                        mode=params.get("mode", "single_expert_kept_dm"),
+                        active_experts=int(params.get("active_experts", 119)),
+                        live_rows=int(params.get("live_rows", 128)),
+                        shared_trf_qsa=bool(params.get("shared_trf_qsa", True)),
+                        layers=int(params.get("layers", 48)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "prefix_tier_ep4_skew":
+        field = str(params.get("metric", "total_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    edlaws.prefix_tier_and_ep4_skew_us(
+                        x,
+                        sharding=params.get("sharding", "tp4_e8"),
+                        regime=params.get("regime", "decode_4d"),
+                        ep_placement=params.get("ep_placement", "strided"),
+                        e_global=int(params.get("e_global", 64)),
+                        standalone_1l_serving=bool(params.get("standalone_1l_serving", True)),
+                        dual_switch_pcie=bool(params.get("dual_switch_pcie", True)),
+                        layers=int(params.get("layers", 40)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "tp2_decode_items":
+        field = str(params.get("metric", "total_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    dslaws.tp2_small_batch_collective_and_items_us(
+                        x,
+                        workload=params.get("workload", "decode"),
+                        live_rows=int(params.get("live_rows", 1)),
+                        context_len=int(params.get("context_len", 1_536)),
+                        use_1hop_bf16_reduce=bool(params.get("use_1hop_bf16_reduce", True)),
+                        use_fused_ar_norm=bool(params.get("use_fused_ar_norm", True)),
+                        use_small_rms_norm=bool(params.get("use_small_rms_norm", True)),
+                        use_paged_items_lut=bool(params.get("use_paged_items_lut", True)),
+                        use_c0_dp_small=bool(params.get("use_c0_dp_small", True)),
+                        layers=int(params.get("layers", 40)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "gather_drain_splitk":
+        field = str(params.get("metric", "lse_total_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    dslaws.fixed_schedule_gather_drain_and_splitk_us(
+                        x,
+                        gather_plus_bias_us=float(params.get("gather_plus_bias_us", 61.41)),
+                        qk_softmax_prefix_us=float(params.get("qk_softmax_prefix_us", 20.30)),
+                        weighted_sum_us=float(params.get("weighted_sum_us", 12.0)),
+                        fold_us=float(params.get("fold_us", 2.0)),
+                        sub_stovrf_present=bool(params.get("sub_stovrf_present", False)),
+                        defer_load_packed=bool(params.get("defer_load_packed", False)),
+                        order_source_graph=bool(params.get("order_source_graph", True)),
+                        live_rows=int(params.get("live_rows", 128)),
+                        rest_windows=int(params.get("rest_windows", 7)),
+                        win_slot=int(params.get("win_slot", 1)),
+                        layers=int(params.get("layers", 64)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "stos_8x_passes2":
+        field = str(params.get("metric", "in_dm_linear_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    dslaws.broadcast_stos_8x_and_passes2_invariance_us(
+                        x,
+                        in_dm_mode=params.get("in_dm_mode", "direct_p32"),
+                        swiglu_slice_bytes=int(params.get("swiglu_slice_bytes", 4_352)),
+                        use_1hop_ar_norm=bool(params.get("use_1hop_ar_norm", True)),
+                        passes=int(params.get("passes", 2)),
+                        reorder_store_half_before_slab1=bool(
+                            params.get("reorder_store_half_before_slab1", False)
+                        ),
+                        live_rows=int(params.get("live_rows", 1)),
+                        layers=int(params.get("layers", 64)),
+                    ),
+                    field,
+                )
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -3077,6 +3263,126 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     sparse_attn_layers=int(params.get("sparse_attn_layers", 10)),
                     rolled_step=bool(params.get("rolled_step", True)),
                 ).total_us
+            ),
+        )
+    if law == "fp8_dpe_trf":
+        return eval_interval(
+            m,
+            lambda x: (
+                drlaws.fp8_dpe_rate_and_trf_bank_us(
+                    x,
+                    k_slice=int(params.get("k_slice", 64)),
+                    rows=int(params.get("rows", 192)),
+                    trf_reuse=int(params.get("trf_reuse", 4)),
+                    trf_a_kib=float(params.get("trf_a_kib", 24.0)),
+                    trf_b_kib=float(params.get("trf_b_kib", 24.0)),
+                    land_burst_bytes=int(params.get("land_burst_bytes", 256)),
+                    is_down_proj=bool(params.get("is_down_proj", False)),
+                    use_pipe_state=bool(params.get("use_pipe_state", True)),
+                    groups_per_layer=int(params.get("groups_per_layer", 4)),
+                    layers=int(params.get("layers", 40)),
+                ).total_us
+            ),
+        )
+    if law == "stos_fanout_multicast":
+        return eval_interval(
+            m,
+            lambda x: (
+                drlaws.stos_fanout_vs_hbm_multicast_us(
+                    x,
+                    fanout=int(params.get("fanout", 32)),
+                    src_slices=int(params.get("src_slices", 32)),
+                    live_rows=int(params.get("live_rows", 16)),
+                    active_experts=int(params.get("active_experts", 38)),
+                    use_hbm_multicast=bool(params.get("use_hbm_multicast", True)),
+                    layers=int(params.get("layers", 48)),
+                ).total_us
+            ),
+        )
+    if law == "expert_dispatch_sg":
+        return eval_interval(
+            m,
+            lambda x: (
+                edlaws.single_expert_dispatch_vs_supergroup_us(
+                    x,
+                    mode=params.get("mode", "single_expert_kept_dm"),
+                    active_experts=int(params.get("active_experts", 119)),
+                    live_rows=int(params.get("live_rows", 128)),
+                    shared_trf_qsa=bool(params.get("shared_trf_qsa", True)),
+                    layers=int(params.get("layers", 48)),
+                ).total_us
+            ),
+        )
+    if law == "prefix_tier_ep4_skew":
+        return eval_interval(
+            m,
+            lambda x: (
+                edlaws.prefix_tier_and_ep4_skew_us(
+                    x,
+                    sharding=params.get("sharding", "tp4_e8"),
+                    regime=params.get("regime", "decode_4d"),
+                    ep_placement=params.get("ep_placement", "strided"),
+                    e_global=int(params.get("e_global", 64)),
+                    standalone_1l_serving=bool(params.get("standalone_1l_serving", True)),
+                    dual_switch_pcie=bool(params.get("dual_switch_pcie", True)),
+                    layers=int(params.get("layers", 40)),
+                ).total_us
+            ),
+        )
+    if law == "tp2_decode_items":
+        return eval_interval(
+            m,
+            lambda x: (
+                dslaws.tp2_small_batch_collective_and_items_us(
+                    x,
+                    workload=params.get("workload", "decode"),
+                    live_rows=int(params.get("live_rows", 1)),
+                    context_len=int(params.get("context_len", 1_536)),
+                    use_1hop_bf16_reduce=bool(params.get("use_1hop_bf16_reduce", True)),
+                    use_fused_ar_norm=bool(params.get("use_fused_ar_norm", True)),
+                    use_small_rms_norm=bool(params.get("use_small_rms_norm", True)),
+                    use_paged_items_lut=bool(params.get("use_paged_items_lut", True)),
+                    use_c0_dp_small=bool(params.get("use_c0_dp_small", True)),
+                    layers=int(params.get("layers", 40)),
+                ).total_us
+            ),
+        )
+    if law == "gather_drain_splitk":
+        return eval_interval(
+            m,
+            lambda x: (
+                dslaws.fixed_schedule_gather_drain_and_splitk_us(
+                    x,
+                    gather_plus_bias_us=float(params.get("gather_plus_bias_us", 61.41)),
+                    qk_softmax_prefix_us=float(params.get("qk_softmax_prefix_us", 20.30)),
+                    weighted_sum_us=float(params.get("weighted_sum_us", 12.0)),
+                    fold_us=float(params.get("fold_us", 2.0)),
+                    sub_stovrf_present=bool(params.get("sub_stovrf_present", False)),
+                    defer_load_packed=bool(params.get("defer_load_packed", False)),
+                    order_source_graph=bool(params.get("order_source_graph", True)),
+                    live_rows=int(params.get("live_rows", 128)),
+                    rest_windows=int(params.get("rest_windows", 7)),
+                    win_slot=int(params.get("win_slot", 1)),
+                    layers=int(params.get("layers", 64)),
+                ).total_us
+            ),
+        )
+    if law == "stos_8x_passes2":
+        return eval_interval(
+            m,
+            lambda x: (
+                dslaws.broadcast_stos_8x_and_passes2_invariance_us(
+                    x,
+                    in_dm_mode=params.get("in_dm_mode", "direct_p32"),
+                    swiglu_slice_bytes=int(params.get("swiglu_slice_bytes", 4_352)),
+                    use_1hop_ar_norm=bool(params.get("use_1hop_ar_norm", True)),
+                    passes=int(params.get("passes", 2)),
+                    reorder_store_half_before_slab1=bool(
+                        params.get("reorder_store_half_before_slab1", False)
+                    ),
+                    live_rows=int(params.get("live_rows", 1)),
+                    layers=int(params.get("layers", 64)),
+                ).step_64l_us
             ),
         )
     raise AssertionError(f"unknown window law: {law}")
@@ -5010,6 +5316,162 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             sparse_attn_layers=int(params.get("sparse_attn_layers", 10)),
             rolled_step=bool(params.get("rolled_step", True)),
         ).total_us
+    if law == "fp8_dpe_trf":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                drlaws.fp8_dpe_rate_and_trf_bank_us(
+                    m,
+                    k_slice=int(params.get("k_slice", 64)),
+                    rows=int(params.get("rows", 192)),
+                    trf_reuse=int(params.get("trf_reuse", 4)),
+                    trf_a_kib=float(params.get("trf_a_kib", 24.0)),
+                    trf_b_kib=float(params.get("trf_b_kib", 24.0)),
+                    land_burst_bytes=int(params.get("land_burst_bytes", 256)),
+                    is_down_proj=bool(params.get("is_down_proj", False)),
+                    use_pipe_state=bool(params.get("use_pipe_state", True)),
+                    groups_per_layer=int(params.get("groups_per_layer", 4)),
+                    layers=int(params.get("layers", 40)),
+                ),
+                field,
+            )
+        )
+    if law == "switch_slice0_hop":
+        field = str(params.get("metric", "switch_us"))
+        return float(
+            getattr(
+                drlaws.switch_slice0_ring_hop_us(
+                    m,
+                    int(params["payload_bytes"]),
+                    slice0=int(params.get("slice0", 1)),
+                    groups_per_layer=int(params.get("groups_per_layer", 4)),
+                    layers=int(params.get("layers", 1)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ),
+                field,
+            )
+        )
+    if law == "stos_fanout_multicast":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                drlaws.stos_fanout_vs_hbm_multicast_us(
+                    m,
+                    fanout=int(params.get("fanout", 32)),
+                    src_slices=int(params.get("src_slices", 32)),
+                    live_rows=int(params.get("live_rows", 16)),
+                    active_experts=int(params.get("active_experts", 38)),
+                    use_hbm_multicast=bool(params.get("use_hbm_multicast", True)),
+                    layers=int(params.get("layers", 48)),
+                ),
+                field,
+            )
+        )
+    if law == "row_group_dup":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                edlaws.row_group_weight_duplication_us(
+                    m,
+                    read_row_groups=int(params.get("read_row_groups", 2)),
+                    live_rows=int(params.get("live_rows", 1)),
+                    layers=int(params.get("layers", 48)),
+                    sites_per_layer=int(params.get("sites_per_layer", 2)),
+                ),
+                field,
+            )
+        )
+    if law == "expert_dispatch_sg":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                edlaws.single_expert_dispatch_vs_supergroup_us(
+                    m,
+                    mode=params.get("mode", "single_expert_kept_dm"),
+                    active_experts=int(params.get("active_experts", 119)),
+                    live_rows=int(params.get("live_rows", 128)),
+                    shared_trf_qsa=bool(params.get("shared_trf_qsa", True)),
+                    layers=int(params.get("layers", 48)),
+                ),
+                field,
+            )
+        )
+    if law == "prefix_tier_ep4_skew":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                edlaws.prefix_tier_and_ep4_skew_us(
+                    m,
+                    sharding=params.get("sharding", "tp4_e8"),
+                    regime=params.get("regime", "decode_4d"),
+                    ep_placement=params.get("ep_placement", "strided"),
+                    e_global=int(params.get("e_global", 64)),
+                    standalone_1l_serving=bool(params.get("standalone_1l_serving", True)),
+                    dual_switch_pcie=bool(params.get("dual_switch_pcie", True)),
+                    layers=int(params.get("layers", 40)),
+                ),
+                field,
+            )
+        )
+    if law == "tp2_decode_items":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                dslaws.tp2_small_batch_collective_and_items_us(
+                    m,
+                    workload=params.get("workload", "decode"),
+                    live_rows=int(params.get("live_rows", 1)),
+                    context_len=int(params.get("context_len", 1_536)),
+                    use_1hop_bf16_reduce=bool(params.get("use_1hop_bf16_reduce", True)),
+                    use_fused_ar_norm=bool(params.get("use_fused_ar_norm", True)),
+                    use_small_rms_norm=bool(params.get("use_small_rms_norm", True)),
+                    use_paged_items_lut=bool(params.get("use_paged_items_lut", True)),
+                    use_c0_dp_small=bool(params.get("use_c0_dp_small", True)),
+                    layers=int(params.get("layers", 40)),
+                ),
+                field,
+            )
+        )
+    if law == "gather_drain_splitk":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                dslaws.fixed_schedule_gather_drain_and_splitk_us(
+                    m,
+                    gather_plus_bias_us=float(params.get("gather_plus_bias_us", 61.41)),
+                    qk_softmax_prefix_us=float(params.get("qk_softmax_prefix_us", 20.30)),
+                    weighted_sum_us=float(params.get("weighted_sum_us", 12.0)),
+                    fold_us=float(params.get("fold_us", 2.0)),
+                    sub_stovrf_present=bool(params.get("sub_stovrf_present", False)),
+                    defer_load_packed=bool(params.get("defer_load_packed", False)),
+                    order_source_graph=bool(params.get("order_source_graph", True)),
+                    live_rows=int(params.get("live_rows", 128)),
+                    rest_windows=int(params.get("rest_windows", 7)),
+                    win_slot=int(params.get("win_slot", 1)),
+                    layers=int(params.get("layers", 64)),
+                ),
+                field,
+            )
+        )
+    if law == "stos_8x_passes2":
+        field = str(params.get("metric", "step_64l_us"))
+        return float(
+            getattr(
+                dslaws.broadcast_stos_8x_and_passes2_invariance_us(
+                    m,
+                    in_dm_mode=params.get("in_dm_mode", "direct_p32"),
+                    swiglu_slice_bytes=int(params.get("swiglu_slice_bytes", 4_352)),
+                    use_1hop_ar_norm=bool(params.get("use_1hop_ar_norm", True)),
+                    passes=int(params.get("passes", 2)),
+                    reorder_store_half_before_slab1=bool(
+                        params.get("reorder_store_half_before_slab1", False)
+                    ),
+                    live_rows=int(params.get("live_rows", 1)),
+                    layers=int(params.get("layers", 64)),
+                ),
+                field,
+            )
+        )
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -5189,12 +5651,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 306 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 217
+    assert len(spans) == 336 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 241
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 396
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 440
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
