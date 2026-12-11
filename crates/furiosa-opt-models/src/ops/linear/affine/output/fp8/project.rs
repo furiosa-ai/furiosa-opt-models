@@ -18,7 +18,7 @@ type Second<Hidden, QWidth, Rows> = (
 /// and what each step leaves the next. A tile takes three steps, one a phase: the tile's rows
 /// landed in DM, then the passes and the exchange of one half of the clusters' partial sums, then
 /// the sum, which it gives.
-pub struct Landed<Hidden: AxisName, QWidth: AxisName, Rows: AxisName> {
+pub struct BlockLanded<Hidden: AxisName, QWidth: AxisName, Rows: AxisName> {
     staged: Staged<Hidden, QWidth>,
     step: usize,
     first: Option<InDm<Hidden, QWidth, Rows>>,
@@ -29,10 +29,10 @@ pub struct Landed<Hidden: AxisName, QWidth: AxisName, Rows: AxisName> {
 /// scales land in, which they do when the landed projection is given back, e.g. during the layer
 /// before's last period.
 impl<Hidden: AxisName, QWidth: AxisName> Op<Begin<()>> for Stored<Hidden, QWidth> {
-    type Output = Landed<Hidden, QWidth, Span>;
+    type Output = BlockLanded<Hidden, QWidth, Span>;
 
     fn forward(&self, _: &mut Device, _: Begin<()>) -> Self::Output {
-        Landed {
+        BlockLanded {
             staged: Affine::new((Weight::new(), Channels::new()), ()),
             step: 0,
             first: None,
@@ -42,12 +42,12 @@ impl<Hidden: AxisName, QWidth: AxisName> Op<Begin<()>> for Stored<Hidden, QWidth
 }
 
 /// The weights and their channel scales written in the staged form the projection reads.
-impl<Hidden: AxisName, QWidth: AxisName> Op<&mut Landed<Hidden, QWidth, Span>>
+impl<Hidden: AxisName, QWidth: AxisName> Op<&mut BlockLanded<Hidden, QWidth, Span>>
     for Stored<Hidden, QWidth>
 {
     type Output = ();
 
-    fn forward(&self, context: &mut Device, landed: &mut Landed<Hidden, QWidth, Span>) {
+    fn forward(&self, context: &mut Device, landed: &mut BlockLanded<Hidden, QWidth, Span>) {
         let (weight, channels) = &mut landed.staged.weight;
         self.weight
             .1
@@ -62,7 +62,7 @@ impl<Hidden: AxisName, QWidth: AxisName> Op<&mut Landed<Hidden, QWidth, Span>>
 
 /// Span tile `attended` of the attended rows as the steps take it, with what the projection landed.
 type Tile<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head> = (
-    &'l mut Landed<Hidden, QWidth, Span>,
+    &'l mut BlockLanded<Hidden, QWidth, Span>,
     Live<&'a Attended<Reach, KvHeads, Groups, Head>, Capacity>,
 );
 
@@ -163,7 +163,7 @@ where
 /// One step of span tile `tile` of the attended rows; the sum once the third step gives it.
 impl<'l, 'a, Hidden, QWidth, Capacity, Reach, KvHeads, Groups, Head>
     Op<(
-        &'l mut Landed<Hidden, QWidth, Span>,
+        &'l mut BlockLanded<Hidden, QWidth, Span>,
         &'a Attended<Reach, KvHeads, Groups, Head>,
         Live<(), Capacity>,
     )> for Stored<Hidden, QWidth>
@@ -182,7 +182,7 @@ where
         &self,
         context: &mut Device,
         (landed, attended, tile): (
-            &'l mut Landed<Hidden, QWidth, Span>,
+            &'l mut BlockLanded<Hidden, QWidth, Span>,
             &'a Attended<Reach, KvHeads, Groups, Head>,
             Live<(), Capacity>,
         ),

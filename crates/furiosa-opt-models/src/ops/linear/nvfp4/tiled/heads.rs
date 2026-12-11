@@ -2,8 +2,6 @@
 //! The current layer writes its live K/V rows through the native cache stage.
 use super::qkv::{self as qkv_resident, QkvProjection, Weight};
 use crate::Op;
-#[cfg(test)]
-use crate::models::decoder::attention::{Head, KvHeads, llama::nvfp4::QueryHeads};
 use crate::ops::normalization::span::{Owned, Span};
 use crate::ops::rotary::{
     self as rope, SplitHalf,
@@ -12,6 +10,8 @@ use crate::ops::rotary::{
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
+#[cfg(test)]
+axes![Head = 128, KvHeads = 8, QueryHeads = 32];
 type Wave = crate::ops::linear::query::Tile;
 type Rotations<Head, Slots> = SplitHalf<Head, group::Rotation<Slots, rope::Row<Head>>>;
 type Cl<H> = m![H / (H / 2)];

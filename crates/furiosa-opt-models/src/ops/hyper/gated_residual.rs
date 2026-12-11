@@ -2674,10 +2674,10 @@ mod bf16_read {
     }
 
     #[derive(Clone, Debug)]
-    pub struct ReadChunk<Streams, LowRank, Hidden>(PhantomData<(Streams, LowRank, Hidden)>);
+    pub struct Bf16ReadChunk<Streams, LowRank, Hidden>(PhantomData<(Streams, LowRank, Hidden)>);
 
     impl<Streams: AxisName, LowRank: AxisName, Hidden: AxisName> AxisName
-        for ReadChunk<Streams, LowRank, Hidden>
+        for Bf16ReadChunk<Streams, LowRank, Hidden>
     {
         const NAME: Ident = Ident::new("GatedReadChunk");
         const SIZE: usize = Hidden::SIZE / ReadParts::<Streams, LowRank, Hidden>::SIZE;
@@ -2796,7 +2796,7 @@ mod bf16_read {
     type Kg<S, H> = Symbol<KGroups<S, H>>;
     type Og<S, H> = Symbol<OutGroups<S, H>>;
     type Rp<S, L, H> = Symbol<ReadParts<S, L, H>>;
-    type Rc<S, L, H> = Symbol<ReadChunk<S, L, H>>;
+    type Rc<S, L, H> = Symbol<Bf16ReadChunk<S, L, H>>;
     type Rkg<S, L, H> = Symbol<ReadKGroups<S, L, H>>;
     type Rog<S, L, H> = Symbol<ReadOutGroups<S, L, H>>;
     type Br<R> = Symbol<BlockRows<R>>;
@@ -2896,17 +2896,17 @@ mod bf16_read {
                 assert!(KGroups::<Streams, Hidden>::SIZE == 64);
                 assert!(OutGroups::<Streams, Hidden>::SIZE == 4);
                 assert!(StreamChunk::<Streams, Hidden>::SIZE.is_multiple_of(32));
-                assert!(ReadChunk::<Streams, LowRank, Hidden>::SIZE.is_multiple_of(32));
+                assert!(Bf16ReadChunk::<Streams, LowRank, Hidden>::SIZE.is_multiple_of(32));
                 assert!(LowRank::SIZE.is_multiple_of(32));
                 assert!(
-                    LowRank::SIZE * ReadChunk::<Streams, LowRank, Hidden>::SIZE * 2
+                    LowRank::SIZE * Bf16ReadChunk::<Streams, LowRank, Hidden>::SIZE * 2
                         <= crate::specialize::TRF / 2
                 );
                 assert!(
                     LocalReadRows::<B<Rows>, Streams, LowRank, Hidden>::SIZE
-                        * ReadChunk::<Streams, LowRank, Hidden>::SIZE
+                        * Bf16ReadChunk::<Streams, LowRank, Hidden>::SIZE
                         * 4
-                        + ReadChunk::<Streams, LowRank, Hidden>::SIZE * 4
+                        + Bf16ReadChunk::<Streams, LowRank, Hidden>::SIZE * 4
                         + 512
                         <= crate::specialize::VRF
                 );

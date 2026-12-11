@@ -26,7 +26,7 @@ type FusedScales<'a, H, I, R> = (
     &'a ChannelScales<H, I>,
 );
 
-/// The native channel-scaled path uses eight or sixteen rows when possible, then Qwen's
+/// The native channel-scaled path uses eight or sixteen rows when possible, then the
 /// 32-row coverage. A three-group transpose cannot gather its 24 columns on this compiler.
 pub(super) fn trimmed<H: AxisName, I: AxisName, R: AxisName, const B: usize>(
     context: &mut Device,
@@ -218,7 +218,7 @@ pub(super) fn project<
                 .collect::<m![{Batch<Rows, W>} % {W} / 32, DownGroups = {G}], m![Rows % 8]>()
                 .to_vrf::<m![{Batch<Rows, W>} % {W} / 32, DownGroups = {G}, Rows % 8]>();
             // Scale the complete FP32 slice sum before its first BF16 rounding. The
-            // channel path has no unscaled partial in DM; Qwen retains its old boundary.
+            // channel path has no unscaled partial in DM; partition-scaled paths keep the prior boundary.
             contracted
                 .vector_intra_slice_tag(TagMode::Zero)
                 .vector_narrow_split::<m![

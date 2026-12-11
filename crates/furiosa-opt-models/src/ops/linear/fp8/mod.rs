@@ -657,8 +657,8 @@ mod tests {
         arbitrary::<geometry::Hidden<8192>, geometry::ProjectionWidth<3840>>(&mut device).await;
     }
 
-    /// A BF16 weight quantized at load by each [`Granularity`], at each projection of a Qwen3-0.6B
-    /// layer, gives the host's sums over the coefficients its codes and scales restore.
+    /// A BF16 weight quantized at load by each [`Granularity`], across a dense decoder layer's
+    /// projections, gives the host's sums over the coefficients its codes and scales restore.
     #[tokio::test(flavor = "current_thread")]
     async fn writes_the_restored_rows_of_weights_quantized_at_load() {
         async fn quantized<I: AxisName, O: AxisName>(device: &mut Device) {

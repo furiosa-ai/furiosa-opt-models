@@ -2,7 +2,7 @@ use super::*;
 use crate::Op;
 use crate::ops::vector::Quantization;
 
-/// Only the activation quantizer differs: Qwen's BF16 partition scales or native FP32 token
+/// Only the activation quantizer differs: BF16 partition scales or native FP32 token
 /// scales agreed across input-half clusters. Weight staging and projection scheduling are shared.
 pub trait Tokens {
     type Scale: MaterializableScalar + FetchCast<f32>;

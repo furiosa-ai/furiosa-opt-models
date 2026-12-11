@@ -297,9 +297,9 @@ mod tests {
 
     axes![Sixteen = 16, Two = 2, Four = 4, Waves = 8];
 
-    /// The hidden width of the Qwen3 size of sixteen query heads.
+    /// The hidden width for sixteen query heads.
     type Narrow = Hidden<1024>;
-    /// Qwen3's head norm epsilon, as FP32 bits.
+    /// Head norm epsilon, as FP32 bits.
     const EPSILON: usize = 1e-6_f32.to_bits() as usize;
     type Half = Row<Head>;
     /// Each wave's rotation: `[out, in, pair]` coefficients for each of its rows.

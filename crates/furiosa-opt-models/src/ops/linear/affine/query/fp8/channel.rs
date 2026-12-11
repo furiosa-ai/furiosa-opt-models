@@ -237,7 +237,7 @@ impl<Hidden: AxisName, G: Group> Period<Hidden, G> {
         } else {
             products.commit_view(output.view_mut());
         }
-        // SAFETY: the consumer's Rows names the same physical Reduced positions, as in Qwen.
+        // SAFETY: the consumer's Rows names the same physical Reduced positions.
         unsafe { output.reshape() }
     }
 }

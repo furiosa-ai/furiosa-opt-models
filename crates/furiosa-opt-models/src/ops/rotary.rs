@@ -3737,8 +3737,8 @@ pub mod group {
         axes![
             Position = 4,
             Head = 8,
-            LlamaHead = 128,
-            LlamaPosition = 8193
+            ScaledHead = 128,
+            ScaledPosition = 8193
         ];
 
         /// Every position's rotation loads as `[[cos, -sin], [sin, cos]]` of each pair's angle,
@@ -3778,7 +3778,7 @@ pub mod group {
             }
         }
         #[tokio::test(flavor = "current_thread")]
-        async fn loads_llama3_scaled_rotation_coefficients() {
+        async fn loads_piecewise_scaled_rotation_coefficients() {
             let _lease = crate::tests::DEVICE.lock().await;
             let config = serde_json::json!({
                 "max_position_embeddings": 131072, "rope_theta": 500000.0,
@@ -3790,15 +3790,17 @@ pub mod group {
             let directory = tempfile::tempdir().unwrap();
             let checkpoint = Checkpoint::new(directory.path(), Some(config)).unwrap();
             let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-            let rotation: SplitHalf<LlamaHead, Table<LlamaPosition, super::super::Row<LlamaHead>>> =
-                checkpoint.load(&mut device).unwrap();
+            let rotation: SplitHalf<
+                ScaledHead,
+                Table<ScaledPosition, super::super::Row<ScaledHead>>,
+            > = checkpoint.load(&mut device).unwrap();
             let table = rotation
                 .frequency
-                .to_host::<m![LlamaPosition, { Symbol<super::super::Row<LlamaHead>> }, OutputHalf, InputHalf]>(&mut device.pdma)
+                .to_host::<m![ScaledPosition, { Symbol<super::super::Row<ScaledHead>> }, OutputHalf, InputHalf]>(&mut device.pdma)
                 .await
                 .unwrap()
                 .into_vec();
-            // Published Llama 3.1 rule: preserve short wavelengths, divide long ones by eight,
+            // Piecewise scaling rule: preserve short wavelengths, divide long ones by eight,
             // and interpolate between the original 8192-token context's two thresholds.
             for position in [0, 1, 1024, 8192] {
                 for pair in 0..64 {
@@ -3930,7 +3932,7 @@ mod frequencies {
             "rope_type": "yarn", "rope_theta": 1e9, "factor": 16.0, "mscale": 1.0,
             "mscale_all_dim": 1.0, "original_max_position_embeddings": 16384,
         }});
-        let llama3 = serde_json::json!({"rope_theta": 1e6, "rope_scaling": {
+        let piecewise = serde_json::json!({"rope_theta": 1e6, "rope_scaling": {
             "rope_type": "llama3", "factor": 16.0, "low_freq_factor": 1.0,
             "high_freq_factor": 4.0, "original_max_position_embeddings": 8192,
         }});
@@ -3942,7 +3944,7 @@ mod frequencies {
         let coefficients = super::tests::coefficients::<Head>(&mut device, 1.0).await;
         for (document, original, admitted) in [
             (yarn, 16384, 262144),
-            (llama3, 8192, 131072),
+            (piecewise, 8192, 131072),
             (halved, 1, 4096),
         ] {
             let spectrum: Spectrum = parse(&document).unwrap();
@@ -4018,7 +4020,7 @@ mod frequencies {
         }
     }
 
-    /// Qwen3's coefficients under YaRN and linear scaling are Transformers 5.14.1's cos and sin,
+    /// Coefficients under YaRN and linear scaling match Transformers 5.14.1's cos and sin,
     /// attention scaling included, on both sides of the 32768 trained and 40960 declared positions.
     #[tokio::test(flavor = "current_thread")]
     async fn matches_transformers_rotary_embedding() {
@@ -4028,8 +4030,8 @@ mod frequencies {
         use std::f64::consts::TAU;
         const POSITIONS: [usize; 8] = [0, 1, 32767, 32768, 40959, 40960, 65536, 131071];
         const PAIRS: [usize; 4] = [0, 1, 31, 63];
-        // `Qwen3RotaryEmbedding(config)(x, positions)` in F32, Qwen3-0.6B's config with the
-        // `rope_scaling` beside it: (cos, sin) of each of `PAIRS` at each of `POSITIONS`.
+        // Reference rotary embedding in F32 with the `rope_scaling` beside it: (cos, sin) of each
+        // of `PAIRS` at each of `POSITIONS`.
         const YARN: [[(f32, f32); 4]; 8] = [
             [(1.1386294, 0.0); 4],
             [
