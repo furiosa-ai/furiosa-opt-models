@@ -1,12 +1,12 @@
 name: kernels
-description: Restore or save compiled kernel artifacts in S3 and share them across build packages.
+description: Restore or save compiled kernel artifacts in S3.
 
 inputs:
   mode:
     description: Cache operation (`restore` or `save`).
     default: restore
-  uri:
-    description: The stored kernels to restore, or where to save this tree's; empty without a shared store.
+  revision:
+    description: Compiler revision.
     required: true
   write:
     description: Whether AWS credentials are active for the shared store.
@@ -19,39 +19,32 @@ runs:
       shell: bash
       env:
         MODE: ${{ inputs.mode }}
-        URI: ${{ inputs.uri }}
+        REVISION: ${{ inputs.revision }}
         WRITE: ${{ inputs.write }}
       run: |
+        uri="${CACHE_URI:+${CACHE_URI%/}/kernels/$REVISION/shared/}"
+
         case "$MODE" in
           restore)
             dir="$RUNNER_TEMP/kernel"
-            echo "FURIOSA_OPT_OUT_DIR=$dir" >> "$GITHUB_ENV"
-            mkdir -p "$dir"
+            mkdir -p "$dir/shared"
 
-            if [[ -n $URI ]]; then
+            if [[ -n $uri ]]; then
               if [[ $WRITE == true ]]; then
-                uvx --from awscli aws s3 sync "$URI" "$dir/" --region "$AWS_REGION" --only-show-errors
-              elif ! uvx --from awscli aws s3 sync "$URI" "$dir/" --region "$AWS_REGION" \
+                uvx --from awscli aws s3 sync "$uri" "$dir/shared/" --region "$AWS_REGION" --only-show-errors
+              elif ! uvx --from awscli aws s3 sync "$uri" "$dir/shared/" --region "$AWS_REGION" \
                   --no-sign-request --only-show-errors > "$RUNNER_TEMP/kernel-sync.log" 2>&1; then
                 cat "$RUNNER_TEMP/kernel-sync.log" >&2
                 grep -qiE 'AccessDenied|Forbidden|\(403\)' "$RUNNER_TEMP/kernel-sync.log"
               fi
             fi
-
-            # TODO: File kernels independently of the building package in the compiler.
-            mkdir -p "$dir/furiosa-opt-engine" "$dir/furiosa-opt-python"
-            shopt -s nullglob
-            for src in furiosa-opt-engine furiosa-opt-python; do
-              dst=$([[ $src == furiosa-opt-engine ]] && echo furiosa-opt-python || echo furiosa-opt-engine)
-              for bin in "$dir/$src"/*.bin; do
-                [[ -e $dir/$dst/${bin##*/} ]] || cp "$bin" "$dir/$dst/"
-              done
-            done
+            echo "FURIOSA_OPT_OUT_DIR=$dir" >> "$GITHUB_ENV"
             ;;
 
           save)
-            [[ $WRITE == true && -n $URI ]] || exit 0
-            uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/" "$URI" --region "$AWS_REGION" --only-show-errors
+            [[ $WRITE == true && -n $uri && -d ${FURIOSA_OPT_OUT_DIR:-}/shared ]] || exit 0
+            uvx --from awscli aws s3 sync "$FURIOSA_OPT_OUT_DIR/shared/" "$uri" --region "$AWS_REGION" \
+              --exclude '*' --include '*.bin' --only-show-errors
             ;;
 
           *)
