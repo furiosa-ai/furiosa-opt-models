@@ -21,6 +21,9 @@ use crate::tensor::scalar::Value;
 
 axes![Lane = 2];
 
+/// HBM layout `[Vocabulary, TopK, 2]` of a [`TableRouter`] lookup table.
+pub type TableMapping<Vocabulary, TopK> = m![Vocabulary, TopK, Lane];
+
 const MATCHED: TagGuard = TagGuard::matches([One, Ignore, Ignore, Ignore]);
 
 type PerSelection<D, R, K, C> = DmTensor<D, C, Cluster, m![R # 256], m![K, 1 # 2]>;
