@@ -7,12 +7,13 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import Reference, leased_llm, post
+from conftest import leased_llm, post
+from integrations.conftest import Session
+from integrations.reference import ScoreReference
 
 if TYPE_CHECKING:
     import torch
-    from conftest import Options
-    from integrations.conftest import Row
+    from conftest import Options, Row
     from vllm import LLM
     from vllm.entrypoints.pooling.scoring.typing import ScoreInput
 
@@ -29,23 +30,28 @@ DOCUMENTS: Final[list[ScoreInput]] = [
 ]
 
 
-@pytest.fixture(scope="module")
-def reference(row: Row) -> Reference:
-    from huggingface_hub import hf_hub_download
-    from safetensors import safe_open
-    from transformers import AutoModelForSequenceClassification
+def rows_for(_name: str, rows: list[Row], session: Session) -> list[Row]:
+    """Run one checkpoint per signature in PRs and every classification checkpoint nightly."""
+    return session.select(rows)
 
-    revision = row.get("revision")
-    model = (
-        AutoModelForSequenceClassification.from_pretrained(row["id"], revision=revision)
-        .float()
-        .eval()
-    )
-    with safe_open(
-        hf_hub_download(row["id"], "model.safetensors", revision=revision), "pt"
-    ) as tensors:
-        weight = tensors.get_tensor("score.weight").float()
-    return Reference(model, weight)
+
+@pytest.fixture(scope="module")
+def reference(row: Row) -> ScoreReference:
+    return ScoreReference.load(row["id"], row["revision"])
+
+
+@pytest.fixture(scope="module", autouse=True)
+def batch_invariant() -> Generator[None]:
+    """Serve this module's engines batch invariant, before `llm` and `server` start them.
+
+    `test_ignores_batching` and `test_matches_offline` compare scores across calls and engines bit
+    for bit, which only a batch invariant load keeps: otherwise a row's last bits follow the rows
+    that share its steps, and chunked prefill with the prefix cache shares them differently from
+    call to call.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
+        yield
 
 
 @pytest.fixture(scope="module")
@@ -75,7 +81,7 @@ def raw(llm: LLM, prompts: list[str]) -> tuple[torch.Tensor, list[list[int]]]:
 
 
 @pytest.mark.feature("Classification and rewards from a score head")
-def test_matches_transformers(llm: LLM, reference: Reference) -> None:
+def test_matches_transformers(llm: LLM, reference: ScoreReference) -> None:
     import torch
 
     actual, ids = raw(llm, PROMPTS)
@@ -113,7 +119,7 @@ def test_ignores_batching(llm: LLM) -> None:
 
 
 @pytest.mark.feature("Classification and rewards from a score head")
-def test_scores_pairs(llm: LLM, reference: Reference) -> None:
+def test_scores_pairs(llm: LLM, reference: ScoreReference) -> None:
     import torch
     from vllm import PoolingParams
 
@@ -129,6 +135,7 @@ def test_scores_pairs(llm: LLM, reference: Reference) -> None:
 
 
 @pytest.mark.feature("Classification and rewards from a score head")
+@pytest.mark.feature("Reranking")
 def test_matches_offline(llm: LLM, server: str, row: Row) -> None:
     import torch
     from vllm.entrypoints.pooling.classify.protocol import (

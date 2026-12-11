@@ -18,7 +18,7 @@ from contextlib import contextmanager, suppress
 from importlib import import_module
 from pathlib import Path
 from signal import SIGKILL, SIGTERM
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Required, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Required, TypeVar
 
 import pytest
 from integrations.conftest import INVENTORY, Device, Row, Session
@@ -34,48 +34,12 @@ from vllm.config.model import ConvertOption, ModelDType, RunnerOption
 if TYPE_CHECKING:
     from http.client import HTTPResponse
 
-    import torch
     from _pytest.mark.structures import ParameterSet
     from pydantic import BaseModel
-    from transformers import PreTrainedModel
     from vllm import LLM
     from vllm.engine.arg_utils import EngineArgs
 
     from furiosa_opt_vllm.admission import Refused
-
-
-class Reference(NamedTuple):
-    model: PreTrainedModel
-    weight: torch.Tensor
-    bias: torch.Tensor | None = None
-
-    def rows(
-        self, sequences: list[list[int]], side: Literal["right", "left"] = "right"
-    ) -> list[torch.Tensor]:
-        import torch
-
-        width = max(map(len, sequences))
-        ids = torch.full((len(sequences), width), self.model.config.pad_token_id)
-        mask = torch.zeros_like(ids)
-        spans = [
-            slice(0, len(tokens)) if side == "right" else slice(width - len(tokens), width)
-            for tokens in sequences
-        ]
-        for row, (tokens, span) in enumerate(zip(sequences, spans, strict=True)):
-            ids[row, span] = torch.tensor(tokens)
-            mask[row, span] = 1
-        with torch.inference_mode():
-            hidden = self.model.base_model(input_ids=ids, attention_mask=mask).last_hidden_state
-        return [hidden[row, span] for row, span in enumerate(spans)]
-
-    def check(self, actual: torch.Tensor, rows: torch.Tensor) -> None:
-        # Each BF16 hidden value can move a score by its weighted relative precision.
-        import torch
-
-        expected = torch.nn.functional.linear(rows, self.weight, self.bias)
-        bound = torch.nn.functional.linear(rows.abs(), self.weight.abs()) * 2**-8
-        assert actual.shape == expected.shape
-        assert ((actual - expected).abs() <= bound).all(), (actual, expected, bound)
 
 
 # Unknown flags fail the row's tests rather than reach `LLM` unchecked.
