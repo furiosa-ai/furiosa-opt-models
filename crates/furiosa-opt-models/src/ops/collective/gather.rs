@@ -518,6 +518,27 @@ where
 impl<'x, In: AxisName, Out: AxisName, P: AxisName, W, Sc, Format>
     Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
     for GatherLinear<
+        Linear<In, Out, ChipMap<2>, fp8::Rows<m![In], m![Out], W, Sc, Format>>,
+        Parallel<2>,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Out>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Out]>>,
+{
+    type Output = Small<HbmTensor<bf16, ChipMap<2>, m![P, Out]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
+    ) -> Self::Output {
+        Op::forward(&self.linear, device, input)
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, P: AxisName, W, Sc, Format>
+    Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
+    for GatherLinear<
         Dm<Linear<In, Out, ChipMap<2>, fp8::Rows<m![In], m![Out], W, Sc, Format>>>,
         Parallel<2>,
     >
@@ -532,7 +553,7 @@ where
         device: &mut Device,
         input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
     ) -> Self::Output {
-        Small(self.linear.0.forward_c0_dp(device, &input.0))
+        Op::forward(&self.linear.0, device, input)
     }
 }
 
@@ -576,6 +597,72 @@ where
             self.first.tensor(),
             self.second.tensor(),
         )
+    }
+}
+
+impl<'x, In: AxisName, O0: AxisName, O1: AxisName, P: AxisName, W0, W1>
+    Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
+    for GatherLinearPair<
+        Linear<In, O0, ChipMap<2>, W0>,
+        Linear<In, O1, ChipMap<2>, W1>,
+        Parallel<2>,
+    >
+where
+    W0: Borrow<HbmTensor<bf16, ChipMap<2>, m![O0, In]>>,
+    W1: Borrow<HbmTensor<bf16, ChipMap<2>, m![O1, In]>>,
+{
+    type Output = (
+        Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
+        Small<HbmTensor<bf16, ChipMap<2>, m![P, O0]>>,
+        Small<HbmTensor<bf16, ChipMap<2>, m![P, O1]>>,
+    );
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
+    ) -> Self::Output {
+        type Pad128 = crate::tensor::axis::Rows<128>;
+        const {
+            assert!(Pad128::SIZE.is_multiple_of(P::SIZE));
+        }
+        let mut copy: HbmTensor<bf16, ChipMap<2>, m![P, In]> = HbmTensor::new();
+        input
+            .0
+            .view()
+            .to_hbm_view(&mut device.tdma, copy.view_mut());
+        let mut padded: HbmTensor<bf16, ChipMap<2>, m![Pad128, In]> = HbmTensor::new();
+        for blk in 0..Pad128::SIZE / P::SIZE {
+            // SAFETY: `Pad128` is a multiple of `P`; repeating `P` rows keeps all rows finite.
+            let dst = unsafe {
+                padded
+                    .view_mut()
+                    .reshape::<ChipMap<2>, m![Pad128 / P, P, In]>()
+            }
+            .tile::<m![Pad128 / P], 1, m![Pad128 / P = 1 #{!} (Pad128 / P), P, In]>(blk);
+            input.0.view().to_hbm_view(&mut device.tdma, dst);
+        }
+        let out0_full = Op::forward(&self.first, device, &padded);
+        let out1_full = Op::forward(&self.second, device, &padded);
+        let mut o0: HbmTensor<bf16, ChipMap<2>, m![P, O0]> = HbmTensor::new();
+        let mut o1: HbmTensor<bf16, ChipMap<2>, m![P, O1]> = HbmTensor::new();
+        // SAFETY: `Pad128` is a multiple of `P`; tile 0 holds the first `P` rows.
+        unsafe {
+            out0_full
+                .view()
+                .reshape::<ChipMap<2>, m![Pad128 / P, P, O0]>()
+        }
+        .tile::<m![Pad128 / P], 1, m![Pad128 / P = 1 # (Pad128 / P), P, O0]>(0)
+        .to_hbm_view(&mut device.tdma, o0.view_mut());
+        // SAFETY: `Pad128` is a multiple of `P`; tile 0 holds the first `P` rows.
+        unsafe {
+            out1_full
+                .view()
+                .reshape::<ChipMap<2>, m![Pad128 / P, P, O1]>()
+        }
+        .tile::<m![Pad128 / P], 1, m![Pad128 / P = 1 # (Pad128 / P), P, O1]>(0)
+        .to_hbm_view(&mut device.tdma, o1.view_mut());
+        (Small(copy), Small(o0), Small(o1))
     }
 }
 

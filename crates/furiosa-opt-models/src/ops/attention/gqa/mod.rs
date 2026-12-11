@@ -411,6 +411,120 @@ type Entries<Rows, Chips = Chip> = HbmTensor<i32, Chips, m![Rows, BlockIndex]>;
 type TileEntries<Rows, const N: usize, Chips = Chip> =
     HbmTensor<i32, Chips, m![{ TileRows<Rows, N> }, { Layout<Rows>::Lanes }, BlockIndex]>;
 
+pub(super) struct PagedPrefix<
+    'l,
+    Small: AxisName,
+    PageRows: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Chips: M = Chip,
+> {
+    pub blocks: &'l Blocks<KvHeads, Head, bf16, Chips>,
+    pub table: &'l HbmTensor<i32, Chips, m![PageRows, Windows, BlockIndex]>,
+    pub lengths: &'l BlockCounts<PageRows, Windows, Chips>,
+    pub small: PhantomData<Small>,
+}
+
+impl<
+    Small: AxisName,
+    PageRows: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Chips: M,
+    const N: usize,
+> PackedSource<Small, KvHeads, Head, Chips, N>
+    for PagedPrefix<'_, Small, PageRows, KvHeads, Head, Windows, Chips>
+{
+    type Index = (
+        PackedEntries<Small, KvHeads, N, Chips>,
+        PackedLengths<Small, KvHeads, N, Chips>,
+    );
+
+    fn prepare_packed(
+        &self,
+        device: &mut Device,
+        at: usize,
+        pass: PackedPass<KvHeads, N>,
+    ) -> Self::Index {
+        const {
+            assert!(PageRows::SIZE.is_multiple_of(Small::SIZE));
+            assert!(<PackedTiles<Small, KvHeads, N> as M>::SIZE == 1);
+        }
+        let mut entries = PackedEntries::<Small, KvHeads, N, Chips>::new();
+        // SAFETY: `PageRows` is a multiple of `Small`; tile 0 selects the first `Small` rows.
+        unsafe {
+            self.table
+                .view()
+                .reshape::<Chips, m![PageRows / Small, Small, Windows, BlockIndex]>()
+        }
+        .tile::<m![PageRows / Small], 1, m![
+            PageRows / Small = 1 # (PageRows / Small),
+            Small,
+            Windows,
+            BlockIndex
+        ]>(0)
+        .tile::<m![Windows], 1, m![
+            PageRows / Small = 1 # (PageRows / Small),
+            Small,
+            Windows = 1 # Windows,
+            BlockIndex
+        ]>(at)
+        .tile::<PackedTiles<Small, KvHeads, N>, 1, m![
+            PageRows / Small = 1 # (PageRows / Small),
+            { PackedTiles<Small, KvHeads, N> } = 1 # ({ PackedTiles<Small, KvHeads, N> }),
+            { PackSlots<Small, KvHeads, N> },
+            { TileRows<Small, N> },
+            { Layout<Small>::Lanes },
+            Windows = 1 # Windows,
+            BlockIndex
+        ]>(pass.0)
+        .to_hbm_view(&mut device.tdma, entries.view_mut());
+
+        let mut lengths = PackedLengths::<Small, KvHeads, N, Chips>::new();
+        // SAFETY: `PageRows` is a multiple of `Small`; tile 0 selects the first `Small` rows.
+        unsafe {
+            self.lengths
+                .view()
+                .reshape::<Chips, m![Windows, PageRows / Small, Small]>()
+        }
+        .tile::<m![Windows], 1, m![Windows = 1 # Windows, PageRows / Small, Small]>(at)
+        .tile::<m![PageRows / Small], 1, m![
+            Windows = 1 # Windows,
+            PageRows / Small = 1 # (PageRows / Small),
+            Small
+        ]>(0)
+        .tile::<PackedTiles<Small, KvHeads, N>, 1, m![
+            Windows = 1 # Windows,
+            PageRows / Small = 1 # (PageRows / Small),
+            { PackedTiles<Small, KvHeads, N> } = 1 # ({ PackedTiles<Small, KvHeads, N> }),
+            { PackSlots<Small, KvHeads, N> },
+            { TileRows<Small, N> },
+            { Layout<Small>::Lanes }
+        ]>(pass.0)
+        .to_hbm_view(&mut device.tdma, lengths.view_mut());
+        (entries, lengths)
+    }
+
+    fn load_packed(
+        &self,
+        device: &mut Device,
+        (entries, lengths): &Self::Index,
+    ) -> PackedChunk<Small, KvHeads, Head, N, Chips> {
+        let in_dm: PackedInDm<Small, KvHeads, Head, N, Chips> = self
+            .blocks
+            .tokens
+            .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
+            .by_byte_offsets(entries)
+            .prefix::<m![BlockIndex], _>(lengths, 0)
+            .overfetch()
+            .to_dm(&mut device.tdma);
+        // SAFETY: a shard's four blocks are its 64 consecutive slots, preserving cell order.
+        unsafe { in_dm.reshape() }
+    }
+}
+
 /// A layer's cache blocks and the table of blocks each row reads.
 pub struct Paged<
     'l,
@@ -2794,6 +2908,240 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             copy_tile0(device, out, a);
             copy_tile0(device, out, b);
         }
+    }
+
+    pub(super) fn packed_small_hbm<
+        Small: AxisName,
+        PageRows: AxisName,
+        Windows: AxisName,
+        Source,
+        Chips: M,
+        const N: usize,
+    >(
+        &self,
+        device: &mut Device,
+        (query, history, bias, rest): (
+            HbmTensorView<'_, bf16, Chips, m![Small, KvHeads, Groups, Head]>,
+            &Source,
+            &HbmTensor<f32, Chips, m![PageRows, Windows, Cache]>,
+            usize,
+        ),
+        out: &mut HbmTensor<bf16, Chips, m![Small, KvHeads, Groups, Head]>,
+    ) where
+        Source: PackedSource<Small, KvHeads, Head, Chips, N>,
+    {
+        type Shards<Rows, KvHeads, Groups, Head, const SCALE: usize, const N: usize, Chips> =
+            PackedShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>;
+        const {
+            assert!(PageRows::SIZE.is_multiple_of(Small::SIZE));
+            assert!(<PackedTiles<Small, KvHeads, N> as M>::SIZE == 1);
+            assert!(PackedTileSpan::<Small, KvHeads, N>::SIZE == Small::SIZE);
+        }
+
+        let mut staged: DmTensor<
+            bf16,
+            Chips,
+            Cluster<Small>,
+            PackedMerged<Small, KvHeads, N>,
+            m![{ TileRows<Small, N> }, Groups, Head],
+        > = DmTensor::new();
+        // SAFETY: `Small` equals `[PackSlots, TileRows, Lanes]` in row order.
+        unsafe {
+            query.reshape::<Chips, m![
+                { PackSlots<Small, KvHeads, N> },
+                { TileRows<Small, N> },
+                { Layout<Small>::Lanes },
+                KvHeads,
+                Groups,
+                Head
+            ]>()
+        }
+        .to_dm_view(&mut device.tdma, staged.view_mut());
+        let proj_0: DmTensor<
+            bf16,
+            Chips,
+            Cluster<Small>,
+            PackedSlices<Small, KvHeads, N>,
+            m![{ TileRows<Small, N> }, Groups, Head],
+        > = device
+            .sub
+            .begin(staged.view())
+            .fetch::<m![{ TileRows<Small, N> }, Groups, Head / 16], m![Head % 16]>()
+            .switch::<PackedSlices<Small, KvHeads, N>, m![
+                { TileRows<Small, N> },
+                Groups,
+                Head / 16
+            ]>(SwitchConfig::CustomBroadcast { ring_size: 8 })
+            .collect::<m![{ TileRows<Small, N> }, Groups, Head / 16], m![Head % 16]>()
+            .commit_trim::<m![Head % 16]>()
+            .commit();
+
+        let load_bias0 = |device: &mut Device,
+                          at: usize,
+                          admitted: &mut DmTensor<
+            f32,
+            Chips,
+            Cluster<Small>,
+            PackedSlices<Small, KvHeads, N>,
+            m![{ TileRows<Small, N> }, Groups, Cache % 64],
+        >| {
+            // SAFETY: `PageRows` is a multiple of `Small`; tile 0 selects the first `Small` rows.
+            unsafe {
+                bias.view()
+                    .reshape::<Chips, m![PageRows / Small, Small, Windows, Cache]>()
+            }
+            .tile::<m![PageRows / Small], 1, m![
+                PageRows / Small = 1 # (PageRows / Small),
+                Small,
+                Windows,
+                Cache
+            ]>(0)
+            .tile::<m![Windows], 1, m![
+                PageRows / Small = 1 # (PageRows / Small),
+                Small,
+                Windows = 1 # Windows,
+                Cache
+            ]>(at)
+            .tile::<PackedTiles<Small, KvHeads, N>, 1, m![
+                PageRows / Small = 1 # (PageRows / Small),
+                { PackedTiles<Small, KvHeads, N> } = 1 # ({ PackedTiles<Small, KvHeads, N> }),
+                { PackSlots<Small, KvHeads, N> },
+                { TileRows<Small, N> },
+                { Layout<Small>::Lanes },
+                Windows = 1 # Windows,
+                Cache
+            ]>(0)
+            .to_dm_view(&mut device.tdma, admitted.view_mut());
+        };
+
+        let attend_tile = |device: &mut Device,
+                           chunk: &PackedChunk<Small, KvHeads, Head, N, Chips>,
+                           admitted: &DmTensor<
+            f32,
+            Chips,
+            Cluster<Small>,
+            PackedSlices<Small, KvHeads, N>,
+            m![{ TileRows<Small, N> }, Groups, Cache % 64],
+        >,
+                           carry: &mut shard::Partial<
+            Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips>,
+        >,
+                           running: &mut shard::Local<
+            Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips>,
+        >| {
+            <Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend::<
+                TileRows<Small, N>,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                device,
+                proj_0.view(),
+                chunk
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Small, N>, Head>>(0),
+                chunk
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Small, N>, Head>>(1),
+                admitted.view(),
+                carry.view_mut(),
+                running.view_mut(),
+            );
+        };
+        let attend_and_fold = |device: &mut Device,
+                               chunk: &PackedChunk<Small, KvHeads, Head, N, Chips>,
+                               admitted: &DmTensor<
+            f32,
+            Chips,
+            Cluster<Small>,
+            PackedSlices<Small, KvHeads, N>,
+            m![{ TileRows<Small, N> }, Groups, Cache % 64],
+        >,
+                               carry: &mut shard::Partial<
+            Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips>,
+        >,
+                               running: &mut shard::Local<
+            Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips>,
+        >| {
+            let mut partial =
+                shard::Partial::<Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+            let mut lse =
+                shard::Local::<Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+            attend_tile(device, chunk, admitted, &mut partial, &mut lse);
+            let (folded, stat) =
+                <Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::fold(
+                    device, carry, running, &partial, &lse,
+                );
+            *carry = folded;
+            *running = stat;
+        };
+
+        let idx_0 = history.prepare_packed(device, 0, PackedPass::new(0));
+        let chunk0 = history.load_packed(device, &idx_0);
+        let mut adm0 = DmTensor::new();
+        load_bias0(device, 0, &mut adm0);
+        let mut carry_0 =
+            shard::Partial::<Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+        let mut run_0 =
+            shard::Local::<Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+        attend_tile(device, &chunk0, &adm0, &mut carry_0, &mut run_0);
+
+        let quads = rest / 4;
+        for q in 0..quads {
+            let w0 = 4 * q + 1;
+            let w1 = 4 * q + 2;
+            let w2 = 4 * q + 3;
+            let w3 = 4 * q + 4;
+            let idx_0 = history.prepare_packed(device, w0, PackedPass::new(0));
+            let idx_1 = history.prepare_packed(device, w1, PackedPass::new(0));
+            let ch_0 = history.load_packed(device, &idx_0);
+            let mut ad_0 = DmTensor::new();
+            load_bias0(device, w0, &mut ad_0);
+            let ch_1 = history.load_packed(device, &idx_1);
+            let mut ad_1 = DmTensor::new();
+            load_bias0(device, w1, &mut ad_1);
+            attend_and_fold(device, &ch_0, &ad_0, &mut carry_0, &mut run_0);
+            let idx_2 = history.prepare_packed(device, w2, PackedPass::new(0));
+            let ch_2 = history.load_packed(device, &idx_2);
+            let mut ad_2 = DmTensor::new();
+            load_bias0(device, w2, &mut ad_2);
+            attend_and_fold(device, &ch_1, &ad_1, &mut carry_0, &mut run_0);
+            let idx_3 = history.prepare_packed(device, w3, PackedPass::new(0));
+            let ch_3 = history.load_packed(device, &idx_3);
+            let mut ad_3 = DmTensor::new();
+            load_bias0(device, w3, &mut ad_3);
+            attend_and_fold(device, &ch_2, &ad_2, &mut carry_0, &mut run_0);
+            attend_and_fold(device, &ch_3, &ad_3, &mut carry_0, &mut run_0);
+        }
+        let rem = rest % 4;
+        for r in 0..rem {
+            let w = 4 * quads + 1 + r;
+            let idx = history.prepare_packed(device, w, PackedPass::new(0));
+            let ch = history.load_packed(device, &idx);
+            let mut ad = DmTensor::new();
+            load_bias0(device, w, &mut ad);
+            attend_and_fold(device, &ch, &ad, &mut carry_0, &mut run_0);
+        }
+        let merged =
+            <Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_window(
+                device,
+                carry_0.view(),
+                run_0.view(),
+            );
+        // SAFETY: `Small` equals `[PackSlots, TileRows, Lanes]` in row order.
+        let dst0 = unsafe {
+            out.view_mut().reshape::<Chips, m![
+                { PackSlots<Small, KvHeads, N> },
+                { TileRows<Small, N> },
+                { Layout<Small>::Lanes },
+                KvHeads,
+                Groups,
+                Head
+            ]>()
+        };
+        merged.view().to_hbm_view(&mut device.tdma, dst0);
     }
 
     pub(super) fn narrow_splitk_tile0_hbm<

@@ -1305,6 +1305,50 @@ where
     }
 }
 
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    LowRank: AxisName,
+    Hidden: AxisName,
+    const EPS: usize,
+    Norm,
+    const DOWN_SCALE: usize,
+    const UP_SCALE: usize,
+>
+    Op<(
+        &crate::tensor::live::Small<StreamsHbm<Chips, Rows, Streams, Hidden>>,
+        &Value<Chips>,
+    )>
+    for GatedResidualRead<
+        Streams,
+        LowRank,
+        Hidden,
+        EPS,
+        Chips,
+        Norm,
+        DownWeightHbm<Chips, Streams, LowRank, Hidden>,
+        UpWeightHbm<Chips, Streams, LowRank, Hidden>,
+        DOWN_SCALE,
+        UP_SCALE,
+    >
+where
+    Norm: Borrow<NormWeightHbm<Chips, Streams, Hidden>>,
+{
+    type Output = crate::tensor::live::Small<RowsHbm<Chips, Rows, Hidden>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, count): (
+            &crate::tensor::live::Small<StreamsHbm<Chips, Rows, Streams, Hidden>>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        crate::tensor::live::Small(self.forward(device, (&streams.0, count)))
+    }
+}
+
 /// Low-rank gated hyper-connection write: per-stream RMS norm, injection gate `2 * sigmoid(/S)`,
 /// and fused `streams + gate * branch` residual update with 256-byte-aligned burst HBM stores.
 #[derive(DeviceSend, Load, Residency)]
@@ -1919,6 +1963,31 @@ where
             });
             out
         }
+    }
+}
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, const EPS: usize, Norm, Inject>
+    Op<(
+        &crate::tensor::live::Small<StreamsHbm<Chips, Rows, Streams, Hidden>>,
+        &crate::tensor::live::Small<RowsHbm<Chips, Rows, Hidden>>,
+        &Value<Chips>,
+    )> for GatedResidualWrite<Streams, Hidden, EPS, Chips, Norm, Inject>
+where
+    Norm: Borrow<NormWeightHbm<Chips, Streams, Hidden>>,
+    Inject: Borrow<InjectWeightHbm<Chips, Streams, Hidden>>,
+{
+    type Output = crate::tensor::live::Small<StreamsHbm<Chips, Rows, Streams, Hidden>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, branch, count): (
+            &crate::tensor::live::Small<StreamsHbm<Chips, Rows, Streams, Hidden>>,
+            &crate::tensor::live::Small<RowsHbm<Chips, Rows, Hidden>>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        crate::tensor::live::Small(self.forward(device, (&streams.0, &branch.0, count)))
     }
 }
 
@@ -2836,6 +2905,50 @@ mod bf16_read {
                 self.run_blocks_bf16::<Rows, _>(device, streams.view(), &mut out, live);
                 out
             }
+        }
+    }
+
+    impl<
+        Chips: M,
+        Rows: AxisName,
+        Streams: AxisName,
+        LowRank: AxisName,
+        Hidden: AxisName,
+        const EPS: usize,
+        Norm,
+        const DOWN_SCALE: usize,
+        const UP_SCALE: usize,
+    >
+        Op<(
+            &crate::tensor::live::Small<StreamsHbm<Chips, Rows, Streams, Hidden>>,
+            &Value<Chips>,
+        )>
+        for super::GatedResidualRead<
+            Streams,
+            LowRank,
+            Hidden,
+            EPS,
+            Chips,
+            Norm,
+            DownWeightHbm<Chips, Streams, LowRank, Hidden>,
+            UpWeightHbm<Chips, Streams, LowRank, Hidden>,
+            DOWN_SCALE,
+            UP_SCALE,
+        >
+    where
+        Norm: Borrow<NormWeightHbm<Chips, Streams, Hidden>>,
+    {
+        type Output = crate::tensor::live::Small<RowsHbm<Chips, Rows, Hidden>>;
+
+        fn forward(
+            &self,
+            device: &mut Device,
+            (streams, count): (
+                &crate::tensor::live::Small<StreamsHbm<Chips, Rows, Streams, Hidden>>,
+                &Value<Chips>,
+            ),
+        ) -> Self::Output {
+            crate::tensor::live::Small(self.forward(device, (&streams.0, count)))
         }
     }
 }

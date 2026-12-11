@@ -720,13 +720,8 @@ impl<
         const {
             assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
             assert!(Head::SIZE > 128);
-            assert!(Rows::SIZE == 8);
+            assert!(Rows::SIZE == 8 || PageRows::SIZE.is_multiple_of(Rows::SIZE));
         }
-        let history = Paged {
-            blocks,
-            table: &read.table,
-            lengths: &read.lengths,
-        };
         let mut out: HbmTensor<bf16, Chips, m![Rows, Heads, Groups, Head]> = HbmTensor::new();
         // SAFETY: `Queries == Heads * Groups * Head`, so reshaping preserves row-major cell order.
         let q_heads = unsafe {
@@ -736,11 +731,30 @@ impl<
                 .reshape::<Chips, m![Rows, Heads, Groups, Head]>()
         };
         let rest = read.rest.extent::<m![{ Symbol<super::Rest<Windows>> }]>();
-        self.narrow_splitk_tile0_hbm::<Rows, PageRows, Windows, Chips>(
-            device,
-            (q_heads, &history, &read.bias, rest),
-            &mut out,
-        );
+        if const { Rows::SIZE == 8 } {
+            let history = Paged {
+                blocks,
+                table: &read.table,
+                lengths: &read.lengths,
+            };
+            self.narrow_splitk_tile0_hbm::<Rows, PageRows, Windows, Chips>(
+                device,
+                (q_heads, &history, &read.bias, rest),
+                &mut out,
+            );
+        } else {
+            let history = super::PagedPrefix {
+                blocks,
+                table: &read.table,
+                lengths: &read.lengths,
+                small: core::marker::PhantomData::<Rows>,
+            };
+            self.packed_small_hbm::<Rows, PageRows, Windows, _, Chips, 8>(
+                device,
+                (q_heads, &history, &read.bias, rest),
+                &mut out,
+            );
+        }
         // SAFETY: inverse of the row-major head reshaping above.
         crate::tensor::live::Small(unsafe { out.reshape() })
     }

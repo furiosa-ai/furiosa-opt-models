@@ -1133,6 +1133,69 @@ impl_plain_env!(
     default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
 );
 
+impl<
+    const TOP_K: usize,
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    P: AxisName,
+    Pages: AxisName,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    Chips: M + 'static,
+>
+    Op<(
+        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+        &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+        &BlockIndexTable<Rows, RowBlocks, Chips>,
+        &Value<Chips>,
+        PhantomData<P>,
+    )> for IndexSelect<TOP_K, IndexHeads, IndexDim>
+{
+    type Output = BlockSelection<P, TOP_K, Block, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, keys, table, live, _): (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+            &BlockIndexTable<Rows, RowBlocks, Chips>,
+            &Value<Chips>,
+            PhantomData<P>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(P::SIZE <= Rows::SIZE);
+        }
+        let q_small: IndexQuery<P, IndexHeads, IndexDim, Chips> = IndexQuery {
+            queries: unsafe {
+                let pad: HbmTensor<bf16, Chips, m![P # Rows, IndexHeads, IndexDim]> =
+                    query.queries.view().alias();
+                pad.view().alias()
+            },
+            weights: unsafe {
+                let pad: HbmTensor<f32, Chips, m![P # Rows, IndexHeads]> =
+                    query.weights.view().alias();
+                pad.view().alias()
+            },
+        };
+        let t_small: BlockIndexTable<P, RowBlocks, Chips> = BlockIndexTable {
+            pages: unsafe {
+                let pad: HbmTensor<i32, Chips, m![P # Rows, RowBlocks]> =
+                    table.pages.view().alias();
+                pad.view().alias()
+            },
+            positions: unsafe { table.positions.view().alias() },
+            lengths: unsafe {
+                let pad: HbmTensor<i32, Chips, m![P # Rows]> = table.lengths.view().alias();
+                pad.view().alias()
+            },
+        };
+        crate::Module::forward(self, device, (), &mut (), (&q_small, keys, &t_small, live))
+    }
+}
+
 pub const fn rank_bits(entries: usize) -> u32 {
     assert!(
         entries > 0 && entries <= (1 << 14),

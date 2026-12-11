@@ -5,7 +5,7 @@ use crate::load::Load;
 use crate::schedule::algebra::{
     Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
 };
-use crate::tensor::live::Live;
+use crate::tensor::live::{Live, Small};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::scalar::Value;
 use crate::{Module, Op};
@@ -442,3 +442,25 @@ impl_plain_env!(
     output = StreamsHbm<Chips, Rows, Streams, Hidden>,
     default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
 );
+
+impl<Chips: M, Rows: AxisName, P: AxisName, Streams: AxisName, Hidden: AxisName>
+    Op<(&RowsHbm<Chips, Rows, Hidden>, PhantomData<P>)> for StreamExpand<Streams>
+{
+    type Output = Small<StreamsHbm<Chips, P, Streams, Hidden>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rows, _): (&RowsHbm<Chips, Rows, Hidden>, PhantomData<P>),
+    ) -> Self::Output {
+        const {
+            assert!(P::SIZE <= Rows::SIZE);
+        }
+        // SAFETY: aliasing outer `Rows` as `P # Rows` then `P` views the first `P` contiguous rows.
+        let compact: RowsHbm<Chips, P, Hidden> = unsafe {
+            let pad: HbmTensor<bf16, Chips, m![P # Rows, Hidden]> = rows.view().alias();
+            pad.view().alias()
+        };
+        Small(Module::forward(self, device, (), &mut (), &compact))
+    }
+}
