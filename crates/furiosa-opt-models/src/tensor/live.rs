@@ -15,6 +15,10 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 use std::io;
 
+/// Compact small-batch row tensor routed through the 2-cluster output-sharded path.
+#[derive(Clone, Copy, Debug)]
+pub struct Small<X>(pub X);
+
 /// `value` and its live rows: `rows` rows from row `start` of an envelope of `R` rows, never past
 /// it. A leaf computes those rows of `value`; a row outside them is padding nothing reads.
 pub struct Live<X, R> {

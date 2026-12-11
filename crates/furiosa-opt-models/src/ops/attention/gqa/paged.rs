@@ -688,3 +688,61 @@ impl_plain_env!(
     output = HbmTensor<bf16, Chips, m![Rows, Queries]>,
     default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
 );
+
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    PageRows: AxisName,
+    Queries: AxisName,
+    Chips: M,
+    const SCALE: usize,
+>
+    Op<(
+        &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![Rows, Queries]>>,
+        &Blocks<Heads, Head, bf16, Chips>,
+        &Pages<PageRows, Windows, Chips>,
+    )> for Windowed<Heads, Groups, Head, SCALE>
+{
+    type Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![Rows, Queries]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, blocks, read): (
+            &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![Rows, Queries]>>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<PageRows, Windows, Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
+            assert!(Head::SIZE > 128);
+            assert!(super::Pack::<PageRows, Heads, 8>::SIZE > 1);
+            assert!(super::PackedTileSpan::<PageRows, Heads, 8>::SIZE == Rows::SIZE);
+        }
+        let history = Paged {
+            blocks,
+            table: &read.table,
+            lengths: &read.lengths,
+        };
+        let mut out: HbmTensor<bf16, Chips, m![Rows, Heads, Groups, Head]> = HbmTensor::new();
+        // SAFETY: `Queries == Heads * Groups * Head`, so reshaping preserves row-major cell order.
+        let q_heads = unsafe {
+            query
+                .0
+                .view()
+                .reshape::<Chips, m![Rows, Heads, Groups, Head]>()
+        };
+        let rest = read.rest.extent::<m![{ Symbol<super::Rest<Windows>> }]>();
+        self.packed_tile0_hbm::<Rows, PageRows, Windows, _, Chips, 8>(
+            device,
+            (q_heads, &history, &read.bias, rest),
+            &mut out,
+        );
+        // SAFETY: inverse of the row-major head reshaping above.
+        crate::tensor::live::Small(unsafe { out.reshape() })
+    }
+}

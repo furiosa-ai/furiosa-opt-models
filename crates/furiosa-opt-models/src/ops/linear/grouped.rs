@@ -11,7 +11,7 @@ use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::form::fp8;
 use crate::tensor::form::grouped::{DefaultTile, Grouped, Layout, Packets};
-use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::live::{BlockPrefix, Live, Small};
 use crate::tensor::memory::Dm;
 use crate::tensor::parallel::Shard;
 use crate::tensor::scalar::Value;
@@ -453,6 +453,24 @@ where
     }
 }
 
+impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M, W, S, Format>
+    Op<&'x Small<HbmTensor<bf16, Chips, m![P, In]>>>
+    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, Format>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = Small<HbmTensor<bf16, Chips, m![P, Out]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Small<HbmTensor<bf16, Chips, m![P, In]>>,
+    ) -> Small<HbmTensor<bf16, Chips, m![P, Out]>> {
+        Small(self.forward_c0_dp(device, &input.0))
+    }
+}
+
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
     Op<&'x HbmTensor<bf16, Chips, m![R, In]>>
     for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
@@ -528,6 +546,20 @@ where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out>>>,
     S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
 {
+    pub(crate) fn forward_c0_dp<P: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![P, In]>,
+    ) -> HbmTensor<bf16, Chips, m![P, Out]> {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        let mut output = HbmTensor::new();
+        weight.forward_c0_dp(device, input, &mut output);
+        output
+    }
+
     pub(crate) fn forward_quantized_halves<R: AxisName, const P: usize>(
         &self,
         device: &mut Device,
@@ -548,7 +580,7 @@ where
         weight.forward_quantized_halves(device, input, on_half_ready)
     }
 
-    pub(crate) fn forward_quantized_halves_split<SRow: AxisName, const P: usize>(
+    pub(crate) fn forward_quantized_halves_split_cluster<SRow: AxisName, const P: usize>(
         &self,
         device: &mut Device,
         input: &QuantizedRows<Pieces<SRow, 2>, In, P, Chips>,
@@ -565,7 +597,27 @@ where
             codes: self.affine.weight.0.borrow(),
             scales: self.affine.weight.1.borrow(),
         };
-        weight.forward_quantized_halves_split(device, input, on_half_ready)
+        weight.forward_quantized_halves_split_cluster(device, input, on_half_ready)
+    }
+
+    pub(crate) fn forward_quantized_halves_split_block<SRow: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<Pieces<SRow, 2>, In, P, Chips>,
+        on_half_ready: impl FnMut(
+            &mut Device,
+            usize,
+            &HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        ),
+    ) -> (
+        HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+    ) {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_quantized_halves_split_block(device, input, on_half_ready)
     }
 }
 
@@ -1345,7 +1397,7 @@ mod prefix_tests {
     use crate::tensor::axis::Rows;
     use crate::tensor::form::Weight;
     use crate::tensor::form::grouped::{Grouped, Layout};
-    use crate::tensor::live::{BlockPrefix, Live};
+    use crate::tensor::live::{BlockPrefix, Live, Small};
     use crate::tensor::scalar::Value;
     use furiosa_opt_std::prelude::*;
     use furiosa_opt_std::runtime::launch;

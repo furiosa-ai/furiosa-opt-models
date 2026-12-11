@@ -718,6 +718,129 @@ impl<const P: usize> AxisName for GateStageRows<P> {
 
 impl<R: AxisName, W: AxisName, Total: AxisName, Chips: M, const OFFSET: usize, const COUNT: usize>
     Op<(
+        &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, W]>>,
+        &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, Total]>>,
+    )> for ColumnSlice<SigmoidMul, W, OFFSET, COUNT>
+{
+    type Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, W]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (value, joint_gate): (
+            &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, W]>>,
+            &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, Total]>>,
+        ),
+    ) -> Self::Output {
+        const UNIT: usize = 1024;
+        type Tu<Total> = Symbol<GateTotalUnits<Total, UNIT>>;
+        type Su<W> = Symbol<GateSliceUnits<W, UNIT>>;
+        type Uw = Symbol<GateUnitWidth<UNIT>>;
+        type SmallTileDm<R, Chips> =
+            DmTensor<bf16, Chips, m![R / (R / 2)], m![R % (R / 2) # 64, GateSlots4], m![{ Uw }]>;
+        const {
+            assert!(R::SIZE < 128 && R::SIZE.is_multiple_of(2) && R::SIZE / 2 <= 64);
+            assert!(Total::SIZE.is_multiple_of(UNIT));
+            assert!(W::SIZE == COUNT * UNIT);
+            assert!(OFFSET.is_multiple_of(UNIT));
+            assert!(COUNT <= 4);
+            assert!(OFFSET + W::SIZE <= Total::SIZE);
+        }
+        let unit_offset = OFFSET / UNIT;
+        // SAFETY: `[R, W]` splits into `[R, W / UNIT, UNIT]`.
+        let val_u = unsafe { value.0.view().reshape::<Chips, m![R, { Su<W> }, { Uw }]>() };
+        // SAFETY: `[R, Total]` splits into `[R, Total / UNIT, UNIT]`.
+        let gate_u = unsafe {
+            joint_gate
+                .0
+                .view()
+                .reshape::<Chips, m![R, { Tu<Total> }, { Uw }]>()
+        };
+        let (mut v_dm, mut g_dm): (SmallTileDm<R, Chips>, SmallTileDm<R, Chips>) =
+            (DmTensor::new(), DmTensor::new());
+        val_u.to_dm_view(
+            &mut device.tdma,
+            // SAFETY: first `COUNT` of `GateSlots4` match `Su<W> # 4` with identical stride.
+            unsafe {
+                v_dm.view_mut()
+                    .slice_tile::<m![GateSlots4], COUNT, m![
+                        R % (R / 2) # 64,
+                        GateSlots4 = { COUNT } #{!} 4
+                    ]>(0)
+                    .reshape::<Chips, m![R / (R / 2)], m![
+                        R % (R / 2) # 64,
+                        { Su<W> } #{!} 4
+                    ], m![{ Uw }]>()
+            },
+        );
+        #[unroll]
+        for u in 0..COUNT {
+            gate_u
+                .tile::<m![{ Tu<Total> }], 1, m![
+                    R,
+                    { Tu<Total> } = 1 # ({ Tu<Total> }),
+                    { Uw }
+                ]>(unit_offset + u)
+                .to_dm_view(
+                    &mut device.tdma,
+                    g_dm.view_mut().slice_tile::<m![GateSlots4], 1, m![
+                        R % (R / 2) # 64,
+                        GateSlots4 = 1 #{!} 4
+                    ]>(u),
+                );
+        }
+        let v_vrf: VrfTensor<
+            f32,
+            Chips,
+            m![R / (R / 2)],
+            m![R % (R / 2) # 64, GateSlots4],
+            m![{ Uw }],
+        > = device
+            .sub
+            .begin(v_dm.view())
+            .fetch::<m![{ Uw } / 8], m![{ Uw } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Uw } / 8], m![{ Uw } % 8]>()
+            .to_vrf();
+        let prod_bf16: SmallTileDm<R, Chips> = device
+            .main
+            .begin(g_dm.view())
+            .fetch::<m![{ Uw } / 8], m![{ Uw } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Uw } / 8], m![{ Uw } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Uw } / 4], m![{ Uw } % 4]>()
+            .vector_fp_unary(FpUnaryOp::Sigmoid)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &v_vrf)
+            .vector_widen_concat::<m![{ Uw } / 8], m![{ Uw } % 8]>()
+            .vector_final()
+            .cast::<bf16, m![{ Uw } % 8 # 16]>()
+            .commit_trim::<m![{ Uw } % 8]>()
+            .commit();
+        let mut out: HbmTensor<bf16, Chips, m![R, W]> = HbmTensor::new();
+        // SAFETY: `[R, W]` splits into `[R, Su<W>, Uw]`.
+        let out_u = unsafe { out.view_mut().reshape::<Chips, m![R, { Su<W> }, { Uw }]>() };
+        // SAFETY: first `COUNT` of `GateSlots4` match `Su<W> # 4` with identical stride.
+        unsafe {
+            prod_bf16
+                .view()
+                .slice_tile::<m![GateSlots4], COUNT, m![
+                    R % (R / 2) # 64,
+                    GateSlots4 = { COUNT } # 4
+                ]>(0)
+                .reshape::<Chips, m![R / (R / 2)], m![
+                    R % (R / 2) # 64,
+                    { Su<W> } # 4
+                ], m![{ Uw }]>()
+        }
+        .to_hbm_view(&mut device.tdma, out_u);
+        crate::tensor::live::Small(out)
+    }
+}
+
+impl<R: AxisName, W: AxisName, Total: AxisName, Chips: M, const OFFSET: usize, const COUNT: usize>
+    Op<(
         &HbmTensor<bf16, Chips, m![R, W]>,
         &HbmTensor<bf16, Chips, m![R, Total]>,
     )> for ColumnSlice<SigmoidMul, W, OFFSET, COUNT>
@@ -746,8 +869,9 @@ impl<R: AxisName, W: AxisName, Total: AxisName, Chips: M, const OFFSET: usize, c
             assert!(COUNT <= 4);
             assert!(OFFSET + W::SIZE <= Total::SIZE);
         }
-        let tiles = R::SIZE / 128;
         let unit_offset = OFFSET / UNIT;
+        let mut out: HbmTensor<bf16, Chips, m![R, W]> = HbmTensor::new();
+        let tiles = R::SIZE / 128;
         // SAFETY: `[R, W]` splits into `[R / 128, R % 128, W / UNIT, UNIT]`.
         let val_tiled = unsafe {
             value
@@ -760,7 +884,6 @@ impl<R: AxisName, W: AxisName, Total: AxisName, Chips: M, const OFFSET: usize, c
                 .view()
                 .reshape::<Chips, m![R / 128, R % 128, { Tu<Total> }, { Uw }]>()
         };
-        let mut out: HbmTensor<bf16, Chips, m![R, W]> = HbmTensor::new();
         for at in 0..tiles {
             let (mut v_dm, mut g_dm): (TileDm<R, Chips>, TileDm<R, Chips>) =
                 (DmTensor::new(), DmTensor::new());

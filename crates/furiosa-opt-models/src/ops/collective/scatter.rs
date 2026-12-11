@@ -17,7 +17,7 @@ use crate::ops::vector::Zip;
 use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::form::{Weight, fp8, grouped::Packets};
 use crate::tensor::{
-    live::Live,
+    live::{Live, Small},
     parallel::{Parallel, Part, Shard},
     scalar::Value,
 };
@@ -580,7 +580,7 @@ fn load_gathered_pair<S: AxisName, Width: AxisName>(
 }
 
 pub struct Canonical;
-pub struct LocalRemote;
+pub struct LocalRemote<const BLOCKED: bool = false>;
 
 fn load_local_remote_pair<S: AxisName, Width: AxisName>(
     device: &mut Device,
@@ -883,7 +883,7 @@ impl<'x, In: AxisName, Width: AxisName, S: AxisName, const P: usize, W, Sc, Form
     for LinearScatter<
         Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
         Parallel<2>,
-        LocalRemote,
+        LocalRemote<false>,
     >
 where
     W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
@@ -898,21 +898,68 @@ where
     ) -> Self::Output {
         const {
             assert!(TileRows::<Width, 1>::SIZE == 128);
-            assert!(S::SIZE.is_multiple_of(128));
+            assert!(S::SIZE == 128);
             assert!(Width::SIZE.is_multiple_of(2));
         }
         let mut peer0 = None;
         let mut peer1 = None;
-        let (local0, local1) =
-            self.linear
-                .forward_quantized_halves_split(device, input, |device, half, remote| {
-                    let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
-                    if half == 0 {
-                        peer0 = Some(exchanged);
-                    } else {
-                        peer1 = Some(exchanged);
-                    }
-                });
+        let (local0, local1) = self.linear.forward_quantized_halves_split_cluster(
+            device,
+            input,
+            |device, half, remote| {
+                let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+                if half == 0 {
+                    peer0 = Some(exchanged);
+                } else {
+                    peer1 = Some(exchanged);
+                }
+            },
+        );
+        let peer0 = peer0.unwrap();
+        let peer1 = peer1.unwrap();
+        reduce_scatter_tiles(device, |device, at, s0, s1| {
+            load_local_remote_pair(device, &local0, &local1, &peer0, &peer1, at, s0, s1);
+        })
+    }
+}
+
+impl<'x, In: AxisName, Width: AxisName, S: AxisName, const P: usize, W, Sc, Format>
+    Op<&'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>>
+    for LinearScatter<
+        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Parallel<2>,
+        LocalRemote<true>,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Width]>>,
+{
+    type Output = Rows<bf16, 2, S, Width>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>,
+    ) -> Self::Output {
+        const {
+            assert!(TileRows::<Width, 1>::SIZE == 128);
+            assert!(S::SIZE.is_multiple_of(256));
+            assert!(Width::SIZE.is_multiple_of(2));
+        }
+        let mut peer0 = None;
+        let mut peer1 = None;
+        let (local0, local1) = self.linear.forward_quantized_halves_split_block(
+            device,
+            input,
+            |device, half, remote| {
+                let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+                if half == 0 {
+                    peer0 = Some(exchanged);
+                } else {
+                    peer1 = Some(exchanged);
+                }
+            },
+        );
         let peer0 = peer0.unwrap();
         let peer1 = peer1.unwrap();
         reduce_scatter_tiles(device, |device, at, s0, s1| {
@@ -1049,7 +1096,7 @@ impl<
         K,
         ChipMap<2>,
         T,
-        LocalRemote,
+        LocalRemote<false>,
     >
 where
     W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
@@ -1065,7 +1112,7 @@ where
     ) -> Self::Output {
         const {
             assert!(TileRows::<Width, 1>::SIZE == 128);
-            assert!(S::SIZE.is_multiple_of(128));
+            assert!(S::SIZE == 128);
             assert!(Width::SIZE.is_multiple_of(2));
             assert!(Width::SIZE.is_multiple_of(K));
             assert!(K.is_multiple_of(TileParts::<Width, 1>::SIZE));
@@ -1074,16 +1121,18 @@ where
         }
         let mut peer0 = None;
         let mut peer1 = None;
-        let (local0, local1) =
-            self.linear
-                .forward_quantized_halves_split(device, input, |device, half, remote| {
-                    let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
-                    if half == 0 {
-                        peer0 = Some(exchanged);
-                    } else {
-                        peer1 = Some(exchanged);
-                    }
-                });
+        let (local0, local1) = self.linear.forward_quantized_halves_split_cluster(
+            device,
+            input,
+            |device, half, remote| {
+                let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+                if half == 0 {
+                    peer0 = Some(exchanged);
+                } else {
+                    peer1 = Some(exchanged);
+                }
+            },
+        );
         let peer0 = peer0.unwrap();
         let peer1 = peer1.unwrap();
         reduce_scatter_norm_tiles::<S, Width, EPSILON, K>(
@@ -1254,6 +1303,143 @@ where
             }
         }
         output
+    }
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Width: AxisName,
+    S: AxisName,
+    const P: usize,
+    const EPSILON: usize,
+    const K: usize,
+    W,
+    Sc,
+    Format,
+    T,
+> Op<&'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>>
+    for LinearScatterNorm<
+        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Parallel<2>,
+        Width,
+        EPSILON,
+        K,
+        ChipMap<2>,
+        T,
+        LocalRemote<true>,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Width]>>,
+    T: Borrow<HbmTensor<bf16, ChipMap<2>, m![Width]>>,
+{
+    type Output = QuantizedRows<S, Width, K, ChipMap<2>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>,
+    ) -> Self::Output {
+        const {
+            assert!(TileRows::<Width, 1>::SIZE == 128);
+            assert!(S::SIZE.is_multiple_of(256));
+            assert!(Width::SIZE.is_multiple_of(2));
+            assert!(Width::SIZE.is_multiple_of(K));
+            assert!(K.is_multiple_of(TileParts::<Width, 1>::SIZE));
+            assert!(256usize.is_multiple_of(K));
+            assert!(KChunk::<Width, K>::SIZE.is_multiple_of(8));
+        }
+        let mut peer0 = None;
+        let mut peer1 = None;
+        let (local0, local1) = self.linear.forward_quantized_halves_split_block(
+            device,
+            input,
+            |device, half, remote| {
+                let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+                if half == 0 {
+                    peer0 = Some(exchanged);
+                } else {
+                    peer1 = Some(exchanged);
+                }
+            },
+        );
+        let peer0 = peer0.unwrap();
+        let peer1 = peer1.unwrap();
+        reduce_scatter_norm_tiles::<S, Width, EPSILON, K>(
+            device,
+            self.weight.tensor(),
+            |device, at, s0, s1| {
+                load_local_remote_pair(device, &local0, &local1, &peer0, &peer1, at, s0, s1);
+            },
+        )
+    }
+}
+
+impl<'x, In: AxisName, Width: AxisName, P: AxisName, W, Sc, Format, Order>
+    Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
+    for LinearScatter<
+        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Parallel<2>,
+        Order,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Width]>>,
+{
+    type Output = Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
+    ) -> Self::Output {
+        let partial = self.linear.forward_c0_dp(device, &input.0);
+        Small(super::AllReduce::<Parallel<2>>::default().forward(device, partial))
+    }
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Width: AxisName,
+    P: AxisName,
+    const EPSILON: usize,
+    const K: usize,
+    W,
+    Sc,
+    Format,
+    T,
+    Order,
+> Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
+    for LinearScatterNorm<
+        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Parallel<2>,
+        Width,
+        EPSILON,
+        K,
+        ChipMap<2>,
+        T,
+        Order,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Width]>>,
+    T: Borrow<HbmTensor<bf16, ChipMap<2>, m![Width]>>,
+{
+    type Output = Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
+    ) -> Self::Output {
+        let partial = self.linear.forward_c0_dp(device, &input.0);
+        let reduced = Small(super::AllReduce::<Parallel<2>>::default().forward(device, partial));
+        crate::ops::normalization::RmsNorm::<Width, EPSILON, ChipMap<2>, _>::new(Weight::new(
+            self.weight.tensor(),
+        ))
+        .forward(device, &reduced)
     }
 }
 

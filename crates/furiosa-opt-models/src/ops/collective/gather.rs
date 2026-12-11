@@ -8,7 +8,7 @@ use crate::{
     ops::linear::{KChunk, KeptDm, Linear, QuantizedRows},
     tensor::{
         form::{fp8, grouped::Packets},
-        live::{BlockPrefix, Live, Partitioned},
+        live::{BlockPrefix, Live, Partitioned, Small},
         memory::Dm,
         parallel::{Parallel, Part},
     },
@@ -512,6 +512,27 @@ where
         input: &'x QuantizedRows<S, In, P, ChipMap<2>>,
     ) -> Self::Output {
         self.linear.0.forward_gathered_kept_dm(device, input)
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, P: AxisName, W, Sc, Format>
+    Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
+    for GatherLinear<
+        Dm<Linear<In, Out, ChipMap<2>, fp8::Rows<m![In], m![Out], W, Sc, Format>>>,
+        Parallel<2>,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Out>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Out]>>,
+{
+    type Output = Small<HbmTensor<bf16, ChipMap<2>, m![P, Out]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
+    ) -> Self::Output {
+        Small(self.linear.0.forward_c0_dp(device, &input.0))
     }
 }
 

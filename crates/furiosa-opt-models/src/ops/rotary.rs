@@ -1477,6 +1477,97 @@ impl<
     }
 }
 
+impl<
+    'q,
+    Head: AxisName,
+    Width: AxisName,
+    Total: AxisName,
+    R: AxisName,
+    RotRows: AxisName,
+    Chips: M,
+    const OFFSET: usize,
+    const COUNT: usize,
+>
+    crate::Op<(
+        &'q crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, Total]>>,
+        &Rotation<Head, Chips, RotRows>,
+    )> for ColumnSlice<Rotary<Head, Head, bf16, Chips>, Width, OFFSET, COUNT>
+{
+    type Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, Width]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, rotation): (
+            &'q crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, Total]>>,
+            &Rotation<Head, Chips, RotRows>,
+        ),
+    ) -> Self::Output {
+        type Strip64 = crate::tensor::axis::Rows<64>;
+        const {
+            assert!(Strip64::SIZE == 2 * R::SIZE);
+            assert!(Strip64::SIZE <= RotRows::SIZE);
+        }
+        axes![StripHalf = 2];
+        let mut padded_in: HbmTensor<bf16, Chips, m![Strip64, Total]> = HbmTensor::new();
+        // SAFETY: `Strip64 == 2 * R`, copying `R` rows into both halves keeps all rows finite.
+        input.0.view().to_hbm_view(
+            &mut device.tdma,
+            unsafe {
+                padded_in
+                    .view_mut()
+                    .reshape::<Chips, m![StripHalf, R, Total]>()
+            }
+            .tile::<m![StripHalf], 1, m![StripHalf = 1 #{!} 2, R, Total]>(0),
+        );
+        input.0.view().to_hbm_view(
+            &mut device.tdma,
+            // SAFETY: `Strip64 == 2 * R`, writing finite padding to the second half.
+            unsafe {
+                padded_in
+                    .view_mut()
+                    .reshape::<Chips, m![StripHalf, R, Total]>()
+            }
+            .tile::<m![StripHalf], 1, m![StripHalf = 1 #{!} 2, R, Total]>(1),
+        );
+        let mut low: HbmTensor<bf16, Chips, m![Strip64, Head]> = HbmTensor::new();
+        let mut high: HbmTensor<bf16, Chips, m![Strip64, Head]> = HbmTensor::new();
+        // SAFETY: padded outer `RotRows` selects the first 64 rotation rows.
+        unsafe {
+            rotation
+                .low
+                .view()
+                .reshape::<Chips, m![Strip64 # RotRows, Head]>()
+        }
+        .to_hbm_view(&mut device.tdma, low.view_mut());
+        // SAFETY: padded outer `RotRows` selects the first 64 rotation rows.
+        unsafe {
+            rotation
+                .high
+                .view()
+                .reshape::<Chips, m![Strip64 # RotRows, Head]>()
+        }
+        .to_hbm_view(&mut device.tdma, high.view_mut());
+        let rot = Rotation::<Head, Chips, Strip64> { low, high };
+        let mut padded_out: HbmTensor<bf16, Chips, m![Strip64, Width]> = HbmTensor::new();
+        tiles::Strips::<Strip64, Width, Head, _, Chips, tiles::Rows<Width, Head>>(
+            PhantomData,
+            Rotate { rotation: &rot },
+        )
+        .forward_column_slice::<Total, OFFSET, COUNT>(device, &padded_in, &mut padded_out);
+        let mut out: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
+        // SAFETY: `Strip64 == 2 * R`; tile 0 holds the first `R` rotated rows.
+        unsafe {
+            padded_out
+                .view()
+                .reshape::<Chips, m![StripHalf, R, Width]>()
+        }
+        .tile::<m![StripHalf], 1, m![StripHalf = 1 # 2, R, Width]>(0)
+        .to_hbm_view(&mut device.tdma, out.view_mut());
+        crate::tensor::live::Small(out)
+    }
+}
+
 impl<'q, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
     crate::Op<(
         &'q HbmTensor<bf16, Chips, m![R, Width]>,

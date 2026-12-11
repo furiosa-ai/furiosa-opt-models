@@ -26,7 +26,7 @@ use super::{GateUp, Term};
 use crate::ops::vector::Silu as _;
 use crate::ops::vector::Zip;
 use crate::tensor::axis::Rows;
-use crate::tensor::live::{BlockPrefix, Live};
+use crate::tensor::live::{BlockPrefix, Live, Small};
 use crate::tensor::parallel::Chip;
 use crate::{Op, ops::pointwise::SwiGlu};
 
@@ -107,6 +107,28 @@ type Part<I, R, U, Chips = Chip> =
 /// Packed gate/up rows as their tiles.
 type Tiled<'a, I, R, U, Chips> =
     HbmTensorView<'a, bf16, Chips, m![{ Ts<R, U> }, { T<R, U> }, Term, I]>;
+
+impl<'x, I: AxisName, R: AxisName, Chips: M>
+    Op<&'x Small<HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>>> for SwiGlu
+{
+    type Output = Small<HbmTensor<bf16, Chips, m![R, I]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Small<HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>>,
+    ) -> Self::Output {
+        let rows = tiled::<I, R, R, Chips>(&input.0);
+        let (mut gate, mut up): (Part<I, R, R, Chips>, Part<I, R, R, Chips>) =
+            (DmTensor::new(), DmTensor::new());
+        let mut kept: Part<I, R, R, Chips> = DmTensor::new();
+        load::<I, R, R, Chips>(device, &rows, 0, (&mut gate, &mut up));
+        multiply::<I, R, R, Chips>(device, (&gate, &up), &mut kept);
+        let mut output = HbmTensor::new();
+        store::<I, R, R, Chips>(device, &kept, &mut output, 0);
+        Small(output)
+    }
+}
 
 /// `bf16(bf16(silu(gate)) * up)` of every row of `input` into `output`.
 impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
