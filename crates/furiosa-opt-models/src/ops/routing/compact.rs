@@ -1450,6 +1450,7 @@ impl<
 where
     First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
     LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+    PackSlotsDispatch<PACK_SLOTS>: PackSlotsRun,
 {
     type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
 
@@ -2059,128 +2060,6 @@ fn bitonic_sort<N: AxisName, Sl: M, Chips: M>(
     bitonic_block::<N, Sl, Chips, 256>(device, keys, vals);
 }
 
-<<<<<<< HEAD
-||||||| parent of 84232aaf0d (ops: add GatedResidual leaves, multi-block W8A8, wide-tile routing, and ChunkWy tail zeroing)
-/// Runtime live-row compaction switching automatically between direct and wave-compacted paths.
-impl<
-    LocalExperts: AxisName,
-    Rows: AxisName,
-    TopK: AxisName,
-    Chips: M,
-    const PACK_SLOTS: bool,
-    First,
-    LocalIds,
-> Op<(&Routes<Rows, TopK, Chips>, &Value<Chips>)>
-    for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
-where
-    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-    LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
-{
-    type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (routes, count): (&Routes<Rows, TopK, Chips>, &Value<Chips>),
-    ) -> Self::Output {
-        let live_rows = count.extent::<m![Rows]>();
-        self.dispatch(device, routes, live_rows, Some(count))
-    }
-}
-
-/// Full-envelope compaction over all `Rows::SIZE` rows.
-impl<
-    LocalExperts: AxisName,
-    Rows: AxisName,
-    TopK: AxisName,
-    Chips: M,
-    const PACK_SLOTS: bool,
-    First,
-    LocalIds,
-> Op<&Routes<Rows, TopK, Chips>> for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
-where
-    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-    LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
-{
-    type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
-
-    fn forward(&self, device: &mut Device, routes: &Routes<Rows, TopK, Chips>) -> Self::Output {
-        self.dispatch(device, routes, Rows::SIZE, None)
-    }
-}
-
-/// Pure-Rust routing compaction plan matching [`RouteDispatch`] semantics.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RoutePlan {
-    pub mode: DispatchMode,
-    pub counts: Vec<usize>,
-    pub offsets: Vec<usize>,
-    pub gather_indices: Vec<usize>,
-    pub combine_weights: Vec<f32>,
-}
-
-=======
-/// Runtime live-row compaction switching automatically between direct and wave-compacted paths.
-impl<
-    LocalExperts: AxisName,
-    Rows: AxisName,
-    TopK: AxisName,
-    Chips: M,
-    const PACK_SLOTS: bool,
-    First,
-    LocalIds,
-> Op<(&Routes<Rows, TopK, Chips>, &Value<Chips>)>
-    for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
-where
-    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-    LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
-    PackSlotsDispatch<PACK_SLOTS>: PackSlotsRun,
-{
-    type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (routes, count): (&Routes<Rows, TopK, Chips>, &Value<Chips>),
-    ) -> Self::Output {
-        let live_rows = count.extent::<m![Rows]>();
-        self.dispatch(device, routes, live_rows, Some(count))
-    }
-}
-
-/// Full-envelope compaction over all `Rows::SIZE` rows.
-impl<
-    LocalExperts: AxisName,
-    Rows: AxisName,
-    TopK: AxisName,
-    Chips: M,
-    const PACK_SLOTS: bool,
-    First,
-    LocalIds,
-> Op<&Routes<Rows, TopK, Chips>> for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
-where
-    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-    LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
-    PackSlotsDispatch<PACK_SLOTS>: PackSlotsRun,
-{
-    type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
-
-    fn forward(&self, device: &mut Device, routes: &Routes<Rows, TopK, Chips>) -> Self::Output {
-        self.dispatch(device, routes, Rows::SIZE, None)
-    }
-}
-
-/// Pure-Rust routing compaction plan matching [`RouteDispatch`] semantics.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RoutePlan {
-    pub mode: DispatchMode,
-    pub counts: Vec<usize>,
-    pub offsets: Vec<usize>,
-    pub gather_indices: Vec<usize>,
-    pub combine_weights: Vec<f32>,
-}
-
->>>>>>> 84232aaf0d (ops: add GatedResidual leaves, multi-block W8A8, wide-tile routing, and ChunkWy tail zeroing)
 /// Selects direct vs wave-compacted dispatch for `live_rows`.
 pub const fn dispatch_mode(live_rows: u16) -> DispatchMode {
     if is_direct_small(live_rows) {
