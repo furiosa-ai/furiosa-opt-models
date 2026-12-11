@@ -1340,6 +1340,123 @@ pub const fn context(context: Context) -> Context {
     context
 }
 
+axes![OneChunk = 1];
+
+impl<
+    K: AxisName,
+    G: AxisName,
+    Dk: AxisName,
+    Dv: AxisName,
+    Chunks: AxisName,
+    ChunkLen: AxisName,
+    ValW: AxisName,
+    R: AxisName,
+    QkvzW: AxisName,
+    Chips: M,
+    Env: Copy,
+    const GROUPS: usize,
+>
+    Module<
+        (
+            &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, QkvzW]>>,
+            &GdnGates<Chunks, K, G, Chips>,
+        ),
+        Env,
+        &mut GdnState<K, G, Dk, Dv, Chips>,
+    > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW, GROUPS>
+{
+    type Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, ValW]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        state: &mut GdnState<K, G, Dk, Dv, Chips>,
+        (qkvz_in, gates): (
+            &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, QkvzW]>>,
+            &GdnGates<Chunks, K, G, Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(ChunkLen::SIZE == 2 * R::SIZE);
+            assert!(R::SIZE / 2 <= 64 && QkvzW::SIZE.is_multiple_of(32));
+        }
+        axes![ChunkHalf = 2];
+        let mut padded: HbmTensor<bf16, Chips, m![ChunkLen, QkvzW]> = HbmTensor::new();
+        qkvz_in.0.view().to_hbm_view(
+            &mut device.tdma,
+            // SAFETY: `ChunkLen == 2 * R` splits the single chunk into two `R`-row halves.
+            unsafe {
+                padded
+                    .view_mut()
+                    .reshape::<Chips, m![ChunkHalf, R, QkvzW]>()
+            }
+            .tile::<m![ChunkHalf], 1, m![ChunkHalf = 1 #{!} 2, R, QkvzW]>(0),
+        );
+        type ZeroDm<R, QkvzW, Chips> = DmTensor<
+            bf16,
+            Chips,
+            m![R / (R / 2)],
+            m![R % (R / 2) # 64, QkvzW / (QkvzW / 4)],
+            m![QkvzW % (QkvzW / 4)],
+        >;
+        let src: ZeroDm<R, QkvzW, Chips> = qkvz_in.0.view().to_dm(&mut device.tdma);
+        let zero_tile: ZeroDm<R, QkvzW, Chips> = device
+            .main
+            .begin(src.view())
+            .fetch::<m![QkvzW % (QkvzW / 4) / 8], m![QkvzW % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![QkvzW % (QkvzW / 4) / 8], m![QkvzW % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![QkvzW % (QkvzW / 4) / 4], m![QkvzW % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0)
+            .vector_widen_concat::<m![QkvzW % (QkvzW / 4) / 8], m![QkvzW % 8]>()
+            .vector_final()
+            .cast::<bf16, m![QkvzW % 8 # 16]>()
+            .commit_trim::<m![QkvzW % 8]>()
+            .commit();
+        // SAFETY: `ChunkLen == 2 * R`, writing zeros to the second `R`-row half.
+        let dst_zero = unsafe {
+            padded
+                .view_mut()
+                .reshape::<Chips, m![ChunkHalf, R, QkvzW]>()
+        }
+        .tile::<m![ChunkHalf], 1, m![ChunkHalf = 1 #{!} 2, R, QkvzW]>(1);
+        zero_tile.view().to_hbm_view(&mut device.tdma, dst_zero);
+
+        let mut decay0: HbmTensor<f32, Chips, m![OneChunk, K, G, 1 # 8]> = HbmTensor::new();
+        let mut beta0: HbmTensor<f32, Chips, m![OneChunk, K, G, 1 # 8]> = HbmTensor::new();
+        gates
+            .decay
+            .view()
+            .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
+            .to_hbm_view(&mut device.tdma, decay0.view_mut());
+        gates
+            .beta
+            .view()
+            .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
+            .to_hbm_view(&mut device.tdma, beta0.view_mut());
+        let single_gates = GdnGates::<OneChunk, K, G, Chips> {
+            decay: decay0,
+            beta: beta0,
+        };
+        let chunk_out: HbmTensor<bf16, Chips, m![ChunkLen, ValW]> =
+            ChunkWy::<K, G, Dk, Dv, OneChunk, ChunkLen, ValW, GROUPS>::new().forward(
+                device,
+                env,
+                state,
+                (&padded, &single_gates),
+            );
+        let mut out: HbmTensor<bf16, Chips, m![R, ValW]> = HbmTensor::new();
+        // SAFETY: `ChunkLen == 2 * R`; tile 0 holds the first `R` contiguous rows.
+        unsafe { chunk_out.view().reshape::<Chips, m![ChunkHalf, R, ValW]>() }
+            .tile::<m![ChunkHalf], 1, m![ChunkHalf = 1 # 2, R, ValW]>(0)
+            .to_hbm_view(&mut device.tdma, out.view_mut());
+        crate::tensor::live::Small(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

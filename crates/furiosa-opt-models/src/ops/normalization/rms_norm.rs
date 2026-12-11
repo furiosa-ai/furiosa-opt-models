@@ -662,6 +662,162 @@ impl_plain_env!(
 );
 
 impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
+    Op<&crate::tensor::live::Small<HbmTensor<D, Chips, m![R, Width]>>>
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![R, Width]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &crate::tensor::live::Small<HbmTensor<D, Chips, m![R, Width]>>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                R::SIZE < TileRows::<Width, VECTORS>::SIZE
+                    && R::SIZE.is_multiple_of(2)
+                    && R::SIZE / 2 <= Lines::<Width, VECTORS>::SIZE
+            );
+        }
+        type SmallTile<E, R, W, Chips> = DmTensor<
+            E,
+            Chips,
+            m![R / (R / 2)],
+            m![
+                R % (R / 2) # ({ Symbol<Lines<W, VECTORS>> }),
+                W / (W / ({ Symbol<TileParts<W, VECTORS>> }))
+            ],
+            TilePart<W, VECTORS>,
+        >;
+        let w_dm: SmallTile<bf16, R, Width, Chips> =
+            self.weight.tensor().view().to_dm(&mut device.tdma);
+        let weight: VrfTensor<
+            f32,
+            Chips,
+            m![R / (R / 2)],
+            m![
+                R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }),
+                Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))
+            ],
+            TilePart<Width, VECTORS>,
+        > = device
+            .sub
+            .begin(w_dm.view())
+            .fetch::<m![{ TilePart<Width, VECTORS> } / 16], m![Width % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ TilePart<Width, VECTORS> } / 8], m![Width % 8]>()
+            .to_vrf::<TilePart<Width, VECTORS>>();
+        let rows: SmallTile<D, R, Width, Chips> = input.0.view().to_dm(&mut device.tdma);
+        let mean: DmTensor<
+            f32,
+            Chips,
+            m![R / (R / 2)],
+            m![
+                R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }),
+                { Symbol<TileParts<Width, VECTORS>> }
+            ],
+            m![1 # 8],
+        > = Squares::<
+            TileLanes<Width>,
+            Width,
+            m![1],
+            m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
+            EPSILON,
+        >::of(&mut device.main, rows.view())
+        .vector_inter_slice_reduce::<m![
+            R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }),
+            { Symbol<TileParts<Width, VECTORS>> }
+        ], m![1]>(InterSliceReduceOpF32::Add)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+        // SAFETY: every slice of a row holds the same statistic.
+        let mean: DmTensor<
+            f32,
+            Chips,
+            m![R / (R / 2)],
+            m![
+                R % (R / 2) # ({ Symbol<Lines<Width, VECTORS>> }),
+                Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))
+            ],
+            m![1 # 8],
+        > = unsafe { mean.reshape() };
+        let inverse =
+            Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |s| s).to_vrf::<m![1 # 8]>();
+        let mut normalized: SmallTile<bf16, R, Width, Chips> = DmTensor::new();
+        Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
+            .commit_view(normalized.view_mut());
+        let mut output: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
+        normalized
+            .view()
+            .to_hbm_view(&mut device.tdma, output.view_mut());
+        crate::tensor::live::Small(output)
+    }
+}
+
+impl<Width: AxisName, S: AxisName, P: AxisName, const EPSILON: usize, T>
+    Op<(
+        &HbmTensor<bf16, m![{ Symbol<crate::tensor::parallel::Shard<2>> }], m![S, Width]>,
+        PhantomData<P>,
+    )>
+    for RmsNorm<
+        Width,
+        EPSILON,
+        m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        Weight<m![Width], m![{ Symbol<crate::tensor::parallel::Shard<2>> }], T>,
+    >
+where
+    T: Borrow<HbmTensor<bf16, m![{ Symbol<crate::tensor::parallel::Shard<2>> }], m![Width]>>,
+{
+    type Output = crate::tensor::live::Small<
+        HbmTensor<bf16, m![{ Symbol<crate::tensor::parallel::Shard<2>> }], m![P, Width]>,
+    >;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, _): (
+            &HbmTensor<bf16, m![{ Symbol<crate::tensor::parallel::Shard<2>> }], m![S, Width]>,
+            PhantomData<P>,
+        ),
+    ) -> Self::Output {
+        type TwoChips = m![{ Symbol<crate::tensor::parallel::Shard<2>> }];
+        const {
+            assert!(P::SIZE <= S::SIZE);
+        }
+        let mut local: HbmTensor<bf16, TwoChips, m![P, Width]> = HbmTensor::new();
+        // SAFETY: padded outer `S` selects each chip's first `P` contiguous rows.
+        unsafe { input.view().reshape::<TwoChips, m![P # S, Width]>() }
+            .to_hbm_view(&mut device.tdma, local.view_mut());
+        let mut gathered: HbmTensor<
+            bf16,
+            Broadcast<2>,
+            m![{ Symbol<crate::tensor::parallel::Shard<2>> }, P, Width],
+        > = HbmTensor::new();
+        local
+            .view()
+            .to_hbm_view(&mut device.tdma, gathered.view_mut());
+        let mut replicated: HbmTensor<bf16, TwoChips, m![P, Width]> = HbmTensor::new();
+        // SAFETY: `Broadcast<2>` holds identical chip-0 rows on both chips, matching `TwoChips`.
+        unsafe {
+            gathered
+                .view()
+                .reshape::<TwoChips, m![{ Symbol<crate::tensor::parallel::Shard<2>> }, P, Width]>()
+        }
+        .tile::<TwoChips, 1, m![
+            { Symbol<crate::tensor::parallel::Shard<2>> } = 1 # 2,
+            P,
+            Width
+        ]>(0)
+        .to_hbm_view(&mut device.tdma, replicated.view_mut());
+        self.forward(device, &crate::tensor::live::Small(replicated))
+    }
+}
+
+impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
     Op<&HbmTensor<D, Chips, m![R, Width]>>
     for Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>>
 where
