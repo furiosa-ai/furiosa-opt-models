@@ -68,6 +68,7 @@ pub mod schedule_hbm;
 pub mod tp4;
 #[allow(clippy::let_and_return, clippy::too_many_arguments)]
 pub mod tp4_c128_routed_schedule;
+pub mod tp4_c4_1n1;
 #[allow(clippy::let_and_return, clippy::too_many_arguments)]
 pub mod tp4_c4_routed_schedule;
 #[allow(
