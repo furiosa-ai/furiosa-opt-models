@@ -42,6 +42,7 @@ from furiosa_opt_scheduler.machine import (
     dispatch_laws as dlaws,
     engine_laws as el,
     fifo_laws as fl,
+    fusion_laws as fulaws,
     hbm_laws as hlaws,
     kernel_laws as kl,
     laws,
@@ -1448,6 +1449,87 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 ).op_us
             ),
         )
+    if law == "band_outer_shared_kv_span":
+        field = str(params.get("metric", "per_window_wall_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    fulaws.band_outer_and_shared_kv_window_us(
+                        x,
+                        projections=int(params.get("projections", 0)),
+                        bands=int(params.get("bands", 4)),
+                        passes=int(params.get("passes", 3)),
+                        slab_outer=bool(params.get("slab_outer", False)),
+                        stage_via_hbm=bool(params.get("stage_via_hbm", False)),
+                        bcast_scale=float(params.get("bcast_scale", 1.0)),
+                        kv_mode=params.get("kv_mode", "shared_kv_2phase_trf"),
+                        prefix_windows=int(params.get("prefix_windows", 0)),
+                        window_scale=float(params.get("window_scale", 1.0)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "rotary_strip_widening_span":
+        field = str(params.get("metric", "raw_strip_overhead_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    fulaws.rotary_strip_widening_us(
+                        x,
+                        int(params["direct_strips"]),
+                        depth_rows=int(params.get("depth_rows", 4)),
+                        head_dim=int(params.get("head_dim", 128)),
+                        zero_all_spans=bool(params.get("zero_all_spans", True)),
+                        inward_short_copy=bool(params.get("inward_short_copy", True)),
+                        store_between_rotates=bool(params.get("store_between_rotates", False)),
+                        operand_before_norm=bool(params.get("operand_before_norm", False)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "sink_fusion_task_span":
+        field = str(params.get("metric", "standalone_pack_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    fulaws.sink_fusion_and_task_split_us(
+                        x,
+                        blocks=int(params.get("blocks", 148)),
+                        contraction_us=float(params.get("contraction_us", 57.64)),
+                        total_tdma_us=float(params.get("total_tdma_us", 8.0)),
+                        fused_packed_sink=bool(params.get("fused_packed_sink", True)),
+                        standalone_pack_us=float(params.get("standalone_pack_us", 232.7)),
+                        task_count=int(params.get("task_count", 1)),
+                        dead_branch_retained=bool(params.get("dead_branch_retained", False)),
+                        isolated_boundary_task=bool(params.get("isolated_boundary_task", False)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "ve_stovrf_barrier_span":
+        field = str(params.get("metric", "per_block_ve_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    fulaws.ve_stovrf_and_cf_barrier_us(
+                        x,
+                        int(params.get("blocks", 259)),
+                        use_sub_stovrf=bool(params.get("use_sub_stovrf", True)),
+                        runtime_if_after_block0=bool(params.get("runtime_if_after_block0", False)),
+                        cross_op_mutable_slab=bool(params.get("cross_op_mutable_slab", False)),
+                        slab_kib=float(params.get("slab_kib", 196.0)),
+                    ),
+                    field,
+                )
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -2426,6 +2508,75 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     groups=int(params.get("groups", 1)),
                     use_dynamic_fp8=bool(params.get("use_dynamic_fp8", False)),
                     base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "band_outer_shared_kv":
+        return eval_interval(
+            m,
+            lambda x: (
+                fulaws.band_outer_and_shared_kv_window_us(
+                    x,
+                    projections=int(params.get("projections", 0)),
+                    bands=int(params.get("bands", 4)),
+                    passes=int(params.get("passes", 3)),
+                    slab_outer=bool(params.get("slab_outer", False)),
+                    stage_via_hbm=bool(params.get("stage_via_hbm", False)),
+                    bcast_scale=float(params.get("bcast_scale", 1.0)),
+                    kv_mode=params.get("kv_mode", "shared_kv_2phase_trf"),
+                    prefix_windows=int(params.get("prefix_windows", 0)),
+                    window_scale=float(params.get("window_scale", 1.0)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "rotary_strip_widening":
+        return eval_interval(
+            m,
+            lambda x: (
+                fulaws.rotary_strip_widening_us(
+                    x,
+                    int(params["direct_strips"]),
+                    depth_rows=int(params.get("depth_rows", 4)),
+                    head_dim=int(params.get("head_dim", 128)),
+                    zero_all_spans=bool(params.get("zero_all_spans", True)),
+                    inward_short_copy=bool(params.get("inward_short_copy", True)),
+                    store_between_rotates=bool(params.get("store_between_rotates", False)),
+                    operand_before_norm=bool(params.get("operand_before_norm", False)),
+                    base_compute_us=float(params.get("base_compute_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "sink_fusion_task":
+        return eval_interval(
+            m,
+            lambda x: (
+                fulaws.sink_fusion_and_task_split_us(
+                    x,
+                    blocks=int(params.get("blocks", 148)),
+                    contraction_us=float(params.get("contraction_us", 57.64)),
+                    total_tdma_us=float(params.get("total_tdma_us", 8.0)),
+                    fused_packed_sink=bool(params.get("fused_packed_sink", True)),
+                    standalone_pack_us=float(params.get("standalone_pack_us", 232.7)),
+                    task_count=int(params.get("task_count", 1)),
+                    dead_branch_retained=bool(params.get("dead_branch_retained", False)),
+                    isolated_boundary_task=bool(params.get("isolated_boundary_task", False)),
+                    base_block_us=float(params.get("base_block_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "ve_stovrf_barrier":
+        return eval_interval(
+            m,
+            lambda x: (
+                fulaws.ve_stovrf_and_cf_barrier_us(
+                    x,
+                    int(params.get("blocks", 259)),
+                    use_sub_stovrf=bool(params.get("use_sub_stovrf", True)),
+                    runtime_if_after_block0=bool(params.get("runtime_if_after_block0", False)),
+                    cross_op_mutable_slab=bool(params.get("cross_op_mutable_slab", False)),
+                    slab_kib=float(params.get("slab_kib", 196.0)),
+                    base_mlp_us=float(params.get("base_mlp_us", 0.0)),
                 ).total_us
             ),
         )
@@ -4083,6 +4234,61 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             use_dynamic_fp8=bool(params.get("use_dynamic_fp8", False)),
             base_us=float(params.get("base_us", 0.0)),
         ).total_us
+    if law == "band_outer_shared_kv":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                fulaws.band_outer_and_shared_kv_window_us(
+                    m,
+                    projections=int(params.get("projections", 0)),
+                    bands=int(params.get("bands", 4)),
+                    passes=int(params.get("passes", 3)),
+                    slab_outer=bool(params.get("slab_outer", False)),
+                    stage_via_hbm=bool(params.get("stage_via_hbm", False)),
+                    bcast_scale=float(params.get("bcast_scale", 1.0)),
+                    kv_mode=params.get("kv_mode", "shared_kv_2phase_trf"),
+                    prefix_windows=int(params.get("prefix_windows", 0)),
+                    window_scale=float(params.get("window_scale", 1.0)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ),
+                field,
+            )
+        )
+    if law == "rotary_strip_widening":
+        return fulaws.rotary_strip_widening_us(
+            m,
+            int(params["direct_strips"]),
+            depth_rows=int(params.get("depth_rows", 4)),
+            head_dim=int(params.get("head_dim", 128)),
+            zero_all_spans=bool(params.get("zero_all_spans", True)),
+            inward_short_copy=bool(params.get("inward_short_copy", True)),
+            store_between_rotates=bool(params.get("store_between_rotates", False)),
+            operand_before_norm=bool(params.get("operand_before_norm", False)),
+            base_compute_us=float(params.get("base_compute_us", 0.0)),
+        ).total_us
+    if law == "sink_fusion_task":
+        return fulaws.sink_fusion_and_task_split_us(
+            m,
+            blocks=int(params.get("blocks", 148)),
+            contraction_us=float(params.get("contraction_us", 57.64)),
+            total_tdma_us=float(params.get("total_tdma_us", 8.0)),
+            fused_packed_sink=bool(params.get("fused_packed_sink", True)),
+            standalone_pack_us=float(params.get("standalone_pack_us", 232.7)),
+            task_count=int(params.get("task_count", 1)),
+            dead_branch_retained=bool(params.get("dead_branch_retained", False)),
+            isolated_boundary_task=bool(params.get("isolated_boundary_task", False)),
+            base_block_us=float(params.get("base_block_us", 0.0)),
+        ).total_us
+    if law == "ve_stovrf_barrier":
+        return fulaws.ve_stovrf_and_cf_barrier_us(
+            m,
+            int(params.get("blocks", 259)),
+            use_sub_stovrf=bool(params.get("use_sub_stovrf", True)),
+            runtime_if_after_block0=bool(params.get("runtime_if_after_block0", False)),
+            cross_op_mutable_slab=bool(params.get("cross_op_mutable_slab", False)),
+            slab_kib=float(params.get("slab_kib", 196.0)),
+            base_mlp_us=float(params.get("base_mlp_us", 0.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -4262,12 +4468,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 251 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 168
+    assert len(spans) == 265 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 178
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 315
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 335
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

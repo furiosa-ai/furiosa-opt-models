@@ -3124,6 +3124,178 @@
       "span": 2.42,
       "noise": 0.08,
       "wait_free": true
+    },
+    {
+      "name": "band_outer_replicated_16bcasts_cluster_dma",
+      "law": "band_outer_shared_kv_span",
+      "params": {
+        "metric": "broadcast_us",
+        "projections": 4,
+        "bands": 4,
+        "passes": 3,
+        "slab_outer": false
+      },
+      "span": 4669.0,
+      "noise": 60.0,
+      "wait_free": true
+    },
+    {
+      "name": "gqa_shared_kv_2phase_trf_512win_dma",
+      "law": "band_outer_shared_kv_span",
+      "params": {
+        "metric": "per_window_dma_us",
+        "kv_mode": "shared_kv_2phase_trf",
+        "prefix_windows": 1
+      },
+      "span": 151.7,
+      "noise": 5.0,
+      "wait_free": true
+    },
+    {
+      "name": "gqa_shared_kv_2phase_trf_512win_main",
+      "law": "band_outer_shared_kv_span",
+      "params": {
+        "metric": "per_window_main_us",
+        "kv_mode": "shared_kv_2phase_trf",
+        "prefix_windows": 1
+      },
+      "span": 145.6,
+      "noise": 5.0,
+      "wait_free": true
+    },
+    {
+      "name": "gqa_shared_kv_2phase_trf_512win_sub",
+      "law": "band_outer_shared_kv_span",
+      "params": {
+        "metric": "per_window_sub_us",
+        "kv_mode": "shared_kv_2phase_trf",
+        "prefix_windows": 1
+      },
+      "span": 6.1,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "gqa_shared_kv_2phase_trf_512win_wall",
+      "law": "band_outer_shared_kv_span",
+      "params": {
+        "metric": "per_window_wall_us",
+        "kv_mode": "shared_kv_2phase_trf",
+        "prefix_windows": 1
+      },
+      "span": 242.65,
+      "noise": 6.0,
+      "wait_free": true
+    },
+    {
+      "name": "gqa_per_row_gather_512win_sub",
+      "law": "band_outer_shared_kv_span",
+      "params": {
+        "metric": "per_window_sub_us",
+        "kv_mode": "per_row_gather",
+        "prefix_windows": 1
+      },
+      "span": 232.2,
+      "noise": 6.0,
+      "wait_free": true
+    },
+    {
+      "name": "gqa_per_row_gather_512win_wall",
+      "law": "band_outer_shared_kv_span",
+      "params": {
+        "metric": "per_window_wall_us",
+        "kv_mode": "per_row_gather",
+        "prefix_windows": 1
+      },
+      "span": 914.2,
+      "noise": 15.0,
+      "wait_free": true
+    },
+    {
+      "name": "norm_rotary_strip256_raw_overhead",
+      "law": "rotary_strip_widening_span",
+      "params": {
+        "metric": "raw_strip_overhead_us",
+        "direct_strips": 143,
+        "depth_rows": 4,
+        "head_dim": 128
+      },
+      "span": 451.88,
+      "noise": 15.0,
+      "wait_free": true
+    },
+    {
+      "name": "norm_rotary_source_order_sync_serial_penalty",
+      "law": "rotary_strip_widening_span",
+      "params": {
+        "metric": "source_order_penalty_us",
+        "direct_strips": 143,
+        "store_between_rotates": true,
+        "operand_before_norm": true
+      },
+      "span": 66.19,
+      "noise": 3.0,
+      "wait_free": true
+    },
+    {
+      "name": "proj_standalone_pack_v_span",
+      "law": "sink_fusion_task_span",
+      "params": {
+        "metric": "standalone_pack_us",
+        "blocks": 148,
+        "fused_packed_sink": false
+      },
+      "span": 232.7,
+      "noise": 5.0,
+      "wait_free": true
+    },
+    {
+      "name": "multi_task_5split_inter_task_gap",
+      "law": "sink_fusion_task_span",
+      "params": {
+        "metric": "inter_task_gap_us",
+        "task_count": 5,
+        "dead_branch_retained": true
+      },
+      "span": 32.0,
+      "noise": 2.0,
+      "wait_free": true
+    },
+    {
+      "name": "multi_task_isolated_boundary_penalty",
+      "law": "sink_fusion_task_span",
+      "params": {
+        "metric": "isolated_boundary_us",
+        "task_count": 5,
+        "isolated_boundary_task": true
+      },
+      "span": 43.0,
+      "noise": 3.0,
+      "wait_free": true
+    },
+    {
+      "name": "mlp_sub_stovrf_1cmd_main_ve_per_block",
+      "law": "ve_stovrf_barrier_span",
+      "params": {
+        "metric": "per_block_ve_us",
+        "blocks": 259,
+        "use_sub_stovrf": true
+      },
+      "span": 0.968,
+      "noise": 0.05,
+      "wait_free": true
+    },
+    {
+      "name": "mlp_runtime_if_after_block0_barrier",
+      "law": "ve_stovrf_barrier_span",
+      "params": {
+        "metric": "cf_barrier_us",
+        "blocks": 259,
+        "runtime_if_after_block0": true
+      },
+      "span": 404.5,
+      "noise": 10.0,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -5747,6 +5919,133 @@
       },
       "measured": 167.1,
       "noise": 3.0
+    },
+    {
+      "name": "replicated_h5120_c256_h0_band_outer_window",
+      "law": "band_outer_shared_kv",
+      "params": {
+        "projections": 4,
+        "bands": 4,
+        "passes": 3,
+        "slab_outer": false,
+        "base_us": 5661.1
+      },
+      "measured": 10330.1,
+      "noise": 150.0
+    },
+    {
+      "name": "replicated_h5120_c256_h0_slab_outer_window",
+      "law": "band_outer_shared_kv",
+      "params": {
+        "projections": 4,
+        "bands": 4,
+        "passes": 3,
+        "slab_outer": true,
+        "base_us": 5661.1
+      },
+      "measured": 26477.5,
+      "noise": 350.0
+    },
+    {
+      "name": "gqa_tile_shard_c256_h4k_shared_kv_2phase_window",
+      "law": "band_outer_shared_kv",
+      "params": {
+        "kv_mode": "shared_kv_2phase_trf",
+        "prefix_windows": 8,
+        "base_us": 3501.3
+      },
+      "measured": 5442.5,
+      "noise": 100.0
+    },
+    {
+      "name": "gqa_tile_shard_c256_h4k_per_row_gather_window",
+      "law": "band_outer_shared_kv",
+      "params": {
+        "kv_mode": "per_row_gather",
+        "prefix_windows": 8,
+        "base_us": 4231.8
+      },
+      "measured": 11545.4,
+      "noise": 200.0
+    },
+    {
+      "name": "norm_rotary_macro1024_zero_all_spans_window",
+      "law": "rotary_strip_widening",
+      "params": {
+        "direct_strips": 35,
+        "depth_rows": 4,
+        "head_dim": 128,
+        "zero_all_spans": true,
+        "inward_short_copy": true,
+        "base_compute_us": 996.31
+      },
+      "measured": 1162.97,
+      "noise": 20.0
+    },
+    {
+      "name": "norm_rotary_strip256_base_window",
+      "law": "rotary_strip_widening",
+      "params": {
+        "direct_strips": 143,
+        "depth_rows": 4,
+        "head_dim": 128,
+        "zero_all_spans": false,
+        "inward_short_copy": false,
+        "base_compute_us": 996.31
+      },
+      "measured": 1366.81,
+      "noise": 25.0
+    },
+    {
+      "name": "proj_branchless_packed_v_sink_b148_window",
+      "law": "sink_fusion_task",
+      "params": {
+        "blocks": 148,
+        "contraction_us": 57.64,
+        "total_tdma_us": 8.0,
+        "fused_packed_sink": true,
+        "base_block_us": 8792.0
+      },
+      "measured": 8792.0,
+      "noise": 120.0
+    },
+    {
+      "name": "proj_unfused_standalone_pack_v_b148_window",
+      "law": "sink_fusion_task",
+      "params": {
+        "blocks": 148,
+        "contraction_us": 57.64,
+        "total_tdma_us": 8.0,
+        "fused_packed_sink": false,
+        "standalone_pack_us": 232.7,
+        "base_block_us": 8792.0
+      },
+      "measured": 9024.7,
+      "noise": 120.0
+    },
+    {
+      "name": "mlp_sub_stovrf_1cmd_ve_b259_window",
+      "law": "ve_stovrf_barrier",
+      "params": {
+        "blocks": 259,
+        "use_sub_stovrf": true,
+        "base_mlp_us": 17507.91
+      },
+      "measured": 17758.6,
+      "noise": 200.0
+    },
+    {
+      "name": "mlp_cross_op_mutable_slab_spill_b259_window",
+      "law": "ve_stovrf_barrier",
+      "params": {
+        "blocks": 259,
+        "use_sub_stovrf": true,
+        "cross_op_mutable_slab": true,
+        "slab_kib": 196.0,
+        "base_mlp_us": 17507.91
+      },
+      "measured": 18145.1,
+      "noise": 200.0
     }
   ],
   "pairs": [
@@ -14846,6 +15145,531 @@
         }
       },
       "noise": 2.0
+    },
+    {
+      "id": "band_outer_beats_slab_outer_replicated_h5120_c256_h0",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "band_outer_replicated_h5120_c256_h0",
+        "silicon": 10330.1,
+        "params": {
+          "projections": 4,
+          "bands": 4,
+          "passes": 3,
+          "slab_outer": false,
+          "base_us": 5661.1
+        }
+      },
+      "lose": {
+        "tag": "slab_outer_replicated_h5120_c256_h0",
+        "silicon": 26477.5,
+        "params": {
+          "projections": 4,
+          "bands": 4,
+          "passes": 3,
+          "slab_outer": true,
+          "base_us": 5661.1
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "band_outer_beats_pre_unify_replicated_h5120_c256_h0",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "band_outer_replicated_h5120_c256_h0",
+        "silicon": 10330.1,
+        "params": {
+          "projections": 4,
+          "bands": 4,
+          "passes": 3,
+          "slab_outer": false,
+          "base_us": 5661.1
+        }
+      },
+      "lose": {
+        "tag": "pre_unify_replicated_h5120_c256_h0",
+        "silicon": 25246.9,
+        "params": {
+          "projections": 4,
+          "bands": 4,
+          "passes": 3,
+          "slab_outer": true,
+          "bcast_scale": 0.9409,
+          "base_us": 5661.1
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "band_outer_beats_slab_outer_replicated_h5120_c256_h4k",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "band_outer_shared_kv_h5120_c256_h4k",
+        "silicon": 12290.0,
+        "params": {
+          "projections": 4,
+          "bands": 4,
+          "passes": 3,
+          "slab_outer": false,
+          "kv_mode": "shared_kv_2phase_trf",
+          "prefix_windows": 8,
+          "base_us": 5661.1
+        }
+      },
+      "lose": {
+        "tag": "slab_outer_per_row_h5120_c256_h4k",
+        "silicon": 34430.0,
+        "params": {
+          "projections": 4,
+          "bands": 4,
+          "passes": 3,
+          "slab_outer": true,
+          "kv_mode": "per_row_gather",
+          "prefix_windows": 8,
+          "base_us": 5661.1
+        }
+      },
+      "noise": 80.0
+    },
+    {
+      "id": "band_outer_beats_slab_outer_replicated_h5120_b128_1k",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "band_outer_replicated_h5120_b128_1k",
+        "silicon": 6065.9,
+        "params": {
+          "projections": 4,
+          "bands": 4,
+          "passes": 3,
+          "slab_outer": false,
+          "bcast_scale": 0.5,
+          "base_us": 3731.4
+        }
+      },
+      "lose": {
+        "tag": "slab_outer_replicated_h5120_b128_1k",
+        "silicon": 14130.0,
+        "params": {
+          "projections": 4,
+          "bands": 4,
+          "passes": 3,
+          "slab_outer": true,
+          "bcast_scale": 0.5,
+          "base_us": 3731.4
+        }
+      },
+      "noise": 40.0
+    },
+    {
+      "id": "band_outer_beats_slab_outer_replicated_h5120_b1_1k",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "band_outer_replicated_h5120_b1_1k",
+        "silicon": 1562.8,
+        "params": {
+          "projections": 4,
+          "bands": 4,
+          "passes": 3,
+          "slab_outer": false,
+          "bcast_scale": 0.042,
+          "base_us": 1366.7
+        }
+      },
+      "lose": {
+        "tag": "slab_outer_replicated_h5120_b1_1k",
+        "silicon": 2240.0,
+        "params": {
+          "projections": 4,
+          "bands": 4,
+          "passes": 3,
+          "slab_outer": true,
+          "bcast_scale": 0.042,
+          "base_us": 1366.7
+        }
+      },
+      "noise": 15.0
+    },
+    {
+      "id": "shared_kv_2phase_trf_beats_per_row_gather_c256_h4k",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "shared_kv_2phase_trf_windowed_c256_h4k",
+        "silicon": 5442.5,
+        "params": {
+          "kv_mode": "shared_kv_2phase_trf",
+          "prefix_windows": 8,
+          "base_us": 3501.3
+        }
+      },
+      "lose": {
+        "tag": "per_row_gather_windowed_c256_h4k",
+        "silicon": 11545.4,
+        "params": {
+          "kv_mode": "per_row_gather",
+          "prefix_windows": 8,
+          "base_us": 3501.3
+        }
+      },
+      "noise": 40.0
+    },
+    {
+      "id": "shared_kv_2phase_trf_512win_wall_beats_per_row_gather",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "shared_kv_2phase_trf_512win_wall",
+        "silicon": 242.65,
+        "params": {
+          "metric": "per_window_wall_us",
+          "kv_mode": "shared_kv_2phase_trf",
+          "prefix_windows": 1
+        }
+      },
+      "lose": {
+        "tag": "per_row_gather_512win_wall",
+        "silicon": 914.2,
+        "params": {
+          "metric": "per_window_wall_us",
+          "kv_mode": "per_row_gather",
+          "prefix_windows": 1
+        }
+      },
+      "noise": 5.0
+    },
+    {
+      "id": "shared_kv_2phase_trf_512win_dma_beats_per_row_gather",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "shared_kv_2phase_trf_512win_dma",
+        "silicon": 151.7,
+        "params": {
+          "metric": "per_window_dma_us",
+          "kv_mode": "shared_kv_2phase_trf",
+          "prefix_windows": 1
+        }
+      },
+      "lose": {
+        "tag": "per_row_gather_512win_dma",
+        "silicon": 612.3,
+        "params": {
+          "metric": "per_window_dma_us",
+          "kv_mode": "per_row_gather",
+          "prefix_windows": 1
+        }
+      },
+      "noise": 4.0
+    },
+    {
+      "id": "shared_kv_2phase_trf_512win_main_beats_per_row_gather",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "shared_kv_2phase_trf_512win_main",
+        "silicon": 145.6,
+        "params": {
+          "metric": "per_window_main_us",
+          "kv_mode": "shared_kv_2phase_trf",
+          "prefix_windows": 1
+        }
+      },
+      "lose": {
+        "tag": "per_row_gather_512win_main",
+        "silicon": 281.7,
+        "params": {
+          "metric": "per_window_main_us",
+          "kv_mode": "per_row_gather",
+          "prefix_windows": 1
+        }
+      },
+      "noise": 3.0
+    },
+    {
+      "id": "shared_kv_2phase_trf_512win_sub_beats_per_row_gather",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "shared_kv_2phase_trf_512win_sub",
+        "silicon": 6.1,
+        "params": {
+          "metric": "per_window_sub_us",
+          "kv_mode": "shared_kv_2phase_trf",
+          "prefix_windows": 1
+        }
+      },
+      "lose": {
+        "tag": "per_row_gather_512win_sub",
+        "silicon": 232.2,
+        "params": {
+          "metric": "per_window_sub_us",
+          "kv_mode": "per_row_gather",
+          "prefix_windows": 1
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "shared_kv_2phase_trf_h5120_1k_slope_beats_per_row",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "shared_kv_2phase_trf_h5120_1k_slope",
+        "silicon": 488.98,
+        "params": {
+          "kv_mode": "shared_kv_2phase_trf",
+          "prefix_windows": 2,
+          "window_scale": 1.0076
+        }
+      },
+      "lose": {
+        "tag": "per_row_gather_h5120_1k_slope",
+        "silicon": 1989.0,
+        "params": {
+          "kv_mode": "per_row_gather",
+          "prefix_windows": 2,
+          "window_scale": 1.0076
+        }
+      },
+      "noise": 10.0
+    },
+    {
+      "id": "shared_kv_2phase_trf_mixed_d32_p224_1k_beats_per_row",
+      "law": "band_outer_shared_kv",
+      "win": {
+        "tag": "shared_kv_2phase_trf_mixed_d32_p224_1k",
+        "silicon": 5890.6,
+        "params": {
+          "kv_mode": "shared_kv_2phase_trf",
+          "prefix_windows": 2,
+          "window_scale": 0.094,
+          "base_us": 5845.0
+        }
+      },
+      "lose": {
+        "tag": "per_row_gather_mixed_d32_p224_1k",
+        "silicon": 6016.3,
+        "params": {
+          "kv_mode": "per_row_gather",
+          "prefix_windows": 2,
+          "window_scale": 0.094,
+          "base_us": 5845.0
+        }
+      },
+      "noise": 10.0
+    },
+    {
+      "id": "macro1024_monotonic_strip_beats_strip256_norm_rotary",
+      "law": "rotary_strip_widening",
+      "win": {
+        "tag": "norm_rotary_pack_macro1024_zero_all_spans",
+        "silicon": 1162.97,
+        "params": {
+          "direct_strips": 35,
+          "depth_rows": 4,
+          "head_dim": 128,
+          "zero_all_spans": true,
+          "inward_short_copy": true,
+          "base_compute_us": 996.31
+        }
+      },
+      "lose": {
+        "tag": "norm_rotary_pack_strip256_base",
+        "silicon": 1366.81,
+        "params": {
+          "direct_strips": 143,
+          "depth_rows": 4,
+          "head_dim": 128,
+          "zero_all_spans": false,
+          "inward_short_copy": false,
+          "base_compute_us": 996.31
+        }
+      },
+      "noise": 3.0
+    },
+    {
+      "id": "rotary_both_rotates_before_stores_beats_interleaved_sync",
+      "law": "rotary_strip_widening",
+      "win": {
+        "tag": "norm_rotary_both_rotates_before_stores",
+        "silicon": 1346.8,
+        "params": {
+          "direct_strips": 143,
+          "zero_all_spans": false,
+          "inward_short_copy": false,
+          "store_between_rotates": false,
+          "operand_before_norm": false,
+          "base_compute_us": 976.3
+        }
+      },
+      "lose": {
+        "tag": "norm_rotary_store_between_rotates",
+        "silicon": 1412.99,
+        "params": {
+          "direct_strips": 143,
+          "zero_all_spans": false,
+          "inward_short_copy": false,
+          "store_between_rotates": true,
+          "operand_before_norm": true,
+          "base_compute_us": 976.3
+        }
+      },
+      "noise": 3.0
+    },
+    {
+      "id": "branchless_qkv_packed_v_sink_beats_standalone_pack_v",
+      "law": "sink_fusion_task",
+      "win": {
+        "tag": "qkv_proj_branchless_packed_v_sink",
+        "silicon": 8792.0,
+        "params": {
+          "blocks": 148,
+          "contraction_us": 57.64,
+          "total_tdma_us": 8.0,
+          "fused_packed_sink": true,
+          "base_block_us": 8792.0
+        }
+      },
+      "lose": {
+        "tag": "qkv_proj_plus_standalone_pack_keys_v",
+        "silicon": 9024.7,
+        "params": {
+          "blocks": 148,
+          "contraction_us": 57.64,
+          "total_tdma_us": 8.0,
+          "fused_packed_sink": false,
+          "standalone_pack_us": 232.7,
+          "base_block_us": 8792.0
+        }
+      },
+      "noise": 5.0
+    },
+    {
+      "id": "single_task_packed_sink_beats_5task_code_region_split",
+      "law": "sink_fusion_task",
+      "win": {
+        "tag": "single_task_clean_packed_sink",
+        "silicon": 86835.0,
+        "params": {
+          "blocks": 148,
+          "fused_packed_sink": true,
+          "task_count": 1,
+          "dead_branch_retained": false,
+          "isolated_boundary_task": false,
+          "base_block_us": 86835.0
+        }
+      },
+      "lose": {
+        "tag": "five_task_split_with_isolated_boundary",
+        "silicon": 86910.0,
+        "params": {
+          "blocks": 148,
+          "fused_packed_sink": true,
+          "task_count": 5,
+          "dead_branch_retained": true,
+          "isolated_boundary_task": true,
+          "base_block_us": 86835.0
+        }
+      },
+      "noise": 5.0
+    },
+    {
+      "id": "single_task_clean_branch_beats_5task_inter_task_gaps",
+      "law": "sink_fusion_task",
+      "win": {
+        "tag": "single_task_active_sum",
+        "silicon": 86835.0,
+        "params": {
+          "blocks": 148,
+          "fused_packed_sink": true,
+          "task_count": 1,
+          "dead_branch_retained": false,
+          "isolated_boundary_task": false,
+          "base_block_us": 86835.0
+        }
+      },
+      "lose": {
+        "tag": "five_task_wall_span_with_gaps",
+        "silicon": 86866.0,
+        "params": {
+          "blocks": 148,
+          "fused_packed_sink": true,
+          "task_count": 5,
+          "dead_branch_retained": true,
+          "isolated_boundary_task": false,
+          "base_block_us": 86835.0
+        }
+      },
+      "noise": 3.0
+    },
+    {
+      "id": "mlp_sub_stovrf_1cmd_ve_beats_2cmd_main_ve_b259",
+      "law": "ve_stovrf_barrier",
+      "win": {
+        "tag": "mlp_swiglu_sub_stovrf_1cmd_main",
+        "silicon": 17758.6,
+        "params": {
+          "blocks": 259,
+          "use_sub_stovrf": true,
+          "base_mlp_us": 17507.91
+        }
+      },
+      "lose": {
+        "tag": "mlp_swiglu_2cmd_main_0ulp",
+        "silicon": 17821.3,
+        "params": {
+          "blocks": 259,
+          "use_sub_stovrf": false,
+          "base_mlp_us": 17507.91
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "mlp_local_pass_slab_beats_cross_op_conditional_slab_spill",
+      "law": "ve_stovrf_barrier",
+      "win": {
+        "tag": "mlp_local_pass_slabs_no_spill",
+        "silicon": 17758.6,
+        "params": {
+          "blocks": 259,
+          "use_sub_stovrf": true,
+          "cross_op_mutable_slab": false,
+          "base_mlp_us": 17507.91
+        }
+      },
+      "lose": {
+        "tag": "mlp_cross_op_mutable_slab_196kib",
+        "silicon": 18145.1,
+        "params": {
+          "blocks": 259,
+          "use_sub_stovrf": true,
+          "cross_op_mutable_slab": true,
+          "slab_kib": 196.0,
+          "base_mlp_us": 17507.91
+        }
+      },
+      "noise": 5.0
+    },
+    {
+      "id": "mlp_no_if_barrier_beats_runtime_if_after_block0",
+      "law": "ve_stovrf_barrier",
+      "win": {
+        "tag": "mlp_local_pass_no_if_barrier",
+        "silicon": 17758.6,
+        "params": {
+          "blocks": 259,
+          "use_sub_stovrf": true,
+          "runtime_if_after_block0": false,
+          "base_mlp_us": 17507.91
+        }
+      },
+      "lose": {
+        "tag": "mlp_runtime_if_join_after_block0",
+        "silicon": 18163.1,
+        "params": {
+          "blocks": 259,
+          "use_sub_stovrf": true,
+          "runtime_if_after_block0": true,
+          "base_mlp_us": 17507.91
+        }
+      },
+      "noise": 5.0
     }
   ]
 }
