@@ -205,6 +205,25 @@ where
         device: &mut Device,
         input: &'x Live<Spread<Width, Rows, Chips>, Rows>,
     ) -> Self::Output {
+        if const { Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) } {
+            let mut output = Spread::<Width, Rows, Chips>::new();
+            let bands = input.count::<crate::ops::linear::kernel::Band<Rows>>();
+            for band in 0..bands {
+                let slice = input.value().view().tile::<
+                    m![Rows / 64],
+                    1,
+                    m![Rows / 64 = 1 # (Rows / 64), Rows % 64, Width % ({ Symbol<Chunk<Width>> })],
+                >(band);
+                let dst = output.view_mut().tile::<
+                    m![Rows / 64],
+                    1,
+                    m![Rows / 64 = 1 #{!} (Rows / 64), Rows % 64, Width % ({ Symbol<Chunk<Width>> })],
+                >(band);
+                self.normalized::<m![Rows % 64], _>(device, slice)
+                    .commit_view(dst);
+            }
+            return input.with(output);
+        }
         input.with(self.forward(device, input.value()))
     }
 }

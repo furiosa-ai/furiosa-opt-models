@@ -4,9 +4,7 @@ use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::normalization::span::{self, Owned};
-use crate::ops::normalization::{
-    Chunk, Cluster, Element, FeatureSlices, Offset, Spread, Tile, TilePart, TileRows,
-};
+use crate::ops::normalization::{Chunk, Offset, Spread, Tile, TilePart, TileRows};
 use crate::ops::pointwise::gated;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, live::Live};
@@ -124,27 +122,17 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
             &'y Spread<Hidden, Rows, Chips>,
         ),
     ) -> Self::Output {
-        let rhs: VrfTensor<f32, Chips, Cluster, FeatureSlices<Hidden>, Element<Hidden, Rows>> =
-            device
-                .sub
-                .begin(rhs.view())
-                .fetch::<m![Rows, Hidden % ({ Symbol<Chunk<Hidden>> }) / 8], m![Hidden % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![Rows, Hidden % ({ Symbol<Chunk<Hidden>> }) / 8], m![Hidden % 8]>()
-                .to_vrf();
-        device
-            .main
-            .begin(lhs.view())
-            .fetch::<m![Rows, Hidden % ({ Symbol<Chunk<Hidden>> }) / 8], m![Hidden % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Rows, Hidden % ({ Symbol<Chunk<Hidden>> }) / 8], m![Hidden % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_clip(ClipBinaryOpF32::Add, &rhs)
-            .vector_final()
-            .cast::<bf16, m![Hidden % 8 # 16]>()
-            .commit_trim::<m![Hidden % 8]>()
-            .commit()
+        Add::of::<
+            m![Rows],
+            m![Hidden % ({ Symbol<Chunk<Hidden>> }) / 8],
+            m![Hidden % 8],
+            Term,
+            _,
+            _,
+            _,
+            _,
+        >(device, (lhs, rhs))
+        .commit()
     }
 }
 
@@ -166,6 +154,24 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
             &'y Live<Spread<Hidden, Rows, Chips>, Rows>,
         ),
     ) -> Self::Output {
+        if const { Rows::SIZE.is_multiple_of(8) } {
+            let mut sum = Spread::<Hidden, Rows, Chips>::new();
+            Add::of::<
+                m![Rows / 8],
+                m![Rows % 8, Hidden % ({ Symbol<Chunk<Hidden>> }) / 8],
+                m![Hidden % 8],
+                Term,
+                _,
+                _,
+                _,
+                _,
+            >(device, (lhs.value(), rhs.value()))
+            .commit_prefix::<m![Rows / 8], _, _>(
+                sum.view_mut(),
+                lhs.count::<crate::tensor::axis::Lanes<Rows>>(),
+            );
+            return lhs.with(sum);
+        }
         lhs.with(self.forward(device, (lhs.value(), rhs.value())))
     }
 }

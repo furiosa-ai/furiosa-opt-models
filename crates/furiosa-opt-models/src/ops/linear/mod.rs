@@ -482,6 +482,16 @@ where
         device: &mut Device,
         input: &'x Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>,
     ) -> Self::Output {
+        if const {
+            Rows::SIZE > crate::specialize::contraction::BAND
+                && Rows::SIZE.is_multiple_of(crate::specialize::contraction::BAND)
+        } {
+            if const { <kernel::Passes<In, Out> as M>::SIZE == 1 } {
+                return input.with(self.project_banded_dm_single(device, input));
+            }
+            let hbm = self.project_banded_dm_multi(device, input);
+            return input.with(hbm.to_dm(&mut device.tdma));
+        }
         let mut output = DmTensor::new();
         self.forward(
             &mut *device,
