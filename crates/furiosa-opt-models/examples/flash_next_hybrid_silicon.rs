@@ -166,6 +166,113 @@ async fn upload_prefill_fp8<In: AxisName + 'static, Out: AxisName + 'static>(
     Linear::new(Weight::new(fp8::Rows::new(packed, scales)))
 }
 
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn row_experts(row: usize) -> [usize; 10] {
+    let mut chosen = [0usize; 10];
+    let mut n = 0usize;
+    let mut state = ((row as u64) + 1).wrapping_mul(0xD1B5_4A32_D192_ED03);
+    for chip in 0..4usize {
+        let quota = if (chip + row) % 4 < 2 { 3 } else { 2 };
+        let start = n;
+        while n - start < quota {
+            state = splitmix64(state);
+            let le = (state as usize) % LocalExperts::SIZE;
+            let global = chip * LocalExperts::SIZE + le;
+            if !chosen[start..n].contains(&global) {
+                chosen[n] = global;
+                n += 1;
+            }
+        }
+    }
+    chosen.sort_unstable();
+    chosen
+}
+
+fn log_honest_routing(mode: &str, live_rows: usize) {
+    let mut seen = [[false; LocalExperts::SIZE]; 4];
+    for r in 0..live_rows {
+        for e in row_experts(r) {
+            seen[e / LocalExperts::SIZE][e % LocalExperts::SIZE] = true;
+        }
+    }
+    let counts: [usize; 4] = std::array::from_fn(|c| seen[c].iter().filter(|&&b| b).count());
+    let global: usize = counts.iter().sum();
+    let max_c = counts.iter().copied().max().unwrap_or(0);
+    let mean_c = global as f64 / 4.0;
+    println!(
+        "HONEST_ROUTING mode={mode} live={live_rows} active_experts_per_chip=[{},{},{},{}] mean={mean_c:.1}/{} max={max_c}/{} global={global}/{}",
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        LocalExperts::SIZE,
+        LocalExperts::SIZE,
+        Experts::SIZE,
+    );
+}
+
+fn build_honest_input<Tile: AxisName>() -> Vec<bf16> {
+    let per_chip = Tile::SIZE * Hidden::SIZE;
+    let mut v = vec![bf16::from_f32(0.25); 4 * per_chip];
+    for chip in 0..4 {
+        let base_c = chip * per_chip;
+        for r in 0..Tile::SIZE {
+            let base = base_c + r * Hidden::SIZE + 5 * r;
+            v[base] = bf16::from_f32(8.25);
+            v[base + 1] = bf16::from_f32(8.25);
+            v[base + 2] = bf16::from_f32(-7.75);
+            v[base + 3] = bf16::from_f32(-7.75);
+        }
+    }
+    v
+}
+
+async fn upload_honest_router_proj<Tile: AxisName + 'static>(
+    device: &mut Device,
+) -> Linear<
+    Hidden,
+    Experts,
+    Chips,
+    fp8::Rows<
+        m![Hidden],
+        m![Experts],
+        HbmTensor<f8e4m3, Chips, grouped::Packets<Hidden, Experts, Tile>>,
+        HbmTensor<f32, Chips, m![Experts]>,
+        furiosa_opt_models::ops::linear::PackedTile<Tile>,
+    >,
+> {
+    let per_chip = Experts::SIZE * Hidden::SIZE;
+    let mut raw = vec![f8e4m3::from_f32(0.0); 4 * per_chip];
+    let p1 = f8e4m3::from_f32(1.0);
+    let m1 = f8e4m3::from_f32(-1.0);
+    for chip in 0..4 {
+        let base_c = chip * per_chip;
+        for r in 0..Tile::SIZE {
+            let col = 5 * r;
+            for e in row_experts(r) {
+                let off = base_c + e * Hidden::SIZE + col;
+                raw[off] = p1;
+                raw[off + 1] = p1;
+                raw[off + 2] = m1;
+                raw[off + 3] = m1;
+            }
+        }
+    }
+    let host = HostTensor::<f8e4m3, m![{ Chips }, { m![Experts, Hidden] }]>::from_vec(raw);
+    let packed = grouped::pack_packets::<Hidden, Experts, Chips, Tile>(host)
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    let scales = upload_f32::<m![Experts]>(device, 0.25).await;
+    Linear::new(Weight::new(fp8::Rows::new(packed, scales)))
+}
+
 async fn upload_prefill_routed(
     device: &mut Device,
     gu_packed: &[f8e4m3],
@@ -306,13 +413,12 @@ fn main() {
                 .ok()
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(PrefillTile::SIZE as i32);
+            log_honest_routing(&mode, (pf_live_rows.max(0) as usize).min(PrefillTile::SIZE));
 
-            let mut bias_vec = Vec::with_capacity(4 * Experts::SIZE);
+            let bias_vec = vec![0.0_f32; 4 * Experts::SIZE];
             let mut ranks_vec = Vec::with_capacity(4 * Experts::SIZE);
             for _chip in 0..4 {
                 for e in 0..Experts::SIZE {
-                    let b = if e % 51 == 0 { 1.0_f32 } else { 0.0_f32 };
-                    bias_vec.push(b);
                     ranks_vec.push((Experts::SIZE - 1 - e) as i32);
                 }
             }
@@ -367,8 +473,7 @@ fn main() {
                 moe_norm: RmsNorm::new(Weight::new(
                     upload_bf16::<m![Hidden]>(&mut device, 1.0).await,
                 )),
-                router_proj: upload_prefill_fp8::<Hidden, Experts>(&mut device, 0.5, 1.0 / 2048.0)
-                    .await,
+                router_proj: upload_honest_router_proj::<PrefillTile>(&mut device).await,
                 router: GroupScoreRouter::new(
                     HostTensor::<f32, m![{ Chips }, Experts]>::from_vec(bias_vec.clone())
                         .to_hbm(&mut device.pdma)
@@ -426,8 +531,7 @@ fn main() {
                 moe_norm: RmsNorm::new(Weight::new(
                     upload_bf16::<m![Hidden]>(&mut device, 1.0).await,
                 )),
-                router_proj: upload_prefill_fp8::<Hidden, Experts>(&mut device, 0.5, 1.0 / 2048.0)
-                    .await,
+                router_proj: upload_honest_router_proj::<PrefillTile>(&mut device).await,
                 router: GroupScoreRouter::new(
                     HostTensor::<f32, m![{ Chips }, Experts]>::from_vec(bias_vec)
                         .to_hbm(&mut device.pdma)
@@ -469,16 +573,7 @@ fn main() {
                 gdn: gdn_layer,
                 qsa: qsa_layer,
             };
-            let in_elems = <m![{ Chips }, { Symbol<PrefillTile> }, Hidden] as M>::SIZE;
-            let per_chip = in_elems / 4;
-            let mut in_vec = Vec::with_capacity(in_elems);
-            for chip in 0..4 {
-                let scale = 1.0 + 0.125 * (chip as f32);
-                for idx in 0..per_chip {
-                    let row = idx / Hidden::SIZE;
-                    in_vec.push(bf16::from_f32(scale * (0.25 + 0.0625 * ((row % 8) as f32))));
-                }
-            }
+            let in_vec = build_honest_input::<PrefillTile>();
             let input =
                 HostTensor::<bf16, m![{ Chips }, { Symbol<PrefillTile> }, Hidden]>::from_vec(in_vec)
                     .to_hbm(&mut device.pdma)
@@ -695,18 +790,15 @@ fn main() {
             return;
         }
 
+        log_honest_routing(&mode, (live_rows.max(0) as usize).min(LayerTile::SIZE));
         let attn_norm_w = upload_bf16::<m![Hidden]>(&mut device, 1.0).await;
         let moe_norm_w = upload_bf16::<m![Hidden]>(&mut device, 1.0).await;
-        let router_proj =
-            upload_grouped_fp8::<Hidden, Experts>(&mut device, 0.5, 1.0 / 2048.0).await;
+        let router_proj = upload_honest_router_proj::<LayerTile>(&mut device).await;
 
-        // Deterministic router bias spreading top-10 uniformly across all 4 chips' 128-expert shards.
-        let mut bias_vec = Vec::with_capacity(4 * Experts::SIZE);
+        let bias_vec = vec![0.0_f32; 4 * Experts::SIZE];
         let mut ranks_vec = Vec::with_capacity(4 * Experts::SIZE);
         for _chip in 0..4 {
             for e in 0..Experts::SIZE {
-                let b = if e % 51 == 0 { 1.0_f32 } else { 0.0_f32 };
-                bias_vec.push(b);
                 ranks_vec.push((Experts::SIZE - 1 - e) as i32);
             }
         }
@@ -799,16 +891,7 @@ fn main() {
         let shared_down =
             upload_grouped_fp8::<Intermediate, Hidden>(&mut device, 0.5, 1.0 / 512.0).await;
 
-        let in_elems = <m![{ Chips }, { Symbol<LayerTile> }, Hidden] as M>::SIZE;
-        let per_chip = in_elems / 4;
-        let mut in_vec = Vec::with_capacity(in_elems);
-        for chip in 0..4 {
-            let scale = 1.0 + 0.125 * (chip as f32);
-            for idx in 0..per_chip {
-                let row = idx / Hidden::SIZE;
-                in_vec.push(bf16::from_f32(scale * (0.25 + 0.0625 * ((row % 8) as f32))));
-            }
-        }
+        let in_vec = build_honest_input::<LayerTile>();
         let input = HostTensor::<bf16, m![{ Chips }, { Symbol<LayerTile> }, Hidden]>::from_vec(
             in_vec,
         )
@@ -1185,8 +1268,7 @@ fn main() {
                 let qsa_attn_mix = upload_gated_write(&mut device).await;
                 let qsa_moe_pre = upload_gated_read(&mut device).await;
                 let qsa_moe_norm_w = upload_bf16::<m![Hidden]>(&mut device, 1.0).await;
-                let qsa_router_proj =
-                    upload_grouped_fp8::<Hidden, Experts>(&mut device, 0.5, 1.0 / 2048.0).await;
+                let qsa_router_proj = upload_honest_router_proj::<LayerTile>(&mut device).await;
                 let qsa_router_bias =
                     HostTensor::<f32, m![{ Chips }, Experts]>::from_vec(bias_vec)
                         .to_hbm(&mut device.pdma)
