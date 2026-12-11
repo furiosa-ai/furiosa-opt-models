@@ -1,7 +1,8 @@
 //! Real 4-chip DeepSeek-V4 `1 + n + 1` (`1 + 2 + 1 = 4L` and `1 + 1 + 1 = 3L`) `C4` step:
 //! `Hidden=4096`, `TP4` `16` heads/chip, `8.7K` (`8,704`-page) paged KV `TopK=512` (`16` blocks
-//! of `32` tokens), `8.7K`-key (`17 × 512`) `Key4` indexer, and `REAP64` NVFP4 MoE composed of
-//! atomic `ops/*` leaves that consume `Method<Context, Transfer, Quant>` and 5-level `Mapping`.
+//! of `32` tokens), `C4` 4:1 compressed `2,176`-key (`5 × 512`, `2,048-B` 32-key page gathers)
+//! `Key4` indexer, and `TP4 E8` (`64` experts/chip, `Inter_local=512`, `256-B` 4-bit `land_x4`,
+//! `256-B` FP8 `SlotTableFp8`) NVFP4 MoE composed of `Method`-consuming atomic `ops/*` leaves.
 
 use furiosa_opt_core::{
     Context, Mapping, Method, Module, Quant, Transfer, fits_sram, is_legal_convert,
@@ -14,9 +15,9 @@ use crate::ops::{
     attention::{
         compressed::{Key4, RecordCodec, codec::Key4PairAxis as CodecHalves},
         sparse::{
-            AttnOutFp8, BatchedIndexSelect, BatchedSparseLatentAttend, BlockOffsets,
-            IndexCandOffsets, IndexQueryFp8, IndexScoresBf16, PagedKey4, PagedLatentFp8, QueryFp8,
-            batched::Key4Grp,
+            AttnOutFp8, BatchedIndexSelect, BatchedSparseLatentAttend, IndexPageOffsets,
+            IndexQueryFp8, IndexScoresBf16, PageBlockOffsets, PagedKey4Blocks, PagedLatentBlocks,
+            QueryFp8, batched::Key4Page,
         },
     },
     collective::{ExchangedFp4, FastAllReduceFp8, FastEpSlotCombine, Pieces},
@@ -26,13 +27,14 @@ use crate::ops::{
     },
     linear::{
         fp8::{
-            BatchedFp8Linear, Bf16Rows, Fp8Rows, LayeredFp8Weight, WideFp8Linear, WideFp8Weight,
-            forward_wide_qkv_pair, run_shared_down_and_alltoall, run_wide_shared_gate_up,
+            Bf16Rows, Fp8Rows, LayeredFp8Weight, LowMulticastWeight, WideDownWeight, WideFp8Linear,
+            WideFp8Weight, forward_wide_qkv_pair, forward_wide_wob_bf16, forward_wide_wqb_fp8,
+            run_shared_down_wide_and_alltoall, run_wide_shared_gate_up_raw4,
         },
         grouped_moe::{
-            ActRows8, DispatchPlan, LayeredCsDnTable, LayeredCsGuTable, SlotTable,
-            cluster_nvfp4::{Kh, Kq},
-            run_cluster_nvfp4_layer,
+            ActRows4, DispatchPlanE8, LayeredDnE8, LayeredGuE8, SlotTableFp8,
+            cluster_nvfp4_e8::{Kh, Kq},
+            run_cluster_e8_layer,
         },
     },
 };
@@ -52,20 +54,19 @@ axes![
     C4IndexDim = 128,
     C4Streams = 4,
     C4LowRank = 64,
-    C4LocalExperts = 16,
-    C4MaxRows = 384,
+    C4Experts = 64,
+    C4MaxGroups = 16,
+    C4MaxRows = 512,
     C4LocalRows = 1024,
     C4GlobalRows = 4096,
     C4SlotRows = 4160,
-    C4SlotsPerRow = 4,
-    C4Slots = 16640,
-    // Real 8.7K paged KV pool (8,704 tokens = 17 x 512 = 68 x 128).
+    C4SlotsPerRow = 6,
+    C4Slots = 24960,
     C4Pages8k7 = 8704,
-    C4KeyPairs8k7 = 4352,
-    // TopK=512 (16 blocks x 32 tokens = 4 x 128-token gather/contract waves).
+    C4Key4Pages = 2176,
+    C4Key4Pairs = 1088,
     C4TopKBlocks = 4,
-    // Real 8.7K Key4 indexer scan (17 iters x 512 keys = 8,704 keys/row).
-    C4CandIters8k7 = 17
+    C4CandIters = 5
 ];
 
 /// Compile-time layer-count axis for indexed per-layer weight arrays (`4` for `1 + 2 + 1`).
@@ -126,11 +127,11 @@ impl Mapping for StrictAttendDmMap {
 
 pub struct StrictMoeDmMap;
 impl Mapping for StrictMoeDmMap {
-    type Sequence = m![4];
+    type Sequence = m![8];
     type Chip = m![4];
     type Cluster = m![2];
     type Slice = m![256];
-    type InSlice = m![73, 1024];
+    type InSlice = m![37, 1024];
 }
 
 pub struct StrictSyncHbmMap;
@@ -166,10 +167,9 @@ const _: () = {
 pub type StrictStreamsHbm = StreamsHbm<Chips, C4LocalRows, C4Streams, C4Hidden>;
 pub type StrictLocalBf16 = Bf16Rows<C4LocalRows, C4Hidden, Chips>;
 pub type StrictLocalFp8 = Fp8Rows<C4LocalRows, C4Hidden, Chips>;
-pub type StrictGlobalFp8 =
-    HbmTensor<f8e4m3, Chips, m![{ Symbol<Pieces<C4LocalRows, 4>> }, C4Hidden]>;
-pub type StrictSlotTable = SlotTable<C4Slots, Chips>;
-pub type StrictDispatchPlan = DispatchPlan<C4LocalExperts, C4MaxRows, Chips>;
+pub type StrictSlotTable = SlotTableFp8<C4Slots, Chips>;
+pub type StrictDispatchPlan<const L: usize> =
+    DispatchPlanE8<StrictLayerAxis<L>, C4MaxGroups, C4MaxRows, Chips>;
 pub type StrictRouteWeights = HbmTensor<f32, Chips, m![C4SlotRows, 16]>;
 pub type StrictLive = Value<Chips>;
 pub type StrictExchanged4 = ExchangedFp4<C4LocalRows, C4Hidden>;
@@ -208,7 +208,7 @@ pub struct StrictMlaQkv<const L: usize> {
 #[derive(DeviceSend)]
 pub struct StrictMlaOut<const L: usize> {
     pub wo_a: WideFp8Weight<StrictLayerAxis<L>, C4OaIn, C4OLora, Chips>,
-    pub wo_b: LayeredFp8Weight<StrictLayerAxis<L>, C4OLora, C4Hidden, Chips>,
+    pub wo_b: LowMulticastWeight<StrictLayerAxis<L>, C4OLora, C4Hidden, Chips>,
 }
 
 #[derive(DeviceSend)]
@@ -219,13 +219,13 @@ pub struct StrictSharedExpert<const L: usize> {
 
 #[derive(DeviceSend)]
 pub struct StrictRoutedMoe<const L: usize> {
-    pub gu: LayeredCsGuTable<StrictLayerAxis<L>, C4LocalExperts, Chips>,
-    pub dn: LayeredCsDnTable<StrictLayerAxis<L>, C4LocalExperts, Chips>,
+    pub gu: LayeredGuE8<StrictLayerAxis<L>, C4Experts, Chips>,
+    pub dn: LayeredDnE8<StrictLayerAxis<L>, C4Experts, Chips>,
 }
 
 #[derive(DeviceSend)]
 pub struct StrictMoeCombineA2a<const L: usize> {
-    pub shared_down: LayeredFp8Weight<StrictLayerAxis<L>, C4Inter, C4Hidden, Chips>,
+    pub shared_down: WideDownWeight<StrictLayerAxis<L>, C4Inter, C4Hidden, Chips>,
 }
 
 #[derive(DeviceSend, Default)]
@@ -254,28 +254,26 @@ pub struct StrictC4State {
     pub oa_reduced_fp8: Fp8Rows<C4LocalRows, C4OLora, Chips>,
     pub local_x4: HbmTensor<i8, Chips, m![C4LocalRows, C4Hidden / 2]>,
     pub global_x4: HbmTensor<i8, Chips, m![{ Symbol<Pieces<C4LocalRows, 4>> }, C4Hidden / 2]>,
-    pub x_global_fp8: StrictGlobalFp8,
     pub shared_mid_fp8: Fp8Rows<C4LocalRows, C4Inter, Chips>,
     pub shared_out_bf16: StrictLocalBf16,
     pub slots: StrictSlotTable,
     pub local_global_4: HbmTensor<i8, Chips, m![{ Symbol<Pieces<C4LocalRows, 4>> }, C4Hidden / 2]>,
     pub exchanged_4: StrictExchanged4,
-    pub key4_pages: HbmTensor<i8, Chips, m![C4KeyPairs8k7, CodecHalves, C4IndexDim / 2]>,
-    pub idx_scores: IndexScoresBf16<C4LocalRows, C4CandIters8k7, Chips>,
+    pub key4_pages: HbmTensor<i8, Chips, m![C4Key4Pairs, CodecHalves, C4IndexDim / 2]>,
+    pub idx_scores: IndexScoresBf16<C4LocalRows, C4CandIters, Chips>,
 }
 
-/// Borrowed per-step inputs (real `8.7K` paged KV, `16`-block TopK=512 offsets, `8.7K` Key4 offsets, skewed REAP64 plan).
-pub struct StrictC4Input<'a> {
-    pub kv_cache: &'a PagedLatentFp8<C4Pages8k7, C4HeadDim, Chips>,
-    pub block_offsets: &'a BlockOffsets<C4LocalRows, C4TopKBlocks, Chips>,
+/// Borrowed per-step inputs (real `8.7K` paged KV, `16`-block TopK=512, `C4` `2,176`-key pages, `TP4 E8` plan).
+pub struct StrictC4Input<'a, const L: usize> {
+    pub kv_cache: &'a PagedLatentBlocks<C4Pages8k7, C4HeadDim, Chips>,
+    pub block_offsets: &'a PageBlockOffsets<C4LocalRows, C4TopKBlocks, Chips>,
     pub idx_queries: &'a IndexQueryFp8<C4LocalRows, C4IndexHeads, C4IndexDim, Chips>,
     pub key4_in_bf16: &'a HbmTensor<bf16, Chips, m![C4LocalRows, C4IndexDim]>,
     pub key4_pair_offsets: &'a HbmTensor<i32, Chips, m![C4LocalRows / 2]>,
-    pub idx_cand_offsets: &'a IndexCandOffsets<C4LocalRows, C4CandIters8k7, Chips>,
-    pub moe_plan: &'a StrictDispatchPlan,
+    pub idx_cand_offsets: &'a IndexPageOffsets<C4LocalRows, C4CandIters, Chips>,
+    pub moe_plan: &'a StrictDispatchPlan<L>,
     pub moe_weights: &'a StrictRouteWeights,
     pub live_local: &'a StrictLive,
-    pub live_global: &'a StrictLive,
 }
 
 impl<
@@ -284,7 +282,7 @@ impl<
     const CONTEXT: Context,
     const TRANSFER: Transfer,
     const QUANT: Quant,
-> Module<(usize, &StrictC4Input<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
+> Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictGrRead<L, FROM_MID>
 {
     type Output = ();
@@ -294,7 +292,7 @@ impl<
         device: &mut Device,
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
-        (layer, input): (usize, &StrictC4Input<'_>),
+        (layer, input): (usize, &StrictC4Input<'_, L>),
     ) {
         let _ = method;
         const {
@@ -372,7 +370,7 @@ impl<
     const CONTEXT: Context,
     const TRANSFER: Transfer,
     const QUANT: Quant,
-> Module<(usize, &StrictC4Input<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
+> Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictGrWrite<L, TO_MID>
 {
     type Output = ();
@@ -382,7 +380,7 @@ impl<
         device: &mut Device,
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
-        (layer, input): (usize, &StrictC4Input<'_>),
+        (layer, input): (usize, &StrictC4Input<'_, L>),
     ) {
         let _ = method;
         const {
@@ -447,7 +445,7 @@ impl<
 }
 
 impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
-    Module<(usize, &StrictC4Input<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
+    Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictMlaQkv<L>
 {
     type Output = ();
@@ -457,7 +455,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
         device: &mut Device,
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
-        (layer, input): (usize, &StrictC4Input<'_>),
+        (layer, input): (usize, &StrictC4Input<'_, L>),
     ) {
         let _ = method;
         const {
@@ -486,7 +484,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             &mut state.q_lora_fp8,
             &mut state.kv_a_fp8,
         );
-        BatchedFp8Linear::<C4QLora, C4QOut, C4LocalRows, Chips>::new().forward_layer_fp8(
+        forward_wide_wqb_fp8::<StrictLayerAxis<L>, C4QLora, C4QOut, C4LocalRows, Chips>(
             device,
             &self.wq_b,
             layer,
@@ -498,8 +496,8 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
     }
 }
 
-impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
-    Module<(usize, &StrictC4Input<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
+impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictKvCodecLeaf
 {
     type Output = ();
@@ -509,7 +507,7 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
         device: &mut Device,
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
-        (_layer, input): (usize, &StrictC4Input<'_>),
+        (_layer, input): (usize, &StrictC4Input<'_, L>),
     ) {
         let _ = method;
         const {
@@ -536,8 +534,8 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     }
 }
 
-impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
-    Module<(usize, &StrictC4Input<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
+impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictIndexerLeaf
 {
     type Output = ();
@@ -547,7 +545,7 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
         device: &mut Device,
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
-        (_layer, input): (usize, &StrictC4Input<'_>),
+        (_layer, input): (usize, &StrictC4Input<'_, L>),
     ) {
         let _ = method;
         const {
@@ -563,31 +561,32 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
                 matches!(QUANT, Quant::Nvfp4 | Quant::Fp8 | Quant::Inherit),
                 "StrictIndexerLeaf decodes Key4 E2M1 into FP8 DPE"
             );
-            assert!(C4CandIters8k7::SIZE * 512 == C4Pages8k7::SIZE);
+            assert!(C4Key4Pages::SIZE * 4 == C4Pages8k7::SIZE);
+            assert!(C4CandIters::SIZE * 512 >= C4Key4Pages::SIZE);
         }
-        let key4_flat: PagedKey4<C4Pages8k7, C4IndexDim, Chips> = unsafe {
+        let key4_blocks: PagedKey4Blocks<C4Key4Pages, C4IndexDim, Chips> = unsafe {
             state
                 .key4_pages
                 .view()
-                .reshape::<Chips, m![C4Pages8k7 / 4, Key4Grp, C4IndexDim / 2]>()
+                .reshape::<Chips, m![C4Key4Pages / 32, Key4Page, C4IndexDim / 2]>()
                 .alias()
         };
         BatchedIndexSelect::<C4IndexHeads, C4IndexDim, C4LocalRows, Chips>::new()
-            .score_key4::<C4Pages8k7, C4CandIters8k7, C4Rotary>(
+            .score_key4_pages::<C4Key4Pages, C4CandIters, C4Rotary>(
                 device,
                 input.idx_queries,
-                &key4_flat,
+                &key4_blocks,
                 input.idx_cand_offsets,
                 input.live_local,
-                C4CandIters8k7::SIZE,
+                C4CandIters::SIZE,
                 0.0625f32,
                 &mut state.idx_scores,
             );
     }
 }
 
-impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
-    Module<(usize, &StrictC4Input<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
+impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictAttendLeaf
 {
     type Output = ();
@@ -597,7 +596,7 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
         device: &mut Device,
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
-        (_layer, input): (usize, &StrictC4Input<'_>),
+        (_layer, input): (usize, &StrictC4Input<'_, L>),
     ) {
         let _ = method;
         const {
@@ -623,7 +622,7 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
                 .alias()
         };
         BatchedSparseLatentAttend::<C4LocalHeads, C4HeadDim, C4LocalRows, Chips>::new()
-            .attend_blocks::<C4Pages8k7, C4TopKBlocks, { C4TopKBlocks::SIZE }>(
+            .attend_block_pages::<C4Pages8k7, C4TopKBlocks, { C4TopKBlocks::SIZE }>(
                 device,
                 &q_3d,
                 input.kv_cache,
@@ -636,7 +635,7 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
 }
 
 impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
-    Module<(usize, &StrictC4Input<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
+    Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictMlaOut<L>
 {
     type Output = ();
@@ -646,7 +645,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
         device: &mut Device,
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
-        (layer, input): (usize, &StrictC4Input<'_>),
+        (layer, input): (usize, &StrictC4Input<'_, L>),
     ) {
         let _ = method;
         const {
@@ -691,7 +690,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             &mut state.ar4_olora_4,
             &mut state.oa_reduced_fp8,
         );
-        BatchedFp8Linear::<C4OLora, C4Hidden, C4LocalRows, Chips>::new().forward_layer_bf16(
+        forward_wide_wob_bf16::<StrictLayerAxis<L>, C4OLora, C4Hidden, C4LocalRows, Chips>(
             device,
             &self.wo_b,
             layer,
@@ -704,7 +703,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
 }
 
 impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
-    Module<(usize, &StrictC4Input<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
+    Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictSharedExpert<L>
 {
     type Output = ();
@@ -714,7 +713,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
         device: &mut Device,
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
-        (layer, input): (usize, &StrictC4Input<'_>),
+        (layer, input): (usize, &StrictC4Input<'_, L>),
     ) {
         let _ = method;
         const {
@@ -731,7 +730,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
                 "StrictSharedExpert contracts FP8 gate/up weights"
             );
         }
-        run_wide_shared_gate_up::<StrictLayerAxis<L>, C4Hidden, C4Inter, C4LocalRows>(
+        run_wide_shared_gate_up_raw4::<StrictLayerAxis<L>, C4Hidden, C4Inter, C4LocalRows>(
             device,
             &self.gate,
             &self.up,
@@ -742,14 +741,13 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             SHARED_UP_SCALE,
             &mut state.local_x4,
             &mut state.global_x4,
-            &mut state.x_global_fp8,
             &mut state.shared_mid_fp8,
         );
     }
 }
 
 impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
-    Module<(usize, &StrictC4Input<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
+    Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictRoutedMoe<L>
 {
     type Output = ();
@@ -759,7 +757,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
         device: &mut Device,
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
-        (layer, input): (usize, &StrictC4Input<'_>),
+        (layer, input): (usize, &StrictC4Input<'_, L>),
     ) {
         let _ = method;
         const {
@@ -777,18 +775,17 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             );
             assert!(fits_sram::<i8, StrictMoeDmMap>());
         }
-        let x_act: ActRows8<C4GlobalRows, Chips> = unsafe {
+        let x4: ActRows4<C4GlobalRows, Chips> = unsafe {
             state
-                .x_global_fp8
+                .global_x4
                 .view()
-                .reshape::<Chips, m![C4GlobalRows, Kh, Kq]>()
+                .reshape::<Chips, m![C4GlobalRows, Kh / 8, Kh % 8, Kq / 2]>()
                 .alias()
         };
-        run_cluster_nvfp4_layer::<
+        run_cluster_e8_layer::<
             StrictLayerAxis<L>,
-            C4LocalExperts,
-            C4Hidden,
-            C4Inter,
+            C4Experts,
+            C4MaxGroups,
             C4MaxRows,
             C4GlobalRows,
             C4Slots,
@@ -798,7 +795,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             &self.gu,
             &self.dn,
             layer,
-            &x_act,
+            &x4,
             input.moe_plan,
             &mut state.slots,
         );
@@ -806,7 +803,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
 }
 
 impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
-    Module<(usize, &StrictC4Input<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
+    Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictMoeCombineA2a<L>
 {
     type Output = ();
@@ -816,7 +813,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
         device: &mut Device,
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
-        (layer, input): (usize, &StrictC4Input<'_>),
+        (layer, input): (usize, &StrictC4Input<'_, L>),
     ) {
         let _ = method;
         const {
@@ -833,22 +830,22 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
                 "StrictMoeCombineA2a combines FP8/BF16 routed and shared outputs"
             );
         }
-        let slots_3d: HbmTensor<bf16, Chips, m![C4SlotRows, C4SlotsPerRow, C4Hidden]> = unsafe {
+        let slots_3d: HbmTensor<f8e4m3, Chips, m![C4SlotRows, C4SlotsPerRow, C4Hidden]> = unsafe {
             state
                 .slots
                 .view()
                 .reshape::<Chips, m![C4SlotRows, C4SlotsPerRow, C4Hidden]>()
                 .alias()
         };
-        FastEpSlotCombine::<C4SlotRows, C4SlotsPerRow, C4Hidden, Chips>::new().combine_to_4bit(
+        FastEpSlotCombine::<C4SlotRows, C4SlotsPerRow, C4Hidden, Chips>::new().combine_fp8_to_4bit(
             device,
             &slots_3d,
             input.moe_weights,
-            input.live_global,
+            input.live_local,
             1.0f32,
             &mut state.local_global_4,
         );
-        run_shared_down_and_alltoall::<StrictLayerAxis<L>, C4Inter, C4Hidden, C4LocalRows>(
+        run_shared_down_wide_and_alltoall::<StrictLayerAxis<L>, C4Inter, C4Hidden, C4LocalRows>(
             device,
             &self.shared_down,
             layer,
@@ -888,7 +885,7 @@ pub fn run_strict_c4_layer<const L: usize>(
     model: &Tp4StrictC4Stack<L>,
     state: &mut StrictC4State,
     layer: usize,
-    input: &StrictC4Input<'_>,
+    input: &StrictC4Input<'_, L>,
 ) {
     model.gr_attn_read.forward(
         device,
@@ -971,16 +968,15 @@ pub fn dsv4_tp4_strict_c4_1n1(
     device: &mut Device,
     model: &Tp4StrictC4Stack<4>,
     state: &mut StrictC4State,
-    kv_cache: &PagedLatentFp8<C4Pages8k7, C4HeadDim, Chips>,
-    block_offsets: &BlockOffsets<C4LocalRows, C4TopKBlocks, Chips>,
+    kv_cache: &PagedLatentBlocks<C4Pages8k7, C4HeadDim, Chips>,
+    block_offsets: &PageBlockOffsets<C4LocalRows, C4TopKBlocks, Chips>,
     idx_queries: &IndexQueryFp8<C4LocalRows, C4IndexHeads, C4IndexDim, Chips>,
     key4_in_bf16: &HbmTensor<bf16, Chips, m![C4LocalRows, C4IndexDim]>,
     key4_pair_offsets: &HbmTensor<i32, Chips, m![C4LocalRows / 2]>,
-    idx_cand_offsets: &IndexCandOffsets<C4LocalRows, C4CandIters8k7, Chips>,
-    moe_plan: &StrictDispatchPlan,
+    idx_cand_offsets: &IndexPageOffsets<C4LocalRows, C4CandIters, Chips>,
+    moe_plan: &StrictDispatchPlan<4>,
     moe_weights: &StrictRouteWeights,
     live_local: &StrictLive,
-    live_global: &StrictLive,
 ) {
     let input = StrictC4Input {
         kv_cache,
@@ -992,15 +988,11 @@ pub fn dsv4_tp4_strict_c4_1n1(
         moe_plan,
         moe_weights,
         live_local,
-        live_global,
     };
-    // Prologue (layer 0)
     run_strict_c4_layer(device, model, state, 0, &input);
-    // Steady-state rolled loop (n = 2: layers 1 and 2)
     for l in 0..2 {
         run_strict_c4_layer(device, model, state, l + 1, &input);
     }
-    // Epilogue (layer 3)
     run_strict_c4_layer(device, model, state, 3, &input);
 }
 
@@ -1011,16 +1003,15 @@ pub fn dsv4_tp4_strict_c4_1_1_1(
     device: &mut Device,
     model: &Tp4StrictC4Stack<4>,
     state: &mut StrictC4State,
-    kv_cache: &PagedLatentFp8<C4Pages8k7, C4HeadDim, Chips>,
-    block_offsets: &BlockOffsets<C4LocalRows, C4TopKBlocks, Chips>,
+    kv_cache: &PagedLatentBlocks<C4Pages8k7, C4HeadDim, Chips>,
+    block_offsets: &PageBlockOffsets<C4LocalRows, C4TopKBlocks, Chips>,
     idx_queries: &IndexQueryFp8<C4LocalRows, C4IndexHeads, C4IndexDim, Chips>,
     key4_in_bf16: &HbmTensor<bf16, Chips, m![C4LocalRows, C4IndexDim]>,
     key4_pair_offsets: &HbmTensor<i32, Chips, m![C4LocalRows / 2]>,
-    idx_cand_offsets: &IndexCandOffsets<C4LocalRows, C4CandIters8k7, Chips>,
-    moe_plan: &StrictDispatchPlan,
+    idx_cand_offsets: &IndexPageOffsets<C4LocalRows, C4CandIters, Chips>,
+    moe_plan: &StrictDispatchPlan<4>,
     moe_weights: &StrictRouteWeights,
     live_local: &StrictLive,
-    live_global: &StrictLive,
 ) {
     let input = StrictC4Input {
         kv_cache,
@@ -1032,7 +1023,6 @@ pub fn dsv4_tp4_strict_c4_1_1_1(
         moe_plan,
         moe_weights,
         live_local,
-        live_global,
     };
     run_strict_c4_layer(device, model, state, 0, &input);
     for l in 0..1 {

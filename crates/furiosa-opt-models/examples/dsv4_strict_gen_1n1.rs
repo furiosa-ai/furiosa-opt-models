@@ -12,28 +12,30 @@ use std::time::Instant;
 use furiosa_opt_models::models::decoder::attention::deepseek_v4::{
     Chips,
     tp4_c4_1n1::{
-        C4CandIters8k7, C4HeadDim, C4Hidden, C4IndexDim, C4IndexHeads, C4Inter, C4KeyPairs8k7,
-        C4LocalExperts, C4LocalHeads, C4LocalRows, C4LowRank, C4MaxRows, C4OLora, C4OaIn,
-        C4Pages8k7, C4QLora, C4QOut, C4SlotRows, C4Slots, C4SlotsPerRow, C4Streams, C4TopKBlocks,
-        StrictAttendLeaf, StrictC4State, StrictDispatchPlan, StrictGrRead, StrictGrWrite,
-        StrictIndexerLeaf, StrictKvCodecLeaf, StrictLayerAxis, StrictLive, StrictMlaOut,
-        StrictMlaQkv, StrictMoeCombineA2a, StrictRouteWeights, StrictRoutedMoe, StrictSharedExpert,
-        Tp4StrictC4Stack, dsv4_tp4_strict_c4_1_1_1, dsv4_tp4_strict_c4_1n1,
+        C4CandIters, C4Experts, C4HeadDim, C4Hidden, C4IndexDim, C4IndexHeads, C4Inter,
+        C4Key4Pages, C4Key4Pairs, C4LocalHeads, C4LocalRows, C4LowRank, C4MaxGroups, C4MaxRows,
+        C4OLora, C4OaIn, C4Pages8k7, C4QLora, C4QOut, C4SlotRows, C4Slots, C4SlotsPerRow,
+        C4Streams, C4TopKBlocks, StrictAttendLeaf, StrictC4State, StrictDispatchPlan, StrictGrRead,
+        StrictGrWrite, StrictIndexerLeaf, StrictKvCodecLeaf, StrictLayerAxis, StrictLive,
+        StrictMlaOut, StrictMlaQkv, StrictMoeCombineA2a, StrictRouteWeights, StrictRoutedMoe,
+        StrictSharedExpert, Tp4StrictC4Stack, dsv4_tp4_strict_c4_1_1_1, dsv4_tp4_strict_c4_1n1,
     },
 };
 use furiosa_opt_models::ops::{
     attention::{
         compressed::codec::Key4PairAxis,
         sparse::{
-            BlockOffsets, IndexCandOffsets, IndexQueryFp8, PagedLatentFp8,
-            batched::{IdxGrp, Kblk, Rw},
+            IndexPageOffsets, IndexQueryFp8, PageBlockOffsets, PagedLatentBlocks,
+            batched::{IdxGrp, Kblk, KvPage32, Rw},
         },
     },
     collective::{O4, Pieces},
     hyper::{Dest, GatedDownLayout, GatedUpLayout, Joined},
     linear::{
-        fp8_batched::{LayeredFp8Weight, WideFp8Weight},
-        grouped_moe::cluster_nvfp4::{B1, E4, F2, Fh, Groups, Kh, Out, Own, Q36, Q73},
+        fp8_batched::{LayeredFp8Weight, LowMulticastWeight, WideDownWeight, WideFp8Weight},
+        grouped_moe::cluster_nvfp4_e8::{
+            B1, E8, Fh512, FlatGroupE8, FlatLayersE8, Kh, Out, Own, Q18, Q37,
+        },
     },
 };
 use furiosa_opt_std::prelude::*;
@@ -157,33 +159,52 @@ fn load_real_40l_counts(path: &Path) -> Vec<[usize; GLOBAL_EXPERTS]> {
     out
 }
 
-fn scale_counts(src: &[usize; GLOBAL_EXPERTS], global_rows: usize) -> [usize; GLOBAL_EXPERTS] {
-    let mut out = [0usize; GLOBAL_EXPERTS];
+fn scale_counts(src: &[usize; GLOBAL_EXPERTS], target_rows: usize) -> [usize; GLOBAL_EXPERTS] {
+    let mut raw = [0.0f64; GLOBAL_EXPERTS];
+    let mut fl = [0usize; GLOBAL_EXPERTS];
+    let mut sum = 0usize;
     for e in 0..GLOBAL_EXPERTS {
-        out[e] = ((src[e] as f64) * (global_rows as f64) / 4080.0).round() as usize;
+        raw[e] = (src[e] as f64) * (target_rows as f64) / 4080.0;
+        fl[e] = (raw[e].floor() as usize).min(target_rows);
+        sum += fl[e];
     }
-    out
+    let want = TOP_K * target_rows;
+    if sum < want {
+        let mut order: Vec<usize> = (0..GLOBAL_EXPERTS).collect();
+        order.sort_by(|&a, &b| (raw[b] - fl[b] as f64).total_cmp(&(raw[a] - fl[a] as f64)));
+        let mut rem = want - sum;
+        for e in order {
+            if rem == 0 {
+                break;
+            }
+            if fl[e] < target_rows {
+                fl[e] += 1;
+                rem -= 1;
+            }
+        }
+    } else if sum > want {
+        let mut order: Vec<usize> = (0..GLOBAL_EXPERTS).collect();
+        order.sort_by(|&a, &b| (raw[a] - fl[a] as f64).total_cmp(&(raw[b] - fl[b] as f64)));
+        let mut rem = sum - want;
+        for e in order {
+            if rem == 0 {
+                break;
+            }
+            if fl[e] > 0 {
+                fl[e] -= 1;
+                rem -= 1;
+            }
+        }
+    }
+    fl
 }
 
-fn build_base_nvfp4_weights() -> (Vec<i8>, Vec<i8>, Vec<f32>) {
-    let e_local = C4LocalExperts::SIZE;
-    let total_e = NUM_CHIPS * e_local;
-    let groups = Groups::<C4LocalExperts>::SIZE;
-    let gu_slice_bytes = Q73::SIZE * B1::SIZE;
-    let dn_slice_bytes = Q36::SIZE * B1::SIZE;
-    let mut down_tscale = vec![0.0f32; total_e];
-    let mut dst_gu =
-        vec![0i8; NUM_CHIPS * groups * E4::SIZE * F2::SIZE * Kh::SIZE * gu_slice_bytes];
-    let mut dst_dn = vec![
-        0i8;
-        NUM_CHIPS
-            * groups
-            * E4::SIZE
-            * F2::SIZE
-            * Own::SIZE
-            * (Fh::SIZE / 128)
-            * dn_slice_bytes
-    ];
+fn build_base_e8_weights() -> (Vec<i8>, Vec<i8>) {
+    let gu_slice_bytes = Q37::SIZE * B1::SIZE;
+    let dn_slice_bytes = Q18::SIZE * B1::SIZE;
+    let mut dst_gu = vec![0i8; NUM_CHIPS * C4Experts::SIZE * Kh::SIZE * gu_slice_bytes];
+    let mut dst_dn =
+        vec![0i8; NUM_CHIPS * C4Experts::SIZE * (Fh512::SIZE / 64) * Own::SIZE * dn_slice_bytes];
 
     const CODE_TBL: [u8; 10] = [1, 2, 3, 4, 5, 9, 10, 11, 12, 13];
     let scale_tbl: [i8; 5] = [
@@ -195,45 +216,36 @@ fn build_base_nvfp4_weights() -> (Vec<i8>, Vec<i8>, Vec<f32>) {
     ];
 
     for c in 0..NUM_CHIPS {
-        for g in 0..groups {
-            for e4 in 0..E4::SIZE {
-                let el = g * E4::SIZE + e4;
-                let ge = c * e_local + el;
-                // Identical per-local-expert weights across chips so chip-symmetric skewed check verifies max_chip_diff == 0.0.
-                down_tscale[ge] = 0.0625 + 0.015625 * (el % 4) as f32;
-                let gu_tscale = f8e4m3::to_buf(&[f8e4m3::from_f32(0.0625)])[0] as i8;
-                for f2 in 0..F2::SIZE {
-                    for kh in 0..Kh::SIZE {
-                        let idx = ((((c * groups + g) * E4::SIZE + e4) * F2::SIZE + f2) * Kh::SIZE
-                            + kh)
-                            * gu_slice_bytes;
-                        let sl = &mut dst_gu[idx..idx + gu_slice_bytes];
-                        let p0 = CODE_TBL[(el + f2 + kh) % 10];
-                        let p1 = CODE_TBL[(el + f2 + kh + 3) % 10];
-                        sl[0..65536].fill((p0 | (p1 << 4)) as i8);
-                        sl[65536..73728].fill(scale_tbl[(el + kh) % 5]);
-                        sl[73728..74752].fill(gu_tscale);
-                    }
-                    for own in 0..Own::SIZE {
-                        for fb in 0..(Fh::SIZE / 128) {
-                            let idx = (((((c * groups + g) * E4::SIZE + e4) * F2::SIZE + f2)
-                                * Own::SIZE
-                                + own)
-                                * (Fh::SIZE / 128)
-                                + fb)
-                                * dn_slice_bytes;
-                            let sl = &mut dst_dn[idx..idx + dn_slice_bytes];
-                            let p0 = CODE_TBL[(el + own + fb) % 10];
-                            let p1 = CODE_TBL[(el + own + fb + 5) % 10];
-                            sl[0..32768].fill((p0 | (p1 << 4)) as i8);
-                            sl[32768..36864].fill(scale_tbl[(el + own) % 5]);
-                        }
-                    }
+        for e in 0..C4Experts::SIZE {
+            let g_ts = ((1.0f32 / 256.0) * (1.0 + (e % 4) as f32 * 0.125)).to_le_bytes();
+            let u_ts = ((1.0f32 / 256.0) * (1.0 + ((e + 1) % 4) as f32 * 0.125)).to_le_bytes();
+            for kh in 0..Kh::SIZE {
+                let off = ((c * C4Experts::SIZE + e) * Kh::SIZE + kh) * gu_slice_bytes;
+                let sl = &mut dst_gu[off..off + gu_slice_bytes];
+                let p0 = CODE_TBL[(e + kh) % 10];
+                let p1 = CODE_TBL[(e + kh + 5) % 10];
+                sl[0..32768].fill((p0 | (p1 << 4)) as i8);
+                sl[32768..36864].fill(scale_tbl[(e + kh) % 5]);
+                for b in 0..4 {
+                    sl[36864 + b] = g_ts[b] as i8;
+                    sl[36896 + b] = u_ts[b] as i8;
+                }
+            }
+            for fb in 0..(Fh512::SIZE / 64) {
+                for own in 0..Own::SIZE {
+                    let off = (((c * C4Experts::SIZE + e) * (Fh512::SIZE / 64) + fb) * Own::SIZE
+                        + own)
+                        * dn_slice_bytes;
+                    let sl = &mut dst_dn[off..off + dn_slice_bytes];
+                    let p0 = CODE_TBL[(e + own + fb) % 10];
+                    let p1 = CODE_TBL[(e + own + fb + 3) % 10];
+                    sl[0..16384].fill((p0 | (p1 << 4)) as i8);
+                    sl[16384..18432].fill(scale_tbl[(e + own) % 5]);
                 }
             }
         }
     }
-    (dst_gu, dst_dn, down_tscale)
+    (dst_gu, dst_dn)
 }
 
 fn tile_per_chip<T: Clone>(base_4c: &[T], layers: usize) -> Vec<T> {
@@ -375,140 +387,227 @@ async fn upload_wide_fp8<const L: usize, In: AxisName, OutA: AxisName>(
     .unwrap()
 }
 
+async fn upload_low_mc_fp8<const L: usize, In: AxisName, OutA: AxisName>(
+    device: &mut Device,
+    seed: usize,
+) -> LowMulticastWeight<StrictLayerAxis<L>, In, OutA, Chips> {
+    let vals = [
+        f8e4m3::from_f32(0.125),
+        f8e4m3::from_f32(-0.125),
+        f8e4m3::from_f32(0.25),
+        f8e4m3::from_f32(-0.25),
+    ];
+    let n = In::SIZE * OutA::SIZE;
+    let base: Vec<f8e4m3> = (0..n).map(|i| vals[(i + seed) % 4]).collect();
+    let mut host = Vec::with_capacity(NUM_CHIPS * L * n);
+    for _ in 0..(NUM_CHIPS * L) {
+        host.extend_from_slice(&base);
+    }
+    HostTensor::<
+        f8e4m3,
+        m![
+            { Chips },
+            { Symbol<StrictLayerAxis<L>> },
+            OutA / (OutA / 8),
+            In / (In / 16),
+            OutA % (OutA / 8),
+            In % (In / 16)
+        ],
+    >::from_vec(host)
+    .to_hbm(&mut device.pdma)
+    .await
+    .unwrap()
+}
+
+async fn upload_wide_down_fp8<const L: usize, In: AxisName, OutA: AxisName>(
+    device: &mut Device,
+    seed: usize,
+) -> WideDownWeight<StrictLayerAxis<L>, In, OutA, Chips> {
+    let vals = [
+        f8e4m3::from_f32(0.125),
+        f8e4m3::from_f32(-0.125),
+        f8e4m3::from_f32(0.25),
+        f8e4m3::from_f32(-0.25),
+    ];
+    let n = In::SIZE * OutA::SIZE;
+    let base: Vec<f8e4m3> = (0..n).map(|i| vals[(i + seed) % 4]).collect();
+    let mut host = Vec::with_capacity(NUM_CHIPS * L * n);
+    for _ in 0..(NUM_CHIPS * L) {
+        host.extend_from_slice(&base);
+    }
+    HostTensor::<
+        f8e4m3,
+        m![
+            { Chips },
+            { Symbol<StrictLayerAxis<L>> },
+            OutA / (OutA / 8),
+            In / (In / 32),
+            OutA % (OutA / 8),
+            In % (In / 32)
+        ],
+    >::from_vec(host)
+    .to_hbm(&mut device.pdma)
+    .await
+    .unwrap()
+}
+
 struct CellPlan {
     name: &'static str,
     local_rows: usize,
     global_rows: usize,
-    moe_plan: StrictDispatchPlan,
+    symmetric_chips: bool,
+    moe_plan: StrictDispatchPlan<4>,
     moe_weights: StrictRouteWeights,
     live_local: StrictLive,
-    live_global: StrictLive,
 }
 
-async fn build_skewed_cell(
+async fn build_e8_cell(
     device: &mut Device,
     name: &'static str,
     local_rows: usize,
     raw_layer0: &[usize; GLOBAL_EXPERTS],
-    down_tscale: &[f32],
+    symmetric_chips: bool,
 ) -> CellPlan {
+    const L: usize = 4;
     let global_rows = local_rows * NUM_CHIPS;
-    let e_local = C4LocalExperts::SIZE;
-    let groups = Groups::<C4LocalExperts>::SIZE;
-    let max_rows = C4MaxRows::SIZE;
-    let h = C4Hidden::SIZE;
-    let slot_rows = C4SlotRows::SIZE;
-    let slots_per_row = C4SlotsPerRow::SIZE;
-    let dump_slot = C4LocalRows::SIZE * NUM_CHIPS * slots_per_row;
-    let dump_byte_off = (dump_slot * h * size_of::<bf16>()) as i32;
+    let max_g = C4MaxGroups::SIZE;
+    let max_r = C4MaxRows::SIZE;
+    let gu_expert_bytes = (Kh::SIZE * Q37::SIZE * B1::SIZE) as i32;
+    let dn_expert_bytes = ((Fh512::SIZE / 64) * Own::SIZE * Q18::SIZE * B1::SIZE) as i32;
+    let row_x4_bytes = (C4Hidden::SIZE / 2) as i32;
+    let slot_bytes = C4Hidden::SIZE as i32;
+    let dump_slot_byte = ((C4Slots::SIZE - 1) as i32) * slot_bytes;
 
-    // Scale real actual-scored.npz counts to global_rows, sort by rank, and mirror symmetrically
-    // across the 4 chips (every chip sees the exact real skewed 16-expert rank curve, preserving
-    // real hot/cold group skew while guaranteeing max_chip_diff == 0.000000).
     let scaled = scale_counts(raw_layer0, global_rows);
     let raw_peak = *scaled.iter().max().unwrap();
-    let mut sorted = scaled.to_vec();
-    sorted.sort_by(|a, b| b.cmp(a));
 
-    let mut per_local_target = [0usize; 16];
-    for el in 0..e_local {
-        let avg4 =
-            (sorted[el * 4] + sorted[el * 4 + 1] + sorted[el * 4 + 2] + sorted[el * 4 + 3]) / 4;
-        per_local_target[el] = avg4.min(max_rows);
-    }
-
-    let mut per_chip_lists: Vec<Vec<Vec<(usize, usize)>>> =
-        vec![vec![Vec::new(); e_local]; NUM_CHIPS];
-    let mut local_w = vec![0.0f32; NUM_CHIPS * slot_rows * 16];
-    const BASE_W: [f32; 6] = [0.24, 0.20, 0.17, 0.15, 0.13, 0.11];
-
-    let mut row_slot = vec![[0usize; NUM_CHIPS]; global_rows];
-    let mut cursor = 0usize;
-    let mut active_choices = 0usize;
-    for el in 0..e_local {
-        let target = per_local_target[el];
-        for i in 0..target {
-            let r_base = (cursor + i) % local_rows;
-            for c in 0..NUM_CHIPS {
-                let r = c * local_rows + r_base;
-                let lk = row_slot[r][c] % 2;
-                row_slot[r][c] += 1;
-                let slot_pair = r * slots_per_row + lk * F2::SIZE;
-                per_chip_lists[c][el].push((r, slot_pair));
-                let eff_w = BASE_W[(el + i) % TOP_K] * down_tscale[c * e_local + el];
-                local_w[(c * slot_rows + r) * 16 + lk * F2::SIZE] = eff_w;
-                local_w[(c * slot_rows + r) * 16 + lk * F2::SIZE + 1] = eff_w;
-                active_choices += 1;
-            }
-        }
-        cursor = (cursor + target) % local_rows;
-    }
-
-    let min_hits = per_local_target.iter().copied().min().unwrap();
-    let max_hits = per_local_target.iter().copied().max().unwrap();
-    let grp_maxes: Vec<usize> = (0..groups)
-        .map(|g| {
-            (0..E4::SIZE)
-                .map(|e4| per_local_target[g * E4::SIZE + e4])
-                .max()
-                .unwrap()
-        })
-        .collect();
-    println!(
-        "ROUTING_AUDIT cell={name} local={local_rows} global={global_rows} raw_npz_peak={raw_peak} ep4_cap={max_rows} active_choices={active_choices} min_hits={min_hits} max_hits={max_hits} group_maxes={grp_maxes:?}"
-    );
-
-    let mut gather_off = vec![0i32; NUM_CHIPS * groups * E4::SIZE * F2::SIZE * max_rows];
-    let mut scatter_off = vec![dump_byte_off; NUM_CHIPS * groups * E4::SIZE * F2::SIZE * max_rows];
-    let mut row_lens = vec![0i32; NUM_CHIPS * groups * E4::SIZE * F2::SIZE];
-    let mut group_quarters = vec![0i32; NUM_CHIPS * groups * E4::SIZE];
-    let mut group_blocks = vec![0i32; NUM_CHIPS * groups * E4::SIZE];
-    let mut group_q0 = vec![0i32; NUM_CHIPS * groups * E4::SIZE];
-    let mut group_u0 = vec![0i32; NUM_CHIPS * groups * E4::SIZE];
-    let mut group_q1 = vec![0i32; NUM_CHIPS * groups * E4::SIZE];
-    let mut group_u1 = vec![0i32; NUM_CHIPS * groups * E4::SIZE];
-
-    let max_b = max_rows / 64;
-    for c in 0..NUM_CHIPS {
-        for g in 0..groups {
-            let mut max_n = 0usize;
-            for e4 in 0..E4::SIZE {
-                let el = g * E4::SIZE + e4;
-                let list = &per_chip_lists[c][el];
-                let n = list.len();
-                max_n = max_n.max(n);
-                let flat_e = (c * groups + g) * E4::SIZE + e4;
-                for f2 in 0..F2::SIZE {
-                    let flat_ef = flat_e * F2::SIZE + f2;
-                    row_lens[flat_ef] = n as i32;
-                    let base = flat_ef * max_rows;
-                    for (i, &(src_row, dst_slot_pair)) in list.iter().enumerate() {
-                        gather_off[base + i] = (src_row * h * size_of::<f8e4m3>()) as i32;
-                        let b = i / 64;
-                        let r64 = i % 64;
-                        let sc_idx =
-                            (((((c * groups + g) * max_b + b) * E4::SIZE + e4) * F2::SIZE + f2)
-                                * 64)
-                                + r64;
-                        scatter_off[sc_idx] = ((dst_slot_pair + f2) * h * size_of::<bf16>()) as i32;
-                    }
+    let mut exp_rows: Vec<Vec<(usize, usize)>> = vec![Vec::new(); GLOBAL_EXPERTS];
+    if symmetric_chips {
+        for r_loc in 0..local_rows {
+            for s in 0..TOP_K {
+                let e = (r_loc * TOP_K + s) % GLOBAL_EXPERTS;
+                for c in 0..NUM_CHIPS {
+                    let r = c * local_rows + r_loc;
+                    exp_rows[e].push((r, s));
                 }
             }
-            let gu = max_n.div_ceil(16).max(1);
-            let gq = max_n.div_ceil(32).max(1);
-            let gb = max_n.div_ceil(64).max(1);
-            let q0 = gq.min(6) as i32;
-            let u0 = gu.min(12) as i32;
-            let q1 = gq.saturating_sub(6) as i32;
-            let u1 = gu.saturating_sub(12) as i32;
-            for e4 in 0..E4::SIZE {
-                let idx = (c * groups + g) * E4::SIZE + e4;
-                group_quarters[idx] = gq as i32;
-                group_blocks[idx] = gb as i32;
-                group_q0[idx] = q0;
-                group_u0[idx] = u0;
-                group_q1[idx] = q1;
-                group_u1[idx] = u1;
+        }
+    } else {
+        let mut cursor = 0usize;
+        let mut row_slot = vec![0usize; global_rows];
+        for e in 0..GLOBAL_EXPERTS {
+            for _ in 0..scaled[e] {
+                let r = cursor % global_rows;
+                cursor += 1;
+                let s = row_slot[r] % C4SlotsPerRow::SIZE;
+                row_slot[r] += 1;
+                exp_rows[e].push((r, s));
+            }
+        }
+    }
+
+    let mut blks: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+    let mut active_choices = 0usize;
+    for e in 0..GLOBAL_EXPERTS {
+        let mut pos = 0;
+        while pos < exp_rows[e].len() {
+            let end = (pos + max_r).min(exp_rows[e].len());
+            active_choices += end - pos;
+            blks.push((e, exp_rows[e][pos..end].to_vec()));
+            pos = end;
+        }
+    }
+    let expected_choices = TOP_K * global_rows;
+    let clamped = expected_choices.saturating_sub(active_choices);
+    assert_eq!(clamped, 0, "{name}: unexpected clamping");
+
+    blks.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    while blks.len() % E8::SIZE != 0 {
+        blks.push((0, Vec::new()));
+    }
+    let ng = blks.len() / E8::SIZE;
+    assert!(ng <= max_g, "{name}: active_groups {ng} > max_g {max_g}");
+
+    let mut active_groups = vec![0i32; NUM_CHIPS * L * E8::SIZE];
+    let mut gu_offsets = vec![0i32; NUM_CHIPS * L * max_g * E8::SIZE];
+    let mut dn_offsets = vec![0i32; NUM_CHIPS * L * max_g * E8::SIZE];
+    let mut gather_offsets = vec![0i32; NUM_CHIPS * L * max_g * E8::SIZE * max_r];
+    let mut scatter_offsets =
+        vec![dump_slot_byte; NUM_CHIPS * L * max_g * (max_r / 64) * E8::SIZE * 64];
+    let mut row_lens = vec![0i32; NUM_CHIPS * L * max_g * E8::SIZE];
+    let mut group_quarters = vec![1i32; NUM_CHIPS * L * max_g * E8::SIZE];
+    let mut group_blocks = vec![1i32; NUM_CHIPS * L * max_g * E8::SIZE];
+
+    let mut grp_maxes = Vec::with_capacity(ng);
+    let mut cl_imbalances = Vec::with_capacity(ng);
+    for g in 0..ng {
+        let mut c0_max = 0usize;
+        let mut c1_max = 0usize;
+        for slot in 0..E8::SIZE {
+            let phys_e8 = if g % 2 == 1 { slot ^ 4 } else { slot };
+            let len = blks[g * E8::SIZE + slot].1.len();
+            if phys_e8 < 4 {
+                c0_max = c0_max.max(len);
+            } else {
+                c1_max = c1_max.max(len);
+            }
+        }
+        grp_maxes.push(c0_max.max(c1_max));
+        cl_imbalances.push(c0_max.abs_diff(c1_max));
+    }
+    println!(
+        "ROUTING_AUDIT cell={name} symmetric={symmetric_chips} local={local_rows} global={global_rows} raw_npz_peak={raw_peak} clamped={clamped} active_choices={active_choices} active_groups={ng} group_maxes={grp_maxes:?} cluster_imbal={cl_imbalances:?}"
+    );
+
+    for l in 0..L {
+        for c in 0..NUM_CHIPS {
+            for e8 in 0..E8::SIZE {
+                active_groups[(c * L + l) * E8::SIZE + e8] = ng as i32;
+            }
+            for g in 0..ng {
+                let mut g_max_len = 0usize;
+                for slot in 0..E8::SIZE {
+                    let phys_e8 = if g % 2 == 1 { slot ^ 4 } else { slot };
+                    let (eid, ref entries) = blks[g * E8::SIZE + slot];
+                    let len = entries.len().min(max_r);
+                    g_max_len = g_max_len.max(len);
+                    let ge_idx = ((c * L + l) * max_g + g) * E8::SIZE + phys_e8;
+                    gu_offsets[ge_idx] = (eid as i32) * gu_expert_bytes;
+                    dn_offsets[ge_idx] = (eid as i32) * dn_expert_bytes;
+                    row_lens[ge_idx] = len as i32;
+                    for (ri, &(row_id, slot_id)) in entries.iter().take(len).enumerate() {
+                        let phys_row =
+                            (row_id / local_rows) * C4LocalRows::SIZE + (row_id % local_rows);
+                        gather_offsets[ge_idx * max_r + ri] = (phys_row as i32) * row_x4_bytes;
+                        let blk64 = ri / 64;
+                        let in64 = ri % 64;
+                        let sc_idx = ((((c * L + l) * max_g + g) * (max_r / 64) + blk64)
+                            * E8::SIZE
+                            + phys_e8)
+                            * 64
+                            + in64;
+                        scatter_offsets[sc_idx] =
+                            ((phys_row * C4SlotsPerRow::SIZE + slot_id) as i32) * slot_bytes;
+                    }
+                }
+                let q = g_max_len.div_ceil(32).max(1) as i32;
+                let b = g_max_len.div_ceil(64).max(1) as i32;
+                for e8 in 0..E8::SIZE {
+                    let ge_idx = ((c * L + l) * max_g + g) * E8::SIZE + e8;
+                    group_quarters[ge_idx] = q;
+                    group_blocks[ge_idx] = b;
+                }
+            }
+        }
+    }
+
+    const BASE_W: [f32; 6] = [0.24, 0.20, 0.17, 0.15, 0.13, 0.11];
+    let mut local_w = vec![0.0f32; NUM_CHIPS * C4SlotRows::SIZE * 16];
+    for c in 0..NUM_CHIPS {
+        for r_id in 0..global_rows {
+            let phys_row = (r_id / local_rows) * C4LocalRows::SIZE + (r_id % local_rows);
+            for s in 0..C4SlotsPerRow::SIZE {
+                local_w[(c * C4SlotRows::SIZE + phys_row) * 16 + s] = BASE_W[s % TOP_K] * 0.0625;
             }
         }
     }
@@ -521,26 +620,84 @@ async fn build_skewed_cell(
         v
     };
 
-    let moe_plan = StrictDispatchPlan {
-        gather_offsets: HostTensor::<i32, m![{ Chips }, { Symbol<Groups<C4LocalExperts>> }, E4, F2, C4MaxRows]>::from_vec(gather_off)
-            .to_hbm(&mut device.pdma).await.unwrap(),
-        scatter_offsets: HostTensor::<i32, m![{ Chips }, { Symbol<Groups<C4LocalExperts>> }, C4MaxRows / 64, E4, F2, C4MaxRows % 64]>::from_vec(scatter_off)
-            .to_hbm(&mut device.pdma).await.unwrap(),
-        row_lens: HostTensor::<i32, m![{ Chips }, { Symbol<Groups<C4LocalExperts>> }, E4, F2]>::from_vec(row_lens)
-            .to_hbm(&mut device.pdma).await.unwrap(),
-        group_quarters: HostTensor::<i32, m![{ Chips }, C4LocalExperts]>::from_vec(group_quarters)
-            .to_hbm(&mut device.pdma).await.unwrap(),
-        group_blocks: HostTensor::<i32, m![{ Chips }, C4LocalExperts]>::from_vec(group_blocks)
-            .to_hbm(&mut device.pdma).await.unwrap(),
-        group_q0: HostTensor::<i32, m![{ Chips }, C4LocalExperts]>::from_vec(group_q0)
-            .to_hbm(&mut device.pdma).await.unwrap(),
-        group_u0: HostTensor::<i32, m![{ Chips }, C4LocalExperts]>::from_vec(group_u0)
-            .to_hbm(&mut device.pdma).await.unwrap(),
-        group_q1: HostTensor::<i32, m![{ Chips }, C4LocalExperts]>::from_vec(group_q1)
-            .to_hbm(&mut device.pdma).await.unwrap(),
-        group_u1: HostTensor::<i32, m![{ Chips }, C4LocalExperts]>::from_vec(group_u1)
-            .to_hbm(&mut device.pdma).await.unwrap(),
-    };
+    let moe_plan =
+        StrictDispatchPlan::<4> {
+            active_groups: HostTensor::<
+                i32,
+                m![{ Chips }, { Symbol<FlatLayersE8<StrictLayerAxis<4>>> }],
+            >::from_vec(active_groups)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+            gu_offsets: HostTensor::<
+                i32,
+                m![{ Chips }, { Symbol<StrictLayerAxis<4>> }, C4MaxGroups, E8],
+            >::from_vec(gu_offsets)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+            dn_offsets: HostTensor::<
+                i32,
+                m![{ Chips }, { Symbol<StrictLayerAxis<4>> }, C4MaxGroups, E8],
+            >::from_vec(dn_offsets)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+            gather_offsets: HostTensor::<
+                i32,
+                m![
+                    { Chips },
+                    { Symbol<StrictLayerAxis<4>> },
+                    C4MaxGroups,
+                    E8,
+                    C4MaxRows
+                ],
+            >::from_vec(gather_offsets)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+            scatter_offsets: HostTensor::<
+                i32,
+                m![
+                    { Chips },
+                    { Symbol<StrictLayerAxis<4>> },
+                    C4MaxGroups,
+                    C4MaxRows / 64,
+                    E8,
+                    C4MaxRows % 64
+                ],
+            >::from_vec(scatter_offsets)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+            row_lens: HostTensor::<
+                i32,
+                m![{ Chips }, { Symbol<StrictLayerAxis<4>> }, C4MaxGroups, E8],
+            >::from_vec(row_lens)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+            group_quarters: HostTensor::<
+                i32,
+                m![
+                    { Chips },
+                    { Symbol<FlatGroupE8<StrictLayerAxis<4>, C4MaxGroups>> }
+                ],
+            >::from_vec(group_quarters)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+            group_blocks: HostTensor::<
+                i32,
+                m![
+                    { Chips },
+                    { Symbol<FlatGroupE8<StrictLayerAxis<4>, C4MaxGroups>> }
+                ],
+            >::from_vec(group_blocks)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+        };
     let moe_weights = HostTensor::<f32, m![{ Chips }, C4SlotRows, 16]>::from_vec(local_w)
         .to_hbm(&mut device.pdma)
         .await
@@ -549,19 +706,15 @@ async fn build_skewed_cell(
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
-    let live_global = HostTensor::<i32, m![{ Chips }, 1 # 8]>::from_vec(make_live(global_rows))
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
 
     CellPlan {
         name,
         local_rows,
         global_rows,
+        symmetric_chips,
         moe_plan,
         moe_weights,
         live_local,
-        live_global,
     }
 }
 
@@ -649,21 +802,6 @@ async fn init_state(device: &mut Device, init_streams: &[bf16]) -> StrictC4State
     )
     .to_hbm(&mut device.pdma)
     .output(&mut global_x4)
-    .await
-    .unwrap();
-
-    let mut x_global_fp8: HbmTensor<
-        f8e4m3,
-        Chips,
-        m![{ Symbol<Pieces<C4LocalRows, 4>> }, C4Hidden],
-    > = alloc_shared_zeros(device, 4 * C4LocalRows::SIZE * C4Hidden::SIZE)
-        .try_into()
-        .unwrap();
-    HostTensor::<f8e4m3, m![{ Chips }, { Symbol<Pieces<C4LocalRows, 4>> }, C4Hidden]>::from_vec(
-        vec![f8e4m3::from_f32(0.0); NUM_CHIPS * 4 * C4LocalRows::SIZE * C4Hidden::SIZE],
-    )
-    .to_hbm(&mut device.pdma)
-    .output(&mut x_global_fp8)
     .await
     .unwrap();
 
@@ -773,7 +911,6 @@ async fn init_state(device: &mut Device, init_streams: &[bf16]) -> StrictC4State
         .unwrap(),
         local_x4,
         global_x4,
-        x_global_fp8,
         shared_mid_fp8: HostTensor::<f8e4m3, m![{ Chips }, C4LocalRows, C4Inter]>::from_vec(vec![
             f8e4m3::from_f32(0.0);
             NUM_CHIPS * C4LocalRows::SIZE * C4Inter::SIZE
@@ -788,8 +925,8 @@ async fn init_state(device: &mut Device, init_streams: &[bf16]) -> StrictC4State
         .to_hbm(&mut device.pdma)
         .await
         .unwrap(),
-        slots: HostTensor::<bf16, m![{ Chips }, C4Slots, Own, Out]>::from_vec(vec![
-            bf16::from_f32(
+        slots: HostTensor::<f8e4m3, m![{ Chips }, C4Slots, Own, Out]>::from_vec(vec![
+            f8e4m3::from_f32(
                 0.0
             );
             NUM_CHIPS * C4Slots::SIZE * Own::SIZE
@@ -801,27 +938,20 @@ async fn init_state(device: &mut Device, init_streams: &[bf16]) -> StrictC4State
         local_global_4,
         exchanged_4,
         key4_pages:
-            HostTensor::<i8, m![{ Chips }, C4KeyPairs8k7, Key4PairAxis, C4IndexDim / 2]>::from_vec(
-                vec![0x11i8; NUM_CHIPS * C4KeyPairs8k7::SIZE * 2 * (C4IndexDim::SIZE / 2)],
+            HostTensor::<i8, m![{ Chips }, C4Key4Pairs, Key4PairAxis, C4IndexDim / 2]>::from_vec(
+                vec![0x11i8; NUM_CHIPS * C4Key4Pairs::SIZE * 2 * (C4IndexDim::SIZE / 2)],
             )
             .to_hbm(&mut device.pdma)
             .await
             .unwrap(),
         idx_scores: HostTensor::<
             bf16,
-            m![
-                { Chips },
-                C4LocalRows / 128,
-                C4CandIters8k7,
-                Rw,
-                IdxGrp,
-                Kblk
-            ],
+            m![{ Chips }, C4LocalRows / 128, C4CandIters, Rw, IdxGrp, Kblk],
         >::from_vec(vec![
             bf16::from_f32(0.0);
             NUM_CHIPS
                 * C4LocalRows::SIZE
-                * C4CandIters8k7::SIZE
+                * C4CandIters::SIZE
                 * IdxGrp::SIZE
                 * Kblk::SIZE
         ])
@@ -831,7 +961,7 @@ async fn init_state(device: &mut Device, init_streams: &[bf16]) -> StrictC4State
     }
 }
 
-fn check_streams(label: &str, data: &[bf16], local_rows: usize) {
+fn check_streams(label: &str, data: &[bf16], local_rows: usize, require_chip_eq: bool) {
     let chip_stride = C4LocalRows::SIZE * C4Streams::SIZE * C4Hidden::SIZE;
     let active_elems = local_rows * C4Streams::SIZE * C4Hidden::SIZE;
     let mut nan = 0usize;
@@ -863,7 +993,9 @@ fn check_streams(label: &str, data: &[bf16], local_rows: usize) {
     );
     assert_eq!(nan, 0, "{label}: NaN detected");
     assert_eq!(inf, 0, "{label}: Inf detected");
-    assert_eq!(max_chip_diff, 0.0, "{label}: cross-chip divergence");
+    if require_chip_eq {
+        assert_eq!(max_chip_diff, 0.0, "{label}: cross-chip divergence");
+    }
 }
 
 fn main() {
@@ -903,20 +1035,20 @@ fn main() {
         .unwrap();
     rt.block_on(async {
         let t0 = Instant::now();
-        let (base_gu, base_dn, down_tscale) = build_base_nvfp4_weights();
+        let (base_gu, base_dn) = build_base_e8_weights();
         let mut device =
             Device::new(dsv4_tp4_strict_c4_1n1.topology()).expect("open 4-chip RNGD");
 
         let gu = HostTensor::<
             i8,
-            m![{ Chips }, { Symbol<StrictLayerAxis<4>> }, { Symbol<Groups<C4LocalExperts>> }, E4, F2, Kh, Q73, B1],
+            m![{ Chips }, { Symbol<StrictLayerAxis<4>> }, C4Experts, Kh, Q37, B1],
         >::from_vec(tile_per_chip(&base_gu, 4))
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
         let dn = HostTensor::<
             i8,
-            m![{ Chips }, { Symbol<StrictLayerAxis<4>> }, { Symbol<Groups<C4LocalExperts>> }, E4, F2, Own, Fh / 128, Q36, B1],
+            m![{ Chips }, { Symbol<StrictLayerAxis<4>> }, C4Experts, Own, Fh512 / 64, Q18, B1],
         >::from_vec(tile_per_chip(&base_dn, 4))
         .to_hbm(&mut device.pdma)
         .await
@@ -934,7 +1066,7 @@ fn main() {
             attend: StrictAttendLeaf,
             mla_out: StrictMlaOut {
                 wo_a: upload_wide_fp8::<4, C4OaIn, C4OLora>(&mut device, 4).await,
-                wo_b: upload_layered_fp8::<4, C4OLora, C4Hidden>(&mut device, 5).await,
+                wo_b: upload_low_mc_fp8::<4, C4OLora, C4Hidden>(&mut device, 5).await,
             },
             gr_attn_write: upload_gr_write::<4, true>(&mut device).await,
             gr_moe_read: upload_gr_read::<4, true>(&mut device).await,
@@ -944,14 +1076,13 @@ fn main() {
             },
             moe_routed: StrictRoutedMoe { gu, dn },
             moe_combine_a2a: StrictMoeCombineA2a {
-                shared_down: upload_layered_fp8::<4, C4Inter, C4Hidden>(&mut device, 8).await,
+                shared_down: upload_wide_down_fp8::<4, C4Inter, C4Hidden>(&mut device, 8).await,
             },
             gr_moe_write: upload_gr_write::<4, false>(&mut device).await,
         };
 
-        // Real 8.7K (8,704-page) paged FP8 KV cache + scattered 16-block (TopK=512) offsets + 8.7K Key4 offsets.
-        let kv_cache: PagedLatentFp8<C4Pages8k7, C4HeadDim, Chips> =
-            HostTensor::<f8e4m3, m![{ Chips }, C4Pages8k7, C4HeadDim]>::from_vec(vec![
+        let kv_cache: PagedLatentBlocks<C4Pages8k7, C4HeadDim, Chips> =
+            HostTensor::<f8e4m3, m![{ Chips }, C4Pages8k7 / 32, KvPage32, C4HeadDim]>::from_vec(vec![
                 f8e4m3::from_f32(0.125);
                 NUM_CHIPS * C4Pages8k7::SIZE * C4HeadDim::SIZE
             ])
@@ -960,28 +1091,27 @@ fn main() {
             .unwrap();
 
         let waves = C4LocalRows::SIZE / Rw::SIZE;
-        let mut blk_off = vec![0i32; NUM_CHIPS * waves * C4TopKBlocks::SIZE * Rw::SIZE * Kblk::SIZE];
+        let kv_pages32 = C4Pages8k7::SIZE / 32;
+        let mut blk_off =
+            vec![0i32; NUM_CHIPS * waves * C4TopKBlocks::SIZE * Rw::SIZE * (Kblk::SIZE / 32)];
         for c in 0..NUM_CHIPS {
             for w in 0..waves {
                 for b4 in 0..C4TopKBlocks::SIZE {
                     for r in 0..Rw::SIZE {
-                        for k in 0..Kblk::SIZE {
-                            // 16 distinct 32-token blocks scattered across the full 8,704-page KV pool!
-                            let blk16 = b4 * 4 + (k / 32);
-                            let in_blk32 = k % 32;
-                            let base_page = ((w * 128 + r) * 19 + blk16 * 541) % (C4Pages8k7::SIZE - 32);
-                            let page = base_page + in_blk32;
+                        for p4 in 0..(Kblk::SIZE / 32) {
+                            let blk16 = b4 * 4 + p4;
+                            let pg32 = ((w * 128 + r) * 19 + blk16 * 17) % kv_pages32;
                             let idx = ((((c * waves + w) * C4TopKBlocks::SIZE + b4) * Rw::SIZE + r)
-                                * Kblk::SIZE)
-                                + k;
-                            blk_off[idx] = (page * C4HeadDim::SIZE) as i32;
+                                * (Kblk::SIZE / 32))
+                                + p4;
+                            blk_off[idx] = (pg32 * 32 * C4HeadDim::SIZE) as i32;
                         }
                     }
                 }
             }
         }
-        let block_offsets: BlockOffsets<C4LocalRows, C4TopKBlocks, Chips> =
-            HostTensor::<i32, m![{ Chips }, C4LocalRows / 128, C4TopKBlocks, Rw, Kblk]>::from_vec(
+        let block_offsets: PageBlockOffsets<C4LocalRows, C4TopKBlocks, Chips> =
+            HostTensor::<i32, m![{ Chips }, C4LocalRows / 128, C4TopKBlocks, Rw, Kblk / 32]>::from_vec(
                 blk_off,
             )
             .to_hbm(&mut device.pdma)
@@ -1009,7 +1139,7 @@ fn main() {
         let mut pair_off = vec![0i32; NUM_CHIPS * (C4LocalRows::SIZE / 2)];
         for c in 0..NUM_CHIPS {
             for p in 0..(C4LocalRows::SIZE / 2) {
-                pair_off[c * (C4LocalRows::SIZE / 2) + p] = ((p % C4KeyPairs8k7::SIZE) * 128) as i32;
+                pair_off[c * (C4LocalRows::SIZE / 2) + p] = ((p % C4Key4Pairs::SIZE) * 128) as i32;
             }
         }
         let key4_pair_offsets =
@@ -1018,35 +1148,34 @@ fn main() {
                 .await
                 .unwrap();
 
-        // Real 8.7K (17 iters x 512 keys = 8,704 keys) scattered 256-B Key4 block byte offsets!
         let mut cand_off = vec![
             0i32;
-            NUM_CHIPS * waves * C4CandIters8k7::SIZE * Rw::SIZE * IdxGrp::SIZE * (Kblk::SIZE / 4)
+            NUM_CHIPS * waves * C4CandIters::SIZE * Rw::SIZE * IdxGrp::SIZE * (Kblk::SIZE / 32)
         ];
-        let k4_blocks = C4Pages8k7::SIZE / 4; // 2,176 256-B 4-key blocks = 8,704 keys
+        let k4_pages32 = C4Key4Pages::SIZE / 32;
         for c in 0..NUM_CHIPS {
             for w in 0..waves {
-                for it in 0..C4CandIters8k7::SIZE {
+                for it in 0..C4CandIters::SIZE {
                     for r in 0..Rw::SIZE {
                         for g in 0..IdxGrp::SIZE {
-                            for k4 in 0..(Kblk::SIZE / 4) {
-                                let blk = (it * 128 + g * 32 + k4) % k4_blocks;
-                                let idx = (((((c * waves + w) * C4CandIters8k7::SIZE + it)
+                            for p32 in 0..(Kblk::SIZE / 32) {
+                                let pg = (it * 16 + g * 4 + p32) % k4_pages32;
+                                let idx = (((((c * waves + w) * C4CandIters::SIZE + it)
                                     * Rw::SIZE
                                     + r)
                                     * IdxGrp::SIZE
                                     + g)
-                                    * (Kblk::SIZE / 4))
-                                    + k4;
-                                cand_off[idx] = (blk * 256) as i32;
+                                    * (Kblk::SIZE / 32))
+                                    + p32;
+                                cand_off[idx] = (pg * 2048) as i32;
                             }
                         }
                     }
                 }
             }
         }
-        let idx_cand_offsets: IndexCandOffsets<C4LocalRows, C4CandIters8k7, Chips> =
-            HostTensor::<i32, m![{ Chips }, C4LocalRows / 128, C4CandIters8k7, Rw, IdxGrp, Kblk / 4]>::from_vec(
+        let idx_cand_offsets: IndexPageOffsets<C4LocalRows, C4CandIters, Chips> =
+            HostTensor::<i32, m![{ Chips }, C4LocalRows / 128, C4CandIters, Rw, IdxGrp, Kblk / 32]>::from_vec(
                 cand_off,
             )
             .to_hbm(&mut device.pdma)
@@ -1056,16 +1185,45 @@ fn main() {
         let init_streams =
             vec![bf16::from_f32(0.25); NUM_CHIPS * C4LocalRows::SIZE * C4Streams::SIZE * C4Hidden::SIZE];
         let mut state = init_state(&mut device, &init_streams).await;
-        println!("SETUP uploaded 4L C4 (8.7K KV + 8.7K Key4 + REAP64) in {:.2}s", t0.elapsed().as_secs_f64());
+        println!(
+            "SETUP uploaded 4L C4 (8.7K KV + 2,176 C4 Key4 2048-B pages + TP4 E8 REAP64) in {:.2}s",
+            t0.elapsed().as_secs_f64()
+        );
 
-        // ONLY 2 cells: 4D D1792 (448/c) and 4P (1024/c)!
+        let uniform_cell = build_e8_cell(&mut device, "4d_d1792_uniform", 448, &real40l[0], true).await;
+        launch(
+            dsv4_tp4_strict_c4_1n1,
+            (
+                &mut device,
+                &model,
+                &mut state,
+                &kv_cache,
+                &block_offsets,
+                &idx_queries,
+                &key4_in_bf16,
+                &key4_pair_offsets,
+                &idx_cand_offsets,
+                &uniform_cell.moe_plan,
+                &uniform_cell.moe_weights,
+                &uniform_cell.live_local,
+            ),
+        )
+        .await
+        .expect("launch uniform parity");
+        let out_u = state
+            .streams
+            .to_host::<m![{ Chips }, C4LocalRows, C4Streams, C4Hidden]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        check_streams("1+2+1_4d_uniform_parity", &out_u, uniform_cell.local_rows, true);
+
         let cells = [
-            build_skewed_cell(&mut device, "4d_d1792_448c", 448, &real40l[0], &down_tscale).await,
-            build_skewed_cell(&mut device, "4p_1024c", 1024, &real40l[0], &down_tscale).await,
+            build_e8_cell(&mut device, "4d_d1792_448c", 448, &real40l[0], false).await,
+            build_e8_cell(&mut device, "4p_1024c", 1024, &real40l[0], false).await,
         ];
 
         for cell in &cells {
-            // Measure 1 + 2 + 1 (4L)
             let mut task_4l = Vec::new();
             let mut host_4l = Vec::new();
             for step in 0..(warmup + iters) {
@@ -1094,7 +1252,6 @@ fn main() {
                         &cell.moe_plan,
                         &cell.moe_weights,
                         &cell.live_local,
-                        &cell.live_global,
                     ),
                 )
                 .await
@@ -1119,9 +1276,13 @@ fn main() {
                 .await
                 .unwrap()
                 .into_vec();
-            check_streams(&format!("1+2+1_{}", cell.name), &out_4l, cell.local_rows);
+            check_streams(
+                &format!("1+2+1_{}", cell.name),
+                &out_4l,
+                cell.local_rows,
+                cell.symmetric_chips,
+            );
 
-            // Measure 1 + 1 + 1 (3L) for exact steady-state middle-layer slope = T(4L) - T(3L)!
             let mut task_3l = Vec::new();
             let mut host_3l = Vec::new();
             for step in 0..(warmup + iters) {
@@ -1150,7 +1311,6 @@ fn main() {
                         &cell.moe_plan,
                         &cell.moe_weights,
                         &cell.live_local,
-                        &cell.live_global,
                     ),
                 )
                 .await
@@ -1175,7 +1335,12 @@ fn main() {
                 .await
                 .unwrap()
                 .into_vec();
-            check_streams(&format!("1+1+1_{}", cell.name), &out_3l, cell.local_rows);
+            check_streams(
+                &format!("1+1+1_{}", cell.name),
+                &out_3l,
+                cell.local_rows,
+                cell.symmetric_chips,
+            );
 
             let med_4l_ms = median(&task_4l) / 1e3;
             let med_3l_ms = median(&task_3l) / 1e3;
