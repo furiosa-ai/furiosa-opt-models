@@ -769,15 +769,13 @@ where
     }
 }
 
-axes![SmallPadFp8Rows = 256];
-
-impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M, W, S, Tile: AxisName>
+impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M, W, S, Format>
     Op<(
         &'x Small<HbmTensor<bf16, Chips, m![P, In]>>,
         core::marker::PhantomData<Small<()>>,
-    )> for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+    )> for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, Format>>
 where
-    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out>>>,
     S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
 {
     type Output = HbmTensor<bf16, Chips, m![P, Out]>;
@@ -790,24 +788,7 @@ where
             core::marker::PhantomData<Small<()>>,
         ),
     ) -> HbmTensor<bf16, Chips, m![P, Out]> {
-        const {
-            assert!(P::SIZE <= SmallPadFp8Rows::SIZE);
-        }
-        let pad_in: HbmTensor<bf16, Chips, m![SmallPadFp8Rows, In]> = HbmTensor::new();
-        let mut dst: HbmTensor<bf16, Chips, m![P # SmallPadFp8Rows, In]> =
-            unsafe { pad_in.reshape() };
-        input.0.view().to_hbm_view(&mut device.tdma, dst.view_mut());
-        let padded: HbmTensor<bf16, Chips, m![SmallPadFp8Rows, In]> = unsafe { dst.reshape() };
-        let full = self.forward(device, &padded);
-        let out_view: HbmTensor<bf16, Chips, m![P, Out]> = unsafe {
-            let pad: HbmTensor<bf16, Chips, m![P # SmallPadFp8Rows, Out]> = full.view().alias();
-            pad.view().alias()
-        };
-        let mut owned: HbmTensor<bf16, Chips, m![P, Out]> = HbmTensor::new();
-        out_view
-            .view()
-            .to_hbm_view(&mut device.tdma, owned.view_mut());
-        owned
+        self.forward_c0_single(device, &input.0)
     }
 }
 
@@ -886,6 +867,20 @@ where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out>>>,
     S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
 {
+    pub(crate) fn forward_c0_single<P: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![P, In]>,
+    ) -> HbmTensor<bf16, Chips, m![P, Out]> {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        let mut output = HbmTensor::new();
+        weight.forward_c0_single(device, input, &mut output);
+        output
+    }
+
     pub(crate) fn forward_bf16_halves<R: AxisName>(
         &self,
         device: &mut Device,

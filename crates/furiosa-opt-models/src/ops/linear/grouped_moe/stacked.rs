@@ -738,8 +738,8 @@ where
                 "StackedSwiGlu requires Transfer::Noop or Transfer::Tdma"
             );
             assert!(
-                matches!(QUANT, Quant::Fp8 | Quant::Inherit),
-                "StackedSwiGlu requires Quant::Fp8 or Quant::Inherit"
+                matches!(QUANT, Quant::Fp8 | Quant::Bf16 | Quant::Inherit),
+                "StackedSwiGlu requires Quant::Fp8, Quant::Bf16, or Quant::Inherit"
             );
         }
         self.run(device, x, routes, None, None)
@@ -2520,6 +2520,35 @@ fn run_slot_out_with<
             let mut out: MidGrpDm<Experts, Hidden, Intermediate, Wave, Chips, ExpCluster<Experts>> =
                 DmTensor::new();
             if const { SuperGroup::SIZE * Wave::SIZE * 16 * 4 <= 4096 } {
+                #[derive(Clone, Debug)]
+                struct SwiGluVrfWave<W>(PhantomData<W>);
+                impl<W: AxisName> AxisName for SwiGluVrfWave<W> {
+                    const NAME: Ident = Ident::new("SwiGluVrfWave");
+                    const SIZE: usize = if W::SIZE <= 8 { W::SIZE } else { 8 };
+                }
+                type Vw<W> = Symbol<SwiGluVrfWave<W>>;
+                let scaled_vw = unsafe {
+                    scaled
+                        .view()
+                        .reshape::<Chips, ExpCluster<Experts>, GuKept<Hidden, Intermediate>, m![
+                            Experts % SuperGroup,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Wave / ({ Vw<Wave> }),
+                            { Vw<Wave> } / 8,
+                            Intermediate % 8,
+                            { Vw<Wave> } % 8
+                        ]>()
+                }
+                .tile::<m![Wave / ({ Vw<Wave> })], 1, m![
+                    Experts % SuperGroup,
+                    Term,
+                    Intermediate % 16 / 8,
+                    Wave / ({ Vw<Wave> }) = 1 # (Wave / ({ Vw<Wave> })),
+                    { Vw<Wave> } / 8,
+                    Intermediate % 8,
+                    { Vw<Wave> } % 8
+                ]>(0);
                 let up_vrf: VrfTensor<
                     f32,
                     Chips,
@@ -2528,90 +2557,107 @@ fn run_slot_out_with<
                     m![
                         Experts % SuperGroup,
                         Intermediate % 16 / 8,
-                        Wave / 8,
+                        { Vw<Wave> } / 8,
                         Intermediate % 8,
-                        Wave % 8
+                        { Vw<Wave> } % 8
                     ],
                 > = device
                     .sub
-                    .begin(scaled.view().tile::<m![Term], 1, m![
+                    .begin(scaled_vw.clone().tile::<m![Term], 1, m![
                         Experts % SuperGroup,
                         Term = 1 # 2,
                         Intermediate % 16 / 8,
-                        Wave / 8,
+                        Wave / ({ Vw<Wave> }) = 1 # (Wave / ({ Vw<Wave> })),
+                        { Vw<Wave> } / 8,
                         Intermediate % 8,
-                        Wave % 8
+                        { Vw<Wave> } % 8
                     ]>(1))
                     .fetch::<m![
                         Experts % SuperGroup,
                         Intermediate % 16 / 8,
-                        Wave / 8,
+                        { Vw<Wave> } / 8,
                         Intermediate % 8
-                    ], m![Wave % 8]>()
+                    ], m![{ Vw<Wave> } % 8]>()
                     .collect::<m![
                         Experts % SuperGroup,
                         Intermediate % 16 / 8,
-                        Wave / 8,
+                        { Vw<Wave> } / 8,
                         Intermediate % 8
-                    ], m![Wave % 8]>()
+                    ], m![{ Vw<Wave> } % 8]>()
                     .to_vrf();
                 let mid_sums = device
                     .main
-                    .begin(scaled.view().tile::<m![Term], 1, m![
+                    .begin(scaled_vw.tile::<m![Term], 1, m![
                         Experts % SuperGroup,
                         Term = 1 # 2,
                         Intermediate % 16 / 8,
-                        Wave / 8,
+                        Wave / ({ Vw<Wave> }) = 1 # (Wave / ({ Vw<Wave> })),
+                        { Vw<Wave> } / 8,
                         Intermediate % 8,
-                        Wave % 8
+                        { Vw<Wave> } % 8
                     ]>(0))
                     .fetch::<m![
                         Experts % SuperGroup,
                         Intermediate % 16 / 8,
-                        Wave / 8,
+                        { Vw<Wave> } / 8,
                         Intermediate % 8
-                    ], m![Wave % 8]>()
+                    ], m![{ Vw<Wave> } % 8]>()
                     .collect::<m![
                         Experts % SuperGroup,
                         Intermediate % 16 / 8,
-                        Wave / 8,
+                        { Vw<Wave> } / 8,
                         Intermediate % 8
-                    ], m![Wave % 8]>()
+                    ], m![{ Vw<Wave> } % 8]>()
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
                     .vector_narrow_split::<m![
                         Experts % SuperGroup,
                         Intermediate % 16 / 8,
-                        Wave / 8,
+                        { Vw<Wave> } / 8,
                         Intermediate % 8,
-                        Wave % 8 / 4
-                    ], m![Wave % 4]>()
+                        { Vw<Wave> } % 8 / 4
+                    ], m![{ Vw<Wave> } % 4]>()
                     .vector_silu()
                     .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
                     .vector_widen_concat::<m![
                         Experts % SuperGroup,
                         Intermediate % 16 / 8,
-                        Wave / 8,
+                        { Vw<Wave> } / 8,
                         Intermediate % 8
-                    ], m![Wave % 8]>()
+                    ], m![{ Vw<Wave> } % 8]>()
                     .vector_final();
+                let out_vw = unsafe {
+                    out.view_mut()
+                        .reshape::<Chips, ExpCluster<Experts>, GuKept<Hidden, Intermediate>, m![
+                            Experts % SuperGroup,
+                            Wave / ({ Vw<Wave> }),
+                            { Vw<Wave> },
+                            Intermediate % 16
+                        ]>()
+                }
+                .tile::<m![Wave / ({ Vw<Wave> })], 1, m![
+                    Experts % SuperGroup,
+                    Wave / ({ Vw<Wave> }) = 1 #{!} (Wave / ({ Vw<Wave> })),
+                    { Vw<Wave> },
+                    Intermediate % 16
+                ]>(0);
                 Rounded::tail::<
                     _,
                     _,
                     _,
                     _,
-                    m![Wave % 8],
+                    m![{ Vw<Wave> } % 8],
                     m![
                         Experts % SuperGroup,
                         Intermediate % 16 / 8,
-                        Wave / 8,
+                        { Vw<Wave> } / 8,
                         Intermediate % 8 / 4,
-                        Wave % 8
+                        { Vw<Wave> } % 8
                     ],
                     m![Intermediate % 4],
                     _,
                     _,
-                >(mid_sums, out.view_mut());
+                >(mid_sums, out_vw);
             } else {
                 for hg in 0..(SuperGroup::SIZE / 4) {
                     let up_vrf: VrfTensor<
@@ -2935,41 +2981,269 @@ fn run_slot_out_with<
             let dm_0 = run_down_grp(device, &down_a, &mid_r_0, 0);
             scatter_grp(device, &mut slot_out, &s_a, dm_0);
         } else if min_waves_val == 0 {
-            let grp_active = pair_group_activity::<Experts, Chips>(device, &waves_pair);
-            for grp in 0..(Experts::SIZE / PairGroup::SIZE) {
-                let has_work = grp_active
+            let (active_grps, n_active) =
+                compact_active_pair_groups::<Experts, Chips>(device, &waves_pair, local_ids);
+            let read_grp = |device: &mut Device, idx: usize| -> usize {
+                active_grps
                     .view()
-                    .tile::<m![Experts / PairGroup], 1, m![
-                        Experts / PairGroup = 1 # (Experts / PairGroup),
+                    .tile::<m![{ Symbol<GroupCount<Experts>> }], 1, m![
+                        { Symbol<GroupCount<Experts>> } = 1 # ({ Symbol<GroupCount<Experts>> }),
                         1 # 2
-                    ]>(grp)
-                    .to_spm(&mut device.tdma);
-                if has_work > 0 {
-                    load_gu_grp(device, grp, &mut gu_a);
-                    stage_g_grp(device, grp, &mut g_a);
+                    ]>(idx)
+                    .to_spm(&mut device.tdma) as usize
+            };
+            if n_active == 1 {
+                let g0 = read_grp(device, 0);
+                load_gu_grp(device, g0, &mut gu_a);
+                stage_g_grp(device, g0, &mut g_a);
+                gather_grp(device, &g_a, &mut x_a);
+                load_down_grp(device, g0, &mut down_a);
+                stage_s_grp(device, g0, &mut s_a);
+                quantize_x_grp_into::<
+                    Experts,
+                    Hidden,
+                    Intermediate,
+                    Wave,
+                    Chips,
+                    ExpCluster<Experts>,
+                >(device, &x_a, &mut xf8_a, &mut xs_a);
+                let gu_out = run_gu_grp(device, &gu_a, &xf8_a);
+                let mid = run_swiglu_scaled_grp(device, &gu_out, xs_a.view(), g0);
+                let mid_r = spread_mid_grp_cl::<
+                    Experts,
+                    Hidden,
+                    Intermediate,
+                    Wave,
+                    Chips,
+                    ExpCluster<Experts>,
+                >(device, &mid);
+                let dm = run_down_grp(device, &down_a, &mid_r, g0);
+                scatter_grp(device, &mut slot_out, &s_a, dm);
+            } else if n_active >= 2 {
+                let mut gu_b: GuCodesGrpDm<
+                    Experts,
+                    Hidden,
+                    Intermediate,
+                    Chips,
+                    ExpCluster<Experts>,
+                > = DmTensor::new();
+                let mut x_b: GatherXGrpDm<Experts, Hidden, Wave, Chips, ExpCluster<Experts>> =
+                    DmTensor::new();
+                let mut down_b: DownCodesGrpDm<
+                    Experts,
+                    Hidden,
+                    Intermediate,
+                    Chips,
+                    ExpCluster<Experts>,
+                > = DmTensor::new();
+                let mut g_b = HbmTensor::<
+                    i32,
+                    Chips,
+                    m![Experts % PairGroup / SuperGroup, Experts % SuperGroup, Wave],
+                >::new();
+                let mut s_b = HbmTensor::<
+                    i32,
+                    Chips,
+                    m![Experts % PairGroup / SuperGroup, Experts % SuperGroup, Wave],
+                >::new();
+                let mut xf8_b: BatchXF8GrpDm<
+                    Experts,
+                    Hidden,
+                    Intermediate,
+                    Wave,
+                    Chips,
+                    ExpCluster<Experts>,
+                > = DmTensor::new();
+                let mut xs_b: XScaleKeptGrpDm<
+                    Experts,
+                    Hidden,
+                    Intermediate,
+                    Wave,
+                    Chips,
+                    ExpCluster<Experts>,
+                > = DmTensor::new();
+
+                let g0 = read_grp(device, 0);
+                let g1 = read_grp(device, 1);
+                load_gu_grp(device, g0, &mut gu_a);
+                stage_g_grp(device, g0, &mut g_a);
+                gather_grp(device, &g_a, &mut x_a);
+                load_down_grp(device, g0, &mut down_a);
+                stage_s_grp(device, g0, &mut s_a);
+                stage_g_grp(device, g1, &mut g_b);
+
+                quantize_x_grp_into::<
+                    Experts,
+                    Hidden,
+                    Intermediate,
+                    Wave,
+                    Chips,
+                    ExpCluster<Experts>,
+                >(device, &x_a, &mut xf8_a, &mut xs_a);
+                gather_grp(device, &g_b, &mut x_b);
+                let gu_out_0 = run_gu_grp(device, &gu_a, &xf8_a);
+                let mid_0 = run_swiglu_scaled_grp(device, &gu_out_0, xs_a.view(), g0);
+                let mid_r_0 = spread_mid_grp_cl::<
+                    Experts,
+                    Hidden,
+                    Intermediate,
+                    Wave,
+                    Chips,
+                    ExpCluster<Experts>,
+                >(device, &mid_0);
+                load_gu_grp(device, g1, &mut gu_b);
+                quantize_x_grp_into::<
+                    Experts,
+                    Hidden,
+                    Intermediate,
+                    Wave,
+                    Chips,
+                    ExpCluster<Experts>,
+                >(device, &x_b, &mut xf8_b, &mut xs_b);
+                let dm_0 = run_down_grp(device, &down_a, &mid_r_0, g0);
+                scatter_grp(device, &mut slot_out, &s_a, dm_0);
+
+                let pairs = ((n_active - 2) / 2).min(GroupCount::<Experts>::SIZE / 2);
+                for half in 0..pairs {
+                    let grp_b = read_grp(device, 2 * half + 1);
+                    let grp_a_next = read_grp(device, 2 * half + 2);
+                    let grp_b_next = read_grp(device, 2 * half + 3);
+
+                    stage_g_grp(device, grp_a_next, &mut g_a);
                     gather_grp(device, &g_a, &mut x_a);
-                    load_down_grp(device, grp, &mut down_a);
-                    stage_s_grp(device, grp, &mut s_a);
-                    quantize_x_grp_into::<
+                    load_down_grp(device, grp_b, &mut down_b);
+                    stage_s_grp(device, grp_b, &mut s_b);
+                    let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
+                    let mid_b = run_swiglu_scaled_grp(device, &gu_out_b, xs_b.view(), grp_b);
+                    let mid_r_b = spread_mid_grp_cl::<
                         Experts,
                         Hidden,
                         Intermediate,
                         Wave,
                         Chips,
                         ExpCluster<Experts>,
-                    >(device, &x_a, &mut xf8_a, &mut xs_a);
-                    let gu_out = run_gu_grp(device, &gu_a, &xf8_a);
-                    let mid = run_swiglu_scaled_grp(device, &gu_out, xs_a.view(), grp);
-                    let mid_r = spread_mid_grp_cl::<
+                    >(device, &mid_b);
+                    load_gu_grp(device, grp_a_next, &mut gu_a);
+                    let u_a = unpack_x_grp::<
                         Experts,
                         Hidden,
                         Intermediate,
                         Wave,
                         Chips,
                         ExpCluster<Experts>,
-                    >(device, &mid);
-                    let dm = run_down_grp(device, &down_a, &mid_r, grp);
-                    scatter_grp(device, &mut slot_out, &s_a, dm);
+                    >(device, &x_a);
+                    quantize_unpacked_into::<
+                        Experts,
+                        Hidden,
+                        Intermediate,
+                        Wave,
+                        Chips,
+                        ExpCluster<Experts>,
+                    >(device, &u_a, &mut xf8_a, &mut xs_a);
+                    let dm_b = run_down_grp(device, &down_b, &mid_r_b, grp_b);
+                    scatter_grp(device, &mut slot_out, &s_b, dm_b);
+
+                    stage_g_grp(device, grp_b_next, &mut g_b);
+                    gather_grp(device, &g_b, &mut x_b);
+                    load_down_grp(device, grp_a_next, &mut down_a);
+                    stage_s_grp(device, grp_a_next, &mut s_a);
+                    let gu_out_a = run_gu_grp(device, &gu_a, &xf8_a);
+                    let mid_a = run_swiglu_scaled_grp(device, &gu_out_a, xs_a.view(), grp_a_next);
+                    let mid_r_a = spread_mid_grp_cl::<
+                        Experts,
+                        Hidden,
+                        Intermediate,
+                        Wave,
+                        Chips,
+                        ExpCluster<Experts>,
+                    >(device, &mid_a);
+                    load_gu_grp(device, grp_b_next, &mut gu_b);
+                    let u_b = unpack_x_grp::<
+                        Experts,
+                        Hidden,
+                        Intermediate,
+                        Wave,
+                        Chips,
+                        ExpCluster<Experts>,
+                    >(device, &x_b);
+                    quantize_unpacked_into::<
+                        Experts,
+                        Hidden,
+                        Intermediate,
+                        Wave,
+                        Chips,
+                        ExpCluster<Experts>,
+                    >(device, &u_b, &mut xf8_b, &mut xs_b);
+                    let dm_a = run_down_grp(device, &down_a, &mid_r_a, grp_a_next);
+                    scatter_grp(device, &mut slot_out, &s_a, dm_a);
+                }
+
+                let cur_b = read_grp(device, 2 * pairs + 1);
+                if n_active % 2 == 0 {
+                    load_down_grp(device, cur_b, &mut down_b);
+                    stage_s_grp(device, cur_b, &mut s_b);
+                    let gu_out_l = run_gu_grp(device, &gu_b, &xf8_b);
+                    let mid_l = run_swiglu_scaled_grp(device, &gu_out_l, xs_b.view(), cur_b);
+                    let mid_r_l = spread_mid_grp_cl::<
+                        Experts,
+                        Hidden,
+                        Intermediate,
+                        Wave,
+                        Chips,
+                        ExpCluster<Experts>,
+                    >(device, &mid_l);
+                    let dm_l = run_down_grp(device, &down_b, &mid_r_l, cur_b);
+                    scatter_grp(device, &mut slot_out, &s_b, dm_l);
+                } else {
+                    let g_last = read_grp(device, n_active - 1);
+                    stage_g_grp(device, g_last, &mut g_a);
+                    gather_grp(device, &g_a, &mut x_a);
+                    load_down_grp(device, cur_b, &mut down_b);
+                    stage_s_grp(device, cur_b, &mut s_b);
+                    let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
+                    let mid_b = run_swiglu_scaled_grp(device, &gu_out_b, xs_b.view(), cur_b);
+                    let mid_r_b = spread_mid_grp_cl::<
+                        Experts,
+                        Hidden,
+                        Intermediate,
+                        Wave,
+                        Chips,
+                        ExpCluster<Experts>,
+                    >(device, &mid_b);
+                    load_gu_grp(device, g_last, &mut gu_a);
+                    let u_a = unpack_x_grp::<
+                        Experts,
+                        Hidden,
+                        Intermediate,
+                        Wave,
+                        Chips,
+                        ExpCluster<Experts>,
+                    >(device, &x_a);
+                    quantize_unpacked_into::<
+                        Experts,
+                        Hidden,
+                        Intermediate,
+                        Wave,
+                        Chips,
+                        ExpCluster<Experts>,
+                    >(device, &u_a, &mut xf8_a, &mut xs_a);
+                    let dm_b = run_down_grp(device, &down_b, &mid_r_b, cur_b);
+                    scatter_grp(device, &mut slot_out, &s_b, dm_b);
+
+                    load_down_grp(device, g_last, &mut down_a);
+                    stage_s_grp(device, g_last, &mut s_a);
+                    let gu_out_l = run_gu_grp(device, &gu_a, &xf8_a);
+                    let mid_l = run_swiglu_scaled_grp(device, &gu_out_l, xs_a.view(), g_last);
+                    let mid_r_l = spread_mid_grp_cl::<
+                        Experts,
+                        Hidden,
+                        Intermediate,
+                        Wave,
+                        Chips,
+                        ExpCluster<Experts>,
+                    >(device, &mid_l);
+                    let dm_l = run_down_grp(device, &down_a, &mid_r_l, g_last);
+                    scatter_grp(device, &mut slot_out, &s_a, dm_l);
                 }
             }
         } else {
@@ -5485,38 +5759,217 @@ fn wave_stats<Experts: AxisName, Chips: M>(
     (max_hbm, min_hbm, active_hbm)
 }
 
-fn pair_group_activity<Experts: AxisName, Chips: M>(
+#[derive(Clone, Debug)]
+struct GroupCount<E>(PhantomData<E>);
+
+impl<E: AxisName> AxisName for GroupCount<E> {
+    const NAME: Ident = Ident::new("MoePairGroupCount");
+    const SIZE: usize = E::SIZE / PairGroup::SIZE;
+}
+
+fn compact_active_pair_groups<Experts: AxisName, Chips: M>(
     device: &mut Device,
     waves_pair: &ExpertPair<i32, Experts, Chips>,
-) -> HbmTensor<i32, Chips, m![Experts / PairGroup, 1 # 2]> {
+    local_ids: &HbmTensor<i32, Chips, m![Experts, 1 # 2]>,
+) -> (
+    HbmTensor<i32, Chips, m![{ Symbol<GroupCount<Experts>> }, 1 # 2]>,
+    usize,
+) {
+    type Gc<E> = Symbol<GroupCount<E>>;
+    const {
+        assert!(PairGroup::SIZE == 16);
+    }
     let mut all: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> = DmTensor::new();
     waves_pair
         .view()
         .to_dm_view(&mut device.tdma, all.view_mut());
-    // SAFETY: `Experts` is a positive multiple of `PairGroup` in contiguous expert order.
+    // SAFETY: `Experts == GroupCount * PairGroup` in contiguous expert order.
     let grouped = unsafe {
         all.view()
-            .reshape::<Chips, Cluster, m![1 # 256], m![Experts / PairGroup, PairGroup, 1 # 2]>()
+            .reshape::<Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, PairGroup, 1 # 2]>()
     };
-    let reduced: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts / PairGroup, 1 # 2]> =
+    let reduced: DmTensor<i32, Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, 1 # 2]> = device
+        .main
+        .begin(grouped)
+        .fetch::<m![{ Gc<Experts> }, PairGroup], m![1 # 2]>()
+        .collect::<m![{ Gc<Experts> }, PairGroup], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_intra_slice_reduce::<PairGroup, m![{ Gc<Experts> }], m![1 # 4]>(
+            IntraSliceReduceOpI32::Max,
+        )
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 2]>()
+        .commit();
+
+    let count_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 8]> = device
+        .main
+        .begin(reduced.view())
+        .fetch::<m![{ Gc<Experts> }], m![1 # 2]>()
+        .collect::<m![{ Gc<Experts> }], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Greater(0),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(MATCHED, 1))
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_intra_slice_reduce::<GroupCount<Experts>, m![1], m![1 # 4]>(
+            IntraSliceReduceOpI32::AddSat,
+        )
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let mut count_hbm: Value<Chips> = HbmTensor::new();
+    count_dm
+        .view()
+        .to_hbm_view(&mut device.tdma, count_hbm.view_mut());
+    let n_active = count_hbm.extent::<m![{ Gc<Experts> }]>();
+
+    let ids_all: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> =
+        local_ids.to_dm(&mut device.tdma);
+    // SAFETY: `Experts == GroupCount * PairGroup`; min of each 16-expert block >> 4 is `0..GroupCount`.
+    let ids_grouped = unsafe {
+        ids_all
+            .view()
+            .reshape::<Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, PairGroup, 1 # 2]>()
+    };
+    let grp_ids_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, 1 # 2]> = device
+        .main
+        .begin(ids_grouped)
+        .fetch::<m![{ Gc<Experts> }, PairGroup], m![1 # 2]>()
+        .collect::<m![{ Gc<Experts> }, PairGroup], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::LogicRightShift, 4)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_intra_slice_reduce::<PairGroup, m![{ Gc<Experts> }], m![1 # 4]>(
+            IntraSliceReduceOpI32::Min,
+        )
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 2]>()
+        .commit();
+    let grp_ids_vrf: VrfTensor<i32, Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, 1 # 8]> =
+        device
+            .sub
+            .begin(grp_ids_dm.view())
+            .fetch::<m![{ Gc<Experts> }], m![1 # 2]>()
+            .collect::<m![{ Gc<Experts> }], m![1 # 8]>()
+            .to_vrf();
+    let sentinel = GroupCount::<Experts>::SIZE as i32;
+    let mut eligible: DmTensor<i32, Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, 1 # 2]> =
         device
             .main
-            .begin(grouped)
-            .fetch::<m![Experts / PairGroup, PairGroup], m![1 # 2]>()
-            .collect::<m![Experts / PairGroup, PairGroup], m![1 # 8]>()
+            .begin(reduced.view())
+            .fetch::<m![{ Gc<Experts> }], m![1 # 2]>()
+            .collect::<m![{ Gc<Experts> }], m![1 # 8]>()
             .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_intra_slice_reduce::<PairGroup, m![Experts / PairGroup], m![1 # 4]>(
-                IntraSliceReduceOpI32::Max,
+            .vector_intra_slice_tag(TagMode::Comparison([
+                Cmp::Greater(0),
+                Cmp::False,
+                Cmp::False,
+                Cmp::False,
+            ]))
+            .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+            .vector_logic(
+                LogicBinaryOpI32::BitOr,
+                Branched::imm(NOT_MATCHED, sentinel),
             )
-            .vector_widen_pad::<m![1 # 8]>()
+            .vector_fxp(FxpBinaryOp::AddFxp, &grp_ids_vrf)
             .vector_final()
             .commit_trim::<m![1 # 2]>()
             .commit();
-    let mut out = HbmTensor::<i32, Chips, m![Experts / PairGroup, 1 # 2]>::new();
-    reduced.view().to_hbm_view(&mut device.tdma, out.view_mut());
-    out
+
+    let mut active_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, 1 # 2]> =
+        DmTensor::new();
+    for slot in 0..n_active {
+        let best: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 8]> = device
+            .main
+            .begin(eligible.view())
+            .fetch::<m![{ Gc<Experts> }], m![1 # 2]>()
+            .collect::<m![{ Gc<Experts> }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_intra_slice_reduce::<GroupCount<Experts>, m![1], m![1 # 4]>(
+                IntraSliceReduceOpI32::Min,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        device
+            .main
+            .begin(best.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_final()
+            .commit_trim::<m![1 # 2]>()
+            .commit_view(active_dm.view_mut().tile::<m![{ Gc<Experts> }], 1, m![
+                { Gc<Experts> } = 1 #{!} ({ Gc<Experts> }),
+                1 # 2
+            ]>(slot));
+        let best_vrf: VrfTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 8]> = device
+            .sub
+            .begin(best.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .to_vrf();
+        let diff: DmTensor<i32, Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, 1 # 2]> = device
+            .main
+            .begin(eligible.view())
+            .fetch::<m![{ Gc<Experts> }], m![1 # 2]>()
+            .collect::<m![{ Gc<Experts> }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::SubFxpSat, &best_vrf)
+            .vector_final()
+            .commit_trim::<m![1 # 2]>()
+            .commit();
+        let prev_vrf: VrfTensor<i32, Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, 1 # 8]> =
+            device
+                .sub
+                .begin(eligible.view())
+                .fetch::<m![{ Gc<Experts> }], m![1 # 2]>()
+                .collect::<m![{ Gc<Experts> }], m![1 # 8]>()
+                .to_vrf();
+        eligible = device
+            .main
+            .begin(diff.view())
+            .fetch::<m![{ Gc<Experts> }], m![1 # 2]>()
+            .collect::<m![{ Gc<Experts> }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([
+                Cmp::Equal(0),
+                Cmp::False,
+                Cmp::False,
+                Cmp::False,
+            ]))
+            .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+            .vector_logic(
+                LogicBinaryOpI32::BitOr,
+                Branched::imm(MATCHED, sentinel).rf(NOT_MATCHED, &prev_vrf),
+            )
+            .vector_final()
+            .commit_trim::<m![1 # 2]>()
+            .commit();
+    }
+    // SAFETY: dense `2` keeps the `1 # 2` padding slot for one contiguous aligned store.
+    let active_dense: DmTensor<i32, Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, 2]> =
+        unsafe { active_dm.reshape() };
+    let active_hbm: HbmTensor<i32, Chips, m![{ Gc<Experts> }, 2]> =
+        active_dense.to_hbm(&mut device.tdma);
+    // SAFETY: odd lanes of `2` are `1 # 2` padding.
+    (unsafe { active_hbm.reshape() }, n_active)
 }
 
 fn compact_active_experts<Experts: AxisName, Chips: M>(

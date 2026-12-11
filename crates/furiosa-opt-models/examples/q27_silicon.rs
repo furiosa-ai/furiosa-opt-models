@@ -14,8 +14,9 @@ use furiosa_opt_models::models::decoder::hybrid::qwen3_5::layers::{
     DeltaValHead, GdnConv, GdnConvState, GdnFullState, GdnFusedLayer, GdnFusedLayer1k, GdnLayer,
     GdnLayer1k, GdnLayerGates, GdnLayerGates1k, GdnLayerState, LayerRowAxis, LayerRowAxis1k,
     LocalKvHeads, LocalKvWidth, LocalQkvzWidth, LocalQueries, LocalValWidth, ShardLayerRows1k,
-    ShardRows1k, Step64L, Step64L1k, q27_attn_layer, q27_attn_layer_r1024, q27_gdn_layer,
-    q27_gdn_layer_r1024, q27_step_64l, q27_step_64l_r1024,
+    ShardRows1k, SmallRows, Step64L, Step64L1k, q27_attn_layer, q27_attn_layer_r1024,
+    q27_conv1d_r256, q27_conv1d_r1024, q27_conv1d_small, q27_gdn_layer, q27_gdn_layer_r1024,
+    q27_step_64l, q27_step_64l_r1024,
 };
 use furiosa_opt_models::models::decoder::hybrid::qwen3_5::{
     Chips, Fp8Linear, Gather, Head, Hidden, LocalIntermediate, LocalKeyHeads, NpuLayer, Reduce,
@@ -1266,6 +1267,162 @@ async fn run_step_64l_r1024(
     summarize_bf16("STEP64L_R1024", &host_out, &mut host_us, &mut task_us);
 }
 
+async fn run_conv1d_parity(device: &mut Device) {
+    let ch = LocalQkvzWidth::SIZE;
+    let w_per_chip: Vec<f32> = (0..ConvTaps::SIZE * ch)
+        .map(|i| {
+            let tap = i / ch;
+            let c = i % ch;
+            bf16::from_f32((tap as f32 + 1.0) * 0.25 + (c % 8) as f32 * 0.03125).to_f32()
+        })
+        .collect();
+    let mut w_all = Vec::with_capacity(2 * w_per_chip.len());
+    w_all.extend_from_slice(&w_per_chip);
+    w_all.extend_from_slice(&w_per_chip);
+    let weight = HostTensor::<bf16, m![{ Chips }, ConvTaps, LocalQkvzWidth]>::from_vec(
+        w_all.iter().map(|&v| bf16::from_f32(v)),
+    )
+    .to_hbm(&mut device.pdma)
+    .await
+    .unwrap();
+    let conv: GdnConv = CausalConv1d::new(weight);
+
+    let check_case = |label: &str,
+                      rows: usize,
+                      step: usize,
+                      x_per_chip: &[f32],
+                      out: &[bf16],
+                      hist: &mut [Vec<f32>]| {
+        let mut max_abs = 0.0f32;
+        for r in 0..rows {
+            let cur = &x_per_chip[r * ch..(r + 1) * ch];
+            for c in 0..ch {
+                let expected = bf16::from_f32(
+                    hist[0][c] * w_per_chip[c]
+                        + hist[1][c] * w_per_chip[ch + c]
+                        + hist[2][c] * w_per_chip[2 * ch + c]
+                        + cur[c] * w_per_chip[3 * ch + c],
+                )
+                .to_f32();
+                let got0 = out[r * ch + c].to_f32();
+                let got1 = out[rows * ch + r * ch + c].to_f32();
+                max_abs = max_abs
+                    .max((got0 - expected).abs())
+                    .max((got1 - expected).abs());
+            }
+            hist[0] = hist[1].clone();
+            hist[1] = hist[2].clone();
+            hist[2] = cur.to_vec();
+        }
+        println!("CONV1D_PARITY_{label} step={step} rows={rows} max_abs_diff={max_abs:.6}");
+        assert!(
+            max_abs <= 1e-2,
+            "CONV1D_PARITY_{label} step={step} mismatch: {max_abs}"
+        );
+    };
+
+    let mut st8: GdnConvState = upload::<m![ConvTaps, LocalQkvzWidth]>(device, 0.0).await;
+    let mut h8 = vec![vec![0.0f32; ch]; 3];
+    for step in 0..2 {
+        let x: Vec<f32> = (0..SmallRows::SIZE * ch)
+            .map(|i| {
+                let r = i / ch;
+                let c = i % ch;
+                bf16::from_f32(((step * 8 + r + 1) % 13) as f32 * 0.125 + (c % 7) as f32 * 0.0625)
+                    .to_f32()
+            })
+            .collect();
+        let mut x2 = Vec::with_capacity(2 * x.len());
+        x2.extend_from_slice(&x);
+        x2.extend_from_slice(&x);
+        let inp = HostTensor::<bf16, m![{ Chips }, SmallRows, LocalQkvzWidth]>::from_vec(
+            x2.iter().map(|&v| bf16::from_f32(v)),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let out = launch(q27_conv1d_small, (&mut *device, &conv, &mut st8, &inp))
+            .await
+            .unwrap()
+            .to_host::<m![{ Chips }, SmallRows, LocalQkvzWidth]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        check_case("SMALL_R8", SmallRows::SIZE, step, &x, &out, &mut h8);
+    }
+
+    let mut st256: GdnConvState = upload::<m![ConvTaps, LocalQkvzWidth]>(device, 0.0).await;
+    let mut h256 = vec![vec![0.0f32; ch]; 3];
+    for step in 0..2 {
+        let x: Vec<f32> = (0..LayerRowAxis::SIZE * ch)
+            .map(|i| {
+                let r = i / ch;
+                let c = i % ch;
+                bf16::from_f32(
+                    ((step * 256 + r + 1) % 19) as f32 * 0.0625 + (c % 7) as f32 * 0.03125,
+                )
+                .to_f32()
+            })
+            .collect();
+        let mut x2 = Vec::with_capacity(2 * x.len());
+        x2.extend_from_slice(&x);
+        x2.extend_from_slice(&x);
+        let inp = HostTensor::<bf16, m![{ Chips }, LayerRowAxis, LocalQkvzWidth]>::from_vec(
+            x2.iter().map(|&v| bf16::from_f32(v)),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let out = launch(q27_conv1d_r256, (&mut *device, &conv, &mut st256, &inp))
+            .await
+            .unwrap()
+            .to_host::<m![{ Chips }, LayerRowAxis, LocalQkvzWidth]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        check_case("FULL_R256", LayerRowAxis::SIZE, step, &x, &out, &mut h256);
+    }
+
+    let mut st1024: GdnConvState = upload::<m![ConvTaps, LocalQkvzWidth]>(device, 0.0).await;
+    let mut h1024 = vec![vec![0.0f32; ch]; 3];
+    for step in 0..2 {
+        let x: Vec<f32> = (0..LayerRowAxis1k::SIZE * ch)
+            .map(|i| {
+                let r = i / ch;
+                let c = i % ch;
+                bf16::from_f32(
+                    ((step * 1024 + r + 1) % 23) as f32 * 0.0625 + (c % 7) as f32 * 0.03125,
+                )
+                .to_f32()
+            })
+            .collect();
+        let mut x2 = Vec::with_capacity(2 * x.len());
+        x2.extend_from_slice(&x);
+        x2.extend_from_slice(&x);
+        let inp = HostTensor::<bf16, m![{ Chips }, LayerRowAxis1k, LocalQkvzWidth]>::from_vec(
+            x2.iter().map(|&v| bf16::from_f32(v)),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let out = launch(q27_conv1d_r1024, (&mut *device, &conv, &mut st1024, &inp))
+            .await
+            .unwrap()
+            .to_host::<m![{ Chips }, LayerRowAxis1k, LocalQkvzWidth]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        check_case(
+            "FULL_R1024",
+            LayerRowAxis1k::SIZE,
+            step,
+            &x,
+            &out,
+            &mut h1024,
+        );
+    }
+}
+
 async fn run_attn_causal_parity(device: &mut Device) {
     let attn_norm_w = upload::<m![Hidden]>(device, 1.0).await;
     let q_gate_kv = upload_fp8::<Hidden, AttnQkvGate>(device, 0.5, 1.0 / 3072.0).await;
@@ -1336,6 +1493,20 @@ async fn run_attn_causal_parity(device: &mut Device) {
         let tok = local % Cache::SIZE;
         bias_vec.push(if tok <= row { 0.0 } else { f32::NEG_INFINITY });
     }
+    let mut hetero_table_vec = shared_table_vec.clone();
+    let per_chip_table = table_elems / 2;
+    let blk_n = BlockIndex::SIZE;
+    let win_n = AttnWindows::SIZE;
+    for chip in 0..2 {
+        hetero_table_vec[chip * per_chip_table + (blk_n - 1)] = 0;
+    }
+    let mut causal_lengths_vec = vec![16i32; len_elems];
+    let per_chip_len = len_elems / 2;
+    for chip in 0..2 {
+        for r in 0..LayerRowAxis::SIZE {
+            causal_lengths_vec[chip * per_chip_len + r] = (r + 1).div_ceil(Block::SIZE) as i32;
+        }
+    }
     let shared_pages: AttnPages = Pages {
         table: HostTensor::<i32, m![{ Chips }, LayerRowAxis, AttnWindows, BlockIndex]>::from_vec(
             shared_table_vec.clone(),
@@ -1343,10 +1514,9 @@ async fn run_attn_causal_parity(device: &mut Device) {
         .to_hbm(&mut device.pdma)
         .await
         .unwrap(),
-        lengths: HostTensor::<i32, m![{ Chips }, AttnWindows, LayerRowAxis]>::from_vec(vec![
-            16;
-            len_elems
-        ])
+        lengths: HostTensor::<i32, m![{ Chips }, AttnWindows, LayerRowAxis]>::from_vec(
+            causal_lengths_vec.clone(),
+        )
         .to_hbm(&mut device.pdma)
         .await
         .unwrap(),
@@ -1362,18 +1532,15 @@ async fn run_attn_causal_parity(device: &mut Device) {
             .unwrap()
             .into(),
     };
-    let mut hetero_lengths_vec = vec![16i32; len_elems];
-    hetero_lengths_vec[0] = 15;
-    hetero_lengths_vec[len_elems / 2] = 15;
     let hetero_pages: AttnPages = Pages {
         table: HostTensor::<i32, m![{ Chips }, LayerRowAxis, AttnWindows, BlockIndex]>::from_vec(
-            shared_table_vec,
+            hetero_table_vec,
         )
         .to_hbm(&mut device.pdma)
         .await
         .unwrap(),
         lengths: HostTensor::<i32, m![{ Chips }, AttnWindows, LayerRowAxis]>::from_vec(
-            hetero_lengths_vec,
+            causal_lengths_vec,
         )
         .to_hbm(&mut device.pdma)
         .await
@@ -1451,6 +1618,258 @@ async fn run_attn_causal_parity(device: &mut Device) {
     assert!(
         max_abs <= 0.03125,
         "shared vs hetero causal mismatch: {max_abs}"
+    );
+
+    let mut mw_table = vec![0i32; table_elems];
+    let mut mw_len = vec![0i32; len_elems];
+    let mut mw_bias = vec![f32::NEG_INFINITY; bias_elems];
+    for chip in 0..2 {
+        for r in 0..LayerRowAxis::SIZE {
+            for w in 0..3 {
+                for blk in 0..blk_n {
+                    let phys = (w * 3 + blk) % 16;
+                    mw_table[chip * per_chip_table + (r * win_n + w) * blk_n + blk] =
+                        (phys as i32) * stride;
+                }
+                let n_blks = if w < 2 {
+                    16
+                } else {
+                    (r + 1).div_ceil(Block::SIZE) as i32
+                };
+                mw_len[chip * per_chip_len + w * LayerRowAxis::SIZE + r] = n_blks;
+                let base = chip * per_chip_bias + (r * win_n + w) * Cache::SIZE;
+                let valid = if w < 2 { 256 } else { (r + 1).min(256) };
+                mw_bias[base..base + valid].fill(0.0);
+            }
+        }
+    }
+    let mut mw_hetero_table = mw_table.clone();
+    for chip in 0..2 {
+        mw_hetero_table[chip * per_chip_table + (192 * win_n + 2) * blk_n + (blk_n - 1)] = stride;
+    }
+    let mw_shared: AttnPages = Pages {
+        table: HostTensor::<i32, m![{ Chips }, LayerRowAxis, AttnWindows, BlockIndex]>::from_vec(
+            mw_table,
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap(),
+        lengths: HostTensor::<i32, m![{ Chips }, AttnWindows, LayerRowAxis]>::from_vec(
+            mw_len.clone(),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap(),
+        bias: HostTensor::<f32, m![{ Chips }, LayerRowAxis, AttnWindows, Cache]>::from_vec(
+            mw_bias.clone(),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap(),
+        rest: HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![2; 2])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap()
+            .into(),
+    };
+    let mw_hetero: AttnPages = Pages {
+        table: HostTensor::<i32, m![{ Chips }, LayerRowAxis, AttnWindows, BlockIndex]>::from_vec(
+            mw_hetero_table,
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap(),
+        lengths: HostTensor::<i32, m![{ Chips }, AttnWindows, LayerRowAxis]>::from_vec(mw_len)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+        bias: HostTensor::<f32, m![{ Chips }, LayerRowAxis, AttnWindows, Cache]>::from_vec(mw_bias)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+        rest: HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![2; 2])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap()
+            .into(),
+    };
+    let (mw_a, _) = launch(
+        q27_attn_layer,
+        (&mut *device, &layer, &input, &rotation, &cache, &mw_shared),
+    )
+    .await
+    .unwrap();
+    let (mw_b, _) = launch(
+        q27_attn_layer,
+        (&mut *device, &layer, &input, &rotation, &cache, &mw_hetero),
+    )
+    .await
+    .unwrap();
+    let ma = mw_a
+        .to_host::<m![{ Chips }, ShardRows, Hidden]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+    let mb = mw_b
+        .to_host::<m![{ Chips }, ShardRows, Hidden]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+    let (mut mw_max, mut mw_nan_a, mut mw_nan_b) = (0.0f32, 0usize, 0usize);
+    for (&x, &y) in ma.iter().zip(mb.iter()) {
+        let (xf, yf) = (x.to_f32(), y.to_f32());
+        if xf.is_nan() {
+            mw_nan_a += 1;
+        }
+        if yf.is_nan() {
+            mw_nan_b += 1;
+        }
+        mw_max = mw_max.max((xf - yf).abs());
+    }
+    println!(
+        "ATTN_MULTIWIN_PARITY elems={} nan_shared={} nan_hetero={} max_abs_diff={:.6}",
+        ma.len(),
+        mw_nan_a,
+        mw_nan_b,
+        mw_max
+    );
+    assert_eq!(mw_nan_a, 0, "NaN in multiwin shared path");
+    assert_eq!(mw_nan_b, 0, "NaN in multiwin hetero path");
+    assert!(
+        mw_max <= 0.03125,
+        "multiwin shared vs hetero mismatch: {mw_max}"
+    );
+
+    let mut mx_table = vec![0i32; table_elems];
+    let mut mx_len = vec![0i32; len_elems];
+    let mut mx_bias = vec![f32::NEG_INFINITY; bias_elems];
+    for chip in 0..2 {
+        for r in 0..LayerRowAxis::SIZE {
+            for w in 0..4 {
+                for blk in 0..blk_n {
+                    let phys = if r < 32 {
+                        (r + w * 3 + blk) % 16
+                    } else {
+                        (w * 2 + blk) % 16
+                    };
+                    mx_table[chip * per_chip_table + (r * win_n + w) * blk_n + blk] =
+                        (phys as i32) * stride;
+                }
+                let n_blks = if r < 32 {
+                    16
+                } else if w < 2 {
+                    16
+                } else if w == 2 {
+                    (r - 32 + 1).div_ceil(Block::SIZE).min(16) as i32
+                } else {
+                    0
+                };
+                mx_len[chip * per_chip_len + w * LayerRowAxis::SIZE + r] = n_blks;
+                let base = chip * per_chip_bias + (r * win_n + w) * Cache::SIZE;
+                if r < 32 || w < 2 {
+                    mx_bias[base..base + 256].fill(0.0);
+                } else if w == 2 {
+                    let valid = (r - 32 + 1).min(256);
+                    mx_bias[base..base + valid].fill(0.0);
+                }
+            }
+        }
+    }
+    let mut mx_hetero_table = mx_table.clone();
+    for chip in 0..2 {
+        mx_hetero_table[chip * per_chip_table + (192 * win_n + 2) * blk_n + (blk_n - 1)] = stride;
+    }
+    let mx_shared: AttnPages = Pages {
+        table: HostTensor::<i32, m![{ Chips }, LayerRowAxis, AttnWindows, BlockIndex]>::from_vec(
+            mx_table,
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap(),
+        lengths: HostTensor::<i32, m![{ Chips }, AttnWindows, LayerRowAxis]>::from_vec(
+            mx_len.clone(),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap(),
+        bias: HostTensor::<f32, m![{ Chips }, LayerRowAxis, AttnWindows, Cache]>::from_vec(
+            mx_bias.clone(),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap(),
+        rest: HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![3; 2])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap()
+            .into(),
+    };
+    let mx_hetero: AttnPages = Pages {
+        table: HostTensor::<i32, m![{ Chips }, LayerRowAxis, AttnWindows, BlockIndex]>::from_vec(
+            mx_hetero_table,
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap(),
+        lengths: HostTensor::<i32, m![{ Chips }, AttnWindows, LayerRowAxis]>::from_vec(mx_len)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+        bias: HostTensor::<f32, m![{ Chips }, LayerRowAxis, AttnWindows, Cache]>::from_vec(mx_bias)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+        rest: HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![3; 2])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap()
+            .into(),
+    };
+    let (mx_a, _) = launch(
+        q27_attn_layer,
+        (&mut *device, &layer, &input, &rotation, &cache, &mx_shared),
+    )
+    .await
+    .unwrap();
+    let (mx_b, _) = launch(
+        q27_attn_layer,
+        (&mut *device, &layer, &input, &rotation, &cache, &mx_hetero),
+    )
+    .await
+    .unwrap();
+    let xa = mx_a
+        .to_host::<m![{ Chips }, ShardRows, Hidden]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+    let xb = mx_b
+        .to_host::<m![{ Chips }, ShardRows, Hidden]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+    let (mut mx_max, mut mx_nan_a, mut mx_nan_b) = (0.0f32, 0usize, 0usize);
+    for (&x, &y) in xa.iter().zip(xb.iter()) {
+        let (xf, yf) = (x.to_f32(), y.to_f32());
+        if xf.is_nan() {
+            mx_nan_a += 1;
+        }
+        if yf.is_nan() {
+            mx_nan_b += 1;
+        }
+        mx_max = mx_max.max((xf - yf).abs());
+    }
+    println!(
+        "ATTN_MIXED_PARITY elems={} nan_shared={} nan_hetero={} max_abs_diff={:.6}",
+        xa.len(),
+        mx_nan_a,
+        mx_nan_b,
+        mx_max
+    );
+    assert_eq!(mx_nan_a, 0, "NaN in mixed shared path");
+    assert_eq!(mx_nan_b, 0, "NaN in mixed hetero path");
+    assert!(
+        mx_max <= 0.03125,
+        "mixed shared vs hetero mismatch: {mx_max}"
     );
 }
 
@@ -2245,6 +2664,10 @@ fn main() {
         }
         if mode == "step_64l_r1024" {
             run_step_64l_r1024(&mut device, &spans, warmup, iters, trace_out.as_deref()).await;
+            return;
+        }
+        if mode == "conv1d_parity" {
+            run_conv1d_parity(&mut device).await;
             return;
         }
         if mode == "attn_causal_parity" {

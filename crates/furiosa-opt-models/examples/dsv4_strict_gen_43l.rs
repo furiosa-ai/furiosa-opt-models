@@ -1148,7 +1148,7 @@ fn main() {
             attend: Strict43LAttendLeaf::<1>,
             mla_out: Strict43LMlaOut {
                 wo_a: upload_wide_fp8::<2, C4OaIn, C4OLora>(&mut device, 4).await,
-                wo_b: upload_low_mc_fp8::<2, C4OLora, C4Hidden>(&mut device, 5).await,
+                wo_b: upload_layered_fp8::<2, C4OLora, C4Hidden>(&mut device, 5).await,
             },
             gr_attn_write: upload_gr_write::<2, true>(&mut device).await,
             gr_moe_read: upload_gr_read::<2, true>(&mut device).await,
@@ -1174,7 +1174,7 @@ fn main() {
             attend: Strict43LAttendLeaf::<4>,
             mla_out: Strict43LMlaOut {
                 wo_a: upload_wide_fp8::<1, C4OaIn, C4OLora>(&mut device, 12).await,
-                wo_b: upload_low_mc_fp8::<1, C4OLora, C4Hidden>(&mut device, 13).await,
+                wo_b: upload_layered_fp8::<1, C4OLora, C4Hidden>(&mut device, 13).await,
             },
             gr_attn_write: upload_gr_write::<1, true>(&mut device).await,
             gr_moe_read: upload_gr_read::<1, true>(&mut device).await,
@@ -1199,7 +1199,7 @@ fn main() {
             attend: Strict43LAttendLeaf::<2>,
             mla_out: Strict43LMlaOut {
                 wo_a: upload_wide_fp8::<20, C4OaIn, C4OLora>(&mut device, 20).await,
-                wo_b: upload_low_mc_fp8::<20, C4OLora, C4Hidden>(&mut device, 21).await,
+                wo_b: upload_layered_fp8::<20, C4OLora, C4Hidden>(&mut device, 21).await,
             },
             gr_attn_write: upload_gr_write::<20, true>(&mut device).await,
             gr_moe_read: upload_gr_read::<20, true>(&mut device).await,
@@ -1225,7 +1225,7 @@ fn main() {
             attend: Strict43LAttendLeaf::<4>,
             mla_out: Strict43LMlaOut {
                 wo_a: upload_wide_fp8::<20, C4OaIn, C4OLora>(&mut device, 28).await,
-                wo_b: upload_low_mc_fp8::<20, C4OLora, C4Hidden>(&mut device, 29).await,
+                wo_b: upload_layered_fp8::<20, C4OLora, C4Hidden>(&mut device, 29).await,
             },
             gr_attn_write: upload_gr_write::<20, true>(&mut device).await,
             gr_moe_read: upload_gr_read::<20, true>(&mut device).await,

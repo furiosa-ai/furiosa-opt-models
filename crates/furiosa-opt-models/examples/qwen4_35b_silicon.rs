@@ -8,16 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use furiosa_opt_models::models::decoder::hybrid::qwen4_35b::layers::{
-    ConvTaps, DeltaChunks, DeltaChunks512, DeltaGroups, DeltaKeyHead, DeltaValHead, FullStep40L,
-    FullStep40L512, GdnConv, GdnConvState, GdnFullLayer, GdnFullLayer512, GdnLayer, GdnLayer512,
+    DeltaChunks, DeltaChunks512, DeltaGroups, DeltaKeyHead, DeltaValHead, GdnLayer, GdnLayer512,
     GdnLayerGates, GdnLayerGates512, GdnLayerState, LayerRowAxis, LayerRowAxis512, LayerRows512,
-    LayerStreams, LayerStreams512, LocalKvHeads, LocalQWidth, LocalQkvzWidth, LocalValWidth,
-    LocalVocabPad, MoeWave512, Q4GatedRead, Q4GatedWrite, Q4IndexKeys, Q4IndexQuery,
-    Q4IndexQuery512, Q4IndexSelect, Q4IndexTable, Q4IndexTable512, Q4QsaAttend, Q4QsaCache,
-    Q4Routed512, QsaLayer, QsaLayer512, SelectedOffsets, SelectedRows, ShardRows512, SparseBlock,
-    SparsePages, Step40L, Step40L512, qwen4_35b_full_step_40l, qwen4_35b_full_step_40l_r512,
-    qwen4_35b_gdn_layer, qwen4_35b_gdn_layer_r512, qwen4_35b_qsa_layer, qwen4_35b_qsa_layer_r512,
-    qwen4_35b_step_40l, qwen4_35b_step_40l_r512,
+    LocalKvHeads, LocalQWidth, LocalQkvzWidth, LocalValWidth, MoeWave512, Q4GatedRead,
+    Q4GatedWrite, Q4IndexKeys, Q4IndexQuery, Q4IndexQuery512, Q4IndexSelect, Q4IndexTable,
+    Q4IndexTable512, Q4QsaAttend, Q4QsaCache, Q4Routed512, QsaLayer, QsaLayer512, ShardRows512,
+    SparseBlock, SparsePages, Step40L, Step40L512, qwen4_35b_gdn_layer, qwen4_35b_gdn_layer_r512,
+    qwen4_35b_qsa_layer, qwen4_35b_qsa_layer_r512, qwen4_35b_step_40l, qwen4_35b_step_40l_r512,
 };
 use furiosa_opt_models::models::decoder::hybrid::qwen4_35b::{
     Chips, Experts, Fp8Linear, Head, Hidden, IndexerHeadDim, IndexerHeads, LayerRows,
@@ -27,8 +24,6 @@ use furiosa_opt_models::models::decoder::hybrid::qwen4_35b::{
 use furiosa_opt_models::ops::attention::sparse::{
     BlockIndexTable, IndexQuery, PagedGqaBlocks, PagedKeyBlocks,
 };
-use furiosa_opt_models::ops::convolution::causal::CausalConv1d;
-use furiosa_opt_models::ops::embedding::HostPleResidual;
 use furiosa_opt_models::ops::hyper::{
     Dest, DownWeightLayout, GatedResidualRead, GatedResidualWrite, Joined, StreamExpand,
 };
@@ -36,11 +31,10 @@ use furiosa_opt_models::ops::linear::grouped_moe::{
     StackedFp8, StackedSwiGlu, WithResidual, pack_down_fp8, pack_down_scales, pack_gate_up_fp8,
     pack_gate_up_scales,
 };
-use furiosa_opt_models::ops::linear::{Linear, Quantized, RowSelectedLmHead};
+use furiosa_opt_models::ops::linear::{Linear, Quantized};
 use furiosa_opt_models::ops::normalization::RmsNorm;
 use furiosa_opt_models::ops::pointwise::SwiGlu;
 use furiosa_opt_models::ops::recurrent::gated_delta::{ChunkWy, GdnGates};
-use furiosa_opt_models::ops::reduction::ArgmaxSampler;
 use furiosa_opt_models::ops::swiglu::GateUp;
 use furiosa_opt_models::tensor::form::{Weight, fp8, grouped};
 use furiosa_opt_models::tensor::scalar::Value;
@@ -301,27 +295,136 @@ async fn upload_gated_write(device: &mut Device) -> Q4GatedWrite {
     GatedResidualWrite::new(norm, inject)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoutePattern {
+    Balanced,
+    Bipartite,
+    Uniform,
+}
+
+impl RoutePattern {
+    fn parse(s: &str) -> Self {
+        match s {
+            "balanced" => Self::Balanced,
+            "bipartite" => Self::Bipartite,
+            "uniform" => Self::Uniform,
+            other => panic!("unknown PATTERN={other}"),
+        }
+    }
+
+    fn has_row_peaks(self) -> bool {
+        matches!(self, Self::Balanced | Self::Bipartite)
+    }
+}
+
+fn bipartite_route_table() -> [[usize; 8]; 256] {
+    let mut table = [[0usize; 8]; 256];
+    for (r, row) in table.iter_mut().enumerate() {
+        row[0] = r;
+    }
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for k in 1..8 {
+        let mut perm: Vec<usize> = (0..256).collect();
+        for i in (1..256).rev() {
+            let j = (next_u64() as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+        for r in 0..256 {
+            let collides = |row: usize, cand: usize, t: &[[usize; 8]; 256]| -> bool {
+                (0..k).any(|prev| t[row][prev] == cand)
+            };
+            if collides(r, perm[r], &table) {
+                for j in 0..256 {
+                    if j != r && !collides(r, perm[j], &table) && !collides(j, perm[r], &table) {
+                        perm.swap(r, j);
+                        break;
+                    }
+                }
+            }
+        }
+        for r in 0..256 {
+            table[r][k] = perm[r];
+        }
+    }
+    table
+}
+
+fn route_stats(pattern: RoutePattern, live_rows: usize) -> (usize, usize) {
+    let mut exp_seen = [false; 256];
+    let mut grp_seen = [false; 16];
+    let rows = live_rows.min(256);
+    match pattern {
+        RoutePattern::Balanced => {
+            for r in 0..rows {
+                for k in 0..8 {
+                    let e = (r + k) % 256;
+                    exp_seen[e] = true;
+                    grp_seen[e / 16] = true;
+                }
+            }
+        }
+        RoutePattern::Bipartite => {
+            let table = bipartite_route_table();
+            for row in table.iter().take(rows) {
+                for &e in row {
+                    exp_seen[e] = true;
+                    grp_seen[e / 16] = true;
+                }
+            }
+        }
+        RoutePattern::Uniform => {
+            for e in 0..8 {
+                exp_seen[e] = true;
+                grp_seen[e / 16] = true;
+            }
+        }
+    }
+    (
+        exp_seen.iter().filter(|&&v| v).count(),
+        grp_seen.iter().filter(|&&v| v).count(),
+    )
+}
+
 async fn upload_router_and_moe<R: AxisName, W: AxisName>(
     device: &mut Device,
-    balanced: bool,
+    pattern: RoutePattern,
     down_scale: f32,
 ) -> (
     Q4Router,
     StackedSwiGlu<R, Hidden, LocalIntermediate, Experts, Selected, W, Chips>,
 ) {
-    let router_w = if balanced {
-        let mut rw = vec![bf16::from_f32(0.0); Experts::SIZE * Hidden::SIZE];
-        for e in 0..Experts::SIZE {
-            for k in 0..8 {
-                let block = (e + Experts::SIZE - k) % Experts::SIZE;
-                for f in 0..8 {
-                    rw[e * Hidden::SIZE + block * 8 + f] = bf16::from_f32(1.0);
+    let router_w = match pattern {
+        RoutePattern::Balanced => {
+            let mut rw = vec![bf16::from_f32(0.0); Experts::SIZE * Hidden::SIZE];
+            for e in 0..Experts::SIZE {
+                for k in 0..8 {
+                    let block = (e + Experts::SIZE - k) % Experts::SIZE;
+                    for f in 0..8 {
+                        rw[e * Hidden::SIZE + block * 8 + f] = bf16::from_f32(1.0);
+                    }
                 }
             }
+            upload_bf16_vec::<m![Experts, Hidden]>(device, rw).await
         }
-        upload_bf16_vec::<m![Experts, Hidden]>(device, rw).await
-    } else {
-        upload_bf16::<m![Experts, Hidden]>(device, 1.0 / 2048.0).await
+        RoutePattern::Bipartite => {
+            let table = bipartite_route_table();
+            let mut rw = vec![bf16::from_f32(0.0); Experts::SIZE * Hidden::SIZE];
+            for (block, experts) in table.iter().enumerate() {
+                for &e in experts {
+                    for f in 0..8 {
+                        rw[e * Hidden::SIZE + block * 8 + f] = bf16::from_f32(1.0);
+                    }
+                }
+            }
+            upload_bf16_vec::<m![Experts, Hidden]>(device, rw).await
+        }
+        RoutePattern::Uniform => upload_bf16::<m![Experts, Hidden]>(device, 1.0 / 2048.0).await,
     };
     let router_ranks = upload_i32_vec::<m![Experts]>(
         device,
@@ -383,11 +486,12 @@ async fn upload_router_and_moe<R: AxisName, W: AxisName>(
 
 async fn upload_layer_input<R: AxisName + 'static>(
     device: &mut Device,
-    balanced: bool,
+    pattern: RoutePattern,
 ) -> HbmTensor<bf16, Chips, m![R, Hidden]> {
+    let peaks = pattern.has_row_peaks();
     let mut per_chip =
-        vec![bf16::from_f32(if balanced { 0.125 } else { 0.5 }); R::SIZE * Hidden::SIZE];
-    if balanced {
+        vec![bf16::from_f32(if peaks { 0.125 } else { 0.5 }); R::SIZE * Hidden::SIZE];
+    if peaks {
         for r in 0..R::SIZE {
             let blk = r % Experts::SIZE;
             let base = r * Hidden::SIZE + blk * 8;
@@ -462,9 +566,13 @@ async fn upload_qsa_inputs<R: AxisName + 'static>(
     (index_query, index_keys, index_table, kv_cache)
 }
 
-async fn build_gdn_r256(device: &mut Device, balanced: bool, residual_scale: f32) -> GdnLayer {
+async fn build_gdn_r256(
+    device: &mut Device,
+    pattern: RoutePattern,
+    residual_scale: f32,
+) -> GdnLayer {
     let (router, routed): (Q4Router, Q4Routed) =
-        upload_router_and_moe::<LayerRowAxis, MoeWave>(device, balanced, residual_scale).await;
+        upload_router_and_moe::<LayerRowAxis, MoeWave>(device, pattern, residual_scale).await;
     GdnLayer {
         expand: StreamExpand::new(),
         attn_pre: upload_gated_read(device).await,
@@ -492,9 +600,13 @@ async fn build_gdn_r256(device: &mut Device, balanced: bool, residual_scale: f32
     }
 }
 
-async fn build_qsa_r256(device: &mut Device, balanced: bool, residual_scale: f32) -> QsaLayer {
+async fn build_qsa_r256(
+    device: &mut Device,
+    pattern: RoutePattern,
+    residual_scale: f32,
+) -> QsaLayer {
     let (router, routed): (Q4Router, Q4Routed) =
-        upload_router_and_moe::<LayerRowAxis, MoeWave>(device, balanced, residual_scale).await;
+        upload_router_and_moe::<LayerRowAxis, MoeWave>(device, pattern, residual_scale).await;
     QsaLayer {
         expand: StreamExpand::new(),
         attn_pre: upload_gated_read(device).await,
@@ -523,10 +635,13 @@ async fn build_qsa_r256(device: &mut Device, balanced: bool, residual_scale: f32
     }
 }
 
-async fn build_gdn_r512(device: &mut Device, balanced: bool, residual_scale: f32) -> GdnLayer512 {
+async fn build_gdn_r512(
+    device: &mut Device,
+    pattern: RoutePattern,
+    residual_scale: f32,
+) -> GdnLayer512 {
     let (router, routed): (Q4Router, Q4Routed512) =
-        upload_router_and_moe::<LayerRowAxis512, MoeWave512>(device, balanced, residual_scale)
-            .await;
+        upload_router_and_moe::<LayerRowAxis512, MoeWave512>(device, pattern, residual_scale).await;
     GdnLayer512 {
         expand: StreamExpand::new(),
         attn_pre: upload_gated_read(device).await,
@@ -554,10 +669,13 @@ async fn build_gdn_r512(device: &mut Device, balanced: bool, residual_scale: f32
     }
 }
 
-async fn build_qsa_r512(device: &mut Device, balanced: bool, residual_scale: f32) -> QsaLayer512 {
+async fn build_qsa_r512(
+    device: &mut Device,
+    pattern: RoutePattern,
+    residual_scale: f32,
+) -> QsaLayer512 {
     let (router, routed): (Q4Router, Q4Routed512) =
-        upload_router_and_moe::<LayerRowAxis512, MoeWave512>(device, balanced, residual_scale)
-            .await;
+        upload_router_and_moe::<LayerRowAxis512, MoeWave512>(device, pattern, residual_scale).await;
     QsaLayer512 {
         expand: StreamExpand::new(),
         attn_pre: upload_gated_read(device).await,
@@ -643,7 +761,7 @@ fn main() {
     let mode = std::env::var("MODE").unwrap_or_else(|_| "gdn_r256".to_owned());
     let pattern = std::env::var("PATTERN").unwrap_or_else(|_| "balanced".to_owned());
     let trace_out = std::env::var("TRACE_OUT").ok();
-    let balanced = pattern == "balanced";
+    let route_pattern = RoutePattern::parse(&pattern);
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -659,9 +777,9 @@ fn main() {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(LayerRowAxis::SIZE as i32);
-                let layer = build_gdn_r256(&mut device, balanced, 1.0 / 2048.0).await;
+                let layer = build_gdn_r256(&mut device, route_pattern, 1.0 / 2048.0).await;
                 let input: LayerRows =
-                    upload_layer_input::<LayerRowAxis>(&mut device, balanced).await;
+                    upload_layer_input::<LayerRowAxis>(&mut device, route_pattern).await;
                 let mut state = upload_gdn_state(&mut device).await;
                 let gates: GdnLayerGates = upload_gdn_gates::<DeltaChunks>(&mut device).await;
                 let live = upload_live(&mut device, live_rows).await;
@@ -689,9 +807,9 @@ fn main() {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(LayerRowAxis512::SIZE as i32);
-                let layer = build_gdn_r512(&mut device, balanced, 1.0 / 2048.0).await;
+                let layer = build_gdn_r512(&mut device, route_pattern, 1.0 / 2048.0).await;
                 let input: LayerRows512 =
-                    upload_layer_input::<LayerRowAxis512>(&mut device, balanced).await;
+                    upload_layer_input::<LayerRowAxis512>(&mut device, route_pattern).await;
                 let mut state = upload_gdn_state(&mut device).await;
                 let gates: GdnLayerGates512 = upload_gdn_gates::<DeltaChunks512>(&mut device).await;
                 let live = upload_live(&mut device, live_rows).await;
@@ -719,9 +837,9 @@ fn main() {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(LayerRowAxis::SIZE as i32);
-                let layer = build_qsa_r256(&mut device, balanced, 1.0 / 2048.0).await;
+                let layer = build_qsa_r256(&mut device, route_pattern, 1.0 / 2048.0).await;
                 let input: LayerRows =
-                    upload_layer_input::<LayerRowAxis>(&mut device, balanced).await;
+                    upload_layer_input::<LayerRowAxis>(&mut device, route_pattern).await;
                 let (iq, ik, it, kv): (Q4IndexQuery, Q4IndexKeys, Q4IndexTable, Q4QsaCache) =
                     upload_qsa_inputs::<LayerRowAxis>(&mut device).await;
                 let live = upload_live(&mut device, live_rows).await;
@@ -749,9 +867,9 @@ fn main() {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(LayerRowAxis512::SIZE as i32);
-                let layer = build_qsa_r512(&mut device, balanced, 1.0 / 2048.0).await;
+                let layer = build_qsa_r512(&mut device, route_pattern, 1.0 / 2048.0).await;
                 let input: LayerRows512 =
-                    upload_layer_input::<LayerRowAxis512>(&mut device, balanced).await;
+                    upload_layer_input::<LayerRowAxis512>(&mut device, route_pattern).await;
                 let (iq, ik, it, kv): (Q4IndexQuery512, Q4IndexKeys, Q4IndexTable512, Q4QsaCache) =
                     upload_qsa_inputs::<LayerRowAxis512>(&mut device).await;
                 let live = upload_live(&mut device, live_rows).await;
@@ -779,13 +897,16 @@ fn main() {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(LayerRowAxis::SIZE as i32);
-                // Small branch scale preserves the per-row balanced routing signal across all 40 layers.
+                let (active_exp, active_grp) = route_stats(route_pattern, live_rows as usize);
+                println!(
+                    "ROUTE_META mode=step_40l live={live_rows} pattern={pattern} active_experts={active_exp} active_pair_groups={active_grp}/16"
+                );
                 let model = Step40L {
-                    gdn: build_gdn_r256(&mut device, balanced, 1.0 / 16384.0).await,
-                    qsa: build_qsa_r256(&mut device, balanced, 1.0 / 16384.0).await,
+                    gdn: build_gdn_r256(&mut device, route_pattern, 1.0 / 16384.0).await,
+                    qsa: build_qsa_r256(&mut device, route_pattern, 1.0 / 16384.0).await,
                 };
                 let input: LayerRows =
-                    upload_layer_input::<LayerRowAxis>(&mut device, balanced).await;
+                    upload_layer_input::<LayerRowAxis>(&mut device, route_pattern).await;
                 let mut state = upload_gdn_state(&mut device).await;
                 let gates: GdnLayerGates = upload_gdn_gates::<DeltaChunks>(&mut device).await;
                 let (iq, ik, it, kv): (Q4IndexQuery, Q4IndexKeys, Q4IndexTable, Q4QsaCache) =
@@ -830,13 +951,16 @@ fn main() {
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(LayerRowAxis512::SIZE as i32);
-                // Small branch scale preserves the per-row balanced routing signal across all 40 layers.
+                let (active_exp, active_grp) = route_stats(route_pattern, live_rows as usize);
+                println!(
+                    "ROUTE_META mode=step_40l_r512 live={live_rows} pattern={pattern} active_experts={active_exp} active_pair_groups={active_grp}/16"
+                );
                 let model = Step40L512 {
-                    gdn: build_gdn_r512(&mut device, balanced, 1.0 / 16384.0).await,
-                    qsa: build_qsa_r512(&mut device, balanced, 1.0 / 16384.0).await,
+                    gdn: build_gdn_r512(&mut device, route_pattern, 1.0 / 16384.0).await,
+                    qsa: build_qsa_r512(&mut device, route_pattern, 1.0 / 16384.0).await,
                 };
                 let input: LayerRows512 =
-                    upload_layer_input::<LayerRowAxis512>(&mut device, balanced).await;
+                    upload_layer_input::<LayerRowAxis512>(&mut device, route_pattern).await;
                 let mut state = upload_gdn_state(&mut device).await;
                 let gates: GdnLayerGates512 = upload_gdn_gates::<DeltaChunks512>(&mut device).await;
                 let (iq, ik, it, kv): (Q4IndexQuery512, Q4IndexKeys, Q4IndexTable512, Q4QsaCache) =
@@ -871,208 +995,6 @@ fn main() {
                     .unwrap()
                     .into_vec();
                 report_summary(&tag, &host_out, host_us, task_us);
-            }
-            "full_step_40l" => {
-                let live_rows: i32 = std::env::var("LIVE_ROWS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(LayerRowAxis::SIZE as i32);
-                let conv: GdnConv =
-                    CausalConv1d::new(upload_bf16::<m![ConvTaps, LocalQkvzWidth]>(&mut device, 0.25).await);
-                let conv_state: GdnConvState =
-                    upload_bf16::<m![ConvTaps, LocalQkvzWidth]>(&mut device, 0.0).await;
-                let final_norm = RmsNorm::new(Weight::new(
-                    upload_bf16::<m![Hidden]>(&mut device, 1.0).await,
-                ));
-                let lm_head = RowSelectedLmHead::new(
-                    upload_fp8::<Hidden, LocalVocabPad>(&mut device, 0.5, 1.0 / 2048.0).await,
-                );
-                let vocab_ranks: Vec<i32> = (0..LocalVocabPad::SIZE)
-                    .map(|v| (LocalVocabPad::SIZE - 1 - v) as i32)
-                    .collect();
-                let sampler = ArgmaxSampler::new(
-                    upload_i32_vec::<m![LocalVocabPad]>(&mut device, vocab_ranks).await,
-                );
-                let model = FullStep40L {
-                    gdn: GdnFullLayer {
-                        base: build_gdn_r256(&mut device, balanced, 1.0 / 16384.0).await,
-                        conv,
-                    },
-                    qsa: build_qsa_r256(&mut device, balanced, 1.0 / 16384.0).await,
-                    ple: HostPleResidual::<2>,
-                    final_norm,
-                    lm_head,
-                    sampler,
-                };
-                let input: LayerRows =
-                    upload_layer_input::<LayerRowAxis>(&mut device, balanced).await;
-                let mut state = (upload_gdn_state(&mut device).await, conv_state);
-                let gates: GdnLayerGates = upload_gdn_gates::<DeltaChunks>(&mut device).await;
-                let (iq, ik, it, kv): (Q4IndexQuery, Q4IndexKeys, Q4IndexTable, Q4QsaCache) =
-                    upload_qsa_inputs::<LayerRowAxis>(&mut device).await;
-                let host_ple: LayerStreams =
-                    upload_bf16::<m![LayerRowAxis, Streams, Hidden]>(&mut device, 0.015625).await;
-                let live = upload_live(&mut device, live_rows).await;
-                let row_bytes = (Hidden::SIZE * size_of::<bf16>()) as i32;
-                let max_sel = live_rows.min(32).max(1);
-                let select_offsets: SelectedOffsets = upload_i32_vec::<m![SelectedRows]>(
-                    &mut device,
-                    (0..SelectedRows::SIZE)
-                        .map(|r| ((r as i32) % max_sel) * row_bytes)
-                        .collect(),
-                )
-                .await;
-                let tag = if live_rows == LayerRowAxis::SIZE as i32 {
-                    format!("full_step_40l_r256_{pattern}")
-                } else {
-                    format!("full_step_40l_r256_b{live_rows}_{pattern}")
-                };
-                let (out, host_us, task_us) = run_timed!(
-                    &tag,
-                    warmup,
-                    iters,
-                    spans,
-                    trace_out.as_deref(),
-                    launch(
-                        qwen4_35b_full_step_40l,
-                        (
-                            &mut device,
-                            &model,
-                            &mut state,
-                            &input,
-                            &gates,
-                            &iq,
-                            &ik,
-                            &it,
-                            &kv,
-                            &host_ple,
-                            &live,
-                            &select_offsets
-                        )
-                    )
-                );
-                let host_tokens = out
-                    .to_host::<m![{ Chips }, SelectedRows, 1 # 4]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
-                let valid = host_tokens
-                    .iter()
-                    .step_by(4)
-                    .all(|&t| t >= 0 && (t as usize) < LocalVocabPad::SIZE);
-                let mut host_sorted = host_us.clone();
-                host_sorted.sort_by(f64::total_cmp);
-                let mut task_sorted = task_us.clone();
-                task_sorted.sort_by(f64::total_cmp);
-                let h_med = host_sorted[host_sorted.len() / 2];
-                let t_med = task_sorted[task_sorted.len() / 2];
-                let t_min = task_sorted[0];
-                let t_max = *task_sorted.last().unwrap();
-                println!(
-                    "SUMMARY tag={tag} host_med_us={h_med:.2} task_med_us={t_med:.2} task_min_us={t_min:.2} task_max_us={t_max:.2} valid_tokens={valid} tok0={} n={}",
-                    host_tokens[0],
-                    SelectedRows::SIZE
-                );
-                assert!(valid, "{tag}: invalid argmax token id");
-            }
-            "full_step_40l_r512" => {
-                let live_rows: i32 = std::env::var("LIVE_ROWS")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(LayerRowAxis512::SIZE as i32);
-                let conv: GdnConv =
-                    CausalConv1d::new(upload_bf16::<m![ConvTaps, LocalQkvzWidth]>(&mut device, 0.25).await);
-                let conv_state: GdnConvState =
-                    upload_bf16::<m![ConvTaps, LocalQkvzWidth]>(&mut device, 0.0).await;
-                let final_norm = RmsNorm::new(Weight::new(
-                    upload_bf16::<m![Hidden]>(&mut device, 1.0).await,
-                ));
-                let lm_head = RowSelectedLmHead::new(
-                    upload_fp8::<Hidden, LocalVocabPad>(&mut device, 0.5, 1.0 / 2048.0).await,
-                );
-                let vocab_ranks: Vec<i32> = (0..LocalVocabPad::SIZE)
-                    .map(|v| (LocalVocabPad::SIZE - 1 - v) as i32)
-                    .collect();
-                let sampler = ArgmaxSampler::new(
-                    upload_i32_vec::<m![LocalVocabPad]>(&mut device, vocab_ranks).await,
-                );
-                let model = FullStep40L512 {
-                    gdn: GdnFullLayer512 {
-                        base: build_gdn_r512(&mut device, balanced, 1.0 / 16384.0).await,
-                        conv,
-                    },
-                    qsa: build_qsa_r512(&mut device, balanced, 1.0 / 16384.0).await,
-                    ple: HostPleResidual::<2>,
-                    final_norm,
-                    lm_head,
-                    sampler,
-                };
-                let input: LayerRows512 =
-                    upload_layer_input::<LayerRowAxis512>(&mut device, balanced).await;
-                let mut state = (upload_gdn_state(&mut device).await, conv_state);
-                let gates: GdnLayerGates512 = upload_gdn_gates::<DeltaChunks512>(&mut device).await;
-                let (iq, ik, it, kv): (Q4IndexQuery512, Q4IndexKeys, Q4IndexTable512, Q4QsaCache) =
-                    upload_qsa_inputs::<LayerRowAxis512>(&mut device).await;
-                let host_ple: LayerStreams512 =
-                    upload_bf16::<m![LayerRowAxis512, Streams, Hidden]>(&mut device, 0.015625)
-                        .await;
-                let live = upload_live(&mut device, live_rows).await;
-                let row_bytes = (Hidden::SIZE * size_of::<bf16>()) as i32;
-                let select_offsets: SelectedOffsets = upload_i32_vec::<m![SelectedRows]>(
-                    &mut device,
-                    (0..SelectedRows::SIZE)
-                        .map(|r| (r as i32) * row_bytes)
-                        .collect(),
-                )
-                .await;
-                let tag = format!("full_step_40l_r512_{pattern}");
-                let (out, host_us, task_us) = run_timed!(
-                    &tag,
-                    warmup,
-                    iters,
-                    spans,
-                    trace_out.as_deref(),
-                    launch(
-                        qwen4_35b_full_step_40l_r512,
-                        (
-                            &mut device,
-                            &model,
-                            &mut state,
-                            &input,
-                            &gates,
-                            &iq,
-                            &ik,
-                            &it,
-                            &kv,
-                            &host_ple,
-                            &live,
-                            &select_offsets
-                        )
-                    )
-                );
-                let host_tokens = out
-                    .to_host::<m![{ Chips }, SelectedRows, 1 # 4]>(&mut device.pdma)
-                    .await
-                    .unwrap()
-                    .into_vec();
-                let valid = host_tokens
-                    .iter()
-                    .step_by(4)
-                    .all(|&t| t >= 0 && (t as usize) < LocalVocabPad::SIZE);
-                let mut host_sorted = host_us.clone();
-                host_sorted.sort_by(f64::total_cmp);
-                let mut task_sorted = task_us.clone();
-                task_sorted.sort_by(f64::total_cmp);
-                let h_med = host_sorted[host_sorted.len() / 2];
-                let t_med = task_sorted[task_sorted.len() / 2];
-                let t_min = task_sorted[0];
-                let t_max = *task_sorted.last().unwrap();
-                println!(
-                    "SUMMARY tag={tag} host_med_us={h_med:.2} task_med_us={t_med:.2} task_min_us={t_min:.2} task_max_us={t_max:.2} valid_tokens={valid} tok0={} n={}",
-                    host_tokens[0],
-                    SelectedRows::SIZE
-                );
-                assert!(valid, "{tag}: invalid argmax token id");
             }
             other => panic!("unknown MODE={other}"),
         }
