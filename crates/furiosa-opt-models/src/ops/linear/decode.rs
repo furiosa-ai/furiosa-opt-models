@@ -72,11 +72,11 @@ where
 }
 
 /// E4M3 coefficients in [output, input] order with one FP32 scale per output row.
-impl<In: AxisName, Out: AxisName, K, V> Matrix
-    for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chip, K, V>
+impl<In: AxisName, Out: AxisName, Chips: M, K, V> Matrix<Chips>
+    for BlockScaled<In, Out, f8e4m3, f32, m![Out, 1 # 8], (), Chips, K, V>
 where
-    K: Borrow<HbmTensor<f8e4m3, Chip, m![Out, In]>>,
-    V: Borrow<HbmTensor<f32, Chip, m![Out, 1 # 8]>>,
+    K: Borrow<HbmTensor<f8e4m3, Chips, m![Out, In]>>,
+    V: Borrow<HbmTensor<f32, Chips, m![Out, 1 # 8]>>,
 {
     type In = In;
     type Out = Out;
@@ -86,18 +86,18 @@ where
         &self,
         device: &mut Device,
         at: usize,
-    ) -> DmTensor<bf16, m![1], T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> {
+    ) -> DmTensor<bf16, Chips, T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> {
         type Selected<R> = m![{ R } = 1 # ({ R })];
         type SelectedMut<R> = m![{ R } = 1 #{!} ({ R })];
-        let coded: DmTensor<f8e4m3, m![1], T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> =
+        let coded: DmTensor<f8e4m3, Chips, T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> =
             T::to_dm(device, self.codes(), at);
-        let scales: DmTensor<f32, m![1], T::Cluster, T::Slices, m![{ T::Rows }, 1 # 8]> =
+        let scales: DmTensor<f32, Chips, T::Cluster, T::Slices, m![{ T::Rows }, 1 # 8]> =
             T::to_dm(device, self.scales(), at);
         let mut restored = DmTensor::new();
         for part in 0..<T::Restorations as M>::SIZE {
             let decoded: DmTensor<
                 bf16,
-                m![1],
+                Chips,
                 T::Cluster,
                 T::Slices,
                 m![{ T::Restored }, { T::Inputs }],
@@ -111,7 +111,7 @@ where
                 .collect::<m![{ T::Restored }, { T::Inputs } / 16], m![In % 16]>()
                 .commit_trim::<m![In % 16]>()
                 .commit();
-            let scale: VrfTensor<f32, m![1], T::Cluster, T::Slices, m![{ T::Restored }, 1 # 8]> =
+            let scale: VrfTensor<f32, Chips, T::Cluster, T::Slices, m![{ T::Restored }, 1 # 8]> =
                 device
                     .sub
                     .begin(scales.view().tile::<T::Restorations, 1, m![
@@ -142,12 +142,12 @@ where
 }
 
 /// E2M1 coefficients whose E4M3 block scales and early tensor scale restore them for BF16 inputs.
-impl<In: AxisName, Out: AxisName, K, V, Y: Memory> Matrix
-    for BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Early<W4A16, Y>, Chip, K, V>
+impl<In: AxisName, Out: AxisName, Chips: M + 'static, K, V, Y: Memory> Matrix<Chips>
+    for BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Early<W4A16, Y, Chips>, Chips, K, V>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![Out, In]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<In, Out>>>,
-    Held<Y>: Borrow<Scale>,
+    K: Borrow<HbmTensor<f4e2m1, Chips, m![Out, In]>>,
+    V: Borrow<HbmTensor<f8e4m3, Chips, Scales<In, Out>>>,
+    Held<Y, Chips>: Borrow<Scale<Chips>>,
 {
     type In = In;
     type Out = Out;
@@ -157,13 +157,13 @@ where
         &self,
         device: &mut Device,
         at: usize,
-    ) -> DmTensor<bf16, m![1], T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> {
+    ) -> DmTensor<bf16, Chips, T::Cluster, T::Slices, m![{ T::Rows }, { T::Inputs }]> {
         let coded = (
             T::to_dm(device, self.codes(), at),
             T::to_dm(device, self.scales(), at),
         );
-        let global: &Scale = self.contract.global.borrow();
-        let global: DmTensor<f32, m![1], T::Cluster, T::Slices, m![1 # 8]> =
+        let global: &Scale<Chips> = self.contract.global.borrow();
+        let global: DmTensor<f32, Chips, T::Cluster, T::Slices, m![1 # 8]> =
             global.to_dm(&mut device.tdma);
         let global = scalar::register(device, &global);
         Self::restore::<
@@ -202,37 +202,37 @@ impl<In: AxisName, Out: AxisName, T: Tiling<In, Out>> AxisName for Pass<T, In, O
 
 /// A tile of E2M1 codes, `Rows` rows of `Inputs` inputs in each slice of partition `(C, S)`, and
 /// the E4M3 scale of each 16 inputs of a row.
-pub(super) type Coded<C, S, Rows, Inputs> = (
-    DmTensor<f4e2m1, Chip, C, S, m![{ Rows }, { Inputs }]>,
-    DmTensor<f8e4m3, Chip, C, S, m![{ Rows }, { Inputs } / 16]>,
+pub(super) type Coded<C, S, Rows, Inputs, Chips = Chip> = (
+    DmTensor<f4e2m1, Chips, C, S, m![{ Rows }, { Inputs }]>,
+    DmTensor<f8e4m3, Chips, C, S, m![{ Rows }, { Inputs } / 16]>,
 );
 
 /// A [`Coded`] tile's `Rows` rows decoded to FP32 four lanes wide, times their block scales, at
 /// stage `Stage`.
-type Placed<'l, I, C, S, Rows, Inputs, Stage> =
-    Scaled<'l, { Tu::Main }, Stage, Chip, C, S, m![{ Rows }, { Inputs } / 4], m![I % 4]>;
+type Placed<'l, I, C, S, Rows, Inputs, Stage, Chips = Chip> =
+    Scaled<'l, { Tu::Main }, Stage, Chips, C, S, m![{ Rows }, { Inputs } / 4], m![I % 4]>;
 
-impl<In: AxisName, Out: AxisName, Contract, K, V>
-    BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Contract, Chip, K, V>
+impl<In: AxisName, Out: AxisName, Contract, Chips: M, K, V>
+    BlockScaled<In, Out, f4e2m1, f8e4m3, Scales<In, Out>, Contract, Chips, K, V>
 {
     /// A coded tile as BF16 code times block scale, through the tensor scale's `placement`: one
     /// pass over each of its `Parts`, `Part` rows whose block scales fit the vector registers.
     pub(super) fn restore<C: M, S: M, Rows: M, Inputs: M, Parts: Count, Part: M, Stage, P>(
         device: &mut Device,
-        (codes, scale): Coded<C, S, Rows, Inputs>,
+        (codes, scale): Coded<C, S, Rows, Inputs, Chips>,
         placement: P,
-    ) -> DmTensor<bf16, Chip, C, S, m![{ Rows }, { Inputs }]>
+    ) -> DmTensor<bf16, Chips, C, S, m![{ Rows }, { Inputs }]>
     where
         Stage: stage::Stage + stage::CanTransitionTo<stage::Widen>,
         P: Copy
             + for<'l> Fn(
-                Placed<'l, In, C, S, Part, Inputs, stage::Fp>,
-            ) -> Placed<'l, In, C, S, Part, Inputs, Stage>,
+                Placed<'l, In, C, S, Part, Inputs, stage::Fp, Chips>,
+            ) -> Placed<'l, In, C, S, Part, Inputs, Stage, Chips>,
     {
         let mut restored = DmTensor::new();
         #[unroll]
         for part in 0..<Parts as M>::SIZE {
-            let scale: VrfTensor<f32, Chip, C, S, m![{ Part }, { Inputs } / 16]> = device
+            let scale: VrfTensor<f32, Chips, C, S, m![{ Part }, { Inputs } / 16]> = device
                 .sub
                 .begin(scale.view().tile::<Parts, 1, m![
                     { Parts } = 1 # ({ Parts }), { Part }, { Inputs } / 16

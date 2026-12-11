@@ -21,34 +21,35 @@ mod summed;
 pub mod tiled;
 
 /// One contiguous feature vector.
-pub(crate) type Vector<W> = HbmTensor<bf16, Chip, m![W]>;
+pub(crate) type Vector<W, Chips = Chip> = HbmTensor<bf16, Chips, m![W]>;
 
 /// BF16 inputs enter the contraction as they are.
-impl<I: AxisName> Op<Half<I>> for W4A16 {
-    type Output = Half<I>;
+impl<I: AxisName, Chips: M> Op<Half<I, bf16, Chips>> for W4A16 {
+    type Output = Half<I, bf16, Chips>;
 
-    fn forward(&self, _: &mut Device, input: Half<I>) -> Half<I> {
+    fn forward(&self, _: &mut Device, input: Half<I, bf16, Chips>) -> Half<I, bf16, Chips> {
         input
     }
 }
 
 /// `input` with each element replaced by its E2M1 code times its block's E4M3 scale.
-impl<I: AxisName, Y: Memory> Op<Half<I>> for W4A4<Y>
+impl<I: AxisName, Y: Memory, Chips: M + 'static> Op<Half<I, bf16, Chips>> for W4A4<Y, Chips>
 where
-    Held<Y>: Borrow<Scale>,
+    Held<Y, Chips>: Borrow<Scale<Chips>>,
 {
-    type Output = Half<I>;
+    type Output = Half<I, bf16, Chips>;
 
-    fn forward(&self, device: &mut Device, input: Half<I>) -> Half<I> {
+    fn forward(&self, device: &mut Device, input: Half<I, bf16, Chips>) -> Half<I, bf16, Chips> {
         // SAFETY: relabels each slice's half row as its consecutive 16-input blocks.
-        let input: Grouped<I, bf16> = unsafe { input.reshape() };
-        let (global, restore): (&Scale, &Scale) = (self.global.borrow(), self.restore.borrow());
-        let global: Packet<I> = global.to_dm(&mut device.tdma);
+        let input: Grouped<I, bf16, Chips> = unsafe { input.reshape() };
+        let (global, restore): (&Scale<Chips>, &Scale<Chips>) =
+            (self.global.borrow(), self.restore.borrow());
+        let global: Packet<I, Chips> = global.to_dm(&mut device.tdma);
         let global = scalar::register(device, &global);
-        let restore: Packet<I> = restore.to_dm(&mut device.tdma);
+        let restore: Packet<I, Chips> = restore.to_dm(&mut device.tdma);
         let restore = scalar::register(device, &restore);
         let (codes, scale) = Single::<I>::codes(device, || input.view(), (&global, &restore));
-        let quantized: Grouped<I, bf16> =
+        let quantized: Grouped<I, bf16, Chips> =
             Single::<I>::restored(&mut device.main, codes.view(), &scale).commit();
         // SAFETY: the inverse of the relabel above.
         unsafe { quantized.reshape() }
@@ -71,26 +72,27 @@ type Blocks<I> = m![I % (I / 2) / 16];
 
 /// Each slice's input half; every output block's slices hold a copy.
 type Halves<I> = m![64, 1 # 2, I / (I / 2)];
-type Half<I, D = bf16> = DmTensor<D, Chip, Cluster, Halves<I>, m![I % (I / 2)]>;
-type Grouped<I, D> = DmTensor<D, Chip, Cluster, Halves<I>, m![{ Blocks<I> }, Group]>;
-type Packet<I> = DmTensor<f32, Chip, Cluster, Halves<I>, m![1 # 8]>;
+type Half<I, D = bf16, Chips = Chip> = DmTensor<D, Chips, Cluster, Halves<I>, m![I % (I / 2)]>;
+type Grouped<I, D, Chips = Chip> = DmTensor<D, Chips, Cluster, Halves<I>, m![{ Blocks<I> }, Group]>;
+type Packet<I, Chips = Chip> = DmTensor<f32, Chips, Cluster, Halves<I>, m![1 # 8]>;
 
 type Elements<O> = m![O % ({ Block<O> }) = 4];
-type Tile<I, O> = DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, I % (I / 2)]>;
+type Tile<I, O, Chips = Chip> =
+    DmTensor<bf16, Chips, Cluster, Slices<I, O>, m![{ Elements<O> }, I % (I / 2)]>;
 
-impl<I: AxisName, O: AxisName, A, K, V, Y: Memory> Op<&Vector<I>>
-    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y>, Chip, K, V>
+impl<I: AxisName, O: AxisName, A, K, V, Y: Memory, Chips: M + 'static> Op<&Vector<I, Chips>>
+    for BlockScaled<I, O, f4e2m1, f8e4m3, Scales<I, O>, Late<A, Y, Chips>, Chips, K, V>
 where
-    K: Borrow<HbmTensor<f4e2m1, Chip, m![O, I]>>,
-    V: Borrow<HbmTensor<f8e4m3, Chip, Scales<I, O>>>,
-    Held<Y>: Borrow<Scale>,
-    A: Op<Half<I>, Output = Half<I>>,
+    K: Borrow<HbmTensor<f4e2m1, Chips, m![O, I]>>,
+    V: Borrow<HbmTensor<f8e4m3, Chips, Scales<I, O>>>,
+    Held<Y, Chips>: Borrow<Scale<Chips>>,
+    A: Op<Half<I, bf16, Chips>, Output = Half<I, bf16, Chips>>,
 {
-    type Output = Vector<O>;
+    type Output = Vector<O, Chips>;
 
     /// Project one contiguous BF16 input row; both widths must be positive multiples of 256, and
     /// two rows' block scales of each slice's input half must fit its 8 KiB of vector registers.
-    fn forward(&self, device: &mut Device, input: &Vector<I>) -> Self::Output {
+    fn forward(&self, device: &mut Device, input: &Vector<I, Chips>) -> Self::Output {
         const {
             assert!(
                 I::SIZE > 0
@@ -102,7 +104,7 @@ where
         };
         // Output rows `index..index + 4` of each slice's block as BF16 code times block scale, two
         // rows a pass so a pass's block scales fit the vector registers.
-        let read = |device: &mut Device, index: usize| -> Tile<I, O> {
+        let read = |device: &mut Device, index: usize| -> Tile<I, O, Chips> {
             let coded = (
                 OneRow::<I, O>::to_dm(device, self.codes(), index),
                 OneRow::<I, O>::to_dm(device, self.scales(), index),
@@ -113,30 +115,31 @@ where
                 |values| values,
             )
         };
-        let input: Half<I> = input.to_dm(&mut device.tdma);
+        let input: Half<I, bf16, Chips> = input.to_dm(&mut device.tdma);
         let input = self.contract.input.forward(&mut *device, input);
         // SAFETY: names each copy of the input half after the output block its slices project.
-        let input: DmTensor<bf16, Chip, Cluster, Slices<I, O>, m![I % (I / 2)]> =
+        let input: DmTensor<bf16, Chips, Cluster, Slices<I, O>, m![I % (I / 2)]> =
             unsafe { input.reshape() };
-        let input: TrfTensor<bf16, Chip, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> = device
-            .sub
-            .begin(input.view())
-            .fetch::<m![I % (I / 2) / 16], m![I % 16]>()
-            .collect::<m![I % (I / 2) / 16], m![I % 16]>()
-            .to_trf();
-        let output: &Scale = self.contract.output.borrow();
-        let scale: DmTensor<f32, Chip, Cluster, Reduced<O>, m![1 # 8]> =
+        let input: TrfTensor<bf16, Chips, Cluster, Slices<I, O>, m![1], m![1, I % (I / 2)]> =
+            device
+                .sub
+                .begin(input.view())
+                .fetch::<m![I % (I / 2) / 16], m![I % 16]>()
+                .collect::<m![I % (I / 2) / 16], m![I % 16]>()
+                .to_trf();
+        let output: &Scale<Chips> = self.contract.output.borrow();
+        let scale: DmTensor<f32, Chips, Cluster, Reduced<O>, m![1 # 8]> =
             output.to_dm(&mut device.tdma);
         let scale = scalar::register(device, &scale);
-        let mut output: DmTensor<bf16, Chip, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
+        let mut output: DmTensor<bf16, Chips, Cluster, Reduced<O>, m![O % ({ Block<O> })]> =
             DmTensor::new();
         for index in 0..(O::SIZE / 256) {
             let tile = read(device, 4 * index);
-            let partial: DmTensor<f32, Chip, Cluster, Slices<I, O>, m![{ Elements<O> }, 1 # 8]> =
+            let partial: DmTensor<f32, Chips, Cluster, Slices<I, O>, m![{ Elements<O> }, 1 # 8]> =
                 Contraction::<I, O>::sums(device, &tile, &input)
                     .commit_trim::<m![1 # 8]>()
                     .commit();
-            let value: DmTensor<bf16, Chip, Cluster, Reduced<O>, Elements<O>> =
+            let value: DmTensor<bf16, Chips, Cluster, Reduced<O>, Elements<O>> =
                 Partials::<O, Elements<O>>::rounded(
                     Partials::<O, Elements<O>>::reduced(&mut device.main, partial.view())
                         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &scale),
