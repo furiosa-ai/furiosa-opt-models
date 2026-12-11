@@ -39,7 +39,11 @@ impl<R: AxisName, U: AxisName> GateTile<R, U> {
 
     const fn parts(features: usize) -> usize {
         assert!(features > 0 && features.is_multiple_of(64));
-        let unit = if features.is_multiple_of(128) { 128 } else { 64 };
+        let unit = if features.is_multiple_of(128) {
+            128
+        } else {
+            64
+        };
         let chunks = features / unit;
         let mut parts = Self::PARTS;
         while parts > 1 && !chunks.is_multiple_of(parts) {
@@ -1108,49 +1112,37 @@ fn quantize_kept_blocks<In: AxisName, I: AxisName, R: AxisName, const K: usize, 
         ]>(block);
         // SAFETY: each block's `GateUp<I>` passes split evenly into `Term = 2` halves of `I`.
         let paired = unsafe {
-            blk.reshape::<
-                Chips,
-                m![{ B<R> } / ({ Hr<R> })],
-                HalfKept<In, I, R>,
-                m![
-                    { Bs<R> } = 1 # ({ Bs<R> }),
-                    Term,
-                    I / ({ Np<In, I, R> }),
-                    { B<R> } % 8,
-                    I % ({ Nr<In, I, R> })
-                ],
-            >()
+            blk.reshape::<Chips, m![{ B<R> } / ({ Hr<R> })], HalfKept<In, I, R>, m![
+                { Bs<R> } = 1 # ({ Bs<R> }),
+                Term,
+                I / ({ Np<In, I, R> }),
+                { B<R> } % 8,
+                I % ({ Nr<In, I, R> })
+            ]>()
         };
-        let gate = paired.tile::<
-            m![Term],
-            1,
-            m![
-                { Bs<R> } = 1 # ({ Bs<R> }),
-                Term = 1 # 2,
-                I / ({ Np<In, I, R> }),
-                { B<R> } % 8,
-                I % ({ Nr<In, I, R> })
-            ],
-        >(0);
-        let up = paired.tile::<
-            m![Term],
-            1,
-            m![
-                { Bs<R> } = 1 # ({ Bs<R> }),
-                Term = 1 # 2,
-                I / ({ Np<In, I, R> }),
-                { B<R> } % 8,
-                I % ({ Nr<In, I, R> })
-            ],
-        >(1);
+        let gate = paired.tile::<m![Term], 1, m![
+            { Bs<R> } = 1 # ({ Bs<R> }),
+            Term = 1 # 2,
+            I / ({ Np<In, I, R> }),
+            { B<R> } % 8,
+            I % ({ Nr<In, I, R> })
+        ]>(0);
+        let up = paired.tile::<m![Term], 1, m![
+            { Bs<R> } = 1 # ({ Bs<R> }),
+            Term = 1 # 2,
+            I / ({ Np<In, I, R> }),
+            { B<R> } % 8,
+            I % ({ Nr<In, I, R> })
+        ]>(1);
         let mut up_buf: DmTensor<
             bf16,
             Chips,
             m![{ B<R> } / ({ Hr<R> })],
             HalfKept<In, I, R>,
             HalfElem<In, I, R>,
-        >,
-                            up_buf: DmTensor<
+        > = DmTensor::new();
+        up.to_dm_view(&mut device.tdma, up_buf.view_mut());
+        let activated: DmTensor<
             bf16,
             Chips,
             m![{ B<R> } / ({ Hr<R> })],
@@ -1431,13 +1423,12 @@ fn quantize_kept_blocks<In: AxisName, I: AxisName, R: AxisName, const K: usize, 
         );
     };
 
-    let mut store_block = |device: &mut Device,
-                           input: &KeptDm<bf16, In, GateUp<I>, R, Chips>,
-                           block: usize| {
-        let (act, up) = start_block(device, block);
-        finish_block(device, act, up, block);
-        let _ = input;
-    };
+    let mut store_block =
+        |device: &mut Device, input: &KeptDm<bf16, In, GateUp<I>, R, Chips>, block: usize| {
+            let (act, up) = start_block(device, block);
+            finish_block(device, act, up, block);
+            let _ = input;
+        };
     let _ = &mut store_block;
     if let Some(active) = live_blocks {
         if active <= 1 {
@@ -1508,15 +1499,9 @@ fn quantize_paired_c0_kept<
         I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
         { Symbol<C0Rows<In, GateUp<I>, R, C0>> } / 8 # ({ Rpad<R> })
     ];
-    type HalfElem<In, I, R, const C0: usize> =
-        m![I / ({ Np<In, I, R> }), { Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> })];
-    type HalfDm<D, In, I, R, Chips, const C0: usize> = DmTensor<
-        D,
-        Chips,
-        m![Term = 1 # 2],
-        HalfSlice<In, I, R, C0>,
-        HalfElem<In, I, R, C0>,
-    >;
+    type HalfElem<In, I, R, const C0: usize> = m![I / ({ Np<In, I, R> }), { Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> })];
+    type HalfDm<D, In, I, R, Chips, const C0: usize> =
+        DmTensor<D, Chips, m![Term = 1 # 2], HalfSlice<In, I, R, C0>, HalfElem<In, I, R, C0>>;
 
     const {
         assert!(Half::<R>::SIZE == 128);
@@ -1531,12 +1516,9 @@ fn quantize_paired_c0_kept<
 
     // SAFETY: `GateUp<I>` splits evenly into `Term = 2` cluster halves (Cluster 0 = Gate, Cluster 1 = Up).
     let paired = unsafe {
-        input.view().reshape::<
-            Chips,
-            m![Term],
-            HalfSlice<In, I, R, C0>,
-            HalfElem<In, I, R, C0>,
-        >()
+        input
+            .view()
+            .reshape::<Chips, m![Term], HalfSlice<In, I, R, C0>, HalfElem<In, I, R, C0>>()
     };
     let gate = paired.cluster_tile::<m![Term], 1, m![Term = 1 # 2]>(0);
     let up = paired.cluster_tile::<m![Term], 1, m![Term = 1 # 2]>(1);
@@ -1655,13 +1637,11 @@ fn quantize_paired_c0_kept<
     > = DmTensor::new();
     // SAFETY: every feature slice of a row group holds the same reduced FP8 row scales.
     unsafe {
-        reduced_inner
-            .view()
-            .reshape::<Chips, m![Term = 1 # 2], m![
-                { Symbol<C0Rows<In, GateUp<I>, R, C0>> } / 8 # ({ Rpad<R> }),
-                I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
-                I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> })
-            ], m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8]>()
+        reduced_inner.view().reshape::<Chips, m![Term = 1 # 2], m![
+            { Symbol<C0Rows<In, GateUp<I>, R, C0>> } / 8 # ({ Rpad<R> }),
+            I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+            I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> })
+        ], m![{ Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8]>()
     }
     .to_dm_view(&mut device.tdma, scales_dm.view_mut());
     let inv_scales_vrf: VrfTensor<
@@ -1819,8 +1799,8 @@ impl<
     >
 where
     W: core::borrow::Borrow<
-        HbmTensor<f8e4m3, Chips, crate::tensor::form::grouped::Packets<In, GateUp<I>, Tile>>,
-    >,
+            HbmTensor<f8e4m3, Chips, crate::tensor::form::grouped::Packets<In, GateUp<I>, Tile>>,
+        >,
     S: core::borrow::Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<I>> }]>>,
 {
     type Output = QuantizedRows<R, I, K, Chips>;

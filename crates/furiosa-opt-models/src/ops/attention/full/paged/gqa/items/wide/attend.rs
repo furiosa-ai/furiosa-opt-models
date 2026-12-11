@@ -116,19 +116,20 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         };
         // Pair `pair`'s queries written in their half of `queries`: a column's query puts one
         // (head, group) row on a token slice, which its chain spreads over the column on chip.
-        let to_dm = |context: &mut Device,
-                     (queries, pair): (&mut Self::WideQueries<Waves, Chips>, usize)| {
-            let rows = Tables::<Waves, Chips, Time>::pair(&items.tables.queries, pair);
-            query
-                .gather::<m![QRows], m![KvHeads, Groups, Head]>()
-                .by_byte_offsets(&rows)
-                .to_dm_view(
-                    &mut context.tdma,
-                    queries
-                        .view_mut()
-                        .tile::<m![Waves % 4 / 2], 1, m![1 #{!} 2, Waves % 2, Head]>(pair % 2),
-                );
-        };
+        let to_dm =
+            |context: &mut Device,
+             (queries, pair): (&mut Self::WideQueries<Waves, Chips>, usize)| {
+                let rows = Tables::<Waves, Chips, Time>::pair(&items.tables.queries, pair);
+                query
+                    .gather::<m![QRows], m![KvHeads, Groups, Head]>()
+                    .by_byte_offsets(&rows)
+                    .to_dm_view(
+                        &mut context.tdma,
+                        queries
+                            .view_mut()
+                            .tile::<m![Waves % 4 / 2], 1, m![1 #{!} 2, Waves % 2, Head]>(pair % 2),
+                    );
+            };
         // Pair `pair`'s rounded rows stored: a group's columns write its row with the same bytes,
         // a column of no item its own sink.
         let store = |context: &mut Device,
@@ -219,54 +220,65 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         };
         // Wave `wave`'s chain: every column's item scored and normalized over its group, its rows
         // rounded into their half of `rounded`; what a merge keeps of it returned.
-        let attend =
-            |context: &mut Device,
-             (shape, (keys, limits)): (Shape, (&Self::WideKeys<Chips, Time>, &Self::WideLimits<Waves, Chips>)),
-             ((queries, in_dm), wave): ((&Self::WideQueries<Waves, Chips>, &Self::WideInDm<Kv, Chips, Time>), usize),
-             rounded: &mut Self::WideRounded<Waves, Chips>|
-             -> Self::WideKept<Chips> {
-                let heads: Self::WideDm<bf16, m![{ Self::WideRows }, Head], Chips> = Self::spread::<
-                    m![Head / 16],
-                    m![Head / 16, KvHeads % ({ Local<KvHeads> }), Groups],
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                >(
-                    context,
-                    (queries, wave),
-                    SwitchConfig::CustomBroadcast { ring_size: 16 },
-                );
-                // A column's limit, which its first slice holds, spread over its token slices.
-                let limit: Self::WideLimit<Chips> = context
-                    .main
-                    .begin(
-                        limits
-                            .view()
-                            .tile::<m![Waves], 1, m![Waves = 1 # Waves, 1 # 8]>(wave),
-                    )
-                    .fetch::<m![1], m![1 # 8]>()
-                    .switch::<ColumnSlices<m![Block]>, m![1]>(SwitchConfig::CustomBroadcast {
-                        ring_size: 16,
-                    })
-                    .collect::<m![1], m![1 # 8]>()
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
-                let limit: Self::WideVrf<i32, m![1 # 8], Chips> = context
-                    .sub
-                    .begin(limit.view())
-                    .fetch::<m![1], m![1 # 8]>()
-                    .collect::<m![1], m![1 # 8]>()
-                    .to_vrf();
-                self.attend::<m![Groups], m![Time / 8], _, _, _, _, _, _, _, _>(
-                    context,
-                    ((&heads, &limit), (keys, in_dm)),
-                    (shape.units, shape.depth),
-                    (wave, rounded),
+        let attend = |context: &mut Device,
+                      (shape, (keys, limits)): (
+            Shape,
+            (
+                &Self::WideKeys<Chips, Time>,
+                &Self::WideLimits<Waves, Chips>,
+            ),
+        ),
+                      ((queries, in_dm), wave): (
+            (
+                &Self::WideQueries<Waves, Chips>,
+                &Self::WideInDm<Kv, Chips, Time>,
+            ),
+            usize,
+        ),
+                      rounded: &mut Self::WideRounded<Waves, Chips>|
+         -> Self::WideKept<Chips> {
+            let heads: Self::WideDm<bf16, m![{ Self::WideRows }, Head], Chips> = Self::spread::<
+                m![Head / 16],
+                m![Head / 16, KvHeads % ({ Local<KvHeads> }), Groups],
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                context,
+                (queries, wave),
+                SwitchConfig::CustomBroadcast { ring_size: 16 },
+            );
+            // A column's limit, which its first slice holds, spread over its token slices.
+            let limit: Self::WideLimit<Chips> = context
+                .main
+                .begin(
+                    limits
+                        .view()
+                        .tile::<m![Waves], 1, m![Waves = 1 # Waves, 1 # 8]>(wave),
                 )
-            };
+                .fetch::<m![1], m![1 # 8]>()
+                .switch::<ColumnSlices<m![Block]>, m![1]>(SwitchConfig::CustomBroadcast {
+                    ring_size: 16,
+                })
+                .collect::<m![1], m![1 # 8]>()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            let limit: Self::WideVrf<i32, m![1 # 8], Chips> = context
+                .sub
+                .begin(limit.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .to_vrf();
+            self.attend::<m![Groups], m![Time / 8], _, _, _, _, _, _, _, _>(
+                context,
+                ((&heads, &limit), (keys, in_dm)),
+                (shape.units, shape.depth),
+                (wave, rounded),
+            )
+        };
         let setup = |context: &mut Device| {
             let rounded = <Self::WideRounded<Waves, Chips>>::new();
             let mut queries = <Self::WideQueries<Waves, Chips>>::new();

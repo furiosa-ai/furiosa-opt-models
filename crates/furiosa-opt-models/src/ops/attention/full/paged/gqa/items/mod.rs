@@ -20,8 +20,8 @@ use furiosa_opt_std::runtime::HbmBuffer;
 pub use attend::ItemKvScalar;
 pub use plan::{Plan, Tiling};
 pub use slots::Records;
-pub use wide::{WideTime64, WideTime128};
 use std::io;
+pub use wide::{WideTime64, WideTime128};
 
 mod attend;
 mod packed;
@@ -1004,8 +1004,8 @@ impl<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName>
         const {
             assert!(G::SIZE == 4 && KvHeads::SIZE == 8 && Head::SIZE == 128 && Q::SIZE == 4096);
         }
-        let rounded =
-            attention.run_wide::<Waves, Rows, Rows, Chip, bf16, WideTime64, H, S, Env, true>(
+        let rounded = attention
+            .run_wide::<Waves, Rows, Rows, Chip, bf16, WideTime64, H, S, Env, true>(
                 dev,
                 env,
                 (query, attended),

@@ -1,6 +1,7 @@
 #![feature(register_tool)]
 #![register_tool(furiosa_opt)]
 
+use furiosa_opt_models::Module;
 use furiosa_opt_models::ops::attention::geometry;
 use furiosa_opt_models::ops::attention::gqa::{Cache, Pages, Windowed};
 use furiosa_opt_models::ops::convolution::causal::{CausalConv1d, ConvState};
@@ -8,7 +9,6 @@ use furiosa_opt_models::ops::index::table::{BlockCounts, BlockIndex};
 use furiosa_opt_models::tensor::cache::{Block, Blocks, KeyValue};
 use furiosa_opt_models::tensor::memory;
 use furiosa_opt_models::tensor::parallel::Chip;
-use furiosa_opt_models::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 axes![
@@ -43,9 +43,11 @@ fn attend_shared_prefix(
     blocks: &Blocks<SharedKv, SharedHead, bf16, Chip>,
     pages: &Pages<SharedRows, SharedWindows, Chip>,
 ) -> HbmTensor<bf16, Chip, m![SharedRows, SharedQueries]> {
-    Op::forward(
+    Module::forward(
         &Windowed::<SharedKv, SharedGroups, SharedHead, SHARED_SCALE>::default(),
         device,
+        (),
+        &mut (),
         (query, blocks, pages),
     )
 }

@@ -428,7 +428,9 @@ impl<const P: usize> QuantizeRows<P> {
                     .vector_intra_slice_tag(TagMode::Zero)
                     .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
                     .vector_narrow_split::<m![R % 8, W % ({ Kc<W, P> }) / 4], m![W % 4]>()
-                    .vector_intra_slice_reduce::<W, m![R % 8], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+                    .vector_intra_slice_reduce::<W, m![R % 8], m![1 # 4]>(
+                        IntraSliceReduceOpF32::Max,
+                    )
                     .vector_fp_div(448.0_f32)
                     .vector_widen_pad::<m![1 # 8]>()
                     .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
@@ -740,11 +742,6 @@ impl<const P: usize> QuantizeRows<P> {
 #[derive(Clone, Debug)]
 struct QuantCopyParts<const P: usize>;
 
-impl<const P: usize> AxisName for QuantCopyParts<P> {
-    const NAME: Ident = Ident::new("QuantCopyParts");
-    const SIZE: usize = P;
-}
-
 #[derive(Clone, Debug)]
 struct QuantStageRows<const P: usize>;
 
@@ -776,8 +773,10 @@ impl AxisName for QuantTinyRows {
 }
 
 impl<R: AxisName, W: AxisName, const P: usize, Chips: M>
-    Op<(&HbmTensor<bf16, Chips, m![R, W]>, &crate::tensor::scalar::Value<Chips>)>
-    for QuantizeRows<P>
+    Op<(
+        &HbmTensor<bf16, Chips, m![R, W]>,
+        &crate::tensor::scalar::Value<Chips>,
+    )> for QuantizeRows<P>
 {
     type Output = QuantizedRows<R, W, P, Chips>;
 
@@ -810,32 +809,27 @@ impl<R: AxisName, W: AxisName, const P: usize, Chips: M>
             // SAFETY: `Qr # R` selects rows `0..8` across all 256 slices of Cluster 0 (`1` row/slice).
             unsafe { input.view().reshape::<Chips, m![{ Qr } # R, W]>() }
                 .to_dm_view(&mut device.tdma, src.view_mut());
-            let scales_dm: DmTensor<
-                f32,
-                Chips,
-                m![1 # 2],
-                m![{ Qr }, { Cp<P> }],
-                m![1 # 8],
-            > = device
-                .main
-                .begin(src.view())
-                .fetch::<m![1, W % ({ Kc<W, P> }) / 16], m![W % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![1, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
-                .vector_narrow_split::<m![1, W % ({ Kc<W, P> }) / 4], m![W % 4]>()
-                .vector_intra_slice_reduce::<W, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
-                .vector_fp_div(448.0_f32)
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
-                .vector_inter_slice_reduce::<m![{ Qr }, { Cp<P> }], m![1]>(
-                    InterSliceReduceOpF32::Max,
-                )
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
+            let scales_dm: DmTensor<f32, Chips, m![1 # 2], m![{ Qr }, { Cp<P> }], m![1 # 8]> =
+                device
+                    .main
+                    .begin(src.view())
+                    .fetch::<m![1, W % ({ Kc<W, P> }) / 16], m![W % 16]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![1, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
+                    .vector_narrow_split::<m![1, W % ({ Kc<W, P> }) / 4], m![W % 4]>()
+                    .vector_intra_slice_reduce::<W, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+                    .vector_fp_div(448.0_f32)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
+                    .vector_inter_slice_reduce::<m![{ Qr }, { Cp<P> }], m![1]>(
+                        InterSliceReduceOpF32::Max,
+                    )
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
             // SAFETY: every K-part slice holds the same reduced FP8 row scale.
             let sc_view = unsafe {
                 scales_dm
@@ -2542,7 +2536,6 @@ pub(super) fn store_chip_ordered_rows<
         store_chip(device, &kept, dst, 1, half_c1);
     }
 }
-
 
 pub(super) fn store_half_shard_rows<
     D: MaterializableScalar,

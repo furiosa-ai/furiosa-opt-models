@@ -194,14 +194,8 @@ async fn upload_norm(device: &mut Device, seed: usize) -> RmsNorm<Hidden, EPSILO
 async fn upload_head_norm(
     device: &mut Device,
     seed: usize,
-) -> HeadNorm<
-    Head,
-    Chip,
-    HbmTensor<f32, Chip, m![Head]>,
-    HbmTensor<f32, Chip, m![1]>,
-    EPSILON,
-    Head,
-> {
+) -> HeadNorm<Head, Chip, HbmTensor<f32, Chip, m![Head]>, HbmTensor<f32, Chip, m![1]>, EPSILON, Head>
+{
     let w = HostTensor::<f32, m![Head]>::from_vec((0..Head::SIZE).map(|c| norm_gain(c, seed)))
         .to_hbm(&mut device.pdma)
         .await
@@ -272,7 +266,9 @@ fn cpu_head_norm_rotary(v: &[f64], heads: usize, seed: usize, cos_v: f64, sin_v:
         let inv = 1.0 / (ms + EPS_F64).sqrt();
         let normed: Vec<f64> = (0..Head::SIZE)
             .map(|c| {
-                f64::from(bf16::from_f32((sl[c] * inv * f64::from(norm_gain(c, seed))) as f32).to_f32())
+                f64::from(
+                    bf16::from_f32((sl[c] * inv * f64::from(norm_gain(c, seed))) as f32).to_f32(),
+                )
             })
             .collect();
         let half = Head::SIZE / 2;
@@ -286,11 +282,7 @@ fn cpu_head_norm_rotary(v: &[f64], heads: usize, seed: usize, cos_v: f64, sin_v:
     out
 }
 
-fn cpu_ref_row(
-    row: usize,
-    cell: &CellSpec,
-    row_blocks: &[usize],
-) -> Vec<f64> {
+fn cpu_ref_row(row: usize, cell: &CellSpec, row_blocks: &[usize]) -> Vec<f64> {
     let x: Vec<f64> = (0..Hidden::SIZE)
         .map(|c| f64::from(input_val(row, c).to_f32()))
         .collect();
@@ -340,8 +332,7 @@ fn cpu_ref_row(
                     let slot = tok % Block::SIZE;
                     acc += weights[tok] * f64::from(kv_val(blk, slot, 1, kh, d).to_f32());
                 }
-                attn[qh * Head::SIZE + d] =
-                    f64::from(bf16::from_f32((acc / sum) as f32).to_f32());
+                attn[qh * Head::SIZE + d] = f64::from(bf16::from_f32((acc / sum) as f32).to_f32());
             }
         }
     }
@@ -442,13 +433,12 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
             }
         }
     }
-    let kv_buf = HostTensor::<bf16, m![PoolBlocks, Block, KeyValue, KvHeads, Head]>::from_vec(
-        kv_host,
-    )
-    .to_hbm::<Chip, m![PoolBlocks, Block, KeyValue, KvHeads, Head]>(&mut device.pdma)
-    .await
-    .unwrap()
-    .into_buffer();
+    let kv_buf =
+        HostTensor::<bf16, m![PoolBlocks, Block, KeyValue, KvHeads, Head]>::from_vec(kv_host)
+            .to_hbm::<Chip, m![PoolBlocks, Block, KeyValue, KvHeads, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_buffer();
     let cache: AttnBlocks = Blocks {
         tokens: memory::blocks(kv_buf, AttnBlocks::BLOCK_STRIDE as usize)
             .unwrap()
@@ -457,18 +447,114 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
     let stride = AttnBlocks::BLOCK_STRIDE;
 
     let cells = [
-        CellSpec { name: "D1@1K", live: 1, ctx: 1024, history: 0, shared_prefix: false, gist_ms: 8.67, floor_ms: 6.71 },
-        CellSpec { name: "D8@1K", live: 8, ctx: 1024, history: 0, shared_prefix: false, gist_ms: 9.65, floor_ms: 7.57 },
-        CellSpec { name: "D32@1K", live: 32, ctx: 1024, history: 0, shared_prefix: false, gist_ms: 14.01, floor_ms: 10.52 },
-        CellSpec { name: "D64(25k)", live: 64, ctx: 25, history: 0, shared_prefix: false, gist_ms: 10.54, floor_ms: 6.78 },
-        CellSpec { name: "D128(25k)", live: 128, ctx: 25, history: 0, shared_prefix: false, gist_ms: 12.36, floor_ms: 6.98 },
-        CellSpec { name: "D128@1K", live: 128, ctx: 1024, history: 0, shared_prefix: false, gist_ms: 29.18, floor_ms: 22.34 },
-        CellSpec { name: "D1@4K", live: 1, ctx: 4096, history: 0, shared_prefix: false, gist_ms: 9.06, floor_ms: 7.07 },
-        CellSpec { name: "D32@4K", live: 32, ctx: 4096, history: 0, shared_prefix: false, gist_ms: 25.48, floor_ms: 22.15 },
-        CellSpec { name: "D1@16K", live: 1, ctx: 16384, history: 0, shared_prefix: false, gist_ms: 10.64, floor_ms: 8.52 },
-        CellSpec { name: "P128", live: 128, ctx: 128, history: 0, shared_prefix: true, gist_ms: 11.70, floor_ms: 6.60 },
-        CellSpec { name: "P1024", live: 1024, ctx: 1024, history: 0, shared_prefix: true, gist_ms: 51.60, floor_ms: 28.66 },
-        CellSpec { name: "P1024+1K", live: 1024, ctx: 2048, history: 1024, shared_prefix: true, gist_ms: 55.88, floor_ms: 31.05 },
+        CellSpec {
+            name: "D1@1K",
+            live: 1,
+            ctx: 1024,
+            history: 0,
+            shared_prefix: false,
+            gist_ms: 8.67,
+            floor_ms: 6.71,
+        },
+        CellSpec {
+            name: "D8@1K",
+            live: 8,
+            ctx: 1024,
+            history: 0,
+            shared_prefix: false,
+            gist_ms: 9.65,
+            floor_ms: 7.57,
+        },
+        CellSpec {
+            name: "D32@1K",
+            live: 32,
+            ctx: 1024,
+            history: 0,
+            shared_prefix: false,
+            gist_ms: 14.01,
+            floor_ms: 10.52,
+        },
+        CellSpec {
+            name: "D64(25k)",
+            live: 64,
+            ctx: 25,
+            history: 0,
+            shared_prefix: false,
+            gist_ms: 10.54,
+            floor_ms: 6.78,
+        },
+        CellSpec {
+            name: "D128(25k)",
+            live: 128,
+            ctx: 25,
+            history: 0,
+            shared_prefix: false,
+            gist_ms: 12.36,
+            floor_ms: 6.98,
+        },
+        CellSpec {
+            name: "D128@1K",
+            live: 128,
+            ctx: 1024,
+            history: 0,
+            shared_prefix: false,
+            gist_ms: 29.18,
+            floor_ms: 22.34,
+        },
+        CellSpec {
+            name: "D1@4K",
+            live: 1,
+            ctx: 4096,
+            history: 0,
+            shared_prefix: false,
+            gist_ms: 9.06,
+            floor_ms: 7.07,
+        },
+        CellSpec {
+            name: "D32@4K",
+            live: 32,
+            ctx: 4096,
+            history: 0,
+            shared_prefix: false,
+            gist_ms: 25.48,
+            floor_ms: 22.15,
+        },
+        CellSpec {
+            name: "D1@16K",
+            live: 1,
+            ctx: 16384,
+            history: 0,
+            shared_prefix: false,
+            gist_ms: 10.64,
+            floor_ms: 8.52,
+        },
+        CellSpec {
+            name: "P128",
+            live: 128,
+            ctx: 128,
+            history: 0,
+            shared_prefix: true,
+            gist_ms: 11.70,
+            floor_ms: 6.60,
+        },
+        CellSpec {
+            name: "P1024",
+            live: 1024,
+            ctx: 1024,
+            history: 0,
+            shared_prefix: true,
+            gist_ms: 51.60,
+            floor_ms: 28.66,
+        },
+        CellSpec {
+            name: "P1024+1K",
+            live: 1024,
+            ctx: 2048,
+            history: 1024,
+            shared_prefix: true,
+            gist_ms: 55.88,
+            floor_ms: 31.05,
+        },
     ];
 
     eprintln!(
@@ -491,8 +577,7 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
 
         let mut table_vec = vec![0i32; Rows::SIZE * ContextWindows::SIZE * BlockIndex::SIZE];
         let mut len_vec = vec![0i32; ContextWindows::SIZE * Rows::SIZE];
-        let mut bias_vec =
-            vec![f32::NEG_INFINITY; Rows::SIZE * ContextWindows::SIZE * Cache::SIZE];
+        let mut bias_vec = vec![f32::NEG_INFINITY; Rows::SIZE * ContextWindows::SIZE * Cache::SIZE];
 
         let mut row0_blocks = Vec::with_capacity(blocks_per_row);
         for r in 0..cell.live {
@@ -561,7 +646,15 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
             last_out = Some(
                 launch(
                     run_qwen3_fp8_1l,
-                    (&mut device, &model, &x, &rotation, &cache, &pages, &live_val),
+                    (
+                        &mut device,
+                        &model,
+                        &x,
+                        &rotation,
+                        &cache,
+                        &pages,
+                        &live_val,
+                    ),
                 )
                 .await
                 .expect("warmup launch"),
@@ -573,7 +666,15 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
             spans.lock().unwrap().clear();
             let out = launch(
                 run_qwen3_fp8_1l,
-                (&mut device, &model, &x, &rotation, &cache, &pages, &live_val),
+                (
+                    &mut device,
+                    &model,
+                    &x,
+                    &rotation,
+                    &cache,
+                    &pages,
+                    &live_val,
+                ),
             )
             .await
             .expect("timed launch");

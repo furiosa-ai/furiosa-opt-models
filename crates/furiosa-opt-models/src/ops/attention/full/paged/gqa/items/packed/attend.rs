@@ -137,38 +137,45 @@ where
         };
         // Wave `wave`'s rounded rows stored, the last wave of a launch and the first of its pair: a
         // group's first column writes its lanes' rows, every other column lane its own sink.
-        let last =
-            |context: &mut Device,
-             wave: usize,
-             rounded: &Self::PackedRounded<Waves, Chips>,
-             attended: HbmTensorViewMut<'_, bf16, Chips, m![ORows, KvHeads, Groups, Head]>| {
-                // SAFETY: each slice of a group holds its lanes' rows, so each column's first does.
-                let leads: DmTensorView<
-                    '_,
-                    bf16,
-                    Chips,
-                    Self::ItemCluster,
-                    m![Column, 1 # 4],
-                    m![Waves % 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
-                > = unsafe { rounded.view().reshape() };
-                let lead =
+        let last = |context: &mut Device,
+                    wave: usize,
+                    rounded: &Self::PackedRounded<Waves, Chips>,
+                    attended: HbmTensorViewMut<
+            '_,
+            bf16,
+            Chips,
+            m![ORows, KvHeads, Groups, Head],
+        >| {
+            // SAFETY: each slice of a group holds its lanes' rows, so each column's first does.
+            let leads: DmTensorView<
+                '_,
+                bf16,
+                Chips,
+                Self::ItemCluster,
+                m![Column, 1 # 4],
+                m![Waves % 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
+            > = unsafe { rounded.view().reshape() };
+            let lead =
                     leads.tile::<
                         m![Waves % 2],
                         1,
                         m![1 # 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
                     >(wave % 2);
-                let outputs = Tables::wave(&items.tables.outputs, wave);
-                attended
-                    .scatter::<m![ORows], m![KvHeads, Groups, Head]>()
-                    .by_byte_offsets(outputs.view())
-                    .from_dm_view(&mut context.tdma, lead);
-            };
+            let outputs = Tables::wave(&items.tables.outputs, wave);
+            attended
+                .scatter::<m![ORows], m![KvHeads, Groups, Head]>()
+                .by_byte_offsets(outputs.view())
+                .from_dm_view(&mut context.tdma, lead);
+        };
         // Wave `wave`'s chain: both lanes of every group scored and normalized over the group,
         // their rows rounded into their half of `rounded`.
         let attend = |context: &mut Device,
                       (shape, keys): (Shape, &Self::PackedKeys<Chips>),
                       (((queries, limits), in_dm), wave): (
-            (&Self::PackedLanes<Waves, Chips>, &Self::PackedInDm<Kv, Chips>),
+            (
+                &Self::PackedLanes<Waves, Chips>,
+                &Self::PackedInDm<Kv, Chips>,
+            ),
             usize,
         ),
                       rounded: &mut Self::PackedRounded<Waves, Chips>| {

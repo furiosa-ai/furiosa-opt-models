@@ -311,20 +311,25 @@ pub(super) fn classify_all_chunks_win<
     drop(any_masked);
 
     // `code = any_valid * (2.0 - any_masked)`: 0 = all masked (skip), 1 = mixed, 2 = all valid (unmasked).
-    let two_minus_am: VrfTensor<f32, Chips, Cl<NWIN>, m![1 # 256], m![Chunks, { Hw<NWIN> }, 1 # 8]> =
-        device
-            .main
-            .begin(am0.view())
-            .fetch::<m![Chunks, { Hw<NWIN> }], m![1 # 8]>()
-            .collect::<m![Chunks, { Hw<NWIN> }], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), -1.0f32)
-            .vector_fp_binary(FpBinaryOp::AddF, 2.0f32)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .to_vrf(&mut device.sub);
+    let two_minus_am: VrfTensor<
+        f32,
+        Chips,
+        Cl<NWIN>,
+        m![1 # 256],
+        m![Chunks, { Hw<NWIN> }, 1 # 8],
+    > = device
+        .main
+        .begin(am0.view())
+        .fetch::<m![Chunks, { Hw<NWIN> }], m![1 # 8]>()
+        .collect::<m![Chunks, { Hw<NWIN> }], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), -1.0f32)
+        .vector_fp_binary(FpBinaryOp::AddF, 2.0f32)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .to_vrf(&mut device.sub);
     drop(am0);
     let code_dm: DmTensor<i32, Chips, Cl<NWIN>, m![1 # 256], m![Chunks, { Hw<NWIN> }]> = device
         .main
@@ -527,10 +532,7 @@ fn update_loaded_window_unmasked<
         .collect::<m![Strips, SubRow, Groups, Head / 8], m![Head % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![Strips, SubRow, Groups, Head / 8, Head % 8 / 4],
-            m![Head % 4],
-        >()
+        .vector_narrow_split::<m![Strips, SubRow, Groups, Head / 8, Head % 8 / 4], m![Head % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha_vrf)
         .vector_widen_concat::<m![Strips, SubRow, Groups, Head / 8], m![Head % 8]>()
         .vector_final()
@@ -613,7 +615,10 @@ fn load_window<
     bias: &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
     chunk: usize,
     at: usize,
-) -> (KvDm<KvHeads, Head, Chips>, BiasDm<Strips, SubRow, KvHeads, Chips>) {
+) -> (
+    KvDm<KvHeads, Head, Chips>,
+    BiasDm<Strips, SubRow, KvHeads, Chips>,
+) {
     let kv_dm = load_window_kv_only(device, history, at);
 
     let mut bias_raw: DmTensor<
@@ -626,14 +631,7 @@ fn load_window<
     // SAFETY: `Rows == Chunks * Cl2 * QSl4 * Strips * SubRow` and `Cache == Shards8 * ShardKeys`.
     unsafe {
         bias.view().reshape::<Chips, m![
-            Chunks,
-            Cl2,
-            QSl4,
-            Strips,
-            SubRow,
-            Windows,
-            Shards8,
-            ShardKeys
+            Chunks, Cl2, QSl4, Strips, SubRow, Windows, Shards8, ShardKeys
         ]>()
     }
     .tile::<m![Chunks], 1, m![
@@ -727,13 +725,9 @@ fn shard_qk_and_max<
             )
             .fetch::<m![SubRow, Groups, Head / 16], m![Head % 16]>()
             .collect::<m![SubRow, Groups, Head / 16], m![Head % 16]>()
-            .contract_outer::<
-                m![SubRow, Groups, Head / 32, ShardKeys / 8],
-                m![Head % 32],
-                _,
-                _,
-                _,
-            >(&key_trf)
+            .contract_outer::<m![SubRow, Groups, Head / 32, ShardKeys / 8], m![Head % 32], _, _, _>(
+                &key_trf,
+            )
             .contract_packet::<m![1]>()
             .contract_time::<m![SubRow, Groups, ShardKeys / 8]>()
             .contract_lane::<m![SubRow, Groups, ShardKeys / 8], m![ShardKeys % 8]>(
@@ -746,14 +740,12 @@ fn shard_qk_and_max<
             .vector_final()
             .cast::<bf16, m![ShardKeys % 8 # 16]>()
             .commit_trim::<m![ShardKeys % 8]>()
-            .commit_view(
-                logits.view_mut().tile::<m![Strips], 1, m![
-                    Strips = 1 #{!} Strips,
-                    SubRow,
-                    Groups,
-                    ShardKeys
-                ]>(s),
-            );
+            .commit_view(logits.view_mut().tile::<m![Strips], 1, m![
+                Strips = 1 #{!} Strips,
+                SubRow,
+                Groups,
+                ShardKeys
+            ]>(s));
         drop(bias_vrf);
     }
     drop(key_trf);
@@ -1086,10 +1078,7 @@ fn update_loaded_window<
         .collect::<m![Strips, SubRow, Groups, Head / 8], m![Head % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![Strips, SubRow, Groups, Head / 8, Head % 8 / 4],
-            m![Head % 4],
-        >()
+        .vector_narrow_split::<m![Strips, SubRow, Groups, Head / 8, Head % 8 / 4], m![Head % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha_vrf)
         .vector_widen_concat::<m![Strips, SubRow, Groups, Head / 8], m![Head % 8]>()
         .vector_final()
@@ -1288,10 +1277,7 @@ fn merge_shards_to_hbm<
         .collect::<m![Strips, SubRow, Groups, Head / 8], m![Head % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![Strips, SubRow, Groups, Head / 8, Head % 8 / 4],
-            m![Head % 4],
-        >()
+        .vector_narrow_split::<m![Strips, SubRow, Groups, Head / 8, Head % 8 / 4], m![Head % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &share_vrf)
         .vector_widen_concat::<m![Strips, SubRow, Groups, Head / 8], m![Head % 8]>()
         .vector_inter_slice_reduce::<AgreedSlices<KvHeads>, m![Strips, SubRow, Groups, Head / 8]>(
@@ -1314,16 +1300,8 @@ fn merge_shards_to_hbm<
     > = unsafe { o_merged_raw.reshape() };
     // SAFETY: `Rows == Chunks * Cl2 * QSl4 * Strips * SubRow`.
     let out_view = unsafe {
-        out.view_mut().reshape::<Chips, m![
-            Chunks,
-            Cl2,
-            QSl4,
-            Strips,
-            SubRow,
-            KvHeads,
-            Groups,
-            Head
-        ]>()
+        out.view_mut()
+            .reshape::<Chips, m![Chunks, Cl2, QSl4, Strips, SubRow, KvHeads, Groups, Head]>()
     }
     .tile::<m![Chunks], 1, m![
         Chunks = 1 #{!} Chunks,
@@ -1372,7 +1350,9 @@ pub(super) fn attend_flash_shared<
 
     let divisor: f32 = f32::from_bits(SCALE as u32);
 
-    let load_q = |device: &mut Device, chunk: usize| -> Acc<Strips, SubRow, KvHeads, Groups, Head, bf16, Chips> {
+    let load_q = |device: &mut Device,
+                  chunk: usize|
+     -> Acc<Strips, SubRow, KvHeads, Groups, Head, bf16, Chips> {
         let mut q_staged: DmTensor<
             bf16,
             Chips,
@@ -1382,16 +1362,9 @@ pub(super) fn attend_flash_shared<
         > = DmTensor::new();
         // SAFETY: `Rows == Chunks * Cl2 * QSl4 * Strips * SubRow`.
         unsafe {
-            query.clone().reshape::<Chips, m![
-                Chunks,
-                Cl2,
-                QSl4,
-                Strips,
-                SubRow,
-                KvHeads,
-                Groups,
-                Head
-            ]>()
+            query
+                .clone()
+                .reshape::<Chips, m![Chunks, Cl2, QSl4, Strips, SubRow, KvHeads, Groups, Head]>()
         }
         .tile::<m![Chunks], 1, m![
             Chunks = 1 # Chunks,
@@ -1571,9 +1544,16 @@ pub(super) fn attend_flash_shared<
                         let kv1 = load_window_kv_only(device, history, 1);
                         let (pv0, l0) = shard_exp_pv_and_sum_dm(device, logits0, &m0, kv0);
                         let (kv2, bias2) =
-                            load_window::<Rows, Chunks, Strips, SubRow, KvHeads, Head, Windows, Chips>(
-                                device, history, bias, chunk, 2,
-                            );
+                            load_window::<
+                                Rows,
+                                Chunks,
+                                Strips,
+                                SubRow,
+                                KvHeads,
+                                Head,
+                                Windows,
+                                Chips,
+                            >(device, history, bias, chunk, 2);
                         let state = update_loaded_window_unmasked(
                             device,
                             &q_dm,
@@ -1616,10 +1596,18 @@ pub(super) fn attend_flash_shared<
                             },
                         );
                         let (kv3, bias3) =
-                            load_window::<Rows, Chunks, Strips, SubRow, KvHeads, Head, Windows, Chips>(
-                                device, history, bias, chunk, 3,
-                            );
-                        let state = update_loaded_window_unmasked(device, &q_dm, kv2, divisor, state);
+                            load_window::<
+                                Rows,
+                                Chunks,
+                                Strips,
+                                SubRow,
+                                KvHeads,
+                                Head,
+                                Windows,
+                                Chips,
+                            >(device, history, bias, chunk, 3);
+                        let state =
+                            update_loaded_window_unmasked(device, &q_dm, kv2, divisor, state);
                         let state = update_loaded_window(device, &q_dm, kv3, bias3, divisor, state);
                         drop(q_dm);
                         merge_shards_to_hbm::<
@@ -1635,9 +1623,16 @@ pub(super) fn attend_flash_shared<
                     } else {
                         let q_dm = load_q(device, chunk);
                         let (kv0, bias0) =
-                            load_window::<Rows, Chunks, Strips, SubRow, KvHeads, Head, Windows, Chips>(
-                                device, history, bias, chunk, 0,
-                            );
+                            load_window::<
+                                Rows,
+                                Chunks,
+                                Strips,
+                                SubRow,
+                                KvHeads,
+                                Head,
+                                Windows,
+                                Chips,
+                            >(device, history, bias, chunk, 0);
                         let (logits0, m0) = shard_qk_and_max(device, &q_dm, &kv0, bias0, divisor);
                         let (pv0, l0) = shard_exp_pv_and_sum_dm(device, logits0, &m0, kv0);
                         let mut state = State {
@@ -1657,11 +1652,7 @@ pub(super) fn attend_flash_shared<
                                 Windows,
                                 Chips,
                             >(
-                                device,
-                                history,
-                                bias,
-                                chunk,
-                                step + 1,
+                                device, history, bias, chunk, step + 1
                             );
                             state =
                                 update_loaded_window(device, &q_dm, kv_w, bias_w, divisor, state);
@@ -1693,22 +1684,17 @@ pub(super) fn attend_flash_shared<
                     };
                     #[unroll]
                     for step in 0..3 {
-                        let (kv_w, bias_w) = load_window::<
-                            Rows,
-                            Chunks,
-                            Strips,
-                            SubRow,
-                            KvHeads,
-                            Head,
-                            Windows,
-                            Chips,
-                        >(
-                            device,
-                            history,
-                            bias,
-                            chunk,
-                            step + 1,
-                        );
+                        let (kv_w, bias_w) =
+                            load_window::<
+                                Rows,
+                                Chunks,
+                                Strips,
+                                SubRow,
+                                KvHeads,
+                                Head,
+                                Windows,
+                                Chips,
+                            >(device, history, bias, chunk, step + 1);
                         state = update_loaded_window(device, &q_dm, kv_w, bias_w, divisor, state);
                     }
                     drop(q_dm);
@@ -1733,16 +1719,14 @@ pub(super) fn attend_flash_shared<
                 };
                 #[unroll]
                 for step in 0..3 {
-                    let (kv_w, bias_w) = load_window::<
-                        Rows,
-                        Chunks,
-                        Strips,
-                        SubRow,
-                        KvHeads,
-                        Head,
-                        Windows,
-                        Chips,
-                    >(device, history, bias, chunk, step + 1);
+                    let (kv_w, bias_w) =
+                        load_window::<Rows, Chunks, Strips, SubRow, KvHeads, Head, Windows, Chips>(
+                            device,
+                            history,
+                            bias,
+                            chunk,
+                            step + 1,
+                        );
                     state = update_loaded_window(device, &q_dm, kv_w, bias_w, divisor, state);
                 }
                 drop(q_dm);
@@ -1769,16 +1753,14 @@ pub(super) fn attend_flash_shared<
                     l: l0,
                 };
                 for step in 0..rest {
-                    let (kv_w, bias_w) = load_window::<
-                        Rows,
-                        Chunks,
-                        Strips,
-                        SubRow,
-                        KvHeads,
-                        Head,
-                        Windows,
-                        Chips,
-                    >(device, history, bias, chunk, step + 1);
+                    let (kv_w, bias_w) =
+                        load_window::<Rows, Chunks, Strips, SubRow, KvHeads, Head, Windows, Chips>(
+                            device,
+                            history,
+                            bias,
+                            chunk,
+                            step + 1,
+                        );
                     state = update_loaded_window(device, &q_dm, kv_w, bias_w, divisor, state);
                 }
                 drop(q_dm);
@@ -1859,25 +1841,20 @@ pub(super) fn attend_short_decode<
 
     let divisor: f32 = f32::from_bits(SCALE as u32);
     // SAFETY: `Rows == RowGroups * Cl2 * Sl32 * SeqsPerSlice`.
-    let q_dm: DmTensor<
-        bf16,
-        Chips,
-        m![Cl2],
-        m![KvHeads, Sl32],
-        m![SeqsPerSlice, Groups, Head],
-    > = unsafe {
-        query.reshape::<Chips, m![RowGroups, Cl2, Sl32, SeqsPerSlice, KvHeads, Groups, Head]>()
-    }
-    .tile::<m![RowGroups], 1, m![
-        RowGroups = 1 # RowGroups,
-        Cl2,
-        Sl32,
-        SeqsPerSlice,
-        KvHeads,
-        Groups,
-        Head
-    ]>(0)
-    .to_dm(&mut device.tdma);
+    let q_dm: DmTensor<bf16, Chips, m![Cl2], m![KvHeads, Sl32], m![SeqsPerSlice, Groups, Head]> =
+        unsafe {
+            query.reshape::<Chips, m![RowGroups, Cl2, Sl32, SeqsPerSlice, KvHeads, Groups, Head]>()
+        }
+        .tile::<m![RowGroups], 1, m![
+            RowGroups = 1 # RowGroups,
+            Cl2,
+            Sl32,
+            SeqsPerSlice,
+            KvHeads,
+            Groups,
+            Head
+        ]>(0)
+        .to_dm(&mut device.tdma);
 
     let mut entries: HbmTensor<i32, Chips, m![Cl2, Sl32, SeqsPerSlice, ShortBlocks]> =
         HbmTensor::new();
@@ -2045,14 +2022,11 @@ pub(super) fn attend_short_decode<
         let logits: DmTensor<bf16, Chips, m![Cl2], m![KvHeads, Sl32], m![Groups, ShortKeys]> =
             device
                 .main
-                .begin(
-                    q_dm.view()
-                        .tile::<m![SeqsPerSlice], 1, m![
-                            SeqsPerSlice = 1 # SeqsPerSlice,
-                            Groups,
-                            Head
-                        ]>(s),
-                )
+                .begin(q_dm.view().tile::<m![SeqsPerSlice], 1, m![
+                    SeqsPerSlice = 1 # SeqsPerSlice,
+                    Groups,
+                    Head
+                ]>(s))
                 .fetch::<m![Groups, Head / 16], m![Head % 16]>()
                 .collect::<m![Groups, Head / 16], m![Head % 16]>()
                 .contract_outer::<m![Groups, Head / 32, ShortKeys / 8], m![Head % 32], _, _, _>(
@@ -2184,15 +2158,11 @@ pub(super) fn attend_short_decode<
             .vector_final()
             .cast::<bf16, m![Head % 8 # 16]>()
             .commit_trim::<m![Head % 8]>()
-            .commit_view(
-                out_dm
-                    .view_mut()
-                    .tile::<m![SeqsPerSlice], 1, m![
-                        SeqsPerSlice = 1 #{!} SeqsPerSlice,
-                        Groups,
-                        Head
-                    ]>(s),
-            );
+            .commit_view(out_dm.view_mut().tile::<m![SeqsPerSlice], 1, m![
+                SeqsPerSlice = 1 #{!} SeqsPerSlice,
+                Groups,
+                Head
+            ]>(s));
         drop(val_trf);
         drop(weights);
         drop(sum_vrf);

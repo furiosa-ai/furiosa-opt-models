@@ -1560,7 +1560,6 @@ impl<
     }
 }
 
-
 struct NormThenRotate<'r, Width: AxisName, Head: AxisName, R: AxisName, Chips: M> {
     norm: tiles::Normalize<Width, Head, Chips>,
     rotate: Rotate<'r, Head, R, Chips>,
@@ -1722,57 +1721,57 @@ impl NormRotateC0 {
         const COUNT: usize,
         const C0: usize,
     >(
-    device: &mut Device,
-    weight_hbm: &HbmTensor<f32, Chips, m![Head]>,
-    input: &HbmTensor<bf16, Chips, m![R, Total]>,
-    rotation: &Rotation<Head, Chips, R>,
-    output: &mut HbmTensor<bf16, Chips, m![R, Width]>,
-) {
-    type Cr<const N: usize> = Symbol<C0Rows<N>>;
-    type Rps<W, H, const N: usize> = Symbol<C0Rps<W, H, N>>;
-    type Units<T, W, const C: usize> = Symbol<C0Units<T, W, C>>;
-    type UHeads<W, H, const C: usize> = Symbol<C0UnitHeads<W, H, C>>;
-    type Cnt<const C: usize> = Symbol<C0Count<C>>;
-    type Sl<W, H, const C: usize, const N: usize> = C0Slices<W, H, C, N>;
-    type DmC0<D, W, H, Ch, const C: usize, const N: usize, E> =
-        DmTensor<D, Ch, m![1 # 2], Sl<W, H, C, N>, E>;
-    type VrfC0<W, H, Ch, const C: usize, const N: usize, E> =
-        VrfTensor<f32, Ch, m![1 # 2], Sl<W, H, C, N>, E>;
+        device: &mut Device,
+        weight_hbm: &HbmTensor<f32, Chips, m![Head]>,
+        input: &HbmTensor<bf16, Chips, m![R, Total]>,
+        rotation: &Rotation<Head, Chips, R>,
+        output: &mut HbmTensor<bf16, Chips, m![R, Width]>,
+    ) {
+        type Cr<const N: usize> = Symbol<C0Rows<N>>;
+        type Rps<W, H, const N: usize> = Symbol<C0Rps<W, H, N>>;
+        type Units<T, W, const C: usize> = Symbol<C0Units<T, W, C>>;
+        type UHeads<W, H, const C: usize> = Symbol<C0UnitHeads<W, H, C>>;
+        type Cnt<const C: usize> = Symbol<C0Count<C>>;
+        type Sl<W, H, const C: usize, const N: usize> = C0Slices<W, H, C, N>;
+        type DmC0<D, W, H, Ch, const C: usize, const N: usize, E> =
+            DmTensor<D, Ch, m![1 # 2], Sl<W, H, C, N>, E>;
+        type VrfC0<W, H, Ch, const C: usize, const N: usize, E> =
+            VrfTensor<f32, Ch, m![1 # 2], Sl<W, H, C, N>, E>;
 
-    let unit_width = Width::SIZE / COUNT;
-    let unit_offset = OFFSET / unit_width;
+        let unit_width = Width::SIZE / COUNT;
+        let unit_offset = OFFSET / unit_width;
 
-    let w_dm: DmC0<f32, Width, Head, Chips, COUNT, C0, m![Head]> =
-        weight_hbm.to_dm(&mut device.tdma);
-    let weight: VrfC0<Width, Head, Chips, COUNT, C0, m![Head]> = device
-        .sub
-        .begin(w_dm.view())
-        .fetch::<m![Head / 8], m![Head % 8]>()
-        .collect::<m![Head / 8], m![Head % 8]>()
-        .to_vrf();
-    drop(w_dm);
+        let w_dm: DmC0<f32, Width, Head, Chips, COUNT, C0, m![Head]> =
+            weight_hbm.to_dm(&mut device.tdma);
+        let weight: VrfC0<Width, Head, Chips, COUNT, C0, m![Head]> = device
+            .sub
+            .begin(w_dm.view())
+            .fetch::<m![Head / 8], m![Head % 8]>()
+            .collect::<m![Head / 8], m![Head % 8]>()
+            .to_vrf();
+        drop(w_dm);
 
-    let mut raw: DmC0<
-        bf16,
-        Width,
-        Head,
-        Chips,
-        COUNT,
-        C0,
-        m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), Head],
-    > = DmTensor::new();
-    // SAFETY: `C0 # R` selects rows `0..C0`, and `Total` splits into column units of `UnitHeads` heads.
-    let banded = unsafe {
-        input.view().reshape::<Chips, m![
-            { Cr<C0> } # R,
-            { Units<Total, Width, COUNT> },
-            { UHeads<Width, Head, COUNT> },
-            Head
-        ]>()
-    };
-    #[unroll]
-    for u in 0..COUNT {
-        banded
+        let mut raw: DmC0<
+            bf16,
+            Width,
+            Head,
+            Chips,
+            COUNT,
+            C0,
+            m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), Head],
+        > = DmTensor::new();
+        // SAFETY: `C0 # R` selects rows `0..C0`, and `Total` splits into column units of `UnitHeads` heads.
+        let banded = unsafe {
+            input.view().reshape::<Chips, m![
+                { Cr<C0> } # R,
+                { Units<Total, Width, COUNT> },
+                { UHeads<Width, Head, COUNT> },
+                Head
+            ]>()
+        };
+        #[unroll]
+        for u in 0..COUNT {
+            banded
             .tile::<m![{ Units<Total, Width, COUNT> }], 1, m![
                 { Cr<C0> } # R,
                 { Units<Total, Width, COUNT> } = 1 # ({ Units<Total, Width, COUNT> }),
@@ -1791,60 +1790,60 @@ impl NormRotateC0 {
                     ],
                 >(u),
             );
-    }
+        }
 
-    // SAFETY: `C0 # R` selects rows `0..C0` and each coefficient row splits into its two halves.
-    let low_dm: DmC0<
-        bf16,
-        Width,
-        Head,
-        Chips,
-        COUNT,
-        C0,
-        m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), OutputHalf, { Symbol<Row<Head>> }],
-    > = unsafe {
-        rotation
-            .low
-            .view()
-            .reshape::<Chips, m![{ Cr<C0> } # R, OutputHalf, { Symbol<Row<Head>> }]>()
-    }
-    .to_dm(&mut device.tdma);
-    // SAFETY: `C0 # R` selects rows `0..C0` and each coefficient row splits into its two halves.
-    let high_dm: DmC0<
-        bf16,
-        Width,
-        Head,
-        Chips,
-        COUNT,
-        C0,
-        m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), OutputHalf, { Symbol<Row<Head>> }],
-    > = unsafe {
-        rotation
-            .high
-            .view()
-            .reshape::<Chips, m![{ Cr<C0> } # R, OutputHalf, { Symbol<Row<Head>> }]>()
-    }
-    .to_dm(&mut device.tdma);
+        // SAFETY: `C0 # R` selects rows `0..C0` and each coefficient row splits into its two halves.
+        let low_dm: DmC0<
+            bf16,
+            Width,
+            Head,
+            Chips,
+            COUNT,
+            C0,
+            m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), OutputHalf, { Symbol<Row<Head>> }],
+        > = unsafe {
+            rotation
+                .low
+                .view()
+                .reshape::<Chips, m![{ Cr<C0> } # R, OutputHalf, { Symbol<Row<Head>> }]>()
+        }
+        .to_dm(&mut device.tdma);
+        // SAFETY: `C0 # R` selects rows `0..C0` and each coefficient row splits into its two halves.
+        let high_dm: DmC0<
+            bf16,
+            Width,
+            Head,
+            Chips,
+            COUNT,
+            C0,
+            m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), OutputHalf, { Symbol<Row<Head>> }],
+        > = unsafe {
+            rotation
+                .high
+                .view()
+                .reshape::<Chips, m![{ Cr<C0> } # R, OutputHalf, { Symbol<Row<Head>> }]>()
+        }
+        .to_dm(&mut device.tdma);
 
-    let mean: DmC0<
-        f32,
-        Width,
-        Head,
-        Chips,
-        COUNT,
-        C0,
-        m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), 1 # 8],
-    > = crate::ops::normalization::Squares::<
-        C0NormLanes<Width, Head, C0>,
-        Head,
-        m![{ Cr<C0> } % ({ Rps<Width, Head, C0> })],
-        m![1],
-        EPS,
-    >::of(&mut device.main, raw.view())
-    .vector_final()
-    .commit_trim::<m![1 # 8]>()
-    .commit();
-    let inverse: VrfC0<
+        let mean: DmC0<
+            f32,
+            Width,
+            Head,
+            Chips,
+            COUNT,
+            C0,
+            m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), 1 # 8],
+        > = crate::ops::normalization::Squares::<
+            C0NormLanes<Width, Head, C0>,
+            Head,
+            m![{ Cr<C0> } % ({ Rps<Width, Head, C0> })],
+            m![1],
+            EPS,
+        >::of(&mut device.main, raw.view())
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+        let inverse: VrfC0<
         Width,
         Head,
         Chips,
@@ -1857,28 +1856,28 @@ impl NormRotateC0 {
         |square| square,
     )
     .to_vrf();
-    drop(mean);
+        drop(mean);
 
-    let normed: DmC0<
-        bf16,
-        Width,
-        Head,
-        Chips,
-        COUNT,
-        C0,
-        m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), Head],
-    > = crate::ops::normalization::Scale::<C0NormLanes<Width, Head, C0>>::of(
-        &mut device.main,
-        raw.view(),
-        &inverse,
-        &weight,
-    )
-    .commit();
-    drop(raw);
-    drop(inverse);
-    drop(weight);
+        let normed: DmC0<
+            bf16,
+            Width,
+            Head,
+            Chips,
+            COUNT,
+            C0,
+            m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), Head],
+        > = crate::ops::normalization::Scale::<C0NormLanes<Width, Head, C0>>::of(
+            &mut device.main,
+            raw.view(),
+            &inverse,
+            &weight,
+        )
+        .commit();
+        drop(raw);
+        drop(inverse);
+        drop(weight);
 
-    let low: VrfC0<
+        let low: VrfC0<
         Width,
         Head,
         Chips,
@@ -1898,8 +1897,8 @@ impl NormRotateC0 {
             m![{ Symbol<Row<Head>> } % 8],
         >()
         .to_vrf();
-    drop(low_dm);
-    let high: VrfC0<
+        drop(low_dm);
+        let high: VrfC0<
         Width,
         Head,
         Chips,
@@ -1919,36 +1918,36 @@ impl NormRotateC0 {
             m![{ Symbol<Row<Head>> } % 8],
         >()
         .to_vrf();
-    drop(high_dm);
+        drop(high_dm);
 
-    let mut out_dm: DmC0<
-        bf16,
-        Width,
-        Head,
-        Chips,
-        COUNT,
-        C0,
-        m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), Head],
-    > = DmTensor::new();
-    // SAFETY: each head splits into two consecutive halves of `Row<Head>`.
-    let halves = unsafe {
-        normed.view().reshape::<
+        let mut out_dm: DmC0<
+            bf16,
+            Width,
+            Head,
+            Chips,
+            COUNT,
+            C0,
+            m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), Head],
+        > = DmTensor::new();
+        // SAFETY: each head splits into two consecutive halves of `Row<Head>`.
+        let halves = unsafe {
+            normed.view().reshape::<
             Chips,
             m![1 # 2],
             Sl<Width, Head, COUNT, C0>,
             m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), Half, { Symbol<Row<Head>> }],
         >()
-    };
-    // SAFETY: the two rotated output halves form the head in order.
-    let rotated = unsafe {
-        out_dm.view_mut().reshape::<
+        };
+        // SAFETY: the two rotated output halves form the head in order.
+        let rotated = unsafe {
+            out_dm.view_mut().reshape::<
             Chips,
             m![1 # 2],
             Sl<Width, Head, COUNT, C0>,
             m![{ Cr<C0> } % ({ Rps<Width, Head, C0> }), OutputHalf, { Symbol<Row<Head>> }],
         >()
-    };
-    device
+        };
+        device
         .main
         .begin_interleaved::<OutputHalf, _, _, _, _, _>(halves.clone(), halves)
         .fetch::<
@@ -1980,20 +1979,20 @@ impl NormRotateC0 {
         .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
         .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
         .commit_view(rotated);
-    drop(normed);
-    drop(low);
-    drop(high);
+        drop(normed);
+        drop(low);
+        drop(high);
 
-    // SAFETY: `C0 # R` writes rows `0..C0` directly to `[R, Width]` across `COUNT * UnitHeads` heads.
-    let dst = unsafe {
-        output.view_mut().reshape::<Chips, m![
-            { Cr<C0> } # R,
-            { Cnt<COUNT> },
-            { UHeads<Width, Head, COUNT> },
-            Head
-        ]>()
-    };
-    out_dm.view().to_hbm_view(&mut device.tdma, dst);
+        // SAFETY: `C0 # R` writes rows `0..C0` directly to `[R, Width]` across `COUNT * UnitHeads` heads.
+        let dst = unsafe {
+            output.view_mut().reshape::<Chips, m![
+                { Cr<C0> } # R,
+                { Cnt<COUNT> },
+                { UHeads<Width, Head, COUNT> },
+                Head
+            ]>()
+        };
+        out_dm.view().to_hbm_view(&mut device.tdma, dst);
     }
 }
 
@@ -2110,7 +2109,12 @@ impl<
                     rotate: Rotate { rotation },
                 },
             )
-            .forward_column_slice_live::<Total, OFFSET, COUNT>(device, input, live, &mut output);
+            .forward_column_slice_live::<Total, OFFSET, COUNT>(
+                device,
+                input,
+                live,
+                &mut output,
+            );
         }
         output
     }

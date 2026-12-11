@@ -116,7 +116,14 @@ impl ItemKvScalar for bf16 {
             .commit_prefix::<m![T / 8], _, _>(raw, units);
     }
 
-    fn prepare_values<KvHeads: AxisName, Head: AxisName, Chips: M, Cluster: M, S: M, T: AxisName>(
+    fn prepare_values<
+        KvHeads: AxisName,
+        Head: AxisName,
+        Chips: M,
+        Cluster: M,
+        S: M,
+        T: AxisName,
+    >(
         context: &mut Device,
         vals: DmTensorView<
             '_,
@@ -259,7 +266,14 @@ impl ItemKvScalar for f8e4m3 {
             .commit_prefix::<m![T / 8], _, _>(raw, units);
     }
 
-    fn prepare_values<KvHeads: AxisName, Head: AxisName, Chips: M, Cluster: M, S: M, T: AxisName>(
+    fn prepare_values<
+        KvHeads: AxisName,
+        Head: AxisName,
+        Chips: M,
+        Cluster: M,
+        S: M,
+        T: AxisName,
+    >(
         context: &mut Device,
         vals: DmTensorView<
             '_,

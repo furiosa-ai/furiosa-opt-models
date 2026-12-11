@@ -97,9 +97,15 @@ impl Plan<bf16> {
             packed: packed::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Tiled<Reach, G>, D>(
                 &packed, ids, tiling,
             ),
-            wide: wide::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>, D, Time>(
-                &wide, ids, tiling,
-            ),
+            wide: wide::plan::Plan::new::<
+                KvHeads,
+                GroupTile<G>,
+                Head,
+                Waves,
+                Tiled<Reach, G>,
+                D,
+                Time,
+            >(&wide, ids, tiling),
             slots: (),
         }
     }
@@ -170,9 +176,15 @@ impl<D: Records> Plan<D> {
             packed: packed::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Tiled<Reach, G>, D>(
                 &packed, ids, tiling,
             ),
-            wide: wide::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>, D, Time>(
-                &wide, ids, tiling,
-            ),
+            wide: wide::plan::Plan::new::<
+                KvHeads,
+                GroupTile<G>,
+                Head,
+                Waves,
+                Tiled<Reach, G>,
+                D,
+                Time,
+            >(&wide, ids, tiling),
             slots: D::plan::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>>(&slots, ids),
         }
     }

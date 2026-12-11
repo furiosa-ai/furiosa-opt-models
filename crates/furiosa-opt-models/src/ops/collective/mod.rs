@@ -191,8 +191,13 @@ where
                 Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
                     .to_vrf::<m![1 # 8]>();
             let normalized: SmallQuarterDm<bf16, R, Width, ChipMap<2>> =
-                Scale::<QuarterLanes<Width>>::of(&mut device.main, summed.view(), &inverse, &weight)
-                    .commit();
+                Scale::<QuarterLanes<Width>>::of(
+                    &mut device.main,
+                    summed.view(),
+                    &inverse,
+                    &weight,
+                )
+                .commit();
             return normalized.to_hbm(&mut device.tdma);
         }
         type HalfR<R> = m![R / (R / 2)];
@@ -499,17 +504,34 @@ impl<
     Time: AxisName,
     Rec: crate::ops::attention::full::paged::Records,
     const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
 >
-    Op<(
-        HbmTensor<D, ChipMap<N>, m![R, W]>,
-        &crate::ops::attention::full::paged::Items<KvHeads, G, Head, Waves, ChipMap<N>, Time, Rec>,
-    )> for AllReduce<Parallel<N>>
+    Module<
+        (
+            HbmTensor<D, ChipMap<N>, m![R, W]>,
+            &crate::ops::attention::full::paged::Items<
+                KvHeads,
+                G,
+                Head,
+                Waves,
+                ChipMap<N>,
+                Time,
+                Rec,
+            >,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for AllReduce<Parallel<N>>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
 
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         (input, items): (
             HbmTensor<D, ChipMap<N>, m![R, W]>,
             &crate::ops::attention::full::paged::Items<
@@ -523,9 +545,39 @@ impl<
             >,
         ),
     ) -> Self::Output {
-        self.forward(device, (input, items.rows()))
+        Module::forward(self, device, method, state, (input, items.rows()))
     }
 }
+
+impl_plain_env!(
+    [
+        D: OutputScalar,
+        R: AxisName,
+        W: AxisName,
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Waves: AxisName,
+        Time: AxisName,
+        Rec: crate::ops::attention::full::paged::Records,
+        const N: usize
+    ]
+    for AllReduce<Parallel<N>>,
+    input = (
+        HbmTensor<D, ChipMap<N>, m![R, W]>,
+        &crate::ops::attention::full::paged::Items<
+            KvHeads,
+            G,
+            Head,
+            Waves,
+            ChipMap<N>,
+            Time,
+            Rec,
+        >,
+    ),
+    output = HbmTensor<D, ChipMap<N>, m![R, W]>,
+    default_method = Method<{ Context::Main }>
+);
 #[derive(Clone, Debug)]
 struct PrefixRows<const P: usize>;
 
@@ -979,12 +1031,6 @@ pub(crate) trait OutputScalar: MaterializableScalar + FetchCast<f32> {
             LocalSlices<F>,
             m![{ Symbol<Shard<N>> }, { Win<F> } % ({ C<F> })],
         >,
-    ) -> Local<Self, Chips, F>;
-
-    fn sum_pair<Chips: M, F: AxisName>(
-        device: &mut Device,
-        a: &Local<Self, Chips, F>,
-        b: &Local<Self, Chips, F>,
     ) -> Local<Self, Chips, F>;
 }
 

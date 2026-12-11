@@ -979,7 +979,7 @@ where
         };
 
         let out_64 =
-            self.run_for::<SmallMoeRows>(device, &x_64, &routes_64, Some(&res_64), Some(*live));
+            self.run_for::<SmallMoeRows>(device, &x_64, &routes_64, Some(&res_64), Some(live));
         let out_p: HbmTensor<bf16, Chips, m![P, Hidden]> = unsafe {
             let pad: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> = out_64.view().alias();
             pad.view().alias()
