@@ -1,10 +1,11 @@
 use super::partition::Geometry;
 use super::{Attended, Cache, Paged, Windowed, shard};
 use crate::ops::index::table::{BlockCounts, BlockIndex};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
-use crate::{Op, ops::pointwise::cast::Convert};
+use crate::{Module, Op, ops::pointwise::cast::Convert};
 use furiosa_opt_std::prelude::*;
 
 use crate::tensor::{mapping::BroadcastClusters as Cluster, parallel::Chip};
@@ -74,11 +75,36 @@ impl<
     D: MaterializableScalar + FetchCast<f32>,
     Chip: M,
 >
-    Op<(
+    !Op<(
         &Query<Queries, Head, Chip>,
         &Blocks<Heads, Head, D, Chip>,
         &Read<Windows, Chip>,
     )> for Windowed<Heads, Groups, Head, SCALE>
+{
+}
+
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Queries: AxisName,
+    const SCALE: usize,
+    D: MaterializableScalar + FetchCast<f32>,
+    Chip: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &Query<Queries, Head, Chip>,
+            &Blocks<Heads, Head, D, Chip>,
+            &Read<Windows, Chip>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Windowed<Heads, Groups, Head, SCALE>
 where
     Convert<bf16>: for<'s> crate::Module<
             CacheTile<Heads, Head, D, Chip>,
@@ -92,6 +118,8 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, cache, read): (
             &Query<Queries, Head, Chip>,
             &Blocks<Heads, Head, D, Chip>,
@@ -99,6 +127,18 @@ where
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "gqa::Windowed executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "gqa::Windowed requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "gqa::Windowed requires Quant::Inherit or Quant::Bf16"
+            );
             assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE);
             assert!(Heads::SIZE > 0 && 16 % Heads::SIZE == 0);
             assert!(Windows::SIZE > 0);
@@ -187,6 +227,34 @@ where
     }
 }
 
+impl_plain_env!(
+    [
+        Heads: AxisName,
+        Groups: AxisName,
+        Head: AxisName,
+        Windows: AxisName,
+        Queries: AxisName,
+        const SCALE: usize,
+        D: MaterializableScalar + FetchCast<f32>,
+        Chip: M
+    ]
+    for Windowed<Heads, Groups, Head, SCALE>,
+    input = (
+        &Query<Queries, Head, Chip>,
+        &Blocks<Heads, Head, D, Chip>,
+        &Read<Windows, Chip>,
+    ),
+    output = Query<Queries, Head, Chip>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+    where
+        Convert<bf16>: for<'s> crate::Module<
+                CacheTile<Heads, Head, D, Chip>,
+                (),
+                &'s mut (),
+                Output = CacheTile<Heads, Head, bf16, Chip>,
+            >
+);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,7 +284,13 @@ mod tests {
         cache: &Blocks<H, D>,
         read: &Read<Windows>,
     ) -> Query<Queries, D> {
-        attention.forward(device, (query, cache, read))
+        Module::forward(
+            attention,
+            device,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+            &mut (),
+            (query, cache, read),
+        )
     }
 
     /// Each length's attention, checked against an oracle that applies `SCALE` to the scores.
@@ -359,6 +433,37 @@ mod tests {
         let half = check::<Heads, Groups, Head, HALF>(&mut device).await;
         assert_ne!(unit, half, "the scale did not change the attention");
     }
+
+    /// `gqa::Windowed` honors `Method<{ Context::Main }, { Transfer::Noop|Tdma }, { Quant::Bf16|Inherit }>` and plain env.
+    #[test]
+    fn windowed_honors_method_and_plain_env() {
+        type MainBf16 = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>;
+        type MainTdma = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>;
+        let _witness: fn(
+            &mut Device,
+            &Windowed<Heads, Groups, Head, { 1.0_f32.to_bits() as usize }>,
+            &Query<Queries, Head>,
+            &Blocks<Heads, Head>,
+            &Read<Windows>,
+        ) -> Query<Queries, Head> = |device, attn, q, blocks, read| {
+            let _a = Module::forward(
+                attn,
+                &mut *device,
+                MainBf16::default(),
+                &mut (),
+                (q, blocks, read),
+            );
+            let _b = Module::forward(
+                attn,
+                &mut *device,
+                MainTdma::default(),
+                &mut (),
+                (q, blocks, read),
+            );
+            Module::forward(attn, device, (), &mut (), (q, blocks, read))
+        };
+        let _ = _witness;
+    }
 }
 
 /// Each live row's queries, as attention projects them, attend over the pages its row of the
@@ -371,23 +476,62 @@ impl<
     Rows: AxisName,
     const SCALE: usize,
 >
-    Op<(
+    !Op<(
         &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
         &Blocks<Heads, Head>,
         &Pages<Rows, Windows>,
     )> for Windowed<Heads, Groups, Head, SCALE>
+{
+}
+
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    const SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
+            &Blocks<Heads, Head>,
+            &Pages<Rows, Windows>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Windowed<Heads, Groups, Head, SCALE>
 {
     type Output = Live<Attended<Rows, Heads, Groups, Head>, Rows>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, blocks, read): (
             &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
             &Blocks<Heads, Head>,
             &Pages<Rows, Windows>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "gqa::Windowed executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "gqa::Windowed requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "gqa::Windowed requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let mut heads = DmTensor::new();
         query
             .value()
@@ -398,12 +542,32 @@ impl<
             table: &read.table,
             lengths: &read.lengths,
         };
-        query.with(self.forward(
+        query.with(Op::forward(
+            self,
             device,
             (&heads, &history, &read.bias, &read.rest, query.with(())),
         ))
     }
 }
+
+impl_plain_env!(
+    [
+        Heads: AxisName,
+        Groups: AxisName,
+        Head: AxisName,
+        Windows: AxisName,
+        Rows: AxisName,
+        const SCALE: usize
+    ]
+    for Windowed<Heads, Groups, Head, SCALE>,
+    input = (
+        &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
+        &Blocks<Heads, Head>,
+        &Pages<Rows, Windows>,
+    ),
+    output = Live<Attended<Rows, Heads, Groups, Head>, Rows>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
 
 /// Full-envelope HBM row-major queries attended over paged multi-chip KV blocks.
 impl<
@@ -416,17 +580,44 @@ impl<
     Chips: M,
     const SCALE: usize,
 >
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![Rows, Queries]>,
         &Blocks<Heads, Head, bf16, Chips>,
         &Pages<Rows, Windows, Chips>,
     )> for Windowed<Heads, Groups, Head, SCALE>
+{
+}
+
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M,
+    const SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Windowed<Heads, Groups, Head, SCALE>
 {
     type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, blocks, read): (
             &HbmTensor<bf16, Chips, m![Rows, Queries]>,
             &Blocks<Heads, Head, bf16, Chips>,
@@ -434,6 +625,18 @@ impl<
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "gqa::Windowed executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "gqa::Windowed requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "gqa::Windowed requires Quant::Inherit or Quant::Bf16"
+            );
             assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
             assert!(Head::SIZE > 128);
             assert!(super::Pack::<Rows, Heads, 16>::SIZE > 1);
@@ -464,3 +667,24 @@ impl<
         unsafe { out.reshape() }
     }
 }
+
+impl_plain_env!(
+    [
+        Heads: AxisName,
+        Groups: AxisName,
+        Head: AxisName,
+        Windows: AxisName,
+        Rows: AxisName,
+        Queries: AxisName,
+        Chips: M,
+        const SCALE: usize
+    ]
+    for Windowed<Heads, Groups, Head, SCALE>,
+    input = (
+        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        &Blocks<Heads, Head, bf16, Chips>,
+        &Pages<Rows, Windows, Chips>,
+    ),
+    output = HbmTensor<bf16, Chips, m![Rows, Queries]>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);

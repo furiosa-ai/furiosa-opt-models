@@ -5,6 +5,7 @@ use super::index::{BlockSelection, Selection, TopK, TopKBlocks};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::index::gather::Gather;
+use crate::schedule::algebra::{Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
@@ -341,12 +342,39 @@ impl<
     Source,
     Chips: M + 'static,
 >
-    Op<(
+    !Op<(
         &LatentQuery<Rows, Heads, Latent, Rotary, Chips>,
         &PagedLatent<Latent, Rotary, Chips>,
         &LocalWindow<Rows, Window, Chips>,
         Source,
     )> for SparseLatentAttend<Heads, Latent, Rotary, TOP_K, F32<BITS>>
+{
+}
+
+impl<
+    Rows: AxisName,
+    Heads: AxisName,
+    Latent: AxisName,
+    Rotary: AxisName,
+    Window: AxisName,
+    const TOP_K: usize,
+    const BITS: usize,
+    Source,
+    Chips: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &LatentQuery<Rows, Heads, Latent, Rotary, Chips>,
+            &PagedLatent<Latent, Rotary, Chips>,
+            &LocalWindow<Rows, Window, Chips>,
+            Source,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SparseLatentAttend<Heads, Latent, Rotary, TOP_K, F32<BITS>>
 where
     Source: HistorySource<Rows, Heads, Latent, Rotary, Chips>,
 {
@@ -355,6 +383,8 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, cache, window, source): (
             &LatentQuery<Rows, Heads, Latent, Rotary, Chips>,
             &PagedLatent<Latent, Rotary, Chips>,
@@ -363,6 +393,18 @@ where
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "SparseLatentAttend executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "SparseLatentAttend requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "SparseLatentAttend requires Quant::Inherit or Quant::Bf16"
+            );
             assert!(
                 Heads::SIZE > 0 && Heads::SIZE.is_multiple_of(8),
                 "Heads must be a positive multiple of 8"
@@ -435,6 +477,31 @@ where
         output
     }
 }
+
+impl_plain_env!(
+    [
+        Rows: AxisName,
+        Heads: AxisName,
+        Latent: AxisName,
+        Rotary: AxisName,
+        Window: AxisName,
+        const TOP_K: usize,
+        const BITS: usize,
+        Source,
+        Chips: M + 'static
+    ]
+    for SparseLatentAttend<Heads, Latent, Rotary, TOP_K, F32<BITS>>,
+    input = (
+        &LatentQuery<Rows, Heads, Latent, Rotary, Chips>,
+        &PagedLatent<Latent, Rotary, Chips>,
+        &LocalWindow<Rows, Window, Chips>,
+        Source,
+    ),
+    output = HeadRows<bf16, Rows, Heads, Latent, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+    where
+        Source: HistorySource<Rows, Heads, Latent, Rotary, Chips>
+);
 
 #[derive(Clone, Debug)]
 struct GqaGroups<Heads, KvHeads>(PhantomData<(Heads, KvHeads)>);
@@ -562,18 +629,46 @@ impl<
     const BITS: usize,
     Chips: M + 'static,
 >
-    Op<(
+    !Op<(
         &HeadRows<bf16, Rows, Heads, Head, Chips>,
         &PagedGqa<KvHeads, Head, Chips>,
         &Selection<Rows, TOP_K, Chips>,
         &Value<Chips>,
     )> for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
 {
+}
+
+impl<
+    Rows: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    const TOP_K: usize,
+    const BITS: usize,
+    Chips: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &HeadRows<bf16, Rows, Heads, Head, Chips>,
+            &PagedGqa<KvHeads, Head, Chips>,
+            &Selection<Rows, TOP_K, Chips>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
     type Output = HeadRows<bf16, Rows, Heads, Head, Chips>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, cache, selection, live): (
             &HeadRows<bf16, Rows, Heads, Head, Chips>,
             &PagedGqa<KvHeads, Head, Chips>,
@@ -582,6 +677,18 @@ impl<
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "SparseLatentAttend executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "SparseLatentAttend requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "SparseLatentAttend requires Quant::Inherit or Quant::Bf16"
+            );
             assert!(
                 Heads::SIZE > 0 && KvHeads::SIZE > 0 && Heads::SIZE.is_multiple_of(KvHeads::SIZE),
                 "Heads must be a positive multiple of KvHeads"
@@ -709,6 +816,28 @@ impl<
     }
 }
 
+impl_plain_env!(
+    [
+        Rows: AxisName,
+        Heads: AxisName,
+        KvHeads: AxisName,
+        Head: AxisName,
+        Rotary: AxisName,
+        const TOP_K: usize,
+        const BITS: usize,
+        Chips: M + 'static
+    ]
+    for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>,
+    input = (
+        &HeadRows<bf16, Rows, Heads, Head, Chips>,
+        &PagedGqa<KvHeads, Head, Chips>,
+        &Selection<Rows, TOP_K, Chips>,
+        &Value<Chips>,
+    ),
+    output = HeadRows<bf16, Rows, Heads, Head, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
 impl<
     Rows: AxisName,
     QWidth: AxisName,
@@ -720,18 +849,47 @@ impl<
     const BITS: usize,
     Chips: M + 'static,
 >
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
         &PagedGqa<KvHeads, Head, Chips>,
         &Selection<Rows, TOP_K, Chips>,
         &Value<Chips>,
     )> for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
 {
+}
+
+impl<
+    Rows: AxisName,
+    QWidth: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    const TOP_K: usize,
+    const BITS: usize,
+    Chips: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+            &PagedGqa<KvHeads, Head, Chips>,
+            &Selection<Rows, TOP_K, Chips>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
     type Output = HbmTensor<bf16, Chips, m![Rows, QWidth]>;
 
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         (query, cache, selection, live): (
             &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
             &PagedGqa<KvHeads, Head, Chips>,
@@ -747,11 +905,40 @@ impl<
         }
         // SAFETY: `QWidth == Heads * Head` in contiguous row-major order.
         let q_heads: HeadRows<bf16, Rows, Heads, Head, Chips> = unsafe { query.view().alias() };
-        let attended = self.forward(device, (&q_heads, cache, selection, live));
+        let attended = crate::Module::forward(
+            self,
+            device,
+            method,
+            state,
+            (&q_heads, cache, selection, live),
+        );
         // SAFETY: `Heads * Head == QWidth` in contiguous row-major order.
         unsafe { attended.reshape() }
     }
 }
+
+impl_plain_env!(
+    [
+        Rows: AxisName,
+        QWidth: AxisName,
+        Heads: AxisName,
+        KvHeads: AxisName,
+        Head: AxisName,
+        Rotary: AxisName,
+        const TOP_K: usize,
+        const BITS: usize,
+        Chips: M + 'static
+    ]
+    for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>,
+    input = (
+        &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+        &PagedGqa<KvHeads, Head, Chips>,
+        &Selection<Rows, TOP_K, Chips>,
+        &Value<Chips>,
+    ),
+    output = HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
 
 #[derive(Clone, Debug)]
 struct GqaBlockRowWave<Rows, KvHeads, const TOP_K: usize>(PhantomData<(Rows, KvHeads)>);
@@ -783,18 +970,48 @@ impl<
     const BITS: usize,
     Chips: M + 'static,
 >
-    Op<(
+    !Op<(
         &HeadRows<bf16, Rows, Heads, Head, Chips>,
         &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
         &BlockSelection<Rows, TOP_K, Block, Chips>,
         &Value<Chips>,
     )> for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
 {
+}
+
+impl<
+    Rows: AxisName,
+    Pages: AxisName,
+    Block: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    const TOP_K: usize,
+    const BITS: usize,
+    Chips: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &HeadRows<bf16, Rows, Heads, Head, Chips>,
+            &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+            &BlockSelection<Rows, TOP_K, Block, Chips>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
     type Output = HeadRows<bf16, Rows, Heads, Head, Chips>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, cache, selection, live): (
             &HeadRows<bf16, Rows, Heads, Head, Chips>,
             &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
@@ -802,6 +1019,20 @@ impl<
             &Value<Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "SparseLatentAttend executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "SparseLatentAttend requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "SparseLatentAttend requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         const {
             assert!(
                 Heads::SIZE > 0 && KvHeads::SIZE > 0 && Heads::SIZE.is_multiple_of(KvHeads::SIZE),
@@ -972,6 +1203,30 @@ impl<
     }
 }
 
+impl_plain_env!(
+    [
+        Rows: AxisName,
+        Pages: AxisName,
+        Block: AxisName,
+        Heads: AxisName,
+        KvHeads: AxisName,
+        Head: AxisName,
+        Rotary: AxisName,
+        const TOP_K: usize,
+        const BITS: usize,
+        Chips: M + 'static
+    ]
+    for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>,
+    input = (
+        &HeadRows<bf16, Rows, Heads, Head, Chips>,
+        &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+        &BlockSelection<Rows, TOP_K, Block, Chips>,
+        &Value<Chips>,
+    ),
+    output = HeadRows<bf16, Rows, Heads, Head, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
 impl<
     Rows: AxisName,
     QWidth: AxisName,
@@ -985,18 +1240,49 @@ impl<
     const BITS: usize,
     Chips: M + 'static,
 >
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
         &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
         &BlockSelection<Rows, TOP_K, Block, Chips>,
         &Value<Chips>,
     )> for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
 {
+}
+
+impl<
+    Rows: AxisName,
+    QWidth: AxisName,
+    Pages: AxisName,
+    Block: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    const TOP_K: usize,
+    const BITS: usize,
+    Chips: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+            &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+            &BlockSelection<Rows, TOP_K, Block, Chips>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
     type Output = HbmTensor<bf16, Chips, m![Rows, QWidth]>;
 
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         (query, cache, selection, live): (
             &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
             &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
@@ -1012,11 +1298,42 @@ impl<
         }
         // SAFETY: `QWidth == Heads * Head` in contiguous row-major order.
         let q_heads: HeadRows<bf16, Rows, Heads, Head, Chips> = unsafe { query.view().alias() };
-        let attended = self.forward(device, (&q_heads, cache, selection, live));
+        let attended = crate::Module::forward(
+            self,
+            device,
+            method,
+            state,
+            (&q_heads, cache, selection, live),
+        );
         // SAFETY: `Heads * Head == QWidth` in contiguous row-major order.
         unsafe { attended.reshape() }
     }
 }
+
+impl_plain_env!(
+    [
+        Rows: AxisName,
+        QWidth: AxisName,
+        Pages: AxisName,
+        Block: AxisName,
+        Heads: AxisName,
+        KvHeads: AxisName,
+        Head: AxisName,
+        Rotary: AxisName,
+        const TOP_K: usize,
+        const BITS: usize,
+        Chips: M + 'static
+    ]
+    for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>,
+    input = (
+        &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+        &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+        &BlockSelection<Rows, TOP_K, Block, Chips>,
+        &Value<Chips>,
+    ),
+    output = HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
 
 #[derive(Clone, Debug)]
 struct GqaStepBlocks<W, KvHeads, Block, const TOP_K: usize>(PhantomData<(W, KvHeads, Block)>);

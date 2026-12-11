@@ -3,7 +3,7 @@
 use crate::Module;
 use crate::load::Load;
 use crate::ops::vector::{Silu as _, Zip};
-use crate::schedule::algebra::{Context, Mapping};
+use crate::schedule::algebra::{Context, Mapping, Method, Quant, Transfer};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
@@ -205,8 +205,10 @@ impl<
     Chunks: AxisName,
     ChunkLen: AxisName,
     Chips: M,
-    Env,
     const GROUPS: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
 >
     Module<
         (
@@ -215,7 +217,7 @@ impl<
             &HbmTensor<bf16, Chips, m![R, ValW]>,
             &GdnGates<Chunks, K, G, Chips>,
         ),
-        Env,
+        Method<CONTEXT, TRANSFER, QUANT>,
         &mut GdnState<K, G, Dk, Dv, Chips>,
     > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValWidth<K, G, Dv>, GROUPS>
 {
@@ -224,7 +226,7 @@ impl<
     fn forward(
         &self,
         device: &mut Device,
-        _env: Env,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut GdnState<K, G, Dk, Dv, Chips>,
         (q_in, k_in, v_in, gates): (
             &HbmTensor<bf16, Chips, m![R, KeyW]>,
@@ -233,6 +235,17 @@ impl<
             &GdnGates<Chunks, K, G, Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(matches!(CONTEXT, Context::Main), "ChunkWy executes on Main");
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "ChunkWy requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ChunkWy requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         type Hk<K> = Symbol<HalfKeys<K>>;
         type Gp<K> = Symbol<GroupPad<K>>;
         type Cl<K> = m![K / ({ Hk<K> })];
@@ -512,6 +525,104 @@ impl<
     }
 }
 
+impl<
+    R: AxisName,
+    KeyW: AxisName,
+    ValW: AxisName,
+    K: AxisName,
+    G: AxisName,
+    Dk: AxisName,
+    Dv: AxisName,
+    Chunks: AxisName,
+    ChunkLen: AxisName,
+    Chips: M,
+    const GROUPS: usize,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![R, KeyW]>,
+            &HbmTensor<bf16, Chips, m![R, KeyW]>,
+            &HbmTensor<bf16, Chips, m![R, ValW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+        ),
+        (),
+        &mut GdnState<K, G, Dk, Dv, Chips>,
+    > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValWidth<K, G, Dv>, GROUPS>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, ValW]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: (),
+        state: &mut GdnState<K, G, Dk, Dv, Chips>,
+        input: (
+            &HbmTensor<bf16, Chips, m![R, KeyW]>,
+            &HbmTensor<bf16, Chips, m![R, KeyW]>,
+            &HbmTensor<bf16, Chips, m![R, ValW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    'env_ref,
+    EnvRef: ?Sized,
+    R: AxisName,
+    KeyW: AxisName,
+    ValW: AxisName,
+    K: AxisName,
+    G: AxisName,
+    Dk: AxisName,
+    Dv: AxisName,
+    Chunks: AxisName,
+    ChunkLen: AxisName,
+    Chips: M,
+    const GROUPS: usize,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![R, KeyW]>,
+            &HbmTensor<bf16, Chips, m![R, KeyW]>,
+            &HbmTensor<bf16, Chips, m![R, ValW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+        ),
+        &'env_ref EnvRef,
+        &mut GdnState<K, G, Dk, Dv, Chips>,
+    > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValWidth<K, G, Dv>, GROUPS>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, ValW]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: &'env_ref EnvRef,
+        state: &mut GdnState<K, G, Dk, Dv, Chips>,
+        input: (
+            &HbmTensor<bf16, Chips, m![R, KeyW]>,
+            &HbmTensor<bf16, Chips, m![R, KeyW]>,
+            &HbmTensor<bf16, Chips, m![R, ValW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+            state,
+            input,
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 struct QkvzSlots<G>(PhantomData<G>);
 
@@ -534,15 +645,17 @@ impl<
     Chunks: AxisName,
     ChunkLen: AxisName,
     Chips: M,
-    Env,
     const GROUPS: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
 >
     Module<
         (
             &HbmTensor<bf16, Chips, m![R, QkvzW]>,
             &GdnGates<Chunks, K, G, Chips>,
         ),
-        Env,
+        Method<CONTEXT, TRANSFER, QUANT>,
         &mut GdnState<K, G, Dk, Dv, Chips>,
     > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW, GROUPS>
 {
@@ -551,13 +664,24 @@ impl<
     fn forward(
         &self,
         device: &mut Device,
-        _env: Env,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut GdnState<K, G, Dk, Dv, Chips>,
         (qkvz_in, gates): (
             &HbmTensor<bf16, Chips, m![R, QkvzW]>,
             &GdnGates<Chunks, K, G, Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(matches!(CONTEXT, Context::Main), "ChunkWy executes on Main");
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "ChunkWy requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ChunkWy requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         type Hk<K> = Symbol<HalfKeys<K>>;
         type Gp<K> = Symbol<GroupPad<K>>;
         type Slots<G> = Symbol<QkvzSlots<G>>;
@@ -1119,6 +1243,96 @@ impl<
     }
 }
 
+impl<
+    R: AxisName,
+    QkvzW: AxisName,
+    ValW: AxisName,
+    K: AxisName,
+    G: AxisName,
+    Dk: AxisName,
+    Dv: AxisName,
+    Chunks: AxisName,
+    ChunkLen: AxisName,
+    Chips: M,
+    const GROUPS: usize,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![R, QkvzW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+        ),
+        (),
+        &mut GdnState<K, G, Dk, Dv, Chips>,
+    > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW, GROUPS>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, ValW]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: (),
+        state: &mut GdnState<K, G, Dk, Dv, Chips>,
+        input: (
+            &HbmTensor<bf16, Chips, m![R, QkvzW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    'env_ref,
+    EnvRef: ?Sized,
+    R: AxisName,
+    QkvzW: AxisName,
+    ValW: AxisName,
+    K: AxisName,
+    G: AxisName,
+    Dk: AxisName,
+    Dv: AxisName,
+    Chunks: AxisName,
+    ChunkLen: AxisName,
+    Chips: M,
+    const GROUPS: usize,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![R, QkvzW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+        ),
+        &'env_ref EnvRef,
+        &mut GdnState<K, G, Dk, Dv, Chips>,
+    > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW, GROUPS>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, ValW]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: &'env_ref EnvRef,
+        state: &mut GdnState<K, G, Dk, Dv, Chips>,
+        input: (
+            &HbmTensor<bf16, Chips, m![R, QkvzW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+            state,
+            input,
+        )
+    }
+}
+
 /// Validates execution context for gated-delta recurrence on `Main` or `Sub`.
 pub const fn context(context: Context) -> Context {
     assert!(
@@ -1217,5 +1431,52 @@ mod tests {
             plain.forward(device, Method::<{ Context::Main }>, &mut (), 5),
             14
         );
+    }
+
+    /// `ChunkWy` honors `Method<{ Context::Main }, { Transfer::Noop|Tdma }, { Quant::Bf16|Inherit }>` and plain env.
+    #[test]
+    fn chunk_wy_honors_method_and_plain_env() {
+        axes![
+            SeqR = 32,
+            Chunks = 1,
+            ChunkLen = 32,
+            KeyH = 4,
+            Grp = 2,
+            Dk = 128,
+            Dv = 128,
+            KeyW = 512,
+            ValW = 1024
+        ];
+        type Leaf = ChunkWy<KeyH, Grp, Dk, Dv, Chunks, ChunkLen, ValWidth<KeyH, Grp, Dv>, 2>;
+        type St = GdnState<KeyH, Grp, Dk, Dv, Chip>;
+        type MainBf16 = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>;
+        type MainTdma = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>;
+
+        let _witness: fn(
+            &mut Device,
+            &mut St,
+            &HbmTensor<bf16, Chip, m![SeqR, KeyW]>,
+            &HbmTensor<bf16, Chip, m![SeqR, KeyW]>,
+            &HbmTensor<bf16, Chip, m![SeqR, ValW]>,
+            &GdnGates<Chunks, KeyH, Grp, Chip>,
+        ) -> HbmTensor<bf16, Chip, m![SeqR, ValW]> = |device, state, q, k, v, gates| {
+            let leaf = Leaf::new();
+            let _a = Module::forward(
+                &leaf,
+                &mut *device,
+                MainBf16::default(),
+                &mut *state,
+                (q, k, v, gates),
+            );
+            let _b = Module::forward(
+                &leaf,
+                &mut *device,
+                MainTdma::default(),
+                &mut *state,
+                (q, k, v, gates),
+            );
+            Module::forward(&leaf, device, (), state, (q, k, v, gates))
+        };
+        let _ = _witness;
     }
 }

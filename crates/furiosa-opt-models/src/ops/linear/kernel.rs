@@ -172,14 +172,14 @@ pub(crate) type Input<In, Out, Rows> =
 pub(crate) type Output<In, Out, Rows> =
     m![Out / ({ Block<In, Out> }), Rows, Out % ({ Block<In, Out> })];
 type Parts<In, Out> = m![In / ({ Chunk<In, Out> })];
-type Chunked<In, Out> = m![In % ({ Chunk<In, Out> })];
+pub(crate) type Chunked<In, Out> = m![In % ({ Chunk<In, Out> })];
 
 pub(crate) type Cluster<In, Out> =
     m![Out % (Out / ({ Carve<In, Out> })) / ((Out / ({ Carve<In, Out> })) / 2)];
 
 type Blocks<In, Out> = m![Out % ((Out / ({ Carve<In, Out> })) / 2) / ({ Block<In, Out> })];
 type Idle<In, Out> = m![256 / ({ Blocks<In, Out> }) / ({ Parts<In, Out> }) / ({ Padded<In, Out> })];
-type ProjectionSlices<In, Out> = m![
+pub(crate) type ProjectionSlices<In, Out> = m![
     Out / (Out / ({ Top<In, Out> })) # ({ Padded<In, Out> }),
     { Blocks<In, Out> },
     1 # ({ Idle<In, Out> }),
@@ -273,7 +273,7 @@ impl<D: Scalar> AxisName for Step<D> {
     const SIZE: usize = 2 * <mapping::Packet<D> as AxisName>::SIZE;
 }
 
-type Replicated<In, Out, Rows, X = m![1]> =
+pub(crate) type Replicated<In, Out, Rows, X = m![1]> =
     DmTensor<bf16, X, Cluster<In, Out>, ProjectionSlices<In, Out>, m![Rows, { Chunked<In, Out> }]>;
 
 type Transposed<In, Out, Rows, X = m![1]> = DmTensor<
@@ -1267,6 +1267,58 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         for slab in 0..<Passes<In, Out> as M>::SIZE {
             let weight = weight.tile::<Self>(device, slab);
             pass(device, &weight, &mut result, slab);
+        }
+        result
+    }
+
+    pub(crate) fn resident_replicated<Rows: AxisName, W>(
+        device: &mut Device,
+        weight: &W,
+        input: DmTensorView<
+            '_,
+            bf16,
+            m![1],
+            Cluster<In, Out>,
+            ProjectionSlices<In, Out>,
+            m![Rows, { Chunked<In, Out> }],
+        >,
+    ) -> Result<In, Out, Rows, m![1]>
+    where
+        W: Matrix<m![1], In = In, Out = Out>,
+    {
+        type B<In, Out, Rows> = Batch<In, Out, Rows>;
+        let mut result = DmTensor::new();
+        #[unroll]
+        for slab in 0..<Passes<In, Out> as M>::SIZE {
+            let weight = weight.tile::<Self>(device, slab);
+            #[unroll]
+            for at in 0..<m![Rows / ({ Symbol<B<In, Out, Rows>> })] as M>::SIZE {
+                let lanes: Lanes<In, Out, Rows, B<In, Out, Rows>, m![1]> = device
+                    .sub
+                    .begin(input.tile::<m![Rows / ({ Symbol<B<In, Out, Rows>> })], 1, m![
+                        Rows / ({ Symbol<B<In, Out, Rows>> }) = 1 # (Rows / ({ Symbol<B<In, Out, Rows>> })),
+                        Rows % ({ Symbol<B<In, Out, Rows>> }),
+                        { Chunked<In, Out> }
+                    ]>(at))
+                    .fetch::<
+                        m![
+                            { Layout<Rows>::Lanes },
+                            { Count<Rows, B<In, Out, Rows>> },
+                            { Chunked<In, Out> } / 16
+                        ],
+                        m![In % 16],
+                    >()
+                    .collect::<
+                        m![
+                            { Layout<Rows>::Lanes },
+                            { Count<Rows, B<In, Out, Rows>> },
+                            { Chunked<In, Out> } / 16
+                        ],
+                        m![In % 16],
+                    >()
+                    .to_trf();
+                Rounded.store(Self::sums(device, &weight, &lanes), &mut result, slab, at);
+            }
         }
         result
     }

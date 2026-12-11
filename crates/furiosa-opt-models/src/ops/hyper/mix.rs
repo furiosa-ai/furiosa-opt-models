@@ -6,12 +6,15 @@ use super::{
     TermsPad, TileCluster, TileHeight, TiledSlice, WAVE_MAX_ROWS, WaveCluster, WaveRows,
     WeightPart,
 };
-use crate::Op;
 use crate::load::Load;
+use crate::schedule::algebra::{
+    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
+};
 use crate::tensor::axis::Eight;
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::scalar::Value;
+use crate::{Module, Op};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -84,7 +87,54 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
         }
     }
 
-    fn single_wave_view<Chips: M, Rows: AxisName, Hidden: AxisName, Target: AxisName, OutE: M>(
+    fn single_wave_tu<const U: Tu, Chips: M, Rows: AxisName, Hidden: AxisName, Target: AxisName>(
+        tu: &mut TuContext<U>,
+        terms: DmTensorView<
+            '_,
+            bf16,
+            Chips,
+            WaveCluster<Rows>,
+            BurstSlice<Rows, Hidden>,
+            m![{ Symbol<Terms<Streams>> }, Hidden % ({ Symbol<BurstWidth<Rows, Hidden>> })],
+        >,
+        coeff: &WaveCoeffVrf<Chips, Rows, Streams, Hidden, Target>,
+    ) -> WaveOutDm<Chips, Rows, Target, Hidden>
+    where
+        Streams: AxisName,
+    {
+        type Bw<R, H> = Symbol<BurstWidth<R, H>>;
+        type Tm<S> = Symbol<Terms<S>>;
+        tu.begin(terms)
+            .fetch::<m![Target, Hidden % ({ Bw<Rows, Hidden> }) / 8, { Tm<Streams> }], m![Hidden % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Target, Hidden % ({ Bw<Rows, Hidden> }) / 8, { Tm<Streams> }], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![Target, Hidden % ({ Bw<Rows, Hidden> }) / 8, { Tm<Streams> }, Hidden % 8 / 4],
+                m![Hidden % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), coeff)
+            .vector_intra_slice_reduce::<
+                Terms<Streams>,
+                m![Target, Hidden % ({ Bw<Rows, Hidden> }) / 8, Hidden % 8 / 4],
+                m![Hidden % 4],
+            >(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![Target, Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Hidden % 8 # 16]>()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit()
+    }
+
+    fn single_wave_view_on<
+        const CONTEXT: Context,
+        Chips: M,
+        Rows: AxisName,
+        Hidden: AxisName,
+        Target: AxisName,
+        OutE: M,
+    >(
         device: &mut Device,
         streams: HbmTensorView<'_, bf16, Chips, m![Rows, Streams, Hidden]>,
         branch: HbmTensorView<'_, bf16, Chips, m![Rows, Hidden]>,
@@ -187,34 +237,30 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
             .collect::<m![{ Tm<Streams> }, Target], m![1 # 8]>()
             .to_vrf();
 
-        let next: WaveOutDm<Chips, Rows, Target, Hidden> = device
-            .main
-            .begin(terms.view())
-            .fetch::<m![Target, Hidden % ({ Bw<Rows, Hidden> }) / 8, { Tm<Streams> }], m![Hidden % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Target, Hidden % ({ Bw<Rows, Hidden> }) / 8, { Tm<Streams> }], m![Hidden % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![Target, Hidden % ({ Bw<Rows, Hidden> }) / 8, { Tm<Streams> }, Hidden % 8 / 4],
-                m![Hidden % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &coeff)
-            .vector_intra_slice_reduce::<
-                Terms<Streams>,
-                m![Target, Hidden % ({ Bw<Rows, Hidden> }) / 8, Hidden % 8 / 4],
-                m![Hidden % 4],
-            >(IntraSliceReduceOpF32::Add)
-            .vector_widen_concat::<m![Target, Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
-            .vector_final()
-            .cast::<bf16, m![Hidden % 8 # 16]>()
-            .commit_trim::<m![Hidden % 8]>()
-            .commit();
+        let next = if const { matches!(CONTEXT, Context::Sub) } {
+            Self::single_wave_tu::<{ Tu::Sub }, Chips, Rows, Hidden, Target>(
+                &mut device.sub,
+                terms.view(),
+                &coeff,
+            )
+        } else {
+            Self::single_wave_tu::<{ Tu::Main }, Chips, Rows, Hidden, Target>(
+                &mut device.main,
+                terms.view(),
+                &coeff,
+            )
+        };
 
         next.view().to_hbm_view(&mut device.tdma, out);
     }
 
-    fn single_wave<Chips: M, Rows: AxisName, Hidden: AxisName, Target: AxisName>(
+    fn single_wave_on<
+        const CONTEXT: Context,
+        Chips: M,
+        Rows: AxisName,
+        Hidden: AxisName,
+        Target: AxisName,
+    >(
         device: &mut Device,
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
         branch: &RowsHbm<Chips, Rows, Hidden>,
@@ -232,7 +278,7 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
             Target,
             Hidden
         ]>(0);
-        Self::single_wave_view::<Chips, Rows, Hidden, Target, _>(
+        Self::single_wave_view_on::<CONTEXT, Chips, Rows, Hidden, Target, _>(
             device,
             streams.view(),
             branch.view(),
@@ -244,7 +290,78 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
         unsafe { out.reshape() }
     }
 
-    fn mix_dm<Chips: M, Cl: M, Sl: M, Hidden: AxisName, Target: AxisName, WeightPad: AxisName>(
+    fn mix_dm_tu<const U: Tu, Chips: M, Cl: M, Sl: M, Hidden: AxisName, Target: AxisName>(
+        tu: &mut TuContext<U>,
+        streams: DmTensorView<'_, bf16, Chips, Cl, Sl, m![Streams, Hidden]>,
+        branch: DmTensorView<'_, bf16, Chips, Cl, Sl, m![Hidden]>,
+        res_coeff: &ResCoeffVrf<Chips, Cl, Sl, Streams, Target>,
+        post_coeff: &PostCoeffVrf<Chips, Cl, Sl, Target>,
+    ) -> StreamsDm<Chips, Cl, Sl, Streams, Hidden>
+    where
+        Streams: AxisName,
+    {
+        let res_f32: DmTensor<f32, Chips, Cl, Sl, m![Target, Hidden]> = tu
+            .begin(streams)
+            .fetch::<m![Target, Hidden / 8, Streams], m![Hidden % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Target, Hidden / 8, Streams], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![Target, Hidden / 8, Streams, Hidden % 8 / 4],
+                m![Hidden % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), res_coeff)
+            .vector_intra_slice_reduce::<
+                Streams,
+                m![Target, Hidden / 8, Hidden % 8 / 4],
+                m![Hidden % 4],
+            >(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .vector_final()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit();
+
+        let branch_f32: DmTensor<f32, Chips, Cl, Sl, m![Target, Hidden]> = tu
+            .begin(branch)
+            .fetch::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Target, Hidden / 8, Hidden % 8 / 4], m![Hidden % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), post_coeff)
+            .vector_widen_concat::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .vector_final()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit();
+
+        let next: DmTensor<bf16, Chips, Cl, Sl, m![Target, Hidden]> = tu
+            .begin_interleaved::<WeightPart, _, _, _, _, _>(res_f32.view(), branch_f32.view())
+            .fetch::<m![Target, Hidden / 8, WeightPart], m![Hidden % 8]>()
+            .collect::<m![Target, Hidden / 8, WeightPart], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<WeightPart, m![Target, Hidden / 8]>()
+            .vector_narrow_split::<m![Target, Hidden / 4], m![Hidden % 4]>()
+            .vector_fp_zip(FpBinaryOp::AddF)
+            .vector_widen_concat::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Hidden % 8 # 16]>()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit();
+        // SAFETY: `Target::SIZE == Streams::SIZE`.
+        unsafe { next.reshape() }
+    }
+
+    fn mix_dm_on<
+        const CONTEXT: Context,
+        Chips: M,
+        Cl: M,
+        Sl: M,
+        Hidden: AxisName,
+        Target: AxisName,
+        WeightPad: AxisName,
+    >(
         device: &mut Device,
         streams: &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
         branch: &RowsDm<Chips, Cl, Sl, Hidden>,
@@ -255,6 +372,14 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
         Streams: AxisName,
     {
         const {
+            assert!(
+                is_legal_mapping::<StreamsDm<Chips, Cl, Sl, Streams, Hidden>>(),
+                "ManifoldMix DM streams must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                is_legal_mapping::<RowsDm<Chips, Cl, Sl, Hidden>>(),
+                "ManifoldMix DM branch must satisfy five-level Mapping bounds"
+            );
             assert!(Target::SIZE == Streams::SIZE);
             assert!((Streams::SIZE * Target::SIZE).is_multiple_of(8));
             assert!(WeightPad::SIZE >= Target::SIZE && WeightPad::SIZE.is_multiple_of(8));
@@ -277,63 +402,72 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
             .collect::<m![Target], m![1 # 8]>()
             .to_vrf();
 
-        let res_f32: DmTensor<f32, Chips, Cl, Sl, m![Target, Hidden]> = device
-            .main
-            .begin(streams.view())
-            .fetch::<m![Target, Hidden / 8, Streams], m![Hidden % 8]>()
+        if const { matches!(CONTEXT, Context::Sub) } {
+            Self::mix_dm_tu(
+                &mut device.sub,
+                streams.view(),
+                branch.view(),
+                &res_coeff,
+                &post_coeff,
+            )
+        } else {
+            Self::mix_dm_tu(
+                &mut device.main,
+                streams.view(),
+                branch.view(),
+                &res_coeff,
+                &post_coeff,
+            )
+        }
+    }
+
+    fn tiled_tu<const U: Tu, Chips: M, Rows: AxisName, Hidden: AxisName, Target: AxisName>(
+        tu: &mut TuContext<U>,
+        terms: DmTensorView<
+            '_,
+            bf16,
+            Chips,
+            TileCluster<Rows>,
+            TiledSlice<Rows, Hidden>,
+            m![{ Symbol<Terms<Streams>> }, Hidden % ({ Symbol<SliceWidth<Hidden>> })],
+        >,
+        coeff: &ChunkCoeffVrf<Chips, Rows, Streams, Hidden, Target>,
+    ) -> ChunkOutDm<Chips, Rows, Hidden, Target>
+    where
+        Streams: AxisName,
+    {
+        type Sw<H> = Symbol<SliceWidth<H>>;
+        type Tm<S> = Symbol<Terms<S>>;
+        tu.begin(terms)
+            .fetch::<m![Target, Hidden % ({ Sw<Hidden> }) / 8, { Tm<Streams> }], m![Hidden % 8]>()
             .fetch_cast::<f32>()
-            .collect::<m![Target, Hidden / 8, Streams], m![Hidden % 8]>()
+            .collect::<m![Target, Hidden % ({ Sw<Hidden> }) / 8, { Tm<Streams> }], m![Hidden % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split::<
-                m![Target, Hidden / 8, Streams, Hidden % 8 / 4],
+                m![Target, Hidden % ({ Sw<Hidden> }) / 8, { Tm<Streams> }, Hidden % 8 / 4],
                 m![Hidden % 4],
             >()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &res_coeff)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), coeff)
             .vector_intra_slice_reduce::<
-                Streams,
-                m![Target, Hidden / 8, Hidden % 8 / 4],
+                Terms<Streams>,
+                m![Target, Hidden % ({ Sw<Hidden> }) / 8, Hidden % 8 / 4],
                 m![Hidden % 4],
             >(IntraSliceReduceOpF32::Add)
-            .vector_widen_concat::<m![Target, Hidden / 8], m![Hidden % 8]>()
-            .vector_final()
-            .commit_trim::<m![Hidden % 8]>()
-            .commit();
-
-        let branch_f32: DmTensor<f32, Chips, Cl, Sl, m![Target, Hidden]> = device
-            .main
-            .begin(branch.view())
-            .fetch::<m![Target, Hidden / 8], m![Hidden % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Target, Hidden / 8], m![Hidden % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Target, Hidden / 8, Hidden % 8 / 4], m![Hidden % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &post_coeff)
-            .vector_widen_concat::<m![Target, Hidden / 8], m![Hidden % 8]>()
-            .vector_final()
-            .commit_trim::<m![Hidden % 8]>()
-            .commit();
-
-        let next: DmTensor<bf16, Chips, Cl, Sl, m![Target, Hidden]> = device
-            .main
-            .begin_interleaved::<WeightPart, _, _, _, _, _>(res_f32.view(), branch_f32.view())
-            .fetch::<m![Target, Hidden / 8, WeightPart], m![Hidden % 8]>()
-            .collect::<m![Target, Hidden / 8, WeightPart], m![Hidden % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<WeightPart, m![Target, Hidden / 8]>()
-            .vector_narrow_split::<m![Target, Hidden / 4], m![Hidden % 4]>()
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<m![Target, Hidden / 8], m![Hidden % 8]>()
+            .vector_widen_concat::<m![Target, Hidden % ({ Sw<Hidden> }) / 8], m![Hidden % 8]>()
             .vector_final()
             .cast::<bf16, m![Hidden % 8 # 16]>()
             .commit_trim::<m![Hidden % 8]>()
-            .commit();
-        // SAFETY: `Target::SIZE == Streams::SIZE`.
-        unsafe { next.reshape() }
+            .commit()
     }
 
-    fn tiled<Chips: M, Rows: AxisName, Hidden: AxisName, Target: AxisName>(
+    fn tiled_on<
+        const CONTEXT: Context,
+        Chips: M,
+        Rows: AxisName,
+        Hidden: AxisName,
+        Target: AxisName,
+    >(
         device: &mut Device,
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
         branch: &RowsHbm<Chips, Rows, Hidden>,
@@ -441,29 +575,19 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
                 .collect::<m![{ Tm<Streams> }, Target], m![1 # 8]>()
                 .to_vrf();
 
-            let next: ChunkOutDm<Chips, Rows, Hidden, Target> = device
-                .main
-                .begin(terms.view())
-                .fetch::<m![Target, Hidden % ({ Sw<Hidden> }) / 8, { Tm<Streams> }], m![Hidden % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![Target, Hidden % ({ Sw<Hidden> }) / 8, { Tm<Streams> }], m![Hidden % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<
-                    m![Target, Hidden % ({ Sw<Hidden> }) / 8, { Tm<Streams> }, Hidden % 8 / 4],
-                    m![Hidden % 4],
-                >()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &coeff)
-                .vector_intra_slice_reduce::<
-                    Terms<Streams>,
-                    m![Target, Hidden % ({ Sw<Hidden> }) / 8, Hidden % 8 / 4],
-                    m![Hidden % 4],
-                >(IntraSliceReduceOpF32::Add)
-                .vector_widen_concat::<m![Target, Hidden % ({ Sw<Hidden> }) / 8], m![Hidden % 8]>()
-                .vector_final()
-                .cast::<bf16, m![Hidden % 8 # 16]>()
-                .commit_trim::<m![Hidden % 8]>()
-                .commit();
+            let next = if const { matches!(CONTEXT, Context::Sub) } {
+                Self::tiled_tu::<{ Tu::Sub }, Chips, Rows, Hidden, Target>(
+                    &mut device.sub,
+                    terms.view(),
+                    &coeff,
+                )
+            } else {
+                Self::tiled_tu::<{ Tu::Main }, Chips, Rows, Hidden, Target>(
+                    &mut device.main,
+                    terms.view(),
+                    &coeff,
+                )
+            };
 
             next.view().to_hbm_view(
                 &mut device.tdma,
@@ -480,7 +604,13 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
         unsafe { output.reshape() }
     }
 
-    fn apply<Chips: M, Rows: AxisName, Hidden: AxisName, Target: AxisName>(
+    fn apply_on<
+        const CONTEXT: Context,
+        Chips: M,
+        Rows: AxisName,
+        Hidden: AxisName,
+        Target: AxisName,
+    >(
         device: &mut Device,
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
         branch: &RowsHbm<Chips, Rows, Hidden>,
@@ -492,9 +622,9 @@ impl<Streams, Params> ManifoldMix<Streams, Params> {
         Streams: AxisName,
     {
         if const { Rows::SIZE <= WAVE_MAX_ROWS } {
-            Self::single_wave(device, streams, branch, residual, post)
+            Self::single_wave_on::<CONTEXT, _, _, _, _>(device, streams, branch, residual, post)
         } else {
-            Self::tiled(device, streams, branch, residual, post, tiles)
+            Self::tiled_on::<CONTEXT, _, _, _, _>(device, streams, branch, residual, post, tiles)
         }
     }
 }
@@ -508,18 +638,63 @@ impl<
     Target: AxisName,
     WeightPad: AxisName,
 >
-    Op<(
+    !Op<(
         &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
         &RowsDm<Chips, Cl, Sl, Hidden>,
         &MatrixDm<Chips, Cl, Sl, Streams, Target>,
         &RowVecDm<Chips, Cl, Sl, WeightPad>,
     )> for ManifoldMix<Streams, ()>
 {
+}
+
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Target: AxisName,
+    WeightPad: AxisName,
+>
+    !Op<(
+        StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+        RowsDm<Chips, Cl, Sl, Hidden>,
+        MatrixDm<Chips, Cl, Sl, Streams, Target>,
+        RowVecDm<Chips, Cl, Sl, WeightPad>,
+    )> for ManifoldMix<Streams, ()>
+{
+}
+
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Target: AxisName,
+    WeightPad: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            &RowsDm<Chips, Cl, Sl, Hidden>,
+            &MatrixDm<Chips, Cl, Sl, Streams, Target>,
+            &RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
+{
     type Output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (streams, branch, residual, post): (
             &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
             &RowsDm<Chips, Cl, Sl, Hidden>,
@@ -527,23 +702,151 @@ impl<
             &RowVecDm<Chips, Cl, Sl, WeightPad>,
         ),
     ) -> Self::Output {
-        Self::mix_dm(device, streams, branch, residual, post)
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "ManifoldMix executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop),
+                "ManifoldMix on DM preserves placement and requires Transfer::Noop"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ManifoldMix requires Quant::Inherit or Quant::Bf16"
+            );
+        }
+        Self::mix_dm_on::<CONTEXT, _, _, _, _, _, _>(device, streams, branch, residual, post)
     }
 }
 
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Target: AxisName,
+    WeightPad: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            RowsDm<Chips, Cl, Sl, Hidden>,
+            MatrixDm<Chips, Cl, Sl, Streams, Target>,
+            RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
+{
+    type Output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        (streams, branch, residual, post): (
+            StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            RowsDm<Chips, Cl, Sl, Hidden>,
+            MatrixDm<Chips, Cl, Sl, Streams, Target>,
+            RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            method,
+            state,
+            (&streams, &branch, &residual, &post),
+        )
+    }
+}
+
+impl_plain_env!(
+    [
+        Chips: M,
+        Cl: M,
+        Sl: M,
+        Streams: AxisName,
+        Hidden: AxisName,
+        Target: AxisName,
+        WeightPad: AxisName
+    ]
+    for ManifoldMix<Streams, ()>,
+    input = (
+        &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+        &RowsDm<Chips, Cl, Sl, Hidden>,
+        &MatrixDm<Chips, Cl, Sl, Streams, Target>,
+        &RowVecDm<Chips, Cl, Sl, WeightPad>,
+    ),
+    output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
+impl_plain_env!(
+    [
+        Chips: M,
+        Cl: M,
+        Sl: M,
+        Streams: AxisName,
+        Hidden: AxisName,
+        Target: AxisName,
+        WeightPad: AxisName
+    ]
+    for ManifoldMix<Streams, ()>,
+    input = (
+        StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+        RowsDm<Chips, Cl, Sl, Hidden>,
+        MatrixDm<Chips, Cl, Sl, Streams, Target>,
+        RowVecDm<Chips, Cl, Sl, WeightPad>,
+    ),
+    output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Target: AxisName>
-    Op<(
+    !Op<(
         &StreamsHbm<Chips, Rows, Streams, Hidden>,
         &RowsHbm<Chips, Rows, Hidden>,
         &MatrixHbm<Chips, Rows, Streams, Target>,
         &RowVecHbm<Chips, Rows, Target>,
     )> for ManifoldMix<Streams, ()>
 {
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Target: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &MatrixHbm<Chips, Rows, Streams, Target>,
+            &RowVecHbm<Chips, Rows, Target>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
+{
     type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (streams, branch, residual, post): (
             &StreamsHbm<Chips, Rows, Streams, Hidden>,
             &RowsHbm<Chips, Rows, Hidden>,
@@ -551,31 +854,95 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Target: Axis
             &RowVecHbm<Chips, Rows, Target>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "ManifoldMix executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ManifoldMix requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let tiles = const { Rows::SIZE / TileHeight::<Rows>::SIZE };
-        Self::apply(device, streams, branch, residual, post, tiles)
+        Self::apply_on::<CONTEXT, _, _, _, _>(device, streams, branch, residual, post, tiles)
     }
 }
 
+impl_plain_env!(
+    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Target: AxisName]
+    for ManifoldMix<Streams, ()>,
+    input = (
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &RowsHbm<Chips, Rows, Hidden>,
+        &MatrixHbm<Chips, Rows, Streams, Target>,
+        &RowVecHbm<Chips, Rows, Target>,
+    ),
+    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
-    Op<(
+    !Op<(
         &StreamsHbm<Chips, Rows, Streams, Hidden>,
         &RowsHbm<Chips, Rows, Hidden>,
         &SiteWeights<Chips, Rows, Streams>,
     )> for ManifoldMix<Streams, ()>
+{
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
 {
     type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (streams, branch, weights): (
             &StreamsHbm<Chips, Rows, Streams, Hidden>,
             &RowsHbm<Chips, Rows, Hidden>,
             &SiteWeights<Chips, Rows, Streams>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "ManifoldMix executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ManifoldMix requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let tiles = const { Rows::SIZE / TileHeight::<Rows>::SIZE };
-        Self::apply(
+        Self::apply_on::<CONTEXT, _, _, _, _>(
             device,
             streams,
             branch,
@@ -586,26 +953,75 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
     }
 }
 
+impl_plain_env!(
+    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName]
+    for ManifoldMix<Streams, ()>,
+    input = (
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &RowsHbm<Chips, Rows, Hidden>,
+        &SiteWeights<Chips, Rows, Streams>,
+    ),
+    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
-    Op<(
+    !Op<(
         &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
         &RowsHbm<Chips, Rows, Hidden>,
         &SiteWeights<Chips, Rows, Streams>,
     )> for ManifoldMix<Streams, ()>
+{
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
 {
     type Output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (streams, branch, weights): (
             &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
             &RowsHbm<Chips, Rows, Hidden>,
             &SiteWeights<Chips, Rows, Streams>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "ManifoldMix executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ManifoldMix requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let tiles = streams.count::<TileHeight<Rows>>();
-        streams.with(Self::apply(
+        streams.with(Self::apply_on::<CONTEXT, _, _, _, _>(
             device,
             streams.value(),
             branch,
@@ -616,19 +1032,55 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
     }
 }
 
+impl_plain_env!(
+    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName]
+    for ManifoldMix<Streams, ()>,
+    input = (
+        &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+        &RowsHbm<Chips, Rows, Hidden>,
+        &SiteWeights<Chips, Rows, Streams>,
+    ),
+    output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
-    Op<(
+    !Op<(
         &StreamsHbm<Chips, Rows, Streams, Hidden>,
         &RowsHbm<Chips, Rows, Hidden>,
         &SiteWeights<Chips, Rows, Streams>,
         &Value<Chips>,
     )> for ManifoldMix<Streams, ()>
 {
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
+{
     type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (streams, branch, weights, count): (
             &StreamsHbm<Chips, Rows, Streams, Hidden>,
             &RowsHbm<Chips, Rows, Hidden>,
@@ -636,8 +1088,22 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
             &Value<Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "ManifoldMix executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ManifoldMix requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
-        Self::apply(
+        Self::apply_on::<CONTEXT, _, _, _, _>(
             device,
             streams,
             branch,
@@ -648,11 +1114,45 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
     }
 }
 
+impl_plain_env!(
+    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName]
+    for ManifoldMix<Streams, ()>,
+    input = (
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &RowsHbm<Chips, Rows, Hidden>,
+        &SiteWeights<Chips, Rows, Streams>,
+        &Value<Chips>,
+    ),
+    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
-    Op<(
+    !Op<(
         &StreamsHbm<Chips, Rows, Streams, Hidden>,
         &RowsHbm<Chips, Rows, Hidden>,
     )> for ManifoldMix<Streams, Params>
+{
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Params,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for ManifoldMix<Streams, Params>
 where
     Params: for<'x> Op<
             &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
@@ -664,14 +1164,30 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (streams, branch): (
             &StreamsHbm<Chips, Rows, Streams, Hidden>,
             &RowsHbm<Chips, Rows, Hidden>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "ManifoldMix executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ManifoldMix requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let weights = self.params.forward(&mut *device, streams);
         let tiles = const { Rows::SIZE / TileHeight::<Rows>::SIZE };
-        Self::apply(
+        Self::apply_on::<CONTEXT, _, _, _, _>(
             device,
             streams,
             branch,
@@ -682,8 +1198,24 @@ where
     }
 }
 
+impl_plain_env!(
+    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params]
+    for ManifoldMix<Streams, Params>,
+    input = (
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &RowsHbm<Chips, Rows, Hidden>,
+    ),
+    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+    where
+        Params: for<'x> Op<
+                &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
+                Output = SiteWeights<Chips, Rows, Streams>,
+            >
+);
+
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
-    Op<(
+    !Op<(
         &StreamsHbm<Chips, Rows, Streams, Hidden>,
         &(
             RowsHbm<Chips, Rows, Hidden>,
@@ -691,11 +1223,37 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
         ),
     )> for ManifoldMix<Streams, Params>
 {
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Params,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &(
+                RowsHbm<Chips, Rows, Hidden>,
+                SiteWeights<Chips, Rows, Streams>,
+            ),
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for ManifoldMix<Streams, Params>
+{
     type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (streams, (branch, weights)): (
             &StreamsHbm<Chips, Rows, Streams, Hidden>,
             &(
@@ -704,8 +1262,22 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
             ),
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "ManifoldMix executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ManifoldMix requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let tiles = const { Rows::SIZE / TileHeight::<Rows>::SIZE };
-        Self::apply(
+        Self::apply_on::<CONTEXT, _, _, _, _>(
             device,
             streams,
             branch,
@@ -716,11 +1288,46 @@ impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
     }
 }
 
+impl_plain_env!(
+    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params]
+    for ManifoldMix<Streams, Params>,
+    input = (
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &(
+            RowsHbm<Chips, Rows, Hidden>,
+            SiteWeights<Chips, Rows, Streams>,
+        ),
+    ),
+    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
-    Op<(
+    !Op<(
         &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
         &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
     )> for ManifoldMix<Streams, Params>
+{
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Params,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for ManifoldMix<Streams, Params>
 where
     Params: for<'x> Op<
             &'x Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
@@ -732,14 +1339,30 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (streams, branch): (
             &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
             &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "ManifoldMix executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ManifoldMix requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let weights = self.params.forward(&mut *device, streams);
         let tiles = streams.count::<TileHeight<Rows>>();
-        streams.with(Self::apply(
+        streams.with(Self::apply_on::<CONTEXT, _, _, _, _>(
             device,
             streams.value(),
             branch.value(),
@@ -749,6 +1372,22 @@ where
         ))
     }
 }
+
+impl_plain_env!(
+    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params]
+    for ManifoldMix<Streams, Params>,
+    input = (
+        &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+        &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
+    ),
+    output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+    where
+        Params: for<'x> Op<
+                &'x Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+                Output = Live<SiteWeights<Chips, Rows, Streams>, Rows>,
+            >
+);
 
 impl<
     Chips: M,
@@ -761,11 +1400,41 @@ impl<
     Scale,
     Base,
 >
-    Op<(
+    !Op<(
         &StreamsHbm<Chips, Rows, Streams, Hidden>,
         &RowsHbm<Chips, Rows, Hidden>,
         &Value<Chips>,
     )>
+    for ManifoldMix<
+        Streams,
+        super::Coefficients<Streams, Hidden, ITERS, EPSILON, Chips, Parts, Scale, Base>,
+    >
+{
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    const ITERS: usize,
+    const EPSILON: usize,
+    Parts,
+    Scale,
+    Base,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    >
     for ManifoldMix<
         Streams,
         super::Coefficients<Streams, Hidden, ITERS, EPSILON, Chips, Parts, Scale, Base>,
@@ -809,12 +1478,28 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (streams, branch, count): (
             &StreamsHbm<Chips, Rows, Streams, Hidden>,
             &RowsHbm<Chips, Rows, Hidden>,
             &Value<Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "ManifoldMix executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "ManifoldMix requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let live = count.extent::<m![Rows]>();
         if const { Rows::SIZE <= WAVE_MAX_ROWS && Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) }
             && live <= 8
@@ -836,7 +1521,14 @@ where
                 out.view_mut()
                     .reshape::<Chips, m![{ Pr } # Rows, { Symbol<super::Dest<Streams>> }, Hidden]>()
             };
-            Self::single_wave_view::<Chips, PrefixRows<8>, Hidden, super::Dest<Streams>, _>(
+            Self::single_wave_view_on::<
+                CONTEXT,
+                Chips,
+                PrefixRows<8>,
+                Hidden,
+                super::Dest<Streams>,
+                _,
+            >(
                 device,
                 s_compact.view(),
                 b_compact.view(),
@@ -867,7 +1559,14 @@ where
                 out.view_mut()
                     .reshape::<Chips, m![{ Pr } # Rows, { Symbol<super::Dest<Streams>> }, Hidden]>()
             };
-            Self::single_wave_view::<Chips, PrefixRows<64>, Hidden, super::Dest<Streams>, _>(
+            Self::single_wave_view_on::<
+                CONTEXT,
+                Chips,
+                PrefixRows<64>,
+                Hidden,
+                super::Dest<Streams>,
+                _,
+            >(
                 device,
                 s_compact.view(),
                 b_compact.view(),
@@ -880,7 +1579,7 @@ where
         } else {
             let tiles = Live::<(), Rows>::read(count).count::<TileHeight<Rows>>();
             let weights = self.params.run_mix_tiles(device, streams, tiles);
-            Self::apply(
+            Self::apply_on::<CONTEXT, _, _, _, _>(
                 device,
                 streams,
                 branch,
@@ -891,6 +1590,64 @@ where
         }
     }
 }
+
+impl_plain_env!(
+    [
+        Chips: M,
+        Rows: AxisName,
+        Streams: AxisName,
+        Hidden: AxisName,
+        const ITERS: usize,
+        const EPSILON: usize,
+        Parts,
+        Scale,
+        Base
+    ]
+    for ManifoldMix<
+        Streams,
+        super::Coefficients<Streams, Hidden, ITERS, EPSILON, Chips, Parts, Scale, Base>,
+    >,
+    input = (
+        &StreamsHbm<Chips, Rows, Streams, Hidden>,
+        &RowsHbm<Chips, Rows, Hidden>,
+        &Value<Chips>,
+    ),
+    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+    where
+        Parts: core::borrow::Borrow<
+                HbmTensor<
+                    bf16,
+                    Chips,
+                    m![
+                        { Symbol<super::Groups<Streams>> },
+                        { Symbol<super::Dest<Streams>> },
+                        { Symbol<super::WeightPart> },
+                        { Symbol<super::Joined<Streams, Hidden>> }
+                    ],
+                >,
+            >,
+        Scale: core::borrow::Borrow<
+                HbmTensor<
+                    f32,
+                    Chips,
+                    m![
+                        { Symbol<super::Groups<Streams>> },
+                        { Symbol<super::Dest<Streams>> }
+                    ],
+                >,
+            >,
+        Base: core::borrow::Borrow<
+                HbmTensor<
+                    f32,
+                    Chips,
+                    m![
+                        { Symbol<super::Groups<Streams>> },
+                        { Symbol<super::Dest<Streams>> }
+                    ],
+                >,
+            >
+);
 
 /// Collapses `Streams` into one branch input using a learned weight projection (`HeadWeights` or
 /// `Coefficients`), pairing naturally with [`ManifoldMix`] inside [`crate::modules::residual::HyperMix`].
@@ -911,8 +1668,80 @@ impl<Streams, Weights> WeightedCollapse<Streams, Weights> {
     }
 }
 
-impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName, Weights>
-    Op<&StreamsHbm<Chips, Rows, Streams, Hidden>> for WeightedCollapse<Streams, Weights>
+impl<Chips: M, Cl: M, Sl: M, Streams: AxisName, Hidden: AxisName, Weights>
+    !Op<&StreamsDm<Chips, Cl, Sl, Streams, Hidden>> for WeightedCollapse<Streams, Weights>
+{
+}
+
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    Weights,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&StreamsDm<Chips, Cl, Sl, Streams, Hidden>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for WeightedCollapse<Streams, Weights>
+where
+    Weights: for<'x> Op<
+            &'x StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            Output = RowVecDm<Chips, Cl, Sl, WeightPad>,
+        >,
+{
+    type Output = RowsDm<Chips, Cl, Sl, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        streams: &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+    ) -> Self::Output {
+        let pre = self.weights.forward(&mut *device, streams);
+        Module::forward(
+            &super::StreamCollapse::<Streams>::new(),
+            device,
+            method,
+            state,
+            (streams, &pre),
+        )
+    }
+}
+
+impl_plain_env!(
+    [Chips: M, Cl: M, Sl: M, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName, Weights]
+    for WeightedCollapse<Streams, Weights>,
+    input = &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+    output = RowsDm<Chips, Cl, Sl, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+    where
+        Weights: for<'x> Op<
+                &'x StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+                Output = RowVecDm<Chips, Cl, Sl, WeightPad>,
+            >
+);
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Weights>
+    !Op<&StreamsHbm<Chips, Rows, Streams, Hidden>> for WeightedCollapse<Streams, Weights>
+{
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    Weights,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&StreamsHbm<Chips, Rows, Streams, Hidden>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for WeightedCollapse<Streams, Weights>
 where
     Weights: for<'x> Op<
             &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
@@ -924,15 +1753,55 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
     ) -> Self::Output {
         let pre = self.weights.forward(&mut *device, streams);
-        super::StreamCollapse::<Streams>::new().forward(device, (streams, &pre))
+        Module::forward(
+            &super::StreamCollapse::<Streams>::new(),
+            device,
+            method,
+            state,
+            (streams, &pre),
+        )
     }
 }
 
+impl_plain_env!(
+    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName, Weights]
+    for WeightedCollapse<Streams, Weights>,
+    input = &StreamsHbm<Chips, Rows, Streams, Hidden>,
+    output = RowsHbm<Chips, Rows, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+    where
+        Weights: for<'x> Op<
+                &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
+                Output = RowVecHbm<Chips, Rows, WeightPad>,
+            >
+);
+
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Weights>
-    Op<&Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>> for WeightedCollapse<Streams, Weights>
+    !Op<&Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>>
+    for WeightedCollapse<Streams, Weights>
+{
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Weights,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for WeightedCollapse<Streams, Weights>
 where
     Weights: for<'x> Op<
             &'x Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
@@ -944,16 +1813,56 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         streams: &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
     ) -> Self::Output {
         let pre = self.weights.forward(&mut *device, streams);
-        super::StreamCollapse::<Streams>::new().forward(device, (streams, pre.value()))
+        Module::forward(
+            &super::StreamCollapse::<Streams>::new(),
+            device,
+            method,
+            state,
+            (streams, pre.value()),
+        )
     }
 }
 
-impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName, Weights>
-    Op<(&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>)>
+impl_plain_env!(
+    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Weights]
+    for WeightedCollapse<Streams, Weights>,
+    input = &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+    output = Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+    where
+        Weights: for<'x> Op<
+                &'x Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+                Output = Live<RowVecHbm<Chips, Rows, Eight>, Rows>,
+            >
+);
+
+impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Weights>
+    !Op<(&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>)>
     for WeightedCollapse<Streams, Weights>
+{
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    Weights,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for WeightedCollapse<Streams, Weights>
 where
     Weights: for<'x, 'c> Op<
             (
@@ -968,9 +1877,33 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         (streams, count): (&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>),
     ) -> Self::Output {
         let pre = self.weights.forward(&mut *device, (streams, count));
-        super::StreamCollapse::<Streams>::new().forward(device, (streams, &pre, count))
+        Module::forward(
+            &super::StreamCollapse::<Streams>::new(),
+            device,
+            method,
+            state,
+            (streams, &pre, count),
+        )
     }
 }
+
+impl_plain_env!(
+    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName, Weights]
+    for WeightedCollapse<Streams, Weights>,
+    input = (&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>),
+    output = RowsHbm<Chips, Rows, Hidden>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+    where
+        Weights: for<'x, 'c> Op<
+                (
+                    &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
+                    &'c Value<Chips>,
+                ),
+                Output = RowVecHbm<Chips, Rows, WeightPad>,
+            >
+);

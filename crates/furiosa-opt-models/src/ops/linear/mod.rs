@@ -22,6 +22,9 @@ use furiosa_opt_std::prelude::*;
 use crate::Op;
 use crate::load::{self, Load, LoadError};
 use crate::ops::normalization::Spread;
+use crate::schedule::algebra::{
+    Context, Method, Quant, Transfer, impl_plain_env, is_legal_convert, is_legal_mapping,
+};
 use crate::tensor::form::Weight;
 use crate::tensor::form::{BlockScaled, Part, Projections};
 use crate::tensor::mapping;
@@ -189,8 +192,34 @@ pub(crate) type Projected<In, Out, Rows> = kernel::Result<In, Out, Rows>;
 
 // Rows stay explicit while the feature partition belongs to the input tensor. A consumer does
 // not require the producer's hidden width or a particular cluster/slice placement.
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Op<&'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
+impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Cl: M, S: M, F: M, T>
+    !Op<&'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
+{
+}
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName, Cl: M, S: M, F: M, T>
+    !Op<DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
+{
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    Rows: AxisName,
+    Cl: M,
+    S: M,
+    F: M,
+    T,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Linear<In, Out, m![1], T>
 where
     T: Matrix<In = In, Out = Out>,
 {
@@ -199,22 +228,71 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        input: &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
     ) -> Projected<In, Out, Rows> {
-        self.affine.forward(
-            device,
-            (Live::all().with(PhantomData), input.view(), |at| {
-                mapping::Rows::<Rows>::group(input.view(), at)
-            }),
-        )
+        type InDm<Cl, S, Rows, F> = DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>;
+        const {
+            assert!(
+                is_legal_mapping::<InDm<Cl, S, Rows, F>>(),
+                "Linear DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "Linear contraction executes on Main"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Linear requires Quant::Inherit or Quant::Bf16"
+            );
+            assert!(
+                is_legal_convert::<InDm<Cl, S, Rows, F>, kernel::Replicated<In, Out, Rows>>(
+                    TRANSFER
+                ),
+                "Linear DM input requires matching mapping for Transfer::Noop or an explicit Transfer"
+            );
+        }
+        if const { matches!(TRANSFER, Transfer::Noop) } {
+            // SAFETY: `is_legal_convert(..., Transfer::Noop)` enforces identical per-level sizes.
+            let view = unsafe {
+                input.view().reshape::<
+                    m![1],
+                    kernel::Cluster<In, Out>,
+                    kernel::ProjectionSlices<In, Out>,
+                    m![Rows, { kernel::Chunked<In, Out> }],
+                >()
+            };
+            kernel::Contraction::<In, Out>::resident_replicated(device, &self.affine.weight, view)
+        } else {
+            Op::forward(
+                &self.affine,
+                device,
+                (Live::all().with(PhantomData), input.view(), |at| {
+                    mapping::Rows::<Rows>::group(input.view(), at)
+                }),
+            )
+        }
     }
 }
 
-impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Op<(
-        Live<(), Rows>,
-        &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
-    )> for Linear<In, Out, m![1], T>
+impl<
+    In: AxisName,
+    Out: AxisName,
+    Rows: AxisName,
+    Cl: M,
+    S: M,
+    F: M,
+    T,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Linear<In, Out, m![1], T>
 where
     T: Matrix<In = In, Out = Out>,
 {
@@ -223,12 +301,98 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        input: DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+    ) -> Projected<In, Out, Rows> {
+        crate::Module::forward(self, device, method, state, &input)
+    }
+}
+
+impl_plain_env!(
+    ['x ; In: AxisName, Out: AxisName, Rows: AxisName, Cl: M, S: M, F: M, T]
+    for Linear<In, Out, m![1], T>,
+    input = &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+    output = Projected<In, Out, Rows>,
+    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>
+    where
+        T: Matrix<In = In, Out = Out>
+);
+
+impl_plain_env!(
+    [In: AxisName, Out: AxisName, Rows: AxisName, Cl: M, S: M, F: M, T]
+    for Linear<In, Out, m![1], T>,
+    input = DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+    output = Projected<In, Out, Rows>,
+    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>
+    where
+        T: Matrix<In = In, Out = Out>
+);
+
+impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Cl: M, S: M, F: M, T>
+    !Op<(
+        Live<(), Rows>,
+        &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+    )> for Linear<In, Out, m![1], T>
+{
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    Rows: AxisName,
+    Cl: M,
+    S: M,
+    F: M,
+    T,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            Live<(), Rows>,
+            &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Linear<In, Out, m![1], T>
+where
+    T: Matrix<In = In, Out = Out>,
+{
+    type Output = Projected<In, Out, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (live, input): (
             Live<(), Rows>,
-            &'x DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
+            &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
         ),
     ) -> Projected<In, Out, Rows> {
-        self.affine.forward(
+        const {
+            assert!(
+                is_legal_mapping::<DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>>(),
+                "Linear DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "Linear contraction executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Switch),
+                "Linear DM requires Transfer::Noop, Transfer::Tdma, or Transfer::Switch"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Linear requires Quant::Inherit or Quant::Bf16"
+            );
+        }
+        Op::forward(
+            &self.affine,
             device,
             (live.with(PhantomData), input.view(), |at| {
                 mapping::Rows::<Rows>::group(input.view(), at)
@@ -236,6 +400,19 @@ where
         )
     }
 }
+
+impl_plain_env!(
+    ['x ; In: AxisName, Out: AxisName, Rows: AxisName, Cl: M, S: M, F: M, T]
+    for Linear<In, Out, m![1], T>,
+    input = (
+        Live<(), Rows>,
+        &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+    ),
+    output = Projected<In, Out, Rows>,
+    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>
+    where
+        T: Matrix<In = In, Out = Out>
+);
 
 /// Rows in HBM, too many for data memory, project block by block into the caller's rows.
 impl<'x, 'o, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>
@@ -445,27 +622,6 @@ impl<'x, 'w, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M>
         let mut output = HbmTensor::new();
         rows::Projection::new(self.weight, self.bias).forward(device, (input, &mut output));
         output
-    }
-}
-
-impl<In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, T>
-    Op<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>> for Linear<In, Out, m![1], T>
-where
-    T: Matrix<In = In, Out = Out>,
-{
-    type Output = Projected<In, Out, Rows>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>,
-    ) -> Projected<In, Out, Rows> {
-        self.affine.forward(
-            device,
-            (Live::all().with(PhantomData), input.view(), |at| {
-                mapping::Rows::<Rows>::group(input.view(), at)
-            }),
-        )
     }
 }
 
@@ -1084,5 +1240,32 @@ pub(crate) mod tests {
         counts_groups::<geometry::Hidden<2560>, geometry::ProjectionWidth<6144>>().await;
         counts_groups::<geometry::Hidden<4096>, geometry::ProjectionWidth<2560>>().await;
         counts_groups::<geometry::Hidden<4096>, geometry::ProjectionWidth<6144>>().await;
+    }
+
+    /// `Linear` DM contraction honors `Method<Main, Noop|Tdma, Bf16|Inherit>`, eliding DMA under `Transfer::Noop`.
+    #[test]
+    fn linear_dm_honors_method_and_noop_elision() {
+        use super::{Context, Method, Quant, Spread, Transfer, kernel};
+        type In = geometry::Hidden<1024>;
+        type Out = geometry::ProjectionWidth<1024>;
+        axes![R = 64];
+        type Matched = kernel::Replicated<In, Out, R>;
+        type SpreadIn = Spread<In, R>;
+        type MainNoop = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>;
+        type MainTdma = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>;
+
+        let _witness: fn(
+            &mut Device,
+            &Linear<In, Out>,
+            &Matched,
+            &SpreadIn,
+        ) -> super::Projected<In, Out, R> = |device, linear, matched, spread| {
+            let _zero_copy =
+                crate::Module::forward(linear, &mut *device, MainNoop::default(), &mut (), matched);
+            let _repart =
+                crate::Module::forward(linear, &mut *device, MainTdma::default(), &mut (), spread);
+            crate::Module::forward(linear, device, (), &mut (), spread)
+        };
+        let _ = _witness;
     }
 }

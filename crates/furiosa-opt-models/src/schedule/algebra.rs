@@ -27,7 +27,7 @@ macro_rules! impl_plain_env {
                 _: (),
                 state: &mut (),
                 input: $input,
-            ) -> Self::Output {
+            ) -> $output {
                 crate::Module::forward(self, device, <$method>::default(), state, input)
             }
         }
@@ -45,7 +45,7 @@ macro_rules! impl_plain_env {
                 _: &'env_ref EnvRef,
                 state: &mut (),
                 input: $input,
-            ) -> Self::Output {
+            ) -> $output {
                 crate::Module::forward(self, device, <$method>::default(), state, input)
             }
         }
@@ -62,7 +62,7 @@ macro_rules! impl_plain_env {
                 _: (EnvA, EnvB),
                 state: &mut (),
                 input: $input,
-            ) -> Self::Output {
+            ) -> $output {
                 crate::Module::forward(self, device, <$method>::default(), state, input)
             }
         }
@@ -80,7 +80,7 @@ macro_rules! impl_plain_env {
                 _: (EnvA, EnvB, EnvC),
                 state: &mut (),
                 input: $input,
-            ) -> Self::Output {
+            ) -> $output {
                 crate::Module::forward(self, device, <$method>::default(), state, input)
             }
         }

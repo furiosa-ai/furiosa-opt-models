@@ -17,6 +17,7 @@ use crate::ops::pointwise::activation::{NewGelu, Silu};
 use crate::ops::pointwise::add::Add;
 use crate::ops::pointwise::multiply::Multiply;
 use crate::ops::swiglu;
+use crate::schedule::algebra::{Context, Method, Quant, Transfer};
 use crate::specialize::attention::Strategy;
 use crate::tensor::axis;
 use crate::tensor::live::Live;
@@ -201,10 +202,25 @@ impl<G, const SCORE_SCALE: usize> Default for GqaAttend<G, SCORE_SCALE> {
     }
 }
 
-impl<'q, 'k, 'v, 's, 'a, E, Q, KW, KH, G, HD, const SCORE_SCALE: usize>
+impl<
+    'q,
+    'k,
+    'v,
+    's,
+    'a,
+    Q,
+    KW,
+    KH,
+    G,
+    HD,
+    const SCORE_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
     Module<
         (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
-        E,
+        Method<CONTEXT, TRANSFER, QUANT>,
         &'s mut BlockState<'a, KH, HD, KW>,
     > for GqaAttend<G, SCORE_SCALE>
 where
@@ -229,11 +245,23 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        _: E,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
         state: &'s mut BlockState<'a, KH, HD, KW>,
         (q, k, v): (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "GqaAttend executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "GqaAttend requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "GqaAttend requires Quant::Inherit or Quant::Bf16"
+            );
             assert!(Q::SIZE == KH::SIZE * G::SIZE * HD::SIZE);
         }
         Op::forward(
@@ -263,6 +291,82 @@ where
         let out_dm: Spread<Q, Rows> =
             unsafe { out_hbm.view().reshape::<Chip, m![Rows, Q]>() }.to_dm(&mut device.tdma);
         q.with(out_dm)
+    }
+}
+
+impl<'q, 'k, 'v, 's, 'a, Q, KW, KH, G, HD, const SCORE_SCALE: usize>
+    Module<
+        (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+        (),
+        &'s mut BlockState<'a, KH, HD, KW>,
+    > for GqaAttend<G, SCORE_SCALE>
+where
+    Q: AxisName,
+    KW: AxisName,
+    KH: AxisName,
+    G: AxisName,
+    HD: AxisName,
+    Self: Module<
+            (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+            Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+            &'s mut BlockState<'a, KH, HD, KW>,
+            Output = SpreadRows<Q>,
+        >,
+{
+    type Output = SpreadRows<Q>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: (),
+        state: &'s mut BlockState<'a, KH, HD, KW>,
+        qkv: (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+            state,
+            qkv,
+        )
+    }
+}
+
+impl<'env_ref, 'q, 'k, 'v, 's, 'a, EnvRef: ?Sized, Q, KW, KH, G, HD, const SCORE_SCALE: usize>
+    Module<
+        (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+        &'env_ref EnvRef,
+        &'s mut BlockState<'a, KH, HD, KW>,
+    > for GqaAttend<G, SCORE_SCALE>
+where
+    Q: AxisName,
+    KW: AxisName,
+    KH: AxisName,
+    G: AxisName,
+    HD: AxisName,
+    Self: Module<
+            (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+            Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+            &'s mut BlockState<'a, KH, HD, KW>,
+            Output = SpreadRows<Q>,
+        >,
+{
+    type Output = SpreadRows<Q>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: &'env_ref EnvRef,
+        state: &'s mut BlockState<'a, KH, HD, KW>,
+        qkv: (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+            state,
+            qkv,
+        )
     }
 }
 

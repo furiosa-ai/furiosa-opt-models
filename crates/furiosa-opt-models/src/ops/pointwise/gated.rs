@@ -1,11 +1,16 @@
 //! The gated residual: a branch, times a gate, added to the residual stream.
 
+use super::{Flat, Float};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::index::packed::{self, Join, Packed, Table};
 use crate::ops::linear::rows::{ColumnSlice, KChunk, Quantized, QuantizedRows};
 use crate::ops::normalization::adaptive::blocks::{Block, Part};
 use crate::ops::normalization::adaptive::{gated_pairs, rows, table_row};
+use crate::ops::vector::Zip;
+use crate::schedule::algebra::{
+    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
+};
 use crate::tensor::image::{Rows, Vector};
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
@@ -107,6 +112,75 @@ impl<T: AxisName, A: AxisName, V: AxisName, W: AxisName, X: M>
 }
 
 impl Add {
+    pub(crate) fn dm_on<
+        const U: Tu,
+        D: Float,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        InSlice: M + 'static,
+    >(
+        tu: &mut TuContext<U>,
+        (input, branch, gate): (
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        const {
+            assert!(
+                is_legal_mapping::<DmTensor<D, Chips, Cluster, Slice, InSlice>>(),
+                "gated::Add DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                InSlice::SIZE > 0 && InSlice::SIZE.is_multiple_of(8),
+                "gated::Add DM input requires an eight-element-aligned InSlice"
+            );
+        }
+        type Elem<E> = Symbol<Flat<E>>;
+        // SAFETY: flattening local elements preserves cluster/slice ownership and wire order.
+        let input = unsafe { input.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let branch = unsafe { branch.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let gate = unsafe { gate.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let scaled_f32: DmTensor<f32, Chips, Cluster, Slice, m![{ Elem<InSlice> }]> = tu
+            .begin_interleaved::<SigPair, _, _, _, _, _>(branch, gate)
+            .fetch::<m![{ Elem<InSlice> } / 8, SigPair], m![{ Elem<InSlice> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Elem<InSlice> } / 8, SigPair], m![{ Elem<InSlice> } % 8]>()
+            .vector_init()
+            .vector_zip::<
+                SigPair,
+                m![{ Elem<InSlice> } / 8],
+                m![{ Elem<InSlice> } / 4],
+                m![{ Elem<InSlice> } % 4],
+            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_final()
+            .commit_trim::<m![{ Elem<InSlice> } % 8]>()
+            .commit();
+        let input_f32: DmTensor<f32, Chips, Cluster, Slice, m![{ Elem<InSlice> }]> = tu
+            .begin(input)
+            .fetch::<m![{ Elem<InSlice> } / 8], m![{ Elem<InSlice> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Elem<InSlice> } / 8], m![{ Elem<InSlice> } % 8]>()
+            .commit_trim::<m![{ Elem<InSlice> } % 8]>()
+            .commit();
+        let sum = tu
+            .begin_interleaved::<SigPair, _, _, _, _, _>(input_f32.view(), scaled_f32.view())
+            .fetch::<m![{ Elem<InSlice> } / 8, SigPair], m![{ Elem<InSlice> } % 8]>()
+            .collect::<m![{ Elem<InSlice> } / 8, SigPair], m![{ Elem<InSlice> } % 8]>()
+            .vector_init()
+            .vector_zip::<
+                SigPair,
+                m![{ Elem<InSlice> } / 8],
+                m![{ Elem<InSlice> } / 4],
+                m![{ Elem<InSlice> } % 4],
+            >(FpBinaryOp::AddF)
+            .vector_final();
+        let output = D::commit_dm::<U, Chips, Cluster, Slice, Flat<InSlice>>(sum);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
+    }
+
     pub(crate) fn apply_spans<R: AxisName, W: AxisName, X: M, const EDGE: usize>(
         &self,
         device: &mut Device,
@@ -151,6 +225,143 @@ impl Add {
     }
 }
 
+impl<'x, 'b, 'g, D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<(
+        &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'b DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    )> for Add
+{
+}
+
+impl<D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<(
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    )> for Add
+{
+}
+
+impl<
+    'x,
+    'b,
+    'g,
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'b DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Add
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        (input, branch, gate): (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'b DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "gated::Add executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop),
+                "gated::Add on DM preserves mapping and requires Transfer::Noop"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "gated::Add requires Quant::Inherit or Quant::Bf16"
+            );
+        }
+        if const { matches!(CONTEXT, Context::Sub) } {
+            Self::dm_on(&mut device.sub, (input.view(), branch.view(), gate.view()))
+        } else {
+            Self::dm_on(&mut device.main, (input.view(), branch.view(), gate.view()))
+        }
+    }
+}
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Add
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        (input, branch, gate): (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> Self::Output {
+        crate::Module::forward(self, device, method, state, (&input, &branch, &gate))
+    }
+}
+
+impl_plain_env!(
+    ['x, 'b, 'g ; D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for Add,
+    input = (
+        &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'b DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ),
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
+impl_plain_env!(
+    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for Add,
+    input = (
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ),
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
 #[derive(Clone, Debug)]
 struct DualElems<R, W>(core::marker::PhantomData<(R, W)>);
 
@@ -165,17 +376,233 @@ axes![SigPair = 2, GateSlots4 = 4];
 #[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct SigmoidMul;
 
+impl SigmoidMul {
+    pub(crate) fn dm_on<
+        const U: Tu,
+        D: Float,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        InSlice: M + 'static,
+    >(
+        tu: &mut TuContext<U>,
+        (value, gate): (
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        const {
+            assert!(
+                is_legal_mapping::<DmTensor<D, Chips, Cluster, Slice, InSlice>>(),
+                "SigmoidMul DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                InSlice::SIZE > 0 && InSlice::SIZE.is_multiple_of(8),
+                "SigmoidMul DM input requires an eight-element-aligned InSlice"
+            );
+        }
+        type Elem<E> = Symbol<Flat<E>>;
+        // SAFETY: flattening local elements preserves cluster/slice ownership and wire order.
+        let value = unsafe { value.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let gate = unsafe { gate.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let sig_dm: DmTensor<f32, Chips, Cluster, Slice, m![{ Elem<InSlice> }]> = tu
+            .begin(gate)
+            .fetch::<m![{ Elem<InSlice> } / 8], m![{ Elem<InSlice> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Elem<InSlice> } / 8], m![{ Elem<InSlice> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Elem<InSlice> } / 4], m![{ Elem<InSlice> } % 4]>()
+            .vector_fp_unary(FpUnaryOp::Sigmoid)
+            .vector_widen_concat::<m![{ Elem<InSlice> } / 8], m![{ Elem<InSlice> } % 8]>()
+            .vector_final()
+            .commit_trim::<m![{ Elem<InSlice> } % 8]>()
+            .commit();
+        let val_f32: DmTensor<f32, Chips, Cluster, Slice, m![{ Elem<InSlice> }]> = tu
+            .begin(value)
+            .fetch::<m![{ Elem<InSlice> } / 8], m![{ Elem<InSlice> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Elem<InSlice> } / 8], m![{ Elem<InSlice> } % 8]>()
+            .commit_trim::<m![{ Elem<InSlice> } % 8]>()
+            .commit();
+        let prod = tu
+            .begin_interleaved::<SigPair, _, _, _, _, _>(val_f32.view(), sig_dm.view())
+            .fetch::<m![{ Elem<InSlice> } / 8, SigPair], m![{ Elem<InSlice> } % 8]>()
+            .collect::<m![{ Elem<InSlice> } / 8, SigPair], m![{ Elem<InSlice> } % 8]>()
+            .vector_init()
+            .vector_zip::<
+                SigPair,
+                m![{ Elem<InSlice> } / 8],
+                m![{ Elem<InSlice> } / 4],
+                m![{ Elem<InSlice> } % 4],
+            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_final();
+        let output = D::commit_dm::<U, Chips, Cluster, Slice, Flat<InSlice>>(prod);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
+    }
+}
+
+impl<'v, 'g, D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<(
+        &'v DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    )> for SigmoidMul
+{
+}
+
+impl<D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<(
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    )> for SigmoidMul
+{
+}
+
+impl<
+    'v,
+    'g,
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &'v DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SigmoidMul
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        (value, gate): (
+            &'v DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "SigmoidMul executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop),
+                "SigmoidMul on DM preserves mapping and requires Transfer::Noop"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "SigmoidMul requires Quant::Inherit or Quant::Bf16"
+            );
+        }
+        if const { matches!(CONTEXT, Context::Sub) } {
+            Self::dm_on(&mut device.sub, (value.view(), gate.view()))
+        } else {
+            Self::dm_on(&mut device.main, (value.view(), gate.view()))
+        }
+    }
+}
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SigmoidMul
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        (value, gate): (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> Self::Output {
+        crate::Module::forward(self, device, method, state, (&value, &gate))
+    }
+}
+
+impl_plain_env!(
+    ['v, 'g ; D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for SigmoidMul,
+    input = (
+        &'v DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ),
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
+impl_plain_env!(
+    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for SigmoidMul,
+    input = (
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ),
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
 impl<R: AxisName, W: AxisName, Chips: M>
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![R, W]>,
         &HbmTensor<bf16, Chips, m![R, W]>,
     )> for SigmoidMul
+{
+}
+
+impl<
+    R: AxisName,
+    W: AxisName,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![R, W]>,
+            &HbmTensor<bf16, Chips, m![R, W]>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SigmoidMul
 {
     type Output = HbmTensor<bf16, Chips, m![R, W]>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (value, gate): (
             &HbmTensor<bf16, Chips, m![R, W]>,
             &HbmTensor<bf16, Chips, m![R, W]>,
@@ -183,6 +610,18 @@ impl<R: AxisName, W: AxisName, Chips: M>
     ) -> Self::Output {
         type E<R, W> = Symbol<DualElems<R, W>>;
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "SigmoidMul executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "SigmoidMul on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "SigmoidMul requires Quant::Inherit or Quant::Bf16"
+            );
             assert!((R::SIZE * W::SIZE).is_multiple_of(512 * 8));
         }
         let mut value_dm: DmTensor<bf16, Chips, m![2], m![256], m![{ E<R, W> }]> = DmTensor::new();
@@ -195,7 +634,9 @@ impl<R: AxisName, W: AxisName, Chips: M>
             .to_dm_view(&mut device.tdma, gate_dm.view_mut());
 
         let prod_dm: DmTensor<bf16, Chips, m![2], m![256], m![{ E<R, W> }]> =
-            if const { DualElems::<R, W>::SIZE * 4 <= 6144 } {
+            if const { matches!(CONTEXT, Context::Sub) } {
+                Self::dm_on(&mut device.sub, (value_dm.view(), gate_dm.view()))
+            } else if const { DualElems::<R, W>::SIZE * 4 <= 6144 } {
                 let value_vrf: VrfTensor<f32, Chips, m![2], m![256], m![{ E<R, W> }]> = device
                     .sub
                     .begin(value_dm.view())
@@ -220,45 +661,7 @@ impl<R: AxisName, W: AxisName, Chips: M>
                     .commit_trim::<m![{ E<R, W> } % 8]>()
                     .commit()
             } else {
-                use crate::ops::vector::Zip;
-                let sig_dm: DmTensor<f32, Chips, m![2], m![256], m![{ E<R, W> }]> = device
-                    .main
-                    .begin(gate_dm.view())
-                    .fetch::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
-                    .fetch_cast::<f32>()
-                    .collect::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![{ E<R, W> } / 4], m![{ E<R, W> } % 4]>()
-                    .vector_fp_unary(FpUnaryOp::Sigmoid)
-                    .vector_widen_concat::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
-                    .vector_final()
-                    .commit_trim::<m![{ E<R, W> } % 8]>()
-                    .commit();
-                let val_f32: DmTensor<f32, Chips, m![2], m![256], m![{ E<R, W> }]> = device
-                    .main
-                    .begin(value_dm.view())
-                    .fetch::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
-                    .fetch_cast::<f32>()
-                    .collect::<m![{ E<R, W> } / 8], m![{ E<R, W> } % 8]>()
-                    .commit_trim::<m![{ E<R, W> } % 8]>()
-                    .commit();
-                device
-                    .main
-                    .begin_interleaved::<SigPair, _, _, _, _, _>(val_f32.view(), sig_dm.view())
-                    .fetch::<m![{ E<R, W> } / 8, SigPair], m![{ E<R, W> } % 8]>()
-                    .collect::<m![{ E<R, W> } / 8, SigPair], m![{ E<R, W> } % 8]>()
-                    .vector_init()
-                    .vector_zip::<
-                        SigPair,
-                        m![{ E<R, W> } / 8],
-                        m![{ E<R, W> } / 4],
-                        m![{ E<R, W> } % 4],
-                    >(FpBinaryOp::MulF(FpMulAlu::Mul0))
-                    .vector_final()
-                    .cast::<bf16, m![{ E<R, W> } % 8 # 16]>()
-                    .commit_trim::<m![{ E<R, W> } % 8]>()
-                    .commit()
+                Self::dm_on(&mut device.main, (value_dm.view(), gate_dm.view()))
             };
 
         let mut out: HbmTensor<bf16, Chips, m![R, W]> = HbmTensor::new();
@@ -269,6 +672,17 @@ impl<R: AxisName, W: AxisName, Chips: M>
         out
     }
 }
+
+impl_plain_env!(
+    [R: AxisName, W: AxisName, Chips: M]
+    for SigmoidMul,
+    input = (
+        &HbmTensor<bf16, Chips, m![R, W]>,
+        &HbmTensor<bf16, Chips, m![R, W]>,
+    ),
+    output = HbmTensor<bf16, Chips, m![R, W]>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
 
 #[derive(Clone, Debug)]
 struct GateTotalUnits<Total, const U: usize>(core::marker::PhantomData<Total>);
@@ -839,5 +1253,44 @@ mod tests {
         Fixture::span_rows_gate::<Text, Audio, ShortVideo>().await;
         Fixture::span_rows_gate::<TextEnvelope, AudioEnvelope, LongVideo>().await;
         Fixture::span_rows_gate::<TextEnvelope, AudioEnvelope, MidVideo>().await;
+    }
+
+    /// `gated::Add` and `SigmoidMul` honor `Method<{ Context::Main|Sub }>` on DM and HBM inputs.
+    #[test]
+    fn gated_leaves_honor_method_main_and_sub() {
+        axes![Chip = 1, Cl = 2, Sl = 16, Elem = 64, Rows = 64, Width = 64];
+        type Dm = DmTensor<bf16, m![Chip], m![Cl], m![Sl], m![Elem]>;
+        type Hbm = HbmTensor<bf16, m![Chip], m![Rows, Width]>;
+        type MainNoop = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>;
+        type SubInherit = Method<{ Context::Sub }, { Transfer::Noop }, { Quant::Inherit }>;
+        type SubTdma = Method<{ Context::Sub }, { Transfer::Tdma }, { Quant::Bf16 }>;
+
+        let _witness: fn(&mut Device, &Dm, &Dm, &Dm, &Hbm, &Hbm) -> (Dm, Dm, Hbm) =
+            |device, x, b, g, hx, hg| {
+                let added = crate::Module::forward(
+                    &Add,
+                    &mut *device,
+                    SubInherit::default(),
+                    &mut (),
+                    (x, b, g),
+                );
+                let sig_dm = crate::Module::forward(
+                    &SigmoidMul,
+                    &mut *device,
+                    MainNoop::default(),
+                    &mut (),
+                    (x, g),
+                );
+                let sig_hbm = crate::Module::forward(
+                    &SigmoidMul,
+                    &mut *device,
+                    SubTdma::default(),
+                    &mut (),
+                    (hx, hg),
+                );
+                let _plain = crate::Module::forward(&Add, device, (), &mut (), (x, b, g));
+                (added, sig_dm, sig_hbm)
+            };
+        let _ = _witness;
     }
 }

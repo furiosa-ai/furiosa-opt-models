@@ -791,14 +791,27 @@ mod tests {
                 let chunked_out =
                     layer.forward(&mut *device, SubBf16::default(), &mut (), chunked_streams);
 
-                let live_streams = Op::forward(&expand, &mut *device, &live_rows);
+                let live_streams = Module::forward(
+                    &expand,
+                    &mut *device,
+                    MainBf16::default(),
+                    &mut (),
+                    &live_rows,
+                );
                 let live_pre = Op::forward(&layer.expand.weights, &mut *device, &live_streams);
-                let live_collapsed =
-                    Op::forward(&collapse, &mut *device, (&live_streams, live_pre.value()));
+                let live_collapsed = Module::forward(
+                    &collapse,
+                    &mut *device,
+                    SubBf16::default(),
+                    &mut (),
+                    (&live_streams, live_pre.value()),
+                );
                 let site = Op::forward(&layer.collapse.params, &mut *device, &live_streams);
-                let _mixed = Op::forward(
+                let _mixed = Module::forward(
                     &mix,
                     &mut *device,
+                    SubBf16::default(),
+                    &mut (),
                     (&live_streams, live_collapsed.value(), site.value()),
                 );
 
@@ -807,5 +820,45 @@ mod tests {
                 (single_out, chunked_out, balanced)
             };
         let _ = _compose_witness;
+    }
+
+    /// Hyper DM leaves honor `Method<{ Context::Main|Sub }, { Transfer::Noop }, { Quant::Bf16|Inherit }>`
+    /// and plain environments on arbitrary legal DM mappings.
+    #[test]
+    fn hyper_dm_leaves_honor_method_main_and_sub() {
+        axes![Chip = 1, Cl = 2, Sl = 16, S4 = 4, H64 = 64, WPad = 8];
+        type MainBf16 = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>;
+        type SubInherit = Method<{ Context::Sub }, { Transfer::Noop }, { Quant::Inherit }>;
+        type DmRow = RowsDm<m![Chip], m![Cl], m![Sl], H64>;
+        type DmStreams = StreamsDm<m![Chip], m![Cl], m![Sl], S4, H64>;
+        type DmMat = MatrixDm<m![Chip], m![Cl], m![Sl], S4, Dest<S4>>;
+        type DmVec = RowVecDm<m![Chip], m![Cl], m![Sl], WPad>;
+
+        let _witness: fn(&mut Device, &DmRow, &DmVec, &DmMat) -> (DmStreams, DmRow, DmStreams) =
+            |device, row, weights, mat| {
+                let expand = StreamExpand::<S4>::new();
+                let collapse = StreamCollapse::<S4>::new();
+                let mix = ManifoldMix::<S4>::new();
+
+                let streams =
+                    Module::forward(&expand, &mut *device, SubInherit::default(), &mut (), row);
+                let collapsed = Module::forward(
+                    &collapse,
+                    &mut *device,
+                    SubInherit::default(),
+                    &mut (),
+                    (&streams, weights),
+                );
+                let mixed = Module::forward(
+                    &mix,
+                    &mut *device,
+                    MainBf16::default(),
+                    &mut (),
+                    (&streams, &collapsed, mat, weights),
+                );
+                let _plain = Module::forward(&expand, device, (), &mut (), row);
+                (streams, collapsed, mixed)
+            };
+        let _ = _witness;
     }
 }
