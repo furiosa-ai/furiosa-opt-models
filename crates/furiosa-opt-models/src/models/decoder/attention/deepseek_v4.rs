@@ -119,6 +119,7 @@ pub mod tp4_moe_e4_routed_schedule;
     clippy::unused_unit
 )]
 pub mod tp4_step_43l_schedule;
+pub mod tp4_strict_43l;
 #[allow(clippy::let_and_return, clippy::too_many_arguments)]
 pub mod tp4_swa_hash_schedule;
 
