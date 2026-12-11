@@ -1,5 +1,9 @@
 //! Bucket-free grouped mixture-of-experts combinator over [`Module`], [`Mapping`], and [`Method`].
 
+pub use cluster_nvfp4::{
+    ActRows8, ClusterNvfp4SwiGlu, CsDnTable, CsGuTable, DispatchPlan, EpSlotCombine,
+    PackedNvfp4Experts, PipeState, SlotTable,
+};
 pub use stacked::{
     StackedFp8, StackedSwiGlu, pack_down_fp8, pack_down_scales, pack_gate_up_fp8,
     pack_gate_up_scales,
@@ -13,6 +17,7 @@ use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
+pub mod cluster_nvfp4;
 pub mod stacked;
 pub mod swiglu;
 

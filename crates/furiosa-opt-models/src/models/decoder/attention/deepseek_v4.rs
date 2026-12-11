@@ -70,6 +70,17 @@ pub mod tp4;
 pub mod tp4_c128_routed_schedule;
 #[allow(clippy::let_and_return, clippy::too_many_arguments)]
 pub mod tp4_c4_routed_schedule;
+pub mod tp4_moe_e4;
+#[allow(
+    clippy::let_and_return,
+    clippy::too_many_arguments,
+    clippy::unused_unit
+)]
+pub mod tp4_moe_e4_40l_schedule;
+#[allow(clippy::let_and_return, clippy::too_many_arguments)]
+pub mod tp4_moe_e4_ep4_schedule;
+#[allow(clippy::let_and_return, clippy::too_many_arguments)]
+pub mod tp4_moe_e4_routed_schedule;
 #[allow(
     clippy::let_and_return,
     clippy::too_many_arguments,

@@ -20,10 +20,10 @@ use crate::tensor::memory::{Hbm, Memory};
 use crate::tensor::parallel::Chip;
 
 /// FP32 scalar in the first lane of an eight-element padded vector.
-pub type Scale = HbmTensor<f32, Chip, m![1 # 8]>;
+pub type Scale<Chips = Chip> = HbmTensor<f32, Chips, m![1 # 8]>;
 
-/// A [`Scale`] held in memory `X`.
-pub type Held<X> = <X as Memory>::Tensor<f32, Chip, m![1 # 8]>;
+/// A [`Scale`] held in memory `X` on `Chips`.
+pub type Held<X, Chips = Chip> = <X as Memory>::Tensor<f32, Chips, m![1 # 8]>;
 
 /// One E4M3 scale for each 16 consecutive inputs of an output row.
 pub type Scales<In, Out> = m![Out, In / 16];
@@ -31,13 +31,13 @@ pub type Scales<In, Out> = m![Out, In / 16];
 /// Each restored coefficient divided by the tensor scale before its one BF16 rounding, inputs in
 /// form `A`: a compressed-tensors checkpoint's `weight_global_scale`.
 #[derive(DeviceSend, Load)]
-pub struct Early<A, X: Memory = Hbm> {
+pub struct Early<A, X: Memory = Hbm, Chips: M + 'static = Chip> {
     /// The form inputs enter the contraction in.
     #[load(rename = "")]
     pub input: A,
     /// The coefficients' tensor scale: a coefficient restores to `code * block scale / global`.
     #[load(rename = "weight_global_scale")]
-    pub global: Held<X>,
+    pub global: Held<X, Chips>,
 }
 
 /// The reduced FP32 sum divided by the tensor scale once, inputs in form `A`: an early checkpoint's
@@ -45,26 +45,26 @@ pub struct Early<A, X: Memory = Hbm> {
 /// at a time, the live rows of a launch a todo: a row projected this way differs from [`Early`]'s
 /// in the rounding of each coefficient, which it leaves out.
 #[derive(DeviceSend, Load)]
-pub struct Summed<A, X: Memory = Hbm> {
+pub struct Summed<A, X: Memory = Hbm, Chips: M + 'static = Chip> {
     /// The form inputs enter the contraction in.
     #[load(rename = "")]
     pub input: A,
     /// The tensor scale the reduced sum divides by: an output is `sum(code * block scale * x) /
     /// global`.
     #[load(rename = "weight_global_scale")]
-    pub global: Held<X>,
+    pub global: Held<X, Chips>,
 }
 
 /// The reduced FP32 sum times the tensor scales once, inputs in form `A`.
 #[derive(DeviceSend, Load)]
 #[load(tree)]
-pub struct Late<A, X: Memory = Hbm> {
+pub struct Late<A, X: Memory = Hbm, Chips: M + 'static = Chip> {
     /// The form inputs enter the contraction in.
     #[load(rename = "")]
     pub input: A,
     /// Returns the contracted sum to output units: `input_scale * weight_scale_2` for [`W4A4`]
     /// inputs, `weight_scale_2` for [`W4A16`] ones.
-    pub output: Held<X>,
+    pub output: Held<X, Chips>,
 }
 
 /// BF16 inputs, which enter the contraction as they are; a checkpoint's input scales go unused.
@@ -76,42 +76,45 @@ pub struct W4A16;
 /// checkpoint's input scale: its calibrated input maximum over 6 x 448.
 #[derive(DeviceSend, Load)]
 #[load(tree)]
-pub struct W4A4<X: Memory = Hbm> {
+pub struct W4A4<X: Memory = Hbm, Chips: M + 'static = Chip> {
     /// `1 / input_scale`: block scales are E4M3 in these units.
-    pub global: Held<X>,
+    pub global: Held<X, Chips>,
     /// `1 / global`, which returns a block scale to input units.
-    pub restore: Held<X>,
+    pub restore: Held<X, Chips>,
 }
 
 /// A ModelOpt checkpoint's weight tensor scale `weight_scale_2` beside the projection's leaves.
 /// By hand, with the update below: one impl per input form, where a derived impl is generic.
-impl<'a, X: Memory> Load<&'a Checkpoint> for Late<W4A16, X>
+impl<'a, X: Memory, Chips: M + 'static> Load<&'a Checkpoint> for Late<W4A16, X, Chips>
 where
-    Held<X>: Load<&'a Checkpoint>,
+    Held<X, Chips>: Load<&'a Checkpoint>,
 {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             let input = cx.field("input", "", |cx| W4A16::load(cx, from))?;
-            let output = cx.field("output", "weight_scale_2", |cx| Held::<X>::load(cx, from))?;
+            let output = cx.field("output", "weight_scale_2", |cx| {
+                Held::<X, Chips>::load(cx, from)
+            })?;
             Ok(Self { input, output })
         })
     }
 }
 
-impl<'t, 's, X: Memory> Load<(&'t mut Late<W4A16, X>, &'s Checkpoint)> for &'t mut Late<W4A16, X>
+impl<'t, 's, X: Memory, Chips: M + 'static> Load<(&'t mut Late<W4A16, X, Chips>, &'s Checkpoint)>
+    for &'t mut Late<W4A16, X, Chips>
 where
-    for<'u> &'u mut Held<X>: Load<(&'u mut Held<X>, &'s Checkpoint)>,
+    for<'u> &'u mut Held<X, Chips>: Load<(&'u mut Held<X, Chips>, &'s Checkpoint)>,
 {
     fn load(
         context: &mut Context<'_>,
-        (into, from): (&'t mut Late<W4A16, X>, &'s Checkpoint),
+        (into, from): (&'t mut Late<W4A16, X, Chips>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.field("input", "", |cx| {
                 <&mut W4A16 as Load<_>>::load(cx, (&mut into.input, from))
             })?;
             cx.field("output", "weight_scale_2", |cx| {
-                <&mut Held<X> as Load<_>>::load(cx, (&mut into.output, from))
+                <&mut Held<X, Chips> as Load<_>>::load(cx, (&mut into.output, from))
             })
             .map(drop)
         })?;
@@ -121,34 +124,35 @@ where
 
 /// A ModelOpt checkpoint's input scale and weight tensor scale: the sum's factor is
 /// `input_scale * weight_scale_2`, the inputs quantize under `input_scale`.
-impl<'a, X: Memory> Load<&'a Checkpoint> for Late<W4A4<X>, X>
+impl<'a, X: Memory, Chips: M + 'static> Load<&'a Checkpoint> for Late<W4A4<X, Chips>, X, Chips>
 where
-    Held<X>: Load<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+    Held<X, Chips>: Load<HostTensor<f32, m![{ Chips }, { m![1 # 8] }]>>,
 {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             let [input, weight] = scales(from, cx, ["input_scale", "weight_scale_2"])?;
             let output = cx.field("output", "output", |cx| {
-                Held::<X>::load(cx, factor(input * weight))
+                Held::<X, Chips>::load(cx, factor::<Chips>(input * weight))
             })?;
-            let input = cx.field("input", "", |cx| W4A4::placed(input, cx))?;
+            let input = cx.field("input", "", |cx| W4A4::<X, Chips>::placed(input, cx))?;
             Ok(Self { input, output })
         })
     }
 }
 
 /// The factors written in place, one rule of an update once both scales arrived.
-impl<'t, 's, X: Memory> Load<(&'t mut Late<W4A4<X>, X>, &'s Checkpoint)>
-    for &'t mut Late<W4A4<X>, X>
+impl<'t, 's, X: Memory, Chips: M + 'static>
+    Load<(&'t mut Late<W4A4<X, Chips>, X, Chips>, &'s Checkpoint)>
+    for &'t mut Late<W4A4<X, Chips>, X, Chips>
 where
-    for<'u> &'u mut Held<X>: Load<(
-        &'u mut Held<X>,
-        HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>,
+    for<'u> &'u mut Held<X, Chips>: Load<(
+        &'u mut Held<X, Chips>,
+        HostTensor<f32, m![{ Chips }, { m![1 # 8] }]>,
     )>,
 {
     fn load(
         context: &mut Context<'_>,
-        (into, from): (&'t mut Late<W4A4<X>, X>, &'s Checkpoint),
+        (into, from): (&'t mut Late<W4A4<X, Chips>, X, Chips>, &'s Checkpoint),
     ) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
             cx.rule(
@@ -160,7 +164,8 @@ where
                         (&mut into.input.restore, 1.0 / (1.0 / input)),
                     ];
                     factors.into_iter().try_for_each(|(leaf, value)| {
-                        <&mut Held<X> as Load<_>>::load(cx, (leaf, factor(value))).map(drop)
+                        <&mut Held<X, Chips> as Load<_>>::load(cx, (leaf, factor::<Chips>(value)))
+                            .map(drop)
                     })
                 },
             )
@@ -169,18 +174,18 @@ where
     }
 }
 
-impl<X: Memory> W4A4<X> {
+impl<X: Memory, Chips: M + 'static> W4A4<X, Chips> {
     /// The input quantizer of `input_scale`: `global` its inverse, `restore` the inverse of that,
     /// as the reference rounds it.
     fn placed(input: f32, context: &mut Context<'_>) -> Result<Self, LoadError>
     where
-        Held<X>: Load<HostTensor<f32, m![{ Chip }, { m![1 # 8] }]>>,
+        Held<X, Chips>: Load<HostTensor<f32, m![{ Chips }, { m![1 # 8] }]>>,
     {
         let global = context.field("global", "global", |cx| {
-            Held::<X>::load(cx, factor(1.0 / input))
+            Held::<X, Chips>::load(cx, factor::<Chips>(1.0 / input))
         })?;
         let restore = context.field("restore", "restore", |cx| {
-            Held::<X>::load(cx, factor(1.0 / (1.0 / input)))
+            Held::<X, Chips>::load(cx, factor::<Chips>(1.0 / (1.0 / input)))
         })?;
         Ok(Self { global, restore })
     }
@@ -243,9 +248,14 @@ pub(crate) fn scales<const N: usize>(
     Ok(values.try_into().expect("one value a leaf"))
 }
 
-/// `value` as a [`Scale`]'s host value: the first lane, then zero padding.
-fn factor(value: f32) -> HostTensor<f32, m![{ Chip }, { m![1 # 8] }]> {
-    HostTensor::from_vec([value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+/// `value` as a [`Scale`]'s host value replicated across `Chips`: the first lane, then zero padding.
+fn factor<Chips: M + 'static>(value: f32) -> HostTensor<f32, m![{ Chips }, { m![1 # 8] }]> {
+    let one = [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    HostTensor::from_vec(
+        std::iter::repeat_n(one, Chips::SIZE)
+            .flatten()
+            .collect::<Vec<_>>(),
+    )
 }
 
 #[cfg(test)]
