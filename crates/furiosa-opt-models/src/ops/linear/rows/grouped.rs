@@ -903,13 +903,10 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         sink.store(device, &held, (blocks - 1, last));
     }
 
-    fn slab_c0<R: AxisName, const C0: usize>(
+    pub(crate) fn slab_c0<R: AxisName, const C0: usize>(
         &self,
         device: &mut Device,
-    ) -> (
-        C0Fp8Weight<I, O, R, Chips, Tile>,
-        C0ScaleDm<I, O, R, Chips, C0>,
-    ) {
+    ) -> C0Slab<I, O, R, Chips, C0, Tile> {
         const {
             assert!(<Passes<I, O, R> as AxisName>::SIZE == 1);
             assert!(
@@ -3779,7 +3776,7 @@ impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PeOutputs<I, O, R> {
 }
 
 #[derive(Clone, Debug)]
-struct PeOutGroups<I, O, R>(PhantomData<(I, O, R)>);
+pub(crate) struct PeOutGroups<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PeOutGroups<I, O, R> {
     const NAME: Ident = Ident::new("PeOutGroups");
@@ -3842,7 +3839,7 @@ pub(crate) type C0KeptDm<I, O, R, Chips, const C0: usize, D = bf16> = DmTensor<
     C0Kept<I, O, R, C0>,
     m![{ Symbol<C0Rows<I, O, R, C0>> } % 8, O % ({ Nr<I, O, R> })],
 >;
-type C0Fp8Weight<I, O, R, Chips, Tile = DefaultTile> = DmTensor<
+pub(crate) type C0Fp8Weight<I, O, R, Chips, Tile = DefaultTile> = DmTensor<
     f8e4m3,
     Chips,
     C0Cluster<I, O, R>,
@@ -3854,8 +3851,12 @@ type C0Fp8Weight<I, O, R, Chips, Tile = DefaultTile> = DmTensor<
         I % ({ Pk<I, O, Tile> })
     ],
 >;
-type C0ScaleDm<I, O, R, Chips, const C0: usize> =
+pub(crate) type C0ScaleDm<I, O, R, Chips, const C0: usize> =
     DmTensor<f32, Chips, C0Cluster<I, O, R>, C0Kept<I, O, R, C0>, m![O % ({ Nr<I, O, R> })]>;
+pub(crate) type C0Slab<I, O, R, Chips, const C0: usize, Tile = DefaultTile> = (
+    C0Fp8Weight<I, O, R, Chips, Tile>,
+    C0ScaleDm<I, O, R, Chips, C0>,
+);
 pub(crate) type C0ActScaleDm<I, O, R, Chips, const C0: usize> = DmTensor<
     f32,
     Chips,
@@ -3880,7 +3881,7 @@ pub(crate) type C0W8A8Operand<I, O, R, Chips, const C0: usize> = (
     C0Fp8Register<I, O, R, Chips, C0>,
     C0ActScaleDm<I, O, R, Chips, C0>,
 );
-type C0InDm<I, O, R, Chips, const C0: usize> = DmTensor<
+pub(crate) type C0InDm<I, O, R, Chips, const C0: usize> = DmTensor<
     bf16,
     Chips,
     C0Cluster<I, O, R>,
@@ -3918,12 +3919,15 @@ type C0Folded<I, O, R, const C0: usize> = m![
     O % 8
 ];
 
-pub(crate) const fn can_c0_shard<I: AxisName, O: AxisName, R: AxisName, Tile: AxisName>() -> bool {
-    <super::RowBlocks<R> as AxisName>::SIZE == 1
-        && <Passes<I, O, R> as AxisName>::SIZE == 1
+pub(crate) const fn can_c0_wave<I: AxisName, O: AxisName, R: AxisName, Tile: AxisName>() -> bool {
+    <Passes<I, O, R> as AxisName>::SIZE == 1
         && PacketK::<I, O, Tile>::SIZE == 8
         && <Half<R> as AxisName>::SIZE >= 64
         && (PassOutputs::<I, O, R>::SIZE / SliceOutputs::<I, O, R>::SIZE).is_multiple_of(8)
+}
+
+pub(crate) const fn can_c0_shard<I: AxisName, O: AxisName, R: AxisName, Tile: AxisName>() -> bool {
+    <super::RowBlocks<R> as AxisName>::SIZE == 1 && can_c0_wave::<I, O, R, Tile>()
 }
 
 /// Whether `(I, GateUp<F>, R)` supports in-DM paired gate/up loading and SwiGLU output fusion.
@@ -4466,4 +4470,85 @@ fn contract_w8a8_c0<
         _,
         _,
     >(sums, kept.view_mut());
+}
+
+pub(crate) fn load_w8a8_c0_gathered<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const C0: usize,
+>(
+    device: &mut Device,
+    input: &HbmTensor<bf16, Chips, m![R, I]>,
+    offsets: &HbmTensor<i32, Chips, m![{ Symbol<C0Rows<I, O, R, C0>> }]>,
+) -> C0W8A8Operand<I, O, R, Chips, C0> {
+    const {
+        assert!(PacketK::<I, O, Tile>::SIZE == 8);
+        assert!(C0 <= Half::<R>::SIZE && C0.is_multiple_of(8));
+        assert!(I::SIZE.is_multiple_of(256));
+    }
+    let gathered: DmTensor<
+        bf16,
+        Chips,
+        m![I / (I / 2)],
+        m![I % (I / 2) / (I / 4), { Symbol<C0Rows<I, O, R, C0>> } # 128],
+        m![I % (I / 4)],
+    > = input
+        .view()
+        .gather::<m![R], m![I]>()
+        .by_byte_offsets::<m![{ Symbol<C0Rows<I, O, R, C0>> }]>(offsets)
+        .to_dm(&mut device.tdma);
+    let gathered_hbm: HbmTensor<bf16, Chips, m![{ Symbol<C0Rows<I, O, R, C0>> }, I]> =
+        gathered.to_hbm(&mut device.tdma);
+    let mut in_dm: C0InDm<I, O, R, Chips, C0> = DmTensor::new();
+    // SAFETY: `gathered_hbm` holds `C0` contiguous rows; anonymous `[2, 4, Pog # Pgp]` broadcasts them.
+    let dst = unsafe {
+        in_dm.view_mut().reshape::<
+            Chips,
+            m![2],
+            m![4, { Pog<I, O, R> } # ({ Pgp<I, O, R> }), I / ({ Ks<I, O, R> })],
+            m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ Ks<I, O, R> })],
+        >()
+    };
+    gathered_hbm.view().to_dm_view(&mut device.tdma, dst);
+    let qscales = c0_row_max::<I, O, R, Chips, Tile, C0>(device, &in_dm);
+    c0_finish::<I, O, R, Chips, Tile, C0>(device, &in_dm, &qscales)
+}
+
+pub(crate) fn contract_w8a8_c0_slab<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const C0: usize,
+>(
+    device: &mut Device,
+    slab: &C0Slab<I, O, R, Chips, C0, Tile>,
+    operand: &C0W8A8Operand<I, O, R, Chips, C0>,
+) -> C0KeptDm<I, O, R, Chips, C0> {
+    let mut kept: C0KeptDm<I, O, R, Chips, C0> = DmTensor::new();
+    contract_w8a8_c0::<I, O, R, Chips, Tile, C0>(device, slab, operand, &mut kept);
+    kept
+}
+
+pub(crate) fn down_w8a8_c0_from_dm_slab<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const C0: usize,
+>(
+    device: &mut Device,
+    slab: &C0Slab<I, O, R, Chips, C0, Tile>,
+    in_dm: &C0InDm<I, O, R, Chips, C0>,
+) -> C0KeptDm<I, O, R, Chips, C0> {
+    let qscales = c0_row_max::<I, O, R, Chips, Tile, C0>(device, in_dm);
+    let operand = c0_finish::<I, O, R, Chips, Tile, C0>(device, in_dm, &qscales);
+    let mut kept: C0KeptDm<I, O, R, Chips, C0> = DmTensor::new();
+    contract_w8a8_c0::<I, O, R, Chips, Tile, C0>(device, slab, &operand, &mut kept);
+    kept
 }

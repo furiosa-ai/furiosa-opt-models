@@ -13,6 +13,7 @@ use furiosa_opt_std::prelude::BitReq::{Ignore, Zero};
 use furiosa_opt_std::prelude::*;
 
 use super::DIRECT_SMALL_MAX_ROWS;
+use super::compact_c0::{can_compact_c0, forward_compacted_c0};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::linear::{
@@ -26,7 +27,7 @@ use crate::ops::linear::{
 use crate::ops::normalization::{Chunk, FeatureSlices};
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::routing::{Compaction, Routes};
-use crate::ops::swiglu::GateUp;
+use crate::ops::swiglu::{GateUp, rows::swiglu_c0_to_down_dm};
 use crate::ops::vector::Silu as _;
 use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::form::{fp8, grouped::Packets};
@@ -1621,6 +1622,26 @@ where
             return zeros.to_hbm(&mut device.tdma);
         }
 
+        if const { can_compact_c0::<Hidden, Intermediate, Rows, Tile, 32>() } {
+            return forward_compacted_c0::<
+                W,
+                S,
+                WD,
+                SD,
+                Tile,
+                LocalExperts,
+                Rows,
+                Hidden,
+                Intermediate,
+                LOCAL_EXPERTS,
+                TopK,
+                Chips,
+                First,
+                false,
+                32,
+            >(self, device, activations, compaction, active);
+        }
+
         let e0 = read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
         let gu0 = self.experts[e0].gate_up.forward(&mut *device, activations);
         let mid0 = SwiGlu.forward(&mut *device, &gu0);
@@ -1708,50 +1729,96 @@ where
         >;
         type DownLinear<I, H, C, WD, SD, T> =
             Linear<I, H, C, fp8::Rows<m![I], m![H], WD, SD, PackedTile<T>>>;
-        type MidGroup<H, I, R> = SliceOutputs<H, GateUp<I>, R>;
 
         let operand = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::load_w8a8_c0::<Rows, C0>(
             device,
             activations,
         );
         let e0 = read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
-        let gu0 = self.experts[e0]
-            .gate_up
-            .forward_w8a8_c0_kept_dm::<Rows, C0>(&mut *device, &operand);
-        let mid0 = SwiGlu.forward(&mut *device, &gu0);
-        let out0 = self.experts[e0]
-            .down
-            .forward_w8a8_c0_grouped_kept_dm::<Rows, MidGroup<Hidden, Intermediate, Rows>, C0>(
-                &mut *device,
-                &mid0,
+        let gu_slab0 = self.experts[e0].gate_up.slab_c0::<Rows, C0>(device);
+        let down_slab0 = self.experts[e0].down.slab_c0::<Rows, C0>(device);
+        let gu0 = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::contract_w8a8_c0_slab::<
+            Rows,
+            C0,
+        >(device, &gu_slab0, &operand);
+        let mid0 =
+            swiglu_c0_to_down_dm::<Hidden, Intermediate, Hidden, Rows, Chips, C0>(device, &gu0);
+        if active == 1 {
+            let out0 =
+                DownLinear::<Intermediate, Hidden, Chips, WD, SD, Tile>::down_w8a8_c0_from_dm_slab::<
+                    Rows,
+                    C0,
+                >(device, &down_slab0, &mid0);
+            let accum = scale_c0_accum::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
+                device,
+                &out0,
+                &compaction.row_weights,
+                e0,
             );
+            let rounded = round_c0_accum::<Intermediate, Hidden, Rows, Chips, C0>(device, &accum);
+            return DownLinear::<Intermediate, Hidden, Chips, WD, SD, Tile>::store_c0_hbm::<Rows, C0>(
+                device, &rounded,
+            );
+        }
+        let e1 = read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 1);
+        let mut gu_slab = self.experts[e1].gate_up.slab_c0::<Rows, C0>(device);
+        let out0 =
+            DownLinear::<Intermediate, Hidden, Chips, WD, SD, Tile>::down_w8a8_c0_from_dm_slab::<
+                Rows,
+                C0,
+            >(device, &down_slab0, &mid0);
         let mut accum = scale_c0_accum::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
             device,
             &out0,
             &compaction.row_weights,
             e0,
         );
-        for idx in 1..active {
-            let e =
-                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, idx);
-            let gu = self.experts[e]
-                .gate_up
-                .forward_w8a8_c0_kept_dm::<Rows, C0>(&mut *device, &operand);
-            let mid = SwiGlu.forward(&mut *device, &gu);
-            let out = self.experts[e]
-                .down
-                .forward_w8a8_c0_grouped_kept_dm::<Rows, MidGroup<Hidden, Intermediate, Rows>, C0>(
-                    &mut *device,
-                    &mid,
-                );
-            accum = fma_c0_accum::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
+        let mut down_slab = self.experts[e1].down.slab_c0::<Rows, C0>(device);
+        let mut wt_dm =
+            load_c0_expert_weights_dm::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
                 device,
-                &out,
                 &compaction.row_weights,
-                e,
-                &accum,
+                e1,
+            );
+        for idx in 2..active {
+            let gu = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::contract_w8a8_c0_slab::<
+                Rows,
+                C0,
+            >(device, &gu_slab, &operand);
+            let mid_dm =
+                swiglu_c0_to_down_dm::<Hidden, Intermediate, Hidden, Rows, Chips, C0>(device, &gu);
+            let e_next =
+                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, idx);
+            gu_slab = self.experts[e_next].gate_up.slab_c0::<Rows, C0>(device);
+            let out =
+                DownLinear::<Intermediate, Hidden, Chips, WD, SD, Tile>::down_w8a8_c0_from_dm_slab::<
+                    Rows,
+                    C0,
+                >(device, &down_slab, &mid_dm);
+            accum = fma_c0_accum_dm::<Intermediate, Hidden, Rows, Chips, C0>(
+                device, &out, &wt_dm, &accum,
+            );
+            down_slab = self.experts[e_next].down.slab_c0::<Rows, C0>(device);
+            wt_dm = load_c0_expert_weights_dm::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
+                device,
+                &compaction.row_weights,
+                e_next,
             );
         }
+        let gu_last = GuLinear::<Hidden, Intermediate, Chips, W, S, Tile>::contract_w8a8_c0_slab::<
+            Rows,
+            C0,
+        >(device, &gu_slab, &operand);
+        let mid_last =
+            swiglu_c0_to_down_dm::<Hidden, Intermediate, Hidden, Rows, Chips, C0>(device, &gu_last);
+        let out_last =
+            DownLinear::<Intermediate, Hidden, Chips, WD, SD, Tile>::down_w8a8_c0_from_dm_slab::<
+                Rows,
+                C0,
+            >(device, &down_slab, &mid_last);
+        accum = fma_c0_accum_dm::<Intermediate, Hidden, Rows, Chips, C0>(
+            device, &out_last, &wt_dm, &accum,
+        );
         let rounded = round_c0_accum::<Intermediate, Hidden, Rows, Chips, C0>(device, &accum);
         DownLinear::<Intermediate, Hidden, Chips, WD, SD, Tile>::store_c0_hbm::<Rows, C0>(
             device, &rounded,
@@ -2077,7 +2144,7 @@ fn round_kept_accum<Intermediate: AxisName, Hidden: AxisName, Rows: AxisName, Ch
     unsafe { res.reshape() }
 }
 
-fn load_c0_expert_weights_vrf<
+fn load_c0_expert_weights_dm<
     LocalExperts: AxisName,
     Intermediate: AxisName,
     Hidden: AxisName,
@@ -2088,12 +2155,12 @@ fn load_c0_expert_weights_vrf<
     device: &mut Device,
     row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
     expert: usize,
-) -> VrfTensor<
+) -> DmTensor<
     f32,
     Chips,
     C0Cluster<Intermediate, Hidden, Rows>,
     C0Kept<Intermediate, Hidden, Rows, C0>,
-    m![{ Symbol<C0Rows<Intermediate, Hidden, Rows, C0>> } % 8, 1 # 8],
+    m![{ Symbol<C0Rows<Intermediate, Hidden, Rows, C0>> } % 8, 1 # 2],
 > {
     type Cr<I, H, R, const C0: usize> = Symbol<C0Rows<I, H, R, C0>>;
     // SAFETY: `1 # 2` and `Lane` (= 2) share 8-byte slots; `[C0 / 8 # (Rows / 8), C0 % 8]` selects the first `C0` rows.
@@ -2116,13 +2183,33 @@ fn load_c0_expert_weights_vrf<
             .to_dm(&mut device.tdma)
     };
     // SAFETY: Inverse of the contiguous pair reshape above; lane 0 holds each row's weight.
-    let wt_dm: DmTensor<
-        f32,
-        Chips,
-        C0Cluster<Intermediate, Hidden, Rows>,
-        C0Kept<Intermediate, Hidden, Rows, C0>,
-        m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, 1 # 2],
-    > = unsafe { wt_pair.reshape() };
+    unsafe { wt_pair.reshape() }
+}
+
+fn load_c0_expert_weights_vrf<
+    LocalExperts: AxisName,
+    Intermediate: AxisName,
+    Hidden: AxisName,
+    Rows: AxisName,
+    Chips: M,
+    const C0: usize,
+>(
+    device: &mut Device,
+    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
+    expert: usize,
+) -> VrfTensor<
+    f32,
+    Chips,
+    C0Cluster<Intermediate, Hidden, Rows>,
+    C0Kept<Intermediate, Hidden, Rows, C0>,
+    m![{ Symbol<C0Rows<Intermediate, Hidden, Rows, C0>> } % 8, 1 # 8],
+> {
+    type Cr<I, H, R, const C0: usize> = Symbol<C0Rows<I, H, R, C0>>;
+    let wt_dm = load_c0_expert_weights_dm::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
+        device,
+        row_weights,
+        expert,
+    );
     device
         .sub
         .begin(wt_dm.view())
@@ -2179,8 +2266,7 @@ fn scale_c0_accum<
         .commit()
 }
 
-fn fma_c0_accum<
-    LocalExperts: AxisName,
+fn fma_c0_accum_dm<
     Intermediate: AxisName,
     Hidden: AxisName,
     Rows: AxisName,
@@ -2189,17 +2275,29 @@ fn fma_c0_accum<
 >(
     device: &mut Device,
     out_dm: &C0KeptDm<Intermediate, Hidden, Rows, Chips, C0>,
-    row_weights: &HbmTensor<f32, Chips, m![LocalExperts, Rows, 1 # 2]>,
-    expert: usize,
+    wt_dm: &DmTensor<
+        f32,
+        Chips,
+        C0Cluster<Intermediate, Hidden, Rows>,
+        C0Kept<Intermediate, Hidden, Rows, C0>,
+        m![{ Symbol<C0Rows<Intermediate, Hidden, Rows, C0>> } % 8, 1 # 2],
+    >,
     prev_dm: &C0KeptDm<Intermediate, Hidden, Rows, Chips, C0, f32>,
 ) -> C0KeptDm<Intermediate, Hidden, Rows, Chips, C0, f32> {
     type Cr<I, H, R, const C0: usize> = Symbol<C0Rows<I, H, R, C0>>;
     type Nr<I, H, R> = Symbol<KeptOutputs<I, H, R>>;
-    let wt_vrf = load_c0_expert_weights_vrf::<LocalExperts, Intermediate, Hidden, Rows, Chips, C0>(
-        device,
-        row_weights,
-        expert,
-    );
+    let wt_vrf: VrfTensor<
+        f32,
+        Chips,
+        C0Cluster<Intermediate, Hidden, Rows>,
+        C0Kept<Intermediate, Hidden, Rows, C0>,
+        m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8, 1 # 8],
+    > = device
+        .sub
+        .begin(wt_dm.view())
+        .fetch::<m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8], m![1 # 2]>()
+        .collect::<m![{ Cr<Intermediate, Hidden, Rows, C0> } % 8], m![1 # 8]>()
+        .to_vrf();
     let prev_vrf: VrfTensor<
         f32,
         Chips,

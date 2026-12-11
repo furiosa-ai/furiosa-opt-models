@@ -288,28 +288,49 @@ where
         super::rows::grouped::load_w8a8_c0::<In, Out, R, Chips, Tile, C0>(device, input)
     }
 
-    pub(crate) fn forward_w8a8_c0_kept_dm<R: AxisName, const C0: usize>(
-        &self,
+    pub(crate) fn load_w8a8_c0_gathered<R: AxisName, const C0: usize>(
         device: &mut Device,
-        operand: &super::rows::grouped::C0W8A8Operand<In, Out, R, Chips, C0>,
-    ) -> super::rows::grouped::C0KeptDm<In, Out, R, Chips, C0> {
-        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
-            codes: self.affine.weight.0.borrow(),
-            scales: self.affine.weight.1.borrow(),
-        };
-        weight.forward_w8a8_c0_kept_dm::<R, C0>(device, operand)
+        input: &HbmTensor<bf16, Chips, m![R, In]>,
+        offsets: &HbmTensor<
+            i32,
+            Chips,
+            m![{ Symbol<super::rows::grouped::C0Rows<In, Out, R, C0>> }],
+        >,
+    ) -> super::rows::grouped::C0W8A8Operand<In, Out, R, Chips, C0> {
+        super::rows::grouped::load_w8a8_c0_gathered::<In, Out, R, Chips, Tile, C0>(
+            device, input, offsets,
+        )
     }
 
-    pub(crate) fn forward_w8a8_c0_grouped_kept_dm<R: AxisName, H: AxisName, const C0: usize>(
+    pub(crate) fn slab_c0<R: AxisName, const C0: usize>(
         &self,
         device: &mut Device,
-        input: &HbmTensor<bf16, Chips, m![In / ({ Symbol<H> }), R, In % ({ Symbol<H> })]>,
-    ) -> super::rows::grouped::C0KeptDm<In, Out, R, Chips, C0> {
+    ) -> super::rows::grouped::C0Slab<In, Out, R, Chips, C0, Tile> {
         let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
             codes: self.affine.weight.0.borrow(),
             scales: self.affine.weight.1.borrow(),
         };
-        weight.forward_w8a8_c0_grouped_kept_dm::<R, H, C0>(device, input)
+        weight.slab_c0::<R, C0>(device)
+    }
+
+    pub(crate) fn contract_w8a8_c0_slab<R: AxisName, const C0: usize>(
+        device: &mut Device,
+        slab: &super::rows::grouped::C0Slab<In, Out, R, Chips, C0, Tile>,
+        operand: &super::rows::grouped::C0W8A8Operand<In, Out, R, Chips, C0>,
+    ) -> super::rows::grouped::C0KeptDm<In, Out, R, Chips, C0> {
+        super::rows::grouped::contract_w8a8_c0_slab::<In, Out, R, Chips, Tile, C0>(
+            device, slab, operand,
+        )
+    }
+
+    pub(crate) fn down_w8a8_c0_from_dm_slab<R: AxisName, const C0: usize>(
+        device: &mut Device,
+        slab: &super::rows::grouped::C0Slab<In, Out, R, Chips, C0, Tile>,
+        in_dm: &super::rows::grouped::C0InDm<In, Out, R, Chips, C0>,
+    ) -> super::rows::grouped::C0KeptDm<In, Out, R, Chips, C0> {
+        super::rows::grouped::down_w8a8_c0_from_dm_slab::<In, Out, R, Chips, Tile, C0>(
+            device, slab, in_dm,
+        )
     }
 
     pub(crate) fn store_c0_hbm<R: AxisName, const C0: usize>(

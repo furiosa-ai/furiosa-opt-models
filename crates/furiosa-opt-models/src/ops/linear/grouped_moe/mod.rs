@@ -18,6 +18,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 pub mod cluster_nvfp4;
+mod compact_c0;
 pub mod stacked;
 pub mod swiglu;
 
