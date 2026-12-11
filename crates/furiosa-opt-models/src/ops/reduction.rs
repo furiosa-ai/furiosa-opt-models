@@ -89,11 +89,55 @@ pub struct Argmax<V: AxisName, Chips: M = Chip, Indices = HbmTensor<i32, Chips, 
 }
 
 impl<V: AxisName, Chips: M, Indices> Argmax<V, Chips, Indices> {
-    const fn new(indices: Indices) -> Self {
+    pub const fn new(indices: Indices) -> Self {
         Self {
             indices,
             vocabulary: PhantomData,
         }
+    }
+}
+
+/// Row-wise argmax sampler over `[Rows, V]` logits, reusing [`Argmax`] per selected row.
+#[derive(DeviceSend, Load)]
+#[load(tree)]
+pub struct ArgmaxSampler<V: AxisName, Chips: M = Chip, Indices = HbmTensor<i32, Chips, m![V]>> {
+    pub argmax: Argmax<V, Chips, Indices>,
+}
+
+impl<V: AxisName, Chips: M, Indices> ArgmaxSampler<V, Chips, Indices> {
+    pub const fn new(indices: Indices) -> Self {
+        Self {
+            argmax: Argmax::new(indices),
+        }
+    }
+}
+
+impl<V: AxisName, Rows: AxisName, Chips: M> Op<&HbmTensor<bf16, Chips, m![Rows, V]>>
+    for ArgmaxSampler<V, Chips>
+{
+    type Output = HbmTensor<i32, Chips, m![Rows, 1 # 4]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        logits: &HbmTensor<bf16, Chips, m![Rows, V]>,
+    ) -> Self::Output {
+        let mut tokens: HbmTensor<i32, Chips, m![Rows, 1 # 4]> = HbmTensor::new();
+        for row in 0..Rows::SIZE {
+            let mut row_logits: HbmTensor<bf16, Chips, m![V]> = HbmTensor::new();
+            logits
+                .view()
+                .tile::<m![Rows], 1, m![Rows = 1 # Rows, V]>(row)
+                .to_hbm_view(&mut device.tdma, row_logits.view_mut());
+            let token = self.argmax.forward(device, &row_logits);
+            token.view().to_hbm_view(
+                &mut device.tdma,
+                tokens
+                    .view_mut()
+                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, 1 # 4]>(row),
+            );
+        }
+        tokens
     }
 }
 

@@ -71,6 +71,80 @@ impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
     }
 }
 
+/// Selects per-request rows by byte offset and projects them onto vocabulary logits.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Proj))]
+pub struct RowSelectedLmHead<Proj> {
+    pub proj: Proj,
+}
+
+impl<Proj> RowSelectedLmHead<Proj> {
+    pub const fn new(proj: Proj) -> Self {
+        Self { proj }
+    }
+}
+
+impl<'x, 'o, R, H, C, Out, Chips, Proj>
+    Op<(
+        &'x HbmTensor<bf16, Chips, m![{ R }, H]>,
+        &'o HbmTensor<i32, Chips, m![C]>,
+    )> for RowSelectedLmHead<Proj>
+where
+    R: M,
+    H: AxisName,
+    C: AxisName,
+    Out: AxisName,
+    Chips: M + 'static,
+    Proj: for<'s> Op<
+            &'s HbmTensor<bf16, Chips, m![C, H]>,
+            Output = HbmTensor<bf16, Chips, m![C, Out]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chips, m![C, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (hidden, offsets): (
+            &'x HbmTensor<bf16, Chips, m![{ R }, H]>,
+            &'o HbmTensor<i32, Chips, m![C]>,
+        ),
+    ) -> Self::Output {
+        let selected = crate::ops::index::gather::Gather.forward(device, (hidden, offsets));
+        self.proj.forward(device, &selected)
+    }
+}
+
+impl<'x, 'o, R, H, C, Out, Chips, Proj>
+    Op<(
+        &'x crate::tensor::live::Small<HbmTensor<bf16, Chips, m![{ R }, H]>>,
+        &'o HbmTensor<i32, Chips, m![C]>,
+    )> for RowSelectedLmHead<Proj>
+where
+    R: M,
+    H: AxisName,
+    C: AxisName,
+    Out: AxisName,
+    Chips: M + 'static,
+    Proj: for<'s> Op<
+            &'s HbmTensor<bf16, Chips, m![C, H]>,
+            Output = HbmTensor<bf16, Chips, m![C, Out]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chips, m![C, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (hidden, offsets): (
+            &'x crate::tensor::live::Small<HbmTensor<bf16, Chips, m![{ R }, H]>>,
+            &'o HbmTensor<i32, Chips, m![C]>,
+        ),
+    ) -> Self::Output {
+        self.forward(device, (&hidden.0, offsets))
+    }
+}
+
 /// A matrix whose value is built on host, as a converted one's is, held as its tensor is.
 impl<In: AxisName, Out: AxisName, Chips: M + 'static, T>
     Load<HostTensor<bf16, m![{ Chips }, { m![Out, In] }]>> for Linear<In, Out, Chips, T>
