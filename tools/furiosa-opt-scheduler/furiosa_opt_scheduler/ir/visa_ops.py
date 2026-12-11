@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from typing import Any
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import Any, Final
 
 from . import program as pr, visa_mapping as vm, visa_scalar as vs
 from .visa_mapping import ParsedMappingShape as Shape
+
+DM_MAX_CLUSTERS: Final[int] = 2
+DM_MAX_SLICES_PER_CLUSTER: Final[int] = 256
+DM_MAX_SLICE_BYTES: Final[int] = 512 * 1024
+DM_MAX_CHIP_BYTES: Final[int] = DM_MAX_CLUSTERS * DM_MAX_SLICES_PER_CLUSTER * DM_MAX_SLICE_BYTES
 
 R, SC_INS = pr.OpRole, ("updates", "indices", "table")
 VE_HINTS = ((R.NORM, "norm"), (R.QUANT, "quant"), (R.ACT, "silu gelu relu swish act"))
@@ -25,6 +32,15 @@ OP_RULES: dict[str, Sequence[Any]] = {
 }
 
 
+def clamped_dm_nbytes(sh: Shape, dt: str) -> int:
+    cl = max(1, min(DM_MAX_CLUSTERS, sh.class_sizes.get("Cluster", 1)))
+    pa = max(1, min(DM_MAX_SLICES_PER_CLUSTER, sh.class_sizes.get("Partitioning", 1)))
+    in_b = max(
+        1, min(DM_MAX_SLICE_BYTES, math.ceil(sh.class_sizes.get("InSlice", 1) * pr.dtype_bytes(dt)))
+    )
+    return min(DM_MAX_CHIP_BYTES, cl * pa * in_b)
+
+
 class VisaCtx:
     def __init__(self, fn: str) -> None:
         self.fn, self.seq = fn, 0
@@ -39,11 +55,66 @@ class VisaCtx:
         return self.aliases.get(vid, vid)
 
     def reg(self, vid: int, nm: str, sh: Shape, dt: str, c: int | None = None) -> None:
-        self.sh[vid], self.ts[vid] = sh, vm.make_tensor_spec(vid, nm, sh, dt, c)
+        spec = vm.make_tensor_spec(vid, nm, sh, dt, c)
+        if sh.space == pr.Space.DM and spec.nbytes > DM_MAX_CHIP_BYTES:
+            spec = replace(spec, nbytes=clamped_dm_nbytes(sh, dt))
+        self.sh[vid], self.ts[vid] = sh, spec
 
     def copy(self, dst: int, src: int, c: int | None = None, nm: str | None = None) -> None:
         if src in self.sh:
             self.reg(dst, nm or f"v{dst}", self.sh[src], self.ts[src].dtype, c)
+
+    def transfer_nbytes(
+        self,
+        tag: str,
+        pay: Mapping[str, Any],
+        out_sh: Shape,
+        dt: str,
+        ins: Sequence[int],
+        wt: int | None,
+        attrs: dict[str, Any],
+    ) -> int:
+        src_o = vs.require_mapping(pay.get("args"), f"{tag}.args")
+        nb = vm.make_tensor_spec(0, "", out_sh, dt).nbytes
+        in_sh: Shape | None = None
+        if tag == "Dma":
+            if src_o.get("input_shape") is not None:
+                in_sh = vm.parse_mapping_shape(src_o.get("input_shape"))
+                if out_sh.space == pr.Space.HBM and in_sh.space == pr.Space.DM:
+                    in_nb = vm.make_tensor_spec(0, "", in_sh, dt).nbytes
+                    if 0 < in_nb < nb:
+                        nb = in_nb
+            if isinstance(ext := pay.get("extent"), Mapping) and "axis" in ext and "count" in ext:
+                ax_sz = vm.mapping_size(vm.parse_mapping(ext.get("axis")))
+                ev = vs.eval_scalar_expr(ext.get("count"), self.consts)
+                if type(ev) is int and 0 < ev < ax_sz:
+                    nb = max(1, math.ceil(nb * ev / ax_sz))
+        elif tag == "DmaGather" and (vl := pay.get("valid_length")) is not None:
+            vl_v = vs.eval_scalar_expr(vl, self.consts)
+            if type(vl_v) is int and vl_v > 0:
+                attrs["valid_length"] = vl_v
+                if src_o.get("indices_shape") is not None:
+                    ish = vm.parse_mapping_shape(src_o.get("indices_shape"))
+                    iax = vm.non_chip_axes(ish)
+                    iel = math.prod(iax.values()) if iax else ish.class_sizes.get("InSlice", 0)
+                    if 0 < vl_v < iel:
+                        nb = max(1, math.ceil(nb * vl_v / iel))
+        dm_sh = (
+            out_sh
+            if out_sh.space == pr.Space.DM
+            else (in_sh if in_sh is not None and in_sh.space == pr.Space.DM else None)
+        )
+        if dm_sh is not None and nb > DM_MAX_CHIP_BYTES:
+            attrs["symbolic_envelope_overflow"] = True
+            cands = [clamped_dm_nbytes(dm_sh, dt)]
+            if ins and ins[0] in self.ts and 0 < self.ts[ins[0]].nbytes <= DM_MAX_CHIP_BYTES:
+                cands.append(self.ts[ins[0]].nbytes)
+            if wt is not None and wt in self.ts and 0 < self.ts[wt].nbytes <= DM_MAX_CHIP_BYTES:
+                cands.append(self.ts[wt].nbytes)
+            nb = min(cands)
+        elif wt is not None and wt in self.ts and 0 < self.ts[wt].nbytes < nb:
+            nb = self.ts[wt].nbytes
+        return nb
 
 
 def parse_tensor_op(raw: Any, meta: str, rnm: str | None, ctx: VisaCtx, src_loc: str = "") -> pr.Op:
@@ -103,7 +174,7 @@ def parse_tensor_op(raw: Any, meta: str, rnm: str | None, ctx: VisaCtx, src_loc:
         attrs["contiguous_dma"] = True
     if tag in ("Dma", "DmaGather") and out_sh is not None:
         d_dt = out_dt or (ctx.ts[ins[0]].dtype if ins and ins[0] in ctx.ts else "bf16")
-        attrs["transfer_nbytes"] = vm.make_tensor_spec(res, "", out_sh, d_dt, comm).nbytes
+        attrs["transfer_nbytes"] = ctx.transfer_nbytes(tag, pay, out_sh, d_dt, ins, wt, attrs)
     if tag in ("Dma", "StoTrf") and (ext := pay.get("extent")) is not None:
         attrs["extent"] = vm.parse_extent_attr(ext, ctx.consts)
     if tag == "Dma" and (sd := pay.get("span_depth")) is not None:

@@ -188,12 +188,17 @@ def effective_sym_extents(node: VisaMapping) -> dict[str, int]:
 def mapped_sym_extents(
     mappings: Mapping[str, VisaMapping], *, exclude_chip: bool = False
 ) -> dict[str, int]:
+    raw: dict[str, int] = {}
+    for m in mappings.values():
+        collect_raw_limits(m, raw)
+    c_ext = effective_sym_extents(cm) if exclude_chip and (cm := mappings.get("Chip")) else {}
     out: dict[str, int] = {}
     for cls, m in mappings.items():
         if exclude_chip and cls == "Chip":
             continue
         for sym, ext in effective_sym_extents(m).items():
-            out[sym] = out.get(sym, 1) * ext
+            cap = max(1, raw[sym] // c_ext.get(sym, 1)) if sym in raw else ext
+            out[sym] = min(cap, out.get(sym, 1) * ext)
     return out
 
 
@@ -202,12 +207,9 @@ def non_chip_axes(sh: ParsedMappingShape) -> dict[str, int]:
 
 
 def in_slice_axes(sh: ParsedMappingShape) -> dict[str, int]:
-    out: dict[str, int] = {}
-    for cls, m in sh.mappings.items():
-        if cls not in SPATIAL_AXIS_CLASSES:
-            for sym, ext in effective_sym_extents(m).items():
-                out[sym] = out.get(sym, 1) * ext
-    return out
+    return mapped_sym_extents(
+        {c: m for c, m in sh.mappings.items() if c not in SPATIAL_AXIS_CLASSES}
+    )
 
 
 def parse_element_type(raw: Any) -> str:

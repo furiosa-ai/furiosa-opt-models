@@ -6,20 +6,9 @@ from collections.abc import Mapping, Sequence
 
 from ...ir import program as ir
 from ..space.cuts import CutCandidate, infer_rows
-from . import schedule_ir as si
-from .module_lift import (
-    DEFAULT_EMIT_OPTIONS,
-    EmitOptions,
-    apply_emit_options,
-    default_type_stem,
-    format_schedule_result,
-    fresh_ident,
-    input_shape_template,
-    lift_module_schedule,
-    make_convert,
-    op_context_and_quant as op_context_and_quant,
-    param_rust_type,
-)
+from . import module_lift as ml, schedule_ir as si
+from .mapping_expr import LogicalTensorSig, count_vid_uses, logical_tensor_sig
+from .module_lift import op_context_and_quant as op_context_and_quant
 
 
 class SpecLowerer:
@@ -32,21 +21,21 @@ class SpecLowerer:
         op_order: Sequence[str] | None = None,
         edge_bridges: Mapping[str, str] | None = None,
         chips: int | None = None,
-        opts: EmitOptions = DEFAULT_EMIT_OPTIONS,
+        opts: ml.EmitOptions = ml.DEFAULT_EMIT_OPTIONS,
     ) -> None:
         self.program, self.chosen, self.opts = program, chosen, opts
         self.chips = max(1, chips if chips is not None else program.chips_hint)
         self.by_op = {nm: {c.name: c for c in cs} for nm, cs in domains.items()}
-        self.rank = {nm: i for i, nm in enumerate(op_order or ())}
-        self.bridges = edge_bridges or {}
+        self.rank, self.bridges = {nm: i for i, nm in enumerate(op_order or ())}, edge_bridges or {}
         self.mappings: dict[str, si.ScheduleMapping] = {}
         self.params: list[si.ScheduleParam] = []
         self.used_names: set[str] = set()
-        self.used_vids = si.collect_used_vids(program)
-        self.top_outs = set(program.outputs)
+        self.used_vids, self.top_outs = si.collect_used_vids(program), set(program.outputs)
         self.carry_accs: set[str] = set()
         self.carry_targets: dict[int, str] = {}
-        self.scoped = False
+        self.env_sig: dict[int, LogicalTensorSig] = {}
+        self.is_ref: set[int] = set()
+        self.use_counts, self.scoped = count_vid_uses(program), False
 
     def map_spec(
         self, tpl: ir.ShapeTemplate, tile_rows: int, ts: ir.TensorSpec | None = None
@@ -55,7 +44,7 @@ class SpecLowerer:
         return self.mappings.setdefault(spec.name, spec)
 
     def fresh(self, raw: str, fallback: str, *, unused: bool = False) -> str:
-        return fresh_ident(self.used_names, raw, fallback, unused=unused)
+        return ml.fresh_ident(self.used_names, raw, fallback, unused=unused)
 
     def lower_op(
         self, op: ir.Op, env_name: dict[int, str], env_map: dict[int, si.ScheduleMapping]
@@ -73,27 +62,33 @@ class SpecLowerer:
         for port, vid in enumerate(op.inputs):
             src_var = env_name.get(vid, f"v_{vid}")
             in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
-            dst_m = self.map_spec(in_tpl, tr, self.program.tensors.get(vid))
-            src_m = env_map.get(vid)
-            raw_b = self.bridges.get(f"{op.name}:{port}")
-            xfer = si.resolve_transfer(raw_b, src_m, dst_m, pdma=pdma) if src_m else "Noop"
-            if src_m is not None and (src_m.name != dst_m.name or pdma or xfer != "Noop"):
-                cvar = self.fresh(f"{op.name}_in{port}", "conv")
-                stmts.append(make_convert(cvar, src_m.name, dst_m.name, xfer, src_var))
-                args.append(cvar)
-            else:
+            br = self.bridges.get(f"{op.name}:{port}")
+            conv = ml.build_edge_convert(
+                env_map.get(vid),
+                self.env_sig.get(vid),
+                in_tpl,
+                self.program.tensors.get(vid),
+                tr=tr,
+                chips=self.chips,
+                raw_bridge=br,
+                pdma=pdma,
+                mappings=self.mappings,
+            )
+            if conv is None:
                 args.append(src_var)
+                continue
+            arg_e = (
+                src_var if vid in self.is_ref or self.use_counts.get(vid, 0) <= 1 else f"&{src_var}"
+            )
+            cvar = self.fresh(f"{op.name}_in{port}", "conv")
+            stmts.append(
+                ml.make_convert(cvar, env_map[vid].name, conv.dst_map.name, conv.transfer, arg_e)
+            )
+            args.append(cvar)
         op_xfer: si.ScheduleTransfer = "Pdma" if pdma else ("Tdma" if ctx == "Tdma" else "Noop")
         live = self.used_vids if self.scoped else (self.used_vids | self.top_outs)
         bind = self.fresh(op.name, "op", unused=not any(v in live for v in op.outputs))
-        st_expr = "&mut *state" if op.role in (ir.OpRole.ATTEND, ir.OpRole.WY) else "&mut ()"
-        if st_expr == "&mut ()":
-            if (
-                acc := next(
-                    (self.carry_targets[v] for v in op.outputs if v in self.carry_targets), None
-                )
-            ) is not None:
-                st_expr = f"&mut {acc}"
+        st_expr = ml.resolve_state_expr(op, self.carry_targets)
         stmts.append(
             si.RunStmt(
                 bind=bind,
@@ -107,8 +102,10 @@ class SpecLowerer:
         )
         for port, vid in enumerate(op.outputs):
             ot = cand.out_cuts[port] if port < len(cand.out_cuts) else None
-            pm = out_m if ot is None else self.map_spec(ot, tr, self.program.tensors.get(vid))
+            o_ts = self.program.tensors.get(vid)
+            pm = out_m if ot is None else self.map_spec(ot, tr, o_ts)
             env_name[vid], env_map[vid] = (bind if len(op.outputs) == 1 else f"{bind}.{port}"), pm
+            self.env_sig[vid] = logical_tensor_sig(out_tpl if ot is None else ot, o_ts)
         return stmts
 
     def lower_scoped(
@@ -142,9 +139,11 @@ class SpecLowerer:
             else:
                 acc = self.fresh(f"{node.name}_acc", "acc")
                 src_a = env_name[iv] if iv in env_name else "()"
-                pre.append(make_convert(f"mut {acc}", im.name, im.name, "Noop", src_a))
+                pre.append(ml.make_convert(f"mut {acc}", im.name, im.name, "Noop", src_a))
                 self.carry_accs.add(acc)
             in_n[cv], in_m[cv], acc_by_out[ov], self.carry_targets[cov] = acc, im, acc, acc
+            if iv in self.env_sig:
+                self.env_sig[cv] = self.env_sig[iv]
         try:
             body = self.lower_scoped(node.body, in_n, in_m)
         finally:
@@ -154,10 +153,12 @@ class SpecLowerer:
             if cm is not None and im is not None and cm.name != im.name:
                 b_nm = self.fresh(f"{node.name}_carry", "carry", unused=True)
                 xfer = si.resolve_transfer(None, cm, im)
-                body.append(make_convert(b_nm, cm.name, im.name, xfer, in_n.get(cov, acc)))
+                body.append(ml.make_convert(b_nm, cm.name, im.name, xfer, in_n.get(cov, acc)))
                 env_map[ov] = im
             elif (fm := cm or im) is not None:
                 env_map[ov] = fm
+            if (sg := self.env_sig.get(cov) or self.env_sig.get(iv)) is not None:
+                self.env_sig[ov] = sg
             env_name[ov] = acc
         return [
             *pre,
@@ -187,9 +188,12 @@ class SpecLowerer:
             out.append(si.BranchStmt(cond=cond, then_body=arms[0], else_body=else_b))
         fb = next(iter(env_name.values()), "()")
         for i, ov in enumerate(node.outputs):
-            av = first_arm.outputs[i] if (first_arm and i < len(first_arm.outputs)) else None
-            if av is not None and av in first_map:
-                env_map[ov] = first_map[av]
+            if first_arm and i < len(first_arm.outputs):
+                av = first_arm.outputs[i]
+                if av in first_map:
+                    env_map[ov] = first_map[av]
+                if av in self.env_sig:
+                    self.env_sig[ov] = self.env_sig[av]
             env_name.setdefault(ov, fb)
         return out
 
@@ -230,32 +234,28 @@ class SpecLowerer:
 
     def build(self) -> si.ScheduleIr:
         doms = {nm: list(cs.values()) for nm, cs in self.by_op.items()}
-        if (
-            lifted := lift_module_schedule(
-                self.program, self.chosen, doms, chips=self.chips, opts=self.opts
-            )
-        ) is not None:
+        lifted = ml.lift_module_schedule(
+            self.program, self.chosen, doms, chips=self.chips, opts=self.opts
+        )
+        if lifted is not None:
             return lifted
         env_name: dict[int, str] = {}
         env_map: dict[int, si.ScheduleMapping] = {}
         for vid in self.program.inputs:
             ts = self.program.tensors.get(vid)
-            tpl = input_shape_template(ts)
+            tpl = ml.input_shape_template(ts)
             pm = self.map_spec(tpl, infer_rows(ts), ts)
-            raw = ts.name if ts is not None else f"in_{vid}"
-            p_name = self.fresh(raw, f"in_{vid}", unused=vid not in self.used_vids)
-            self.params.append(si.ScheduleParam(name=p_name, ty=param_rust_type(tpl, pm, ts)))
-            env_name[vid], env_map[vid] = p_name, pm
+            p_name = self.fresh(
+                ts.name if ts is not None else f"in_{vid}",
+                f"in_{vid}",
+                unused=vid not in self.used_vids,
+            )
+            ty = ml.param_rust_type(tpl, pm, ts)
+            self.params.append(si.ScheduleParam(name=p_name, ty=ty))
+            if ty.lstrip().startswith("&"):
+                self.is_ref.add(vid)
+            self.env_sig[vid], env_name[vid], env_map[vid] = logical_tensor_sig(tpl, ts), p_name, pm
         stmts = self.lower_nodes(self.program.nodes, env_name, env_map)
-        fn = si.sanitize_ident(self.program.name, "schedule")
-        pascal = default_type_stem(fn)
-        base = si.ScheduleIr(
-            fn_name=fn,
-            model_type=f"{pascal}Model",
-            state_type=f"{pascal}State",
-            params=self.params,
-            mappings=list(self.mappings.values()),
-            stmts=stmts,
-            result=format_schedule_result(self.program, env_name),
+        return ml.finalize_schedule_ir(
+            self.program, self.params, list(self.mappings.values()), stmts, env_name, self.opts
         )
-        return apply_emit_options(base, self.opts)

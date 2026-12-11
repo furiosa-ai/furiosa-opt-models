@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
 from ...ir import program as ir
 from ..space.cuts import CutCandidate, infer_rows
 from . import schedule_ir as si
+from .mapping_expr import LogicalTensorSig, logical_tensor_sig, same_logical_tensor
 from .module_groups import build_lifted_calls, extract_weight_fields
 
 
@@ -98,10 +100,69 @@ def fresh_ident(used: set[str], raw: str, fallback: str, *, unused: bool = False
     return name
 
 
+def resolve_state_expr(op: ir.Op, carry_targets: Mapping[int, str]) -> str:
+    if op.role in (ir.OpRole.ATTEND, ir.OpRole.WY):
+        return "&mut *state"
+    acc = next((carry_targets[v] for v in op.outputs if v in carry_targets), None)
+    return f"&mut {acc}" if acc is not None else "&mut ()"
+
+
+def finalize_schedule_ir(
+    program: ir.Program,
+    params: list[si.ScheduleParam],
+    mappings: list[si.ScheduleMapping],
+    stmts: list[si.ScheduleStmt],
+    env_name: Mapping[int, str],
+    opts: EmitOptions,
+) -> si.ScheduleIr:
+    fn = si.sanitize_ident(program.name, "schedule")
+    pascal = default_type_stem(fn)
+    base = si.ScheduleIr(
+        fn_name=fn,
+        model_type=f"{pascal}Model",
+        state_type=f"{pascal}State",
+        params=params,
+        mappings=mappings,
+        stmts=stmts,
+        result=format_schedule_result(program, env_name),
+    )
+    return apply_emit_options(base, opts)
+
+
 def make_convert(
     bind: str, src_m: str, dst_m: str, xfer: si.ScheduleTransfer, arg: str
 ) -> si.ConvertStmt:
     return si.ConvertStmt(bind=bind, from_map=src_m, to_map=dst_m, transfer=xfer, arg=arg)
+
+
+class EdgeConvert(NamedTuple):
+    dst_map: si.ScheduleMapping
+    transfer: si.ScheduleTransfer
+
+
+def build_edge_convert(
+    src_m: si.ScheduleMapping | None,
+    src_sig: LogicalTensorSig | None,
+    dst_tpl: ir.ShapeTemplate,
+    src_ts: ir.TensorSpec | None,
+    *,
+    tr: int,
+    chips: int,
+    raw_bridge: str | None,
+    pdma: bool,
+    mappings: dict[str, si.ScheduleMapping],
+) -> EdgeConvert | None:
+    if src_m is None or (
+        src_sig is not None
+        and not same_logical_tensor(src_sig, logical_tensor_sig(dst_tpl, src_ts))
+    ):
+        return None
+    spec = si.mapping_spec(dst_tpl, tr, src_ts, chips=chips)
+    dst_m = mappings.setdefault(spec.name, spec)
+    xfer = si.resolve_transfer(raw_bridge, src_m, dst_m, pdma=pdma)
+    return (
+        EdgeConvert(dst_m, xfer) if (src_m.name != dst_m.name or pdma or xfer != "Noop") else None
+    )
 
 
 def lift_module_schedule(
@@ -123,6 +184,7 @@ def lift_module_schedule(
     used: set[str] = set()
     env_name: dict[int, str] = {}
     env_map: dict[int, si.ScheduleMapping] = {}
+    env_sig: dict[int, LogicalTensorSig] = {}
     is_ref: dict[int, bool] = {}
 
     def map_spec(
@@ -148,7 +210,8 @@ def lift_module_schedule(
         p_name = fresh(ts.name if ts is not None else f"in_{vid}", f"in_{vid}")
         ty = opts.input_type if opts.input_type is not None else param_rust_type(tpl, pm, ts)
         params.append(si.ScheduleParam(name=p_name, ty=ty))
-        env_name[vid], env_map[vid], is_ref[vid] = p_name, pm, ty.lstrip().startswith("&")
+        env_name[vid], env_map[vid] = p_name, pm
+        env_sig[vid], is_ref[vid] = logical_tensor_sig(tpl, ts), ty.lstrip().startswith("&")
 
     stmts: list[si.ScheduleStmt] = []
     for call in calls:
@@ -157,7 +220,9 @@ def lift_module_schedule(
             raise ir.SsaError(f"missing chosen candidate for op {op.name!r}")
         tr = max(1, cand.tile_rows)
         out_tpl = cand.out_cuts[0] if cand.out_cuts else ir.ShapeTemplate(ir.Space.DM)
-        out_m = map_spec(out_tpl, tr, program.tensors.get(call.out_vid))
+        out_ts = program.tensors.get(call.out_vid)
+        out_m = map_spec(out_tpl, tr, out_ts)
+        out_sig = logical_tensor_sig(out_tpl, out_ts)
         ctx, quant = op_context_and_quant(op, cand)
         pdma = op.role == ir.OpRole.PCIE or ctx == "Pdma"
         args: list[str] = []
@@ -165,18 +230,22 @@ def lift_module_schedule(
             src_var = env_name.get(vid, f"v_{vid}")
             ref_expr = src_var if is_ref.get(vid, False) else f"&{src_var}"
             in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
-            dst_m = map_spec(in_tpl, tr, program.tensors.get(vid))
-            src_m = env_map.get(vid)
-            xfer = si.resolve_transfer(None, src_m, dst_m, pdma=pdma) if src_m else "Noop"
-            if src_m is not None and (src_m.name != dst_m.name or pdma or xfer != "Noop"):
+            conv = build_edge_convert(
+                env_map.get(vid),
+                env_sig.get(vid),
+                in_tpl,
+                program.tensors.get(vid),
+                tr=tr,
+                chips=chips,
+                raw_bridge=None,
+                pdma=pdma,
+                mappings=mappings,
+            )
+            if conv is not None:
                 cvar = fresh(f"{call.path}_in{port}", "conv")
                 stmts.append(
-                    si.ConvertStmt(
-                        bind=cvar,
-                        from_map=src_m.name,
-                        to_map=dst_m.name,
-                        transfer=xfer,
-                        arg=ref_expr,
+                    make_convert(
+                        cvar, env_map[vid].name, conv.dst_map.name, conv.transfer, ref_expr
                     )
                 )
                 args.append(cvar)
@@ -196,7 +265,7 @@ def lift_module_schedule(
             )
         )
         for v in call.out_vids:
-            env_name[v], env_map[v], is_ref[v] = bind, out_m, False
+            env_name[v], env_map[v], env_sig[v], is_ref[v] = bind, out_m, out_sig, False
 
     fn = si.sanitize_ident(opts.fn_name or program.name, "schedule")
     pascal = "".join(part.capitalize() for part in fn.split("_") if part) or "Program"

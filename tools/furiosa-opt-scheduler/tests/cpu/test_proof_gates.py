@@ -49,6 +49,7 @@ from furiosa_opt_scheduler.machine import (
     laws,
     moe_repack_laws as mrlaws,
     pacing_laws as plaws,
+    pdma_fifo_laws as pflaws,
     port_laws as ptlaws,
     redistribute_laws as xdlaws,
     routing_laws as rlaws,
@@ -1649,6 +1650,87 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 )
             ),
         )
+    if law == "switch_ring_bcast":
+        field = str(params.get("metric", "selected_group_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    pflaws.switch_ring_broadcast_vs_stos_us(
+                        x,
+                        int(params.get("payload_bytes", 524_288)),
+                        ring_size=int(params.get("ring_size", 256)),
+                        packets=int(params.get("packets", 128)),
+                        use_custom_broadcast=bool(params.get("use_custom_broadcast", True)),
+                        groups_per_layer=float(params.get("groups_per_layer", 1.0)),
+                        layers=int(params.get("layers", 1)),
+                        base_us=float(params.get("base_us", 0.0)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "hidden_contraction_gather":
+        field = str(params.get("metric", "total_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    pflaws.hidden_contraction_and_subburst_gather_us(
+                        x,
+                        weight_bytes=int(params.get("weight_bytes", 8_388_608)),
+                        contraction_us=float(params.get("contraction_us", 4.81)),
+                        gather_rows=int(params.get("gather_rows", 64)),
+                        row_bytes=int(params.get("row_bytes", 2_048)),
+                        prequant_dm_copy_us=float(params.get("prequant_dm_copy_us", 0.0)),
+                        scale_gather_rows=int(params.get("scale_gather_rows", 0)),
+                        scale_row_bytes=int(params.get("scale_row_bytes", 32)),
+                        groups_per_layer=float(params.get("groups_per_layer", 1.0)),
+                        base_us=float(params.get("base_us", 0.0)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "pdma_shared_fifo":
+        field = str(params.get("metric", "pdma_half_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    pflaws.pdma_shared_tdma_fifo_us(
+                        x,
+                        pdma_bytes_per_dir=int(params.get("pdma_bytes_per_dir", 524_288)),
+                        preloaded_main_us=float(params.get("preloaded_main_us", 11.22)),
+                        post_pdma_tdma_us=float(params.get("post_pdma_tdma_us", 9.82)),
+                        half_streamed=bool(params.get("half_streamed", True)),
+                        preload_before_pdma=bool(params.get("preload_before_pdma", True)),
+                        layers=int(params.get("layers", 1)),
+                        base_us=float(params.get("base_us", 0.0)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "shared_hbm_bcast_tile":
+        field = str(params.get("metric", "total_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    pflaws.shared_hbm_bcast_and_burst_tile_us(
+                        x,
+                        metadata_clusters=int(params.get("metadata_clusters", 1)),
+                        kept_cols=int(params.get("kept_cols", 128)),
+                        dtype_bytes=int(params.get("dtype_bytes", 2)),
+                        pass_halves=int(params.get("pass_halves", 4)),
+                        quantized_gate_mul=bool(params.get("quantized_gate_mul", False)),
+                        base_us=float(params.get("base_us", 0.0)),
+                    ),
+                    field,
+                )
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -2817,6 +2899,70 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                         params.get("skip_swa_wave1_and_prewiden", False)
                     ),
                     base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "pdma_shared_fifo":
+        return eval_interval(
+            m,
+            lambda x: (
+                pflaws.pdma_shared_tdma_fifo_us(
+                    x,
+                    pdma_bytes_per_dir=int(params.get("pdma_bytes_per_dir", 524_288)),
+                    preloaded_main_us=float(params.get("preloaded_main_us", 11.22)),
+                    post_pdma_tdma_us=float(params.get("post_pdma_tdma_us", 9.82)),
+                    half_streamed=bool(params.get("half_streamed", True)),
+                    preload_before_pdma=bool(params.get("preload_before_pdma", True)),
+                    layers=int(params.get("layers", 1)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "shared_hbm_bcast_tile":
+        return eval_interval(
+            m,
+            lambda x: (
+                pflaws.shared_hbm_bcast_and_burst_tile_us(
+                    x,
+                    metadata_clusters=int(params.get("metadata_clusters", 1)),
+                    kept_cols=int(params.get("kept_cols", 128)),
+                    dtype_bytes=int(params.get("dtype_bytes", 2)),
+                    pass_halves=int(params.get("pass_halves", 4)),
+                    quantized_gate_mul=bool(params.get("quantized_gate_mul", False)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "hidden_contraction_gather":
+        return eval_interval(
+            m,
+            lambda x: (
+                pflaws.hidden_contraction_and_subburst_gather_us(
+                    x,
+                    weight_bytes=int(params.get("weight_bytes", 8_388_608)),
+                    contraction_us=float(params.get("contraction_us", 4.81)),
+                    gather_rows=int(params.get("gather_rows", 64)),
+                    row_bytes=int(params.get("row_bytes", 2_048)),
+                    prequant_dm_copy_us=float(params.get("prequant_dm_copy_us", 0.0)),
+                    scale_gather_rows=int(params.get("scale_gather_rows", 0)),
+                    scale_row_bytes=int(params.get("scale_row_bytes", 32)),
+                    groups_per_layer=float(params.get("groups_per_layer", 1.0)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "four_chip_routed_scaling":
+        return eval_interval(
+            m,
+            lambda x: (
+                pflaws.four_chip_routed_layer_scaling_us(
+                    x,
+                    live_groups_per_chip=int(params.get("live_groups_per_chip", 16)),
+                    router_mode=params.get("router_mode", "sparse_index"),
+                    total_layers=int(params.get("total_layers", 1)),
+                    dense_history_layers=int(params.get("dense_history_layers", 0)),
+                    window_table_layers=int(params.get("window_table_layers", 0)),
+                    rolled_step=bool(params.get("rolled_step", False)),
                 ).total_us
             ),
         )
@@ -4628,6 +4774,67 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             skip_swa_wave1_and_prewiden=bool(params.get("skip_swa_wave1_and_prewiden", False)),
             base_us=float(params.get("base_us", 0.0)),
         ).total_us
+    if law == "switch_ring_bcast":
+        return pflaws.switch_ring_broadcast_vs_stos_us(
+            m,
+            int(params.get("payload_bytes", 524_288)),
+            ring_size=int(params.get("ring_size", 256)),
+            packets=int(params.get("packets", 128)),
+            use_custom_broadcast=bool(params.get("use_custom_broadcast", True)),
+            groups_per_layer=float(params.get("groups_per_layer", 1.0)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "hidden_contraction_gather":
+        field = str(params.get("metric", "total_us"))
+        return float(
+            getattr(
+                pflaws.hidden_contraction_and_subburst_gather_us(
+                    m,
+                    weight_bytes=int(params.get("weight_bytes", 8_388_608)),
+                    contraction_us=float(params.get("contraction_us", 4.81)),
+                    gather_rows=int(params.get("gather_rows", 64)),
+                    row_bytes=int(params.get("row_bytes", 2_048)),
+                    prequant_dm_copy_us=float(params.get("prequant_dm_copy_us", 0.0)),
+                    scale_gather_rows=int(params.get("scale_gather_rows", 0)),
+                    scale_row_bytes=int(params.get("scale_row_bytes", 32)),
+                    groups_per_layer=float(params.get("groups_per_layer", 1.0)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ),
+                field,
+            )
+        )
+    if law == "pdma_shared_fifo":
+        return pflaws.pdma_shared_tdma_fifo_us(
+            m,
+            pdma_bytes_per_dir=int(params.get("pdma_bytes_per_dir", 524_288)),
+            preloaded_main_us=float(params.get("preloaded_main_us", 11.22)),
+            post_pdma_tdma_us=float(params.get("post_pdma_tdma_us", 9.82)),
+            half_streamed=bool(params.get("half_streamed", True)),
+            preload_before_pdma=bool(params.get("preload_before_pdma", True)),
+            layers=int(params.get("layers", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "shared_hbm_bcast_tile":
+        return pflaws.shared_hbm_bcast_and_burst_tile_us(
+            m,
+            metadata_clusters=int(params.get("metadata_clusters", 1)),
+            kept_cols=int(params.get("kept_cols", 128)),
+            dtype_bytes=int(params.get("dtype_bytes", 2)),
+            pass_halves=int(params.get("pass_halves", 4)),
+            quantized_gate_mul=bool(params.get("quantized_gate_mul", False)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "four_chip_routed_scaling":
+        return pflaws.four_chip_routed_layer_scaling_us(
+            m,
+            live_groups_per_chip=int(params.get("live_groups_per_chip", 16)),
+            router_mode=params.get("router_mode", "sparse_index"),
+            total_layers=int(params.get("total_layers", 1)),
+            dense_history_layers=int(params.get("dense_history_layers", 0)),
+            window_table_layers=int(params.get("window_table_layers", 0)),
+            rolled_step=bool(params.get("rolled_step", False)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -4807,12 +5014,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 285 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 192
+    assert len(spans) == 293 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 201
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 366
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 384
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
