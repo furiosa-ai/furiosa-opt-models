@@ -2,17 +2,119 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Final
 
-from ...ir.program import Engine, Op, ShapeTemplate, Space, TensorSpec
+from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec, dtype_bytes
 from ...machine import laws
 from ...machine.spec import Machine
-from .cuts import CutCandidate, Step, make_candidate, make_tpl
+from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
+from .fusion import build_io_cuts
 from .transfer_modes import indirect_gather_us
 
 SHARED_MCAST_TBPS: Final[float] = 0.46
 HETERO_GATHER_WIN_US: Final[float] = 397.5
+LEAF_BRANCH_MAX_ROWS: Final[int] = 32
+
+
+def padded_wave_rows(live_rows: int, wave_rows: int) -> int:
+    """Round live local rows up to minimum-wave height ceil(live / Rw) * Rw."""
+    rw = max(1, wave_rows)
+    return math.ceil(max(1, live_rows) / rw) * rw
+
+
+def wave_pad_attend(op: Op, prog: Program, m: Machine) -> list[CutCandidate]:
+    """Price minimum-wave padding ceil(live/Rw)*Rw and leaf-local Rw=16/32 branches."""
+    if "min_wave_rows" not in op.attrs:
+        return []
+    from .attend_paged import PipeMode, emit_pipe_cands
+
+    ins = [prog.tensors.get(v) for v in op.inputs]
+    outs = [prog.tensors.get(v) for v in op.outputs]
+    ot = outs[0] if outs else None
+    rows = infer_rows(ot or (ins[0] if ins else None))
+    live = max(1, attr_int(op, "live_local_rows", rows))
+    rw_hi = max(1, attr_int(op, "min_wave_rows", 128))
+    kv_b = sum(t.nbytes for t in ins if t and t.space == Space.HBM)
+    atom_b = attr_int(op, "page_atom_bytes", 16_384)
+    qt, qd = (ins[0] if ins else None), 4096
+    if qt is not None:
+        nr = [v for k, v in qt.axes.items() if k not in ("Rows", "B", "M", "D0")]
+        qd = (
+            max(1, math.prod(nr))
+            if nr
+            else max(1, int(qt.nbytes / max(1.0, rows * dtype_bytes(qt.dtype))))
+        )
+    ctx = attr_int(op, "ctx", 512)
+    base_macs = ot.macs if (ot and ot.macs > 0) else max(1, 2 * live * qd * ctx)
+    fp8_o = bool(ot and ot.fp8)
+    ic = tuple(make_tpl(t, Space.HBM if (t and t.space == Space.HBM) else Space.DM) for t in ins)
+    specs = [(f"wave_pad_rw{rw_hi}", rw_hi, 0.0)]
+    if (
+        bool(op.attrs.get("allow_wave_branch", True))
+        and live <= LEAF_BRANCH_MAX_ROWS
+        and rw_hi > 32
+    ):
+        specs.append(("wave_branch_rw16", 16, m.branch_exit_drain_us))
+        specs.append(("wave_branch_rw32", 32, m.branch_exit_drain_us))
+    res: list[CutCandidate] = []
+    for tag, rw, br_u in specs:
+        pad_r = padded_wave_rows(live, rw)
+        ratio, waves = pad_r / live, max(1, pad_r // rw)
+        eff_kv = max(1, round(kv_b * ratio)) if kv_b > 0 else 0
+        g_u = (
+            waves * indirect_gather_us(m, math.ceil(eff_kv / waves), atom_b) if eff_kv > 0 else 0.0
+        )
+        eff_ops = round(base_macs * ratio)
+        qk, pv = eff_ops // 2, eff_ops - eff_ops // 2
+        main_u = laws.mac(m, qk, fp8=fp8_o, tu_cmds=waves) + laws.mac(m, pv, tu_cmds=waves) + br_u
+        pipe_w = max(2, waves)
+        pm = PipeMode(tag, f"rw{rw}", g_u, g_u / pipe_w, eff_kv, main_u, pipe_w, 4, 16.0, rw)
+        emit_pipe_cands(op, ic, outs, m, pm, res)
+    return res
+
+
+def wave_pad_gather(op: Op, prog: Program, m: Machine) -> list[CutCandidate]:
+    """Price batched gather minimum-wave padding ceil(live/Rw)*Rw and leaf-local Rw=16/32."""
+    if "min_wave_rows" not in op.attrs:
+        return []
+    ins = [prog.tensors.get(v) for v in op.inputs]
+    outs = [prog.tensors.get(v) for v in op.outputs]
+    gb = (
+        int(op.attrs["transfer_nbytes"])
+        if "transfer_nbytes" in op.attrs
+        else (
+            outs[0].nbytes if (outs and outs[0]) else max((t.nbytes for t in ins if t), default=0)
+        )
+    )
+    if gb <= 0:
+        return []
+    ip_t = tuple(range(len(op.inputs)))
+    ic_h = build_io_cuts(op, ins, outs, Space.HBM).in_cuts
+    oc_d = build_io_cuts(op, ins, outs, Space.DM).out_cuts
+    live = max(1, attr_int(op, "live_local_rows", attr_int(op, "rows", 4)))
+    rw_hi = max(1, attr_int(op, "min_wave_rows", 128))
+    atom_b = max(1, attr_int(op, "page_atom_bytes", attr_int(op, "indirect_atom_bytes", 16_384)))
+    rws = [(f"gather_wave_pad_rw{rw_hi}", rw_hi, 0.0)]
+    if (
+        bool(op.attrs.get("allow_wave_branch", True))
+        and live <= LEAF_BRANCH_MAX_ROWS
+        and rw_hi > 32
+    ):
+        rws.append(("gather_wave_branch_rw16", 16, m.branch_exit_drain_us))
+        rws.append(("gather_wave_branch_rw32", 32, m.branch_exit_drain_us))
+    out: list[CutCandidate] = []
+    for nm, rw, br_u in rws:
+        pad_r = padded_wave_rows(live, rw)
+        waves, eff_b = max(1, pad_r // rw), max(1, round(gb * (pad_r / live)))
+        g_u = waves * indirect_gather_us(m, math.ceil(eff_b / waves), atom_b) + br_u
+        out.append(
+            make_candidate(
+                nm, op, ic_h, oc_d, (Step(f"g_rw{rw}", Engine.DMA, g_u, (), ip_t, 0, eff_b),), 2
+            )
+        )
+    return out
 
 
 def attr_int(op: Op, key: str, default: int) -> int:

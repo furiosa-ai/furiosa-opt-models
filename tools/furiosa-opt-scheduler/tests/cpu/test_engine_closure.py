@@ -2073,3 +2073,306 @@ def test_verify_rlir_flags_gather_lse_barrier_tdma_hol_and_split_dm_shuffle() ->
     assert DefectKind.GATHER_DRAIN not in clean_kinds
     assert DefectKind.TDMA_SHUFFLE_HOL not in clean_kinds
     assert DefectKind.SPLIT_DM_SHUFFLE not in clean_kinds
+
+
+def test_visa_row_extent_unwraps_scalar_and_per_cluster_variants() -> None:
+    """vISA loader unwraps RowExtent::Scalar, Cluster, and PerCluster on StoTrf and Tu ops."""
+    from furiosa_opt_scheduler.ir.program import SsaError
+    from furiosa_opt_scheduler.ir.visa import load_visa_json
+    from furiosa_opt_scheduler.ir.visa_ops import parse_extent_attr
+
+    assert parse_extent_attr({"Scalar": {"Var": 32}}, {32: 48}) == 48
+    assert parse_extent_attr({"Scalar": {"Var": 32}}, {}) == "dynamic"
+    assert (
+        parse_extent_attr(
+            {"PerCluster": [{"Const": {"Int": {"I32": 16}}}, {"Const": {"Int": {"I32": 48}}}]},
+            {},
+        )
+        == 48
+    )
+    assert parse_extent_attr({"PerCluster": {"var": 9}}, {}) == "per_cluster"
+    assert parse_extent_attr({"Cluster": 7}, {}) == "per_cluster"
+    with pytest.raises(SsaError):
+        parse_extent_attr({"UnknownExtent": 1}, {})
+
+    shape_dm = {
+        "region": "Sram",
+        "mappings": {"InSlice": {"Symbol": {"symbol": "R", "size": 64}}},
+    }
+    shape_trf = {
+        "region": "Trf",
+        "mappings": {"InSlice": {"Symbol": {"symbol": "R", "size": 64}}},
+    }
+    visa_doc = {
+        "functions": {
+            "mod::ext_kernel": {
+                "constants": {"31": {"Int": {"I32": 32}}},
+                "params": [
+                    {
+                        "Tensor": {
+                            "decl": {
+                                "var": 0,
+                                "shape": shape_dm,
+                                "element_type": "Bfloat16",
+                            }
+                        }
+                    },
+                    {"Scalar": 32},
+                ],
+                "body": [
+                    {
+                        "kind": {
+                            "TensorOp": {
+                                "StoTrf": {
+                                    "args": {
+                                        "trf_shape": shape_trf,
+                                        "trf_element_type": "Bfloat16",
+                                    },
+                                    "input": 0,
+                                    "extent": {"Scalar": {"Var": 32}},
+                                    "result": 1,
+                                }
+                            }
+                        },
+                        "metadata": None,
+                    },
+                    {
+                        "kind": {
+                            "TensorOp": {
+                                "Tu": {
+                                    "args": {
+                                        "sram_input_shape": shape_dm,
+                                        "sram_input_element_type": "Bfloat16",
+                                        "output_shape": shape_dm,
+                                        "output_element_type": "Bfloat16",
+                                    },
+                                    "inputs": {
+                                        "sram_input": 0,
+                                        "interleaved_input": None,
+                                        "vrf_inputs": [],
+                                        "trf_input": 1,
+                                        "extent": {"Scalar": {"Var": 31}},
+                                    },
+                                    "output": {"Fresh": {"result": 2}},
+                                }
+                            }
+                        },
+                        "metadata": None,
+                    },
+                    {
+                        "kind": {
+                            "TensorOp": {
+                                "StoTrf": {
+                                    "args": {
+                                        "trf_shape": shape_trf,
+                                        "trf_element_type": "Bfloat16",
+                                    },
+                                    "input": 2,
+                                    "extent": {"PerCluster": {"var": 0}},
+                                    "result": 3,
+                                }
+                            }
+                        },
+                        "metadata": None,
+                    },
+                    {"kind": {"Return": {"values": [3]}}, "metadata": None},
+                ],
+            }
+        },
+        "launches": [["mod::ext_kernel", {"chip": 1}]],
+    }
+    prog = load_visa_json(visa_doc)
+    ops = prog.all_ops()
+    assert len(ops) == 3
+    assert ops[0].attrs["extent"] == "dynamic"
+    assert ops[1].attrs["extent"] == 32
+    assert ops[2].attrs["extent"] == "per_cluster"
+
+
+def test_min_wave_padding_floor_and_leaf_local_rw_branch() -> None:
+    """CP-SAT prices ceil(live/Rw)*Rw gather cliff and picks Rw=16/32 branch for live <= 32."""
+    from furiosa_opt_scheduler.search.space.attend_shared import padded_wave_rows
+
+    assert padded_wave_rows(4, 128) == 128
+    assert padded_wave_rows(4, 16) == 16
+    assert padded_wave_rows(24, 32) == 32
+
+    m4 = Machine(chips=4)
+    p_b16_nob = attend_prog(
+        "attend_b16_nob",
+        4,
+        2048,
+        4096,
+        512,
+        kv_dtype="fp8",
+        attrs={"min_wave_rows": 128, "allow_wave_branch": False, "page_atom_bytes": 16_384},
+    )
+    pk_nob = populate_all(p_b16_nob, m4, chips=4)
+    rw128_c = [c for c in pk_nob.raw["attn"] if c.name.startswith("attend_wave_pad_rw128_")]
+    assert rw128_c
+    assert sum(s.hbm_bytes for s in rw128_c[0].steps) >= 31 * p_b16_nob.tensors[1].nbytes
+
+    p_b16 = attend_prog(
+        "attend_b16_br",
+        4,
+        2048,
+        4096,
+        512,
+        kv_dtype="fp8",
+        attrs={"min_wave_rows": 128, "allow_wave_branch": True, "page_atom_bytes": 16_384},
+    )
+    pk_b16 = populate_all(p_b16, m4, chips=4)
+    sol_b16 = fos.solve(p_b16, SearchSpec(machine=m4, chips=4))
+    assert sol_b16.verdict.verified
+    assert verify_certificate(
+        p_b16, sol_b16.certificate, pk_b16.pruned, m4, raw_domains=pk_b16.raw
+    ).verified
+    c_128 = min(c.cp_us() for c in pk_b16.raw["attn"] if "wave_pad_rw128" in c.name)
+    c_16 = min(c.cp_us() for c in pk_b16.raw["attn"] if "wave_branch_rw16" in c.name)
+    assert c_16 < c_128 * 0.35
+    assert sol_b16.chosen["attn"].startswith("attend_wave_branch_rw16_")
+
+    p_24 = attend_prog(
+        "attend_r24_br",
+        24,
+        2048,
+        4096,
+        512,
+        kv_dtype="fp8",
+        attrs={"min_wave_rows": 128, "allow_wave_branch": True, "page_atom_bytes": 16_384},
+    )
+    sol_24 = fos.solve(p_24, SearchSpec(machine=m4, chips=4))
+    assert sol_24.verdict.verified
+    assert sol_24.chosen["attn"].startswith("attend_wave_branch_rw32_")
+
+    gb_live = 1_703_936
+    ts_g = {
+        0: TensorSpec(
+            0, "kv_tbl", Space.HBM, "fp8", FrozenMapping({"B": gb_live * 32}), gb_live * 32
+        ),
+        1: TensorSpec(1, "idx", Space.HBM, "i32", FrozenMapping({"I": 2048}), 8_192),
+        2: TensorSpec(2, "out", Space.DM, "fp8", FrozenMapping({"B": gb_live}), gb_live),
+    }
+    op_g = Op(
+        "g_bat",
+        "dmagather",
+        OpRole.GATHER,
+        (0, 1),
+        (2,),
+        attrs=FrozenMapping(
+            {"min_wave_rows": 128, "live_local_rows": 4, "page_atom_bytes": 16_384}
+        ),
+    )
+    prog_g = Program("gather_wave_b16", (0, 1), (2,), (op_g,), FrozenMapping(ts_g))
+    pk_g = populate_all(prog_g, m4, chips=4)
+    sol_g = fos.solve(prog_g, SearchSpec(machine=m4, chips=4))
+    assert sol_g.verdict.verified
+    g_128 = next(c for c in pk_g.raw["g_bat"] if c.name == "gather_wave_pad_rw128")
+    g_16 = next(c for c in pk_g.raw["g_bat"] if c.name == "gather_wave_branch_rw16")
+    assert g_128.steps[0].hbm_bytes == 32 * gb_live
+    assert g_16.cp_us() < g_128.cp_us() * 0.30
+    assert sol_g.chosen["g_bat"] == "gather_wave_branch_rw16"
+
+
+def test_active_pair_group_moe_crossover_at_13_and_bipartite_savings() -> None:
+    """CP-SAT picks runtime active_grp_ids at n_active<=12 and static all-16 at n_active>=13."""
+    m2 = Machine(chips=2)
+
+    p12 = proj_prog(
+        "moe_pg12",
+        64,
+        2048,
+        256,
+        groups=256,
+        fp8=True,
+        attrs={"pair_groups": 16, "active_pair_groups": 12},
+    )
+    pk12 = populate_all(p12, m2, chips=2)
+    sol12 = fos.solve(p12, SearchSpec(machine=m2, chips=2))
+    assert sol12.verdict.verified
+    assert verify_certificate(
+        p12, sol12.certificate, pk12.pruned, m2, raw_domains=pk12.raw
+    ).verified
+    a12 = min(c.cp_us() for c in pk12.raw["proj"] if c.name.startswith("active_pair_group_dbuf_"))
+    s12 = min(c.cp_us() for c in pk12.raw["proj"] if c.name.startswith("static_pair_groups_dbuf_"))
+    assert 438.0 <= a12 <= 445.0 and 468.0 <= s12 <= 476.0
+    assert a12 < s12
+    assert sol12.chosen["proj"].startswith("active_pair_group_dbuf_")
+
+    p13 = proj_prog(
+        "moe_pg13",
+        64,
+        2048,
+        256,
+        groups=256,
+        fp8=True,
+        attrs={"pair_groups": 16, "active_pair_groups": 13},
+    )
+    pk13 = populate_all(p13, m2, chips=2)
+    sol13 = fos.solve(p13, SearchSpec(machine=m2, chips=2))
+    assert sol13.verdict.verified
+    a13 = min(c.cp_us() for c in pk13.raw["proj"] if c.name.startswith("active_pair_group_dbuf_"))
+    s13 = min(c.cp_us() for c in pk13.raw["proj"] if c.name.startswith("static_pair_groups_dbuf_"))
+    assert s13 < a13
+    assert sol13.chosen["proj"].startswith("static_pair_groups_dbuf_")
+
+    p16 = proj_prog(
+        "moe_pg16",
+        64,
+        2048,
+        256,
+        groups=256,
+        fp8=True,
+        attrs={"pair_groups": 16, "active_pair_groups": 16},
+    )
+    pk16 = populate_all(p16, m2, chips=2)
+    a16 = min(c.cp_us() for c in pk16.raw["proj"] if c.name.startswith("active_pair_group_dbuf_"))
+    s16 = min(c.cp_us() for c in pk16.raw["proj"] if c.name.startswith("static_pair_groups_dbuf_"))
+    saved_40l_ms = 40.0 * (a16 - s16) / 1000.0
+    assert 4.5 <= saved_40l_ms <= 4.9
+
+
+def test_causal_conv1d_slice_utilization_scaling_ranks_row_slice_tiling_first() -> None:
+    """CausalConv1d prices 24/256 slice underutilization (~48 us/tile) and picks 192/256 tiling."""
+    from furiosa_opt_scheduler.search.space.recurrent import ConvTileSpec, conv1d_tile_us
+
+    m2 = Machine(chips=2)
+    t24 = conv1d_tile_us(m2, ConvTileSpec(32, 6144, 32, 24, 7))
+    t192 = conv1d_tile_us(m2, ConvTileSpec(32, 6144, 32, 192, 7))
+    assert 44.0 <= t24 <= 52.0
+    assert t192 < t24 * 0.30
+
+    nb = 128 * 6144 * 2
+    ts_c = {
+        0: TensorSpec(0, "x", Space.HBM, "bf16", FrozenMapping({"Rows": 128, "C": 6144}), nb),
+        1: TensorSpec(1, "y", Space.HBM, "bf16", FrozenMapping({"Rows": 128, "C": 6144}), nb),
+    }
+    op_c = Op(
+        "conv",
+        "causal_conv1d",
+        OpRole.VE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping(
+            {
+                "conv_kernel": 4,
+                "channels": 6144,
+                "tile_rows": 32,
+                "active_slices_per_cluster": 24,
+                "tu_passes": 7,
+            }
+        ),
+    )
+    prog_c = Program("conv1d_slice_util", (0,), (1,), (op_c,), FrozenMapping(ts_c))
+    pk_c = populate_all(prog_c, m2, chips=2)
+    sol_c = fos.solve(prog_c, SearchSpec(machine=m2, chips=2))
+    assert sol_c.verdict.verified
+    assert verify_certificate(
+        prog_c, sol_c.certificate, pk_c.pruned, m2, raw_domains=pk_c.raw
+    ).verified
+    c_row = next(c for c in pk_c.raw["conv"] if c.name == "conv1d_row_slice_tiled")
+    c_ch24 = next(c for c in pk_c.raw["conv"] if c.name == "conv1d_dm_tile32_sl24")
+    c_hbm = next(c for c in pk_c.raw["conv"] if c.name == "conv1d_per_row_hbm")
+    assert c_row.cp_us() < c_ch24.cp_us() * 0.35
+    assert c_ch24.cp_us() * 6.0 < c_hbm.cp_us()
+    assert sol_c.chosen["conv"].startswith("conv1d_row_slice_tiled")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Final
 
 from ...ir import program as pr
 from ...ir.program import Engine, Space
@@ -22,7 +23,10 @@ from .collective_modes import cluster_imbalance_us
 from .contraction_hw import DEFAULT_HW, CandSink, HwOptions, parse_hw_opts
 from .cuts import CutCandidate, Step
 from .loop_steps import SP_PAIRS, SliceWork, build_contraction_steps, build_io
-from .sp2_modes import DEFAULT_SP2, Sp2Options, parse_sp2_opts
+from .sp2_modes import DEFAULT_SP2, Sp2Options, pair_group_steps, parse_sp2_opts
+
+ACTIVE_PAIR_GROUP_US: Final[float] = 36.8
+STATIC_PAIR_GROUP_US: Final[float] = 29.5
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +40,8 @@ class ContractionOptions:
     active_groups: int = 0
     cluster_loads: Sequence[float] = ()
     sp2: Sp2Options = DEFAULT_SP2
+    pair_groups: int = 0
+    active_pair_groups: int = 0
 
 
 DEFAULT_OPTS = ContractionOptions()
@@ -62,6 +68,8 @@ def parse_contraction_opts(op: pr.Op) -> ContractionOptions:
         active_groups=ai("active_groups"),
         cluster_loads=cl_loads,
         sp2=parse_sp2_opts(op),
+        pair_groups=ai("pair_groups"),
+        active_pair_groups=ai("active_pair_groups"),
     )
 
 
@@ -94,7 +102,7 @@ def emit_moe_dispatch(
     if gc <= 1 or not w.whbm or wb <= 0 or w.sh.fp4:
         return
     if target_names is not None and not any(
-        ("supergroup" in nm or "single_expert" in nm) for nm in target_names
+        ("supergroup" in nm or "single_expert" in nm or "pair_group" in nm) for nm in target_names
     ):
         return
     _, web, oeb = (pr.dtype_bytes(d) for d in w.dts)
@@ -128,21 +136,31 @@ def emit_moe_dispatch(
         cands,
         sp_meta,
     )
+    if opts.pair_groups > 0 or opts.active_pair_groups > 0:
+        tot_pg = opts.pair_groups or max(16, opts.active_pair_groups)
+        n_act = min(tot_pg, max(1, opts.active_pair_groups or opts.active_groups or tot_pg))
+        act_u, st_u = n_act * ACTIVE_PAIR_GROUP_US * d_sc, tot_pg * STATIC_PAIR_GROUP_US * d_sc
+        ost_s = Step("o_store", Engine.DMA, ost_u, (3,), (), 0, act_ob) if act_ob > 0 else None
+        pg_modes = (
+            ("active_pair_group_dbuf", act_u, round(wb * n_act / tot_pg)),
+            ("static_pair_groups_dbuf", st_u, wb),
+        )
+        for mode, dur_u, w_b in pg_modes:
+            for asp, osp in SP_PAIRS:
+                cn = (
+                    f"{mode}_k{pk}_n{pn}_cG{w.ptag}_b2_{asp.lower()}_{osp.lower()}_{w.tm.tag}_r{mc}"
+                )
+                if cn not in seen:
+                    seen.add(cn)
+                    ch = pair_group_steps(dur_u, w_b, ost_s if osp == Space.HBM else None)
+                    sink.add(cn, ch, asp, osp, 4, 2, mode, act_ab, act_ob)
+        return
     pg = max(1, math.ceil(act_e / 16))
     sg_tax = 0.06 * mbl.SUPERGROUP_16PG_FIXED_US * d_sc
     se_tax = act_e * 0.25 * edl.SINGLE_EXPERT_TOSPM_US * d_sc
-    sg_mac = (
-        laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=pg) * dpe_f
-        + w.qus
-        + m.core_sync_us
-        + sg_tax
-    )
-    se_mac = (
-        laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=act_e) * dpe_f
-        + w.qus
-        + m.core_sync_us
-        + se_tax
-    )
+    base_o = w.qus + m.core_sync_us
+    sg_mac = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=pg) * dpe_f + base_o + sg_tax
+    se_mac = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=act_e) * dpe_f + base_o + se_tax
     specs = [
         ("supergroup", max(2, pg), w_base + pg * m.sync_us, sg_mac, 2),
         ("single_expert_tospm", max(1, act_e), w_base, se_mac, 2 if act_e >= 2 else 1),

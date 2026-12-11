@@ -11,6 +11,7 @@ from ...machine.routing_laws import contiguous_dma_us
 from ...machine.spec import Machine
 from .active_modes import multicast_candidates, unaligned_store_candidates, ve_div_candidates
 from .attend import attend_candidates
+from .attend_shared import wave_pad_attend, wave_pad_gather
 from .collective import pcie_candidates
 from .contraction import contraction_candidates
 from .cuts import CutCandidate, DominanceWitness, Step, make_candidate, make_tpl, prune_dominated
@@ -106,7 +107,7 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
         if op.op_type == "dmagather":
             out_b = int(op.attrs["transfer_nbytes"]) if "transfer_nbytes" in op.attrs else out_b
         gb = out_b if op.op_type == "dmagather" else nb
-        if (ghw := gather_hw_modes(op, ins, outs, ip, gb, m)) is not None:
+        if ghw := wave_pad_gather(op, prog, m) or gather_hw_modes(op, ins, outs, ip, gb, m):
             return tuple(ghw)
         us = (laws.gather(m, gb) + m.gather_issuer_hold_us) if gb > 0 else m.gather_start_us
         ic = tuple(make_tpl(t, Space.HBM) for t in ins)
@@ -176,7 +177,9 @@ def populate_raw(
         elif op.role == OpRole.WY:
             raw = gdn_candidates(op, program, machine)
         elif op.role == OpRole.ATTEND:
-            raw = attend_candidates(op, program, machine)
+            raw = tuple(wave_pad_attend(op, program, machine)) or attend_candidates(
+                op, program, machine
+            )
         elif op.role == OpRole.PCIE:
             raw = pcie_candidates(op, program, machine, eff_c, tmap)
         elif op.role in ve_r:

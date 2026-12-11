@@ -49,6 +49,40 @@ def clamped_dm_nbytes(sh: Shape, dt: str) -> int:
     return min(DM_MAX_CHIP_BYTES, cl * pa * in_b)
 
 
+def parse_extent_attr(raw: Any, consts: Mapping[int, Any] | None = None) -> int | str:
+    """Unwrap RowExtent::Scalar / Cluster / PerCluster and Dma {axis, count} extents."""
+    if isinstance(raw, Mapping) and "count" in raw and "axis" in raw:
+        vm.parse_mapping(raw.get("axis"))
+        raw = raw.get("count")
+    if isinstance(raw, Mapping) and len(raw) == 1:
+        tag, val = next(iter(raw.items()))
+        if tag == "Scalar":
+            ev = vs.eval_scalar_expr(val, consts)
+            return ev if ev is not None else "dynamic"
+        if tag in ("Cluster", "PerCluster"):
+            if isinstance(val, list):
+                items = [vs.eval_scalar_expr(x, consts) for x in val]
+                nums = [x for x in items if type(x) is int]
+                return max(nums) if nums and len(nums) == len(items) else "per_cluster"
+            if isinstance(val, Mapping):
+                if "counts" in val and isinstance(val["counts"], list):
+                    items = [vs.eval_scalar_expr(x, consts) for x in val["counts"]]
+                    nums = [x for x in items if type(x) is int]
+                    return max(nums) if nums and len(nums) == len(items) else "per_cluster"
+                if "count" in val:
+                    ev = vs.eval_scalar_expr(val["count"], consts)
+                    return ev if ev is not None else "per_cluster"
+                if "var" in val:
+                    vs.require_int(val["var"], f"Extent::{tag}.var")
+                    return "per_cluster"
+                ev = vs.eval_scalar_expr(val, consts)
+                return ev if ev is not None else "per_cluster"
+            vs.require_int(val, f"Extent::{tag}")
+            return "per_cluster"
+    ev = vs.eval_scalar_expr(raw, consts)
+    return ev if ev is not None else "dynamic"
+
+
 class VisaCtx:
     def __init__(self, fn: str) -> None:
         self.fn, self.seq = fn, 0
@@ -94,7 +128,7 @@ class VisaCtx:
                         nb = in_nb
             if isinstance(ext := pay.get("extent"), Mapping) and "axis" in ext and "count" in ext:
                 ax_sz = vm.mapping_size(vm.parse_mapping(ext.get("axis")))
-                ev = vs.eval_scalar_expr(ext.get("count"), self.consts)
+                ev = parse_extent_attr(ext.get("count"), self.consts)
                 if type(ev) is int and 0 < ev < ax_sz:
                     nb = max(1, math.ceil(nb * ev / ax_sz))
         elif tag == "DmaGather" and (vl := pay.get("valid_length")) is not None:
@@ -192,7 +226,13 @@ def parse_tensor_op(raw: Any, meta: str, rnm: str | None, ctx: VisaCtx, src_loc:
         d_dt = out_dt or (ctx.ts[ins[0]].dtype if ins and ins[0] in ctx.ts else "bf16")
         attrs["transfer_nbytes"] = ctx.transfer_nbytes(tag, pay, out_sh, d_dt, ins, wt, attrs)
     if tag in ("Dma", "StoTrf") and (ext := pay.get("extent")) is not None:
-        attrs["extent"] = vm.parse_extent_attr(ext, ctx.consts)
+        attrs["extent"] = parse_extent_attr(ext, ctx.consts)
+    if (
+        tag == "Tu"
+        and isinstance(tu_in := pay.get("inputs"), Mapping)
+        and (tu_ext := tu_in.get("extent")) is not None
+    ):
+        attrs["extent"] = parse_extent_attr(tu_ext, ctx.consts)
     if tag == "Dma" and (sd := pay.get("span_depth")) is not None:
         sdv = vs.eval_scalar_expr(sd, ctx.consts)
         attrs["span_depth"] = sdv if sdv is not None else "dynamic"

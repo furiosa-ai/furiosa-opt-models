@@ -14,6 +14,7 @@ from .clock import (
     ZERO_CLOCK,
     StreamInterval as StreamInterval,
     pair_overlap_penalty as pair_overlap_penalty,
+    pcie_dma_contention,
 )
 
 PCIE_UNIDIR_4CHIP_GBPS: Final[float] = 34.0
@@ -191,20 +192,7 @@ def simulate_timeline(
                 sub_sw.append(StreamInterval(ready, end))
             if st.trf_half >= 0:
                 sub_trf.append(StreamInterval(ready, end, 0, st.trf_half))
-    cont = 0.0
-    if dma_spans and pcie_spans and machine.pcie_hbm_contention_us_per_mib > 0.0:
-        for p in pcie_spans:
-            if (pdur := p.end_us - p.start_us) <= 0.0:
-                continue
-            ov = sum(
-                max(0.0, min(p.end_us, d.end_us) - max(p.start_us, d.start_us)) for d in dma_spans
-            )
-            if ov > 0.0:
-                cont += (
-                    machine.pcie_hbm_contention_us_per_mib
-                    * (p.nbytes / 1_048_576.0)
-                    * min(1.0, ov / pdur)
-                )
+    cont = pcie_dma_contention(pcie_spans, dma_spans, machine.pcie_hbm_contention_us_per_mib)
     cont += pair_overlap_penalty(main_sw, sub_sw, machine.switch_ring_contention_us)
     cont += pair_overlap_penalty(
         main_trf, sub_trf, machine.trf_write_contention_us, match_trf_half=True

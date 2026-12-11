@@ -76,6 +76,31 @@ class StreamInterval:
     trf_half: int = -1
 
 
+def pcie_dma_contention(
+    pcie_spans: Sequence[StreamInterval],
+    dma_spans: Sequence[StreamInterval],
+    us_per_mib: float,
+) -> float:
+    """Two-pointer O(P + D) PCIe/HBM overlap contention over disjoint engine streams."""
+    if not pcie_spans or not dma_spans or us_per_mib <= 0.0:
+        return 0.0
+    cont, j, m = 0.0, 0, len(dma_spans)
+    for p in pcie_spans:
+        if (pdur := p.end_us - p.start_us) <= 0.0:
+            continue
+        while j < m and dma_spans[j].end_us <= p.start_us:
+            j += 1
+        ov, k = 0.0, j
+        while k < m and dma_spans[k].start_us < p.end_us:
+            d = dma_spans[k]
+            if (delta := min(p.end_us, d.end_us) - max(p.start_us, d.start_us)) > 0.0:
+                ov += delta
+            k += 1
+        if ov > 0.0:
+            cont += us_per_mib * (p.nbytes / 1_048_576.0) * min(1.0, ov / pdur)
+    return cont
+
+
 def pair_overlap_penalty(
     lhs: Sequence[StreamInterval],
     rhs: Sequence[StreamInterval],

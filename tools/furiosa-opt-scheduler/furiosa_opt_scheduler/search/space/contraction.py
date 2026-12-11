@@ -177,6 +177,11 @@ def build_contractions(
         if kc == 1 and nc == 1 and gc > 1:
             emit_scale_restore(w, seen, cands, sp_meta)
             continue
+        if gc > 1 and (opts.pair_groups > 0 or opts.active_pair_groups > 0):
+            emit_active_contraction_modes(
+                w, seen, cands, sp_meta, opts=opts, target_names=target_names
+            )
+            continue
         for cl in cl_opts:
             if {"M": mc, "K": kc, "N": nc, "G": gc}[cl.axis] < cl.factor:
                 continue

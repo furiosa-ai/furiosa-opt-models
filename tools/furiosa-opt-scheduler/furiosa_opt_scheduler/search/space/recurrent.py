@@ -4,13 +4,42 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import NamedTuple
+from dataclasses import dataclass
+from typing import Final, NamedTuple
 
 from ...ir.program import Engine, Op, Program, Space, TensorSpec
 from ...machine import laws
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .fusion import build_io_cuts
+
+CONV1D_VRF_ELEMS_PER_US: Final[float] = 640.0
+CONV1D_PER_ROW_HBM_US: Final[float] = 11.4
+CONV1D_ROW_SLICE_TARGET: Final[int] = 192
+
+
+@dataclass(frozen=True, slots=True)
+class ConvTileSpec:
+    rows: int
+    channels: int
+    tile_rows: int
+    active_slices: int
+    tu_passes: int
+
+
+def conv1d_tile_us(m: Machine, spec: ConvTileSpec) -> float:
+    """Price tiled DM depthwise conv1d inversely to active_slices / slices_per_cluster."""
+    sl_cl = max(1, m.slices_per_chip // max(1, m.clusters))
+    act_sl = max(1, min(sl_cl, spec.active_slices))
+    tiles = max(1, math.ceil(max(1, spec.rows) / max(1, spec.tile_rows)))
+    ch_cl = max(1, math.ceil(max(1, spec.channels) / max(1, m.clusters)))
+    elems_sl = spec.tile_rows * (ch_cl / act_sl)
+    rate = CONV1D_VRF_ELEMS_PER_US * (m.clock_ghz / 2.0)
+    tu_tile = max(m.tu_start_us, elems_sl / rate) * max(1, spec.tu_passes)
+    dma_tile = 3.0 * m.store_launch_us + (spec.tile_rows * spec.channels * 2.0) / (
+        m.stream_tbps * 1e6
+    )
+    return tiles * (tu_tile + dma_tile)
 
 
 class GdnGeometry(NamedTuple):
@@ -154,6 +183,54 @@ def conv1d_modes(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
     oc = tuple(
         make_tpl(t, t.space if (t and t.space != Space.UNKNOWN) else Space.HBM) for t in outs
     ) or (make_tpl(None, Space.HBM),)
+    if "tile_rows" in op.attrs or "active_slices_per_cluster" in op.attrs:
+        rows = infer_rows(outs[0] if outs else (ins[0] if ins else None))
+        ch_raw = op.attrs.get("channels", 6144)
+        ch = max(1, int(ch_raw) if isinstance(ch_raw, (int, float)) else 6144)
+        tr_raw = op.attrs.get("tile_rows", 32)
+        tr = max(1, int(tr_raw) if isinstance(tr_raw, (int, float)) else 32)
+        sl_raw = op.attrs.get("active_slices_per_cluster", 24)
+        act_sl = max(1, int(sl_raw) if isinstance(sl_raw, (int, float)) else 24)
+        tp_raw = op.attrs.get("tu_passes", 7)
+        passes = max(1, int(tp_raw) if isinstance(tp_raw, (int, float)) else 7)
+        ch_u = conv1d_tile_us(m, ConvTileSpec(rows, ch, tr, act_sl, passes))
+        hi_sl = max(act_sl, min(m.slices_per_chip // max(1, m.clusters), CONV1D_ROW_SLICE_TARGET))
+        row_u = conv1d_tile_us(m, ConvTileSpec(rows, ch, tr, hi_sl, passes))
+        hbm_u = rows * CONV1D_PER_ROW_HBM_US * (1.40 / m.stream_tbps)
+        return (
+            make_candidate(
+                "conv1d_row_slice_tiled",
+                op,
+                ic,
+                oc,
+                (
+                    Step("conv_tile_read", Engine.DMA, row_u * 0.20, (), ip, 0, nb),
+                    Step("conv_row_slice_tu", Engine.MAIN, row_u * 0.65, (0,), ip),
+                    Step("conv_tile_store", Engine.DMA, row_u * 0.15, (1,), (), 0, nb),
+                ),
+                2,
+            ),
+            make_candidate(
+                f"conv1d_dm_tile{tr}_sl{act_sl}",
+                op,
+                ic,
+                oc,
+                (
+                    Step("conv_tile_read", Engine.DMA, ch_u * 0.10, (), ip, 0, nb),
+                    Step("conv_ch_slice_tu", Engine.MAIN, ch_u * 0.80, (0,), ip),
+                    Step("conv_tile_store", Engine.DMA, ch_u * 0.10, (1,), (), 0, nb),
+                ),
+                2,
+            ),
+            make_candidate(
+                "conv1d_per_row_hbm",
+                op,
+                ic,
+                oc,
+                (Step("conv_per_row_hbm", Engine.DMA, hbm_u, (), ip, 0, nb),),
+                1,
+            ),
+        )
     zero_u = 35.26 * scale
     stos_u = 139.46 * scale
     narrow_u = 1_273.0 * scale

@@ -187,10 +187,14 @@ def solve_hierarchical_exact(
     out = replay_program_primal(
         program, comb_c, domains, machine, op_order=c_ord, edge_bridges=c_br
     )
-    if (out.timeline is None or out.errors) and c_ord is not None:
+    if (out.timeline is None or out.errors) and (c_ord is not None or c_br is not None):
         fixed_out = replay_program_primal(program, comb_c, domains, machine, edge_bridges=c_br)
         if fixed_out.timeline is not None and not fixed_out.errors:
             c_ord, out = None, fixed_out
+        elif c_br is not None:
+            no_br = replay_program_primal(program, comb_c, domains, machine)
+            if no_br.timeline is not None and not no_br.errors:
+                c_ord, c_br, out = None, None, no_br
     if (out.timeline is None or out.errors) and any("peak SRAM liveness" in e for e in out.errors):
         if rep := repair_sram_liveness(
             program, program.all_ops(), comb_c, c_ord, domains, machine, None

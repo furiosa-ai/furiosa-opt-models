@@ -257,14 +257,6 @@ def apply_tiles(
     return build_mapping_shape(base.region, upd) if tiles else base
 
 
-def parse_extent_attr(raw: Any, consts: Mapping[int, Any] | None = None) -> int | str:
-    if isinstance(raw, Mapping) and "count" in raw and "axis" in raw:
-        parse_mapping(raw.get("axis"))
-        raw = raw.get("count")
-    ev = eval_scalar_expr(raw, consts)
-    return ev if ev is not None else "dynamic"
-
-
 def make_tensor_spec(
     vid: int, name: str, sh: ParsedMappingShape, dt: str, comm: int | None = None
 ) -> pr.TensorSpec:
