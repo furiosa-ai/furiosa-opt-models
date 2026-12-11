@@ -23,12 +23,10 @@ use furiosa_opt_models::ops::pointwise::activation::NewGelu;
 use furiosa_opt_models::schedule::decoder::block::{
     AttentionBias, BlockRows, BlockState, ContextWindows, KvRows, Rows, SelfAttention,
 };
-use furiosa_opt_models::schedule::diffusion::adaptive::{
-    GateAddMlp, GateAddMsa, ModulateMlp, ModulateMsa,
-};
+use furiosa_opt_models::schedule::diffusion::adaptive::{AdaptiveMlp, AdaptiveMlpOp, ModulateMsa};
 use furiosa_opt_models::schedule::encoder::{
     EncoderGroups, EncoderHidden, EncoderIntermediate, EncoderKvWidth, EncoderLayerNorm,
-    EncoderMlp, EncoderQueries, SpreadActivation,
+    EncoderQueries, SpreadActivation,
 };
 use furiosa_opt_models::tensor::cache::{Block as KvBlock, Blocks, KeyValue};
 use furiosa_opt_models::tensor::parallel::Chip;
@@ -194,6 +192,7 @@ fn run_dit_block(
     lengths: &BlockCounts<Rows, ContextWindows>,
     bias: &AttentionBias,
     rest: &Value,
+    live: &Value,
     k_out: &mut KvRows<KvWidth>,
     v_out: &mut KvRows<KvWidth>,
 ) -> DitRows {
@@ -216,7 +215,7 @@ fn run_dit_block(
         shift_mlp: &mods.shift_mlp,
         gate_mlp: &mods.gate_mlp,
     };
-    block.forward_scheduled(device, &mut state, input)
+    block.forward_scheduled(device, &mut state, input, live)
 }
 
 fn write_bf16_bin(path: &Path, values: &[bf16]) {
@@ -241,7 +240,7 @@ async fn dit_large_generated_adaptive_block_m64_ctx1k() {
     let block = dit::Block {
         stage_in: Default::default(),
         norm1: layer_norm(&mut device, 0x111).await,
-        mod_attn: ModulateMsa,
+        attend: ModulateMsa,
         self_attn: SelfAttention::<Hidden, Queries, KvWidth, EncoderGroups> {
             q_proj: matrix::<Queries, Hidden>(&mut device, 0x211).await,
             k_proj: matrix::<KvWidth, Hidden>(&mut device, 0x212).await,
@@ -249,15 +248,13 @@ async fn dit_large_generated_adaptive_block_m64_ctx1k() {
             attend: Default::default(),
             o_proj: matrix::<Hidden, Queries>(&mut device, 0x214).await,
         },
-        gate_attn: GateAddMsa,
-        norm2: layer_norm(&mut device, 0x311).await,
-        mod_mlp: ModulateMlp,
-        mlp: EncoderMlp {
+        mlp: AdaptiveMlp {
+            norm: layer_norm(&mut device, 0x311).await,
             up_proj: matrix::<Intermediate, Hidden>(&mut device, 0x411).await,
             act: SpreadActivation(NewGelu),
             down_proj: matrix::<Hidden, Intermediate>(&mut device, 0x412).await,
+            attend: AdaptiveMlpOp,
         },
-        gate_mlp: GateAddMlp,
         stage_out: Default::default(),
     };
     let mods = ModFactors {
@@ -340,6 +337,10 @@ async fn dit_large_generated_adaptive_block_m64_ctx1k() {
         Vec::new(),
         None,
     );
+    let live = HostTensor::<i32, m![1]>::from_vec(vec![Rows::SIZE as i32])
+        .to_hbm::<Chip, m![1]>(&mut device.pdma)
+        .await
+        .expect("upload live");
     for step in 0..warmup + iters {
         spans.lock().expect("lock").clear();
         let t0 = Instant::now();
@@ -355,6 +356,7 @@ async fn dit_large_generated_adaptive_block_m64_ctx1k() {
                 &lengths,
                 &bias,
                 &rest,
+                &live,
                 &mut k_out,
                 &mut v_out,
             ),
