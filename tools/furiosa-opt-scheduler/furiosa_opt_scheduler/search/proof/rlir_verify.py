@@ -16,6 +16,7 @@ from .rlir_defects import (
     RlirDefect as RlirDefect,
     cmd_hay,
     cmd_scope,
+    defect_floor_us,
     detect_extra_defects,
 )
 
@@ -62,7 +63,7 @@ def detect_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
                     RlirDefect(
                         DefectKind.TASK_SPLIT,
                         cmd.path,
-                        max(cmd_us, machine.core_sync_us),
+                        max(cmd_us, defect_floor_us(DefectKind.TASK_SPLIT, machine)),
                         f"task boundary #{task_seen}: {cmd.name or cmd.path}",
                     )
                 )
@@ -71,7 +72,7 @@ def detect_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
                 RlirDefect(
                     DefectKind.TASK_SPLIT,
                     cmd.path,
-                    max(cmd_us, machine.core_sync_us),
+                    max(cmd_us, defect_floor_us(DefectKind.TASK_SPLIT, machine)),
                     cmd.name or cmd.kind,
                 )
             )

@@ -31,6 +31,8 @@ class HwOptions:
     packet_k: int = 0
     expanded_projs: int = 0
     vau_fmas: int = 0
+    bcast1_row_split: bool = False
+    slice_feature_bytes: int = 0
 
 
 DEFAULT_HW = HwOptions()
@@ -49,6 +51,8 @@ def parse_hw_opts(op: pr.Op) -> HwOptions:
         ai("packet_k"),
         ai("expanded_projs"),
         ai("vau_fmas"),
+        bool(op.attrs.get("bcast1_row_split", False) or op.attrs.get("c0_dp_bcast1", False)),
+        ai("slice_feature_bytes"),
     )
 
 
@@ -112,6 +116,7 @@ def emit_hw_modes(
         or hw.packet_k > 0
         or hw.expanded_projs > 0
         or hw.vau_fmas > 0
+        or hw.bcast1_row_split
     )
     if not wants or wb <= 0:
         return
@@ -204,3 +209,18 @@ def emit_hw_modes(
                     Step("mac", Engine.MAIN, comp_u, (0,), (0, 1)),
                 )
                 sink.add(cn, StepChain(st, len(st) - 1), asp, osp, 3, 1, tag, ab, ob)
+
+    if hw.bcast1_row_split:
+        aeb = pr.dtype_bytes(w.dts[0])
+        f_sl_b = hw.slice_feature_bytes if hw.slice_feature_bytes > 0 else int((kc // pk) * aeb)
+        fp8 = w.sh.fp8 or w.dts[1].lower() == "fp8"
+        uops = round(
+            max(m.tu_min_m_rows, mc) * kc * max(nc, m.tu_min_n_cols) * (m.slices_per_chip / asl)
+        )
+        base_m = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=2) + w.qus + m.core_sync_us
+        xcl_u = (ab / (m.cross_cluster_dm_repl_tbps * 1e6)) + m.sync_us if ab > 0 else m.sync_us
+        emit_pair("dm_xcluster_bcast", base_m, wdu + xcl_u)
+        if f_sl_b >= m.flit_bytes:
+            tiles = max(1, math.ceil(ab / max(1, 4 * m.slices_per_chip * m.flit_bytes)))
+            b1_u = m.broadcast1_start_us + tiles * m.broadcast1_tile_us
+            emit_pair("bcast1_c0dp_4way", base_m + b1_u, wdu)

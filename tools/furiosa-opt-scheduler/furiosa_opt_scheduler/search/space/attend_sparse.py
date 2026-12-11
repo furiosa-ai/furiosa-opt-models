@@ -5,10 +5,16 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
-from ...ir.program import Op, ShapeTemplate, TensorSpec
-from ...machine import laws, sparse_block_laws as sbl, switch_laws as swl, window_sweep_laws as wsl
+from ...ir.program import Engine, Op, ShapeTemplate, Space, TensorSpec
+from ...machine import (
+    kernel_laws as kl,
+    laws,
+    sparse_block_laws as sbl,
+    switch_laws as swl,
+    window_sweep_laws as wsl,
+)
 from ...machine.spec import Machine
-from .cuts import CutCandidate
+from .cuts import CutCandidate, Step, make_candidate, make_tpl
 
 
 def attr_int(op: Op, key: str, default: int) -> int:
@@ -99,3 +105,153 @@ def emit_sparse_attend(
                 min(rows, 64),
             )
             emit_pipe_cands(op, ic, outs, m, pm, res)
+
+    emit_qw_decode(
+        op, ic, outs, m, rows=rows, ctx=ctx, kv_b=kv_b, qk=qk, pv=pv, fp8_o=fp8_o, res=res
+    )
+    emit_pe_intra(
+        op,
+        ic,
+        outs,
+        m,
+        rows=rows,
+        ctx=ctx,
+        kv_dim=kv_dim,
+        kv_b=kv_b,
+        qk=qk,
+        pv=pv,
+        fp8_o=fp8_o,
+        res=res,
+    )
+
+
+def emit_qw_decode(
+    op: Op,
+    ic: Sequence[ShapeTemplate],
+    outs: Sequence[TensorSpec | None],
+    m: Machine,
+    *,
+    rows: int,
+    ctx: int,
+    kv_b: int,
+    qk: int,
+    pv: int,
+    fp8_o: bool,
+    res: list[CutCandidate],
+) -> None:
+    if bool(op.attrs.get("causal", False)) or rows > 128:
+        return
+    if not (
+        bool(op.attrs.get("qw_trf_decode", False))
+        or bool(op.attrs.get("val_t_bank_conflict", False))
+        or attr_int(op, "val_t_stride_bytes", 0) >= 256
+    ):
+        return
+    from .attend_paged import PipeMode, emit_pipe_cands
+
+    pipe_w = max(2, math.ceil(ctx / 512))
+    kv_du = laws.paged_kv_gather(m, kv_b, 0, random_512b=False, block_paged=True) if kv_b else 0.0
+    sc_psl = max(1, math.ceil((rows * ctx) / m.slices_per_chip))
+    ve_u = laws.ve(m, sc_psl * 4, tu_cmds=pipe_w) + laws.ve(m, sc_psl * 2, sfu=True, tu_cmds=pipe_w)
+    mac_u = laws.mac(m, qk, fp8=fp8_o, tu_cmds=pipe_w) + laws.mac(m, pv, fp8=fp8_o, tu_cmds=pipe_w)
+    main_u = mac_u + ve_u
+    pm = PipeMode(
+        "qw_trf_decode",
+        "qwtrf",
+        kv_du,
+        kv_du / pipe_w,
+        kv_b,
+        main_u,
+        pipe_w,
+        4,
+        16.0,
+        min(rows, 64),
+    )
+    emit_pipe_cands(op, ic, outs, m, pm, res)
+
+    # Strided 256-B val_t triggers 16-bank Wait(Tdma) serialization and 2.5x TRF-fill stall.
+    bc_dma = kv_du / max(0.1, m.bank_conflict_512b_factor)
+    bc_main = main_u * 2.5
+    ip, ic_t = tuple(range(len(op.inputs))), tuple(ic)
+    ot, ob = (outs[0] if outs else None), (outs[0].nbytes if (outs and outs[0]) else 0)
+    for sp in (Space.DM, Space.HBM):
+        oc = tuple(make_tpl(t, sp) for t in outs) or (make_tpl(None, sp),)
+        su = laws.store(m, ob, 256, active_slices=512) if (sp == Space.HBM and ob > 0) else 0.0
+        st: list[Step] = [
+            Step("val_t_gather", Engine.DMA, bc_dma, (), ip, 0, kv_b),
+            Step("val_t_main", Engine.MAIN, bc_main, (0,), ip),
+        ]
+        if su > 0.0 and ot is not None:
+            st.append(Step("attend_store", Engine.DMA, su, (1,), (), 0, ot.nbytes))
+        res.append(
+            make_candidate(
+                f"attend_val_t_bank_conflict_{sp.lower()}",
+                op,
+                ic_t,
+                oc,
+                tuple(st),
+                5,
+                64.0,
+                8.0,
+                min(rows, 64),
+                1,
+                "",
+                "",
+                "val_t_bank_conflict",
+            )
+        )
+
+
+def emit_pe_intra(
+    op: Op,
+    ic: Sequence[ShapeTemplate],
+    outs: Sequence[TensorSpec | None],
+    m: Machine,
+    *,
+    rows: int,
+    ctx: int,
+    kv_dim: int,
+    kv_b: int,
+    qk: int,
+    pv: int,
+    fp8_o: bool,
+    res: list[CutCandidate],
+) -> None:
+    if not bool(op.attrs.get("causal", False)) or rows < 64:
+        return
+    if not (bool(op.attrs.get("pe_intra", False)) or bool(op.attrs.get("intra_pe_flash", False))):
+        return
+    from .attend_paged import PipeMode, emit_pipe_cands
+
+    tri_f = max(0.5, (ctx - 0.5 * min(rows, ctx)) / max(1, ctx))
+    chunks = max(2, math.ceil(rows / 64))
+    kv_eff = round(kv_b * tri_f) if kv_b > 0 else 0
+    kv_du = (
+        laws.paged_kv_gather(m, kv_eff, 0, random_512b=False, block_paged=True) if kv_eff else 0.0
+    )
+    sc_psl = max(1, math.ceil((rows * max(1, round(ctx * tri_f))) / m.slices_per_chip))
+    ve_loc = laws.ve(m, sc_psl * 4, tu_cmds=chunks) + laws.ve(
+        m, sc_psl * 2, sfu=True, tu_cmds=chunks
+    )
+    mac_u = laws.mac(m, round(qk * tri_f), fp8=fp8_o, tu_cmds=chunks) + laws.mac(
+        m, round(pv * tri_f), fp8=fp8_o, tu_cmds=chunks
+    )
+    pm_in = PipeMode(
+        "pe_intra", "pein", kv_du, kv_du / chunks, kv_eff, mac_u + ve_loc, chunks, 4, 16.0, 64
+    )
+    emit_pipe_cands(op, ic, outs, m, pm_in, res)
+
+    xpe_u = kl.dmn_broadcast_us(m, max(m.flit_bytes, max(64, kv_dim) * 2), m.slices_per_chip // 2)
+    pm_sh = PipeMode(
+        "pe_sharded",
+        "pesh",
+        kv_du,
+        kv_du / chunks,
+        kv_eff,
+        mac_u + ve_loc + chunks * xpe_u,
+        chunks,
+        5,
+        32.0,
+        64,
+    )
+    emit_pipe_cands(op, ic, outs, m, pm_sh, res)

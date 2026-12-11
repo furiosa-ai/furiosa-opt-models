@@ -6,9 +6,11 @@ import re
 from collections.abc import Mapping, Sequence
 
 from ...ir.program import Op, OpRole, Program
+from ..solver.multicell import MulticellResult
 from ..space.cuts import CutCandidate
 from ..space.loop_fusion import detect_tile_chains
 from .contraction import derive_contraction_rows, emit_contraction_generated_rs
+from .leaf_branch import build_multicell_schedule
 from .parse import (
     ChainSchedule as ChainSchedule,
     ContractionSpec as ContractionSpec,
@@ -191,6 +193,27 @@ def emit_schedule(
     return emit_schedule_json(
         program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges, chips=chips
     )
+
+
+def emit_multicell_schedule(
+    program: Program,
+    result: MulticellResult,
+    domains: Mapping[str, Sequence[CutCandidate]],
+    *,
+    low_domains: Mapping[str, Sequence[CutCandidate]] | None = None,
+    op_order: Sequence[str] | None = None,
+    edge_bridges: Mapping[str, str] | None = None,
+    chips: int | None = None,
+) -> str:
+    return build_multicell_schedule(
+        program,
+        result,
+        domains,
+        low_domains=low_domains,
+        op_order=op_order,
+        edge_bridges=edge_bridges,
+        chips=chips,
+    ).model_dump_json(indent=2, exclude_none=True)
 
 
 def emit_contraction_table(

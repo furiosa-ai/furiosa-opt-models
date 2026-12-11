@@ -18,10 +18,12 @@ from .emit import (
     ParsedEdit,
     emit_contraction_table,
     emit_generated_rust,
+    emit_multicell_schedule,
     emit_rust_config,
     emit_schedule,
     parse_rust_config,
 )
+from .leaf_branch import build_multicell_schedule
 from .parse import ParsedSchedule, parse_generated_rust
 from .refine import Refinement, RefinementVerdict, classify_counterexample
 from .schedule_ir import (
@@ -60,12 +62,14 @@ __all__ = [
     "ScheduleMapping",
     "ScheduleParam",
     "ScheduleStmt",
+    "build_multicell_schedule",
     "build_schedule_ir",
     "classify_counterexample",
     "derive_contraction_rows",
     "emit_contraction_generated_rs",
     "emit_contraction_table",
     "emit_generated_rust",
+    "emit_multicell_schedule",
     "emit_rust_config",
     "emit_rust_via_core_cli",
     "emit_schedule",

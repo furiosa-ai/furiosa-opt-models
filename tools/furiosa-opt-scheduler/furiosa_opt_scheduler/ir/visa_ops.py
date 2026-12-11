@@ -32,11 +32,19 @@ OP_RULES: dict[str, Sequence[Any]] = {
 }
 
 
+def class_live_size(sh: Shape, cls: str) -> int:
+    if (m := sh.mappings.get(cls)) is None:
+        return 1
+    ext = vm.effective_sym_extents(m)
+    raw = sh.class_sizes.get(cls, 1)
+    return max(1, min(raw, math.prod(ext.values()))) if ext else max(1, raw)
+
+
 def clamped_dm_nbytes(sh: Shape, dt: str) -> int:
-    cl = max(1, min(DM_MAX_CLUSTERS, sh.class_sizes.get("Cluster", 1)))
-    pa = max(1, min(DM_MAX_SLICES_PER_CLUSTER, sh.class_sizes.get("Partitioning", 1)))
+    cl = min(DM_MAX_CLUSTERS, class_live_size(sh, "Cluster"))
+    pa = min(DM_MAX_SLICES_PER_CLUSTER, class_live_size(sh, "Partitioning"))
     in_b = max(
-        1, min(DM_MAX_SLICE_BYTES, math.ceil(sh.class_sizes.get("InSlice", 1) * pr.dtype_bytes(dt)))
+        1, min(DM_MAX_SLICE_BYTES, math.ceil(class_live_size(sh, "InSlice") * pr.dtype_bytes(dt)))
     )
     return min(DM_MAX_CHIP_BYTES, cl * pa * in_b)
 
@@ -114,6 +122,14 @@ class VisaCtx:
             nb = min(cands)
         elif wt is not None and wt in self.ts and 0 < self.ts[wt].nbytes < nb:
             nb = self.ts[wt].nbytes
+        if (
+            tag == "Dma"
+            and ins
+            and ins[0] in self.aliases
+            and ins[0] in self.ts
+            and 0 < self.ts[ins[0]].nbytes < nb
+        ):
+            nb = self.ts[ins[0]].nbytes
         return nb
 
 

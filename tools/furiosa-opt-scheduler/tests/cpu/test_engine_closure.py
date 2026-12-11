@@ -717,3 +717,135 @@ def test_verify_rlir_detects_extra_compiler_defects() -> None:
     assert DefectKind.SUB_TDMA_STALL in kinds
     assert DefectKind.SOURCE_BARRIER in kinds
     assert DefectKind.BRANCH_DRAIN in kinds
+
+
+def test_simulate_timeline_blocks_dma_behind_hbm_chip_shuffle() -> None:
+    """hbm_chip_shuffle holds the shared TDMA FIFO head-of-line against later DMA loads/stores."""
+    m = Machine(chips=2)
+    shuffle_first = (
+        TimelineStep("hbm_chip_shuffle", Engine.COLLECTIVE, 74.0, (), pcie_bytes=2_621_440),
+        TimelineStep("slab_load", Engine.DMA, 20.0, (), hbm_bytes=4_194_304),
+        TimelineStep("main_dm", Engine.MAIN, 50.0, (1,)),
+    )
+    load_first = (
+        TimelineStep("slab_load", Engine.DMA, 20.0, (), hbm_bytes=4_194_304),
+        TimelineStep("hbm_chip_shuffle", Engine.COLLECTIVE, 74.0, (), pcie_bytes=2_621_440),
+        TimelineStep("main_dm", Engine.MAIN, 50.0, (0,)),
+    )
+    r_shuf = simulate_timeline(shuffle_first, m)
+    r_load = simulate_timeline(load_first, m)
+    assert r_shuf.step_start_us[1] == pytest.approx(74.0, abs=1e-6)
+    assert r_load.step_start_us[1] == pytest.approx(20.0, abs=1e-6)
+    assert r_load.step_start_us[2] == pytest.approx(20.0, abs=1e-6)
+    assert r_load.makespan_us < r_shuf.makespan_us
+
+
+def test_solver_selects_multiwin_shared_kv_qw_trf_pe_intra_bcast1_and_256b_scatter() -> None:
+    """CP-SAT chooses multi-window Shared-KV, Q/W-in-TRF, intra-PE flash, Broadcast1, 256B."""
+    m = Machine(chips=1)
+
+    for ctx in (1024, 4096):
+        p_mw = attend_prog(
+            f"shared_mw_{ctx}",
+            512,
+            ctx,
+            2048,
+            256,
+            causal=False,
+            random_512b=False,
+            attrs={"shared_prefix": True},
+        )
+        sol_mw = fos.solve(p_mw, SearchSpec(machine=m))
+        assert sol_mw.verdict.verified
+        assert sol_mw.chosen["attn"].startswith("attend_shared_kv_2phase_trf_mw_")
+
+    p_qw = attend_prog(
+        "qw_decode", 32, 4096, 4096, 1024, causal=False, attrs={"qw_trf_decode": True}
+    )
+    pk_qw = populate_all(p_qw, m).raw["attn"]
+    qw_c = [c for c in pk_qw if c.name.startswith("attend_qw_trf_decode_")]
+    bc_c = [c for c in pk_qw if c.name.startswith("attend_val_t_bank_conflict_")]
+    assert qw_c and bc_c and min(c.cp_us() for c in qw_c) < min(c.cp_us() for c in bc_c)
+    sol_qw = fos.solve(p_qw, SearchSpec(machine=m))
+    assert sol_qw.verdict.verified and sol_qw.chosen["attn"].startswith("attend_qw_trf_decode_")
+
+    p_pe = attend_prog("pe_flash", 512, 1024, 4096, 1024, causal=True, attrs={"pe_intra": True})
+    pk_pe = populate_all(p_pe, m).raw["attn"]
+    in_c = [c for c in pk_pe if c.name.startswith("attend_pe_intra_")]
+    sh_c = [c for c in pk_pe if c.name.startswith("attend_pe_sharded_")]
+    assert in_c and sh_c and min(c.cp_us() for c in in_c) < min(c.cp_us() for c in sh_c)
+    sol_pe = fos.solve(p_pe, SearchSpec(machine=m))
+    assert sol_pe.verdict.verified and sol_pe.chosen["attn"].startswith("attend_pe_intra_")
+
+    p_ind = dma_prog("ind_128b", 2_097_152, op_type="dmascatter", attrs={"atom_bytes": 128})
+    pk_ind = populate_all(p_ind, m).raw["x"]
+    rmw_c = next(c for c in pk_ind if c.name == "scatter_unaligned_rmw_dm")
+    bst_c = next(c for c in pk_ind if c.name == "scatter_burst_256b_dm")
+    assert rmw_c.engine_us(Engine.DMA) >= 15.0 * bst_c.steps[1].us
+    sol_ind = fos.solve(p_ind, SearchSpec(machine=m))
+    assert sol_ind.verdict.verified and sol_ind.chosen["x"] == "scatter_burst_256b_dm"
+
+    p_256 = dma_prog("ind_256b", 2_097_152, op_type="dmascatter", attrs={"atom_bytes": 256})
+    sol_256 = fos.solve(p_256, SearchSpec(machine=m))
+    assert sol_256.verdict.verified and sol_256.chosen["x"] == "scatter_aligned_256b_dm"
+
+    p_b1 = proj_prog("c0dp_b1", 64, 2048, 2048, fp8=True, attrs={"bcast1_row_split": True})
+    pk_b1 = populate_all(p_b1, m).raw["proj"]
+    b1_c = [c for c in pk_b1 if c.name.startswith("bcast1_c0dp_4way_")]
+    xc_c = [c for c in pk_b1 if c.name.startswith("dm_xcluster_bcast_")]
+    assert b1_c and xc_c and min(c.cp_us() for c in b1_c) < min(c.cp_us() for c in xc_c)
+    assert fos.solve(p_b1, SearchSpec(machine=m)).verdict.verified
+
+    p_flit = proj_prog(
+        "c0dp_subflit",
+        64,
+        2048,
+        2048,
+        fp8=True,
+        attrs={"bcast1_row_split": True, "slice_feature_bytes": 16},
+    )
+    assert not any(
+        c.name.startswith("bcast1_c0dp_4way_") for c in populate_all(p_flit, m).raw["proj"]
+    )
+
+
+def test_verify_rlir_detects_spm_reuse_wait_and_code_wall() -> None:
+    """verify_rlir flags SPM-reuse Wait(MainContext) stalls and >2.28 MB PERT code walls."""
+    m = Machine(chips=1)
+    prog = proj_prog("rlir_spm_code", 64, 2048, 2048, fp8=True)
+    sol = fos.solve(prog, SearchSpec(machine=m))
+    assert sol.verdict.verified
+
+    bad_rlir = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(0, "root/m0", "TuExec", "Main", "gateup_c", 0, 66_750),
+            make_cmd(
+                1,
+                "root/w0",
+                "Wait",
+                "Sync",
+                "spm_reuse_wait",
+                66_750,
+                67_000,
+                deps=["root/m0"],
+                detail="reason=reuse storage.space=spm target=MainContext",
+            ),
+            make_cmd(
+                2,
+                "root/loop/c0",
+                "TuExec",
+                "Main",
+                "flash_panel",
+                67_000,
+                75_000,
+                detail="pert_code_bytes=2487817 cluster_syncs=40",
+            ),
+        ),
+    )
+    res = verify_rlir(sol.certificate, bad_rlir, m, tol=0.05)
+    kinds = {d.kind for d in res.defects}
+    assert DefectKind.SPM_REUSE_WAIT in kinds
+    assert DefectKind.CODE_WALL in kinds
+    spm_d = next(d for d in res.defects if d.kind == DefectKind.SPM_REUSE_WAIT)
+    assert spm_d.us >= 66.75

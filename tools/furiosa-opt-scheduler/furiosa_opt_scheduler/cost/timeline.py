@@ -91,6 +91,17 @@ class TimelineResult:
     step_end_us: tuple[float, ...]
 
 
+def step_fifo(st: TimelineStep) -> FifoShare:
+    if st.fifo_share != FifoShare.NONE:
+        return st.fifo_share
+    low = st.name.lower()
+    if st.engine == Engine.COLLECTIVE and any(
+        tok in low for tok in ("chip_shuffle", "tdma_shuffle", "tdma_dm")
+    ):
+        return FifoShare.TDMA_SHARED
+    return FifoShare.NONE
+
+
 def simulate_timeline(
     steps: Sequence[TimelineStep], machine: Machine, *, in_order: bool = False
 ) -> TimelineResult:
@@ -108,8 +119,9 @@ def simulate_timeline(
     main_all: list[StreamInterval] = []
     sram_xc: list[StreamInterval] = []
     for i, st in enumerate(steps):
+        fifo = step_fifo(st)
         ready = max(free.at(st.engine), prev_issue) if in_order else free.at(st.engine)
-        match st.fifo_share:
+        match fifo:
             case FifoShare.NONE:
                 pass
             case FifoShare.TDMA_SHARED:
@@ -131,7 +143,7 @@ def simulate_timeline(
         end = ready + dur
         starts[i], ends[i] = ready, end
         free, busy = free.with_engine(st.engine, end), busy.add(st.engine, dur)
-        match st.fifo_share:
+        match fifo:
             case FifoShare.NONE:
                 pass
             case FifoShare.TDMA_SHARED:

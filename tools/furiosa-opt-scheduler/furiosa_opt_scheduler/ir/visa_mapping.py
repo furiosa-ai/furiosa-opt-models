@@ -169,8 +169,6 @@ def effective_sym_extents(node: VisaMapping) -> dict[str, int]:
         return {node.symbol: node.size} if node.size > 1 else {}
     if isinstance(node, BroadcastMapping):
         return {}
-    if isinstance(node, PaddingMapping):
-        return effective_sym_extents(node.inner)
     if isinstance(node, PairMapping):
         out = effective_sym_extents(node.left)
         for k, v in effective_sym_extents(node.right).items():
@@ -181,7 +179,7 @@ def effective_sym_extents(node: VisaMapping) -> dict[str, int]:
         if mapping_size(node) <= 1:
             return {}
         return {k: q for k, v in inner.items() if (q := v // node.stride) > 1}
-    cap = node.modulo if isinstance(node, ModuloMapping) else node.resize
+    cap = int(getattr(node, "modulo", getattr(node, "padding", getattr(node, "resize", 0))))
     return {k: q for k, v in inner.items() if (q := min(v, cap)) > 1} if cap > 1 else {}
 
 
@@ -270,8 +268,9 @@ def parse_extent_attr(raw: Any, consts: Mapping[int, Any] | None = None) -> int 
 def make_tensor_spec(
     vid: int, name: str, sh: ParsedMappingShape, dt: str, comm: int | None = None
 ) -> pr.TensorSpec:
-    per_chip = non_chip_axes(sh)
-    elems = math.prod(per_chip.values()) if per_chip else sh.class_sizes.get("InSlice", 0)
+    per_chip, cls_v = non_chip_axes(sh), [v for c, v in sh.class_sizes.items() if c != "Chip"]
+    ax_e = math.prod(per_chip.values()) if per_chip else sh.class_sizes.get("InSlice", 0)
+    elems = min(ax_e, math.prod(cls_v)) if (per_chip and cls_v) else ax_e
     nb = max(1, math.ceil(elems * pr.dtype_bytes(dt))) if elems > 0 else 0
     f8, f4 = dt in ("e4m3", "e5m2", "fp8", "f8"), dt in ("fp4", "e2m1", "f4")
     sd = sh.sharded if sh.chip_count > 1 else None

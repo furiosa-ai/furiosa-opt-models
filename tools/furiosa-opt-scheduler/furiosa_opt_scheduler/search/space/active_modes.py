@@ -196,8 +196,9 @@ def unaligned_store_candidates(
     prefix: str,
     scatter_layout: bool,
 ) -> Sequence[CutCandidate] | None:
-    """When run_bytes is explicitly tagged, price L18 RMW vs 256-B aligned BurstDm staging."""
-    run_b = attr_int(op, "run_bytes", attr_int(op, "slice_run_bytes", 0))
+    """Price sub-256B HBM store/DestinationIndirect RMW cliff vs 256-B aligned BurstDm staging."""
+    atom_b = attr_int(op, "atom_bytes", attr_int(op, "dest_atom_bytes", 0))
+    run_b = attr_int(op, "run_bytes", attr_int(op, "slice_run_bytes", atom_b))
     if run_b <= 0 or store_b <= 0:
         return None
     ip_t = tuple(ip)
@@ -214,6 +215,9 @@ def unaligned_store_candidates(
     aligned_run = math.ceil(run_b / brl.HBM_WRITE_UNIT_BYTES) * brl.HBM_WRITE_UNIT_BYTES
     stage_u = laws.tdma(m, max(64, math.ceil(store_b / m.slices_per_chip)), run_bytes=256)
     burst_u = brl.unaligned_hbm_store_rmw_us(m, store_b, aligned_run).store_us
+    if scatter_layout and (atom_b > 0 or bool(op.attrs.get("destination_indirect", False))):
+        # DestinationIndirect partial-line writes (< 256 B) incur a ~15x HBM RMW penalty.
+        raw_u = max(raw_u, 15.0 * burst_u)
     st_rmw = (Step(f"{prefix}_unaligned_rmw", Engine.DMA, raw_u, (), ip_t, 0, store_b),)
     st_bst = (
         Step("burst_dm_stage", Engine.DMA, stage_u, (), ip_t),

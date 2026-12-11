@@ -77,7 +77,13 @@ def emit_attend_active_modes(op: Op, prog: Program, m: Machine, res: list[CutCan
     emit_paged_attend(op, ins, outs, m, geom, res)
 
     if rows >= 64 and not rand and (causal or bool(op.attrs.get("shared_prefix", False))):
-        win_n = max(1, math.ceil(ctx / 512))
+        rw_attr = op.attrs.get("rest_windows")
+        rest_w = (
+            max(0, int(rw_attr))
+            if isinstance(rw_attr, (int, float))
+            else max(0, math.ceil(ctx / 512) - 1)
+        )
+        win_n = rest_w + 1
         kv_du = (
             laws.paged_kv_gather(m, kv_b, 0, random_512b=False, block_paged=True)
             if kv_b > 0
@@ -90,7 +96,21 @@ def emit_attend_active_modes(op: Op, prog: Program, m: Machine, res: list[CutCan
         sub_u = laws.sto_trf(m, kv_sl, stationary=True)
         mac_u = laws.mac(m, qk, fp8=fp8_o, tu_cmds=win_n) + laws.mac(m, pv, tu_cmds=win_n)
         ve_sh = kl.attend_softmax_bcast_us(m, rows, qd, ctx, kv_dim, 1, causal=causal)
-        main_u = mac_u + ve_sh + laws.fp4_restore(m, rest) + te_r + vho
+        shared_pfx = bool(op.attrs.get("shared_prefix", False))
+        pipe_n = max(2, win_n * max(1, math.ceil(rows / 128)))
+        core_sh = (
+            max(mac_u, ve_sh) + min(mac_u, ve_sh) / pipe_n
+            if (shared_pfx and rows >= 256)
+            else mac_u + ve_sh
+        )
+        fold_u = (
+            rest_w
+            * laws.tdma(m, max(64, math.ceil(ob / m.slices_per_chip)), run_bytes=256)
+            / pipe_n
+            if (rest_w >= 1 and ob > 0 and shared_pfx)
+            else 0.0
+        )
+        main_u = core_sh + fold_u + laws.fp4_restore(m, rest) + te_r + vho
         for sp in (Space.DM, Space.HBM):
             oc = tuple(make_tpl(t, sp) for t in outs) or (make_tpl(None, sp),)
             su = laws.store(m, ob, 256, active_slices=512) if (sp == Space.HBM and ob > 0) else 0.0
@@ -121,7 +141,7 @@ def emit_attend_active_modes(op: Op, prog: Program, m: Machine, res: list[CutCan
                 st.append(
                     Step("shared_kv_main", Engine.MAIN, main_u, (0,) if dma_tot > 0.0 else (), ip)
                 )
-            mw_t = "mw_" if win_n > 2 else ""
+            mw_t = "mw_" if rest_w >= 1 else ""
             res.append(
                 make_candidate(
                     f"attend_shared_kv_2phase_trf_{mw_t}{sp.lower()}",

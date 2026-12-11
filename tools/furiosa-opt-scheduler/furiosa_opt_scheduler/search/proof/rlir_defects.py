@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from enum import StrEnum
-from typing import NamedTuple
+from typing import NamedTuple, assert_never
 
 from ...ir.program import Engine
 from ...ir.rlir import RlirCommand, RlirGraph, command_engine, price_rlir_command_us
@@ -12,6 +12,8 @@ from ...machine.spec import Machine
 
 DM_BANK_CYCLE_BYTES = 128
 DM_NOC_UTIL_CAP_PCT = 100
+SPM_REUSE_MIN_NS = 2_500
+PERT_CODE_LIMIT_BYTES = 2_286_848
 
 
 class DefectKind(StrEnum):
@@ -24,6 +26,8 @@ class DefectKind(StrEnum):
     MERGE_SYNC = "merge_sync"
     SUB_TDMA_STALL = "sub_tdma_stall"
     SOURCE_BARRIER = "source_barrier"
+    SPM_REUSE_WAIT = "spm_reuse_wait"
+    CODE_WALL = "code_wall"
 
 
 class RlirDefect(NamedTuple):
@@ -31,6 +35,34 @@ class RlirDefect(NamedTuple):
     path: str
     us: float
     detail: str
+
+
+def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
+    match kind:
+        case DefectKind.CLUSTER_SYNC:
+            return machine.sync_us
+        case DefectKind.GATHER_DRAIN:
+            return machine.sync_us
+        case DefectKind.TASK_SPLIT:
+            return machine.core_sync_us
+        case DefectKind.DMA_AMPLIFY:
+            return 0.0
+        case DefectKind.BRANCH_DRAIN:
+            return machine.branch_exit_drain_us
+        case DefectKind.DM_BANK_TIMEOUT:
+            return 0.70
+        case DefectKind.MERGE_SYNC:
+            return machine.loop_barrier_drain_us
+        case DefectKind.SUB_TDMA_STALL:
+            return machine.sync_us
+        case DefectKind.SOURCE_BARRIER:
+            return machine.sync_us
+        case DefectKind.SPM_REUSE_WAIT:
+            return SPM_REUSE_MIN_NS / 1000.0
+        case DefectKind.CODE_WALL:
+            return machine.loop_barrier_drain_us
+        case unreachable:
+            assert_never(unreachable)
 
 
 def cmd_hay(cmd: RlirCommand) -> str:
@@ -189,6 +221,48 @@ def detect_extra_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]
                     cmd.path,
                     stall_us,
                     cmd.name or "source-order barrier exposes DMA/VE stall",
+                )
+            )
+
+        # First-fit SPM reuse wait on an in-flight MainContext op (50-67 us stall).
+        long_mains = [mc for mc in main_deps if (mc.end - mc.begin) >= SPM_REUSE_MIN_NS]
+        spm_reuse_tag = "spm_reuse" in hay or (
+            "reuse" in hay and "spm" in hay and ("main" in hay or bool(long_mains))
+        )
+        if spm_reuse_tag or (bool(long_mains) and "spm" in hay and "reuse" in hay):
+            dep_u = max(((mc.end - mc.begin) / 1000.0 for mc in long_mains), default=0.0)
+            stall = max(cmd_us, dep_u, defect_floor_us(DefectKind.SPM_REUSE_WAIT, machine))
+            defects.append(
+                RlirDefect(
+                    DefectKind.SPM_REUSE_WAIT,
+                    cmd.path,
+                    stall,
+                    cmd.name or "SPM reuse wait on in-flight MainContext op",
+                )
+            )
+
+        # PERT code-region limit (> 2.28 MB) or forced-roll loop regression.
+        code_b = parse_tag(hay, "code_bytes") or parse_tag(hay, "pert_code_bytes")
+        cl_syncs = parse_tag(hay, "cluster_syncs") or 0
+        code_over = code_b is not None and code_b > PERT_CODE_LIMIT_BYTES
+        forced_roll = (
+            "code_wall" in hay
+            or "pert_code_wall" in hay
+            or "forced_roll" in hay
+            or (in_loop and (cl_syncs > 20 or ("stovrf" in hay and cmd_us > 30.0)))
+        )
+        if code_over or forced_roll:
+            why = (
+                f"code_bytes={code_b} exceeds {PERT_CODE_LIMIT_BYTES}B PERT limit"
+                if code_over
+                else (cmd.name or "PERT code wall or forced-roll loop regression")
+            )
+            defects.append(
+                RlirDefect(
+                    DefectKind.CODE_WALL,
+                    cmd.path,
+                    max(cmd_us, defect_floor_us(DefectKind.CODE_WALL, machine)),
+                    why,
                 )
             )
     return defects

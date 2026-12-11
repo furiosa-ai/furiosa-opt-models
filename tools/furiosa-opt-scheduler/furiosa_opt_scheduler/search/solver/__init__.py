@@ -2,12 +2,21 @@
 
 from . import cpsat, multicell, solve
 from .cpsat import CpSatOutcome, SolveBudget
-from .multicell import MulticellResult, prove_multicell_optimal
+from .multicell import (
+    BranchEvidence,
+    HardwareConstraint,
+    LeafBranchSpec,
+    MulticellResult,
+    prove_multicell_optimal,
+)
 from .polish import solve_region_cpsat
 from .solve import solve_flat_exact, solve_hierarchical_exact
 
 __all__ = [
+    "BranchEvidence",
     "CpSatOutcome",
+    "HardwareConstraint",
+    "LeafBranchSpec",
     "MulticellResult",
     "SolveBudget",
     "cpsat",
