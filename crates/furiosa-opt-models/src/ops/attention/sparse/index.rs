@@ -1009,6 +1009,7 @@ impl<
                     .to_hbm_view(&mut device.tdma, l_buf.view_mut());
                 let (picked_pages, picked_mask) = select_block_wave::<
                     TOP_K,
+                    true,
                     IndexHeads,
                     IndexDim,
                     Pages,
@@ -1870,7 +1871,7 @@ fn select_block_prefix<
     let l_view: HbmTensor<i32, Chips, m![W]> = unsafe { l_pad.view().alias() };
 
     let (picked_pages, picked_mask) =
-        select_block_wave::<TOP_K, IndexHeads, IndexDim, Pages, RowBlocks, Block, W, Chips>(
+        select_block_wave::<TOP_K, false, IndexHeads, IndexDim, Pages, RowBlocks, Block, W, Chips>(
             device,
             q_view.view(),
             w_view.view(),
@@ -1942,6 +1943,7 @@ fn store_block_selection_wave<
 #[allow(clippy::too_many_arguments)]
 fn select_block_wave<
     const TOP_K: usize,
+    const SHARED: bool,
     IndexHeads: AxisName,
     IndexDim: AxisName,
     Pages: AxisName,
@@ -1960,7 +1962,11 @@ fn select_block_wave<
 ) -> (
     BPickedDm<i32, Chips, W, RowBlocks, Block, TOP_K>,
     BPickedDm<f32, Chips, W, RowBlocks, Block, TOP_K>,
-) {
+)
+where
+    SharedBlockDispatch<SHARED>:
+        SharedBlockScore<IndexHeads, IndexDim, Pages, RowBlocks, Block, W, Chips>,
+{
     type Hp<H> = Symbol<IndexHeadsPad<H>>;
     type Bc<Rb, Bk> = Symbol<BlockChunk<Rb, Bk>>;
     type Bcs<Rb, Bk> = Symbol<BlockChunks<Rb, Bk>>;
@@ -1977,100 +1983,244 @@ fn select_block_wave<
         Block,
         m![RowBlocks % ({ Bc<RowBlocks, Block> })],
     > = pages_wave.clone().to_dm(&mut device.tdma);
-    let offsets_dm: BChunkDm<
-        i32,
+
+    let page_bytes = const { (Block::SIZE * IndexDim::SIZE * bf16::BITS / 8) as i32 };
+
+    let score_per_row = |device: &mut Device| -> BChunkDm<
+        bf16,
         Chips,
         W,
         RowBlocks,
         Block,
         m![RowBlocks % ({ Bc<RowBlocks, Block> })],
-    > = device
-        .main
-        .begin(pages_dm.view())
-        .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
-        .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_fxp(
-            FxpBinaryOp::MulInt,
-            const { (Block::SIZE * IndexDim::SIZE * bf16::BITS / 8) as i32 },
-        )
-        .vector_final()
-        .commit_trim::<m![RowBlocks % 8]>()
-        .commit();
-    // Stage compact page offsets on 1 slice per cluster so HBM store is a single contiguous burst.
-    let offsets_staged: DmTensor<
-        i32,
-        Chips,
-        WaveCl<W>,
-        m![1 # 256],
-        m![W % ({ Wh<W> }), RowBlocks],
-    > = offsets_dm.to_dm(&mut device.tdma);
-    let offsets_hbm: HbmTensor<i32, Chips, m![W, RowBlocks]> =
-        offsets_staged.to_hbm(&mut device.tdma);
+    > {
+        let mut k_blocks: BChunkDm<
+            bf16,
+            Chips,
+            W,
+            RowBlocks,
+            Block,
+            m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block, IndexDim],
+        > = DmTensor::new();
+        let offsets_dm: BChunkDm<
+            i32,
+            Chips,
+            W,
+            RowBlocks,
+            Block,
+            m![RowBlocks % ({ Bc<RowBlocks, Block> })],
+        > = device
+            .main
+            .begin(pages_dm.view())
+            .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+            .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 8], m![RowBlocks % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::MulInt, page_bytes)
+            .vector_final()
+            .commit_trim::<m![RowBlocks % 8]>()
+            .commit();
+        let offsets_staged: DmTensor<
+            i32,
+            Chips,
+            WaveCl<W>,
+            m![1 # 256],
+            m![W % ({ Wh<W> }), RowBlocks],
+        > = offsets_dm.to_dm(&mut device.tdma);
+        let offsets_hbm: HbmTensor<i32, Chips, m![W, RowBlocks]> =
+            offsets_staged.to_hbm(&mut device.tdma);
+        keys.blocks
+            .view()
+            .gather::<m![Pages], m![Block, IndexDim]>()
+            .by_byte_offsets(&offsets_hbm)
+            .to_dm_view(&mut device.tdma, k_blocks.view_mut());
+        // SAFETY: `(RowBlocks % Bc) * Block == BlockChunkTokens` in contiguous token order.
+        let k_dm: BChunkDm<
+            bf16,
+            Chips,
+            W,
+            RowBlocks,
+            Block,
+            m![{ Bct<RowBlocks, Block> }, IndexDim],
+        > = unsafe { k_blocks.reshape() };
 
-    let k_blocks: BChunkDm<
-        bf16,
-        Chips,
-        W,
-        RowBlocks,
-        Block,
-        m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block, IndexDim],
-    > = keys
-        .blocks
-        .view()
-        .gather::<m![Pages], m![Block, IndexDim]>()
-        .by_byte_offsets(&offsets_hbm)
-        .to_dm(&mut device.tdma);
-    // SAFETY: `(RowBlocks % Bc) * Block == BlockChunkTokens` in contiguous token order.
-    let k_dm: BChunkDm<bf16, Chips, W, RowBlocks, Block, m![{ Bct<RowBlocks, Block> }, IndexDim]> =
-        unsafe { k_blocks.reshape() };
-
-    let mut q_bc: DmTensor<
-        bf16,
-        Chips,
-        WaveCl<W>,
-        m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
-        m![{ Hp<IndexHeads> }, IndexDim],
-    > = DmTensor::new();
-    let mut w_bc: DmTensor<
-        f32,
-        Chips,
-        WaveCl<W>,
-        m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
-        m![{ Hp<IndexHeads> }],
-    > = DmTensor::new();
-    if const { IndexHeads::SIZE < IndexHeadsPad::<IndexHeads>::SIZE } {
-        q_bc.view_mut()
-            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
-        w_bc.view_mut().memset(0.0f32, &mut device.sub);
-    }
-    q_wave.to_dm_view(&mut device.tdma, unsafe {
-        q_bc.view_mut().reshape::<
+        let mut q_bc: DmTensor<
+            bf16,
             Chips,
             WaveCl<W>,
             m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
-            m![IndexHeads # ({ Hp<IndexHeads> }), IndexDim],
-        >()
-    });
-    w_wave.to_dm_view(&mut device.tdma, unsafe {
-        w_bc.view_mut().reshape::<
+            m![{ Hp<IndexHeads> }, IndexDim],
+        > = DmTensor::new();
+        let mut w_bc: DmTensor<
+            f32,
             Chips,
             WaveCl<W>,
             m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
-            m![IndexHeads # ({ Hp<IndexHeads> })],
-        >()
-    });
-    // SAFETY: replicated copies across block-chunk slices share identical per-row query and weights.
-    let q_dm: BChunkDm<bf16, Chips, W, RowBlocks, Block, m![{ Hp<IndexHeads> }, IndexDim]> =
-        unsafe { q_bc.reshape() };
-    let w_dm: BChunkDm<f32, Chips, W, RowBlocks, Block, m![{ Hp<IndexHeads> }]> =
-        unsafe { w_bc.reshape() };
+            m![{ Hp<IndexHeads> }],
+        > = DmTensor::new();
+        if const { IndexHeads::SIZE < IndexHeadsPad::<IndexHeads>::SIZE } {
+            q_bc.view_mut()
+                .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+            w_bc.view_mut().memset(0.0f32, &mut device.sub);
+        }
+        q_wave.clone().to_dm_view(&mut device.tdma, unsafe {
+            q_bc.view_mut().reshape::<
+                Chips,
+                WaveCl<W>,
+                m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
+                m![IndexHeads # ({ Hp<IndexHeads> }), IndexDim],
+            >()
+        });
+        w_wave.clone().to_dm_view(&mut device.tdma, unsafe {
+            w_bc.view_mut().reshape::<
+                Chips,
+                WaveCl<W>,
+                m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
+                m![IndexHeads # ({ Hp<IndexHeads> })],
+            >()
+        });
+        // SAFETY: replicated copies across block-chunk slices share identical per-row query and weights.
+        let q_dm: BChunkDm<bf16, Chips, W, RowBlocks, Block, m![{ Hp<IndexHeads> }, IndexDim]> =
+            unsafe { q_bc.reshape() };
+        let w_dm: BChunkDm<f32, Chips, W, RowBlocks, Block, m![{ Hp<IndexHeads> }]> =
+            unsafe { w_bc.reshape() };
 
-    let block_scores =
         score_block_keys::<IndexHeadsPad<IndexHeads>, IndexDim, RowBlocks, Block, W, Chips>(
             device, &q_dm, &w_dm, &k_dm,
-        );
+        )
+    };
+
+    let block_scores = if const { SHARED && CanSharedScore::<W, RowBlocks, IndexHeads, IndexDim>::VALUE }
+    {
+        use crate::tensor::mapping::{BroadcastClusters, BroadcastSlices};
+        let mut tab_dm: DmTensor<
+            i32,
+            Chips,
+            BroadcastClusters,
+            m![RowBlocks / 8 # 256],
+            m![W, RowBlocks % 8],
+        > = DmTensor::new();
+        pages_wave
+            .clone()
+            .to_dm_view(&mut device.tdma, tab_dm.view_mut());
+        let tab_hi: DmTensor<
+            i32,
+            Chips,
+            BroadcastClusters,
+            m![RowBlocks / 8 # 256],
+            m![RowBlocks % 8],
+        > = device
+            .main
+            .begin(tab_dm.view())
+            .fetch::<m![W], m![RowBlocks % 8]>()
+            .collect::<m![W], m![RowBlocks % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![W, RowBlocks % 8 / 4], m![RowBlocks % 4]>()
+            .vector_intra_slice_reduce::<W, m![RowBlocks % 8 / 4], m![RowBlocks % 4]>(
+                IntraSliceReduceOpI32::Max,
+            )
+            .vector_widen_concat::<m![1], m![RowBlocks % 8]>()
+            .vector_final()
+            .commit_trim::<m![RowBlocks % 8]>()
+            .commit();
+        let tab_neg_lo: DmTensor<
+            i32,
+            Chips,
+            BroadcastClusters,
+            m![RowBlocks / 8 # 256],
+            m![RowBlocks % 8],
+        > = device
+            .main
+            .begin(tab_dm.view())
+            .fetch::<m![W], m![RowBlocks % 8]>()
+            .collect::<m![W], m![RowBlocks % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::MulInt, -1)
+            .vector_narrow_split::<m![W, RowBlocks % 8 / 4], m![RowBlocks % 4]>()
+            .vector_intra_slice_reduce::<W, m![RowBlocks % 8 / 4], m![RowBlocks % 4]>(
+                IntraSliceReduceOpI32::Max,
+            )
+            .vector_widen_concat::<m![1], m![RowBlocks % 8]>()
+            .vector_final()
+            .commit_trim::<m![RowBlocks % 8]>()
+            .commit();
+        let tab_neg_vrf: VrfTensor<
+            i32,
+            Chips,
+            BroadcastClusters,
+            m![RowBlocks / 8 # 256],
+            m![RowBlocks % 8],
+        > = device
+            .sub
+            .begin(tab_neg_lo.view())
+            .fetch::<m![1], m![RowBlocks % 8]>()
+            .collect::<m![1], m![RowBlocks % 8]>()
+            .to_vrf();
+        let tab_span: DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![1 # 8]> = device
+            .main
+            .begin(tab_hi.view())
+            .fetch::<m![1], m![RowBlocks % 8]>()
+            .collect::<m![1], m![RowBlocks % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::AddFxp, &tab_neg_vrf)
+            .vector_narrow_split::<m![RowBlocks % 8 / 4], m![RowBlocks % 4]>()
+            .vector_intra_slice_reduce::<RowBlocks, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_inter_slice_reduce::<BroadcastSlices, m![1]>(InterSliceReduceOpI32::Max)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let mut diff_hbm: Value<Chips> = HbmTensor::new();
+        tab_span
+            .view()
+            .slice_tile::<BroadcastSlices, 1, m![1 # 256]>(0)
+            .to_hbm_view(&mut device.tdma, diff_hbm.view_mut());
+        let diff_val = diff_hbm.view().to_spm(&mut device.tdma);
+        if diff_val == 0 {
+            let row0_off_dm: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                m![RowBlocks / 8 # 256],
+                m![RowBlocks % 8],
+            > = device
+                .main
+                .begin(tab_hi.view())
+                .fetch::<m![1], m![RowBlocks % 8]>()
+                .collect::<m![1], m![RowBlocks % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::MulInt, page_bytes)
+                .vector_final()
+                .commit_trim::<m![RowBlocks % 8]>()
+                .commit();
+            let row0_staged: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                BroadcastSlices,
+                m![RowBlocks],
+            > = row0_off_dm.to_dm(&mut device.tdma);
+            let row0_offsets: HbmTensor<i32, Chips, m![RowBlocks]> =
+                row0_staged.to_hbm(&mut device.tdma);
+            <SharedBlockDispatch<SHARED> as SharedBlockScore<
+                IndexHeads,
+                IndexDim,
+                Pages,
+                RowBlocks,
+                Block,
+                W,
+                Chips,
+            >>::score(device, q_wave, w_wave, keys, &row0_offsets)
+        } else {
+            score_per_row(device)
+        }
+    } else {
+        score_per_row(device)
+    };
 
     let pos_bc: DmTensor<
         i32,
@@ -2285,6 +2435,360 @@ fn select_block_wave<
         &safe_pages,
         &mask_bits,
     )
+}
+
+struct CanSharedScore<W, RowBlocks, IndexHeads, IndexDim>(
+    PhantomData<(W, RowBlocks, IndexHeads, IndexDim)>,
+);
+
+impl<W: AxisName, RowBlocks: AxisName, IndexHeads: AxisName, IndexDim: AxisName>
+    CanSharedScore<W, RowBlocks, IndexHeads, IndexDim>
+{
+    const VALUE: bool = W::SIZE > 1
+        && W::SIZE.is_multiple_of(8)
+        && WaveClusters::<W>::SIZE == 2
+        && WaveHalf::<W>::SIZE >= 16
+        && WaveHalf::<W>::SIZE <= 32
+        && WaveHalf::<W>::SIZE.is_multiple_of(16)
+        && RowBlocks::SIZE.is_multiple_of(8)
+        && RowBlocks::SIZE <= 256
+        && IndexHeads::SIZE > 0
+        && WaveHalf::<W>::SIZE * IndexHeads::SIZE * IndexDim::SIZE * 2 <= crate::specialize::TRF
+        && WaveHalf::<W>::SIZE * IndexHeads::SIZE * 4 <= crate::specialize::VRF
+        && W::SIZE * 8 * 4 <= 262_144;
+}
+
+struct SharedBlockDispatch<const ENABLED: bool>;
+
+trait SharedBlockScore<
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Pages: AxisName,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    Chips: M,
+>
+{
+    fn score(
+        device: &mut Device,
+        q_wave: HbmTensorView<'_, bf16, Chips, m![W, IndexHeads, IndexDim]>,
+        w_wave: HbmTensorView<'_, f32, Chips, m![W, IndexHeads]>,
+        keys: &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+        row0_offsets: &HbmTensor<i32, Chips, m![RowBlocks]>,
+    ) -> BChunkDm<
+        bf16,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Symbol<BlockChunk<RowBlocks, Block>> })],
+    >;
+}
+
+impl<
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Pages: AxisName,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    Chips: M,
+> SharedBlockScore<IndexHeads, IndexDim, Pages, RowBlocks, Block, W, Chips>
+    for SharedBlockDispatch<false>
+{
+    fn score(
+        _device: &mut Device,
+        _q_wave: HbmTensorView<'_, bf16, Chips, m![W, IndexHeads, IndexDim]>,
+        _w_wave: HbmTensorView<'_, f32, Chips, m![W, IndexHeads]>,
+        _keys: &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+        _row0_offsets: &HbmTensor<i32, Chips, m![RowBlocks]>,
+    ) -> BChunkDm<
+        bf16,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Symbol<BlockChunk<RowBlocks, Block>> })],
+    > {
+        unreachable!("shared block scoring requires CanSharedScore::VALUE")
+    }
+}
+
+impl<
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Pages: AxisName,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    W: AxisName,
+    Chips: M,
+> SharedBlockScore<IndexHeads, IndexDim, Pages, RowBlocks, Block, W, Chips>
+    for SharedBlockDispatch<true>
+{
+    fn score(
+        device: &mut Device,
+        q_wave: HbmTensorView<'_, bf16, Chips, m![W, IndexHeads, IndexDim]>,
+        w_wave: HbmTensorView<'_, f32, Chips, m![W, IndexHeads]>,
+        keys: &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+        row0_offsets: &HbmTensor<i32, Chips, m![RowBlocks]>,
+    ) -> BChunkDm<
+        bf16,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Symbol<BlockChunk<RowBlocks, Block>> })],
+    > {
+        use crate::tensor::mapping::BroadcastClusters;
+        type Bc<Rb, Bk> = Symbol<BlockChunk<Rb, Bk>>;
+        type Bcs<Rb, Bk> = Symbol<BlockChunks<Rb, Bk>>;
+        type Bct<Rb, Bk> = Symbol<BlockChunkTokens<Rb, Bk>>;
+        type Hp<H> = Symbol<IndexHeadsPad<H>>;
+        type Wh<W> = Symbol<WaveHalf<W>>;
+
+        let k_raw: DmTensor<
+            bf16,
+            Chips,
+            BroadcastClusters,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block, IndexDim],
+        > = keys
+            .blocks
+            .view()
+            .gather::<m![Pages], m![Block, IndexDim]>()
+            .by_byte_offsets(row0_offsets)
+            .to_dm(&mut device.tdma);
+        // SAFETY: Both clusters hold identical shared key blocks and `(RowBlocks % Bc) * Block == BlockChunkTokens`.
+        let k_shared: DmTensor<
+            bf16,
+            Chips,
+            WaveCl<W>,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![{ Bct<RowBlocks, Block> }, IndexDim],
+        > = unsafe { k_raw.reshape() };
+
+        let q_bc: DmTensor<
+            bf16,
+            Chips,
+            WaveCl<W>,
+            m![{ Bcs<RowBlocks, Block> } # 256],
+            m![W % ({ Wh<W> }), IndexHeads, IndexDim],
+        > = q_wave.to_dm(&mut device.tdma);
+        // SAFETY: Broadcast copies across `BlockChunks` align 1:1 with `RowBlocks / BlockChunk` slices.
+        let q_shared: DmTensor<
+            bf16,
+            Chips,
+            WaveCl<W>,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![W % ({ Wh<W> }), IndexHeads, IndexDim],
+        > = unsafe { q_bc.reshape() };
+
+        let mut w_pad_init: DmTensor<
+            f32,
+            Chips,
+            WaveCl<W>,
+            m![{ Bcs<RowBlocks, Block> } # 256],
+            m![W % ({ Wh<W> }), { Hp<IndexHeads> }],
+        > = DmTensor::new();
+        w_pad_init.view_mut().memset(0.0f32, &mut device.sub);
+        // SAFETY: Padded head lanes are zeroed by value before TDMA writes `IndexHeads`.
+        let mut w_pad_dst: DmTensor<
+            f32,
+            Chips,
+            WaveCl<W>,
+            m![{ Bcs<RowBlocks, Block> } # 256],
+            m![W % ({ Wh<W> }), IndexHeads # ({ Hp<IndexHeads> })],
+        > = unsafe { w_pad_init.reshape() };
+        w_wave.to_dm_view(&mut device.tdma, w_pad_dst.view_mut());
+        // SAFETY: Broadcast copies across `BlockChunks` align 1:1 with `RowBlocks / BlockChunk` slices.
+        let w_pad: DmTensor<
+            f32,
+            Chips,
+            WaveCl<W>,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![W % ({ Wh<W> }), { Hp<IndexHeads> }],
+        > = unsafe { w_pad_dst.reshape() };
+        let w_pair: DmTensor<
+            f32,
+            Chips,
+            WaveCl<W>,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![W % ({ Wh<W> }) / 8, W % 8 / 2, { Hp<IndexHeads> }, W % 2],
+        > = device
+            .main
+            .begin(w_pad.view())
+            .fetch::<m![W % ({ Wh<W> }) / 8, W % 8], m![{ Hp<IndexHeads> }]>()
+            .collect::<m![W % ({ Wh<W> }) / 8, W % 8], m![{ Hp<IndexHeads> }]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_final()
+            .transpose::<m![W % ({ Wh<W> }) / 8, W % 8 / 2, { Hp<IndexHeads> }], m![W % 2 # 8]>()
+            .commit_trim::<m![W % 2]>()
+            .commit();
+        let w_shared_pad: DmTensor<
+            f32,
+            Chips,
+            WaveCl<W>,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![{ Hp<IndexHeads> }, W % ({ Wh<W> }) / 8, W % 8],
+        > = w_pair.to_dm(&mut device.tdma);
+        // SAFETY: First `IndexHeads` outer entries hold valid weights across all chunk slices.
+        let w_shared = unsafe {
+            w_shared_pad.view().reshape::<
+                Chips,
+                WaveCl<W>,
+                m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+                m![IndexHeads # ({ Hp<IndexHeads> }), W % ({ Wh<W> }) / 8, W % 8],
+            >()
+        }
+        .unpad::<m![IndexHeads, W % ({ Wh<W> }) / 8, W % 8]>();
+
+        let q_trf: TrfTensor<
+            bf16,
+            Chips,
+            WaveCl<W>,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![W % 8],
+            m![W % ({ Wh<W> }) / 8, IndexHeads, IndexDim],
+        > = device
+            .sub
+            .begin(q_shared.view())
+            .fetch::<m![W % 8, W % ({ Wh<W> }) / 8, IndexHeads, IndexDim / 16], m![IndexDim % 16]>()
+            .collect::<m![W % 8, W % ({ Wh<W> }) / 8, IndexHeads, IndexDim / 16], m![IndexDim % 16]>()
+            .to_trf();
+        let w_vrf: VrfTensor<
+            f32,
+            Chips,
+            WaveCl<W>,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![W % ({ Wh<W> }) / 8, IndexHeads, W % 8],
+        > = device
+            .sub
+            .begin(w_shared)
+            .fetch::<m![W % ({ Wh<W> }) / 8, IndexHeads], m![W % 8]>()
+            .collect::<m![W % ({ Wh<W> }) / 8, IndexHeads], m![W % 8]>()
+            .to_vrf();
+
+        let token_scores: DmTensor<
+            bf16,
+            Chips,
+            WaveCl<W>,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![{ Bct<RowBlocks, Block> }, W % ({ Wh<W> })],
+        > = device
+            .main
+            .begin(k_shared.view())
+            .fetch::<m![{ Bct<RowBlocks, Block> }, IndexDim / 16], m![IndexDim % 16]>()
+            .collect::<m![{ Bct<RowBlocks, Block> }, IndexDim / 16], m![IndexDim % 16]>()
+            .contract_outer::<
+                m![{ Bct<RowBlocks, Block> }, IndexDim / 32, W % ({ Wh<W> }) / 8, IndexHeads],
+                m![IndexDim % 32],
+                _,
+                _,
+                _,
+            >(&q_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![{ Bct<RowBlocks, Block> }, W % ({ Wh<W> }) / 8, IndexHeads]>()
+            .contract_lane::<
+                m![{ Bct<RowBlocks, Block> }, W % ({ Wh<W> }) / 8, IndexHeads],
+                m![W % 8],
+            >(LaneMode::Interleaved)
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([
+                Cmp::Less(0.0f32),
+                Cmp::False,
+                Cmp::False,
+                Cmp::False,
+            ]))
+            .vector_narrow_split::<
+                m![{ Bct<RowBlocks, Block> }, W % ({ Wh<W> }) / 8, IndexHeads, W % 8 / 4],
+                m![W % 4],
+            >()
+            .vector_fp_binary(
+                FpBinaryOp::MulF(FpMulAlu::Mul0),
+                Branched::imm(BIT0_ONE, 0.0f32).rf(BIT0_ZERO, &w_vrf),
+            )
+            .vector_intra_slice_reduce::<
+                IndexHeads,
+                m![{ Bct<RowBlocks, Block> }, W % ({ Wh<W> }) / 8, W % 8 / 4],
+                m![W % 4],
+            >(IntraSliceReduceOpF32::Add)
+            .vector_widen_concat::<m![{ Bct<RowBlocks, Block> }, W % ({ Wh<W> }) / 8], m![W % 8]>()
+            .vector_final()
+            .cast::<bf16, m![W % 8 # 16]>()
+            .commit_trim::<m![W % 8]>()
+            .commit();
+
+        // SAFETY: `BlockChunkTokens == (RowBlocks % BlockChunk) * Block` in contiguous token order.
+        let by_block = unsafe {
+            token_scores.view().reshape::<
+                Chips,
+                WaveCl<W>,
+                m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+                m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block, W % ({ Wh<W> })],
+            >()
+        };
+        let flat_scores: DmTensor<
+            f32,
+            Chips,
+            WaveCl<W>,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![RowBlocks % ({ Bc<RowBlocks, Block> }), W % ({ Wh<W> })],
+        > = device
+            .main
+            .begin(by_block)
+            .fetch::<m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block, W % ({ Wh<W> }) / 16], m![W % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block, W % ({ Wh<W> }) / 8], m![W % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block, W % ({ Wh<W> }) / 4],
+                m![W % 4],
+            >()
+            .vector_intra_slice_reduce::<
+                Block,
+                m![RowBlocks % ({ Bc<RowBlocks, Block> }), W % ({ Wh<W> }) / 4],
+                m![W % 4],
+            >(IntraSliceReduceOpF32::Max)
+            .vector_widen_concat::<
+                m![RowBlocks % ({ Bc<RowBlocks, Block> }), W % ({ Wh<W> }) / 8],
+                m![W % 8],
+            >()
+            .vector_final()
+            .commit_trim::<m![W % 8]>()
+            .commit();
+
+        let scores_t: DmTensor<
+            bf16,
+            Chips,
+            WaveCl<W>,
+            m![RowBlocks / ({ Bc<RowBlocks, Block> }) # 256],
+            m![
+                W % ({ Wh<W> }) / 8,
+                RowBlocks % ({ Bc<RowBlocks, Block> }) / 4,
+                W % 8,
+                RowBlocks % 4
+            ],
+        > = device
+            .main
+            .begin(flat_scores.view())
+            .fetch::<m![W % ({ Wh<W> }) / 8, RowBlocks % ({ Bc<RowBlocks, Block> })], m![W % 8]>()
+            .collect::<m![W % ({ Wh<W> }) / 8, RowBlocks % ({ Bc<RowBlocks, Block> })], m![W % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_final()
+            .cast::<bf16, m![W % 8 # 16]>()
+            .transpose::<
+                m![W % ({ Wh<W> }) / 8, RowBlocks % ({ Bc<RowBlocks, Block> }) / 4, W % 8],
+                m![RowBlocks % 4 # 16],
+            >()
+            .commit_trim::<m![RowBlocks % 4]>()
+            .commit();
+
+        scores_t.to_dm(&mut device.tdma)
+    }
 }
 
 fn score_block_keys<

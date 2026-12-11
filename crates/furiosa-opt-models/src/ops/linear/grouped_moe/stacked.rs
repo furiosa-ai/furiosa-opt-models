@@ -19,6 +19,7 @@ use crate::ops::vector::{Quantization, Silu as _};
 use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
+use crate::tensor::scalar::Value;
 
 type Cluster = m![1 # 2];
 
@@ -724,7 +725,7 @@ where
                 "StackedSwiGlu uses W8A8 FP8 weights"
             );
         }
-        self.run(device, x, routes, None)
+        self.run(device, x, routes, None, None)
     }
 }
 
@@ -763,6 +764,60 @@ impl_plain_env!(
     output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
     default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>
 );
+
+
+impl<
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    Experts: AxisName,
+    TopK: AxisName,
+    Wave: AxisName,
+    Chips: M + 'static,
+    GuCodes,
+    GuScales,
+    DownCodes,
+    DownScales,
+    LocalIds,
+    RowRanks,
+>
+    Op<(
+        &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, &Value<Chips>),
+        &Routes<Rows, TopK, Chips>,
+    )>
+    for StackedSwiGlu<
+        Rows,
+        Hidden,
+        Intermediate,
+        Experts,
+        TopK,
+        Wave,
+        Chips,
+        StackedFp8<Experts, Hidden, Intermediate, Chips, GuCodes, GuScales, DownCodes, DownScales>,
+        LocalIds,
+        RowRanks,
+    >
+where
+    GuCodes: Borrow<HbmTensor<f8e4m3, Chips, GuPackets<Experts, Hidden, Intermediate>>>,
+    GuScales: Borrow<HbmTensor<f32, Chips, GuScaleLayout<Experts, Intermediate>>>,
+    DownCodes: Borrow<HbmTensor<f8e4m3, Chips, DownPackets<Experts, Hidden, Intermediate>>>,
+    DownScales: Borrow<HbmTensor<f32, Chips, DownScaleLayout<Experts, Hidden, Intermediate>>>,
+    LocalIds: Borrow<HbmTensor<i32, Chips, m![Experts, 1 # 2]>>,
+    RowRanks: Borrow<HbmTensor<i32, Chips, m![Rows, 1 # 2]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        ((x, live), routes): (
+            &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, &Value<Chips>),
+            &Routes<Rows, TopK, Chips>,
+        ),
+    ) -> Self::Output {
+        self.run(device, x, routes, None, Some(*live))
+    }
+}
 
 impl<
     Rows: AxisName,
@@ -815,7 +870,7 @@ where
             &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
         ),
     ) -> Self::Output {
-        self.run(device, x, routes, Some(residual))
+        self.run(device, x, routes, Some(residual), None)
     }
 }
 
@@ -860,9 +915,10 @@ where
         x: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
         routes: &Routes<Rows, TopK, Chips>,
         residual: Option<&HbmTensor<bf16, Chips, m![Rows, Hidden]>>,
+        live: Option<&Value<Chips>>,
     ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
         let slot_out = self.run_slot_out(device, x, routes);
-        combine_topk::<Rows, Hidden, TopK, Chips>(device, &slot_out, &routes.weights, residual)
+        combine_topk::<Rows, Hidden, TopK, Chips>(device, &slot_out, &routes.weights, residual, live_rows)
     }
 
     pub(crate) fn run_halves(
@@ -1012,12 +1068,84 @@ where
         type DownOutDm<H, I, W, C, Cl> =
             DmTensor<bf16, C, Cl, DownOutSlices<H, I, W>, m![W % 8, H % ({ Dhb<H, I> })]>;
 
-        let (keys, ranks_dm) = build_keys_packed::<Rows, Experts, TopK, Chips>(
+        let (mut keys, ranks_dm) = build_keys_packed::<Rows, Experts, TopK, Chips>(
             device,
             &routes.indices,
             self.local_ids.borrow(),
             self.row_ranks.borrow(),
         );
+        let live_rows = if let Some(live_hbm) = live {
+            let count = live_hbm.extent::<m![Rows]>();
+            if count < Rows::SIZE {
+                let live_bc: DmTensor<i32, Chips, Cluster, m![256], m![1 # 8]> =
+                    live_hbm.to_dm(&mut device.tdma);
+                // SAFETY: `m![256]` broadcasts `live` across all slices, covering `Experts # 256`.
+                let live_dm: DmTensor<i32, Chips, Cluster, m![Experts # 256], m![1 # 8]> =
+                    unsafe { live_bc.reshape() };
+                let live_vrf: VrfTensor<i32, Chips, Cluster, m![Experts # 256], m![1 # 8]> = device
+                    .sub
+                    .begin(live_dm.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                let iota_live: ExpertPacked<i32, Experts, Rows, Chips> = device
+                    .main
+                    .begin(ranks_dm.view())
+                    .fetch::<m![Rows / 8], m![Rows % 8]>()
+                    .collect::<m![Rows / 8], m![Rows % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::LogicRightShift, 8)
+                    .vector_fxp_with_mode(
+                        FxpBinaryOp::SubFxp,
+                        BinaryArgMode::Mode10,
+                        const { (Rows::SIZE - 1) as i32 },
+                    )
+                    .vector_final()
+                    .commit_trim::<m![Rows % 8]>()
+                    .commit();
+                let row_diff: ExpertPacked<i32, Experts, Rows, Chips> = device
+                    .main
+                    .begin(iota_live.view())
+                    .fetch::<m![Rows / 8], m![Rows % 8]>()
+                    .collect::<m![Rows / 8], m![Rows % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::SubFxp, &live_vrf)
+                    .vector_final()
+                    .commit_trim::<m![Rows % 8]>()
+                    .commit();
+                let keys_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
+                    .sub
+                    .begin(keys.view())
+                    .fetch::<m![Rows / 8], m![Rows % 8]>()
+                    .collect::<m![Rows / 8], m![Rows % 8]>()
+                    .to_vrf();
+                keys = device
+                    .main
+                    .begin(row_diff.view())
+                    .fetch::<m![Rows / 8], m![Rows % 8]>()
+                    .collect::<m![Rows / 8], m![Rows % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Comparison([
+                        Cmp::Less(0),
+                        Cmp::False,
+                        Cmp::False,
+                        Cmp::False,
+                    ]))
+                    .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                    .vector_logic(
+                        LogicBinaryOpI32::BitOr,
+                        Branched::imm(NOT_MATCHED, -1).rf(MATCHED, &keys_vrf),
+                    )
+                    .vector_final()
+                    .commit_trim::<m![Rows % 8]>()
+                    .commit();
+            }
+            count
+        } else {
+            Rows::SIZE
+        };
         let (src_row_dm, scatter_dm, waves_pair) =
             compact_keys_to_waves::<Rows, Hidden, Experts, TopK, Wave, Chips>(
                 device, &keys, &ranks_dm,
@@ -1595,8 +1723,9 @@ where
 
         let min_waves_val = min_waves_hbm.view().to_spm(&mut device.tdma) as usize;
         let max_waves_val = max_waves_hbm.view().to_spm(&mut device.tdma) as usize;
+        let num_active_val = num_active_hbm.view().to_spm(&mut device.tdma) as usize;
 
-        if min_waves_val == 1 && max_waves_val == 1 {
+        if max_waves_val == 1 && (min_waves_val == 1 || num_active_val >= PairGroup::SIZE) {
             let gu_scales_raw: DmTensor<
                 f32,
                 Chips,
@@ -5537,6 +5666,7 @@ fn combine_topk<Rows: AxisName, Hidden: AxisName, TopK: AxisName, Chips: M>(
     slot_out: &HbmTensor<bf16, Chips, m![{ Sc<Rows, TopK> }, Hidden]>,
     weights: &HbmTensor<f32, Chips, m![Rows, TopK, 1 # 2]>,
     residual: Option<&HbmTensor<bf16, Chips, m![Rows, Hidden]>>,
+    live_rows: usize,
 ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
     type CombineCluster = m![CombineRows / 32];
     type CombineSlices<H> = m![CombineRows % 32 / CombinePair, H / ({ Fc<H> })];
@@ -5546,7 +5676,8 @@ fn combine_topk<Rows: AxisName, Hidden: AxisName, TopK: AxisName, Chips: M>(
             .view()
             .reshape::<Chips, m![{ Pb<Rows> }, CombineRows, TopK, Hidden]>()
     };
-    let live_blocks = Rows::SIZE / CombineRows::SIZE;
+    let max_blocks = Rows::SIZE / CombineRows::SIZE;
+    let live_blocks = live_rows.div_ceil(CombineRows::SIZE).clamp(1, max_blocks);
     // SAFETY: `Rows` is a multiple of `CombineRows`, and dense `2` enables contiguous HBM reads.
     let w_blocks = unsafe {
         weights
@@ -5792,7 +5923,9 @@ fn combine_topk<Rows: AxisName, Hidden: AxisName, TopK: AxisName, Chips: M>(
         m![CombineRows % CombinePair, Hidden % ({ Fc<Hidden> })],
     > = DmTensor::new();
 
-    if const { Rows::SIZE / CombineRows::SIZE >= 2 && (Rows::SIZE / CombineRows::SIZE).is_multiple_of(2) }
+    if const { Rows::SIZE / CombineRows::SIZE >= 2 }
+        && live_blocks >= 2
+        && live_blocks.is_multiple_of(2)
     {
         load_slots(
             device,

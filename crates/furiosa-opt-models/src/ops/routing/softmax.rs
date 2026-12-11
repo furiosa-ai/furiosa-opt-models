@@ -17,6 +17,7 @@ use crate::ops::pointwise::Float;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
+use crate::tensor::scalar::Value;
 
 axes![PackRows = 4];
 
@@ -1119,6 +1120,37 @@ where
         logits: &HbmTensor<bf16, Chips, m![Rows, Experts]>,
     ) -> Self::Output {
         self.route_logits(device, logits)
+    }
+}
+
+impl<
+    Rows: AxisName,
+    Experts: AxisName,
+    TopK: AxisName,
+    Hidden: AxisName,
+    const RENORMALIZE: bool,
+    const SCALE: u32,
+    Chips: M,
+    Gate,
+    Ranks,
+> Op<&(HbmTensor<bf16, Chips, m![Rows, Hidden]>, &Value<Chips>)>
+    for SoftmaxTopKRouter<Experts, TopK, Hidden, Chips, RENORMALIZE, SCALE, Gate, Ranks>
+where
+    Gate: for<'a> Op<
+            &'a HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            Output = HbmTensor<bf16, Chips, m![Rows, Experts]>,
+        >,
+    Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
+{
+    type Output = Routes<Rows, TopK, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, _live): &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, &Value<Chips>),
+    ) -> Self::Output {
+        let logits = self.gate.forward(&mut *device, input);
+        self.route_logits(device, &logits)
     }
 }
 
