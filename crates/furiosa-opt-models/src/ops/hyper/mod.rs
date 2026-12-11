@@ -11,6 +11,7 @@
 pub use coefficients::{Coefficients, HeadWeights, SiteWeights};
 pub use collapse::StreamCollapse;
 pub use expand::StreamExpand;
+pub use gated_residual::{GatedDownLayout, GatedResidualRead, GatedResidualWrite, GatedUpLayout};
 pub use mix::{ManifoldMix, WeightedCollapse};
 pub use sinkhorn::Sinkhorn;
 
@@ -21,6 +22,7 @@ use furiosa_opt_std::prelude::*;
 mod coefficients;
 mod collapse;
 mod expand;
+mod gated_residual;
 mod mix;
 mod sinkhorn;
 

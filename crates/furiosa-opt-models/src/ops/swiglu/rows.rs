@@ -434,11 +434,11 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
             m![{ B<R> } % 8, I % ({ Nr<In, I, R> })],
         >;
 
+        assert!(
+            R::SIZE == RowBlock::<R>::SIZE,
+            "DM SwiGLU operates on one row block"
+        );
         const {
-            assert!(
-                R::SIZE == RowBlock::<R>::SIZE,
-                "DM SwiGLU operates on one row block"
-            );
             assert!(
                 Passes::<In, GateUp<I>, R>::SIZE == 1
                     && PassOutputs::<In, GateUp<I>, R>::SIZE == 2 * I::SIZE,

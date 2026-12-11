@@ -6,6 +6,7 @@ use crate::ops::vector::{Silu as _, Zip};
 use crate::schedule::algebra::{Context, Mapping, Method, Quant, Transfer};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
+use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -1456,6 +1457,160 @@ impl<
             .tile::<m![ChunkHalf], 1, m![ChunkHalf = 1 # 2, R, ValW]>(0)
             .to_hbm_view(&mut device.tdma, out.view_mut());
         crate::tensor::live::Small(out)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct GdnLivePrefix<const P: usize>;
+
+impl<const P: usize> AxisName for GdnLivePrefix<P> {
+    const NAME: Ident = Ident::new("GdnLivePrefix");
+    const SIZE: usize = P;
+}
+
+#[derive(Clone, Debug)]
+struct ZeroRowsHalf<R>(PhantomData<R>);
+
+impl<R: AxisName> AxisName for ZeroRowsHalf<R> {
+    const NAME: Ident = Ident::new("GdnZeroRowsHalf");
+    const SIZE: usize = {
+        assert!(R::SIZE >= 128 && R::SIZE.is_multiple_of(128));
+        R::SIZE / 2
+    };
+}
+
+#[derive(Clone, Debug)]
+struct ZeroRowsLocal<R>(PhantomData<R>);
+
+impl<R: AxisName> AxisName for ZeroRowsLocal<R> {
+    const NAME: Ident = Ident::new("GdnZeroRowsLocal");
+    const SIZE: usize = R::SIZE / 128;
+}
+
+#[derive(Clone, Debug)]
+struct ZeroColsPart<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for ZeroColsPart<W> {
+    const NAME: Ident = Ident::new("GdnZeroColsPart");
+    const SIZE: usize = {
+        assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(128));
+        let mut p = 4;
+        while p > 1 && (!W::SIZE.is_multiple_of(p) || !((W::SIZE / p) * 2).is_multiple_of(256)) {
+            p /= 2;
+        }
+        p
+    };
+}
+
+#[derive(Clone, Debug)]
+struct ZeroColsChunk<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for ZeroColsChunk<W> {
+    const NAME: Ident = Ident::new("GdnZeroColsChunk");
+    const SIZE: usize = W::SIZE / ZeroColsPart::<W>::SIZE;
+}
+
+fn zero_padded_qkvz<R: AxisName, W: AxisName, Chips: M, const P: usize>(
+    device: &mut Device,
+    qkvz_in: &HbmTensor<bf16, Chips, m![R, W]>,
+) -> HbmTensor<bf16, Chips, m![R, W]> {
+    type Pr<const P: usize> = Symbol<GdnLivePrefix<P>>;
+    type Zh<R> = Symbol<ZeroRowsHalf<R>>;
+    type Zl<R> = Symbol<ZeroRowsLocal<R>>;
+    type Zc<W> = Symbol<ZeroColsChunk<W>>;
+    assert!(R::SIZE >= 128 && P < R::SIZE);
+    let mut clean: HbmTensor<bf16, Chips, m![R, W]> = HbmTensor::new();
+    let seed_dm: DmTensor<
+        bf16,
+        Chips,
+        m![R / ({ Zh<R> })],
+        m![R % ({ Zh<R> }) / ({ Zl<R> }), W / ({ Zc<W> })],
+        m![R % ({ Zl<R> }), W % ({ Zc<W> })],
+    > = qkvz_in.to_dm(&mut device.tdma);
+    let zeros_dm: DmTensor<
+        bf16,
+        Chips,
+        m![R / ({ Zh<R> })],
+        m![R % ({ Zh<R> }) / ({ Zl<R> }), W / ({ Zc<W> })],
+        m![R % ({ Zl<R> }), W % ({ Zc<W> })],
+    > = device
+        .main
+        .begin(seed_dm.view())
+        .fetch::<m![R % ({ Zl<R> }), W % ({ Zc<W> }) / 16], m![W % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![R % ({ Zl<R> }), W % ({ Zc<W> }) / 8], m![W % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpF32::BitAnd, 0.0_f32)
+        .vector_final()
+        .cast::<bf16, m![W % 8 # 16]>()
+        .commit_trim::<m![W % 8]>()
+        .commit();
+    zeros_dm
+        .view()
+        .to_hbm_view(&mut device.tdma, clean.view_mut());
+    // SAFETY: `Pr<P> # R` copies only the first `P` live rows over the zeroed buffer.
+    unsafe {
+        qkvz_in
+            .view()
+            .reshape::<Chips, m![{ Pr<P> } # R, W]>()
+            .to_hbm_view(
+                &mut device.tdma,
+                clean.view_mut().reshape::<Chips, m![{ Pr<P> } # R, W]>(),
+            );
+    }
+    clean
+}
+
+impl<
+    R: AxisName,
+    QkvzW: AxisName,
+    K: AxisName,
+    G: AxisName,
+    Dk: AxisName,
+    Dv: AxisName,
+    Chunks: AxisName,
+    ChunkLen: AxisName,
+    ValW: AxisName,
+    Chips: M,
+    Env,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![R, QkvzW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+            &Value<Chips>,
+        ),
+        Env,
+        &mut GdnState<K, G, Dk, Dv, Chips>,
+    > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, ValW]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        state: &mut GdnState<K, G, Dk, Dv, Chips>,
+        (qkvz_in, gates, count): (
+            &HbmTensor<bf16, Chips, m![R, QkvzW]>,
+            &GdnGates<Chunks, K, G, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        let live = count.extent::<m![R]>();
+        if const { Chunks::SIZE == 1 && R::SIZE == 128 } && live <= 8 {
+            let clean = zero_padded_qkvz::<R, QkvzW, Chips, 8>(device, qkvz_in);
+            self.forward(device, env, state, (&clean, gates))
+        } else if const { Chunks::SIZE == 1 && R::SIZE == 128 } && live <= 16 {
+            let clean = zero_padded_qkvz::<R, QkvzW, Chips, 16>(device, qkvz_in);
+            self.forward(device, env, state, (&clean, gates))
+        } else if const { Chunks::SIZE == 1 && R::SIZE == 128 } && live <= 64 {
+            let clean = zero_padded_qkvz::<R, QkvzW, Chips, 64>(device, qkvz_in);
+            self.forward(device, env, state, (&clean, gates))
+        } else {
+            self.forward(device, env, state, (qkvz_in, gates))
+        }
     }
 }
 

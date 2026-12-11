@@ -85,15 +85,30 @@ impl<Rows: AxisName> AxisName for BatchMaxParts<Rows> {
     const SIZE: usize = 256 / BatchHalf::<Rows>::SIZE;
 }
 
+#[derive(Clone, Debug)]
+struct BatchVrfChunk<Rows, Hidden>(PhantomData<(Rows, Hidden)>);
+
+impl<Rows: AxisName, Hidden: AxisName> AxisName for BatchVrfChunk<Rows, Hidden> {
+    const NAME: Ident = Ident::new("BatchVrfChunk");
+    const SIZE: usize = {
+        let bw = BatchWidth::<Rows, Hidden>::SIZE;
+        let mut c = bw;
+        while c > 16 && c * 4 + 256 > crate::specialize::VRF / 2 {
+            assert!(c.is_multiple_of(2));
+            c /= 2;
+        }
+        c
+    };
+}
+
 type Bh<R> = Symbol<BatchHalf<R>>;
 type Bw<R, H> = Symbol<BatchWidth<R, H>>;
+type Bvc<R, H> = Symbol<BatchVrfChunk<R, H>>;
 type Bmp<R> = Symbol<BatchMaxParts<R>>;
 type BatchCluster<R> = m![R / ({ Bh<R> }) # 2];
 type BatchSlice<R, H> = m![R % ({ Bh<R> }), H / ({ Bw<R, H> }) # ({ Bmp<R> })];
 type BatchDm<D, R, H, C> =
     DmTensor<D, C, BatchCluster<R>, BatchSlice<R, H>, m![H % ({ Bw<R, H> })]>;
-type BatchVrf<D, R, H, C> =
-    VrfTensor<D, C, BatchCluster<R>, BatchSlice<R, H>, m![H % ({ Bw<R, H> })]>;
 type BatchWeightDm<R, H, C> = DmTensor<f32, C, BatchCluster<R>, BatchSlice<R, H>, m![1 # 2]>;
 type BatchWeightVrf<R, H, C> = VrfTensor<f32, C, BatchCluster<R>, BatchSlice<R, H>, m![1 # 8]>;
 
@@ -257,6 +272,7 @@ pub struct GroupedSwiGlu<
     TopK: AxisName,
     Chips: M = Chip,
     First = HbmTensor<i32, Chips, m![1 # 8]>,
+    const SINGLE_BLOCK: bool = true,
 > {
     /// Local expert projections owned by this chip.
     pub experts: [WeightForm; LOCAL_EXPERTS],
@@ -273,7 +289,8 @@ impl<
     TopK: AxisName,
     Chips: M,
     First,
-> GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+    const SINGLE_BLOCK: bool,
+> GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First, SINGLE_BLOCK>
 {
     pub const fn new(experts: [WeightForm; LOCAL_EXPERTS], first: First) -> Self {
         Self {
@@ -1255,7 +1272,7 @@ where
         const {
             assert!(LocalExperts::SIZE == LOCAL_EXPERTS);
             assert!(LOCAL_EXPERTS > 0 && TopK::SIZE > 0);
-            assert!(BatchWidth::<Rows, Hidden>::SIZE * 4 <= crate::specialize::VRF);
+            assert!(BatchVrfChunk::<Rows, Hidden>::SIZE * 4 + 256 <= crate::specialize::VRF);
         }
         let active = compaction.active_count.extent::<m![LocalExperts]>();
         if active == 0 {
@@ -1310,14 +1327,13 @@ where
                 .gate_up
                 .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
             let mid0 = Op::forward(&crate::ops::linear::GroupedOut(SwiGlu), &mut *device, &gu0);
-            let out0 = self.experts[e0].down.forward(&mut *device, (&mid0, count));
+            let out0 = self.experts[e0].down.forward(&mut *device, &mid0);
             let mut accum = scale_to_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
                 device,
                 &out0,
                 &compaction.row_weights,
                 e0,
             );
-
             for idx in 1..active {
                 let e = read_active_expert::<LocalExperts, Chips>(
                     device,
@@ -1328,7 +1344,7 @@ where
                     .gate_up
                     .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
                 let mid = Op::forward(&crate::ops::linear::GroupedOut(SwiGlu), &mut *device, &gu);
-                let out = self.experts[e].down.forward(&mut *device, (&mid, count));
+                let out = self.experts[e].down.forward(&mut *device, &mid);
                 accum = fma_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
                     device,
                     &out,
@@ -1337,7 +1353,6 @@ where
                     &accum,
                 );
             }
-
             round_accum_dm_to_bf16::<Rows, Hidden, Chips>(device, &accum)
         }
     }
@@ -1517,6 +1532,121 @@ impl_plain_env!(
 
 #[derive(Clone, Debug)]
 struct MoePrefixRows<const P: usize>;
+
+impl<
+    W,
+    S,
+    WD,
+    SD,
+    Tile: AxisName,
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    const LOCAL_EXPERTS: usize,
+    TopK: AxisName,
+    Chips: M,
+    First,
+>
+    Op<(
+        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        &Compaction<LocalExperts, Rows, TopK, Chips>,
+        &Value<Chips>,
+    )>
+    for GroupedSwiGlu<
+        ExpertBatched<
+            Linear<
+                Hidden,
+                GateUp<Intermediate>,
+                Chips,
+                fp8::Rows<m![Hidden], m![{ Symbol<GateUp<Intermediate>> }], W, S, PackedTile<Tile>>,
+            >,
+            Linear<
+                Intermediate,
+                Hidden,
+                Chips,
+                fp8::Rows<m![Intermediate], m![Hidden], WD, SD, PackedTile<Tile>>,
+            >,
+            Hidden,
+            Intermediate,
+            Chips,
+        >,
+        Hidden,
+        Intermediate,
+        LOCAL_EXPERTS,
+        TopK,
+        Chips,
+        First,
+        false,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<Hidden, GateUp<Intermediate>, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<Intermediate>> }]>>,
+    WD: Borrow<HbmTensor<f8e4m3, Chips, Packets<Intermediate, Hidden, Tile>>>,
+    SD: Borrow<HbmTensor<f32, Chips, m![Hidden]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (activations, compaction, _): (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(LocalExperts::SIZE == LOCAL_EXPERTS);
+            assert!(LOCAL_EXPERTS > 0 && TopK::SIZE > 0);
+            assert!(BatchVrfChunk::<Rows, Hidden>::SIZE * 4 + 256 <= crate::specialize::VRF);
+        }
+        let active = compaction.active_count.extent::<m![LocalExperts]>();
+        if active == 0 {
+            let x_dm: BatchDm<bf16, Rows, Hidden, Chips> = activations.to_dm(&mut device.tdma);
+            let zeros: BatchDm<bf16, Rows, Hidden, Chips> = device
+                .main
+                .begin(x_dm.view())
+                .fetch::<m![Hidden % ({ Bw<Rows, Hidden> }) / 16], m![Hidden % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_logic(LogicBinaryOpF32::BitAnd, 0.0_f32)
+                .vector_final()
+                .cast::<bf16, m![Hidden % 8 # 16]>()
+                .commit_trim::<m![Hidden % 8]>()
+                .commit();
+            return zeros.to_hbm(&mut device.tdma);
+        }
+
+        let e0 = read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
+        let gu0 = self.experts[e0].gate_up.forward(&mut *device, activations);
+        let mid0 = SwiGlu.forward(&mut *device, &gu0);
+        let out0 = self.experts[e0].down.forward(&mut *device, &mid0);
+        let mut accum = scale_to_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
+            device,
+            &out0,
+            &compaction.row_weights,
+            e0,
+        );
+        for idx in 1..active {
+            let e =
+                read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, idx);
+            let gu = self.experts[e].gate_up.forward(&mut *device, activations);
+            let mid = SwiGlu.forward(&mut *device, &gu);
+            let out = self.experts[e].down.forward(&mut *device, &mid);
+            accum = fma_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
+                device,
+                &out,
+                &compaction.row_weights,
+                e,
+                &accum,
+            );
+        }
+        round_accum_dm_to_bf16::<Rows, Hidden, Chips>(device, &accum)
+    }
+}
 
 impl<
     W,
@@ -2218,27 +2348,69 @@ fn fma_accum_dm<LocalExperts: AxisName, Rows: AxisName, Hidden: AxisName, Chips:
     let out_dm: BatchDm<bf16, Rows, Hidden, Chips> = expert_out.to_dm(&mut device.tdma);
     let wt_vrf =
         load_expert_weights_vrf::<LocalExperts, Rows, Hidden, Chips>(device, row_weights, expert);
-    let prev_vrf: BatchVrf<f32, Rows, Hidden, Chips> = device
-        .sub
-        .begin(prev_dm.view())
-        .fetch::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
-        .collect::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
-        .to_vrf();
-    device
-        .main
-        .begin(out_dm.view())
-        .fetch::<m![Hidden % ({ Bw<Rows, Hidden> }) / 16], m![Hidden % 16]>()
-        .fetch_cast::<f32>()
-        .collect::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Hidden % ({ Bw<Rows, Hidden> }) / 4], m![Hidden % 4]>()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wt_vrf)
-        .vector_fp_binary(FpBinaryOp::AddF, &prev_vrf)
-        .vector_widen_concat::<m![Hidden % ({ Bw<Rows, Hidden> }) / 8], m![Hidden % 8]>()
-        .vector_final()
-        .commit_trim::<m![Hidden % 8]>()
-        .commit()
+    let chunks = BatchWidth::<Rows, Hidden>::SIZE / BatchVrfChunk::<Rows, Hidden>::SIZE;
+    let mut next: DmTensor<
+        f32,
+        Chips,
+        BatchCluster<Rows>,
+        BatchSlice<Rows, Hidden>,
+        m![
+            Hidden % ({ Bw<Rows, Hidden> }) / ({ Bvc<Rows, Hidden> }),
+            Hidden % ({ Bvc<Rows, Hidden> })
+        ],
+    > = DmTensor::new();
+    for c in 0..chunks {
+        let prev_tile = prev_dm
+            .view()
+            .tile::<m![Hidden % ({ Bw<Rows, Hidden> }) / ({ Bvc<Rows, Hidden> })], 1, m![
+                Hidden % ({ Bw<Rows, Hidden> }) / ({ Bvc<Rows, Hidden> }) = 1
+                    # (Hidden % ({ Bw<Rows, Hidden> }) / ({ Bvc<Rows, Hidden> })),
+                Hidden % ({ Bvc<Rows, Hidden> })
+            ]>(c);
+        let prev_vrf: VrfTensor<
+            f32,
+            Chips,
+            BatchCluster<Rows>,
+            BatchSlice<Rows, Hidden>,
+            m![Hidden % ({ Bvc<Rows, Hidden> })],
+        > = device
+            .sub
+            .begin(prev_tile)
+            .fetch::<m![Hidden % ({ Bvc<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+            .collect::<m![Hidden % ({ Bvc<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+            .to_vrf();
+        let out_tile = out_dm
+            .view()
+            .tile::<m![Hidden % ({ Bw<Rows, Hidden> }) / ({ Bvc<Rows, Hidden> })], 1, m![
+                Hidden % ({ Bw<Rows, Hidden> }) / ({ Bvc<Rows, Hidden> }) = 1
+                    # (Hidden % ({ Bw<Rows, Hidden> }) / ({ Bvc<Rows, Hidden> })),
+                Hidden % ({ Bvc<Rows, Hidden> })
+            ]>(c);
+        device
+            .main
+            .begin(out_tile)
+            .fetch::<m![Hidden % ({ Bvc<Rows, Hidden> }) / 16], m![Hidden % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Hidden % ({ Bvc<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Hidden % ({ Bvc<Rows, Hidden> }) / 4], m![Hidden % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &wt_vrf)
+            .vector_fp_binary(FpBinaryOp::AddF, &prev_vrf)
+            .vector_widen_concat::<m![Hidden % ({ Bvc<Rows, Hidden> }) / 8], m![Hidden % 8]>()
+            .vector_final()
+            .commit_trim::<m![Hidden % 8]>()
+            .commit_view(
+                next.view_mut()
+                    .tile::<m![Hidden % ({ Bw<Rows, Hidden> }) / ({ Bvc<Rows, Hidden> })], 1, m![
+                        Hidden % ({ Bw<Rows, Hidden> }) / ({ Bvc<Rows, Hidden> }) = 1
+                            #{!} (Hidden % ({ Bw<Rows, Hidden> }) / ({ Bvc<Rows, Hidden> })),
+                        Hidden % ({ Bvc<Rows, Hidden> })
+                    ]>(c),
+            );
+    }
+    // SAFETY: chunked width axes flatten back to `Hidden % Bw`.
+    unsafe { next.reshape() }
 }
 
 fn round_accum_dm_to_bf16<Rows: AxisName, Hidden: AxisName, Chips: M>(

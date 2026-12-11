@@ -411,17 +411,6 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         input: HbmTensor<D, ChipMap<N>, m![F]>,
     ) -> HbmTensor<D, ChipMap<N>, m![F]> {
         type P<F> = Symbol<Passes<F>>;
-        if const { Passes::<F>::SIZE == 1 } {
-            // SAFETY: single-window reshape only renames the contiguous flat axis.
-            let tile: Local<D, ChipMap<N>, F> =
-                unsafe { input.view().reshape::<ChipMap<N>, m![{ Win<F> }]>() }
-                    .to_dm(&mut device.tdma);
-            let output = self
-                .reduce_window::<D, F>(device, tile)
-                .to_hbm::<m![{ Win<F> }]>(&mut device.tdma);
-            // SAFETY: inverse of the single-window axis rename above.
-            return unsafe { output.reshape() };
-        }
         // SAFETY: `Passes * Window == F::SIZE` splits the flat tensor into equal contiguous passes.
         let windows = unsafe {
             input
