@@ -3,9 +3,30 @@
 
 use super::{Attention, Context};
 use crate::Module;
-use furiosa_opt_std::prelude::Device;
+use crate::load::Load;
+use crate::tensor::memory::residency::Residency;
+use furiosa_opt_core::Mapping;
+use furiosa_opt_std::prelude::*;
+use std::marker::PhantomData;
+
+/// Five-level DM hardware placement for indexed sparse-attention query/index tiles.
+pub struct SelectedMap<Rows, Heads, HeadDim, Chips = m![1], const CHUNK: usize = 32>(
+    PhantomData<(Rows, Heads, HeadDim, Chips)>,
+);
+
+impl<Rows: AxisName, Heads: AxisName, HeadDim: AxisName, Chips: M, const CHUNK: usize> Mapping
+    for SelectedMap<Rows, Heads, HeadDim, Chips, CHUNK>
+{
+    type Sequence = m![Rows / { CHUNK }];
+    type Chip = Chips;
+    type Cluster = m![2];
+    type Slice = m![Heads];
+    type InSlice = m![Rows % { CHUNK }, HeadDim];
+}
 
 /// Writes this call's keys and values; attention reads only the history rows a selector picks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, DeviceSend, Load, Residency)]
+#[residency(children(Write, Select))]
 pub struct Selected<Write, Select> {
     pub write: Write,
     pub selector: Select,

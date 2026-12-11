@@ -5,7 +5,6 @@ use super::embeddings::{Chips, EPSILON};
 use super::packing::{PARTS, ROW_BLOCK};
 use super::request::{BlockCall, Prefix};
 use super::transformer::{Heads, LiveNormalizedQkv, Rotated, SCALE};
-use crate::Module;
 use crate::load::Named;
 use crate::modules::attention::{Full, NormalizedQkv};
 use crate::modules::parallel::{Exchanged, Gathered};
@@ -26,6 +25,7 @@ use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::memory::Hbm;
 use crate::tensor::parallel::{Parallel, Part};
 use crate::tensor::scalar::F32;
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Borrow, marker::PhantomData};
 

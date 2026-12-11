@@ -152,7 +152,9 @@ mod tests {
     /// Qwen GQA + GatedDelta + Norm + SwiGLU leaves compose under the minimal Mapping + Method core.
     #[test]
     fn qwen_gqa_gdn_norm_swiglu_leaves_typecheck_under_minimal_core() {
-        assert!(is_legal_mapping::<GqaMap<Rows, KvHeads, Head, Windows, 32>>());
+        assert!(is_legal_mapping::<
+            GqaMap<Rows, KvHeads, Head, Windows, m![1], 32>,
+        >());
         assert!(fits_sram::<bf16, GdnMap<Seq, ValHeads, Head, m![1], 32>>());
         assert!(is_legal_mapping::<NormTileMap<Seq, Hidden, 2>>());
         assert!(fits_sram::<bf16, SpreadMap<Hidden, Rows>>());

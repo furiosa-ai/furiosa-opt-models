@@ -58,11 +58,6 @@ use crate::tensor::{
 use crate::{Module, Then};
 
 #[allow(clippy::let_and_return, clippy::too_many_arguments)]
-pub use crate::schedule::generated::deepseek_v4::{
-    AttendTile, CodecTile, Fp8, HbmIo, HyperTile, IndexTile, Main, MainBf16, MainFp8, MainNvfp4,
-    MoeTile, Nv4, Pdma, PoolTile, Step, Sub, SubBf16, Sync, SyncTile, step_order,
-};
-
 pub mod chain_dm;
 #[allow(clippy::let_and_return, clippy::too_many_arguments)]
 pub mod chain_hbm;

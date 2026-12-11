@@ -367,9 +367,8 @@ where
             Head
         ]>(to);
         // SAFETY: `RowBlock::SIZE == 256`, so renaming the tiled axis to `B<R>` preserves coordinates.
-        let target = unsafe {
-            target.reshape::<Chips, m![{ P<W> }, Duo, { B<R> } #{!} ({ K<S> }), Head]>()
-        };
+        let target =
+            unsafe { target.reshape::<Chips, m![{ P<W> }, Duo, { B<R> } #{!} ({ K<S> }), Head]>() };
         v_parts.to_hbm_view(&mut device.tdma, target);
     }
 }

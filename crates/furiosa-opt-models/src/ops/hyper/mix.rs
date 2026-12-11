@@ -1559,7 +1559,14 @@ where
                 out.view_mut()
                     .reshape::<Chips, m![{ Pr } # Rows, { Symbol<super::Dest<Streams>> }, Hidden]>()
             };
-            Self::single_wave_view::<Chips, PrefixRows<16>, Hidden, super::Dest<Streams>, _>(
+            Self::single_wave_view_on::<
+                CONTEXT,
+                Chips,
+                PrefixRows<16>,
+                Hidden,
+                super::Dest<Streams>,
+                _,
+            >(
                 device,
                 s_compact.view(),
                 b_compact.view(),

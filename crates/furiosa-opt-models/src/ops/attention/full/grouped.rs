@@ -261,15 +261,7 @@ fn direct_pack_blocks<R: AxisName, Spans: AxisName, const RUNS: usize>(
 }
 
 /// Fused joined QKV projection writing interior 256-row V blocks directly into head-major `Tokens`.
-impl<
-    In: AxisName,
-    W: AxisName,
-    Storage,
-    Head,
-    Rotated,
-    const N: usize,
-    const SOURCE: QkvSource,
->
+impl<In: AxisName, W: AxisName, Storage, Head, Rotated, const N: usize, const SOURCE: QkvSource>
     Joined<
         Projection<
             Linear<

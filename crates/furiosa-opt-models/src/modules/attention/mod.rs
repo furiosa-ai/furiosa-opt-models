@@ -15,7 +15,7 @@ pub use latent::{Latent, LatentProjection, Sparse};
 
 pub use positioned::Positioned;
 
-pub use selected::Selected;
+pub use selected::{Selected, SelectedMap};
 
 pub use shared::Shared;
 

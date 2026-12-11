@@ -171,7 +171,8 @@ type DualBatchMut<S> = m![
     { Width<S> } % ({ DualExtent<S> })
 ];
 type DualCluster<S> = m![{ Width<S> } % ({ DualExtent<S> }) / ({ Extent<S> }) # 2];
-type DualWindowRows<D, S, Chips = m![1]> = DmTensor<D, Chips, DualCluster<S>, Slices<S>, Elements<S>>;
+type DualWindowRows<D, S, Chips = m![1]> =
+    DmTensor<D, Chips, DualCluster<S>, Slices<S>, Elements<S>>;
 type DualWindowRegisters<S, Chips = m![1]> =
     VrfTensor<f32, Chips, DualCluster<S>, Slices<S>, Elements<S>>;
 
@@ -300,10 +301,10 @@ impl Float for bf16 {
 
     fn combine_dual<S: M + 'static, const MULTIPLY: bool, Chips: M>(
         device: &mut Device,
-        lhs: &DualRows<Self, S, Chips>,
-        rhs: &DualRows<Self, S, Chips>,
-    ) -> DualRows<Self, S, Chips> {
-        let rhs: DualRegisters<S, Chips> = device
+        lhs: &DualWindowRows<Self, S, Chips>,
+        rhs: &DualWindowRows<Self, S, Chips>,
+    ) -> DualWindowRows<Self, S, Chips> {
+        let rhs: DualWindowRegisters<S, Chips> = device
             .sub
             .begin(rhs.view())
             .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
@@ -555,7 +556,9 @@ impl<S: M + 'static> Window<S> {
                     .tile::<m![{ Width<S> } / ({ DualExtent<S> })], 1, DualBatch<S>>(idx)
                     .to_dm_view(&mut device.tdma, r_dst.view_mut());
             };
-            let mut store_win = |device: &mut Device, out: &DualWindowRows<D, S, Chips>, idx: usize| {
+            let mut store_win = |device: &mut Device,
+                                 out: &DualWindowRows<D, S, Chips>,
+                                 idx: usize| {
                 out.view().to_hbm_view(
                     &mut device.tdma,
                     result

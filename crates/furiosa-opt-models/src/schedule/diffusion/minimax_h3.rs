@@ -621,13 +621,11 @@ where
         &mut *device,
         &prefix.with(input.value()),
     );
-    let projected =
-        full.qkv
-            .0
-            .projection
-            .0
-            .operation
-            .forward_packed_v(device, &gathered, context.call().keys());
+    let projected = full.qkv.0.projection.0.operation.forward_packed_v(
+        device,
+        &gathered,
+        context.call().keys(),
+    );
     let rows = projected.with(());
     let (raw_query, raw_key, values) = projected.into_value();
     let mut query: Split<R, A> = HbmTensor::new();

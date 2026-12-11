@@ -339,9 +339,8 @@ impl<S: AxisName> PackKeys<S> {
             Head
         ]>(const { KeyRows::<S>::SIZE - 256 });
         // SAFETY: renaming the tiled 256-row axis to `L` preserves every coordinate.
-        let target = unsafe {
-            target.reshape::<C, m![{ P<W> }, Duo, { L } #{!} ({ K<S> }), Head]>()
-        };
+        let target =
+            unsafe { target.reshape::<C, m![{ P<W> }, Duo, { L } #{!} ({ K<S> }), Head]>() };
         zero.view().to_hbm_view(&mut device.tdma, target);
     }
 
@@ -446,9 +445,8 @@ impl<S: AxisName> PackKeys<S> {
             Head
         ]>(to);
         // SAFETY: renaming the tiled 1024-row axis to `L` preserves every coordinate.
-        let target = unsafe {
-            target.reshape::<C, m![{ P<W> }, Duo, { L } #{!} ({ K<S> }), Head]>()
-        };
+        let target =
+            unsafe { target.reshape::<C, m![{ P<W> }, Duo, { L } #{!} ({ K<S> }), Head]>() };
         source.to_hbm_view(&mut device.tdma, target);
     }
 
@@ -528,7 +526,8 @@ impl<S: AxisName> PackKeys<S> {
         let rows = rows.min(R::SIZE - from).min(KeyRows::<S>::SIZE - to);
         if rows >= 128 {
             if const { R::SIZE >= 128 && KeyRows::<S>::SIZE >= 128 } {
-                CopyRows::<S, 128>(PhantomData).forward(device, ((input, from), (&mut *output, to)));
+                CopyRows::<S, 128>(PhantomData)
+                    .forward(device, ((input, from), (&mut *output, to)));
                 let shift = rows - 128;
                 if shift > 0 {
                     CopyRows::<S, 128>(PhantomData)
@@ -550,8 +549,10 @@ impl<S: AxisName> PackKeys<S> {
                     if const { R::SIZE >= $length && KeyRows::<S>::SIZE >= $length } {
                         let first = rows / (2 * $length) * (2 * $length);
                         for _ in 0..rows % (2 * $length) / $length {
-                            CopyRows::<S, $length>(PhantomData)
-                                .forward(device, ((input, from + first), (&mut *output, to + first)));
+                            CopyRows::<S, $length>(PhantomData).forward(
+                                device,
+                                ((input, from + first), (&mut *output, to + first)),
+                            );
                         }
                     }
                 };

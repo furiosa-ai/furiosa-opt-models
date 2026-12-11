@@ -2040,12 +2040,26 @@ pub(super) fn rotate_tile_view<
     OutInSlice: M,
 >(
     device: &mut Device,
-    rows: DmTensorView<'_, bf16, Chips, tiles::Half<Width, Head>, tiles::Slices<Width, Head>, InInSlice>,
+    rows: DmTensorView<
+        '_,
+        bf16,
+        Chips,
+        tiles::Half<Width, Head>,
+        tiles::Slices<Width, Head>,
+        InInSlice,
+    >,
     (low, high): &(
         TileCoefficients<Width, Head, Chips>,
         TileCoefficients<Width, Head, Chips>,
     ),
-    output: DmTensorViewMut<'_, bf16, Chips, tiles::Half<Width, Head>, tiles::Slices<Width, Head>, OutInSlice>,
+    output: DmTensorViewMut<
+        '_,
+        bf16,
+        Chips,
+        tiles::Half<Width, Head>,
+        tiles::Slices<Width, Head>,
+        OutInSlice,
+    >,
 ) {
     // SAFETY: a head is its two halves in order.
     let halves = unsafe {

@@ -238,7 +238,6 @@ type SharedTileChunk<Rows, KvHeads, Head, Chips = Chip> = DmTensor<
     m![KeyValue, Cache % 64, Head],
 >;
 
-
 type PackedInDm<Rows, KvHeads, Head, const N: usize, Chips = Chip> = DmTensor<
     bf16,
     Chips,
@@ -355,15 +354,15 @@ pub trait PackedSource<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Chips:
 }
 
 /// Five-level DM hardware placement of paged grouped-query attention cache chunks.
-pub struct GqaMap<Rows, KvHeads, Head, Windows, const N: usize = 32>(
-    PhantomData<(Rows, KvHeads, Head, Windows)>,
+pub struct GqaMap<Rows, KvHeads, Head, Windows, Chips = m![1], const N: usize = 32>(
+    PhantomData<(Rows, KvHeads, Head, Windows, Chips)>,
 );
 
-impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize> Mapping
-    for GqaMap<Rows, KvHeads, Head, Windows, N>
+impl<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, Chips: M, const N: usize>
+    Mapping for GqaMap<Rows, KvHeads, Head, Windows, Chips, N>
 {
     type Sequence = m![Windows, { Tiles<Rows, N> }];
-    type Chip = Chip;
+    type Chip = Chips;
     type Cluster = Cluster<Rows>;
     type Slice = CacheSlices<Rows, KvHeads>;
     type InSlice = m![{ TileRows<Rows, N> }, KeyValue, Cache % 64, Head];
@@ -5350,8 +5349,10 @@ mod tests {
         use crate::schedule::algebra::{Context, is_legal_mapping};
 
         axes![TestRows = 32, TestWindows = 4];
-        type Map = super::GqaMap<TestRows, KvHeads, Head, TestWindows, 32>;
+        type Map = super::GqaMap<TestRows, KvHeads, Head, TestWindows>;
+        type Tp4Map = super::GqaMap<TestRows, KvHeads, Head, TestWindows, m![4], 32>;
         assert!(is_legal_mapping::<Map>());
+        assert!(is_legal_mapping::<Tp4Map>());
         assert_eq!(super::context(Context::Main), Context::Main);
         assert_eq!(super::context(Context::Sub), Context::Sub);
     }
