@@ -5,36 +5,42 @@ use furiosa_opt_core::Module;
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    Chips, EPSILON, Experts, Fp8Linear, Head, Hidden, LocalIntermediate, LocalKeyHeads, MoeWave,
-    Placement, Q36Routed, RoutedExperts, Scatter, Selected, ShardLayerRows, ShardRows,
-    attn_moe_fused_r512_schedule, attn_moe_fused_schedule, attn_moe_r512_schedule,
-    attn_moe_schedule, gdn_moe_fused_r512_schedule, gdn_moe_fused_schedule, gdn_moe_r512_schedule,
-    gdn_moe_schedule, step_40l_r512_schedule, step_40l_schedule,
+    Chips, EPSILON, Experts, Fp8Linear, Head, Hidden, LayerRows, LocalIntermediate, LocalKeyHeads,
+    MoeWave, Placement, Q36Routed, Q36Router, Reduce, RoutedExperts, Scatter, Selected,
+    ShardLayerRows, ShardRows, Vocabulary, attn_moe_fused_r512_schedule, attn_moe_fused_schedule,
+    attn_moe_r512_schedule, attn_moe_schedule, attn_moe_small_schedule,
+    full_step_40l_r512_schedule, full_step_40l_schedule, gdn_moe_fused_r512_schedule,
+    gdn_moe_fused_schedule, gdn_moe_r512_schedule, gdn_moe_schedule, gdn_moe_small_schedule,
+    layer_schedule, moe_schedule, step_40l_r512_schedule, step_40l_schedule,
 };
-use crate::Op;
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::attention::gqa::{Pages, Windowed};
 use crate::ops::collective::{
     AllGather, GatherLinear, GatherLinearPair, LinearScatter, LinearScatterNorm, LinearScatterRms,
     Pieces,
 };
+use crate::ops::convolution::causal::{CausalConv1d, ConvState};
 use crate::ops::linear::grouped_moe::{StackedSwiGlu, WithResidual};
-use crate::ops::linear::rows::{KChunk, QuantizedRows};
-use crate::ops::linear::{ColumnSlice, Linear, Quantized};
+use crate::ops::linear::rows::{DequantizeRows, KChunk, QuantizedRows};
+use crate::ops::linear::{ColumnSlice, Linear, Quantized, RowSelectedLmHead};
 use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::SwiGlu;
+use crate::ops::pointwise::add::Add;
 use crate::ops::pointwise::gated::SigmoidMul;
 use crate::ops::recurrent::gated_delta::{ChunkWy, GdnGates, GdnState};
+use crate::ops::reduction::ArgmaxSampler;
 use crate::ops::rotary::{Rotary, Rotation};
 use crate::ops::routing::{SoftmaxTopKRouter, UNIT_SCALE};
 use crate::ops::swiglu::GateUp;
 use crate::tensor::cache::Blocks;
+use crate::tensor::live::Small;
+use crate::tensor::scalar::Value;
 
 axes![
     LocalKvHeads = 1,
     LocalKvWidth = 512,
     AttnQGate = 4096,
-    AttnWindows = 4,
+    AttnWindows = 16,
     LocalValWidth = 2048,
     LocalQkvzWidth = 6144,
     DeltaGroups = 2,
@@ -44,7 +50,10 @@ axes![
     DeltaChunks512 = 8,
     DeltaChunkLen = 64,
     ShardRows512 = 256,
-    MoeWave512 = 16
+    MoeWave512 = 16,
+    SmallRows = 64,
+    ConvTaps = 4,
+    SelectedRows = 32
 ];
 
 pub type Gather = AllGather<Placement>;
@@ -52,6 +61,13 @@ pub type LocalQueries = QueryWidth<2048>;
 pub type LayerRowAxis = Pieces<ShardRows, 2>;
 pub type LayerRowAxis512 = Pieces<ShardRows512, 2>;
 pub type ShardLayerRows512 = HbmTensor<bf16, Chips, m![ShardRows512, Hidden]>;
+pub type SmallLayerRows = Small<HbmTensor<bf16, Chips, m![SmallRows, Hidden]>>;
+pub type SmallKvRows = Small<HbmTensor<bf16, Chips, m![SmallRows, LocalKvWidth]>>;
+pub type GdnConv = CausalConv1d<ConvTaps, LocalQkvzWidth, Chips>;
+pub type GdnConvState = ConvState<ConvTaps, LocalQkvzWidth, Chips>;
+pub type GdnFullState = (GdnLayerState, GdnConvState);
+pub type SelectedOffsets = HbmTensor<i32, Chips, m![SelectedRows]>;
+pub type SelectedTokens = HbmTensor<i32, Chips, m![SelectedRows, 1 # 4]>;
 pub type QuantizedShardRows = QuantizedRows<ShardRows, Hidden, 16, Chips>;
 pub type QuantizedShardRows512 = QuantizedRows<ShardRows512, Hidden, 16, Chips>;
 pub type QuantizedShardCodes = HbmTensor<
@@ -96,6 +112,48 @@ pub type MlpPrep = GatherLinearPair<
 >;
 
 pub const ATTN_SCALE: usize = geometry::scale(Head::SIZE);
+
+#[derive(DeviceSend)]
+pub struct NpuLayer {
+    pub norm1: RmsNorm<Hidden, EPSILON, Chips>,
+    pub q_proj: Fp8Linear<Hidden, QueryWidth<2048>>,
+    pub o_proj: Fp8Linear<QueryWidth<2048>, Hidden>,
+    pub reduce: Reduce,
+    pub norm2: RmsNorm<Hidden, EPSILON, Chips>,
+    pub gate_up: Linear<Hidden, GateUp<LocalIntermediate>, Chips>,
+    pub swiglu: Quantized<SwiGlu, 16>,
+    pub down: Fp8Linear<LocalIntermediate, Hidden>,
+    pub scatter: Scatter,
+}
+
+#[device(chip = 2)]
+pub fn q36_layer(device: &mut Device, layer: &NpuLayer, input: &LayerRows) -> ShardLayerRows {
+    layer_schedule::layer_step(device, layer, &mut (), input)
+}
+
+#[derive(DeviceSend)]
+pub struct NpuMoeLayer {
+    pub norm1: RmsNorm<Hidden, EPSILON, Chips>,
+    pub q_proj: Fp8Linear<Hidden, QueryWidth<2048>>,
+    pub o_proj: Fp8Linear<QueryWidth<2048>, Hidden>,
+    pub reduce: Reduce,
+    pub norm2: RmsNorm<Hidden, EPSILON, Chips>,
+    pub gate_up: Linear<Hidden, GateUp<LocalIntermediate>, Chips>,
+    pub swiglu: Quantized<SwiGlu, 16>,
+    pub down: Fp8Linear<LocalIntermediate, Hidden>,
+    pub moe: RoutedExperts<Q36Router, Q36Routed>,
+    pub add: Add,
+    pub scatter: Scatter,
+}
+
+#[device(chip = 2)]
+pub fn q36_moe_layer(
+    device: &mut Device,
+    layer: &NpuMoeLayer,
+    input: &LayerRows,
+) -> ShardLayerRows {
+    moe_schedule::moe_step(device, layer, &mut (), input)
+}
 
 #[derive(DeviceSend)]
 pub struct GdnMoeLayer {
@@ -237,6 +295,7 @@ pub fn q36_attn_moe_layer_r512(
 #[derive(DeviceSend)]
 pub struct GdnMoeFused {
     pub qkvz_proj: GatherLinear<Fp8Linear<Hidden, LocalQkvzWidth>, Placement>,
+    pub conv: GdnConv,
     pub recurrence: ChunkWy<
         LocalKeyHeads,
         DeltaGroups,
@@ -262,7 +321,8 @@ pub struct GdnMoeFused {
     >,
 }
 
-impl<'a, Env: Copy> Module<(&'a QuantizedShardRows, &'a GdnLayerGates), Env, &mut GdnLayerState>
+impl<'a, Env: Copy>
+    Module<(&'a QuantizedShardRows, &'a GdnLayerGates, &'a Value<Chips>), Env, &mut GdnFullState>
     for GdnMoeFused
 {
     type Output = QuantizedShardRows;
@@ -271,10 +331,27 @@ impl<'a, Env: Copy> Module<(&'a QuantizedShardRows, &'a GdnLayerGates), Env, &mu
         &self,
         device: &mut Device,
         _env: Env,
-        state: &mut GdnLayerState,
-        (input, gates): (&'a QuantizedShardRows, &'a GdnLayerGates),
+        state: &mut GdnFullState,
+        (input, gates, live_rows): (&'a QuantizedShardRows, &'a GdnLayerGates, &'a Value<Chips>),
     ) -> QuantizedShardRows {
-        gdn_moe_fused_schedule::gdn_moe_fused_step(device, self, state, input, gates)
+        gdn_moe_fused_schedule::gdn_moe_fused_step(device, self, state, input, gates, live_rows)
+    }
+}
+
+impl<'a, Env: Copy>
+    Module<(&'a SmallLayerRows, &'a GdnLayerGates, &'a Value<Chips>), Env, &mut GdnFullState>
+    for GdnMoeFused
+{
+    type Output = SmallLayerRows;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _env: Env,
+        state: &mut GdnFullState,
+        (input, gates, live_rows): (&'a SmallLayerRows, &'a GdnLayerGates, &'a Value<Chips>),
+    ) -> SmallLayerRows {
+        gdn_moe_small_schedule::gdn_moe_small_step(device, self, state, input, gates, live_rows)
     }
 }
 
@@ -308,6 +385,7 @@ impl<'a, Env: Copy>
             &'a AttnRotation,
             &'a AttnBlocks,
             &'a AttnPages,
+            &'a Value<Chips>,
         ),
         Env,
         &mut (),
@@ -320,11 +398,12 @@ impl<'a, Env: Copy>
         device: &mut Device,
         _env: Env,
         _state: &mut (),
-        (input, rotation, cache, pages): (
+        (input, rotation, cache, pages, live_rows): (
             &'a QuantizedShardRows,
             &'a AttnRotation,
             &'a AttnBlocks,
             &'a AttnPages,
+            &'a Value<Chips>,
         ),
     ) -> QuantizedShardRows {
         attn_moe_fused_schedule::attn_moe_fused_step(
@@ -335,6 +414,49 @@ impl<'a, Env: Copy>
             rotation,
             cache,
             pages,
+            live_rows,
+        )
+        .0
+    }
+}
+
+impl<'a, Env: Copy>
+    Module<
+        (
+            &'a SmallLayerRows,
+            &'a AttnRotation,
+            &'a AttnBlocks,
+            &'a AttnPages,
+            &'a Value<Chips>,
+        ),
+        Env,
+        &mut (),
+    > for AttnMoeFused
+{
+    type Output = SmallLayerRows;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _env: Env,
+        _state: &mut (),
+        (input, rotation, cache, pages, live_rows): (
+            &'a SmallLayerRows,
+            &'a AttnRotation,
+            &'a AttnBlocks,
+            &'a AttnPages,
+            &'a Value<Chips>,
+        ),
+    ) -> SmallLayerRows {
+        attn_moe_small_schedule::attn_moe_small_step(
+            device,
+            self,
+            &mut (),
+            input,
+            rotation,
+            cache,
+            pages,
+            live_rows,
         )
         .0
     }
@@ -345,27 +467,69 @@ pub struct Step40L {
     pub entry_norm: Quantized<RmsNorm<Hidden, EPSILON, Chips>, 16>,
     pub gdn: GdnMoeFused,
     pub attn: AttnMoeFused,
+    pub dequant: DequantizeRows,
 }
 
 #[device(chip = 2)]
 pub fn q36_step_40l(
     device: &mut Device,
     model: &Step40L,
-    state: &mut GdnLayerState,
+    state: &mut GdnFullState,
     input: &ShardLayerRows,
     gates: &GdnLayerGates,
     rotation: &AttnRotation,
     cache: &AttnBlocks,
     pages: &AttnPages,
-) -> (QuantizedShardCodes, QuantizedShardScales) {
-    let x = Op::forward(&model.entry_norm, device, input);
-    let out = step_40l_schedule::step_40l(device, model, state, x, gates, rotation, cache, pages);
-    (out.codes, out.scales)
+    live_rows: &Value<Chips>,
+) -> ShardLayerRows {
+    step_40l_schedule::step_40l(
+        device, model, state, input, gates, rotation, cache, pages, live_rows,
+    )
+}
+
+#[derive(DeviceSend)]
+pub struct FullStep40L {
+    pub entry_norm: Quantized<RmsNorm<Hidden, EPSILON, Chips>, 16>,
+    pub gdn: GdnMoeFused,
+    pub attn: AttnMoeFused,
+    pub dequant: DequantizeRows,
+    pub final_norm: RmsNorm<Hidden, EPSILON, Chips>,
+    pub final_gather: Gather,
+    pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, Vocabulary>>,
+    pub sampler: ArgmaxSampler<Vocabulary, Chips>,
+}
+
+#[device(chip = 2)]
+pub fn q36_full_step_40l(
+    device: &mut Device,
+    model: &FullStep40L,
+    state: &mut GdnFullState,
+    input: &ShardLayerRows,
+    gates: &GdnLayerGates,
+    rotation: &AttnRotation,
+    cache: &AttnBlocks,
+    pages: &AttnPages,
+    live_rows: &Value<Chips>,
+    select_offsets: &SelectedOffsets,
+) -> SelectedTokens {
+    full_step_40l_schedule::full_step_40l(
+        device,
+        model,
+        state,
+        input,
+        gates,
+        rotation,
+        cache,
+        pages,
+        live_rows,
+        select_offsets,
+    )
 }
 
 #[derive(DeviceSend)]
 pub struct GdnMoeFused512 {
     pub qkvz_proj: GatherLinear<Fp8Linear<Hidden, LocalQkvzWidth>, Placement>,
+    pub conv: GdnConv,
     pub recurrence: ChunkWy<
         LocalKeyHeads,
         DeltaGroups,
@@ -392,7 +556,7 @@ pub struct GdnMoeFused512 {
 }
 
 impl<'a, Env: Copy>
-    Module<(&'a QuantizedShardRows512, &'a GdnLayerGates512), Env, &mut GdnLayerState>
+    Module<(&'a QuantizedShardRows512, &'a GdnLayerGates512), Env, &mut GdnFullState>
     for GdnMoeFused512
 {
     type Output = QuantizedShardRows512;
@@ -401,7 +565,7 @@ impl<'a, Env: Copy>
         &self,
         device: &mut Device,
         _env: Env,
-        state: &mut GdnLayerState,
+        state: &mut GdnFullState,
         (input, gates): (&'a QuantizedShardRows512, &'a GdnLayerGates512),
     ) -> QuantizedShardRows512 {
         gdn_moe_fused_r512_schedule::gdn_moe_fused_step_r512(device, self, state, input, gates)
@@ -475,22 +639,58 @@ pub struct Step40L512 {
     pub entry_norm: Quantized<RmsNorm<Hidden, EPSILON, Chips>, 16>,
     pub gdn: GdnMoeFused512,
     pub attn: AttnMoeFused512,
+    pub dequant: DequantizeRows,
 }
 
 #[device(chip = 2)]
 pub fn q36_step_40l_r512(
     device: &mut Device,
     model: &Step40L512,
-    state: &mut GdnLayerState,
+    state: &mut GdnFullState,
     input: &ShardLayerRows512,
     gates: &GdnLayerGates512,
     rotation: &AttnRotation512,
     cache: &AttnBlocks,
     pages: &AttnPages512,
-) -> (QuantizedShardCodes512, QuantizedShardScales512) {
-    let x = Op::forward(&model.entry_norm, device, input);
-    let out = step_40l_r512_schedule::step_40l_r512(
-        device, model, state, x, gates, rotation, cache, pages,
-    );
-    (out.codes, out.scales)
+) -> ShardLayerRows512 {
+    step_40l_r512_schedule::step_40l_r512(
+        device, model, state, input, gates, rotation, cache, pages,
+    )
+}
+
+#[derive(DeviceSend)]
+pub struct FullStep40L512 {
+    pub entry_norm: Quantized<RmsNorm<Hidden, EPSILON, Chips>, 16>,
+    pub gdn: GdnMoeFused512,
+    pub attn: AttnMoeFused512,
+    pub dequant: DequantizeRows,
+    pub final_norm: RmsNorm<Hidden, EPSILON, Chips>,
+    pub final_gather: Gather,
+    pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, Vocabulary>>,
+    pub sampler: ArgmaxSampler<Vocabulary, Chips>,
+}
+
+#[device(chip = 2)]
+pub fn q36_full_step_40l_r512(
+    device: &mut Device,
+    model: &FullStep40L512,
+    state: &mut GdnFullState,
+    input: &ShardLayerRows512,
+    gates: &GdnLayerGates512,
+    rotation: &AttnRotation512,
+    cache: &AttnBlocks,
+    pages: &AttnPages512,
+    select_offsets: &SelectedOffsets,
+) -> SelectedTokens {
+    full_step_40l_r512_schedule::full_step_40l_r512(
+        device,
+        model,
+        state,
+        input,
+        gates,
+        rotation,
+        cache,
+        pages,
+        select_offsets,
+    )
 }

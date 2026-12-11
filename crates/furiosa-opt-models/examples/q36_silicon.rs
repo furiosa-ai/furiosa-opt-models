@@ -9,45 +9,52 @@ use std::time::Instant;
 
 use furiosa_opt_models::models::decoder::hybrid::qwen3_6_moe::layers::{
     ATTN_SCALE, AttnBlocks, AttnMoeFused, AttnMoeFused512, AttnMoeLayer, AttnMoeLayer512,
-    AttnPages, AttnPages512, AttnQGate, AttnRotation, AttnRotation512, AttnWindows, DeltaChunks,
-    DeltaChunks512, DeltaGroups, DeltaKeyHead, DeltaValHead, Gather, GdnLayerGates,
-    GdnLayerGates512, GdnLayerState, GdnMoeFused, GdnMoeFused512, GdnMoeLayer, GdnMoeLayer512,
-    LayerRowAxis, LayerRowAxis512, LocalKvHeads, LocalKvWidth, LocalQkvzWidth, LocalQueries,
-    LocalValWidth, MlpPrep, Q36LogitRouter, Q36Routed512, ShardLayerRows512, ShardRows512, Step40L,
-    Step40L512, q36_attn_moe_layer, q36_attn_moe_layer_r512, q36_gdn_moe_layer,
-    q36_gdn_moe_layer_r512, q36_step_40l, q36_step_40l_r512,
+    AttnPages, AttnPages512, AttnQGate, AttnRotation, AttnRotation512, AttnWindows, ConvTaps,
+    DeltaChunks, DeltaChunks512, DeltaGroups, DeltaKeyHead, DeltaValHead, FullStep40L,
+    FullStep40L512, Gather, GdnConv, GdnConvState, GdnFullState, GdnLayerGates, GdnLayerGates512,
+    GdnLayerState, GdnMoeFused, GdnMoeFused512, GdnMoeLayer, GdnMoeLayer512, LayerRowAxis,
+    LayerRowAxis512, LocalKvHeads, LocalKvWidth, LocalQkvzWidth, LocalQueries, LocalValWidth,
+    MlpPrep, Q36LogitRouter, Q36Routed512, SelectedOffsets, SelectedRows, ShardLayerRows512,
+    ShardRows512, Step40L, Step40L512, q36_attn_moe_layer, q36_attn_moe_layer_r512,
+    q36_full_step_40l, q36_full_step_40l_r512, q36_gdn_moe_layer, q36_gdn_moe_layer_r512,
+    q36_step_40l, q36_step_40l_r512,
 };
 use furiosa_opt_models::models::decoder::hybrid::qwen3_6_moe::{
     Chips, Experts, Fp8Linear, Head, Hidden, LocalIntermediate, LocalKeyHeads, NpuLayer,
     NpuMoeLayer, Q36Routed, Q36Router, Reduce, RoutedExperts, Scatter, ShardLayerRows, ShardRows,
-    q36_layer, q36_moe_layer,
+    Vocabulary, q36_layer, q36_moe_layer,
 };
 use furiosa_opt_models::ops::attention::geometry::{QueryGroups, QueryWidth};
 use furiosa_opt_models::ops::attention::gqa::{Cache, Pages, Windowed};
 use furiosa_opt_models::ops::collective::{
     GatherLinear, LinearScatter, LinearScatterNorm, LinearScatterRms, Pieces,
 };
+use furiosa_opt_models::ops::convolution::causal::CausalConv1d;
 use furiosa_opt_models::ops::index::table::{BlockCounts, BlockIndex};
 use furiosa_opt_models::ops::linear::grouped_moe::{
     StackedFp8, WithResidual, pack_down_fp8, pack_down_scales, pack_gate_up_fp8,
     pack_gate_up_scales,
 };
-use furiosa_opt_models::ops::linear::{ColumnSlice, Linear, Quantized};
+use furiosa_opt_models::ops::linear::{
+    ColumnSlice, DequantizeRows, Linear, Quantized, RowSelectedLmHead,
+};
 use furiosa_opt_models::ops::normalization::RmsNorm;
 use furiosa_opt_models::ops::pointwise::SwiGlu;
 use furiosa_opt_models::ops::pointwise::add::Add;
 use furiosa_opt_models::ops::pointwise::gated::SigmoidMul;
 use furiosa_opt_models::ops::recurrent::gated_delta::{ChunkWy, GdnGates};
+use furiosa_opt_models::ops::reduction::ArgmaxSampler;
 use furiosa_opt_models::ops::rotary::Rotary;
 use furiosa_opt_models::ops::swiglu::GateUp;
 use furiosa_opt_models::tensor::cache::{Block, Blocks, KeyValue};
 use furiosa_opt_models::tensor::form::{Weight, fp8, grouped};
 use furiosa_opt_models::tensor::memory;
+use furiosa_opt_models::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
 use tracing::field::{Field, Visit};
 
-axes![CacheBlocks = 32];
+axes![CacheBlocks = 512];
 
 #[derive(Default, Clone)]
 struct NpuSpan {
@@ -533,6 +540,56 @@ async fn run_moe(
     report_summary(&tag, &host_out, host_us, task_us);
 }
 
+fn balanced_route_table() -> [[usize; 8]; 256] {
+    // 8-regular map: k=0 identity preserves 40L routing; k=1..7 random bijections match E[active(B)].
+    let mut table = [[0usize; 8]; 256];
+    for r in 0..256 {
+        table[r][0] = r;
+    }
+    let mut seed: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut next_u64 = || -> u64 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    for k in 1..8 {
+        let mut perm: Vec<usize> = (0..256).collect();
+        for i in (1..256).rev() {
+            let j = (next_u64() as usize) % (i + 1);
+            perm.swap(i, j);
+        }
+        for r in 0..256 {
+            let collides = |row: usize, cand: usize, t: &[[usize; 8]; 256]| -> bool {
+                (0..k).any(|prev| t[row][prev] == cand)
+            };
+            if collides(r, perm[r], &table) {
+                for j in 0..256 {
+                    if j != r && !collides(r, perm[j], &table) && !collides(j, perm[r], &table) {
+                        perm.swap(r, j);
+                        break;
+                    }
+                }
+            }
+        }
+        for r in 0..256 {
+            table[r][k] = perm[r];
+        }
+    }
+    table
+}
+
+fn count_active_experts(live_rows: usize) -> usize {
+    let table = balanced_route_table();
+    let mut seen = [false; 256];
+    for r in 0..live_rows.min(256) {
+        for &e in &table[r] {
+            seen[e] = true;
+        }
+    }
+    seen.iter().filter(|&&v| v).count()
+}
+
 async fn upload_balanced_router_and_moe<R: AxisName, W: AxisName>(
     device: &mut Device,
     balanced: bool,
@@ -550,12 +607,12 @@ async fn upload_balanced_router_and_moe<R: AxisName, W: AxisName>(
     >,
 ) {
     let router_w = if balanced {
+        let table = balanced_route_table();
         let mut rw = vec![bf16::from_f32(0.0); Experts::SIZE * Hidden::SIZE];
-        for e in 0..Experts::SIZE {
-            for k in 0..8 {
-                let block = (e + Experts::SIZE - k) % Experts::SIZE;
+        for (block, experts) in table.iter().enumerate() {
+            for (k, &e) in experts.iter().enumerate() {
                 let weight = if preserve_40l {
-                    if k == 0 { 1.0 } else { 0.5 }
+                    if k == 0 { 1.0 } else { 0.25 }
                 } else {
                     1.0
                 };
@@ -1312,52 +1369,297 @@ async fn run_attn_moe_r512(
     report_summary(&tag, &host_out, host_us, task_us);
 }
 
-fn report_f32_summary(tag: &str, host_out: &[f32], mut host_us: Vec<f64>, mut task_us: Vec<f64>) {
-    let (mut nan_count, mut inf_count) = (0usize, 0usize);
-    let (mut min_v, mut max_v, mut sum_v) = (f32::INFINITY, f32::NEG_INFINITY, 0.0f64);
-    for &v in host_out {
-        if v.is_nan() {
-            nan_count += 1;
-        } else if v.is_infinite() {
-            inf_count += 1;
-        } else {
-            min_v = min_v.min(v);
-            max_v = max_v.max(v);
-            sum_v += f64::from(v);
-        }
+async fn upload_gdn_conv(device: &mut Device) -> GdnConv {
+    let taps = [0.05f32, 0.05, 0.10, 0.80];
+    let mut per_chip = Vec::with_capacity(ConvTaps::SIZE * LocalQkvzWidth::SIZE);
+    for &t in &taps {
+        per_chip.extend(std::iter::repeat_n(bf16::from_f32(t), LocalQkvzWidth::SIZE));
     }
-    let valid = host_out.len().saturating_sub(nan_count + inf_count);
-    let mean_v = if valid > 0 {
-        sum_v / valid as f64
-    } else {
-        f64::NAN
-    };
-    host_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    task_us.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let host_med = host_us[host_us.len() / 2];
-    let task_med = if task_us.is_empty() {
-        f64::NAN
-    } else {
-        task_us[task_us.len() / 2]
-    };
-    let task_min = task_us.first().copied().unwrap_or(f64::NAN);
-    let task_max = task_us.last().copied().unwrap_or(f64::NAN);
-    println!(
-        "SUMMARY tag={tag} n={} host_med_us={host_med:.2} task_med_us={task_med:.2} task_min_us={task_min:.2} task_max_us={task_max:.2} elems={} nan={nan_count} inf={inf_count} min={min_v:.6} max={max_v:.6} mean={mean_v:.6}",
-        host_us.len(),
-        host_out.len()
-    );
+    CausalConv1d::new(upload_bf16_vec::<m![ConvTaps, LocalQkvzWidth]>(device, per_chip).await)
 }
 
-async fn run_step_40l_r256(
+async fn upload_gdn_full_state(device: &mut Device) -> GdnFullState {
+    let ssm = upload_gdn_state(device).await;
+    let conv: GdnConvState = upload_bf16::<m![ConvTaps, LocalQkvzWidth]>(device, 0.0).await;
+    (ssm, conv)
+}
+
+async fn upload_live_rows(device: &mut Device, live: usize) -> Value<Chips> {
+    HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![live as i32; 2])
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap()
+        .into()
+}
+
+async fn build_decode_pages(device: &mut Device, live_rows: usize, ctx_len: usize) -> AttnPages {
+    let rows = LayerRowAxis::SIZE;
+    let win_n = AttnWindows::SIZE;
+    let blk_n = BlockIndex::SIZE;
+    let windows = ctx_len.div_ceil(Cache::SIZE).max(1);
+    assert!(windows <= win_n);
+    let stride = AttnBlocks::BLOCK_STRIDE;
+
+    let mut table_vec = vec![0i32; 2 * rows * win_n * blk_n];
+    let per_chip_t = rows * win_n * blk_n;
+    for chip in 0..2 {
+        for r in 0..rows {
+            for w in 0..windows {
+                for blk in 0..blk_n {
+                    let phys = (w * blk_n + blk + (r % 4) * 2) % CacheBlocks::SIZE;
+                    table_vec[chip * per_chip_t + (r * win_n + w) * blk_n + blk] =
+                        (phys as i32) * stride;
+                }
+            }
+        }
+    }
+    let table = HostTensor::<i32, m![{ Chips }, LayerRowAxis, AttnWindows, BlockIndex]>::from_vec(
+        table_vec,
+    )
+    .to_hbm(&mut device.pdma)
+    .await
+    .unwrap();
+
+    let mut len_vec = vec![0i32; 2 * win_n * rows];
+    let per_chip_l = win_n * rows;
+    for chip in 0..2 {
+        for w in 0..windows {
+            let win_toks = ctx_len.saturating_sub(w * Cache::SIZE).min(Cache::SIZE);
+            let win_blks = win_toks.div_ceil(Block::SIZE) as i32;
+            for r in 0..rows {
+                len_vec[chip * per_chip_l + w * rows + r] = if r < live_rows {
+                    win_blks
+                } else if w == 0 {
+                    1
+                } else {
+                    0
+                };
+            }
+        }
+    }
+    let lengths: BlockCounts<LayerRowAxis, AttnWindows, Chips> =
+        HostTensor::<i32, m![{ Chips }, AttnWindows, LayerRowAxis]>::from_vec(len_vec)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+
+    let mut bias_vec = vec![f32::NEG_INFINITY; 2 * rows * win_n * Cache::SIZE];
+    let per_chip_b = rows * win_n * Cache::SIZE;
+    for chip in 0..2 {
+        for r in 0..rows {
+            for w in 0..windows {
+                let valid = if r < live_rows {
+                    ctx_len.saturating_sub(w * Cache::SIZE).min(Cache::SIZE)
+                } else if w == 0 {
+                    1
+                } else {
+                    0
+                };
+                let base = chip * per_chip_b + (r * win_n + w) * Cache::SIZE;
+                for t in 0..valid {
+                    bias_vec[base + t] = 0.0;
+                }
+            }
+        }
+    }
+    let bias =
+        HostTensor::<f32, m![{ Chips }, LayerRowAxis, AttnWindows, Cache]>::from_vec(bias_vec)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+    let rest = HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![(windows - 1) as i32; 2])
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap()
+        .into();
+    Pages {
+        table,
+        lengths,
+        bias,
+        rest,
+    }
+}
+
+async fn build_mixed_pages(
     device: &mut Device,
-    spans: &Arc<Mutex<Vec<NpuSpan>>>,
-    warmup: usize,
-    iters: usize,
-    pattern: &str,
-    trace_out: Option<&str>,
-) {
-    let balanced = pattern == "balanced";
+    decode_rows: usize,
+    decode_ctx: usize,
+) -> AttnPages {
+    let rows = LayerRowAxis::SIZE;
+    let win_n = AttnWindows::SIZE;
+    let blk_n = BlockIndex::SIZE;
+    let dec_windows = decode_ctx.div_ceil(Cache::SIZE).max(1);
+    assert!(dec_windows <= win_n);
+    let stride = AttnBlocks::BLOCK_STRIDE;
+
+    let mut table_vec = vec![0i32; 2 * rows * win_n * blk_n];
+    let per_chip_t = rows * win_n * blk_n;
+    for chip in 0..2 {
+        for r in 0..rows {
+            for w in 0..dec_windows {
+                for blk in 0..blk_n {
+                    let phys = (w * blk_n + blk) % CacheBlocks::SIZE;
+                    table_vec[chip * per_chip_t + (r * win_n + w) * blk_n + blk] =
+                        (phys as i32) * stride;
+                }
+            }
+        }
+    }
+    let table = HostTensor::<i32, m![{ Chips }, LayerRowAxis, AttnWindows, BlockIndex]>::from_vec(
+        table_vec,
+    )
+    .to_hbm(&mut device.pdma)
+    .await
+    .unwrap();
+
+    let mut len_vec = vec![0i32; 2 * win_n * rows];
+    let per_chip_l = win_n * rows;
+    for chip in 0..2 {
+        for w in 0..dec_windows {
+            for r in 0..rows {
+                let n_blks = if r < decode_rows {
+                    decode_ctx
+                        .saturating_sub(w * Cache::SIZE)
+                        .min(Cache::SIZE)
+                        .div_ceil(Block::SIZE) as i32
+                } else if w == 0 {
+                    ((r - decode_rows) + 1).div_ceil(Block::SIZE) as i32
+                } else {
+                    0
+                };
+                len_vec[chip * per_chip_l + w * rows + r] = n_blks;
+            }
+        }
+    }
+    let lengths: BlockCounts<LayerRowAxis, AttnWindows, Chips> =
+        HostTensor::<i32, m![{ Chips }, AttnWindows, LayerRowAxis]>::from_vec(len_vec)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+
+    let mut bias_vec = vec![f32::NEG_INFINITY; 2 * rows * win_n * Cache::SIZE];
+    let per_chip_b = rows * win_n * Cache::SIZE;
+    for chip in 0..2 {
+        for r in 0..rows {
+            for w in 0..dec_windows {
+                let valid = if r < decode_rows {
+                    decode_ctx.saturating_sub(w * Cache::SIZE).min(Cache::SIZE)
+                } else if w == 0 {
+                    ((r - decode_rows) + 1).min(Cache::SIZE)
+                } else {
+                    0
+                };
+                let base = chip * per_chip_b + (r * win_n + w) * Cache::SIZE;
+                for t in 0..valid {
+                    bias_vec[base + t] = 0.0;
+                }
+            }
+        }
+    }
+    let bias =
+        HostTensor::<f32, m![{ Chips }, LayerRowAxis, AttnWindows, Cache]>::from_vec(bias_vec)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+    let rest = HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![(dec_windows - 1) as i32; 2])
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap()
+        .into();
+    Pages {
+        table,
+        lengths,
+        bias,
+        rest,
+    }
+}
+
+async fn build_chunked_pages_r512(device: &mut Device, prefix_len: usize) -> AttnPages512 {
+    assert!(prefix_len.is_multiple_of(Cache::SIZE));
+    let rows = LayerRowAxis512::SIZE;
+    let win_n = AttnWindows::SIZE;
+    let blk_n = BlockIndex::SIZE;
+    let prefix_windows = prefix_len / Cache::SIZE;
+    let windows = prefix_windows + 1;
+    assert!(windows <= win_n);
+    let stride = AttnBlocks::BLOCK_STRIDE;
+
+    let mut table_vec = vec![0i32; 2 * rows * win_n * blk_n];
+    let per_chip_t = rows * win_n * blk_n;
+    for chip in 0..2 {
+        for r in 0..rows {
+            for w in 0..windows {
+                for blk in 0..blk_n {
+                    let phys = (w * blk_n + blk) % CacheBlocks::SIZE;
+                    table_vec[chip * per_chip_t + (r * win_n + w) * blk_n + blk] =
+                        (phys as i32) * stride;
+                }
+            }
+        }
+    }
+    let table =
+        HostTensor::<i32, m![{ Chips }, LayerRowAxis512, AttnWindows, BlockIndex]>::from_vec(
+            table_vec,
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+
+    let mut len_vec = vec![0i32; 2 * win_n * rows];
+    let per_chip_l = win_n * rows;
+    for chip in 0..2 {
+        for w in 0..windows {
+            for r in 0..rows {
+                len_vec[chip * per_chip_l + w * rows + r] = if w < prefix_windows {
+                    blk_n as i32
+                } else {
+                    (r + 1).div_ceil(Block::SIZE) as i32
+                };
+            }
+        }
+    }
+    let lengths: BlockCounts<LayerRowAxis512, AttnWindows, Chips> =
+        HostTensor::<i32, m![{ Chips }, AttnWindows, LayerRowAxis512]>::from_vec(len_vec)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+
+    let mut bias_vec = vec![f32::NEG_INFINITY; 2 * rows * win_n * Cache::SIZE];
+    let per_chip_b = rows * win_n * Cache::SIZE;
+    for chip in 0..2 {
+        for r in 0..rows {
+            for w in 0..windows {
+                let valid = if w < prefix_windows {
+                    Cache::SIZE
+                } else {
+                    (r + 1).min(Cache::SIZE)
+                };
+                let base = chip * per_chip_b + (r * win_n + w) * Cache::SIZE;
+                for t in 0..valid {
+                    bias_vec[base + t] = 0.0;
+                }
+            }
+        }
+    }
+    let bias =
+        HostTensor::<f32, m![{ Chips }, LayerRowAxis512, AttnWindows, Cache]>::from_vec(bias_vec)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+    let rest = HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![(windows - 1) as i32; 2])
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap()
+        .into();
+    Pages {
+        table,
+        lengths,
+        bias,
+        rest,
+    }
+}
+
+async fn build_step_40l_model(device: &mut Device, balanced: bool) -> Step40L {
     let (gdn_router, gdn_routed) = upload_balanced_router_and_moe::<
         LayerRowAxis,
         furiosa_opt_models::models::decoder::hybrid::qwen3_6_moe::MoeWave,
@@ -1378,12 +1680,18 @@ async fn run_step_40l_r256(
     } else {
         upload_fp8::<LocalQueries, Hidden>(device, 1.0, 1.0 / 2048.0).await
     };
-    let model = Step40L {
+    let shared_scale = if balanced {
+        1.0 / 16384.0
+    } else {
+        1.0 / 2048.0
+    };
+    Step40L {
         entry_norm: Quantized(RmsNorm::new(Weight::new(
             upload_bf16::<m![Hidden]>(device, 1.0).await,
         ))),
         gdn: GdnMoeFused {
             qkvz_proj: GatherLinear::new(upload_qkvz_proj(device, balanced).await),
+            conv: upload_gdn_conv(device).await,
             recurrence: ChunkWy::new(),
             out_scatter_norm: LinearScatterRms::new(
                 out_proj,
@@ -1393,11 +1701,7 @@ async fn run_step_40l_r256(
                 Linear::new(Weight::new(
                     upload_bf16::<m![{ Symbol<GateUp<LocalIntermediate>> }, Hidden]>(
                         device,
-                        if balanced {
-                            1.0 / 16384.0
-                        } else {
-                            1.0 / 2048.0
-                        },
+                        shared_scale,
                     )
                     .await,
                 )),
@@ -1429,11 +1733,7 @@ async fn run_step_40l_r256(
                 Linear::new(Weight::new(
                     upload_bf16::<m![{ Symbol<GateUp<LocalIntermediate>> }, Hidden]>(
                         device,
-                        if balanced {
-                            1.0 / 16384.0
-                        } else {
-                            1.0 / 2048.0
-                        },
+                        shared_scale,
                     )
                     .await,
                 )),
@@ -1450,105 +1750,11 @@ async fn run_step_40l_r256(
                 Weight::new(upload_bf16::<m![Hidden]>(device, 1.0).await),
             ),
         },
-    };
-    let input: ShardLayerRows = upload_shard_input::<ShardRows>(device, balanced).await;
-    let mut state = upload_gdn_state(device).await;
-    let gates: GdnLayerGates = upload_gdn_gates::<DeltaChunks>(
-        device,
-        if balanced { 0.5 } else { 0.9 },
-        if balanced { 0.005 } else { 0.05 },
-    )
-    .await;
-    let rotation = AttnRotation {
-        low: upload_bf16::<m![LayerRowAxis, Head]>(device, 1.0).await,
-        high: upload_bf16::<m![LayerRowAxis, Head]>(device, 0.0).await,
-    };
-    let cache = upload_attn_cache(device).await;
-    let pages: AttnPages = upload_attn_pages::<LayerRowAxis>(device).await;
-    let tag = format!("step_40l_r256_{pattern}");
-    let mut last = None;
-    for _ in 0..warmup {
-        spans.lock().unwrap().clear();
-        last = Some(
-            launch(
-                q36_step_40l,
-                (
-                    &mut *device,
-                    &model,
-                    &mut state,
-                    &input,
-                    &gates,
-                    &rotation,
-                    &cache,
-                    &pages,
-                ),
-            )
-            .await
-            .unwrap(),
-        );
+        dequant: DequantizeRows,
     }
-    let (mut host_us, mut task_us, mut last_spans) = (
-        Vec::with_capacity(iters),
-        Vec::with_capacity(iters),
-        Vec::new(),
-    );
-    for iter in 0..iters {
-        spans.lock().unwrap().clear();
-        let t0 = Instant::now();
-        let out = launch(
-            q36_step_40l,
-            (
-                &mut *device,
-                &model,
-                &mut state,
-                &input,
-                &gates,
-                &rotation,
-                &cache,
-                &pages,
-            ),
-        )
-        .await
-        .unwrap();
-        let dt = t0.elapsed().as_secs_f64() * 1e6;
-        let iter_spans: Vec<NpuSpan> = spans.lock().unwrap().drain(..).collect();
-        let t_us = task_us_from_spans(&iter_spans);
-        println!(
-            "ITER tag={tag} idx={iter} host_us={dt:.2} task_2ghz_us={} spans={}",
-            t_us.map_or_else(|| "none".to_owned(), |v| format!("{v:.2}")),
-            iter_spans.len()
-        );
-        host_us.push(dt);
-        if let Some(v) = t_us {
-            task_us.push(v);
-        }
-        if iter + 1 == iters {
-            last_spans = iter_spans;
-        }
-        last = Some(out);
-    }
-    if let Some(path) = trace_out {
-        write_trace(path, &last_spans);
-    }
-    let host_scales = last
-        .unwrap()
-        .1
-        .to_host::<m![{ Chips }, ShardRows]>(&mut device.pdma)
-        .await
-        .unwrap()
-        .into_vec();
-    report_f32_summary(&tag, &host_scales, host_us, task_us);
 }
 
-async fn run_step_40l_r512(
-    device: &mut Device,
-    spans: &Arc<Mutex<Vec<NpuSpan>>>,
-    warmup: usize,
-    iters: usize,
-    pattern: &str,
-    trace_out: Option<&str>,
-) {
-    let balanced = pattern == "balanced";
+async fn build_step_40l_r512_model(device: &mut Device, balanced: bool) -> Step40L512 {
     let (gdn_router, gdn_routed) = upload_balanced_router_and_moe::<
         LayerRowAxis512,
         furiosa_opt_models::models::decoder::hybrid::qwen3_6_moe::layers::MoeWave512,
@@ -1569,12 +1775,18 @@ async fn run_step_40l_r512(
     } else {
         upload_fp8::<LocalQueries, Hidden>(device, 1.0, 1.0 / 2048.0).await
     };
-    let model = Step40L512 {
+    let shared_scale = if balanced {
+        1.0 / 16384.0
+    } else {
+        1.0 / 2048.0
+    };
+    Step40L512 {
         entry_norm: Quantized(RmsNorm::new(Weight::new(
             upload_bf16::<m![Hidden]>(device, 1.0).await,
         ))),
         gdn: GdnMoeFused512 {
             qkvz_proj: GatherLinear::new(upload_qkvz_proj(device, balanced).await),
+            conv: upload_gdn_conv(device).await,
             recurrence: ChunkWy::new(),
             out_scatter_norm: LinearScatterRms::new(
                 out_proj,
@@ -1584,11 +1796,7 @@ async fn run_step_40l_r512(
                 Linear::new(Weight::new(
                     upload_bf16::<m![{ Symbol<GateUp<LocalIntermediate>> }, Hidden]>(
                         device,
-                        if balanced {
-                            1.0 / 16384.0
-                        } else {
-                            1.0 / 2048.0
-                        },
+                        shared_scale,
                     )
                     .await,
                 )),
@@ -1620,11 +1828,7 @@ async fn run_step_40l_r512(
                 Linear::new(Weight::new(
                     upload_bf16::<m![{ Symbol<GateUp<LocalIntermediate>> }, Hidden]>(
                         device,
-                        if balanced {
-                            1.0 / 16384.0
-                        } else {
-                            1.0 / 2048.0
-                        },
+                        shared_scale,
                     )
                     .await,
                 )),
@@ -1641,9 +1845,123 @@ async fn run_step_40l_r512(
                 Weight::new(upload_bf16::<m![Hidden]>(device, 1.0).await),
             ),
         },
+        dequant: DequantizeRows,
+    }
+}
+
+async fn run_step_40l_r256(
+    device: &mut Device,
+    spans: &Arc<Mutex<Vec<NpuSpan>>>,
+    warmup: usize,
+    iters: usize,
+    pattern: &str,
+    trace_out: Option<&str>,
+) {
+    let balanced = pattern == "balanced";
+    let model = build_step_40l_model(device, balanced).await;
+    let input: ShardLayerRows = upload_shard_input::<ShardRows>(device, balanced).await;
+    let mut state = upload_gdn_full_state(device).await;
+    let gates: GdnLayerGates = upload_gdn_gates::<DeltaChunks>(
+        device,
+        if balanced { 0.5 } else { 0.9 },
+        if balanced { 0.005 } else { 0.05 },
+    )
+    .await;
+    let rotation = AttnRotation {
+        low: upload_bf16::<m![LayerRowAxis, Head]>(device, 1.0).await,
+        high: upload_bf16::<m![LayerRowAxis, Head]>(device, 0.0).await,
     };
+    let cache = upload_attn_cache(device).await;
+    let pages: AttnPages = upload_attn_pages::<LayerRowAxis>(device).await;
+    let live_rows = upload_live_rows(device, LayerRowAxis::SIZE).await;
+    let tag = format!("step_40l_r256_{pattern}");
+    let mut last = None;
+    for _ in 0..warmup {
+        spans.lock().unwrap().clear();
+        last = Some(
+            launch(
+                q36_step_40l,
+                (
+                    &mut *device,
+                    &model,
+                    &mut state,
+                    &input,
+                    &gates,
+                    &rotation,
+                    &cache,
+                    &pages,
+                    &live_rows,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let (mut host_us, mut task_us, mut last_spans) = (
+        Vec::with_capacity(iters),
+        Vec::with_capacity(iters),
+        Vec::new(),
+    );
+    for iter in 0..iters {
+        spans.lock().unwrap().clear();
+        let t0 = Instant::now();
+        let out = launch(
+            q36_step_40l,
+            (
+                &mut *device,
+                &model,
+                &mut state,
+                &input,
+                &gates,
+                &rotation,
+                &cache,
+                &pages,
+                &live_rows,
+            ),
+        )
+        .await
+        .unwrap();
+        let dt = t0.elapsed().as_secs_f64() * 1e6;
+        let iter_spans: Vec<NpuSpan> = spans.lock().unwrap().drain(..).collect();
+        let t_us = task_us_from_spans(&iter_spans);
+        println!(
+            "ITER tag={tag} idx={iter} host_us={dt:.2} task_2ghz_us={} spans={}",
+            t_us.map_or_else(|| "none".to_owned(), |v| format!("{v:.2}")),
+            iter_spans.len()
+        );
+        host_us.push(dt);
+        if let Some(v) = t_us {
+            task_us.push(v);
+        }
+        if iter + 1 == iters {
+            last_spans = iter_spans;
+        }
+        last = Some(out);
+    }
+    if let Some(path) = trace_out {
+        write_trace(path, &last_spans);
+    }
+    let host_out = last
+        .unwrap()
+        .to_host::<m![{ Chips }, ShardRows, Hidden]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+    report_summary(&tag, &host_out, host_us, task_us);
+}
+
+async fn run_step_40l_r512(
+    device: &mut Device,
+    spans: &Arc<Mutex<Vec<NpuSpan>>>,
+    warmup: usize,
+    iters: usize,
+    pattern: &str,
+    trace_out: Option<&str>,
+) {
+    let balanced = pattern == "balanced";
+    let model = build_step_40l_r512_model(device, balanced).await;
     let input: ShardLayerRows512 = upload_shard_input::<ShardRows512>(device, balanced).await;
-    let mut state = upload_gdn_state(device).await;
+    let mut state = upload_gdn_full_state(device).await;
     let gates: GdnLayerGates512 = upload_gdn_gates::<DeltaChunks512>(device, 0.9, 0.05).await;
     let rotation = AttnRotation512 {
         low: upload_bf16::<m![LayerRowAxis512, Head]>(device, 1.0).await,
@@ -1716,14 +2034,506 @@ async fn run_step_40l_r512(
     if let Some(path) = trace_out {
         write_trace(path, &last_spans);
     }
-    let host_scales = last
+    let host_out = last
         .unwrap()
-        .1
-        .to_host::<m![{ Chips }, ShardRows512]>(&mut device.pdma)
+        .to_host::<m![{ Chips }, ShardRows512, Hidden]>(&mut device.pdma)
         .await
         .unwrap()
         .into_vec();
-    report_f32_summary(&tag, &host_scales, host_us, task_us);
+    report_summary(&tag, &host_out, host_us, task_us);
+}
+
+async fn run_iter11_curve(
+    device: &mut Device,
+    spans: &Arc<Mutex<Vec<NpuSpan>>>,
+    warmup: usize,
+    iters: usize,
+    trace_dir: Option<&str>,
+) {
+    let model = build_step_40l_model(device, true).await;
+    let input: ShardLayerRows = upload_shard_input::<ShardRows>(device, true).await;
+    let gates: GdnLayerGates = upload_gdn_gates::<DeltaChunks>(device, 0.5, 0.005).await;
+    let rotation = AttnRotation {
+        low: upload_bf16::<m![LayerRowAxis, Head]>(device, 1.0).await,
+        high: upload_bf16::<m![LayerRowAxis, Head]>(device, 0.0).await,
+    };
+    let cache = upload_attn_cache(device).await;
+
+    let scenarios: Vec<(&str, usize, AttnPages)> = vec![
+        ("B1_1k", 1, build_decode_pages(device, 1, 1024).await),
+        ("B8_1k", 8, build_decode_pages(device, 8, 1024).await),
+        ("B32_1k", 32, build_decode_pages(device, 32, 1024).await),
+        ("B64_1k", 64, build_decode_pages(device, 64, 1024).await),
+        ("B128_1k", 128, build_decode_pages(device, 128, 1024).await),
+        ("B128_4k", 128, build_decode_pages(device, 128, 4096).await),
+        (
+            "R256_h0",
+            256,
+            upload_attn_pages::<LayerRowAxis>(device).await,
+        ),
+        (
+            "Mixed_d32_p224",
+            256,
+            build_mixed_pages(device, 32, 1024).await,
+        ),
+    ];
+
+    for (label, live_n, pages) in scenarios {
+        let active_e = count_active_experts(live_n);
+        println!(
+            "SCENARIO label={label} live_rows={live_n} distinct_active_experts={active_e}/256"
+        );
+        let live_rows = upload_live_rows(device, live_n).await;
+        let mut state = upload_gdn_full_state(device).await;
+        let mut last = None;
+        for _ in 0..warmup {
+            spans.lock().unwrap().clear();
+            last = Some(
+                launch(
+                    q36_step_40l,
+                    (
+                        &mut *device,
+                        &model,
+                        &mut state,
+                        &input,
+                        &gates,
+                        &rotation,
+                        &cache,
+                        &pages,
+                        &live_rows,
+                    ),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let (mut host_us, mut task_us, mut last_spans) = (
+            Vec::with_capacity(iters),
+            Vec::with_capacity(iters),
+            Vec::new(),
+        );
+        for iter in 0..iters {
+            spans.lock().unwrap().clear();
+            let t0 = Instant::now();
+            let out = launch(
+                q36_step_40l,
+                (
+                    &mut *device,
+                    &model,
+                    &mut state,
+                    &input,
+                    &gates,
+                    &rotation,
+                    &cache,
+                    &pages,
+                    &live_rows,
+                ),
+            )
+            .await
+            .unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1e6;
+            let iter_spans: Vec<NpuSpan> = spans.lock().unwrap().drain(..).collect();
+            let t_us = task_us_from_spans(&iter_spans);
+            println!(
+                "ITER tag={label} idx={iter} host_us={dt:.2} task_2ghz_us={} spans={}",
+                t_us.map_or_else(|| "none".to_owned(), |v| format!("{v:.2}")),
+                iter_spans.len()
+            );
+            host_us.push(dt);
+            if let Some(v) = t_us {
+                task_us.push(v);
+            }
+            if iter + 1 == iters {
+                last_spans = iter_spans;
+            }
+            last = Some(out);
+        }
+        if let Some(dir) = trace_dir {
+            write_trace(&format!("{dir}/q36_iter11_{label}.tsv"), &last_spans);
+        }
+        let host_out = last
+            .unwrap()
+            .to_host::<m![{ Chips }, ShardRows, Hidden]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        report_summary(label, &host_out, host_us, task_us);
+    }
+}
+
+async fn run_iter11_r512(
+    device: &mut Device,
+    spans: &Arc<Mutex<Vec<NpuSpan>>>,
+    warmup: usize,
+    iters: usize,
+    trace_dir: Option<&str>,
+) {
+    let model = build_step_40l_r512_model(device, true).await;
+    let input: ShardLayerRows512 = upload_shard_input::<ShardRows512>(device, true).await;
+    let gates: GdnLayerGates512 = upload_gdn_gates::<DeltaChunks512>(device, 0.5, 0.005).await;
+    let rotation = AttnRotation512 {
+        low: upload_bf16::<m![LayerRowAxis512, Head]>(device, 1.0).await,
+        high: upload_bf16::<m![LayerRowAxis512, Head]>(device, 0.0).await,
+    };
+    let cache = upload_attn_cache(device).await;
+
+    let scenarios: Vec<(&str, AttnPages512)> = vec![
+        ("C512_h0", build_chunked_pages_r512(device, 0).await),
+        ("C512_h4k", build_chunked_pages_r512(device, 4096).await),
+    ];
+
+    for (label, pages) in scenarios {
+        let mut state = upload_gdn_full_state(device).await;
+        let mut last = None;
+        for _ in 0..warmup {
+            spans.lock().unwrap().clear();
+            last = Some(
+                launch(
+                    q36_step_40l_r512,
+                    (
+                        &mut *device,
+                        &model,
+                        &mut state,
+                        &input,
+                        &gates,
+                        &rotation,
+                        &cache,
+                        &pages,
+                    ),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let (mut host_us, mut task_us, mut last_spans) = (
+            Vec::with_capacity(iters),
+            Vec::with_capacity(iters),
+            Vec::new(),
+        );
+        for iter in 0..iters {
+            spans.lock().unwrap().clear();
+            let t0 = Instant::now();
+            let out = launch(
+                q36_step_40l_r512,
+                (
+                    &mut *device,
+                    &model,
+                    &mut state,
+                    &input,
+                    &gates,
+                    &rotation,
+                    &cache,
+                    &pages,
+                ),
+            )
+            .await
+            .unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1e6;
+            let iter_spans: Vec<NpuSpan> = spans.lock().unwrap().drain(..).collect();
+            let t_us = task_us_from_spans(&iter_spans);
+            println!(
+                "ITER tag={label} idx={iter} host_us={dt:.2} task_2ghz_us={} spans={}",
+                t_us.map_or_else(|| "none".to_owned(), |v| format!("{v:.2}")),
+                iter_spans.len()
+            );
+            host_us.push(dt);
+            if let Some(v) = t_us {
+                task_us.push(v);
+            }
+            if iter + 1 == iters {
+                last_spans = iter_spans;
+            }
+            last = Some(out);
+        }
+        if let Some(dir) = trace_dir {
+            write_trace(&format!("{dir}/q36_iter11_{label}.tsv"), &last_spans);
+        }
+        let host_out = last
+            .unwrap()
+            .to_host::<m![{ Chips }, ShardRows512, Hidden]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        report_summary(label, &host_out, host_us, task_us);
+    }
+}
+
+async fn run_iter11_full_step(
+    device: &mut Device,
+    spans: &Arc<Mutex<Vec<NpuSpan>>>,
+    warmup: usize,
+    iters: usize,
+    trace_dir: Option<&str>,
+) {
+    let base = build_step_40l_model(device, true).await;
+    let final_norm_w = upload_bf16::<m![Hidden]>(device, 1.0).await;
+    let lm_proj = upload_fp8::<Hidden, Vocabulary>(device, 0.25, 1.0 / 2048.0).await;
+    let ranks: Vec<i32> = (0..Vocabulary::SIZE)
+        .map(|i| (Vocabulary::SIZE - 1 - i) as i32)
+        .collect::<Vec<_>>()
+        .repeat(2);
+    let indices = HostTensor::<i32, m![{ Chips }, Vocabulary]>::from_vec(ranks.clone())
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    let model = FullStep40L {
+        entry_norm: base.entry_norm,
+        gdn: base.gdn,
+        attn: base.attn,
+        dequant: base.dequant,
+        final_norm: RmsNorm::new(Weight::new(final_norm_w)),
+        final_gather: Gather::default(),
+        lm_head: RowSelectedLmHead::new(lm_proj),
+        sampler: ArgmaxSampler::new(indices),
+    };
+    let input: ShardLayerRows = upload_shard_input::<ShardRows>(device, true).await;
+    let gates: GdnLayerGates = upload_gdn_gates::<DeltaChunks>(device, 0.5, 0.005).await;
+    let rotation = AttnRotation {
+        low: upload_bf16::<m![LayerRowAxis, Head]>(device, 1.0).await,
+        high: upload_bf16::<m![LayerRowAxis, Head]>(device, 0.0).await,
+    };
+    let cache = upload_attn_cache(device).await;
+    let row_bytes = (Hidden::SIZE * size_of::<bf16>()) as i32;
+    let offset_vals: Vec<i32> = (0..SelectedRows::SIZE)
+        .map(|r| (r as i32) * row_bytes)
+        .collect::<Vec<_>>()
+        .repeat(2);
+    let select_offsets: SelectedOffsets =
+        HostTensor::<i32, m![{ Chips }, SelectedRows]>::from_vec(offset_vals)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+
+    let scenarios: Vec<(&str, usize, AttnPages)> = vec![
+        ("FULL_B1_1k", 1, build_decode_pages(device, 1, 1024).await),
+        (
+            "FULL_B128_1k",
+            128,
+            build_decode_pages(device, 128, 1024).await,
+        ),
+        (
+            "FULL_Mixed_d32_p224",
+            256,
+            build_mixed_pages(device, 32, 1024).await,
+        ),
+    ];
+
+    for (label, live_n, pages) in scenarios {
+        let live_rows = upload_live_rows(device, live_n).await;
+        let mut state = upload_gdn_full_state(device).await;
+        let mut last = None;
+        for _ in 0..warmup {
+            spans.lock().unwrap().clear();
+            last = Some(
+                launch(
+                    q36_full_step_40l,
+                    (
+                        &mut *device,
+                        &model,
+                        &mut state,
+                        &input,
+                        &gates,
+                        &rotation,
+                        &cache,
+                        &pages,
+                        &live_rows,
+                        &select_offsets,
+                    ),
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let (mut host_us, mut task_us, mut last_spans) = (
+            Vec::with_capacity(iters),
+            Vec::with_capacity(iters),
+            Vec::new(),
+        );
+        for iter in 0..iters {
+            spans.lock().unwrap().clear();
+            let t0 = Instant::now();
+            let out = launch(
+                q36_full_step_40l,
+                (
+                    &mut *device,
+                    &model,
+                    &mut state,
+                    &input,
+                    &gates,
+                    &rotation,
+                    &cache,
+                    &pages,
+                    &live_rows,
+                    &select_offsets,
+                ),
+            )
+            .await
+            .unwrap();
+            let dt = t0.elapsed().as_secs_f64() * 1e6;
+            let iter_spans: Vec<NpuSpan> = spans.lock().unwrap().drain(..).collect();
+            let t_us = task_us_from_spans(&iter_spans);
+            println!(
+                "ITER tag={label} idx={iter} host_us={dt:.2} task_2ghz_us={} spans={}",
+                t_us.map_or_else(|| "none".to_owned(), |v| format!("{v:.2}")),
+                iter_spans.len()
+            );
+            host_us.push(dt);
+            if let Some(v) = t_us {
+                task_us.push(v);
+            }
+            if iter + 1 == iters {
+                last_spans = iter_spans;
+            }
+            last = Some(out);
+        }
+        if let Some(dir) = trace_dir {
+            write_trace(&format!("{dir}/q36_iter11_{label}.tsv"), &last_spans);
+        }
+        let tokens = last
+            .unwrap()
+            .to_host::<m![{ Chips }, SelectedRows, 1 # 4]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let sample: Vec<i32> = (0..SelectedRows::SIZE).map(|r| tokens[r * 4]).collect();
+        for &tok in &sample {
+            assert!(
+                tok >= 0 && (tok as usize) < Vocabulary::SIZE,
+                "invalid token {tok} ({label})"
+            );
+        }
+        host_us.sort_by(|a, b| a.total_cmp(b));
+        task_us.sort_by(|a, b| a.total_cmp(b));
+        let task_med = task_us[task_us.len() / 2];
+        println!(
+            "SILICON_SUMMARY tag={label} tokens={} first4={:?} task_2ghz_median_us={:.2} (min={:.2}, max={:.2}) host_median_us={:.2}",
+            sample.len(),
+            &sample[..4],
+            task_med,
+            task_us[0],
+            task_us[task_us.len() - 1],
+            host_us[host_us.len() / 2]
+        );
+    }
+
+    drop(model);
+    let base512 = build_step_40l_r512_model(device, true).await;
+    let final_norm_w512 = upload_bf16::<m![Hidden]>(device, 1.0).await;
+    let lm_proj512 = upload_fp8::<Hidden, Vocabulary>(device, 0.25, 1.0 / 2048.0).await;
+    let indices512 = HostTensor::<i32, m![{ Chips }, Vocabulary]>::from_vec(ranks)
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    let model512 = FullStep40L512 {
+        entry_norm: base512.entry_norm,
+        gdn: base512.gdn,
+        attn: base512.attn,
+        dequant: base512.dequant,
+        final_norm: RmsNorm::new(Weight::new(final_norm_w512)),
+        final_gather: Gather::default(),
+        lm_head: RowSelectedLmHead::new(lm_proj512),
+        sampler: ArgmaxSampler::new(indices512),
+    };
+    let input512: ShardLayerRows512 = upload_shard_input::<ShardRows512>(device, true).await;
+    let gates512: GdnLayerGates512 = upload_gdn_gates::<DeltaChunks512>(device, 0.5, 0.005).await;
+    let rotation512 = AttnRotation512 {
+        low: upload_bf16::<m![LayerRowAxis512, Head]>(device, 1.0).await,
+        high: upload_bf16::<m![LayerRowAxis512, Head]>(device, 0.0).await,
+    };
+    let pages512 = build_chunked_pages_r512(device, 0).await;
+    let mut state512 = upload_gdn_full_state(device).await;
+    let label = "FULL_C512_h0";
+    let mut last = None;
+    for _ in 0..warmup {
+        spans.lock().unwrap().clear();
+        last = Some(
+            launch(
+                q36_full_step_40l_r512,
+                (
+                    &mut *device,
+                    &model512,
+                    &mut state512,
+                    &input512,
+                    &gates512,
+                    &rotation512,
+                    &cache,
+                    &pages512,
+                    &select_offsets,
+                ),
+            )
+            .await
+            .unwrap(),
+        );
+    }
+    let (mut host_us, mut task_us, mut last_spans) = (
+        Vec::with_capacity(iters),
+        Vec::with_capacity(iters),
+        Vec::new(),
+    );
+    for iter in 0..iters {
+        spans.lock().unwrap().clear();
+        let t0 = Instant::now();
+        let out = launch(
+            q36_full_step_40l_r512,
+            (
+                &mut *device,
+                &model512,
+                &mut state512,
+                &input512,
+                &gates512,
+                &rotation512,
+                &cache,
+                &pages512,
+                &select_offsets,
+            ),
+        )
+        .await
+        .unwrap();
+        let dt = t0.elapsed().as_secs_f64() * 1e6;
+        let iter_spans: Vec<NpuSpan> = spans.lock().unwrap().drain(..).collect();
+        let t_us = task_us_from_spans(&iter_spans);
+        println!(
+            "ITER tag={label} idx={iter} host_us={dt:.2} task_2ghz_us={} spans={}",
+            t_us.map_or_else(|| "none".to_owned(), |v| format!("{v:.2}")),
+            iter_spans.len()
+        );
+        host_us.push(dt);
+        if let Some(v) = t_us {
+            task_us.push(v);
+        }
+        if iter + 1 == iters {
+            last_spans = iter_spans;
+        }
+        last = Some(out);
+    }
+    if let Some(dir) = trace_dir {
+        write_trace(&format!("{dir}/q36_iter11_{label}.tsv"), &last_spans);
+    }
+    let tokens = last
+        .unwrap()
+        .to_host::<m![{ Chips }, SelectedRows, 1 # 4]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+    let sample: Vec<i32> = (0..SelectedRows::SIZE).map(|r| tokens[r * 4]).collect();
+    for &tok in &sample {
+        assert!(
+            tok >= 0 && (tok as usize) < Vocabulary::SIZE,
+            "invalid token {tok} ({label})"
+        );
+    }
+    host_us.sort_by(|a, b| a.total_cmp(b));
+    task_us.sort_by(|a, b| a.total_cmp(b));
+    let task_med = task_us[task_us.len() / 2];
+    println!(
+        "SILICON_SUMMARY tag={label} tokens={} first4={:?} task_2ghz_median_us={:.2} (min={:.2}, max={:.2}) host_median_us={:.2}",
+        sample.len(),
+        &sample[..4],
+        task_med,
+        task_us[0],
+        task_us[task_us.len() - 1],
+        host_us[host_us.len() / 2]
+    );
 }
 
 fn main() {
@@ -1751,6 +2561,7 @@ fn main() {
     let trace_attn512 = std::env::var("TRACE_ATTN512").ok();
     let trace_step40l = std::env::var("TRACE_STEP40L").ok();
     let trace_step40l512 = std::env::var("TRACE_STEP40L512").ok();
+    let trace_dir = std::env::var("TRACE_DIR").ok();
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1845,6 +2656,15 @@ fn main() {
                 trace_step40l512.as_deref(),
             )
             .await;
+        }
+        if mode == "iter11_curve" || mode == "iter11_all" {
+            run_iter11_curve(&mut device, &spans, warmup, iters, trace_dir.as_deref()).await;
+        }
+        if mode == "iter11_r512" || mode == "iter11_all" {
+            run_iter11_r512(&mut device, &spans, warmup, iters, trace_dir.as_deref()).await;
+        }
+        if mode == "iter11_full" || mode == "iter11_all" {
+            run_iter11_full_step(&mut device, &spans, warmup, iters, trace_dir.as_deref()).await;
         }
     });
 }

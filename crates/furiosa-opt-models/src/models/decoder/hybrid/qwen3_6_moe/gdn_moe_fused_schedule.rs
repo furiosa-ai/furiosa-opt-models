@@ -93,16 +93,6 @@ impl Mapping for HbmS1C2K1P1I6291456 {
     type InSlice = m![6291456];
 }
 
-pub struct DmS1C2K2P256I1024;
-
-impl Mapping for DmS1C2K2P256I1024 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![1024];
-}
-
 pub struct DmS1C2K2P256I3072;
 
 impl Mapping for DmS1C2K2P256I3072 {
@@ -111,6 +101,16 @@ impl Mapping for DmS1C2K2P256I3072 {
     type Cluster = m![2];
     type Slice = m![256];
     type InSlice = m![3072];
+}
+
+pub struct DmS1C2K2P256I1024;
+
+impl Mapping for DmS1C2K2P256I1024 {
+    type Sequence = m![1];
+    type Chip = m![2];
+    type Cluster = m![2];
+    type Slice = m![256];
+    type InSlice = m![1024];
 }
 
 pub struct DmS1C2K2P256I256;
@@ -206,9 +206,10 @@ impl Mapping for DmS1C2K2P16I256 {
 pub fn gdn_moe_fused_step(
     device: &mut Device,
     model: &super::layers::GdnMoeFused,
-    state: &mut super::layers::GdnLayerState,
+    state: &mut super::layers::GdnFullState,
     x: &super::layers::QuantizedShardRows,
     gates: &super::layers::GdnLayerGates,
+    live_rows: &crate::tensor::scalar::Value<super::Chips>,
 ) -> super::layers::QuantizedShardRows {
     const {
         assert!(is_legal_convert::<HbmS1C2K1P1I262144, HbmS1C2K1P1I131072>(
@@ -228,71 +229,83 @@ pub fn gdn_moe_fused_step(
         ));
     }
     let c_1 = &v_0;
-    let v_1 = model.recurrence.forward(
+    let v_1 = model.conv.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut *state,
-        (c_1, gates),
+        &mut state.1,
+        c_1,
+    );
+    const {
+        assert!(is_legal_convert::<HbmIo, HbmS1C2K1P1I262144>(
+            Transfer::Noop
+        ));
+    }
+    let c_2 = &v_1;
+    let v_2 = model.recurrence.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut state.0,
+        (c_2, gates),
     );
     const {
         assert!(is_legal_convert::<DmS1C2K2P256I1024, DmS1C2K2P16I4096>(
             Transfer::Switch
         ));
     }
-    let c_2 = &v_1;
-    let v_2 = model.out_scatter_norm.forward(
+    let c_3 = &v_2;
+    let v_3 = model.out_scatter_norm.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
-        c_2,
+        c_3,
     );
     const {
         assert!(is_legal_convert::<DmS1C2K2P256I256, HbmS1C2K1P1I64>(
             Transfer::Tdma
         ));
     }
-    let c_3 = &v_2;
-    let v_3 = model.mlp_prep.forward(
+    let c_4 = &v_3;
+    let v_4 = model.mlp_prep.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        c_3,
+        c_4,
     );
     const {
         assert!(is_legal_convert::<DmS1C2K2P1I16, DmS1C2K2P16I2048>(
             Transfer::Switch
         ));
     }
-    let c_4 = &v_3.1;
-    let v_4 = model.swiglu.forward(
+    let c_5 = &v_4.1;
+    let v_5 = model.swiglu.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
-        c_4,
+        c_5,
     );
     const {
         assert!(is_legal_convert::<DmS1C2K2P1I16, DmS1C2K2P256I1024>(
             Transfer::Switch
         ));
     }
-    let c_5 = &v_4;
-    let v_5 = model.down.forward(
+    let c_6 = &v_5;
+    let v_6 = model.down.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        c_5,
+        c_6,
     );
     const {
         assert!(is_legal_convert::<DmS1C2K2P256I128, DmS1C2K2P16I256>(
             Transfer::Switch
         ));
     }
-    let c_6 = v_3.0;
-    let v_6 = model.moe_scatter_norm.forward(
+    let c_7 = v_4.0;
+    let v_7 = model.moe_scatter_norm.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
-        (c_6, &v_3.2, &v_5),
+        (c_7, &v_4.2, &v_6, live_rows),
     );
-    v_6
+    v_7
 }

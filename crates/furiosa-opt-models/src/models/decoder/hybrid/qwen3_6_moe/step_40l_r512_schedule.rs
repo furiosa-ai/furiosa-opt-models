@@ -16,28 +16,40 @@ impl Mapping for HbmIo {
 pub fn step_40l_r512(
     device: &mut Device,
     model: &super::layers::Step40L512,
-    state: &mut super::layers::GdnLayerState,
-    mut x: super::layers::QuantizedShardRows512,
+    state: &mut super::layers::GdnFullState,
+    x: &super::layers::ShardLayerRows512,
     gates: &super::layers::GdnLayerGates512,
     rotation: &super::layers::AttnRotation512,
     cache: &super::layers::AttnBlocks,
     pages: &super::layers::AttnPages512,
-) -> super::layers::QuantizedShardRows512 {
+) -> super::layers::ShardLayerRows512 {
+    let mut q = model.entry_norm.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        x,
+    );
     for _block in 0..10 {
         for _g in 0..3 {
-            x = model.gdn.forward(
+            q = model.gdn.forward(
                 device,
                 Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
                 &mut *state,
-                (&x, gates),
+                (&q, gates),
             );
         }
-        x = model.attn.forward(
+        q = model.attn.forward(
             device,
             Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
             &mut (),
-            (&x, rotation, cache, pages),
+            (&q, rotation, cache, pages),
         );
     }
-    x
+    let out = model.dequant.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        &q,
+    );
+    out
 }
