@@ -238,7 +238,7 @@ where
         use super::rows::{RowBlocks, Source};
         assert!(<RowBlocks<R> as AxisName>::SIZE == 1);
         const {
-            assert!(crate::tensor::form::grouped::PacketK::<In, Out, Tile>::SIZE == 8);
+            assert!(crate::tensor::form::grouped::PacketK::<In, Out, Tile>::SIZE >= 8);
         }
         let mut dm = DmTensor::new();
         <HbmTensor<bf16, Chips, m![R, In]> as Source<In, Out, R, Chips>>::to_dm(
@@ -279,6 +279,47 @@ where
         super::rows::grouped::PackedFp8::<In, Out, Chips, Tile>::store_kept_dm_hbm::<R>(
             device, kept,
         )
+    }
+
+
+    pub(crate) fn forward_quantized_paired_c0_kept_dm<
+        R: AxisName,
+        const P: usize,
+        const C0: usize,
+    >(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<R, In, P, Chips>,
+    ) -> super::rows::grouped::PairedKeptDm<In, Out, R, Chips, C0> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_quantized_paired_c0_kept_dm::<R, P, C0>(device, input)
+    }
+
+    pub(crate) fn forward_quantized_kept_dm_single<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<R, In, P, Chips>,
+    ) -> KeptDm<bf16, In, Out, R, Chips> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_quantized_kept_dm_single(device, input)
+    }
+
+    pub(crate) fn forward_quantized_kept_dm_full<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<R, In, P, Chips>,
+    ) -> KeptDm<bf16, In, Out, R, Chips> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_quantized_kept_dm(device, input)
     }
 
     pub(crate) fn load_w8a8_c0<R: AxisName, const C0: usize>(
@@ -1085,6 +1126,30 @@ where
 }
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, const P: usize, Chips: M, W, S, Tile: AxisName>
+    Op<(&'x QuantizedRows<R, In, P, Chips>, &Value<Chips>)>
+    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, count): (&'x QuantizedRows<R, In, P, Chips>, &Value<Chips>),
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        let mut output = HbmTensor::new();
+        weight.forward_quantized_live(device, input, count, &mut output);
+        output
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, const P: usize, Chips: M, W, S, Tile: AxisName>
     Op<&'x QuantizedRows<R, In, P, Chips>>
     for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
 where
@@ -1103,6 +1168,28 @@ where
             scales: self.0.affine.weight.1.borrow(),
         };
         weight.forward_quantized_kept_dm(device, input)
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, R: AxisName, const P: usize, Chips: M, W, S, Tile: AxisName>
+    Op<(&'x QuantizedRows<R, In, P, Chips>, &Value<Chips>)>
+    for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = KeptDm<bf16, In, Out, R, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, count): (&'x QuantizedRows<R, In, P, Chips>, &Value<Chips>),
+    ) -> KeptDm<bf16, In, Out, R, Chips> {
+        let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.affine.weight.0.borrow(),
+            scales: self.0.affine.weight.1.borrow(),
+        };
+        weight.forward_quantized_kept_dm_live(device, input, count)
     }
 }
 

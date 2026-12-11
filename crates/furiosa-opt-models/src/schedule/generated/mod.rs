@@ -38,6 +38,10 @@ pub mod moe_decoder_block;
 #[allow(clippy::let_and_return)]
 pub mod qwen3_block;
 #[allow(clippy::let_and_return)]
+pub mod qwen3_fp8_layer;
+#[allow(clippy::let_and_return)]
+pub mod qwen3_fp8_step36l;
+#[allow(clippy::let_and_return)]
 pub mod t5_block;
 #[allow(clippy::let_and_return)]
 pub mod whisper_block;
