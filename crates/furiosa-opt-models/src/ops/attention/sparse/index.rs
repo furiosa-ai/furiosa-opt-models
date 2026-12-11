@@ -2115,6 +2115,14 @@ fn score_block_keys_gathered<
     type Wh<W> = Symbol<WaveHalf<W>>;
     type Cp<W> = Symbol<ChunkPad<W>>;
 
+    let mut k_blocks: BChunkDm<
+        bf16,
+        Chips,
+        W,
+        RowBlocks,
+        Block,
+        m![RowBlocks % ({ Bc<RowBlocks, Block> }), Block, IndexDim],
+    > = DmTensor::new();
     let offsets_dm: BChunkDm<
         i32,
         Chips,
@@ -2145,47 +2153,55 @@ fn score_block_keys_gathered<
     > = offsets_dm.to_dm(&mut device.tdma);
     let offsets_hbm: HbmTensor<i32, Chips, m![W, RowBlocks]> =
         offsets_staged.to_hbm(&mut device.tdma);
+    keys.blocks
+        .view()
+        .gather::<m![Pages], m![Block, IndexDim]>()
+        .by_byte_offsets(&offsets_hbm)
+        .to_dm_view(&mut device.tdma, k_blocks.view_mut());
+    // SAFETY: `(RowBlocks % Bc) * Block == BlockChunkTokens` in contiguous token order.
+    let k_dm: BChunkDm<bf16, Chips, W, RowBlocks, Block, m![{ Bct<RowBlocks, Block> }, IndexDim]> =
+        unsafe { k_blocks.reshape() };
 
-        let mut q_bc: DmTensor<
-            bf16,
-            Chips,
-            WaveCl<W>,
-            m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
-            m![{ Hp<IndexHeads> }, IndexDim],
-        > = DmTensor::new();
-        let mut w_bc: DmTensor<
-            f32,
-            Chips,
-            WaveCl<W>,
-            m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
-            m![{ Hp<IndexHeads> }],
-        > = DmTensor::new();
-        if const { IndexHeads::SIZE < IndexHeadsPad::<IndexHeads>::SIZE } {
-            q_bc.view_mut()
-                .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
-            w_bc.view_mut().memset(0.0f32, &mut device.sub);
-        }
-        q_wave.clone().to_dm_view(&mut device.tdma, unsafe {
-            q_bc.view_mut().reshape::<
+    let mut q_bc: DmTensor<
+        bf16,
+        Chips,
+        WaveCl<W>,
+        m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
+        m![{ Hp<IndexHeads> }, IndexDim],
+    > = DmTensor::new();
+    let mut w_bc: DmTensor<
+        f32,
+        Chips,
+        WaveCl<W>,
+        m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
+        m![{ Hp<IndexHeads> }],
+    > = DmTensor::new();
+    if const { IndexHeads::SIZE < IndexHeadsPad::<IndexHeads>::SIZE } {
+        q_bc.view_mut()
+            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+        w_bc.view_mut().memset(0.0f32, &mut device.sub);
+    }
+    q_wave.clone().to_dm_view(&mut device.tdma, unsafe {
+        q_bc.view_mut().reshape::<
                 Chips,
                 WaveCl<W>,
                 m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
                 m![IndexHeads # ({ Hp<IndexHeads> }), IndexDim],
             >()
-        });
-        w_wave.clone().to_dm_view(&mut device.tdma, unsafe {
-            w_bc.view_mut().reshape::<
+    });
+    w_wave.clone().to_dm_view(&mut device.tdma, unsafe {
+        w_bc.view_mut().reshape::<
                 Chips,
                 WaveCl<W>,
                 m![W % ({ Wh<W> }), { Bcs<RowBlocks, Block> } # ({ Cp<W> })],
                 m![IndexHeads # ({ Hp<IndexHeads> })],
             >()
-        });
-        // SAFETY: replicated copies across block-chunk slices share identical per-row query and weights.
-        let q_dm: BChunkDm<bf16, Chips, W, RowBlocks, Block, m![{ Hp<IndexHeads> }, IndexDim]> =
-            unsafe { q_bc.reshape() };
-        let w_dm: BChunkDm<f32, Chips, W, RowBlocks, Block, m![{ Hp<IndexHeads> }]> =
-            unsafe { w_bc.reshape() };
+    });
+    // SAFETY: replicated copies across block-chunk slices share identical per-row query and weights.
+    let q_dm: BChunkDm<bf16, Chips, W, RowBlocks, Block, m![{ Hp<IndexHeads> }, IndexDim]> =
+        unsafe { q_bc.reshape() };
+    let w_dm: BChunkDm<f32, Chips, W, RowBlocks, Block, m![{ Hp<IndexHeads> }]> =
+        unsafe { w_bc.reshape() };
 
     score_block_keys::<IndexHeadsPad<IndexHeads>, IndexDim, RowBlocks, Block, W, Chips>(
         device, &q_dm, &w_dm, &k_dm,

@@ -1122,57 +1122,54 @@ impl<
             m![Dv % 8],
             m![Dk],
         >| {
-                let z_silu_dm: ChunkValDm<f32, K, Dv, ChunkLen, Chips> = device
-                    .main
-                    .begin(z_burst.view())
-                    .fetch::<m![Dv / 8, ChunkLen / 16], m![Dv % 8]>()
-                    .fetch_cast::<f32>()
-                    .switch::<Sl<K, Dv>, m![ChunkLen]>(SwitchConfig::InterTranspose {
-                        slice1: 16,
-                        slice0: 1,
-                        time0: ChunkLen::SIZE / 16,
-                    })
-                    .collect::<m![ChunkLen], m![Dv % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![ChunkLen, Dv % 8 / 4], m![Dv % 4]>()
-                    .vector_silu()
-                    .vector_widen_concat::<m![ChunkLen], m![Dv % 8]>()
-                    .vector_final()
-                    .commit_trim::<m![Dv % 8]>()
-                    .commit();
-                let z_silu_vrf: VrfTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![ChunkLen, Dv % 8]> =
-                    device
-                        .sub
-                        .begin(z_silu_dm.view())
-                        .fetch::<m![ChunkLen], m![Dv % 8]>()
-                        .collect::<m![ChunkLen], m![Dv % 8]>()
-                        .to_vrf();
-                let o_f32: ChunkValDm<f32, K, Dv, ChunkLen, Chips> = device
-                    .main
-                    .begin(q_c.view())
-                    .fetch::<m![ChunkLen, Dk / 16], m![Dk % 16]>()
-                    .collect::<m![ChunkLen, Dk / 16], m![Dk % 16]>()
-                    .contract_outer::<m![ChunkLen, Dk / 32], m![Dk % 32], _, _, _>(s_next_trf)
-                    .contract_packet::<m![1]>()
-                    .contract_time::<m![ChunkLen]>()
-                    .contract_lane::<m![ChunkLen], m![Dv % 8]>(LaneMode::Interleaved)
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![ChunkLen, Dv % 8 / 4], m![Dv % 4]>()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &z_silu_vrf)
-                    .vector_widen_concat::<m![ChunkLen], m![Dv % 8]>()
-                    .vector_final()
-                    .commit_trim::<m![Dv % 8]>()
-                    .commit();
-                let o_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = device
-                    .main
-                    .begin(o_f32.view())
-                    .fetch::<m![ChunkLen / 16, ChunkLen % 16], m![Dv % 8]>()
-                    .switch::<
-                        m![K % ({ Hk<K> }), { Gp<K> }, ChunkLen % 16],
-                        m![ChunkLen / 16, Dv / 8],
-                    >(SwitchConfig::InterTranspose {
+            let z_silu_dm: ChunkValDm<f32, K, Dv, ChunkLen, Chips> = device
+                .main
+                .begin(z_burst.view())
+                .fetch::<m![Dv / 8, ChunkLen / 16], m![Dv % 8]>()
+                .fetch_cast::<f32>()
+                .switch::<Sl<K, Dv>, m![ChunkLen]>(SwitchConfig::InterTranspose {
+                    slice1: 16,
+                    slice0: 1,
+                    time0: ChunkLen::SIZE / 16,
+                })
+                .collect::<m![ChunkLen], m![Dv % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![ChunkLen, Dv % 8 / 4], m![Dv % 4]>()
+                .vector_silu()
+                .vector_widen_concat::<m![ChunkLen], m![Dv % 8]>()
+                .vector_final()
+                .commit_trim::<m![Dv % 8]>()
+                .commit();
+            let z_silu_vrf: VrfTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![ChunkLen, Dv % 8]> = device
+                .sub
+                .begin(z_silu_dm.view())
+                .fetch::<m![ChunkLen], m![Dv % 8]>()
+                .collect::<m![ChunkLen], m![Dv % 8]>()
+                .to_vrf();
+            let o_f32: ChunkValDm<f32, K, Dv, ChunkLen, Chips> = device
+                .main
+                .begin(q_c.view())
+                .fetch::<m![ChunkLen, Dk / 16], m![Dk % 16]>()
+                .collect::<m![ChunkLen, Dk / 16], m![Dk % 16]>()
+                .contract_outer::<m![ChunkLen, Dk / 32], m![Dk % 32], _, _, _>(s_next_trf)
+                .contract_packet::<m![1]>()
+                .contract_time::<m![ChunkLen]>()
+                .contract_lane::<m![ChunkLen], m![Dv % 8]>(LaneMode::Interleaved)
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![ChunkLen, Dv % 8 / 4], m![Dv % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &z_silu_vrf)
+                .vector_widen_concat::<m![ChunkLen], m![Dv % 8]>()
+                .vector_final()
+                .commit_trim::<m![Dv % 8]>()
+                .commit();
+            let o_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = device
+                .main
+                .begin(o_f32.view())
+                .fetch::<m![ChunkLen / 16, ChunkLen % 16], m![Dv % 8]>()
+                .switch::<m![K % ({ Hk<K> }), { Gp<K> }, ChunkLen % 16], m![ChunkLen / 16, Dv / 8]>(
+                    SwitchConfig::InterTranspose {
                         slice1: 16,
                         slice0: 1,
                         time0: 1,
