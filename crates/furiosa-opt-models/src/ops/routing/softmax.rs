@@ -1154,8 +1154,6 @@ where
     }
 }
 
-axes![SmallRouteRows = 256];
-
 impl<
     Rows: AxisName,
     Experts: AxisName,
@@ -1188,37 +1186,8 @@ where
             &Value<Chips>,
         ),
     ) -> Self::Output {
-        const {
-            assert!(Rows::SIZE <= SmallRouteRows::SIZE);
-        }
         let logits_small = self.gate.forward(&mut *device, input);
-        let pad: HbmTensor<bf16, Chips, m![SmallRouteRows, Experts]> = HbmTensor::new();
-        let mut dst: HbmTensor<bf16, Chips, m![Rows # SmallRouteRows, Experts]> =
-            unsafe { pad.reshape() };
-        logits_small
-            .0
-            .view()
-            .to_hbm_view(&mut device.tdma, dst.view_mut());
-        let logits_64: HbmTensor<bf16, Chips, m![SmallRouteRows, Experts]> =
-            unsafe { dst.reshape() };
-        let routes_64 = self.route_logits(device, &logits_64);
-        let idx_v: HbmTensor<i32, Chips, m![Rows, TopK, 1 # 2]> = unsafe {
-            let p: HbmTensor<i32, Chips, m![Rows # SmallRouteRows, TopK, 1 # 2]> =
-                routes_64.indices.view().alias();
-            p.view().alias()
-        };
-        let w_v: HbmTensor<f32, Chips, m![Rows, TopK, 1 # 2]> = unsafe {
-            let p: HbmTensor<f32, Chips, m![Rows # SmallRouteRows, TopK, 1 # 2]> =
-                routes_64.weights.view().alias();
-            p.view().alias()
-        };
-        let mut indices: HbmTensor<i32, Chips, m![Rows, TopK, 1 # 2]> = HbmTensor::new();
-        let mut weights: HbmTensor<f32, Chips, m![Rows, TopK, 1 # 2]> = HbmTensor::new();
-        idx_v
-            .view()
-            .to_hbm_view(&mut device.tdma, indices.view_mut());
-        w_v.view().to_hbm_view(&mut device.tdma, weights.view_mut());
-        Routes { indices, weights }
+        self.route_logits_dual(device, &logits_small.0)
     }
 }
 

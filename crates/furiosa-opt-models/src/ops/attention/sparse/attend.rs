@@ -398,12 +398,12 @@ where
                 "SparseLatentAttend executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "SparseLatentAttend requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "SparseLatentAttend requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
-                matches!(QUANT, Quant::Inherit | Quant::Bf16),
-                "SparseLatentAttend requires Quant::Inherit or Quant::Bf16"
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "SparseLatentAttend requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
             );
             assert!(
                 Heads::SIZE > 0 && Heads::SIZE.is_multiple_of(8),
@@ -682,12 +682,12 @@ impl<
                 "SparseLatentAttend executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "SparseLatentAttend requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "SparseLatentAttend requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
-                matches!(QUANT, Quant::Inherit | Quant::Bf16),
-                "SparseLatentAttend requires Quant::Inherit or Quant::Bf16"
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "SparseLatentAttend requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
             );
             assert!(
                 Heads::SIZE > 0 && KvHeads::SIZE > 0 && Heads::SIZE.is_multiple_of(KvHeads::SIZE),
@@ -1067,12 +1067,12 @@ impl<
                 "SparseLatentAttend executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "SparseLatentAttend requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "SparseLatentAttend requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
-                matches!(QUANT, Quant::Inherit | Quant::Bf16),
-                "SparseLatentAttend requires Quant::Inherit or Quant::Bf16"
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "SparseLatentAttend requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
             );
         }
         const {
@@ -4726,15 +4726,8 @@ fn attend_gqa_blocks_shared<
         >()
         .to_trf();
 
-    let mut mask_dm: DmTensor<
-        f32,
-        Chips,
-        GqaCl<W>,
-        SharedSl<W, KvHeads, Block, TOP_K>,
-        m![W % ({ Lr<W, KvHeads, Block, TOP_K> }), 1 # 8],
-    > = DmTensor::new();
-    // SAFETY: `W == (W / Wh) * (Wh / Lr) * Lr` in contiguous row order; tiling `W % Lr` keeps each
-    // slice transfer an aligned `1 # 8` scalar so TDMA tail padding is legal.
+    // SAFETY: `W == (W / Wh) * (Wh / Lr) * Lr` in contiguous row order; expanding each scalar mask
+    // to `1 # 8` (32 B) lets a single aligned DM->DM scatter populate all `Tkb` slices.
     let mask_split = unsafe {
         mask_wave.reshape::<Chips, m![
             W / ({ Wh<W> }),
@@ -4743,31 +4736,62 @@ fn attend_gqa_blocks_shared<
             { Tkb<TOP_K, Block> }
         ]>()
     };
-    #[unroll]
-    for r in 0..ShLocalRows::<W, KvHeads, Block, TOP_K>::SIZE {
-        let mut mask_r: DmTensor<
-            f32,
-            Chips,
-            GqaCl<W>,
-            SharedSl<W, KvHeads, Block, TOP_K>,
+    let mask_in: DmTensor<
+        f32,
+        Chips,
+        GqaCl<W>,
+        m![
+            W % ({ Wh<W> }) / ({ Lr<W, KvHeads, Block, TOP_K> }),
+            KvHeads,
+            1 # ({ Tkb<TOP_K, Block> })
+        ],
+        m![W % ({ Lr<W, KvHeads, Block, TOP_K> }), { Tkb<TOP_K, Block> }],
+    > = mask_split.to_dm(&mut device.tdma);
+    let mask_exp: DmTensor<
+        f32,
+        Chips,
+        GqaCl<W>,
+        m![
+            W % ({ Wh<W> }) / ({ Lr<W, KvHeads, Block, TOP_K> }),
+            KvHeads,
+            1 # ({ Tkb<TOP_K, Block> })
+        ],
+        m![
+            W % ({ Lr<W, KvHeads, Block, TOP_K> }),
+            { Tkb<TOP_K, Block> },
+            1 # 8
+        ],
+    > = device
+        .main
+        .begin(mask_in.view())
+        .fetch::<
+            m![W % ({ Lr<W, KvHeads, Block, TOP_K> }), { Tkb<TOP_K, Block> } / 8],
+            m![{ Tkb<TOP_K, Block> } % 8],
+        >()
+        .collect::<
+            m![W % ({ Lr<W, KvHeads, Block, TOP_K> }), { Tkb<TOP_K, Block> } / 8],
+            m![{ Tkb<TOP_K, Block> } % 8],
+        >()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_final()
+        .transpose::<
+            m![
+                W % ({ Lr<W, KvHeads, Block, TOP_K> }),
+                { Tkb<TOP_K, Block> } / 8,
+                { Tkb<TOP_K, Block> } % 8
+            ],
             m![1 # 8],
-        > = DmTensor::new();
-        mask_split
-            .tile::<m![W % ({ Lr<W, KvHeads, Block, TOP_K> })], 1, m![
-                W / ({ Wh<W> }),
-                W % ({ Wh<W> }) / ({ Lr<W, KvHeads, Block, TOP_K> }),
-                W % ({ Lr<W, KvHeads, Block, TOP_K> }) = 1 # ({ Lr<W, KvHeads, Block, TOP_K> }),
-                { Tkb<TOP_K, Block> }
-            ]>(r)
-            .to_dm_view(&mut device.tdma, mask_r.view_mut());
-        mask_r.view().to_dm_view(
-            &mut device.tdma,
-            mask_dm.view_mut().tile::<m![W % ({ Lr<W, KvHeads, Block, TOP_K> })], 1, m![
-                W % ({ Lr<W, KvHeads, Block, TOP_K> }) = 1 #{!} ({ Lr<W, KvHeads, Block, TOP_K> }),
-                1 # 8
-            ]>(r),
-        );
-    }
+        >()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let mask_dm: DmTensor<
+        f32,
+        Chips,
+        GqaCl<W>,
+        SharedSl<W, KvHeads, Block, TOP_K>,
+        m![W % ({ Lr<W, KvHeads, Block, TOP_K> }), 1 # 8],
+    > = mask_exp.to_dm(&mut device.tdma);
     let mask_vrf: VrfTensor<
         f32,
         Chips,
@@ -5451,6 +5475,150 @@ mod tests {
         assert!(
             max_err < 2e-2,
             "shared-KV GQA blocks max_err={max_err} exceeded 2e-2"
+        );
+    }
+
+    #[device(chip = 1)]
+    fn run_r512_handshake<
+        Rows: AxisName,
+        Pages: AxisName,
+        Block: AxisName,
+        IdxHeads: AxisName,
+        IdxDim: AxisName,
+        const TOP_K: usize,
+    >(
+        device: &mut Device,
+        select: &super::super::index::IndexSelect<TOP_K, IdxHeads, IdxDim>,
+        iq: &super::super::index::IndexQuery<Rows, IdxHeads, IdxDim, Chip>,
+        ik: &super::super::index::PagedKeyBlocks<Pages, Block, IdxDim, Chip>,
+        it: &super::super::index::BlockIndexTable<Rows, Pages, Chip>,
+        live: &crate::tensor::scalar::Value<Chip>,
+    ) -> HbmTensor<i32, Chip, m![Rows / 64]> {
+        use super::super::index::TopKBlocks;
+        use furiosa_opt_core::{Context, Method, Module, Quant, Transfer};
+        axes![Wave64 = 64];
+        let sel = select.forward(
+            device,
+            Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>,
+            &mut (),
+            (iq, ik, it, live),
+        );
+        let mut flags: HbmTensor<i32, Chip, m![Rows / 64]> = HbmTensor::new();
+        for wave in 0..(Rows::SIZE / 64) {
+            let mut idx_buf: HbmTensor<
+                i32,
+                Chip,
+                m![Wave64, { Symbol<TopKBlocks<TOP_K, Block>> }],
+            > = HbmTensor::new();
+            unsafe {
+                sel.pages
+                    .view()
+                    .reshape::<Chip, m![Rows / 64, Wave64, { Symbol<TopKBlocks<TOP_K, Block>> }]>()
+            }
+            .tile::<m![Rows / 64], 1, m![
+                Rows / 64 = 1 # (Rows / 64),
+                Wave64,
+                { Symbol<TopKBlocks<TOP_K, Block>> }
+            ]>(wave)
+            .to_hbm_view(&mut device.tdma, idx_buf.view_mut());
+            let shared = super::is_shared_page_table::<Wave64, TopKBlocks<TOP_K, Block>, Chip>(
+                device,
+                idx_buf.view(),
+            );
+            let val: i32 = if shared { 1 } else { 0 };
+            let mut flag_dm: DmTensor<i32, Chip, super::Cluster, m![1 # 256], m![1 # 8]> =
+                DmTensor::new();
+            flag_dm.view_mut().memset(val, &mut device.sub);
+            flag_dm.view().to_hbm_view(
+                &mut device.tdma,
+                flags
+                    .view_mut()
+                    .tile::<m![Rows / 64], 1, m![Rows / 64 = 1 #{!} (Rows / 64)]>(wave),
+            );
+        }
+        flags
+    }
+
+    /// `IndexSelect -> is_shared_page_table` reports shared page tables on all 8 waves at R=512.
+    #[tokio::test(flavor = "current_thread")]
+    async fn r512_index_select_shared_page_handshake() {
+        use super::super::index::{BlockIndexTable, IndexQuery, IndexSelect, PagedKeyBlocks};
+        use crate::tensor::scalar::Value;
+        use crate::tests::DEVICE;
+        use furiosa_opt_std::runtime::launch;
+
+        axes![R512 = 512, P64 = 64, B64 = 64, Ih = 4, Id = 128];
+        const TOP_K: usize = 2048;
+
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(run_r512_handshake.topology());
+        let queries =
+            HostTensor::<bf16, m![1, R512, Ih, Id]>::from_vec(vec![
+                bf16::from_f32(0.125);
+                R512::SIZE * Ih::SIZE * Id::SIZE
+            ])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let weights =
+            HostTensor::<f32, m![1, R512, Ih]>::from_vec(vec![0.25; R512::SIZE * Ih::SIZE])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let blocks =
+            HostTensor::<bf16, m![1, P64, B64, Id]>::from_vec(vec![
+                bf16::from_f32(0.125);
+                P64::SIZE * B64::SIZE * Id::SIZE
+            ])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let mut pages_vec = Vec::with_capacity(R512::SIZE * P64::SIZE);
+        for _ in 0..R512::SIZE {
+            for p in 0..P64::SIZE {
+                pages_vec.push(p as i32);
+            }
+        }
+        let pages = HostTensor::<i32, m![1, R512, P64]>::from_vec(pages_vec)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let positions = HostTensor::<i32, m![1, P64]>::from_vec(0..P64::SIZE as i32)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let lengths = HostTensor::<i32, m![1, R512]>::from_vec(vec![P64::SIZE as i32; R512::SIZE])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let live: Value<Chip> = HostTensor::<i32, m![1, 1]>::from_vec(vec![R512::SIZE as i32])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+
+        let select = IndexSelect::<TOP_K, Ih, Id>::new();
+        let iq: IndexQuery<R512, Ih, Id, Chip> = IndexQuery { queries, weights };
+        let ik: PagedKeyBlocks<P64, B64, Id, Chip> = PagedKeyBlocks { blocks };
+        let it: BlockIndexTable<R512, P64, Chip> = BlockIndexTable {
+            pages,
+            positions,
+            lengths,
+        };
+        let out = launch(
+            run_r512_handshake,
+            (&mut device, &select, &iq, &ik, &it, &live),
+        )
+        .await
+        .unwrap();
+        let flags = out
+            .to_host::<m![1, R512 / 64]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(
+            flags,
+            vec![1; 8],
+            "expected shared page table on all 8 waves"
         );
     }
 }

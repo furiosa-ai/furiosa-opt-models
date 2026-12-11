@@ -67,6 +67,7 @@ axes![
     C4Key4Pages = 2304,
     C4Key4Pairs = 1152,
     C4TopKBlocks = 4,
+    C4CandIters = 5,
     C4FullIters = 2
 ];
 

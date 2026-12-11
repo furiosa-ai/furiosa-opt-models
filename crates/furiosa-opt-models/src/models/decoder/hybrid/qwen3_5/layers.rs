@@ -727,3 +727,35 @@ pub fn q27_full_step_64l_r1024(
         select_offsets,
     )
 }
+
+#[device(chip = 2)]
+pub fn q27_conv1d_small(
+    device: &mut Device,
+    conv: &GdnConv,
+    state: &mut GdnConvState,
+    input: &HbmTensor<bf16, Chips, m![SmallRows, LocalQkvzWidth]>,
+) -> HbmTensor<bf16, Chips, m![SmallRows, LocalQkvzWidth]> {
+    let mut owned: HbmTensor<bf16, Chips, m![SmallRows, LocalQkvzWidth]> = HbmTensor::new();
+    input.view().to_hbm_view(&mut device.tdma, owned.view_mut());
+    conv.forward(device, (), state, &Small(owned)).0
+}
+
+#[device(chip = 2)]
+pub fn q27_conv1d_r256(
+    device: &mut Device,
+    conv: &GdnConv,
+    state: &mut GdnConvState,
+    input: &HbmTensor<bf16, Chips, m![LayerRowAxis, LocalQkvzWidth]>,
+) -> HbmTensor<bf16, Chips, m![LayerRowAxis, LocalQkvzWidth]> {
+    conv.forward(device, (), state, input)
+}
+
+#[device(chip = 2)]
+pub fn q27_conv1d_r1024(
+    device: &mut Device,
+    conv: &GdnConv,
+    state: &mut GdnConvState,
+    input: &HbmTensor<bf16, Chips, m![LayerRowAxis1k, LocalQkvzWidth]>,
+) -> HbmTensor<bf16, Chips, m![LayerRowAxis1k, LocalQkvzWidth]> {
+    conv.forward(device, (), state, input)
+}

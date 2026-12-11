@@ -106,7 +106,7 @@ pub struct Strict43LMlaQkv<const L: usize> {
 #[derive(DeviceSend)]
 pub struct Strict43LMlaOut<const L: usize> {
     pub wo_a: WideFp8Weight<StrictLayerAxis<L>, C4OaIn, C4OLora, Chips>,
-    pub wo_b: LowMulticastWeight<StrictLayerAxis<L>, C4OLora, C4Hidden, Chips>,
+    pub wo_b: LayeredFp8Weight<StrictLayerAxis<L>, C4OLora, C4Hidden, Chips>,
 }
 
 #[derive(DeviceSend)]
