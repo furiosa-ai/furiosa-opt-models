@@ -44,6 +44,7 @@ pub mod llama;
 pub mod mistral;
 pub mod mixtral;
 pub mod olmoe;
+pub mod pixtral_12b;
 pub mod qwen3;
 pub mod qwen3_moe;
 

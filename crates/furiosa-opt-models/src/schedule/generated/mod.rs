@@ -35,6 +35,10 @@ pub mod mistral_block;
 #[allow(clippy::let_and_return)]
 pub mod moe_decoder_block;
 #[allow(clippy::let_and_return)]
+pub mod pixtral_12b_fp8_layer;
+#[allow(clippy::let_and_return)]
+pub mod pixtral_12b_fp8_step40l;
+#[allow(clippy::let_and_return)]
 pub mod qwen3_block;
 #[allow(clippy::let_and_return)]
 pub mod qwen3_fp8_layer;
