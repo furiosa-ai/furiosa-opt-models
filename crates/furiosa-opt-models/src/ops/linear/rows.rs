@@ -354,11 +354,11 @@ impl<const P: usize> AxisName for QuantCopyParts<P> {
 }
 
 #[derive(Clone, Debug)]
-struct QuantStageRows<const P: usize>;
+struct QuantRowSlots<const P: usize>;
 
-impl<const P: usize> AxisName for QuantStageRows<P> {
-    const NAME: Ident = Ident::new("QuantStageRows");
-    const SIZE: usize = 64 / (256 / P);
+impl<const P: usize> AxisName for QuantRowSlots<P> {
+    const NAME: Ident = Ident::new("QuantRowSlots");
+    const SIZE: usize = 256 / P;
 }
 
 impl<R: AxisName, W: AxisName, const P: usize, Chips: M> Op<&HbmTensor<bf16, Chips, m![R, W]>>
@@ -373,13 +373,13 @@ impl<R: AxisName, W: AxisName, const P: usize, Chips: M> Op<&HbmTensor<bf16, Chi
     ) -> Self::Output {
         type Kc<W, const P: usize> = Symbol<KChunk<W, P>>;
         type Cp<const P: usize> = Symbol<QuantCopyParts<P>>;
-        type Sr<const P: usize> = Symbol<QuantStageRows<P>>;
+        type Rs<const P: usize> = Symbol<QuantRowSlots<P>>;
         type StagedDm<D, R, W, const P: usize, Chips> = DmTensor<
             D,
             Chips,
             m![R % 128 / 64],
-            m![R % 64 / ({ Sr<P> }), W / ({ Kc<W, P> })],
-            m![R % ({ Sr<P> }), W % ({ Kc<W, P> })],
+            m![R % 64 / 8 # ({ Rs<P> }), W / ({ Kc<W, P> })],
+            m![R % 8, W % ({ Kc<W, P> })],
         >;
         type PackedScales<R, Chips> =
             DmTensor<f32, Chips, m![R % 128 / 64], m![R % 64 / 8 # 256], m![R % 8]>;
@@ -388,9 +388,169 @@ impl<R: AxisName, W: AxisName, const P: usize, Chips: M> Op<&HbmTensor<bf16, Chi
             assert!(R::SIZE.is_multiple_of(128));
             assert!(W::SIZE.is_multiple_of(P));
             assert!(256usize.is_multiple_of(P));
-            assert!(QuantStageRows::<P>::SIZE >= 4 && QuantStageRows::<P>::SIZE <= 8);
-            assert!(QuantStageRows::<P>::SIZE.is_power_of_two());
+            assert!(QuantRowSlots::<P>::SIZE >= 8);
             assert!(KChunk::<W, P>::SIZE.is_multiple_of(8));
+        }
+
+        if const { P == 16 && R::SIZE.is_multiple_of(256) } {
+            type Staged256<D, R, W, const P: usize, Chips> = DmTensor<
+                D,
+                Chips,
+                m![R % 256 / 128],
+                m![R % 128 / 8, W / ({ Kc<W, P> })],
+                m![R % 8, W % ({ Kc<W, P> })],
+            >;
+            type PackedScales256<R, Chips> =
+                DmTensor<f32, Chips, m![R % 256 / 128], m![R % 128 / 8 # 256], m![R % 8]>;
+            let tiles = R::SIZE / 256;
+            let mut codes: HbmTensor<
+                f8e4m3,
+                Chips,
+                m![R / 128, W / ({ Kc<W, P> }), R % 128, W % ({ Kc<W, P> })],
+            > = HbmTensor::new();
+            let mut scales: HbmTensor<f32, Chips, m![R]> = HbmTensor::new();
+
+            let load_tile =
+                |device: &mut Device, at: usize, dst: &mut Staged256<bf16, R, W, P, Chips>| {
+                    input
+                        .view()
+                        .tile::<m![R / 256], 1, m![R / 256 = 1 # (R / 256), R % 256, W]>(at)
+                        .to_dm_view(&mut device.tdma, dst.view_mut());
+                };
+            let quant_tile = |device: &mut Device,
+                              src: &Staged256<bf16, R, W, P, Chips>,
+                              out_f8: &mut Staged256<f8e4m3, R, W, P, Chips>,
+                              out_sc: &mut PackedScales256<R, Chips>| {
+                let scales_dm: DmTensor<
+                    f32,
+                    Chips,
+                    m![R % 256 / 128],
+                    m![R % 128 / 8, { Cp<P> }],
+                    m![R % 8],
+                > = device
+                    .main
+                    .begin(src.view())
+                    .fetch::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
+                    .vector_narrow_split::<m![R % 8, W % ({ Kc<W, P> }) / 4], m![W % 4]>()
+                    .vector_intra_slice_reduce::<W, m![R % 8], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+                    .vector_fp_div(448.0_f32)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
+                    .vector_inter_slice_reduce::<m![R % 128 / 8, { Cp<P> }], m![R % 8]>(
+                        InterSliceReduceOpF32::Max,
+                    )
+                    .vector_final()
+                    .transpose::<m![R % 8 / 2], m![R % 2 # 8]>()
+                    .commit_trim::<m![R % 2]>()
+                    .commit();
+                let sc_view = unsafe {
+                    scales_dm.view().reshape::<Chips, m![R % 256 / 128], m![
+                        R % 128 / 8,
+                        W / ({ Kc<W, P> })
+                    ], m![R % 8]>()
+                };
+                let sc_vrf: VrfTensor<
+                    f32,
+                    Chips,
+                    m![R % 256 / 128],
+                    m![R % 128 / 8, W / ({ Kc<W, P> })],
+                    m![R % 8],
+                > = device
+                    .sub
+                    .begin(sc_view)
+                    .fetch::<m![1], m![R % 8]>()
+                    .collect::<m![1], m![R % 8]>()
+                    .to_vrf();
+                device
+                    .main
+                    .begin(src.view())
+                    .fetch::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![R % 8, W % ({ Kc<W, P> }) / 4], m![W % 4]>()
+                    .vector_fp_div(&sc_vrf)
+                    .vector_widen_concat::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .vector_final()
+                    .cast::<f8e4m3, m![W % 8 # 32]>()
+                    .commit_trim::<m![W % 8]>()
+                    .commit_view(out_f8.view_mut());
+                scales_dm
+                    .view()
+                    .slice_tile::<m![{ Cp<P> }], 1, m![
+                        R % 128 / 8,
+                        { Cp<P> } = 1 # ({ Cp<P> })
+                    ]>(0)
+                    .to_dm_view(&mut device.tdma, out_sc.view_mut());
+            };
+            let mut store_tile = |device: &mut Device,
+                                  out_f8: &Staged256<f8e4m3, R, W, P, Chips>,
+                                  out_sc: &PackedScales256<R, Chips>,
+                                  at: usize| {
+                let dst_c = unsafe {
+                    codes.view_mut().reshape::<Chips, m![
+                        R / 256,
+                        R % 256 / 128,
+                        W / ({ Kc<W, P> }),
+                        R % 128,
+                        W % ({ Kc<W, P> })
+                    ]>()
+                };
+                out_f8.view().to_hbm_view(
+                    &mut device.tdma,
+                    dst_c.tile::<m![R / 256], 1, m![
+                        R / 256 = 1 #{!} (R / 256),
+                        R % 256 / 128,
+                        W / ({ Kc<W, P> }),
+                        R % 128,
+                        W % ({ Kc<W, P> })
+                    ]>(at),
+                );
+                out_sc.view().to_hbm_view(
+                    &mut device.tdma,
+                    scales
+                        .view_mut()
+                        .tile::<m![R / 256], 1, m![R / 256 = 1 #{!} (R / 256), R % 256]>(at),
+                );
+            };
+            let (mut a, mut b): (
+                Staged256<bf16, R, W, P, Chips>,
+                Staged256<bf16, R, W, P, Chips>,
+            ) = (DmTensor::new(), DmTensor::new());
+            let (mut fa, mut fb): (
+                Staged256<f8e4m3, R, W, P, Chips>,
+                Staged256<f8e4m3, R, W, P, Chips>,
+            ) = (DmTensor::new(), DmTensor::new());
+            let (mut sa, mut sb): (PackedScales256<R, Chips>, PackedScales256<R, Chips>) =
+                (DmTensor::new(), DmTensor::new());
+            load_tile(device, 0, &mut a);
+            if const { R::SIZE / 256 == 1 } {
+                quant_tile(device, &a, &mut fa, &mut sa);
+                store_tile(device, &fa, &sa, 0);
+            } else {
+                load_tile(device, 1, &mut b);
+                #[unroll]
+                for pair in 0..tiles / 2 {
+                    let at = 2 * pair;
+                    quant_tile(device, &a, &mut fa, &mut sa);
+                    load_tile(device, (at + 2).min(tiles - 1), &mut a);
+                    store_tile(device, &fa, &sa, at);
+                    quant_tile(device, &b, &mut fb, &mut sb);
+                    load_tile(device, (at + 3).min(tiles - 1), &mut b);
+                    store_tile(device, &fb, &sb, at + 1);
+                }
+                if const { (R::SIZE / 256) % 2 == 1 } {
+                    quant_tile(device, &a, &mut fa, &mut sa);
+                    store_tile(device, &fa, &sa, tiles - 1);
+                }
+            }
+            return QuantizedRows { codes, scales };
         }
 
         let tiles = R::SIZE / 128;
@@ -416,61 +576,58 @@ impl<R: AxisName, W: AxisName, const P: usize, Chips: M> Op<&HbmTensor<bf16, Chi
                 f32,
                 Chips,
                 m![R % 128 / 64],
-                m![R % 64 / ({ Sr<P> }), { Cp<P> }],
-                m![R % ({ Sr<P> }), 1 # 8],
+                m![R % 64 / 8 # ({ Rs<P> }), { Cp<P> }],
+                m![R % 8],
             > = device
                 .main
                 .begin(src.view())
-                .fetch::<m![R % ({ Sr<P> }), W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                .fetch::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
                 .fetch_cast::<f32>()
-                .collect::<m![R % ({ Sr<P> }), W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                .collect::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
                 .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
-                .vector_narrow_split::<m![R % ({ Sr<P> }), W % ({ Kc<W, P> }) / 4], m![W % 4]>()
-                .vector_intra_slice_reduce::<W, m![R % ({ Sr<P> })], m![1 # 4]>(
-                    IntraSliceReduceOpF32::Max,
-                )
+                .vector_narrow_split::<m![R % 8, W % ({ Kc<W, P> }) / 4], m![W % 4]>()
+                .vector_intra_slice_reduce::<W, m![R % 8], m![1 # 4]>(IntraSliceReduceOpF32::Max)
                 .vector_fp_div(448.0_f32)
                 .vector_widen_pad::<m![1 # 8]>()
                 .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
-                .vector_inter_slice_reduce::<
-                    m![R % 64 / ({ Sr<P> }), { Cp<P> }],
-                    m![R % ({ Sr<P> })],
-                >(InterSliceReduceOpF32::Max)
+                .vector_inter_slice_reduce::<m![R % 64 / 8 # ({ Rs<P> }), { Cp<P> }], m![R % 8]>(
+                    InterSliceReduceOpF32::Max,
+                )
                 .vector_final()
-                .commit_trim::<m![1 # 8]>()
+                .transpose::<m![R % 8 / 2], m![R % 2 # 8]>()
+                .commit_trim::<m![R % 2]>()
                 .commit();
-            // SAFETY: every K-part slice holds the same reduced FP8 row scales.
             let sc_view = unsafe {
                 scales_dm.view().reshape::<Chips, m![R % 128 / 64], m![
-                    R % 64 / ({ Sr<P> }),
+                    R % 64 / 8 # ({ Rs<P> }),
                     W / ({ Kc<W, P> })
-                ], m![R % ({ Sr<P> }), 1 # 8]>()
+                ], m![R % 8]>()
             };
             let sc_vrf: VrfTensor<
                 f32,
                 Chips,
                 m![R % 128 / 64],
-                m![R % 64 / ({ Sr<P> }), W / ({ Kc<W, P> })],
-                m![R % ({ Sr<P> }), 1 # 8],
+                m![R % 64 / 8 # ({ Rs<P> }), W / ({ Kc<W, P> })],
+                m![R % 8],
             > = device
                 .sub
                 .begin(sc_view)
-                .fetch::<m![R % ({ Sr<P> })], m![1 # 8]>()
-                .collect::<m![R % ({ Sr<P> })], m![1 # 8]>()
+                .fetch::<m![1], m![R % 8]>()
+                .collect::<m![1], m![R % 8]>()
                 .to_vrf();
             device
                 .main
                 .begin(src.view())
-                .fetch::<m![R % ({ Sr<P> }), W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                .fetch::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
                 .fetch_cast::<f32>()
-                .collect::<m![R % ({ Sr<P> }), W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                .collect::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![R % ({ Sr<P> }), W % ({ Kc<W, P> }) / 4], m![W % 4]>()
+                .vector_narrow_split::<m![R % 8, W % ({ Kc<W, P> }) / 4], m![W % 4]>()
                 .vector_fp_div(&sc_vrf)
-                .vector_widen_concat::<m![R % ({ Sr<P> }), W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                .vector_widen_concat::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
                 .vector_final()
                 .cast::<f8e4m3, m![W % 8 # 32]>()
                 .commit_trim::<m![W % 8]>()
@@ -485,7 +642,7 @@ impl<R: AxisName, W: AxisName, const P: usize, Chips: M> Op<&HbmTensor<bf16, Chi
             scales_dm
                 .view()
                 .slice_tile::<m![{ Cp<P> }], 1, m![
-                    R % 64 / ({ Sr<P> }),
+                    R % 64 / 8 # ({ Rs<P> }),
                     { Cp<P> } = 1 # ({ Cp<P> })
                 ]>(0)
                 .to_dm_view(&mut device.tdma, gathered.view_mut());
@@ -1995,6 +2152,245 @@ pub(super) fn store_chip_ordered_rows<
     } else {
         store_chip(device, &kept, dst, 0, half_c0);
         store_chip(device, &kept, dst, 1, half_c1);
+    }
+}
+
+
+pub(super) fn store_half_shard_rows<
+    D: MaterializableScalar,
+    I: AxisName,
+    O: AxisName,
+    S: AxisName,
+    Chips: M,
+    E: M,
+>(
+    (local, remote): (
+        &mut HbmTensor<D, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+        &mut HbmTensor<D, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+    ),
+    device: &mut Device,
+    kept: DmTensor<
+        D,
+        Chips,
+        Cluster<crate::ops::collective::Pieces<S, 2>>,
+        Kept<I, O, crate::ops::collective::Pieces<S, 2>>,
+        E,
+    >,
+    (block, local_pass): (usize, usize),
+) {
+    type R<S> = crate::ops::collective::Pieces<S, 2>;
+    type HalfO<O> = crate::tensor::parallel::Part<O, 2>;
+    const {
+        assert!(S::SIZE.is_multiple_of(128));
+        assert!(<Hr<R<S>> as M>::SIZE == 128);
+        assert!(Passes::<I, O, R<S>>::SIZE >= 2 && Passes::<I, O, R<S>>::SIZE.is_multiple_of(2));
+        assert!(
+            HalfO::<O>::SIZE == HalfPasses::<I, O, R<S>>::SIZE * PassOutputs::<I, O, R<S>>::SIZE
+        );
+    }
+    let store_cluster =
+        |device: &mut Device,
+         dst: &mut HbmTensor<D, Chips, m![S, { Symbol<HalfO<O>> }]>,
+         row_half: usize,
+         cluster: usize,
+         src: &DmTensor<D, Chips, Cluster<R<S>>, Kept<I, O, R<S>>, E>| {
+            let blocked = unsafe {
+                dst.view_mut().reshape::<Chips, m![
+                    S / 128,
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    { Symbol<HalfPasses<I, O, R<S>>> },
+                    O % ({ Np<I, O, R<S>> })
+                ]>()
+            };
+            let tile = blocked
+            .tile::<m![S / 128], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                { Symbol<HalfPasses<I, O, R<S>>> },
+                O % ({ Np<I, O, R<S>> })
+            ]>(row_half)
+            .tile::<m![{ Symbol<HalfPasses<I, O, R<S>>> }], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                { Symbol<HalfPasses<I, O, R<S>>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R<S>>> }),
+                O % ({ Np<I, O, R<S>> })
+            ]>(local_pass);
+            src.view()
+                .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 # 2]>(cluster)
+                .to_hbm_view(&mut device.tdma, tile);
+        };
+    let store_burst_cluster =
+        |device: &mut Device,
+         dst: &mut HbmTensor<D, Chips, m![S, { Symbol<HalfO<O>> }]>,
+         row_half: usize,
+         cluster: usize,
+         src: &BurstDm<D, R<S>, O, PassOutputs<I, O, R<S>>, Chips>| {
+            let blocked = unsafe {
+                dst.view_mut().reshape::<Chips, m![
+                    S / 128,
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    { Symbol<HalfPasses<I, O, R<S>>> },
+                    O % ({ Np<I, O, R<S>> })
+                ]>()
+            };
+            let tile = blocked
+            .tile::<m![S / 128], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                { Symbol<HalfPasses<I, O, R<S>>> },
+                O % ({ Np<I, O, R<S>> })
+            ]>(row_half)
+            .tile::<m![{ Symbol<HalfPasses<I, O, R<S>>> }], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                { Symbol<HalfPasses<I, O, R<S>>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R<S>>> }),
+                O % ({ Np<I, O, R<S>> })
+            ]>(local_pass);
+            src.view()
+                .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 # 2]>(cluster)
+                .to_hbm_view(&mut device.tdma, tile);
+        };
+    let need_burst = const {
+        let bytes = D::BITS / 8;
+        !(KeptOutputs::<I, O, R<S>>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+            && (PassOutputs::<I, O, R<S>>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+    };
+    if need_burst {
+        let staged: BurstDm<D, R<S>, O, PassOutputs<I, O, R<S>>, Chips> =
+            kept.to_dm(&mut device.tdma);
+        if const { <Bs<R<S>> as M>::SIZE == 1 } {
+            store_burst_cluster(device, local, 0, 0, &staged);
+            store_burst_cluster(device, remote, 0, 1, &staged);
+        } else {
+            let half_blocks = <Bs<R<S>> as M>::SIZE / 2;
+            if block < half_blocks {
+                store_burst_cluster(device, local, 2 * block, 0, &staged);
+                store_burst_cluster(device, local, 2 * block + 1, 1, &staged);
+            } else {
+                let rb = block - half_blocks;
+                store_burst_cluster(device, remote, 2 * rb, 0, &staged);
+                store_burst_cluster(device, remote, 2 * rb + 1, 1, &staged);
+            }
+        }
+    } else if const { <Bs<R<S>> as M>::SIZE == 1 } {
+        store_cluster(device, local, 0, 0, &kept);
+        store_cluster(device, remote, 0, 1, &kept);
+    } else {
+        let half_blocks = <Bs<R<S>> as M>::SIZE / 2;
+        if block < half_blocks {
+            store_cluster(device, local, 2 * block, 0, &kept);
+            store_cluster(device, local, 2 * block + 1, 1, &kept);
+        } else {
+            let rb = block - half_blocks;
+            store_cluster(device, remote, 2 * rb, 0, &kept);
+            store_cluster(device, remote, 2 * rb + 1, 1, &kept);
+        }
+    }
+}
+
+pub(super) fn store_quarter_shard_rows<
+    D: MaterializableScalar,
+    I: AxisName,
+    O: AxisName,
+    S: AxisName,
+    Chips: M,
+    E: M,
+>(
+    (local, remote): (
+        &mut HbmTensor<D, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 4>> }]>,
+        &mut HbmTensor<D, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 4>> }]>,
+    ),
+    device: &mut Device,
+    kept: DmTensor<
+        D,
+        Chips,
+        Cluster<crate::ops::collective::Pieces<S, 2>>,
+        Kept<I, O, crate::ops::collective::Pieces<S, 2>>,
+        E,
+    >,
+    block: usize,
+) {
+    type R<S> = crate::ops::collective::Pieces<S, 2>;
+    type QtrO<O> = crate::tensor::parallel::Part<O, 4>;
+    const {
+        assert!(S::SIZE.is_multiple_of(128));
+        assert!(<Hr<R<S>> as M>::SIZE == 128);
+        assert!(Passes::<I, O, R<S>>::SIZE == 4);
+        assert!(QtrO::<O>::SIZE == PassOutputs::<I, O, R<S>>::SIZE);
+    }
+    let store_cluster =
+        |device: &mut Device,
+         dst: &mut HbmTensor<D, Chips, m![S, { Symbol<QtrO<O>> }]>,
+         row_half: usize,
+         cluster: usize,
+         src: &DmTensor<D, Chips, Cluster<R<S>>, Kept<I, O, R<S>>, E>| {
+            let blocked = unsafe {
+                dst.view_mut()
+                    .reshape::<Chips, m![S / 128, { B<R<S>> } % ({ Hr<R<S>> }), O % ({ Np<I, O, R<S>> })]>()
+            };
+            let tile = blocked.tile::<m![S / 128], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                O % ({ Np<I, O, R<S>> })
+            ]>(row_half);
+            src.view()
+                .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 # 2]>(cluster)
+                .to_hbm_view(&mut device.tdma, tile);
+        };
+    let store_burst_cluster =
+        |device: &mut Device,
+         dst: &mut HbmTensor<D, Chips, m![S, { Symbol<QtrO<O>> }]>,
+         row_half: usize,
+         cluster: usize,
+         src: &BurstDm<D, R<S>, O, PassOutputs<I, O, R<S>>, Chips>| {
+            let blocked = unsafe {
+                dst.view_mut()
+                    .reshape::<Chips, m![S / 128, { B<R<S>> } % ({ Hr<R<S>> }), O % ({ Np<I, O, R<S>> })]>()
+            };
+            let tile = blocked.tile::<m![S / 128], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                O % ({ Np<I, O, R<S>> })
+            ]>(row_half);
+            src.view()
+                .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 # 2]>(cluster)
+                .to_hbm_view(&mut device.tdma, tile);
+        };
+    let need_burst = const {
+        let bytes = D::BITS / 8;
+        !(KeptOutputs::<I, O, R<S>>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+            && (PassOutputs::<I, O, R<S>>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+    };
+    if need_burst {
+        let staged: BurstDm<D, R<S>, O, PassOutputs<I, O, R<S>>, Chips> =
+            kept.to_dm(&mut device.tdma);
+        if const { <Bs<R<S>> as M>::SIZE == 1 } {
+            store_burst_cluster(device, local, 0, 0, &staged);
+            store_burst_cluster(device, remote, 0, 1, &staged);
+        } else {
+            let half_blocks = <Bs<R<S>> as M>::SIZE / 2;
+            if block < half_blocks {
+                store_burst_cluster(device, local, 2 * block, 0, &staged);
+                store_burst_cluster(device, local, 2 * block + 1, 1, &staged);
+            } else {
+                let rb = block - half_blocks;
+                store_burst_cluster(device, remote, 2 * rb, 0, &staged);
+                store_burst_cluster(device, remote, 2 * rb + 1, 1, &staged);
+            }
+        }
+    } else if const { <Bs<R<S>> as M>::SIZE == 1 } {
+        store_cluster(device, local, 0, 0, &kept);
+        store_cluster(device, remote, 0, 1, &kept);
+    } else {
+        let half_blocks = <Bs<R<S>> as M>::SIZE / 2;
+        if block < half_blocks {
+            store_cluster(device, local, 2 * block, 0, &kept);
+            store_cluster(device, local, 2 * block + 1, 1, &kept);
+        } else {
+            let rb = block - half_blocks;
+            store_cluster(device, remote, 2 * rb, 0, &kept);
+            store_cluster(device, remote, 2 * rb + 1, 1, &kept);
+        }
     }
 }
 

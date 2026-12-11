@@ -577,12 +577,13 @@ impl<
     Windows: AxisName,
     Rows: AxisName,
     Queries: AxisName,
+    D: super::shard::KvScalar,
     Chips: M,
     const SCALE: usize,
 >
     !Op<(
         &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-        &Blocks<Heads, Head, bf16, Chips>,
+        &Blocks<Heads, Head, D, Chips>,
         &Pages<Rows, Windows, Chips>,
     )> for Windowed<Heads, Groups, Head, SCALE>
 {
@@ -620,7 +621,7 @@ impl<
         _: &mut (),
         (query, blocks, read): (
             &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-            &Blocks<Heads, Head, bf16, Chips>,
+            &Blocks<Heads, Head, D, Chips>,
             &Pages<Rows, Windows, Chips>,
         ),
     ) -> Self::Output {
@@ -638,12 +639,6 @@ impl<
                 "gqa::Windowed requires Quant::Inherit or Quant::Bf16"
             );
             assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
-            assert!(Head::SIZE > 128);
-            assert!(super::Pack::<Rows, Heads, 16>::SIZE > 1);
-            assert!(
-                <super::PackedTiles<Rows, Heads, 16> as M>::SIZE >= 2
-                    && <super::PackedTiles<Rows, Heads, 16> as M>::SIZE.is_multiple_of(2)
-            );
         }
         let history = Paged {
             blocks,
@@ -658,11 +653,41 @@ impl<
                 .reshape::<Chips, m![Rows, Heads, Groups, Head]>()
         };
         let rest = read.rest.extent::<m![{ Symbol<super::Rest<Windows>> }]>();
-        self.packed_pairs_hbm::<Rows, Windows, _, Chips, 16>(
-            device,
-            (q_heads, &history, &read.bias, rest),
-            &mut out,
-        );
+        if const { Head::SIZE <= 128 } {
+            if const { <super::PackedTiles<Rows, Heads, 32> as M>::SIZE == 1 } {
+                self.packed_single_hbm::<Rows, Windows, _, Chips, 32>(
+                    device,
+                    (q_heads, &history, &read.bias, rest),
+                    &mut out,
+                );
+            } else {
+                const {
+                    assert!(super::Pack::<Rows, Heads, 32>::SIZE > 1);
+                    assert!(
+                        <super::PackedTiles<Rows, Heads, 32> as M>::SIZE >= 2
+                            && <super::PackedTiles<Rows, Heads, 32> as M>::SIZE.is_multiple_of(2)
+                    );
+                }
+                self.packed_pairs_hbm::<Rows, Windows, _, Chips, 32>(
+                    device,
+                    (q_heads, &history, &read.bias, rest),
+                    &mut out,
+                );
+            }
+        } else {
+            const {
+                assert!(super::Pack::<Rows, Heads, 16>::SIZE > 1);
+                assert!(
+                    <super::PackedTiles<Rows, Heads, 16> as M>::SIZE >= 2
+                        && <super::PackedTiles<Rows, Heads, 16> as M>::SIZE.is_multiple_of(2)
+                );
+            }
+            self.packed_pairs_hbm::<Rows, Windows, _, Chips, 16>(
+                device,
+                (q_heads, &history, &read.bias, rest),
+                &mut out,
+            );
+        }
         // SAFETY: inverse of the row-major head reshaping above.
         unsafe { out.reshape() }
     }

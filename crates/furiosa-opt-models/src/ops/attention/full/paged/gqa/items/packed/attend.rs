@@ -3,17 +3,28 @@ use crate::Module;
 
 /// Attends each packed row of `items` over its history in `pool` into `attended`, 64 columns a wave
 /// under the last wave's chain; `boundary` runs `guests` times once the last history is in flight.
-impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, Rows: AxisName, H, S, Env: Copy>
+impl<
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    QRows: AxisName,
+    ORows: AxisName,
+    Chips: M + 'static,
+    Kv: attend::ItemKvScalar,
+    H,
+    S,
+    Env: Copy,
+>
     Module<
         (
             (
-                &HeadRows<Rows, KvHeads, Groups, Head>,
-                &mut HeadRows<Rows, KvHeads, Groups, Head>,
+                &HeadRows<QRows, KvHeads, Groups, Head, Chips>,
+                &mut HeadRows<ORows, KvHeads, Groups, Head, Chips>,
             ),
             (
-                &Packed<KvHeads, Head>,
+                &Packed<KvHeads, Head, Chips>,
                 Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, Kv, Chips>>),
             ),
             ((&H, &mut S), usize),
         ),
@@ -32,20 +43,20 @@ where
         _: &mut (),
         ((query, attended), (items, shape, pool), ((boundary, state), guests)): (
             (
-                &HeadRows<Rows, KvHeads, Groups, Head>,
-                &mut HeadRows<Rows, KvHeads, Groups, Head>,
+                &HeadRows<QRows, KvHeads, Groups, Head, Chips>,
+                &mut HeadRows<ORows, KvHeads, Groups, Head, Chips>,
             ),
             (
-                &Packed<KvHeads, Head>,
+                &Packed<KvHeads, Head, Chips>,
                 Shape,
-                (&Gather, Layer<&Blocks<KvHeads, Head>>),
+                (&Gather, Layer<&Blocks<KvHeads, Head, Kv, Chips>>),
             ),
             ((&H, &mut S), usize),
         ),
     ) {
         // Wave `wave`'s history, in flight: a column's block rounds, each block's 16 tokens four
         // on each of its token slices.
-        let history = |context: &mut Device, wave: usize| -> Self::PackedInDm {
+        let history = |context: &mut Device, wave: usize| -> Self::PackedInDm<Kv, Chips> {
             let tables = &items.tables;
             let indices = &Tables::wave(&tables.entries, wave);
             let read = Read {
@@ -61,8 +72,9 @@ where
                 sparse: PhantomData::<m![Round]>,
             };
             let in_dm: Self::PackedDm<
-                bf16,
+                Kv,
                 m![Round, Block % 4, KeyValue, KvHeads % ({ Local<KvHeads> }), Head],
+                Chips,
             > = pool.0.forward(&mut *context, env, &mut (), prefix);
             // SAFETY: a slice's block rounds of four tokens each are its 64 slots in order.
             unsafe { in_dm.reshape() }
@@ -71,10 +83,10 @@ where
         // put a head on a token slice for its chain to spread, and its limits on each slice.
         let to_dm =
             |context: &mut Device,
-             ((queries, limits), pair): (&mut Self::PackedLanes<Waves>, usize)| {
+             ((queries, limits), pair): (&mut Self::PackedLanes<Waves, Chips>, usize)| {
                 let rows = Tables::pair(&items.tables.queries, pair);
                 query
-                    .gather::<m![Rows], m![KvHeads, Groups, Head]>()
+                    .gather::<m![QRows], m![KvHeads, Groups, Head]>()
                     .by_byte_offsets(&rows)
                     .to_dm_view(
                         &mut context.tdma,
@@ -101,25 +113,25 @@ where
         // other column lane its own sink.
         let store = |context: &mut Device,
                      pair: usize,
-                     rounded: &Self::PackedRounded<Waves>,
+                     rounded: &Self::PackedRounded<Waves, Chips>,
                      attended: HbmTensorViewMut<
             '_,
             bf16,
-            Chip,
-            m![Rows, KvHeads, Groups, Head],
+            Chips,
+            m![ORows, KvHeads, Groups, Head],
         >| {
             // SAFETY: each slice of a group holds its lanes' rows, so each column's first does.
             let leads: DmTensorView<
                 '_,
                 bf16,
-                Chip,
+                Chips,
                 Self::ItemCluster,
                 m![Column, 1 # 4],
                 m![Waves % 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
             > = unsafe { rounded.view().reshape() };
             let outputs = Tables::pair(&items.tables.outputs, pair);
             attended
-                .scatter::<m![Rows], m![KvHeads, Groups, Head]>()
+                .scatter::<m![ORows], m![KvHeads, Groups, Head]>()
                 .by_byte_offsets(outputs.view())
                 .from_dm_view(&mut context.tdma, leads);
         };
@@ -128,13 +140,13 @@ where
         let last =
             |context: &mut Device,
              wave: usize,
-             rounded: &Self::PackedRounded<Waves>,
-             attended: HbmTensorViewMut<'_, bf16, Chip, m![Rows, KvHeads, Groups, Head]>| {
+             rounded: &Self::PackedRounded<Waves, Chips>,
+             attended: HbmTensorViewMut<'_, bf16, Chips, m![ORows, KvHeads, Groups, Head]>| {
                 // SAFETY: each slice of a group holds its lanes' rows, so each column's first does.
                 let leads: DmTensorView<
                     '_,
                     bf16,
-                    Chip,
+                    Chips,
                     Self::ItemCluster,
                     m![Column, 1 # 4],
                     m![Waves % 2, Pack, KvHeads % ({ Local<KvHeads> }), Groups, Head],
@@ -147,22 +159,23 @@ where
                     >(wave % 2);
                 let outputs = Tables::wave(&items.tables.outputs, wave);
                 attended
-                    .scatter::<m![Rows], m![KvHeads, Groups, Head]>()
+                    .scatter::<m![ORows], m![KvHeads, Groups, Head]>()
                     .by_byte_offsets(outputs.view())
                     .from_dm_view(&mut context.tdma, lead);
             };
         // Wave `wave`'s chain: both lanes of every group scored and normalized over the group,
         // their rows rounded into their half of `rounded`.
         let attend = |context: &mut Device,
-                      (shape, keys): (Shape, &Self::PackedKeys),
+                      (shape, keys): (Shape, &Self::PackedKeys<Chips>),
                       (((queries, limits), in_dm), wave): (
-            (&Self::PackedLanes<Waves>, &Self::PackedInDm),
+            (&Self::PackedLanes<Waves, Chips>, &Self::PackedInDm<Kv, Chips>),
             usize,
         ),
-                      rounded: &mut Self::PackedRounded<Waves>| {
-            let heads: Self::PackedDm<bf16, m![{ Self::PackedRows }, Head]> = Self::spread::<
+                      rounded: &mut Self::PackedRounded<Waves, Chips>| {
+            let heads: Self::PackedDm<bf16, m![{ Self::PackedRows }, Head], Chips> = Self::spread::<
                 m![Pack, Groups, Head / 16],
                 m![Pack, Groups, Head / 16, KvHeads % ({ Local<KvHeads> })],
+                _,
                 _,
                 _,
                 _,
@@ -173,7 +186,7 @@ where
                 (queries, wave),
                 SwitchConfig::CustomBroadcast { ring_size: 4 },
             );
-            let limit: Self::PackedVrf<i32, m![Pack, 1 # 8]> = context
+            let limit: Self::PackedVrf<i32, m![Pack, 1 # 8], Chips> = context
                 .sub
                 .begin(
                     limits
@@ -183,7 +196,7 @@ where
                 .fetch::<m![Pack], m![1 # 8]>()
                 .collect::<m![Pack], m![1 # 8]>()
                 .to_vrf();
-            self.attend::<m![Pack, Groups], m![Pack, Slot / 8], _, _, _, _, _, _>(
+            self.attend::<m![Pack, Groups], m![Pack, Slot / 8], _, _, _, _, _, _, _, _>(
                 context,
                 ((&heads, &limit), (keys, in_dm)),
                 (shape.units, shape.depth),
@@ -193,21 +206,21 @@ where
         // Waves after the first; the whole layer's work of a domain without rows runs no trip.
         let (any, rest) = (shape.waves.min(1), shape.waves.max(1) - 1);
         for _ in 0..any {
-            let mut rounded = <Self::PackedRounded<Waves>>::new();
+            let mut rounded = <Self::PackedRounded<Waves, Chips>>::new();
             let mut lanes = (
-                <Self::PackedQueries<Waves>>::new(),
-                <Self::PackedLimits<Waves>>::new(),
+                <Self::PackedQueries<Waves, Chips>>::new(),
+                <Self::PackedLimits<Waves, Chips>>::new(),
             );
             // Only while the layer attends: a launch-long table on chip would hold its memory
             // through every other module.
-            let keys: Self::PackedKeys = items.keys.to_dm(&mut context.tdma);
+            let keys: Self::PackedKeys<Chips> = items.keys.to_dm(&mut context.tdma);
             to_dm(context, (&mut lanes, 0));
             let mut in_dm = history(context, 0);
             let chain =
                 |context: &mut Device,
-                 lanes: &Self::PackedLanes<Waves>,
-                 in_dm: &Self::PackedInDm,
-                 (wave, rounded): (usize, &mut Self::PackedRounded<Waves>)| {
+                 lanes: &Self::PackedLanes<Waves, Chips>,
+                 in_dm: &Self::PackedInDm<Kv, Chips>,
+                 (wave, rounded): (usize, &mut Self::PackedRounded<Waves, Chips>)| {
                     attend(context, (shape, &keys), ((lanes, in_dm), wave), rounded)
                 };
             // Two waves a trip into alternating buffers, each under the other's chain; a history

@@ -13,7 +13,7 @@
 use crate::ops::linear::GroupedOut;
 use crate::ops::linear::rows::{
     Bs, BurstDm, Chunked, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes, Quantized,
-    QuantizedRows, RowBlock, RowDm, SliceOutputs,
+    QuantizedRows, RowBlock, RowBlocks, RowDm, SliceOutputs,
     grouped::{C0InDm, C0KeptDm, C0RowGroupsPad, C0Rows, PeOutGroups, PeOutGroupsPad, PeOutputs},
 };
 use crate::specialize::contraction::BAND;
@@ -36,7 +36,8 @@ impl<R: AxisName, U: AxisName> GateTile<R, U> {
 
     const fn parts(features: usize) -> usize {
         assert!(features > 0 && features.is_multiple_of(64));
-        let chunks = features / 64;
+        let unit = if features.is_multiple_of(128) { 128 } else { 64 };
+        let chunks = features / unit;
         let mut parts = Self::PARTS;
         while parts > 1 && !chunks.is_multiple_of(parts) {
             parts /= 2;
@@ -206,6 +207,75 @@ impl<'x, I: AxisName, R: AxisName, Chips: M>
     }
 }
 
+#[derive(Default, DeviceSend)]
+pub struct SmallSwiGlu;
+
+impl<'x, I: AxisName, R: AxisName, Chips: M>
+    Op<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>> for SmallSwiGlu
+{
+    type Output = HbmTensor<bf16, Chips, m![R, I]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
+    ) -> Self::Output {
+        let mut output: HbmTensor<bf16, Chips, m![R, I]> = HbmTensor::new();
+        let rows = tiled::<I, R, R, Chips>(input);
+        let (mut gate, mut up): (Part<I, R, R, Chips>, Part<I, R, R, Chips>) =
+            (DmTensor::new(), DmTensor::new());
+        let mut kept: Part<I, R, R, Chips> = DmTensor::new();
+        load(device, &rows, 0, (&mut gate, &mut up));
+        multiply(device, (&gate, &up), &mut kept);
+        store(device, &kept, &mut output, 0);
+        output
+    }
+}
+
+impl<
+    'x,
+    I: AxisName,
+    R: AxisName,
+    KvHeads: AxisName,
+    G: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Time: AxisName,
+    Chips: M + 'static,
+    D: crate::ops::attention::full::paged::Records,
+>
+    Op<(
+        &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
+        &crate::ops::attention::full::paged::Items<KvHeads, G, Head, Waves, Chips, Time, D>,
+    )> for SmallSwiGlu
+{
+    type Output = HbmTensor<bf16, Chips, m![R, I]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, items): (
+            &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
+            &crate::ops::attention::full::paged::Items<KvHeads, G, Head, Waves, Chips, Time, D>,
+        ),
+    ) -> Self::Output {
+        type Eight = crate::tensor::axis::Eight;
+        let live = items.rows().extent::<m![R]>();
+        if const { R::SIZE > 8 && R::SIZE.is_multiple_of(8) } && live <= 8 {
+            let src_pad: HbmTensor<bf16, Chips, m![Eight # R, { Symbol<GateUp<I>> }]> =
+                unsafe { input.view().alias() };
+            let slice: HbmTensor<bf16, Chips, m![Eight, { Symbol<GateUp<I>> }]> =
+                unsafe { src_pad.view().alias() };
+            let sub = self.forward(device, &slice);
+            let mut out: HbmTensor<bf16, Chips, m![R, I]> = HbmTensor::new();
+            let dst = unsafe { out.view_mut().reshape::<Chips, m![Eight #{!} R, I]>() };
+            sub.view().to_hbm_view(&mut device.tdma, dst);
+            out
+        } else {
+            self.forward(device, input)
+        }
+    }
+}
 /// `bf16(bf16(silu(gate)) * up)` of every row of `input` into `output`.
 impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
     Op<(
@@ -223,6 +293,16 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
             &'y mut HbmTensor<bf16, Chips, m![R, I]>,
         ),
     ) {
+        if const { R::SIZE < 128 } {
+            let rows = tiled::<I, R, R, Chips>(input);
+            let (mut gate, mut up): (Part<I, R, R, Chips>, Part<I, R, R, Chips>) =
+                (DmTensor::new(), DmTensor::new());
+            let mut kept: Part<I, R, R, Chips> = DmTensor::new();
+            load(device, &rows, 0, (&mut gate, &mut up));
+            multiply(device, (&gate, &up), &mut kept);
+            store(device, &kept, output, 0);
+            return;
+        }
         let tiles = <Ts<R, RowBlock<R>> as M>::SIZE;
         let rows = tiled::<I, R, RowBlock<R>, Chips>(input);
         // Gate and up halves of the two tiles in flight.
@@ -248,6 +328,7 @@ impl<'x, 'y, I: AxisName, R: AxisName, Chips: M>
             return;
         }
         // Tile t computes while tile t + 1 is written and tile t - 1 is stored.
+        #[unroll]
         for pair in 0..tiles / 2 {
             let at = 2 * pair;
             multiply(device, (&gate, &up), &mut kept);
@@ -974,6 +1055,7 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, const K: usize, Chips: M>
         type Np<In, I, R> = Symbol<PassOutputs<In, GateUp<I>, R>>;
         type Ns<In, I, R> = Symbol<SliceOutputs<In, GateUp<I>, R>>;
         type Nr<In, I, R> = Symbol<KeptOutputs<In, GateUp<I>, R>>;
+        type Bs<R> = Symbol<RowBlocks<R>>;
         type B<R> = Symbol<RowBlock<R>>;
         type Hr<R> = Symbol<Half<R>>;
         type Fc<In, I, R> = Symbol<GateFeatCopy<In, I, R>>;

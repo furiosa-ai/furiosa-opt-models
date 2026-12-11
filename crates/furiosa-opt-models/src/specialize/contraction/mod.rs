@@ -460,6 +460,7 @@ const fn derived_with(
     align: usize,
     trf_limit: usize,
     min_passes: usize,
+    step: usize,
 ) -> Option<(usize, usize, usize)> {
     let mut passes = min_passes;
     while passes <= output {
@@ -483,33 +484,42 @@ const fn derived_with(
             }
             parts *= 2;
         }
-        passes += 1;
+        passes += step;
     }
     None
 }
 
 /// The row tile of the fewest weight passes, then the fewest K groups, whose slab fits
-/// [`DERIVED_SLAB`]: prefers 8-element K chunks (native FP8 fetch packets) and at least two passes
-/// on large projections (>= 8M weights) so weight loads overlap contraction.
+/// [`DERIVED_SLAB`]: prefers 8-element K chunks (native FP8 fetch packets) and an even number of
+/// passes on large projections (>= 8M weights) so weight loads overlap contraction and split
+/// cleanly into two halves.
 const fn derived(input: usize, output: usize, half: usize) -> (usize, usize, usize) {
     let min_passes = if input * output >= 8 * 1024 * 1024 {
         2
     } else {
         1
     };
-    if let Some(t) = derived_with(input, output, half, 8, super::TRF / 2, min_passes) {
+    if min_passes >= 2 {
+        if let Some(t) = derived_with(input, output, half, 8, super::TRF / 2, min_passes, 2) {
+            return t;
+        }
+        if let Some(t) = derived_with(input, output, half, 8, super::TRF, min_passes, 2) {
+            return t;
+        }
+    }
+    if let Some(t) = derived_with(input, output, half, 8, super::TRF / 2, min_passes, 1) {
         return t;
     }
-    if let Some(t) = derived_with(input, output, half, 8, super::TRF, min_passes) {
+    if let Some(t) = derived_with(input, output, half, 8, super::TRF, min_passes, 1) {
         return t;
     }
-    if let Some(t) = derived_with(input, output, half, 8, super::TRF / 2, 1) {
+    if let Some(t) = derived_with(input, output, half, 8, super::TRF / 2, 1, 1) {
         return t;
     }
-    if let Some(t) = derived_with(input, output, half, 4, super::TRF / 2, 1) {
+    if let Some(t) = derived_with(input, output, half, 4, super::TRF / 2, 1, 1) {
         return t;
     }
-    if let Some(t) = derived_with(input, output, half, 4, super::TRF, 1) {
+    if let Some(t) = derived_with(input, output, half, 4, super::TRF, 1, 1) {
         return t;
     }
     panic!("no row tile fits this projection")

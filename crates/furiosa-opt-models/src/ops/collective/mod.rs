@@ -22,8 +22,8 @@ pub use gather::{
 };
 pub(crate) use scatter::ShardPair;
 pub use scatter::{
-    Canonical, LinearScatter, LinearScatterNorm, LinearScatterRms, LocalRemote, ReduceScatter,
-    ReduceScatterNorm, ReduceScatterRms,
+    Canonical, LinearScatter, LinearScatterNorm, LinearScatterRms, LocalRemote,
+    LocalRemoteQuarters, ReduceScatter, ReduceScatterNorm, ReduceScatterRms,
 };
 
 mod alltoall;
@@ -51,6 +51,253 @@ const _: () = {
     assert!(matches!(context(PCIE_THRESHOLD - 1), Context::Tdma));
     assert!(matches!(context(PCIE_THRESHOLD), Context::Pdma));
 };
+
+/// Sum chip-local vectors in a fixed pairwise f32 order and apply RMS norm in one DM pass.
+#[derive(DeviceSend)]
+pub struct AllReduceSmallNorm<
+    P,
+    Width: AxisName,
+    const EPSILON: usize,
+    Chips: M = m![1],
+    W = crate::tensor::form::Weight<m![Width], Chips, HbmTensor<bf16, Chips, m![Width]>>,
+> {
+    pub weight: W,
+    _placement: PhantomData<(P, Width, Chips)>,
+}
+
+impl<P, Width: AxisName, const EPSILON: usize, Chips: M, W>
+    AllReduceSmallNorm<P, Width, EPSILON, Chips, W>
+{
+    pub fn new(weight: W) -> Self {
+        Self {
+            weight,
+            _placement: PhantomData,
+        }
+    }
+}
+
+impl<R: AxisName, Width: AxisName, const EPSILON: usize, T>
+    Op<HbmTensor<bf16, ChipMap<2>, m![R, Width]>>
+    for AllReduceSmallNorm<
+        Parallel<2>,
+        Width,
+        EPSILON,
+        ChipMap<2>,
+        crate::tensor::form::Weight<m![Width], ChipMap<2>, T>,
+    >
+where
+    T: core::borrow::Borrow<HbmTensor<bf16, ChipMap<2>, m![Width]>>,
+{
+    type Output = HbmTensor<bf16, ChipMap<2>, m![R, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: HbmTensor<bf16, ChipMap<2>, m![R, Width]>,
+    ) -> Self::Output {
+        use crate::ops::linear::rows::grouped::{
+            QuarterWidth, SmallHalfR, SmallQuarterDm, SmallQuarterParts, SmallQuarterSlices,
+            SmallRowSlots,
+        };
+        use crate::ops::normalization::{
+            Lanes, Lines as NormLines, Root, Scale, Squares, TilePart, TileParts,
+        };
+        use crate::ops::vector::Zip;
+        if const {
+            R::SIZE >= 16
+                && R::SIZE.is_multiple_of(2)
+                && (R::SIZE / 2) <= SmallRowSlots::SIZE
+                && Width::SIZE.is_multiple_of(4 * 256)
+                && QuarterWidth::<Width>::SIZE * 4 + 1024 <= crate::specialize::VRF
+        } {
+            type Qw<W> = Symbol<QuarterWidth<W>>;
+            type QuarterLanes<W> = Lanes<
+                m![W % ({ Qw<W> }) / 8],
+                m![W % 8],
+                m![W % ({ Qw<W> }) / 8, W % 8 / 4 % 2],
+                m![W % 4],
+            >;
+            let local: SmallQuarterDm<bf16, R, Width, ChipMap<2>> = input.to_dm(&mut device.tdma);
+            let remote: SmallQuarterDm<bf16, R, Width, ChipMap<2>> = local
+                .chip_shuffle([1, 0])
+                .to_dm::<m![Width % ({ Qw<Width> })]>(&mut device.tdma);
+            let weight: VrfTensor<
+                f32,
+                ChipMap<2>,
+                SmallHalfR<R>,
+                SmallQuarterSlices<R, Width>,
+                m![Width % ({ Qw<Width> }) / 8, Width % 8],
+            > = device
+                .sub
+                .begin(
+                    self.weight
+                        .tensor()
+                        .to_dm::<
+                            SmallHalfR<R>,
+                            SmallQuarterSlices<R, Width>,
+                            m![Width % ({ Qw<Width> })],
+                        >(&mut device.tdma)
+                        .view(),
+                )
+                .fetch::<m![Width % ({ Qw<Width> }) / 16], m![Width % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Width % ({ Qw<Width> }) / 8], m![Width % 8]>()
+                .to_vrf();
+            let summed: SmallQuarterDm<bf16, R, Width, ChipMap<2>> = device
+                .main
+                .begin_interleaved::<Two, _, _, _, _, _>(local.view(), remote.view())
+                .fetch::<m![Width % ({ Qw<Width> }) / 8, Two], m![Width % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Width % ({ Qw<Width> }) / 8, Two], m![Width % 8]>()
+                .vector_init()
+                .vector_zip::<
+                    Two,
+                    m![Width % ({ Qw<Width> }) / 8],
+                    m![Width % ({ Qw<Width> }) / 8, Width % 8 / 4 % 2],
+                    m![Width % 4],
+                >(FpBinaryOp::AddF)
+                .vector_final()
+                .cast::<bf16, m![Width % 8 # 16]>()
+                .commit_trim::<m![Width % 8]>()
+                .commit();
+            let mean: DmTensor<
+                f32,
+                ChipMap<2>,
+                SmallHalfR<R>,
+                m![R % (R / 2) # SmallRowSlots, SmallQuarterParts],
+                m![1 # 8],
+            > = Squares::<
+                QuarterLanes<Width>,
+                Width,
+                m![1],
+                m![Width / ({ Qw<Width> })],
+                EPSILON,
+            >::of(&mut device.main, summed.view())
+            .vector_inter_slice_reduce::<
+                m![R % (R / 2) # SmallRowSlots, SmallQuarterParts],
+                m![1],
+            >(InterSliceReduceOpF32::Add)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+            let mean: DmTensor<
+                f32,
+                ChipMap<2>,
+                SmallHalfR<R>,
+                SmallQuarterSlices<R, Width>,
+                m![1 # 8],
+            > = unsafe { mean.reshape() };
+            let inverse =
+                Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+                    .to_vrf::<m![1 # 8]>();
+            let normalized: SmallQuarterDm<bf16, R, Width, ChipMap<2>> =
+                Scale::<QuarterLanes<Width>>::of(&mut device.main, summed.view(), &inverse, &weight)
+                    .commit();
+            return normalized.to_hbm(&mut device.tdma);
+        }
+        type HalfR<R> = m![R / (R / 2)];
+        type SmallSlices<R, W> = m![
+            R % (R / 2) # ({ Symbol<NormLines<W, 1>> }),
+            W / (W / ({ Symbol<TileParts<W, 1>> }))
+        ];
+        type TileLanes<W> = Lanes<
+            m![{ TilePart<W, 1> } / 8],
+            m![W % 8],
+            m![{ TilePart<W, 1> } / 8, W % 8 / 4 % 2],
+            m![W % 4],
+        >;
+        const {
+            assert!(
+                R::SIZE >= 2
+                    && R::SIZE.is_multiple_of(2)
+                    && (R::SIZE / 2) <= NormLines::<Width, 1>::SIZE
+            );
+        }
+        let local: DmTensor<bf16, ChipMap<2>, HalfR<R>, SmallSlices<R, Width>, TilePart<Width, 1>> =
+            input.to_dm(&mut device.tdma);
+        let remote: DmTensor<
+            bf16,
+            ChipMap<2>,
+            HalfR<R>,
+            SmallSlices<R, Width>,
+            TilePart<Width, 1>,
+        > = local
+            .chip_shuffle([1, 0])
+            .to_dm::<TilePart<Width, 1>>(&mut device.tdma);
+        let weight: VrfTensor<
+            f32,
+            ChipMap<2>,
+            HalfR<R>,
+            SmallSlices<R, Width>,
+            m![{ TilePart<Width, 1> } / 8, Width % 8],
+        > = device
+            .sub
+            .begin(
+                self.weight
+                    .tensor()
+                    .to_dm::<HalfR<R>, SmallSlices<R, Width>, TilePart<Width, 1>>(&mut device.tdma)
+                    .view(),
+            )
+            .fetch::<m![{ TilePart<Width, 1> } / 16], m![Width % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ TilePart<Width, 1> } / 8], m![Width % 8]>()
+            .to_vrf();
+        let summed: DmTensor<bf16, ChipMap<2>, HalfR<R>, SmallSlices<R, Width>, TilePart<Width, 1>> =
+            device
+                .main
+                .begin_interleaved::<Two, _, _, _, _, _>(local.view(), remote.view())
+                .fetch::<m![{ TilePart<Width, 1> } / 8, Two], m![Width % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![{ TilePart<Width, 1> } / 8, Two], m![Width % 8]>()
+                .vector_init()
+                .vector_zip::<
+                    Two,
+                    m![{ TilePart<Width, 1> } / 8],
+                    m![{ TilePart<Width, 1> } / 8, Width % 8 / 4 % 2],
+                    m![Width % 4],
+                >(FpBinaryOp::AddF)
+                .vector_final()
+                .cast::<bf16, m![Width % 8 # 16]>()
+                .commit_trim::<m![Width % 8]>()
+                .commit();
+        let mean: DmTensor<
+            f32,
+            ChipMap<2>,
+            HalfR<R>,
+            m![
+                R % (R / 2) # ({ Symbol<NormLines<Width, 1>> }),
+                { Symbol<TileParts<Width, 1>> }
+            ],
+            m![1 # 8],
+        > = Squares::<
+            TileLanes<Width>,
+            Width,
+            m![1],
+            m![Width / (Width / ({ Symbol<TileParts<Width, 1>> }))],
+            EPSILON,
+        >::of(&mut device.main, summed.view())
+        .vector_inter_slice_reduce::<
+            m![R % (R / 2) # ({ Symbol<NormLines<Width, 1>> }), { Symbol<TileParts<Width, 1>> }],
+            m![1],
+        >(InterSliceReduceOpF32::Add)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+        let mean: DmTensor<f32, ChipMap<2>, HalfR<R>, SmallSlices<R, Width>, m![1 # 8]> =
+            unsafe { mean.reshape() };
+        let inverse = Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
+            .to_vrf::<m![1 # 8]>();
+        let normalized: DmTensor<
+            bf16,
+            ChipMap<2>,
+            HalfR<R>,
+            SmallSlices<R, Width>,
+            TilePart<Width, 1>,
+        > = Scale::<TileLanes<Width>>::of(&mut device.main, summed.view(), &inverse, &weight)
+            .commit();
+        normalized.to_hbm(&mut device.tdma)
+    }
+}
 
 /// Sum chip-local vectors in a fixed pairwise f32 order and replicate the result on every chip.
 #[derive(DeviceSend)]
@@ -218,6 +465,10 @@ impl<
         // SAFETY: flattening `[R, W]` preserves contiguous row-major element order in HBM.
         let flat = unsafe { input.reshape::<ChipMap<N>, m![{ Symbol<Flat<R, W>> }]>() };
         let reduced = if const {
+            N == 2 && Passes::<Flat<R, W>>::SIZE == 1 && Flat::<R, W>::SIZE.is_multiple_of(1024)
+        } {
+            self.reduce_pair_hbm::<D, Flat<R, W>>(device, flat)
+        } else if const {
             N >= 2 && Flat::<R, W>::SIZE >= N * 4096 && Flat::<R, W>::SIZE.is_multiple_of(N * 512)
         } {
             self.reduce_scattered::<D, Flat<R, W>, CONTEXT, TRANSFER>(device, flat)
@@ -237,6 +488,44 @@ impl_plain_env!(
     default_method = Method<{ Context::Main }>
 );
 
+impl<
+    D: OutputScalar,
+    R: AxisName,
+    W: AxisName,
+    KvHeads: AxisName,
+    G: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Time: AxisName,
+    Rec: crate::ops::attention::full::paged::Records,
+    const N: usize,
+>
+    Op<(
+        HbmTensor<D, ChipMap<N>, m![R, W]>,
+        &crate::ops::attention::full::paged::Items<KvHeads, G, Head, Waves, ChipMap<N>, Time, Rec>,
+    )> for AllReduce<Parallel<N>>
+{
+    type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, items): (
+            HbmTensor<D, ChipMap<N>, m![R, W]>,
+            &crate::ops::attention::full::paged::Items<
+                KvHeads,
+                G,
+                Head,
+                Waves,
+                ChipMap<N>,
+                Time,
+                Rec,
+            >,
+        ),
+    ) -> Self::Output {
+        self.forward(device, (input, items.rows()))
+    }
+}
 #[derive(Clone, Debug)]
 struct PrefixRows<const P: usize>;
 
@@ -372,6 +661,40 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         selections
     }
 
+    fn reduce_pair_hbm<D: OutputScalar, F: AxisName>(
+        &self,
+        device: &mut Device,
+        input: HbmTensor<D, ChipMap<N>, m![F]>,
+    ) -> HbmTensor<D, ChipMap<N>, m![F]> {
+        type P<F> = Symbol<Passes<F>>;
+        let windows = unsafe {
+            input
+                .view()
+                .reshape::<ChipMap<N>, m![{ P<F> }, { Win<F> }]>()
+        };
+        let mut output: HbmTensor<D, ChipMap<N>, m![F]> = HbmTensor::new();
+        #[unroll]
+        for pass in 0..Passes::<F>::SIZE {
+            let local: Local<D, ChipMap<N>, F> = windows
+                .tile::<m![{ P<F> }], 1, m![{ P<F> } = 1 # ({ P<F> }), { Win<F> }]>(pass)
+                .to_dm(&mut device.tdma);
+            let remote: Local<D, ChipMap<N>, F> = local
+                .chip_shuffle(const { Self::partners() }[0])
+                .to_dm::<m![{ Win<F> } % ({ C<F> })]>(&mut device.tdma);
+            let summed = D::sum_pair::<ChipMap<N>, F>(device, &local, &remote);
+            let target = unsafe {
+                output
+                    .view_mut()
+                    .reshape::<ChipMap<N>, m![{ P<F> }, { Win<F> }]>()
+            };
+            summed.view().to_hbm_view(
+                &mut device.tdma,
+                target.tile::<m![{ P<F> }], 1, m![{ P<F> } = 1 #{!} ({ P<F> }), { Win<F> }]>(pass),
+            );
+        }
+        output
+    }
+
     /// Reduce-scatter in wire dtype `D`, sum shards in canonical FP32 order, then all-gather.
     fn reduce_scattered<
         D: OutputScalar,
@@ -439,6 +762,7 @@ impl<const N: usize> AllReduce<Parallel<N>> {
                 .reshape::<ChipMap<N>, m![{ P<F> }, { Win<F> }]>()
         };
         let mut output: HbmTensor<D, ChipMap<N>, m![F]> = HbmTensor::new();
+        #[unroll]
         for pass in 0..Passes::<F>::SIZE {
             let tile: Local<D, ChipMap<N>, F> = windows
                 .tile::<m![{ P<F> }], 1, m![{ P<F> } = 1 # ({ P<F> }), { Win<F> }]>(pass)
@@ -656,6 +980,12 @@ pub(crate) trait OutputScalar: MaterializableScalar + FetchCast<f32> {
             m![{ Symbol<Shard<N>> }, { Win<F> } % ({ C<F> })],
         >,
     ) -> Local<Self, Chips, F>;
+
+    fn sum_pair<Chips: M, F: AxisName>(
+        device: &mut Device,
+        a: &Local<Self, Chips, F>,
+        b: &Local<Self, Chips, F>,
+    ) -> Local<Self, Chips, F>;
 }
 
 impl OutputScalar for f32 {
@@ -685,7 +1015,6 @@ impl OutputScalar for f32 {
             .commit_trim::<m![{ Win<F> } % 8]>()
             .commit()
     }
-
     fn sum_shards<Chips: M, F: AxisName, const N: usize>(
         device: &mut Device,
         shards: DmTensor<
@@ -755,7 +1084,6 @@ impl OutputScalar for bf16 {
             .commit_trim::<m![{ Win<F> } % 8]>()
             .commit()
     }
-
     fn sum_shards<Chips: M, F: AxisName, const N: usize>(
         device: &mut Device,
         shards: DmTensor<

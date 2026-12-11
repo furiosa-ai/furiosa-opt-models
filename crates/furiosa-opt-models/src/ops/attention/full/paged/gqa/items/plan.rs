@@ -33,17 +33,36 @@ pub enum Tiling {
     Fixed,
 }
 
-/// A launch's items as the arrays the two domains' bodies read, at the compiled capacities.
-pub struct Plan {
+/// A launch's items as the arrays the domains' bodies read, at the compiled capacities.
+pub struct Plan<D: Records = bf16> {
     rows: i32,
     packed: packed::plan::Plan,
     wide: wide::plan::Plan,
+    slots: D::Plan,
 }
 
-impl Plan {
+impl Plan<bf16> {
     /// The items of decode rows `segments`, block IDs `ids` padded to whole runs, tiled as `tiling`
     /// says in `Waves` wide waves; `Reach` holds the rows as group tiles, the last [`SINKS`] sinks.
     pub fn new<KvHeads: AxisName, G: AxisName, Head: AxisName, Waves: AxisName, Reach: AxisName>(
+        segments: &[[i32; FIELDS]],
+        ids: &[i32],
+        tiling: Tiling,
+    ) -> Self {
+        Self::new_typed::<KvHeads, G, Head, Waves, Reach, bf16, wide::WideTime64>(
+            segments, ids, tiling,
+        )
+    }
+
+    pub fn new_typed<
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Waves: AxisName,
+        Reach: AxisName,
+        D: MaterializableScalar,
+        Time: AxisName,
+    >(
         segments: &[[i32; FIELDS]],
         ids: &[i32],
         tiling: Tiling,
@@ -65,8 +84,9 @@ impl Plan {
             .iter()
             .partition(|row| keys(row).is_ok_and(|keys| keys <= SHORT));
         let packs = tiling == Tiling::Fixed || {
-            let alone = wide::plan::Plan::waves::<Waves>(&tiled.iter().collect::<Vec<_>>());
-            packed::plan::Plan::waves(&packed) + wide::plan::Plan::waves::<Waves>(&wide) < alone
+            let alone = wide::plan::Plan::waves::<Waves, Time>(&tiled.iter().collect::<Vec<_>>());
+            packed::plan::Plan::waves(&packed) + wide::plan::Plan::waves::<Waves, Time>(&wide)
+                < alone
         };
         let (packed, wide) = match packs {
             true => (packed, wide),
@@ -74,12 +94,13 @@ impl Plan {
         };
         Self {
             rows: i32::try_from(segments.len()).expect("the decode rows fit i32"),
-            packed: packed::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Tiled<Reach, G>>(
+            packed: packed::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Tiled<Reach, G>, D>(
                 &packed, ids, tiling,
             ),
-            wide: wide::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>>(
+            wide: wide::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>, D, Time>(
                 &wide, ids, tiling,
             ),
+            slots: (),
         }
     }
 
@@ -97,12 +118,71 @@ impl Plan {
         );
         waves
     }
+}
+
+impl<D: Records> Plan<D> {
+    pub fn new_records<
+        KvHeads: AxisName,
+        G: AxisName,
+        Head: AxisName,
+        Waves: AxisName,
+        Reach: AxisName,
+        Time: AxisName,
+    >(
+        segments: &[[i32; FIELDS]],
+        ids: &[i32],
+        tiling: Tiling,
+    ) -> Self {
+        let tiles = GroupTile::<G>::TILES;
+        let tiled: Vec<[i32; FIELDS]> = segments
+            .iter()
+            .flat_map(|row| {
+                (0..tiles).map(move |tile| {
+                    let mut row = *row;
+                    row[START] = row[START] * tiles as i32 + tile as i32;
+                    row
+                })
+            })
+            .collect();
+        assert!(tiled.len() <= DECODES, "decode rows exceed the envelope");
+        let all_keys: Vec<i32> = tiled.iter().map(|row| row[LEN] + row[CACHED]).collect();
+        let slotted = D::holds::<KvHeads, Waves>(&all_keys, tiling);
+        let (packed, wide, slots): (Vec<_>, Vec<_>, Vec<_>) = if slotted {
+            (Vec::new(), Vec::new(), tiled.iter().collect())
+        } else {
+            let keys = |row: &[i32; FIELDS]| usize::try_from(row[LEN] + row[CACHED]);
+            let (packed, wide): (Vec<_>, Vec<_>) = tiled
+                .iter()
+                .partition(|row| keys(row).is_ok_and(|keys| keys <= SHORT));
+            let packs = tiling == Tiling::Fixed || {
+                let alone =
+                    wide::plan::Plan::waves::<Waves, Time>(&tiled.iter().collect::<Vec<_>>());
+                packed::plan::Plan::waves(&packed) + wide::plan::Plan::waves::<Waves, Time>(&wide)
+                    < alone
+            };
+            match packs {
+                true => (packed, wide, Vec::new()),
+                false => (Vec::new(), tiled.iter().collect(), Vec::new()),
+            }
+        };
+        Self {
+            rows: i32::try_from(segments.len()).expect("the decode rows fit i32"),
+            packed: packed::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Tiled<Reach, G>, D>(
+                &packed, ids, tiling,
+            ),
+            wide: wide::plan::Plan::new::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>, D, Time>(
+                &wide, ids, tiling,
+            ),
+            slots: D::plan::<KvHeads, GroupTile<G>, Head, Waves, Tiled<Reach, G>>(&slots, ids),
+        }
+    }
 
     /// Each array in [`Items::bind`] order: the leading words the launch uses, and all its words.
     pub fn reads(&self) -> impl Iterator<Item = (&[i32], usize)> {
         iter::once((slice::from_ref(&self.rows), 1))
             .chain(self.packed.reads())
             .chain(self.wide.reads())
+            .chain(D::reads(&self.slots))
     }
 }
 

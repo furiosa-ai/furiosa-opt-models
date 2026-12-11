@@ -8,6 +8,8 @@
 
 use furiosa_opt_std::prelude::*;
 
+pub use rows::SmallSwiGlu;
+
 use crate::Begin;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::normalization::span::Owned;

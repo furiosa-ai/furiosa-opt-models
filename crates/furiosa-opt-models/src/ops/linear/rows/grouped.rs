@@ -14,7 +14,7 @@ use super::{
     Lines, Np, Nr, Ns, Offset, PassOutputs, Passes, QuantizedRows, Register, Result, Rounding,
     Rows, Sink, Slab, SliceOutputs, Slices, Source, Weight, fill, store_chip_ordered_clusters,
     store_chip_ordered_rows, store_half_rows, store_half_shard_block, store_half_shard_cluster,
-    store_rows_view, tiled,
+    store_half_shard_rows, store_quarter_shard_rows, store_rows_view, tiled,
 };
 use crate::ops::collective::Pieces;
 use crate::ops::swiglu::GateUp;
@@ -24,7 +24,6 @@ use crate::tensor::form::grouped::{Block, DefaultTile, Layout, PacketBlock, Pack
 use crate::tensor::parallel::Shard;
 
 type TwoChips = m![{ Symbol<Shard<2>> }];
-
 type ScaleDm<I, O, R, Chips> =
     DmTensor<f32, Chips, Cluster<R>, Kept<I, O, R>, m![O % ({ Nr<I, O, R> })]>;
 pub(crate) type ActScaleDm<I, O, R, Chips> =
@@ -549,6 +548,481 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         contract_w8a8_vrf_view(device, &slab.0, &weight_scale, &reg_1, &act_1, dst_1);
         run_tail_kept(device, &slab, &weight_scale, last, &mut output);
         output
+    }
+
+    pub(crate) fn forward_quantized_halves<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        rows: &QuantizedRows<R, I, P, Chips>,
+        mut on_half_ready: impl FnMut(
+            &mut Device,
+            usize,
+            &HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+        ),
+    ) -> (
+        HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+        HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+    ) {
+        type HalfO<O> = crate::tensor::parallel::Part<O, 2>;
+        let mut state = (
+            HbmTensor::<bf16, Chips, m![R, { Symbol<HalfO<O>> }]>::new(),
+            HbmTensor::<bf16, Chips, m![R, { Symbol<HalfO<O>> }]>::new(),
+        );
+        self.forward_quantized_halves_with(
+            device,
+            rows,
+            &mut state,
+            |device, (h0, h1), half, kept, at| {
+                let dst = if half == 0 { h0 } else { h1 };
+                store_half_rows::<bf16, I, O, R, Chips, _>(dst, device, kept, at);
+            },
+            |device, (h0, h1), half| {
+                let buf = if half == 0 { &*h0 } else { &*h1 };
+                on_half_ready(device, half, buf);
+            },
+        );
+        state
+    }
+
+    pub(crate) fn forward_quantized_halves_split<S: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        rows: &QuantizedRows<Pieces<S, 2>, I, P, Chips>,
+        mut on_half_ready: impl FnMut(
+            &mut Device,
+            usize,
+            &HbmTensor<bf16, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+        ),
+    ) -> (
+        HbmTensor<bf16, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+        HbmTensor<bf16, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+    ) {
+        type HalfO<O> = crate::tensor::parallel::Part<O, 2>;
+        let mut state = (
+            HbmTensor::<bf16, Chips, m![S, { Symbol<HalfO<O>> }]>::new(),
+            HbmTensor::<bf16, Chips, m![S, { Symbol<HalfO<O>> }]>::new(),
+            HbmTensor::<bf16, Chips, m![S, { Symbol<HalfO<O>> }]>::new(),
+            HbmTensor::<bf16, Chips, m![S, { Symbol<HalfO<O>> }]>::new(),
+        );
+        self.forward_quantized_halves_with(
+            device,
+            rows,
+            &mut state,
+            |device, (l0, r0, l1, r1), half, kept, at| {
+                let pair = if half == 0 { (l0, r0) } else { (l1, r1) };
+                store_half_shard_rows::<bf16, I, O, S, Chips, _>(pair, device, kept, at);
+            },
+            |device, (_, r0, _, r1), half| {
+                let buf = if half == 0 { &*r0 } else { &*r1 };
+                on_half_ready(device, half, buf);
+            },
+        );
+        (state.0, state.2)
+    }
+
+    pub(crate) fn forward_quantized_quarters_split<S: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        rows: &QuantizedRows<Pieces<S, 2>, I, P, Chips>,
+        mut on_qtr_ready: impl FnMut(
+            &mut Device,
+            usize,
+            &HbmTensor<bf16, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 4>> }]>,
+        ),
+    ) -> [HbmTensor<bf16, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 4>> }]>; 4] {
+        type R<S> = Pieces<S, 2>;
+        type QtrO<O> = crate::tensor::parallel::Part<O, 4>;
+        const {
+            assert!(PacketK::<I, O, Tile>::SIZE == 8);
+            assert!(
+                <Bs<R<S>> as M>::SIZE == 1
+                    || <Bs<R<S>> as M>::SIZE == 2
+                    || <Bs<R<S>> as M>::SIZE == 4
+                    || <Bs<R<S>> as M>::SIZE == 8
+            );
+            assert!(Passes::<I, O, R<S>>::SIZE == 4);
+        }
+        let mut l0 = HbmTensor::<bf16, Chips, m![S, { Symbol<QtrO<O>> }]>::new();
+        let mut r0 = HbmTensor::<bf16, Chips, m![S, { Symbol<QtrO<O>> }]>::new();
+        let mut l1 = HbmTensor::<bf16, Chips, m![S, { Symbol<QtrO<O>> }]>::new();
+        let mut r1 = HbmTensor::<bf16, Chips, m![S, { Symbol<QtrO<O>> }]>::new();
+        let mut l2 = HbmTensor::<bf16, Chips, m![S, { Symbol<QtrO<O>> }]>::new();
+        let mut r2 = HbmTensor::<bf16, Chips, m![S, { Symbol<QtrO<O>> }]>::new();
+        let mut l3 = HbmTensor::<bf16, Chips, m![S, { Symbol<QtrO<O>> }]>::new();
+        let mut r3 = HbmTensor::<bf16, Chips, m![S, { Symbol<QtrO<O>> }]>::new();
+
+        let mut all_coded: AllCodedDm<I, O, R<S>, Chips> = DmTensor::new();
+        let mut all_scales: AllActScaleDm<I, O, R<S>, Chips> = DmTensor::new();
+        load_quantized_block::<I, O, R<S>, P, Chips, Tile>(
+            device,
+            rows,
+            0,
+            &mut all_coded,
+            &mut all_scales,
+        );
+        let fill_blk = |device: &mut Device, coded: &AllCodedDm<I, O, R<S>, Chips>, b: usize| {
+            fill_fp8_trf_view::<I, O, R<S>, Chips, Tile, _>(
+                device,
+                coded.view().tile::<m![{ Bs<R<S>> }], 1, m![
+                    { Bs<R<S>> } = 1 # ({ Bs<R<S>> }),
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    I % ({ Ks<I, O, R<S>> })
+                ]>(b),
+            )
+        };
+        let scale_blk = |device: &mut Device, scales: &AllActScaleDm<I, O, R<S>, Chips>, b: usize| {
+            load_act_scale_vrf_view::<I, O, R<S>, Chips, _>(
+                device,
+                scales
+                    .view()
+                    .tile::<m![{ Bs<R<S>> }], 1, m![{ Bs<R<S>> } = 1 # ({ Bs<R<S>> }), { B<R<S>> } % 8]>(b),
+            )
+        };
+        let contract_blk = |device: &mut Device,
+                            slab: &(Fp8Weight<I, O, R<S>, Chips, Tile>, ScaleDm<I, O, R<S>, Chips>),
+                            ws: &WeightScaleVrf<I, O, R<S>, Chips>,
+                            all_coded: &AllCodedDm<I, O, R<S>, Chips>,
+                            all_scales: &AllActScaleDm<I, O, R<S>, Chips>,
+                            b: usize|
+         -> Result<bf16, I, O, R<S>, Chips, Rows<I, O, R<S>>> {
+            let reg = fill_blk(device, all_coded, b);
+            let act = scale_blk(device, all_scales, b);
+            let mut out: Result<bf16, I, O, R<S>, Chips, Rows<I, O, R<S>>> = DmTensor::new();
+            contract_w8a8_vrf_view(device, &slab.0, ws, &reg, &act, out.view_mut());
+            out
+        };
+
+        let slab0 = <Self as Slab<I, O, R<S>, Chips>>::slab(self, device, 0);
+        if const { <Bs<R<S>> as M>::SIZE == 1 } {
+            let reg = fill_blk(device, &all_coded, 0);
+            let act = scale_blk(device, &all_scales, 0);
+            let ws0 = load_weight_scale_vrf::<I, O, R<S>, Chips>(device, &slab0.1);
+            let slab1 = <Self as Slab<I, O, R<S>, Chips>>::slab(self, device, 1);
+            let mut k0: Result<bf16, I, O, R<S>, Chips, Rows<I, O, R<S>>> = DmTensor::new();
+            contract_w8a8_vrf_view(device, &slab0.0, &ws0, &reg, &act, k0.view_mut());
+            store_quarter_shard_rows::<bf16, I, O, S, Chips, _>((&mut l0, &mut r0), device, k0, 0);
+            on_qtr_ready(device, 0, &r0);
+            let ws1 = load_weight_scale_vrf::<I, O, R<S>, Chips>(device, &slab1.1);
+            let slab2 = <Self as Slab<I, O, R<S>, Chips>>::slab(self, device, 2);
+            let mut k1: Result<bf16, I, O, R<S>, Chips, Rows<I, O, R<S>>> = DmTensor::new();
+            contract_w8a8_vrf_view(device, &slab1.0, &ws1, &reg, &act, k1.view_mut());
+            store_quarter_shard_rows::<bf16, I, O, S, Chips, _>((&mut l1, &mut r1), device, k1, 0);
+            on_qtr_ready(device, 1, &r1);
+            let ws2 = load_weight_scale_vrf::<I, O, R<S>, Chips>(device, &slab2.1);
+            let slab3 = <Self as Slab<I, O, R<S>, Chips>>::slab(self, device, 3);
+            let mut k2: Result<bf16, I, O, R<S>, Chips, Rows<I, O, R<S>>> = DmTensor::new();
+            contract_w8a8_vrf_view(device, &slab2.0, &ws2, &reg, &act, k2.view_mut());
+            store_quarter_shard_rows::<bf16, I, O, S, Chips, _>((&mut l2, &mut r2), device, k2, 0);
+            on_qtr_ready(device, 2, &r2);
+            let ws3 = load_weight_scale_vrf::<I, O, R<S>, Chips>(device, &slab3.1);
+            let mut k3: Result<bf16, I, O, R<S>, Chips, Rows<I, O, R<S>>> = DmTensor::new();
+            contract_w8a8_vrf_view(device, &slab3.0, &ws3, &reg, &act, k3.view_mut());
+            store_quarter_shard_rows::<bf16, I, O, S, Chips, _>((&mut l3, &mut r3), device, k3, 0);
+            on_qtr_ready(device, 3, &r3);
+            return [l0, l1, l2, l3];
+        }
+
+        let blocks = <Bs<R<S>> as M>::SIZE;
+        let ws0 = load_weight_scale_vrf::<I, O, R<S>, Chips>(device, &slab0.1);
+        let mut prev = contract_blk(device, &slab0, &ws0, &all_coded, &all_scales, 0);
+        #[unroll]
+        for b in 1..blocks {
+            load_quantized_block::<I, O, R<S>, P, Chips, Tile>(
+                device,
+                rows,
+                b,
+                &mut all_coded,
+                &mut all_scales,
+            );
+            let cur = contract_blk(device, &slab0, &ws0, &all_coded, &all_scales, b);
+            store_quarter_shard_rows::<bf16, I, O, S, Chips, _>(
+                (&mut l0, &mut r0),
+                device,
+                prev,
+                b - 1,
+            );
+            prev = cur;
+        }
+        let slab1 = <Self as Slab<I, O, R<S>, Chips>>::slab(self, device, 1);
+        store_quarter_shard_rows::<bf16, I, O, S, Chips, _>(
+            (&mut l0, &mut r0),
+            device,
+            prev,
+            blocks - 1,
+        );
+        on_qtr_ready(device, 0, &r0);
+
+        let run_qtr = |device: &mut Device,
+                       slab: &(Fp8Weight<I, O, R<S>, Chips, Tile>, ScaleDm<I, O, R<S>, Chips>),
+                       dst: (
+            &mut HbmTensor<bf16, Chips, m![S, { Symbol<QtrO<O>> }]>,
+            &mut HbmTensor<bf16, Chips, m![S, { Symbol<QtrO<O>> }]>,
+        ),
+                       next_slab: Option<usize>| {
+            let ws = load_weight_scale_vrf::<I, O, R<S>, Chips>(device, &slab.1);
+            let mut k_prev = contract_blk(device, slab, &ws, &all_coded, &all_scales, 0);
+            let loaded_next =
+                next_slab.map(|p| <Self as Slab<I, O, R<S>, Chips>>::slab(self, device, p));
+            #[unroll]
+            for b in 1..blocks {
+                let k_cur = contract_blk(device, slab, &ws, &all_coded, &all_scales, b);
+                store_quarter_shard_rows::<bf16, I, O, S, Chips, _>(
+                    (&mut *dst.0, &mut *dst.1),
+                    device,
+                    k_prev,
+                    b - 1,
+                );
+                k_prev = k_cur;
+            }
+            store_quarter_shard_rows::<bf16, I, O, S, Chips, _>(
+                (&mut *dst.0, &mut *dst.1),
+                device,
+                k_prev,
+                blocks - 1,
+            );
+            loaded_next
+        };
+        let slab2 = run_qtr(device, &slab1, (&mut l1, &mut r1), Some(2)).unwrap();
+        on_qtr_ready(device, 1, &r1);
+        let slab3 = run_qtr(device, &slab2, (&mut l2, &mut r2), Some(3)).unwrap();
+        on_qtr_ready(device, 2, &r2);
+        let _ = run_qtr(device, &slab3, (&mut l3, &mut r3), None);
+        on_qtr_ready(device, 3, &r3);
+        [l0, l1, l2, l3]
+    }
+
+    fn forward_quantized_halves_with<R: AxisName, const P: usize, State>(
+        &self,
+        device: &mut Device,
+        rows: &QuantizedRows<R, I, P, Chips>,
+        state: &mut State,
+        mut store_half: impl FnMut(
+            &mut Device,
+            &mut State,
+            usize,
+            Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
+            (usize, usize),
+        ),
+        mut on_half_ready: impl FnMut(&mut Device, &mut State, usize),
+    ) {
+        const {
+            assert!(PacketK::<I, O, Tile>::SIZE == 8);
+            assert!(<Bs<R> as M>::SIZE == 1 || <Bs<R> as M>::SIZE.is_multiple_of(2));
+            assert!(Passes::<I, O, R>::SIZE == 2 || Passes::<I, O, R>::SIZE == 4);
+        }
+        let blocks = <Bs<R> as M>::SIZE;
+        let mut all_coded: AllCodedDm<I, O, R, Chips> = DmTensor::new();
+        let mut all_scales: AllActScaleDm<I, O, R, Chips> = DmTensor::new();
+        load_quantized_block::<I, O, R, P, Chips, Tile>(
+            device,
+            rows,
+            0,
+            &mut all_coded,
+            &mut all_scales,
+        );
+        let fill_blk = |device: &mut Device, coded: &AllCodedDm<I, O, R, Chips>, b: usize| {
+            fill_fp8_trf_view::<I, O, R, Chips, Tile, _>(
+                device,
+                coded.view().tile::<m![{ Bs<R> }], 1, m![
+                    { Bs<R> } = 1 # ({ Bs<R> }),
+                    { B<R> } % ({ Hr<R> }),
+                    I % ({ Ks<I, O, R> })
+                ]>(b),
+            )
+        };
+        let scale_blk = |device: &mut Device, scales: &AllActScaleDm<I, O, R, Chips>, b: usize| {
+            load_act_scale_vrf_view::<I, O, R, Chips, _>(
+                device,
+                scales
+                    .view()
+                    .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 # ({ Bs<R> }), { B<R> } % 8]>(b),
+            )
+        };
+        let slab0 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 0);
+
+        if const { <Bs<R> as M>::SIZE == 1 } {
+            let register = fill_blk(device, &all_coded, 0);
+            let act_scale = scale_blk(device, &all_scales, 0);
+            if const { Passes::<I, O, R>::SIZE == 2 } {
+                let ws0 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab0.1);
+                let slab1 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 1);
+                let mut kept0: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
+                contract_w8a8_vrf_view(
+                    device,
+                    &slab0.0,
+                    &ws0,
+                    &register,
+                    &act_scale,
+                    kept0.view_mut(),
+                );
+                store_half(device, state, 0, kept0, (0, 0));
+                on_half_ready(device, state, 0);
+                let ws1 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab1.1);
+                let mut kept1: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
+                contract_w8a8_vrf_view(
+                    device,
+                    &slab1.0,
+                    &ws1,
+                    &register,
+                    &act_scale,
+                    kept1.view_mut(),
+                );
+                store_half(device, state, 1, kept1, (0, 0));
+                on_half_ready(device, state, 1);
+            } else {
+                let ws0 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab0.1);
+                let slab1 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 1);
+                let mut kept0: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
+                contract_w8a8_vrf_view(
+                    device,
+                    &slab0.0,
+                    &ws0,
+                    &register,
+                    &act_scale,
+                    kept0.view_mut(),
+                );
+                let ws1 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab1.1);
+                let slab2 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 2);
+                let mut kept1: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
+                contract_w8a8_vrf_view(
+                    device,
+                    &slab1.0,
+                    &ws1,
+                    &register,
+                    &act_scale,
+                    kept1.view_mut(),
+                );
+                let ws2 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab2.1);
+                let slab3 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 3);
+                let mut kept2: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
+                contract_w8a8_vrf_view(
+                    device,
+                    &slab2.0,
+                    &ws2,
+                    &register,
+                    &act_scale,
+                    kept2.view_mut(),
+                );
+                store_half(device, state, 0, kept0, (0, 0));
+                store_half(device, state, 0, kept1, (0, 1));
+                on_half_ready(device, state, 0);
+                let ws3 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab3.1);
+                let mut kept3: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
+                contract_w8a8_vrf_view(
+                    device,
+                    &slab3.0,
+                    &ws3,
+                    &register,
+                    &act_scale,
+                    kept3.view_mut(),
+                );
+                store_half(device, state, 1, kept2, (0, 0));
+                store_half(device, state, 1, kept3, (0, 1));
+                on_half_ready(device, state, 1);
+            }
+            return;
+        }
+
+        const {
+            assert!(
+                <Bs<R> as M>::SIZE == 1
+                    || <Bs<R> as M>::SIZE == 2
+                    || <Bs<R> as M>::SIZE == 4
+                    || <Bs<R> as M>::SIZE == 8
+            );
+        }
+        let contract_blk = |device: &mut Device,
+                            slab: &(Fp8Weight<I, O, R, Chips, Tile>, ScaleDm<I, O, R, Chips>),
+                            ws: &WeightScaleVrf<I, O, R, Chips>,
+                            all_coded: &AllCodedDm<I, O, R, Chips>,
+                            all_scales: &AllActScaleDm<I, O, R, Chips>,
+                            b: usize|
+         -> Result<bf16, I, O, R, Chips, Rows<I, O, R>> {
+            let reg = fill_blk(device, all_coded, b);
+            let act = scale_blk(device, all_scales, b);
+            let mut out: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
+            contract_w8a8_vrf_view(device, &slab.0, ws, &reg, &act, out.view_mut());
+            out
+        };
+
+        let (slab1, tail_p0) = {
+            let ws0 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab0.1);
+            let mut prev = contract_blk(device, &slab0, &ws0, &all_coded, &all_scales, 0);
+            #[unroll]
+            for b in 1..blocks - 1 {
+                load_quantized_block::<I, O, R, P, Chips, Tile>(
+                    device,
+                    rows,
+                    b,
+                    &mut all_coded,
+                    &mut all_scales,
+                );
+                let cur = contract_blk(device, &slab0, &ws0, &all_coded, &all_scales, b);
+                store_half(device, state, 0, prev, (b - 1, 0));
+                prev = cur;
+            }
+            load_quantized_block::<I, O, R, P, Chips, Tile>(
+                device,
+                rows,
+                blocks - 1,
+                &mut all_coded,
+                &mut all_scales,
+            );
+            let s1 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 1);
+            let last = contract_blk(device, &slab0, &ws0, &all_coded, &all_scales, blocks - 1);
+            store_half(device, state, 0, prev, (blocks - 2, 0));
+            (s1, last)
+        };
+
+        if const { Passes::<I, O, R>::SIZE == 2 } {
+            store_half(device, state, 0, tail_p0, (blocks - 1, 0));
+            on_half_ready(device, state, 0);
+            let ws1 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab1.1);
+            let mut prev = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 0);
+            #[unroll]
+            for b in 1..blocks {
+                let cur = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, b);
+                store_half(device, state, 1, prev, (b - 1, 0));
+                prev = cur;
+            }
+            store_half(device, state, 1, prev, (blocks - 1, 0));
+            on_half_ready(device, state, 1);
+        } else {
+            let ws1 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab1.1);
+            let slab2 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 2);
+            let mut prev = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 0);
+            store_half(device, state, 0, tail_p0, (blocks - 1, 0));
+            #[unroll]
+            for b in 1..blocks - 1 {
+                let cur = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, b);
+                store_half(device, state, 0, prev, (b - 1, 1));
+                prev = cur;
+            }
+            let slab3 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 3);
+            let last = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, blocks - 1);
+            store_half(device, state, 0, prev, (blocks - 2, 1));
+            store_half(device, state, 0, last, (blocks - 1, 1));
+            on_half_ready(device, state, 0);
+            let ws2 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab2.1);
+            let mut prev = contract_blk(device, &slab2, &ws2, &all_coded, &all_scales, 0);
+            #[unroll]
+            for b in 1..blocks {
+                let cur = contract_blk(device, &slab2, &ws2, &all_coded, &all_scales, b);
+                store_half(device, state, 1, prev, (b - 1, 0));
+                prev = cur;
+            }
+            store_half(device, state, 1, prev, (blocks - 1, 0));
+            let ws3 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab3.1);
+            let mut prev = contract_blk(device, &slab3, &ws3, &all_coded, &all_scales, 0);
+            #[unroll]
+            for b in 1..blocks {
+                let cur = contract_blk(device, &slab3, &ws3, &all_coded, &all_scales, b);
+                store_half(device, state, 1, prev, (b - 1, 1));
+                prev = cur;
+            }
+            store_half(device, state, 1, prev, (blocks - 1, 1));
+            on_half_ready(device, state, 1);
+        }
     }
 
     pub(crate) fn forward_quantized<R: AxisName, const P: usize>(
@@ -1267,40 +1741,6 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         on_half_ready(device, 1, &half1);
     }
 
-    pub(crate) fn forward_quantized_halves<R: AxisName, const P: usize>(
-        &self,
-        device: &mut Device,
-        rows: &QuantizedRows<R, I, P, Chips>,
-        mut on_half_ready: impl FnMut(
-            &mut Device,
-            usize,
-            &HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
-        ),
-    ) -> (
-        HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
-        HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
-    ) {
-        type HalfO<O> = crate::tensor::parallel::Part<O, 2>;
-        let mut state = (
-            HbmTensor::<bf16, Chips, m![R, { Symbol<HalfO<O>> }]>::new(),
-            HbmTensor::<bf16, Chips, m![R, { Symbol<HalfO<O>> }]>::new(),
-        );
-        self.forward_quantized_halves_with(
-            device,
-            rows,
-            &mut state,
-            |device, (h0, h1), half, kept, at| {
-                let dst = if half == 0 { h0 } else { h1 };
-                store_half_rows::<bf16, I, O, R, Chips, _>(dst, device, kept, at);
-            },
-            |device, (h0, h1), half| {
-                let buf = if half == 0 { &*h0 } else { &*h1 };
-                on_half_ready(device, half, buf);
-            },
-        );
-        state
-    }
-
     pub(crate) fn forward_quantized_halves_split_cluster<S: AxisName, const P: usize>(
         &self,
         device: &mut Device,
@@ -1371,302 +1811,6 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
             },
         );
         (state.0, state.2)
-    }
-
-    fn forward_quantized_halves_with<R: AxisName, const P: usize, State>(
-        &self,
-        device: &mut Device,
-        rows: &QuantizedRows<R, I, P, Chips>,
-        state: &mut State,
-        mut store_half: impl FnMut(
-            &mut Device,
-            &mut State,
-            usize,
-            Result<bf16, I, O, R, Chips, Rows<I, O, R>>,
-            (usize, usize),
-        ),
-        mut on_half_ready: impl FnMut(&mut Device, &mut State, usize),
-    ) {
-        const {
-            assert!(PacketK::<I, O, Tile>::SIZE == 8);
-            assert!(<Bs<R> as M>::SIZE == 1 || <Bs<R> as M>::SIZE.is_multiple_of(2));
-            assert!(Passes::<I, O, R>::SIZE == 2 || Passes::<I, O, R>::SIZE == 4);
-        }
-        let blocks = <Bs<R> as M>::SIZE;
-        let mut all_coded: AllCodedDm<I, O, R, Chips> = DmTensor::new();
-        let mut all_scales: AllActScaleDm<I, O, R, Chips> = DmTensor::new();
-        load_quantized_block::<I, O, R, P, Chips, Tile>(
-            device,
-            rows,
-            0,
-            &mut all_coded,
-            &mut all_scales,
-        );
-        let fill_blk = |device: &mut Device, coded: &AllCodedDm<I, O, R, Chips>, b: usize| {
-            fill_fp8_trf_view::<I, O, R, Chips, Tile, _>(
-                device,
-                coded.view().tile::<m![{ Bs<R> }], 1, m![
-                    { Bs<R> } = 1 # ({ Bs<R> }),
-                    { B<R> } % ({ Hr<R> }),
-                    I % ({ Ks<I, O, R> })
-                ]>(b),
-            )
-        };
-        let scale_blk = |device: &mut Device, scales: &AllActScaleDm<I, O, R, Chips>, b: usize| {
-            load_act_scale_vrf_view::<I, O, R, Chips, _>(
-                device,
-                scales
-                    .view()
-                    .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 # ({ Bs<R> }), { B<R> } % 8]>(b),
-            )
-        };
-        let slab0 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 0);
-
-        if const { <Bs<R> as M>::SIZE == 1 } {
-            let register = fill_blk(device, &all_coded, 0);
-            let act_scale = scale_blk(device, &all_scales, 0);
-            if const { Passes::<I, O, R>::SIZE == 2 } {
-                let ws0 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab0.1);
-                let slab1 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 1);
-                let mut kept0: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
-                contract_w8a8_vrf_view(
-                    device,
-                    &slab0.0,
-                    &ws0,
-                    &register,
-                    &act_scale,
-                    kept0.view_mut(),
-                );
-                store_half(device, state, 0, kept0, (0, 0));
-                on_half_ready(device, state, 0);
-                let ws1 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab1.1);
-                let mut kept1: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
-                contract_w8a8_vrf_view(
-                    device,
-                    &slab1.0,
-                    &ws1,
-                    &register,
-                    &act_scale,
-                    kept1.view_mut(),
-                );
-                store_half(device, state, 1, kept1, (0, 0));
-                on_half_ready(device, state, 1);
-            } else {
-                let ws0 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab0.1);
-                let slab1 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 1);
-                let mut kept0: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
-                contract_w8a8_vrf_view(
-                    device,
-                    &slab0.0,
-                    &ws0,
-                    &register,
-                    &act_scale,
-                    kept0.view_mut(),
-                );
-                let ws1 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab1.1);
-                let slab2 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 2);
-                let mut kept1: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
-                contract_w8a8_vrf_view(
-                    device,
-                    &slab1.0,
-                    &ws1,
-                    &register,
-                    &act_scale,
-                    kept1.view_mut(),
-                );
-                let ws2 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab2.1);
-                let slab3 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 3);
-                let mut kept2: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
-                contract_w8a8_vrf_view(
-                    device,
-                    &slab2.0,
-                    &ws2,
-                    &register,
-                    &act_scale,
-                    kept2.view_mut(),
-                );
-                store_half(device, state, 0, kept0, (0, 0));
-                store_half(device, state, 0, kept1, (0, 1));
-                on_half_ready(device, state, 0);
-                let ws3 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab3.1);
-                let mut kept3: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
-                contract_w8a8_vrf_view(
-                    device,
-                    &slab3.0,
-                    &ws3,
-                    &register,
-                    &act_scale,
-                    kept3.view_mut(),
-                );
-                store_half(device, state, 1, kept2, (0, 0));
-                store_half(device, state, 1, kept3, (0, 1));
-                on_half_ready(device, state, 1);
-            }
-            return;
-        }
-
-        const {
-            assert!(<Bs<R> as M>::SIZE == 1 || <Bs<R> as M>::SIZE == 2 || <Bs<R> as M>::SIZE == 4);
-        }
-        let contract_blk = |device: &mut Device,
-                            slab: &(Fp8Weight<I, O, R, Chips, Tile>, ScaleDm<I, O, R, Chips>),
-                            ws: &WeightScaleVrf<I, O, R, Chips>,
-                            all_coded: &AllCodedDm<I, O, R, Chips>,
-                            all_scales: &AllActScaleDm<I, O, R, Chips>,
-                            b: usize|
-         -> Result<bf16, I, O, R, Chips, Rows<I, O, R>> {
-            let reg = fill_blk(device, all_coded, b);
-            let act = scale_blk(device, all_scales, b);
-            let mut out: Result<bf16, I, O, R, Chips, Rows<I, O, R>> = DmTensor::new();
-            contract_w8a8_vrf_view(device, &slab.0, ws, &reg, &act, out.view_mut());
-            out
-        };
-
-        // Pass 0 streams blocks 1..blocks into DM behind Main and stores into half0.
-        let (slab1, tail_p0) = {
-            let ws0 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab0.1);
-            let k0 = contract_blk(device, &slab0, &ws0, &all_coded, &all_scales, 0);
-            load_quantized_block::<I, O, R, P, Chips, Tile>(
-                device,
-                rows,
-                1,
-                &mut all_coded,
-                &mut all_scales,
-            );
-            let mut prev = contract_blk(device, &slab0, &ws0, &all_coded, &all_scales, 1);
-            store_half(device, state, 0, k0, (0, 0));
-            if const { <Bs<R> as M>::SIZE == 4 } {
-                load_quantized_block::<I, O, R, P, Chips, Tile>(
-                    device,
-                    rows,
-                    2,
-                    &mut all_coded,
-                    &mut all_scales,
-                );
-                let k2 = contract_blk(device, &slab0, &ws0, &all_coded, &all_scales, 2);
-                store_half(device, state, 0, prev, (1, 0));
-                load_quantized_block::<I, O, R, P, Chips, Tile>(
-                    device,
-                    rows,
-                    3,
-                    &mut all_coded,
-                    &mut all_scales,
-                );
-                let s1 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 1);
-                prev = contract_blk(device, &slab0, &ws0, &all_coded, &all_scales, 3);
-                if const { Passes::<I, O, R>::SIZE == 2 } {
-                    let ws1 = load_weight_scale_vrf::<I, O, R, Chips>(device, &s1.1);
-                    store_half(device, state, 0, k2, (2, 0));
-                    store_half(device, state, 0, prev, (3, 0));
-                    on_half_ready(device, state, 0);
-                    let k0 = contract_blk(device, &s1, &ws1, &all_coded, &all_scales, 0);
-                    let k1 = contract_blk(device, &s1, &ws1, &all_coded, &all_scales, 1);
-                    let k2 = contract_blk(device, &s1, &ws1, &all_coded, &all_scales, 2);
-                    let k3 = contract_blk(device, &s1, &ws1, &all_coded, &all_scales, 3);
-                    store_half(device, state, 1, k0, (0, 0));
-                    store_half(device, state, 1, k1, (1, 0));
-                    store_half(device, state, 1, k2, (2, 0));
-                    store_half(device, state, 1, k3, (3, 0));
-                    on_half_ready(device, state, 1);
-                    return;
-                }
-                store_half(device, state, 0, k2, (2, 0));
-                (s1, prev)
-            } else {
-                let s1 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 1);
-                (s1, prev)
-            }
-        };
-
-        let run_pass_4 = |device: &mut Device,
-                          slab: &(Fp8Weight<I, O, R, Chips, Tile>, ScaleDm<I, O, R, Chips>),
-                          all_coded: &AllCodedDm<I, O, R, Chips>,
-                          all_scales: &AllActScaleDm<I, O, R, Chips>| {
-            let ws = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab.1);
-            let k0 = contract_blk(device, slab, &ws, all_coded, all_scales, 0);
-            let k1 = contract_blk(device, slab, &ws, all_coded, all_scales, 1);
-            let k2 = contract_blk(device, slab, &ws, all_coded, all_scales, 2);
-            let k3 = contract_blk(device, slab, &ws, all_coded, all_scales, 3);
-            (k0, k1, k2, k3)
-        };
-        let run_pass_2 = |device: &mut Device,
-                          slab: &(Fp8Weight<I, O, R, Chips, Tile>, ScaleDm<I, O, R, Chips>),
-                          all_coded: &AllCodedDm<I, O, R, Chips>,
-                          all_scales: &AllActScaleDm<I, O, R, Chips>| {
-            let ws = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab.1);
-            let k0 = contract_blk(device, slab, &ws, all_coded, all_scales, 0);
-            let k1 = contract_blk(device, slab, &ws, all_coded, all_scales, 1);
-            (k0, k1)
-        };
-
-        if const { Passes::<I, O, R>::SIZE == 2 } {
-            let ws1 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab1.1);
-            store_half(device, state, 0, tail_p0, (blocks - 1, 0));
-            on_half_ready(device, state, 0);
-            if const { <Bs<R> as M>::SIZE == 4 } {
-                let k0 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 0);
-                let k1 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 1);
-                let k2 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 2);
-                let k3 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 3);
-                store_half(device, state, 1, k0, (0, 0));
-                store_half(device, state, 1, k1, (1, 0));
-                store_half(device, state, 1, k2, (2, 0));
-                store_half(device, state, 1, k3, (3, 0));
-            } else {
-                let k0 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 0);
-                let k1 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 1);
-                store_half(device, state, 1, k0, (0, 0));
-                store_half(device, state, 1, k1, (1, 0));
-            }
-            on_half_ready(device, state, 1);
-        } else {
-            let ws1 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab1.1);
-            if const { <Bs<R> as M>::SIZE == 4 } {
-                store_half(device, state, 0, tail_p0, (blocks - 1, 0));
-                let slab2 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 2);
-                let k0 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 0);
-                let k1 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 1);
-                store_half(device, state, 0, k0, (0, 1));
-                store_half(device, state, 0, k1, (1, 1));
-                let slab3 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 3);
-                let k2 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 2);
-                let k3 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 3);
-                store_half(device, state, 0, k2, (2, 1));
-                store_half(device, state, 0, k3, (3, 1));
-                on_half_ready(device, state, 0);
-                let (a0, a1, a2, a3) = run_pass_4(device, &slab2, &all_coded, &all_scales);
-                let ws3 = load_weight_scale_vrf::<I, O, R, Chips>(device, &slab3.1);
-                let b0 = contract_blk(device, &slab3, &ws3, &all_coded, &all_scales, 0);
-                let b1 = contract_blk(device, &slab3, &ws3, &all_coded, &all_scales, 1);
-                let b2 = contract_blk(device, &slab3, &ws3, &all_coded, &all_scales, 2);
-                store_half(device, state, 1, a0, (0, 0));
-                store_half(device, state, 1, a1, (1, 0));
-                store_half(device, state, 1, a2, (2, 0));
-                store_half(device, state, 1, a3, (3, 0));
-                let b3 = contract_blk(device, &slab3, &ws3, &all_coded, &all_scales, 3);
-                store_half(device, state, 1, b0, (0, 1));
-                store_half(device, state, 1, b1, (1, 1));
-                store_half(device, state, 1, b2, (2, 1));
-                store_half(device, state, 1, b3, (3, 1));
-                on_half_ready(device, state, 1);
-            } else {
-                let slab2 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 2);
-                let k0 = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 0);
-                store_half(device, state, 0, tail_p0, (blocks - 1, 0));
-                let prev = contract_blk(device, &slab1, &ws1, &all_coded, &all_scales, 1);
-                store_half(device, state, 0, k0, (0, 1));
-                let slab3 = <Self as Slab<I, O, R, Chips>>::slab(self, device, 3);
-                store_half(device, state, 0, prev, (blocks - 1, 1));
-                on_half_ready(device, state, 0);
-                let (a0, a1) = run_pass_2(device, &slab2, &all_coded, &all_scales);
-                let (b0, b1) = run_pass_2(device, &slab3, &all_coded, &all_scales);
-                store_half(device, state, 1, a0, (0, 0));
-                store_half(device, state, 1, a1, (1, 0));
-                store_half(device, state, 1, b0, (0, 1));
-                store_half(device, state, 1, b1, (1, 1));
-                on_half_ready(device, state, 1);
-            }
-        }
     }
 
     pub(crate) fn forward_quantized_pair<R: AxisName, const P: usize>(
@@ -2782,14 +2926,1572 @@ impl<I: AxisName, O: AxisName> PackedFp8<'_, I, O, TwoChips> {
 axes![DpPair = 2, DpPad32 = 32];
 
 type DpCluster = m![DpPair];
-type DpKept<I, O, P> = m![
-    O % ({ Np<I, O, DefaultTile> }) / ({ Ns<I, O, DefaultTile> }),
-    O % ({ Ns<I, O, DefaultTile> }) / ({ Nr<I, O, DefaultTile> }),
-    P / 8 # ({ Hr<DefaultTile> } / 8)
+type DpKept<I, O, P, Tile = DefaultTile> = m![
+    O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }),
+    O % ({ Ns<I, O, Tile> }) / ({ Nr<I, O, Tile> }),
+    P / 8 # ({ Hr<Tile> } / 8)
+];
+type DpFolded<I, O, P, Tile = DefaultTile> = m![
+    O % ({ Ns<I, O, Tile> }) / ({ Nr<I, O, Tile> }),
+    O % ({ Nr<I, O, Tile> }) / 8,
+    P / 8,
+    O % 8
 ];
 
-impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
+#[derive(Clone, Debug)]
+struct PassChunk<I, O, Tile, const K: usize>(PhantomData<(I, O, Tile)>);
+
+impl<I: AxisName, O: AxisName, Tile: AxisName, const K: usize> AxisName
+    for PassChunk<I, O, Tile, K>
+{
+    const NAME: Ident = Ident::new("PassChunk");
+    const SIZE: usize = {
+        let pass = PassOutputs::<I, O, Tile>::SIZE;
+        if pass.is_multiple_of(K) { pass / K } else { 1 }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct EighthInput<I>(PhantomData<I>);
+
+impl<I: AxisName> AxisName for EighthInput<I> {
+    const NAME: Ident = Ident::new("EighthInput");
+    const SIZE: usize = if I::SIZE.is_multiple_of(8) {
+        I::SIZE / 8
+    } else {
+        1
+    };
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct QuarterWidth<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for QuarterWidth<W> {
+    const NAME: Ident = Ident::new("QuarterWidth");
+    const SIZE: usize = {
+        assert!(W::SIZE.is_multiple_of(4));
+        W::SIZE / 4
+    };
+}
+
+axes![SmallRowSlots = 64, SmallQuarterParts = 4];
+
+pub(crate) type SmallHalfR<R> = m![R / (R / 2)];
+pub(crate) type SmallQuarterSlices<R, W> =
+    m![R % (R / 2) # SmallRowSlots, W / ({ Symbol<QuarterWidth<W>> })];
+pub(crate) type SmallQuarterDm<D, R, W, Chips> = DmTensor<
+    D,
+    Chips,
+    SmallHalfR<R>,
+    SmallQuarterSlices<R, W>,
+    m![W % ({ Symbol<QuarterWidth<W>> })],
+>;
+
+
+impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chips, Tile> {
     pub(crate) fn forward_c0_dp<P: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![P, I]>,
+        output: &mut HbmTensor<bf16, Chips, m![P, O]>,
+    ) {
+        type Fr<I, O, Tile> = Symbol<Fp8FetchRows<I, O, Tile>>;
+        type Hp<I, O, Tile> = Symbol<HalfPasses<I, O, Tile>>;
+        type DpQuant<I, O, P, Tile> = Quantization<
+            m![P, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })],
+            m![P, I % ({ Ks<I, O, Tile> }) / 4],
+            I,
+            m![P],
+            m![O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }), { Cp<I, O, Tile> }],
+            m![P / 4],
+            m![P % 4],
+        >;
+        const {
+            assert!(P::SIZE == 32 || P::SIZE == 64);
+            assert!(PacketK::<I, O, Tile>::SIZE == 8);
+            assert!(
+                Passes::<I, O, Tile>::SIZE >= 2 && Passes::<I, O, Tile>::SIZE.is_multiple_of(2)
+            );
+            assert!(<Np<I, O, Tile> as M>::SIZE.is_multiple_of(PacketBlock::<I, O, Tile>::SIZE));
+            assert!(
+                <SliceOutputs<I, O, Tile> as AxisName>::SIZE
+                    .is_multiple_of(PacketBlock::<I, O, Tile>::SIZE)
+            );
+            assert!(<KeptOutputs<I, O, Tile> as AxisName>::SIZE * 4 + 32 <= crate::specialize::VRF);
+            assert!((PassOutputs::<I, O, Tile>::SIZE * 2).is_multiple_of(HBM_UNIT));
+        }
+
+        let slab_dp = |device: &mut Device,
+                       dp: usize|
+         -> (
+            DmTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![
+                    O % ({ Ns<I, O, Tile> }) / 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    O % 8,
+                    I % ({ Pk<I, O, Tile> })
+                ],
+            >,
+            DmTensor<f32, Chips, DpCluster, DpKept<I, O, P, Tile>, m![O % ({ Nr<I, O, Tile> })]>,
+        ) {
+            let codes = unsafe {
+                self.codes.view().reshape::<Chips, m![
+                    { Hp<I, O, Tile> },
+                    DpPair,
+                    O % ({ Np<I, O, Tile> }) / ({ Pb<I, O, Tile> }),
+                    I / ({ Ks<I, O, Tile> }),
+                    O % ({ Pb<I, O, Tile> }) / 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    O % 8,
+                    I % ({ Pk<I, O, Tile> })
+                ]>()
+            }
+            .tile::<m![{ Hp<I, O, Tile> }], 1, m![
+                { Hp<I, O, Tile> } = 1 # ({ Hp<I, O, Tile> }),
+                DpPair,
+                O % ({ Np<I, O, Tile> }) / ({ Pb<I, O, Tile> }),
+                I / ({ Ks<I, O, Tile> }),
+                O % ({ Pb<I, O, Tile> }) / 8,
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                O % 8,
+                I % ({ Pk<I, O, Tile> })
+            ]>(dp)
+            .to_dm(&mut device.tdma);
+            let scales = unsafe {
+                self.scales
+                    .view()
+                    .reshape::<Chips, m![{ Hp<I, O, Tile> }, DpPair, O % ({ Np<I, O, Tile> })]>()
+            }
+            .tile::<m![{ Hp<I, O, Tile> }], 1, m![
+                { Hp<I, O, Tile> } = 1 # ({ Hp<I, O, Tile> }),
+                DpPair,
+                O % ({ Np<I, O, Tile> })
+            ]>(dp)
+            .to_dm(&mut device.tdma);
+            (codes, scales)
+        };
+
+        let (mut slab, register, act_scale) = if const {
+            P::SIZE >= 32
+                && (<Np<I, O, Tile> as M>::SIZE / <Ns<I, O, Tile> as M>::SIZE).is_multiple_of(4)
+                && <Chunked<I, O, Tile> as AxisName>::SIZE.is_multiple_of(16)
+        } {
+            type SplitSlices<I, O, P, Tile> = m![
+                O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }) / 4,
+                P / (P / 4),
+                I / ({ Ks<I, O, Tile> })
+            ];
+            type SplitCopySlices<I, O, P, Tile> = m![
+                O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }) / 4,
+                P / (P / 4),
+                { Cp<I, O, Tile> }
+            ];
+            type SplitQuant<I, O, P, Tile> = Quantization<
+                m![P % (P / 4), I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })],
+                m![P % (P / 4), I % ({ Ks<I, O, Tile> }) / 4],
+                I,
+                m![P % (P / 4)],
+                SplitCopySlices<I, O, P, Tile>,
+                m![P % (P / 4) / 4],
+                m![P % 4],
+            >;
+            let mut in_split: DmTensor<
+                bf16,
+                Chips,
+                DpCluster,
+                SplitSlices<I, O, P, Tile>,
+                m![P % (P / 4), I % ({ Ks<I, O, Tile> })],
+            > = DmTensor::new();
+            input.view().to_dm_view(&mut device.tdma, in_split.view_mut());
+            let slab = slab_dp(device, 0);
+            let mut qscales_split: DmTensor<
+                f32,
+                Chips,
+                DpCluster,
+                SplitCopySlices<I, O, P, Tile>,
+                m![P % (P / 4)],
+            > = DmTensor::new();
+            SplitQuant::<I, O, P, Tile>::scales_f32(&mut device.main, in_split.view())
+                .commit_view(qscales_split.view_mut());
+            let bcast_split = unsafe {
+                qscales_split.view().reshape::<
+                    Chips,
+                    DpCluster,
+                    SplitSlices<I, O, P, Tile>,
+                    m![P % (P / 4)],
+                >()
+            };
+            let factors: VrfTensor<
+                f32,
+                Chips,
+                DpCluster,
+                SplitSlices<I, O, P, Tile>,
+                m![P % (P / 4)],
+            > = device
+                .sub
+                .begin(bcast_split)
+                .fetch::<m![P % (P / 4) / 8], m![P % 8]>()
+                .collect::<m![P % (P / 4) / 8], m![P % 8]>()
+                .to_vrf();
+            let mut coded_split: DmTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                SplitSlices<I, O, P, Tile>,
+                m![P % (P / 4), I % ({ Ks<I, O, Tile> })],
+            > = DmTensor::new();
+            SplitQuant::<I, O, P, Tile>::rows(&mut device.main, in_split.view(), &factors)
+                .commit_view(coded_split.view_mut());
+            let coded: DmTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![P % (P / 4) / 2, I % ({ Ks<I, O, Tile> }) / 16, P / (P / 4), P % 2, I % 16],
+            > = device
+                .main
+                .begin(coded_split.view())
+                .fetch::<m![P % (P / 4) / 2, I % ({ Ks<I, O, Tile> }) / 16], m![P % 2, I % 16]>()
+                .switch::<
+                    Slices<I, O, Tile>,
+                    m![P % (P / 4) / 2, I % ({ Ks<I, O, Tile> }) / 16, P / (P / 4)],
+                >(SwitchConfig::Broadcast1 {
+                    slice1: 4,
+                    slice0: CopyParts::<I, O, Tile>::SIZE,
+                })
+                .collect::<
+                    m![P % (P / 4) / 2, I % ({ Ks<I, O, Tile> }) / 16, P / (P / 4)],
+                    m![P % 2, I % 16],
+                >()
+                .commit_trim::<m![P % 2, I % 16]>()
+                .commit();
+            let qscales_bcast: DmTensor<
+                f32,
+                Chips,
+                DpCluster,
+                m![O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }), { Cp<I, O, Tile> }],
+                m![P % (P / 4) / 8, P / (P / 4), P % 8],
+            > = device
+                .main
+                .begin(qscales_split.view())
+                .fetch::<m![P % (P / 4) / 8], m![P % 8]>()
+                .switch::<
+                    m![O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }), { Cp<I, O, Tile> }],
+                    m![P % (P / 4) / 8, P / (P / 4)],
+                >(SwitchConfig::Broadcast1 {
+                    slice1: 4,
+                    slice0: CopyParts::<I, O, Tile>::SIZE,
+                })
+                .collect::<m![P % (P / 4) / 8, P / (P / 4)], m![P % 8]>()
+                .commit_trim::<m![P % 8]>()
+                .commit();
+            let register: TrfTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![P % 8],
+                m![
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    P / ({ Symbol<Fp8FillBlock<I, O, Tile>> }),
+                    P % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8,
+                    I % ({ Pk<I, O, Tile> })
+                ],
+            > = device
+                .sub
+                .begin(coded.view())
+                .fetch::<m![
+                    P % 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    P / ({ Symbol<Fp8FillBlock<I, O, Tile>> })
+                ], m![P % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8, I % ({ Pk<I, O, Tile> })]>()
+                .collect::<m![
+                    P % 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    P / ({ Symbol<Fp8FillBlock<I, O, Tile>> })
+                ], m![P % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8, I % ({ Pk<I, O, Tile> })]>()
+                .to_trf();
+            let mut act_scales_dm: DmTensor<
+                f32,
+                Chips,
+                DpCluster,
+                DpKept<I, O, P, Tile>,
+                m![P % 8],
+            > = DmTensor::new();
+            qscales_bcast
+                .view()
+                .slice_tile::<m![{ Cp<I, O, Tile> }], 1, m![
+                    O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }),
+                    { Cp<I, O, Tile> } = 1 # ({ Cp<I, O, Tile> })
+                ]>(0)
+                .to_dm_view(&mut device.tdma, act_scales_dm.view_mut());
+            let act_scale: VrfTensor<f32, Chips, DpCluster, DpKept<I, O, P, Tile>, m![P % 8]> =
+                device
+                    .sub
+                    .begin(act_scales_dm.view())
+                    .fetch::<m![1], m![P % 8]>()
+                    .collect::<m![1], m![P % 8]>()
+                    .to_vrf();
+            (slab, register, act_scale)
+        } else {
+            let mut in_dm: DmTensor<
+                bf16,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![P, I % ({ Ks<I, O, Tile> })],
+            > = DmTensor::new();
+            input.view().to_dm_view(&mut device.tdma, in_dm.view_mut());
+            let slab = slab_dp(device, 0);
+            let mut qscales: DmTensor<
+                f32,
+                Chips,
+                DpCluster,
+                m![O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }), { Cp<I, O, Tile> }],
+                m![P],
+            > = DmTensor::new();
+            DpQuant::<I, O, P, Tile>::scales_f32(&mut device.main, in_dm.view())
+                .commit_view(qscales.view_mut());
+            let broadcast = unsafe {
+                qscales
+                    .view()
+                    .reshape::<Chips, DpCluster, Slices<I, O, Tile>, m![P]>()
+            };
+            let factors: VrfTensor<f32, Chips, DpCluster, Slices<I, O, Tile>, m![P]> = device
+                .sub
+                .begin(broadcast)
+                .fetch::<m![P / 8], m![P % 8]>()
+                .collect::<m![P / 8], m![P % 8]>()
+                .to_vrf();
+            let mut coded: DmTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![P, I % ({ Ks<I, O, Tile> })],
+            > = DmTensor::new();
+            DpQuant::<I, O, P, Tile>::rows(&mut device.main, in_dm.view(), &factors)
+                .commit_view(coded.view_mut());
+            let register: TrfTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![P % 8],
+                m![
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    P / ({ Symbol<Fp8FillBlock<I, O, Tile>> }),
+                    P % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8,
+                    I % ({ Pk<I, O, Tile> })
+                ],
+            > = device
+                .sub
+                .begin(coded.view())
+                .fetch::<m![
+                    P % 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    P / ({ Symbol<Fp8FillBlock<I, O, Tile>> })
+                ], m![P % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8, I % ({ Pk<I, O, Tile> })]>()
+                .collect::<m![
+                    P % 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    P / ({ Symbol<Fp8FillBlock<I, O, Tile>> })
+                ], m![P % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8, I % ({ Pk<I, O, Tile> })]>()
+                .to_trf();
+            let mut act_scales_dm: DmTensor<
+                f32,
+                Chips,
+                DpCluster,
+                DpKept<I, O, P, Tile>,
+                m![P % 8],
+            > = DmTensor::new();
+            qscales
+                .view()
+                .slice_tile::<m![{ Cp<I, O, Tile> }], 1, m![
+                    O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }),
+                    { Cp<I, O, Tile> } = 1 # ({ Cp<I, O, Tile> })
+                ]>(0)
+                .to_dm_view(&mut device.tdma, act_scales_dm.view_mut());
+            let act_scale: VrfTensor<f32, Chips, DpCluster, DpKept<I, O, P, Tile>, m![P % 8]> =
+                device
+                    .sub
+                    .begin(act_scales_dm.view())
+                    .fetch::<m![1], m![P % 8]>()
+                    .collect::<m![1], m![P % 8]>()
+                    .to_vrf();
+            (slab, register, act_scale)
+        };
+
+        let load_ws = |device: &mut Device,
+                       scale_dm: &DmTensor<
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P, Tile>,
+            m![O % ({ Nr<I, O, Tile> })],
+        >|
+         -> VrfTensor<
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P, Tile>,
+            m![O % ({ Nr<I, O, Tile> }) / 8, O % 8],
+        > {
+            device
+                .sub
+                .begin(scale_dm.view())
+                .fetch::<m![O % ({ Nr<I, O, Tile> }) / 8], m![O % 8]>()
+                .collect::<m![O % ({ Nr<I, O, Tile> }) / 8], m![O % 8]>()
+                .to_vrf()
+        };
+
+        let contract_dp = |device: &mut Device,
+                           codes: &DmTensor<
+            f8e4m3,
+            Chips,
+            DpCluster,
+            Slices<I, O, Tile>,
+            m![
+                O % ({ Ns<I, O, Tile> }) / 8,
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                O % 8,
+                I % ({ Pk<I, O, Tile> })
+            ],
+        >,
+                           ws: &VrfTensor<
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P, Tile>,
+            m![O % ({ Nr<I, O, Tile> }) / 8, O % 8],
+        >,
+                           kept: &mut DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P, Tile>,
+            m![P % 8, O % ({ Nr<I, O, Tile> })],
+        >| {
+            let sums = device
+                .main
+                .begin(codes.view())
+                .fetch::<
+                    m![
+                        O % ({ Ns<I, O, Tile> }) / 8,
+                        I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                        O % 8 / ({ Fr<I, O, Tile> })
+                    ],
+                    m![O % ({ Fr<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+                >()
+                .collect::<
+                    m![
+                        (O % ({ Ns<I, O, Tile> }) / 8, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })),
+                        O % 8 / ({ Fr<I, O, Tile> })
+                    ],
+                    m![O % ({ Fr<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+                >()
+                .contract_outer::<
+                    m![
+                        O % ({ Ns<I, O, Tile> }) / 8,
+                        I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                        P / 8
+                    ],
+                    m![O % 8, I % ({ Pk<I, O, Tile> })],
+                    _,
+                    _,
+                    _,
+                >(&register)
+                .contract_packet::<m![O % 8]>()
+                .contract_time::<m![O % ({ Ns<I, O, Tile> }) / 8, P / 8]>()
+                .contract_lane::<DpFolded<I, O, P, Tile>, m![P % 8]>(LaneMode::Interleaved)
+                .vector_init()
+                .vector_inter_slice_reduce::<
+                    DpKept<I, O, P, Tile>,
+                    m![O % ({ Nr<I, O, Tile> }) / 8, O % 8],
+                >(InterSliceReduceOpF32::Add)
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![O % ({ Nr<I, O, Tile> }) / 8, O % 8, P % 8 / 4],
+                    m![P % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), ws)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &act_scale)
+                .vector_widen_concat::<m![O % ({ Nr<I, O, Tile> }) / 8, O % 8], m![P % 8]>()
+                .vector_final();
+            Rounded::tail::<
+                _,
+                _,
+                _,
+                _,
+                m![P % 8],
+                m![O % ({ Nr<I, O, Tile> }) / 4, P % 8],
+                m![O % 4],
+                _,
+                _,
+            >(sums, kept.view_mut());
+        };
+
+        let mut store_dp = |device: &mut Device,
+                            kept: &DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P, Tile>,
+            m![P % 8, O % ({ Nr<I, O, Tile> })],
+        >,
+                            dp: usize| {
+            let tile = unsafe {
+                output
+                    .view_mut()
+                    .reshape::<Chips, m![P, { Hp<I, O, Tile> }, DpPair, O % ({ Np<I, O, Tile> })]>()
+            }
+            .tile::<m![{ Hp<I, O, Tile> }], 1, m![
+                P,
+                { Hp<I, O, Tile> } = 1 #{!} ({ Hp<I, O, Tile> }),
+                DpPair,
+                O % ({ Np<I, O, Tile> })
+            ]>(dp);
+            if const { !(KeptOutputs::<I, O, Tile>::SIZE * 2).is_multiple_of(HBM_UNIT) } {
+                if const {
+                    P::SIZE * 4 <= 256
+                        && (PassOutputs::<I, O, Tile>::SIZE * 2).is_multiple_of(4 * HBM_UNIT)
+                } {
+                    let mut staged: DmTensor<
+                        bf16,
+                        Chips,
+                        DpCluster,
+                        m![P # 64, O % ({ Np<I, O, Tile> }) / ({ Symbol<PassChunk<I, O, Tile, 4>> })],
+                        m![O % ({ Symbol<PassChunk<I, O, Tile, 4>> })],
+                    > = DmTensor::new();
+                    kept.view().to_dm_view(&mut device.tdma, staged.view_mut());
+                    staged.view().to_hbm_view(&mut device.tdma, tile);
+                } else if const {
+                    P::SIZE * 2 <= 256
+                        && (PassOutputs::<I, O, Tile>::SIZE * 2).is_multiple_of(2 * HBM_UNIT)
+                } {
+                    let mut staged: DmTensor<
+                        bf16,
+                        Chips,
+                        DpCluster,
+                        m![P # 128, O % ({ Np<I, O, Tile> }) / ({ Symbol<PassChunk<I, O, Tile, 2>> })],
+                        m![O % ({ Symbol<PassChunk<I, O, Tile, 2>> })],
+                    > = DmTensor::new();
+                    kept.view().to_dm_view(&mut device.tdma, staged.view_mut());
+                    staged.view().to_hbm_view(&mut device.tdma, tile);
+                } else {
+                    let mut staged: DmTensor<
+                        bf16,
+                        Chips,
+                        DpCluster,
+                        m![P # 256],
+                        m![O % ({ Np<I, O, Tile> })],
+                    > = DmTensor::new();
+                    kept.view().to_dm_view(&mut device.tdma, staged.view_mut());
+                    staged.view().to_hbm_view(&mut device.tdma, tile);
+                }
+            } else {
+                kept.view().to_hbm_view(&mut device.tdma, tile);
+            }
+        };
+
+        let half_passes = HalfPasses::<I, O, Tile>::SIZE;
+        let mut kept_a: DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P, Tile>,
+            m![P % 8, O % ({ Nr<I, O, Tile> })],
+        > = DmTensor::new();
+        let mut kept_b: DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P, Tile>,
+            m![P % 8, O % ({ Nr<I, O, Tile> })],
+        > = DmTensor::new();
+        #[unroll]
+        for dp in 0..half_passes - 1 {
+            let ws = load_ws(device, &slab.1);
+            let next_slab = slab_dp(device, dp + 1);
+            if dp % 2 == 0 {
+                contract_dp(device, &slab.0, &ws, &mut kept_a);
+                store_dp(device, &kept_a, dp);
+            } else {
+                contract_dp(device, &slab.0, &ws, &mut kept_b);
+                store_dp(device, &kept_b, dp);
+            }
+            slab = next_slab;
+        }
+        let ws = load_ws(device, &slab.1);
+        if (half_passes - 1) % 2 == 0 {
+            contract_dp(device, &slab.0, &ws, &mut kept_a);
+            store_dp(device, &kept_a, half_passes - 1);
+        } else {
+            contract_dp(device, &slab.0, &ws, &mut kept_b);
+            store_dp(device, &kept_b, half_passes - 1);
+        }
+    }
+
+    pub(crate) fn forward_c0_dp_small(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![{ Symbol<crate::tensor::axis::Eight> }, I]>,
+        output: &mut HbmTensor<bf16, Chips, m![{ Symbol<crate::tensor::axis::Eight> }, O]>,
+    ) {
+        type P8 = crate::tensor::axis::Eight;
+        type P32 = crate::tensor::axis::Rows<32>;
+        type Fr<I, O, Tile> = Symbol<Fp8FetchRows<I, O, Tile>>;
+        type Hp<I, O, Tile> = Symbol<HalfPasses<I, O, Tile>>;
+        type DpQuant8<I, O, Tile> = Quantization<
+            m![P8, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })],
+            m![P8, I % ({ Ks<I, O, Tile> }) / 4],
+            I,
+            m![P8],
+            m![O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }), { Cp<I, O, Tile> }],
+            m![P8 / 4],
+            m![P8 % 4],
+        >;
+        const {
+            assert!(PacketK::<I, O, Tile>::SIZE == 8);
+            assert!(
+                Passes::<I, O, Tile>::SIZE >= 2 && Passes::<I, O, Tile>::SIZE.is_multiple_of(2)
+            );
+            assert!(<Np<I, O, Tile> as M>::SIZE.is_multiple_of(PacketBlock::<I, O, Tile>::SIZE));
+            assert!(
+                <SliceOutputs<I, O, Tile> as AxisName>::SIZE
+                    .is_multiple_of(PacketBlock::<I, O, Tile>::SIZE)
+            );
+            assert!(<KeptOutputs<I, O, Tile> as AxisName>::SIZE * 4 + 32 <= crate::specialize::VRF);
+            assert!((PassOutputs::<I, O, Tile>::SIZE * 2).is_multiple_of(HBM_UNIT));
+        }
+
+        let slab_dp = |device: &mut Device,
+                       dp: usize|
+         -> (
+            DmTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![
+                    O % ({ Ns<I, O, Tile> }) / 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    O % 8,
+                    I % ({ Pk<I, O, Tile> })
+                ],
+            >,
+            DmTensor<f32, Chips, DpCluster, DpKept<I, O, P32, Tile>, m![O % ({ Nr<I, O, Tile> })]>,
+        ) {
+            let codes = unsafe {
+                self.codes.view().reshape::<Chips, m![
+                    { Hp<I, O, Tile> },
+                    DpPair,
+                    O % ({ Np<I, O, Tile> }) / ({ Pb<I, O, Tile> }),
+                    I / ({ Ks<I, O, Tile> }),
+                    O % ({ Pb<I, O, Tile> }) / 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    O % 8,
+                    I % ({ Pk<I, O, Tile> })
+                ]>()
+            }
+            .tile::<m![{ Hp<I, O, Tile> }], 1, m![
+                { Hp<I, O, Tile> } = 1 # ({ Hp<I, O, Tile> }),
+                DpPair,
+                O % ({ Np<I, O, Tile> }) / ({ Pb<I, O, Tile> }),
+                I / ({ Ks<I, O, Tile> }),
+                O % ({ Pb<I, O, Tile> }) / 8,
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                O % 8,
+                I % ({ Pk<I, O, Tile> })
+            ]>(dp)
+            .to_dm(&mut device.tdma);
+            let scales = unsafe {
+                self.scales
+                    .view()
+                    .reshape::<Chips, m![{ Hp<I, O, Tile> }, DpPair, O % ({ Np<I, O, Tile> })]>()
+            }
+            .tile::<m![{ Hp<I, O, Tile> }], 1, m![
+                { Hp<I, O, Tile> } = 1 # ({ Hp<I, O, Tile> }),
+                DpPair,
+                O % ({ Np<I, O, Tile> })
+            ]>(dp)
+            .to_dm(&mut device.tdma);
+            (codes, scales)
+        };
+
+        let mut in_dm: DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            Slices<I, O, Tile>,
+            m![P8, I % ({ Ks<I, O, Tile> })],
+        > = DmTensor::new();
+        input.view().to_dm_view(&mut device.tdma, in_dm.view_mut());
+        let mut slab = slab_dp(device, 0);
+        let mut qscales: DmTensor<
+            f32,
+            Chips,
+            DpCluster,
+            m![O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }), { Cp<I, O, Tile> }],
+            m![P8],
+        > = DmTensor::new();
+        DpQuant8::<I, O, Tile>::scales_f32(&mut device.main, in_dm.view())
+            .commit_view(qscales.view_mut());
+        let broadcast = unsafe {
+            qscales
+                .view()
+                .reshape::<Chips, DpCluster, Slices<I, O, Tile>, m![P8]>()
+        };
+        let factors: VrfTensor<f32, Chips, DpCluster, Slices<I, O, Tile>, m![P8]> = device
+            .sub
+            .begin(broadcast)
+            .fetch::<m![1], m![P8]>()
+            .collect::<m![1], m![P8]>()
+            .to_vrf();
+        let mut coded32: DmTensor<
+            f8e4m3,
+            Chips,
+            DpCluster,
+            Slices<I, O, Tile>,
+            m![P32, I % ({ Ks<I, O, Tile> })],
+        > = DmTensor::new();
+        #[unroll]
+        for t in 0..4 {
+            let dst = unsafe {
+                coded32
+                    .view_mut()
+                    .reshape::<Chips, DpCluster, Slices<I, O, Tile>, m![
+                        P32 / 8,
+                        P8,
+                        I % ({ Ks<I, O, Tile> })
+                    ]>()
+            }
+            .tile::<m![P32 / 8], 1, m![P32 / 8 = 1 #{!} 4, P8, I % ({ Ks<I, O, Tile> })]>(t);
+            DpQuant8::<I, O, Tile>::rows(&mut device.main, in_dm.view(), &factors).commit_view(dst);
+        }
+        let register: TrfTensor<
+            f8e4m3,
+            Chips,
+            DpCluster,
+            Slices<I, O, Tile>,
+            m![P32 % 8],
+            m![
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                P32 / ({ Symbol<Fp8FillBlock<I, O, Tile>> }),
+                P32 % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8,
+                I % ({ Pk<I, O, Tile> })
+            ],
+        > = device
+            .sub
+            .begin(coded32.view())
+            .fetch::<m![
+                P32 % 8,
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                P32 / ({ Symbol<Fp8FillBlock<I, O, Tile>> })
+            ], m![P32 % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8, I % ({ Pk<I, O, Tile> })]>()
+            .collect::<m![
+                P32 % 8,
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                P32 / ({ Symbol<Fp8FillBlock<I, O, Tile>> })
+            ], m![P32 % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8, I % ({ Pk<I, O, Tile> })]>()
+            .to_trf();
+        let qscales_kept: DmTensorView<
+            '_,
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P32, Tile>,
+            m![P32 % 8],
+        > = unsafe { qscales.view().reshape() };
+        let act_scale: VrfTensor<f32, Chips, DpCluster, DpKept<I, O, P32, Tile>, m![P32 % 8]> =
+            device
+                .sub
+                .begin(qscales_kept)
+                .fetch::<m![1], m![P32 % 8]>()
+                .collect::<m![1], m![P32 % 8]>()
+                .to_vrf();
+
+        let load_ws = |device: &mut Device,
+                       scale_dm: &DmTensor<
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P32, Tile>,
+            m![O % ({ Nr<I, O, Tile> })],
+        >|
+         -> VrfTensor<
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P32, Tile>,
+            m![O % ({ Nr<I, O, Tile> }) / 8, O % 8],
+        > {
+            device
+                .sub
+                .begin(scale_dm.view())
+                .fetch::<m![O % ({ Nr<I, O, Tile> }) / 8], m![O % 8]>()
+                .collect::<m![O % ({ Nr<I, O, Tile> }) / 8], m![O % 8]>()
+                .to_vrf()
+        };
+
+        let contract_dp = |device: &mut Device,
+                           codes: &DmTensor<
+            f8e4m3,
+            Chips,
+            DpCluster,
+            Slices<I, O, Tile>,
+            m![
+                O % ({ Ns<I, O, Tile> }) / 8,
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                O % 8,
+                I % ({ Pk<I, O, Tile> })
+            ],
+        >,
+                           ws: &VrfTensor<
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P32, Tile>,
+            m![O % ({ Nr<I, O, Tile> }) / 8, O % 8],
+        >,
+                           kept: &mut DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P32, Tile>,
+            m![P32 % 8, O % ({ Nr<I, O, Tile> })],
+        >| {
+            let sums = device
+                .main
+                .begin(codes.view())
+                .fetch::<
+                    m![
+                        O % ({ Ns<I, O, Tile> }) / 8,
+                        I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                        O % 8 / ({ Fr<I, O, Tile> })
+                    ],
+                    m![O % ({ Fr<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+                >()
+                .collect::<
+                    m![
+                        (O % ({ Ns<I, O, Tile> }) / 8, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })),
+                        O % 8 / ({ Fr<I, O, Tile> })
+                    ],
+                    m![O % ({ Fr<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+                >()
+                .contract_outer::<
+                    m![
+                        O % ({ Ns<I, O, Tile> }) / 8,
+                        I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                        P32 / 8
+                    ],
+                    m![O % 8, I % ({ Pk<I, O, Tile> })],
+                    _,
+                    _,
+                    _,
+                >(&register)
+                .contract_packet::<m![O % 8]>()
+                .contract_time::<m![O % ({ Ns<I, O, Tile> }) / 8, P32 / 8]>()
+                .contract_lane::<DpFolded<I, O, P32, Tile>, m![P32 % 8]>(LaneMode::Interleaved)
+                .vector_init()
+                .vector_inter_slice_reduce::<
+                    DpKept<I, O, P32, Tile>,
+                    m![O % ({ Nr<I, O, Tile> }) / 8, O % 8],
+                >(InterSliceReduceOpF32::Add)
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![O % ({ Nr<I, O, Tile> }) / 8, O % 8, P32 % 8 / 4],
+                    m![P32 % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), ws)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &act_scale)
+                .vector_widen_concat::<m![O % ({ Nr<I, O, Tile> }) / 8, O % 8], m![P32 % 8]>()
+                .vector_final();
+            Rounded::tail::<
+                _,
+                _,
+                _,
+                _,
+                m![P32 % 8],
+                m![O % ({ Nr<I, O, Tile> }) / 4, P32 % 8],
+                m![O % 4],
+                _,
+                _,
+            >(sums, kept.view_mut());
+        };
+
+        let mut store_dp8 = |device: &mut Device,
+                             kept: &DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P32, Tile>,
+            m![P32 % 8, O % ({ Nr<I, O, Tile> })],
+        >,
+                             dp: usize| {
+            let kept8 = kept.view().slice_tile::<m![P32 / 8], 1, m![
+                O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }),
+                O % ({ Ns<I, O, Tile> }) / ({ Nr<I, O, Tile> }),
+                P32 / 8 = 1 # 4 # ({ Hr<Tile> } / 8)
+            ]>(0);
+            let tile = unsafe {
+                output
+                    .view_mut()
+                    .reshape::<Chips, m![P8, { Hp<I, O, Tile> }, DpPair, O % ({ Np<I, O, Tile> })]>()
+            }
+            .tile::<m![{ Hp<I, O, Tile> }], 1, m![
+                P8,
+                { Hp<I, O, Tile> } = 1 #{!} ({ Hp<I, O, Tile> }),
+                DpPair,
+                O % ({ Np<I, O, Tile> })
+            ]>(dp);
+            let mut staged: DmTensor<
+                bf16,
+                Chips,
+                DpCluster,
+                m![P32 % 8 # 256],
+                m![O % ({ Np<I, O, Tile> })],
+            > = DmTensor::new();
+            kept8.to_dm_view(&mut device.tdma, staged.view_mut());
+            let staged8: DmTensorView<
+                '_,
+                bf16,
+                Chips,
+                DpCluster,
+                m![P8 # 256],
+                m![O % ({ Np<I, O, Tile> })],
+            > = unsafe { staged.view().reshape() };
+            staged8.to_hbm_view(&mut device.tdma, tile);
+        };
+
+        let half_passes = HalfPasses::<I, O, Tile>::SIZE;
+        let mut kept_a: DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P32, Tile>,
+            m![P32 % 8, O % ({ Nr<I, O, Tile> })],
+        > = DmTensor::new();
+        let mut kept_b: DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P32, Tile>,
+            m![P32 % 8, O % ({ Nr<I, O, Tile> })],
+        > = DmTensor::new();
+        #[unroll]
+        for dp in 0..half_passes - 1 {
+            let ws = load_ws(device, &slab.1);
+            let next_slab = slab_dp(device, dp + 1);
+            if dp % 2 == 0 {
+                contract_dp(device, &slab.0, &ws, &mut kept_a);
+                store_dp8(device, &kept_a, dp);
+            } else {
+                contract_dp(device, &slab.0, &ws, &mut kept_b);
+                store_dp8(device, &kept_b, dp);
+            }
+            slab = next_slab;
+        }
+        let ws = load_ws(device, &slab.1);
+        if (half_passes - 1) % 2 == 0 {
+            contract_dp(device, &slab.0, &ws, &mut kept_a);
+            store_dp8(device, &kept_a, half_passes - 1);
+        } else {
+            contract_dp(device, &slab.0, &ws, &mut kept_b);
+            store_dp8(device, &kept_b, half_passes - 1);
+        }
+    }
+
+    pub(crate) fn forward_c0_dp_blocks<R: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![R, I]>,
+        output: &mut HbmTensor<bf16, Chips, m![R, O]>,
+    ) {
+        type P64 = crate::tensor::axis::SixtyFour;
+        type Fr<I, O, Tile> = Symbol<Fp8FetchRows<I, O, Tile>>;
+        type Hp<I, O, Tile> = Symbol<HalfPasses<I, O, Tile>>;
+        type DpQuant64<I, O, Tile> = Quantization<
+            m![P64, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })],
+            m![P64, I % ({ Ks<I, O, Tile> }) / 4],
+            I,
+            m![P64],
+            m![O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }), { Cp<I, O, Tile> }],
+            m![P64 / 4],
+            m![P64 % 4],
+        >;
+        const {
+            assert!(R::SIZE == 128 || R::SIZE == 256);
+            assert!(PacketK::<I, O, Tile>::SIZE == 8);
+            assert!(
+                Passes::<I, O, Tile>::SIZE >= 2 && Passes::<I, O, Tile>::SIZE.is_multiple_of(2)
+            );
+            assert!(<Np<I, O, Tile> as M>::SIZE.is_multiple_of(PacketBlock::<I, O, Tile>::SIZE));
+            assert!(
+                <SliceOutputs<I, O, Tile> as AxisName>::SIZE
+                    .is_multiple_of(PacketBlock::<I, O, Tile>::SIZE)
+            );
+            assert!(<KeptOutputs<I, O, Tile> as AxisName>::SIZE * 4 + 32 <= crate::specialize::VRF);
+            assert!((PassOutputs::<I, O, Tile>::SIZE * 2).is_multiple_of(HBM_UNIT));
+        }
+
+        let slab_dp = |device: &mut Device,
+                       dp: usize|
+         -> (
+            DmTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![
+                    O % ({ Ns<I, O, Tile> }) / 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    O % 8,
+                    I % ({ Pk<I, O, Tile> })
+                ],
+            >,
+            DmTensor<f32, Chips, DpCluster, DpKept<I, O, P64, Tile>, m![O % ({ Nr<I, O, Tile> })]>,
+        ) {
+            let codes = unsafe {
+                self.codes.view().reshape::<Chips, m![
+                    { Hp<I, O, Tile> },
+                    DpPair,
+                    O % ({ Np<I, O, Tile> }) / ({ Pb<I, O, Tile> }),
+                    I / ({ Ks<I, O, Tile> }),
+                    O % ({ Pb<I, O, Tile> }) / 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    O % 8,
+                    I % ({ Pk<I, O, Tile> })
+                ]>()
+            }
+            .tile::<m![{ Hp<I, O, Tile> }], 1, m![
+                { Hp<I, O, Tile> } = 1 # ({ Hp<I, O, Tile> }),
+                DpPair,
+                O % ({ Np<I, O, Tile> }) / ({ Pb<I, O, Tile> }),
+                I / ({ Ks<I, O, Tile> }),
+                O % ({ Pb<I, O, Tile> }) / 8,
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                O % 8,
+                I % ({ Pk<I, O, Tile> })
+            ]>(dp)
+            .to_dm(&mut device.tdma);
+            let scales = unsafe {
+                self.scales
+                    .view()
+                    .reshape::<Chips, m![{ Hp<I, O, Tile> }, DpPair, O % ({ Np<I, O, Tile> })]>()
+            }
+            .tile::<m![{ Hp<I, O, Tile> }], 1, m![
+                { Hp<I, O, Tile> } = 1 # ({ Hp<I, O, Tile> }),
+                DpPair,
+                O % ({ Np<I, O, Tile> })
+            ]>(dp)
+            .to_dm(&mut device.tdma);
+            (codes, scales)
+        };
+
+        let blocks = R::SIZE / 64;
+        let mut all_act: DmTensor<
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P64, Tile>,
+            m![R / 64, P64 % 8],
+        > = DmTensor::new();
+
+        let (mut slab, all_coded) = if const {
+            (<Np<I, O, Tile> as M>::SIZE / <Ns<I, O, Tile> as M>::SIZE).is_multiple_of(4)
+                && <Chunked<I, O, Tile> as AxisName>::SIZE.is_multiple_of(16)
+        } {
+            type SplitSlices<I, O, Tile> = m![
+                O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }) / 4,
+                P64 / 16,
+                I / ({ Ks<I, O, Tile> })
+            ];
+            type SplitCopySlices<I, O, Tile> = m![
+                O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }) / 4,
+                P64 / 16,
+                { Cp<I, O, Tile> }
+            ];
+            type SplitQuant64<I, O, Tile> = Quantization<
+                m![P64 % 16, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })],
+                m![P64 % 16, I % ({ Ks<I, O, Tile> }) / 4],
+                I,
+                m![P64 % 16],
+                SplitCopySlices<I, O, Tile>,
+                m![P64 % 16 / 4],
+                m![P64 % 4],
+            >;
+            let mut all_coded: DmTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![R / 64, P64 % 16 / 2, I % ({ Ks<I, O, Tile> }) / 16, P64 / 16, P64 % 2, I % 16],
+            > = DmTensor::new();
+            let mut in_split: DmTensor<
+                bf16,
+                Chips,
+                DpCluster,
+                SplitSlices<I, O, Tile>,
+                m![R / 64, P64 % 16, I % ({ Ks<I, O, Tile> })],
+            > = DmTensor::new();
+            unsafe { input.view().reshape::<Chips, m![R / 64, P64, I]>() }
+                .to_dm_view(&mut device.tdma, in_split.view_mut());
+            let slab = slab_dp(device, 0);
+            #[unroll]
+            for b in 0..blocks {
+                let blk_in = in_split.view().tile::<m![R / 64], 1, m![
+                    R / 64 = 1 # (R / 64),
+                    P64 % 16,
+                    I % ({ Ks<I, O, Tile> })
+                ]>(b);
+                let mut qscales_split: DmTensor<
+                    f32,
+                    Chips,
+                    DpCluster,
+                    SplitCopySlices<I, O, Tile>,
+                    m![P64 % 16],
+                > = DmTensor::new();
+                SplitQuant64::<I, O, Tile>::scales_f32(&mut device.main, blk_in.clone())
+                    .commit_view(qscales_split.view_mut());
+                let bcast_split = unsafe {
+                    qscales_split.view().reshape::<
+                        Chips,
+                        DpCluster,
+                        SplitSlices<I, O, Tile>,
+                        m![P64 % 16],
+                    >()
+                };
+                let factors: VrfTensor<
+                    f32,
+                    Chips,
+                    DpCluster,
+                    SplitSlices<I, O, Tile>,
+                    m![P64 % 16],
+                > = device
+                    .sub
+                    .begin(bcast_split)
+                    .fetch::<m![P64 % 16 / 8], m![P64 % 8]>()
+                    .collect::<m![P64 % 16 / 8], m![P64 % 8]>()
+                    .to_vrf();
+                let mut coded_split: DmTensor<
+                    f8e4m3,
+                    Chips,
+                    DpCluster,
+                    SplitSlices<I, O, Tile>,
+                    m![P64 % 16, I % ({ Ks<I, O, Tile> })],
+                > = DmTensor::new();
+                SplitQuant64::<I, O, Tile>::rows(&mut device.main, blk_in, &factors)
+                    .commit_view(coded_split.view_mut());
+                device
+                    .main
+                    .begin(coded_split.view())
+                    .fetch::<m![P64 % 16 / 2, I % ({ Ks<I, O, Tile> }) / 16], m![P64 % 2, I % 16]>()
+                    .switch::<
+                        Slices<I, O, Tile>,
+                        m![P64 % 16 / 2, I % ({ Ks<I, O, Tile> }) / 16, P64 / 16],
+                    >(SwitchConfig::Broadcast1 {
+                        slice1: 4,
+                        slice0: CopyParts::<I, O, Tile>::SIZE,
+                    })
+                    .collect::<
+                        m![P64 % 16 / 2, I % ({ Ks<I, O, Tile> }) / 16, P64 / 16],
+                        m![P64 % 2, I % 16],
+                    >()
+                    .commit_trim::<m![P64 % 2, I % 16]>()
+                    .commit_view(all_coded.view_mut().tile::<m![R / 64], 1, m![
+                        R / 64 = 1 #{!} (R / 64),
+                        P64 % 16 / 2,
+                        I % ({ Ks<I, O, Tile> }) / 16,
+                        P64 / 16,
+                        P64 % 2,
+                        I % 16
+                    ]>(b));
+                let qscales_bcast: DmTensor<
+                    f32,
+                    Chips,
+                    DpCluster,
+                    m![O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }), { Cp<I, O, Tile> }],
+                    m![P64 % 16 / 8, P64 / 16, P64 % 8],
+                > = device
+                    .main
+                    .begin(qscales_split.view())
+                    .fetch::<m![P64 % 16 / 8], m![P64 % 8]>()
+                    .switch::<
+                        m![O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }), { Cp<I, O, Tile> }],
+                        m![P64 % 16 / 8, P64 / 16],
+                    >(SwitchConfig::Broadcast1 {
+                        slice1: 4,
+                        slice0: CopyParts::<I, O, Tile>::SIZE,
+                    })
+                    .collect::<m![P64 % 16 / 8, P64 / 16], m![P64 % 8]>()
+                    .commit_trim::<m![P64 % 8]>()
+                    .commit();
+                qscales_bcast
+                    .view()
+                    .slice_tile::<m![{ Cp<I, O, Tile> }], 1, m![
+                        O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }),
+                        { Cp<I, O, Tile> } = 1 # ({ Cp<I, O, Tile> })
+                    ]>(0)
+                    .to_dm_view(
+                        &mut device.tdma,
+                        all_act
+                            .view_mut()
+                            .tile::<m![R / 64], 1, m![R / 64 = 1 #{!} (R / 64), P64 % 8]>(b),
+                    );
+            }
+            (slab, all_coded)
+        } else {
+            let mut all_coded_raw: DmTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![R / 64, P64, I % ({ Ks<I, O, Tile> })],
+            > = DmTensor::new();
+            let mut in_dm: DmTensor<
+                bf16,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![P64, I % ({ Ks<I, O, Tile> })],
+            > = DmTensor::new();
+            let slab = slab_dp(device, 0);
+            #[unroll]
+            for b in 0..blocks {
+                unsafe { input.view().reshape::<Chips, m![R / 64, P64, I]>() }
+                    .tile::<m![R / 64], 1, m![R / 64 = 1 # (R / 64), P64, I]>(b)
+                    .to_dm_view(&mut device.tdma, in_dm.view_mut());
+                let mut qscales: DmTensor<
+                    f32,
+                    Chips,
+                    DpCluster,
+                    m![O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }), { Cp<I, O, Tile> }],
+                    m![P64],
+                > = DmTensor::new();
+                DpQuant64::<I, O, Tile>::scales_f32(&mut device.main, in_dm.view())
+                    .commit_view(qscales.view_mut());
+                let broadcast = unsafe {
+                    qscales
+                        .view()
+                        .reshape::<Chips, DpCluster, Slices<I, O, Tile>, m![P64]>()
+                };
+                let factors: VrfTensor<f32, Chips, DpCluster, Slices<I, O, Tile>, m![P64]> = device
+                    .sub
+                    .begin(broadcast)
+                    .fetch::<m![P64 / 8], m![P64 % 8]>()
+                    .collect::<m![P64 / 8], m![P64 % 8]>()
+                    .to_vrf();
+                DpQuant64::<I, O, Tile>::rows(&mut device.main, in_dm.view(), &factors).commit_view(
+                    all_coded_raw.view_mut().tile::<m![R / 64], 1, m![
+                        R / 64 = 1 #{!} (R / 64),
+                        P64,
+                        I % ({ Ks<I, O, Tile> })
+                    ]>(b),
+                );
+                qscales
+                    .view()
+                    .slice_tile::<m![{ Cp<I, O, Tile> }], 1, m![
+                        O % ({ Np<I, O, Tile> }) / ({ Ns<I, O, Tile> }),
+                        { Cp<I, O, Tile> } = 1 # ({ Cp<I, O, Tile> })
+                    ]>(0)
+                    .to_dm_view(
+                        &mut device.tdma,
+                        all_act
+                            .view_mut()
+                            .tile::<m![R / 64], 1, m![R / 64 = 1 #{!} (R / 64), P64 % 8]>(b),
+                    );
+            }
+            let all_coded: DmTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![R / 64, P64 % 16 / 2, I % ({ Ks<I, O, Tile> }) / 16, P64 / 16, P64 % 2, I % 16],
+            > = all_coded_raw.to_dm(&mut device.tdma);
+            (slab, all_coded)
+        };
+
+        let load_ws = |device: &mut Device,
+                       scale_dm: &DmTensor<
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P64, Tile>,
+            m![O % ({ Nr<I, O, Tile> })],
+        >|
+         -> VrfTensor<
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P64, Tile>,
+            m![O % ({ Nr<I, O, Tile> }) / 8, O % 8],
+        > {
+            device
+                .sub
+                .begin(scale_dm.view())
+                .fetch::<m![O % ({ Nr<I, O, Tile> }) / 8], m![O % 8]>()
+                .collect::<m![O % ({ Nr<I, O, Tile> }) / 8], m![O % 8]>()
+                .to_vrf()
+        };
+
+        let mut store_blk = |device: &mut Device,
+                             kept: &DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P64, Tile>,
+            m![P64 % 8, O % ({ Nr<I, O, Tile> })],
+        >,
+                             b: usize,
+                             dp: usize| {
+            let tile = unsafe {
+                output
+                    .view_mut()
+                    .reshape::<Chips, m![
+                        R / 64,
+                        P64,
+                        { Hp<I, O, Tile> },
+                        DpPair,
+                        O % ({ Np<I, O, Tile> })
+                    ]>()
+            }
+            .tile::<m![R / 64], 1, m![
+                R / 64 = 1 #{!} (R / 64),
+                P64,
+                { Hp<I, O, Tile> },
+                DpPair,
+                O % ({ Np<I, O, Tile> })
+            ]>(b)
+            .tile::<m![{ Hp<I, O, Tile> }], 1, m![
+                R / 64 = 1 #{!} (R / 64),
+                P64,
+                { Hp<I, O, Tile> } = 1 #{!} ({ Hp<I, O, Tile> }),
+                DpPair,
+                O % ({ Np<I, O, Tile> })
+            ]>(dp);
+            if const { !(KeptOutputs::<I, O, Tile>::SIZE * 2).is_multiple_of(HBM_UNIT) } {
+                if const { (PassOutputs::<I, O, Tile>::SIZE * 2).is_multiple_of(4 * HBM_UNIT) } {
+                    let mut staged: DmTensor<
+                        bf16,
+                        Chips,
+                        DpCluster,
+                        m![P64 # 64, O % ({ Np<I, O, Tile> }) / ({ Symbol<PassChunk<I, O, Tile, 4>> })],
+                        m![O % ({ Symbol<PassChunk<I, O, Tile, 4>> })],
+                    > = DmTensor::new();
+                    kept.view().to_dm_view(&mut device.tdma, staged.view_mut());
+                    staged.view().to_hbm_view(&mut device.tdma, tile);
+                } else if const {
+                    (PassOutputs::<I, O, Tile>::SIZE * 2).is_multiple_of(2 * HBM_UNIT)
+                } {
+                    let mut staged: DmTensor<
+                        bf16,
+                        Chips,
+                        DpCluster,
+                        m![P64 # 128, O % ({ Np<I, O, Tile> }) / ({ Symbol<PassChunk<I, O, Tile, 2>> })],
+                        m![O % ({ Symbol<PassChunk<I, O, Tile, 2>> })],
+                    > = DmTensor::new();
+                    kept.view().to_dm_view(&mut device.tdma, staged.view_mut());
+                    staged.view().to_hbm_view(&mut device.tdma, tile);
+                } else {
+                    let mut staged: DmTensor<
+                        bf16,
+                        Chips,
+                        DpCluster,
+                        m![P64 # 256],
+                        m![O % ({ Np<I, O, Tile> })],
+                    > = DmTensor::new();
+                    kept.view().to_dm_view(&mut device.tdma, staged.view_mut());
+                    staged.view().to_hbm_view(&mut device.tdma, tile);
+                }
+            } else {
+                kept.view().to_hbm_view(&mut device.tdma, tile);
+            }
+        };
+
+        let contract_blk = |device: &mut Device,
+                            codes: &DmTensor<
+            f8e4m3,
+            Chips,
+            DpCluster,
+            Slices<I, O, Tile>,
+            m![
+                O % ({ Ns<I, O, Tile> }) / 8,
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                O % 8,
+                I % ({ Pk<I, O, Tile> })
+            ],
+        >,
+                            ws: &VrfTensor<
+            f32,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P64, Tile>,
+            m![O % ({ Nr<I, O, Tile> }) / 8, O % 8],
+        >,
+                            b: usize,
+                            kept: &mut DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P64, Tile>,
+            m![P64 % 8, O % ({ Nr<I, O, Tile> })],
+        >| {
+            let reg: TrfTensor<
+                f8e4m3,
+                Chips,
+                DpCluster,
+                Slices<I, O, Tile>,
+                m![P64 % 8],
+                m![
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    P64 / ({ Symbol<Fp8FillBlock<I, O, Tile>> }),
+                    P64 % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8,
+                    I % ({ Pk<I, O, Tile> })
+                ],
+            > = device
+                .sub
+                .begin(all_coded.view().tile::<m![R / 64], 1, m![
+                    R / 64 = 1 # (R / 64),
+                    P64 % 16 / 2,
+                    I % ({ Ks<I, O, Tile> }) / 16,
+                    P64 / 16,
+                    P64 % 2,
+                    I % 16
+                ]>(b))
+                .fetch::<m![
+                    P64 % 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    P64 / ({ Symbol<Fp8FillBlock<I, O, Tile>> })
+                ], m![P64 % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8, I % ({ Pk<I, O, Tile> })]>()
+                .collect::<m![
+                    P64 % 8,
+                    I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                    P64 / ({ Symbol<Fp8FillBlock<I, O, Tile>> })
+                ], m![P64 % ({ Symbol<Fp8FillBlock<I, O, Tile>> }) / 8, I % ({ Pk<I, O, Tile> })]>()
+                .to_trf();
+            let act: VrfTensor<f32, Chips, DpCluster, DpKept<I, O, P64, Tile>, m![P64 % 8]> =
+                device
+                    .sub
+                    .begin(
+                        all_act
+                            .view()
+                            .tile::<m![R / 64], 1, m![R / 64 = 1 # (R / 64), P64 % 8]>(b),
+                    )
+                    .fetch::<m![1], m![P64 % 8]>()
+                    .collect::<m![1], m![P64 % 8]>()
+                    .to_vrf();
+            let sums = device
+                .main
+                .begin(codes.view())
+                .fetch::<
+                    m![
+                        O % ({ Ns<I, O, Tile> }) / 8,
+                        I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                        O % 8 / ({ Fr<I, O, Tile> })
+                    ],
+                    m![O % ({ Fr<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+                >()
+                .collect::<
+                    m![
+                        (O % ({ Ns<I, O, Tile> }) / 8, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })),
+                        O % 8 / ({ Fr<I, O, Tile> })
+                    ],
+                    m![O % ({ Fr<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+                >()
+                .contract_outer::<
+                    m![
+                        O % ({ Ns<I, O, Tile> }) / 8,
+                        I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                        P64 / 8
+                    ],
+                    m![O % 8, I % ({ Pk<I, O, Tile> })],
+                    _,
+                    _,
+                    _,
+                >(&reg)
+                .contract_packet::<m![O % 8]>()
+                .contract_time::<m![O % ({ Ns<I, O, Tile> }) / 8, P64 / 8]>()
+                .contract_lane::<DpFolded<I, O, P64, Tile>, m![P64 % 8]>(LaneMode::Interleaved)
+                .vector_init()
+                .vector_inter_slice_reduce::<
+                    DpKept<I, O, P64, Tile>,
+                    m![O % ({ Nr<I, O, Tile> }) / 8, O % 8],
+                >(InterSliceReduceOpF32::Add)
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![O % ({ Nr<I, O, Tile> }) / 8, O % 8, P64 % 8 / 4],
+                    m![P64 % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), ws)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &act)
+                .vector_widen_concat::<m![O % ({ Nr<I, O, Tile> }) / 8, O % 8], m![P64 % 8]>()
+                .vector_final();
+            Rounded::tail::<
+                _,
+                _,
+                _,
+                _,
+                m![P64 % 8],
+                m![O % ({ Nr<I, O, Tile> }) / 4, P64 % 8],
+                m![O % 4],
+                _,
+                _,
+            >(sums, kept.view_mut());
+        };
+
+        let half_passes = HalfPasses::<I, O, Tile>::SIZE;
+        let mut kept_a: DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P64, Tile>,
+            m![P64 % 8, O % ({ Nr<I, O, Tile> })],
+        > = DmTensor::new();
+        let mut kept_b: DmTensor<
+            bf16,
+            Chips,
+            DpCluster,
+            DpKept<I, O, P64, Tile>,
+            m![P64 % 8, O % ({ Nr<I, O, Tile> })],
+        > = DmTensor::new();
+        #[unroll]
+        for dp in 0..half_passes - 1 {
+            let ws = load_ws(device, &slab.1);
+            let next_slab = slab_dp(device, dp + 1);
+            #[unroll]
+            for b in 0..blocks {
+                if b % 2 == 0 {
+                    contract_blk(device, &slab.0, &ws, b, &mut kept_a);
+                    store_blk(device, &kept_a, b, dp);
+                } else {
+                    contract_blk(device, &slab.0, &ws, b, &mut kept_b);
+                    store_blk(device, &kept_b, b, dp);
+                }
+            }
+            slab = next_slab;
+        }
+        let ws = load_ws(device, &slab.1);
+        #[unroll]
+        for b in 0..blocks {
+            if b % 2 == 0 {
+                contract_blk(device, &slab.0, &ws, b, &mut kept_a);
+                store_blk(device, &kept_a, b, half_passes - 1);
+            } else {
+                contract_blk(device, &slab.0, &ws, b, &mut kept_b);
+                store_blk(device, &kept_b, b, half_passes - 1);
+            }
+        }
+    }
+}
+
+
+impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
+    pub(crate) fn forward_c0_dp_pad32<P: AxisName>(
         &self,
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![P, I]>,
@@ -3223,7 +4925,7 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                 && Passes::<I, O, DefaultTile>::SIZE.is_multiple_of(2)
                 && Passes::<I, O, DefaultTile>::SIZE <= 32
         } {
-            self.forward_c0_dp(device, input, output);
+            self.forward_c0_dp_pad32(device, input, output);
         } else {
             self.forward_c0_dp_rolled(device, input, output);
         }
