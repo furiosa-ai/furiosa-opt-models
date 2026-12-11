@@ -38,6 +38,7 @@ from furiosa_opt_scheduler.machine import (
     arbitration_laws as alaws,
     batch_tu_laws as btlaws,
     branch_seam_laws as bslaws,
+    broadcast_rmw_laws as brlaws,
     collective_laws as claws,
     dispatch_laws as dlaws,
     engine_laws as el,
@@ -46,6 +47,7 @@ from furiosa_opt_scheduler.machine import (
     hbm_laws as hlaws,
     kernel_laws as kl,
     laws,
+    moe_repack_laws as mrlaws,
     pacing_laws as plaws,
     port_laws as ptlaws,
     redistribute_laws as xdlaws,
@@ -1530,6 +1532,123 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 )
             ),
         )
+    if law == "broadcast_sram_write_span":
+        field = str(params.get("metric", "broadcast_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    brlaws.hbm_broadcast_sram_write_us(
+                        x,
+                        int(params["dst_dm_bytes_per_cluster"]),
+                        mode=params.get("mode", "hbm_broadcast"),
+                        unique_hbm_bytes=int(params.get("unique_hbm_bytes", 1_048_576)),
+                        inner_row_bytes=int(params.get("inner_row_bytes", 512)),
+                        fanout_slices=int(params.get("fanout_slices", 32)),
+                        clusters=int(params.get("clusters", 2)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "unaligned_store_rmw_span":
+        field = str(params.get("metric", "store_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    brlaws.unaligned_hbm_store_rmw_us(
+                        x,
+                        int(params.get("store_bytes", 0)),
+                        int(params.get("slice_run_bytes", 256)),
+                        residual_mode=params.get("residual_mode", "none"),
+                        use_fp8_weight_lookup=bool(params.get("use_fp8_weight_lookup", True)),
+                        weight_bytes=int(params.get("weight_bytes", 0)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "burst_stos_gather_contention_span":
+        field = str(params.get("metric", "stovrf_total_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    brlaws.burst_stos_and_gather_contention_us(
+                        x,
+                        remaining_dram_to_s_us=float(params.get("remaining_dram_to_s_us", 0.0)),
+                        store_needs_burst=bool(params.get("store_needs_burst", False)),
+                        burst_overlaps_slab=bool(params.get("burst_overlaps_slab", False)),
+                        slab_count=int(params.get("slab_count", 1)),
+                        gather_dma_us=float(params.get("gather_dma_us", 0.0)),
+                        uncontended_stovrf_us=float(params.get("uncontended_stovrf_us", 0.0)),
+                        weighted_sum_us=float(params.get("weighted_sum_us", 0.0)),
+                        fold_us=float(params.get("fold_us", 0.0)),
+                        stovrf_overlaps_gather=bool(params.get("stovrf_overlaps_gather", False)),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "zero_repack_moe_span":
+        field = str(params.get("metric", "f_split_penalty_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    mrlaws.zero_repack_moe_and_sync_us(
+                        x,
+                        routed_layers=int(params.get("routed_layers", 40)),
+                        decode_rows=int(params.get("decode_rows", 1280)),
+                        k256_waves=int(params.get("k256_waves", 1)),
+                        group_mode=params.get("group_mode", "group8_full"),
+                        hoist_widen_past_k256=bool(params.get("hoist_widen_past_k256", False)),
+                        interleave_gu=bool(params.get("interleave_gu", True)),
+                        split_wa_broadcast=bool(params.get("split_wa_broadcast", False)),
+                        if_guarded_peer_tail=bool(params.get("if_guarded_peer_tail", False)),
+                        hoist_peer_index=bool(params.get("hoist_peer_index", False)),
+                        hash_layers=int(params.get("hash_layers", 0)),
+                        single_slice_hash_prefix=bool(
+                            params.get("single_slice_hash_prefix", False)
+                        ),
+                        route_hidden_packed=bool(params.get("route_hidden_packed", False)),
+                        packed_reload_saving_us_per_layer=float(
+                            params.get("packed_reload_saving_us_per_layer", 21.333)
+                        ),
+                    ),
+                    field,
+                )
+            ),
+        )
+    if law == "pcie_prologue_compressor_span":
+        field = str(params.get("metric", "live_gap_us"))
+        return eval_interval(
+            m,
+            lambda x: float(
+                getattr(
+                    mrlaws.pcie_prologue_and_compressor_wave_us(
+                        x,
+                        hash_layers=int(params.get("hash_layers", 3)),
+                        decouple_paired_pcie=bool(params.get("decouple_paired_pcie", False)),
+                        has_pcie_wait=bool(params.get("has_pcie_wait", False)),
+                        early_shared_in_prologue=bool(
+                            params.get("early_shared_in_prologue", False)
+                        ),
+                        use_ctx_net_delta=bool(params.get("use_ctx_net_delta", False)),
+                        hoist_prompt_relay_before_fold=bool(
+                            params.get("hoist_prompt_relay_before_fold", False)
+                        ),
+                        wide_comp_wave1_layers=int(params.get("wide_comp_wave1_layers", 0)),
+                        narrow_comp_layers=int(params.get("narrow_comp_layers", 0)),
+                        skip_swa_wave1_and_prewiden=bool(
+                            params.get("skip_swa_wave1_and_prewiden", False)
+                        ),
+                    ),
+                    field,
+                )
+            ),
+        )
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -2577,6 +2696,127 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     cross_op_mutable_slab=bool(params.get("cross_op_mutable_slab", False)),
                     slab_kib=float(params.get("slab_kib", 196.0)),
                     base_mlp_us=float(params.get("base_mlp_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "unaligned_store_rmw":
+        return eval_interval(
+            m,
+            lambda x: (
+                brlaws.unaligned_hbm_store_rmw_us(
+                    x,
+                    int(params.get("store_bytes", 0)),
+                    int(params.get("slice_run_bytes", 256)),
+                    residual_mode=params.get("residual_mode", "none"),
+                    use_fp8_weight_lookup=bool(params.get("use_fp8_weight_lookup", True)),
+                    weight_bytes=int(params.get("weight_bytes", 0)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "burst_stos_gather_contention":
+        return eval_interval(
+            m,
+            lambda x: (
+                brlaws.burst_stos_and_gather_contention_us(
+                    x,
+                    remaining_dram_to_s_us=float(params.get("remaining_dram_to_s_us", 0.0)),
+                    store_needs_burst=bool(params.get("store_needs_burst", False)),
+                    burst_overlaps_slab=bool(params.get("burst_overlaps_slab", False)),
+                    slab_count=int(params.get("slab_count", 1)),
+                    gather_dma_us=float(params.get("gather_dma_us", 0.0)),
+                    uncontended_stovrf_us=float(params.get("uncontended_stovrf_us", 0.0)),
+                    weighted_sum_us=float(params.get("weighted_sum_us", 0.0)),
+                    fold_us=float(params.get("fold_us", 0.0)),
+                    stovrf_overlaps_gather=bool(params.get("stovrf_overlaps_gather", False)),
+                    windows=int(params.get("windows", 1)),
+                    active_tiles=int(params.get("active_tiles", 1)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "dp_pair_hybrid_layer":
+        return eval_interval(
+            m,
+            lambda x: (
+                brlaws.dp_pair_and_hybrid_layer_us(
+                    x,
+                    live_rows=int(params.get("live_rows", 8)),
+                    passes=int(params.get("passes", 4)),
+                    clusters=int(params.get("clusters", 2)),
+                    weight_bytes_per_layer=int(params.get("weight_bytes_per_layer", 0)),
+                    sharding=params.get("sharding", "dp_pair"),
+                    layers=int(params.get("layers", 1)),
+                    extra_envelope_chunks=int(params.get("extra_envelope_chunks", 0)),
+                    layer_kind=params.get("layer_kind", "none"),
+                    rows=int(params.get("rows", 256)),
+                    memset_removed=bool(params.get("memset_removed", True)),
+                    memset_waves=int(params.get("memset_waves", 0)),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "zero_repack_moe":
+        return eval_interval(
+            m,
+            lambda x: (
+                mrlaws.zero_repack_moe_and_sync_us(
+                    x,
+                    routed_layers=int(params.get("routed_layers", 40)),
+                    decode_rows=int(params.get("decode_rows", 1280)),
+                    k256_waves=int(params.get("k256_waves", 1)),
+                    group_mode=params.get("group_mode", "group8_full"),
+                    hoist_widen_past_k256=bool(params.get("hoist_widen_past_k256", False)),
+                    interleave_gu=bool(params.get("interleave_gu", True)),
+                    split_wa_broadcast=bool(params.get("split_wa_broadcast", False)),
+                    if_guarded_peer_tail=bool(params.get("if_guarded_peer_tail", False)),
+                    hoist_peer_index=bool(params.get("hoist_peer_index", False)),
+                    hash_layers=int(params.get("hash_layers", 0)),
+                    single_slice_hash_prefix=bool(params.get("single_slice_hash_prefix", False)),
+                    route_hidden_packed=bool(params.get("route_hidden_packed", False)),
+                    packed_reload_saving_us_per_layer=float(
+                        params.get("packed_reload_saving_us_per_layer", 21.333)
+                    ),
+                    base_us=float(params.get("base_us", 0.0)),
+                ).total_us
+            ),
+        )
+    if law == "moe_supergroup_cliff":
+        return eval_interval(
+            m,
+            lambda x: (
+                mrlaws.moe_supergroup_cliff_us(
+                    x,
+                    min_waves=int(params["min_waves"]),
+                    max_waves=int(params["max_waves"]),
+                    active_experts=int(params["active_experts"]),
+                    live_rows=int(params["live_rows"]),
+                    layers=int(params.get("layers", 40)),
+                    balanced_routing=bool(params.get("balanced_routing", True)),
+                    base_step_us=float(params.get("base_step_us", 72_882.35)),
+                ).total_us
+            ),
+        )
+    if law == "pcie_prologue_compressor":
+        return eval_interval(
+            m,
+            lambda x: (
+                mrlaws.pcie_prologue_and_compressor_wave_us(
+                    x,
+                    hash_layers=int(params.get("hash_layers", 3)),
+                    decouple_paired_pcie=bool(params.get("decouple_paired_pcie", False)),
+                    has_pcie_wait=bool(params.get("has_pcie_wait", False)),
+                    early_shared_in_prologue=bool(params.get("early_shared_in_prologue", False)),
+                    use_ctx_net_delta=bool(params.get("use_ctx_net_delta", False)),
+                    hoist_prompt_relay_before_fold=bool(
+                        params.get("hoist_prompt_relay_before_fold", False)
+                    ),
+                    wide_comp_wave1_layers=int(params.get("wide_comp_wave1_layers", 0)),
+                    narrow_comp_layers=int(params.get("narrow_comp_layers", 0)),
+                    skip_swa_wave1_and_prewiden=bool(
+                        params.get("skip_swa_wave1_and_prewiden", False)
+                    ),
+                    base_us=float(params.get("base_us", 0.0)),
                 ).total_us
             ),
         )
@@ -4289,6 +4529,105 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             slab_kib=float(params.get("slab_kib", 196.0)),
             base_mlp_us=float(params.get("base_mlp_us", 0.0)),
         ).total_us
+    if law == "broadcast_sram_write":
+        return brlaws.hbm_broadcast_sram_write_us(
+            m,
+            int(params["dst_dm_bytes_per_cluster"]),
+            mode=params.get("mode", "hbm_broadcast"),
+            unique_hbm_bytes=int(params.get("unique_hbm_bytes", 1_048_576)),
+            inner_row_bytes=int(params.get("inner_row_bytes", 512)),
+            fanout_slices=int(params.get("fanout_slices", 32)),
+            clusters=int(params.get("clusters", 2)),
+        ).broadcast_us
+    if law == "unaligned_store_rmw":
+        return brlaws.unaligned_hbm_store_rmw_us(
+            m,
+            int(params.get("store_bytes", 0)),
+            int(params.get("slice_run_bytes", 256)),
+            residual_mode=params.get("residual_mode", "none"),
+            use_fp8_weight_lookup=bool(params.get("use_fp8_weight_lookup", True)),
+            weight_bytes=int(params.get("weight_bytes", 0)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "burst_stos_gather_contention":
+        return brlaws.burst_stos_and_gather_contention_us(
+            m,
+            remaining_dram_to_s_us=float(params.get("remaining_dram_to_s_us", 0.0)),
+            store_needs_burst=bool(params.get("store_needs_burst", False)),
+            burst_overlaps_slab=bool(params.get("burst_overlaps_slab", False)),
+            slab_count=int(params.get("slab_count", 1)),
+            gather_dma_us=float(params.get("gather_dma_us", 0.0)),
+            uncontended_stovrf_us=float(params.get("uncontended_stovrf_us", 0.0)),
+            weighted_sum_us=float(params.get("weighted_sum_us", 0.0)),
+            fold_us=float(params.get("fold_us", 0.0)),
+            stovrf_overlaps_gather=bool(params.get("stovrf_overlaps_gather", False)),
+            windows=int(params.get("windows", 1)),
+            active_tiles=int(params.get("active_tiles", 1)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "dp_pair_hybrid_layer":
+        return brlaws.dp_pair_and_hybrid_layer_us(
+            m,
+            live_rows=int(params.get("live_rows", 8)),
+            passes=int(params.get("passes", 4)),
+            clusters=int(params.get("clusters", 2)),
+            weight_bytes_per_layer=int(params.get("weight_bytes_per_layer", 0)),
+            sharding=params.get("sharding", "dp_pair"),
+            layers=int(params.get("layers", 1)),
+            extra_envelope_chunks=int(params.get("extra_envelope_chunks", 0)),
+            layer_kind=params.get("layer_kind", "none"),
+            rows=int(params.get("rows", 256)),
+            memset_removed=bool(params.get("memset_removed", True)),
+            memset_waves=int(params.get("memset_waves", 0)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "zero_repack_moe":
+        return mrlaws.zero_repack_moe_and_sync_us(
+            m,
+            routed_layers=int(params.get("routed_layers", 40)),
+            decode_rows=int(params.get("decode_rows", 1280)),
+            k256_waves=int(params.get("k256_waves", 1)),
+            group_mode=params.get("group_mode", "group8_full"),
+            hoist_widen_past_k256=bool(params.get("hoist_widen_past_k256", False)),
+            interleave_gu=bool(params.get("interleave_gu", True)),
+            split_wa_broadcast=bool(params.get("split_wa_broadcast", False)),
+            if_guarded_peer_tail=bool(params.get("if_guarded_peer_tail", False)),
+            hoist_peer_index=bool(params.get("hoist_peer_index", False)),
+            hash_layers=int(params.get("hash_layers", 0)),
+            single_slice_hash_prefix=bool(params.get("single_slice_hash_prefix", False)),
+            route_hidden_packed=bool(params.get("route_hidden_packed", False)),
+            packed_reload_saving_us_per_layer=float(
+                params.get("packed_reload_saving_us_per_layer", 21.333)
+            ),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
+    if law == "moe_supergroup_cliff":
+        return mrlaws.moe_supergroup_cliff_us(
+            m,
+            min_waves=int(params["min_waves"]),
+            max_waves=int(params["max_waves"]),
+            active_experts=int(params["active_experts"]),
+            live_rows=int(params["live_rows"]),
+            layers=int(params.get("layers", 40)),
+            balanced_routing=bool(params.get("balanced_routing", True)),
+            base_step_us=float(params.get("base_step_us", 72_882.35)),
+        ).total_us
+    if law == "pcie_prologue_compressor":
+        return mrlaws.pcie_prologue_and_compressor_wave_us(
+            m,
+            hash_layers=int(params.get("hash_layers", 3)),
+            decouple_paired_pcie=bool(params.get("decouple_paired_pcie", False)),
+            has_pcie_wait=bool(params.get("has_pcie_wait", False)),
+            early_shared_in_prologue=bool(params.get("early_shared_in_prologue", False)),
+            use_ctx_net_delta=bool(params.get("use_ctx_net_delta", False)),
+            hoist_prompt_relay_before_fold=bool(
+                params.get("hoist_prompt_relay_before_fold", False)
+            ),
+            wide_comp_wave1_layers=int(params.get("wide_comp_wave1_layers", 0)),
+            narrow_comp_layers=int(params.get("narrow_comp_layers", 0)),
+            skip_swa_wave1_and_prewiden=bool(params.get("skip_swa_wave1_and_prewiden", False)),
+            base_us=float(params.get("base_us", 0.0)),
+        ).total_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -4468,12 +4807,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 265 and not verdict.spans
-    assert verdict.windows is not None and len(verdict.windows.windows) == 178
+    assert len(spans) == 285 and not verdict.spans
+    assert verdict.windows is not None and len(verdict.windows.windows) == 192
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 335
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 366
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
 from .program import Engine, OpRole
+from .schemas import is_runtime_loop_guard
 
 if TYPE_CHECKING:
     from .rlir import RlirCommand
@@ -246,17 +247,16 @@ def loop_trip_map(
     has_overrides: bool,
     overrides: Mapping[str, float] | None = None,
 ) -> dict[str, float]:
-    ov = overrides or {}
-    loops: dict[str, float] = {}
+    ov, by_path, loops = overrides or {}, {c.path: c for c in commands}, {}
     for c in commands:
         if c.kind.lower() != "loop":
             continue
         if c.path in ov:
             tr = ov[c.path]
+        elif is_runtime_loop_guard(by_path, c.path, c.detail) or "dynamic_limit: Some" in c.detail:
+            tr = 1.0
         elif c.static_trips is not None:
             tr = c.static_trips
-        elif "dynamic_limit: Some" in c.detail:
-            tr = 1.0
         elif "dynamic_limit: None" in c.detail or not has_overrides:
             tr = static_trip(c.detail)
         else:

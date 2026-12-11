@@ -214,7 +214,7 @@ def audit_rlir(
         raise ValueError("prefix_duty must be in (0, 1]")
     tr = resolve_trip_weights(graph, trip_counts=trip_counts, trace=trace, exact_trips=exact_trips)
     weights, warns = tr
-    static = trip_counts is None and trace is None and exact_trips is None
+    static = trace is None and exact_trips is None
     alias: dict[str, tuple[str, str]] = {}
     if static:
         all_g = (*rg.detect_exclusive_groups(graph.commands), *(exclusive_groups or ()))

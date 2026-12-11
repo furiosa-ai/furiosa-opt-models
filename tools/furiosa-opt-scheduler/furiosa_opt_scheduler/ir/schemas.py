@@ -16,6 +16,27 @@ SRC0_RE = re.compile(r"src0:\s*\[([^\]]+)\]")
 DESC_TERM_RE = re.compile(r"=(\d+):(\d+)")
 SRAM_CHIP0_RE = re.compile(r"Sram\(chip=0,")
 SRAM_ANY_RE = re.compile(r"Sram\(")
+LOOP_IDX_RE = re.compile(r"loop_index:\s*T(\d+)")
+LOOP_GUARD_RE = re.compile(r"guard\s*=\s*T(\d+)")
+LOOP_IN_RE = re.compile(r"inputs:\s*\[([^\]]*)\]")
+LOOP_OUT_RE = re.compile(r"outputs:\s*\[([^\]]+)\]")
+LOOP_TID_RE = re.compile(r"T(\d+)")
+
+
+def is_runtime_loop_guard(by_path: dict[str, Any], path: str, loop_detail: str) -> bool:
+    """True when a loop body guards execution on loop_index < runtime_bound."""
+    imp, br = by_path.get(f"{path}/1"), by_path.get(f"{path}/2")
+    if imp is None or br is None or imp.kind.lower() != "coreimpcmd" or br.kind.lower() != "branch":
+        return False
+    lm, gm = LOOP_IDX_RE.search(loop_detail), LOOP_GUARD_RE.search(br.detail)
+    if lm is None or gm is None:
+        return False
+    im, om = LOOP_IN_RE.search(imp.detail), LOOP_OUT_RE.search(imp.detail)
+    if im is None or om is None or ("op: Lt," not in imp.detail and "op: Le," not in imp.detail):
+        return False
+    return gm.group(1) in LOOP_TID_RE.findall(om.group(1)) and lm.group(1) in LOOP_TID_RE.findall(
+        im.group(1)
+    )
 
 
 class StridedStoreGeom(NamedTuple):
