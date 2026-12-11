@@ -1136,7 +1136,7 @@ impl<D: MaterializableScalar, I: AxisName, O: AxisName, R: AxisName, Chips: M>
     }
 }
 
-axes![Term = 2, Branch = 2];
+axes![Term = 2];
 
 type Gu<F> = Symbol<GateUp<F>>;
 
@@ -1331,7 +1331,7 @@ impl<I: AxisName, F: AxisName, R: AxisName, Chips: M, Tile: AxisName> Slab<I, Ga
     }
 }
 
-/// Fused in-DM SwiGLU sink writing `bf16(bf16(silu(gate)) * up)` directly to `HbmTensor<bf16, Chips, m![R, F]>`.
+/// Fused in-DM SwiGLU sink staging `up` to VRF on `Sub` and writing `bf16(silu(gate) * up)` directly.
 pub(crate) struct SwiGluOutput<'a, Chips: M, R: AxisName, F: AxisName>(
     pub(crate) &'a mut HbmTensor<bf16, Chips, m![R, F]>,
 );
@@ -1384,7 +1384,21 @@ impl<I: AxisName, F: AxisName, R: AxisName, Chips: M> Sink<bf16, I, GateUp<F>, R
                 m![{ B<R> } % 8, F % ({ Hk<I, F, R> })],
             >()
         };
-        let activated: HalfTile<I, F, R, Chips> = device
+        let up_vrf: VrfTensor<
+            f32,
+            Chips,
+            Cluster<R>,
+            KeptHalf<I, F, R>,
+            m![{ B<R> } % 8, F % ({ Hk<I, F, R> })],
+        > = device
+            .sub
+            .begin(up)
+            .fetch::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
+            .to_vrf();
+        let mut product: HalfTile<I, F, R, Chips> = DmTensor::new();
+        device
             .main
             .begin(gate)
             .fetch::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
@@ -1397,31 +1411,8 @@ impl<I: AxisName, F: AxisName, R: AxisName, Chips: M> Sink<bf16, I, GateUp<F>, R
                 m![F % 4],
             >()
             .vector_silu()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
             .vector_widen_concat::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
-            .vector_final()
-            .cast::<bf16, m![F % 8 # 16]>()
-            .commit_trim::<m![F % 8]>()
-            .commit();
-        let mut product: HalfTile<I, F, R, Chips> = DmTensor::new();
-        device
-            .main
-            .begin_interleaved::<Branch, _, _, _, _, _>(activated.view(), up)
-            .fetch::<
-                m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 64, Branch, F % 64 / 8],
-                m![F % 8],
-            >()
-            .fetch_cast::<f32>()
-            .collect::<
-                m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 64, Branch, F % 64 / 8],
-                m![F % 8],
-            >()
-            .vector_init()
-            .vector_zip::<
-                Branch,
-                m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 64, F % 64 / 8],
-                m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 64, F % 64 / 4],
-                m![F % 4],
-            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
             .vector_final()
             .cast::<bf16, m![F % 8 # 16]>()
             .commit_trim::<m![F % 8]>()
