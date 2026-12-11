@@ -1,6 +1,6 @@
 //! Fused query/key/value projection with grouped weights and tiled gather input.
 
-use super::{Joint, Projection, QkvSource};
+use super::{Joint, PackKeys, PackPlan, Projection, QkvSource, flash};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::collective::{GatherTile as Tile, Pieces, Tiled};
@@ -237,5 +237,106 @@ where
                 (tiles, &mut (&mut query, &mut key, &mut value)),
             );
         (query, key, value)
+    }
+}
+
+fn direct_pack_blocks<R: AxisName, Spans: AxisName, const RUNS: usize>(
+    plan: &PackPlan<R, Spans, RUNS>,
+    total_blocks: usize,
+) -> [(usize, usize, usize); 4] {
+    let placements = plan.placements();
+    let entry = |idx: usize| -> (usize, usize, usize) {
+        if idx >= RUNS {
+            return (0, 0, 0);
+        }
+        let (s, d, r) = placements[idx];
+        let start = s.min(R::SIZE);
+        let end = (start + r).min(R::SIZE);
+        let a = ((start + 255) / 256).min(total_blocks);
+        let b = (end / 256).min(total_blocks).max(a);
+        let dest_base = if b > a { d + a * 256 - start } else { 0 };
+        (a, b, dest_base)
+    };
+    [entry(0), entry(1), entry(2), entry(3)]
+}
+
+/// Fused joined QKV projection writing interior 256-row V blocks directly into head-major `Tokens`.
+impl<
+    In: AxisName,
+    W: AxisName,
+    Storage,
+    Head,
+    Rotated,
+    const N: usize,
+    const SOURCE: QkvSource,
+>
+    Joined<
+        Projection<
+            Linear<
+                In,
+                Joint<W>,
+                m![{ Symbol<Shard<N>> }],
+                Grouped<In, Joint<W>, m![{ Symbol<Shard<N>> }], Storage>,
+            >,
+            Head,
+            Rotated,
+            SOURCE,
+        >,
+    >
+where
+    Storage: Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,
+{
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn forward_packed_v<
+        S: AxisName,
+        U: AxisName,
+        Spans: AxisName,
+        const T: usize,
+        const K: usize,
+        const HEAD: usize,
+        const RUNS: usize,
+    >(
+        &self,
+        device: &mut Device,
+        tiles: &BlockPrefix<Tiled<Tile<bf16, N, In, T>, Pieces<S, N>, N, T, K, HEAD>, S, U>,
+        plan: &PackPlan<Pieces<S, N>, Spans, RUNS>,
+    ) -> Live<
+        (
+            HbmTensor<bf16, m![{ Symbol<Shard<N>> }], m![{ Symbol<Pieces<S, N>> }, W]>,
+            HbmTensor<bf16, m![{ Symbol<Shard<N>> }], m![{ Symbol<Pieces<S, N>> }, W]>,
+            flash::Tokens<Spans, flash::HeadPairs<W>, m![{ Symbol<Shard<N>> }]>,
+        ),
+        Pieces<S, N>,
+    > {
+        let (mut query, mut key, mut boundary_value) =
+            (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
+        let mut values: flash::Tokens<Spans, flash::HeadPairs<W>, m![{ Symbol<Shard<N>> }]> =
+            HbmTensor::new();
+        let weight = linear::rows::grouped::Packed(self.0.0.affine.weight.tensor());
+        let rows = Live::<(), Pieces<S, N>>::all().subrange(0, N * tiles.rows());
+        let pack = PackKeys::<Spans>::default();
+        pack.clear_trailing(device, plan, &mut values);
+        let direct = direct_pack_blocks(plan, N * tiles.blocks());
+        let mut sink = linear::rows::QkvPackedSink {
+            query: &mut query,
+            key: &mut key,
+            boundary_value: &mut boundary_value,
+            values: &mut values,
+            direct,
+        };
+        linear::Projection::<In, Joint<W>, Pieces<S, N>, _, (), bf16, _>::new(&weight, &())
+            .tiled_prefix::<bf16, _, _, _, _, U, N, T, K, HEAD>(
+                device,
+                tiles.value(),
+                tiles.with(()),
+                &mut sink,
+            );
+        if plan.key_count() + 256 <= Spans::SIZE * flash::Span::SIZE {
+            pack.clear_scratch_tail(device, &mut values);
+            pack.write_boundaries(device, rows.with(&boundary_value), plan, 256, &mut values);
+        } else {
+            pack.write(device, rows.with(&boundary_value), plan, &mut values);
+        }
+        rows.with((query, key, values))
     }
 }

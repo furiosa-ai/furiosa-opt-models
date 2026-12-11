@@ -8,9 +8,12 @@ use super::transformer::{Heads, LiveNormalizedQkv, Rotated, SCALE};
 use crate::Module;
 use crate::load::Named;
 use crate::modules::attention::{Full, NormalizedQkv};
-use crate::modules::parallel::Exchanged;
-use crate::ops::attention::{Attention, flash, full::HeadNorm};
-use crate::ops::collective::Pieces;
+use crate::modules::parallel::{Exchanged, Gathered};
+use crate::ops::attention::{
+    Attention, flash,
+    full::{self, HeadNorm, QkvSource},
+};
+use crate::ops::collective::{AllGather, GatherTile, InTiles, Pieces, Tiled};
 use crate::ops::linear::Linear;
 use crate::ops::rotary::Rotation;
 use crate::schedule::diffusion::minimax_h3::{
@@ -28,16 +31,53 @@ use std::{borrow::Borrow, marker::PhantomData};
 
 mod exchange;
 
-impl<'i, 'p, 'e, 'c, 'a, 's, R, K, W, A, Proj, ProjState, NormWeight, NormEps, OutStorage>
+impl<
+    'i,
+    'p,
+    'e,
+    'c,
+    'a,
+    's,
+    R,
+    K,
+    W,
+    A,
+    QkvStorage,
+    NormWeight,
+    NormEps,
+    OutStorage,
+    const T: usize,
+    const TILE_COUNT: usize,
+    const HEAD: usize,
+>
     Module<
         &'i Live<Local<R, W>, R>,
         (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-        &'s mut ((ProjState, (), ()), ()),
+        &'s mut (((), (), ()), ()),
     >
     for Full<
         LiveNormalizedQkv<
             NormalizedQkv<
-                Proj,
+                Named<
+                    "qkv_proj",
+                    Gathered<
+                        full::Joined<
+                            full::Projection<
+                                Linear<
+                                    W,
+                                    full::Joint<Part<A, PARTS>>,
+                                    Chips,
+                                    Grouped<W, full::Joint<Part<A, PARTS>>, Chips, QkvStorage>,
+                                >,
+                                flash::Head,
+                                Rotated,
+                                { QkvSource::Sharded },
+                            >,
+                        >,
+                        Parallel<PARTS>,
+                        InTiles<T, TILE_COUNT, HEAD>,
+                    >,
+                >,
                 Named<
                     "q_norm",
                     HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>,
@@ -64,11 +104,14 @@ where
     K: AxisName,
     W: AxisName,
     A: AxisName,
-    Proj: for<'x, 'v> Module<
+    QkvStorage: Borrow<HbmTensor<bf16, Chips, Layout<W, full::Joint<Part<A, PARTS>>>>>,
+    AllGather<Parallel<PARTS>, InTiles<T, TILE_COUNT, HEAD>>: for<'x, 'v> Op<
             &'v BlockPrefix<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
-            (),
-            &'s mut ProjState,
-            Output = Live<(Split<R, A>, Split<R, A>, Split<R, A>), Joined<R>>,
+            Output = BlockPrefix<
+                Tiled<GatherTile<bf16, PARTS, W, T>, Joined<R>, PARTS, T, TILE_COUNT, HEAD>,
+                R,
+                Rows<ROW_BLOCK>,
+            >,
         >,
     NormWeight: Borrow<HbmTensor<f32, Chips, m![{ Symbol<flash::Head> }]>>,
     NormEps: Borrow<HbmTensor<f32, Chips, m![1]>>,
@@ -80,7 +123,7 @@ where
         &self,
         device: &mut Device,
         env: (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-        state: &'s mut ((ProjState, (), ()), ()),
+        state: &'s mut (((), (), ()), ()),
         input: &'i Live<Local<R, W>, R>,
     ) -> Self::Output {
         forward_joint_attention(self, device, env, state, input)

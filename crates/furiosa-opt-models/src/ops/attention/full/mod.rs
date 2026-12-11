@@ -376,7 +376,7 @@ impl<K> Default for Keys<K> {
 }
 
 #[derive(Clone, Debug)]
-struct KeyRows<Spans>(PhantomData<Spans>);
+pub(crate) struct KeyRows<Spans>(PhantomData<Spans>);
 
 impl<Spans: AxisName> AxisName for KeyRows<Spans> {
     const NAME: Ident = Ident::new("Keys");

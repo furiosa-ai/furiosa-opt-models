@@ -15,12 +15,12 @@ use crate::models::diffusion::minimax_h3::{
     transformer::{self, Attended, Expanded, Heads, LiveNormalizedQkv, Rotated, SCALE},
 };
 use crate::modules::attention::{Full, NormalizedQkv};
-use crate::modules::parallel::Exchanged;
+use crate::modules::parallel::{Exchanged, Gathered};
 use crate::ops::attention::{
     Attention, flash,
-    full::{HeadNorm, PackKeys},
+    full::{self, HeadNorm, QkvSource},
 };
-use crate::ops::collective::{Exchange, Pieces};
+use crate::ops::collective::{AllGather, Exchange, GatherTile, InTiles, Pieces, Tiled};
 use crate::ops::index::packed::{self, SpanPlan, Table, Timestep};
 use crate::ops::linear::Linear;
 use crate::ops::rotary::{Rotary, Rotation};
@@ -54,7 +54,7 @@ type PackedQkv<R, K, A> = (
     FlashTokens<K, A>,
     FlashTokens<K, A>,
 );
-type RawQkv<R, A> = Live<(Split<R, A>, Split<R, A>, Split<R, A>), Joined<R>>;
+type RawQkv<R, K, A> = Live<(Split<R, A>, Split<R, A>, FlashTokens<K, A>), Joined<R>>;
 type NormSlot<W> = (Table<W, Chips>, Table<W, Chips>);
 type GateSlot<W> = Table<W, Chips>;
 type ModulationOut = (
@@ -303,7 +303,7 @@ impl<'x, 'm, 's, 'c, 'a, E, X: Borrow<JointHidden>>
 impl<'x, 's, 'c, 'a, E> Module<&'x JointHidden, E, &'s mut JointState<'c, 'a>>
     for QkvStage<'_, '_>
 {
-    type Output = RawQkv<LocalRows, Attended>;
+    type Output = RawQkv<LocalRows, Spans, Attended>;
 
     fn forward(
         &self,
@@ -312,16 +312,25 @@ impl<'x, 's, 'c, 'a, E> Module<&'x JointHidden, E, &'s mut JointState<'c, 'a>>
         state: &'s mut JointState<'c, 'a>,
         input: &'x JointHidden,
     ) -> Self::Output {
-        self.0.0.attention.0.qkv.0.projection.forward(
-            device,
-            (),
-            &mut (),
+        let gathered = Op::forward(
+            &AllGather::<Parallel<PARTS>, transformer::GatherTiles>::default(),
+            &mut *device,
             &state.call.prefix().with(input.value()),
-        )
+        );
+        self.0
+            .0
+            .attention
+            .0
+            .qkv
+            .0
+            .projection
+            .0
+            .operation
+            .forward_packed_v(device, &gathered, state.call.keys())
     }
 }
 
-impl<'s, 'c, 'a, E> Module<RawQkv<LocalRows, Attended>, E, &'s mut JointState<'c, 'a>>
+impl<'s, 'c, 'a, E> Module<RawQkv<LocalRows, Spans, Attended>, E, &'s mut JointState<'c, 'a>>
     for RotaryPackStage<'_, '_>
 {
     type Output = PackedQkv<LocalRows, Spans, Attended>;
@@ -331,10 +340,10 @@ impl<'s, 'c, 'a, E> Module<RawQkv<LocalRows, Attended>, E, &'s mut JointState<'c
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        projected: RawQkv<LocalRows, Attended>,
+        projected: RawQkv<LocalRows, Spans, Attended>,
     ) -> Self::Output {
         let rows = projected.with(());
-        let (raw_query, raw_key, value) = projected.into_value();
+        let (raw_query, raw_key, values) = projected.into_value();
         let mut query: Split<LocalRows, Attended> = HbmTensor::new();
         let mut key: Split<LocalRows, Attended> = HbmTensor::new();
         let mut keys: FlashTokens<Spans, Attended> = HbmTensor::new();
@@ -348,11 +357,6 @@ impl<'s, 'c, 'a, E> Module<RawQkv<LocalRows, Attended>, E, &'s mut JointState<'c
             (&mut query, &mut key, &mut keys),
         );
         drop((raw_query, raw_key, key));
-        let values = Op::forward(
-            &PackKeys::<Spans>::default(),
-            device,
-            (rows.with(&value), state.call.keys()),
-        );
         // SAFETY: local attended width is pairs of consecutive 128-wide heads.
         let query: FlashQueries<LocalRows, Attended> = unsafe { query.reshape() };
         (rows.with(query), keys, values)
@@ -495,10 +499,39 @@ impl<'x, 's, 'c, 'a, E> Module<&'x ExpandedLive, E, &'s mut JointState<'c, 'a>>
     }
 }
 
-type FullJointAttention<Proj, NormWeight, NormEps, A, W, OutStorage> = Full<
+type FullJointAttention<
+    QkvStorage,
+    NormWeight,
+    NormEps,
+    A,
+    W,
+    OutStorage,
+    const T: usize,
+    const TILE_COUNT: usize,
+    const HEAD: usize,
+> = Full<
     LiveNormalizedQkv<
         NormalizedQkv<
-            Proj,
+            Named<
+                "qkv_proj",
+                Gathered<
+                    full::Joined<
+                        full::Projection<
+                            Linear<
+                                W,
+                                full::Joint<Part<A, PARTS>>,
+                                Chips,
+                                Grouped<W, full::Joint<Part<A, PARTS>>, Chips, QkvStorage>,
+                            >,
+                            flash::Head,
+                            Rotated,
+                            { QkvSource::Sharded },
+                        >,
+                    >,
+                    Parallel<PARTS>,
+                    InTiles<T, TILE_COUNT, HEAD>,
+                >,
+            >,
             Named<"q_norm", HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>>,
             Named<"k_norm", HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>>,
         >,
@@ -527,16 +560,28 @@ pub fn forward_joint_attention<
     K,
     W,
     A,
-    Proj,
-    ProjState,
+    QkvStorage,
     NormWeight,
     NormEps,
     OutStorage,
+    const T: usize,
+    const TILE_COUNT: usize,
+    const HEAD: usize,
 >(
-    full: &FullJointAttention<Proj, NormWeight, NormEps, A, W, OutStorage>,
+    full: &FullJointAttention<
+        QkvStorage,
+        NormWeight,
+        NormEps,
+        A,
+        W,
+        OutStorage,
+        T,
+        TILE_COUNT,
+        HEAD,
+    >,
     device: &mut Device,
     (prefix, context): (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-    ((proj_state, _, _), output_state): &'s mut ((ProjState, (), ()), ()),
+    ((_, _, _), output_state): &'s mut (((), (), ()), ()),
     input: &'i Live<Local<R, W>, R>,
 ) -> Live<Local<R, W>, R>
 where
@@ -544,11 +589,14 @@ where
     K: AxisName,
     W: AxisName,
     A: AxisName,
-    Proj: for<'x, 'v> Module<
+    QkvStorage: Borrow<HbmTensor<bf16, Chips, Layout<W, full::Joint<Part<A, PARTS>>>>>,
+    AllGather<Parallel<PARTS>, InTiles<T, TILE_COUNT, HEAD>>: for<'x, 'v> Op<
             &'v BlockPrefix<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
-            (),
-            &'s mut ProjState,
-            Output = RawQkv<R, A>,
+            Output = BlockPrefix<
+                Tiled<GatherTile<bf16, PARTS, W, T>, Joined<R>, PARTS, T, TILE_COUNT, HEAD>,
+                R,
+                Rows<ROW_BLOCK>,
+            >,
         >,
     NormWeight: Borrow<HbmTensor<f32, Chips, m![{ Symbol<flash::Head> }]>>,
     NormEps: Borrow<HbmTensor<f32, Chips, m![1]>>,
@@ -568,13 +616,20 @@ where
             crate::ops::attention::full::heads::tiles::Strip::<Part<A, PARTS>, flash::Head>::SIZE
         ));
     }
+    let gathered = Op::forward(
+        &AllGather::<Parallel<PARTS>, InTiles<T, TILE_COUNT, HEAD>>::default(),
+        &mut *device,
+        &prefix.with(input.value()),
+    );
     let projected =
         full.qkv
             .0
             .projection
-            .forward(device, (), proj_state, &prefix.with(input.value()));
+            .0
+            .operation
+            .forward_packed_v(device, &gathered, context.call().keys());
     let rows = projected.with(());
-    let (raw_query, raw_key, value) = projected.into_value();
+    let (raw_query, raw_key, values) = projected.into_value();
     let mut query: Split<R, A> = HbmTensor::new();
     let mut key: Split<R, A> = HbmTensor::new();
     let mut keys: FlashTokens<K, A> = HbmTensor::new();
@@ -587,11 +642,6 @@ where
         (&mut query, &mut key, &mut keys),
     );
     drop((raw_query, raw_key, key));
-    let values = Op::forward(
-        &PackKeys::<K>::default(),
-        device,
-        (rows.with(&value), context.call().keys()),
-    );
     // SAFETY: local attended width is pairs of consecutive 128-wide heads.
     let query: FlashQueries<R, A> = unsafe { query.reshape() };
     let attended = Op::forward(
