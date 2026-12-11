@@ -17,7 +17,14 @@ use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
 
-axes![Rw = 128, Kblk = 128, IdxGrp = 4, Key4Grp = 4];
+axes![
+    Rw = 128,
+    Kblk = 128,
+    IdxGrp = 4,
+    Key4Grp = 4,
+    Key4Page = 32,
+    KvPage32 = 32
+];
 
 type Cl = m![Rw / 64];
 type AttnSl<Hd> = m![Rw % 64, Hd / 128];
@@ -29,9 +36,17 @@ type IdxSl = m![Rw % 64, IdxGrp];
 pub type PagedLatentFp8<Pages, HeadDim, Chips = Chip> =
     HbmTensor<f8e4m3, Chips, m![Pages, HeadDim]>;
 
+/// Paged `16-KiB` contiguous `32`-token FP8 KV cache (`[Pages / 32, KvPage32(32), HeadDim]`).
+pub type PagedLatentBlocks<Pages, HeadDim, Chips = Chip> =
+    HbmTensor<f8e4m3, Chips, m![Pages / 32, KvPage32, HeadDim]>;
+
 /// Per-wave block gather byte offsets `[MaxRows / 128, MaxBlocks, Rw(128), Kblk(128)]`.
 pub type BlockOffsets<MaxRows, MaxBlocks, Chips = Chip> =
     HbmTensor<i32, Chips, m![MaxRows / 128, MaxBlocks, Rw, Kblk]>;
+
+/// Per-wave `32`-token page gather byte offsets `[MaxRows / 128, MaxBlocks, Rw(128), Kblk / 32]`.
+pub type PageBlockOffsets<MaxRows, MaxBlocks, Chips = Chip> =
+    HbmTensor<i32, Chips, m![MaxRows / 128, MaxBlocks, Rw, Kblk / 32]>;
 
 /// Contiguous slice-blocked FP8 queries `[MaxRows, HeadDim / 128, Heads, HeadDim % 128]` (`2,048-B` bursts).
 pub type QueryFp8<MaxRows, Heads, HeadDim, Chips = Chip> =
@@ -45,6 +60,10 @@ pub type AttnOutFp8<MaxRows, Heads, HeadDim, Chips = Chip> =
 pub type PagedKey4<Pages, IndexDim, Chips = Chip> =
     HbmTensor<i8, Chips, m![Pages / 4, Key4Grp, IndexDim / 2]>;
 
+/// Paged `2,048-B` contiguous `32 × 64-B Key4` (`i8` packed E2M1) index cache `[Pages / 32, Key4Page(32), IndexDim / 2]`.
+pub type PagedKey4Blocks<Pages, IndexDim, Chips = Chip> =
+    HbmTensor<i8, Chips, m![Pages / 32, Key4Page, IndexDim / 2]>;
+
 /// Per-row index queries `[MaxRows, IndexHeads(64), IndexDim(128)]` in FP8.
 pub type IndexQueryFp8<MaxRows, IndexHeads, IndexDim, Chips = Chip> =
     HbmTensor<f8e4m3, Chips, m![MaxRows, IndexHeads, IndexDim]>;
@@ -52,6 +71,10 @@ pub type IndexQueryFp8<MaxRows, IndexHeads, IndexDim, Chips = Chip> =
 /// Candidate `256-B` block byte offsets for `BatchedIndexSelect`: `[MaxRows / 128, CandIters, Rw(128), IdxGrp(4), Kblk / 4]`.
 pub type IndexCandOffsets<MaxRows, CandIters, Chips = Chip> =
     HbmTensor<i32, Chips, m![MaxRows / 128, CandIters, Rw, IdxGrp, Kblk / 4]>;
+
+/// Candidate `2,048-B` page byte offsets for `BatchedIndexSelect`: `[MaxRows / 128, CandIters, Rw(128), IdxGrp(4), Kblk / 32]`.
+pub type IndexPageOffsets<MaxRows, CandIters, Chips = Chip> =
+    HbmTensor<i32, Chips, m![MaxRows / 128, CandIters, Rw, IdxGrp, Kblk / 32]>;
 
 /// Selected candidate score summary `[MaxRows / 128, CandIters, Rw(128), IdxGrp(4), Kblk(128)]` in BF16.
 pub type IndexScoresBf16<MaxRows, CandIters, Chips = Chip> =
@@ -85,6 +108,89 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
         scale: f32,
         scores_out: &mut IndexScoresBf16<MaxRows, CandIters, Chips>,
     ) {
+        let off_w = offsets.view();
+        self.score_waves::<CandIters, Rotary>(
+            device,
+            queries,
+            live,
+            active_iters,
+            scale,
+            scores_out,
+            |dev, wave_idx, it_idx, dst| {
+                let it_off: HbmTensor<i32, Chips, m![Rw, IdxGrp, Kblk / 4]> = unsafe {
+                    off_w
+                        .clone()
+                        .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), CandIters, Rw, IdxGrp, Kblk / 4]>(wave_idx)
+                        .tile::<m![CandIters], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), CandIters = 1 # CandIters, Rw, IdxGrp, Kblk / 4]>(it_idx)
+                        .alias()
+                };
+                keys.view()
+                    .gather::<m![Pages / 4], m![Key4Grp, IndexDim / 2]>()
+                    .by_byte_offsets::<m![Rw, IdxGrp, Kblk / 4]>(&it_off)
+                    .to_dm_view(&mut dev.tdma, unsafe {
+                        dst.view_mut()
+                            .reshape::<Chips, Cl, IdxSl, m![Kblk / 4, Key4Grp, IndexDim / 2]>()
+                    });
+            },
+        );
+    }
+
+    /// Scores `2,048-B` (`32`-key) contiguous `Key4` pages (`4` page gathers/slice vs `32`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_key4_pages<Pages: AxisName, CandIters: AxisName, Rotary: AxisName>(
+        &self,
+        device: &mut Device,
+        queries: &IndexQueryFp8<MaxRows, IndexHeads, IndexDim, Chips>,
+        keys: &PagedKey4Blocks<Pages, IndexDim, Chips>,
+        offsets: &IndexPageOffsets<MaxRows, CandIters, Chips>,
+        live: &Value<Chips>,
+        active_iters: usize,
+        scale: f32,
+        scores_out: &mut IndexScoresBf16<MaxRows, CandIters, Chips>,
+    ) {
+        let off_w = offsets.view();
+        self.score_waves::<CandIters, Rotary>(
+            device,
+            queries,
+            live,
+            active_iters,
+            scale,
+            scores_out,
+            |dev, wave_idx, it_idx, dst| {
+                let it_off: HbmTensor<i32, Chips, m![Rw, IdxGrp, Kblk / 32]> = unsafe {
+                    off_w
+                        .clone()
+                        .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), CandIters, Rw, IdxGrp, Kblk / 32]>(wave_idx)
+                        .tile::<m![CandIters], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), CandIters = 1 # CandIters, Rw, IdxGrp, Kblk / 32]>(it_idx)
+                        .alias()
+                };
+                keys.view()
+                    .gather::<m![Pages / 32], m![Key4Page, IndexDim / 2]>()
+                    .by_byte_offsets::<m![Rw, IdxGrp, Kblk / 32]>(&it_off)
+                    .to_dm_view(&mut dev.tdma, unsafe {
+                        dst.view_mut()
+                            .reshape::<Chips, Cl, IdxSl, m![Kblk / 32, Key4Page, IndexDim / 2]>()
+                    });
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_waves<CandIters: AxisName, Rotary: AxisName>(
+        &self,
+        device: &mut Device,
+        queries: &IndexQueryFp8<MaxRows, IndexHeads, IndexDim, Chips>,
+        live: &Value<Chips>,
+        active_iters: usize,
+        scale: f32,
+        scores_out: &mut IndexScoresBf16<MaxRows, CandIters, Chips>,
+        gather_k4: impl Fn(
+            &mut Device,
+            usize,
+            usize,
+            &mut DmTensor<i8, Chips, Cl, IdxSl, m![Kblk, IndexDim / 2]>,
+        ),
+    ) {
         const {
             assert!(IndexHeads::SIZE == 64);
             assert!(IndexDim::SIZE == 128);
@@ -101,7 +207,6 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
                 .view()
                 .reshape::<Chips, m![MaxRows / 128, Rw, IndexHeads, IndexDim]>()
         };
-        let off_w = offsets.view();
 
         let load_q =
             |dev: &mut Device,
@@ -111,35 +216,13 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
                 .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, IndexHeads, IndexDim]>(wave_idx)
                 .to_dm_view(&mut dev.tdma, dst.view_mut());
             };
-        let gather_k4 = |dev: &mut Device,
-                         wave_idx: usize,
-                         it_idx: usize,
-                         dst: &mut DmTensor<
-            i8,
-            Chips,
-            Cl,
-            IdxSl,
-            m![Kblk / 4, Key4Grp, IndexDim / 2],
-        >| {
-            let it_off: HbmTensor<i32, Chips, m![Rw, IdxGrp, Kblk / 4]> = unsafe {
-                off_w
-                    .clone()
-                    .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), CandIters, Rw, IdxGrp, Kblk / 4]>(wave_idx)
-                    .tile::<m![CandIters], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), CandIters = 1 # CandIters, Rw, IdxGrp, Kblk / 4]>(it_idx)
-                    .alias()
-            };
-            keys.view()
-                .gather::<m![Pages / 4], m![Key4Grp, IndexDim / 2]>()
-                .by_byte_offsets::<m![Rw, IdxGrp, Kblk / 4]>(&it_off)
-                .to_dm_view(&mut dev.tdma, dst.view_mut());
-        };
 
         let pos = TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
         let score_one =
             |dev: &mut Device,
              w: usize,
              it: usize,
-             k4_buf: &DmTensor<i8, Chips, Cl, IdxSl, m![Kblk / 4, Key4Grp, IndexDim / 2]>,
+             k4_buf: &DmTensor<i8, Chips, Cl, IdxSl, m![Kblk, IndexDim / 2]>,
              q_trf: &TrfTensor<
                 f8e4m3,
                 Chips,
@@ -196,8 +279,8 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
              has_next_wave: bool,
              q_cur: &DmTensor<f8e4m3, Chips, Cl, IdxSl, m![IndexHeads, IndexDim]>,
              q_next: &mut DmTensor<f8e4m3, Chips, Cl, IdxSl, m![IndexHeads, IndexDim]>,
-             k4_cur: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Kblk / 4, Key4Grp, IndexDim / 2]>,
-             k4_other: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Kblk / 4, Key4Grp, IndexDim / 2]>,
+             k4_cur: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Kblk, IndexDim / 2]>,
+             k4_other: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Kblk, IndexDim / 2]>,
              scores_out: &mut IndexScoresBf16<MaxRows, CandIters, Chips>| {
                 let q_trf: TrfTensor<
                 f8e4m3,
@@ -239,10 +322,8 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
 
         let mut q_a: DmTensor<f8e4m3, Chips, Cl, IdxSl, m![IndexHeads, IndexDim]> = DmTensor::new();
         let mut q_b: DmTensor<f8e4m3, Chips, Cl, IdxSl, m![IndexHeads, IndexDim]> = DmTensor::new();
-        let mut k4_a: DmTensor<i8, Chips, Cl, IdxSl, m![Kblk / 4, Key4Grp, IndexDim / 2]> =
-            DmTensor::new();
-        let mut k4_b: DmTensor<i8, Chips, Cl, IdxSl, m![Kblk / 4, Key4Grp, IndexDim / 2]> =
-            DmTensor::new();
+        let mut k4_a: DmTensor<i8, Chips, Cl, IdxSl, m![Kblk, IndexDim / 2]> = DmTensor::new();
+        let mut k4_b: DmTensor<i8, Chips, Cl, IdxSl, m![Kblk, IndexDim / 2]> = DmTensor::new();
         load_q(device, 0, &mut q_a);
         gather_k4(device, 0, 0, &mut k4_a);
 
@@ -338,6 +419,87 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
         scale: f32,
         out_fp8: &mut AttnOutFp8<MaxRows, Heads, HeadDim, Chips>,
     ) {
+        let off_w = offsets.view();
+        self.attend_waves::<MaxBlocks, BLOCKS>(
+            device,
+            queries,
+            live,
+            scale,
+            out_fp8,
+            |dev, wave_idx, blk_idx, dst| {
+                let b_off: HbmTensor<i32, Chips, m![Rw, Kblk]> = unsafe {
+                    off_w
+                        .clone()
+                        .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), MaxBlocks, Rw, Kblk]>(wave_idx)
+                        .tile::<m![MaxBlocks], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), MaxBlocks = 1 # MaxBlocks, Rw, Kblk]>(blk_idx)
+                        .alias()
+                };
+                cache
+                    .view()
+                    .gather::<m![Pages], m![HeadDim]>()
+                    .by_byte_offsets::<m![Rw, Kblk]>(&b_off)
+                    .to_dm_view(&mut dev.tdma, dst.view_mut());
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn attend_block_pages<Pages: AxisName, MaxBlocks: AxisName, const BLOCKS: usize>(
+        &self,
+        device: &mut Device,
+        queries: &QueryFp8<MaxRows, Heads, HeadDim, Chips>,
+        cache: &PagedLatentBlocks<Pages, HeadDim, Chips>,
+        offsets: &PageBlockOffsets<MaxRows, MaxBlocks, Chips>,
+        live: &Value<Chips>,
+        scale: f32,
+        out_fp8: &mut AttnOutFp8<MaxRows, Heads, HeadDim, Chips>,
+    ) {
+        let off_w = offsets.view();
+        self.attend_waves::<MaxBlocks, BLOCKS>(
+            device,
+            queries,
+            live,
+            scale,
+            out_fp8,
+            |dev, wave_idx, blk_idx, dst| {
+                let b_off: HbmTensor<i32, Chips, m![Rw, Kblk / 32]> = unsafe {
+                    off_w
+                        .clone()
+                        .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), MaxBlocks, Rw, Kblk / 32]>(wave_idx)
+                        .tile::<m![MaxBlocks], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), MaxBlocks = 1 # MaxBlocks, Rw, Kblk / 32]>(blk_idx)
+                        .alias()
+                };
+                cache
+                    .view()
+                    .gather::<m![Pages / 32], m![KvPage32, HeadDim]>()
+                    .by_byte_offsets::<m![Rw, Kblk / 32]>(&b_off)
+                    .to_dm_view(&mut dev.tdma, unsafe {
+                        dst.view_mut().reshape::<
+                            Chips,
+                            Cl,
+                            KvLandSl<HeadDim>,
+                            m![Kblk % 64 / 32, KvPage32, HeadDim % 256],
+                        >()
+                    });
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_waves<MaxBlocks: AxisName, const BLOCKS: usize>(
+        &self,
+        device: &mut Device,
+        queries: &QueryFp8<MaxRows, Heads, HeadDim, Chips>,
+        live: &Value<Chips>,
+        scale: f32,
+        out_fp8: &mut AttnOutFp8<MaxRows, Heads, HeadDim, Chips>,
+        gather_into: impl Fn(
+            &mut Device,
+            usize,
+            usize,
+            &mut DmTensor<f8e4m3, Chips, Cl, KvLandSl<HeadDim>, m![Kblk % 64, HeadDim % 256]>,
+        ),
+    ) {
         const {
             assert!(Heads::SIZE >= 8 && Heads::SIZE.is_multiple_of(8));
             assert!(HeadDim::SIZE == 512);
@@ -354,7 +516,6 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                 .view()
                 .reshape::<Chips, m![MaxRows / 128, Rw, HeadDim / 128, Heads, HeadDim % 128]>()
         };
-        let off_w = offsets.view();
 
         let load_q = |dev: &mut Device,
                       wave_idx: usize,
@@ -371,29 +532,6 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                     1,
                     m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, HeadDim / 128, Heads, HeadDim % 128],
                 >(wave_idx)
-                .to_dm_view(&mut dev.tdma, dst.view_mut());
-        };
-        let gather_into = |dev: &mut Device,
-                           wave_idx: usize,
-                           blk_idx: usize,
-                           dst: &mut DmTensor<
-            f8e4m3,
-            Chips,
-            Cl,
-            KvLandSl<HeadDim>,
-            m![Kblk % 64, HeadDim % 256],
-        >| {
-            let b_off: HbmTensor<i32, Chips, m![Rw, Kblk]> = unsafe {
-                off_w
-                    .clone()
-                    .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), MaxBlocks, Rw, Kblk]>(wave_idx)
-                    .tile::<m![MaxBlocks], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), MaxBlocks = 1 # MaxBlocks, Rw, Kblk]>(blk_idx)
-                    .alias()
-            };
-            cache
-                .view()
-                .gather::<m![Pages], m![HeadDim]>()
-                .by_byte_offsets::<m![Rw, Kblk]>(&b_off)
                 .to_dm_view(&mut dev.tdma, dst.view_mut());
         };
 
