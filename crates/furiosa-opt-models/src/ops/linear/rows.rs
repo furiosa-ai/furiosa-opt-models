@@ -1499,6 +1499,140 @@ pub(super) fn store_half_rows<
     }
 }
 
+pub(super) fn store_half_shard_rows<
+    D: MaterializableScalar,
+    I: AxisName,
+    O: AxisName,
+    S: AxisName,
+    Chips: M,
+    E: M,
+>(
+    (local, remote): (
+        &mut HbmTensor<D, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+        &mut HbmTensor<D, Chips, m![S, { Symbol<crate::tensor::parallel::Part<O, 2>> }]>,
+    ),
+    device: &mut Device,
+    kept: DmTensor<
+        D,
+        Chips,
+        Cluster<crate::ops::collective::Pieces<S, 2>>,
+        Kept<I, O, crate::ops::collective::Pieces<S, 2>>,
+        E,
+    >,
+    (block, local_pass): (usize, usize),
+) {
+    type R<S> = crate::ops::collective::Pieces<S, 2>;
+    type HalfO<O> = crate::tensor::parallel::Part<O, 2>;
+    const {
+        assert!(S::SIZE.is_multiple_of(128));
+        assert!(<Hr<R<S>> as M>::SIZE == 128);
+        assert!(Passes::<I, O, R<S>>::SIZE >= 2 && Passes::<I, O, R<S>>::SIZE.is_multiple_of(2));
+        assert!(
+            HalfO::<O>::SIZE == HalfPasses::<I, O, R<S>>::SIZE * PassOutputs::<I, O, R<S>>::SIZE
+        );
+    }
+    let store_cluster =
+        |device: &mut Device,
+         dst: &mut HbmTensor<D, Chips, m![S, { Symbol<HalfO<O>> }]>,
+         row_half: usize,
+         cluster: usize,
+         src: &DmTensor<D, Chips, Cluster<R<S>>, Kept<I, O, R<S>>, E>| {
+            // SAFETY: `S` splits into `S / 128` 128-row halves (`Hr<R> == 128`), and `HalfO` splits into `HalfPasses` passes.
+            let blocked = unsafe {
+                dst.view_mut().reshape::<Chips, m![
+                    S / 128,
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    { Symbol<HalfPasses<I, O, R<S>>> },
+                    O % ({ Np<I, O, R<S>> })
+                ]>()
+            };
+            let tile = blocked
+            .tile::<m![S / 128], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                { Symbol<HalfPasses<I, O, R<S>>> },
+                O % ({ Np<I, O, R<S>> })
+            ]>(row_half)
+            .tile::<m![{ Symbol<HalfPasses<I, O, R<S>>> }], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                { Symbol<HalfPasses<I, O, R<S>>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R<S>>> }),
+                O % ({ Np<I, O, R<S>> })
+            ]>(local_pass);
+            src.view()
+                .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 # 2]>(cluster)
+                .to_hbm_view(&mut device.tdma, tile);
+        };
+    let store_burst_cluster =
+        |device: &mut Device,
+         dst: &mut HbmTensor<D, Chips, m![S, { Symbol<HalfO<O>> }]>,
+         row_half: usize,
+         cluster: usize,
+         src: &BurstDm<D, R<S>, O, PassOutputs<I, O, R<S>>, Chips>| {
+            // SAFETY: `S` splits into `S / 128` 128-row halves (`Hr<R> == 128`), and `HalfO` splits into `HalfPasses` passes.
+            let blocked = unsafe {
+                dst.view_mut().reshape::<Chips, m![
+                    S / 128,
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    { Symbol<HalfPasses<I, O, R<S>>> },
+                    O % ({ Np<I, O, R<S>> })
+                ]>()
+            };
+            let tile = blocked
+            .tile::<m![S / 128], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                { Symbol<HalfPasses<I, O, R<S>>> },
+                O % ({ Np<I, O, R<S>> })
+            ]>(row_half)
+            .tile::<m![{ Symbol<HalfPasses<I, O, R<S>>> }], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                { Symbol<HalfPasses<I, O, R<S>>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R<S>>> }),
+                O % ({ Np<I, O, R<S>> })
+            ]>(local_pass);
+            src.view()
+                .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 # 2]>(cluster)
+                .to_hbm_view(&mut device.tdma, tile);
+        };
+    let need_burst = const {
+        let bytes = D::BITS / 8;
+        !(KeptOutputs::<I, O, R<S>>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+            && (PassOutputs::<I, O, R<S>>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+    };
+    if need_burst {
+        let staged: BurstDm<D, R<S>, O, PassOutputs<I, O, R<S>>, Chips> =
+            kept.to_dm(&mut device.tdma);
+        if const { <Bs<R<S>> as M>::SIZE == 1 } {
+            store_burst_cluster(device, local, 0, 0, &staged);
+            store_burst_cluster(device, remote, 0, 1, &staged);
+        } else {
+            let half_blocks = <Bs<R<S>> as M>::SIZE / 2;
+            if block < half_blocks {
+                store_burst_cluster(device, local, 2 * block, 0, &staged);
+                store_burst_cluster(device, local, 2 * block + 1, 1, &staged);
+            } else {
+                let rb = block - half_blocks;
+                store_burst_cluster(device, remote, 2 * rb, 0, &staged);
+                store_burst_cluster(device, remote, 2 * rb + 1, 1, &staged);
+            }
+        }
+    } else if const { <Bs<R<S>> as M>::SIZE == 1 } {
+        store_cluster(device, local, 0, 0, &kept);
+        store_cluster(device, remote, 0, 1, &kept);
+    } else {
+        let half_blocks = <Bs<R<S>> as M>::SIZE / 2;
+        if block < half_blocks {
+            store_cluster(device, local, 2 * block, 0, &kept);
+            store_cluster(device, local, 2 * block + 1, 1, &kept);
+        } else {
+            let rb = block - half_blocks;
+            store_cluster(device, remote, 2 * rb, 0, &kept);
+            store_cluster(device, remote, 2 * rb + 1, 1, &kept);
+        }
+    }
+}
+
 pub(super) fn store_rows_view<
     D: MaterializableScalar,
     I: AxisName,
@@ -1532,6 +1666,114 @@ pub(super) fn store_rows_view<
         staged.view().to_hbm_view(&mut device.tdma, tile);
     } else {
         kept.to_hbm_view(&mut device.tdma, tile);
+    }
+}
+
+pub(super) fn store_chip_ordered_rows<
+    D: MaterializableScalar,
+    I: AxisName,
+    O: AxisName,
+    S: AxisName,
+    E: M,
+>(
+    dst: &mut HbmTensor<
+        D,
+        m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        m![{ Symbol<crate::ops::collective::Pieces<S, 2>> }, O],
+    >,
+    device: &mut Device,
+    kept: DmTensorView<
+        '_,
+        D,
+        m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        Cluster<S>,
+        Kept<I, O, S>,
+        E,
+    >,
+    (is_remote, block, pass): (bool, usize, usize),
+) {
+    type Sh = Symbol<crate::tensor::parallel::Shard<2>>;
+    type TwoChips = m![{ Sh }];
+    let (half_c0, half_c1) = if is_remote { (1, 0) } else { (0, 1) };
+    let store_chip = |device: &mut Device,
+                      src: &DmTensorView<'_, D, TwoChips, Cluster<S>, Kept<I, O, S>, E>,
+                      dst: &mut HbmTensor<
+        D,
+        TwoChips,
+        m![{ Symbol<crate::ops::collective::Pieces<S, 2>> }, O],
+    >,
+                      chip: usize,
+                      half: usize| {
+        // SAFETY: `Pieces<S, 2>` splits into two `S`-row shards, each `Bs<S>` blocks of `B<S>` rows.
+        let blocked = unsafe {
+            dst.view_mut()
+                .reshape::<TwoChips, m![{ Sh }, { Bs<S> }, { B<S> }, O]>()
+        };
+        let tile = blocked
+            .chip_tile::<TwoChips, 1, m![{ Sh } = 1 #{!} 2]>(chip)
+            .tile::<m![{ Sh }], 1, m![{ Sh } = 1 #{!} 2, { Bs<S> }, { B<S> }, O]>(half)
+            .tile::<m![{ Bs<S> }], 1, m![
+                { Sh } = 1 #{!} 2,
+                { Bs<S> } = 1 #{!} ({ Bs<S> }),
+                { B<S> },
+                O
+            ]>(block)
+            .tile::<m![O / ({ Np<I, O, S> })], 1, m![
+                { Sh } = 1 #{!} 2,
+                { Bs<S> } = 1 #{!} ({ Bs<S> }),
+                { B<S> },
+                O / ({ Np<I, O, S> }) = 1 #{!} (O / ({ Np<I, O, S> })),
+                O % ({ Np<I, O, S> })
+            ]>(pass);
+        src.chip_tile::<TwoChips, 1, m![{ Sh } = 1 # 2]>(chip)
+            .to_hbm_view(&mut device.tdma, tile);
+    };
+    if const {
+        let bytes = D::BITS / 8;
+        !(KeptOutputs::<I, O, S>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+            && (PassOutputs::<I, O, S>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+    } {
+        let mut staged: BurstDm<D, S, O, PassOutputs<I, O, S>, TwoChips> = DmTensor::new();
+        kept.to_dm_view(&mut device.tdma, staged.view_mut());
+        // SAFETY: `Pieces<S, 2>` splits into two `S`-row shards, each `Bs<S>` blocks of `B<S>` rows.
+        let store_burst = |device: &mut Device,
+                           dst: &mut HbmTensor<
+            D,
+            TwoChips,
+            m![{ Symbol<crate::ops::collective::Pieces<S, 2>> }, O],
+        >,
+                           chip: usize,
+                           half: usize| {
+            let blocked = unsafe {
+                dst.view_mut()
+                    .reshape::<TwoChips, m![{ Sh }, { Bs<S> }, { B<S> }, O]>()
+            };
+            let tile = blocked
+                .chip_tile::<TwoChips, 1, m![{ Sh } = 1 #{!} 2]>(chip)
+                .tile::<m![{ Sh }], 1, m![{ Sh } = 1 #{!} 2, { Bs<S> }, { B<S> }, O]>(half)
+                .tile::<m![{ Bs<S> }], 1, m![
+                    { Sh } = 1 #{!} 2,
+                    { Bs<S> } = 1 #{!} ({ Bs<S> }),
+                    { B<S> },
+                    O
+                ]>(block)
+                .tile::<m![O / ({ Np<I, O, S> })], 1, m![
+                    { Sh } = 1 #{!} 2,
+                    { Bs<S> } = 1 #{!} ({ Bs<S> }),
+                    { B<S> },
+                    O / ({ Np<I, O, S> }) = 1 #{!} (O / ({ Np<I, O, S> })),
+                    O % ({ Np<I, O, S> })
+                ]>(pass);
+            staged
+                .view()
+                .chip_tile::<TwoChips, 1, m![{ Sh } = 1 # 2]>(chip)
+                .to_hbm_view(&mut device.tdma, tile);
+        };
+        store_burst(device, dst, 0, half_c0);
+        store_burst(device, dst, 1, half_c1);
+    } else {
+        store_chip(device, &kept, dst, 0, half_c0);
+        store_chip(device, &kept, dst, 1, half_c1);
     }
 }
 

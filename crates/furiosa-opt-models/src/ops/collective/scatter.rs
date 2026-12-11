@@ -579,13 +579,243 @@ fn load_gathered_pair<S: AxisName, Width: AxisName>(
         .to_dm_view(&mut device.tdma, s1.view_mut());
 }
 
-#[derive(DeviceSend)]
-pub struct LinearScatter<L, P> {
-    pub linear: L,
-    _placement: PhantomData<P>,
+pub struct Canonical;
+pub struct LocalRemote;
+
+fn load_local_remote_pair<S: AxisName, Width: AxisName>(
+    device: &mut Device,
+    local0: &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 2>> }]>,
+    local1: &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 2>> }]>,
+    peer0: &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 2>> }]>,
+    peer1: &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 2>> }]>,
+    at: usize,
+    s0: &mut NormTile<bf16, S, Width, 1, ChipMap<2>>,
+    s1: &mut NormTile<bf16, S, Width, 1, ChipMap<2>>,
+) {
+    type HalfW<W> = Symbol<Part<W, 2>>;
+    type Tp<W> = Symbol<TileParts<W, 1>>;
+    const {
+        assert!(TileParts::<Width, 1>::SIZE.is_multiple_of(2));
+        assert!(Width::SIZE.is_multiple_of(2 * TileParts::<Width, 1>::SIZE));
+    }
+    let load_half = |device: &mut Device,
+                     src: &HbmTensor<bf16, ChipMap<2>, m![S, { HalfW<Width> }]>,
+                     dst: &mut NormTile<bf16, S, Width, 1, ChipMap<2>>,
+                     half: usize| {
+        let src_tile = src.view().tile::<m![S / 128], 1, m![
+            S / 128 = 1 # (S / 128),
+            S % 128,
+            { HalfW<Width> }
+        ]>(at);
+        // SAFETY: `Width / (Width / Tp)` splits evenly into `[ShardPair, HalfW / (Width / Tp)]`.
+        let dst_half = unsafe {
+            dst.view_mut()
+                .reshape::<ChipMap<2>, m![S % 128 / ({ Symbol<NormLines<Width, 1>> })], m![
+                    S % ({ Symbol<NormLines<Width, 1>> }),
+                    ShardPair,
+                    ({ HalfW<Width> }) / (Width / ({ Tp<Width> }))
+                ], m![({ HalfW<Width> }) % (Width / ({ Tp<Width> }))]>()
+        }
+        .slice_tile::<m![ShardPair], 1, m![
+            S % ({ Symbol<NormLines<Width, 1>> }),
+            ShardPair = 1 #{!} 2,
+            ({ HalfW<Width> }) / (Width / ({ Tp<Width> }))
+        ]>(half);
+        src_tile.to_dm_view(&mut device.tdma, dst_half);
+    };
+    load_half(device, local0, s0, 0);
+    load_half(device, local1, s0, 1);
+    load_half(device, peer0, s1, 0);
+    load_half(device, peer1, s1, 1);
 }
 
-impl<L, P> LinearScatter<L, P> {
+fn reduce_scatter_tiles<S: AxisName, Width: AxisName>(
+    device: &mut Device,
+    mut load_pair: impl FnMut(
+        &mut Device,
+        usize,
+        &mut NormTile<bf16, S, Width, 1, ChipMap<2>>,
+        &mut NormTile<bf16, S, Width, 1, ChipMap<2>>,
+    ),
+) -> Rows<bf16, 2, S, Width> {
+    let tiles = S::SIZE / 128;
+    let mut output: Rows<bf16, 2, S, Width> = HbmTensor::new();
+    let sum_tile = |device: &mut Device,
+                    s0: &NormTile<bf16, S, Width, 1, ChipMap<2>>,
+                    s1: &NormTile<bf16, S, Width, 1, ChipMap<2>>|
+     -> NormTile<bf16, S, Width, 1, ChipMap<2>> {
+        device
+            .main
+            .begin_interleaved::<ShardPair, _, _, _, _, _>(s0.view(), s1.view())
+            .fetch::<m![{ TilePart<Width, 1> } / 8, ShardPair], m![Width % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ TilePart<Width, 1> } / 8, ShardPair], m![Width % 8]>()
+            .vector_init()
+            .vector_zip::<
+                ShardPair,
+                m![{ TilePart<Width, 1> } / 8],
+                m![{ TilePart<Width, 1> } / 8, Width % 8 / 4 % 2],
+                m![Width % 4],
+            >(FpBinaryOp::AddF)
+            .vector_final()
+            .cast::<bf16, m![Width % 8 # 16]>()
+            .commit_trim::<m![Width % 8]>()
+            .commit()
+    };
+    let mut store_tile =
+        |device: &mut Device, sum: &NormTile<bf16, S, Width, 1, ChipMap<2>>, at: usize| {
+            sum.view().to_hbm_view(
+                &mut device.tdma,
+                output
+                    .view_mut()
+                    .tile::<m![S / 128], 1, m![S / 128 = 1 #{!} (S / 128), S % 128, Width]>(at),
+            );
+        };
+    let (mut a0, mut a1): (
+        NormTile<bf16, S, Width, 1, ChipMap<2>>,
+        NormTile<bf16, S, Width, 1, ChipMap<2>>,
+    ) = (DmTensor::new(), DmTensor::new());
+    load_pair(device, 0, &mut a0, &mut a1);
+    if const { S::SIZE / 128 == 1 } {
+        let sum = sum_tile(device, &a0, &a1);
+        store_tile(device, &sum, 0);
+    } else {
+        let (mut b0, mut b1): (
+            NormTile<bf16, S, Width, 1, ChipMap<2>>,
+            NormTile<bf16, S, Width, 1, ChipMap<2>>,
+        ) = (DmTensor::new(), DmTensor::new());
+        load_pair(device, 1, &mut b0, &mut b1);
+        #[unroll]
+        for pair in 0..tiles / 2 {
+            let at = 2 * pair;
+            let sum_a = sum_tile(device, &a0, &a1);
+            load_pair(device, (at + 2).min(tiles - 1), &mut a0, &mut a1);
+            store_tile(device, &sum_a, at);
+            let sum_b = sum_tile(device, &b0, &b1);
+            load_pair(device, (at + 3).min(tiles - 1), &mut b0, &mut b1);
+            store_tile(device, &sum_b, at + 1);
+        }
+        if const { (S::SIZE / 128) % 2 == 1 } {
+            let sum = sum_tile(device, &a0, &a1);
+            store_tile(device, &sum, tiles - 1);
+        }
+    }
+    output
+}
+
+fn reduce_scatter_norm_tiles<S: AxisName, Width: AxisName, const EPSILON: usize, const K: usize>(
+    device: &mut Device,
+    norm_weight: &HbmTensor<bf16, ChipMap<2>, m![Width]>,
+    mut load_pair: impl FnMut(
+        &mut Device,
+        usize,
+        &mut NormTile<bf16, S, Width, 1, ChipMap<2>>,
+        &mut NormTile<bf16, S, Width, 1, ChipMap<2>>,
+    ),
+) -> QuantizedRows<S, Width, K, ChipMap<2>> {
+    type Kc<W, const K: usize> = Symbol<KChunk<W, K>>;
+    let tiles = S::SIZE / 128;
+    let weight = tile_feature::<S, Width, 1, ChipMap<2>>(device, norm_weight);
+    let mut codes: HbmTensor<
+        f8e4m3,
+        ChipMap<2>,
+        m![S / 128, Width / ({ Kc<Width, K> }), S % 128, Width % ({ Kc<Width, K> })],
+    > = HbmTensor::new();
+    let mut scales: HbmTensor<f32, ChipMap<2>, m![S]> = HbmTensor::new();
+
+    let run_tile = |device: &mut Device,
+                    s0: &NormTile<bf16, S, Width, 1, ChipMap<2>>,
+                    s1: &NormTile<bf16, S, Width, 1, ChipMap<2>>|
+     -> (
+        QuantStagedDm<S, Width, K, ChipMap<2>>,
+        QuantScaleDm<S, Width, ChipMap<2>>,
+    ) {
+        let sum_f32: NormTile<f32, S, Width, 1, ChipMap<2>> = device
+            .main
+            .begin_interleaved::<ShardPair, _, _, _, _, _>(s0.view(), s1.view())
+            .fetch::<m![{ TilePart<Width, 1> } / 8, ShardPair], m![Width % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ TilePart<Width, 1> } / 8, ShardPair], m![Width % 8]>()
+            .vector_init()
+            .vector_zip::<
+                ShardPair,
+                m![{ TilePart<Width, 1> } / 8],
+                m![{ TilePart<Width, 1> } / 8, Width % 8 / 4 % 2],
+                m![Width % 4],
+            >(FpBinaryOp::AddF)
+            .vector_final()
+            .commit_trim::<m![Width % 8]>()
+            .commit();
+        quantize_f32_tile::<f32, Width, S, EPSILON, K, ChipMap<2>>(device, &sum_f32, &weight)
+    };
+    let mut store_tile = |device: &mut Device,
+                          staged: &QuantStagedDm<S, Width, K, ChipMap<2>>,
+                          packed_scales: &QuantScaleDm<S, Width, ChipMap<2>>,
+                          at: usize| {
+        staged.view().to_hbm_view(
+            &mut device.tdma,
+            codes.view_mut().tile::<m![S / 128], 1, m![
+                S / 128 = 1 #{!} (S / 128),
+                Width / ({ Kc<Width, K> }),
+                S % 128,
+                Width % ({ Kc<Width, K> })
+            ]>(at),
+        );
+        packed_scales
+            .view()
+            .slice_tile::<m![Width / (Width / ({ Symbol<TileParts<Width, 1>> }))], 1, m![
+                S % ({ Symbol<NormLines<Width, 1>> }) / 8 # ({ Symbol<NormLines<Width, 1>> }),
+                Width / (Width / ({ Symbol<TileParts<Width, 1>> })) =
+                    1 # ({ Symbol<TileParts<Width, 1>> })
+            ]>(0)
+            .to_hbm_view(
+                &mut device.tdma,
+                scales
+                    .view_mut()
+                    .tile::<m![S / 128], 1, m![S / 128 = 1 #{!} (S / 128), S % 128]>(at),
+            );
+    };
+
+    let (mut a0, mut a1): (
+        NormTile<bf16, S, Width, 1, ChipMap<2>>,
+        NormTile<bf16, S, Width, 1, ChipMap<2>>,
+    ) = (DmTensor::new(), DmTensor::new());
+    let (mut b0, mut b1): (
+        NormTile<bf16, S, Width, 1, ChipMap<2>>,
+        NormTile<bf16, S, Width, 1, ChipMap<2>>,
+    ) = (DmTensor::new(), DmTensor::new());
+
+    load_pair(device, 0, &mut a0, &mut a1);
+    if const { S::SIZE / 128 == 1 } {
+        let (st_a, sc_a) = run_tile(device, &a0, &a1);
+        store_tile(device, &st_a, &sc_a, 0);
+    } else {
+        load_pair(device, 1, &mut b0, &mut b1);
+        #[unroll]
+        for pair in 0..tiles / 2 {
+            let at = 2 * pair;
+            let (st_a, sc_a) = run_tile(device, &a0, &a1);
+            load_pair(device, (at + 2).min(tiles - 1), &mut a0, &mut a1);
+            store_tile(device, &st_a, &sc_a, at);
+            let (st_b, sc_b) = run_tile(device, &b0, &b1);
+            load_pair(device, (at + 3).min(tiles - 1), &mut b0, &mut b1);
+            store_tile(device, &st_b, &sc_b, at + 1);
+        }
+        if const { (S::SIZE / 128) % 2 == 1 } {
+            let (st_a, sc_a) = run_tile(device, &a0, &a1);
+            store_tile(device, &st_a, &sc_a, tiles - 1);
+        }
+    }
+    QuantizedRows { codes, scales }
+}
+
+#[derive(DeviceSend)]
+pub struct LinearScatter<L, P, Order = Canonical> {
+    pub linear: L,
+    _placement: PhantomData<(P, Order)>,
+}
+
+impl<L, P, Order> LinearScatter<L, P, Order> {
     pub fn new(linear: L) -> Self {
         Self {
             linear,
@@ -599,6 +829,7 @@ impl<'x, In: AxisName, Width: AxisName, S: AxisName, const P: usize, W, Sc, Form
     for LinearScatter<
         Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
         Parallel<2>,
+        Canonical,
     >
 where
     W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
@@ -620,7 +851,8 @@ where
             assert!(Width::SIZE.is_multiple_of(2));
         }
         let mut gathered_raw: Gathered<S, Width> = HbmTensor::new();
-        self.linear
+        let _ = self
+            .linear
             .forward_quantized_halves(device, input, |device, half, buf| {
                 // SAFETY: `Pieces<S, 2>` splits into two contiguous `S`-row blocks, one per destination chip.
                 let parts = unsafe {
@@ -640,70 +872,52 @@ where
         // SAFETY: destination chip index `O<2>` equals `ChipMap<2>` and `[ShardPair, HalfW]` equals `Width`.
         let gathered: HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Shard<2>> }, S, Width]> =
             unsafe { gathered_raw.reshape() };
+        reduce_scatter_tiles(device, |device, at, s0, s1| {
+            load_gathered_pair(device, &gathered, at, s0, s1);
+        })
+    }
+}
 
-        let tiles = S::SIZE / 128;
-        let mut output: Rows<bf16, 2, S, Width> = HbmTensor::new();
-        let sum_tile = |device: &mut Device,
-                        s0: &NormTile<bf16, S, Width, 1, ChipMap<2>>,
-                        s1: &NormTile<bf16, S, Width, 1, ChipMap<2>>|
-         -> NormTile<bf16, S, Width, 1, ChipMap<2>> {
-            device
-                .main
-                .begin_interleaved::<ShardPair, _, _, _, _, _>(s0.view(), s1.view())
-                .fetch::<m![{ TilePart<Width, 1> } / 8, ShardPair], m![Width % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ TilePart<Width, 1> } / 8, ShardPair], m![Width % 8]>()
-                .vector_init()
-                .vector_zip::<
-                    ShardPair,
-                    m![{ TilePart<Width, 1> } / 8],
-                    m![{ TilePart<Width, 1> } / 8, Width % 8 / 4 % 2],
-                    m![Width % 4],
-                >(FpBinaryOp::AddF)
-                .vector_final()
-                .cast::<bf16, m![Width % 8 # 16]>()
-                .commit_trim::<m![Width % 8]>()
-                .commit()
-        };
-        let mut store_tile =
-            |device: &mut Device, sum: &NormTile<bf16, S, Width, 1, ChipMap<2>>, at: usize| {
-                sum.view().to_hbm_view(
-                    &mut device.tdma,
-                    output
-                        .view_mut()
-                        .tile::<m![S / 128], 1, m![S / 128 = 1 #{!} (S / 128), S % 128, Width]>(at),
-                );
-            };
-        let (mut a0, mut a1): (
-            NormTile<bf16, S, Width, 1, ChipMap<2>>,
-            NormTile<bf16, S, Width, 1, ChipMap<2>>,
-        ) = (DmTensor::new(), DmTensor::new());
-        load_gathered_pair(device, &gathered, 0, &mut a0, &mut a1);
-        if const { S::SIZE / 128 == 1 } {
-            let sum = sum_tile(device, &a0, &a1);
-            store_tile(device, &sum, 0);
-        } else {
-            let (mut b0, mut b1): (
-                NormTile<bf16, S, Width, 1, ChipMap<2>>,
-                NormTile<bf16, S, Width, 1, ChipMap<2>>,
-            ) = (DmTensor::new(), DmTensor::new());
-            load_gathered_pair(device, &gathered, 1, &mut b0, &mut b1);
-            #[unroll]
-            for pair in 0..tiles / 2 {
-                let at = 2 * pair;
-                let sum_a = sum_tile(device, &a0, &a1);
-                load_gathered_pair(device, &gathered, (at + 2).min(tiles - 1), &mut a0, &mut a1);
-                store_tile(device, &sum_a, at);
-                let sum_b = sum_tile(device, &b0, &b1);
-                load_gathered_pair(device, &gathered, (at + 3).min(tiles - 1), &mut b0, &mut b1);
-                store_tile(device, &sum_b, at + 1);
-            }
-            if const { (S::SIZE / 128) % 2 == 1 } {
-                let sum = sum_tile(device, &a0, &a1);
-                store_tile(device, &sum, tiles - 1);
-            }
+impl<'x, In: AxisName, Width: AxisName, S: AxisName, const P: usize, W, Sc, Format>
+    Op<&'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>>
+    for LinearScatter<
+        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Parallel<2>,
+        LocalRemote,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Width]>>,
+{
+    type Output = Rows<bf16, 2, S, Width>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>,
+    ) -> Self::Output {
+        const {
+            assert!(TileRows::<Width, 1>::SIZE == 128);
+            assert!(S::SIZE.is_multiple_of(128));
+            assert!(Width::SIZE.is_multiple_of(2));
         }
-        output
+        let mut peer0 = None;
+        let mut peer1 = None;
+        let (local0, local1) =
+            self.linear
+                .forward_quantized_halves_split(device, input, |device, half, remote| {
+                    let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+                    if half == 0 {
+                        peer0 = Some(exchanged);
+                    } else {
+                        peer1 = Some(exchanged);
+                    }
+                });
+        let peer0 = peer0.unwrap();
+        let peer1 = peer1.unwrap();
+        reduce_scatter_tiles(device, |device, at, s0, s1| {
+            load_local_remote_pair(device, &local0, &local1, &peer0, &peer1, at, s0, s1);
+        })
     }
 }
 
@@ -716,14 +930,15 @@ pub struct LinearScatterNorm<
     const K: usize,
     Chips: M = m![1],
     T = HbmTensor<bf16, Chips, m![Width]>,
+    Order = Canonical,
 > {
     pub linear: L,
     pub weight: Weight<m![Width], Chips, T>,
-    _placement: PhantomData<P>,
+    _placement: PhantomData<(P, Order)>,
 }
 
-impl<L, P, Width: AxisName, const EPSILON: usize, const K: usize, Chips: M, T>
-    LinearScatterNorm<L, P, Width, EPSILON, K, Chips, T>
+impl<L, P, Width: AxisName, const EPSILON: usize, const K: usize, Chips: M, T, Order>
+    LinearScatterNorm<L, P, Width, EPSILON, K, Chips, T, Order>
 {
     pub fn new(linear: L, weight: Weight<m![Width], Chips, T>) -> Self {
         Self {
@@ -755,6 +970,7 @@ impl<
         K,
         ChipMap<2>,
         T,
+        Canonical,
     >
 where
     W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
@@ -771,7 +987,6 @@ where
         type HalfW<W> = Symbol<Part<W, 2>>;
         type Gathered<S, W> =
             HbmTensor<bf16, m![{ O<2> }], m![{ Symbol<Shard<2>> }, S, ShardPair, { HalfW<W> }]>;
-        type Kc<W, const K: usize> = Symbol<KChunk<W, K>>;
         const {
             assert!(TileRows::<Width, 1>::SIZE == 128);
             assert!(S::SIZE.is_multiple_of(128));
@@ -782,7 +997,8 @@ where
             assert!(KChunk::<Width, K>::SIZE.is_multiple_of(8));
         }
         let mut gathered_raw: Gathered<S, Width> = HbmTensor::new();
-        self.linear
+        let _ = self
+            .linear
             .forward_quantized_halves(device, input, |device, half, buf| {
                 // SAFETY: `Pieces<S, 2>` splits into two contiguous `S`-row blocks, one per destination chip.
                 let parts = unsafe {
@@ -802,100 +1018,81 @@ where
         // SAFETY: destination chip index `O<2>` equals `ChipMap<2>` and `[ShardPair, HalfW]` equals `Width`.
         let gathered: HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Shard<2>> }, S, Width]> =
             unsafe { gathered_raw.reshape() };
+        reduce_scatter_norm_tiles::<S, Width, EPSILON, K>(
+            device,
+            self.weight.tensor(),
+            |device, at, s0, s1| {
+                load_gathered_pair(device, &gathered, at, s0, s1);
+            },
+        )
+    }
+}
 
-        let tiles = S::SIZE / 128;
-        let weight = tile_feature::<S, Width, 1, ChipMap<2>>(device, self.weight.tensor());
-        let mut codes: HbmTensor<
-            f8e4m3,
-            ChipMap<2>,
-            m![S / 128, Width / ({ Kc<Width, K> }), S % 128, Width % ({ Kc<Width, K> })],
-        > = HbmTensor::new();
-        let mut scales: HbmTensor<f32, ChipMap<2>, m![S]> = HbmTensor::new();
+impl<
+    'x,
+    In: AxisName,
+    Width: AxisName,
+    S: AxisName,
+    const P: usize,
+    const EPSILON: usize,
+    const K: usize,
+    W,
+    Sc,
+    Format,
+    T,
+> Op<&'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>>
+    for LinearScatterNorm<
+        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Parallel<2>,
+        Width,
+        EPSILON,
+        K,
+        ChipMap<2>,
+        T,
+        LocalRemote,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Width]>>,
+    T: Borrow<HbmTensor<bf16, ChipMap<2>, m![Width]>>,
+{
+    type Output = QuantizedRows<S, Width, K, ChipMap<2>>;
 
-        let run_tile = |device: &mut Device,
-                        s0: &NormTile<bf16, S, Width, 1, ChipMap<2>>,
-                        s1: &NormTile<bf16, S, Width, 1, ChipMap<2>>|
-         -> (
-            QuantStagedDm<S, Width, K, ChipMap<2>>,
-            QuantScaleDm<S, Width, ChipMap<2>>,
-        ) {
-            let sum_f32: NormTile<f32, S, Width, 1, ChipMap<2>> = device
-                .main
-                .begin_interleaved::<ShardPair, _, _, _, _, _>(s0.view(), s1.view())
-                .fetch::<m![{ TilePart<Width, 1> } / 8, ShardPair], m![Width % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ TilePart<Width, 1> } / 8, ShardPair], m![Width % 8]>()
-                .vector_init()
-                .vector_zip::<
-                    ShardPair,
-                    m![{ TilePart<Width, 1> } / 8],
-                    m![{ TilePart<Width, 1> } / 8, Width % 8 / 4 % 2],
-                    m![Width % 4],
-                >(FpBinaryOp::AddF)
-                .vector_final()
-                .commit_trim::<m![Width % 8]>()
-                .commit();
-            quantize_f32_tile::<f32, Width, S, EPSILON, K, ChipMap<2>>(device, &sum_f32, &weight)
-        };
-        let mut store_tile = |device: &mut Device,
-                              staged: &QuantStagedDm<S, Width, K, ChipMap<2>>,
-                              packed_scales: &QuantScaleDm<S, Width, ChipMap<2>>,
-                              at: usize| {
-            staged.view().to_hbm_view(
-                &mut device.tdma,
-                codes.view_mut().tile::<m![S / 128], 1, m![
-                    S / 128 = 1 #{!} (S / 128),
-                    Width / ({ Kc<Width, K> }),
-                    S % 128,
-                    Width % ({ Kc<Width, K> })
-                ]>(at),
-            );
-            packed_scales
-                .view()
-                .slice_tile::<m![Width / (Width / ({ Symbol<TileParts<Width, 1>> }))], 1, m![
-                    S % ({ Symbol<NormLines<Width, 1>> }) / 8 # ({ Symbol<NormLines<Width, 1>> }),
-                    Width / (Width / ({ Symbol<TileParts<Width, 1>> })) =
-                        1 # ({ Symbol<TileParts<Width, 1>> })
-                ]>(0)
-                .to_hbm_view(
-                    &mut device.tdma,
-                    scales
-                        .view_mut()
-                        .tile::<m![S / 128], 1, m![S / 128 = 1 #{!} (S / 128), S % 128]>(at),
-                );
-        };
-
-        let (mut a0, mut a1): (
-            NormTile<bf16, S, Width, 1, ChipMap<2>>,
-            NormTile<bf16, S, Width, 1, ChipMap<2>>,
-        ) = (DmTensor::new(), DmTensor::new());
-        let (mut b0, mut b1): (
-            NormTile<bf16, S, Width, 1, ChipMap<2>>,
-            NormTile<bf16, S, Width, 1, ChipMap<2>>,
-        ) = (DmTensor::new(), DmTensor::new());
-
-        load_gathered_pair(device, &gathered, 0, &mut a0, &mut a1);
-        if const { S::SIZE / 128 == 1 } {
-            let (st_a, sc_a) = run_tile(device, &a0, &a1);
-            store_tile(device, &st_a, &sc_a, 0);
-        } else {
-            load_gathered_pair(device, &gathered, 1, &mut b0, &mut b1);
-            #[unroll]
-            for pair in 0..tiles / 2 {
-                let at = 2 * pair;
-                let (st_a, sc_a) = run_tile(device, &a0, &a1);
-                load_gathered_pair(device, &gathered, (at + 2).min(tiles - 1), &mut a0, &mut a1);
-                store_tile(device, &st_a, &sc_a, at);
-                let (st_b, sc_b) = run_tile(device, &b0, &b1);
-                load_gathered_pair(device, &gathered, (at + 3).min(tiles - 1), &mut b0, &mut b1);
-                store_tile(device, &st_b, &sc_b, at + 1);
-            }
-            if const { (S::SIZE / 128) % 2 == 1 } {
-                let (st_a, sc_a) = run_tile(device, &a0, &a1);
-                store_tile(device, &st_a, &sc_a, tiles - 1);
-            }
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x QuantizedRows<Pieces<S, 2>, In, P, ChipMap<2>>,
+    ) -> Self::Output {
+        const {
+            assert!(TileRows::<Width, 1>::SIZE == 128);
+            assert!(S::SIZE.is_multiple_of(128));
+            assert!(Width::SIZE.is_multiple_of(2));
+            assert!(Width::SIZE.is_multiple_of(K));
+            assert!(K.is_multiple_of(TileParts::<Width, 1>::SIZE));
+            assert!(256usize.is_multiple_of(K));
+            assert!(KChunk::<Width, K>::SIZE.is_multiple_of(8));
         }
-        QuantizedRows { codes, scales }
+        let mut peer0 = None;
+        let mut peer1 = None;
+        let (local0, local1) =
+            self.linear
+                .forward_quantized_halves_split(device, input, |device, half, remote| {
+                    let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+                    if half == 0 {
+                        peer0 = Some(exchanged);
+                    } else {
+                        peer1 = Some(exchanged);
+                    }
+                });
+        let peer0 = peer0.unwrap();
+        let peer1 = peer1.unwrap();
+        reduce_scatter_norm_tiles::<S, Width, EPSILON, K>(
+            device,
+            self.weight.tensor(),
+            |device, at, s0, s1| {
+                load_local_remote_pair(device, &local0, &local1, &peer0, &peer1, at, s0, s1);
+            },
+        )
     }
 }
 
