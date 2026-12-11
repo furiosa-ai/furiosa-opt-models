@@ -6,12 +6,13 @@ import math
 from collections.abc import Sequence
 from typing import Final
 
-from ...ir.program import Engine, Op, ShapeTemplate, Space, TensorSpec
+from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec
 from ...machine import laws
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, make_candidate
 from .fusion import build_io_cuts
-from .transfer_modes import attr_int, multicast_sram_us
+from .sram_modes import iter_wave_modes
+from .transfer_modes import attr_int, indirect_gather_us, multicast_sram_us
 
 VRF_SUB_SYNC_TAX_US: Final[float] = 2.25
 VRF_SLICE_BYTES: Final[int] = 8_192
@@ -20,6 +21,8 @@ HBM2HBM_COPY_US: Final[float] = 1.06
 DM_SHIFT_PACKED_US: Final[float] = 1.5
 STOS_SHATTER_GBPS: Final[float] = 14.0
 STOS_ALIGNED_GBPS: Final[float] = 200.0
+DM_REPACK_XSLICE_GBPS: Final[float] = 155.0
+HBM_DIRECT_NORM_GBPS: Final[float] = 250.0
 HBM_BCAST_256B_GBPS: Final[float] = 1_100.0
 STRIDED_64B_TBPS: Final[float] = 0.287
 WIDE_256B_TBPS: Final[float] = 1.30
@@ -127,6 +130,20 @@ def stos_shatter_modes(
                 2,
             )
         )
+    if (
+        bool(op.attrs.get("dm_cross_slice_repack", False)) or "repack_src_slices" in op.attrs
+    ) and tb > 0:
+        direct_u = tb / (HBM_DIRECT_NORM_GBPS * bw_sc * 1_000.0)
+        stage_u = tb / (WIDE_256B_TBPS * bw_sc * 1e6)
+        repack_u = tb / (DM_REPACK_XSLICE_GBPS * bw_sc * 1_000.0)
+        st_dir = (Step("direct_hbm_norm", Engine.DMA, direct_u, (), ip_k, 0, tb),)
+        st_rep = (
+            Step("stage_hbm_read", Engine.DMA, stage_u, (), ip_k, 0, tb),
+            Step("dm_xslice_repack", Engine.DMA, repack_u, (0,), ()),
+        )
+        out.append(make_candidate("dma_direct_hbm_norm", op, ic_t, oc_t, st_dir, 2))
+        out.append(make_candidate("dma_staged_dm_repack", op, ic_t, oc_t, st_rep, 3))
+    out.extend(iter_wave_modes(op, ic_t, oc_t, ip_k, tb, m))
     return out
 
 
@@ -183,3 +200,38 @@ def strided_dma_modes(
             2,
         ),
     ]
+
+
+def wave_pad_gather(op: Op, prog: Program, m: Machine) -> list[CutCandidate]:
+    """Price batched gather minimum-wave padding ceil(live/Rw)*Rw and leaf-local Rw=16/32."""
+    if "min_wave_rows" not in op.attrs:
+        return []
+    ins = [prog.tensors.get(v) for v in op.inputs]
+    outs = [prog.tensors.get(v) for v in op.outputs]
+    gb = (
+        int(op.attrs["transfer_nbytes"])
+        if "transfer_nbytes" in op.attrs
+        else (
+            outs[0].nbytes if (outs and outs[0]) else max((t.nbytes for t in ins if t), default=0)
+        )
+    )
+    if gb <= 0:
+        return []
+    ip_t = tuple(range(len(op.inputs)))
+    ic_h = build_io_cuts(op, ins, outs, Space.HBM).in_cuts
+    oc_d = build_io_cuts(op, ins, outs, Space.DM).out_cuts
+    live = max(1, attr_int(op, "live_local_rows", attr_int(op, "rows", 4)))
+    rw_hi = max(1, attr_int(op, "min_wave_rows", 128))
+    atom_b = max(1, attr_int(op, "page_atom_bytes", attr_int(op, "indirect_atom_bytes", 16_384)))
+    rws = [(f"gather_wave_pad_rw{rw_hi}", rw_hi, 0.0)]
+    if bool(op.attrs.get("allow_wave_branch", True)) and live <= 32 and rw_hi > 32:
+        rws.append(("gather_wave_branch_rw16", 16, m.branch_exit_drain_us))
+        rws.append(("gather_wave_branch_rw32", 32, m.branch_exit_drain_us))
+    out: list[CutCandidate] = []
+    for nm, rw, br_u in rws:
+        pad_r = math.ceil(live / rw) * rw
+        waves, eff_b = max(1, pad_r // rw), max(1, round(gb * (pad_r / live)))
+        g_u = waves * indirect_gather_us(m, math.ceil(eff_b / waves), atom_b) + br_u
+        st = (Step(f"g_rw{rw}", Engine.DMA, g_u, (), ip_t, 0, eff_b),)
+        out.append(make_candidate(nm, op, ic_h, oc_d, st, 2))
+    return out

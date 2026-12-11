@@ -134,7 +134,9 @@ def detect_compiler_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefe
             )
         sw_s0 = parse_tag(hay, "switch_slice0")
         red_in = parse_tag(hay, "reduce_innermost")
-        bad_reduce = "vector_inter_slice_reduce" in hay and (red_in == 0 or "non_innermost" in hay)
+        bad_reduce = (
+            "vector_inter_slice_reduce" in hay or "vector_intra_slice_reduce" in hay
+        ) and (red_in == 0 or "non_innermost" in hay or "outermost" in hay)
         bad_sw = (
             ("switchconfig" in hay or "intertranspose" in hay) and sw_s0 is not None and sw_s0 != 1
         )

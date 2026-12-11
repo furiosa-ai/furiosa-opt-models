@@ -47,6 +47,7 @@ class DefectKind(StrEnum):
     PREFETCH_MAIN_SERIAL = "prefetch_main_serial"
     DM_LIVE_ACROSS_IF = "dm_live_across_if"
     HBM2HBM_STAIRCASE = "hbm2hbm_staircase"
+    CROSS_PE_SLICE_TILE = "cross_pe_slice_tile"
 
 
 class RlirDefect(NamedTuple):
@@ -58,9 +59,14 @@ class RlirDefect(NamedTuple):
 
 def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
     match kind:
-        case DefectKind.CLUSTER_SYNC | DefectKind.GATHER_DRAIN | DefectKind.SUB_TDMA_STALL:
-            return machine.sync_us
-        case DefectKind.SOURCE_BARRIER | DefectKind.SLICE_MAPPING_ILLEGAL:
+        case (
+            DefectKind.CLUSTER_SYNC
+            | DefectKind.GATHER_DRAIN
+            | DefectKind.SUB_TDMA_STALL
+            | DefectKind.SOURCE_BARRIER
+            | DefectKind.SLICE_MAPPING_ILLEGAL
+            | DefectKind.CROSS_PE_SLICE_TILE
+        ):
             return machine.sync_us
         case DefectKind.TASK_SPLIT | DefectKind.SPM_FRAGMENTATION | DefectKind.WAR_CORESYNC_MISSING:
             return machine.core_sync_us
@@ -74,9 +80,12 @@ def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
             return machine.loop_barrier_drain_us
         case DefectKind.SPM_REUSE_WAIT:
             return SPM_REUSE_MIN_NS / 1000.0
-        case DefectKind.MULTICHIP_SYNC_SERIAL | DefectKind.RETURNING_MC_SYNC:
-            return machine.multi_chip_once_us
-        case DefectKind.TDMA_SHUFFLE_HOL | DefectKind.SPLIT_DM_SHUFFLE:
+        case (
+            DefectKind.MULTICHIP_SYNC_SERIAL
+            | DefectKind.RETURNING_MC_SYNC
+            | DefectKind.TDMA_SHUFFLE_HOL
+            | DefectKind.SPLIT_DM_SHUFFLE
+        ):
             return machine.multi_chip_once_us
         case DefectKind.VECTOR_FP_DIV:
             return VECTOR_FP_DIV_MIN_US
@@ -105,6 +114,29 @@ def parse_tag(text: str, key: str) -> int | None:
 
 def overlaps(lhs: RlirCommand, rhs: RlirCommand) -> bool:
     return lhs.begin < rhs.end and rhs.begin < lhs.end
+
+
+def check_dm_liveness(
+    cmd: RlirCommand, graph: RlirGraph, by_path: dict[str, RlirCommand], machine: Machine
+) -> RlirDefect | None:
+    """Flag same-cluster DM lifetime crossing a conditional branch that allocates DM."""
+    hay = cmd_hay(cmd)
+    if cmd.kind.lower() not in ("branch", "if") and "dm_live_across_if" not in hay:
+        return None
+    alloc_cl, live_tag = parse_tag(hay, "alloc_cluster"), parse_tag(hay, "dm_live_across_if")
+    has_live = alloc_cl is not None and any(
+        (p := by_path.get(d)) is not None
+        and p.end <= cmd.begin
+        and parse_tag(cmd_hay(p), "dm_cluster") == alloc_cl
+        for post in graph.commands
+        if post.begin >= cmd.end
+        for d in post.deps
+    )
+    if live_tag != 1 and "dm_live_across_if" not in hay and not has_live:
+        return None
+    us = max(price_rlir_command_us(machine, cmd), machine.branch_exit_drain_us)
+    msg = cmd.name or "cluster DM tensor live across conditional branch allocating DM"
+    return RlirDefect(DefectKind.DM_LIVE_ACROSS_IF, cmd.path, us, msg)
 
 
 def detect_extra_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:

@@ -152,6 +152,8 @@ def emit_active_contraction_modes(
     ep_u = laws.ve(m, max(1, math.ceil((mc * nc) / m.slices_per_chip))) * 0.25
     emit_rowgroup_modes(w, seen, cands, sp_meta, ep_u=ep_u, need_ar=need_ar, tp=tp, opts=opts)
     emit_hw_modes(w, seen, cands, sp_meta, ep_u=ep_u, need_ar=need_ar, tp=tp, hw=opts.hw)
+    if opts.hw.dp_head_proj:
+        return
     emit_sp2_modes(w, seen, cands, sp_meta, tp=tp, sp2=opts.sp2)
 
     want_dp = target_names is None or any("dp_pair" in nm for nm in target_names)

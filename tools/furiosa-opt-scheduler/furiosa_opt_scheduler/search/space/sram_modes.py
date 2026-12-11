@@ -17,6 +17,8 @@ ZERO_UNALIGNED_GBPS: Final[float] = 76.0
 ZERO_PAIR_GBPS: Final[float] = 985.0
 TDMA_HBM_BCAST_GBPS: Final[float] = 902.0
 RING_BCAST_NS_PER_PKT_HOP: Final[float] = 0.5
+WAVE_STOS_SERIAL_US: Final[float] = 8.5
+DM_ROUNDTRIP_US: Final[float] = 0.52
 
 
 def int_attr(op: Op, key: str, default: int = 0) -> int:
@@ -132,4 +134,94 @@ def weight_mcast_modes(
         )
         out.append(make_candidate("scale_tiny_to_dm_hol", op, ic_t, oc_t, st_hol, 2))
         out.append(make_candidate("scale_zero_dma_reshape", op, ic_t, oc_t, st_zdm, 2))
+    return out
+
+
+def iter_wave_modes(
+    op: Op,
+    ic: Sequence[ShapeTemplate],
+    oc: Sequence[ShapeTemplate],
+    ip_t: Sequence[int],
+    tb: int,
+    m: Machine,
+) -> list[CutCandidate]:
+    """Price per-wave iterative DM/StoS loops vs single-wave 512-slice and dual-cluster routers."""
+    ic_t, oc_t, ip_k = tuple(ic), tuple(oc), tuple(ip_t)
+    clk = 2.0 / m.clock_ghz
+    out: list[CutCandidate] = []
+    if "iter_roundtrips" in op.attrs:
+        waves = max(1, int_attr(op, "row_waves", 8))
+        rts = max(1, int_attr(op, "iter_roundtrips", 38))
+        stos_n = max(0, int_attr(op, "wave_stos_copies", 5))
+        rt_u = rts * DM_ROUNDTRIP_US * clk
+        w_stos = waves * stos_n * WAVE_STOS_SERIAL_US * clk
+        w_rt = waves * rt_u
+        st_rol = (
+            (
+                Step("iter_wave_stos", Engine.DMA, w_stos, (), ip_k),
+                Step("iter_wave_rt", Engine.MAIN, w_rt, (0,), ip_k),
+            )
+            if stos_n > 0
+            else (Step("iter_wave_rt", Engine.MAIN, w_rt, (), ip_k),)
+        )
+        out.append(make_candidate("iter_wave_rolled_stos", op, ic_t, oc_t, st_rol, 2))
+        out.append(
+            make_candidate(
+                "iter_single_wave_512sl",
+                op,
+                ic_t,
+                oc_t,
+                (Step("iter_1wave_512", Engine.MAIN, rt_u, (), ip_k),),
+                2,
+            )
+        )
+    elif "wave_stos_copies" in op.attrs:
+        stos_n = max(1, int_attr(op, "wave_stos_copies", 20))
+        stos_u = stos_n * WAVE_STOS_SERIAL_US * clk
+        fused_u = laws.ve(m, max(1, math.ceil(max(1, tb) / max(1, m.slices_per_chip))))
+        out.append(
+            make_candidate(
+                "stos_wave_serialized",
+                op,
+                ic_t,
+                oc_t,
+                (Step("stos_wave_ser", Engine.DMA, stos_u, (), ip_k),),
+                2,
+            )
+        )
+        out.append(
+            make_candidate(
+                "dm_producer_fused_reduce",
+                op,
+                ic_t,
+                oc_t,
+                (Step("dm_fused_red", Engine.MAIN, fused_u, (), ip_k),),
+                2,
+            )
+        )
+    if "router_live_rows" in op.attrs or bool(op.attrs.get("dual_cluster_router", False)):
+        live_r = max(1, int_attr(op, "router_live_rows", 512))
+        base_w = max(1.0, float_attr(op, "router_wave_us", 48.0)) * clk
+        u_1cl = math.ceil(live_r / 256) * base_w
+        u_2cl = math.ceil(live_r / 512) * base_w
+        out.append(
+            make_candidate(
+                "router_1cl_256sl",
+                op,
+                ic_t,
+                oc_t,
+                (Step("router_1cl", Engine.MAIN, u_1cl, (), ip_k),),
+                1,
+            )
+        )
+        out.append(
+            make_candidate(
+                "router_2cl_512sl",
+                op,
+                ic_t,
+                oc_t,
+                (Step("router_2cl", Engine.MAIN, u_2cl, (), ip_k),),
+                2,
+            )
+        )
     return out

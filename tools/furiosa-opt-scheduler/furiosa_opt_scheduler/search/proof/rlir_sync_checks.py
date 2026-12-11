@@ -8,6 +8,7 @@ from ...machine.spec import Machine
 from .rlir_defects import (
     DefectKind,
     RlirDefect,
+    check_dm_liveness,
     cmd_hay,
     cmd_scope,
     defect_floor_us,
@@ -57,35 +58,6 @@ def check_war_coresync(
     return None
 
 
-def check_dm_liveness(
-    cmd: RlirCommand,
-    graph: RlirGraph,
-    by_path: dict[str, RlirCommand],
-    machine: Machine,
-) -> RlirDefect | None:
-    """Flag same-cluster DM lifetime crossing a conditional branch that allocates DM."""
-    hay = cmd_hay(cmd)
-    if cmd.kind.lower() not in ("branch", "if") and "dm_live_across_if" not in hay:
-        return None
-    alloc_cl, live_tag = parse_tag(hay, "alloc_cluster"), parse_tag(hay, "dm_live_across_if")
-    has_live_span = alloc_cl is not None and any(
-        (prod := by_path.get(dep)) is not None
-        and prod.end <= cmd.begin
-        and parse_tag(cmd_hay(prod), "dm_cluster") == alloc_cl
-        for post in graph.commands
-        if post.begin >= cmd.end
-        for dep in post.deps
-    )
-    if live_tag == 1 or "dm_live_across_if" in hay or has_live_span:
-        us = max(
-            price_rlir_command_us(machine, cmd),
-            defect_floor_us(DefectKind.DM_LIVE_ACROSS_IF, machine),
-        )
-        msg = cmd.name or "cluster DM tensor live across conditional branch allocating DM"
-        return RlirDefect(DefectKind.DM_LIVE_ACROSS_IF, cmd.path, us, msg)
-    return None
-
-
 def check_staircase_sync(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
     """Flag per-subblock DmaScatter ClusterSync storms and >=8 small HBM->HBM staircases."""
     out: list[RlirDefect] = []
@@ -129,20 +101,51 @@ def check_staircase_sync(graph: RlirGraph, machine: Machine) -> list[RlirDefect]
         elif eng != Engine.SYNC:
             h2h_streak = 0
     if scatter_syncs >= STAIRCASE_MIN_COPIES and last_sc is not None:
-        msg = f"{scatter_syncs} interleaved scatter ClusterSyncs"
-        out.append(
-            RlirDefect(
-                DefectKind.SCATTER_SYNC_STORM, last_sc.path, max(scatter_syncs * 3.5, sc_fl), msg
-            )
+        d = RlirDefect(
+            DefectKind.SCATTER_SYNC_STORM,
+            last_sc.path,
+            max(scatter_syncs * 3.5, sc_fl),
+            f"{scatter_syncs} interleaved scatter ClusterSyncs",
         )
+        out.append(d)
     if h2h_streak >= STAIRCASE_MIN_COPIES and last_h2h is not None:
-        msg = f"{h2h_streak} consecutive small HBM->HBM copies with syncs"
-        out.append(
-            RlirDefect(
-                DefectKind.HBM2HBM_STAIRCASE, last_h2h.path, max(h2h_streak * 1.06, h2h_fl), msg
-            )
+        d = RlirDefect(
+            DefectKind.HBM2HBM_STAIRCASE,
+            last_h2h.path,
+            max(h2h_streak * 1.06, h2h_fl),
+            f"{h2h_streak} consecutive small HBM->HBM copies with syncs",
         )
+        out.append(d)
     return out
+
+
+def check_cross_pe(cmd: RlirCommand, machine: Machine) -> RlirDefect | None:
+    """Flag DmaCommand slice_tile crossing PE boundaries (start.pe_index != end.pe_index)."""
+    hay = cmd_hay(cmd)
+    s_pe = parse_tag(hay, "start_pe")
+    s_pe = parse_tag(hay, "start_pe_index") if s_pe is None else s_pe
+    e_pe = parse_tag(hay, "end_pe")
+    e_pe = parse_tag(hay, "end_pe_index") if e_pe is None else e_pe
+    cross = (
+        (command_engine(cmd) == Engine.DMA or "slice_tile" in hay)
+        and s_pe is not None
+        and e_pe is not None
+        and s_pe != e_pe
+    )
+    if (
+        "cross_pe_slice_tile" not in hay
+        and not cross
+        and not ("start.pe_index" in hay and "end.pe_index" in hay and "!=" in hay)
+    ):
+        return None
+    us = max(
+        price_rlir_command_us(machine, cmd),
+        defect_floor_us(DefectKind.CROSS_PE_SLICE_TILE, machine),
+    )
+    msg = (
+        f"slice_tile crosses PE {s_pe} -> {e_pe}" if cross else (cmd.name or "cross-PE slice_tile")
+    )
+    return RlirDefect(DefectKind.CROSS_PE_SLICE_TILE, cmd.path, us, msg)
 
 
 def detect_sync_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
@@ -159,6 +162,8 @@ def detect_sync_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
             out.append(war)
         if (dml := check_dm_liveness(cmd, graph, by_path, machine)) is not None:
             out.append(dml)
+        if (xpe := check_cross_pe(cmd, machine)) is not None:
+            out.append(xpe)
         if cmd.kind.lower() in ("branch", "if"):
             scope_ifs.setdefault(cmd_scope(cmd.path), []).append(cmd)
             if (n_if := parse_tag(hay, "if_blocks")) is not None and n_if >= 2:

@@ -35,15 +35,19 @@ class HwOptions:
     bcast1_row_split: bool = False
     slice_feature_bytes: int = 0
     commute_allreduce: bool = False
+    dp_head_proj: bool = False
+    vocab_shards: int = 1
+    allow_out_pad: bool = False
 
 
 DEFAULT_HW = HwOptions()
 
 
 def parse_hw_opts(op: pr.Op) -> HwOptions:
-    def ai(key: str, default: int = 0) -> int:
-        v = op.attrs.get(key)
-        return int(v) if isinstance(v, (int, float)) else default
+    a = op.attrs
+
+    def ai(k: str, d: int = 0) -> int:
+        return int(v) if isinstance(v := a.get(k), (int, float)) else d
 
     return HwOptions(
         ai("trf_db_passes"),
@@ -53,9 +57,12 @@ def parse_hw_opts(op: pr.Op) -> HwOptions:
         ai("packet_k"),
         ai("expanded_projs"),
         ai("vau_fmas"),
-        bool(op.attrs.get("bcast1_row_split", False) or op.attrs.get("c0_dp_bcast1", False)),
+        bool(a.get("bcast1_row_split") or a.get("c0_dp_bcast1")),
         ai("slice_feature_bytes"),
-        bool(op.attrs.get("commute_allreduce", False)),
+        bool(a.get("commute_allreduce")),
+        bool(a.get("dp_head_proj") or a.get("allow_out_pad_2048")),
+        max(1, ai("vocab_shards", 1)),
+        bool(a.get("allow_out_pad_2048")),
     )
 
 
@@ -80,23 +87,18 @@ class CandSink:
         ab_eff: int,
         ob_eff: int,
     ) -> None:
-        ch = (
-            monolithic_allreduce_steps(self.w.m, bch.steps, ob_eff, self.w.eff_c)
-            if self.need_ar
-            else bch
-        )
+        w = self.w
+        ch = monolithic_allreduce_steps(w.m, bch.steps, ob_eff, w.eff_c) if self.need_ar else bch
         inc, outc = self.io_m[(asp, osp)]
-        mc, nc = self.w.dims[1], self.w.dims[3]
+        mc, nc = w.dims[1], w.dims[3]
         args = (cn, "__tmpl__", inc, outc, ch.steps, (ch.out_idx,) * len(outc), sram)
         self.cands.append(
             CutCandidate(
-                *args, float(self.w.m.trf_half_kib), 4.0, mc, buf, cn, self.tp, "generated", mode
+                *args, float(w.m.trf_half_kib), 4.0, mc, buf, cn, self.tp, "generated", mode
             )
         )
-        if self.w.eff_c >= 2 and self.w.tcut is None:
-            self.sp_meta[cn] = SpCollectiveSpec(
-                bch.steps, self.w.tm.tag, self.w.eff_c, ab_eff, ob_eff, nc
-            )
+        if w.eff_c >= 2 and w.tcut is None:
+            self.sp_meta[cn] = SpCollectiveSpec(bch.steps, w.tm.tag, w.eff_c, ab_eff, ob_eff, nc)
 
 
 def emit_hw_modes(
@@ -112,15 +114,18 @@ def emit_hw_modes(
 ) -> None:
     """Emit TRF-db W8A8, batched TU, ISR depth, PacketK=8, FP4-vs-FP8 gather, and VAU-vs-TU."""
     m, (gc, mc, kc, nc), (ab, wb, ob) = w.m, w.dims, w.nbs
-    wants = (
-        hw.trf_db_passes > 0
-        or hw.tu_calls > 0
-        or hw.reduce_slices > 0
-        or hw.packet_k > 0
-        or hw.expanded_projs > 0
-        or hw.vau_fmas > 0
-        or hw.bcast1_row_split
-        or hw.commute_allreduce
+    wants = any(
+        (
+            hw.trf_db_passes,
+            hw.tu_calls,
+            hw.reduce_slices,
+            hw.packet_k,
+            hw.expanded_projs,
+            hw.vau_fmas,
+            hw.bcast1_row_split,
+            hw.commute_allreduce,
+            hw.dp_head_proj,
+        )
     )
     if not wants or wb <= 0:
         return
@@ -152,15 +157,10 @@ def emit_hw_modes(
             sink.add(cn, bch, asp, osp, 4 if buf == 2 else 3, buf, tag, ab, ob)
 
     if hw.trf_db_passes > 0:
-        base_m = (
-            laws.mac(m, max(1, mc * kc * nc), fp8=True, tu_cmds=hw.trf_db_passes) + m.core_sync_us
-        )
-        unr = allaws.rolled_trf_db_w8a8_us(
-            m, hw.trf_db_passes, hw.trf_db_blocks, unrolled_trf_db=True, base_layer_us=base_m
-        )
-        rol = allaws.rolled_trf_db_w8a8_us(
-            m, hw.trf_db_passes, hw.trf_db_blocks, unrolled_trf_db=False, base_layer_us=base_m
-        )
+        bm = laws.mac(m, max(1, mc * kc * nc), fp8=True, tu_cmds=hw.trf_db_passes) + m.core_sync_us
+        p, b = hw.trf_db_passes, hw.trf_db_blocks
+        unr = allaws.rolled_trf_db_w8a8_us(m, p, b, unrolled_trf_db=True, base_layer_us=bm)
+        rol = allaws.rolled_trf_db_w8a8_us(m, p, b, unrolled_trf_db=False, base_layer_us=bm)
         emit_pair("w8a8_unrolled_trf_db", unr.total_us, wdu)
         emit_pair("w8a8_rolled_trf_db", rol.total_us, wdu)
 
@@ -205,37 +205,46 @@ def emit_hw_modes(
         ):
             for asp, osp in SP_PAIRS:
                 cn = f"{tag}_k{pk}_n{pn}_cN{w.ptag}_b1_{asp.lower()}_{osp.lower()}_{w.tm.tag}_r{mc}"
-                if cn in seen:
-                    continue
-                seen.add(cn)
-                st = (
-                    Step("w_dma", Engine.DMA, wdu, (), (1,), 0, wb),
-                    Step("mac", Engine.MAIN, comp_u, (0,), (0, 1)),
-                )
-                sink.add(cn, StepChain(st, len(st) - 1), asp, osp, 3, 1, tag, ab, ob)
+                if cn not in seen:
+                    seen.add(cn)
+                    st = (
+                        Step("w_dma", Engine.DMA, wdu, (), (1,), 0, wb),
+                        Step("mac", Engine.MAIN, comp_u, (0,), (0, 1)),
+                    )
+                    sink.add(cn, StepChain(st, 1), asp, osp, 3, 1, tag, ab, ob)
 
-    if hw.bcast1_row_split:
-        aeb = pr.dtype_bytes(w.dts[0])
-        f_sl_b = hw.slice_feature_bytes if hw.slice_feature_bytes > 0 else int((kc // pk) * aeb)
-        fp8 = w.sh.fp8 or w.dts[1].lower() == "fp8"
+    fp8 = w.sh.fp8 or w.dts[1].lower() == "fp8"
+    if hw.bcast1_row_split or (hw.commute_allreduce and need_ar):
         uops = round(
             max(m.tu_min_m_rows, mc) * kc * max(nc, m.tu_min_n_cols) * (m.slices_per_chip / asl)
         )
         base_m = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=2) + w.qus + m.core_sync_us
+    else:
+        base_m = 0.0
+    if hw.bcast1_row_split:
+        f_sl_b = hw.slice_feature_bytes or int((kc // pk) * pr.dtype_bytes(w.dts[0]))
         xcl_u = (ab / (m.cross_cluster_dm_repl_tbps * 1e6)) + m.sync_us if ab > 0 else m.sync_us
         emit_pair("dm_xcluster_bcast", base_m, wdu + xcl_u)
         if f_sl_b >= m.flit_bytes:
             tiles = max(1, math.ceil(ab / max(1, 4 * m.slices_per_chip * m.flit_bytes)))
-            b1_u = m.broadcast1_start_us + tiles * m.broadcast1_tile_us
-            emit_pair("bcast1_c0dp_4way", base_m + b1_u, wdu)
+            emit_pair(
+                "bcast1_c0dp_4way",
+                base_m + m.broadcast1_start_us + tiles * m.broadcast1_tile_us,
+                wdu,
+            )
+
+    if hw.dp_head_proj:
+        odd_pen = 1.28 if (fp8 and nc % 512 == 256) else 1.0
+        head_m = laws.mac(m, max(1, mc * kc * nc), fp8=fp8, tu_cmds=2) + m.core_sync_us
+        emit_pair("dp_head_odd256" if odd_pen > 1.0 else "dp_head_even", head_m, wdu * odd_pen)
+        o_pad = math.ceil(nc / 2048) * 2048
+        if hw.allow_out_pad and o_pad > nc and (o_pad - nc) / nc < 0.02:
+            emit_pair("dp_head_pad2048", head_m * (o_pad / nc), wdu * (o_pad / nc))
+        if hw.vocab_shards >= 2 and wb * hw.vocab_shards > 536_870_912:
+            emit_pair("dp_head_replicated", head_m * hw.vocab_shards, wdu * hw.vocab_shards)
 
     full_ab = max(ab, math.ceil(gc * mc * w.sh.k * pr.dtype_bytes(w.dts[0])))
     if hw.commute_allreduce and need_ar and full_ab > 0 and ob > full_ab:
-        fp8 = w.sh.fp8 or w.dts[1].lower() == "fp8"
-        uops = round(
-            max(m.tu_min_m_rows, mc) * kc * max(nc, m.tu_min_n_cols) * (m.slices_per_chip / asl)
-        )
-        base_m = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=2) + w.qus + m.core_sync_us
         ar_pre = (
             pcie_floor_us(m, full_ab) if w.eff_c >= 4 else reduce_us(m, full_ab, w.eff_c, False)
         )
@@ -254,13 +263,13 @@ def emit_hw_modes(
                     st.append(Step("a_dma", Engine.DMA, au, (), (0,), 0, adb))
                 ad = (len(st) - 1,) if au > 0.0 else ()
                 if pre_ar:
-                    ar_i = len(st)
                     st.append(Step("ar_preproj", Engine.COLLECTIVE, ar_pre, ad, (0,), full_ab))
-                    st.append(Step("mac", Engine.MAIN, base_m, (0, ar_i), (0, 1)))
+                    st.append(Step("mac", Engine.MAIN, base_m, (0, len(st) - 1), (0, 1)))
                 else:
-                    m_i = len(st)
                     st.append(Step("mac", Engine.MAIN, base_m, (0, *ad), (0, 1)))
-                    st.append(Step("ar_postproj", Engine.COLLECTIVE, ar_post, (m_i,), (), ob))
+                    st.append(
+                        Step("ar_postproj", Engine.COLLECTIVE, ar_post, (len(st) - 1,), (), ob)
+                    )
                 if osp == Space.HBM and ost_u > 0.0:
                     st.append(Step("o_store", Engine.DMA, ost_u, (len(st) - 1,), (), 0, ob))
                 no_ar_sink.add(cn, StepChain(tuple(st), len(st) - 1), asp, osp, 4, 2, tag, ab, ob)

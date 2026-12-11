@@ -15,6 +15,9 @@ CHIP_ONCE_DM_US: Final[float] = 2.25
 AR_STRIDED_128B_GBPS: Final[float] = 25.0
 AR_WIDE_256B_GBPS: Final[float] = 135.0
 AR_STRIDED_DEC_EXTRA_US: Final[float] = 6.1
+PCIE_BCAST2_CONTIG_GBPS: Final[float] = 41.0
+PCIE_BCAST2_STRIDED_GBPS: Final[float] = 21.0
+PCIE_BCAST2_MIN_BURST: Final[int] = 1_280
 TP4_ONLY_COLLECTIVES = frozenset(
     {"reduce_scatter", "all_gather", "broadcast", "all_to_all", "fast_allreduce"}
 )
@@ -168,12 +171,33 @@ def dm_shuffle_alts(op: Op, m: Machine, pay: int, *, hbm: bool, tag: str) -> Seq
     )
 
 
+def bcast2_burst_alts(op: Op, m: Machine, pay: int, *, hbm: bool, tag: str) -> Sequence[PairAlt]:
+    """Price 2-chip PCIe broadcast burst contiguity (>=1280B on 256 slices vs strided 640B/128)."""
+    if pay <= 0 or ("bcast_burst_bytes" not in op.attrs and "bcast_live_slices" not in op.attrs):
+        return ()
+    raw_bb = op.attrs.get("bcast_burst_bytes", 640)
+    raw_sl = op.attrs.get("bcast_live_slices", 128)
+    raw_nb = op.attrs.get("bcast_bursts_per_slice", 4)
+    bb = max(1, int(raw_bb) if isinstance(raw_bb, (int, float)) else 640)
+    lsl = max(1, int(raw_sl) if isinstance(raw_sl, (int, float)) else 128)
+    nb = max(1, int(raw_nb) if isinstance(raw_nb, (int, float)) else 4)
+    sc = m.pcie_upstream_gbps / 45.90
+    sp = "hbm" if hbm else "dm"
+    contig_u = pay / (PCIE_BCAST2_CONTIG_GBPS * sc * 1_000.0)
+    out = [PairAlt(f"bcast2_contig_{tag}_{sp}", contig_u, pay)]
+    if bb < PCIE_BCAST2_MIN_BURST or lsl < 256 or nb > 1:
+        bw_st = PCIE_BCAST2_STRIDED_GBPS * min(1.0, bb / 640.0) * min(1.0, lsl / 128.0) * sc
+        out.append(PairAlt(f"bcast2_strided{bb}_{tag}_{sp}", pay / (bw_st * 1_000.0), pay))
+    return out
+
+
 def tp2_small_alts(
     op: Op, m: Machine, pay: int, full_rows: int, *, hbm: bool, tag: str
 ) -> Sequence[PairAlt]:
     """Emit 1-hop BF16 DM-to-DM reduce_pair_hbm, fused AllReduceSmallNorm, and DM shuffle modes."""
     out: list[PairAlt] = list(shard_reduce_alts(op, m, pay, hbm=hbm, tag=tag))
     out.extend(dm_shuffle_alts(op, m, pay, hbm=hbm, tag=tag))
+    out.extend(bcast2_burst_alts(op, m, pay, hbm=hbm, tag=tag))
     if pay <= 0 or not (0 < full_rows <= 64):
         return out
     sp = "hbm" if hbm else "dm"

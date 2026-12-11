@@ -12,9 +12,13 @@ from ..machine.redistribute_laws import sram_to_sram_main_contention_us
 from ..machine.spec import Machine
 from .clock import (
     ZERO_CLOCK,
+    SpanBuffers,
     StreamInterval as StreamInterval,
+    gather_dm_penalty,
+    mcast_dm_penalty,
     pair_overlap_penalty as pair_overlap_penalty,
     pcie_dma_contention,
+    sram_xc_penalty,
     stovrf_stretch_us,
 )
 
@@ -24,6 +28,8 @@ SRAM_WRITE_TBPS: Final[float] = 1.22
 GATHER_DM_STRETCH: Final[float] = 0.14
 STOS_STOVRF_STRETCH: Final[float] = 9.73
 SUB_VRF_SYNC_US: Final[float] = 2.25
+MCAST_DM_CONTEND_TBPS: Final[float] = 1.60
+MCAST_DM_MIN_BYTES: Final[int] = 16_777_216
 
 
 class FifoShare(StrEnum):
@@ -44,6 +50,7 @@ class DmPortMode(StrEnum):
     SRAM_XCLUSTER = "sram_xcluster"
     GATHER_DM_CONTEND = "gather_dm_contend"
     STOS_STOVRF_CONTEND = "stos_stovrf_contend"
+    MCAST_DM_CONTEND = "mcast_dm_contend"
 
 
 class PcieFloorMode(StrEnum):
@@ -107,16 +114,7 @@ def simulate_timeline(
         return TimelineResult(0.0, ZERO_CLOCK.to_mapping(), 0.0, 0, (), ())
     starts, ends = [0.0] * n, [0.0] * n
     free, busy, prev_issue, mc_fence = ZERO_CLOCK, ZERO_CLOCK, 0.0, 0.0
-    dma_spans: list[StreamInterval] = []
-    pcie_spans: list[StreamInterval] = []
-    main_sw: list[StreamInterval] = []
-    sub_sw: list[StreamInterval] = []
-    main_trf: list[StreamInterval] = []
-    sub_trf: list[StreamInterval] = []
-    main_all: list[StreamInterval] = []
-    sram_xc: list[StreamInterval] = []
-    gather_dm: list[StreamInterval] = []
-    sub_vrf: list[StreamInterval] = []
+    sb = SpanBuffers()
     for i, st in enumerate(steps):
         fifo = step_fifo(st)
         ready = max(free.at(st.engine), prev_issue) if in_order else free.at(st.engine)
@@ -179,52 +177,53 @@ def simulate_timeline(
             continue
         if st.engine == Engine.DMA:
             if st.hbm_bytes > 0:
-                dma_spans.append(StreamInterval(ready, end, st.hbm_bytes))
+                sb.dma.append(StreamInterval(ready, end, st.hbm_bytes))
             match step_dm_port(st):
                 case DmPortMode.NONE:
                     pass
                 case DmPortMode.SRAM_XCLUSTER | DmPortMode.STOS_STOVRF_CONTEND:
-                    sram_xc.append(StreamInterval(ready, end))
+                    sb.sram_xc.append(StreamInterval(ready, end))
                 case DmPortMode.GATHER_DM_CONTEND:
-                    gather_dm.append(StreamInterval(ready, end))
+                    sb.gather_dm.append(StreamInterval(ready, end))
+                case DmPortMode.MCAST_DM_CONTEND:
+                    sb.mcast_dm.append(
+                        StreamInterval(ready, end, st.sram_write_bytes or st.hbm_bytes)
+                    )
                 case unreachable:
                     assert_never(unreachable)
         elif st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
-            pcie_spans.append(StreamInterval(ready, end, st.pcie_bytes))
+            sb.pcie.append(StreamInterval(ready, end, st.pcie_bytes))
         elif st.engine == Engine.MAIN:
-            main_all.append(StreamInterval(ready, end))
+            sb.main_all.append(StreamInterval(ready, end))
             if st.switch_active:
-                main_sw.append(StreamInterval(ready, end))
+                sb.main_sw.append(StreamInterval(ready, end))
             if st.trf_half >= 0:
-                main_trf.append(StreamInterval(ready, end, 0, st.trf_half))
+                sb.main_trf.append(StreamInterval(ready, end, 0, st.trf_half))
         elif st.engine == Engine.SUB:
             if st.switch_active:
-                sub_sw.append(StreamInterval(ready, end))
+                sb.sub_sw.append(StreamInterval(ready, end))
             if st.trf_half >= 0:
-                sub_trf.append(StreamInterval(ready, end, 0, st.trf_half))
+                sb.sub_trf.append(StreamInterval(ready, end, 0, st.trf_half))
             if st.dm_port == DmPortMode.STOS_STOVRF_CONTEND or "stovrf" in st.name.lower():
-                sub_vrf.append(StreamInterval(ready, end))
-    cont = pcie_dma_contention(pcie_spans, dma_spans, machine.pcie_hbm_contention_us_per_mib)
-    cont += pair_overlap_penalty(main_sw, sub_sw, machine.switch_ring_contention_us)
+                sb.sub_vrf.append(StreamInterval(ready, end))
+    cont = pcie_dma_contention(sb.pcie, sb.dma, machine.pcie_hbm_contention_us_per_mib)
+    cont += pair_overlap_penalty(sb.main_sw, sb.sub_sw, machine.switch_ring_contention_us)
     cont += pair_overlap_penalty(
-        main_trf, sub_trf, machine.trf_write_contention_us, match_trf_half=True
+        sb.main_trf, sb.sub_trf, machine.trf_write_contention_us, match_trf_half=True
     )
-    cont += stovrf_stretch_us(sub_vrf, sram_xc, STOS_STOVRF_STRETCH)
-    if main_all and sram_xc:
-        for ms in main_all:
-            for xs in sram_xc:
-                ov = min(ms.end_us, xs.end_us) - max(ms.start_us, xs.start_us)
-                if ov > 0.0:
-                    sc = sram_to_sram_main_contention_us(machine, ms.end_us - ms.start_us, ov)
-                    cont += max(0.0, sc.stretched_main_us - (ms.end_us - ms.start_us))
-    if main_all and gather_dm:
-        for gs in gather_dm:
-            ov = sum(
-                max(0.0, min(ms.end_us, gs.end_us) - max(ms.start_us, gs.start_us))
-                for ms in main_all
-            )
-            if ov > 0.0:
-                cont += GATHER_DM_STRETCH * min(ov, gs.end_us - gs.start_us)
+    cont += stovrf_stretch_us(sb.sub_vrf, sb.sram_xc, STOS_STOVRF_STRETCH)
+    cont += sram_xc_penalty(
+        sb.main_all,
+        sb.sram_xc,
+        lambda d, ov: sram_to_sram_main_contention_us(machine, d, ov).stretched_main_us,
+    )
+    cont += gather_dm_penalty(sb.main_all, sb.gather_dm, GATHER_DM_STRETCH)
+    cont += mcast_dm_penalty(
+        sb.main_all,
+        sb.mcast_dm,
+        MCAST_DM_CONTEND_TBPS * (machine.stream_tbps / 1.40),
+        MCAST_DM_MIN_BYTES,
+    )
     peak_sram = max((s.sram_pages for s in steps), default=0)
     return TimelineResult(
         max(ends) + cont, busy.to_mapping(), cont, peak_sram, tuple(starts), tuple(ends)

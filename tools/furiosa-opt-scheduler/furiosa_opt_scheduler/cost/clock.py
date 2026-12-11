@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 
 from ..ir.program import Engine, FrozenMapping
@@ -76,6 +76,37 @@ class StreamInterval:
     trf_half: int = -1
 
 
+class SpanBuffers:
+    """Mutable per-engine stream interval collectors for timeline simulation."""
+
+    __slots__ = (
+        "dma",
+        "pcie",
+        "main_sw",
+        "sub_sw",
+        "main_trf",
+        "sub_trf",
+        "main_all",
+        "sram_xc",
+        "gather_dm",
+        "mcast_dm",
+        "sub_vrf",
+    )
+
+    def __init__(self) -> None:
+        self.dma: list[StreamInterval] = []
+        self.pcie: list[StreamInterval] = []
+        self.main_sw: list[StreamInterval] = []
+        self.sub_sw: list[StreamInterval] = []
+        self.main_trf: list[StreamInterval] = []
+        self.sub_trf: list[StreamInterval] = []
+        self.main_all: list[StreamInterval] = []
+        self.sram_xc: list[StreamInterval] = []
+        self.gather_dm: list[StreamInterval] = []
+        self.mcast_dm: list[StreamInterval] = []
+        self.sub_vrf: list[StreamInterval] = []
+
+
 def pcie_dma_contention(
     pcie_spans: Sequence[StreamInterval],
     dma_spans: Sequence[StreamInterval],
@@ -147,6 +178,67 @@ def stovrf_stretch_us(
         )
         if ov > 0.0:
             total += stretch_mult * min(ov, sdur)
+    return total
+
+
+def gather_dm_penalty(
+    main_all: Sequence[StreamInterval],
+    gather_dm: Sequence[StreamInterval],
+    stretch: float,
+) -> float:
+    """Price gather-vs-Main DM port overlap stretch."""
+    if not main_all or not gather_dm or stretch <= 0.0:
+        return 0.0
+    total = 0.0
+    for gs in gather_dm:
+        ov = sum(
+            max(0.0, min(ms.end_us, gs.end_us) - max(ms.start_us, gs.start_us)) for ms in main_all
+        )
+        if ov > 0.0:
+            total += stretch * min(ov, gs.end_us - gs.start_us)
+    return total
+
+
+def mcast_dm_penalty(
+    main_all: Sequence[StreamInterval],
+    mcast_dm: Sequence[StreamInterval],
+    tbps: float,
+    min_bytes: int,
+) -> float:
+    """Price concurrent multicast DM-write port contention floor max(T_comp + B/BW, T_dma)."""
+    if not main_all or not mcast_dm or tbps <= 0.0:
+        return 0.0
+    total = 0.0
+    for ds in mcast_dm:
+        ddur = ds.end_us - ds.start_us
+        if ddur <= 0.0 or ds.nbytes < min_bytes:
+            continue
+        pen_full = ds.nbytes / (tbps * 1e6)
+        for ms in main_all:
+            ov = min(ms.end_us, ds.end_us) - max(ms.start_us, ds.start_us)
+            if ov > 0.0:
+                pen = pen_full * min(1.0, ov / ddur)
+                extra = pen - max(0.0, ds.end_us - ms.end_us)
+                if extra > 0.0:
+                    total += extra
+    return total
+
+
+def sram_xc_penalty(
+    main_all: Sequence[StreamInterval],
+    sram_xc: Sequence[StreamInterval],
+    stretch: Callable[[float, float], float],
+) -> float:
+    """Price Main-vs-cross-cluster SRAM DMA overlap contention via provided stretch model."""
+    if not main_all or not sram_xc:
+        return 0.0
+    total = 0.0
+    for ms in main_all:
+        mdur = ms.end_us - ms.start_us
+        for xs in sram_xc:
+            ov = min(ms.end_us, xs.end_us) - max(ms.start_us, xs.start_us)
+            if ov > 0.0:
+                total += max(0.0, stretch(mdur, ov) - mdur)
     return total
 
 

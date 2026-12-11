@@ -2878,3 +2878,409 @@ def test_stos_gcd_shatter_burst_fanout_stovrf_contention_and_tcb_rlir_defects() 
         DefectKind.HBM2HBM_STAIRCASE,
     ):
         assert dk not in clean_kinds
+
+
+def test_dm_xslice_repack_vs_direct_hbm_and_pcie_bcast2_burst_contiguity() -> None:
+    """DM cross-slice repack (~155 GB/s) loses to direct HBM (~250 GB/s); bcast2 41 vs 21 GB/s."""
+    m2 = Machine(chips=2)
+
+    p_rep = dma_prog(
+        "xslice_repack",
+        5_242_880,
+        op_type="dma",
+        role=OpRole.GATHER,
+        attrs={"dm_cross_slice_repack": True, "repack_src_slices": 64},
+    )
+    pk_rep = populate_all(p_rep, m2, chips=2)
+    sol_rep = fos.solve(p_rep, SearchSpec(machine=m2, chips=2))
+    assert sol_rep.verdict.verified
+    c_dir = next(c for c in pk_rep.raw["x"] if c.name == "dma_direct_hbm_norm")
+    c_rep = next(c for c in pk_rep.raw["x"] if c.name == "dma_staged_dm_repack")
+    assert 18.0 <= c_dir.cp_us() <= 23.0
+    assert 34.0 <= c_rep.cp_us() <= 42.0
+    assert c_dir.cp_us() + 14.0 <= c_rep.cp_us()
+    assert sol_rep.chosen["x"] == "dma_direct_hbm_norm"
+
+    p_bc = Program(
+        "bcast2_burst",
+        (0,),
+        (1,),
+        (
+            Op(
+                "bc",
+                "broadcast",
+                OpRole.PCIE,
+                (0,),
+                (1,),
+                attrs=FrozenMapping(
+                    {
+                        "collective": "broadcast",
+                        "bcast_burst_bytes": 640,
+                        "bcast_live_slices": 128,
+                        "bcast_bursts_per_slice": 4,
+                    }
+                ),
+            ),
+        ),
+        FrozenMapping(
+            {
+                0: TensorSpec(0, "x", Space.HBM, "bf16", FrozenMapping({"Rows": 256}), 655_360),
+                1: TensorSpec(
+                    1, "y", Space.HBM, "bf16", FrozenMapping({"Rows": 256}), 655_360, comm_chips=2
+                ),
+            }
+        ),
+        chips_hint=2,
+    )
+    pk_bc = populate_all(p_bc, m2, chips=2)
+    sol_bc = fos.solve(p_bc, SearchSpec(machine=m2, chips=2))
+    assert sol_bc.verdict.verified
+    c_con = min(c.cp_us() for c in pk_bc.raw["bc"] if c.name.startswith("bcast2_contig_"))
+    c_str = min(c.cp_us() for c in pk_bc.raw["bc"] if c.name.startswith("bcast2_strided640_"))
+    assert 14.0 <= c_con <= 18.0
+    assert 28.0 <= c_str <= 35.0
+    assert c_str >= 1.8 * c_con
+    assert sol_bc.chosen["bc"].startswith("bcast2_contig_")
+
+
+def test_direct_mcast_gather_dm_contention_odd256_head_and_fused_fold_crossover() -> None:
+    """Direct multicast DmaGather, 32 MiB DM contention floor, odd-256 head, fused-fold flip."""
+    m2 = Machine(chips=2)
+
+    ov_tl = simulate_timeline(
+        (
+            TimelineStep("main_win", Engine.MAIN, 69.0),
+            TimelineStep(
+                "mcast_g",
+                Engine.DMA,
+                20.55,
+                hbm_bytes=1_048_576,
+                sram_write_bytes=33_554_432,
+                dm_port=DmPortMode.MCAST_DM_CONTEND,
+            ),
+        ),
+        m2,
+    )
+    ser_tl = simulate_timeline(
+        (
+            TimelineStep("main_win", Engine.MAIN, 69.0),
+            TimelineStep(
+                "mcast_g",
+                Engine.DMA,
+                20.55,
+                deps=(0,),
+                hbm_bytes=1_048_576,
+                sram_write_bytes=33_554_432,
+                dm_port=DmPortMode.MCAST_DM_CONTEND,
+            ),
+        ),
+        m2,
+    )
+    assert 18.0 <= ov_tl.contention_us <= 23.0
+    assert 87.0 <= ov_tl.makespan_us <= 92.0
+    assert ser_tl.contention_us == 0.0
+
+    def shared_att(nm: str, attrs: dict[str, object]) -> Program:
+        return attend_prog(nm, 256, 16_384, 2048, 1024, attrs=attrs)
+
+    p_dm1 = shared_att(
+        "mcast_win1",
+        {
+            "direct_multicast_gather": True,
+            "prefix_windows": 1,
+            "prefix_multicast": 32,
+            "window_bytes": 1_048_576,
+        },
+    )
+    pk_dm1 = populate_all(p_dm1, m2, chips=2)
+    sol_dm1 = fos.solve(p_dm1, SearchSpec(machine=m2, chips=2))
+    assert sol_dm1.verdict.verified
+    c_dir = min(
+        c.cp_us() for c in pk_dm1.raw["attn"] if c.name.startswith("attend_shared_direct_mcast_")
+    )
+    c_rt = min(
+        c.cp_us() for c in pk_dm1.raw["attn"] if c.name.startswith("attend_shared_hbm_roundtrip_")
+    )
+    assert 19.0 <= c_dir <= 22.5 and 43.0 <= c_rt <= 50.0
+    assert sol_dm1.chosen["attn"].startswith("attend_shared_direct_mcast_")
+
+    p_tr1 = shared_att(
+        "fold_tr1",
+        {
+            "shared_fold_tile_rows": 1,
+            "prefix_windows": 32,
+            "prefix_multicast": 32,
+            "window_bytes": 1_048_576,
+        },
+    )
+    sol_tr1 = fos.solve(p_tr1, SearchSpec(machine=m2, chips=2))
+    assert sol_tr1.verdict.verified
+    assert sol_tr1.chosen["attn"].startswith("attend_shared_fused_fold_")
+
+    p_tr4 = shared_att(
+        "fold_tr4",
+        {
+            "shared_fold_tile_rows": 4,
+            "prefix_windows": 4,
+            "prefix_multicast": 32,
+            "window_bytes": 1_048_576,
+        },
+    )
+    sol_tr4 = fos.solve(p_tr4, SearchSpec(machine=m2, chips=2))
+    assert sol_tr4.verdict.verified
+    assert sol_tr4.chosen["attn"].startswith("attend_shared_unfused_fold_")
+
+    m1 = Machine(chips=1)
+    p_hd = proj_prog(
+        "dp_head_odd124k",
+        32,
+        5120,
+        124_160,
+        fp8=True,
+        attrs={"dp_head_proj": True, "allow_out_pad_2048": True},
+    )
+    pk_hd = populate_all(p_hd, m1, chips=1)
+    sol_hd = fos.solve(p_hd, SearchSpec(machine=m1, chips=1))
+    assert sol_hd.verdict.verified
+    u_odd = min(c.cp_us() for c in pk_hd.raw["proj"] if c.name.startswith("dp_head_odd256_"))
+    u_pad = min(c.cp_us() for c in pk_hd.raw["proj"] if c.name.startswith("dp_head_pad2048_"))
+    p_unsh = proj_prog(
+        "dp_head_unsharded_248k",
+        32,
+        5120,
+        248_320,
+        fp8=True,
+        attrs={"dp_head_proj": True},
+    )
+    sol_unsh = fos.solve(p_unsh, SearchSpec(machine=m1, chips=1))
+    assert sol_unsh.verdict.verified
+    assert u_pad < u_odd < sol_unsh.upper_bound_us
+    assert u_odd / u_pad >= 1.20
+    assert sol_hd.chosen["proj"].startswith("dp_head_pad2048_")
+
+
+def test_moe_paircl_bracket_51_56_and_small_wavegroup_cliff() -> None:
+    """PairCl crosses SuperGroup inside [51, 56] experts; MaxWaves<PairGroup picks 2cl WaveGroup."""
+    m2 = Machine(chips=2)
+
+    for act_e, prefix in (
+        (50, "paircl_active_moe_"),
+        (52, "paircl_active_moe_"),
+        (54, "supergroup_fixed_moe_"),
+        (60, "supergroup_fixed_moe_"),
+    ):
+        p = proj_prog(
+            f"moe_e{act_e}",
+            64,
+            2048,
+            256,
+            groups=256,
+            fp8=True,
+            attrs={"active_experts": act_e, "paircl_dispatch": True},
+        )
+        sol = fos.solve(p, SearchSpec(machine=m2, chips=2))
+        assert sol.verdict.verified
+        assert sol.chosen["proj"].startswith(prefix)
+
+    p_sm = proj_prog(
+        "moe_r64_w8",
+        64,
+        2048,
+        256,
+        groups=256,
+        fp8=True,
+        attrs={"max_waves": 8, "pair_group_waves": 16},
+    )
+    pk_sm = populate_all(p_sm, m2, chips=2)
+    sol_sm = fos.solve(p_sm, SearchSpec(machine=m2, chips=2))
+    assert sol_sm.verdict.verified
+    u_wg = min(c.cp_us() for c in pk_sm.raw["proj"] if c.name.startswith("moe_wavegroup_2cl_w8_"))
+    u_tl = min(c.cp_us() for c in pk_sm.raw["proj"] if c.name.startswith("moe_tail_1cl_"))
+    assert u_wg + 400.0 <= u_tl
+    assert sol_sm.chosen["proj"].startswith("moe_wavegroup_2cl_w8_")
+
+
+def test_iter_single_wave_512_dual_router_inner_w_page_and_conv1d_64sl() -> None:
+    """1-wave 512-slice iterative DM, dual router, innermost-W shared page, 64/256 conv1d."""
+    m4 = Machine(chips=4)
+    p_it = Program(
+        "iter_dm",
+        (0,),
+        (1,),
+        (
+            Op(
+                "sk",
+                "iter_norm",
+                OpRole.VE,
+                (0,),
+                (1,),
+                attrs=FrozenMapping({"iter_roundtrips": 38, "wave_stos_copies": 5, "row_waves": 8}),
+            ),
+        ),
+        FrozenMapping(
+            {
+                0: TensorSpec(0, "x", Space.DM, "bf16", FrozenMapping({"Rows": 512}), 1_048_576),
+                1: TensorSpec(1, "y", Space.DM, "bf16", FrozenMapping({"Rows": 512}), 1_048_576),
+            }
+        ),
+        chips_hint=4,
+    )
+    pk_it = populate_all(p_it, m4, chips=4)
+    sol_it = fos.solve(p_it, SearchSpec(machine=m4, chips=4))
+    assert sol_it.verdict.verified
+    u_1w = next(c for c in pk_it.raw["sk"] if c.name == "iter_single_wave_512sl").cp_us()
+    u_rl = next(c for c in pk_it.raw["sk"] if c.name == "iter_wave_rolled_stos").cp_us()
+    assert 18.0 <= u_1w <= 22.0 and u_rl >= 450.0
+    assert sol_it.chosen["sk"].startswith("iter_single_wave_512sl")
+
+    p_rt = Program(
+        "router_2cl",
+        (0,),
+        (1,),
+        (
+            Op(
+                "rt",
+                "router",
+                OpRole.VE,
+                (0,),
+                (1,),
+                attrs=FrozenMapping({"router_live_rows": 512}),
+            ),
+        ),
+        FrozenMapping(
+            {
+                0: TensorSpec(0, "x", Space.DM, "bf16", FrozenMapping({"Rows": 512}), 524_288),
+                1: TensorSpec(1, "y", Space.DM, "bf16", FrozenMapping({"Rows": 512}), 65_536),
+            }
+        ),
+        chips_hint=4,
+    )
+    sol_rt = fos.solve(p_rt, SearchSpec(machine=m4, chips=4))
+    assert sol_rt.verdict.verified
+    assert sol_rt.chosen["rt"].startswith("router_2cl_512sl")
+
+    m2 = Machine(chips=2)
+    p_pg = attend_prog(
+        "shared_pg_8w",
+        512,
+        8_192,
+        2048,
+        1024,
+        attrs={"shared_page_waves": 8, "page_atom_bytes": 16_384},
+    )
+    pk_pg = populate_all(p_pg, m2, chips=2)
+    sol_pg = fos.solve(p_pg, SearchSpec(machine=m2, chips=2))
+    assert sol_pg.verdict.verified
+    u_in = min(
+        c.cp_us() for c in pk_pg.raw["attn"] if c.name.startswith("attend_shared_page_inner_w_")
+    )
+    u_ou = min(c.cp_us() for c in pk_pg.raw["attn"] if c.name.startswith("attend_per_row_outer_w_"))
+    assert 1_050.0 <= (u_ou - u_in) <= 1_160.0
+    assert sol_pg.chosen["attn"].startswith("attend_shared_page_inner_w_")
+
+    p_cv = Program(
+        "conv1d_64sl",
+        (0,),
+        (1,),
+        (
+            Op(
+                "cv",
+                "causal_conv1d",
+                OpRole.OTHER,
+                (0,),
+                (1,),
+                attrs=FrozenMapping(
+                    {
+                        "channels": 6144,
+                        "tile_rows": 32,
+                        "ch_slices": 8,
+                        "row_groups": 8,
+                        "tu_passes": 4,
+                    }
+                ),
+            ),
+        ),
+        FrozenMapping(
+            {
+                0: TensorSpec(
+                    0, "x", Space.HBM, "bf16", FrozenMapping({"Rows": 512}), 512 * 6144 * 2
+                ),
+                1: TensorSpec(
+                    1, "y", Space.HBM, "bf16", FrozenMapping({"Rows": 512}), 512 * 6144 * 2
+                ),
+            }
+        ),
+        chips_hint=2,
+    )
+    pk_cv = populate_all(p_cv, m2, chips=2)
+    sol_cv = fos.solve(p_cv, SearchSpec(machine=m2, chips=2))
+    assert sol_cv.verdict.verified
+    u_64 = next(c for c in pk_cv.raw["cv"] if c.name == "conv1d_row_slice_tiled").cp_us()
+    u_8 = next(c for c in pk_cv.raw["cv"] if c.name == "conv1d_dm_tile32_sl8").cp_us()
+    assert u_8 >= 2.9 * u_64
+    assert sol_cv.chosen["cv"] == "conv1d_row_slice_tiled"
+
+
+def test_verify_rlir_flags_cross_pe_slice_tile_and_intra_slice_outermost_w() -> None:
+    """TCB verify_rlir flags cross-PE slice_tile DMA and outermost-W intra-slice VRU reduce."""
+    m = Machine(chips=2)
+    sol = fos.solve(proj_prog("tcb_xpe", 64, 1024, 1024), SearchSpec(machine=m, chips=2))
+    assert sol.verdict.verified
+
+    bad_rlir = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(
+                0,
+                "root/dma_xpe",
+                "Dma",
+                "DMA",
+                "slice_tile_halo",
+                0,
+                5_000,
+                detail="slice_tile start_pe=0 end_pe=1",
+            ),
+            make_cmd(
+                1,
+                "root/vru_red",
+                "TuExec",
+                "Main",
+                "vector_intra_slice_reduce",
+                5_000,
+                9_000,
+                detail="vector_intra_slice_reduce reduce_innermost=0 outermost",
+            ),
+        ),
+    )
+    bad_kinds = {d.kind for d in verify_rlir(sol.certificate, bad_rlir, m).defects}
+    assert DefectKind.CROSS_PE_SLICE_TILE in bad_kinds
+    assert DefectKind.SLICE_MAPPING_ILLEGAL in bad_kinds
+
+    clean_rlir = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(
+                0,
+                "root/dma_ok",
+                "Dma",
+                "DMA",
+                "slice_tile_ok",
+                0,
+                5_000,
+                detail="slice_tile start_pe=0 end_pe=0",
+            ),
+            make_cmd(
+                1,
+                "root/vru_ok",
+                "TuExec",
+                "Main",
+                "vector_intra_slice_reduce",
+                5_000,
+                9_000,
+                detail="vector_intra_slice_reduce reduce_innermost=1",
+            ),
+        ),
+    )
+    clean_kinds = {d.kind for d in verify_rlir(sol.certificate, clean_rlir, m).defects}
+    assert DefectKind.CROSS_PE_SLICE_TILE not in clean_kinds
+    assert DefectKind.SLICE_MAPPING_ILLEGAL not in clean_kinds

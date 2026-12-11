@@ -22,7 +22,7 @@ from .collective_modes import cluster_imbalance_us
 from .contraction_hw import DEFAULT_HW, CandSink, HwOptions, parse_hw_opts
 from .cuts import CutCandidate, Step
 from .loop_steps import SP_PAIRS, SliceWork, build_contraction_steps, build_io
-from .moe_modes import PairMoeArgs, emit_paircl_moe
+from .moe_modes import DEFAULT_MOE, MoeDispatchOpts, PairMoeArgs, emit_paircl_moe, parse_moe_opts
 from .sp2_modes import DEFAULT_SP2, Sp2Options, parse_sp2_opts
 
 
@@ -37,10 +37,7 @@ class ContractionOptions:
     active_groups: int = 0
     cluster_loads: Sequence[float] = ()
     sp2: Sp2Options = DEFAULT_SP2
-    pair_groups: int = 0
-    active_pair_groups: int = 0
-    paircl_dispatch: bool = False
-    supergroup_wave: int = 0
+    moe: MoeDispatchOpts = DEFAULT_MOE
 
 
 DEFAULT_OPTS = ContractionOptions()
@@ -67,10 +64,7 @@ def parse_contraction_opts(op: pr.Op) -> ContractionOptions:
         active_groups=ai("active_groups"),
         cluster_loads=cl_loads,
         sp2=parse_sp2_opts(op),
-        pair_groups=ai("pair_groups"),
-        active_pair_groups=ai("active_pair_groups"),
-        paircl_dispatch=bool(op.attrs.get("paircl_dispatch", False)),
-        supergroup_wave=ai("supergroup_wave"),
+        moe=parse_moe_opts(op),
     )
 
 
@@ -137,25 +131,8 @@ def emit_moe_dispatch(
         cands,
         sp_meta,
     )
-    if (
-        opts.pair_groups > 0
-        or opts.active_pair_groups > 0
-        or opts.paircl_dispatch
-        or opts.supergroup_wave > 0
-    ):
-        req = PairMoeArgs(
-            pk,
-            pn,
-            act_e,
-            act_ab,
-            act_ob,
-            ost_u,
-            opts.pair_groups,
-            opts.active_pair_groups,
-            opts.active_groups,
-            opts.paircl_dispatch,
-            opts.supergroup_wave,
-        )
+    if opts.moe.active:
+        req = PairMoeArgs(pk, pn, act_e, act_ab, act_ob, ost_u, opts.active_groups, opts.moe)
         emit_paircl_moe(w, seen, sink, req)
         return
     pg = max(1, math.ceil(act_e / 16))

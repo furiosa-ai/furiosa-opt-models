@@ -13,6 +13,7 @@ from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .fusion import build_io_cuts
 from .stos_modes import conv1d_vrf_modes
+from .transfer_modes import attr_int
 
 CONV1D_VRF_ELEMS_PER_US: Final[float] = 640.0
 CONV1D_PER_ROW_HBM_US: Final[float] = 11.4
@@ -26,6 +27,7 @@ class ConvTileSpec:
     tile_rows: int
     active_slices: int
     tu_passes: int
+    state_dmas: int = 1
 
 
 def conv1d_tile_us(m: Machine, spec: ConvTileSpec) -> float:
@@ -37,9 +39,9 @@ def conv1d_tile_us(m: Machine, spec: ConvTileSpec) -> float:
     elems_sl = spec.tile_rows * (ch_cl / act_sl)
     rate = CONV1D_VRF_ELEMS_PER_US * (m.clock_ghz / 2.0)
     tu_tile = max(m.tu_start_us, elems_sl / rate) * max(1, spec.tu_passes)
-    dma_tile = 3.0 * m.store_launch_us + (spec.tile_rows * spec.channels * 2.0) / (
-        m.stream_tbps * 1e6
-    )
+    dma_tile = max(1, spec.state_dmas) * m.store_launch_us + (
+        spec.tile_rows * spec.channels * 2.0
+    ) / (m.stream_tbps * 1e6)
     return tiles * (tu_tile + dma_tile)
 
 
@@ -186,19 +188,18 @@ def conv1d_modes(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
     ) or (make_tpl(None, Space.HBM),)
     if vrf_c := conv1d_vrf_modes(op, ic, oc, ip, nb, m):
         return tuple(vrf_c)
-    if "tile_rows" in op.attrs or "active_slices_per_cluster" in op.attrs:
+    if any(k in op.attrs for k in ("tile_rows", "active_slices_per_cluster", "row_groups")):
         rows = infer_rows(outs[0] if outs else (ins[0] if ins else None))
-        ch_raw = op.attrs.get("channels", 6144)
-        ch = max(1, int(ch_raw) if isinstance(ch_raw, (int, float)) else 6144)
-        tr_raw = op.attrs.get("tile_rows", 32)
-        tr = max(1, int(tr_raw) if isinstance(tr_raw, (int, float)) else 32)
-        sl_raw = op.attrs.get("active_slices_per_cluster", 24)
-        act_sl = max(1, int(sl_raw) if isinstance(sl_raw, (int, float)) else 24)
-        tp_raw = op.attrs.get("tu_passes", 7)
-        passes = max(1, int(tp_raw) if isinstance(tp_raw, (int, float)) else 7)
-        ch_u = conv1d_tile_us(m, ConvTileSpec(rows, ch, tr, act_sl, passes))
-        hi_sl = max(act_sl, min(m.slices_per_chip // max(1, m.clusters), CONV1D_ROW_SLICE_TARGET))
-        row_u = conv1d_tile_us(m, ConvTileSpec(rows, ch, tr, hi_sl, passes))
+        ch = max(1, attr_int(op, "channels", 6144))
+        tr = max(1, attr_int(op, "tile_rows", 32))
+        csl = max(1, attr_int(op, "ch_slices", 8))
+        rgr = max(0, attr_int(op, "row_groups", 0))
+        act_sl = max(1, attr_int(op, "active_slices_per_cluster", csl if rgr else 24))
+        passes = max(1, attr_int(op, "tu_passes", 7))
+        ch_u = conv1d_tile_us(m, ConvTileSpec(rows, ch, tr, act_sl, passes, state_dmas=3))
+        tgt_sl = csl * rgr if rgr > 0 else CONV1D_ROW_SLICE_TARGET
+        hi_sl = max(act_sl, min(m.slices_per_chip // max(1, m.clusters), tgt_sl))
+        row_u = conv1d_tile_us(m, ConvTileSpec(rows, ch, tr, hi_sl, passes, state_dmas=1))
         hbm_u = rows * CONV1D_PER_ROW_HBM_US * (1.40 / m.stream_tbps)
         return (
             make_candidate(

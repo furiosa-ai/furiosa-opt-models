@@ -18,7 +18,13 @@ from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .dma_modes import multicast_hw_modes
 from .fusion import build_io_cuts
-from .sram_modes import aligned_store_modes, bcast_ring_reject, hbm_bcast_cand, weight_mcast_modes
+from .sram_modes import (
+    aligned_store_modes,
+    bcast_ring_reject,
+    hbm_bcast_cand,
+    iter_wave_modes,
+    weight_mcast_modes,
+)
 from .transfer_modes import multicast_sram_us
 
 
@@ -231,16 +237,19 @@ def unaligned_store_candidates(
 
 
 def ve_div_candidates(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
-    """Price iterative vector_fp_div (~118 cyc/4-lane vec) vs scalar Mode10(1.0) recip + MulF."""
-    if op.op_type not in ("div", "fp_div", "vector_fp_div") and not any(
-        bool(op.attrs.get(k, False)) for k in ("vector_fp_div", "allow_recip_mul")
-    ):
-        return ()
+    """Price iterative vector_fp_div (~118 cyc/4-lane vec) vs Mode10 recip and iter wave modes."""
     ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
     ip = tuple(range(len(op.inputs)))
+    nb = max((t.nbytes for t in (*ins, *outs) if t), default=4096)
+    io = build_io_cuts(op, ins, outs, Space.DM)
+    if it_c := iter_wave_modes(op, io.in_cuts, io.out_cuts, ip, nb, m):
+        return tuple(it_c)
+    if op.op_type not in ("div", "fp_div", "vector_fp_div") and not (
+        op.attrs.get("vector_fp_div") or op.attrs.get("allow_recip_mul")
+    ):
+        return ()
     ot = outs[0] if outs else (ins[0] if ins else None)
     eb = max(0.5, dtype_bytes(ot.dtype) if ot else 2.0)
-    nb = max((t.nbytes for t in (*ins, *outs) if t), default=4096)
     rows = max(1, attr_int(op, "rows", infer_rows(ot)))
     cols = max(1, attr_int(op, "cols", max(1, round(nb / max(1.0, rows * eb)))))
     waves, w_rows = max(1, attr_int(op, "waves", max(1, math.ceil(rows / 16)))), min(rows, 16)
@@ -248,7 +257,6 @@ def ve_div_candidates(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidat
     vec_us = 118.0 / (4.0 * 1000.0 * m.clock_ghz)
     div_u = waves * tile_el * vec_us
     recip_u = waves * (w_rows * vec_us + tile_el / (1000.0 * m.main_values_ns))
-    io = build_io_cuts(op, ins, outs, Space.DM)
     s_div = (Step("ve_fp_div", Engine.MAIN, div_u, (), ip),)
     s_rec = (Step("ve_mode10_recip_mul", Engine.MAIN, recip_u, (), ip),)
     return (

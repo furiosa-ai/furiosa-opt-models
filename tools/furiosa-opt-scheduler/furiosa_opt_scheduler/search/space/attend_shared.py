@@ -10,12 +10,19 @@ from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec,
 from ...machine import laws
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
-from .fusion import build_io_cuts
+from .stos_modes import wave_pad_gather as wave_pad_gather
 from .transfer_modes import indirect_gather_us
 
 SHARED_MCAST_TBPS: Final[float] = 0.46
 HETERO_GATHER_WIN_US: Final[float] = 397.5
 LEAF_BRANCH_MAX_ROWS: Final[int] = 32
+DIRECT_MCAST_TBPS: Final[float] = 1.63
+MCAST_ROUNDTRIP_MULT: Final[float] = 2.25
+DM_CONTEND_TBPS: Final[float] = 1.60
+FUSED_FOLD_GAIN_US: Final[float] = 9.79
+FUSED_FOLD_PRESSURE_US: Final[float] = 4.60
+FUSED_FOLD_DM_CAP: Final[int] = 131_072
+SHARED_PAGE_WAVE_US: Final[float] = 137.57
 
 
 def padded_wave_rows(live_rows: int, wave_rows: int) -> int:
@@ -25,8 +32,17 @@ def padded_wave_rows(live_rows: int, wave_rows: int) -> int:
 
 
 def wave_pad_attend(op: Op, prog: Program, m: Machine) -> list[CutCandidate]:
-    """Price minimum-wave padding ceil(live/Rw)*Rw and leaf-local Rw=16/32 branches."""
-    if "min_wave_rows" not in op.attrs:
+    """Price minimum-wave padding, direct multicast gather, fused-fold, and shared-page KV."""
+    wants_sf = any(
+        k in op.attrs
+        for k in (
+            "direct_multicast_gather",
+            "shared_fold_tile_rows",
+            "shared_page_waves",
+            "shared_page_table",
+        )
+    )
+    if "min_wave_rows" not in op.attrs and not wants_sf:
         return []
     from .attend_paged import PipeMode, emit_pipe_cands
 
@@ -50,6 +66,13 @@ def wave_pad_attend(op: Op, prog: Program, m: Machine) -> list[CutCandidate]:
     base_macs = ot.macs if (ot and ot.macs > 0) else max(1, 2 * live * qd * ctx)
     fp8_o = bool(ot and ot.fp8)
     ic = tuple(make_tpl(t, Space.HBM if (t and t.space == Space.HBM) else Space.DM) for t in ins)
+    if wants_sf and "min_wave_rows" not in op.attrs:
+        res_sf: list[CutCandidate] = []
+        qk, pv = base_macs // 2, base_macs - base_macs // 2
+        shared_fold_modes(
+            op, ic, outs, m, rows=rows, kv_b=kv_b, qk=qk, pv=pv, fp8_o=fp8_o, res=res_sf
+        )
+        return res_sf
     specs = [(f"wave_pad_rw{rw_hi}", rw_hi, 0.0)]
     if (
         bool(op.attrs.get("allow_wave_branch", True))
@@ -75,48 +98,6 @@ def wave_pad_attend(op: Op, prog: Program, m: Machine) -> list[CutCandidate]:
     return res
 
 
-def wave_pad_gather(op: Op, prog: Program, m: Machine) -> list[CutCandidate]:
-    """Price batched gather minimum-wave padding ceil(live/Rw)*Rw and leaf-local Rw=16/32."""
-    if "min_wave_rows" not in op.attrs:
-        return []
-    ins = [prog.tensors.get(v) for v in op.inputs]
-    outs = [prog.tensors.get(v) for v in op.outputs]
-    gb = (
-        int(op.attrs["transfer_nbytes"])
-        if "transfer_nbytes" in op.attrs
-        else (
-            outs[0].nbytes if (outs and outs[0]) else max((t.nbytes for t in ins if t), default=0)
-        )
-    )
-    if gb <= 0:
-        return []
-    ip_t = tuple(range(len(op.inputs)))
-    ic_h = build_io_cuts(op, ins, outs, Space.HBM).in_cuts
-    oc_d = build_io_cuts(op, ins, outs, Space.DM).out_cuts
-    live = max(1, attr_int(op, "live_local_rows", attr_int(op, "rows", 4)))
-    rw_hi = max(1, attr_int(op, "min_wave_rows", 128))
-    atom_b = max(1, attr_int(op, "page_atom_bytes", attr_int(op, "indirect_atom_bytes", 16_384)))
-    rws = [(f"gather_wave_pad_rw{rw_hi}", rw_hi, 0.0)]
-    if (
-        bool(op.attrs.get("allow_wave_branch", True))
-        and live <= LEAF_BRANCH_MAX_ROWS
-        and rw_hi > 32
-    ):
-        rws.append(("gather_wave_branch_rw16", 16, m.branch_exit_drain_us))
-        rws.append(("gather_wave_branch_rw32", 32, m.branch_exit_drain_us))
-    out: list[CutCandidate] = []
-    for nm, rw, br_u in rws:
-        pad_r = padded_wave_rows(live, rw)
-        waves, eff_b = max(1, pad_r // rw), max(1, round(gb * (pad_r / live)))
-        g_u = waves * indirect_gather_us(m, math.ceil(eff_b / waves), atom_b) + br_u
-        out.append(
-            make_candidate(
-                nm, op, ic_h, oc_d, (Step(f"g_rw{rw}", Engine.DMA, g_u, (), ip_t, 0, eff_b),), 2
-            )
-        )
-    return out
-
-
 def attr_int(op: Op, key: str, default: int) -> int:
     raw = op.attrs.get(key, default)
     return max(1, int(raw) if isinstance(raw, (int, float)) else default)
@@ -125,6 +106,91 @@ def attr_int(op: Op, key: str, default: int) -> int:
 def attr_float(op: Op, key: str, default: float) -> float:
     raw = op.attrs.get(key, default)
     return max(0.0, float(raw) if isinstance(raw, (int, float)) else default)
+
+
+def shared_fold_modes(
+    op: Op,
+    ic_t: Sequence[ShapeTemplate],
+    outs: Sequence[TensorSpec | None],
+    m: Machine,
+    *,
+    rows: int,
+    kv_b: int,
+    qk: int,
+    pv: int,
+    fp8_o: bool,
+    res: list[CutCandidate],
+) -> None:
+    """Emit direct multicast DmaGather, TileRows fused-fold crossover, and innermost-W page KV."""
+    ip, ic_k = tuple(range(len(op.inputs))), tuple(ic_t)
+    bw_sc, clk = m.stream_tbps / 1.40, 2.0 / m.clock_ghz
+    want_dm = bool(op.attrs.get("direct_multicast_gather", False))
+    want_ff = "shared_fold_tile_rows" in op.attrs
+    if want_dm or want_ff:
+        wins = attr_int(op, "prefix_windows", 32)
+        mcast = max(2, attr_int(op, "prefix_multicast", 32))
+        win_b = attr_int(op, "window_bytes", kv_b // wins if kv_b > 0 else 1_048_576)
+        dm_b = win_b * mcast
+        dir_u = max(
+            m.gather_start_us + win_b / (m.gather_tbps * 1e6),
+            dm_b / (DIRECT_MCAST_TBPS * bw_sc * 1e6),
+        )
+        rt_u = dir_u * MCAST_ROUNDTRIP_MULT
+        comp_u = max(1.0, attr_float(op, "compute_window_us", 69.0)) * clk
+        cont_u = (dm_b / (DM_CONTEND_TBPS * bw_sc * 1e6)) if dm_b >= 16_777_216 else 0.0
+        for sp in (Space.DM, Space.HBM):
+            oc = tuple(make_tpl(t, sp) for t in outs) or (make_tpl(None, sp),)
+            sfx = sp.lower()
+            if want_dm:
+                d_tot = dir_u if wins == 1 else (dir_u + (wins - 1) * max(comp_u + cont_u, dir_u))
+                r_tot = (
+                    rt_u
+                    if wins == 1
+                    else (rt_u + (wins - 1) * (max(comp_u + cont_u, rt_u) + 6.95 * clk))
+                )
+                for nm, u in (("shared_direct_mcast", d_tot), ("shared_hbm_roundtrip", r_tot)):
+                    st = (Step(nm, Engine.DMA, u, (), ip, 0, wins * win_b),)
+                    res.append(make_candidate(f"attend_{nm}_{sfx}", op, ic_k, oc, st, 6))
+            if want_ff:
+                tr = attr_int(op, "shared_fold_tile_rows", 1)
+                fits = (
+                    tr < 4
+                    and (tr * attr_int(op, "kv_groups", 4) * attr_int(op, "head_dim", 256) * 24)
+                    <= FUSED_FOLD_DM_CAP
+                )
+                unf_u = wins * max(comp_u + cont_u, dir_u)
+                delta = (-FUSED_FOLD_GAIN_US if fits else FUSED_FOLD_PRESSURE_US) * clk
+                fus_u = wins * max(comp_u + cont_u + delta, dir_u)
+                for nm, u, pg in (
+                    ("shared_fused_fold", fus_u, 6),
+                    ("shared_unfused_fold", unf_u, 5),
+                ):
+                    res.append(
+                        make_candidate(
+                            f"attend_{nm}_{sfx}",
+                            op,
+                            ic_k,
+                            oc,
+                            (Step(nm, Engine.MAIN, u, (), ip),),
+                            pg,
+                        )
+                    )
+    if "shared_page_waves" in op.attrs or bool(op.attrs.get("shared_page_table", False)):
+        w_cnt = attr_int(op, "shared_page_waves", max(1, math.ceil(rows / 64)))
+        g_sh = indirect_gather_us(m, max(1, kv_b), attr_int(op, "page_atom_bytes", 16_384))
+        saved_u = w_cnt * SHARED_PAGE_WAVE_US / bw_sc
+        base_m = laws.mac(m, qk, fp8=fp8_o, tu_cmds=w_cnt) + laws.mac(m, pv, tu_cmds=w_cnt)
+        for sp in (Space.DM, Space.HBM):
+            oc = tuple(make_tpl(t, sp) for t in outs) or (make_tpl(None, sp),)
+            for nm, gu, pg in (
+                ("shared_page_inner_w", g_sh, 5),
+                ("per_row_outer_w", g_sh + saved_u, 4),
+            ):
+                st = (
+                    Step(f"{nm}_g", Engine.DMA, gu, (), ip, 0, kv_b),
+                    Step(f"{nm}_m", Engine.MAIN, base_m, (0,), ip),
+                )
+                res.append(make_candidate(f"attend_{nm}_{sp.lower()}", op, ic_k, oc, st, pg))
 
 
 def emit_shared_prefix(

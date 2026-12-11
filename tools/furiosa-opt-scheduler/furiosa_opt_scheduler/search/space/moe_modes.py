@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from ...ir.program import Engine, Space
+from ...ir.program import Engine, Op, Space
 from ...machine.spec import Machine
 from .collective import StepChain
 from .contraction_hw import CandSink
@@ -15,7 +15,10 @@ from .loop_steps import SP_PAIRS, SliceWork
 ACTIVE_PAIR_GROUP_US = 36.8
 STATIC_PAIR_GROUP_US = 29.5
 PAIRCL_PAIR_US = 18.6
+PAIRCL_CROSS_EXPERTS = 53
 SUPERGROUP_FIXED_US = 490.0
+TAIL_1CL_US = 1_100.0
+WAVEGROUP_2CL_US = 640.0
 LIVE1_PAIR_US = 15.0
 LIVE1_BASE_US = 156.9
 COMPACT64_EXTRA_US = 130.1
@@ -34,6 +37,44 @@ class MoeModeSpec:
 
 
 @dataclass(frozen=True, slots=True)
+class MoeDispatchOpts:
+    pair_groups: int = 0
+    active_pair_groups: int = 0
+    paircl_dispatch: bool = False
+    supergroup_wave: int = 0
+    max_waves: int = 0
+    pair_group_waves: int = 16
+
+    @property
+    def active(self) -> bool:
+        return bool(
+            self.pair_groups > 0
+            or self.active_pair_groups > 0
+            or self.paircl_dispatch
+            or self.supergroup_wave > 0
+            or self.max_waves > 0
+        )
+
+
+DEFAULT_MOE = MoeDispatchOpts()
+
+
+def parse_moe_opts(op: Op) -> MoeDispatchOpts:
+    def ai(key: str, default: int = 0) -> int:
+        v = op.attrs.get(key)
+        return int(v) if isinstance(v, (int, float)) else default
+
+    return MoeDispatchOpts(
+        ai("pair_groups"),
+        ai("active_pair_groups"),
+        bool(op.attrs.get("paircl_dispatch", False)),
+        ai("supergroup_wave"),
+        ai("max_waves"),
+        max(1, ai("pair_group_waves", 16)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class PairMoeArgs:
     pk: int
     pn: int
@@ -41,11 +82,8 @@ class PairMoeArgs:
     act_ab: int
     act_ob: int
     ost_u: float
-    pair_groups: int
-    active_pair_groups: int
     active_groups: int
-    paircl_dispatch: bool
-    supergroup_wave: int
+    cfg: MoeDispatchOpts
 
 
 def pair_group_steps(dur_u: float, w_b: int, store_step: Step | None = None) -> StepChain:
@@ -98,18 +136,30 @@ def paircl_moe_specs(m: Machine, act_e: int, gc: int, mc: int, wb: int) -> list[
     ]
 
 
+def wavegroup_cliff_specs(
+    m: Machine, max_waves: int, pair_group_waves: int, wb: int
+) -> list[MoeModeSpec]:
+    """Price 2-cluster scaled WaveGroup min(PairGroup, MaxWaves) vs 1-cluster tail fallback."""
+    d_sc = 1.005 / m.gather_tbps
+    wg = max(1, min(pair_group_waves, max_waves))
+    return [
+        MoeModeSpec(f"moe_wavegroup_2cl_w{wg}", WAVEGROUP_2CL_US * d_sc, wb, 4, 2),
+        MoeModeSpec("moe_tail_1cl", TAIL_1CL_US * d_sc, wb, 3, 1),
+    ]
+
+
 def emit_paircl_moe(w: SliceWork, seen: set[str], sink: CandSink, req: PairMoeArgs) -> None:
     """Emit pair-group dbuf, PairCl 9.3 us/expert crossover, live1 direct, and W=32 SuperGroup."""
     m, (gc, mc, _, _), (_, wb, _) = w.m, w.dims, w.nbs
-    d_sc = 1.005 / m.gather_tbps
-    if req.supergroup_wave > 0:
-        grps = req.pair_groups or max(1, math.ceil(gc / 16))
+    d_sc, cfg = 1.005 / m.gather_tbps, req.cfg
+    if cfg.supergroup_wave > 0:
+        grps = cfg.pair_groups or max(1, math.ceil(gc / 16))
         ost_w = (
             Step("o_store", Engine.DMA, req.ost_u, (2,), (), 0, req.act_ob)
             if req.act_ob > 0
             else None
         )
-        mode = f"supergroup_wave{req.supergroup_wave}"
+        mode = f"supergroup_wave{cfg.supergroup_wave}"
         for asp, osp in SP_PAIRS:
             cn = (
                 f"{mode}_k{req.pk}_n{req.pn}_cG{w.ptag}_b2_"
@@ -118,18 +168,20 @@ def emit_paircl_moe(w: SliceWork, seen: set[str], sink: CandSink, req: PairMoeAr
             if cn not in seen:
                 seen.add(cn)
                 ch = pair_wave_steps(
-                    m, grps, req.supergroup_wave, wb, ost_w if osp == Space.HBM else None
+                    m, grps, cfg.supergroup_wave, wb, ost_w if osp == Space.HBM else None
                 )
                 sink.add(cn, ch, asp, osp, 4, 2, mode, req.act_ab, req.act_ob)
         return
     ost_s = (
         Step("o_store", Engine.DMA, req.ost_u, (3,), (), 0, req.act_ob) if req.act_ob > 0 else None
     )
-    if req.paircl_dispatch:
+    if 0 < cfg.max_waves < cfg.pair_group_waves:
+        specs = wavegroup_cliff_specs(m, cfg.max_waves, cfg.pair_group_waves, wb)
+    elif cfg.paircl_dispatch:
         specs = paircl_moe_specs(m, req.act_e, gc, mc, wb)
     else:
-        tot_pg = req.pair_groups or max(16, req.active_pair_groups)
-        n_act = min(tot_pg, max(1, req.active_pair_groups or req.active_groups or tot_pg))
+        tot_pg = cfg.pair_groups or max(16, cfg.active_pair_groups)
+        n_act = min(tot_pg, max(1, cfg.active_pair_groups or req.active_groups or tot_pg))
         specs = [
             MoeModeSpec(
                 "active_pair_group_dbuf",
