@@ -562,6 +562,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "furiosa-opt-mlxcel"
+version = "0.1.0"
+dependencies = [
+ "furiosa-opt-engine",
+ "furiosa-opt-models",
+ "furiosa-opt-std",
+ "libc",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "furiosa-opt-models"
 version = "0.1.0"
 dependencies = [

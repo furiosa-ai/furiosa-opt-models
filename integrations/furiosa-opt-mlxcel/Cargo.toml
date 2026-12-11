@@ -1,0 +1,20 @@
+# The engine as mlxcel's RNGD plugin: a shared library written against
+# `include/mlxcel_rngd.h` alone, which mlxcel loads at run time. It links nothing of mlxcel,
+# and mlxcel links nothing of it.
+[package]
+name = "furiosa-opt-mlxcel"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+furiosa-opt-engine = { path = "../../crates/furiosa-opt-engine" }
+furiosa-opt-models = { path = "../../crates/furiosa-opt-models" }
+furiosa-opt-std = { workspace = true }
+libc = "0.2"
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+tokio = { version = "1", features = ["rt"] }
