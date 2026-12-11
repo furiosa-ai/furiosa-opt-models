@@ -8,6 +8,7 @@ from typing import NamedTuple
 from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec, dtype_bytes
 from ...machine import kernel_laws as kl, laws
 from ...machine.spec import Machine
+from .attend_modes import append_attend_store, emit_attend_active_modes
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 
 
@@ -49,9 +50,7 @@ def infer_attend_macs(
 
 
 def with_store(st: list[Step], su: float, ot: TensorSpec | None) -> tuple[Step, ...]:
-    if su > 0.0 and ot is not None:
-        st.append(Step("attend_store", Engine.DMA, su, (len(st) - 1,), (), 0, ot.nbytes))
-    return tuple(st)
+    return tuple(append_attend_store(st, su, ot))
 
 
 def piped_steps(
@@ -266,4 +265,5 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
                     3,
                     "rotated_pipe",
                 )
+    emit_attend_active_modes(op, prog, m, res)
     return tuple(res)

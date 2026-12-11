@@ -10,6 +10,7 @@ from ...ir.program import Engine, Op, OpRole, Program, Space, SsaError
 from ...machine import laws
 from ...machine.routing_laws import contiguous_dma_us
 from ...machine.spec import Machine
+from .active_modes import multicast_candidates, unaligned_store_candidates
 from .attend import attend_candidates
 from .collective import pcie_candidates
 from .contraction import contraction_candidates
@@ -46,20 +47,16 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
     ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
     ip, nb = tuple(range(len(op.inputs))), max((t.nbytes for t in (*ins, *outs) if t), default=4096)
     if op.role == OpRole.MULTICAST:
-        io = build_io_cuts(op, ins, outs, Space.DM)
-        us = laws.tdma(m, max(64, math.ceil(nb / m.slices_per_chip)), run_bytes=64)
-        return (
-            make_candidate(
-                "multicast_tdma",
-                op,
-                io.in_cuts,
-                io.out_cuts,
-                (Step("tdma", Engine.DMA, us, (), ip),),
-            ),
-        )
+        return tuple(multicast_candidates(op, ins, outs, ip, nb, m))
     if op.role == OpRole.GATHER:
         if op.op_type == "dmascatter":
             upd_b = ins[0].nbytes if (ins and ins[0]) else 0
+            if (
+                rmw := unaligned_store_candidates(
+                    op, ins, outs, ip, upd_b, m, prefix="scatter", scatter_layout=True
+                )
+            ) is not None:
+                return tuple(rmw)
             us = laws.store(m, upd_b, 256, active_slices=512) if upd_b > 0 else m.store_launch_us
             st = (Step("dma_scatter", Engine.DMA, us, (), ip, 0, upd_b),)
             oc = build_io_cuts(op, ins, outs, Space.HBM).out_cuts
@@ -78,10 +75,20 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
             )
         if op.op_type == "dma" or bool(op.attrs.get("contiguous_dma")):
             tb = int(op.attrs["transfer_nbytes"]) if "transfer_nbytes" in op.attrs else nb
-            us = contiguous_dma_us(m, tb) if tb > 0 else m.store_launch_us
             in_sp = (
                 ins[0].space if (ins and ins[0] and ins[0].space != Space.UNKNOWN) else Space.HBM
             )
+            if (
+                in_sp == Space.DM
+                and (
+                    rmw := unaligned_store_candidates(
+                        op, ins, outs, ip, tb, m, prefix="dma", scatter_layout=False
+                    )
+                )
+                is not None
+            ):
+                return tuple(rmw)
+            us = contiguous_dma_us(m, tb) if tb > 0 else m.store_launch_us
             isps = (in_sp,) if in_sp == Space.HBM else (in_sp, Space.HBM)
             st = (Step("dma_contig", Engine.DMA, us, (), ip, 0, tb),)
             return tuple(
