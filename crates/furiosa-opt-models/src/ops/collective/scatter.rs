@@ -1282,7 +1282,6 @@ fn load_local_remote_quarters<S: AxisName, Width: AxisName>(
     load_qtr(device, p3, s1, 3);
 }
 
-
 fn load_local_remote_pair<S: AxisName, Width: AxisName>(
     device: &mut Device,
     local0: &HbmTensor<bf16, ChipMap<2>, m![S, { Symbol<Part<Width, 2>> }]>,
@@ -1710,11 +1709,17 @@ where
                 });
         let (p0, p1, p2, p3) = (p0.unwrap(), p1.unwrap(), p2.unwrap(), p3.unwrap());
         reduce_scatter_tiles(device, |device, at, s0, s1| {
-            load_local_remote_quarters(device, (&l0, &l1, &l2, &l3), (&p0, &p1, &p2, &p3), at, s0, s1);
+            load_local_remote_quarters(
+                device,
+                (&l0, &l1, &l2, &l3),
+                (&p0, &p1, &p2, &p3),
+                at,
+                s0,
+                s1,
+            );
         })
     }
 }
-
 
 #[derive(DeviceSend)]
 pub struct LinearScatterNorm<
@@ -1970,7 +1975,6 @@ where
         )
     }
 }
-
 
 #[derive(DeviceSend)]
 pub struct ReduceScatterRms<

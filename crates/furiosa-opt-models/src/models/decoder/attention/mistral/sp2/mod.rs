@@ -130,7 +130,8 @@ pub type KvRows1k = HbmTensor<bf16, Chips, m![LayerRowAxis1k, LocalKvWidth]>;
 pub type AttnRotation = Rotation<Head, Chips, LayerRowAxis>;
 pub type AttnRotation1k = Rotation<Head, Chips, LayerRowAxis1k>;
 pub type AttnBlocks = Blocks<LocalKvHeads, Head, f8e4m3, Chips>;
-pub type DecodeItems = Items<LocalKvHeads, QueryGroups<4>, Head, Waves<64>, Chips, WideTime128, f8e4m3>;
+pub type DecodeItems =
+    Items<LocalKvHeads, QueryGroups<4>, Head, Waves<64>, Chips, WideTime128, f8e4m3>;
 pub type DecodeShape = ItemsShape<<f8e4m3 as Records>::Shape>;
 pub type AttnPages = DecodeItems;
 pub type AttnPages1k = CausalChunkPages<AttnWindows1k, Chips>;
@@ -210,7 +211,13 @@ pub struct NemoFusedLayer256 {
 
 impl<'a, Env: Copy>
     Module<
-        (&'a ShardQuantRows, &'a AttnRotation, &'a AttnBlocks, &'a AttnPages, &'a DecodeShape),
+        (
+            &'a ShardQuantRows,
+            &'a AttnRotation,
+            &'a AttnBlocks,
+            &'a AttnPages,
+            &'a DecodeShape,
+        ),
         Env,
         &mut (),
     > for NemoFusedLayer256
@@ -231,7 +238,14 @@ impl<'a, Env: Copy>
         ),
     ) -> ShardQuantRows {
         r256_fused_schedule::nemo_r256_fused_step(
-            device, self, &mut (), x, rotation, cache, pages, shape,
+            device,
+            self,
+            &mut (),
+            x,
+            rotation,
+            cache,
+            pages,
+            shape,
         )
         .0
     }
@@ -252,7 +266,13 @@ pub struct NemoTailLayer256 {
 
 impl<'a, Env: Copy>
     Module<
-        (&'a ShardQuantRows, &'a AttnRotation, &'a AttnBlocks, &'a AttnPages, &'a DecodeShape),
+        (
+            &'a ShardQuantRows,
+            &'a AttnRotation,
+            &'a AttnBlocks,
+            &'a AttnPages,
+            &'a DecodeShape,
+        ),
         Env,
         &mut (),
     > for NemoTailLayer256
@@ -273,7 +293,14 @@ impl<'a, Env: Copy>
         ),
     ) -> ShardLayerRows {
         r256_tail_schedule::nemo_r256_tail_step(
-            device, self, &mut (), x, rotation, cache, pages, shape,
+            device,
+            self,
+            &mut (),
+            x,
+            rotation,
+            cache,
+            pages,
+            shape,
         )
         .0
     }
@@ -316,7 +343,12 @@ pub struct NemoFusedLayer1k {
 
 impl<'a, Env: Copy>
     Module<
-        (&'a ShardQuantRows1k, &'a AttnRotation1k, &'a AttnBlocks, &'a AttnPages1k),
+        (
+            &'a ShardQuantRows1k,
+            &'a AttnRotation1k,
+            &'a AttnBlocks,
+            &'a AttnPages1k,
+        ),
         Env,
         &mut (),
     > for NemoFusedLayer1k
@@ -363,7 +395,12 @@ pub struct NemoTailLayer1k {
 
 impl<'a, Env: Copy>
     Module<
-        (&'a ShardQuantRows1k, &'a AttnRotation1k, &'a AttnBlocks, &'a AttnPages1k),
+        (
+            &'a ShardQuantRows1k,
+            &'a AttnRotation1k,
+            &'a AttnBlocks,
+            &'a AttnPages1k,
+        ),
         Env,
         &mut (),
     > for NemoTailLayer1k
@@ -427,8 +464,16 @@ impl<'a, Env: Copy> Module<(&'a DecodeRows32, &'a AttnBlocks, &'a DecodePages32)
 }
 
 impl<'a, Env: Copy>
-    Module<(&'a DecodeRows8, &'a AttnBlocks, &'a DecodePages32, &'a SmallRows), Env, &mut ()>
-    for NemoDecodeLayer32
+    Module<
+        (
+            &'a DecodeRows8,
+            &'a AttnBlocks,
+            &'a DecodePages32,
+            &'a SmallRows,
+        ),
+        Env,
+        &mut (),
+    > for NemoDecodeLayer32
 {
     type Output = DecodeRows8;
 
@@ -580,7 +625,13 @@ pub struct NemoFusedDecodeLayer8 {
 
 impl<'a, Env: Copy>
     Module<
-        (&'a DecodeRows8, &'a AttnBlocks, &'a DecodePages8, &'a DecodeShape, &'a SmallRows),
+        (
+            &'a DecodeRows8,
+            &'a AttnBlocks,
+            &'a DecodePages8,
+            &'a DecodeShape,
+            &'a SmallRows,
+        ),
         Env,
         &mut (),
     > for NemoFusedDecodeLayer8
@@ -601,7 +652,14 @@ impl<'a, Env: Copy>
         ),
     ) -> DecodeRows8 {
         decode_r8_fused_schedule::nemo_decode_r8_fused_step(
-            device, self, &mut (), x, cache, pages, shape, small,
+            device,
+            self,
+            &mut (),
+            x,
+            cache,
+            pages,
+            shape,
+            small,
         )
         .0
     }
@@ -623,7 +681,13 @@ pub struct NemoTailDecodeLayer8 {
 
 impl<'a, Env: Copy>
     Module<
-        (&'a DecodeRows8, &'a AttnBlocks, &'a DecodePages8, &'a DecodeShape, &'a SmallRows),
+        (
+            &'a DecodeRows8,
+            &'a AttnBlocks,
+            &'a DecodePages8,
+            &'a DecodeShape,
+            &'a SmallRows,
+        ),
         Env,
         &mut (),
     > for NemoTailDecodeLayer8
@@ -644,7 +708,14 @@ impl<'a, Env: Copy>
         ),
     ) -> DecodeRows8 {
         decode_r8_tail_schedule::nemo_decode_r8_tail_step(
-            device, self, &mut (), x, cache, pages, shape, small,
+            device,
+            self,
+            &mut (),
+            x,
+            cache,
+            pages,
+            shape,
+            small,
         )
         .0
     }
@@ -673,8 +744,16 @@ pub struct NemoFusedDecodeLayer32 {
 }
 
 impl<'a, Env: Copy>
-    Module<(&'a DecodeRows32, &'a AttnBlocks, &'a DecodePages32, &'a DecodeShape), Env, &mut ()>
-    for NemoFusedDecodeLayer32
+    Module<
+        (
+            &'a DecodeRows32,
+            &'a AttnBlocks,
+            &'a DecodePages32,
+            &'a DecodeShape,
+        ),
+        Env,
+        &mut (),
+    > for NemoFusedDecodeLayer32
 {
     type Output = DecodeRows32;
 
@@ -691,7 +770,13 @@ impl<'a, Env: Copy>
         ),
     ) -> DecodeRows32 {
         decode_r32_fused_schedule::nemo_decode_r32_fused_step(
-            device, self, &mut (), x, cache, pages, shape,
+            device,
+            self,
+            &mut (),
+            x,
+            cache,
+            pages,
+            shape,
         )
         .0
     }
@@ -712,8 +797,16 @@ pub struct NemoTailDecodeLayer32 {
 }
 
 impl<'a, Env: Copy>
-    Module<(&'a DecodeRows32, &'a AttnBlocks, &'a DecodePages32, &'a DecodeShape), Env, &mut ()>
-    for NemoTailDecodeLayer32
+    Module<
+        (
+            &'a DecodeRows32,
+            &'a AttnBlocks,
+            &'a DecodePages32,
+            &'a DecodeShape,
+        ),
+        Env,
+        &mut (),
+    > for NemoTailDecodeLayer32
 {
     type Output = DecodeRows32;
 
@@ -730,7 +823,13 @@ impl<'a, Env: Copy>
         ),
     ) -> DecodeRows32 {
         decode_r32_tail_schedule::nemo_decode_r32_tail_step(
-            device, self, &mut (), x, cache, pages, shape,
+            device,
+            self,
+            &mut (),
+            x,
+            cache,
+            pages,
+            shape,
         )
         .0
     }
@@ -759,8 +858,16 @@ pub struct NemoFusedDecodeLayer64 {
 }
 
 impl<'a, Env: Copy>
-    Module<(&'a DecodeRows64, &'a AttnBlocks, &'a DecodePages64, &'a DecodeShape), Env, &mut ()>
-    for NemoFusedDecodeLayer64
+    Module<
+        (
+            &'a DecodeRows64,
+            &'a AttnBlocks,
+            &'a DecodePages64,
+            &'a DecodeShape,
+        ),
+        Env,
+        &mut (),
+    > for NemoFusedDecodeLayer64
 {
     type Output = DecodeRows64;
 
@@ -777,7 +884,13 @@ impl<'a, Env: Copy>
         ),
     ) -> DecodeRows64 {
         decode_r64_fused_schedule::nemo_decode_r64_fused_step(
-            device, self, &mut (), x, cache, pages, shape,
+            device,
+            self,
+            &mut (),
+            x,
+            cache,
+            pages,
+            shape,
         )
         .0
     }
@@ -798,8 +911,16 @@ pub struct NemoTailDecodeLayer64 {
 }
 
 impl<'a, Env: Copy>
-    Module<(&'a DecodeRows64, &'a AttnBlocks, &'a DecodePages64, &'a DecodeShape), Env, &mut ()>
-    for NemoTailDecodeLayer64
+    Module<
+        (
+            &'a DecodeRows64,
+            &'a AttnBlocks,
+            &'a DecodePages64,
+            &'a DecodeShape,
+        ),
+        Env,
+        &mut (),
+    > for NemoTailDecodeLayer64
 {
     type Output = DecodeRows64;
 
@@ -816,7 +937,13 @@ impl<'a, Env: Copy>
         ),
     ) -> DecodeRows64 {
         decode_r64_tail_schedule::nemo_decode_r64_tail_step(
-            device, self, &mut (), x, cache, pages, shape,
+            device,
+            self,
+            &mut (),
+            x,
+            cache,
+            pages,
+            shape,
         )
         .0
     }
@@ -845,8 +972,16 @@ pub struct NemoFusedDecodeLayer128 {
 }
 
 impl<'a, Env: Copy>
-    Module<(&'a DecodeRows128, &'a AttnBlocks, &'a DecodePages128, &'a DecodeShape), Env, &mut ()>
-    for NemoFusedDecodeLayer128
+    Module<
+        (
+            &'a DecodeRows128,
+            &'a AttnBlocks,
+            &'a DecodePages128,
+            &'a DecodeShape,
+        ),
+        Env,
+        &mut (),
+    > for NemoFusedDecodeLayer128
 {
     type Output = DecodeRows128;
 
@@ -863,7 +998,13 @@ impl<'a, Env: Copy>
         ),
     ) -> DecodeRows128 {
         decode_r128_fused_schedule::nemo_decode_r128_fused_step(
-            device, self, &mut (), x, cache, pages, shape,
+            device,
+            self,
+            &mut (),
+            x,
+            cache,
+            pages,
+            shape,
         )
         .0
     }
@@ -884,8 +1025,16 @@ pub struct NemoTailDecodeLayer128 {
 }
 
 impl<'a, Env: Copy>
-    Module<(&'a DecodeRows128, &'a AttnBlocks, &'a DecodePages128, &'a DecodeShape), Env, &mut ()>
-    for NemoTailDecodeLayer128
+    Module<
+        (
+            &'a DecodeRows128,
+            &'a AttnBlocks,
+            &'a DecodePages128,
+            &'a DecodeShape,
+        ),
+        Env,
+        &mut (),
+    > for NemoTailDecodeLayer128
 {
     type Output = DecodeRows128;
 
@@ -902,7 +1051,13 @@ impl<'a, Env: Copy>
         ),
     ) -> DecodeRows128 {
         decode_r128_tail_schedule::nemo_decode_r128_tail_step(
-            device, self, &mut (), x, cache, pages, shape,
+            device,
+            self,
+            &mut (),
+            x,
+            cache,
+            pages,
+            shape,
         )
         .0
     }
@@ -937,7 +1092,12 @@ pub struct NemoFusedLayer2k {
 
 impl<'a, Env: Copy>
     Module<
-        (&'a ShardQuantRows2k, &'a AttnRotation2k, &'a AttnBlocks, &'a AttnPages1k),
+        (
+            &'a ShardQuantRows2k,
+            &'a AttnRotation2k,
+            &'a AttnBlocks,
+            &'a AttnPages1k,
+        ),
         Env,
         &mut (),
     > for NemoFusedLayer2k
@@ -957,7 +1117,13 @@ impl<'a, Env: Copy>
         ),
     ) -> ShardQuantRows2k {
         r2048_fused_schedule::nemo_r2048_fused_step(
-            device, self, &mut (), x, rotation, cache, pages,
+            device,
+            self,
+            &mut (),
+            x,
+            rotation,
+            cache,
+            pages,
         )
         .0
     }
@@ -978,7 +1144,12 @@ pub struct NemoTailLayer2k {
 
 impl<'a, Env: Copy>
     Module<
-        (&'a ShardQuantRows2k, &'a AttnRotation2k, &'a AttnBlocks, &'a AttnPages1k),
+        (
+            &'a ShardQuantRows2k,
+            &'a AttnRotation2k,
+            &'a AttnBlocks,
+            &'a AttnPages1k,
+        ),
         Env,
         &mut (),
     > for NemoTailLayer2k

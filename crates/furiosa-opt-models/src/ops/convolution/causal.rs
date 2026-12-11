@@ -800,7 +800,8 @@ mod tests {
         let conv = CausalConv1d::<Taps, ChBlock, Chip>::new(weight);
         let mut state = HostTensor::<bf16, m![Taps, ChBlock]>::from_vec(vec![
             bf16::from_f32(0.0);
-            Taps::SIZE * ChBlock::SIZE
+            Taps::SIZE
+                * ChBlock::SIZE
         ])
         .to_hbm(&mut device.pdma)
         .await
@@ -812,10 +813,8 @@ mod tests {
                 .map(|i| {
                     let r = i / ChBlock::SIZE;
                     let c = i % ChBlock::SIZE;
-                    bf16::from_f32(
-                        ((step * 64 + r + 1) as f32) * 0.0625 + (c % 8) as f32 * 0.03125,
-                    )
-                    .to_f32()
+                    bf16::from_f32(((step * 64 + r + 1) as f32) * 0.0625 + (c % 8) as f32 * 0.03125)
+                        .to_f32()
                 })
                 .collect();
             let input = HostTensor::<bf16, m![Rows64, ChBlock]>::from_vec(

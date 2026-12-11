@@ -133,8 +133,7 @@ impl<Waves: AxisName, Chips: M> Tables<Waves, Chips> {
 
 impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Groups, Head> {
     /// An item tensor on the token slices of a cluster's 64 columns, `E` its elements.
-    type PackedDm<D: Scalar, E: M, Chips: M> =
-        Self::ItemDm<m![Column, Block / 4], D, E, Chips>;
+    type PackedDm<D: Scalar, E: M, Chips: M> = Self::ItemDm<m![Column, Block / 4], D, E, Chips>;
     type PackedVrf<D: MaterializableScalar, E: M, Chips: M> =
         Self::ItemVrf<m![Column, Block / 4], D, E, Chips>;
     type PackedInDm<Kv: Scalar, Chips: M> =

@@ -124,8 +124,7 @@ impl Plan {
     /// The most waves a launch of at most `rows` rows of at most `keys` keys uses: a wave's 16
     /// columns hold `Time` blocks of a row each at any column count, and a launch uses whole pairs.
     pub(in super::super) const fn most(rows: usize, keys: usize) -> usize {
-        (rows * keys.div_ceil(Column::SIZE * WideTime64::SIZE * Block::SIZE))
-            .next_multiple_of(PAIR)
+        (rows * keys.div_ceil(Column::SIZE * WideTime64::SIZE * Block::SIZE)).next_multiple_of(PAIR)
     }
 
     /// Whether `rows` wide rows of at most `keys` keys each fit `waves` waves and the item slots,

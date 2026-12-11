@@ -89,8 +89,7 @@ impl Plan {
             for at in 0..cells {
                 let (column, slot) = (at / J::SIZE, at % J::SIZE);
                 let (half, column) = (column / Column::SIZE, column % Column::SIZE);
-                let sink =
-                    (Reach::SIZE - SINKS + half * Column::SIZE + column) as i32 * row_stride;
+                let sink = (Reach::SIZE - SINKS + half * Column::SIZE + column) as i32 * row_stride;
                 let physical = (column & !3) | ((column & 1) << 1) | ((column >> 1) & 1);
                 let (group, offset) = (physical >> depth, physical % span);
                 let row = row_base + (slot * (Column::SIZE >> depth) + group) * Half::SIZE + half;

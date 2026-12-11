@@ -22,10 +22,10 @@ use std::marker::PhantomData;
 use crate::ops::index::gather::Gather;
 use crate::ops::index::table::FIELDS;
 use crate::tensor::cache::{Blocks, Layer};
+pub use causal_chunk::{CausalChunkAttend, CausalChunkMasks, CausalChunkPages, ChunkTiles};
 use gqa::items::SINKS;
 use gqa::items::Shape;
 use gqa::items::{GroupTile, Tiled};
-pub use causal_chunk::{CausalChunkAttend, CausalChunkMasks, CausalChunkPages, ChunkTiles};
 pub use gqa::items::{
     ItemKvScalar, Items, ItemsShape, PagedItems, Plan, ReachRows, ReadItemsShape, Records, Tiling,
     Waves, WideTime64, WideTime128,

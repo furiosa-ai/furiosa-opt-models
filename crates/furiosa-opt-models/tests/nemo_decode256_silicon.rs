@@ -44,7 +44,14 @@ fn run_nemo_step_40l_decode256(
     cache: &AttnBlocks,
     pages: &DecodePages256,
 ) -> DecodeRows256 {
-    step_40l_decode256_schedule::nemo_step_40l_decode256(device, model, &mut (), input, cache, pages)
+    step_40l_decode256_schedule::nemo_step_40l_decode256(
+        device,
+        model,
+        &mut (),
+        input,
+        cache,
+        pages,
+    )
 }
 
 #[derive(Default, Clone)]
@@ -152,11 +159,7 @@ async fn upload_fp8_const<In: AxisName, Out: AxisName>(
     Linear::new(Weight::new(fp8::Rows::new(codes, scales)))
 }
 
-async fn build_decode256_pages(
-    device: &mut Device,
-    batch: usize,
-    kv_len: usize,
-) -> DecodePages256 {
+async fn build_decode256_pages(device: &mut Device, batch: usize, kv_len: usize) -> DecodePages256 {
     let blks_per_row = kv_len.div_ceil(Block::SIZE);
     let mut segments = Vec::with_capacity(batch);
     let mut ids = Vec::new();
@@ -219,7 +222,11 @@ fn task_us_from_spans(spans: &[NpuSpan]) -> Option<f64> {
 
 fn write_trace(path: &str, spans: &[NpuSpan]) {
     let mut w = BufWriter::new(File::create(path).unwrap());
-    writeln!(w, "name\tkind\tpid\ttid\tbegin_cycle\tend_cycle\tdur_us\tinstruction").unwrap();
+    writeln!(
+        w,
+        "name\tkind\tpid\ttid\tbegin_cycle\tend_cycle\tdur_us\tinstruction"
+    )
+    .unwrap();
     for s in spans {
         let dur = s.end.saturating_sub(s.begin) as f64 / 2000.0;
         writeln!(
@@ -265,10 +272,15 @@ async fn nemo_12b_fp8_step_40l_decode256_silicon() {
         next_id: AtomicU64::new(1),
     });
 
-    let mut device =
-        Device::new(run_nemo_step_40l_decode256.topology()).expect("open 2-chip RNGD");
-    let warmup: usize = std::env::var("WARMUP").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-    let iters: usize = std::env::var("ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    let mut device = Device::new(run_nemo_step_40l_decode256.topology()).expect("open 2-chip RNGD");
+    let warmup: usize = std::env::var("WARMUP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let iters: usize = std::env::var("ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
     let trace_dir = std::env::var("TRACE_DIR").ok();
 
     let (o_code, o_scale) = (0.5_f32, 1.0 / 2048.0_f32);
@@ -301,12 +313,26 @@ async fn nemo_12b_fp8_step_40l_decode256_silicon() {
         },
     };
 
-    let input: DecodeRows256 = upload_const::<m![DecodeRows256Axis, Hidden]>(&mut device, 0.5).await;
-    let cache_elems =
-        <m![{ Chips }, DecodeCacheBlocks, Block, KeyValue, LocalKvHeads, Head] as M>::SIZE;
+    let input: DecodeRows256 =
+        upload_const::<m![DecodeRows256Axis, Hidden]>(&mut device, 0.5).await;
+    let cache_elems = <m![
+        { Chips },
+        DecodeCacheBlocks,
+        Block,
+        KeyValue,
+        LocalKvHeads,
+        Head
+    ] as M>::SIZE;
     let cache_buf = HostTensor::<
         f8e4m3,
-        m![{ Chips }, DecodeCacheBlocks, Block, KeyValue, LocalKvHeads, Head],
+        m![
+            { Chips },
+            DecodeCacheBlocks,
+            Block,
+            KeyValue,
+            LocalKvHeads,
+            Head
+        ],
     >::from_vec(vec![f8e4m3::from_f32(v_val); cache_elems])
     .to_hbm::<Chips, m![DecodeCacheBlocks, Block, KeyValue, LocalKvHeads, Head]>(&mut device.pdma)
     .await

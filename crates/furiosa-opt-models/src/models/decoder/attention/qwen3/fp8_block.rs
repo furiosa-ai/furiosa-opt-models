@@ -105,7 +105,15 @@ impl<'a, Env: Copy>
         ),
     ) -> Self::Output {
         crate::schedule::generated::qwen3_fp8_layer::qwen3_fp8_layer_step(
-            device, self, &mut (), res, norm_q, rotation, cache, pages, live,
+            device,
+            self,
+            &mut (),
+            res,
+            norm_q,
+            rotation,
+            cache,
+            pages,
+            live,
         )
     }
 }
@@ -128,7 +136,15 @@ impl Fp8Layer {
         live: &Value,
     ) -> (LayerCarry, KvRows) {
         crate::schedule::generated::qwen3_fp8_layer::qwen3_fp8_layer_step(
-            device, self, &mut (), res, norm_q, rotation, cache, pages, live,
+            device,
+            self,
+            &mut (),
+            res,
+            norm_q,
+            rotation,
+            cache,
+            pages,
+            live,
         )
     }
 }
@@ -144,7 +160,14 @@ impl Step36L {
         live: &Value,
     ) -> (BlockRows, KvRows) {
         crate::schedule::generated::qwen3_fp8_step36l::qwen3_fp8_step_36l(
-            device, self, &mut (), x, rotation, cache, pages, live,
+            device,
+            self,
+            &mut (),
+            x,
+            rotation,
+            cache,
+            pages,
+            live,
         )
     }
 }

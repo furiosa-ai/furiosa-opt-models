@@ -598,6 +598,7 @@ impl<
     Windows: AxisName,
     Rows: AxisName,
     Queries: AxisName,
+    D: super::shard::KvScalar,
     Chips: M,
     const SCALE: usize,
     const CONTEXT: Context,
@@ -607,7 +608,7 @@ impl<
     Module<
         (
             &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-            &Blocks<Heads, Head, bf16, Chips>,
+            &Blocks<Heads, Head, D, Chips>,
             &Pages<Rows, Windows, Chips>,
         ),
         Method<CONTEXT, TRANSFER, QUANT>,
@@ -704,12 +705,13 @@ impl_plain_env!(
         Rows: AxisName,
         Queries: AxisName,
         Chips: M,
+        D: super::shard::KvScalar,
         const SCALE: usize
     ]
     for Windowed<Heads, Groups, Head, SCALE>,
     input = (
         &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-        &Blocks<Heads, Head, bf16, Chips>,
+        &Blocks<Heads, Head, D, Chips>,
         &Pages<Rows, Windows, Chips>,
     ),
     output = HbmTensor<bf16, Chips, m![Rows, Queries]>,
@@ -786,7 +788,6 @@ impl<
         crate::tensor::live::Small(unsafe { out.reshape() })
     }
 }
-
 
 /// Bucket-free runtime-`live` HBM row-major queries attended over paged KV blocks (`Head <= 128`).
 impl<
@@ -1003,9 +1004,15 @@ impl<
                     WideSlices4k<Heads>,
                     m![1, Groups, WideCache4k % 128],
                 >,
-                                      o: shard::Partial<DualPart8k<Heads, Groups, Head, SCALE, Chips>>,
-                                      m: shard::Local<DualPart8k<Heads, Groups, Head, SCALE, Chips>>,
-                                      l: shard::Local<DualPart8k<Heads, Groups, Head, SCALE, Chips>>| {
+                                      o: shard::Partial<
+                    DualPart8k<Heads, Groups, Head, SCALE, Chips>,
+                >,
+                                      m: shard::Local<
+                    DualPart8k<Heads, Groups, Head, SCALE, Chips>,
+                >,
+                                      l: shard::Local<
+                    DualPart8k<Heads, Groups, Head, SCALE, Chips>,
+                >| {
                     <DualPart8k<Heads, Groups, Head, SCALE, Chips> as shard::Partition>::attend_online_next::<
                         m![1],
                         _,
@@ -1033,63 +1040,66 @@ impl<
                     )
                 };
 
-                let mut finish_8k =
-                    |device: &mut Device,
-                     o: shard::Partial<DualPart8k<Heads, Groups, Head, SCALE, Chips>>,
-                     m: shard::Local<DualPart8k<Heads, Groups, Head, SCALE, Chips>>,
-                     l: shard::Local<DualPart8k<Heads, Groups, Head, SCALE, Chips>>| {
-                        let mut c0_o =
-                            shard::Partial::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new(
-                            );
-                        let mut c0_m =
-                            shard::Local::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new();
-                        let mut c0_l =
-                            shard::Local::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new();
-                        let mut c1_o =
-                            shard::Partial::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new(
-                            );
-                        let mut c1_m =
-                            shard::Local::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new();
-                        let mut c1_l =
-                            shard::Local::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new();
-                        o.view()
-                            .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(0)
-                            .to_dm_view(&mut device.tdma, c0_o.view_mut());
-                        m.view()
-                            .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(0)
-                            .to_dm_view(&mut device.tdma, c0_m.view_mut());
-                        l.view()
-                            .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(0)
-                            .to_dm_view(&mut device.tdma, c0_l.view_mut());
-                        o.view()
-                            .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(1)
-                            .to_dm_view(&mut device.tdma, c1_o.view_mut());
-                        m.view()
-                            .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(1)
-                            .to_dm_view(&mut device.tdma, c1_m.view_mut());
-                        l.view()
-                            .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(1)
-                            .to_dm_view(&mut device.tdma, c1_l.view_mut());
-                        let (fo, fm, fl) =
+                let mut finish_8k = |device: &mut Device,
+                                     o: shard::Partial<
+                    DualPart8k<Heads, Groups, Head, SCALE, Chips>,
+                >,
+                                     m: shard::Local<
+                    DualPart8k<Heads, Groups, Head, SCALE, Chips>,
+                >,
+                                     l: shard::Local<
+                    DualPart8k<Heads, Groups, Head, SCALE, Chips>,
+                >| {
+                    let mut c0_o =
+                        shard::Partial::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new();
+                    let mut c0_m =
+                        shard::Local::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new();
+                    let mut c0_l =
+                        shard::Local::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new();
+                    let mut c1_o =
+                        shard::Partial::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new();
+                    let mut c1_m =
+                        shard::Local::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new();
+                    let mut c1_l =
+                        shard::Local::<SinglePart4k<Heads, Groups, Head, SCALE, Chips>>::new();
+                    o.view()
+                        .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(0)
+                        .to_dm_view(&mut device.tdma, c0_o.view_mut());
+                    m.view()
+                        .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(0)
+                        .to_dm_view(&mut device.tdma, c0_m.view_mut());
+                    l.view()
+                        .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(0)
+                        .to_dm_view(&mut device.tdma, c0_l.view_mut());
+                    o.view()
+                        .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(1)
+                        .to_dm_view(&mut device.tdma, c1_o.view_mut());
+                    m.view()
+                        .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(1)
+                        .to_dm_view(&mut device.tdma, c1_m.view_mut());
+                    l.view()
+                        .cluster_tile::<m![WideCl2], 1, m![WideCl2 = 1 # 2]>(1)
+                        .to_dm_view(&mut device.tdma, c1_l.view_mut());
+                    let (fo, fm, fl) =
                             <SinglePart4k<Heads, Groups, Head, SCALE, Chips> as shard::Partition>::fold_online(
                                 device,
                                 (c0_o, c0_m, c0_l),
                                 (c1_o, c1_m, c1_l),
                             );
-                        let merged =
+                    let merged =
                             <SinglePart4k<Heads, Groups, Head, SCALE, Chips> as shard::Partition>::merge_online(
                                 device, fo, fm, fl,
                             );
-                        merged.view().to_hbm_view(
-                            &mut device.tdma,
-                            out.view_mut().tile::<m![Rows], 1, m![
-                                Rows = 1 #{!} Rows,
-                                Heads,
-                                Groups,
-                                Head
-                            ]>(0),
-                        );
-                    };
+                    merged.view().to_hbm_view(
+                        &mut device.tdma,
+                        out.view_mut().tile::<m![Rows], 1, m![
+                            Rows = 1 #{!} Rows,
+                            Heads,
+                            Groups,
+                            Head
+                        ]>(0),
+                    );
+                };
 
                 let wide_rest = rest / 16;
                 if wide_rest == 1 {
@@ -1131,8 +1141,13 @@ impl<
                         .tile::<m![Rows], 1, m![Rows = 1 # Rows, Heads, Groups, Head]>(0)
                         .to_dm(&mut device.tdma);
                 // SAFETY: broadcast slices match the 32 shards per KV head across Cluster 0's 256 slices.
-                let q_dm: DmTensor<bf16, Chips, SingleCl, WideSlices4k<Heads>, m![1, Groups, Head]> =
-                    unsafe { q0.reshape() };
+                let q_dm: DmTensor<
+                    bf16,
+                    Chips,
+                    SingleCl,
+                    WideSlices4k<Heads>,
+                    m![1, Groups, Head],
+                > = unsafe { q0.reshape() };
                 let wide_rest = rest / 8;
                 let load_4k = |device: &mut Device, at: usize| {
                     // SAFETY: row 0 groups 8 consecutive 32-block windows contiguously into 256 blocks.
@@ -1279,8 +1294,13 @@ impl<
                         .tile::<m![Rows], 1, m![Rows = 1 # Rows, Heads, Groups, Head]>(0)
                         .to_dm(&mut device.tdma);
                 // SAFETY: broadcast slices match the 32 shards per KV head across Cluster 0's 256 slices.
-                let q_dm: DmTensor<bf16, Chips, SingleCl, WideSlices1k<Heads>, m![1, Groups, Head]> =
-                    unsafe { q0.reshape() };
+                let q_dm: DmTensor<
+                    bf16,
+                    Chips,
+                    SingleCl,
+                    WideSlices1k<Heads>,
+                    m![1, Groups, Head],
+                > = unsafe { q0.reshape() };
                 // SAFETY: row 0 groups 2 consecutive 32-block windows contiguously into 64 blocks.
                 let entries: HbmTensor<i32, Chips, m![WideBlocks1k]> = unsafe {
                     read.table
@@ -1593,7 +1613,9 @@ impl<
                         Head,
                         Chips,
                         32,
-                    >>::shared_live_window_diff(&history, device, rest, live_tiles)
+                    >>::shared_live_window_diff(
+                        &history, device, rest, live_tiles
+                    )
                 {
                     diff.extent::<m![2]>() == 0
                 } else {
@@ -1690,13 +1712,20 @@ impl<
                     && (live == 64 || live == 128)
                 {
                     if live == 64 {
-                        axes![Active64 = 64, Groups16 = 16, Seqs1 = 1, Blks2 = 2, Keys32 = 32, Blks4 = 4, Keys64 = 64];
-                        let max_b = super::flash_shared::max_win0_blocks::<
-                            Rows,
-                            Windows,
-                            Active64,
-                            Chips,
-                        >(device, &read.lengths);
+                        axes![
+                            Active64 = 64,
+                            Groups16 = 16,
+                            Seqs1 = 1,
+                            Blks2 = 2,
+                            Keys32 = 32,
+                            Blks4 = 4,
+                            Keys64 = 64
+                        ];
+                        let max_b =
+                            super::flash_shared::max_win0_blocks::<Rows, Windows, Active64, Chips>(
+                                device,
+                                &read.lengths,
+                            );
                         if max_b <= 2 {
                             super::flash_shared::attend_short_decode::<
                                 Rows,
@@ -1710,7 +1739,9 @@ impl<
                                 Windows,
                                 Chips,
                                 SCALE,
-                            >(device, q_heads.clone(), &history, &read.bias, &mut out);
+                            >(
+                                device, q_heads.clone(), &history, &read.bias, &mut out
+                            );
                             handled_short = true;
                         } else if max_b <= 4 {
                             super::flash_shared::attend_short_decode::<
@@ -1725,11 +1756,21 @@ impl<
                                 Windows,
                                 Chips,
                                 SCALE,
-                            >(device, q_heads.clone(), &history, &read.bias, &mut out);
+                            >(
+                                device, q_heads.clone(), &history, &read.bias, &mut out
+                            );
                             handled_short = true;
                         }
                     } else {
-                        axes![Active128 = 128, Groups8 = 8, Seqs2 = 2, Blks2 = 2, Keys32 = 32, Blks4 = 4, Keys64 = 64];
+                        axes![
+                            Active128 = 128,
+                            Groups8 = 8,
+                            Seqs2 = 2,
+                            Blks2 = 2,
+                            Keys32 = 32,
+                            Blks4 = 4,
+                            Keys64 = 64
+                        ];
                         let max_b = super::flash_shared::max_win0_blocks::<
                             Rows,
                             Windows,
@@ -1749,7 +1790,9 @@ impl<
                                 Windows,
                                 Chips,
                                 SCALE,
-                            >(device, q_heads.clone(), &history, &read.bias, &mut out);
+                            >(
+                                device, q_heads.clone(), &history, &read.bias, &mut out
+                            );
                             handled_short = true;
                         } else if max_b <= 4 {
                             super::flash_shared::attend_short_decode::<
@@ -1764,7 +1807,9 @@ impl<
                                 Windows,
                                 Chips,
                                 SCALE,
-                            >(device, q_heads.clone(), &history, &read.bias, &mut out);
+                            >(
+                                device, q_heads.clone(), &history, &read.bias, &mut out
+                            );
                             handled_short = true;
                         }
                     }

@@ -1360,16 +1360,31 @@ impl<
     Norm,
     Down,
     Up,
+    const DOWN_SCALE: usize,
+    const UP_SCALE: usize,
 >
     Op<(
         &crate::tensor::live::Small<StreamsHbm<Chips, P, Streams, Hidden>>,
         &Value<Chips>,
         PhantomData<Rows>,
-    )> for GatedResidualRead<Streams, LowRank, Hidden, EPS, Chips, Norm, Down, Up>
+    )>
+    for GatedResidualRead<
+        Streams,
+        LowRank,
+        Hidden,
+        EPS,
+        Chips,
+        Norm,
+        Down,
+        Up,
+        DOWN_SCALE,
+        UP_SCALE,
+    >
 where
-    Norm: Borrow<NormWeightHbm<Chips, Streams, Hidden>>,
-    Down: Borrow<DownWeightHbm<Chips, Streams, LowRank, Hidden>>,
-    Up: Borrow<UpWeightHbm<Chips, Streams, LowRank, Hidden>>,
+    Self: for<'a> Op<
+            (&'a StreamsHbm<Chips, P, Streams, Hidden>, &'a Value<Chips>),
+            Output = RowsHbm<Chips, P, Hidden>,
+        >,
 {
     type Output = RowsHbm<Chips, Rows, Hidden>;
 
@@ -1385,7 +1400,7 @@ where
         const {
             assert!(P::SIZE <= Rows::SIZE);
         }
-        let small_out = self.forward(device, (&streams.0, count));
+        let small_out = Op::forward(self, device, (&streams.0, count));
         let out: RowsHbm<Chips, Rows, Hidden> = HbmTensor::new();
         let mut dst: HbmTensor<bf16, Chips, m![P # Rows, Hidden]> = unsafe { out.reshape() };
         small_out

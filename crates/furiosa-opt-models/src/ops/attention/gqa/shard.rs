@@ -143,12 +143,18 @@ impl KvScalar for bf16 {
         device
             .sub
             .begin(chunk)
-            .fetch::<m![{ G::Keys } % 8, { Count }, { G::Keys } / 8, { G::Head } / 16], m![
-                { G::Head } % 16
-            ]>()
-            .collect::<m![{ G::Keys } % 8, { Count }, { G::Keys } / 8, { G::Head } / 16], m![
-                { G::Head } % 16
-            ]>()
+            .fetch::<m![
+                { G::Keys } % 8,
+                { Count },
+                { G::Keys } / 8,
+                { G::Head } / 16
+            ], m![{ G::Head } % 16]>()
+            .collect::<m![
+                { G::Keys } % 8,
+                { Count },
+                { G::Keys } / 8,
+                { G::Head } / 16
+            ], m![{ G::Head } % 16]>()
             .to_trf()
     }
 
@@ -167,7 +173,8 @@ impl KvScalar for bf16 {
     fn transpose_val<G: Partition, Count: M, K: M>(
         device: &mut Device,
         chunk: DmTensorView<'_, Self, Chip<G>, G::Cluster, G::Slices, K>,
-    ) -> DmTensor<bf16, Chip<G>, G::Cluster, G::Slices, m![{ Count }, { G::Head }, { G::Keys }]> {
+    ) -> DmTensor<bf16, Chip<G>, G::Cluster, G::Slices, m![{ Count }, { G::Head }, { G::Keys }]>
+    {
         device
             .main
             .begin(chunk)
@@ -226,24 +233,36 @@ impl KvScalar for f8e4m3 {
         > = device
             .main
             .begin(chunk)
-            .fetch::<m![{ G::Keys } % 8, { Count }, { G::Keys } / 8, { G::Head } / 16], m![
-                { G::Head } % 16
-            ]>()
+            .fetch::<m![
+                { G::Keys } % 8,
+                { Count },
+                { G::Keys } / 8,
+                { G::Head } / 16
+            ], m![{ G::Head } % 16]>()
             .fetch_table_lookup::<bf16>()
-            .collect::<m![{ G::Keys } % 8, { Count }, { G::Keys } / 8, { G::Head } / 16], m![
-                { G::Head } % 16
-            ]>()
+            .collect::<m![
+                { G::Keys } % 8,
+                { Count },
+                { G::Keys } / 8,
+                { G::Head } / 16
+            ], m![{ G::Head } % 16]>()
             .commit_trim::<m![{ G::Head } % 16]>()
             .commit();
         device
             .sub
             .begin(decoded.view())
-            .fetch::<m![{ G::Keys } % 8, { Count }, { G::Keys } / 8, { G::Head } / 16], m![
-                { G::Head } % 16
-            ]>()
-            .collect::<m![{ G::Keys } % 8, { Count }, { G::Keys } / 8, { G::Head } / 16], m![
-                { G::Head } % 16
-            ]>()
+            .fetch::<m![
+                { G::Keys } % 8,
+                { Count },
+                { G::Keys } / 8,
+                { G::Head } / 16
+            ], m![{ G::Head } % 16]>()
+            .collect::<m![
+                { G::Keys } % 8,
+                { Count },
+                { G::Keys } / 8,
+                { G::Head } / 16
+            ], m![{ G::Head } % 16]>()
             .to_trf()
     }
 
@@ -276,7 +295,8 @@ impl KvScalar for f8e4m3 {
     fn transpose_val<G: Partition, Count: M, K: M>(
         device: &mut Device,
         chunk: DmTensorView<'_, Self, Chip<G>, G::Cluster, G::Slices, K>,
-    ) -> DmTensor<bf16, Chip<G>, G::Cluster, G::Slices, m![{ Count }, { G::Head }, { G::Keys }]> {
+    ) -> DmTensor<bf16, Chip<G>, G::Cluster, G::Slices, m![{ Count }, { G::Head }, { G::Keys }]>
+    {
         device
             .main
             .begin(chunk)
@@ -399,7 +419,9 @@ pub(crate) trait Partition: Sized {
         partial: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, P>,
         lse: DmTensorViewMut<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, L>,
     ) {
-        Self::attend_kv::<Count, bf16, Q, K, B, P, L>(device, query, key, value, bias, partial, lse);
+        Self::attend_kv::<Count, bf16, Q, K, B, P, L>(
+            device, query, key, value, bias, partial, lse,
+        );
     }
 
     fn attend_kv<Count: M, Kv: KvScalar, Q: M, K: M, B: M, P: M, L: M>(
@@ -1554,7 +1576,10 @@ pub(crate) trait Partition: Sized {
             .vector_narrow_trim::<m![1 # 4]>()
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &beta_vrf)
             .vector_widen_pad::<m![1 # 8]>()
-            .vector_clip(ClipBinaryOpF32::Add, const { 1e-6f32 / Self::SHARDS as f32 })
+            .vector_clip(
+                ClipBinaryOpF32::Add,
+                const { 1e-6f32 / Self::SHARDS as f32 },
+            )
             .vector_inter_slice_reduce::<Self::Agreed, m![{ Self::Rows }, { Self::Groups }]>(
                 InterSliceReduceOpF32::Add,
             )
@@ -2190,19 +2215,24 @@ fn qk_logits_fast<G: Partition, Count: M, Q: M, K: M, B: M>(
     > = device
         .main
         .begin(chunk)
-        .fetch::<m![{ Count }, { G::Keys } / 8, { G::Keys } % 8, { G::Head } / 16], m![
-            { G::Head } % 16
-        ]>()
-        .collect::<m![{ Count }, { G::Keys } / 8, { G::Keys } % 8, { G::Head } / 16], m![
-            { G::Head } % 16
-        ]>()
-        .contract_outer::<
-            m![{ Count }, { G::Keys } / 8, { G::Keys } % 8, { G::Head } / 32],
-            m![{ G::Head } % 32],
-            _,
-            _,
-            _,
-        >(&q_trf)
+        .fetch::<m![
+            { Count },
+            { G::Keys } / 8,
+            { G::Keys } % 8,
+            { G::Head } / 16
+        ], m![{ G::Head } % 16]>()
+        .collect::<m![
+            { Count },
+            { G::Keys } / 8,
+            { G::Keys } % 8,
+            { G::Head } / 16
+        ], m![{ G::Head } % 16]>()
+        .contract_outer::<m![
+            { Count },
+            { G::Keys } / 8,
+            { G::Keys } % 8,
+            { G::Head } / 32
+        ], m![{ G::Head } % 32], _, _, _>(&q_trf)
         .contract_packet::<m![1]>()
         .contract_time::<m![{ Count }, { G::Keys } / 8, { G::Keys } % 8]>()
         .contract_lane::<m![{ Count }, { G::Keys } / 8, { G::Keys } % 8], m![{ G::Groups } # 8]>(
@@ -2211,10 +2241,9 @@ fn qk_logits_fast<G: Partition, Count: M, Q: M, K: M, B: M>(
         .vector_init()
         .vector_scale(const { 1.0f32 / G::DIVISOR })
         .vector_final()
-        .transpose::<
-            m![{ Count }, { G::Keys } / 8, { G::Keys } % 8 / 2, { G::Groups }],
-            m![{ G::Keys } % 2 # 8],
-        >()
+        .transpose::<m![{ Count }, { G::Keys } / 8, { G::Keys } % 8 / 2, {
+            G::Groups
+        }], m![{ G::Keys } % 2 # 8]>()
         .commit_trim::<m![{ G::Keys } % 2]>()
         .commit();
     drop(q_trf);

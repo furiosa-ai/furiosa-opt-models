@@ -13,14 +13,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use furiosa_opt_models::models::decoder::attention::mistral::sp2::{
-    AttnBlocks, Chips, DecodePages32, DecodeRows32, DecodeRows32Axis, Fp8Linear,
-    LocalIntermediate, LocalKvHeads, LocalQkvWidth, LocalQueries, NemoFusedDecodeLayer32,
-    NemoItemsAttend, NemoTailDecodeLayer32, Step40LDecode32Fused,
-    step_40l_decode32_fused_schedule,
+    AttnBlocks, Chips, DecodePages32, DecodeRows32, DecodeRows32Axis, Fp8Linear, LocalIntermediate,
+    LocalKvHeads, LocalQkvWidth, LocalQueries, NemoFusedDecodeLayer32, NemoItemsAttend,
+    NemoTailDecodeLayer32, Step40LDecode32Fused, step_40l_decode32_fused_schedule,
 };
-use furiosa_opt_models::models::decoder::attention::mistral::{
-    Head, Hidden, NORM_EPSILON,
-};
+use furiosa_opt_models::models::decoder::attention::mistral::{Head, Hidden, NORM_EPSILON};
 use furiosa_opt_models::ops::attention::full::paged::{
     Items, Plan, ReachRows, ReadItemsShape, Tiling, Waves, WideTime128,
 };
@@ -47,7 +44,12 @@ fn run_nemo_step_40l_decode32(
     pages: &DecodePages32,
 ) -> DecodeRows32 {
     step_40l_decode32_fused_schedule::nemo_step_40l_decode32_fused(
-        device, model, &mut (), input, cache, pages,
+        device,
+        model,
+        &mut (),
+        input,
+        cache,
+        pages,
     )
 }
 
@@ -119,7 +121,10 @@ impl tracing::Subscriber for NpuSubscriber {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-async fn upload_const<S: M + 'static>(device: &mut Device, value: f32) -> HbmTensor<bf16, Chips, S> {
+async fn upload_const<S: M + 'static>(
+    device: &mut Device,
+    value: f32,
+) -> HbmTensor<bf16, Chips, S> {
     let n = <m![{ Chips }, { S }] as M>::SIZE;
     let host = HostTensor::<bf16, m![{ Chips }, { S }]>::from_vec(vec![bf16::from_f32(value); n]);
     host.to_hbm(&mut device.pdma).await.unwrap()
@@ -208,7 +213,11 @@ fn task_us_from_spans(spans: &[NpuSpan]) -> Option<f64> {
 
 fn write_trace(path: &str, spans: &[NpuSpan]) {
     let mut w = BufWriter::new(File::create(path).unwrap());
-    writeln!(w, "name\tkind\tpid\ttid\tbegin_cycle\tend_cycle\tdur_us\tinstruction").unwrap();
+    writeln!(
+        w,
+        "name\tkind\tpid\ttid\tbegin_cycle\tend_cycle\tdur_us\tinstruction"
+    )
+    .unwrap();
     for s in spans {
         let dur = s.end.saturating_sub(s.begin) as f64 / 2000.0;
         writeln!(
@@ -255,8 +264,14 @@ async fn nemo_12b_fp8_step_40l_decode32_silicon() {
     });
 
     let mut device = Device::new(run_nemo_step_40l_decode32.topology()).expect("open 2-chip RNGD");
-    let warmup: usize = std::env::var("WARMUP").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
-    let iters: usize = std::env::var("ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(6);
+    let warmup: usize = std::env::var("WARMUP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let iters: usize = std::env::var("ITERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
     let trace_dir = std::env::var("TRACE_DIR").ok();
 
     let (o_code, o_scale) = (0.5_f32, 1.0 / 2048.0_f32);
@@ -312,11 +327,24 @@ async fn nemo_12b_fp8_step_40l_decode32_silicon() {
     };
 
     let input: DecodeRows32 = upload_const::<m![DecodeRows32Axis, Hidden]>(&mut device, 0.5).await;
-    let cache_elems =
-        <m![{ Chips }, DecodeCacheBlocks, Block, KeyValue, LocalKvHeads, Head] as M>::SIZE;
+    let cache_elems = <m![
+        { Chips },
+        DecodeCacheBlocks,
+        Block,
+        KeyValue,
+        LocalKvHeads,
+        Head
+    ] as M>::SIZE;
     let cache_buf = HostTensor::<
         f8e4m3,
-        m![{ Chips }, DecodeCacheBlocks, Block, KeyValue, LocalKvHeads, Head],
+        m![
+            { Chips },
+            DecodeCacheBlocks,
+            Block,
+            KeyValue,
+            LocalKvHeads,
+            Head
+        ],
     >::from_vec(vec![f8e4m3::from_f32(v_val); cache_elems])
     .to_hbm::<Chips, m![DecodeCacheBlocks, Block, KeyValue, LocalKvHeads, Head]>(&mut device.pdma)
     .await
@@ -338,10 +366,7 @@ async fn nemo_12b_fp8_step_40l_decode32_silicon() {
         f64::from(down_scale),
     );
 
-    let cells = [
-        ("D32_1536", 32usize, 1536usize),
-        ("D32_8704", 32, 8704),
-    ];
+    let cells = [("D32_1536", 32usize, 1536usize), ("D32_8704", 32, 8704)];
 
     for (label, batch, kv_len) in cells {
         let pages = build_decode32_pages(&mut device, batch, kv_len).await;

@@ -18,11 +18,7 @@ use crate::tensor::memory::alias;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
 
-axes![
-    ChunkCache = 128,
-    Limits = 3,
-    Term = 2
-];
+axes![ChunkCache = 128, Limits = 3, Term = 2];
 
 const NONE: usize = 0;
 const DIAGONAL: usize = 1;
@@ -287,8 +283,7 @@ type Products<Chips, QAxis, KvHeads, Groups, Head> = DmTensor<
     Slices<KvHeads>,
     m![{ B<QAxis, KvHeads> }, { Q<KvHeads> } % 4, Groups, { C<Head> }],
 >;
-type BlockProduct<QAxis, KvHeads, Groups, Head> =
-    m![{ B<QAxis, KvHeads> } = 1 # ({ B<QAxis, KvHeads> }), { Q<KvHeads> } % 4, Groups, { C<Head> }];
+type BlockProduct<QAxis, KvHeads, Groups, Head> = m![{ B<QAxis, KvHeads> } = 1 # ({ B<QAxis, KvHeads> }), { Q<KvHeads> } % 4, Groups, { C<Head> }];
 type BlockProductSlot<QAxis, KvHeads, Groups, Head> = m![
     { B<QAxis, KvHeads> } = 1 #{!} ({ B<QAxis, KvHeads> }),
     { Q<KvHeads> } % 4,
@@ -438,9 +433,12 @@ impl<
                 .reshape::<Chips, m![All, KvHeads, Groups, Head]>()
                 .alias()
         };
-        let mut out_heads: HbmTensor<bf16, Chips, m![All, KvHeads, Groups, Head]> = HbmTensor::new();
+        let mut out_heads: HbmTensor<bf16, Chips, m![All, KvHeads, Groups, Head]> =
+            HbmTensor::new();
         let rows = pages.rows.extent::<m![All]>();
-        let history = pages.history.extent::<m![{ Symbol<ChunkTiles<W>> }, ChunkCache]>();
+        let history = pages
+            .history
+            .extent::<m![{ Symbol<ChunkTiles<W>> }, ChunkCache]>();
         attend_chunk::<Chips, All, KvHeads, Groups, Head, D, W>(
             context,
             scale,
@@ -453,7 +451,13 @@ impl<
     }
 }
 
-struct Sequence<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName> {
+struct Sequence<
+    Chips: M + 'static,
+    QAxis: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+> {
     queries: Queried<Chips, QAxis, KvHeads, Groups, Head>,
     positions: Positions<Chips, KvHeads>,
     excess: Excess<Chips, KvHeads>,
@@ -485,13 +489,18 @@ fn attend_chunk<
 ) {
     let width = Keys::<KvHeads>::SIZE;
     let blocks = rows.div_ceil(width).min(QueryBlocks::<All, KvHeads>::SIZE);
-    let spans = (history + rows).div_ceil(width).min(Spans::<KvHeads, W>::SIZE);
+    let spans = (history + rows)
+        .div_ceil(width)
+        .min(Spans::<KvHeads, W>::SIZE);
     let reach = history.div_ceil(width);
     let skew = history / width;
     let end = (history + rows) % width;
     let cut = below(0, end);
-    let (mut sequence, mut landed) =
-        begin::<Chips, All, KvHeads, Groups, Head, D, W>(context, (query, table, slots, pool), history % width);
+    let (mut sequence, mut landed) = begin::<Chips, All, KvHeads, Groups, Head, D, W>(
+        context,
+        (query, table, slots, pool),
+        history % width,
+    );
     for span in 0..spans {
         let opening = below(span, 1);
         let closing = 1 - below(span + 1, spans);
@@ -502,9 +511,18 @@ fn attend_chunk<
         for _ in 0..(closing * cut).min(1) {
             let dead = dead::<Chips, KvHeads, Head, W>(context, (slots, end));
             let spanned = (tokens(&landed, 0), tokens(&landed, 1));
-            decode_live(context, spanned, (&mut sequence.keys, &mut sequence.values), &dead);
+            decode_live(
+                context,
+                spanned,
+                (&mut sequence.keys, &mut sequence.values),
+                &dead,
+            );
         }
-        let next = gathered::<Chips, KvHeads, Head, D, W>(context, (table, pool), (span + 1).min(spans - 1));
+        let next = gathered::<Chips, KvHeads, Head, D, W>(
+            context,
+            (table, pool),
+            (span + 1).min(spans - 1),
+        );
         let from = span - span.min(reach);
         for at in 0..(blocks - from).min(QueryBlocks::<All, KvHeads>::SIZE) {
             let block = from + at;
@@ -865,7 +883,10 @@ fn decode<
         DmTensorView<'_, R, Chips, Cluster<KvHeads>, Spread<KvHeads>, E>,
         DmTensorView<'_, R, Chips, Cluster<KvHeads>, Spread<KvHeads>, F>,
     ),
-    (keys, values): (&mut Key<Chips, KvHeads, Head>, &mut Values<Chips, KvHeads, Head>),
+    (keys, values): (
+        &mut Key<Chips, KvHeads, Head>,
+        &mut Values<Chips, KvHeads, Head>,
+    ),
 ) {
     decode_keys(context, key, keys);
     context
@@ -892,7 +913,10 @@ fn decode_live<
         DmTensorView<'_, R, Chips, Cluster<KvHeads>, Spread<KvHeads>, E>,
         DmTensorView<'_, R, Chips, Cluster<KvHeads>, Spread<KvHeads>, F>,
     ),
-    (keys, values): (&mut Key<Chips, KvHeads, Head>, &mut Values<Chips, KvHeads, Head>),
+    (keys, values): (
+        &mut Key<Chips, KvHeads, Head>,
+        &mut Values<Chips, KvHeads, Head>,
+    ),
     dead: &Dead<Chips, KvHeads, Head>,
 ) {
     decode_keys(context, key, keys);
@@ -1368,7 +1392,13 @@ fn weigh<Chips: M + 'static, KvHeads: AxisName, Groups: AxisName, Head: AxisName
         .commit_view(product.view_mut());
 }
 
-fn keep<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
+fn keep<
+    Chips: M + 'static,
+    QAxis: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+>(
     context: &mut Device,
     product: &Product<Chips, KvHeads, Groups, Head>,
     products: &mut Products<Chips, QAxis, KvHeads, Groups, Head>,
@@ -1389,7 +1419,13 @@ fn keep<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName
         );
 }
 
-fn merge<Chips: M + 'static, QAxis: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName>(
+fn merge<
+    Chips: M + 'static,
+    QAxis: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+>(
     context: &mut Device,
     (products, block): (&Products<Chips, QAxis, KvHeads, Groups, Head>, usize),
     (product, share): (
@@ -1438,7 +1474,10 @@ fn normalize<
 >(
     context: &mut Device,
     product: &Product<Chips, KvHeads, Groups, Head>,
-    (output, block): (&mut HbmTensor<bf16, Chips, m![All, KvHeads, Groups, Head]>, usize),
+    (output, block): (
+        &mut HbmTensor<bf16, Chips, m![All, KvHeads, Groups, Head]>,
+        usize,
+    ),
 ) {
     let ones = product
         .view()

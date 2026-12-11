@@ -24,7 +24,12 @@ const PRESENT: TagGuard =
 
 type PeCluster<KvHeads> = m![KvHeads / 4];
 type PeSlice<KvHeads, Groups> = m![KvHeads % 4, Groups, PeQRows / 8];
-type KeyStage<KvHeads> = m![KvHeads % 4, PanelKeys / 8 % 8, PanelKeys / 64, PanelKeys / 2 % 4];
+type KeyStage<KvHeads> = m![
+    KvHeads % 4,
+    PanelKeys / 8 % 8,
+    PanelKeys / 64,
+    PanelKeys / 2 % 4
+];
 type SwitchedKeys<KvHeads, Head> = m![KvHeads % 4, PanelKeys / 8 % 8, PanelKeys / 64, Head / 32];
 type ValSlice<KvHeads, Head> = m![KvHeads % 4, Head / 16, PanelKeys / 16];
 type PeLanding<KvHeads> = m![KvHeads % 4, KvBlks8 # 64];
@@ -111,13 +116,7 @@ struct PeState<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisN
     l: PeStat<Tiles, KvHeads, Groups, Chips>,
 }
 
-fn gather_window<
-    Rows: AxisName,
-    KvHeads: AxisName,
-    Head: AxisName,
-    Windows: AxisName,
-    Chips: M,
->(
+fn gather_window<Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, Chips: M>(
     device: &mut Device,
     history: &Paged<'_, Rows, KvHeads, Head, Windows, Chips>,
     at: usize,
@@ -312,13 +311,7 @@ fn load_panel_bias<
     unsafe { raw.reshape() }
 }
 
-fn score_masked<
-    Tiles: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Chips: M,
->(
+fn score_masked<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Chips: M>(
     device: &mut Device,
     q_dm: &PeAcc<Tiles, KvHeads, Groups, Head, bf16, Chips>,
     k_trf: &PeKeysTrf<KvHeads, Groups, Head, Chips>,
@@ -385,13 +378,7 @@ fn score_masked<
     scores
 }
 
-fn weigh_panel<
-    Tiles: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Chips: M,
->(
+fn weigh_panel<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Chips: M>(
     device: &mut Device,
     weights: &PeScores<Tiles, KvHeads, Groups, Chips>,
     v_trf: &PeValsTrf<KvHeads, Groups, Head, Chips>,
@@ -417,13 +404,7 @@ fn weigh_panel<
         .commit()
 }
 
-fn seed_panel<
-    Tiles: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Chips: M,
->(
+fn seed_panel<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Chips: M>(
     device: &mut Device,
     scores: PeScores<Tiles, KvHeads, Groups, Chips>,
     v_trf: PeValsTrf<KvHeads, Groups, Head, Chips>,
@@ -538,8 +519,15 @@ fn finish_chunk<
     drop(inv_l);
     // SAFETY: `Rows == Chunks * Tiles * PeQRows`, preserving row-major head order.
     let dst = unsafe {
-        out.view_mut()
-            .reshape::<Chips, m![Chunks, Tiles, PeQRows / 8, PeQRows % 8, KvHeads, Groups, Head]>()
+        out.view_mut().reshape::<Chips, m![
+            Chunks,
+            Tiles,
+            PeQRows / 8,
+            PeQRows % 8,
+            KvHeads,
+            Groups,
+            Head
+        ]>()
     }
     .tile::<m![Chunks], 1, m![
         Chunks = 1 #{!} Chunks,
@@ -788,13 +776,7 @@ fn weigh_window<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: Axis
     acc
 }
 
-fn seed_window<
-    Tiles: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Chips: M,
->(
+fn seed_window<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Chips: M>(
     device: &mut Device,
     win_scores: PeWinScores<Tiles, KvHeads, Groups, Chips>,
     vals: WinVals<KvHeads, Head, Chips>,
@@ -863,13 +845,7 @@ fn seed_window<
     PeState { o, m, l }
 }
 
-fn fold_window<
-    Tiles: AxisName,
-    KvHeads: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    Chips: M,
->(
+fn fold_window<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Chips: M>(
     device: &mut Device,
     win_scores: PeWinScores<Tiles, KvHeads, Groups, Chips>,
     vals: WinVals<KvHeads, Head, Chips>,
@@ -1300,9 +1276,16 @@ pub(super) fn attend_flash_pe<
                 );
             } else {
                 let (keys0, vals0) = gather_window(device, history, 0);
-                let state = seed_window_masked::<Rows, Chunks, Tiles, KvHeads, Groups, Head, Windows, Chips>(
-                    device, &q_dm, keys0, vals0, bias, 0, 0, scale,
-                );
+                let state = seed_window_masked::<
+                    Rows,
+                    Chunks,
+                    Tiles,
+                    KvHeads,
+                    Groups,
+                    Head,
+                    Windows,
+                    Chips,
+                >(device, &q_dm, keys0, vals0, bias, 0, 0, scale);
                 drop(q_dm);
                 finish_chunk::<Rows, Chunks, Tiles, KvHeads, Groups, Head, Chips>(
                     device, state, 0, out,
@@ -1312,9 +1295,16 @@ pub(super) fn attend_flash_pe<
             for chunk in 0..ACTIVE_CHUNKS {
                 let q_dm = load_q(device, chunk);
                 let (keys0, vals0) = gather_window(device, history, 0);
-                let state = seed_window_masked::<Rows, Chunks, Tiles, KvHeads, Groups, Head, Windows, Chips>(
-                    device, &q_dm, keys0, vals0, bias, chunk, 0, scale,
-                );
+                let state = seed_window_masked::<
+                    Rows,
+                    Chunks,
+                    Tiles,
+                    KvHeads,
+                    Groups,
+                    Head,
+                    Windows,
+                    Chips,
+                >(device, &q_dm, keys0, vals0, bias, chunk, 0, scale);
                 drop(q_dm);
                 finish_chunk::<Rows, Chunks, Tiles, KvHeads, Groups, Head, Chips>(
                     device, state, chunk, out,
@@ -1384,16 +1374,9 @@ pub(super) fn attend_flash_pe<
                 state = if m2_cls == 2 {
                     fold_window_unmasked(device, &q_dm, keys2, vals2, scale, state)
                 } else {
-                    fold_window_masked::<
-                        Rows,
-                        Chunks,
-                        Tiles,
-                        KvHeads,
-                        Groups,
-                        Head,
-                        Windows,
-                        Chips,
-                    >(device, &q_dm, keys2, vals2, bias, chunk, 2, scale, state)
+                    fold_window_masked::<Rows, Chunks, Tiles, KvHeads, Groups, Head, Windows, Chips>(
+                        device, &q_dm, keys2, vals2, bias, chunk, 2, scale, state,
+                    )
                 };
             }
             if m3_cls != 0 {
@@ -1418,16 +1401,10 @@ pub(super) fn attend_flash_pe<
         for chunk in 0..ACTIVE_CHUNKS {
             let q_dm = load_q(device, chunk);
             let (keys0, vals0) = gather_window(device, history, 0);
-            let mut state = seed_window_masked::<
-                Rows,
-                Chunks,
-                Tiles,
-                KvHeads,
-                Groups,
-                Head,
-                Windows,
-                Chips,
-            >(device, &q_dm, keys0, vals0, bias, chunk, 0, scale);
+            let mut state =
+                seed_window_masked::<Rows, Chunks, Tiles, KvHeads, Groups, Head, Windows, Chips>(
+                    device, &q_dm, keys0, vals0, bias, chunk, 0, scale,
+                );
             for step in 0..rest {
                 let (keys_w, vals_w) = gather_window(device, history, step + 1);
                 state = fold_window_masked::<

@@ -1869,54 +1869,13 @@ pub(crate) mod heads {
                                         { COUNT } # ({ Sp<Width, Head, COUNT> }),
                                     { UnitGroups<Width, Head, COUNT> },
                                     { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
-                                ],
-                                m![
-                                    { T<Width, Head> } % ({ D<Width, Head> }),
-                                    { UnitHeads<Width, Head, COUNT> } % ({ K<Width, Head> }),
+                                ]>(0)
+                                .reshape::<Chips, Half<Width, Head>, Slices<Width, Head>, m![
+                                    { Rows<Width, Head> },
                                     Head
-                                ],
-                            > = DmTensor::new();
-                            #[unroll]
-                            for u in 0..COUNT {
-                                strip
-                                    .tile::<m![{ TotalUnits<Total, Width, COUNT> }], 1, m![
-                                        { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }),
-                                        { T<Width, Head> },
-                                        { TotalUnits<Total, Width, COUNT> } =
-                                            1 # ({ TotalUnits<Total, Width, COUNT> }),
-                                        { UnitHeads<Width, Head, COUNT> },
-                                        Head
-                                    ]>(unit_offset + u)
-                                    .to_dm_view(
-                                        &mut d.tdma,
-                                        pad.view_mut().slice_tile::<
-                                            m![{ Sp<Width, Head, COUNT> }],
-                                            1,
-                                            m![
-                                                { Sp<Width, Head, COUNT> } =
-                                                    1 #{!} ({ Sp<Width, Head, COUNT> }),
-                                                { UnitHeads<Width, Head, COUNT> } / ({ K<Width, Head> }),
-                                                { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
-                                            ],
-                                        >(u),
-                                    );
-                            }
-                            // SAFETY: first `COUNT` unit slots hold all `H<Width, Head>` heads matching `t`.
-                            unsafe {
-                                pad.view()
-                                    .slice_tile::<m![{ Sp<Width, Head, COUNT> }], COUNT, m![
-                                        { Sp<Width, Head, COUNT> } =
-                                            { COUNT } # ({ Sp<Width, Head, COUNT> }),
-                                        { UnitHeads<Width, Head, COUNT> } / ({ K<Width, Head> }),
-                                        { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
-                                    ]>(0)
-                                    .reshape::<Chips, Half<Width, Head>, Slices<Width, Head>, m![
-                                        { Rows<Width, Head> },
-                                        Head
-                                    ]>()
-                            }
-                            .to_dm_view(&mut d.tdma, t.view_mut());
+                                ]>()
                         }
+                        .to_dm_view(&mut d.tdma, t.view_mut());
                     },
                     |d, t, at, out| self.1.apply(d, t, at, out),
                     |d, t, at| output.store(d, t, at),
@@ -2062,7 +2021,9 @@ pub(crate) mod heads {
                     .collect::<m![Head / 8], m![Head % 8]>()
                     .to_vrf();
                 let mut eps_local: HbmTensor<f32, Chips, m![1]> = HbmTensor::new();
-                epsilon.view().to_hbm_view(&mut device.tdma, eps_local.view_mut());
+                epsilon
+                    .view()
+                    .to_hbm_view(&mut device.tdma, eps_local.view_mut());
                 let epsilon: DmTensor<
                     f32,
                     Chips,
@@ -2099,7 +2060,8 @@ pub(crate) mod heads {
                     m![Head % 16],
                     m![Head % 8],
                 >;
-                let mean: Statistic<Width, Head, Chips, Q> = if const { Head::SIZE.is_multiple_of(16) } {
+                let mean: Statistic<Width, Head, Chips, Q> = if const { Head::SIZE.is_multiple_of(16) }
+                {
                     Squares::<Norm16<Q, Head>, Head, m![{ Q }], m![1], 0>::of(
                         &mut device.main,
                         rows.view(),

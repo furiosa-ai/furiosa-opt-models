@@ -94,8 +94,10 @@ where
             let mut scale = <Self::SlotsLocal<Chips, J>>::new();
             for grp in 0..shape.groups {
                 let base = grp * shape.waves;
-                let grp_queries = Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.queries, grp);
-                let grp_outputs = Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                let grp_queries =
+                    Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.queries, grp);
+                let grp_outputs =
+                    Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
                 let is_last_grp = (1 - (shape.groups - 1 - grp).min(1)) * guests;
                 query
                     .gather::<m![QRows], m![KvHeads, Groups, Head]>()
@@ -119,7 +121,11 @@ where
                 for pair in 0..rest / 2 {
                     let next = history(context, base + 2 * pair + 1);
                     let wave = (base + 2 * pair, (&odd, &mut even, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, false>(context, tables, (&in_dm, wave));
+                    self.slots_wave::<D, T, J, Waves, Chips, false>(
+                        context,
+                        tables,
+                        (&in_dm, wave),
+                    );
                     in_dm = history(context, base + 2 * pair + 2);
                     let wave = (base + 2 * pair + 1, (&even, &mut odd, &mut scale));
                     self.slots_wave::<D, T, J, Waves, Chips, false>(context, tables, (&next, wave));
@@ -127,7 +133,11 @@ where
                 for _ in 0..rest % 2 {
                     let other = history(context, base + rest);
                     let wave = (base + rest - 1, (&odd, &mut even, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, false>(context, tables, (&in_dm, wave));
+                    self.slots_wave::<D, T, J, Waves, Chips, false>(
+                        context,
+                        tables,
+                        (&in_dm, wave),
+                    );
                     for _ in 0..is_last_grp {
                         boundary.forward(&mut *context, env, &mut (), &mut *state);
                     }
