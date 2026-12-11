@@ -418,6 +418,20 @@ impl_plain_env!(
         Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>
 );
 
+/// Single-wave tile height (`Rows` when `<= 256`, else `256`) so `Rows / RouterTile` always divides cleanly.
+#[derive(Clone, Debug)]
+struct RouterTile<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for RouterTile<Rows> {
+    const NAME: Ident = Ident::new("RouterTile");
+    const SIZE: usize = if Rows::SIZE <= 256 {
+        Rows::SIZE
+    } else {
+        assert!(Rows::SIZE.is_multiple_of(256));
+        256
+    };
+}
+
 impl<
     D: Float,
     Rows: AxisName,
@@ -443,8 +457,65 @@ where
         device: &mut Device,
         logits: &HbmTensor<D, Chips, m![Rows, Experts]>,
     ) -> Self::Output {
-        let logits: PerExpert<D, Rows, Experts, Chips> = logits.to_dm(&mut device.tdma);
-        self.route_dm(device, &logits).to_hbm(device)
+        type Tile<R> = RouterTile<R>;
+        type Ts<R> = Symbol<Tile<R>>;
+        if const { Rows::SIZE <= 256 } {
+            let logits: PerExpert<D, Rows, Experts, Chips> = logits.to_dm(&mut device.tdma);
+            return self.route_dm(device, &logits).to_hbm(device);
+        }
+        let tiles = Rows::SIZE / Tile::<Rows>::SIZE;
+        let mut indices: HbmTensor<
+            i32,
+            Chips,
+            m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, TopK, Lane],
+        > = HbmTensor::new();
+        let mut weights: HbmTensor<
+            f32,
+            Chips,
+            m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, TopK, Lane],
+        > = HbmTensor::new();
+        // SAFETY: `Rows == (Rows / Tile) * Tile` splits outer rows into contiguous <=256-row waves.
+        let tiled_logits = unsafe {
+            logits
+                .view()
+                .reshape::<Chips, m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, Experts]>()
+        };
+        for t in 0..tiles {
+            let tile_dm: PerExpert<D, Tile<Rows>, Experts, Chips> = tiled_logits
+                .tile::<
+                    m![Rows / ({ Ts<Rows> })],
+                    1,
+                    m![Rows / ({ Ts<Rows> }) = 1 # (Rows / ({ Ts<Rows> })), { Ts<Rows> }, Experts],
+                >(t)
+                .to_dm(&mut device.tdma);
+            let dm = self.route_dm(device, &tile_dm);
+            unsafe {
+                dm.indices
+                    .view()
+                    .reshape::<Chips, Cluster, m![{ Ts<Rows> } # 256], m![TopK, Lane]>()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        indices.view_mut().tile::<
+                            m![Rows / ({ Ts<Rows> })],
+                            1,
+                            m![Rows / ({ Ts<Rows> }) = 1 #{!} (Rows / ({ Ts<Rows> })), { Ts<Rows> }, TopK, Lane],
+                        >(t),
+                    );
+                dm.weights
+                    .view()
+                    .reshape::<Chips, Cluster, m![{ Ts<Rows> } # 256], m![TopK, Lane]>()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        weights.view_mut().tile::<
+                            m![Rows / ({ Ts<Rows> })],
+                            1,
+                            m![Rows / ({ Ts<Rows> }) = 1 #{!} (Rows / ({ Ts<Rows> })), { Ts<Rows> }, TopK, Lane],
+                        >(t),
+                    );
+            }
+        }
+        // SAFETY: inverse of the contiguous wave reshaping above.
+        unsafe { Routes::new(indices.reshape(), weights.reshape()) }
     }
 }
 
@@ -482,8 +553,12 @@ where
         (logits, count): (&HbmTensor<D, Chips, m![Rows, Experts]>, &Value<Chips>),
     ) -> Self::Output {
         let live = count.extent::<m![Rows]>();
-        if const { Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) } && live <= 8 {
+        if const { Rows::SIZE > 1 } && live <= 1 {
+            self.forward_prefix::<D, Rows, 1>(device, logits)
+        } else if const { Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) } && live <= 8 {
             self.forward_prefix::<D, Rows, 8>(device, logits)
+        } else if const { Rows::SIZE > 16 && Rows::SIZE.is_multiple_of(16) } && live <= 16 {
+            self.forward_prefix::<D, Rows, 16>(device, logits)
         } else if const { Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) } && live <= 64 {
             self.forward_prefix::<D, Rows, 64>(device, logits)
         } else {
@@ -513,33 +588,30 @@ where
         logits: &HbmTensor<D, Chips, m![Rows, Experts]>,
     ) -> Routes<Rows, TopK, Chips> {
         type Pr<const P: usize> = Symbol<PrefixRows<P>>;
-        let mut small_logits: HbmTensor<D, Chips, m![{ Pr<P> }, Experts]> = HbmTensor::new();
-        // SAFETY: padded outer `Rows` selects the first `P` contiguous logit rows.
-        unsafe {
-            logits
-                .view()
-                .reshape::<Chips, m![{ Pr<P> } # Rows, Experts]>()
-        }
-        .to_hbm_view(&mut device.tdma, small_logits.view_mut());
-        let small = Op::forward(self, device, &small_logits);
+        // SAFETY: aliasing outer `Rows` as `P # Rows` then compact `P` views the first `P` rows without copying.
+        let small_logits: HbmTensor<D, Chips, m![{ Pr<P> }, Experts]> = unsafe {
+            let pad: HbmTensor<D, Chips, m![{ Pr<P> } # Rows, Experts]> = logits.view().alias();
+            pad.view().alias()
+        };
+        let small_dm: PerExpert<D, PrefixRows<P>, Experts, Chips> =
+            small_logits.to_dm(&mut device.tdma);
+        let dm = self.route_dm(device, &small_dm);
         let mut indices: HbmTensor<i32, Chips, m![Rows, TopK, Lane]> = HbmTensor::new();
         let mut weights: HbmTensor<f32, Chips, m![Rows, TopK, Lane]> = HbmTensor::new();
-        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in HBM.
+        // SAFETY: `1 # 2` and `Lane` (= 2) share identical 8-byte slots in DM and HBM.
         unsafe {
-            small
-                .indices
+            dm.indices
                 .view()
-                .reshape::<Chips, m![{ Pr<P> }, TopK, Lane]>()
+                .reshape::<Chips, Cluster, m![{ Pr<P> } # 256], m![TopK, Lane]>()
                 .to_hbm_view(
                     &mut device.tdma,
                     indices
                         .view_mut()
                         .reshape::<Chips, m![{ Pr<P> } # Rows, TopK, Lane]>(),
                 );
-            small
-                .weights
+            dm.weights
                 .view()
-                .reshape::<Chips, m![{ Pr<P> }, TopK, Lane]>()
+                .reshape::<Chips, Cluster, m![{ Pr<P> } # 256], m![TopK, Lane]>()
                 .to_hbm_view(
                     &mut device.tdma,
                     weights
@@ -659,7 +731,8 @@ pub(super) fn select_topk_dm<
             .vector_final()
             .commit_trim::<m![Experts % 8]>()
             .commit();
-        let best_rank: PerRow<i32, Rows, Chips> = device
+        // Store `best_rank` directly into `chosen_ids[at]`; convert to expert IDs once after the loop.
+        device
             .main
             .begin(key_diff.view())
             .fetch::<m![Experts / 8], m![Experts % 8]>()
@@ -680,17 +753,6 @@ pub(super) fn select_topk_dm<
             .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
             .vector_widen_pad::<m![1 # 8]>()
             .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        // Store `best_rank` directly; convert all `TopK` slots to expert IDs once after the loop.
-        device
-            .main
-            .begin(best_rank.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_final()
             .commit_trim::<m![1 # 2]>()
             .commit_view(
                 chosen_ids
@@ -699,9 +761,13 @@ pub(super) fn select_topk_dm<
             );
         let best_rank_vrf: OpRow<i32, Rows, Chips> = device
             .sub
-            .begin(best_rank.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
+            .begin(
+                chosen_ids
+                    .view()
+                    .tile::<m![TopK], 1, m![TopK = 1 # (TopK), 1 # 2]>(at),
+            )
+            .fetch::<m![1], m![1 # 2]>()
+            .collect::<m![1], m![1 # 2]>()
             .to_vrf();
         let rank_diff: PerExpert<i32, Rows, Experts, Chips> = device
             .main
