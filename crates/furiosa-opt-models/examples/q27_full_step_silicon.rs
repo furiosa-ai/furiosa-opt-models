@@ -13,8 +13,8 @@ use furiosa_opt_models::models::decoder::hybrid::qwen3_5::layers::{
     ConvTaps, DeltaChunks, DeltaChunks1k, DeltaGroups, DeltaKeyHead, DeltaValHead, FullStep64L,
     FullStep64L1k, GdnConv, GdnConvState, GdnFullState, GdnFusedLayer, GdnFusedLayer1k,
     GdnLayerGates, GdnLayerGates1k, GdnLayerState, LayerRowAxis, LayerRowAxis1k, LocalKvHeads,
-    LocalQkvzWidth, LocalQueries, LocalValWidth, SelectedOffsets, SelectedRows, ShardLayerRows1k,
-    ShardRows1k, q27_full_step_64l, q27_full_step_64l_r1024,
+    LocalQkvzWidth, LocalQueries, LocalValWidth, LocalVocabulary, SelectedOffsets, SelectedRows,
+    ShardLayerRows1k, ShardRows1k, q27_full_step_64l, q27_full_step_64l_r1024,
 };
 use furiosa_opt_models::models::decoder::hybrid::qwen3_5::{
     Chips, Fp8Linear, Gather, Head, Hidden, LocalIntermediate, LocalKeyHeads, ShardLayerRows,
@@ -241,18 +241,42 @@ async fn upload_shard_input<SR: AxisName>(
 async fn upload_sampler_and_offsets(
     device: &mut Device,
 ) -> (
-    RowSelectedLmHead<Fp8Linear<Hidden, Vocabulary>>,
-    ArgmaxSampler<Vocabulary, Chips>,
+    RowSelectedLmHead<Fp8Linear<Hidden, LocalVocabulary>>,
+    ArgmaxSampler<LocalVocabulary, Chips>,
     SelectedOffsets,
 ) {
-    let mut lm_scales = vec![1.0 / 4096.0; Vocabulary::SIZE];
-    lm_scales[42] = 2.0 / 4096.0;
-    let lm_proj = upload_fp8_scales::<Hidden, Vocabulary>(device, 0.25, lm_scales).await;
-    let ranks: Vec<i32> = (0..Vocabulary::SIZE)
-        .map(|i| (Vocabulary::SIZE - 1 - i) as i32)
-        .collect::<Vec<_>>()
-        .repeat(2);
-    let indices = HostTensor::<i32, m![{ Chips }, Vocabulary]>::from_vec(ranks)
+    let target_tok: usize = std::env::var("Q27_TARGET_TOK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(42);
+    assert!(target_tok < Vocabulary::SIZE);
+    let valid_per_chip = Vocabulary::SIZE / 2;
+    let mut lm_scales = vec![0.0_f32; 2 * LocalVocabulary::SIZE];
+    for chip in 0..2 {
+        let base = chip * LocalVocabulary::SIZE;
+        for col in 0..valid_per_chip {
+            lm_scales[base + col] = 1.0 / 4096.0;
+        }
+    }
+    let target_chip = target_tok / valid_per_chip;
+    let target_local = target_tok % valid_per_chip;
+    lm_scales[target_chip * LocalVocabulary::SIZE + target_local] = 2.0 / 4096.0;
+    let n = <m![{ Chips }, { grouped::Packets<Hidden, LocalVocabulary> }] as M>::SIZE;
+    let codes =
+        HostTensor::<f8e4m3, m![{ Chips }, { grouped::Packets<Hidden, LocalVocabulary> }]>::from_vec(
+            vec![f8e4m3::from_f32(0.25); n],
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    let scales = HostTensor::<f32, m![{ Chips }, LocalVocabulary]>::from_vec(lm_scales)
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    let lm_proj: Fp8Linear<Hidden, LocalVocabulary> =
+        Linear::new(Weight::new(fp8::Rows::new(codes, scales)));
+    let ranks = ArgmaxSampler::<LocalVocabulary, Chips>::sharded_ranks_padded(2, Vocabulary::SIZE);
+    let indices = HostTensor::<i32, m![{ Chips }, LocalVocabulary]>::from_vec(ranks)
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();

@@ -4536,12 +4536,14 @@ fn is_shared_page_table<W: AxisName, Tkb: AxisName, Chips: M + 'static>(
     let tab_hi: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Tkb]> = device
         .main
         .begin(tab_dm.view())
-        .fetch::<m![W, Tkb / 8], m![Tkb % 8]>()
-        .collect::<m![W, Tkb / 8], m![Tkb % 8]>()
+        .fetch::<m![Tkb / 8, W], m![Tkb % 8]>()
+        .collect::<m![Tkb / 8, W], m![Tkb % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![W, Tkb / 4], m![Tkb % 4]>()
-        .vector_intra_slice_reduce::<W, m![Tkb / 4], m![Tkb % 4]>(IntraSliceReduceOpI32::Max)
+        .vector_narrow_split::<m![Tkb / 8, W, Tkb % 8 / 4], m![Tkb % 4]>()
+        .vector_intra_slice_reduce::<W, m![Tkb / 8, Tkb % 8 / 4], m![Tkb % 4]>(
+            IntraSliceReduceOpI32::Max,
+        )
         .vector_widen_concat::<m![Tkb / 8], m![Tkb % 8]>()
         .vector_final()
         .commit_trim::<m![Tkb % 8]>()
@@ -4549,13 +4551,15 @@ fn is_shared_page_table<W: AxisName, Tkb: AxisName, Chips: M + 'static>(
     let tab_neg_lo: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Tkb]> = device
         .main
         .begin(tab_dm.view())
-        .fetch::<m![W, Tkb / 8], m![Tkb % 8]>()
-        .collect::<m![W, Tkb / 8], m![Tkb % 8]>()
+        .fetch::<m![Tkb / 8, W], m![Tkb % 8]>()
+        .collect::<m![Tkb / 8, W], m![Tkb % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::MulInt, -1)
-        .vector_narrow_split::<m![W, Tkb / 4], m![Tkb % 4]>()
-        .vector_intra_slice_reduce::<W, m![Tkb / 4], m![Tkb % 4]>(IntraSliceReduceOpI32::Max)
+        .vector_narrow_split::<m![Tkb / 8, W, Tkb % 8 / 4], m![Tkb % 4]>()
+        .vector_intra_slice_reduce::<W, m![Tkb / 8, Tkb % 8 / 4], m![Tkb % 4]>(
+            IntraSliceReduceOpI32::Max,
+        )
         .vector_widen_concat::<m![Tkb / 8], m![Tkb % 8]>()
         .vector_final()
         .commit_trim::<m![Tkb % 8]>()

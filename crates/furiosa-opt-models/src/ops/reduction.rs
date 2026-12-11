@@ -7,7 +7,41 @@ use crate::ops::linear::stream::{self, Block, Column, Columns, Logits, PassRows,
 use crate::ops::pointwise;
 use crate::schedule::algebra::Mapping;
 use crate::tensor::mapping::Rows as Layout;
-use crate::tensor::{axis::Single, mapping::BroadcastClusters as Cluster, parallel::Chip, scalar};
+use crate::tensor::{
+    axis::Single,
+    mapping::BroadcastClusters as Cluster,
+    parallel::{Chip, Shard},
+    scalar,
+};
+
+type TwoChips = Symbol<Shard<2>>;
+type FourChips = m![{ Symbol<Shard<4>> }];
+
+#[derive(Clone, Debug)]
+struct VrfDiv<V>(PhantomData<V>);
+
+impl<V: AxisName> AxisName for VrfDiv<V> {
+    const NAME: Ident = Ident::new("VrfDiv");
+    const SIZE: usize = {
+        let vecs = <Elements<V> as M>::SIZE / 8;
+        let mut d = 1usize;
+        while (vecs / d) * 32 > crate::specialize::VRF || !vecs.is_multiple_of(d) {
+            d += 1;
+        }
+        d
+    };
+}
+
+#[derive(Clone, Debug)]
+struct VrfChunk<V>(PhantomData<V>);
+
+impl<V: AxisName> AxisName for VrfChunk<V> {
+    const NAME: Ident = Ident::new("VrfChunk");
+    const SIZE: usize = <Elements<V> as M>::SIZE / VrfDiv::<V>::SIZE;
+}
+
+type Vd<V> = Symbol<VrfDiv<V>>;
+type Vc<V> = Symbol<VrfChunk<V>>;
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
@@ -110,64 +144,470 @@ impl<V: AxisName, Chips: M, Indices> ArgmaxSampler<V, Chips, Indices> {
             argmax: Argmax::new(indices),
         }
     }
+
+    /// Global reversed ranks `(chips * V - 1) - (chip * V + i)` concatenated across chips.
+    pub fn sharded_ranks(chips: usize) -> Vec<i32> {
+        Self::sharded_ranks_padded(chips, chips * V::SIZE)
+    }
+
+    /// Global reversed ranks with trailing columns past `valid_total / chips` per chip set to
+    /// `i32::MIN`, which masks padded columns to `-inf` during max reduction.
+    pub fn sharded_ranks_padded(chips: usize, valid_total: usize) -> Vec<i32> {
+        assert!(valid_total.is_multiple_of(chips));
+        let valid_per_chip = valid_total / chips;
+        assert!(valid_per_chip <= V::SIZE);
+        let total = chips * V::SIZE;
+        (0..chips)
+            .flat_map(|chip| {
+                (0..V::SIZE).map(move |i| {
+                    if i < valid_per_chip {
+                        (total - 1 - (chip * valid_per_chip + i)) as i32
+                    } else {
+                        i32::MIN
+                    }
+                })
+            })
+            .collect()
+    }
 }
 
-impl<V: AxisName, Rows: AxisName, Chips: M> Op<&HbmTensor<bf16, Chips, m![Rows, V]>>
-    for ArgmaxSampler<V, Chips>
-{
-    type Output = HbmTensor<i32, Chips, m![Rows, 1 # 4]>;
-
-    fn forward(
+impl<V: AxisName, Chips: M> ArgmaxSampler<V, Chips> {
+    fn forward_local<Rows: AxisName>(
         &self,
         device: &mut Device,
         logits: &HbmTensor<bf16, Chips, m![Rows, V]>,
-    ) -> Self::Output {
+        live: usize,
+    ) -> HbmTensor<i32, Chips, m![Rows, 1 # 4]> {
         let indices_dm: self::Rows<i32, V, Chips> = self.argmax.indices.to_dm(&mut device.tdma);
         let mut tokens: HbmTensor<i32, Chips, m![Rows, 1 # 4]> = HbmTensor::new();
-        for row in 0..Rows::SIZE {
-            let row_dm: self::Rows<bf16, V, Chips> = logits
+        if const { VrfDiv::<V>::SIZE == 1 } {
+            let indices: VrfTensor<i32, Chips, Cluster, Slices<V>, Elements<V>> = device
+                .sub
+                .begin(indices_dm.view())
+                .fetch::<Time<V>, m![V % 8]>()
+                .collect::<Time<V>, m![V % 8]>()
+                .to_vrf();
+            let mut cur_row: self::Rows<bf16, V, Chips> = logits
                 .view()
-                .tile::<m![Rows], 1, m![Rows = 1 # Rows, V]>(row)
+                .tile::<m![Rows], 1, m![Rows = 1 # Rows, V]>(0)
                 .to_dm(&mut device.tdma);
-            let token = argmax_dm_row::<V, Chips>(device, &row_dm, &indices_dm);
+            for row in 0..live - 1 {
+                let next_row: self::Rows<bf16, V, Chips> = logits
+                    .view()
+                    .tile::<m![Rows], 1, m![Rows = 1 # Rows, V]>(row + 1)
+                    .to_dm(&mut device.tdma);
+                let token = argmax_dm_row::<V, Chips>(device, &cur_row, &indices);
+                token.view().to_hbm_view(
+                    &mut device.tdma,
+                    tokens
+                        .view_mut()
+                        .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, 1 # 4]>(row),
+                );
+                cur_row = next_row;
+            }
+            let token = argmax_dm_row::<V, Chips>(device, &cur_row, &indices);
             token.view().to_hbm_view(
                 &mut device.tdma,
                 tokens
                     .view_mut()
-                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, 1 # 4]>(row),
+                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, 1 # 4]>(live - 1),
+            );
+        } else {
+            let mut cur_row: self::Rows<bf16, V, Chips> = logits
+                .view()
+                .tile::<m![Rows], 1, m![Rows = 1 # Rows, V]>(0)
+                .to_dm(&mut device.tdma);
+            for row in 0..live - 1 {
+                let next_row: self::Rows<bf16, V, Chips> = logits
+                    .view()
+                    .tile::<m![Rows], 1, m![Rows = 1 # Rows, V]>(row + 1)
+                    .to_dm(&mut device.tdma);
+                let token = argmax_dm_row_chunked::<V, Chips>(device, &cur_row, &indices_dm);
+                token.view().to_hbm_view(
+                    &mut device.tdma,
+                    tokens
+                        .view_mut()
+                        .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, 1 # 4]>(row),
+                );
+                cur_row = next_row;
+            }
+            let token = argmax_dm_row_chunked::<V, Chips>(device, &cur_row, &indices_dm);
+            token.view().to_hbm_view(
+                &mut device.tdma,
+                tokens
+                    .view_mut()
+                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, 1 # 4]>(live - 1),
             );
         }
         tokens
     }
 }
 
+impl<V: AxisName, Rows: AxisName> Op<&HbmTensor<bf16, Chip, m![Rows, V]>>
+    for ArgmaxSampler<V, Chip>
+{
+    type Output = HbmTensor<i32, Chip, m![Rows, 1 # 4]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        logits: &HbmTensor<bf16, Chip, m![Rows, V]>,
+    ) -> Self::Output {
+        self.forward_local(device, logits, Rows::SIZE)
+    }
+}
+
+impl<V: AxisName, Rows: AxisName> Op<&HbmTensor<bf16, FourChips, m![Rows, V]>>
+    for ArgmaxSampler<V, FourChips>
+{
+    type Output = HbmTensor<i32, FourChips, m![Rows, 1 # 4]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        logits: &HbmTensor<bf16, FourChips, m![Rows, V]>,
+    ) -> Self::Output {
+        self.forward_local(device, logits, Rows::SIZE)
+    }
+}
+
+impl<V: AxisName, Rows: AxisName, Chips: M>
+    Op<(&HbmTensor<bf16, Chips, m![Rows, V]>, &scalar::Value<Chips>)> for ArgmaxSampler<V, Chips>
+{
+    type Output = HbmTensor<i32, Chips, m![Rows, 1 # 4]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (logits, count): (&HbmTensor<bf16, Chips, m![Rows, V]>, &scalar::Value<Chips>),
+    ) -> Self::Output {
+        let live = count.extent::<m![Rows]>().clamp(1, Rows::SIZE);
+        self.forward_local(device, logits, live)
+    }
+}
+
+impl<V: AxisName, Rows: AxisName> Op<&HbmTensor<bf16, TwoChips, m![Rows, V]>>
+    for ArgmaxSampler<V, TwoChips>
+{
+    type Output = HbmTensor<i32, TwoChips, m![Rows, 1 # 4]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        logits: &HbmTensor<bf16, TwoChips, m![Rows, V]>,
+    ) -> Self::Output {
+        let indices_dm: self::Rows<i32, V, TwoChips> = self.argmax.indices.to_dm(&mut device.tdma);
+        let indices: VrfTensor<i32, TwoChips, Cluster, Slices<V>, Elements<V>> = device
+            .sub
+            .begin(indices_dm.view())
+            .fetch::<Time<V>, m![V % 8]>()
+            .collect::<Time<V>, m![V % 8]>()
+            .to_vrf();
+        let clamped_neg: self::Rows<i32, V, TwoChips> = device
+            .main
+            .begin(indices_dm.view())
+            .fetch::<Time<V>, m![V % 8]>()
+            .collect::<Time<V>, m![V % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpI32::Min, 0_i32)
+            .vector_final()
+            .commit_trim::<m![V % 8]>()
+            .commit();
+        let mask: VrfTensor<f32, TwoChips, Cluster, Slices<V>, Elements<V>> = device
+            .main
+            .begin(clamped_neg.view())
+            .fetch::<Time<V>, m![V % 8]>()
+            .collect::<Time<V>, m![V % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(
+                ClipBinaryOpI32::Max,
+                const { f32::NEG_INFINITY.to_bits() as i32 },
+            )
+            .vector_reinterpret::<f32>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        let mut local_vals: HbmTensor<f32, TwoChips, m![Rows, 1 # 8]> = HbmTensor::new();
+        let mut local_ranks: HbmTensor<i32, TwoChips, m![Rows, 1 # 8]> = HbmTensor::new();
+        let mut cur_row: self::Rows<bf16, V, TwoChips> = logits
+            .view()
+            .tile::<m![Rows], 1, m![Rows = 1 # Rows, V]>(0)
+            .to_dm(&mut device.tdma);
+        for row in 0..Rows::SIZE - 1 {
+            let next_row: self::Rows<bf16, V, TwoChips> = logits
+                .view()
+                .tile::<m![Rows], 1, m![Rows = 1 # Rows, V]>(row + 1)
+                .to_dm(&mut device.tdma);
+            let (val, rank) =
+                argmax_dm_row_val_rank::<V, TwoChips>(device, &cur_row, &indices, Some(&mask));
+            val.view().to_hbm_view(
+                &mut device.tdma,
+                local_vals
+                    .view_mut()
+                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, 1 # 8]>(row),
+            );
+            rank.view().to_hbm_view(
+                &mut device.tdma,
+                local_ranks
+                    .view_mut()
+                    .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, 1 # 8]>(row),
+            );
+            cur_row = next_row;
+        }
+        let (val, rank) =
+            argmax_dm_row_val_rank::<V, TwoChips>(device, &cur_row, &indices, Some(&mask));
+        val.view().to_hbm_view(
+            &mut device.tdma,
+            local_vals
+                .view_mut()
+                .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, 1 # 8]>(Rows::SIZE - 1),
+        );
+        rank.view().to_hbm_view(
+            &mut device.tdma,
+            local_ranks
+                .view_mut()
+                .tile::<m![Rows], 1, m![Rows = 1 #{!} Rows, 1 # 8]>(Rows::SIZE - 1),
+        );
+        reduce_sharded_pair::<V, Rows>(device, &local_vals, &local_ranks)
+    }
+}
+
+fn reduce_sharded_pair<V: AxisName, Rows: AxisName>(
+    device: &mut Device,
+    local_vals: &HbmTensor<f32, TwoChips, m![Rows, 1 # 8]>,
+    local_ranks: &HbmTensor<i32, TwoChips, m![Rows, 1 # 8]>,
+) -> HbmTensor<i32, TwoChips, m![Rows, 1 # 4]> {
+    let peer_vals = local_vals.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+    let peer_ranks = local_ranks.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+    let lv_dm: DmTensor<f32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> =
+        local_vals.to_dm(&mut device.tdma);
+    let pv_dm: DmTensor<f32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> =
+        peer_vals.to_dm(&mut device.tdma);
+    let lr_dm: DmTensor<i32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> =
+        local_ranks.to_dm(&mut device.tdma);
+    let pr_dm: DmTensor<i32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> =
+        peer_ranks.to_dm(&mut device.tdma);
+    let pv_vrf: VrfTensor<f32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> = device
+        .sub
+        .begin(pv_dm.view())
+        .fetch::<m![Rows], m![1 # 8]>()
+        .collect::<m![Rows], m![1 # 8]>()
+        .to_vrf();
+    let gmax: VrfTensor<f32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> = device
+        .main
+        .begin(lv_dm.view())
+        .fetch::<m![Rows], m![1 # 8]>()
+        .collect::<m![Rows], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Max, &pv_vrf)
+        .vector_final()
+        .to_vrf(&mut device.sub);
+    let lr_vrf: VrfTensor<i32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> = device
+        .sub
+        .begin(lr_dm.view())
+        .fetch::<m![Rows], m![1 # 8]>()
+        .collect::<m![Rows], m![1 # 8]>()
+        .to_vrf();
+    let pr_vrf: VrfTensor<i32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> = device
+        .sub
+        .begin(pr_dm.view())
+        .fetch::<m![Rows], m![1 # 8]>()
+        .collect::<m![Rows], m![1 # 8]>()
+        .to_vrf();
+    let rank_if_max = |device: &mut Device,
+                       vals: &DmTensor<f32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]>,
+                       ranks: &VrfTensor<i32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]>|
+     -> DmTensor<i32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> {
+        let shifted: DmTensor<f32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> = device
+            .main
+            .begin(vals.view())
+            .fetch::<m![Rows], m![1 # 8]>()
+            .collect::<m![Rows], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, &gmax)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, 0.0_f32)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        device
+            .main
+            .begin(shifted.view())
+            .fetch::<m![Rows], m![1 # 8]>()
+            .collect::<m![Rows], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_reinterpret::<i32>()
+            .vector_fxp(FxpBinaryOp::AddFxpSat, ranks)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit()
+    };
+    let l_ranked = rank_if_max(device, &lv_dm, &lr_vrf);
+    let p_ranked = rank_if_max(device, &pv_dm, &pr_vrf);
+    let p_ranked_vrf: VrfTensor<i32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> = device
+        .sub
+        .begin(p_ranked.view())
+        .fetch::<m![Rows], m![1 # 8]>()
+        .collect::<m![Rows], m![1 # 8]>()
+        .to_vrf();
+    let best_rank: DmTensor<i32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 8]> = device
+        .main
+        .begin(l_ranked.view())
+        .fetch::<m![Rows], m![1 # 8]>()
+        .collect::<m![Rows], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpI32::Max, &p_ranked_vrf)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    let tokens_dm: DmTensor<i32, TwoChips, Cluster, m![1 # 256], m![Rows, 1 # 4]> = device
+        .main
+        .begin(best_rank.view())
+        .fetch::<m![Rows], m![1 # 8]>()
+        .collect::<m![Rows], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp_with_mode(
+            FxpBinaryOp::SubFxp,
+            BinaryArgMode::Mode10,
+            const { (2 * V::SIZE) as i32 - 1 },
+        )
+        .vector_final()
+        .commit_trim::<m![1 # 4]>()
+        .commit();
+    tokens_dm.to_hbm(&mut device.tdma)
+}
+
+fn argmax_dm_row_val_rank<V: AxisName, Chips: M>(
+    device: &mut Device,
+    logits: &self::Rows<bf16, V, Chips>,
+    indices: &VrfTensor<i32, Chips, Cluster, Slices<V>, Elements<V>>,
+    mask: Option<&VrfTensor<f32, Chips, Cluster, Slices<V>, Elements<V>>>,
+) -> (Reduced<f32, Chips>, Reduced<i32, Chips>) {
+    let maximum: Reduced<f32, Chips> = if let Some(mask) = mask {
+        device
+            .main
+            .begin(logits.view())
+            .fetch::<Time<V>, m![V % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<Time<V>, m![V % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<Segments<V>, m![V % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, mask)
+            .vector_intra_slice_reduce::<V, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_inter_slice_reduce::<m![1 # 256], m![1]>(InterSliceReduceOpF32::Max)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit()
+    } else {
+        device
+            .main
+            .begin(logits.view())
+            .fetch::<Time<V>, m![V % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<Time<V>, m![V % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<Segments<V>, m![V % 4]>()
+            .vector_intra_slice_reduce::<V, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_inter_slice_reduce::<m![1 # 256], m![1]>(InterSliceReduceOpF32::Max)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit()
+    };
+    // Every reduced slice holds the same scalar; restore the original slice labels.
+    let maximum_view: DmTensorView<'_, f32, Chips, Cluster, Slices<V>, m![1 # 8]> =
+        unsafe { maximum.view().reshape() };
+    let max_vrf: VrfTensor<f32, Chips, Cluster, Slices<V>, m![1 # 8]> = device
+        .sub
+        .begin(maximum_view)
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+    let shifted: self::Rows<f32, V, Chips> = device
+        .main
+        .begin(logits.view())
+        .fetch::<Time<V>, m![V % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<Time<V>, m![V % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Segments<V>, m![V % 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, &max_vrf)
+        .vector_widen_concat::<Time<V>, m![V % 8]>()
+        // Canonicalize -0 so equal signed zeros obey the same first-index rule.
+        .vector_clip(ClipBinaryOpF32::Add, 0.0_f32)
+        .vector_final()
+        .commit_trim::<m![V % 8]>()
+        .commit();
+    let ranked: self::Rows<i32, V, Chips> = device
+        .main
+        .begin(shifted.view())
+        .fetch::<Time<V>, m![V % 8]>()
+        .collect::<Time<V>, m![V % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_reinterpret::<i32>()
+        .vector_fxp(FxpBinaryOp::AddFxpSat, indices)
+        .vector_final()
+        .commit_trim::<m![V % 8]>()
+        .commit();
+    let rank: Reduced<i32, Chips> = device
+        .main
+        .begin(ranked.view())
+        .fetch::<Time<V>, m![V % 8]>()
+        .collect::<Time<V>, m![V % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Segments<V>, m![V % 4]>()
+        .vector_intra_slice_reduce::<V, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_inter_slice_reduce::<m![1 # 256], m![1]>(InterSliceReduceOpI32::Max)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    (maximum, rank)
+}
+
 fn argmax_dm_row<V: AxisName, Chips: M>(
+    device: &mut Device,
+    logits: &self::Rows<bf16, V, Chips>,
+    indices: &VrfTensor<i32, Chips, Cluster, Slices<V>, Elements<V>>,
+) -> DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 4]> {
+    let (_maximum, rank) = argmax_dm_row_val_rank::<V, Chips>(device, logits, indices, None);
+    device
+        .main
+        .begin(rank.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp_with_mode(
+            FxpBinaryOp::SubFxp,
+            BinaryArgMode::Mode10,
+            const { V::SIZE as i32 - 1 },
+        )
+        .vector_final()
+        .commit_trim::<m![1 # 4]>()
+        .commit()
+}
+
+fn argmax_dm_row_chunked<V: AxisName, Chips: M>(
     device: &mut Device,
     logits: &self::Rows<bf16, V, Chips>,
     indices_dm: &self::Rows<i32, V, Chips>,
 ) -> DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 4]> {
-    #[derive(Clone, Debug)]
-    struct VrfDiv<V>(PhantomData<V>);
-    impl<V: AxisName> AxisName for VrfDiv<V> {
-        const NAME: Ident = Ident::new("VrfDiv");
-        const SIZE: usize = {
-            let vecs = <Elements<V> as M>::SIZE / 8;
-            let mut d = 1usize;
-            while (vecs / d) * 32 > crate::specialize::VRF || !vecs.is_multiple_of(d) {
-                d += 1;
-            }
-            d
-        };
-    }
-    #[derive(Clone, Debug)]
-    struct VrfChunk<V>(PhantomData<V>);
-    impl<V: AxisName> AxisName for VrfChunk<V> {
-        const NAME: Ident = Ident::new("VrfChunk");
-        const SIZE: usize = <Elements<V> as M>::SIZE / VrfDiv::<V>::SIZE;
-    }
-    type Vd<V> = Symbol<VrfDiv<V>>;
-    type Vc<V> = Symbol<VrfChunk<V>>;
-
     let maximum: Reduced<f32, Chips> = device
         .main
         .begin(logits.view())
@@ -183,9 +623,14 @@ fn argmax_dm_row<V: AxisName, Chips: M>(
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
-    // Every reduced slice holds the same scalar; restore the original slice labels.
-    let maximum: DmTensor<f32, Chips, Cluster, Slices<V>, m![1 # 8]> = unsafe { maximum.reshape() };
-    let maximum = scalar::register(device, &maximum);
+    let maximum_view: DmTensorView<'_, f32, Chips, Cluster, Slices<V>, m![1 # 8]> =
+        unsafe { maximum.view().reshape() };
+    let max_vrf: VrfTensor<f32, Chips, Cluster, Slices<V>, m![1 # 8]> = device
+        .sub
+        .begin(maximum_view)
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
     let shifted: self::Rows<f32, V, Chips> = device
         .main
         .begin(logits.view())
@@ -195,87 +640,51 @@ fn argmax_dm_row<V: AxisName, Chips: M>(
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_narrow_split::<Segments<V>, m![V % 4]>()
-        .vector_fp_binary(FpBinaryOp::SubF, &maximum)
+        .vector_fp_binary(FpBinaryOp::SubF, &max_vrf)
         .vector_widen_concat::<Time<V>, m![V % 8]>()
-        // Canonicalize -0 so equal signed zeros obey the same first-index rule.
         .vector_clip(ClipBinaryOpF32::Add, 0.0_f32)
         .vector_final()
         .commit_trim::<m![V % 8]>()
         .commit();
-    // Zero differences rank by reverse index. Negative differences remain negative even
-    // after adding the largest index, including a subtraction that overflows to -infinity.
-    let ranked: self::Rows<i32, V, Chips> = if const { VrfDiv::<V>::SIZE == 1 } {
-        let indices: VrfTensor<i32, Chips, Cluster, Slices<V>, Elements<V>> = device
+    let mut ranked_chunks: DmTensor<i32, Chips, Cluster, Slices<V>, m![{ Vd<V> }, { Vc<V> }]> =
+        DmTensor::new();
+    // SAFETY: `Elements<V> == VrfDiv<V> * VrfChunk<V>` preserves contiguous slice element order.
+    let shifted_chunks: DmTensorView<'_, f32, Chips, Cluster, Slices<V>, m![{ Vd<V> }, { Vc<V> }]> =
+        unsafe { shifted.view().reshape() };
+    // SAFETY: `Elements<V> == VrfDiv<V> * VrfChunk<V>` preserves contiguous slice element order.
+    let indices_chunks: DmTensorView<'_, i32, Chips, Cluster, Slices<V>, m![{ Vd<V> }, { Vc<V> }]> =
+        unsafe { indices_dm.view().reshape() };
+    for c in 0..VrfDiv::<V>::SIZE {
+        let idx_vrf: VrfTensor<i32, Chips, Cluster, Slices<V>, m![{ Vc<V> }]> = device
             .sub
-            .begin(indices_dm.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .collect::<Time<V>, m![V % 8]>()
+            .begin(indices_chunks.tile::<m![{ Vd<V> }], 1, m![
+                { Vd<V> } = 1 # ({ Vd<V> }),
+                { Vc<V> }
+            ]>(c))
+            .fetch::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
+            .collect::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
             .to_vrf();
         device
             .main
-            .begin(shifted.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .collect::<Time<V>, m![V % 8]>()
+            .begin(shifted_chunks.tile::<m![{ Vd<V> }], 1, m![
+                { Vd<V> } = 1 # ({ Vd<V> }),
+                { Vc<V> }
+            ]>(c))
+            .fetch::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
+            .collect::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_reinterpret::<i32>()
-            .vector_fxp(FxpBinaryOp::AddFxpSat, &indices)
+            .vector_fxp(FxpBinaryOp::AddFxpSat, &idx_vrf)
             .vector_final()
-            .commit_trim::<m![V % 8]>()
-            .commit()
-    } else {
-        let mut ranked_chunks: DmTensor<i32, Chips, Cluster, Slices<V>, m![{ Vd<V> }, { Vc<V> }]> =
-            DmTensor::new();
-        // SAFETY: `Elements<V> == VrfDiv<V> * VrfChunk<V>` preserves contiguous slice element order.
-        let shifted_chunks: DmTensorView<
-            '_,
-            f32,
-            Chips,
-            Cluster,
-            Slices<V>,
-            m![{ Vd<V> }, { Vc<V> }],
-        > = unsafe { shifted.view().reshape() };
-        // SAFETY: `Elements<V> == VrfDiv<V> * VrfChunk<V>` preserves contiguous slice element order.
-        let indices_chunks: DmTensorView<
-            '_,
-            i32,
-            Chips,
-            Cluster,
-            Slices<V>,
-            m![{ Vd<V> }, { Vc<V> }],
-        > = unsafe { indices_dm.view().reshape() };
-        for c in 0..VrfDiv::<V>::SIZE {
-            let idx_vrf: VrfTensor<i32, Chips, Cluster, Slices<V>, m![{ Vc<V> }]> = device
-                .sub
-                .begin(indices_chunks.tile::<m![{ Vd<V> }], 1, m![
-                    { Vd<V> } = 1 # ({ Vd<V> }),
-                    { Vc<V> }
-                ]>(c))
-                .fetch::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
-                .collect::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
-                .to_vrf();
-            device
-                .main
-                .begin(shifted_chunks.tile::<m![{ Vd<V> }], 1, m![
-                    { Vd<V> } = 1 # ({ Vd<V> }),
-                    { Vc<V> }
-                ]>(c))
-                .fetch::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
-                .collect::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_reinterpret::<i32>()
-                .vector_fxp(FxpBinaryOp::AddFxpSat, &idx_vrf)
-                .vector_final()
-                .commit_trim::<m![{ Vc<V> } % 8]>()
-                .commit_view(ranked_chunks.view_mut().tile::<m![{ Vd<V> }], 1, m![
-                    { Vd<V> } = 1 #{!} ({ Vd<V> }),
-                    { Vc<V> }
-                ]>(c));
-        }
-        // SAFETY: inverse of `[VrfDiv<V>, VrfChunk<V>] == Elements<V>`.
-        unsafe { ranked_chunks.reshape() }
-    };
+            .commit_trim::<m![{ Vc<V> } % 8]>()
+            .commit_view(ranked_chunks.view_mut().tile::<m![{ Vd<V> }], 1, m![
+                { Vd<V> } = 1 #{!} ({ Vd<V> }),
+                { Vc<V> }
+            ]>(c));
+    }
+    // SAFETY: inverse of `[VrfDiv<V>, VrfChunk<V>] == Elements<V>`.
+    let ranked: self::Rows<i32, V, Chips> = unsafe { ranked_chunks.reshape() };
     let rank: Reduced<i32, Chips> = device
         .main
         .begin(ranked.view())
@@ -351,7 +760,17 @@ impl<V: AxisName, Chip: M> Op<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, Chip>
     fn forward(&self, device: &mut Device, logits: &HbmTensor<bf16, Chip, m![V]>) -> Self::Output {
         let logits_dm: Rows<bf16, V, Chip> = logits.to_dm(&mut device.tdma);
         let indices_dm: Rows<i32, V, Chip> = self.indices.to_dm(&mut device.tdma);
-        argmax_dm_row::<V, Chip>(device, &logits_dm, &indices_dm).to_hbm(&mut device.tdma)
+        if const { VrfDiv::<V>::SIZE == 1 } {
+            let indices: VrfTensor<i32, Chip, Cluster, Slices<V>, Elements<V>> = device
+                .sub
+                .begin(indices_dm.view())
+                .fetch::<Time<V>, m![V % 8]>()
+                .collect::<Time<V>, m![V % 8]>()
+                .to_vrf();
+            argmax_dm_row::<V, Chip>(device, &logits_dm, &indices).to_hbm(&mut device.tdma)
+        } else {
+            argmax_dm_row_chunked::<V, Chip>(device, &logits_dm, &indices_dm).to_hbm(&mut device.tdma)
+        }
     }
 }
 

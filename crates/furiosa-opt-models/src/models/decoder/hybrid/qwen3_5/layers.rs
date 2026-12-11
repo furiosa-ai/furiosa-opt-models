@@ -6,11 +6,11 @@ use furiosa_opt_std::prelude::*;
 
 use super::{
     Chips, EPSILON, Fp8Linear, Gather, Head, Hidden, LocalIntermediate, LocalKeyHeads, Placement,
-    ShardLayerRows, ShardRows, Vocabulary, attn_fused_r1024_schedule, attn_fused_schedule,
-    attn_r1024_schedule, attn_schedule, attn_small_schedule, attn_tail_r1024_schedule,
-    attn_tail_schedule, attn_tail_small_schedule, full_step_64l_r1024_schedule,
-    full_step_64l_schedule, gdn_fused_r1024_schedule, gdn_fused_schedule, gdn_r1024_schedule,
-    gdn_schedule, gdn_small_schedule, step_64l_r1024_schedule, step_64l_schedule,
+    ShardLayerRows, ShardRows, attn_fused_r1024_schedule, attn_fused_schedule, attn_r1024_schedule,
+    attn_schedule, attn_small_schedule, attn_tail_r1024_schedule, attn_tail_schedule,
+    attn_tail_small_schedule, full_step_64l_r1024_schedule, full_step_64l_schedule,
+    gdn_fused_r1024_schedule, gdn_fused_schedule, gdn_r1024_schedule, gdn_schedule,
+    gdn_small_schedule, step_64l_r1024_schedule, step_64l_schedule,
 };
 use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
 use crate::ops::attention::gqa::{Pages, Windowed};
@@ -49,7 +49,8 @@ axes![
     ShardRows1k = 512,
     SmallRows = 8,
     ConvTaps = 4,
-    SelectedRows = 32
+    SelectedRows = 32,
+    LocalVocabulary = 124928
 ];
 
 pub type SmallLayerRows = Small<HbmTensor<bf16, Chips, m![SmallRows, Hidden]>>;
@@ -493,8 +494,8 @@ pub struct FullStep64L {
     pub attn_tail: AttnTailLayer,
     pub final_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub final_gather: Gather,
-    pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, Vocabulary>>,
-    pub sampler: ArgmaxSampler<Vocabulary, Chips>,
+    pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, LocalVocabulary>>,
+    pub sampler: ArgmaxSampler<LocalVocabulary, Chips>,
 }
 
 #[device(chip = 2)]
@@ -699,8 +700,8 @@ pub struct FullStep64L1k {
     pub attn_tail: AttnTailLayer1k,
     pub final_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub final_gather: Gather,
-    pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, Vocabulary>>,
-    pub sampler: ArgmaxSampler<Vocabulary, Chips>,
+    pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, LocalVocabulary>>,
+    pub sampler: ArgmaxSampler<LocalVocabulary, Chips>,
 }
 
 #[device(chip = 2)]
