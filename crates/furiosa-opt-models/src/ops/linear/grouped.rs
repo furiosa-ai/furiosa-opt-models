@@ -284,14 +284,14 @@ where
     pub(crate) fn load_w8a8_c0<R: AxisName, const C0: usize>(
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![R, In]>,
-    ) -> super::rows::grouped::C0W8A8Operand<In, Out, R, Chips, Tile, C0> {
+    ) -> super::rows::grouped::C0W8A8Operand<In, Out, R, Chips, C0> {
         super::rows::grouped::load_w8a8_c0::<In, Out, R, Chips, Tile, C0>(device, input)
     }
 
     pub(crate) fn forward_w8a8_c0_kept_dm<R: AxisName, const C0: usize>(
         &self,
         device: &mut Device,
-        operand: &super::rows::grouped::C0W8A8Operand<In, Out, R, Chips, Tile, C0>,
+        operand: &super::rows::grouped::C0W8A8Operand<In, Out, R, Chips, C0>,
     ) -> super::rows::grouped::C0KeptDm<In, Out, R, Chips, C0> {
         let weight = super::rows::grouped::PackedFp8::<In, Out, Chips, Tile> {
             codes: self.affine.weight.0.borrow(),

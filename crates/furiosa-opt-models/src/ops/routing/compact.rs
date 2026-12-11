@@ -1477,6 +1477,7 @@ impl<
 where
     First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
     LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+    PackSlotsDispatch<PACK_SLOTS>: PackSlotsRun,
 {
     type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
 

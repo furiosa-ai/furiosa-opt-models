@@ -813,7 +813,7 @@ where
             Width
         ]>(0)
         .to_hbm_view(&mut device.tdma, replicated.view_mut());
-        self.forward(device, &crate::tensor::live::Small(replicated))
+        Op::forward(self, device, &crate::tensor::live::Small(replicated))
     }
 }
 

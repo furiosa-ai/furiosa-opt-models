@@ -17,11 +17,12 @@ use crate::{
 pub use alltoall::AllToAll;
 use furiosa_opt_std::prelude::*;
 pub use gather::{
-    AllGather, GatherLinear, GatherLinearPair, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole,
+    AllGather, GatherLinear, GatherLinearPair, InTiles, Pieces, Tile as GatherTile, TileRows,
+    Tiled, Whole,
 };
 pub use scatter::{
-    Canonical, LinearScatter, LinearScatterNorm, LinearScatterRms, LocalRemote, ReduceScatter, ReduceScatterNorm,
-    ReduceScatterRms,
+    Canonical, LinearScatter, LinearScatterNorm, LinearScatterRms, LocalRemote, ReduceScatter,
+    ReduceScatterNorm, ReduceScatterRms,
 };
 
 mod alltoall;
@@ -736,6 +737,20 @@ impl OutputScalar for bf16 {
     }
 
     fn sum_shards<Chips: M, F: AxisName, const N: usize>(
+        device: &mut Device,
+        shards: DmTensor<
+            Self,
+            Chips,
+            LocalClusters<F>,
+            LocalSlices<F>,
+            m![{ Symbol<Shard<N>> }, { Win<F> } % ({ C<F> })],
+        >,
+    ) -> Local<Self, Chips, F> {
+        device
+            .main
+            .begin(shards.view())
+            .fetch::<m![{ Win<F> } % ({ C<F> }) / 8, { Symbol<Shard<N>> }], m![{ Win<F> } % 8]>()
+            .fetch_cast::<f32>()
             .collect::<m![{ Win<F> } % ({ C<F> }) / 8, { Symbol<Shard<N>> }], m![{ Win<F> } % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)

@@ -427,35 +427,36 @@ pub(crate) fn norm_and_rotate_and_pack_live<
             (MacroTable<W, H, C>, MacroTable<W, H, C>),
         );
 
-        let load_macro_rows = |device: &mut Device,
-                               src: &HbmTensor<bf16, Chips, m![R, Width]>,
-                               row_at: usize,
-                               dst: &mut MacroTile<Width, Head, Chips>| {
-            let row = row_at.min(R::SIZE - 1024);
-            // SAFETY: `Width` splits into `(H, Head)` and tiling `R` by 1024 preserves coordinates.
-            let view = unsafe {
-                src.view().reshape::<Chips, m![
-                    R,
+        let load_macro_rows =
+            |device: &mut Device,
+             src: &HbmTensor<bf16, Chips, m![R, Width]>,
+             row_at: usize,
+             dst: &mut MacroTile<Width, Head, Chips>| {
+                let row = row_at.min(R::SIZE - 1024);
+                // SAFETY: `Width` splits into `(H, Head)` and tiling `R` by 1024 preserves coordinates.
+                let view = unsafe {
+                    src.view().reshape::<Chips, m![
+                        R,
+                        { crate::ops::attention::full::heads::H<Width, Head> },
+                        Head
+                    ]>()
+                }
+                .tile::<m![R], 1024, m![
+                    R = Macro1024 # R,
                     { crate::ops::attention::full::heads::H<Width, Head> },
                     Head
-                ]>()
-            }
-            .tile::<m![R], 1024, m![
-                R = Macro1024 # R,
-                { crate::ops::attention::full::heads::H<Width, Head> },
-                Head
-            ]>(row);
-            // SAFETY: renaming the tiled 1024-row axis to `Macro1024` preserves every coordinate.
-            let view = unsafe {
-                view.reshape::<Chips, m![
-                    Macro1024 # R,
-                    { crate::ops::attention::full::heads::H<Width, Head> },
-                    Head
-                ]>()
-            };
-            // SAFETY: `2 * 32 * 4 * 4 == 1024` preserves monotonic row order into `Macro1024`.
-            let dst_view = unsafe {
-                dst.view_mut().reshape::<
+                ]>(row);
+                // SAFETY: renaming the tiled 1024-row axis to `Macro1024` preserves every coordinate.
+                let view = unsafe {
+                    view.reshape::<Chips, m![
+                        Macro1024 # R,
+                        { crate::ops::attention::full::heads::H<Width, Head> },
+                        Head
+                    ]>()
+                };
+                // SAFETY: `2 * 32 * 4 * 4 == 1024` preserves monotonic row order into `Macro1024`.
+                let dst_view = unsafe {
+                    dst.view_mut().reshape::<
                     Chips,
                     m![Macro1024 / 512],
                     m![
@@ -468,9 +469,9 @@ pub(crate) fn norm_and_rotate_and_pack_live<
                         Head
                     ],
                 >()
+                };
+                view.to_dm_view(&mut device.tdma, dst_view);
             };
-            view.to_dm_view(&mut device.tdma, dst_view);
-        };
         let store_macro_rows = |device: &mut Device,
                                 dst: &mut HbmTensor<bf16, Chips, m![R, Width]>,
                                 tile: &MacroTile<Width, Head, Chips>,
@@ -515,26 +516,27 @@ pub(crate) fn norm_and_rotate_and_pack_live<
             };
             src_view.to_hbm_view(&mut device.tdma, view);
         };
-        let load_macro_table = |device: &mut Device,
-                                coefficients: &CoefficientRows<R, Head, Chips>,
-                                row_at: usize,
-                                landed: &mut MacroTable<Width, Head, Chips>| {
-            let row = row_at.min(R::SIZE - 1024);
-            let view = coefficients.view().tile::<m![R], 1024, m![
-                R = Macro1024 # R,
-                Head
-            ]>(row);
-            // SAFETY: renaming the tiled 1024-row axis and splitting `Head` preserves every coordinate.
-            let view = unsafe {
-                view.reshape::<Chips, m![
-                    Macro1024 # R,
-                    OutputHalf,
-                    { Symbol<Row<Head>> }
-                ]>()
-            };
-            // SAFETY: `2 * 32 * 4 * 4 == 1024` preserves monotonic row order into `Macro1024`.
-            let dst_view = unsafe {
-                landed.view_mut().reshape::<
+        let load_macro_table =
+            |device: &mut Device,
+             coefficients: &CoefficientRows<R, Head, Chips>,
+             row_at: usize,
+             landed: &mut MacroTable<Width, Head, Chips>| {
+                let row = row_at.min(R::SIZE - 1024);
+                let view = coefficients.view().tile::<m![R], 1024, m![
+                    R = Macro1024 # R,
+                    Head
+                ]>(row);
+                // SAFETY: renaming the tiled 1024-row axis and splitting `Head` preserves every coordinate.
+                let view = unsafe {
+                    view.reshape::<Chips, m![
+                        Macro1024 # R,
+                        OutputHalf,
+                        { Symbol<Row<Head>> }
+                    ]>()
+                };
+                // SAFETY: `2 * 32 * 4 * 4 == 1024` preserves monotonic row order into `Macro1024`.
+                let dst_view = unsafe {
+                    landed.view_mut().reshape::<
                     Chips,
                     m![Macro1024 / 512],
                     m![
@@ -543,29 +545,26 @@ pub(crate) fn norm_and_rotate_and_pack_live<
                     ],
                     m![Macro1024 % 16, OutputHalf, { Symbol<Row<Head>> }],
                 >()
+                };
+                view.to_dm_view(&mut device.tdma, dst_view);
             };
-            view.to_dm_view(&mut device.tdma, dst_view);
-        };
-        let land_macro = |device: &mut Device,
-                          row_at: usize,
-                          landing: &mut MacroLanding<Width, Head, Chips>| {
-            load_macro_rows(device, query, row_at, &mut landing.0.0);
-            load_macro_rows(device, key, row_at, &mut landing.0.1);
-            load_macro_table(device, &rotation.low, row_at, &mut landing.1.0);
-            load_macro_table(device, &rotation.high, row_at, &mut landing.1.1);
-        };
+        let land_macro =
+            |device: &mut Device, row_at: usize, landing: &mut MacroLanding<Width, Head, Chips>| {
+                load_macro_rows(device, query, row_at, &mut landing.0.0);
+                load_macro_rows(device, key, row_at, &mut landing.0.1);
+                load_macro_table(device, &rotation.low, row_at, &mut landing.1.0);
+                load_macro_table(device, &rotation.high, row_at, &mut landing.1.1);
+            };
         let operand_sub = |device: &mut Device,
                            landed: &MacroTable<Width, Head, Chips>,
                            sub: usize|
          -> TileCoefficients<Width, Head, Chips> {
-            let slice = landed
-                .view()
-                .tile::<m![MacroSub], 1, m![
-                    MacroSub = 1 # MacroSub,
-                    { Lines<Width, Head> },
-                    OutputHalf,
-                    { Symbol<Row<Head>> }
-                ]>(sub);
+            let slice = landed.view().tile::<m![MacroSub], 1, m![
+                MacroSub = 1 # MacroSub,
+                { Lines<Width, Head> },
+                OutputHalf,
+                { Symbol<Row<Head>> }
+            ]>(sub);
             device
                 .sub
                 .begin(slice)
@@ -585,176 +584,170 @@ pub(crate) fn norm_and_rotate_and_pack_live<
             (DmTensor::new(), DmTensor::new()),
             (DmTensor::new(), DmTensor::new()),
         );
-        let mut m_kept: (MacroTile<Width, Head, Chips>, MacroHeadTile<Width, Head, Chips>) =
-            (DmTensor::new(), DmTensor::new());
-        let mut m_held: (MacroTile<Width, Head, Chips>, MacroHeadTile<Width, Head, Chips>) =
-            (DmTensor::new(), DmTensor::new());
+        let mut m_kept: (
+            MacroTile<Width, Head, Chips>,
+            MacroHeadTile<Width, Head, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
+        let mut m_held: (
+            MacroTile<Width, Head, Chips>,
+            MacroHeadTile<Width, Head, Chips>,
+        ) = (DmTensor::new(), DmTensor::new());
         let mut rem_out: (Tile<Width, Head, Chips>, HeadTile<Width, Head, Chips>) =
             (DmTensor::new(), DmTensor::new());
 
-        let mut process_macro =
-            |device: &mut Device,
-             landing: &MacroLanding<Width, Head, Chips>,
-             outputs: &mut (MacroTile<Width, Head, Chips>, MacroHeadTile<Width, Head, Chips>)| {
-                norms.0.apply(device, &landing.0.0, 0, &mut m_norm_q);
-                norms.1.apply(device, &landing.0.1, 0, &mut m_norm_k);
-                for sub in 0..4 {
-                    let coefficients = (
-                        operand_sub(device, &landing.1.0, sub),
-                        operand_sub(device, &landing.1.1, sub),
-                    );
-                    let q_in = m_norm_q.view().tile::<m![MacroSub], 1, m![
-                        MacroSub = 1 # MacroSub,
-                        { tiles::Rows<Width, Head> },
-                        Head
-                    ]>(sub);
-                    let q_out = outputs.0.view_mut().tile::<m![MacroSub], 1, m![
-                        MacroSub = 1 #{!} MacroSub,
-                        { tiles::Rows<Width, Head> },
-                        Head
-                    ]>(sub);
-                    rotate_tile_view::<
-                        Head,
-                        Chips,
-                        Width,
-                        m![MacroSub = 1 # MacroSub, { tiles::Rows<Width, Head> }],
-                        tiles::Rows<Width, Head>,
-                        m![MacroSub = 1 #{!} MacroSub, { tiles::Rows<Width, Head> }],
-                        _,
-                        _,
-                    >(device, q_in, &coefficients, q_out);
-                    let k_in = m_norm_k.view().tile::<m![MacroSub], 1, m![
-                        MacroSub = 1 # MacroSub,
-                        { tiles::Rows<Width, Head> },
-                        Head
-                    ]>(sub);
-                    let k_out = outputs.1.view_mut().tile::<m![MacroSub], 1, m![
+        let mut process_macro = |device: &mut Device,
+                                 landing: &MacroLanding<Width, Head, Chips>,
+                                 outputs: &mut (
+            MacroTile<Width, Head, Chips>,
+            MacroHeadTile<Width, Head, Chips>,
+        )| {
+            norms.0.apply(device, &landing.0.0, 0, &mut m_norm_q);
+            norms.1.apply(device, &landing.0.1, 0, &mut m_norm_k);
+            for sub in 0..4 {
+                let coefficients = (
+                    operand_sub(device, &landing.1.0, sub),
+                    operand_sub(device, &landing.1.1, sub),
+                );
+                let q_in = m_norm_q.view().tile::<m![MacroSub], 1, m![
+                    MacroSub = 1 # MacroSub,
+                    { tiles::Rows<Width, Head> },
+                    Head
+                ]>(sub);
+                let q_out = outputs.0.view_mut().tile::<m![MacroSub], 1, m![
+                    MacroSub = 1 #{!} MacroSub,
+                    { tiles::Rows<Width, Head> },
+                    Head
+                ]>(sub);
+                rotate_tile_view::<
+                    Head,
+                    Chips,
+                    Width,
+                    m![MacroSub = 1 # MacroSub, { tiles::Rows<Width, Head> }],
+                    tiles::Rows<Width, Head>,
+                    m![MacroSub = 1 #{!} MacroSub, { tiles::Rows<Width, Head> }],
+                    _,
+                    _,
+                >(device, q_in, &coefficients, q_out);
+                let k_in = m_norm_k.view().tile::<m![MacroSub], 1, m![
+                    MacroSub = 1 # MacroSub,
+                    { tiles::Rows<Width, Head> },
+                    Head
+                ]>(sub);
+                let k_out = outputs.1.view_mut().tile::<m![MacroSub], 1, m![
                         { crate::ops::attention::full::heads::H<Width, Head> } % ({ tiles::K<Width, Head> }),
                         MacroSub = 1 #{!} MacroSub,
                         { tiles::T<Width, Head> } % ({ tiles::D<Width, Head> }),
                         Head
                     ]>(sub);
-                    rotate_tile_view::<
-                        Head,
-                        Chips,
-                        Width,
-                        m![MacroSub = 1 # MacroSub, { tiles::Rows<Width, Head> }],
-                        tiles::Columns<Width, Head>,
-                        m![
-                            { crate::ops::attention::full::heads::H<Width, Head> } % ({ tiles::K<Width, Head> }),
-                            MacroSub = 1 #{!} MacroSub,
-                            { tiles::T<Width, Head> } % ({ tiles::D<Width, Head> })
-                        ],
-                        _,
-                        _,
-                    >(device, k_in, &coefficients, k_out);
-                }
-            };
-        let mut direct_run_macro =
-            |device: &mut Device,
-             (src, dst, _rows): (usize, usize, usize),
-             a_strip: usize,
-             b_strip: usize,
-             rotated_query: &mut HbmTensor<bf16, Chips, m![R, Width]>,
-             packed_keys: &mut crate::ops::attention::flash::Tokens<
-                S,
-                crate::ops::attention::flash::HeadPairs<Width>,
-                Chips,
-            >| {
-                if b_strip > a_strip {
-                    let start = src.min(R::SIZE);
-                    let run_count = b_strip - a_strip;
-                    let dest_base = dst + a_strip * strip_size - start;
-                    let macros = run_count / 4;
-                    let rem = run_count % 4;
-                    if macros > 0 {
-                        let base_row = a_strip * strip_size;
-                        land_macro(device, base_row, &mut m_first);
-                        if macros > 1 {
-                            land_macro(device, base_row + 1024, &mut m_second);
-                        }
-                        for pair in 0..macros / 2 {
-                            let at = 2 * pair;
-                            process_macro(device, &m_first, &mut m_kept);
-                            land_macro(
-                                device,
-                                base_row + (at + 2).min(macros - 1) * 1024,
-                                &mut m_first,
-                            );
-                            store_macro_rows(
-                                device,
-                                rotated_query,
-                                &m_kept.0,
-                                base_row + at * 1024,
-                            );
-                                pack.store_dm_macro::<Width, Chips, MacroSub>(
-                                    device,
-                                    &m_kept.1,
-                                    packed_keys,
-                                    dest_base + at * 1024,
-                                );
-                                process_macro(device, &m_second, &mut m_held);
-                                land_macro(
-                                    device,
-                                    base_row + (at + 3).min(macros - 1) * 1024,
-                                    &mut m_second,
-                                );
-                                store_macro_rows(
-                                    device,
-                                    rotated_query,
-                                    &m_held.0,
-                                    base_row + (at + 1) * 1024,
-                                );
-                                pack.store_dm_macro::<Width, Chips, MacroSub>(
-                                    device,
-                                    &m_held.1,
-                                    packed_keys,
-                                    dest_base + (at + 1) * 1024,
-                                );
-                            }
-                            if macros % 2 == 1 {
-                                let last = macros - 1;
-                                process_macro(device, &m_first, &mut m_kept);
-                                store_macro_rows(
-                                    device,
-                                    rotated_query,
-                                    &m_kept.0,
-                                    base_row + last * 1024,
-                                );
-                                pack.store_dm_macro::<Width, Chips, MacroSub>(
-                                    device,
-                                    &m_kept.1,
-                                    packed_keys,
-                                    dest_base + last * 1024,
-                                );
-                            }
-                        }
-                        for r in 0..rem {
-                            let strip = a_strip + macros * 4 + r;
-                            land(device, strip, &mut first);
-                            norms.0.apply(device, &first.0.0, 0, &mut norm_q);
-                            norms.1.apply(device, &first.0.1, 0, &mut norm_k);
-                        let coefficients =
-                            (operand(device, &first.1.0), operand(device, &first.1.1));
-                        RotateTile::<Head>(core::marker::PhantomData)
-                            .forward(device, (&norm_q, &coefficients, &mut rem_out.0));
-                        RotateTile::<Head>(core::marker::PhantomData)
-                            .forward(device, (&norm_k, &coefficients, &mut rem_out.1));
-                        tiles::Layout::<R, Width, Head, Chips>::store(
-                            rotated_query,
+                rotate_tile_view::<
+                    Head,
+                    Chips,
+                    Width,
+                    m![MacroSub = 1 # MacroSub, { tiles::Rows<Width, Head> }],
+                    tiles::Columns<Width, Head>,
+                    m![
+                        { crate::ops::attention::full::heads::H<Width, Head> } % ({ tiles::K<Width, Head> }),
+                        MacroSub = 1 #{!} MacroSub,
+                        { tiles::T<Width, Head> } % ({ tiles::D<Width, Head> })
+                    ],
+                    _,
+                    _,
+                >(device, k_in, &coefficients, k_out);
+            }
+        };
+        let mut direct_run_macro = |device: &mut Device,
+                                    (src, dst, _rows): (usize, usize, usize),
+                                    a_strip: usize,
+                                    b_strip: usize,
+                                    rotated_query: &mut HbmTensor<bf16, Chips, m![R, Width]>,
+                                    packed_keys: &mut crate::ops::attention::flash::Tokens<
+            S,
+            crate::ops::attention::flash::HeadPairs<Width>,
+            Chips,
+        >| {
+            if b_strip > a_strip {
+                let start = src.min(R::SIZE);
+                let run_count = b_strip - a_strip;
+                let dest_base = dst + a_strip * strip_size - start;
+                let macros = run_count / 4;
+                let rem = run_count % 4;
+                if macros > 0 {
+                    let base_row = a_strip * strip_size;
+                    land_macro(device, base_row, &mut m_first);
+                    if macros > 1 {
+                        land_macro(device, base_row + 1024, &mut m_second);
+                    }
+                    for pair in 0..macros / 2 {
+                        let at = 2 * pair;
+                        process_macro(device, &m_first, &mut m_kept);
+                        land_macro(
                             device,
-                            &rem_out.0,
-                            strip,
+                            base_row + (at + 2).min(macros - 1) * 1024,
+                            &mut m_first,
                         );
-                        pack.store_dm_strip(
+                        store_macro_rows(device, rotated_query, &m_kept.0, base_row + at * 1024);
+                        pack.store_dm_macro::<Width, Chips, MacroSub>(
                             device,
-                            &rem_out.1,
+                            &m_kept.1,
                             packed_keys,
-                            dest_base + (macros * 4 + r) * strip_size,
+                            dest_base + at * 1024,
+                        );
+                        process_macro(device, &m_second, &mut m_held);
+                        land_macro(
+                            device,
+                            base_row + (at + 3).min(macros - 1) * 1024,
+                            &mut m_second,
+                        );
+                        store_macro_rows(
+                            device,
+                            rotated_query,
+                            &m_held.0,
+                            base_row + (at + 1) * 1024,
+                        );
+                        pack.store_dm_macro::<Width, Chips, MacroSub>(
+                            device,
+                            &m_held.1,
+                            packed_keys,
+                            dest_base + (at + 1) * 1024,
+                        );
+                    }
+                    if macros % 2 == 1 {
+                        let last = macros - 1;
+                        process_macro(device, &m_first, &mut m_kept);
+                        store_macro_rows(device, rotated_query, &m_kept.0, base_row + last * 1024);
+                        pack.store_dm_macro::<Width, Chips, MacroSub>(
+                            device,
+                            &m_kept.1,
+                            packed_keys,
+                            dest_base + last * 1024,
                         );
                     }
                 }
-            };
+                for r in 0..rem {
+                    let strip = a_strip + macros * 4 + r;
+                    land(device, strip, &mut first);
+                    norms.0.apply(device, &first.0.0, 0, &mut norm_q);
+                    norms.1.apply(device, &first.0.1, 0, &mut norm_k);
+                    let coefficients = (operand(device, &first.1.0), operand(device, &first.1.1));
+                    RotateTile::<Head>(core::marker::PhantomData)
+                        .forward(device, (&norm_q, &coefficients, &mut rem_out.0));
+                    RotateTile::<Head>(core::marker::PhantomData)
+                        .forward(device, (&norm_k, &coefficients, &mut rem_out.1));
+                    tiles::Layout::<R, Width, Head, Chips>::store(
+                        rotated_query,
+                        device,
+                        &rem_out.0,
+                        strip,
+                    );
+                    pack.store_dm_strip(
+                        device,
+                        &rem_out.1,
+                        packed_keys,
+                        dest_base + (macros * 4 + r) * strip_size,
+                    );
+                }
+            }
+        };
         if const { N > 0 } {
             direct_run_macro(device, placements[0], a0, b0, rotated_query, packed_keys);
         }

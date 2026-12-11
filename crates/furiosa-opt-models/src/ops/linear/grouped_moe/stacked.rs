@@ -10,7 +10,6 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::BitReq::{Ignore, One, Zero};
 use furiosa_opt_std::prelude::*;
 
-use crate::{Module, Op};
 use crate::load::Load;
 use crate::ops::linear::kernel::Rounded;
 use crate::ops::routing::Routes;
@@ -20,6 +19,7 @@ use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env}
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
+use crate::{Module, Op};
 
 type Cluster = m![1 # 2];
 
@@ -765,7 +765,6 @@ impl_plain_env!(
     default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>
 );
 
-
 impl<
     Rows: AxisName,
     Hidden: AxisName,
@@ -917,8 +916,14 @@ where
         residual: Option<&HbmTensor<bf16, Chips, m![Rows, Hidden]>>,
         live: Option<&Value<Chips>>,
     ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
-        let slot_out = self.run_slot_out(device, x, routes);
-        combine_topk::<Rows, Hidden, TopK, Chips>(device, &slot_out, &routes.weights, residual, live_rows)
+        let (slot_out, live_rows) = self.run_slot_out(device, x, routes, live);
+        combine_topk::<Rows, Hidden, TopK, Chips>(
+            device,
+            &slot_out,
+            &routes.weights,
+            residual,
+            live_rows,
+        )
     }
 
     pub(crate) fn run_halves(
@@ -937,7 +942,7 @@ where
             >,
         ),
     ) {
-        let slot_out = self.run_slot_out(device, x, routes);
+        let (slot_out, _) = self.run_slot_out(device, x, routes, None);
         combine_topk_halves::<Rows, Hidden, TopK, Chips>(
             device,
             &slot_out,
@@ -952,7 +957,11 @@ where
         device: &mut Device,
         x: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
         routes: &Routes<Rows, TopK, Chips>,
-    ) -> HbmTensor<bf16, Chips, m![{ Sc<Rows, TopK> }, Hidden]> {
+        live: Option<&Value<Chips>>,
+    ) -> (
+        HbmTensor<bf16, Chips, m![{ Sc<Rows, TopK> }, Hidden]>,
+        usize,
+    ) {
         const {
             assert!(Rows::SIZE >= 16 && Rows::SIZE <= 512 && Rows::SIZE.is_power_of_two());
             assert!(
@@ -4135,7 +4144,7 @@ where
             }
         }
 
-        slot_out
+        (slot_out, live_rows)
     }
 }
 

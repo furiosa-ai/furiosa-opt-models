@@ -1444,13 +1444,14 @@ impl<
             decay: decay0,
             beta: beta0,
         };
-        let chunk_out: HbmTensor<bf16, Chips, m![ChunkLen, ValW]> =
-            ChunkWy::<K, G, Dk, Dv, OneChunk, ChunkLen, ValW, GROUPS>::new().forward(
-                device,
-                env,
-                state,
-                (&padded, &single_gates),
-            );
+        let _ = env;
+        let chunk_out: HbmTensor<bf16, Chips, m![ChunkLen, ValW]> = Module::forward(
+            &ChunkWy::<K, G, Dk, Dv, OneChunk, ChunkLen, ValW, GROUPS>::new(),
+            device,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+            state,
+            (&padded, &single_gates),
+        );
         let mut out: HbmTensor<bf16, Chips, m![R, ValW]> = HbmTensor::new();
         // SAFETY: `ChunkLen == 2 * R`; tile 0 holds the first `R` contiguous rows.
         unsafe { chunk_out.view().reshape::<Chips, m![ChunkHalf, R, ValW]>() }
@@ -1598,18 +1599,20 @@ impl<
             &Value<Chips>,
         ),
     ) -> Self::Output {
+        let _ = env;
+        let method = Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>;
         let live = count.extent::<m![R]>();
         if const { Chunks::SIZE == 1 && R::SIZE == 128 } && live <= 8 {
             let clean = zero_padded_qkvz::<R, QkvzW, Chips, 8>(device, qkvz_in);
-            self.forward(device, env, state, (&clean, gates))
+            Module::forward(self, device, method, state, (&clean, gates))
         } else if const { Chunks::SIZE == 1 && R::SIZE == 128 } && live <= 16 {
             let clean = zero_padded_qkvz::<R, QkvzW, Chips, 16>(device, qkvz_in);
-            self.forward(device, env, state, (&clean, gates))
+            Module::forward(self, device, method, state, (&clean, gates))
         } else if const { Chunks::SIZE == 1 && R::SIZE == 128 } && live <= 64 {
             let clean = zero_padded_qkvz::<R, QkvzW, Chips, 64>(device, qkvz_in);
-            self.forward(device, env, state, (&clean, gates))
+            Module::forward(self, device, method, state, (&clean, gates))
         } else {
-            self.forward(device, env, state, (qkvz_in, gates))
+            Module::forward(self, device, method, state, (qkvz_in, gates))
         }
     }
 }

@@ -122,7 +122,7 @@ async fn upload_fp8<In: AxisName, Out: AxisName>(
     let n = <m![{ Chips }, Out, In] as M>::SIZE;
     let raw =
         HostTensor::<f8e4m3, m![{ Chips }, Out, In]>::from_vec(vec![f8e4m3::from_f32(code); n]);
-    let codes = grouped::pack_packets::<In, Out, Chips>(raw)
+    let codes = grouped::pack_packets::<In, Out, Chips, grouped::DefaultTile>(raw)
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
@@ -234,7 +234,7 @@ async fn upload_fp8_scales<In: AxisName, Out: AxisName>(
     let n = <m![{ Chips }, Out, In] as M>::SIZE;
     let raw =
         HostTensor::<f8e4m3, m![{ Chips }, Out, In]>::from_vec(vec![f8e4m3::from_f32(code); n]);
-    let codes = grouped::pack_packets::<In, Out, Chips>(raw)
+    let codes = grouped::pack_packets::<In, Out, Chips, grouped::DefaultTile>(raw)
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();

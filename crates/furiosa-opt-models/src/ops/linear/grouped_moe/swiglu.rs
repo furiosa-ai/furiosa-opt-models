@@ -1187,8 +1187,9 @@ impl<
 impl<
     W,
     S,
+    WD,
+    SD,
     Tile: AxisName,
-    DownProj,
     LocalExperts: AxisName,
     Rows: AxisName,
     Hidden: AxisName,
@@ -1218,7 +1219,12 @@ impl<
                 Chips,
                 fp8::Rows<m![Hidden], m![{ Symbol<GateUp<Intermediate>> }], W, S, PackedTile<Tile>>,
             >,
-            DownProj,
+            Linear<
+                Intermediate,
+                Hidden,
+                Chips,
+                fp8::Rows<m![Intermediate], m![Hidden], WD, SD, PackedTile<Tile>>,
+            >,
             Hidden,
             Intermediate,
             Chips,
@@ -1295,9 +1301,13 @@ where
 
         let live = count.extent::<m![Rows]>();
         let c0_ready = const {
-            crate::ops::linear::rows::grouped::can_c0_shard::<Hidden, GateUp<Intermediate>, Rows, Tile>()
-                && crate::ops::linear::rows::grouped::can_c0_shard::<Intermediate, Hidden, Rows, Tile>()
-                && Rows::SIZE > 64
+            crate::ops::linear::rows::grouped::can_c0_shard::<
+                Hidden,
+                GateUp<Intermediate>,
+                Rows,
+                Tile,
+            >() && crate::ops::linear::rows::grouped::can_c0_shard::<Intermediate, Hidden, Rows, Tile>(
+            ) && Rows::SIZE > 64
                 && Rows::SIZE.is_multiple_of(64)
                 && 8 * KeptOutputs::<Intermediate, Hidden, Rows>::SIZE * 4 + 256
                     <= crate::specialize::VRF
@@ -1327,7 +1337,7 @@ where
                 .gate_up
                 .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
             let mid0 = Op::forward(&crate::ops::linear::GroupedOut(SwiGlu), &mut *device, &gu0);
-            let out0 = self.experts[e0].down.forward(&mut *device, &mid0);
+            let out0 = Op::forward(&self.experts[e0].down, &mut *device, &mid0);
             let mut accum = scale_to_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
                 device,
                 &out0,
@@ -1344,7 +1354,7 @@ where
                     .gate_up
                     .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
                 let mid = Op::forward(&crate::ops::linear::GroupedOut(SwiGlu), &mut *device, &gu);
-                let out = self.experts[e].down.forward(&mut *device, &mid);
+                let out = Op::forward(&self.experts[e].down, &mut *device, &mid);
                 accum = fma_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
                     device,
                     &out,
@@ -1362,8 +1372,9 @@ impl_plain_env!(
     [
         W,
         S,
+        WD,
+        SD,
         Tile: AxisName,
-        DownProj,
         LocalExperts: AxisName,
         Rows: AxisName,
         Hidden: AxisName,
@@ -1381,7 +1392,12 @@ impl_plain_env!(
                 Chips,
                 fp8::Rows<m![Hidden], m![{ Symbol<GateUp<Intermediate>> }], W, S, PackedTile<Tile>>,
             >,
-            DownProj,
+            Linear<
+                Intermediate,
+                Hidden,
+                Chips,
+                fp8::Rows<m![Intermediate], m![Hidden], WD, SD, PackedTile<Tile>>,
+            >,
             Hidden,
             Intermediate,
             Chips,
@@ -1403,23 +1419,8 @@ impl_plain_env!(
     where
         W: Borrow<HbmTensor<f8e4m3, Chips, Packets<Hidden, GateUp<Intermediate>, Tile>>>,
         S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<Intermediate>> }]>>,
-        DownProj: for<'a> Op<
-                (
-                    &'a HbmTensor<
-                        bf16,
-                        Chips,
-                        m![
-                            Intermediate
-                                / ({ Symbol<crate::ops::linear::SliceOutputs<Hidden, GateUp<Intermediate>, Rows>> }),
-                            Rows,
-                            Intermediate
-                                % ({ Symbol<crate::ops::linear::SliceOutputs<Hidden, GateUp<Intermediate>, Rows>> })
-                        ],
-                    >,
-                    &'a Value<Chips>,
-                ),
-                Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-            >
+        WD: Borrow<HbmTensor<f8e4m3, Chips, Packets<Intermediate, Hidden, Tile>>>,
+        SD: Borrow<HbmTensor<f32, Chips, m![Hidden]>>
 );
 
 impl<
@@ -1782,7 +1783,7 @@ where
         let gu0 = self.experts[e0]
             .gate_up
             .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
-        let mid0 = SwiGlu.forward(&mut *device, &gu0);
+        let mid0 = Op::forward(&crate::ops::linear::GroupedOut(SwiGlu), &mut *device, &gu0);
         let out0 = self.experts[e0]
             .down
             .forward_w8a8_grouped_kept_dm::<Rows, MidGroup<Hidden, Intermediate, Rows>>(
@@ -1801,7 +1802,7 @@ where
             let gu = self.experts[e]
                 .gate_up
                 .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
-            let mid = SwiGlu.forward(&mut *device, &gu);
+            let mid = Op::forward(&crate::ops::linear::GroupedOut(SwiGlu), &mut *device, &gu);
             let out = self.experts[e]
                 .down
                 .forward_w8a8_grouped_kept_dm::<Rows, MidGroup<Hidden, Intermediate, Rows>>(

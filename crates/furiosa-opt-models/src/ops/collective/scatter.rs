@@ -8,12 +8,16 @@ use super::{
     C, ChipMap, Flat, Local, LocalClusters, LocalSlices, O, OutputScalar, PCIE_THRESHOLD, Passes,
     Pieces, Rows, Win, add_local, resolve_transfer, widen,
 };
+use crate::ops::linear::grouped_moe::stacked::{
+    DownPackets, DownScaleLayout, GuPackets, GuScaleLayout, StackedFp8, StackedSwiGlu,
+};
 use crate::ops::linear::grouped_moe::{GroupedMoe, WithResidual};
 use crate::ops::linear::{KChunk, Linear, QuantizedRows};
 use crate::ops::normalization::{
     Lines as NormLines, QuantScaleDm, QuantStagedDm, Tile as NormTile, TilePart, TileParts,
     TileRows, norm_f32_tile, quantize_f32_tile, tile_feature,
 };
+use crate::ops::routing::Routes;
 use crate::ops::vector::Zip;
 use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::form::{Weight, fp8, grouped::Packets};
@@ -942,7 +946,6 @@ impl<F: AxisName, const N: usize> AxisName for ShardPasses<F, N> {
 /// Per-shard element limit where fused `Shard<N>` DM reduction beats contiguous per-shard loads.
 const FUSED_SHARD_MAX_ELEMS: usize = 65_536;
 
-
 impl_plain_env!(
     [D: OutputScalar, S: AxisName, W: AxisName, const N: usize]
     for ReduceScatter<Parallel<N>>,
@@ -1161,9 +1164,9 @@ where
             store_tile(device, &st_a, &sc_a, 0);
         } else if const { S::SIZE / 128 == 2 } {
             load_pair(device, 1, &mut b0, &mut b1);
-            run_tile(device, &a0, &a1, &mut st_a, &mut sc_a);
+            let (st_a, sc_a) = run_tile(device, &a0, &a1);
             store_tile(device, &st_a, &sc_a, 0);
-            run_tile(device, &b0, &b1, &mut st_b, &mut sc_b);
+            let (st_b, sc_b) = run_tile(device, &b0, &b1);
             store_tile(device, &st_b, &sc_b, 1);
         } else {
             load_pair(device, 1, &mut b0, &mut b1);
@@ -2033,7 +2036,13 @@ where
         input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
     ) -> Self::Output {
         let partial = self.linear.forward_c0_dp(device, &input.0);
-        Small(super::AllReduce::<Parallel<2>>::default().forward(device, partial))
+        Small(Module::forward(
+            &super::AllReduce::<Parallel<2>>::default(),
+            device,
+            (),
+            &mut (),
+            partial,
+        ))
     }
 }
 
@@ -2073,11 +2082,20 @@ where
         input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
     ) -> Self::Output {
         let partial = self.linear.forward_c0_dp(device, &input.0);
-        let reduced = Small(super::AllReduce::<Parallel<2>>::default().forward(device, partial));
-        crate::ops::normalization::RmsNorm::<Width, EPSILON, ChipMap<2>, _>::new(Weight::new(
-            self.weight.tensor(),
-        ))
-        .forward(device, &reduced)
+        let reduced = Small(Module::forward(
+            &super::AllReduce::<Parallel<2>>::default(),
+            device,
+            (),
+            &mut (),
+            partial,
+        ));
+        Op::forward(
+            &crate::ops::normalization::RmsNorm::<Width, EPSILON, ChipMap<2>, _>::new(Weight::new(
+                self.weight.tensor(),
+            )),
+            device,
+            &reduced,
+        )
     }
 }
 

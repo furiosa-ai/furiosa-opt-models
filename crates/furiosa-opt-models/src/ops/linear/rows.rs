@@ -217,23 +217,6 @@ impl<I: AxisName, O: AxisName, R: AxisName> Tiling<I, O> for Chunked<I, O, R> {
             .tile::<m![O / ({ Np<I, O, R> })], 1, m![O % ({ Np<I, O, R> }) # O, { K }]>(at)
             .to_dm(&mut device.tdma)
     }
-
-    fn to_dm_stacked<D: MaterializableScalar, X: M, Exp: AxisName, K: M, E: M>(
-        device: &mut Device,
-        tensor: &HbmTensor<D, X, m![Exp, O, { K }]>,
-        expert: usize,
-        at: usize,
-    ) -> DmTensor<D, X, Cluster<R>, Slices<I, O, R>, E> {
-        tensor
-            .view()
-            .tile::<m![Exp], 1, m![Exp = 1 # Exp, O, { K }]>(expert)
-            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
-                Exp = 1 # Exp,
-                O % ({ Np<I, O, R> }) # O,
-                { K }
-            ]>(at)
-            .to_dm(&mut device.tdma)
-    }
 }
 
 /// Outputs a slice computes in a pass.
