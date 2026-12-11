@@ -2,7 +2,10 @@
 
 from . import api, cost, ir, machine, search
 from .api import (
+    DefectKind,
     OpSearchBinding,
+    RlirDefect,
+    RlirVerdict,
     ScheduleIr,
     SearchAxis,
     SearchSpec,
@@ -25,6 +28,7 @@ from .api import (
     solve,
     transform_visa,
     verify,
+    verify_rlir,
 )
 from .cost import coverage, diagnose, ratchet
 from .cost.attribute import (
@@ -66,6 +70,7 @@ __all__ = [
     "CompFloorCheck",
     "CompFloorStatus",
     "CoverageAxis",
+    "DefectKind",
     "DeltaInterval",
     "DifferentialCheck",
     "GapSplit",
@@ -81,6 +86,8 @@ __all__ = [
     "Refinement",
     "RefinementVerdict",
     "ResourceFloor",
+    "RlirDefect",
+    "RlirVerdict",
     "ScheduleIr",
     "ScopeBlock",
     "ScopeVerdict",
@@ -128,4 +135,5 @@ __all__ = [
     "solve",
     "transform_visa",
     "verify",
+    "verify_rlir",
 ]

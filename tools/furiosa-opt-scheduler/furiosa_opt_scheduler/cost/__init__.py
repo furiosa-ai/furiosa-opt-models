@@ -28,12 +28,20 @@ from .coverage import (
 )
 from .diagnose import ScopeBlock, ScopedAdmission
 from .interval import DeltaInterval, Interval, IntervalBound
-from .timeline import TimelineResult, TimelineStep, peak_sram_liveness, simulate_timeline
+from .timeline import (
+    BarrierKind,
+    FifoShare,
+    TimelineResult,
+    TimelineStep,
+    peak_sram_liveness,
+    simulate_timeline,
+)
 
 __all__ = [
     "ALL_ENGINES",
     "Attribution",
     "AttributionStatus",
+    "BarrierKind",
     "CompFloorCheck",
     "CompFloorStatus",
     "CoverageAxis",
@@ -41,6 +49,7 @@ __all__ = [
     "DifferentialCheck",
     "EngineClock",
     "EngineJob",
+    "FifoShare",
     "GapSplit",
     "INF_CLOCK",
     "Interval",

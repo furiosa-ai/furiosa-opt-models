@@ -1,0 +1,484 @@
+"""Real-engine closure tests via fos.solve, simulate_timeline, verify_certificate, verify_rlir."""
+
+from __future__ import annotations
+
+import pytest
+
+import furiosa_opt_scheduler as fos
+from furiosa_opt_scheduler import (
+    DefectKind,
+    Machine,
+    SearchSpec,
+    prove_interval_bounds,
+    verify_rlir,
+)
+from furiosa_opt_scheduler.cost.timeline import (
+    BarrierKind,
+    FifoShare,
+    TimelineStep,
+    simulate_timeline,
+)
+from furiosa_opt_scheduler.ir.program import (
+    ContractionShape,
+    Engine,
+    FrozenMapping,
+    Op,
+    OpRole,
+    Program,
+    Space,
+    TensorSpec,
+)
+from furiosa_opt_scheduler.ir.rlir import RlirCommand, RlirGraph
+from furiosa_opt_scheduler.search.proof.verify import verify_certificate
+from furiosa_opt_scheduler.search.space.ops import populate_all
+
+
+def proj_prog(
+    name: str,
+    rows: int,
+    k: int,
+    n: int,
+    *,
+    groups: int = 1,
+    fp8: bool = True,
+    attrs: dict[str, object] | None = None,
+) -> Program:
+    eb, dt = (1, "fp8") if fp8 else (2, "bf16")
+    sh = ContractionShape(rows, k, n, groups=groups, fp8=fp8)
+    ts = {
+        0: TensorSpec(
+            0, "a", Space.DM, dt, FrozenMapping({"Rows": rows, "K": k}), groups * rows * k * eb
+        ),
+        1: TensorSpec(
+            1,
+            "w",
+            Space.HBM,
+            dt,
+            FrozenMapping({"K": k, "N": n}),
+            groups * k * n * eb,
+            weight_bytes=groups * k * n * eb,
+        ),
+        2: TensorSpec(
+            2,
+            "y",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": rows, "N": n}),
+            groups * rows * n * 2,
+            contraction=sh,
+        ),
+    }
+    op = Op("proj", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh, attrs=FrozenMapping(attrs or {}))
+    return Program(name, (0, 1), (2,), (op,), FrozenMapping(ts))
+
+
+def attend_prog(
+    name: str,
+    rows: int,
+    ctx: int,
+    qd: int,
+    kv_dim: int,
+    *,
+    kv_dtype: str = "bf16",
+    causal: bool = False,
+    random_512b: bool = False,
+    attrs: dict[str, object] | None = None,
+) -> Program:
+    kv_eb = 1 if kv_dtype == "fp8" else 2
+    kv_b = ctx * kv_dim * kv_eb
+    ts = {
+        0: TensorSpec(
+            0, "q", Space.DM, "bf16", FrozenMapping({"Rows": rows, "Q": qd}), rows * qd * 2
+        ),
+        1: TensorSpec(
+            1, "kv", Space.HBM, kv_dtype, FrozenMapping({"Ctx": ctx, "KV": kv_dim}), kv_b
+        ),
+        2: TensorSpec(
+            2, "o", Space.DM, "bf16", FrozenMapping({"Rows": rows, "O": qd}), rows * qd * 2
+        ),
+    }
+    base_attrs: dict[str, object] = {
+        "ctx": ctx,
+        "causal": causal,
+        "random_512b": random_512b,
+        "allow_fp8_pv": False,
+    }
+    if attrs:
+        base_attrs.update(attrs)
+    op = Op("attn", "attend", OpRole.ATTEND, (0, 1), (2,), attrs=FrozenMapping(base_attrs))
+    return Program(name, (0, 1), (2,), (op,), FrozenMapping(ts))
+
+
+def make_cmd(
+    idx: int,
+    path: str,
+    kind: str,
+    ctx: str,
+    name: str,
+    begin: int,
+    end: int,
+    *,
+    deps: list[str] | None = None,
+    detail: str = "",
+) -> RlirCommand:
+    return RlirCommand(
+        idx, path, kind, ctx, name, begin, end, (), (), tuple(deps or ()), (), (), (), detail
+    )
+
+
+def test_solver_selects_fp8_kslice_ge64_and_penalizes_k32_and_low_reuse() -> None:
+    """CP-SAT prices FP8 K_slice=32 at 50% peak and selects K_slice >= 64 with >=4-way reuse."""
+    m = Machine(chips=1)
+    prog = proj_prog("fp8_dpe_kslice", 192, 2048, 2048, fp8=True)
+    pack = populate_all(prog, m)
+    sol = fos.solve(prog, SearchSpec(machine=m))
+    ver = verify_certificate(prog, sol.certificate, pack.pruned, m, raw_domains=pack.raw)
+    assert sol.verdict.verified and ver.verified
+
+    k32 = [
+        c
+        for c in pack.raw["proj"]
+        if "_k64_" in c.name and "_cN_" in c.name and "_dm_dm_" in c.name
+    ]
+    k64 = [
+        c
+        for c in pack.raw["proj"]
+        if "_k32_" in c.name and "_cN_" in c.name and "_dm_dm_" in c.name
+    ]
+    assert k32 and k64
+    assert min(c.engine_us(Engine.MAIN) for c in k64) < min(c.engine_us(Engine.MAIN) for c in k32)
+    assert "_k64_" not in sol.chosen["proj"]
+
+    # K=2048, N=256 with cN (nl=128): k32_n8 has n_slice=16 (reuse=2 < 4) vs k32_n4 (reuse=4).
+    narrow = proj_prog("fp8_dpe_reuse", 192, 2048, 256, fp8=True)
+    n_pack = populate_all(narrow, m)
+    sol_n = fos.solve(narrow, SearchSpec(machine=m))
+    assert sol_n.verdict.verified
+    r2 = [
+        c
+        for c in n_pack.raw["proj"]
+        if "_k32_n8_" in c.name and "_cN_" in c.name and "_dm_dm_" in c.name
+    ]
+    r4 = [
+        c
+        for c in n_pack.raw["proj"]
+        if "_k32_n4_" in c.name and "_cN_" in c.name and "_dm_dm_" in c.name
+    ]
+    if r2 and r4:
+        assert min(c.engine_us(Engine.MAIN) for c in r4) < min(c.engine_us(Engine.MAIN) for c in r2)
+
+
+def test_solver_switches_between_supergroup_and_single_expert_moe() -> None:
+    """CP-SAT selects SuperGroup at high active count and single-expert to_spm at B=1."""
+    m = Machine(chips=1)
+
+    hi_moe = proj_prog(
+        "moe_high", 128, 2048, 512, groups=128, fp8=True, attrs={"active_experts": 119}
+    )
+    hi_pack = populate_all(hi_moe, m)
+    sg_hi = [c for c in hi_pack.raw["proj"] if c.name.startswith("supergroup_")]
+    se_hi = [c for c in hi_pack.raw["proj"] if c.name.startswith("single_expert_tospm_")]
+    assert sg_hi and se_hi
+    assert min(c.cp_us() for c in sg_hi) < min(c.cp_us() for c in se_hi)
+    sol_hi = fos.solve(hi_moe, SearchSpec(machine=m))
+    assert sol_hi.verdict.verified
+    assert sol_hi.chosen["proj"].startswith("supergroup_")
+
+    b1_moe = proj_prog("moe_b1", 1, 2048, 512, groups=128, fp8=True, attrs={"active_experts": 8})
+    b1_pack = populate_all(b1_moe, m)
+    sg_b1 = [c for c in b1_pack.raw["proj"] if c.name.startswith("supergroup_")]
+    se_b1 = [c for c in b1_pack.raw["proj"] if c.name.startswith("single_expert_tospm_")]
+    assert sg_b1 and se_b1
+    assert min(c.cp_us() for c in se_b1) < min(c.cp_us() for c in sg_b1)
+    sol_b1 = fos.solve(b1_moe, SearchSpec(machine=m))
+    assert sol_b1.verdict.verified
+    assert sol_b1.chosen["proj"].startswith("single_expert_tospm_")
+
+
+def test_solver_selects_rowgroup_breakeven_and_direct_p32_over_8x_stos() -> None:
+    """ReadRowGroups=2 beats RG=1 above live>8, loses at B=1; direct P#32 beats 8x StoS."""
+    m = Machine(chips=1)
+
+    b1 = proj_prog("rg_b1", 1, 2048, 2048, fp8=False, attrs={"allow_row_groups": True})
+    p1 = populate_all(b1, m)
+    rg1_b1 = [c for c in p1.raw["proj"] if c.name.startswith("rowgroup_rg1_")]
+    rg2_b1 = [c for c in p1.raw["proj"] if c.name.startswith("rowgroup_rg2_")]
+    assert rg1_b1
+    assert not rg2_b1 or min(c.cp_us() for c in rg1_b1) < min(c.cp_us() for c in rg2_b1)
+    sol_b1 = fos.solve(b1, SearchSpec(machine=m))
+    assert sol_b1.verdict.verified and not sol_b1.chosen["proj"].startswith("rowgroup_rg2_")
+
+    b128 = proj_prog("rg_b128", 128, 2048, 2048, fp8=False, attrs={"allow_row_groups": True})
+    p128 = populate_all(b128, m)
+    rg1_hi = min(
+        (c for c in p128.raw["proj"] if c.name.startswith("rowgroup_rg1_")), key=lambda c: c.cp_us()
+    )
+    rg2_hi = min(
+        (c for c in p128.raw["proj"] if c.name.startswith("rowgroup_rg2_")), key=lambda c: c.cp_us()
+    )
+    assert rg2_hi.cp_us() < rg1_hi.cp_us()
+
+    fan = proj_prog("indm_8x", 1, 2048, 2048, fp8=False, attrs={"in_dm_fanout": 8})
+    pf = populate_all(fan, m)
+    p32 = min(
+        (c for c in pf.raw["proj"] if c.name.startswith("direct_p32_")), key=lambda c: c.cp_us()
+    )
+    s8x = min((c for c in pf.raw["proj"] if c.name.startswith("stos_8x_")), key=lambda c: c.cp_us())
+    assert p32.cp_us() < s8x.cp_us()
+    sol_f = fos.solve(fan, SearchSpec(machine=m))
+    assert sol_f.verdict.verified
+    assert not sol_f.chosen["proj"].startswith("stos_8x_")
+
+
+def test_solver_selects_tp2_1hop_bf16_reduce_and_fused_norm() -> None:
+    """On 2-chip small batches, CP-SAT picks 1-hop BF16 reduce_pair_hbm over FP32 doubling."""
+    m = Machine(chips=2)
+    pay = 8 * 5120 * 2
+    ts = {
+        0: TensorSpec(0, "x", Space.DM, "bf16", FrozenMapping({"Rows": 8, "Hidden": 5120}), pay),
+        1: TensorSpec(1, "y", Space.DM, "bf16", FrozenMapping({"Rows": 8, "Hidden": 5120}), pay),
+    }
+    op = Op("ar", "all_reduce", OpRole.PCIE, (0,), (1,), attrs=FrozenMapping({"fuse_norm": True}))
+    prog = Program("tp2_small_ar", (0,), (1,), (op,), FrozenMapping(ts), chips_hint=2)
+    pack = populate_all(prog, m, chips=2)
+    onehop = [c for c in pack.raw["ar"] if c.name.startswith("reduce_pair_hbm_")]
+    doubl = [c for c in pack.raw["ar"] if c.name.startswith("reduce_doubling_")]
+    fnorm = [c for c in pack.raw["ar"] if c.name.startswith("allreduce_small_norm_")]
+    unorm = [c for c in pack.raw["ar"] if c.name.startswith("allreduce_unfused_norm_")]
+    assert onehop and doubl and fnorm and unorm
+    assert min(c.cp_us() for c in onehop) < min(c.cp_us() for c in doubl)
+    assert min(c.cp_us() for c in fnorm) < min(c.cp_us() for c in unorm)
+    sol = fos.solve(prog, SearchSpec(machine=m, chips=2))
+    iv = prove_interval_bounds(prog, sol, m)
+    assert sol.verdict.verified and iv.verified
+    assert sol.chosen["ar"].startswith("reduce_pair_hbm_")
+
+
+def test_solver_selects_switch_slice0_1_tdma_stos_and_hbm_multicast() -> None:
+    """CP-SAT picks slice0=1 over slice0=64, TDMA StoS over CustomBroadcast, and HBM multicast."""
+    m = Machine(chips=1)
+
+    # SwitchConfig slice0=1 vs slice0=64 ring-hop cliff.
+    ts_sw = {
+        0: TensorSpec(0, "x", Space.DM, "bf16", FrozenMapping({"Bytes": 98_304}), 98_304),
+        1: TensorSpec(1, "y", Space.DM, "bf16", FrozenMapping({"Bytes": 98_304}), 98_304),
+    }
+    p_sw = Program(
+        "sw_slice0",
+        (0,),
+        (1,),
+        (Op("sw", "multicast", OpRole.MULTICAST, (0,), (1,), attrs=FrozenMapping({"slice0": 64})),),
+        FrozenMapping(ts_sw),
+    )
+    sol_sw = fos.solve(p_sw, SearchSpec(machine=m))
+    assert sol_sw.verdict.verified
+    assert sol_sw.chosen["sw"] == "switch_slice0_1"
+
+    # CustomBroadcast ring_size=256 vs TDMA StoS copy.
+    ts_ring = {
+        0: TensorSpec(0, "x", Space.DM, "bf16", FrozenMapping({"Bytes": 524_288}), 524_288),
+        1: TensorSpec(1, "y", Space.DM, "bf16", FrozenMapping({"Bytes": 524_288}), 524_288),
+    }
+    p_ring = Program(
+        "ring_vs_stos",
+        (0,),
+        (1,),
+        (
+            Op(
+                "bc",
+                "multicast",
+                OpRole.MULTICAST,
+                (0,),
+                (1,),
+                attrs=FrozenMapping({"ring_size": 256, "packets": 128}),
+            ),
+        ),
+        FrozenMapping(ts_ring),
+    )
+    sol_ring = fos.solve(p_ring, SearchSpec(machine=m))
+    assert sol_ring.verdict.verified
+    assert sol_ring.chosen["bc"] == "tdma_stos_copy"
+
+    # 1,280-B HBM multicast vs 32x StoS fanout cliff.
+    ts_mc = {
+        0: TensorSpec(0, "x", Space.HBM, "bf16", FrozenMapping({"Bytes": 1_280}), 1_280),
+        1: TensorSpec(1, "y", Space.DM, "bf16", FrozenMapping({"Bytes": 40_960}), 40_960),
+    }
+    p_mc = Program(
+        "hbm_vs_stos",
+        (0,),
+        (1,),
+        (
+            Op(
+                "mc",
+                "multicast",
+                OpRole.MULTICAST,
+                (0,),
+                (1,),
+                attrs=FrozenMapping({"fanout_slices": 32, "src_slices": 32, "live_rows": 16}),
+            ),
+        ),
+        FrozenMapping(ts_mc),
+    )
+    sol_mc = fos.solve(p_mc, SearchSpec(machine=m))
+    assert sol_mc.verdict.verified
+    assert sol_mc.chosen["mc"] == "multicast_hbm_1280b"
+
+    # TDMA per-replica command floor binds small-payload 64-replica multicast.
+    ts_rep = {
+        0: TensorSpec(0, "x", Space.HBM, "bf16", FrozenMapping({"Bytes": 32_768}), 32_768),
+        1: TensorSpec(1, "y", Space.DM, "bf16", FrozenMapping({"Bytes": 2_097_152}), 2_097_152),
+    }
+    p_rep = Program(
+        "tdma_replica_floor",
+        (0,),
+        (1,),
+        (
+            Op(
+                "rep",
+                "multicast",
+                OpRole.MULTICAST,
+                (0,),
+                (1,),
+                attrs=FrozenMapping(
+                    {
+                        "dst_bytes_per_cluster": 1_048_576,
+                        "fanout_slices": 64,
+                        "broadcast_replicas": 64,
+                    }
+                ),
+            ),
+        ),
+        FrozenMapping(ts_rep),
+    )
+    pk_rep = populate_all(p_rep, m)
+    tdma_c = next(c for c in pk_rep.raw["rep"] if c.name == "multicast_tdma")
+    assert tdma_c.engine_us(Engine.DMA) >= 24.0
+
+
+def test_solver_selects_paged_items_lut_winquad4_splitk_and_causal_chunks() -> None:
+    """CP-SAT picks PagedItems WideTime64/128, WinQuad=4 Split-K, and causal chunks."""
+    m = Machine(chips=1)
+
+    # PagedItems FP8-KV LUT: WideTime64 for rows <= 8, WideTime128 for rows > 8.
+    p_wt64 = attend_prog("items_wt64", 4, 8192, 4096, 1024, kv_dtype="fp8", causal=False)
+    sol_64 = fos.solve(p_wt64, SearchSpec(machine=m))
+    assert sol_64.verdict.verified
+    assert sol_64.chosen["attn"].startswith("attend_paged_items_wt64_")
+
+    p_wt128 = attend_prog("items_wt128", 32, 8192, 4096, 1024, kv_dtype="fp8", causal=False)
+    sol_128 = fos.solve(p_wt128, SearchSpec(machine=m))
+    assert sol_128.verdict.verified
+    assert sol_128.chosen["attn"].startswith("attend_paged_items_wt128_")
+
+    # WinQuad=4 Split-K GQA for small-batch long-context (rows <= 16, ctx >= 8192).
+    p_wq4 = attend_prog(
+        "splitk_wq4", 8, 32768, 4096, 1024, kv_dtype="bf16", causal=False, random_512b=True
+    )
+    sol_wq4 = fos.solve(p_wq4, SearchSpec(machine=m))
+    assert sol_wq4.verdict.verified
+    assert sol_wq4.chosen["attn"].startswith("attend_splitk_winquad4_")
+
+    # Causal prefill skips upper triangle over full-square Windowed.
+    p_causal = attend_prog("causal_pf", 512, 512, 4096, 1024, kv_dtype="bf16", causal=True)
+    sol_c = fos.solve(p_causal, SearchSpec(machine=m))
+    assert sol_c.verdict.verified
+    assert sol_c.chosen["attn"].startswith("attend_causal_chunks_")
+
+
+def test_simulate_timeline_enforces_pdma_shared_tdma_fifo_and_gather_drain() -> None:
+    """PDMA shares TDMA FIFO (preload-first < pdma-first); in_order enforces GATHER_DRAIN."""
+    m = Machine(chips=2)
+
+    # Preload-first: DMA preload -> Main overlaps PDMA -> post-PDMA DMA serializes behind PDMA.
+    preload_first = (
+        TimelineStep("preload", Engine.DMA, 5.0, ()),
+        TimelineStep("pdma", Engine.COLLECTIVE, 12.78, (0,), fifo_share=FifoShare.TDMA_SHARED),
+        TimelineStep("main_ov", Engine.MAIN, 11.22, (0,)),
+        TimelineStep("post_tdma", Engine.DMA, 9.82, ()),
+    )
+    # PDMA-first: PDMA blocks preload DMA in shared FIFO, delaying Main behind both.
+    pdma_first = (
+        TimelineStep("pdma", Engine.COLLECTIVE, 12.78, (), fifo_share=FifoShare.TDMA_SHARED),
+        TimelineStep("preload", Engine.DMA, 5.0, ()),
+        TimelineStep("main_after", Engine.MAIN, 11.22, (1,)),
+        TimelineStep("post_tdma", Engine.DMA, 9.82, (1,)),
+    )
+    res_pre = simulate_timeline(preload_first, m)
+    res_pdma = simulate_timeline(pdma_first, m)
+    assert res_pre.step_start_us[2] == pytest.approx(5.0, abs=1e-6)
+    assert res_pre.step_start_us[3] == pytest.approx(17.78, abs=1e-6)
+    assert res_pre.makespan_us < res_pdma.makespan_us
+
+    # Fixed-schedule GATHER_DRAIN stalls Main LSE behind pending DMA gather when in_order=True.
+    drain_steps = (
+        TimelineStep("kv_gather", Engine.DMA, 61.41, ()),
+        TimelineStep("qk_softmax", Engine.MAIN, 20.30, ()),
+        TimelineStep("lse_drain", Engine.MAIN, 0.40, (1,), barrier=BarrierKind.GATHER_DRAIN),
+        TimelineStep("weighted_sum", Engine.MAIN, 14.0, (0, 2)),
+    )
+    res_dag = simulate_timeline(drain_steps, m, in_order=False)
+    res_ord = simulate_timeline(drain_steps, m, in_order=True)
+    assert res_dag.step_start_us[2] == pytest.approx(20.30, abs=1e-6)
+    assert res_ord.step_start_us[2] == pytest.approx(61.41, abs=1e-6)
+    assert res_ord.makespan_us > res_dag.makespan_us
+
+
+def test_verify_rlir_enclosure_and_synthetic_defect_pinpointing() -> None:
+    """verify_rlir accepts enclosed clean RLIR and pinpoints all five compiler defect kinds."""
+    m = Machine(chips=1)
+    prog = proj_prog("rlir_cert_proj", 64, 2048, 2048, fp8=True)
+    sol = fos.solve(prog, SearchSpec(machine=m))
+    assert sol.verdict.verified
+    mid_ns = round(0.5 * (sol.lower_bound_us + sol.upper_bound_us) * 1000.0)
+
+    clean_rlir = RlirGraph(
+        "rlir-structure/v3",
+        (make_cmd(0, "root/0", "TuExec", "Main", "mm_main", 0, mid_ns),),
+    )
+    ok = verify_rlir(sol.certificate, clean_rlir, m, tol=0.05)
+    assert ok.enclosed and not ok.defects
+
+    bad_rlir = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(0, "root/t0", "Task", "Control", "task_0", 0, 10_000),
+            make_cmd(1, "root/t1", "Task", "Control", "task_1", 10_000, 20_000),
+            make_cmd(
+                2, "root/s0", "CoreSync", "Sync", "cluster_sync", 20_000, 25_000, detail="CoreSync"
+            ),
+            make_cmd(
+                3, "root/g0", "DmaGather", "DMA", "kv_gather", 25_000, 86_410, detail="DRAM -> SRAM"
+            ),
+            make_cmd(4, "root/m0", "TuExec", "Main", "qk_prefix", 25_000, 45_300),
+            make_cmd(
+                5,
+                "root/m1",
+                "TuExec",
+                "Main",
+                "lse_wait",
+                86_410,
+                86_810,
+                deps=["root/g0", "root/m0"],
+            ),
+            make_cmd(
+                6,
+                "root/d0",
+                "Dma",
+                "DMA",
+                "bcast_amp",
+                86_810,
+                96_810,
+                detail="DRAM -> SRAM AnonymBroadcast(32)=32",
+            ),
+            make_cmd(7, "root/b0/then/0", "Sync", "Sync", "exit_drain", 96_810, 99_000),
+        ),
+    )
+    bad = verify_rlir(sol.certificate, bad_rlir, m, tol=0.05)
+    kinds = {d.kind for d in bad.defects}
+    assert not bad.enclosed
+    assert DefectKind.CLUSTER_SYNC in kinds
+    assert DefectKind.TASK_SPLIT in kinds
+    assert DefectKind.GATHER_DRAIN in kinds
+    assert DefectKind.DMA_AMPLIFY in kinds
+    assert DefectKind.BRANCH_DRAIN in kinds

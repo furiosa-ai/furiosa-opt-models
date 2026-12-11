@@ -10,6 +10,12 @@ from ...machine import broadcast_rmw_laws as brl, fusion_laws as fl, laws
 from ...machine.routing_laws import RING_MAX_IN, ring_broadcast_us, spread_chunk
 from . import factorize as fac
 from .collective import SpCollectiveSpec, StepChain, monolithic_allreduce_steps
+from .contraction_modes import (
+    DEFAULT_OPTS,
+    ContractionOptions,
+    emit_moe_dispatch,
+    emit_rowgroup_modes,
+)
 from .cuts import CutCandidate, Step
 from .loop_steps import SP_PAIRS, SliceWork, build_contraction_steps, build_io
 
@@ -128,18 +134,21 @@ def emit_active_contraction_modes(
     cands: list[CutCandidate],
     sp_meta: dict[str, SpCollectiveSpec],
     *,
-    routing_mode: str = "",
-    passes_override: int = 0,
+    opts: ContractionOptions = DEFAULT_OPTS,
     target_names: frozenset[str] | None = None,
 ) -> None:
-    """Emit small-batch FP8 DpPair and multi-pass BandOuter vs SlabOuter contraction candidates."""
+    """Emit small-batch FP8 DpPair, MoE SuperGroup/single-expert, ReadRowGroups, and Band/Slab."""
     m, (gc, mc, kc, nc), (ab, wb, ob) = w.m, w.dims, w.nbs
-    if gc != 1 or not w.whbm or wb <= 0:
+    if gc > 1:
+        emit_moe_dispatch(w, seen, cands, sp_meta, opts=opts, target_names=target_names)
+        return
+    if not w.whbm or wb <= 0:
         return
     aeb, _, oeb = (pr.dtype_bytes(d) for d in w.dts)
     fp8 = w.sh.fp8 or w.dts[1].lower() == "fp8"
     need_ar, tp = (w.eff_c >= 2 and w.tcut is None and w.tm.tag == "tp_k"), (w.topo or w.tm.tag)
     ep_u = laws.ve(m, max(1, math.ceil((mc * nc) / m.slices_per_chip))) * 0.25
+    emit_rowgroup_modes(w, seen, cands, sp_meta, ep_u=ep_u, need_ar=need_ar, tp=tp, opts=opts)
 
     want_dp = target_names is None or any("dp_pair" in nm for nm in target_names)
     if (
@@ -153,8 +162,8 @@ def emit_active_contraction_modes(
         emit_dp_pair_modes(w, seen, cands, sp_meta, ep_u=ep_u, need_ar=need_ar, tp=tp)
 
     passes = (
-        passes_override
-        if passes_override > 0
+        opts.passes_override
+        if opts.passes_override > 0
         else max(1, math.ceil(wb / (m.slices_per_chip * 4 * m.sram_page_bytes)))
     )
     want_bs = target_names is None or any(
@@ -162,7 +171,7 @@ def emit_active_contraction_modes(
     )
     if not (want_bs and passes > 1 and mc > 64 and nc >= 2 * m.tu_min_n_cols):
         return
-    bands, rt_l = max(2, math.ceil(mc / 64)), routing_mode.lower().strip()
+    bands, rt_l = max(2, math.ceil(mc / 64)), opts.routing_mode.lower().strip()
     is_ring = (rt_l == "ring") or (not rt_l and kc <= RING_MAX_IN)
     cl_n, nl, pcl = fac.ClusterSplit("N", 2), math.ceil(nc / 2), m.slices_per_chip // m.clusters
     pn = fac.pow2_divs(max(1, nl // 8), min(64, pcl))[-1]

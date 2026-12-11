@@ -5,8 +5,15 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
-from ...ir.program import Engine, Op, Space, TensorSpec
-from ...machine import broadcast_rmw_laws as brl, kernel_laws as kl, laws
+from ...ir.program import Engine, Op, ShapeTemplate, Space, TensorSpec
+from ...machine import (
+    broadcast_rmw_laws as brl,
+    dpe_rate_laws as drl,
+    kernel_laws as kl,
+    laws,
+    merge_bcast_laws as mbl,
+    pdma_fifo_laws as pfl,
+)
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, make_candidate, make_tpl
 from .fusion import build_io_cuts
@@ -17,6 +24,68 @@ def attr_int(op: Op, key: str, default: int = 0) -> int:
     return int(raw) if isinstance(raw, (int, float)) else default
 
 
+def switch_ring_cands(
+    op: Op,
+    in_cuts: Sequence[ShapeTemplate],
+    out_cuts: Sequence[ShapeTemplate],
+    ip_t: Sequence[int],
+    src_b: int,
+    m: Machine,
+) -> list[CutCandidate]:
+    """Emit SwitchConfig slice0>=32 ring-hop cliff and CustomBroadcast ring vs TDMA StoS."""
+    ic, oc, ip_k = tuple(in_cuts), tuple(out_cuts), tuple(ip_t)
+    out: list[CutCandidate] = []
+    if "slice0" in op.attrs or bool(op.attrs.get("allow_switch_slice0", False)):
+        hi_s0 = max(32, attr_int(op, "slice0", 64))
+        c1 = drl.switch_slice0_ring_hop_us(m, max(1, src_b), slice0=1)
+        c64 = drl.switch_slice0_ring_hop_us(m, max(1, src_b), slice0=hi_s0)
+        out.append(
+            make_candidate(
+                "switch_slice0_1",
+                op,
+                ic,
+                oc,
+                (Step("sw_s0_1", Engine.MAIN, c1.switch_us, (), ip_k),),
+                1,
+            )
+        )
+        out.append(
+            make_candidate(
+                f"switch_slice0_{hi_s0}",
+                op,
+                ic,
+                oc,
+                (Step(f"sw_s0_{hi_s0}", Engine.MAIN, c64.switch_us, (), ip_k),),
+                1,
+            )
+        )
+    if "ring_size" in op.attrs or bool(op.attrs.get("custom_broadcast", False)):
+        rsz = max(2, attr_int(op, "ring_size", 256))
+        pkts = max(1, attr_int(op, "packets", max(1, math.ceil(src_b / max(1, m.flit_bytes)))))
+        rc = pfl.switch_ring_broadcast_vs_stos_us(m, max(1, src_b), ring_size=rsz, packets=pkts)
+        out.append(
+            make_candidate(
+                f"custom_bcast_ring{rsz}",
+                op,
+                ic,
+                oc,
+                (Step("custom_bcast", Engine.MAIN, rc.custom_broadcast_us, (), ip_k),),
+                1,
+            )
+        )
+        out.append(
+            make_candidate(
+                "tdma_stos_copy",
+                op,
+                ic,
+                oc,
+                (Step("tdma_stos", Engine.DMA, rc.tdma_stos_us, (), ip_k),),
+                1,
+            )
+        )
+    return out
+
+
 def multicast_candidates(
     op: Op,
     ins: list[TensorSpec | None],
@@ -25,7 +94,7 @@ def multicast_candidates(
     nb: int,
     m: Machine,
 ) -> Sequence[CutCandidate]:
-    """Emit L17 DM-write-BW multicast and VRU-sharded alternative when fanout expands DM bytes."""
+    """Emit DM-write-BW multicast, replica floor, switch/ring cliff, and StoS fanout modes."""
     ip_t = tuple(ip)
     base_io = build_io_cuts(op, ins, outs, Space.DM)
     base_us = laws.tdma(m, max(64, math.ceil(nb / m.slices_per_chip)), run_bytes=64)
@@ -36,13 +105,40 @@ def multicast_candidates(
     fanout = max(1, attr_int(op, "fanout_slices", inferred_fan))
     inferred_dst = max(out_b, src_b * fanout) // clusters if fanout > 1 else 0
     dst_cl = attr_int(op, "dst_bytes_per_cluster", inferred_dst)
+    in_sp = ins[0].space if (ins and ins[0] and ins[0].space != Space.UNKNOWN) else Space.HBM
+    in_cuts = build_io_cuts(op, ins, outs, in_sp).in_cuts
+    sw_cands = switch_ring_cands(op, in_cuts, base_io.out_cuts, ip_t, src_b, m)
+    if sw_cands:
+        return tuple(sw_cands)
+    if fanout >= 16 and (src_b <= 4096 or bool(op.attrs.get("stos_fanout", False))):
+        src_sl = max(1, attr_int(op, "src_slices", 32))
+        live_r = max(1, attr_int(op, "live_rows", 16))
+        sf = drl.stos_fanout_vs_hbm_multicast_us(
+            m, fanout=fanout, src_slices=src_sl, live_rows=live_r, active_experts=1
+        )
+        return (
+            make_candidate(
+                "multicast_hbm_1280b",
+                op,
+                in_cuts,
+                base_io.out_cuts,
+                (Step("hbm_mcast", Engine.DMA, sf.hbm_multicast_us, (), ip_t, 0, src_b),),
+                2,
+            ),
+            make_candidate(
+                "multicast_stos_fanout",
+                op,
+                in_cuts,
+                base_io.out_cuts,
+                (Step("stos_fanout", Engine.DMA, sf.stos_fanout_us, (), ip_t),),
+                2,
+            ),
+        )
     l17_on = dst_cl > src_b and (fanout > 1 or "dst_bytes_per_cluster" in op.attrs)
     if not l17_on:
         st = (Step("tdma", Engine.DMA, base_us, (), ip_t),)
         return (make_candidate("multicast_tdma", op, base_io.in_cuts, base_io.out_cuts, st),)
     irb = max(1, attr_int(op, "inner_row_bytes", 512))
-    in_sp = ins[0].space if (ins and ins[0] and ins[0].space != Space.UNKNOWN) else Space.HBM
-    in_cuts = build_io_cuts(op, ins, outs, in_sp).in_cuts
     bc = brl.hbm_broadcast_sram_write_us(
         m,
         dst_cl,
@@ -52,12 +148,20 @@ def multicast_candidates(
         fanout_slices=fanout,
         clusters=clusters,
     )
+    rep_n = max(1, attr_int(op, "broadcast_replicas", max(1, fanout // clusters)))
+    rep_c = mbl.tdma_slice_bcast_replica_us(
+        m,
+        src_hbm_bytes=max(1, src_b),
+        dst_dm_bytes_per_cluster=max(1, dst_cl),
+        broadcast_replicas=rep_n,
+    )
+    tdma_u = max(bc.broadcast_us, rep_c.bcast_us)
     c_tdma = make_candidate(
         "multicast_tdma",
         op,
         in_cuts,
         base_io.out_cuts,
-        (Step("tdma_bcast", Engine.DMA, bc.broadcast_us, (), ip_t, 0, src_b),),
+        (Step("tdma_bcast", Engine.DMA, tdma_u, (), ip_t, 0, src_b),),
         2,
     )
     ld_u = laws.gather(m, src_b) if src_b > 0 else m.gather_start_us

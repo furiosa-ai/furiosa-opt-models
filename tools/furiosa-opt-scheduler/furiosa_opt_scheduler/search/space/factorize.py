@@ -6,7 +6,7 @@ import math
 from typing import NamedTuple
 
 from ...ir.program import AxisCut
-from ...machine import laws
+from ...machine import dpe_rate_laws as drl, laws
 from ...machine.spec import Machine
 
 
@@ -52,12 +52,10 @@ class ContractionCuts(NamedTuple):
 
 
 def pow2_divs(val: int, cap: int) -> tuple[int, ...]:
-    v, lim, p, out = max(1, val), max(1, cap), 1, []
-    while p <= lim:
-        if v % p == 0:
-            out.append(p)
-        p *= 2
-    return tuple(out) or (1,)
+    v, lim = max(1, val), max(1, cap)
+    return tuple(
+        1 << k for k in range(lim.bit_length()) if (1 << k) <= lim and v % (1 << k) == 0
+    ) or (1,)
 
 
 def chip_only(cuts: tuple[AxisCut, ...]) -> tuple[AxisCut, ...]:
@@ -104,11 +102,13 @@ def tr_lock_opts(ml: int, gl: int, grouped: bool) -> tuple[TileOption, ...]:
         if tr <= ml or (tr in (64, 128) and tr <= max(128, ml)) or (ml < 16 and tr == 16)
     ]
     if grouped and gl >= 2:
-        for lk in (4, 8):
-            if gl >= lk:
-                for tr in (256, 512):
-                    if lk * ml >= tr // 2 or ml >= tr // 2:
-                        opts.append(TileOption(tr, lk))
+        opts.extend(
+            TileOption(tr, lk)
+            for lk in (4, 8)
+            if gl >= lk
+            for tr in (256, 512)
+            if lk * ml >= tr // 2 or ml >= tr // 2
+        )
     return tuple(opts)
 
 
@@ -195,20 +195,13 @@ def split_cuts(
     oc = [tcut] if (tcut is not None and tag_io[1]) else []
     if chips > 1 and tcut is None and ctag != "repl":
         ax = {"dp_m": "Rows", "tp_n": "N", "tp_k": "K"}[ctag]
-        for cond, lst in (
-            (ax in ("Rows", "K"), ac),
-            (ax in ("K", "N"), wc),
-            (ax in ("Rows", "N"), oc),
-        ):
+        for cond, lst in ((ax != "N", ac), (ax != "Rows", wc), (ax != "K", oc)):
             if cond:
                 lst.append(AxisCut(ax, chips, "chip"))
     if cl.factor > 1:
-        rax = "Rows" if cl.axis == "M" else cl.axis
-        for cond, ax, lst in (
-            (cl.axis in ("M", "K"), rax, ac),
-            (cl.axis in ("K", "N", "G"), cl.axis, wc),
-            (cl.axis in ("M", "N", "G"), rax, oc),
-        ):
+        rax, ca = ("Rows" if cl.axis == "M" else cl.axis), cl.axis
+        pairs = ((ca in ("M", "K"), rax, ac), (ca != "M", ca, wc), (ca != "K", rax, oc))
+        for cond, ax, lst in pairs:
             if cond:
                 lst.append(AxisCut(ax, cl.factor, "cluster"))
     kn = (
@@ -255,8 +248,7 @@ def act_broadcast_us(
     fetch_bytes: int | None = None,
     slice_order: str = "k_inner",
 ) -> float:
-    pm, pk, pn = sl
-    cl_ax, cl_f = cl
+    (pm, pk, pn), (cl_ax, cl_f) = sl, cl
     asl = max(m.flit_bytes, math.ceil((er * kl * aeb) / max(1, pm * pk)))
     fb = (
         min(m.flit_bytes, max(1, int((kl * aeb) // max(1, pk))))
@@ -266,11 +258,17 @@ def act_broadcast_us(
     s0 = 1 if slice_order == "n_inner" else pk
     if pn <= 1:
         us = 0.0
+    elif s0 >= 32:
+        us = drl.switch_slice0_ring_hop_us(m, asl, slice0=s0).switch_us * mw
     elif pn <= 8:
         us = laws.broadcast(m, max(1, math.ceil(asl / m.flit_bytes)), pn, s0, fetch_bytes=fb) * mw
     else:
-        sf = max(1, math.ceil(m.flit_bytes / fb))
-        us = laws.custom_broadcast(m, asl * s0 * sf, ring_size=min(256, pn * 4)) * mw
+        us = (
+            laws.custom_broadcast(
+                m, asl * s0 * max(1, math.ceil(m.flit_bytes / fb)), ring_size=min(256, pn * 4)
+            )
+            * mw
+        )
     return us + (m.sync_us * mw if (cl_ax == "N" and cl_f > 1) else 0.0)
 
 

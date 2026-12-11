@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from ...ir.program import Engine, Op, Program, Space, TensorSpec, dtype_bytes
 from ...machine import kernel_laws as kl, laws
 from ...machine.spec import Machine
+from .attend_paged import AttendGeom, emit_paged_attend
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 
 
@@ -72,6 +73,8 @@ def emit_attend_active_modes(op: Op, prog: Program, m: Machine, res: list[CutCan
     )
     ic = tuple(make_tpl(t, Space.HBM if (t and t.space == Space.HBM) else Space.DM) for t in ins)
     qk, pv, fp8_o = ops_c // 2, ops_c - ops_c // 2, bool(ot and ot.fp8)
+    geom = AttendGeom(rows, qd, ctx, kv_dim, causal, kv_b, qb, ob, ops_c, rest, rand, te_r, vho)
+    emit_paged_attend(op, ins, outs, m, geom, res)
 
     if rows >= 64 and not rand and (causal or bool(op.attrs.get("shared_prefix", False))):
         win_n = max(1, math.ceil(ctx / 512))

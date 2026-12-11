@@ -14,6 +14,7 @@ from ...machine.spec import Machine
 from . import factorize as fac
 from .active_contraction import emit_active_contraction_modes
 from .collective import SpCollectiveSpec, build_sp_collective_variants
+from .contraction_modes import DEFAULT_OPTS, ContractionOptions, parse_contraction_opts
 from .contraction_step import SliceWork, emit_slice
 from .cuts import CutCandidate
 from .loop_steps import align_resident_candidate, select_weight_spec
@@ -80,8 +81,7 @@ def build_contractions(
     rskew: float = 1.0,
     allow_wp: bool = False,
     wp_mode: str = "",
-    routing_mode: str = "",
-    passes_override: int = 0,
+    opts: ContractionOptions = DEFAULT_OPTS,
     target_names: frozenset[str] | None = None,
 ) -> tuple[CutCandidate, ...]:
     attrs: dict[str, object] = {}
@@ -182,15 +182,7 @@ def build_contractions(
                     if not any(kn_pat in nm and cl_pat in nm for nm in target_names):
                         continue
                 emit_slice(w, cl, sl, seen, cands, sp_meta)
-        emit_active_contraction_modes(
-            w,
-            seen,
-            cands,
-            sp_meta,
-            routing_mode=routing_mode,
-            passes_override=passes_override,
-            target_names=target_names,
-        )
+        emit_active_contraction_modes(w, seen, cands, sp_meta, opts=opts, target_names=target_names)
     kept = pareto_filter(cands)
     if not sp_meta:
         return kept
@@ -239,9 +231,7 @@ def contraction_candidates(
     rskew = max(1.0, float(raw_sk)) if isinstance(raw_sk, (int, float)) else 1.0
     allow_wp = bool(op.attrs.get("allow_weight_packing", False))
     wp_mode = str(op.attrs.get("weight_packing", "")).lower()
-    rt_mode = str(op.attrs.get("routing", "")).lower()
-    raw_ps = op.attrs.get("passes", 0)
-    ps_ov = int(raw_ps) if isinstance(raw_ps, (int, float)) else 0
+    opts = parse_contraction_opts(op)
     n_io = (len(op.inputs), len(op.outputs))
     args = (
         shape,
@@ -259,8 +249,7 @@ def contraction_candidates(
         rskew,
         allow_wp,
         wp_mode,
-        rt_mode,
-        ps_ov,
+        opts,
     )
     base = cached_contractions(*args, target_names=target_names)
     return tuple(align_resident_candidate(c, op.name, eff_specs) for c in base)

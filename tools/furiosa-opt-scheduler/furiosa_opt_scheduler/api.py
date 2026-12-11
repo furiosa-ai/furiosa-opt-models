@@ -24,7 +24,7 @@ from .search.codegen.schedule_ir import (
     emit_rust_via_core_cli as emit_rust_via_core_cli,
     parse_schedule_json as parse_schedule_json,
 )
-from .search.proof import liveness as liveness
+from .search.proof import liveness as liveness, rlir_verify as rv
 from .search.proof.cert import HierarchicalCertificate, ProofCertificate, Verdict, WaitVerdict
 from .search.proof.interval import prove_certificate_interval
 from .search.proof.verify import verify_certificate
@@ -44,6 +44,9 @@ from .search.space.search_vars import (
     describe_program_search_space,
     six_axis_catalog as six_axis_catalog,
 )
+
+DefectKind, RlirDefect, RlirVerdict = rv.DefectKind, rv.RlirDefect, rv.RlirVerdict
+verify_rlir, transform_visa = rv.verify_rlir, transform_visa_program
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,11 +129,8 @@ class AttributionOptions:
 def load(source: Source) -> Program | RlirGraph:
     if source.path is not None:
         raw: Any = json.loads(Path(source.path).read_text(encoding="utf-8"))
-        return (
-            load_rlir(source.path)
-            if isinstance(raw, Mapping) and "commands" in raw
-            else load_program(raw)
-        )
+        is_rlir = isinstance(raw, Mapping) and "commands" in raw
+        return load_rlir(source.path) if is_rlir else load_program(raw)
     if source.data is not None:
         return load_rlir(source.data) if "commands" in source.data else load_program(source.data)
     raise SsaError("Source requires either path or data")
@@ -169,9 +169,8 @@ def bound(
     if isinstance(target, RlirGraph):
         aud = run_rlir_audit(target, s, trace)
         es = (Engine.MAIN.value, Engine.DMA.value, Engine.COLLECTIVE.value)
-        return Bound(
-            aud.schedule_us, aud.engine_us, max(es, key=lambda k: aud.engine_us.get(k, 0.0)), aud
-        )
+        dom = max(es, key=lambda k: aud.engine_us.get(k, 0.0))
+        return Bound(aud.schedule_us, aud.engine_us, dom, aud)
     sol = solve(target, s)
     eng = cert_engine_lbs(sol.certificate)
     return Bound(sol.lower_bound_us, eng, max(eng, key=lambda k: eng[k]) if eng else "Main", None)
@@ -287,6 +286,3 @@ def prove_interval_bounds(
 def describe_search_space(program: Program, spec: SearchSpec | None = None) -> SixAxisProgramSpace:
     """Return the six-axis hardware search variable catalog and per-op bindings for a Program."""
     return describe_program_search_space(program, (spec or SearchSpec()).effective_machine())
-
-
-transform_visa = transform_visa_program

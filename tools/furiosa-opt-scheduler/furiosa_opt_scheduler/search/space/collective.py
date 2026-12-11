@@ -9,6 +9,7 @@ from typing import NamedTuple
 from ...ir.program import AxisCut, Engine, Op, Program, ShapeTemplate, Space, dtype_bytes
 from ...machine import laws
 from ...machine.spec import Machine
+from .collective_modes import tp2_small_alts
 from .cuts import CutCandidate, Step, make_candidate
 from .fusion import build_io_cuts
 from .sp_transform import tensor_rows
@@ -251,6 +252,8 @@ def pcie_candidates(
                     alts.append((f"pcie_{tag}_sp2_hbm", laws.pcie_pair(m, sp2_pay)))
                 elif laws.prefer_tdma_chip_shuffle(m, pay):
                     alts.append((f"pcie_{tag}_tdma_dm", laws.tdma_chip_shuffle(m, pay)))
+                for pa in tp2_small_alts(op, m, pay, full_rows, hbm=hbm, tag=tag):
+                    alts.append((pa.name, pa.us))
             for an, aus in alts:
                 st = (
                     (

@@ -9,6 +9,7 @@ from ...ir import program as pr
 from ...machine import kernel_laws as kl_laws, laws
 from . import factorize as fac
 from .collective import SpCollectiveSpec, monolithic_allreduce_steps
+from .contraction_modes import fp8_dpe_factor
 from .cuts import CutCandidate
 from .loop_steps import (
     SP_PAIRS,
@@ -51,9 +52,8 @@ def emit_slice(
     fb = min(m.flit_bytes, max(1, int((kl * aeb) // max(1, sl.pk))))
     w_slices = max(1, (cl.factor if cl.axis in ("K", "N", "G") else 1) * sl.pk * sl.pn)
     w_trf_ovf = w.sh.groups == 1 and (wb / (m.slices_per_chip * 1024.0)) > m.trf_total_kib
-    slabs = max(
-        0.05, (wb / (w_slices if (w.sh.groups == 1 and nc < 64) else max(1, asl))) / m.slab_bytes
-    )
+    w_den = w_slices if (w.sh.groups == 1 and nc < 64) else max(1, asl)
+    slabs = max(0.05, (wb / w_den) / m.slab_bytes)
     sub_m = {"act": laws.sto_trf(m, slabs), "wei": laws.sto_trf(m, slabs, stationary=True)}
     ost_u = (
         laws.strided_view_transfer_us(m, ob, slice_stride_bytes=orun, is_store=True).latency_us
@@ -94,11 +94,11 @@ def emit_slice(
             nc=nc,
             web=web,
         )
-        w_res_fetch = (
-            kl_laws.weight_repl_fetch_us(m, wb, wb, wrepl, sl.pk, sl.pn, asl, kc=kc, nc=nc, web=web)
-            if (stat == "act" and w.sh.groups == 1 and w.whbm and rb.m_waves > 1)
-            else (wdb, wdu, w_bc)
-        )
+        w_res_fetch = (wdb, wdu, w_bc)
+        if stat == "act" and w.sh.groups == 1 and w.whbm and rb.m_waves > 1:
+            w_res_fetch = kl_laws.weight_repl_fetch_us(
+                m, wb, wb, wrepl, sl.pk, sl.pn, asl, kc=kc, nc=nc, web=web
+            )
         sot, s0 = ("_ni", 1) if so == "n_inner" else ("", sl.pk)
         kbt = "_kb" if (sl.pk >= 16 and sl.pk > sl.pn and so == "k_inner") else ""
         io_m = io_by[so]
@@ -148,7 +148,9 @@ def emit_slice(
                 m, bu, ab, nrepl, slice0=s0, fetch_bytes=fb
             )
             tw_c = tw + (min(w_tiles, 16) - 1) if (stat == "wei" and w_tiles > 1) else tw
-            m0 = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=tw_c)
+            k_sl, n_sl = max(1, kl // max(1, sl.pk * kt)), max(1, nl // max(1, sl.pn * nt))
+            dpe = fp8_dpe_factor(k_sl, n_sl, fp8=w.sh.fp8 and not w.sh.fp4)
+            m0 = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=tw_c) * dpe
             cp = laws.stationary_chunk_penalties(
                 m, stat, w.sh.groups, rb.eff_rows, rb.m_waves, nl, nt, asl
             )

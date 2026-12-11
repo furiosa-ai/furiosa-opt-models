@@ -4,10 +4,22 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from enum import StrEnum
+from typing import assert_never
 
 from ..ir.program import Engine, FrozenMapping
 from ..machine.spec import Machine
 from .clock import ZERO_CLOCK
+
+
+class FifoShare(StrEnum):
+    NONE = "none"
+    TDMA_SHARED = "tdma_shared"
+
+
+class BarrierKind(StrEnum):
+    NONE = "none"
+    GATHER_DRAIN = "gather_drain"
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,6 +34,8 @@ class TimelineStep:
     op_index: int = -1
     switch_active: bool = False
     trf_half: int = -1
+    fifo_share: FifoShare = FifoShare.NONE
+    barrier: BarrierKind = BarrierKind.NONE
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +100,21 @@ def simulate_timeline(
     sub_trf: list[StreamInterval] = []
     for i, st in enumerate(steps):
         ready = max(free.at(st.engine), prev_issue) if in_order else free.at(st.engine)
+        match st.fifo_share:
+            case FifoShare.NONE:
+                pass
+            case FifoShare.TDMA_SHARED:
+                ready = max(ready, free.at(Engine.DMA), free.at(Engine.COLLECTIVE))
+            case unreachable:
+                assert_never(unreachable)
+        if in_order:
+            match st.barrier:
+                case BarrierKind.NONE:
+                    pass
+                case BarrierKind.GATHER_DRAIN:
+                    ready = max(ready, free.at(Engine.DMA), free.at(Engine.MAIN))
+                case unreachable:
+                    assert_never(unreachable)
         for dep in st.deps:
             if 0 <= dep < i and ends[dep] > ready:
                 ready = ends[dep]
@@ -93,6 +122,13 @@ def simulate_timeline(
         end = ready + dur
         starts[i], ends[i] = ready, end
         free, busy = free.with_engine(st.engine, end), busy.add(st.engine, dur)
+        match st.fifo_share:
+            case FifoShare.NONE:
+                pass
+            case FifoShare.TDMA_SHARED:
+                free = free.with_engine(Engine.DMA, end).with_engine(Engine.COLLECTIVE, end)
+            case unreachable:
+                assert_never(unreachable)
         if in_order:
             prev_issue = ready
         if dur <= 0.0:
