@@ -18,7 +18,7 @@ use crate::tensor::live::Live;
 use crate::{Module, Op};
 use core::marker::PhantomData;
 
-mod rows;
+pub(crate) mod rows;
 pub mod spans;
 
 /// Five-level HBM hardware placement of gated MLP intermediate rows.

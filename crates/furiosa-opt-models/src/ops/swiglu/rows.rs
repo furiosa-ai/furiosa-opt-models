@@ -12,9 +12,9 @@
 
 use crate::ops::linear::GroupedOut;
 use crate::ops::linear::rows::{
-    Bs, BurstDm, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes, Quantized, QuantizedRows,
-    RowBlock, RowDm, SliceOutputs,
-    grouped::{C0KeptDm, C0RowGroupsPad, C0Rows, PeOutGroupsPad, PeOutputs},
+    Bs, BurstDm, Chunked, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes, Quantized,
+    QuantizedRows, RowBlock, RowDm, SliceOutputs,
+    grouped::{C0InDm, C0KeptDm, C0RowGroupsPad, C0Rows, PeOutGroups, PeOutGroupsPad, PeOutputs},
 };
 use crate::specialize::contraction::BAND;
 use crate::tensor::scalar::Value;
@@ -664,6 +664,153 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>
         staged.view().to_hbm_view(&mut device.tdma, dst);
         output
     }
+}
+
+pub(crate) fn swiglu_c0_to_down_dm<
+    In: AxisName,
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    const C0: usize,
+>(
+    device: &mut Device,
+    input: &C0KeptDm<In, GateUp<I>, R, Chips, C0>,
+) -> C0InDm<I, O, R, Chips, C0> {
+    type Ns<In, I, R> = Symbol<SliceOutputs<In, GateUp<I>, R>>;
+    type Nr<In, I, R> = Symbol<KeptOutputs<In, GateUp<I>, R>>;
+    type Peo<In, I, R> = Symbol<PeOutputs<In, GateUp<I>, R>>;
+    type Pgp<In, I, R> = Symbol<PeOutGroupsPad<In, GateUp<I>, R>>;
+    type Rpad<R> = Symbol<C0RowGroupsPad<R>>;
+    type KsDown<I, O, R> = Symbol<Chunked<I, O, R>>;
+    type PogDown<I, O, R> = Symbol<PeOutGroups<I, O, R>>;
+    type PgpDown<I, O, R> = Symbol<PeOutGroupsPad<I, O, R>>;
+    type CrGu<In, I, R, const C0: usize> = Symbol<C0Rows<In, GateUp<I>, R, C0>>;
+    type HalfSlice<In, I, R, const C0: usize> = m![
+        I / ({ Peo<In, I, R> }),
+        I % ({ Peo<In, I, R> }) / ({ Ns<In, I, R> }) # ({ Pgp<In, I, R> }),
+        I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
+        { CrGu<In, I, R, C0> } / 8 # ({ Rpad<R> })
+    ];
+
+    #[derive(Clone, Debug)]
+    struct RowRepeat<In, I, O, R, const C0: usize>(PhantomData<(In, I, O, R)>);
+
+    impl<In: AxisName, I: AxisName, O: AxisName, R: AxisName, const C0: usize> AxisName
+        for RowRepeat<In, I, O, R, C0>
+    {
+        const NAME: Ident = Ident::new("SwiGluC0RowRepeat");
+        const SIZE: usize = {
+            let gu = C0Rows::<In, GateUp<I>, R, C0>::SIZE;
+            let dn = C0Rows::<I, O, R, C0>::SIZE;
+            assert!(dn >= gu && dn.is_multiple_of(gu));
+            dn / gu
+        };
+    }
+
+    type Rrep<In, I, O, R, const C0: usize> = Symbol<RowRepeat<In, I, O, R, C0>>;
+
+    const {
+        assert!(
+            Passes::<In, GateUp<I>, R>::SIZE == 1
+                && PassOutputs::<In, GateUp<I>, R>::SIZE == 2 * I::SIZE,
+            "single-pass GateUp covers full 2*I width"
+        );
+        assert!(
+            I::SIZE.is_multiple_of(SliceOutputs::<In, GateUp<I>, R>::SIZE),
+            "slice outputs must divide intermediate width"
+        );
+        assert!(8 * KeptOutputs::<In, GateUp<I>, R>::SIZE * 4 + 256 <= crate::specialize::VRF);
+    }
+
+    // SAFETY: 2-cluster output-sharded `GateUp<I>` places Gate on Cluster 0 and Up on Cluster 1.
+    let paired = unsafe {
+        input.view().reshape::<
+            Chips,
+            m![Term],
+            HalfSlice<In, I, R, C0>,
+            m![{ CrGu<In, I, R, C0> } % 8, I % ({ Nr<In, I, R> })],
+        >()
+    };
+    let gate = paired.cluster_tile::<m![Term], 1, m![Term = 1 # 2]>(0);
+    let up = paired.cluster_tile::<m![Term], 1, m![Term = 1 # 2]>(1);
+    let mut up_buf: DmTensor<
+        bf16,
+        Chips,
+        m![Term = 1 # 2],
+        HalfSlice<In, I, R, C0>,
+        m![{ CrGu<In, I, R, C0> } % 8, I % ({ Nr<In, I, R> })],
+    > = DmTensor::new();
+    up.to_dm_view(&mut device.tdma, up_buf.view_mut());
+
+    let up_vrf: VrfTensor<
+        f32,
+        Chips,
+        m![Term = 1 # 2],
+        HalfSlice<In, I, R, C0>,
+        m![{ CrGu<In, I, R, C0> } % 8, I % ({ Nr<In, I, R> })],
+    > = device
+        .sub
+        .begin(up_buf.view())
+        .fetch::<m![{ CrGu<In, I, R, C0> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ CrGu<In, I, R, C0> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+        .to_vrf();
+    let product: DmTensor<
+        bf16,
+        Chips,
+        m![Term = 1 # 2],
+        HalfSlice<In, I, R, C0>,
+        m![{ CrGu<In, I, R, C0> } % 8, I % ({ Nr<In, I, R> })],
+    > = device
+        .main
+        .begin(gate)
+        .fetch::<m![{ CrGu<In, I, R, C0> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ CrGu<In, I, R, C0> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![{ CrGu<In, I, R, C0> } % 8, I % ({ Nr<In, I, R> }) / 4],
+            m![I % 4],
+        >()
+        .vector_silu()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
+        .vector_widen_concat::<
+            m![{ CrGu<In, I, R, C0> } % 8, I % ({ Nr<In, I, R> }) / 8],
+            m![I % 8],
+        >()
+        .vector_final()
+        .cast::<bf16, m![I % 8 # 16]>()
+        .commit_trim::<m![I % 8]>()
+        .commit();
+
+    let mut staged: DmTensor<
+        bf16,
+        Chips,
+        m![Term = 1 # 2],
+        m![{ CrGu<In, I, R, C0> } # 256],
+        m![I],
+    > = DmTensor::new();
+    product
+        .view()
+        .to_dm_view(&mut device.tdma, staged.view_mut());
+    let mid_hbm: HbmTensor<bf16, Chips, m![{ CrGu<In, I, R, C0> }, I]> =
+        staged.to_hbm(&mut device.tdma);
+
+    let mut in_dm: C0InDm<I, O, R, Chips, C0> = DmTensor::new();
+    // SAFETY: `mid_hbm` holds `[CrGu, I]`; anonymous `[2, 4, PogDown # PgpDown]` and `{ Rrep }`
+    // multicast it via HBM3 without `StoS` read-port serialization.
+    unsafe {
+        let dst = in_dm.view_mut().reshape::<
+            Chips,
+            m![2],
+            m![4, { PogDown<I, O, R> } # ({ PgpDown<I, O, R> }), I / ({ KsDown<I, O, R> })],
+            m![{ Rrep<In, I, O, R, C0> }, { CrGu<In, I, R, C0> }, I % ({ KsDown<I, O, R> })],
+        >();
+        mid_hbm.view().to_dm_view(&mut device.tdma, dst);
+    }
+    in_dm
 }
 
 impl<'x, I: AxisName, R: AxisName, Chips: M>
