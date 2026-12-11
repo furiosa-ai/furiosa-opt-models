@@ -10,7 +10,7 @@ from ...ir.program import Engine, Op, OpRole, Program, Space, SsaError
 from ...machine import laws
 from ...machine.routing_laws import contiguous_dma_us
 from ...machine.spec import Machine
-from .active_modes import multicast_candidates, unaligned_store_candidates
+from .active_modes import multicast_candidates, unaligned_store_candidates, ve_div_candidates
 from .attend import attend_candidates
 from .collective import pcie_candidates
 from .contraction import contraction_candidates
@@ -201,7 +201,7 @@ def populate_raw(
         elif op.role == OpRole.PCIE:
             raw = pcie_candidates(op, program, machine, eff_c, tmap)
         elif op.role in ve_r:
-            raw = ve_norm_candidates(
+            raw = ve_div_candidates(op, program, machine) or ve_norm_candidates(
                 op, program, machine, tmap, eff_c=eff_c, has_coll=has_c, fusable=op.name in f_ops
             )
         else:

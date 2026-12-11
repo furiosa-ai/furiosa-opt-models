@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import assert_never
+from typing import Final, assert_never
 
 from ..ir.program import Engine, FrozenMapping
 from ..machine.redistribute_laws import sram_to_sram_main_contention_us
 from ..machine.spec import Machine
 from .clock import ZERO_CLOCK
+
+PCIE_UNIDIR_4CHIP_GBPS: Final[float] = 34.0
+PCIE_UNIDIR_SETUP_US: Final[float] = 5.0
 
 
 class FifoShare(StrEnum):
@@ -28,6 +31,11 @@ class DmPortMode(StrEnum):
     SRAM_XCLUSTER = "sram_xcluster"
 
 
+class PcieFloorMode(StrEnum):
+    NONE = "none"
+    UNIDIR_4CHIP = "unidir_4chip"
+
+
 @dataclass(frozen=True, slots=True)
 class TimelineStep:
     name: str
@@ -43,6 +51,7 @@ class TimelineStep:
     fifo_share: FifoShare = FifoShare.NONE
     barrier: BarrierKind = BarrierKind.NONE
     dm_port: DmPortMode = DmPortMode.NONE
+    pcie_floor: PcieFloorMode = PcieFloorMode.NONE
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +111,14 @@ def step_fifo(st: TimelineStep) -> FifoShare:
     return FifoShare.NONE
 
 
+def step_dm_port(st: TimelineStep) -> DmPortMode:
+    if st.dm_port != DmPortMode.NONE:
+        return st.dm_port
+    if st.engine == Engine.DMA and "dm_slice_repack" in st.name.lower():
+        return DmPortMode.SRAM_XCLUSTER
+    return DmPortMode.NONE
+
+
 def simulate_timeline(
     steps: Sequence[TimelineStep], machine: Machine, *, in_order: bool = False
 ) -> TimelineResult:
@@ -140,6 +157,15 @@ def simulate_timeline(
             if 0 <= dep < i and ends[dep] > ready:
                 ready = ends[dep]
         dur = max(0.0, st.us)
+        if st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
+            match st.pcie_floor:
+                case PcieFloorMode.NONE:
+                    pass
+                case PcieFloorMode.UNIDIR_4CHIP:
+                    bw_gbps = PCIE_UNIDIR_4CHIP_GBPS * (machine.pcie_upstream_gbps / 45.90)
+                    dur = max(dur, PCIE_UNIDIR_SETUP_US + st.pcie_bytes / (bw_gbps * 1_000.0))
+                case unreachable:
+                    assert_never(unreachable)
         end = ready + dur
         starts[i], ends[i] = ready, end
         free, busy = free.with_engine(st.engine, end), busy.add(st.engine, dur)
@@ -157,7 +183,7 @@ def simulate_timeline(
         if st.engine == Engine.DMA:
             if st.hbm_bytes > 0:
                 dma_spans.append(StreamInterval(ready, end, st.hbm_bytes))
-            match st.dm_port:
+            match step_dm_port(st):
                 case DmPortMode.NONE:
                     pass
                 case DmPortMode.SRAM_XCLUSTER:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 
-from ...ir.program import Engine, Op, ShapeTemplate, Space, TensorSpec
+from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec, dtype_bytes
 from ...machine import (
     broadcast_rmw_laws as brl,
     dpe_rate_laws as drl,
@@ -15,7 +15,7 @@ from ...machine import (
     pdma_fifo_laws as pfl,
 )
 from ...machine.spec import Machine
-from .cuts import CutCandidate, Step, make_candidate, make_tpl
+from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .dma_modes import multicast_hw_modes
 from .fusion import build_io_cuts
 
@@ -198,7 +198,8 @@ def unaligned_store_candidates(
 ) -> Sequence[CutCandidate] | None:
     """Price sub-256B HBM store/DestinationIndirect RMW cliff vs 256-B aligned BurstDm staging."""
     atom_b = attr_int(op, "atom_bytes", attr_int(op, "dest_atom_bytes", 0))
-    run_b = attr_int(op, "run_bytes", attr_int(op, "slice_run_bytes", atom_b))
+    fallback_b = atom_b or (attr_int(op, "burst_bytes", 0) if scatter_layout else 0)
+    run_b = attr_int(op, "run_bytes", attr_int(op, "slice_run_bytes", fallback_b))
     if run_b <= 0 or store_b <= 0:
         return None
     ip_t = tuple(ip)
@@ -215,9 +216,13 @@ def unaligned_store_candidates(
     aligned_run = math.ceil(run_b / brl.HBM_WRITE_UNIT_BYTES) * brl.HBM_WRITE_UNIT_BYTES
     stage_u = laws.tdma(m, max(64, math.ceil(store_b / m.slices_per_chip)), run_bytes=256)
     burst_u = brl.unaligned_hbm_store_rmw_us(m, store_b, aligned_run).store_us
-    if scatter_layout and (atom_b > 0 or bool(op.attrs.get("destination_indirect", False))):
-        # DestinationIndirect partial-line writes (< 256 B) incur a ~15x HBM RMW penalty.
-        raw_u = max(raw_u, 15.0 * burst_u)
+    indirect = atom_b > 0 or any(
+        bool(op.attrs.get(k, False))
+        for k in ("destination_indirect", "table_scatter", "indirect_scatter")
+    )
+    if scatter_layout and indirect and run_b < brl.HBM_WRITE_UNIT_BYTES:
+        # Sub-256B indirect/table scatter hits a 54x cliff at <=128B (15x for 129..255B).
+        raw_u = max(raw_u, (54.0 if run_b <= 128 else 15.0) * burst_u)
     st_rmw = (Step(f"{prefix}_unaligned_rmw", Engine.DMA, raw_u, (), ip_t, 0, store_b),)
     st_bst = (
         Step("burst_dm_stage", Engine.DMA, stage_u, (), ip_t),
@@ -226,4 +231,31 @@ def unaligned_store_candidates(
     return (
         make_candidate(f"{prefix}_unaligned_rmw_dm", op, ic_dm, oc, st_rmw, 1),
         make_candidate(f"{prefix}_burst_256b_dm", op, ic_dm, oc, st_bst, 2),
+    )
+
+
+def ve_div_candidates(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
+    """Price iterative vector_fp_div (~118 cyc/4-lane vec) vs scalar Mode10(1.0) recip + MulF."""
+    if op.op_type not in ("div", "fp_div", "vector_fp_div") and not any(
+        bool(op.attrs.get(k, False)) for k in ("vector_fp_div", "allow_recip_mul")
+    ):
+        return ()
+    ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
+    ip = tuple(range(len(op.inputs)))
+    ot = outs[0] if outs else (ins[0] if ins else None)
+    eb = max(0.5, dtype_bytes(ot.dtype) if ot else 2.0)
+    nb = max((t.nbytes for t in (*ins, *outs) if t), default=4096)
+    rows = max(1, attr_int(op, "rows", infer_rows(ot)))
+    cols = max(1, attr_int(op, "cols", max(1, round(nb / max(1.0, rows * eb)))))
+    waves, w_rows = max(1, attr_int(op, "waves", max(1, math.ceil(rows / 16)))), min(rows, 16)
+    tile_el = max(4, attr_int(op, "tile_elems", w_rows * cols))
+    vec_us = 118.0 / (4.0 * 1000.0 * m.clock_ghz)
+    div_u = waves * tile_el * vec_us
+    recip_u = waves * (w_rows * vec_us + tile_el / (1000.0 * m.main_values_ns))
+    io = build_io_cuts(op, ins, outs, Space.DM)
+    s_div = (Step("ve_fp_div", Engine.MAIN, div_u, (), ip),)
+    s_rec = (Step("ve_mode10_recip_mul", Engine.MAIN, recip_u, (), ip),)
+    return (
+        make_candidate("ve_fp_div_dm", op, io.in_cuts, io.out_cuts, s_div, 1),
+        make_candidate("ve_recip_mul_dm", op, io.in_cuts, io.out_cuts, s_rec, 1),
     )

@@ -9,7 +9,7 @@ from typing import NamedTuple
 from ...ir.program import AxisCut, Engine, Op, Program, ShapeTemplate, Space, dtype_bytes
 from ...machine import laws
 from ...machine.spec import Machine
-from .collective_modes import tp2_small_alts
+from .collective_modes import TP4_ONLY_COLLECTIVES, four_chip_alts, tp2_small_alts
 from .cuts import CutCandidate, Step, make_candidate
 from .fusion import build_io_cuts
 from .sp_transform import tensor_rows
@@ -159,7 +159,7 @@ def pcie_candidates(
     dedup_ep = bool(op.attrs.get("dedup_ep", False)) or ck == "all_to_all"
     if tms:
         specs: list[tuple[str, str, AxisCut | None]] = [(t.name, t.tag, t.cut) for t in tms]
-    elif comm >= 4 and ck in ("reduce_scatter", "all_gather"):
+    elif comm >= 4 and ck in TP4_ONLY_COLLECTIVES:
         specs = [("TP4", "tp4", None)]
     elif comm >= 4:
         specs = [("2xTP2", "2xtp2", None), ("TP4", "tp4", None), ("EP4", "ep4", None)]
@@ -245,23 +245,26 @@ def pcie_candidates(
                     us += m.pdma_hbm_bounce_us
             cn = f"pcie_{tag}_{sp.lower()}"
             io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)
-            alts = [(cn, us)]
+            alts = [(cn, us, pay)]
             if comm == 2 and pay > 0:
                 if hbm:
                     sp2_pay = math.ceil(pay * 0.75) if in_eb > 1.0 else pay
-                    alts.append((f"pcie_{tag}_sp2_hbm", laws.pcie_pair(m, sp2_pay)))
+                    alts.append((f"pcie_{tag}_sp2_hbm", laws.pcie_pair(m, sp2_pay), sp2_pay))
                 elif laws.prefer_tdma_chip_shuffle(m, pay):
-                    alts.append((f"pcie_{tag}_tdma_dm", laws.tdma_chip_shuffle(m, pay)))
+                    alts.append((f"pcie_{tag}_tdma_dm", laws.tdma_chip_shuffle(m, pay), pay))
                 for pa in tp2_small_alts(op, m, pay, full_rows, hbm=hbm, tag=tag):
-                    alts.append((pa.name, pa.us))
-            for an, aus in alts:
+                    alts.append((pa.name, pa.us, pa.wire_bytes or pay))
+            elif comm >= 4 and pay > 0:
+                if f4 := four_chip_alts(op, m, pay, hbm=hbm, tag=tag, in_eb=in_eb):
+                    alts = [(pa.name, pa.us, pa.wire_bytes or pay) for pa in f4]
+            for an, aus, awb in alts:
                 st = (
                     (
-                        Step(an, Engine.COLLECTIVE, aus, (), ip, pay),
+                        Step(an, Engine.COLLECTIVE, aus, (), ip, awb),
                         Step(f"{an}_drain", Engine.SYNC, drain_us, (0,), ip),
                     )
                     if guarded
-                    else (Step(an, Engine.COLLECTIVE, aus, (), ip, pay),)
+                    else (Step(an, Engine.COLLECTIVE, aus, (), ip, awb),)
                 )
                 res.append(
                     make_candidate(

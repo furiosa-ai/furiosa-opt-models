@@ -17,7 +17,8 @@ from ...machine import (
     sparse_block_laws as sblaws,
 )
 from . import factorize as fac
-from .collective import SpCollectiveSpec, StepChain, monolithic_allreduce_steps
+from .collective import SpCollectiveSpec, StepChain, monolithic_allreduce_steps, reduce_us
+from .collective_modes import pcie_floor_us
 from .cuts import CutCandidate, Step
 from .loop_steps import SP_PAIRS, IoMap, SliceWork, build_contraction_steps, build_io
 
@@ -33,6 +34,7 @@ class HwOptions:
     vau_fmas: int = 0
     bcast1_row_split: bool = False
     slice_feature_bytes: int = 0
+    commute_allreduce: bool = False
 
 
 DEFAULT_HW = HwOptions()
@@ -53,6 +55,7 @@ def parse_hw_opts(op: pr.Op) -> HwOptions:
         ai("vau_fmas"),
         bool(op.attrs.get("bcast1_row_split", False) or op.attrs.get("c0_dp_bcast1", False)),
         ai("slice_feature_bytes"),
+        bool(op.attrs.get("commute_allreduce", False)),
     )
 
 
@@ -117,6 +120,7 @@ def emit_hw_modes(
         or hw.expanded_projs > 0
         or hw.vau_fmas > 0
         or hw.bcast1_row_split
+        or hw.commute_allreduce
     )
     if not wants or wb <= 0:
         return
@@ -224,3 +228,39 @@ def emit_hw_modes(
             tiles = max(1, math.ceil(ab / max(1, 4 * m.slices_per_chip * m.flit_bytes)))
             b1_u = m.broadcast1_start_us + tiles * m.broadcast1_tile_us
             emit_pair("bcast1_c0dp_4way", base_m + b1_u, wdu)
+
+    full_ab = max(ab, math.ceil(gc * mc * w.sh.k * pr.dtype_bytes(w.dts[0])))
+    if hw.commute_allreduce and need_ar and full_ab > 0 and ob > full_ab:
+        fp8 = w.sh.fp8 or w.dts[1].lower() == "fp8"
+        uops = round(
+            max(m.tu_min_m_rows, mc) * kc * max(nc, m.tu_min_n_cols) * (m.slices_per_chip / asl)
+        )
+        base_m = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=2) + w.qus + m.core_sync_us
+        ar_pre = (
+            pcie_floor_us(m, full_ab) if w.eff_c >= 4 else reduce_us(m, full_ab, w.eff_c, False)
+        )
+        ar_post = pcie_floor_us(m, ob) if w.eff_c >= 4 else reduce_us(m, ob, w.eff_c, False)
+        no_ar_sink = CandSink(w, io_m, False, tp, cands, sp_meta)
+        for asp, osp in SP_PAIRS:
+            sp_s = f"k{pk}_n{pn}_cN{w.ptag}_b2_{asp.lower()}_{osp.lower()}_{w.tm.tag}_r{mc}"
+            au, adb = (laws.gather(m, ab), ab) if asp == Space.HBM else (0.0, 0)
+            for tag, pre_ar in (("preproj_ar", True), ("postproj_ar", False)):
+                cn = f"{tag}_{sp_s}"
+                if cn in seen:
+                    continue
+                seen.add(cn)
+                st = [Step("w_dma", Engine.DMA, wdu, (), (1,), 0, wb)]
+                if au > 0.0:
+                    st.append(Step("a_dma", Engine.DMA, au, (), (0,), 0, adb))
+                ad = (len(st) - 1,) if au > 0.0 else ()
+                if pre_ar:
+                    ar_i = len(st)
+                    st.append(Step("ar_preproj", Engine.COLLECTIVE, ar_pre, ad, (0,), full_ab))
+                    st.append(Step("mac", Engine.MAIN, base_m, (0, ar_i), (0, 1)))
+                else:
+                    m_i = len(st)
+                    st.append(Step("mac", Engine.MAIN, base_m, (0, *ad), (0, 1)))
+                    st.append(Step("ar_postproj", Engine.COLLECTIVE, ar_post, (m_i,), (), ob))
+                if osp == Space.HBM and ost_u > 0.0:
+                    st.append(Step("o_store", Engine.DMA, ost_u, (len(st) - 1,), (), 0, ob))
+                no_ar_sink.add(cn, StepChain(tuple(st), len(st) - 1), asp, osp, 4, 2, tag, ab, ob)

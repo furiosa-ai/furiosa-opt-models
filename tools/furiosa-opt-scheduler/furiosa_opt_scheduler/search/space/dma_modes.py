@@ -11,6 +11,7 @@ from ...machine import (
     batch_tu_laws as btlaws,
     collective_laws as claws,
     hbm_laws as hlaws,
+    laws,
     port_laws as ptlaws,
     redistribute_laws as rdlaws,
     sparse_block_laws as sblaws,
@@ -202,6 +203,25 @@ def multicast_hw_modes(
         )
         emit("hbm_multicast_load", "hbm_mcast_ld", Engine.DMA, hbm_u, sram=2, hbm_b=src_b)
         emit("dm_cross_pe_redist", "dm_redist", Engine.DMA, rd.latency_us, sram=2)
+    if bool(op.attrs.get("two_hop_repack", False)) or bool(op.attrs.get("dm_slice_repack", False)):
+        fan, ksl = max(2, attr_int(op, "fanout_slices", 16)), max(1, attr_int(op, "k_slices", 64))
+        run_b, cls_n = (
+            max(256, attr_int(op, "run_bytes", 256)),
+            max(1, attr_int(op, "clusters", m.clusters)),
+        )
+        direct_u = rdlaws.hbm_multicast_load_us(
+            m, max(1, src_b), fan, clusters=cls_n, run_bytes=run_b
+        )
+        stage_u = laws.gather(m, max(1, src_b))
+        repack_u = rdlaws.dm_cross_pe_redistribute_us(
+            m, max(1, src_b), fan, ksl, run_b, clusters=cls_n
+        ).latency_us
+        emit("hbm_direct_multicast", "hbm_dir_mcast", Engine.DMA, direct_u, sram=2, hbm_b=src_b)
+        st_2h = (
+            Step("hbm_burst_stage", Engine.DMA, stage_u, (), ip_k, 0, src_b),
+            Step("dm_slice_repack", Engine.DMA, repack_u, (0,), ()),
+        )
+        out.append(make_candidate("dm_two_hop_repack", op, ic, oc, st_2h, 2))
     if bool(op.attrs.get("sharded_bcast01", False)):
         fl = max(
             1, attr_int(op, "flits_per_slice", max(1, math.ceil(src_b / max(1, m.flit_bytes))))

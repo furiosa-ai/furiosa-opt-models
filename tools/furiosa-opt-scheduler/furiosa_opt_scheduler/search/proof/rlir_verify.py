@@ -11,6 +11,7 @@ from ...ir.rlir import RlirCommand, RlirGraph, audit_rlir, command_engine, price
 from ...ir.schemas import strided_store_geom
 from ...machine.spec import Machine
 from .cert import HierarchicalCertificate, ProofCertificate
+from .rlir_checks import detect_compiler_defects
 from .rlir_defects import (
     DefectKind as DefectKind,
     RlirDefect as RlirDefect,
@@ -145,6 +146,7 @@ def detect_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
                 last_main_end[scope] = cmd.end
 
     defects.extend(detect_extra_defects(graph, machine))
+    defects.extend(detect_compiler_defects(graph, machine))
     return defects
 
 

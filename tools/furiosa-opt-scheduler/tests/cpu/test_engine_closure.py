@@ -18,6 +18,7 @@ from furiosa_opt_scheduler.cost.timeline import (
     BarrierKind,
     DmPortMode,
     FifoShare,
+    PcieFloorMode,
     TimelineStep,
     simulate_timeline,
 )
@@ -849,3 +850,366 @@ def test_verify_rlir_detects_spm_reuse_wait_and_code_wall() -> None:
     assert DefectKind.CODE_WALL in kinds
     spm_d = next(d for d in res.defects if d.kind == DefectKind.SPM_REUSE_WAIT)
     assert spm_d.us >= 66.75
+
+
+def test_simulate_timeline_enforces_4chip_pcie_floor_and_dm_repack_contention() -> None:
+    """simulate_timeline enforces 34 GB/s 4-chip PCIe floor and dm_slice_repack DM contention."""
+    m = Machine(chips=4)
+    fp8_bcast = simulate_timeline(
+        (
+            TimelineStep(
+                "bcast4_fp8",
+                Engine.COLLECTIVE,
+                50.0,
+                (),
+                pcie_bytes=12 * 1_048_576,
+                pcie_floor=PcieFloorMode.UNIDIR_4CHIP,
+            ),
+        ),
+        m,
+    )
+    fp4_bcast = simulate_timeline(
+        (
+            TimelineStep(
+                "bcast4_fp4",
+                Engine.COLLECTIVE,
+                50.0,
+                (),
+                pcie_bytes=6 * 1_048_576,
+                pcie_floor=PcieFloorMode.UNIDIR_4CHIP,
+            ),
+        ),
+        m,
+    )
+    assert fp8_bcast.makespan_us == pytest.approx(5.0 + (12 * 1_048_576) / 34_000.0, rel=1e-6)
+    assert fp4_bcast.makespan_us == pytest.approx(5.0 + (6 * 1_048_576) / 34_000.0, rel=1e-6)
+    assert fp8_bcast.makespan_us > 1.9 * fp4_bcast.makespan_us
+
+    iso = simulate_timeline(
+        (TimelineStep("main", Engine.MAIN, 20.0, ()), TimelineStep("dma_ok", Engine.DMA, 20.0, ())),
+        m,
+    )
+    repack = simulate_timeline(
+        (
+            TimelineStep("main", Engine.MAIN, 20.0, ()),
+            TimelineStep("dm_slice_repack", Engine.DMA, 20.0, ()),
+        ),
+        m,
+    )
+    assert repack.contention_us > iso.contention_us == 0.0
+    assert repack.makespan_us > iso.makespan_us
+
+
+def test_solver_selects_4bit_collective_commute_54x_scatter_recip_div_and_direct_mcast() -> None:
+    """CP-SAT chooses 4-bit collectives, pre-proj AR, 256B burst over 54x, Mode10 recip, 1-hop."""
+    m4 = Machine(chips=4)
+    m1 = Machine(chips=1)
+
+    bcast_ts = {
+        0: TensorSpec(0, "x", Space.DM, "fp8", FrozenMapping({"Rows": 1024, "D": 4096}), 4_194_304),
+        1: TensorSpec(1, "y", Space.DM, "fp8", FrozenMapping({"Rows": 1024, "D": 4096}), 4_194_304),
+    }
+    p_bc = Program(
+        "bcast4_4bit",
+        (0,),
+        (1,),
+        (
+            Op(
+                "bc",
+                "broadcast",
+                OpRole.PCIE,
+                (0,),
+                (1,),
+                attrs=FrozenMapping({"collective": "broadcast"}),
+            ),
+        ),
+        FrozenMapping(bcast_ts),
+        chips_hint=4,
+    )
+    pk_bc = populate_all(p_bc, m4, chips=4).raw["bc"]
+    f34 = next(c for c in pk_bc if c.name == "pcie_tp4_floor34_dm")
+    fp4 = next(c for c in pk_bc if c.name == "pcie_tp4_fp4_dm")
+    assert f34.cp_us() > 350.0 and fp4.cp_us() < 0.65 * f34.cp_us()
+    sol_bc = fos.solve(p_bc, SearchSpec(machine=m4, chips=4))
+    assert sol_bc.verdict.verified and sol_bc.chosen["bc"] == "pcie_tp4_fp4_dm"
+
+    p_ar = Program(
+        "ar_commute",
+        (0,),
+        (1,),
+        (
+            Op(
+                "ar",
+                "fast_allreduce",
+                OpRole.PCIE,
+                (0,),
+                (1,),
+                attrs=FrozenMapping(
+                    {
+                        "collective": "fast_allreduce",
+                        "commute_in_dim": 1024,
+                        "commute_out_dim": 4096,
+                    }
+                ),
+            ),
+        ),
+        FrozenMapping(bcast_ts),
+        chips_hint=4,
+    )
+    sol_ar = fos.solve(p_ar, SearchSpec(machine=m4, chips=4))
+    assert sol_ar.verdict.verified and sol_ar.chosen["ar"] == "pcie_tp4_commute_fp4_dm"
+
+    sh_up = ContractionShape(1024, 4096, 1024, groups=1, fp8=True)
+    sh_dn = ContractionShape(1024, 1024, 4096, groups=1, fp8=True)
+    ts_lr = {
+        0: TensorSpec(0, "x", Space.DM, "fp8", FrozenMapping({"Rows": 1024, "K": 4096}), 4_194_304),
+        1: TensorSpec(
+            1,
+            "w1",
+            Space.HBM,
+            "fp8",
+            FrozenMapping({"K": 4096, "N": 1024}),
+            4_194_304,
+            weight_bytes=4_194_304,
+        ),
+        2: TensorSpec(
+            2,
+            "h",
+            Space.DM,
+            "fp8",
+            FrozenMapping({"Rows": 1024, "N": 1024}),
+            1_048_576,
+            contraction=sh_up,
+        ),
+        3: TensorSpec(
+            3,
+            "w2",
+            Space.HBM,
+            "fp8",
+            FrozenMapping({"K": 1024, "N": 4096}),
+            4_194_304,
+            weight_bytes=4_194_304,
+        ),
+        4: TensorSpec(
+            4,
+            "y",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": 1024, "N": 4096}),
+            8_388_608,
+            contraction=sh_dn,
+        ),
+    }
+    p_proj_ar = Program(
+        "lowrank_commute",
+        (0, 1, 3),
+        (4,),
+        (
+            Op("p_up", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh_up),
+            Op(
+                "p_dn",
+                "mm",
+                OpRole.PROJ,
+                (2, 3),
+                (4,),
+                shape=sh_dn,
+                attrs=FrozenMapping({"commute_allreduce": True}),
+            ),
+        ),
+        FrozenMapping(ts_lr),
+        chips_hint=4,
+    )
+    pk_pa = populate_all(p_proj_ar, m4, chips=4).raw["p_dn"]
+    pre_c = [c for c in pk_pa if c.name.startswith("preproj_ar_")]
+    post_c = [c for c in pk_pa if c.name.startswith("postproj_ar_")]
+    assert pre_c and post_c and min(c.cp_us() for c in pre_c) < min(c.cp_us() for c in post_c)
+    sol_pa = fos.solve(p_proj_ar, SearchSpec(machine=m4, chips=4))
+    assert sol_pa.verdict.verified and sol_pa.chosen["p_dn"].startswith("preproj_ar_")
+
+    p_tbl = dma_prog(
+        "tbl_128b",
+        2_097_152,
+        op_type="dmascatter",
+        attrs={"table_scatter": True, "burst_bytes": 128},
+    )
+    pk_tbl = populate_all(p_tbl, m1).raw["x"]
+    rmw_c = next(c for c in pk_tbl if c.name == "scatter_unaligned_rmw_dm")
+    bst_c = next(c for c in pk_tbl if c.name == "scatter_burst_256b_dm")
+    assert rmw_c.engine_us(Engine.DMA) >= 54.0 * bst_c.steps[1].us
+    sol_tbl = fos.solve(p_tbl, SearchSpec(machine=m1))
+    assert sol_tbl.verdict.verified and sol_tbl.chosen["x"] == "scatter_burst_256b_dm"
+
+    div_ts = {
+        0: TensorSpec(0, "a", Space.DM, "bf16", FrozenMapping({"Rows": 16, "C": 128}), 4096),
+        1: TensorSpec(1, "y", Space.DM, "bf16", FrozenMapping({"Rows": 16, "C": 128}), 4096),
+    }
+    p_div = Program(
+        "fp_div",
+        (0,),
+        (1,),
+        (
+            Op(
+                "div",
+                "vector_fp_div",
+                OpRole.VE,
+                (0,),
+                (1,),
+                attrs=FrozenMapping({"rows": 16, "cols": 128}),
+            ),
+        ),
+        FrozenMapping(div_ts),
+    )
+    pk_div = populate_all(p_div, m1).raw["div"]
+    d_slow = next(c for c in pk_div if c.name == "ve_fp_div_dm")
+    d_fast = next(c for c in pk_div if c.name == "ve_recip_mul_dm")
+    assert d_slow.cp_us() == pytest.approx(30.208, rel=1e-2)
+    assert d_fast.cp_us() == pytest.approx(0.748, rel=1e-2)
+    assert d_slow.cp_us() / d_fast.cp_us() >= 38.0
+    sol_div = fos.solve(p_div, SearchSpec(machine=m1))
+    assert sol_div.verdict.verified and sol_div.chosen["div"] == "ve_recip_mul_dm"
+
+    p_2h = dma_prog(
+        "repack_2h",
+        524_288,
+        op_type="multicast",
+        role=OpRole.MULTICAST,
+        attrs={"two_hop_repack": True, "fanout_slices": 16, "k_slices": 64, "run_bytes": 256},
+    )
+    pk_2h = populate_all(p_2h, m1).raw["x"]
+    c_dir = next(c for c in pk_2h if c.name == "hbm_direct_multicast")
+    c_2h = next(c for c in pk_2h if c.name == "dm_two_hop_repack")
+    assert c_dir.cp_us() < c_2h.cp_us()
+    sol_2h = fos.solve(p_2h, SearchSpec(machine=m1))
+    assert sol_2h.verdict.verified and sol_2h.chosen["x"] == "hbm_direct_multicast"
+
+
+def test_verify_rlir_detects_multichip_sync_phi_copy_fp_div_spm_frag_and_3us_gate() -> None:
+    """verify_rlir flags MultiChipOnce:sync, loop phi-copy, fp_div, SPM frag, and >=3us reuse."""
+    m = Machine(chips=4)
+    prog = proj_prog("rlir_compiler_suite", 64, 2048, 2048, fp8=True)
+    sol = fos.solve(prog, SearchSpec(machine=m, chips=4))
+    assert sol.verdict.verified
+
+    bad_rlir = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(0, "root/c0", "Collective", "Collective", "bcast4", 0, 197_000),
+            make_cmd(
+                1,
+                "root/s0",
+                "Sync",
+                "Sync",
+                "mc_sync",
+                197_000,
+                202_400,
+                deps=["root/c0"],
+                detail="MultiChipOnce:sync",
+            ),
+            make_cmd(
+                2,
+                "root/m_dm",
+                "TuExec",
+                "Main",
+                "shared_mlp",
+                202_400,
+                367_400,
+                deps=["root/s0"],
+                detail="operands=dm_resident",
+            ),
+            make_cmd(
+                3,
+                "root/loop/d_phi",
+                "Dma",
+                "DMA",
+                "phi_copy",
+                367_400,
+                372_670,
+                detail="DMA:dma SRAM -> SRAM back_edge phi loop_limit=4",
+            ),
+            make_cmd(
+                4,
+                "root/v_div",
+                "TuExec",
+                "Main",
+                "norm_div",
+                372_670,
+                402_940,
+                detail="vector_fp_div",
+            ),
+            make_cmd(
+                5,
+                "root/alloc0",
+                "Dma",
+                "DMA",
+                "moe_spm_alloc",
+                402_940,
+                403_500,
+                detail="spm_req_bytes=32768 spm_largest_gap=16384 spm_free_bytes=67584",
+            ),
+            make_cmd(6, "root/m_35", "TuExec", "Main", "proj_35", 403_500, 407_000),
+            make_cmd(
+                7,
+                "root/w_35",
+                "Wait",
+                "Sync",
+                "reuse_35",
+                407_000,
+                407_200,
+                deps=["root/m_35"],
+                detail="reason=reuse storage.space=spm target=MainContext",
+            ),
+        ),
+    )
+    res = verify_rlir(sol.certificate, bad_rlir, m, tol=0.05)
+    kinds = {d.kind for d in res.defects}
+    assert DefectKind.MULTICHIP_SYNC_SERIAL in kinds
+    assert DefectKind.LOOP_PHI_COPY in kinds
+    assert DefectKind.VECTOR_FP_DIV in kinds
+    assert DefectKind.SPM_FRAGMENTATION in kinds
+    assert DefectKind.SPM_REUSE_WAIT in kinds
+    mc_d = next(d for d in res.defects if d.kind == DefectKind.MULTICHIP_SYNC_SERIAL)
+    assert mc_d.us >= 165.0
+    frag_d = next(d for d in res.defects if d.kind == DefectKind.SPM_FRAGMENTATION)
+    assert "32768B" in frag_d.detail and "16384B" in frag_d.detail
+
+    clean_rlir = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(0, "root/m_short", "TuExec", "Main", "tiny_op", 0, 1_200),
+            make_cmd(
+                1,
+                "root/w_short",
+                "Wait",
+                "Sync",
+                "reuse_short",
+                1_200,
+                1_400,
+                deps=["root/m_short"],
+                detail="reason=reuse storage.space=spm target=MainContext",
+            ),
+            make_cmd(
+                2,
+                "root/v_recip",
+                "TuExec",
+                "Main",
+                "norm_recip",
+                1_400,
+                2_150,
+                detail="vector_fp_div_with_mode Mode10 recip",
+            ),
+            make_cmd(
+                3,
+                "root/alloc_ok",
+                "Dma",
+                "DMA",
+                "spm_ok",
+                2_150,
+                2_500,
+                detail="spm_req_bytes=32768 spm_largest_gap=32768 spm_free_bytes=67584",
+            ),
+        ),
+    )
+    clean_kinds = {d.kind for d in verify_rlir(sol.certificate, clean_rlir, m, tol=0.05).defects}
+    assert DefectKind.SPM_REUSE_WAIT not in clean_kinds
+    assert DefectKind.VECTOR_FP_DIV not in clean_kinds
+    assert DefectKind.SPM_FRAGMENTATION not in clean_kinds
