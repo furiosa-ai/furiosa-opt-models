@@ -10,6 +10,7 @@ use furiosa_opt_std::prelude::Device;
 
 pub mod bamba;
 pub mod qwen3_5;
+pub mod qwen3_6_moe;
 
 /// Source: vLLM `vllm/model_executor/models/bailing_moe_v3.py`.
 pub type BailingMoeV3ForCausalLM<
