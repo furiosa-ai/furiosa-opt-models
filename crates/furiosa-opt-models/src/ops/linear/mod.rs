@@ -43,6 +43,7 @@ pub mod nvfp4;
 pub(crate) mod projection;
 mod quantize;
 pub(crate) mod rows;
+pub use rows::DequantizeRows;
 pub(crate) mod split;
 pub(crate) mod stream;
 
@@ -71,6 +72,23 @@ impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
     }
 }
 
+impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M>
+    Op<&'x crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, In]>>>
+    for Linear<In, Out, Chips, HbmTensor<bf16, Chips, m![Out, In]>>
+{
+    type Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Out]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, In]>>,
+    ) -> crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Out]>> {
+        let mut output: HbmTensor<bf16, Chips, m![P, Out]> = HbmTensor::new();
+        Op::forward(self, device, (&input.0, &mut output));
+        crate::tensor::live::Small(output)
+    }
+}
+
 /// Selects per-request rows by byte offset and projects them onto vocabulary logits.
 #[derive(DeviceSend, Load, Residency)]
 #[residency(children(Proj))]
@@ -96,8 +114,8 @@ where
     Out: AxisName,
     Chips: M + 'static,
     Proj: for<'s> Op<
-            &'s HbmTensor<bf16, Chips, m![C, H]>,
-            Output = HbmTensor<bf16, Chips, m![C, Out]>,
+            &'s crate::tensor::live::Small<HbmTensor<bf16, Chips, m![C, H]>>,
+            Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![C, Out]>>,
         >,
 {
     type Output = HbmTensor<bf16, Chips, m![C, Out]>;
@@ -111,7 +129,9 @@ where
         ),
     ) -> Self::Output {
         let selected = crate::ops::index::gather::Gather.forward(device, (hidden, offsets));
-        self.proj.forward(device, &selected)
+        self.proj
+            .forward(device, &crate::tensor::live::Small(selected))
+            .0
     }
 }
 
@@ -127,8 +147,8 @@ where
     Out: AxisName,
     Chips: M + 'static,
     Proj: for<'s> Op<
-            &'s HbmTensor<bf16, Chips, m![C, H]>,
-            Output = HbmTensor<bf16, Chips, m![C, Out]>,
+            &'s crate::tensor::live::Small<HbmTensor<bf16, Chips, m![C, H]>>,
+            Output = crate::tensor::live::Small<HbmTensor<bf16, Chips, m![C, Out]>>,
         >,
 {
     type Output = HbmTensor<bf16, Chips, m![C, Out]>;

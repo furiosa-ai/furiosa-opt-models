@@ -534,7 +534,13 @@ where
         device: &mut Device,
         input: &'x Small<HbmTensor<bf16, Chips, m![P, In]>>,
     ) -> Small<HbmTensor<bf16, Chips, m![P, Out]>> {
-        Small(self.forward_c0_dp(device, &input.0))
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        let mut output = HbmTensor::new();
+        weight.forward_small(device, &input.0, &mut output);
+        Small(output)
     }
 }
 
@@ -613,20 +619,6 @@ where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out>>>,
     S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
 {
-    pub(crate) fn forward_c0_dp<P: AxisName>(
-        &self,
-        device: &mut Device,
-        input: &HbmTensor<bf16, Chips, m![P, In]>,
-    ) -> HbmTensor<bf16, Chips, m![P, Out]> {
-        let weight = super::rows::grouped::PackedFp8 {
-            codes: self.affine.weight.0.borrow(),
-            scales: self.affine.weight.1.borrow(),
-        };
-        let mut output = HbmTensor::new();
-        weight.forward_c0_dp(device, input, &mut output);
-        output
-    }
-
     pub(crate) fn forward_bf16_halves<R: AxisName>(
         &self,
         device: &mut Device,

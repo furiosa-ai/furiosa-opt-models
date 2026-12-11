@@ -2404,6 +2404,149 @@ pub(crate) fn forward_gathered_bf16_pair<I: AxisName, O0: AxisName, O1: AxisName
     (full, out0, out1)
 }
 
+/// Dequantizes K-blocked FP8 [`QuantizedRows`] (or pads [`Small`] BF16 rows) into BF16 HBM rows.
+#[derive(Clone, Copy, Debug, Default, DeviceSend)]
+pub struct DequantizeRows;
+
+impl<S: AxisName, Width: AxisName, Chips: M, const K: usize>
+    crate::Op<&QuantizedRows<S, Width, K, Chips>> for DequantizeRows
+{
+    type Output = HbmTensor<bf16, Chips, m![S, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<S, Width, K, Chips>,
+    ) -> Self::Output {
+        type Kc<W, const K: usize> = Symbol<KChunk<W, K>>;
+        const {
+            assert!(S::SIZE.is_multiple_of(128));
+            assert!(K == 16);
+            assert!(Width::SIZE.is_multiple_of(K) && KChunk::<Width, K>::SIZE.is_multiple_of(16));
+        }
+        let mut out: HbmTensor<bf16, Chips, m![S, Width]> = HbmTensor::new();
+        for blk in 0..S::SIZE / 128 {
+            let mut c_dm: DmTensor<
+                f8e4m3,
+                Chips,
+                m![S % 128 / 64],
+                m![S % 64 / 4, Width / ({ Kc<Width, K> })],
+                m![S % 4, Width % ({ Kc<Width, K> })],
+            > = DmTensor::new();
+            input
+                .codes
+                .view()
+                .tile::<m![S / 128], 1, m![
+                    S / 128 = 1 # (S / 128),
+                    Width / ({ Kc<Width, K> }),
+                    S % 128,
+                    Width % ({ Kc<Width, K> })
+                ]>(blk)
+                .to_dm_view(&mut device.tdma, c_dm.view_mut());
+            let s_raw: DmTensor<f32, Chips, m![S % 128 / 64], m![S % 64 / 4, 16], m![S % 4]> =
+                input
+                    .scales
+                    .view()
+                    .tile::<m![S / 128], 1, m![S / 128 = 1 # (S / 128), S % 128]>(blk)
+                    .to_dm(&mut device.tdma);
+            // SAFETY: Every K-chunk slice holds identical per-row scales.
+            let s_dm: DmTensor<
+                f32,
+                Chips,
+                m![S % 128 / 64],
+                m![S % 64 / 4, Width / ({ Kc<Width, K> })],
+                m![S % 4],
+            > = unsafe { s_raw.reshape() };
+            let s_t: DmTensor<
+                f32,
+                Chips,
+                m![S % 128 / 64],
+                m![S % 64 / 4, Width / ({ Kc<Width, K> })],
+                m![S % 4, 1 # 8],
+            > = device
+                .main
+                .begin(s_dm.view())
+                .fetch::<m![1], m![S % 4]>()
+                .collect::<m![1], m![S % 4 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final()
+                .transpose::<m![S % 4], m![1 # 8]>()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            let s_vrf: VrfTensor<
+                f32,
+                Chips,
+                m![S % 128 / 64],
+                m![S % 64 / 4, Width / ({ Kc<Width, K> })],
+                m![S % 4, 1 # 8],
+            > = device
+                .sub
+                .begin(s_t.view())
+                .fetch::<m![S % 4], m![1 # 8]>()
+                .collect::<m![S % 4], m![1 # 8]>()
+                .to_vrf();
+            let bf_dm: DmTensor<
+                bf16,
+                Chips,
+                m![S % 128 / 64],
+                m![S % 64 / 4, Width / ({ Kc<Width, K> })],
+                m![S % 4, Width % ({ Kc<Width, K> })],
+            > = device
+                .main
+                .begin(c_dm.view())
+                .fetch::<m![S % 4, Width % ({ Kc<Width, K> }) / 16], m![Width % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![S % 4, Width % ({ Kc<Width, K> }) / 8], m![Width % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![S % 4, Width % ({ Kc<Width, K> }) / 4], m![Width % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &s_vrf)
+                .vector_widen_concat::<m![S % 4, Width % ({ Kc<Width, K> }) / 8], m![Width % 8]>()
+                .vector_final()
+                .cast::<bf16, m![Width % 8 # 16]>()
+                .commit_trim::<m![Width % 8]>()
+                .commit();
+            bf_dm.view().to_hbm_view(
+                &mut device.tdma,
+                out.view_mut()
+                    .tile::<m![S / 128], 1, m![S / 128 = 1 #{!} (S / 128), S % 128, Width]>(blk),
+            );
+        }
+        out
+    }
+}
+
+impl<P: AxisName, S: AxisName, Width: AxisName, Chips: M>
+    crate::Op<(
+        &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Width]>>,
+        PhantomData<S>,
+    )> for DequantizeRows
+{
+    type Output = HbmTensor<bf16, Chips, m![S, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, _): (
+            &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Width]>>,
+            PhantomData<S>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(S::SIZE >= P::SIZE && S::SIZE.is_multiple_of(P::SIZE));
+        }
+        let mut out: HbmTensor<bf16, Chips, m![S, Width]> = HbmTensor::new();
+        for blk in 0..S::SIZE / P::SIZE {
+            // SAFETY: `S` splits into `S / P` blocks of `P` rows; tile 0 holds the live small rows.
+            let dst = unsafe { out.view_mut().reshape::<Chips, m![S / P, P, Width]>() }
+                .tile::<m![S / P], 1, m![S / P = 1 #{!} (S / P), P, Width]>(blk);
+            input.0.view().to_hbm_view(&mut device.tdma, dst);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

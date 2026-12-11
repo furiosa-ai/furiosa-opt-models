@@ -276,6 +276,8 @@ impl<
             self.reduce_prefix::<D, R, W, 16, CONTEXT, TRANSFER, QUANT>(device, method, input)
         } else if const { R::SIZE > 64 && R::SIZE.is_multiple_of(64) } && live <= 64 {
             self.reduce_prefix::<D, R, W, 64, CONTEXT, TRANSFER, QUANT>(device, method, input)
+        } else if const { R::SIZE > 128 && R::SIZE.is_multiple_of(128) } && live <= 128 {
+            self.reduce_prefix::<D, R, W, 128, CONTEXT, TRANSFER, QUANT>(device, method, input)
         } else {
             Module::forward(self, device, method, state, input)
         }
@@ -289,6 +291,23 @@ impl_plain_env!(
     output = HbmTensor<D, ChipMap<N>, m![R, W]>,
     default_method = Method<{ Context::Main }>
 );
+
+impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize, Env>
+    Module<crate::tensor::live::Small<HbmTensor<D, ChipMap<N>, m![R, W]>>, Env, &mut ()>
+    for AllReduce<Parallel<N>>
+{
+    type Output = crate::tensor::live::Small<HbmTensor<D, ChipMap<N>, m![R, W]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Env,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
+        crate::tensor::live::Small(Module::forward(self, device, (), &mut (), input.0))
+    }
+}
 
 impl<const N: usize> AllReduce<Parallel<N>> {
     fn reduce_prefix<

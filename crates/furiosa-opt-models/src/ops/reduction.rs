@@ -97,7 +97,7 @@ impl<V: AxisName, Chips: M, Indices> Argmax<V, Chips, Indices> {
     }
 }
 
-/// Row-wise argmax sampler over `[Rows, V]` logits, reusing [`Argmax`] per selected row.
+/// Row-wise argmax sampler over `[Rows, V]` logits, hoisting vocabulary ranks once into DM.
 #[derive(DeviceSend, Load)]
 #[load(tree)]
 pub struct ArgmaxSampler<V: AxisName, Chips: M = Chip, Indices = HbmTensor<i32, Chips, m![V]>> {
@@ -122,14 +122,14 @@ impl<V: AxisName, Rows: AxisName, Chips: M> Op<&HbmTensor<bf16, Chips, m![Rows, 
         device: &mut Device,
         logits: &HbmTensor<bf16, Chips, m![Rows, V]>,
     ) -> Self::Output {
+        let indices_dm: self::Rows<i32, V, Chips> = self.argmax.indices.to_dm(&mut device.tdma);
         let mut tokens: HbmTensor<i32, Chips, m![Rows, 1 # 4]> = HbmTensor::new();
         for row in 0..Rows::SIZE {
-            let mut row_logits: HbmTensor<bf16, Chips, m![V]> = HbmTensor::new();
-            logits
+            let row_dm: self::Rows<bf16, V, Chips> = logits
                 .view()
                 .tile::<m![Rows], 1, m![Rows = 1 # Rows, V]>(row)
-                .to_hbm_view(&mut device.tdma, row_logits.view_mut());
-            let token = self.argmax.forward(device, &row_logits);
+                .to_dm(&mut device.tdma);
+            let token = argmax_dm_row::<V, Chips>(device, &row_dm, &indices_dm);
             token.view().to_hbm_view(
                 &mut device.tdma,
                 tokens
@@ -139,6 +139,172 @@ impl<V: AxisName, Rows: AxisName, Chips: M> Op<&HbmTensor<bf16, Chips, m![Rows, 
         }
         tokens
     }
+}
+
+fn argmax_dm_row<V: AxisName, Chips: M>(
+    device: &mut Device,
+    logits: &self::Rows<bf16, V, Chips>,
+    indices_dm: &self::Rows<i32, V, Chips>,
+) -> DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 4]> {
+    #[derive(Clone, Debug)]
+    struct VrfDiv<V>(PhantomData<V>);
+    impl<V: AxisName> AxisName for VrfDiv<V> {
+        const NAME: Ident = Ident::new("VrfDiv");
+        const SIZE: usize = {
+            let vecs = <Elements<V> as M>::SIZE / 8;
+            let mut d = 1usize;
+            while (vecs / d) * 32 > crate::specialize::VRF || !vecs.is_multiple_of(d) {
+                d += 1;
+            }
+            d
+        };
+    }
+    #[derive(Clone, Debug)]
+    struct VrfChunk<V>(PhantomData<V>);
+    impl<V: AxisName> AxisName for VrfChunk<V> {
+        const NAME: Ident = Ident::new("VrfChunk");
+        const SIZE: usize = <Elements<V> as M>::SIZE / VrfDiv::<V>::SIZE;
+    }
+    type Vd<V> = Symbol<VrfDiv<V>>;
+    type Vc<V> = Symbol<VrfChunk<V>>;
+
+    let maximum: Reduced<f32, Chips> = device
+        .main
+        .begin(logits.view())
+        .fetch::<Time<V>, m![V % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<Time<V>, m![V % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Segments<V>, m![V % 4]>()
+        .vector_intra_slice_reduce::<V, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_inter_slice_reduce::<m![1 # 256], m![1]>(InterSliceReduceOpF32::Max)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    // Every reduced slice holds the same scalar; restore the original slice labels.
+    let maximum: DmTensor<f32, Chips, Cluster, Slices<V>, m![1 # 8]> = unsafe { maximum.reshape() };
+    let maximum = scalar::register(device, &maximum);
+    let shifted: self::Rows<f32, V, Chips> = device
+        .main
+        .begin(logits.view())
+        .fetch::<Time<V>, m![V % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<Time<V>, m![V % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Segments<V>, m![V % 4]>()
+        .vector_fp_binary(FpBinaryOp::SubF, &maximum)
+        .vector_widen_concat::<Time<V>, m![V % 8]>()
+        // Canonicalize -0 so equal signed zeros obey the same first-index rule.
+        .vector_clip(ClipBinaryOpF32::Add, 0.0_f32)
+        .vector_final()
+        .commit_trim::<m![V % 8]>()
+        .commit();
+    // Zero differences rank by reverse index. Negative differences remain negative even
+    // after adding the largest index, including a subtraction that overflows to -infinity.
+    let ranked: self::Rows<i32, V, Chips> = if const { VrfDiv::<V>::SIZE == 1 } {
+        let indices: VrfTensor<i32, Chips, Cluster, Slices<V>, Elements<V>> = device
+            .sub
+            .begin(indices_dm.view())
+            .fetch::<Time<V>, m![V % 8]>()
+            .collect::<Time<V>, m![V % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(shifted.view())
+            .fetch::<Time<V>, m![V % 8]>()
+            .collect::<Time<V>, m![V % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_reinterpret::<i32>()
+            .vector_fxp(FxpBinaryOp::AddFxpSat, &indices)
+            .vector_final()
+            .commit_trim::<m![V % 8]>()
+            .commit()
+    } else {
+        let mut ranked_chunks: DmTensor<i32, Chips, Cluster, Slices<V>, m![{ Vd<V> }, { Vc<V> }]> =
+            DmTensor::new();
+        // SAFETY: `Elements<V> == VrfDiv<V> * VrfChunk<V>` preserves contiguous slice element order.
+        let shifted_chunks: DmTensorView<
+            '_,
+            f32,
+            Chips,
+            Cluster,
+            Slices<V>,
+            m![{ Vd<V> }, { Vc<V> }],
+        > = unsafe { shifted.view().reshape() };
+        // SAFETY: `Elements<V> == VrfDiv<V> * VrfChunk<V>` preserves contiguous slice element order.
+        let indices_chunks: DmTensorView<
+            '_,
+            i32,
+            Chips,
+            Cluster,
+            Slices<V>,
+            m![{ Vd<V> }, { Vc<V> }],
+        > = unsafe { indices_dm.view().reshape() };
+        for c in 0..VrfDiv::<V>::SIZE {
+            let idx_vrf: VrfTensor<i32, Chips, Cluster, Slices<V>, m![{ Vc<V> }]> = device
+                .sub
+                .begin(indices_chunks.tile::<m![{ Vd<V> }], 1, m![
+                    { Vd<V> } = 1 # ({ Vd<V> }),
+                    { Vc<V> }
+                ]>(c))
+                .fetch::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
+                .collect::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
+                .to_vrf();
+            device
+                .main
+                .begin(shifted_chunks.tile::<m![{ Vd<V> }], 1, m![
+                    { Vd<V> } = 1 # ({ Vd<V> }),
+                    { Vc<V> }
+                ]>(c))
+                .fetch::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
+                .collect::<m![{ Vc<V> } / 8], m![{ Vc<V> } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_reinterpret::<i32>()
+                .vector_fxp(FxpBinaryOp::AddFxpSat, &idx_vrf)
+                .vector_final()
+                .commit_trim::<m![{ Vc<V> } % 8]>()
+                .commit_view(ranked_chunks.view_mut().tile::<m![{ Vd<V> }], 1, m![
+                    { Vd<V> } = 1 #{!} ({ Vd<V> }),
+                    { Vc<V> }
+                ]>(c));
+        }
+        // SAFETY: inverse of `[VrfDiv<V>, VrfChunk<V>] == Elements<V>`.
+        unsafe { ranked_chunks.reshape() }
+    };
+    let rank: Reduced<i32, Chips> = device
+        .main
+        .begin(ranked.view())
+        .fetch::<Time<V>, m![V % 8]>()
+        .collect::<Time<V>, m![V % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<Segments<V>, m![V % 4]>()
+        .vector_intra_slice_reduce::<V, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_inter_slice_reduce::<m![1 # 256], m![1]>(InterSliceReduceOpI32::Max)
+        .vector_final()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
+    device
+        .main
+        .begin(rank.view())
+        .fetch::<m![1], m![1 # 8]>()
+        .collect::<m![1], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp_with_mode(
+            FxpBinaryOp::SubFxp,
+            BinaryArgMode::Mode10,
+            const { V::SIZE as i32 - 1 },
+        )
+        .vector_final()
+        .commit_trim::<m![1 # 4]>()
+        .commit()
 }
 
 impl<V: AxisName, Indices: Borrow<HbmTensor<i32, Chip, m![V]>>> Argmax<V, Chip, Indices> {
@@ -183,93 +349,9 @@ impl<V: AxisName, Chip: M> Op<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, Chip>
     type Output = HbmTensor<i32, Chip, m![1 # 4]>;
 
     fn forward(&self, device: &mut Device, logits: &HbmTensor<bf16, Chip, m![V]>) -> Self::Output {
-        let logits: Rows<bf16, V, Chip> = logits.to_dm(&mut device.tdma);
-        let maximum: Reduced<f32, Chip> = device
-            .main
-            .begin(logits.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<Time<V>, m![V % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Segments<V>, m![V % 4]>()
-            .vector_intra_slice_reduce::<V, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_inter_slice_reduce::<m![1 # 256], m![1]>(InterSliceReduceOpF32::Max)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        // Every reduced slice holds the same scalar; restore the original slice labels.
-        let maximum: DmTensor<f32, Chip, Cluster, Slices<V>, m![1 # 8]> =
-            unsafe { maximum.reshape() };
-        let maximum = scalar::register(device, &maximum);
-        let shifted: Rows<f32, V, Chip> = device
-            .main
-            .begin(logits.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<Time<V>, m![V % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Segments<V>, m![V % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, &maximum)
-            .vector_widen_concat::<Time<V>, m![V % 8]>()
-            // Canonicalize -0 so equal signed zeros obey the same first-index rule.
-            .vector_clip(ClipBinaryOpF32::Add, 0.0_f32)
-            .vector_final()
-            .commit_trim::<m![V % 8]>()
-            .commit();
-        let indices: Rows<i32, V, Chip> = self.indices.to_dm(&mut device.tdma);
-        let indices: VrfTensor<i32, Chip, Cluster, Slices<V>, Elements<V>> = device
-            .sub
-            .begin(indices.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .collect::<Time<V>, m![V % 8]>()
-            .to_vrf();
-        // Zero differences rank by reverse index. Negative differences remain negative even
-        // after adding the largest index, including a subtraction that overflows to -infinity.
-        let ranked: Rows<i32, V, Chip> = device
-            .main
-            .begin(shifted.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .collect::<Time<V>, m![V % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_reinterpret::<i32>()
-            .vector_fxp(FxpBinaryOp::AddFxpSat, &indices)
-            .vector_final()
-            .commit_trim::<m![V % 8]>()
-            .commit();
-        let rank: Reduced<i32, Chip> = device
-            .main
-            .begin(ranked.view())
-            .fetch::<Time<V>, m![V % 8]>()
-            .collect::<Time<V>, m![V % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<Segments<V>, m![V % 4]>()
-            .vector_intra_slice_reduce::<V, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_inter_slice_reduce::<m![1 # 256], m![1]>(InterSliceReduceOpI32::Max)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let token: DmTensor<i32, Chip, Cluster, m![1 # 256], m![1 # 4]> = device
-            .main
-            .begin(rank.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp_with_mode(
-                FxpBinaryOp::SubFxp,
-                BinaryArgMode::Mode10,
-                const { V::SIZE as i32 - 1 },
-            )
-            .vector_final()
-            .commit_trim::<m![1 # 4]>()
-            .commit();
-        token.to_hbm(&mut device.tdma)
+        let logits_dm: Rows<bf16, V, Chip> = logits.to_dm(&mut device.tdma);
+        let indices_dm: Rows<i32, V, Chip> = self.indices.to_dm(&mut device.tdma);
+        argmax_dm_row::<V, Chip>(device, &logits_dm, &indices_dm).to_hbm(&mut device.tdma)
     }
 }
 
@@ -724,16 +806,29 @@ pub struct Part<V>(PhantomData<V>);
 impl<V: AxisName> AxisName for Part<V> {
     const NAME: Ident = Ident::new("Part");
 
-    // A narrow vocabulary spreads when 256 slices of whole eight-element vectors hold it within the
-    // index operand's 1024 elements per slice.
-    const SIZE: usize =
-        if Extent::<V>::NARROW && V::SIZE.is_multiple_of(256 * 8) && V::SIZE / 256 <= 1024 {
-            V::SIZE / 256
-        } else if Extent::<V>::NARROW {
-            pointwise::Part::<m![V]>::SIZE * (V::SIZE / pointwise::Window::<m![V]>::SIZE)
+    // Spread a narrow vocabulary across the largest slice count <= 256 that fits the i32 VRF budget.
+    const SIZE: usize = if Extent::<V>::NARROW {
+        let max_elems = crate::specialize::VRF / 4;
+        let mut lanes = crate::specialize::SLICES;
+        let mut found = 0;
+        while lanes > 0 {
+            if V::SIZE.is_multiple_of(lanes) {
+                let part = V::SIZE / lanes;
+                if part.is_multiple_of(8) && part <= max_elems {
+                    found = part;
+                    break;
+                }
+            }
+            lanes -= 1;
+        }
+        if found > 0 {
+            found
         } else {
-            pointwise::Part::<m![V]>::SIZE
-        };
+            pointwise::Part::<m![V]>::SIZE * (V::SIZE / pointwise::Window::<m![V]>::SIZE)
+        }
+    } else {
+        pointwise::Part::<m![V]>::SIZE
+    };
 }
 
 /// The elements of one transfer window, which every slice shares: the whole vocabulary unless its
@@ -837,5 +932,45 @@ mod tests {
                 "updates: {updates:?}"
             );
         }
+    }
+
+    axes![NarrowVocab = 248320, SampleRows = 2];
+
+    #[device(chip = 1)]
+    fn sample_narrow_vocab(
+        device: &mut Device,
+        sampler: &ArgmaxSampler<NarrowVocab, Chip>,
+        logits: &HbmTensor<bf16, Chip, m![SampleRows, NarrowVocab]>,
+    ) -> HbmTensor<i32, Chip, m![SampleRows, 1 # 4]> {
+        sampler.forward(device, logits)
+    }
+
+    /// ArgmaxSampler selects rows across narrow vocabularies within the VRF budget.
+    #[tokio::test(flavor = "current_thread")]
+    async fn argmax_sampler_selects_narrow_vocab_rows() {
+        let mut device = crate::tests::open(sample_narrow_vocab.topology());
+        let indices = HostTensor::<i32, m![NarrowVocab]>::from_vec(
+            (0..NarrowVocab::SIZE).map(|i| (NarrowVocab::SIZE - 1 - i) as i32),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let sampler = ArgmaxSampler::<NarrowVocab, Chip>::new(indices);
+        let mut values = vec![bf16::from_f32(-4.0); SampleRows::SIZE * NarrowVocab::SIZE];
+        values[42] = bf16::from_f32(3.5);
+        values[NarrowVocab::SIZE + 248_044] = bf16::from_f32(5.0);
+        let logits = HostTensor::<bf16, m![SampleRows, NarrowVocab]>::from_vec(values)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let tokens = launch(sample_narrow_vocab, (&mut device, &sampler, &logits))
+            .await
+            .unwrap()
+            .to_host::<m![SampleRows, 1 # 4]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(tokens[0], 42);
+        assert_eq!(tokens[4], 248_044);
     }
 }

@@ -683,6 +683,46 @@ impl<
                 "ChunkWy requires Quant::Inherit or Quant::Bf16"
             );
         }
+        self.run_chunks(device, state, qkvz_in, gates, Chunks::SIZE)
+    }
+}
+
+type Hk<K> = Symbol<HalfKeys<K>>;
+type Gp<K> = Symbol<GroupPad<K>>;
+type Slots<G> = Symbol<QkvzSlots<G>>;
+type Cl<K> = m![K / ({ Hk<K> })];
+type Sl<K, Dv> = m![K % ({ Hk<K> }), { Gp<K> }, Dv / 8];
+type KeyShardSl<K, ChunkLen> = m![K % ({ Hk<K> }), ChunkLen];
+type ChunkKeyShardDm<K, Dk, ChunkLen, Chips> =
+    DmTensor<bf16, Chips, Cl<K>, KeyShardSl<K, ChunkLen>, m![Dk]>;
+type ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor<
+    bf16,
+    Chips,
+    Cl<K>,
+    m![K % ({ Hk<K> }), { Gp<K> }, ChunkLen % 16],
+    m![ChunkLen / 16, Dv],
+>;
+type GatesAllDm<Chunks, K, Dv, Chips> = DmTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![Chunks, 1 # 8]>;
+
+impl<
+    K: AxisName,
+    G: AxisName,
+    Dk: AxisName,
+    Dv: AxisName,
+    Chunks: AxisName,
+    ChunkLen: AxisName,
+    ValW: AxisName,
+    const GROUPS: usize,
+> ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW, GROUPS>
+{
+    fn run_chunks<R: AxisName, QkvzW: AxisName, Chips: M>(
+        &self,
+        device: &mut Device,
+        state: &mut GdnState<K, G, Dk, Dv, Chips>,
+        qkvz_in: &HbmTensor<bf16, Chips, m![R, QkvzW]>,
+        gates: &GdnGates<Chunks, K, G, Chips>,
+        live_chunks: usize,
+    ) -> HbmTensor<bf16, Chips, m![R, ValW]> {
         const {
             assert!(R::SIZE == Chunks::SIZE * ChunkLen::SIZE);
             assert!(QkvzW::SIZE == QkvzSlots::<G>::SIZE * K::SIZE * Dk::SIZE);
@@ -732,6 +772,7 @@ impl<
             state,
             &decay_all,
             &beta_all,
+            live_chunks,
             |device, c| {
                 let mut q_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
                 let mut k_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
@@ -850,42 +891,14 @@ impl<
         );
         out
     }
-}
 
-type Hk<K> = Symbol<HalfKeys<K>>;
-type Gp<K> = Symbol<GroupPad<K>>;
-type Slots<G> = Symbol<QkvzSlots<G>>;
-type Cl<K> = m![K / ({ Hk<K> })];
-type Sl<K, Dv> = m![K % ({ Hk<K> }), { Gp<K> }, Dv / 8];
-type KeyShardSl<K, ChunkLen> = m![K % ({ Hk<K> }), ChunkLen];
-type ChunkKeyShardDm<K, Dk, ChunkLen, Chips> =
-    DmTensor<bf16, Chips, Cl<K>, KeyShardSl<K, ChunkLen>, m![Dk]>;
-type ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor<
-    bf16,
-    Chips,
-    Cl<K>,
-    m![K % ({ Hk<K> }), { Gp<K> }, ChunkLen % 16],
-    m![ChunkLen / 16, Dv],
->;
-type GatesAllDm<Chunks, K, Dv, Chips> = DmTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![Chunks, 1 # 8]>;
-
-impl<
-    K: AxisName,
-    G: AxisName,
-    Dk: AxisName,
-    Dv: AxisName,
-    Chunks: AxisName,
-    ChunkLen: AxisName,
-    ValW: AxisName,
-    const GROUPS: usize,
-> ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW, GROUPS>
-{
     fn run_core<Chips: M>(
         &self,
         device: &mut Device,
         state: &mut GdnState<K, G, Dk, Dv, Chips>,
         decay_all: &GatesAllDm<Chunks, K, Dv, Chips>,
         beta_all: &GatesAllDm<Chunks, K, Dv, Chips>,
+        live_chunks: usize,
         mut load_chunk: impl FnMut(
             &mut Device,
             usize,
@@ -1233,8 +1246,7 @@ impl<
                 (q_c, k_c, r_c, decay_vrf, beta_vrf)
             };
 
-        #[unroll]
-        for c in 0..Chunks::SIZE - 1 {
+        for c in 0..live_chunks - 1 {
             let (q_c, k_c, r_c, decay_vrf, beta_vrf) =
                 chunk_prologue(device, c, &q_single, &k_single, &s_trf);
             let s_next_trf = update_state(
@@ -1248,7 +1260,7 @@ impl<
             v_burst = nv;
             z_burst = nz;
         }
-        let last = Chunks::SIZE - 1;
+        let last = live_chunks - 1;
         let (q_c, k_c, r_c, decay_vrf, beta_vrf) =
             chunk_prologue(device, last, &q_single, &k_single, &s_trf);
         let s_next_trf = update_state(
@@ -1369,7 +1381,7 @@ pub const fn context(context: Context) -> Context {
     context
 }
 
-axes![OneChunk = 1, ChunkHalf = 2];
+axes![OneChunk = 1, ChunkHalf = 2, SmallPad4 = 4, SmallPad32 = 32];
 
 impl<
     K: AxisName,
@@ -1406,47 +1418,187 @@ impl<
             &GdnGates<Chunks, K, G, Chips>,
         ),
     ) -> Self::Output {
+        if const { R::SIZE == ChunkLen::SIZE || ChunkLen::SIZE == 2 * R::SIZE } {
+            const {
+                assert!(R::SIZE / 2 <= 64 && QkvzW::SIZE.is_multiple_of(32));
+            }
+            let mut decay0: HbmTensor<f32, Chips, m![OneChunk, K, G, 1 # 8]> = HbmTensor::new();
+            let mut beta0: HbmTensor<f32, Chips, m![OneChunk, K, G, 1 # 8]> = HbmTensor::new();
+            gates
+                .decay
+                .view()
+                .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
+                .to_hbm_view(&mut device.tdma, decay0.view_mut());
+            gates
+                .beta
+                .view()
+                .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
+                .to_hbm_view(&mut device.tdma, beta0.view_mut());
+            let single_gates = GdnGates::<OneChunk, K, G, Chips> {
+                decay: decay0,
+                beta: beta0,
+            };
+            if const { R::SIZE == ChunkLen::SIZE } {
+                let chunk_out: HbmTensor<bf16, Chips, m![R, ValW]> =
+                    ChunkWy::<K, G, Dk, Dv, OneChunk, ChunkLen, ValW, GROUPS>::new().forward(
+                        device,
+                        (),
+                        state,
+                        (&qkvz_in.0, &single_gates),
+                    );
+                return crate::tensor::live::Small(chunk_out);
+            }
+            let mut padded: HbmTensor<bf16, Chips, m![ChunkLen, QkvzW]> = HbmTensor::new();
+            qkvz_in.0.view().to_hbm_view(
+                &mut device.tdma,
+                // SAFETY: `ChunkLen == 2 * R` splits the single chunk into two `R`-row halves.
+                unsafe {
+                    padded
+                        .view_mut()
+                        .reshape::<Chips, m![ChunkLen / R, R, QkvzW]>()
+                }
+                .tile::<m![ChunkLen / R], 1, m![ChunkLen / R = 1 #{!} (ChunkLen / R), R, QkvzW]>(0),
+            );
+            type ZeroDm<R, QkvzW, Chips> = DmTensor<
+                bf16,
+                Chips,
+                m![R / (R / 2)],
+                m![R % (R / 2) # 64, QkvzW / (QkvzW / 4)],
+                m![QkvzW % (QkvzW / 4)],
+            >;
+            let src: ZeroDm<R, QkvzW, Chips> = qkvz_in.0.view().to_dm(&mut device.tdma);
+            let zero_tile: ZeroDm<R, QkvzW, Chips> = device
+                .main
+                .begin(src.view())
+                .fetch::<m![QkvzW % (QkvzW / 4) / 8], m![QkvzW % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![QkvzW % (QkvzW / 4) / 8], m![QkvzW % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![QkvzW % (QkvzW / 4) / 4], m![QkvzW % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0)
+                .vector_widen_concat::<m![QkvzW % (QkvzW / 4) / 8], m![QkvzW % 8]>()
+                .vector_final()
+                .cast::<bf16, m![QkvzW % 8 # 16]>()
+                .commit_trim::<m![QkvzW % 8]>()
+                .commit();
+            // SAFETY: `ChunkLen == 2 * R`, writing zeros to the second `R`-row half.
+            let dst_zero = unsafe {
+                padded
+                    .view_mut()
+                    .reshape::<Chips, m![ChunkLen / R, R, QkvzW]>()
+            }
+            .tile::<m![ChunkLen / R], 1, m![ChunkLen / R = 1 #{!} (ChunkLen / R), R, QkvzW]>(1);
+            zero_tile.view().to_hbm_view(&mut device.tdma, dst_zero);
+            let chunk_out: HbmTensor<bf16, Chips, m![ChunkLen, ValW]> =
+                ChunkWy::<K, G, Dk, Dv, OneChunk, ChunkLen, ValW, GROUPS>::new().forward(
+                    device,
+                    (),
+                    state,
+                    (&padded, &single_gates),
+                );
+            let mut out: HbmTensor<bf16, Chips, m![R, ValW]> = HbmTensor::new();
+            // SAFETY: `ChunkLen == 2 * R`; tile 0 holds the first `R` contiguous rows.
+            unsafe {
+                chunk_out
+                    .view()
+                    .reshape::<Chips, m![ChunkLen / R, R, ValW]>()
+            }
+            .tile::<m![ChunkLen / R], 1, m![ChunkLen / R = 1 # (ChunkLen / R), R, ValW]>(0)
+            .to_hbm_view(&mut device.tdma, out.view_mut());
+            return crate::tensor::live::Small(out);
+        }
+
+        type StateDm<K, Dk, Dv, Chips> = DmTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![Dk, Dv % 8]>;
+        type StateT<K, Dk, Dv, Chips> = DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8, Dk]>;
+        type SmallKeyDm<K, Dk, Dv, R, Chips> = DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![R, Dk]>;
+        type SmallValDm<D, K, Dv, R, Chips> = DmTensor<D, Chips, Cl<K>, Sl<K, Dv>, m![R, Dv % 8]>;
+        type SmallBurstDm<K, Dv, R, Chips> =
+            DmTensor<bf16, Chips, Cl<K>, m![K % ({ Hk<K> }), { Gp<K> }, R # 16], m![Dv]>;
+        type ScalarDm<K, Dv, Chips> = DmTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![1 # 8]>;
+
         const {
-            assert!(ChunkLen::SIZE.is_multiple_of(R::SIZE) && 16usize.is_multiple_of(R::SIZE));
+            assert!(R::SIZE == 8, "direct small ChunkWy expects R == 8");
+            assert!(Dk::SIZE == Dv::SIZE && Dk::SIZE.is_multiple_of(32) && Dv::SIZE == 128);
+            assert!(G::SIZE == GROUPS && G::SIZE <= GroupPad::<K>::SIZE);
             assert!(QkvzW::SIZE == QkvzSlots::<G>::SIZE * K::SIZE * Dk::SIZE);
             assert!(ValW::SIZE == K::SIZE * G::SIZE * Dv::SIZE);
         }
-        let mut decay_all: GatesAllDm<OneChunk, K, Dv, Chips> = DmTensor::new();
-        let mut beta_all: GatesAllDm<OneChunk, K, Dv, Chips> = DmTensor::new();
+
+        let mut decay_dm: ScalarDm<K, Dv, Chips> = DmTensor::new();
+        let mut beta_dm: ScalarDm<K, Dv, Chips> = DmTensor::new();
         gates
             .decay
             .view()
             .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
-            .to_dm_view(
-                &mut device.tdma,
-                unsafe {
-                    decay_all
-                        .view_mut()
-                        .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
-                            K % ({ Hk<K> }),
-                            { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
-                            Dv / 8
-                        ]>(0)
-                        .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), Dv / 8], m![OneChunk, 1 # 8]>()
-                },
-            );
+            .to_dm_view(&mut device.tdma, unsafe {
+                decay_dm
+                    .view_mut()
+                    .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                        K % ({ Hk<K> }),
+                        { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
+                        Dv / 8
+                    ]>(0)
+                    .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), Dv / 8], m![1 # 8]>()
+            });
         gates
             .beta
             .view()
             .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
-            .to_dm_view(
-                &mut device.tdma,
-                unsafe {
-                    beta_all
-                        .view_mut()
-                        .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
-                            K % ({ Hk<K> }),
-                            { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
-                            Dv / 8
-                        ]>(0)
-                        .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), Dv / 8], m![OneChunk, 1 # 8]>()
-                },
-            );
+            .to_dm_view(&mut device.tdma, unsafe {
+                beta_dm
+                    .view_mut()
+                    .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                        K % ({ Hk<K> }),
+                        { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
+                        Dv / 8
+                    ]>(0)
+                    .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), Dv / 8], m![1 # 8]>()
+            });
+
+        let mut s_dm: StateDm<K, Dk, Dv, Chips> = DmTensor::new();
+        state.view().to_dm_view(&mut device.tdma, unsafe {
+            s_dm.view_mut()
+                .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                    K % ({ Hk<K> }),
+                    { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
+                    Dv / 8
+                ]>(0)
+                .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), Dv / 8], m![Dk, Dv % 8]>()
+        });
+
+        let state_to_t =
+            |device: &mut Device, s_cur: &StateDm<K, Dk, Dv, Chips>| -> StateT<K, Dk, Dv, Chips> {
+                let s_bf16: DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dk, Dv % 8]> = device
+                    .main
+                    .begin(s_cur.view())
+                    .fetch::<m![Dk], m![Dv % 8]>()
+                    .collect::<m![Dk], m![Dv % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_final()
+                    .cast::<bf16, m![Dv % 8 # 16]>()
+                    .commit_trim::<m![Dv % 8]>()
+                    .commit();
+                device
+                    .main
+                    .begin(s_bf16.view())
+                    .fetch::<m![Dk], m![Dv % 8 # 16]>()
+                    .collect::<m![Dk], m![Dv % 8 # 16]>()
+                    .transpose::<m![Dk / 4, Dv % 8], m![Dk % 4 # 16]>()
+                    .commit_trim::<m![Dk % 4]>()
+                    .commit()
+            };
+
+        let s_t = state_to_t(device, &s_dm);
+        let s_trf: TrfTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8], m![Dk]> = device
+            .sub
+            .begin(s_t.view())
+            .fetch::<m![Dv % 8, Dk / 16], m![Dk % 16]>()
+            .collect::<m![Dv % 8, Dk / 16], m![Dk % 16]>()
+            .to_trf();
+
+        // SAFETY: row-major `[R, QkvzW]` splits cleanly into `[R, Slots<G>, K, Dk]`.
         let qk_half = unsafe {
             qkvz_in
                 .0
@@ -1459,251 +1611,297 @@ impl<
                 .view()
                 .reshape::<Chips, m![R, { Slots<G> }, K, Dv]>()
         };
-        let mut out = HbmTensor::<bf16, Chips, m![R, ValW]>::new();
-        ChunkWy::<K, G, Dk, Dv, OneChunk, ChunkLen, ValW, GROUPS>::new().run_core(
-            device,
-            state,
-            &decay_all,
-            &beta_all,
-            |device, _c| {
-                let mut q_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
-                let mut k_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
-                let mut v_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
-                let mut z_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
-                let load_half_key = |device: &mut Device,
-                                     slot: usize,
-                                     dst: &mut ChunkKeyShardDm<K, Dk, ChunkLen, Chips>| {
-                    let mut lo: DmTensor<
-                        bf16,
-                        Chips,
-                        Cl<K>,
-                        m![K % ({ Hk<K> }), ChunkLen / R = 1 # (ChunkLen / R), R],
-                        m![Dk],
-                    > = DmTensor::new();
-                    qk_half
-                        .tile::<m![{ Slots<G> }], 1, m![
+
+        let mut q_raw: SmallKeyDm<K, Dk, Dv, R, Chips> = DmTensor::new();
+        let mut k_raw: SmallKeyDm<K, Dk, Dv, R, Chips> = DmTensor::new();
+        qk_half
+            .tile::<m![{ Slots<G> }], 1, m![R, { Slots<G> } = 1 # ({ Slots<G> }), K, Dk]>(0)
+            .to_dm_view(&mut device.tdma, q_raw.view_mut());
+        qk_half
+            .tile::<m![{ Slots<G> }], 1, m![R, { Slots<G> } = 1 # ({ Slots<G> }), K, Dk]>(1)
+            .to_dm_view(&mut device.tdma, k_raw.view_mut());
+
+        let load_vz = |device: &mut Device,
+                       slot_base: usize|
+         -> SmallValDm<bf16, K, Dv, R, Chips> {
+            let mut burst: SmallBurstDm<K, Dv, R, Chips> = DmTensor::new();
+            unsafe {
+                    vz_half
+                        .tile::<m![{ Slots<G> }], { GROUPS }, m![
                             R,
-                            { Slots<G> } = 1 # ({ Slots<G> }),
+                            { Slots<G> } = { GROUPS } # ({ Slots<G> }),
                             K,
-                            Dk
-                        ]>(slot)
-                        .to_dm_view(&mut device.tdma, lo.view_mut());
-                    let zero_lo: DmTensor<
-                        bf16,
-                        Chips,
-                        Cl<K>,
-                        m![K % ({ Hk<K> }), ChunkLen / R = 1 # (ChunkLen / R), R],
-                        m![Dk],
-                    > = device
-                        .main
-                        .begin(lo.view())
-                        .fetch::<m![Dk / 8], m![Dk % 8]>()
-                        .fetch_cast::<f32>()
-                        .collect::<m![Dk / 8], m![Dk % 8]>()
-                        .vector_init()
-                        .vector_intra_slice_tag(TagMode::Zero)
-                        .vector_narrow_split::<m![Dk / 4], m![Dk % 4]>()
-                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0)
-                        .vector_widen_concat::<m![Dk / 8], m![Dk % 8]>()
-                        .vector_final()
-                        .cast::<bf16, m![Dk % 8 # 16]>()
-                        .commit_trim::<m![Dk % 8]>()
-                        .commit();
-                    lo.view().to_dm_view(
-                        &mut device.tdma,
-                        unsafe {
-                            dst.view_mut()
-                                .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), ChunkLen / R, R], m![Dk]>()
-                        }
-                        .slice_tile::<m![ChunkLen / R], 1, m![
-                            K % ({ Hk<K> }),
-                            ChunkLen / R = 1 #{!} (ChunkLen / R),
-                            R
-                        ]>(0),
-                    );
-                    #[unroll]
-                    for t in 1..ChunkLen::SIZE / R::SIZE {
-                        zero_lo.view().to_dm_view(
-                            &mut device.tdma,
-                            unsafe {
-                                dst.view_mut()
-                                    .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), ChunkLen / R, R], m![Dk]>()
-                            }
-                            .slice_tile::<m![ChunkLen / R], 1, m![
-                                K % ({ Hk<K> }),
-                                ChunkLen / R = 1 #{!} (ChunkLen / R),
-                                R
-                            ]>(t),
-                        );
-                    }
-                };
-                load_half_key(device, 0, &mut q_shard);
-                load_half_key(device, 1, &mut k_shard);
-                let load_half_burst = |device: &mut Device,
-                                       slot_base: usize,
-                                       dst: &mut ChunkBurstDm<K, Dv, ChunkLen, Chips>| {
-                    let mut lo_dm: DmTensor<
-                        bf16,
-                        Chips,
-                        Cl<K>,
-                        m![K % ({ Hk<K> }), { Gp<K> }, ChunkHalf = 1 # 2, R],
-                        m![Dv],
-                    > = DmTensor::new();
-                    unsafe {
-                        vz_half
-                            .tile::<m![{ Slots<G> }], { GROUPS }, m![
-                                R,
-                                { Slots<G> } = { GROUPS } # ({ Slots<G> }),
-                                K,
-                                Dv
-                            ]>(slot_base)
-                            .reshape::<Chips, m![R, G # ({ Slots<G> }), K, Dv]>()
-                    }
-                    .to_dm_view(
-                        &mut device.tdma,
-                        unsafe {
-                            lo_dm
-                                .view_mut()
-                                .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
-                                    K % ({ Hk<K> }),
-                                    { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
-                                    ChunkHalf = 1 # 2,
-                                    R
-                                ]>(0)
-                                .reshape::<Chips, Cl<K>, m![
-                                    K % ({ Hk<K> }),
-                                    G #{!} ({ Gp<K> }),
-                                    ChunkHalf = 1 # 2,
-                                    R
-                                ], m![Dv]>()
-                        },
-                    );
-                    let zero_dm: DmTensor<
-                        bf16,
-                        Chips,
-                        Cl<K>,
-                        m![K % ({ Hk<K> }), { Gp<K> }, ChunkHalf = 1 # 2, R],
-                        m![Dv],
-                    > = device
-                        .main
-                        .begin(lo_dm.view())
-                        .fetch::<m![Dv / 8], m![Dv % 8]>()
-                        .fetch_cast::<f32>()
-                        .collect::<m![Dv / 8], m![Dv % 8]>()
-                        .vector_init()
-                        .vector_intra_slice_tag(TagMode::Zero)
-                        .vector_narrow_split::<m![Dv / 4], m![Dv % 4]>()
-                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0)
-                        .vector_widen_concat::<m![Dv / 8], m![Dv % 8]>()
-                        .vector_final()
-                        .cast::<bf16, m![Dv % 8 # 16]>()
-                        .commit_trim::<m![Dv % 8]>()
-                        .commit();
-                    lo_dm.view().to_dm_view(
-                        &mut device.tdma,
-                        unsafe {
-                            dst.view_mut()
-                                .reshape::<Chips, Cl<K>, m![
-                                    K % ({ Hk<K> }),
-                                    { Gp<K> },
-                                    ChunkHalf,
-                                    R
-                                ], m![ChunkLen / 16, Dv]>()
-                        }
-                        .slice_tile::<m![ChunkHalf], 1, m![
-                            K % ({ Hk<K> }),
-                            { Gp<K> },
-                            ChunkHalf = 1 #{!} 2,
-                            R
-                        ]>(0)
-                        .tile::<m![ChunkLen / 16], 1, m![
-                            ChunkLen / 16 = 1 #{!} (ChunkLen / 16),
                             Dv
-                        ]>(0),
-                    );
-                    zero_dm.view().to_dm_view(
-                        &mut device.tdma,
-                        unsafe {
-                            dst.view_mut()
-                                .reshape::<Chips, Cl<K>, m![
-                                    K % ({ Hk<K> }),
-                                    { Gp<K> },
-                                    ChunkHalf,
-                                    R
-                                ], m![ChunkLen / 16, Dv]>()
-                        }
-                        .slice_tile::<m![ChunkHalf], 1, m![
-                            K % ({ Hk<K> }),
-                            { Gp<K> },
-                            ChunkHalf = 1 #{!} 2,
-                            R
-                        ]>(1)
-                        .tile::<m![ChunkLen / 16], 1, m![
-                            ChunkLen / 16 = 1 #{!} (ChunkLen / 16),
-                            Dv
-                        ]>(0),
-                    );
-                    #[unroll]
-                    for t in 1..ChunkLen::SIZE / 16 {
-                        #[unroll]
-                        for h in 0..2 {
-                            zero_dm.view().to_dm_view(
-                                &mut device.tdma,
-                                unsafe {
-                                    dst.view_mut()
-                                        .reshape::<Chips, Cl<K>, m![
-                                            K % ({ Hk<K> }),
-                                            { Gp<K> },
-                                            ChunkHalf,
-                                            R
-                                        ], m![ChunkLen / 16, Dv]>()
-                                }
-                                .slice_tile::<m![ChunkHalf], 1, m![
-                                    K % ({ Hk<K> }),
-                                    { Gp<K> },
-                                    ChunkHalf = 1 #{!} 2,
-                                    R
-                                ]>(h)
-                                .tile::<m![ChunkLen / 16], 1, m![
-                                    ChunkLen / 16 = 1 #{!} (ChunkLen / 16),
-                                    Dv
-                                ]>(t),
-                            );
-                        }
-                    }
-                };
-                load_half_burst(device, 2, &mut v_burst);
-                load_half_burst(device, 2 + G::SIZE, &mut z_burst);
-                (q_shard, k_shard, v_burst, z_burst)
-            },
-            |device, _c, o_burst| {
-                unsafe {
-                    o_burst
-                        .view()
-                        .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
-                            K % ({ Hk<K> }),
-                            { Gp<K> } = { GROUPS } # ({ Gp<K> }),
-                            ChunkLen % 16
-                        ]>(0)
-                        .reshape::<Chips, Cl<K>, m![
-                            K % ({ Hk<K> }),
-                            G # ({ Gp<K> }),
-                            ChunkHalf,
-                            R
-                        ], m![ChunkLen / 16, Dv]>()
+                        ]>(slot_base)
+                        .reshape::<Chips, m![R, G # ({ Slots<G> }), K, Dv]>()
                 }
-                .slice_tile::<m![ChunkHalf], 1, m![
-                    K % ({ Hk<K> }),
-                    G # ({ Gp<K> }),
-                    ChunkHalf = 1 # 2,
-                    R
-                ]>(0)
-                .tile::<m![ChunkLen / 16], 1, m![ChunkLen / 16 = 1 # (ChunkLen / 16), Dv]>(0)
-                .to_hbm_view(&mut device.tdma, unsafe {
-                    out.view_mut().reshape::<Chips, m![R, K, G, Dv]>()
-                });
-            },
+            .to_dm_view(&mut device.tdma, unsafe {
+                burst
+                    .view_mut()
+                    .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                        K % ({ Hk<K> }),
+                        { Gp<K> } = { GROUPS } #{!} ({ Gp<K> }),
+                        R # 16
+                    ]>(0)
+                    .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), R # 16], m![Dv]>()
+            });
+            let mut val: SmallValDm<bf16, K, Dv, R, Chips> = DmTensor::new();
+            burst.view().to_dm_view(&mut device.tdma, val.view_mut());
+            val
+        };
+
+        let v_c = load_vz(device, 2);
+        let z_c = load_vz(device, 2 + G::SIZE);
+
+        let silu_key = |device: &mut Device,
+                        raw: &SmallKeyDm<K, Dk, Dv, R, Chips>|
+         -> SmallKeyDm<K, Dk, Dv, R, Chips> {
+            device
+                .main
+                .begin(raw.view())
+                .fetch::<m![R, Dk / 8], m![Dk % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![R, Dk / 8], m![Dk % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![R, Dk / 4], m![Dk % 4]>()
+                .vector_silu()
+                .vector_widen_concat::<m![R, Dk / 8], m![Dk % 8]>()
+                .vector_final()
+                .cast::<bf16, m![Dk % 8 # 16]>()
+                .commit_trim::<m![Dk % 8]>()
+                .commit()
+        };
+
+        let k_c = silu_key(device, &k_raw);
+        let q_c = silu_key(device, &q_raw);
+
+        let decay_vrf: VrfTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![1 # 8]> = device
+            .sub
+            .begin(decay_dm.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .to_vrf();
+        let beta_vrf: VrfTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![1 # 8]> = device
+            .sub
+            .begin(beta_dm.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .to_vrf();
+
+        let r_c: SmallValDm<f32, K, Dv, R, Chips> = device
+            .main
+            .begin(k_c.view())
+            .fetch::<m![R, Dk / 16], m![Dk % 16]>()
+            .collect::<m![R, Dk / 16], m![Dk % 16]>()
+            .contract_outer::<m![R, Dk / 32], m![Dk % 32], _, _, _>(&s_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![R]>()
+            .contract_lane::<m![R], m![Dv % 8]>(LaneMode::Interleaved)
+            .commit_trim::<m![Dv % 8]>()
+            .commit();
+
+        let v_f32: SmallValDm<f32, K, Dv, R, Chips> = device
+            .main
+            .begin(v_c.view())
+            .fetch::<m![R], m![Dv % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![R], m![Dv % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R, Dv % 8 / 4], m![Dv % 4]>()
+            .vector_silu()
+            .vector_widen_concat::<m![R], m![Dv % 8]>()
+            .vector_final()
+            .commit_trim::<m![Dv % 8]>()
+            .commit();
+
+        let u_c: SmallValDm<bf16, K, Dv, R, Chips> = device
+            .main
+            .begin_interleaved::<GdnPair, _, _, _, _, _>(v_f32.view(), r_c.view())
+            .fetch::<m![R, GdnPair], m![Dv % 8]>()
+            .collect::<m![R, GdnPair], m![Dv % 8]>()
+            .vector_init()
+            .vector_intra_slice_unzip::<GdnPair, m![R]>()
+            .vector_narrow_split::<m![R, Dv % 8 / 4], m![Dv % 4]>()
+            .vector_fp_zip(FpBinaryOp::SubF)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &beta_vrf)
+            .vector_widen_concat::<m![R], m![Dv % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Dv % 8 # 16]>()
+            .commit_trim::<m![Dv % 8]>()
+            .commit();
+
+        let zero_u: SmallValDm<bf16, K, Dv, R, Chips> = device
+            .main
+            .begin(u_c.view())
+            .fetch::<m![R], m![Dv % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![R], m![Dv % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R, Dv % 8 / 4], m![Dv % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), 0.0)
+            .vector_widen_concat::<m![R], m![Dv % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Dv % 8 # 16]>()
+            .commit_trim::<m![Dv % 8]>()
+            .commit();
+
+        // Place SmallPad4 outermost before transpose so k_c (2 KiB) and u_c (128 B) copy contiguously.
+        let mut u_pad_pre: DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![SmallPad4, R, Dv % 8]> =
+            DmTensor::new();
+        zero_u
+            .view()
+            .to_dm_view(&mut device.tdma, u_pad_pre.view_mut());
+        u_c.view().to_dm_view(
+            &mut device.tdma,
+            u_pad_pre
+                .view_mut()
+                .tile::<m![SmallPad4], 1, m![SmallPad4 = 1 #{!} 4, R, Dv % 8]>(0),
         );
+        // SAFETY: `SmallPad4 * R == 4 * 8 == SmallPad32`.
+        let u_pad32_pre: DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![SmallPad32, Dv % 8]> =
+            unsafe { u_pad_pre.reshape() };
+
+        let mut k_pad_pre: DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![SmallPad4, R, Dk]> =
+            DmTensor::new();
+        k_c.view()
+            .to_dm_view(&mut device.tdma, k_pad_pre.view_mut());
+        // SAFETY: `SmallPad4 * R == 4 * 8 == SmallPad32`.
+        let k_pad32_pre: DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![SmallPad32, Dk]> =
+            unsafe { k_pad_pre.reshape() };
+
+        let u_pad32: DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8, SmallPad32]> = device
+            .main
+            .begin(u_pad32_pre.view())
+            .fetch::<m![SmallPad32], m![Dv % 8 # 16]>()
+            .collect::<m![SmallPad32], m![Dv % 8 # 16]>()
+            .transpose::<m![SmallPad32 / 4, Dv % 8], m![SmallPad32 % 4 # 16]>()
+            .commit_trim::<m![SmallPad32 % 4]>()
+            .commit();
+        let k_pad32: DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dk, SmallPad32]> = device
+            .main
+            .begin(k_pad32_pre.view())
+            .fetch::<m![Dk / 8, SmallPad32], m![Dk % 8 # 16]>()
+            .collect::<m![Dk / 8, SmallPad32], m![Dk % 8 # 16]>()
+            .transpose::<m![Dk / 8, SmallPad32 / 4, Dk % 8], m![SmallPad32 % 4 # 16]>()
+            .commit_trim::<m![SmallPad32 % 4]>()
+            .commit();
+
+        let u_trf: TrfTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8], m![SmallPad32]> = device
+            .sub
+            .begin(u_pad32.view())
+            .fetch::<m![Dv % 8, SmallPad32 / 16], m![SmallPad32 % 16]>()
+            .collect::<m![Dv % 8, SmallPad32 / 16], m![SmallPad32 % 16]>()
+            .to_trf();
+
+        let delta_s: StateDm<K, Dk, Dv, Chips> = device
+            .main
+            .begin(k_pad32.view())
+            .fetch::<m![Dk, SmallPad32 / 16], m![SmallPad32 % 16]>()
+            .collect::<m![Dk, SmallPad32 / 16], m![SmallPad32 % 16]>()
+            .contract_outer::<m![Dk, SmallPad32 / 32], m![SmallPad32 % 32], _, _, _>(&u_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![Dk]>()
+            .contract_lane::<m![Dk], m![Dv % 8]>(LaneMode::Interleaved)
+            .commit_trim::<m![Dv % 8]>()
+            .commit();
+
+        let decayed: StateDm<K, Dk, Dv, Chips> = device
+            .main
+            .begin(s_dm.view())
+            .fetch::<m![Dk], m![Dv % 8]>()
+            .collect::<m![Dk], m![Dv % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Dk, Dv % 8 / 4], m![Dv % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &decay_vrf)
+            .vector_widen_concat::<m![Dk], m![Dv % 8]>()
+            .vector_final()
+            .commit_trim::<m![Dv % 8]>()
+            .commit();
+        device
+            .main
+            .begin_interleaved::<GdnPair, _, _, _, _, _>(decayed.view(), delta_s.view())
+            .fetch::<m![Dk, GdnPair], m![Dv % 8]>()
+            .collect::<m![Dk, GdnPair], m![Dv % 8]>()
+            .vector_init()
+            .vector_zip::<GdnPair, m![Dk], m![Dk, Dv % 8 / 4], m![Dv % 4]>(FpBinaryOp::AddF)
+            .vector_final()
+            .commit_trim::<m![Dv % 8]>()
+            .commit_view(s_dm.view_mut());
+
+        let s_next_t = state_to_t(device, &s_dm);
+        let s_next_trf: TrfTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8], m![Dk]> = device
+            .sub
+            .begin(s_next_t.view())
+            .fetch::<m![Dv % 8, Dk / 16], m![Dk % 16]>()
+            .collect::<m![Dv % 8, Dk / 16], m![Dk % 16]>()
+            .to_trf();
+
+        let z_silu_vrf: VrfTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![R, Dv % 8]> = device
+            .main
+            .begin(z_c.view())
+            .fetch::<m![R], m![Dv % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![R], m![Dv % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R, Dv % 8 / 4], m![Dv % 4]>()
+            .vector_silu()
+            .vector_widen_concat::<m![R], m![Dv % 8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+
+        let o_dm: SmallValDm<bf16, K, Dv, R, Chips> = device
+            .main
+            .begin(q_c.view())
+            .fetch::<m![R, Dk / 16], m![Dk % 16]>()
+            .collect::<m![R, Dk / 16], m![Dk % 16]>()
+            .contract_outer::<m![R, Dk / 32], m![Dk % 32], _, _, _>(&s_next_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![R]>()
+            .contract_lane::<m![R], m![Dv % 8]>(LaneMode::Interleaved)
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R, Dv % 8 / 4], m![Dv % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &z_silu_vrf)
+            .vector_widen_concat::<m![R], m![Dv % 8]>()
+            .vector_final()
+            .cast::<bf16, m![Dv % 8 # 16]>()
+            .commit_trim::<m![Dv % 8]>()
+            .commit();
+
+        let mut o_burst: SmallBurstDm<K, Dv, R, Chips> = DmTensor::new();
+        o_dm.view().to_dm_view(&mut device.tdma, o_burst.view_mut());
+        let mut out = HbmTensor::<bf16, Chips, m![R, ValW]>::new();
+        unsafe {
+            o_burst
+                .view()
+                .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                    K % ({ Hk<K> }),
+                    { Gp<K> } = { GROUPS } # ({ Gp<K> }),
+                    R # 16
+                ]>(0)
+                .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G # ({ Gp<K> }), R # 16], m![Dv]>()
+        }
+        .to_hbm_view(&mut device.tdma, unsafe {
+            out.view_mut().reshape::<Chips, m![R, K, G, Dv]>()
+        });
+
+        // SAFETY: first `G` of `Gp` slice slots match `G # Gp` with identical stride.
+        unsafe {
+            s_dm.view()
+                .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
+                    K % ({ Hk<K> }),
+                    { Gp<K> } = { GROUPS } # ({ Gp<K> }),
+                    Dv / 8
+                ]>(0)
+                .reshape::<Chips, Cl<K>, m![K % ({ Hk<K> }), G # ({ Gp<K> }), Dv / 8], m![Dk, Dv % 8]>()
+        }
+        .to_hbm_view(&mut device.tdma, state.view_mut());
+
         crate::tensor::live::Small(out)
     }
 }
@@ -1822,6 +2020,7 @@ impl<
     ValW: AxisName,
     Chips: M,
     Env,
+    const GROUPS: usize,
 >
     Module<
         (
@@ -1831,14 +2030,14 @@ impl<
         ),
         Env,
         &mut GdnState<K, G, Dk, Dv, Chips>,
-    > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW>
+    > for ChunkWy<K, G, Dk, Dv, Chunks, ChunkLen, ValW, GROUPS>
 {
     type Output = HbmTensor<bf16, Chips, m![R, ValW]>;
 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
+        _env: Env,
         state: &mut GdnState<K, G, Dk, Dv, Chips>,
         (qkvz_in, gates, count): (
             &HbmTensor<bf16, Chips, m![R, QkvzW]>,
@@ -1846,7 +2045,6 @@ impl<
             &Value<Chips>,
         ),
     ) -> Self::Output {
-        let _ = env;
         let method = Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>;
         let live = count.extent::<m![R]>();
         if const { Chunks::SIZE == 1 && R::SIZE == 128 } && live <= 8 {
@@ -1858,6 +2056,9 @@ impl<
         } else if const { Chunks::SIZE == 1 && R::SIZE == 128 } && live <= 64 {
             let clean = zero_padded_qkvz::<R, QkvzW, Chips, 64>(device, qkvz_in);
             Module::forward(self, device, method, state, (&clean, gates))
+        } else if const { Chunks::SIZE > 1 } {
+            let live_chunks = live.div_ceil(ChunkLen::SIZE).clamp(1, Chunks::SIZE);
+            self.run_chunks(device, state, qkvz_in, gates, live_chunks)
         } else {
             Module::forward(self, device, method, state, (qkvz_in, gates))
         }
@@ -2000,5 +2201,100 @@ mod tests {
             Module::forward(&leaf, device, (), state, (q, k, v, gates))
         };
         let _ = _witness;
+    }
+
+    axes![
+        TestK = 8,
+        TestG = 3,
+        TestD = 128,
+        TestChunks = 1,
+        TestChunkLen = 64,
+        TestSmallR = 8,
+        TestQkvz = 8192,
+        TestVal = 3072
+    ];
+
+    #[device(chip = 1)]
+    fn small_chunk_wy(
+        device: &mut Device,
+        op: &ChunkWy<TestK, TestG, TestD, TestD, TestChunks, TestChunkLen, TestVal, 3>,
+        state: &mut GdnState<TestK, TestG, TestD, TestD, Chip>,
+        qkvz: &HbmTensor<bf16, Chip, m![TestSmallR, TestQkvz]>,
+        gates: &GdnGates<TestChunks, TestK, TestG, Chip>,
+    ) -> HbmTensor<bf16, Chip, m![TestSmallR, TestVal]> {
+        let mut owned: HbmTensor<bf16, Chip, m![TestSmallR, TestQkvz]> = HbmTensor::new();
+        qkvz.view().to_hbm_view(&mut device.tdma, owned.view_mut());
+        op.forward(
+            device,
+            (),
+            state,
+            (&crate::tensor::live::Small(owned), gates),
+        )
+        .0
+    }
+
+    /// Direct R=8 Small ChunkWy matches the exact gated-delta state update and silu-gated output.
+    #[tokio::test(flavor = "current_thread")]
+    async fn small_chunk_wy_matches_gated_delta_math() {
+        let mut device = crate::tests::open(small_chunk_wy.topology());
+        let op = ChunkWy::<TestK, TestG, TestD, TestD, TestChunks, TestChunkLen, TestVal, 3>::new();
+        let state_elems = <m![TestK, TestG, TestD / 8, TestD, TestD % 8] as M>::SIZE;
+        let mut state: GdnState<TestK, TestG, TestD, TestD, Chip> =
+            HostTensor::<f32, m![TestK, TestG, TestD / 8, TestD, TestD % 8]>::from_vec(vec![
+                0.0;
+                state_elems
+            ])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let qkvz_vals = vec![bf16::from_f32(0.25); TestSmallR::SIZE * TestQkvz::SIZE];
+        let qkvz = HostTensor::<bf16, m![TestSmallR, TestQkvz]>::from_vec(qkvz_vals)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let gate_elems = <m![TestChunks, TestK, TestG, 1 # 8] as M>::SIZE;
+        let gates = GdnGates {
+            decay: HostTensor::<f32, m![TestChunks, TestK, TestG, 1 # 8]>::from_vec(vec![
+                0.9;
+                gate_elems
+            ])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+            beta: HostTensor::<f32, m![TestChunks, TestK, TestG, 1 # 8]>::from_vec(vec![
+                0.05;
+                gate_elems
+            ])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+        };
+        let out = launch(
+            small_chunk_wy,
+            (&mut device, &op, &mut state, &qkvz, &gates),
+        )
+        .await
+        .unwrap()
+        .to_host::<m![TestSmallR, TestVal]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+        let silu = |x: f32| x / (1.0 + (-x).exp());
+        let q_s = silu(0.25);
+        let k_s = q_s;
+        let v_s = q_s;
+        let z_s = q_s;
+        let u = v_s * 0.05;
+        let s_entry = (TestSmallR::SIZE as f32) * k_s * u;
+        let expected = (TestD::SIZE as f32) * q_s * s_entry * z_s;
+        let max_err = out
+            .iter()
+            .map(|v| (v.to_f32() - expected).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err <= 2e-2,
+            "expected={expected:.6} got={} max_err={max_err:.6}",
+            out[0].to_f32()
+        );
     }
 }

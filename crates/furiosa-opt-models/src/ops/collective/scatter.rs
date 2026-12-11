@@ -2035,7 +2035,7 @@ where
         device: &mut Device,
         input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
     ) -> Self::Output {
-        let partial = self.linear.forward_c0_dp(device, &input.0);
+        let partial = Op::forward(&self.linear, device, input).0;
         Small(Module::forward(
             &super::AllReduce::<Parallel<2>>::default(),
             device,
@@ -2081,7 +2081,7 @@ where
         device: &mut Device,
         input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
     ) -> Self::Output {
-        let partial = self.linear.forward_c0_dp(device, &input.0);
+        let partial = Op::forward(&self.linear, device, input).0;
         let mut gathered: HbmTensor<bf16, super::Broadcast<2>, m![{ Symbol<Shard<2>> }, P, Width]> =
             HbmTensor::new();
         partial
@@ -2094,6 +2094,572 @@ where
             self.weight.tensor(),
         ))
         .forward_small_pair(device, &pair)
+    }
+}
+
+impl<P: AxisName, S: AxisName, W: AxisName, Env>
+    Module<
+        (
+            crate::tensor::live::Small<HbmTensor<bf16, ChipMap<2>, m![P, W]>>,
+            PhantomData<S>,
+        ),
+        Env,
+        &mut (),
+    > for ReduceScatter<Parallel<2>>
+{
+    type Output = HbmTensor<bf16, ChipMap<2>, m![S, W]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Env,
+        _: &mut (),
+        (input, _): (
+            crate::tensor::live::Small<HbmTensor<bf16, ChipMap<2>, m![P, W]>>,
+            PhantomData<S>,
+        ),
+    ) -> Self::Output {
+        type Full<S> = super::Pieces<S, 2>;
+        const {
+            assert!(P::SIZE <= S::SIZE && S::SIZE <= 256);
+        }
+        let mut full: HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Full<S>> }, W]> = HbmTensor::new();
+        let mut zeros: DmTensor<bf16, ChipMap<2>, m![2], m![S # 256], m![W]> = DmTensor::new();
+        zeros
+            .view_mut()
+            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+        zeros.view().to_hbm_view(&mut device.tdma, full.view_mut());
+        let mut dst: HbmTensor<bf16, ChipMap<2>, m![P # ({ Symbol<Full<S>> }), W]> =
+            unsafe { full.reshape() };
+        input.0.view().to_hbm_view(&mut device.tdma, dst.view_mut());
+        let full: HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Full<S>> }, W]> =
+            unsafe { dst.reshape() };
+        Module::forward(self, device, (), &mut (), full)
+    }
+}
+
+impl<
+    'l,
+    'a,
+    'v,
+    S: AxisName,
+    Width: AxisName,
+    Intermediate: AxisName,
+    Experts: AxisName,
+    TopK: AxisName,
+    Wave: AxisName,
+    const LOCAL_EXPERTS: usize,
+    const TOP_K: usize,
+    const EPSILON: usize,
+    const K: usize,
+    Router,
+    GuCodes,
+    GuScales,
+    DownCodes,
+    DownScales,
+    LocalIds,
+    RowRanks,
+    T,
+>
+    Op<(
+        Rows<bf16, 2, Pieces<S, 2>, Width>,
+        &'l HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, Experts]>,
+        &'a Rows<bf16, 2, Pieces<S, 2>, Width>,
+        &'v Value<ChipMap<2>>,
+    )>
+    for LinearScatterNorm<
+        WithResidual<
+            GroupedMoe<
+                LOCAL_EXPERTS,
+                TOP_K,
+                Router,
+                StackedSwiGlu<
+                    Pieces<S, 2>,
+                    Width,
+                    Intermediate,
+                    Experts,
+                    TopK,
+                    Wave,
+                    ChipMap<2>,
+                    StackedFp8<
+                        Experts,
+                        Width,
+                        Intermediate,
+                        ChipMap<2>,
+                        GuCodes,
+                        GuScales,
+                        DownCodes,
+                        DownScales,
+                    >,
+                    LocalIds,
+                    RowRanks,
+                >,
+            >,
+        >,
+        Parallel<2>,
+        Width,
+        EPSILON,
+        K,
+        ChipMap<2>,
+        T,
+    >
+where
+    Router: for<'r> Op<
+            &'r HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, Experts]>,
+            Output = Routes<Pieces<S, 2>, TopK, ChipMap<2>>,
+        >,
+    GuCodes: Borrow<HbmTensor<f8e4m3, ChipMap<2>, GuPackets<Experts, Width, Intermediate>>>,
+    GuScales: Borrow<HbmTensor<f32, ChipMap<2>, GuScaleLayout<Experts, Intermediate>>>,
+    DownCodes: Borrow<HbmTensor<f8e4m3, ChipMap<2>, DownPackets<Experts, Width, Intermediate>>>,
+    DownScales: Borrow<HbmTensor<f32, ChipMap<2>, DownScaleLayout<Experts, Width, Intermediate>>>,
+    LocalIds: Borrow<HbmTensor<i32, ChipMap<2>, m![Experts, 1 # 2]>>,
+    RowRanks: Borrow<HbmTensor<i32, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, 1 # 2]>>,
+    T: Borrow<HbmTensor<bf16, ChipMap<2>, m![Width]>>,
+{
+    type Output = QuantizedRows<S, Width, K, ChipMap<2>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (x, logits, residual, live_rows): (
+            Rows<bf16, 2, Pieces<S, 2>, Width>,
+            &'l HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, Experts]>,
+            &'a Rows<bf16, 2, Pieces<S, 2>, Width>,
+            &'v Value<ChipMap<2>>,
+        ),
+    ) -> Self::Output {
+        type HalfS<S> = Symbol<Part<S, 2>>;
+        type Gathered<S, W> =
+            HbmTensor<bf16, m![{ O<2> }], m![{ Symbol<Shard<2>> }, ShardPair, { HalfS<S> }, W]>;
+        const {
+            assert!(TileRows::<Width, 1>::SIZE == 128);
+            assert!(S::SIZE == 128 || S::SIZE == 256);
+            assert!(Width::SIZE.is_multiple_of(K));
+            assert!(K.is_multiple_of(TileParts::<Width, 1>::SIZE));
+            assert!(256usize.is_multiple_of(K));
+            assert!(KChunk::<Width, K>::SIZE.is_multiple_of(8));
+        }
+        let routes = self.linear.0.router.forward(&mut *device, logits);
+        let mut gathered_raw: Gathered<S, Width> = HbmTensor::new();
+        self.linear.0.routed.run_halves_live(
+            device,
+            &x,
+            &routes,
+            Some(residual),
+            Some(live_rows),
+            |device, half, buf| {
+                // SAFETY: `RowHalves == O<2>` and `Part<Pieces<S, 2>, 4> == Part<S, 2>`.
+                let parts = unsafe {
+                    buf.view()
+                        .reshape::<ChipMap<2>, m![{ O<2> }, { HalfS<S> }, Width]>()
+                };
+                parts.to_hbm_view(
+                    &mut device.tdma,
+                    gathered_raw.view_mut().tile::<m![ShardPair], 1, m![
+                        { Symbol<Shard<2>> },
+                        ShardPair = 1 #{!} 2,
+                        { HalfS<S> },
+                        Width
+                    ]>(half),
+                );
+            },
+        );
+        // SAFETY: destination chip index `O<2>` equals `ChipMap<2>` and `[ShardPair, HalfS]` equals `S`.
+        let gathered: HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Shard<2>> }, S, Width]> =
+            unsafe { gathered_raw.reshape() };
+        reduce_norm_gathered::<S, Width, EPSILON, K>(device, &gathered, self.weight.tensor())
+    }
+}
+
+impl<
+    'l,
+    'a,
+    'v,
+    P: AxisName,
+    S: AxisName,
+    Width: AxisName,
+    Intermediate: AxisName,
+    Experts: AxisName,
+    TopK: AxisName,
+    Wave: AxisName,
+    const LOCAL_EXPERTS: usize,
+    const TOP_K: usize,
+    const EPSILON: usize,
+    const K: usize,
+    Router,
+    GuCodes,
+    GuScales,
+    DownCodes,
+    DownScales,
+    LocalIds,
+    RowRanks,
+    T,
+>
+    Op<(
+        Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>,
+        &'l Small<HbmTensor<bf16, ChipMap<2>, m![P, Experts]>>,
+        &'a Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>,
+        &'v Value<ChipMap<2>>,
+    )>
+    for LinearScatterNorm<
+        WithResidual<
+            GroupedMoe<
+                LOCAL_EXPERTS,
+                TOP_K,
+                Router,
+                StackedSwiGlu<
+                    Pieces<S, 2>,
+                    Width,
+                    Intermediate,
+                    Experts,
+                    TopK,
+                    Wave,
+                    ChipMap<2>,
+                    StackedFp8<
+                        Experts,
+                        Width,
+                        Intermediate,
+                        ChipMap<2>,
+                        GuCodes,
+                        GuScales,
+                        DownCodes,
+                        DownScales,
+                    >,
+                    LocalIds,
+                    RowRanks,
+                >,
+            >,
+        >,
+        Parallel<2>,
+        Width,
+        EPSILON,
+        K,
+        ChipMap<2>,
+        T,
+    >
+where
+    Router: for<'r> Op<
+            &'r HbmTensor<bf16, ChipMap<2>, m![P, Experts]>,
+            Output = Routes<P, TopK, ChipMap<2>>,
+        >,
+    GuCodes: Borrow<HbmTensor<f8e4m3, ChipMap<2>, GuPackets<Experts, Width, Intermediate>>>,
+    GuScales: Borrow<HbmTensor<f32, ChipMap<2>, GuScaleLayout<Experts, Intermediate>>>,
+    DownCodes: Borrow<HbmTensor<f8e4m3, ChipMap<2>, DownPackets<Experts, Width, Intermediate>>>,
+    DownScales: Borrow<HbmTensor<f32, ChipMap<2>, DownScaleLayout<Experts, Width, Intermediate>>>,
+    LocalIds: Borrow<HbmTensor<i32, ChipMap<2>, m![Experts, 1 # 2]>>,
+    RowRanks: Borrow<HbmTensor<i32, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, 1 # 2]>>,
+    T: Borrow<HbmTensor<bf16, ChipMap<2>, m![Width]>>,
+{
+    type Output = Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (x, logits, residual, live_rows): (
+            Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>,
+            &'l Small<HbmTensor<bf16, ChipMap<2>, m![P, Experts]>>,
+            &'a Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>,
+            &'v Value<ChipMap<2>>,
+        ),
+    ) -> Self::Output {
+        let routes = self.linear.0.router.forward(&mut *device, &logits.0);
+        let partial = self.linear.0.routed.run_for::<P>(
+            device,
+            &x.0,
+            &routes,
+            Some(&residual.0),
+            Some(live_rows),
+        );
+        let reduced = Small(Module::forward(
+            &super::AllReduce::<Parallel<2>>::default(),
+            device,
+            (),
+            &mut (),
+            partial,
+        ));
+        Op::forward(
+            &crate::ops::normalization::RmsNorm::<Width, EPSILON, ChipMap<2>, _>::new(Weight::new(
+                self.weight.tensor(),
+            )),
+            device,
+            &reduced,
+        )
+    }
+}
+
+impl<
+    'l,
+    'a,
+    'v,
+    S: AxisName,
+    Width: AxisName,
+    Intermediate: AxisName,
+    Experts: AxisName,
+    TopK: AxisName,
+    Wave: AxisName,
+    const LOCAL_EXPERTS: usize,
+    const TOP_K: usize,
+    Router,
+    GuCodes,
+    GuScales,
+    DownCodes,
+    DownScales,
+    LocalIds,
+    RowRanks,
+>
+    Op<(
+        Rows<bf16, 2, Pieces<S, 2>, Width>,
+        &'l HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, Experts]>,
+        &'a Rows<bf16, 2, Pieces<S, 2>, Width>,
+        &'v Value<ChipMap<2>>,
+    )>
+    for LinearScatter<
+        WithResidual<
+            GroupedMoe<
+                LOCAL_EXPERTS,
+                TOP_K,
+                Router,
+                StackedSwiGlu<
+                    Pieces<S, 2>,
+                    Width,
+                    Intermediate,
+                    Experts,
+                    TopK,
+                    Wave,
+                    ChipMap<2>,
+                    StackedFp8<
+                        Experts,
+                        Width,
+                        Intermediate,
+                        ChipMap<2>,
+                        GuCodes,
+                        GuScales,
+                        DownCodes,
+                        DownScales,
+                    >,
+                    LocalIds,
+                    RowRanks,
+                >,
+            >,
+        >,
+        Parallel<2>,
+    >
+where
+    Router: for<'r> Op<
+            &'r HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, Experts]>,
+            Output = Routes<Pieces<S, 2>, TopK, ChipMap<2>>,
+        >,
+    GuCodes: Borrow<HbmTensor<f8e4m3, ChipMap<2>, GuPackets<Experts, Width, Intermediate>>>,
+    GuScales: Borrow<HbmTensor<f32, ChipMap<2>, GuScaleLayout<Experts, Intermediate>>>,
+    DownCodes: Borrow<HbmTensor<f8e4m3, ChipMap<2>, DownPackets<Experts, Width, Intermediate>>>,
+    DownScales: Borrow<HbmTensor<f32, ChipMap<2>, DownScaleLayout<Experts, Width, Intermediate>>>,
+    LocalIds: Borrow<HbmTensor<i32, ChipMap<2>, m![Experts, 1 # 2]>>,
+    RowRanks: Borrow<HbmTensor<i32, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, 1 # 2]>>,
+{
+    type Output = Rows<bf16, 2, S, Width>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (x, logits, residual, live_rows): (
+            Rows<bf16, 2, Pieces<S, 2>, Width>,
+            &'l HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, Experts]>,
+            &'a Rows<bf16, 2, Pieces<S, 2>, Width>,
+            &'v Value<ChipMap<2>>,
+        ),
+    ) -> Self::Output {
+        type HalfS<S> = Symbol<Part<S, 2>>;
+        type Gathered<S, W> =
+            HbmTensor<bf16, m![{ O<2> }], m![{ Symbol<Shard<2>> }, ShardPair, { HalfS<S> }, W]>;
+        let routes = self.linear.0.router.forward(&mut *device, logits);
+        let mut gathered_raw: Gathered<S, Width> = HbmTensor::new();
+        self.linear.0.routed.run_halves_live(
+            device,
+            &x,
+            &routes,
+            Some(residual),
+            Some(live_rows),
+            |device, half, buf| {
+                // SAFETY: `RowHalves == O<2>` and `Part<Pieces<S, 2>, 4> == Part<S, 2>`.
+                let parts = unsafe {
+                    buf.view()
+                        .reshape::<ChipMap<2>, m![{ O<2> }, { HalfS<S> }, Width]>()
+                };
+                parts.to_hbm_view(
+                    &mut device.tdma,
+                    gathered_raw.view_mut().tile::<m![ShardPair], 1, m![
+                        { Symbol<Shard<2>> },
+                        ShardPair = 1 #{!} 2,
+                        { HalfS<S> },
+                        Width
+                    ]>(half),
+                );
+            },
+        );
+        // SAFETY: `[ShardPair, HalfS]` equals `S`, and flattening `[S, Width]` is contiguous.
+        let flat = unsafe {
+            gathered_raw
+                .reshape::<m![{ O<2> }], m![{ Symbol<Shard<2>> }, { Symbol<Flat<S, Width>> }]>()
+        };
+        let reduced = ReduceScatter::<Parallel<2>>::default()
+            .reduce_gathered::<bf16, Flat<S, Width>>(device, flat);
+        // SAFETY: inverse of row-major flattening above.
+        unsafe { reduced.reshape::<ChipMap<2>, m![S, Width]>() }
+    }
+}
+
+impl<
+    'l,
+    'a,
+    'v,
+    P: AxisName,
+    S: AxisName,
+    Width: AxisName,
+    Intermediate: AxisName,
+    Experts: AxisName,
+    TopK: AxisName,
+    Wave: AxisName,
+    const LOCAL_EXPERTS: usize,
+    const TOP_K: usize,
+    Router,
+    GuCodes,
+    GuScales,
+    DownCodes,
+    DownScales,
+    LocalIds,
+    RowRanks,
+>
+    Op<(
+        Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>,
+        &'l Small<HbmTensor<bf16, ChipMap<2>, m![P, Experts]>>,
+        &'a Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>,
+        &'v Value<ChipMap<2>>,
+    )>
+    for LinearScatter<
+        WithResidual<
+            GroupedMoe<
+                LOCAL_EXPERTS,
+                TOP_K,
+                Router,
+                StackedSwiGlu<
+                    Pieces<S, 2>,
+                    Width,
+                    Intermediate,
+                    Experts,
+                    TopK,
+                    Wave,
+                    ChipMap<2>,
+                    StackedFp8<
+                        Experts,
+                        Width,
+                        Intermediate,
+                        ChipMap<2>,
+                        GuCodes,
+                        GuScales,
+                        DownCodes,
+                        DownScales,
+                    >,
+                    LocalIds,
+                    RowRanks,
+                >,
+            >,
+        >,
+        Parallel<2>,
+    >
+where
+    Router: for<'r> Op<
+            &'r HbmTensor<bf16, ChipMap<2>, m![P, Experts]>,
+            Output = Routes<P, TopK, ChipMap<2>>,
+        >,
+    GuCodes: Borrow<HbmTensor<f8e4m3, ChipMap<2>, GuPackets<Experts, Width, Intermediate>>>,
+    GuScales: Borrow<HbmTensor<f32, ChipMap<2>, GuScaleLayout<Experts, Intermediate>>>,
+    DownCodes: Borrow<HbmTensor<f8e4m3, ChipMap<2>, DownPackets<Experts, Width, Intermediate>>>,
+    DownScales: Borrow<HbmTensor<f32, ChipMap<2>, DownScaleLayout<Experts, Width, Intermediate>>>,
+    LocalIds: Borrow<HbmTensor<i32, ChipMap<2>, m![Experts, 1 # 2]>>,
+    RowRanks: Borrow<HbmTensor<i32, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, 1 # 2]>>,
+{
+    type Output = Rows<bf16, 2, S, Width>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (x, logits, residual, live_rows): (
+            Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>,
+            &'l Small<HbmTensor<bf16, ChipMap<2>, m![P, Experts]>>,
+            &'a Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>,
+            &'v Value<ChipMap<2>>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(S::SIZE >= P::SIZE && S::SIZE.is_multiple_of(P::SIZE));
+        }
+        let routes = self.linear.0.router.forward(&mut *device, &logits.0);
+        let partial = self.linear.0.routed.run_for::<P>(
+            device,
+            &x.0,
+            &routes,
+            Some(&residual.0),
+            Some(live_rows),
+        );
+        let reduced = Module::forward(
+            &super::AllReduce::<Parallel<2>>::default(),
+            device,
+            (),
+            &mut (),
+            partial,
+        );
+        let mut padded: Rows<bf16, 2, S, Width> = HbmTensor::new();
+        for blk in 0..S::SIZE / P::SIZE {
+            // SAFETY: `S` splits into `S / P` blocks of `P` rows; tile 0 holds the live small rows.
+            let dst = unsafe {
+                padded
+                    .view_mut()
+                    .reshape::<ChipMap<2>, m![S / P, P, Width]>()
+            }
+            .tile::<m![S / P], 1, m![S / P = 1 #{!} (S / P), P, Width]>(blk);
+            reduced.view().to_hbm_view(&mut device.tdma, dst);
+        }
+        padded
+    }
+}
+
+impl<'x, In: AxisName, Width: AxisName, P: AxisName, const EPSILON: usize, W, Sc, Format, T>
+    Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
+    for LinearScatterRms<
+        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Parallel<2>,
+        Width,
+        EPSILON,
+        ChipMap<2>,
+        T,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Width>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Width]>>,
+    T: Borrow<HbmTensor<bf16, ChipMap<2>, m![Width]>>,
+{
+    type Output = Small<HbmTensor<bf16, ChipMap<2>, m![P, Width]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
+    ) -> Self::Output {
+        let partial = Op::forward(&self.linear, device, input);
+        let reduced = Small(Module::forward(
+            &super::AllReduce::<Parallel<2>>::default(),
+            device,
+            (),
+            &mut (),
+            partial.0,
+        ));
+        Op::forward(
+            &crate::ops::normalization::RmsNorm::<Width, EPSILON, ChipMap<2>, _>::new(Weight::new(
+                self.weight.tensor(),
+            )),
+            device,
+            &reduced,
+        )
     }
 }
 
