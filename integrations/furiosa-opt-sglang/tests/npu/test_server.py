@@ -1057,7 +1057,10 @@ def test_refuses_embedding_options_for_score_head(
             body = body | {"model": json.load(response)["model_path"]}
     with pytest.raises(HTTPError) as error:
         server(path, body)
-    assert reason in json.load(error.value)["error"]["message"]
+    refusal = json.load(error.value)
+    # SGLang's OpenAI routes answer with a flat error object; its native routes nest it.
+    message = refusal["message"] if path.startswith("/v1/") else refusal["error"]["message"]
+    assert reason in message
 
 
 @pytest.mark.feature("Reranking")

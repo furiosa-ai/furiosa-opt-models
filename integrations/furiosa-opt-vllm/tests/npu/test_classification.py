@@ -7,7 +7,7 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import Reference, post
+from conftest import Reference, leased_llm, post
 from integrations.conftest import Session
 
 if TYPE_CHECKING:
@@ -51,18 +51,15 @@ def reference(row: Row) -> Reference:
 
 @pytest.fixture(scope="module")
 def llm(options: Options) -> Generator[LLM]:
-    from vllm import LLM
-
-    llm = LLM(
+    with leased_llm(
         **options,
         max_num_seqs=2,
         # Smaller than the first prompt, so it is prefilled in chunks.
         max_num_batched_tokens=16,
         enable_chunked_prefill=True,
         enable_prefix_caching=True,
-    )
-    yield llm
-    llm.llm_engine.engine_core.shutdown()
+    ) as llm:
+        yield llm
 
 
 def raw(llm: LLM, prompts: list[str]) -> tuple[torch.Tensor, list[list[int]]]:

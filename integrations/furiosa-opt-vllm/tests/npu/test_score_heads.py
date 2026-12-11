@@ -119,17 +119,22 @@ def served(head: Head, tmp_path_factory: pytest.TempPathFactory) -> Generator[Se
         if head.calibrated
         else PoolerConfig(task=head.task)
     )
-    with leased_llm(
-        model=str(directory),
-        runner="pooling",
-        convert="classify",
-        dtype="bfloat16",
-        max_num_seqs=2,
-        max_num_batched_tokens=16,
-        enable_chunked_prefill=True,
-        pooler_config=pooler,
-    ) as llm:
-        yield Served(llm, head, weight, bias)
+    # test_activates compares a prompt's scores across calls bit for bit, which only a batch
+    # invariant load keeps: otherwise a row's last bits follow the rows that share its steps, and
+    # chunked prefill with the prefix cache shares them differently from call to call.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
+        with leased_llm(
+            model=str(directory),
+            runner="pooling",
+            convert="classify",
+            dtype="bfloat16",
+            max_num_seqs=2,
+            max_num_batched_tokens=16,
+            enable_chunked_prefill=True,
+            pooler_config=pooler,
+        ) as llm:
+            yield Served(llm, head, weight, bias)
 
 
 def scores(served: Served, use_activation: bool | None) -> tuple[torch.Tensor, list[list[int]]]:
@@ -251,9 +256,10 @@ def test_scores_tokens(served: Served, decoder: PreTrainedModel) -> None:
         ids = torch.tensor([unactivated.prompt_token_ids])
         with torch.inference_mode():
             rows = decoder(input_ids=ids).last_hidden_state[0]
-        Reference(decoder, served.weight, served.bias).check(
-            unactivated.outputs.data * SIGMA + MEAN, rows
-        )
+        logits = unactivated.outputs.data
+        if served.head.calibrated:
+            logits = logits * SIGMA + MEAN
+        Reference(decoder, served.weight, served.bias).check(logits, rows)
         expected = (
             unactivated.outputs.data.sigmoid()
             if served.head.labels == 1 and served.head.problem is None
