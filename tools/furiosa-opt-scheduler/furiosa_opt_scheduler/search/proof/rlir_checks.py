@@ -15,6 +15,7 @@ from .rlir_defects import (
     defect_floor_us,
     parse_tag,
 )
+from .rlir_sync_checks import detect_sync_defects
 
 
 def detect_compiler_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
@@ -233,4 +234,5 @@ def detect_compiler_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefe
                     why,
                 )
             )
+    defects.extend(detect_sync_defects(graph, machine))
     return defects

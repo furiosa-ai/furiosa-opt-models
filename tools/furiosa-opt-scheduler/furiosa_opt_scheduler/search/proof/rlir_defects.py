@@ -40,6 +40,13 @@ class DefectKind(StrEnum):
     SLICE_MAPPING_ILLEGAL = "slice_mapping_illegal"
     TDMA_SHUFFLE_HOL = "tdma_shuffle_hol"
     SPLIT_DM_SHUFFLE = "split_dm_shuffle"
+    WAR_CORESYNC_MISSING = "war_coresync_missing"
+    SCATTER_SYNC_STORM = "scatter_sync_storm"
+    TINY_TDMA_HOL = "tiny_tdma_hol"
+    MULTI_IF_DRAIN = "multi_if_drain"
+    PREFETCH_MAIN_SERIAL = "prefetch_main_serial"
+    DM_LIVE_ACROSS_IF = "dm_live_across_if"
+    HBM2HBM_STAIRCASE = "hbm2hbm_staircase"
 
 
 class RlirDefect(NamedTuple):
@@ -51,46 +58,34 @@ class RlirDefect(NamedTuple):
 
 def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
     match kind:
-        case DefectKind.CLUSTER_SYNC:
+        case DefectKind.CLUSTER_SYNC | DefectKind.GATHER_DRAIN | DefectKind.SUB_TDMA_STALL:
             return machine.sync_us
-        case DefectKind.GATHER_DRAIN:
+        case DefectKind.SOURCE_BARRIER | DefectKind.SLICE_MAPPING_ILLEGAL:
             return machine.sync_us
-        case DefectKind.TASK_SPLIT:
+        case DefectKind.TASK_SPLIT | DefectKind.SPM_FRAGMENTATION | DefectKind.WAR_CORESYNC_MISSING:
             return machine.core_sync_us
         case DefectKind.DMA_AMPLIFY:
             return 0.0
-        case DefectKind.BRANCH_DRAIN:
+        case DefectKind.BRANCH_DRAIN | DefectKind.MULTI_IF_DRAIN | DefectKind.DM_LIVE_ACROSS_IF:
             return machine.branch_exit_drain_us
         case DefectKind.DM_BANK_TIMEOUT:
             return 0.70
-        case DefectKind.MERGE_SYNC:
+        case DefectKind.MERGE_SYNC | DefectKind.CODE_WALL | DefectKind.LOOP_PHI_COPY:
             return machine.loop_barrier_drain_us
-        case DefectKind.SUB_TDMA_STALL:
-            return machine.sync_us
-        case DefectKind.SOURCE_BARRIER:
-            return machine.sync_us
         case DefectKind.SPM_REUSE_WAIT:
             return SPM_REUSE_MIN_NS / 1000.0
-        case DefectKind.CODE_WALL:
-            return machine.loop_barrier_drain_us
-        case DefectKind.MULTICHIP_SYNC_SERIAL:
+        case DefectKind.MULTICHIP_SYNC_SERIAL | DefectKind.RETURNING_MC_SYNC:
             return machine.multi_chip_once_us
-        case DefectKind.LOOP_PHI_COPY:
-            return machine.loop_barrier_drain_us
+        case DefectKind.TDMA_SHUFFLE_HOL | DefectKind.SPLIT_DM_SHUFFLE:
+            return machine.multi_chip_once_us
         case DefectKind.VECTOR_FP_DIV:
             return VECTOR_FP_DIV_MIN_US
-        case DefectKind.SPM_FRAGMENTATION:
-            return machine.core_sync_us
-        case DefectKind.RETURNING_MC_SYNC:
-            return machine.multi_chip_once_us
         case DefectKind.EXTENT_RANK_HBM:
             return machine.core_imp_cmd_us
-        case DefectKind.SLICE_MAPPING_ILLEGAL:
-            return machine.sync_us
-        case DefectKind.TDMA_SHUFFLE_HOL:
-            return machine.multi_chip_once_us
-        case DefectKind.SPLIT_DM_SHUFFLE:
-            return machine.multi_chip_once_us
+        case DefectKind.SCATTER_SYNC_STORM | DefectKind.HBM2HBM_STAIRCASE:
+            return 8.0 * machine.sync_us
+        case DefectKind.TINY_TDMA_HOL | DefectKind.PREFETCH_MAIN_SERIAL:
+            return machine.branch_exit_drain_us
         case unreachable:
             assert_never(unreachable)
 

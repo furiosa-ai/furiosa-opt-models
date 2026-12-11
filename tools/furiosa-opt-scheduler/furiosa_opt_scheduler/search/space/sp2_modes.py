@@ -44,19 +44,6 @@ def parse_sp2_opts(op: pr.Op) -> Sp2Options:
     )
 
 
-def pair_group_steps(dur_u: float, w_b: int, store_step: Step | None = None) -> StepChain:
-    """Build a 2-slot double-buffered pair-group MoE step chain with exact makespan dur_u."""
-    wb0 = max(1, math.ceil(w_b * 0.1))
-    st = (
-        Step("pg_dma_pro", Engine.DMA, 0.1 * dur_u, (), (1,), 0, wb0),
-        Step("pg_dma_body", Engine.DMA, 0.8 * dur_u, (0,), (1,), 0, max(0, w_b - wb0)),
-        Step("pg_mac_body", Engine.MAIN, 0.8 * dur_u, (0,), (0, 1)),
-        Step("pg_mac_tail", Engine.MAIN, 0.1 * dur_u, (1, 2), (0, 1)),
-    )
-    full = (*st, store_step) if store_step is not None else st
-    return StepChain(full, len(full) - 1)
-
-
 def emit_sp2_modes(
     w: SliceWork,
     seen: set[str],

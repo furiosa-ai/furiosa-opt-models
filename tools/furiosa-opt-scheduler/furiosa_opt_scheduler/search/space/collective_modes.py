@@ -12,6 +12,9 @@ from ...machine import decode_skew_laws as dsl, laws, window_sweep_laws as wsl
 from ...machine.spec import Machine
 
 CHIP_ONCE_DM_US: Final[float] = 2.25
+AR_STRIDED_128B_GBPS: Final[float] = 25.0
+AR_WIDE_256B_GBPS: Final[float] = 135.0
+AR_STRIDED_DEC_EXTRA_US: Final[float] = 6.1
 TP4_ONLY_COLLECTIVES = frozenset(
     {"reduce_scatter", "all_gather", "broadcast", "all_to_all", "fast_allreduce"}
 )
@@ -91,6 +94,19 @@ def four_chip_alts(
     if use_floor:
         p4 = packed_4bit_us(pay)
         out.append(PairAlt(f"pcie_{tag}_fp4_{sp}", p4.us, p4.wire_bytes))
+        raw_sb = op.attrs.get("store_burst_bytes", op.attrs.get("ar_store_burst_bytes", 0))
+        sbb = int(raw_sb) if isinstance(raw_sb, (int, float)) else 0
+        if 0 < sbb < 256:
+            pay4 = max(1, math.ceil(pay * (0.5 / eb)))
+            sc = m.stream_tbps / 1.40
+            nar_u = (
+                p4.us
+                + pay4 / (AR_STRIDED_128B_GBPS * (sbb / 128.0) * sc * 1_000.0)
+                + AR_STRIDED_DEC_EXTRA_US * (pay4 / 655_360.0) / sc
+            )
+            wid_u = p4.us + pay4 / (AR_WIDE_256B_GBPS * sc * 1_000.0)
+            out.append(PairAlt(f"pcie_{tag}_fp4_strided{sbb}_{sp}", nar_u, p4.wire_bytes))
+            out.append(PairAlt(f"pcie_{tag}_fp4_wide256_{sp}", wid_u, p4.wire_bytes))
     if can_commute:
         cpay = max(1, math.ceil(pay * ci / co))
         out.append(PairAlt(f"pcie_{tag}_commute_{sp}", pcie_floor_us(m, cpay) + bounce, 3 * cpay))

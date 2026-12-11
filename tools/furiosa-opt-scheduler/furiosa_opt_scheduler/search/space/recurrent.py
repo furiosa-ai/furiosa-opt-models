@@ -12,6 +12,7 @@ from ...machine import laws
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .fusion import build_io_cuts
+from .stos_modes import conv1d_vrf_modes
 
 CONV1D_VRF_ELEMS_PER_US: Final[float] = 640.0
 CONV1D_PER_ROW_HBM_US: Final[float] = 11.4
@@ -183,6 +184,8 @@ def conv1d_modes(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
     oc = tuple(
         make_tpl(t, t.space if (t and t.space != Space.UNKNOWN) else Space.HBM) for t in outs
     ) or (make_tpl(None, Space.HBM),)
+    if vrf_c := conv1d_vrf_modes(op, ic, oc, ip, nb, m):
+        return tuple(vrf_c)
     if "tile_rows" in op.attrs or "active_slices_per_cluster" in op.attrs:
         rows = infer_rows(outs[0] if outs else (ins[0] if ins else None))
         ch_raw = op.attrs.get("channels", 6144)

@@ -15,12 +15,15 @@ from .clock import (
     StreamInterval as StreamInterval,
     pair_overlap_penalty as pair_overlap_penalty,
     pcie_dma_contention,
+    stovrf_stretch_us,
 )
 
 PCIE_UNIDIR_4CHIP_GBPS: Final[float] = 34.0
 PCIE_UNIDIR_SETUP_US: Final[float] = 5.0
 SRAM_WRITE_TBPS: Final[float] = 1.22
 GATHER_DM_STRETCH: Final[float] = 0.14
+STOS_STOVRF_STRETCH: Final[float] = 9.73
+SUB_VRF_SYNC_US: Final[float] = 2.25
 
 
 class FifoShare(StrEnum):
@@ -33,12 +36,14 @@ class BarrierKind(StrEnum):
     GATHER_DRAIN = "gather_drain"
     MULTICHIP_ACQUIRE = "multichip_acquire"
     MULTICHIP_TDMA_LOCK = "multichip_tdma_lock"
+    SUB_VRF_SYNC = "sub_vrf_sync"
 
 
 class DmPortMode(StrEnum):
     NONE = "none"
     SRAM_XCLUSTER = "sram_xcluster"
     GATHER_DM_CONTEND = "gather_dm_contend"
+    STOS_STOVRF_CONTEND = "stos_stovrf_contend"
 
 
 class PcieFloorMode(StrEnum):
@@ -111,6 +116,7 @@ def simulate_timeline(
     main_all: list[StreamInterval] = []
     sram_xc: list[StreamInterval] = []
     gather_dm: list[StreamInterval] = []
+    sub_vrf: list[StreamInterval] = []
     for i, st in enumerate(steps):
         fifo = step_fifo(st)
         ready = max(free.at(st.engine), prev_issue) if in_order else free.at(st.engine)
@@ -123,6 +129,7 @@ def simulate_timeline(
                 ready = max(ready, free.at(Engine.DMA), free.at(Engine.COLLECTIVE))
             case unreachable:
                 assert_never(unreachable)
+        sync_tax = 0.0
         match st.barrier:
             case BarrierKind.NONE:
                 pass
@@ -133,12 +140,15 @@ def simulate_timeline(
                 ready = max(ready, free.at(Engine.COLLECTIVE))
             case BarrierKind.MULTICHIP_TDMA_LOCK:
                 ready = max(ready, free.at(Engine.DMA), free.at(Engine.MAIN), free.at(Engine.SUB))
+            case BarrierKind.SUB_VRF_SYNC:
+                ready = max(ready, free.at(Engine.MAIN), free.at(Engine.SUB))
+                sync_tax = SUB_VRF_SYNC_US * (2.0 / machine.clock_ghz)
             case unreachable:
                 assert_never(unreachable)
         for dep in st.deps:
             if 0 <= dep < i and ends[dep] > ready:
                 ready = ends[dep]
-        dur = max(0.0, st.us)
+        dur = max(0.0, st.us) + sync_tax
         if st.engine == Engine.DMA and st.sram_write_bytes > 0:
             sw_tbps = SRAM_WRITE_TBPS * (machine.stream_tbps / 1.40)
             dur = max(dur, st.sram_write_bytes / (sw_tbps * 1e6))
@@ -173,7 +183,7 @@ def simulate_timeline(
             match step_dm_port(st):
                 case DmPortMode.NONE:
                     pass
-                case DmPortMode.SRAM_XCLUSTER:
+                case DmPortMode.SRAM_XCLUSTER | DmPortMode.STOS_STOVRF_CONTEND:
                     sram_xc.append(StreamInterval(ready, end))
                 case DmPortMode.GATHER_DM_CONTEND:
                     gather_dm.append(StreamInterval(ready, end))
@@ -192,11 +202,14 @@ def simulate_timeline(
                 sub_sw.append(StreamInterval(ready, end))
             if st.trf_half >= 0:
                 sub_trf.append(StreamInterval(ready, end, 0, st.trf_half))
+            if st.dm_port == DmPortMode.STOS_STOVRF_CONTEND or "stovrf" in st.name.lower():
+                sub_vrf.append(StreamInterval(ready, end))
     cont = pcie_dma_contention(pcie_spans, dma_spans, machine.pcie_hbm_contention_us_per_mib)
     cont += pair_overlap_penalty(main_sw, sub_sw, machine.switch_ring_contention_us)
     cont += pair_overlap_penalty(
         main_trf, sub_trf, machine.trf_write_contention_us, match_trf_half=True
     )
+    cont += stovrf_stretch_us(sub_vrf, sram_xc, STOS_STOVRF_STRETCH)
     if main_all and sram_xc:
         for ms in main_all:
             for xs in sram_xc:

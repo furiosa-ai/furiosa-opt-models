@@ -129,6 +129,27 @@ def pair_overlap_penalty(
     return total
 
 
+def stovrf_stretch_us(
+    sub_vrf: Sequence[StreamInterval],
+    sram_xc: Sequence[StreamInterval],
+    stretch_mult: float,
+) -> float:
+    """Price Sub StoVrf stretch when concurrent StoS DMA contends on the DM read port."""
+    if not sub_vrf or not sram_xc or stretch_mult <= 0.0:
+        return 0.0
+    total = 0.0
+    for sv in sub_vrf:
+        sdur = sv.end_us - sv.start_us
+        if sdur <= 0.0:
+            continue
+        ov = sum(
+            max(0.0, min(sv.end_us, xs.end_us) - max(sv.start_us, xs.start_us)) for xs in sram_xc
+        )
+        if ov > 0.0:
+            total += stretch_mult * min(ov, sdur)
+    return total
+
+
 @dataclass(frozen=True, slots=True)
 class EngineJob:
     release_us: float

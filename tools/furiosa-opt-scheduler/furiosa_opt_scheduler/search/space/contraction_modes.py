@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Final
 
 from ...ir import program as pr
 from ...ir.program import Engine, Space
@@ -23,10 +22,8 @@ from .collective_modes import cluster_imbalance_us
 from .contraction_hw import DEFAULT_HW, CandSink, HwOptions, parse_hw_opts
 from .cuts import CutCandidate, Step
 from .loop_steps import SP_PAIRS, SliceWork, build_contraction_steps, build_io
-from .sp2_modes import DEFAULT_SP2, Sp2Options, pair_group_steps, parse_sp2_opts
-
-ACTIVE_PAIR_GROUP_US: Final[float] = 36.8
-STATIC_PAIR_GROUP_US: Final[float] = 29.5
+from .moe_modes import PairMoeArgs, emit_paircl_moe
+from .sp2_modes import DEFAULT_SP2, Sp2Options, parse_sp2_opts
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +39,8 @@ class ContractionOptions:
     sp2: Sp2Options = DEFAULT_SP2
     pair_groups: int = 0
     active_pair_groups: int = 0
+    paircl_dispatch: bool = False
+    supergroup_wave: int = 0
 
 
 DEFAULT_OPTS = ContractionOptions()
@@ -70,6 +69,8 @@ def parse_contraction_opts(op: pr.Op) -> ContractionOptions:
         sp2=parse_sp2_opts(op),
         pair_groups=ai("pair_groups"),
         active_pair_groups=ai("active_pair_groups"),
+        paircl_dispatch=bool(op.attrs.get("paircl_dispatch", False)),
+        supergroup_wave=ai("supergroup_wave"),
     )
 
 
@@ -136,24 +137,26 @@ def emit_moe_dispatch(
         cands,
         sp_meta,
     )
-    if opts.pair_groups > 0 or opts.active_pair_groups > 0:
-        tot_pg = opts.pair_groups or max(16, opts.active_pair_groups)
-        n_act = min(tot_pg, max(1, opts.active_pair_groups or opts.active_groups or tot_pg))
-        act_u, st_u = n_act * ACTIVE_PAIR_GROUP_US * d_sc, tot_pg * STATIC_PAIR_GROUP_US * d_sc
-        ost_s = Step("o_store", Engine.DMA, ost_u, (3,), (), 0, act_ob) if act_ob > 0 else None
-        pg_modes = (
-            ("active_pair_group_dbuf", act_u, round(wb * n_act / tot_pg)),
-            ("static_pair_groups_dbuf", st_u, wb),
+    if (
+        opts.pair_groups > 0
+        or opts.active_pair_groups > 0
+        or opts.paircl_dispatch
+        or opts.supergroup_wave > 0
+    ):
+        req = PairMoeArgs(
+            pk,
+            pn,
+            act_e,
+            act_ab,
+            act_ob,
+            ost_u,
+            opts.pair_groups,
+            opts.active_pair_groups,
+            opts.active_groups,
+            opts.paircl_dispatch,
+            opts.supergroup_wave,
         )
-        for mode, dur_u, w_b in pg_modes:
-            for asp, osp in SP_PAIRS:
-                cn = (
-                    f"{mode}_k{pk}_n{pn}_cG{w.ptag}_b2_{asp.lower()}_{osp.lower()}_{w.tm.tag}_r{mc}"
-                )
-                if cn not in seen:
-                    seen.add(cn)
-                    ch = pair_group_steps(dur_u, w_b, ost_s if osp == Space.HBM else None)
-                    sink.add(cn, ch, asp, osp, 4, 2, mode, act_ab, act_ob)
+        emit_paircl_moe(w, seen, sink, req)
         return
     pg = max(1, math.ceil(act_e / 16))
     sg_tax = 0.06 * mbl.SUPERGROUP_16PG_FIXED_US * d_sc

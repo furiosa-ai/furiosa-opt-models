@@ -18,6 +18,7 @@ from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .dma_modes import multicast_hw_modes
 from .fusion import build_io_cuts
+from .sram_modes import aligned_store_modes, bcast_ring_reject, hbm_bcast_cand, weight_mcast_modes
 from .transfer_modes import multicast_sram_us
 
 
@@ -66,27 +67,17 @@ def switch_ring_cands(
     ):
         rsz = max(2, attr_int(op, "ring_size", 256))
         pkts = max(1, attr_int(op, "packets", max(1, math.ceil(src_b / max(1, m.flit_bytes)))))
+        tdma_b = attr_int(op, "tdma_broadcast_bytes", 0)
         rc = pfl.switch_ring_broadcast_vs_stos_us(m, max(1, src_b), ring_size=rsz, packets=pkts)
-        out.append(
-            make_candidate(
-                f"custom_bcast_ring{rsz}",
-                op,
-                ic,
-                oc,
-                (Step("custom_bcast", Engine.MAIN, rc.custom_broadcast_us, (), ip_k),),
-                1,
-            )
-        )
-        out.append(
-            make_candidate(
-                "tdma_stos_copy",
-                op,
-                ic,
-                oc,
-                (Step("tdma_stos", Engine.DMA, rc.tdma_stos_us, (), ip_k),),
-                1,
-            )
-        )
+        if tdma_b > 0:
+            out.append(hbm_bcast_cand(op, ic, oc, ip_k, tdma_b, m))
+        if not bcast_ring_reject(m, pkts, rsz, tdma_b):
+            st_c = (Step("custom_bcast", Engine.MAIN, rc.custom_broadcast_us, (), ip_k),)
+            out.append(make_candidate(f"custom_bcast_ring{rsz}", op, ic, oc, st_c, 1))
+        st_s = (Step("tdma_stos", Engine.DMA, rc.tdma_stos_us, (), ip_k),)
+        if tdma_b == 0:
+            out.append(make_candidate("tdma_stos_copy", op, ic, oc, st_s, 1))
+    out.extend(weight_mcast_modes(op, ic, oc, ip_k, src_b, m))
     out.extend(multicast_hw_modes(op, ic, oc, ip_k, src_b, m))
     return out
 
@@ -214,6 +205,10 @@ def unaligned_store_candidates(
     if run_b % brl.HBM_WRITE_UNIT_BYTES == 0:
         st_a = (Step(f"{prefix}_aligned_256b", Engine.DMA, raw_u, (), ip_t, 0, store_b),)
         return (make_candidate(f"{prefix}_aligned_256b_dm", op, ic_dm, oc, st_a, 1),)
+    if l27 := aligned_store_modes(
+        op, ic_dm, oc, ip_t, store_b, run_b, m, prefix=prefix, scatter_layout=scatter_layout
+    ):
+        return tuple(l27)
     aligned_run = math.ceil(run_b / brl.HBM_WRITE_UNIT_BYTES) * brl.HBM_WRITE_UNIT_BYTES
     stage_u = laws.tdma(m, max(64, math.ceil(store_b / m.slices_per_chip)), run_bytes=256)
     burst_u = brl.unaligned_hbm_store_rmw_us(m, store_b, aligned_run).store_us

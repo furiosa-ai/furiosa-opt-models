@@ -1,0 +1,185 @@
+"""Active StoS shatter, burst fanout, HBM->HBM staircase, strided DMA, and conv1d VRF modes."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from typing import Final
+
+from ...ir.program import Engine, Op, ShapeTemplate, Space, TensorSpec
+from ...machine import laws
+from ...machine.spec import Machine
+from .cuts import CutCandidate, Step, make_candidate
+from .fusion import build_io_cuts
+from .transfer_modes import attr_int, multicast_sram_us
+
+VRF_SUB_SYNC_TAX_US: Final[float] = 2.25
+VRF_SLICE_BYTES: Final[int] = 8_192
+CONV_ZIP_EXTRA_US: Final[float] = 9.8
+HBM2HBM_COPY_US: Final[float] = 1.06
+DM_SHIFT_PACKED_US: Final[float] = 1.5
+STOS_SHATTER_GBPS: Final[float] = 14.0
+STOS_ALIGNED_GBPS: Final[float] = 200.0
+HBM_BCAST_256B_GBPS: Final[float] = 1_100.0
+STRIDED_64B_TBPS: Final[float] = 0.287
+WIDE_256B_TBPS: Final[float] = 1.30
+
+
+def conv1d_vrf_modes(
+    op: Op,
+    ic: Sequence[ShapeTemplate],
+    oc: Sequence[ShapeTemplate],
+    ip_t: Sequence[int],
+    nb: int,
+    m: Machine,
+) -> list[CutCandidate]:
+    """Price 1-pass intra-slice reduce vs interleaved-zip vs sub to_vrf sync boundaries."""
+    if "to_vrf_syncs" not in op.attrs and "conv_taps" not in op.attrs:
+        return []
+    ic_t, oc_t, ip_k = tuple(ic), tuple(oc), tuple(ip_t)
+    clk = 2.0 / m.clock_ghz
+    taps = max(2, attr_int(op, "conv_taps", 4))
+    syncs = max(1, attr_int(op, "to_vrf_syncs", max(1, math.ceil(nb / VRF_SLICE_BYTES))))
+    base_u = laws.ve(m, max(1, math.ceil(nb / max(1, m.slices_per_chip)))) * taps
+    zip_u = base_u + CONV_ZIP_EXTRA_US * clk
+    vrf_u = base_u + syncs * VRF_SUB_SYNC_TAX_US * clk
+    return [
+        make_candidate(
+            "conv1d_intra_slice_reduce",
+            op,
+            ic_t,
+            oc_t,
+            (Step("conv_intra_red", Engine.MAIN, base_u, (), ip_k),),
+            2,
+        ),
+        make_candidate(
+            "conv1d_interleaved_zip",
+            op,
+            ic_t,
+            oc_t,
+            (Step("conv_zip_pass", Engine.MAIN, zip_u, (), ip_k),),
+            2,
+        ),
+        make_candidate(
+            "conv1d_sub_vrf_tiled",
+            op,
+            ic_t,
+            oc_t,
+            (Step("conv_sub_vrf", Engine.SUB, vrf_u, (), ip_k),),
+            2,
+        ),
+    ]
+
+
+def stos_shatter_modes(
+    op: Op,
+    ic: Sequence[ShapeTemplate],
+    oc: Sequence[ShapeTemplate],
+    ip_t: Sequence[int],
+    tb: int,
+    m: Machine,
+) -> list[CutCandidate]:
+    """Emit HBM->HBM staircase, cross-cluster StoS gcd<=32 shatter, and burst_dm 8x->16x."""
+    ic_t, oc_t, ip_k = tuple(ic), tuple(oc), tuple(ip_t)
+    bw_sc, clk = m.stream_tbps / 1.40, 2.0 / m.clock_ghz
+    out: list[CutCandidate] = []
+    if "hbm_to_hbm_copies" in op.attrs:
+        copies = max(1, attr_int(op, "hbm_to_hbm_copies", 32))
+        stair_u = copies * HBM2HBM_COPY_US * clk
+        shift_u = DM_SHIFT_PACKED_US * clk
+        st_h2h = (Step("hbm2hbm_stair", Engine.DMA, stair_u, (), ip_k, 0, tb),)
+        st_sh = (Step("dm_shift_pack", Engine.MAIN, shift_u, (), ip_k),)
+        out.append(make_candidate("dma_hbm2hbm_staircase", op, ic_t, oc_t, st_h2h, 1))
+        out.append(make_candidate("dma_dm_shift_direct", op, ic_t, oc_t, st_sh, 2))
+    if "src_chunk" in op.attrs and "dst_chunk" in op.attrs and tb > 0:
+        sc = max(1, attr_int(op, "src_chunk", 256))
+        dc = max(1, attr_int(op, "dst_chunk", 96))
+        shat = math.gcd(sc, dc) <= 32
+        stos_bw = (STOS_SHATTER_GBPS if shat else STOS_ALIGNED_GBPS) * bw_sc
+        stos_u = tb / (stos_bw * 1_000.0)
+        hbm_u = m.gather_start_us + tb / (HBM_BCAST_256B_GBPS * bw_sc * 1_000.0)
+        tiles = max(1, math.ceil(tb / max(1, m.slices_per_chip * m.flit_bytes)))
+        bc1_u = m.broadcast1_start_us + tiles * m.broadcast1_tile_us
+        nm = "stos_xcluster_shatter" if shat else "stos_xcluster_aligned"
+        out.append(make_candidate(nm, op, ic_t, oc_t, (Step(nm, Engine.DMA, stos_u, (), ip_k),), 2))
+        st_hbm = (Step("hbm_b256", Engine.DMA, hbm_u, (), ip_k, 0, tb),)
+        st_bc1 = (Step("sw_bcast1", Engine.SUB, bc1_u, (), ip_k),)
+        out.append(make_candidate("hbm_bcast_256b", op, ic_t, oc_t, st_hbm, 2))
+        out.append(make_candidate("switch_bcast1", op, ic_t, oc_t, st_bc1, 2))
+    if bool(op.attrs.get("burst_dm_fanout", False)) and tb > 0:
+        dst_sl = max(16, attr_int(op, "dst_slices", 256))
+        src_lo = max(1, attr_int(op, "src_slices", 16))
+        fan_hi = max(16, dst_sl // src_lo)
+        u_f8 = tb / (STOS_ALIGNED_GBPS * bw_sc * 1_000.0)
+        u_fhi = u_f8 * (fan_hi / 8.0)
+        out.append(
+            make_candidate(
+                "burst_dm_fan8", op, ic_t, oc_t, (Step("burst_f8", Engine.DMA, u_f8, (), ip_k),), 2
+            )
+        )
+        out.append(
+            make_candidate(
+                f"burst_dm_fan{fan_hi}",
+                op,
+                ic_t,
+                oc_t,
+                (Step(f"burst_f{fan_hi}", Engine.DMA, u_fhi, (), ip_k),),
+                2,
+            )
+        )
+    return out
+
+
+def strided_dma_modes(
+    op: Op,
+    ins: Sequence[TensorSpec | None],
+    outs: Sequence[TensorSpec | None],
+    ip: Sequence[int],
+    tb: int,
+    m: Machine,
+) -> list[CutCandidate]:
+    """Price dense strided <256B HBM3 burst cliff (~287 GB/s) vs 256B wide + InterTranspose."""
+    if ("strided_burst_bytes" not in op.attrs and "slice_burst_bytes" not in op.attrs) or tb <= 0:
+        return []
+    ip_t = tuple(ip)
+    ic_h = build_io_cuts(op, list(ins), list(outs), Space.HBM).in_cuts
+    oc_d = build_io_cuts(op, list(ins), list(outs), Space.DM).out_cuts
+    bb = max(1, attr_int(op, "strided_burst_bytes", attr_int(op, "slice_burst_bytes", 64)))
+    fan = max(1, attr_int(op, "multicast_factor", 1))
+    sram_u = multicast_sram_us(m, tb, fan)
+    scale = m.stream_tbps / 1.40
+    narrow_tbps = (
+        STRIDED_64B_TBPS * scale * (bb / 64.0)
+        if bb <= 64
+        else (
+            (STRIDED_64B_TBPS + (WIDE_256B_TBPS - STRIDED_64B_TBPS) * ((bb - 64) / 192.0)) * scale
+            if bb < 256
+            else WIDE_256B_TBPS * scale
+        )
+    )
+    eff_b = tb * fan if bb < 256 else tb
+    narrow_u = max(m.gather_start_us + eff_b / (narrow_tbps * 1e6), sram_u)
+    wide_u = max(m.gather_start_us + tb / (WIDE_256B_TBPS * scale * 1e6), sram_u)
+    flits = max(1, math.ceil(tb / max(1, m.slices_per_chip * m.flit_bytes)))
+    xp_u = laws.inter_transpose(m, flits, slice1=4, slice0=1)
+    return [
+        make_candidate(
+            f"dma_strided_{bb}b",
+            op,
+            ic_h,
+            oc_d,
+            (Step(f"dma_st_{bb}b", Engine.DMA, narrow_u, (), ip_t, 0, tb),),
+            2,
+        ),
+        make_candidate(
+            "dma_wide256_transpose",
+            op,
+            ic_h,
+            oc_d,
+            (
+                Step("dma_w256", Engine.DMA, wide_u, (), ip_t, 0, tb),
+                Step("sub_inter_xp", Engine.SUB, xp_u, (0,), ()),
+            ),
+            2,
+        ),
+    ]

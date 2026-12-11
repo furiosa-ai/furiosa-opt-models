@@ -177,7 +177,12 @@ def build_contractions(
         if kc == 1 and nc == 1 and gc > 1:
             emit_scale_restore(w, seen, cands, sp_meta)
             continue
-        if gc > 1 and (opts.pair_groups > 0 or opts.active_pair_groups > 0):
+        if gc > 1 and (
+            opts.pair_groups > 0
+            or opts.active_pair_groups > 0
+            or opts.paircl_dispatch
+            or opts.supergroup_wave > 0
+        ):
             emit_active_contraction_modes(
                 w, seen, cands, sp_meta, opts=opts, target_names=target_names
             )

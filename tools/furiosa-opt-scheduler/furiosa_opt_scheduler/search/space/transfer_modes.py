@@ -20,15 +20,26 @@ from .loop_steps import SP_PAIRS, SliceWork, build_contraction_steps, build_io
 
 INDIRECT_CURVE = ((256, 0.30), (512, 0.51), (2_048, 0.635), (16_384, 1.20))
 INDIRECT_DESC_RATE: Final[float] = 1200.0
-STRIDED_64B_TBPS: Final[float] = 0.287
-WIDE_256B_TBPS: Final[float] = 1.30
+INDIRECT_DESC_WAVE_US: Final[float] = 2.15
+INDIRECT_HBM_TBPS: Final[float] = 1.44
+HBM_SPREAD_BYTES: Final[int] = 192_000
 
 
-def indirect_gather_us(m: Machine, gb: int, atom_b: int, descs: int = 0) -> float:
-    """Price indirect DmaGather across (atom_bytes, descs) burst and descriptor-rate floors."""
+def indirect_gather_us(
+    m: Machine, gb: int, atom_b: int, descs: int = 0, table_bytes: int = 0
+) -> float:
+    """Price indirect DmaGather across (atom_bytes, descs, table_bytes) channel-spread floors."""
     if gb <= 0:
         return m.gather_start_us
     ab = max(1, atom_b)
+    ch_frac = min(1.0, max(1.0 / 16.0, table_bytes / HBM_SPREAD_BYTES)) if table_bytes > 0 else 1.0
+    eff_descs = descs if descs > 0 else max(1, math.ceil(gb / ab))
+    desc_u = eff_descs / (INDIRECT_DESC_RATE * (m.clock_ghz / 2.0))
+    if ab >= 8_192:
+        desc_waves = max(1.0, eff_descs / 512.0)
+        launch = m.gather_start_us + INDIRECT_DESC_WAVE_US * desc_waves * (2.0 / m.clock_ghz)
+        bw = INDIRECT_HBM_TBPS * (m.stream_tbps / 1.40) * ch_frac
+        return max(launch + gb / (bw * 1e6), m.gather_start_us + desc_u)
     tbps = INDIRECT_CURVE[-1][1]
     if ab <= INDIRECT_CURVE[0][0]:
         tbps = INDIRECT_CURVE[0][1] * (ab / INDIRECT_CURVE[0][0])
@@ -37,9 +48,7 @@ def indirect_gather_us(m: Machine, gb: int, atom_b: int, descs: int = 0) -> floa
             if ab <= x1:
                 tbps = y0 + (y1 - y0) * ((ab - x0) / (x1 - x0))
                 break
-    eff_descs = descs if descs > 0 else max(1, math.ceil(gb / ab))
-    desc_u = eff_descs / (INDIRECT_DESC_RATE * (m.clock_ghz / 2.0))
-    bw_u = gb / (tbps * (m.gather_tbps / 1.005) * 1e6)
+    bw_u = gb / (tbps * ch_frac * (m.gather_tbps / 1.005) * 1e6)
     return m.gather_start_us + max(bw_u, desc_u)
 
 
@@ -136,8 +145,8 @@ def indirect_gather_modes(
     ic_h = build_io_cuts(op, list(ins), list(outs), Space.HBM).in_cuts
     oc_d = build_io_cuts(op, list(ins), list(outs), Space.DM).out_cuts
     bb = max(1, attr_int(op, "indirect_burst_bytes", attr_int(op, "indirect_atom_bytes", 256)))
-    descs = attr_int(op, "indirect_descs", 0)
-    ind_u = indirect_gather_us(m, gb, bb, descs)
+    descs, tbl_b = attr_int(op, "indirect_descs", 0), attr_int(op, "table_bytes", 0)
+    ind_u = indirect_gather_us(m, gb, bb, descs, tbl_b)
     out: list[CutCandidate] = [
         make_candidate(
             f"gather_indirect_{bb}b",
@@ -148,6 +157,18 @@ def indirect_gather_modes(
             2,
         )
     ]
+    if 0 < tbl_b < HBM_SPREAD_BYTES:
+        sp_u = indirect_gather_us(m, gb, bb, descs, 0)
+        out.append(
+            make_candidate(
+                "gather_spread_table",
+                op,
+                ic_h,
+                oc_d,
+                (Step("g_spread_tbl", Engine.DMA, sp_u, (), ip_t, 0, gb),),
+                2,
+            )
+        )
     pg_attr = attr_int(op, "page_atom_bytes", 0)
     if (
         pg_attr > bb
@@ -176,62 +197,6 @@ def indirect_gather_modes(
             Step("g_shared_bc", Engine.MAIN, bcast_u, (0,), ()),
         )
         out.append(make_candidate("gather_row_shared", op, ic_h, oc_d, st_sh, 2))
-    return out
-
-
-def strided_dma_modes(
-    op: Op,
-    ins: Sequence[TensorSpec | None],
-    outs: Sequence[TensorSpec | None],
-    ip: Sequence[int],
-    tb: int,
-    m: Machine,
-) -> list[CutCandidate]:
-    """Price dense strided <256B HBM3 burst cliff (~287 GB/s) vs 256B wide + InterTranspose."""
-    if ("strided_burst_bytes" not in op.attrs and "slice_burst_bytes" not in op.attrs) or tb <= 0:
-        return []
-    ip_t = tuple(ip)
-    ic_h = build_io_cuts(op, list(ins), list(outs), Space.HBM).in_cuts
-    oc_d = build_io_cuts(op, list(ins), list(outs), Space.DM).out_cuts
-    bb = max(1, attr_int(op, "strided_burst_bytes", attr_int(op, "slice_burst_bytes", 64)))
-    fan = max(1, attr_int(op, "multicast_factor", 1))
-    sram_u = multicast_sram_us(m, tb, fan)
-    scale = m.stream_tbps / 1.40
-    narrow_tbps = (
-        STRIDED_64B_TBPS * scale * (bb / 64.0)
-        if bb <= 64
-        else (
-            (STRIDED_64B_TBPS + (WIDE_256B_TBPS - STRIDED_64B_TBPS) * ((bb - 64) / 192.0)) * scale
-            if bb < 256
-            else WIDE_256B_TBPS * scale
-        )
-    )
-    eff_b = tb * fan if bb < 256 else tb
-    narrow_u = max(m.gather_start_us + eff_b / (narrow_tbps * 1e6), sram_u)
-    wide_u = max(m.gather_start_us + tb / (WIDE_256B_TBPS * scale * 1e6), sram_u)
-    flits = max(1, math.ceil(tb / max(1, m.slices_per_chip * m.flit_bytes)))
-    xp_u = laws.inter_transpose(m, flits, slice1=4, slice0=1)
-    out = [
-        make_candidate(
-            f"dma_strided_{bb}b",
-            op,
-            ic_h,
-            oc_d,
-            (Step(f"dma_st_{bb}b", Engine.DMA, narrow_u, (), ip_t, 0, tb),),
-            2,
-        ),
-        make_candidate(
-            "dma_wide256_transpose",
-            op,
-            ic_h,
-            oc_d,
-            (
-                Step("dma_w256", Engine.DMA, wide_u, (), ip_t, 0, tb),
-                Step("sub_inter_xp", Engine.SUB, xp_u, (0,), ()),
-            ),
-            2,
-        ),
-    ]
     return out
 
 

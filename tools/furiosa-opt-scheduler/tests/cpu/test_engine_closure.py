@@ -1720,7 +1720,7 @@ def test_indirect_gather_atom_desc_bw_scaling_and_page32_preference() -> None:
     assert 13.5 <= u_256 <= 15.5
     assert 16.0 <= u_512 <= 18.0
     assert 6.2 <= u_2k <= 7.8
-    assert 6.8 <= u_16k <= 8.5
+    assert 8.5 <= u_16k <= 9.2
     assert indirect_gather_us(m, 4_194_304, 2_048, 32_768) > u_2k * 2.0
 
     gb = 4_194_304
@@ -2376,3 +2376,505 @@ def test_causal_conv1d_slice_utilization_scaling_ranks_row_slice_tiling_first() 
     assert c_row.cp_us() < c_ch24.cp_us() * 0.35
     assert c_ch24.cp_us() * 6.0 < c_hbm.cp_us()
     assert sol_c.chosen["conv"].startswith("conv1d_row_slice_tiled")
+
+
+def test_indirect_gather_512desc_channel_spread_ar_store_and_multicast_2x() -> None:
+    """512-desc gather intercept + small-table channel spread, AR 256-B store, and 2x multicast."""
+    from furiosa_opt_scheduler.search.space.transfer_modes import indirect_gather_us
+
+    m = Machine(chips=1)
+    u_8k = indirect_gather_us(m, 4_194_304, 8_192, 512, table_bytes=4_460_000)
+    u_16k = indirect_gather_us(m, 8_388_608, 16_384, 512, table_bytes=4_460_000)
+    u_small = indirect_gather_us(m, 8_388_608, 16_384, 512, table_bytes=131_072)
+    assert 5.6 <= u_8k <= 6.3
+    assert 8.6 <= u_16k <= 9.1
+    assert 11.2 <= u_small <= 11.9
+    assert u_small - u_16k >= 2.3
+
+    gb = 8_388_608
+    ts_g = {
+        0: TensorSpec(0, "tbl", Space.HBM, "bf16", FrozenMapping({"T": 65_536}), 131_072),
+        1: TensorSpec(1, "idx", Space.HBM, "i32", FrozenMapping({"I": 512}), 2_048),
+        2: TensorSpec(2, "out", Space.DM, "bf16", FrozenMapping({"V": gb // 2}), gb),
+    }
+    op_g = Op(
+        "g_tbl",
+        "dmagather",
+        OpRole.GATHER,
+        (0, 1),
+        (2,),
+        attrs=FrozenMapping(
+            {
+                "indirect_burst_bytes": 16_384,
+                "indirect_descs": 512,
+                "table_bytes": 131_072,
+                "by_byte_offsets": True,
+            }
+        ),
+    )
+    prog_g = Program("gather_small_tbl", (0, 1), (2,), (op_g,), FrozenMapping(ts_g))
+    pk_g = populate_all(prog_g, m)
+    sol_g = fos.solve(prog_g, SearchSpec(machine=m))
+    assert sol_g.verdict.verified
+    c_sm = next(c for c in pk_g.raw["g_tbl"] if c.name == "gather_indirect_16384b")
+    c_sp = next(c for c in pk_g.raw["g_tbl"] if c.name == "gather_spread_table")
+    assert c_sp.cp_us() + 2.3 <= c_sm.cp_us()
+    assert sol_g.chosen["g_tbl"] == "gather_spread_table"
+
+    m4 = Machine(chips=4)
+    ar_b = 1_310_720
+    ts_ar = {
+        0: TensorSpec(0, "x", Space.DM, "fp8", FrozenMapping({"R": 256, "H": 5120}), ar_b),
+        1: TensorSpec(1, "y", Space.DM, "fp8", FrozenMapping({"R": 256, "H": 5120}), ar_b),
+    }
+    op_ar = Op(
+        "ar",
+        "fast_allreduce",
+        OpRole.PCIE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping(
+            {"collective": "fast_allreduce", "allow_packed_4bit": True, "store_burst_bytes": 128}
+        ),
+    )
+    prog_ar = Program("ar_store_cliff", (0,), (1,), (op_ar,), FrozenMapping(ts_ar))
+    pk_ar = populate_all(prog_ar, m4, chips=4)
+    sol_ar = fos.solve(prog_ar, SearchSpec(machine=m4, chips=4))
+    assert sol_ar.verdict.verified
+    c_nar = next(c for c in pk_ar.raw["ar"] if "fp4_strided128" in c.name)
+    c_wid = next(c for c in pk_ar.raw["ar"] if "fp4_wide256" in c.name)
+    assert c_nar.cp_us() - c_wid.cp_us() >= 20.0
+    assert "wide256" in sol_ar.chosen["ar"] or "fp4_dm" in sol_ar.chosen["ar"]
+
+    p_mc = dma_prog(
+        "wob_mcast",
+        4_194_304,
+        op_type="multicast",
+        role=OpRole.MULTICAST,
+        attrs={"multicast_factor": 4, "allow_2x_multicast": True},
+    )
+    pk_mc = populate_all(p_mc, m4, chips=4)
+    sol_mc = fos.solve(p_mc, SearchSpec(machine=m4, chips=4))
+    assert sol_mc.verdict.verified
+    c_4x = next(c for c in pk_mc.raw["x"] if c.name == "multicast_weight_4x")
+    c_2x = next(c for c in pk_mc.raw["x"] if c.name == "multicast_weight_2x")
+    assert 12.5 <= c_4x.cp_us() <= 14.5
+    assert 6.3 <= c_2x.cp_us() <= 7.6
+    assert sol_mc.chosen["x"] == "multicast_weight_2x"
+
+
+def test_aligned_256b_scatter_zero_pair_tiny_tdma_hol_and_supergroup_w32_flip() -> None:
+    """256-B scatter pack & zero-pair, tiny to_dm_view FIFO HoL, and W=32 SuperGroup TU flip."""
+    m = Machine(chips=4)
+    ts_sc = {
+        0: TensorSpec(0, "src", Space.DM, "bf16", FrozenMapping({"B": 640_000}), 1_280_000),
+        1: TensorSpec(1, "idx", Space.HBM, "i32", FrozenMapping({"I": 4096}), 16_384),
+        2: TensorSpec(2, "dst", Space.HBM, "bf16", FrozenMapping({"B": 640_000}), 1_280_000),
+    }
+    op_sc = Op(
+        "sc",
+        "dmascatter",
+        OpRole.GATHER,
+        (0, 1),
+        (2,),
+        attrs=FrozenMapping({"slice_run_bytes": 160, "scatter_pack": 8}),
+    )
+    prog_sc = Program("scatter_160b", (0, 1), (2,), (op_sc,), FrozenMapping(ts_sc))
+    pk_sc = populate_all(prog_sc, m, chips=4)
+    sol_sc = fos.solve(prog_sc, SearchSpec(machine=m, chips=4))
+    assert sol_sc.verdict.verified
+    c_bad = next(c for c in pk_sc.raw["sc"] if c.name == "scatter_unaligned_rmw_dm")
+    c_pk = next(c for c in pk_sc.raw["sc"] if c.name == "scatter_inter_pack_256b_dm")
+    assert c_bad.cp_us() >= 80.0
+    assert c_pk.cp_us() <= 12.0
+    assert sol_sc.chosen["sc"] == "scatter_inter_pack_256b_dm"
+
+    ts_z = {
+        0: TensorSpec(0, "src", Space.DM, "bf16", FrozenMapping({"B": 3_200_000}), 6_400_000),
+        1: TensorSpec(1, "dst", Space.HBM, "bf16", FrozenMapping({"B": 3_200_000}), 6_400_000),
+    }
+    op_z = Op(
+        "zinit",
+        "dma",
+        OpRole.GATHER,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"slice_run_bytes": 3_200, "zero_init": True}),
+    )
+    prog_z = Program("zero_3200b", (0,), (1,), (op_z,), FrozenMapping(ts_z))
+    pk_z = populate_all(prog_z, m, chips=4)
+    sol_z = fos.solve(prog_z, SearchSpec(machine=m, chips=4))
+    assert sol_z.verdict.verified
+    z_un = next(c for c in pk_z.raw["zinit"] if c.name == "dma_unaligned_rmw_dm")
+    z_pr = next(c for c in pk_z.raw["zinit"] if c.name == "dma_zero_pair_256b_dm")
+    assert z_un.cp_us() >= 70.0
+    assert z_pr.cp_us() <= 10.0
+    assert sol_z.chosen["zinit"] == "dma_zero_pair_256b_dm"
+
+    p_hol = dma_prog(
+        "tiny_hol",
+        512,
+        op_type="multicast",
+        role=OpRole.MULTICAST,
+        attrs={"prefetch_window_us": 42.0, "tu_consumer_us": 31.0, "tiny_view_bytes": 512},
+    )
+    pk_hol = populate_all(p_hol, m, chips=4)
+    sol_hol = fos.solve(p_hol, SearchSpec(machine=m, chips=4))
+    assert sol_hol.verdict.verified
+    c_hol = next(c for c in pk_hol.raw["x"] if c.name == "scale_tiny_to_dm_hol")
+    c_zdm = next(c for c in pk_hol.raw["x"] if c.name == "scale_zero_dma_reshape")
+    assert c_hol.cp_us() - c_zdm.cp_us() >= 30.0
+    assert sol_hol.chosen["x"] == "scale_zero_dma_reshape"
+
+    p_w16 = proj_prog(
+        "sg_w16",
+        16,
+        2048,
+        512,
+        groups=128,
+        fp8=True,
+        attrs={"pair_groups": 8, "supergroup_wave": 16},
+    )
+    p_w32 = proj_prog(
+        "sg_w32",
+        32,
+        2048,
+        512,
+        groups=128,
+        fp8=True,
+        attrs={"pair_groups": 8, "supergroup_wave": 32},
+    )
+    pk16, pk32 = populate_all(p_w16, m, chips=4), populate_all(p_w32, m, chips=4)
+    c16 = next(c for c in pk16.raw["proj"] if c.name.startswith("supergroup_wave16_"))
+    c32 = next(c for c in pk32.raw["proj"] if c.name.startswith("supergroup_wave32_"))
+    assert 930.0 <= c16.cp_us() <= 1010.0
+    assert 1920.0 <= c32.cp_us() <= 2200.0
+    assert c32.engine_us(Engine.MAIN) > 2.0 * (8 * 63.2)
+
+
+def test_custom_broadcast_ring256_rejection_and_sub_vrf_sync_tax() -> None:
+    """CustomBroadcast ring=256 on 32 KiB loses to 35.5 us TDMA bcast; to_vrf sync costs 2.25 us."""
+    from furiosa_opt_scheduler.search.space.sram_modes import bcast_ring_reject
+
+    m2 = Machine(chips=2)
+    assert bcast_ring_reject(m2, packets=1024, ring_size=256, tdma_bytes=32_000_000)
+    assert not bcast_ring_reject(m2, packets=8, ring_size=16, tdma_bytes=32_000_000)
+
+    p_bc = dma_prog(
+        "ring256_bcast",
+        32_768,
+        op_type="multicast",
+        role=OpRole.MULTICAST,
+        attrs={"ring_size": 256, "packets": 1024, "tdma_broadcast_bytes": 32_000_000},
+    )
+    pk_bc = populate_all(p_bc, m2, chips=2)
+    sol_bc = fos.solve(p_bc, SearchSpec(machine=m2, chips=2))
+    assert sol_bc.verdict.verified
+    c_td = next(c for c in pk_bc.raw["x"] if c.name == "tdma_hbm_bcast")
+    assert 33.0 <= c_td.cp_us() <= 38.0
+    assert not any(c.name == "custom_bcast_ring256" for c in pk_bc.raw["x"])
+    assert sol_bc.chosen["x"] == "tdma_hbm_bcast"
+
+    tl_no = simulate_timeline(
+        (TimelineStep("m", Engine.MAIN, 5.0, ()), TimelineStep("s", Engine.SUB, 5.0, (0,))), m2
+    )
+    tl_sync = simulate_timeline(
+        (
+            TimelineStep("m", Engine.MAIN, 5.0, ()),
+            TimelineStep("s", Engine.SUB, 5.0, (0,), barrier=BarrierKind.SUB_VRF_SYNC),
+        ),
+        m2,
+    )
+    assert 2.2 <= (tl_sync.makespan_us - tl_no.makespan_us) <= 2.3
+
+    nb = 256 * 128 * 4
+    ts_c = {
+        0: TensorSpec(0, "x", Space.DM, "f32", FrozenMapping({"R": 256, "C": 128}), nb),
+        1: TensorSpec(1, "y", Space.DM, "f32", FrozenMapping({"R": 256, "C": 128}), nb),
+    }
+    op_c = Op(
+        "conv",
+        "depthwise_conv1d",
+        OpRole.VE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"conv_taps": 4, "to_vrf_syncs": 24}),
+    )
+    prog_c = Program("conv_vrf_sync", (0,), (1,), (op_c,), FrozenMapping(ts_c))
+    pk_c = populate_all(prog_c, m2, chips=2)
+    sol_c = fos.solve(prog_c, SearchSpec(machine=m2, chips=2))
+    assert sol_c.verdict.verified
+    c_red = next(c for c in pk_c.raw["conv"] if c.name == "conv1d_intra_slice_reduce")
+    c_zip = next(c for c in pk_c.raw["conv"] if c.name == "conv1d_interleaved_zip")
+    c_vrf = next(c for c in pk_c.raw["conv"] if c.name == "conv1d_sub_vrf_tiled")
+    assert c_red.cp_us() + 9.0 <= c_zip.cp_us()
+    assert c_red.cp_us() + 50.0 <= c_vrf.cp_us()
+    assert sol_c.chosen["conv"].startswith("conv1d_intra_slice_reduce")
+
+
+def test_paircl_50_expert_crossover_live1_direct_and_hbm2hbm_staircase() -> None:
+    """PairCl 9.3 us/expert crosses SuperGroup at ~50 experts; live1 direct & 32B HBM2HBM."""
+    m2 = Machine(chips=2)
+
+    p40 = proj_prog(
+        "moe_e40",
+        64,
+        2048,
+        256,
+        groups=256,
+        fp8=True,
+        attrs={"active_experts": 40, "paircl_dispatch": True},
+    )
+    pk40 = populate_all(p40, m2, chips=2)
+    sol40 = fos.solve(p40, SearchSpec(machine=m2, chips=2))
+    assert sol40.verdict.verified
+    pc40 = min(c.cp_us() for c in pk40.raw["proj"] if c.name.startswith("paircl_active_moe_"))
+    sg40 = min(c.cp_us() for c in pk40.raw["proj"] if c.name.startswith("supergroup_fixed_moe_"))
+    assert 365.0 <= pc40 <= 380.0 and 485.0 <= sg40 <= 495.0
+    assert sol40.chosen["proj"].startswith("paircl_active_moe_")
+
+    p60 = proj_prog(
+        "moe_e60",
+        64,
+        2048,
+        256,
+        groups=256,
+        fp8=True,
+        attrs={"active_experts": 60, "paircl_dispatch": True},
+    )
+    pk60 = populate_all(p60, m2, chips=2)
+    sol60 = fos.solve(p60, SearchSpec(machine=m2, chips=2))
+    assert sol60.verdict.verified
+    pc60 = min(c.cp_us() for c in pk60.raw["proj"] if c.name.startswith("paircl_active_moe_"))
+    sg60 = min(c.cp_us() for c in pk60.raw["proj"] if c.name.startswith("supergroup_fixed_moe_"))
+    assert 550.0 <= pc60 <= 566.0 and sg60 < pc60
+    assert sol60.chosen["proj"].startswith("supergroup_fixed_moe_")
+
+    p1 = proj_prog(
+        "moe_live1",
+        1,
+        2048,
+        256,
+        groups=256,
+        fp8=True,
+        attrs={"active_experts": 8, "paircl_dispatch": True},
+    )
+    pk1 = populate_all(p1, m2, chips=2)
+    sol1 = fos.solve(p1, SearchSpec(machine=m2, chips=2))
+    assert sol1.verdict.verified
+    d1 = min(c.cp_us() for c in pk1.raw["proj"] if c.name.startswith("moe_live1_direct_"))
+    c1 = min(c.cp_us() for c in pk1.raw["proj"] if c.name.startswith("moe_compact64_"))
+    assert d1 + 100.0 <= c1
+    assert sol1.chosen["proj"].startswith("moe_live1_direct_")
+
+    p_st = dma_prog(
+        "hbm2hbm_32b",
+        1_024,
+        op_type="dma",
+        role=OpRole.GATHER,
+        attrs={"hbm_to_hbm_copies": 32, "copy_bytes": 32},
+    )
+    pk_st = populate_all(p_st, m2, chips=2)
+    sol_st = fos.solve(p_st, SearchSpec(machine=m2, chips=2))
+    assert sol_st.verdict.verified
+    c_stair = next(c for c in pk_st.raw["x"] if c.name == "dma_hbm2hbm_staircase")
+    c_shift = next(c for c in pk_st.raw["x"] if c.name == "dma_dm_shift_direct")
+    assert 32.0 <= c_stair.cp_us() <= 36.0
+    assert c_shift.cp_us() <= 2.5
+    assert sol_st.chosen["x"] == "dma_dm_shift_direct"
+
+
+def test_stos_gcd_shatter_burst_fanout_stovrf_contention_and_tcb_rlir_defects() -> None:
+    """StoS gcd<=32 shatter, 8x->16x fanout halving, StoS-vs-StoVrf stretch, and 7 RLIR rules."""
+    m = Machine(chips=1)
+    p_sh = dma_prog(
+        "stos_shat",
+        1_500_000,
+        op_type="dma",
+        role=OpRole.GATHER,
+        attrs={"src_chunk": 256, "dst_chunk": 96},
+    )
+    pk_sh = populate_all(p_sh, m)
+    sol_sh = fos.solve(p_sh, SearchSpec(machine=m))
+    assert sol_sh.verdict.verified
+    c_shat = next(c for c in pk_sh.raw["x"] if c.name == "stos_xcluster_shatter")
+    c_hbm = next(c for c in pk_sh.raw["x"] if c.name == "hbm_bcast_256b")
+    assert c_shat.cp_us() >= 100.0
+    assert c_hbm.cp_us() <= 3.0
+    assert sol_sh.chosen["x"] in ("hbm_bcast_256b", "switch_bcast1")
+
+    p_fan = dma_prog(
+        "burst_fan",
+        1_048_576,
+        op_type="dma",
+        role=OpRole.GATHER,
+        attrs={"src_slices": 16, "dst_slices": 256, "burst_dm_fanout": True},
+    )
+    pk_fan = populate_all(p_fan, m)
+    sol_fan = fos.solve(p_fan, SearchSpec(machine=m))
+    assert sol_fan.verdict.verified
+    c_f8 = next(c for c in pk_fan.raw["x"] if c.name == "burst_dm_fan8")
+    c_f16 = next(c for c in pk_fan.raw["x"] if c.name == "burst_dm_fan16")
+    assert c_f16.cp_us() >= 1.9 * c_f8.cp_us()
+    assert sol_fan.chosen["x"] == "burst_dm_fan8"
+
+    tl_iso = simulate_timeline(
+        (
+            TimelineStep("sub_stovrf", Engine.SUB, 1.5, (), dm_port=DmPortMode.STOS_STOVRF_CONTEND),
+            TimelineStep(
+                "burst_stos", Engine.DMA, 10.0, (0,), dm_port=DmPortMode.STOS_STOVRF_CONTEND
+            ),
+        ),
+        m,
+    )
+    tl_ov = simulate_timeline(
+        (
+            TimelineStep("sub_stovrf", Engine.SUB, 1.5, (), dm_port=DmPortMode.STOS_STOVRF_CONTEND),
+            TimelineStep(
+                "burst_stos", Engine.DMA, 10.0, (), dm_port=DmPortMode.STOS_STOVRF_CONTEND
+            ),
+        ),
+        m,
+    )
+    assert tl_iso.contention_us == 0.0
+    assert 15.5 <= (1.5 + tl_ov.contention_us) <= 16.7
+
+    prog = proj_prog("rlir_sync", 64, 2048, 2048, fp8=True)
+    sol = fos.solve(prog, SearchSpec(machine=m))
+    assert sol.verdict.verified
+
+    bad_rlir = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(0, "root/cs_out", "ClusterSync", "Sync", "cluster_sync_out", 0, 1_000),
+            make_cmd(
+                1,
+                "root/loop/mc_sync",
+                "MultiChipSync",
+                "Sync",
+                "mc_war_missing",
+                1_000,
+                5_000,
+                deps=["root/cs_out"],
+                detail="reader_view=0 cluster_sync_outside_loop=1",
+            ),
+            make_cmd(
+                2,
+                "root/sc0",
+                "DmaScatter",
+                "DMA",
+                "scatter_fp8",
+                5_000,
+                9_000,
+                detail="scatter_cluster_syncs=28",
+            ),
+            make_cmd(3, "root/wt_pre", "Dma", "DMA", "load_gu_next", 9_000, 51_000),
+            make_cmd(
+                4,
+                "root/tiny_v",
+                "Dma",
+                "DMA",
+                "scale_to_dm_view",
+                51_000,
+                51_500,
+                deps=["root/wt_pre"],
+                detail="bytes=512 to_dm_view",
+            ),
+            make_cmd(
+                5,
+                "root/tu_c",
+                "TuExec",
+                "Main",
+                "run_gu_swiglu",
+                51_500,
+                82_500,
+                deps=["root/tiny_v"],
+            ),
+            make_cmd(
+                6, "root/if_a", "Branch", "Sync", "if_hit0_ld", 82_500, 83_000, detail="if_blocks=4"
+            ),
+            make_cmd(7, "root/if_b", "Branch", "Sync", "if_hit1_ld", 83_000, 83_500),
+            make_cmd(
+                8,
+                "root/pfx_sc",
+                "TuExec",
+                "Main",
+                "clamped_len",
+                83_500,
+                84_500,
+                detail="scalar_main shared_prefetch",
+            ),
+            make_cmd(
+                9,
+                "root/pfx_dma",
+                "Dma",
+                "DMA",
+                "shared_prefetch_bcast",
+                84_500,
+                120_000,
+                deps=["root/pfx_sc"],
+                detail="shared_prefetch all_slices_write=1",
+            ),
+            make_cmd(
+                10,
+                "root/dm_if",
+                "Branch",
+                "Sync",
+                "compact_if",
+                120_000,
+                122_000,
+                detail="dm_live_across_if=1 alloc_cluster=0",
+            ),
+            make_cmd(
+                11,
+                "root/h2h",
+                "Dma",
+                "DMA",
+                "stage_g_wg",
+                122_000,
+                156_000,
+                detail="hbm_to_hbm hbm2hbm_copies=32 copy_bytes=32",
+            ),
+        ),
+    )
+    res = verify_rlir(sol.certificate, bad_rlir, m)
+    kinds = {d.kind for d in res.defects}
+    assert DefectKind.WAR_CORESYNC_MISSING in kinds
+    assert DefectKind.SCATTER_SYNC_STORM in kinds
+    assert DefectKind.TINY_TDMA_HOL in kinds
+    assert DefectKind.MULTI_IF_DRAIN in kinds
+    assert DefectKind.PREFETCH_MAIN_SERIAL in kinds
+    assert DefectKind.DM_LIVE_ACROSS_IF in kinds
+    assert DefectKind.HBM2HBM_STAIRCASE in kinds
+
+    clean_rlir = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(0, "root/loop/cs_in", "CoreSync", "Sync", "war_core_sync", 0, 1_000),
+            make_cmd(
+                1,
+                "root/loop/mc_sync",
+                "MultiChipSync",
+                "Sync",
+                "mc_ok",
+                1_000,
+                5_000,
+                deps=["root/loop/cs_in"],
+            ),
+            make_cmd(2, "root/sc_ok", "DmaScatter", "DMA", "scatter_ok", 5_000, 8_000),
+            make_cmd(3, "root/wt_pre", "Dma", "DMA", "load_gu_next", 8_000, 50_000),
+            make_cmd(4, "root/tu_ok", "TuExec", "Main", "run_gu_swiglu", 8_000, 39_000),
+            make_cmd(5, "root/shift_ok", "TuExec", "Main", "dm_shift_packed", 50_000, 51_500),
+        ),
+    )
+    clean_kinds = {d.kind for d in verify_rlir(sol.certificate, clean_rlir, m).defects}
+    for dk in (
+        DefectKind.WAR_CORESYNC_MISSING,
+        DefectKind.SCATTER_SYNC_STORM,
+        DefectKind.TINY_TDMA_HOL,
+        DefectKind.MULTI_IF_DRAIN,
+        DefectKind.PREFETCH_MAIN_SERIAL,
+        DefectKind.DM_LIVE_ACROSS_IF,
+        DefectKind.HBM2HBM_STAIRCASE,
+    ):
+        assert dk not in clean_kinds

@@ -21,7 +21,8 @@ from ...machine import (
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, make_candidate
 from .fusion import build_io_cuts
-from .transfer_modes import indirect_gather_modes, strided_dma_modes
+from .stos_modes import stos_shatter_modes, strided_dma_modes
+from .transfer_modes import indirect_gather_modes
 
 
 def attr_int(op: Op, key: str, default: int = 0) -> int:
@@ -122,6 +123,7 @@ def dma_hw_modes(
         emit("dma_full_slice_occ", "dma_full_sl", hi_s.latency_us)
         emit("dma_sparse_slice_occ", "dma_part_sl", lo_s.latency_us)
     out.extend(strided_dma_modes(op, ins, outs, ip, tb, m))
+    out.extend(stos_shatter_modes(op, ic_h, oc_d, ip_t, tb, m))
     return tuple(out) if out else None
 
 
