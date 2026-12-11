@@ -343,8 +343,8 @@ pub struct GatedResidualRead<
     const EPS: usize = EPSILON,
     Chips: M = m![1],
     Norm = NormWeightHbm<Chips, Streams, Hidden>,
-    Down = DownWeightHbm<Chips, Streams, LowRank, Hidden>,
-    Up = UpWeightHbm<Chips, Streams, LowRank, Hidden>,
+    Down = bf16_read::DownWeightHbm<Chips, Streams, LowRank, Hidden>,
+    Up = bf16_read::UpWeightHbm<Chips, Streams, LowRank, Hidden>,
     const DOWN_SCALE: usize = { 1.0_f32.to_bits() as usize },
     const UP_SCALE: usize = { 1.0_f32.to_bits() as usize },
 > {
@@ -1686,4 +1686,899 @@ where
             out
         }
     }
+}
+
+pub use bf16_read::{DownWeightLayout, ReadChunk};
+
+mod bf16_read {
+use core::borrow::Borrow;
+use core::marker::PhantomData;
+use furiosa_opt_std::prelude::*;
+
+axes![Lane = 2];
+
+const MAX_BLOCK_ROWS: usize = 64;
+
+#[derive(Clone, Debug)]
+struct StreamParts<Streams, Hidden>(PhantomData<(Streams, Hidden)>);
+
+impl<Streams: AxisName, Hidden: AxisName> AxisName for StreamParts<Streams, Hidden> {
+    const NAME: Ident = Ident::new("GatedStreamParts");
+    const SIZE: usize = {
+        assert!(Streams::SIZE > 0 && 64usize.is_multiple_of(Streams::SIZE));
+        assert!(Hidden::SIZE > 0 && Hidden::SIZE.is_multiple_of(32));
+        let max_parts = 64 / Streams::SIZE;
+        let units = Hidden::SIZE / 32;
+        let mut p = 1;
+        while p * 2 <= max_parts && units.is_multiple_of(p * 2) {
+            p *= 2;
+        }
+        p
+    };
+}
+
+#[derive(Clone, Debug)]
+struct StreamChunk<Streams, Hidden>(PhantomData<(Streams, Hidden)>);
+
+impl<Streams: AxisName, Hidden: AxisName> AxisName for StreamChunk<Streams, Hidden> {
+    const NAME: Ident = Ident::new("GatedStreamChunk");
+    const SIZE: usize = Hidden::SIZE / StreamParts::<Streams, Hidden>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct KGroups<Streams, Hidden>(PhantomData<(Streams, Hidden)>);
+
+impl<Streams: AxisName, Hidden: AxisName> AxisName for KGroups<Streams, Hidden> {
+    const NAME: Ident = Ident::new("GatedKGroups");
+    const SIZE: usize = Streams::SIZE * StreamParts::<Streams, Hidden>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct OutGroups<Streams, Hidden>(PhantomData<(Streams, Hidden)>);
+
+impl<Streams: AxisName, Hidden: AxisName> AxisName for OutGroups<Streams, Hidden> {
+    const NAME: Ident = Ident::new("GatedOutGroups");
+    const SIZE: usize = 256 / KGroups::<Streams, Hidden>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct ReadParts<Streams, LowRank, Hidden>(PhantomData<(Streams, LowRank, Hidden)>);
+
+impl<Streams: AxisName, LowRank: AxisName, Hidden: AxisName> AxisName
+    for ReadParts<Streams, LowRank, Hidden>
+{
+    const NAME: Ident = Ident::new("GatedReadParts");
+    const SIZE: usize = {
+        assert!(Streams::SIZE > 0 && 256usize.is_multiple_of(Streams::SIZE));
+        assert!(Hidden::SIZE > 0 && Hidden::SIZE.is_multiple_of(32));
+        assert!(LowRank::SIZE > 0 && LowRank::SIZE.is_multiple_of(32));
+        let half_trf = crate::specialize::TRF / 2;
+        let max_parts = 256 / Streams::SIZE;
+        let units = Hidden::SIZE / 32;
+        let mut p = 1;
+        while p < max_parts && (Hidden::SIZE / p) * LowRank::SIZE * 2 > half_trf {
+            p *= 2;
+        }
+        assert!(p <= max_parts && units.is_multiple_of(p));
+        p
+    };
+}
+
+#[derive(Clone, Debug)]
+pub struct ReadChunk<Streams, LowRank, Hidden>(PhantomData<(Streams, LowRank, Hidden)>);
+
+impl<Streams: AxisName, LowRank: AxisName, Hidden: AxisName> AxisName
+    for ReadChunk<Streams, LowRank, Hidden>
+{
+    const NAME: Ident = Ident::new("GatedReadChunk");
+    const SIZE: usize = Hidden::SIZE / ReadParts::<Streams, LowRank, Hidden>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct ReadKGroups<Streams, LowRank, Hidden>(PhantomData<(Streams, LowRank, Hidden)>);
+
+impl<Streams: AxisName, LowRank: AxisName, Hidden: AxisName> AxisName
+    for ReadKGroups<Streams, LowRank, Hidden>
+{
+    const NAME: Ident = Ident::new("GatedReadKGroups");
+    const SIZE: usize = Streams::SIZE * ReadParts::<Streams, LowRank, Hidden>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct ReadOutGroups<Streams, LowRank, Hidden>(PhantomData<(Streams, LowRank, Hidden)>);
+
+impl<Streams: AxisName, LowRank: AxisName, Hidden: AxisName> AxisName
+    for ReadOutGroups<Streams, LowRank, Hidden>
+{
+    const NAME: Ident = Ident::new("GatedReadOutGroups");
+    const SIZE: usize = 256 / ReadKGroups::<Streams, LowRank, Hidden>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct BlockRows<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for BlockRows<Rows> {
+    const NAME: Ident = Ident::new("GatedBlockRows");
+    const SIZE: usize = if Rows::SIZE <= MAX_BLOCK_ROWS {
+        Rows::SIZE
+    } else {
+        assert!(Rows::SIZE.is_multiple_of(MAX_BLOCK_ROWS));
+        MAX_BLOCK_ROWS
+    };
+}
+
+#[derive(Clone, Debug)]
+struct ClusterRows<R>(PhantomData<R>);
+
+impl<R: AxisName> AxisName for ClusterRows<R> {
+    const NAME: Ident = Ident::new("GatedClusterRows");
+    const SIZE: usize = if R::SIZE >= 2 && R::SIZE.is_multiple_of(2) {
+        R::SIZE / 2
+    } else {
+        R::SIZE
+    };
+}
+
+#[derive(Clone, Debug)]
+struct RowGroups<R, Streams, Hidden>(PhantomData<(R, Streams, Hidden)>);
+
+impl<R: AxisName, Streams: AxisName, Hidden: AxisName> AxisName for RowGroups<R, Streams, Hidden> {
+    const NAME: Ident = Ident::new("GatedRowGroups");
+    const SIZE: usize = {
+        let cr = ClusterRows::<R>::SIZE;
+        let max_g = OutGroups::<Streams, Hidden>::SIZE;
+        let mut g = if cr < max_g { cr } else { max_g };
+        while g > 1 && !cr.is_multiple_of(g) {
+            g -= 1;
+        }
+        g
+    };
+}
+
+#[derive(Clone, Debug)]
+struct LocalWriteRows<R, Streams, Hidden>(PhantomData<(R, Streams, Hidden)>);
+
+impl<R: AxisName, Streams: AxisName, Hidden: AxisName> AxisName
+    for LocalWriteRows<R, Streams, Hidden>
+{
+    const NAME: Ident = Ident::new("GatedLocalWriteRows");
+    const SIZE: usize = ClusterRows::<R>::SIZE / RowGroups::<R, Streams, Hidden>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct ReadRowGroups<R, Streams, LowRank, Hidden>(PhantomData<(R, Streams, LowRank, Hidden)>);
+
+impl<R: AxisName, Streams: AxisName, LowRank: AxisName, Hidden: AxisName> AxisName
+    for ReadRowGroups<R, Streams, LowRank, Hidden>
+{
+    const NAME: Ident = Ident::new("GatedReadRowGroups");
+    const SIZE: usize = {
+        let cr = ClusterRows::<R>::SIZE;
+        let max_g = ReadOutGroups::<Streams, LowRank, Hidden>::SIZE;
+        let mut g = if cr < max_g { cr } else { max_g };
+        while g > 1 && !cr.is_multiple_of(g) {
+            g -= 1;
+        }
+        g
+    };
+}
+
+#[derive(Clone, Debug)]
+struct LocalReadRows<R, Streams, LowRank, Hidden>(PhantomData<(R, Streams, LowRank, Hidden)>);
+
+impl<R: AxisName, Streams: AxisName, LowRank: AxisName, Hidden: AxisName> AxisName
+    for LocalReadRows<R, Streams, LowRank, Hidden>
+{
+    const NAME: Ident = Ident::new("GatedLocalReadRows");
+    const SIZE: usize = ClusterRows::<R>::SIZE / ReadRowGroups::<R, Streams, LowRank, Hidden>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct GateSlots<Streams>(PhantomData<Streams>);
+
+impl<Streams: AxisName> AxisName for GateSlots<Streams> {
+    const NAME: Ident = Ident::new("GatedInjectSlots");
+    const SIZE: usize = Streams::SIZE * Lane::SIZE;
+}
+
+type Sp<S, H> = Symbol<StreamParts<S, H>>;
+type Sc<S, H> = Symbol<StreamChunk<S, H>>;
+type Kg<S, H> = Symbol<KGroups<S, H>>;
+type Og<S, H> = Symbol<OutGroups<S, H>>;
+type Rp<S, L, H> = Symbol<ReadParts<S, L, H>>;
+type Rc<S, L, H> = Symbol<ReadChunk<S, L, H>>;
+type Rkg<S, L, H> = Symbol<ReadKGroups<S, L, H>>;
+type Rog<S, L, H> = Symbol<ReadOutGroups<S, L, H>>;
+type Br<R> = Symbol<BlockRows<R>>;
+type Cr<R> = Symbol<ClusterRows<R>>;
+type Wr<R, S, H> = Symbol<LocalWriteRows<R, S, H>>;
+type Rr<R, S, L, H> = Symbol<LocalReadRows<R, S, L, H>>;
+type Gs<S> = Symbol<GateSlots<S>>;
+type D<S> = Symbol<Dest<S>>;
+type J<S, H> = Symbol<Joined<S, H>>;
+
+type Cl<R> = m![R / ({ Cr<R> }) # 2];
+type ReadSl<R, S, L, H> = m![
+    R % ({ Cr<R> }) / ({ Rr<R, S, L, H> }) # ({ Rog<S, L, H> }),
+    S,
+    H / ({ Rc<S, L, H> })
+];
+type ReadRmsSl<R, S, L, H> = m![
+    R % ({ Cr<R> }) / ({ Rr<R, S, L, H> }) # ({ Rog<S, L, H> }),
+    S,
+    { Rp<S, L, H> }
+];
+type ReadBcastSl<R, S, L, H> = m![
+    R % ({ Cr<R> }) / ({ Rr<R, S, L, H> }) # ({ Rog<S, L, H> }),
+    { Rkg<S, L, H> }
+];
+type OutInSl<R, S, H> = m![
+    R % ({ Cr<R> }) / ({ Wr<R, S, H> }) # ({ Og<S, H> }),
+    H / ({ Sc<S, H> }),
+    S
+];
+type OutSl<R, S, H> = m![
+    R % ({ Cr<R> }) / ({ Wr<R, S, H> }) # ({ Og<S, H> }),
+    H / ({ Sc<S, H> }),
+    1 # S
+];
+type WriteSl<R, S, H> = m![
+    R % ({ Cr<R> }) / ({ Wr<R, S, H> }) # ({ Og<S, H> }),
+    S,
+    H / ({ Sc<S, H> })
+];
+type WriteRmsSl<R, S, H> = m![
+    R % ({ Cr<R> }) / ({ Wr<R, S, H> }) # ({ Og<S, H> }),
+    S,
+    { Sp<S, H> }
+];
+type WriteRedSl<R, S, H> = m![
+    R % ({ Cr<R> }) / ({ Wr<R, S, H> }) # ({ Og<S, H> }),
+    1 # ({ Kg<S, H> })
+];
+
+pub type DownWeightLayout<S, L, H> = m![S, H / ({ Rc<S, L, H> }), L, H % ({ Rc<S, L, H> })];
+
+type NormWeightHbm<Chips, S, H> = HbmTensor<bf16, Chips, m![S, H]>;
+pub(super) type DownWeightHbm<Chips, S, L, H> = HbmTensor<bf16, Chips, DownWeightLayout<S, L, H>>;
+pub(super) type UpWeightHbm<Chips, S, L, H> = HbmTensor<bf16, Chips, m![S, H, L]>;
+type InjectWeightHbm<Chips, S, H> = HbmTensor<bf16, Chips, m![{ D<S> }, { J<S, H> }]>;
+
+
+impl<
+    Streams: AxisName,
+    LowRank: AxisName,
+    Hidden: AxisName,
+    const EPS: usize,
+    Chips: M,
+    Norm,
+    Down,
+    Up,
+    const DOWN_SCALE: usize,
+    const UP_SCALE: usize,
+> super::GatedResidualRead<Streams, LowRank, Hidden, EPS, Chips, Norm, Down, Up, DOWN_SCALE, UP_SCALE>
+where
+    Norm: Borrow<NormWeightHbm<Chips, Streams, Hidden>>,
+    Down: Borrow<DownWeightHbm<Chips, Streams, LowRank, Hidden>>,
+    Up: Borrow<UpWeightHbm<Chips, Streams, LowRank, Hidden>>,
+{
+    fn run_blocks_bf16<Rows: AxisName, OutE: M>(
+        &self,
+        device: &mut Device,
+        streams: HbmTensorView<'_, bf16, Chips, m![Rows, Streams, Hidden]>,
+        out: &mut HbmTensor<bf16, Chips, OutE>,
+        live_rows: usize,
+    ) {
+        type B<R> = BlockRows<R>;
+        const {
+            assert!(KGroups::<Streams, Hidden>::SIZE == 64);
+            assert!(OutGroups::<Streams, Hidden>::SIZE == 4);
+            assert!(StreamChunk::<Streams, Hidden>::SIZE.is_multiple_of(32));
+            assert!(ReadChunk::<Streams, LowRank, Hidden>::SIZE.is_multiple_of(32));
+            assert!(LowRank::SIZE.is_multiple_of(32));
+            assert!(
+                LowRank::SIZE * ReadChunk::<Streams, LowRank, Hidden>::SIZE * 2
+                    <= crate::specialize::TRF / 2
+            );
+            assert!(
+                LocalReadRows::<B<Rows>, Streams, LowRank, Hidden>::SIZE
+                    * ReadChunk::<Streams, LowRank, Hidden>::SIZE
+                    * 4
+                    + ReadChunk::<Streams, LowRank, Hidden>::SIZE * 4
+                    + 512
+                    <= crate::specialize::VRF
+            );
+        }
+
+        let eps_part =
+            const { decode_eps::<EPS>() / ReadParts::<Streams, LowRank, Hidden>::SIZE as f32 };
+        let inv_h = const { Hidden::SIZE as f32 };
+        let inv_s = const { 1.0_f32 / Streams::SIZE as f32 };
+
+        let gain_dm: DmTensor<
+            bf16,
+            Chips,
+            Cl<B<Rows>>,
+            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+            m![Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+        > = self.norm.borrow().to_dm(&mut device.tdma);
+        let gain_vrf: VrfTensor<
+            f32,
+            Chips,
+            Cl<B<Rows>>,
+            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+            m![Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+        > = device
+            .sub
+            .begin(gain_dm.view())
+            .fetch::<m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16], m![Hidden % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8], m![Hidden % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 4],
+                m![Hidden % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inv_s)
+            .vector_widen_concat::<
+                m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8],
+                m![Hidden % 8],
+            >()
+            .vector_final()
+            .to_vrf();
+
+        let down_dm: DmTensor<
+            bf16,
+            Chips,
+            Cl<B<Rows>>,
+            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+            m![LowRank, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+        > = self.down.borrow().to_dm(&mut device.tdma);
+        let down_trf: TrfTensor<
+            bf16,
+            Chips,
+            Cl<B<Rows>>,
+            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+            m![LowRank % 8],
+            m![LowRank / 8, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+        > = device
+            .sub
+            .begin(down_dm.view())
+            .fetch::<
+                m![LowRank % 8, LowRank / 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16],
+                m![Hidden % 16],
+            >()
+            .collect::<
+                m![LowRank % 8, LowRank / 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16],
+                m![Hidden % 16],
+            >()
+            .to_trf();
+
+        let up_dm: DmTensor<
+            bf16,
+            Chips,
+            Cl<B<Rows>>,
+            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+            m![Hidden % ({ Rc<Streams, LowRank, Hidden> }), LowRank],
+        > = self.up.borrow().to_dm(&mut device.tdma);
+        let up_trf: TrfTensor<
+            bf16,
+            Chips,
+            Cl<B<Rows>>,
+            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+            m![Hidden % 8],
+            m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8, LowRank],
+        > = device
+            .sub
+            .begin(up_dm.view())
+            .fetch::<
+                m![Hidden % 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8, LowRank / 16],
+                m![LowRank % 16],
+            >()
+            .collect::<
+                m![Hidden % 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8, LowRank / 16],
+                m![LowRank % 16],
+            >()
+            .to_trf();
+
+        let max_blocks = Rows::SIZE / B::<Rows>::SIZE;
+        let blocks = if const { Rows::SIZE > MAX_BLOCK_ROWS } {
+            let n = live_rows.div_ceil(B::<Rows>::SIZE);
+            if n == 0 {
+                1
+            } else if n > max_blocks {
+                max_blocks
+            } else {
+                n
+            }
+        } else {
+            max_blocks
+        };
+        // SAFETY: `Rows == Blocks * BlockRows` splits outer rows contiguously.
+        let streams_blk = unsafe {
+            streams.reshape::<Chips, m![Rows / ({ Br<Rows> }), { Br<Rows> }, Streams, Hidden]>()
+        };
+
+        for blk in 0..blocks {
+            let x_dm: DmTensor<
+                bf16,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> })
+                ],
+            > = streams_blk
+                .tile::<m![Rows / ({ Br<Rows> })], 1, m![
+                    Rows / ({ Br<Rows> }) = 1 # (Rows / ({ Br<Rows> })),
+                    { Br<Rows> },
+                    Streams,
+                    Hidden
+                ]>(blk)
+                .to_dm(&mut device.tdma);
+
+            let mean_sq: DmTensor<
+                f32,
+                Chips,
+                Cl<B<Rows>>,
+                ReadRmsSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), 1 # 8],
+            > = device
+                .main
+                .begin(x_dm.view())
+                .fetch::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16
+                    ],
+                    m![Hidden % 16],
+                >()
+                .fetch_cast::<f32>()
+                .collect::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8
+                    ],
+                    m![Hidden % 8],
+                >()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 4
+                    ],
+                    m![Hidden % 4],
+                >()
+                .vector_fp_binary_with_mode(
+                    FpBinaryOp::MulF(FpMulAlu::Mul0),
+                    BinaryArgMode::Mode00,
+                    0.0_f32,
+                )
+                .vector_intra_slice_reduce::<
+                    Hidden,
+                    m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> })],
+                    m![1 # 4],
+                >(IntraSliceReduceOpF32::Add)
+                .vector_fp_div(inv_h)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_clip(ClipBinaryOpF32::Add, eps_part)
+                .vector_inter_slice_reduce::<
+                    ReadRmsSl<B<Rows>, Streams, LowRank, Hidden>,
+                    m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> })],
+                >(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+
+            // SAFETY: inter-slice add broadcasts every stream's full-`Hidden` mean square across all `ReadParts` slices.
+            let mean_sq: DmTensor<
+                f32,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), 1 # 8],
+            > = unsafe { mean_sq.reshape() };
+
+            let inv_rms: VrfTensor<
+                f32,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), 1 # 8],
+            > = device
+                .sub
+                .begin(mean_sq.view())
+                .fetch::<m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> })], m![1 # 8]>()
+                .collect::<m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> })], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![1 # 4]>()
+                .vector_fp_unary(FpUnaryOp::Sqrt)
+                .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0_f32)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .to_vrf();
+
+            let normed: DmTensor<
+                bf16,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> })
+                ],
+            > = device
+                .main
+                .begin(x_dm.view())
+                .fetch::<m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16
+                ], m![Hidden % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8
+                ], m![Hidden % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 4
+                ], m![Hidden % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inv_rms)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &gain_vrf)
+                .vector_widen_concat::<m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8
+                ], m![Hidden % 8]>()
+                .vector_final()
+                .cast::<bf16, m![Hidden % 8 # 16]>()
+                .commit_trim::<m![Hidden % 8]>()
+                .commit();
+
+            let act_bcast: DmTensor<
+                bf16,
+                Chips,
+                Cl<B<Rows>>,
+                ReadBcastSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), LowRank],
+            > = device
+                .main
+                .begin(normed.view())
+                .fetch::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16
+                    ],
+                    m![Hidden % 16],
+                >()
+                .collect::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16
+                    ],
+                    m![Hidden % 16],
+                >()
+                .contract_outer::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 32,
+                        LowRank / 8
+                    ],
+                    m![Hidden % 32],
+                    _,
+                    _,
+                    _,
+                >(&down_trf)
+                .contract_packet::<m![1]>()
+                .contract_time::<
+                    m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), LowRank / 8],
+                >()
+                .contract_lane::<
+                    m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), LowRank / 8],
+                    m![LowRank % 8],
+                >(LaneMode::Interleaved)
+                .vector_init()
+                .vector_inter_slice_reduce::<
+                    ReadBcastSl<B<Rows>, Streams, LowRank, Hidden>,
+                    m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), LowRank / 8],
+                >(InterSliceReduceOpF32::Add)
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        LowRank / 8,
+                        LowRank % 8 / 4
+                    ],
+                    m![LowRank % 4],
+                >()
+                .vector_silu()
+                .vector_widen_concat::<
+                    m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), LowRank / 8],
+                    m![LowRank % 8],
+                >()
+                .vector_final()
+                .cast::<bf16, m![LowRank % 8 # 16]>()
+                .commit_trim::<m![LowRank % 8]>()
+                .commit();
+
+            // SAFETY: inter-slice add leaves every slice in each row group holding identical `act`.
+            let act_dm: DmTensor<
+                bf16,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), LowRank],
+            > = unsafe { act_bcast.reshape() };
+
+            let gates_dm: DmTensor<
+                bf16,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> })
+                ],
+            > = device
+                .main
+                .begin(act_dm.view())
+                .fetch::<
+                    m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), LowRank / 16],
+                    m![LowRank % 16],
+                >()
+                .collect::<
+                    m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), LowRank / 16],
+                    m![LowRank % 16],
+                >()
+                .contract_outer::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        LowRank / 32,
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8
+                    ],
+                    m![LowRank % 32],
+                    _,
+                    _,
+                    _,
+                >(&up_trf)
+                .contract_packet::<m![1]>()
+                .contract_time::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8
+                    ],
+                >()
+                .contract_lane::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8
+                    ],
+                    m![Hidden % 8],
+                >(LaneMode::Interleaved)
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8,
+                        Hidden % 8 / 4
+                    ],
+                    m![Hidden % 4],
+                >()
+                .vector_fp_unary(FpUnaryOp::Sigmoid)
+                .vector_widen_concat::<
+                    m![
+                        { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                        Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8
+                    ],
+                    m![Hidden % 8],
+                >()
+                .vector_final()
+                .cast::<bf16, m![Hidden % 8 # 16]>()
+                .commit_trim::<m![Hidden % 8]>()
+                .commit();
+
+            let gates_vrf: VrfTensor<
+                f32,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> })
+                ],
+            > = device
+                .sub
+                .begin(gates_dm.view())
+                .fetch::<m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16
+                ], m![Hidden % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8
+                ], m![Hidden % 8]>()
+                .to_vrf();
+
+            let prod_dm: DmTensor<
+                f32,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> })
+                ],
+            > = device
+                .main
+                .begin(normed.view())
+                .fetch::<m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16
+                ], m![Hidden % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8
+                ], m![Hidden % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 4
+                ], m![Hidden % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &gates_vrf)
+                .vector_widen_concat::<m![
+                    { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
+                    Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8
+                ], m![Hidden % 8]>()
+                .vector_final()
+                .commit_trim::<m![Hidden % 8]>()
+                .commit();
+
+            // Place `Streams` innermost for VRU reduction and widen chunks to 256-B HBM bursts.
+            let prod_s: DmTensor<
+                f32,
+                Chips,
+                Cl<B<Rows>>,
+                OutInSl<B<Rows>, Streams, Hidden>,
+                m![
+                    { Br<Rows> } % ({ Wr<B<Rows>, Streams, Hidden> }),
+                    Hidden % ({ Sc<Streams, Hidden> })
+                ],
+            > = prod_dm.to_dm(&mut device.tdma);
+
+            let out_dm: DmTensor<
+                bf16,
+                Chips,
+                Cl<B<Rows>>,
+                OutSl<B<Rows>, Streams, Hidden>,
+                m![
+                    { Br<Rows> } % ({ Wr<B<Rows>, Streams, Hidden> }),
+                    Hidden % ({ Sc<Streams, Hidden> })
+                ],
+            > = device
+                .main
+                .begin(prod_s.view())
+                .fetch::<m![
+                    { Br<Rows> } % ({ Wr<B<Rows>, Streams, Hidden> }),
+                    Hidden % ({ Sc<Streams, Hidden> }) / 8
+                ], m![Hidden % 8]>()
+                .collect::<m![
+                    { Br<Rows> } % ({ Wr<B<Rows>, Streams, Hidden> }),
+                    Hidden % ({ Sc<Streams, Hidden> }) / 8
+                ], m![Hidden % 8]>()
+                .vector_init()
+                .vector_inter_slice_reduce::<OutSl<B<Rows>, Streams, Hidden>, m![
+                    { Br<Rows> } % ({ Wr<B<Rows>, Streams, Hidden> }),
+                    Hidden % ({ Sc<Streams, Hidden> }) / 8
+                ]>(InterSliceReduceOpF32::Add)
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final()
+                .cast::<bf16, m![Hidden % 8 # 16]>()
+                .commit_trim::<m![Hidden % 8]>()
+                .commit();
+
+            out_dm.view().to_hbm_view(
+                &mut device.tdma,
+                unsafe {
+                    out.view_mut()
+                        .reshape::<Chips, m![Rows / ({ Br<Rows> }), { Br<Rows> }, Hidden]>()
+                }
+                .tile::<m![Rows / ({ Br<Rows> })], 1, m![
+                    Rows / ({ Br<Rows> }) = 1 #{!} (Rows / ({ Br<Rows> })),
+                    { Br<Rows> },
+                    Hidden
+                ]>(blk),
+            );
+        }
+    }
+
+    fn run_prefix_bf16<Rows: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+    ) -> RowsHbm<Chips, Rows, Hidden> {
+        type Pr<const P: usize> = Symbol<PrefixRows<P>>;
+        // SAFETY: aliasing outer `Rows` as `P # Rows` then `P` views the first `P` contiguous rows.
+        let compact: StreamsHbm<Chips, PrefixRows<P>, Streams, Hidden> = unsafe {
+            let pad: HbmTensor<bf16, Chips, m![{ Pr<P> } # Rows, Streams, Hidden]> =
+                streams.view().alias();
+            pad.view().alias()
+        };
+        let mut prefix_out: RowsHbm<Chips, PrefixRows<P>, Hidden> = HbmTensor::new();
+        self.run_blocks_bf16::<PrefixRows<P>, _>(device, compact.view(), &mut prefix_out, P);
+        let mut out: RowsHbm<Chips, Rows, Hidden> = HbmTensor::new();
+        if const { ClusterRows::<Rows>::SIZE <= 256 } {
+            let mut zeros: DmTensor<
+                bf16,
+                Chips,
+                Cl<Rows>,
+                m![Rows % ({ Cr<Rows> }) # 256],
+                m![Hidden],
+            > = DmTensor::new();
+            zeros
+                .view_mut()
+                .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+            zeros.view().to_hbm_view(&mut device.tdma, out.view_mut());
+        }
+        let mut dst: HbmTensor<bf16, Chips, m![{ Pr<P> } # Rows, Hidden]> =
+            unsafe { out.reshape() };
+        prefix_out
+            .view()
+            .to_hbm_view(&mut device.tdma, dst.view_mut());
+        unsafe { dst.reshape() }
+    }
+}
+
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    LowRank: AxisName,
+    Hidden: AxisName,
+    const EPS: usize,
+    Norm,
+    Down,
+    Up,
+    const DOWN_SCALE: usize,
+    const UP_SCALE: usize,
+> Op<(&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>)>
+    for super::GatedResidualRead<Streams, LowRank, Hidden, EPS, Chips, Norm, Down, Up, DOWN_SCALE, UP_SCALE>
+where
+    Norm: Borrow<NormWeightHbm<Chips, Streams, Hidden>>,
+    Down: Borrow<DownWeightHbm<Chips, Streams, LowRank, Hidden>>,
+    Up: Borrow<UpWeightHbm<Chips, Streams, LowRank, Hidden>>,
+{
+    type Output = RowsHbm<Chips, Rows, Hidden>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (streams, count): (&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>),
+    ) -> Self::Output {
+        let live = count.extent::<m![Rows]>();
+        if const { Rows::SIZE > 1 } && live <= 1 {
+            self.run_prefix_bf16::<Rows, 1>(device, streams)
+        } else if const { Rows::SIZE > 8 && Rows::SIZE.is_multiple_of(8) } && live <= 8 {
+            self.run_prefix_bf16::<Rows, 8>(device, streams)
+        } else if const { Rows::SIZE > 16 && Rows::SIZE.is_multiple_of(16) } && live <= 16 {
+            self.run_prefix_bf16::<Rows, 16>(device, streams)
+        } else if const { Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) } && live <= 64 {
+            self.run_prefix_bf16::<Rows, 64>(device, streams)
+        } else {
+            let mut out: RowsHbm<Chips, Rows, Hidden> = HbmTensor::new();
+            self.run_blocks_bf16::<Rows, _>(device, streams.view(), &mut out, live);
+            out
+        }
+    }
+}
+
+
 }

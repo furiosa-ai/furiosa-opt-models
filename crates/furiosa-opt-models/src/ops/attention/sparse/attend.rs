@@ -2641,45 +2641,33 @@ fn attend_gqa_blocks_wave<
             shared,
         )
     } else {
-        let mut num: GqaBlockDm<
-            f32,
-            Chips,
+        let mut state = attend_gqa_blocks_step::<
+            Pages,
+            Block,
             W,
             KvHeads,
-            Block,
+            GqaGroupsPad<Heads, KvHeads>,
+            Head,
             TOP_K,
-            m![{ Gp<Heads, KvHeads> }, Head],
-        > = DmTensor::new();
-        let mut sum: GqaBlockDm<
-            f32,
             Chips,
-            W,
-            KvHeads,
-            Block,
-            TOP_K,
-            m![{ Gp<Heads, KvHeads> }, 1 # 8],
-        > = DmTensor::new();
-        let mut max: GqaBlockDm<
-            f32,
-            Chips,
-            W,
-            KvHeads,
-            Block,
-            TOP_K,
-            m![{ Gp<Heads, KvHeads> }, 1 # 8],
-        > = DmTensor::new();
-        num.view_mut().memset(0.0f32, &mut device.sub);
-        sum.view_mut().memset(0.0f32, &mut device.sub);
-        max.view_mut().memset(f32::NEG_INFINITY, &mut device.sub);
-        let mut state = GqaState { num, sum, max };
+        >(
+            device,
+            scale,
+            &q_trf,
+            cache,
+            offset_steps.clone(),
+            mask_steps.clone(),
+            0,
+            shared,
+        );
 
         // Runtime trip count derived from `live_count` keeps the step loop rolled in firmware.
-        let steps = if live_count > 0 {
-            GqaSteps::<W, KvHeads, Block, TOP_K>::SIZE
+        let rem_steps = if live_count > 0 {
+            GqaSteps::<W, KvHeads, Block, TOP_K>::SIZE - 1
         } else {
             0
         };
-        for step in 0..steps {
+        for step in 0..rem_steps {
             let next = attend_gqa_blocks_step::<
                 Pages,
                 Block,
@@ -2696,7 +2684,7 @@ fn attend_gqa_blocks_wave<
                 cache,
                 offset_steps.clone(),
                 mask_steps.clone(),
-                step,
+                step + 1,
                 shared,
             );
             state = merge_gqa_state(device, &state, &next);

@@ -11,7 +11,9 @@
 pub use coefficients::{Coefficients, HeadWeights, SiteWeights};
 pub use collapse::StreamCollapse;
 pub use expand::StreamExpand;
-pub use gated_residual::{GatedDownLayout, GatedResidualRead, GatedResidualWrite, GatedUpLayout};
+pub use gated_residual::{
+    DownWeightLayout, GatedDownLayout, GatedResidualRead, GatedResidualWrite, GatedUpLayout,
+};
 pub use mix::{ManifoldMix, WeightedCollapse};
 pub use sinkhorn::Sinkhorn;
 
