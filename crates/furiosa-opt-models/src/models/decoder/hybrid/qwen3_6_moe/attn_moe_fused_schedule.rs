@@ -191,6 +191,7 @@ pub fn attn_moe_fused_step(
     rotation: &super::layers::AttnRotation,
     cache: &super::layers::AttnBlocks,
     pages: &super::layers::AttnPages,
+    live_rows: &crate::tensor::scalar::Value<super::Chips>,
 ) -> (super::layers::QuantizedShardRows, super::layers::KvRows) {
     const {
         assert!(is_legal_convert::<HbmS1C2K1P1I262144, HbmS1C2K1P1I262144>(
@@ -322,7 +323,7 @@ pub fn attn_moe_fused_step(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut *state,
-        (c_10, &v_7.2, &v_9),
+        (c_10, &v_7.2, &v_9, live_rows),
     );
     (v_10, v_2)
 }

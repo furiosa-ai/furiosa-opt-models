@@ -31,31 +31,40 @@ use crate::modules::{
     attention::{self, SelectedMap},
     language, transformer,
 };
-use crate::ops::attention::geometry::{self, QueryGroups, QueryWidth};
-use crate::ops::attention::gqa::{Cache, GqaMap};
-use crate::ops::collective::{AllReduce, CollectiveMap, Pieces, ReduceScatter};
-use crate::ops::convolution::windowed::WindowedConv;
-use crate::ops::linear::grouped_moe::{GroupedMoe, MoeGroupMap, StackedSwiGlu};
-use crate::ops::linear::{GroupedFp8, Linear, Quantized};
-use crate::ops::normalization::{Centered, Rms, RmsNorm};
-use crate::ops::pointwise::SwiGlu;
-use crate::ops::pointwise::add::Add;
-use crate::ops::recurrent::gated_delta::{GatedDelta, GdnMap};
-use crate::ops::rotary::prefix;
-use crate::ops::routing::{SoftmaxTopKRouter, UNIT_SCALE};
-use crate::ops::swiglu::GateUp;
-use crate::tensor::memory::Memory;
-use crate::tensor::parallel::{Parallel, Shard};
-use crate::tensor::scalar::F32;
+use crate::ops::{
+    attention::geometry::{self, QueryGroups, QueryWidth},
+    attention::gqa::{Cache, GqaMap},
+    collective::{AllReduce, CollectiveMap, Pieces, ReduceScatter},
+    convolution::windowed::WindowedConv,
+    linear::{
+        GroupedFp8, Linear, Quantized,
+        grouped_moe::{GroupedMoe, MoeGroupMap, StackedSwiGlu},
+    },
+    normalization::{Centered, Rms, RmsNorm},
+    pointwise::{SwiGlu, add::Add},
+    recurrent::gated_delta::{GatedDelta, GdnMap},
+    rotary::prefix,
+    routing::{SoftmaxTopKRouter, UNIT_SCALE},
+    swiglu::GateUp,
+};
+use crate::tensor::{
+    memory::Memory,
+    parallel::{Parallel, Shard},
+    scalar::F32,
+};
 
 pub mod attn_moe_fused_r512_schedule;
 pub mod attn_moe_fused_schedule;
 pub mod attn_moe_r512_schedule;
 pub mod attn_moe_schedule;
+pub mod attn_moe_small_schedule;
+pub mod full_step_40l_r512_schedule;
+pub mod full_step_40l_schedule;
 pub mod gdn_moe_fused_r512_schedule;
 pub mod gdn_moe_fused_schedule;
 pub mod gdn_moe_r512_schedule;
 pub mod gdn_moe_schedule;
+pub mod gdn_moe_small_schedule;
 pub mod layer_schedule;
 pub mod layers;
 pub mod moe_schedule;
@@ -312,21 +321,6 @@ where
 }
 
 pub type Fp8Linear<In, Out> = Linear<In, Out, Chips, GroupedFp8<In, Out, Chips>>;
-
-/// Real 2-chip NPU layer composed strictly from generic leaves, driven by [`layer_schedule`].
-#[derive(DeviceSend)]
-pub struct NpuLayer {
-    pub norm1: RmsNorm<Hidden, EPSILON, Chips>,
-    pub q_proj: Fp8Linear<Hidden, QueryWidth<2048>>,
-    pub o_proj: Fp8Linear<QueryWidth<2048>, Hidden>,
-    pub reduce: Reduce,
-    pub norm2: RmsNorm<Hidden, EPSILON, Chips>,
-    pub gate_up: Linear<Hidden, GateUp<LocalIntermediate>, Chips>,
-    pub swiglu: Quantized<SwiGlu, 16>,
-    pub down: Fp8Linear<LocalIntermediate, Hidden>,
-    pub scatter: Scatter,
-}
-
 pub type Q36Router = SoftmaxTopKRouter<Experts, Selected, Hidden, Chips, true, UNIT_SCALE>;
 pub type Q36Routed = StackedSwiGlu<
     Pieces<ShardRows, 2>,
@@ -337,22 +331,7 @@ pub type Q36Routed = StackedSwiGlu<
     MoeWave,
     Chips,
 >;
-
-/// Real 2-chip NPU layer including routed 256-expert top-8 MoE, driven by [`moe_schedule`].
-#[derive(DeviceSend)]
-pub struct NpuMoeLayer {
-    pub norm1: RmsNorm<Hidden, EPSILON, Chips>,
-    pub q_proj: Fp8Linear<Hidden, QueryWidth<2048>>,
-    pub o_proj: Fp8Linear<QueryWidth<2048>, Hidden>,
-    pub reduce: Reduce,
-    pub norm2: RmsNorm<Hidden, EPSILON, Chips>,
-    pub gate_up: Linear<Hidden, GateUp<LocalIntermediate>, Chips>,
-    pub swiglu: Quantized<SwiGlu, 16>,
-    pub down: Fp8Linear<LocalIntermediate, Hidden>,
-    pub moe: RoutedExperts<Q36Router, Q36Routed>,
-    pub add: Add,
-    pub scatter: Scatter,
-}
+pub use layers::{NpuLayer, NpuMoeLayer, q36_layer, q36_moe_layer};
 
 /// Catalog model struct matching [`schedule::step`]'s emitted `Module::forward` leaf calls.
 pub struct StepModel {
@@ -385,9 +364,12 @@ mod tests {
     fn published() -> Value {
         let layer_types: Vec<&str> = ORDER
             .iter()
-            .map(|&b| match b {
-                Branch::Second => "full_attention",
-                _ => "linear_attention",
+            .map(|&b| {
+                if b == Branch::Second {
+                    "full_attention"
+                } else {
+                    "linear_attention"
+                }
             })
             .collect();
         serde_json::json!({
@@ -405,12 +387,10 @@ mod tests {
                 "linear_key_head_dim": 128, "linear_value_head_dim": 128,
                 "linear_conv_kernel_dim": 4, "mamba_ssm_dtype": "float32",
                 "num_experts": 256, "num_experts_per_tok": 8, "moe_intermediate_size": 512,
-                "shared_expert_intermediate_size": 512, "norm_topk_prob": true,
-                "eos_token_id": EOS
+                "shared_expert_intermediate_size": 512, "norm_topk_prob": true, "eos_token_id": EOS
             },
             "quantization_config": {
-                "quant_method": "fp8", "activation_scheme": "dynamic",
-                "weight_block_size": [128, 128]
+                "quant_method": "fp8", "activation_scheme": "dynamic", "weight_block_size": [128, 128]
             }
         })
     }
@@ -478,20 +458,4 @@ mod tests {
         ) -> HbmTensor<bf16, Chips, m![Prompt, Hidden]> =
             |d, x, m| m.forward(d, MainFp8::default(), &mut (), x);
     }
-}
-
-/// Two-chip NPU kernel executing the scheduler-emitted Qwen3.6 MoE layer schedule verbatim.
-#[device(chip = 2)]
-pub fn q36_layer(device: &mut Device, layer: &NpuLayer, input: &LayerRows) -> ShardLayerRows {
-    layer_schedule::layer_step(device, layer, &mut (), input)
-}
-
-/// Two-chip NPU kernel executing the full routed 256-expert top-8 Qwen3.6 MoE schedule verbatim.
-#[device(chip = 2)]
-pub fn q36_moe_layer(
-    device: &mut Device,
-    layer: &NpuMoeLayer,
-    input: &LayerRows,
-) -> ShardLayerRows {
-    moe_schedule::moe_step(device, layer, &mut (), input)
 }
