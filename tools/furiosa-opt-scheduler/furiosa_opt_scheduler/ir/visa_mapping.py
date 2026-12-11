@@ -185,19 +185,20 @@ def effective_sym_extents(node: VisaMapping) -> dict[str, int]:
     return {k: q for k, v in inner.items() if (q := min(v, cap)) > 1} if cap > 1 else {}
 
 
+def mapped_sym_extents(
+    mappings: Mapping[str, VisaMapping], *, exclude_chip: bool = False
+) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for cls, m in mappings.items():
+        if exclude_chip and cls == "Chip":
+            continue
+        for sym, ext in effective_sym_extents(m).items():
+            out[sym] = out.get(sym, 1) * ext
+    return out
+
+
 def non_chip_axes(sh: ParsedMappingShape) -> dict[str, int]:
-    ms = [m for cls, m in sh.mappings.items() if cls != "Chip"]
-    raw: dict[str, int] = {}
-    for m in ms:
-        collect_raw_limits(m, raw)
-    axes = dict(raw)
-    for m in ms:
-        apply_resize_clamps(m, axes, clamp_stride=True)
-    if (cm := sh.mappings.get("Chip")) is not None:
-        for sym, fac in effective_sym_extents(cm).items():
-            if sym in axes and fac > 1:
-                axes[sym] = max(1, math.ceil(axes[sym] / fac))
-    return axes
+    return mapped_sym_extents(sh.mappings, exclude_chip=True)
 
 
 def in_slice_axes(sh: ParsedMappingShape) -> dict[str, int]:
@@ -225,9 +226,8 @@ def build_mapping_shape(region: str, mappings: Mapping[str, VisaMapping]) -> Par
             raise pr.SsaError(f"unknown AxisClass: {cls!r}")
         collect_raw_limits(m, raw)
         sizes[cls] = mapping_size(m)
-    axes = dict(raw)
-    for m in mappings.values():
-        apply_resize_clamps(m, axes, clamp_stride=True)
+    eff = mapped_sym_extents(mappings)
+    axes = {k: eff.get(k, 1) for k in raw}
     cm = mappings.get("Chip")
     ch, sh = (mapping_size(cm), bool(abstract_limits(cm))) if cm is not None else (1, False)
     fm, sp = pr.FrozenMapping, REGION_TO_SPACE[region]

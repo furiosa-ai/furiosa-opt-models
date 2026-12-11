@@ -85,12 +85,36 @@ def extract_stmt(stmt: Any, aliases: dict[int, set[int]]) -> StmtEffects:
             elif p.get("valid_length") is not None:
                 reads.add(f"ScalarVar({as_id(p['valid_length'], 'valid_length')})")
         elif op == "BufferSelect":
-            cands = [as_id(c, "candidates") for c in p.get("candidates") or ()]
+            raw_c = p.get("candidates")
+            cands = (
+                [as_id(c, "candidates") for c in raw_c]
+                if isinstance(raw_c, list)
+                else (
+                    [as_id(c, "Array") for c in raw_c["Array"]]
+                    if isinstance(raw_c, Mapping) and isinstance(raw_c.get("Array"), list)
+                    else (
+                        [as_id(raw_c[k], k)]
+                        if isinstance(raw_c, Mapping)
+                        and (k := next(iter(raw_c), "")) in ("Slice", "Bytes")
+                        else []
+                    )
+                )
+            )
             reads.update(f"TensorVar({x})" for c in cands for x in {c, *aliases.get(c, {c})})
-            res = as_id(p.get("result"), "result")
-            reads.add(f"ScalarVar({as_id(p.get('index'), 'index')})")
+            od = p.get("output")
+            res = as_id(od.get("var") if isinstance(od, Mapping) else p.get("result"), "result")
+            idx_v = p.get("index")
+            if isinstance(idx_v, Mapping) and "Var" in idx_v:
+                reads.add(f"ScalarVar({as_id(idx_v['Var'], 'index')})")
+            elif isinstance(idx_v, int):
+                reads.add(f"ScalarVar({as_id(idx_v, 'index')})")
             writes.add(f"TensorVar({res})")
             aliases[res] = {x for c in cands for x in aliases.get(c, {c})} or {res}
+        elif op == "BufferWrite":
+            tbl, upd = as_id(p.get("table"), "table"), as_id(p.get("update"), "update")
+            read_t(tbl)
+            read_t(upd)
+            write_root(as_id(p.get("result"), "result"), tbl)
         elif op == "SpmWrite":
             sk = p.get("kind")
             if isinstance(sk, Mapping) and isinstance(st := sk.get("Store"), Mapping):

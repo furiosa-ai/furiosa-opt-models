@@ -58,13 +58,32 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
             ),
         )
     if op.role == OpRole.GATHER:
+        if op.op_type == "dmascatter":
+            upd_b = ins[0].nbytes if (ins and ins[0]) else 0
+            us = laws.store(m, upd_b, 256, active_slices=512) if upd_b > 0 else m.store_launch_us
+            st = (Step("dma_scatter", Engine.DMA, us, (), ip, 0, upd_b),)
+            oc = build_io_cuts(op, ins, outs, Space.HBM).out_cuts
+            return tuple(
+                make_candidate(
+                    f"scatter_{sp.lower()}",
+                    op,
+                    (make_tpl(ins[0], sp), *(make_tpl(t, Space.HBM) for t in ins[1:]))
+                    if ins
+                    else (),
+                    oc,
+                    st,
+                    1,
+                )
+                for sp in (Space.DM, Space.HBM)
+            )
         if op.op_type == "dma" or bool(op.attrs.get("contiguous_dma")):
-            us = contiguous_dma_us(m, nb) if nb > 0 else m.store_launch_us
+            tb = int(op.attrs["transfer_nbytes"]) if "transfer_nbytes" in op.attrs else nb
+            us = contiguous_dma_us(m, tb) if tb > 0 else m.store_launch_us
             in_sp = (
                 ins[0].space if (ins and ins[0] and ins[0].space != Space.UNKNOWN) else Space.HBM
             )
             isps = (in_sp,) if in_sp == Space.HBM else (in_sp, Space.HBM)
-            st = (Step("dma_contig", Engine.DMA, us, (), ip, 0, nb),)
+            st = (Step("dma_contig", Engine.DMA, us, (), ip, 0, tb),)
             return tuple(
                 make_candidate(
                     f"dma_{isp.lower()}_{osp.lower()}",
@@ -77,8 +96,11 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
                 for isp in isps
                 for osp in (Space.HBM, Space.DM)
             )
-        us = (laws.gather(m, nb) + m.gather_issuer_hold_us) if nb > 0 else m.gather_start_us
         out_b = outs[0].nbytes if (outs and outs[0]) else nb
+        if op.op_type == "dmagather":
+            out_b = int(op.attrs["transfer_nbytes"]) if "transfer_nbytes" in op.attrs else out_b
+        gb = out_b if op.op_type == "dmagather" else nb
+        us = (laws.gather(m, gb) + m.gather_issuer_hold_us) if gb > 0 else m.gather_start_us
         ic = tuple(make_tpl(t, Space.HBM) for t in ins)
         out_g = []
         for sp in (Space.HBM, Space.DM):
@@ -90,11 +112,11 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
             )
             st = (
                 (
-                    Step("gather_hbm", Engine.DMA, us, (), ip, 0, nb),
+                    Step("gather_hbm", Engine.DMA, us, (), ip, 0, gb),
                     Step("gather_store", Engine.DMA, st_u, (0,), (), 0, out_b),
                 )
                 if st_u > 0.0
-                else (Step(f"gather_{sp.lower()}", Engine.DMA, us, (), ip, 0, nb),)
+                else (Step(f"gather_{sp.lower()}", Engine.DMA, us, (), ip, 0, gb),)
             )
             out_g.append(
                 make_candidate(f"gather_{sp.lower()}", op, ic, oc, st, 1 if sp == Space.HBM else 2)

@@ -274,11 +274,14 @@ def build_schedule_ir(
     op_order: Sequence[str] | None = None,
     edge_bridges: Mapping[str, str] | None = None,
     chips: int | None = None,
+    opts: object | None = None,
 ) -> ScheduleIr:
+    from .module_lift import EmitOptions
     from .schedule_lower import SpecLowerer
 
+    eo = opts if isinstance(opts, EmitOptions) else EmitOptions()
     return SpecLowerer(
-        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges, chips=chips
+        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges, chips=chips, opts=eo
     ).build()
 
 

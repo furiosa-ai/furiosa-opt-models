@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from cyclopts import Parameter
 from pydantic import BaseModel, ConfigDict, Field, RootModel, ValidationError, model_validator
 
 from . import api
@@ -13,9 +15,21 @@ from .cost import diagnose as diag_mod
 from .ir.program import FrozenMapping, Program, SsaError
 from .ir.rlir import RlirGraph
 from .machine.spec import format_pydantic_error
+from .search.codegen.module_lift import EmitOptions, apply_emit_options
+from .search.codegen.schedule_ir import build_schedule_ir
 from .search.proof import cert as ct
+from .search.space.ops import populate_all
 
 CLI_CFG = ConfigDict(frozen=True, extra="ignore", allow_inf_nan=False)
+
+
+@Parameter(name="*")
+@dataclass(frozen=True, slots=True)
+class EmitOpts(EmitOptions):
+    pass
+
+
+DEFAULT_EMIT_OPTS = EmitOpts()
 
 
 class TripCountsIn(RootModel[dict[str, float]]):
@@ -126,14 +140,31 @@ def write_solve_artifacts(
     emit_contractions: str | None,
     emit_cert: str | None,
     emit_visa: str | None,
+    spec: api.SearchSpec | None = None,
+    emit_opts: EmitOpts = DEFAULT_EMIT_OPTS,
 ) -> None:
     if emit_rust:
         Path(emit_rust).write_text(sol.generated_rust, encoding="utf-8")
     if emit_schedule:
+        if not emit_opts.module_lift and spec is not None:
+            m, prog = spec.effective_machine(), spec.prepare(loaded)
+            pack, c = populate_all(prog, m, chips=m.chips), sol.certificate
+            ch = spec.chips or max(m.chips, prog.chips_hint)
+            ir_s = build_schedule_ir(
+                prog,
+                c.chosen,
+                pack.pruned,
+                op_order=c.op_order,
+                edge_bridges=c.edge_bridges,
+                chips=ch,
+                opts=emit_opts,
+            )
+        else:
+            ir_s = apply_emit_options(api.parse_schedule_json(sol.schedule_json), emit_opts)
         txt = (
-            api.emit_rust_via_core_cli(api.parse_schedule_json(sol.schedule_json))
+            api.emit_rust_via_core_cli(ir_s)
             if emit_schedule.endswith(".rs")
-            else sol.schedule_json
+            else ir_s.model_dump_json(indent=2, exclude_none=True)
         )
         Path(emit_schedule).write_text(txt, encoding="utf-8")
     if emit_contractions:

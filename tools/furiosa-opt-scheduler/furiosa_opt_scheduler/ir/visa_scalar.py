@@ -272,3 +272,23 @@ def parse_rule_output(tag: str, pay: Mapping[str, Any], bind: int) -> list[int |
     if bind:
         return parse_output_binding(pay.get("output"), tag)
     return [require_int(pay.get("result"), "res"), None]
+
+
+def parse_buffer_source(raw: Any) -> list[int]:
+    if isinstance(raw, list):
+        return [
+            require_int(v, "candidates") for v in require_list(raw, "candidates", non_empty=True)
+        ]
+    tag, val = single_variant(raw, "BufferSource")
+    if tag == "Array":
+        return [require_int(v, "Array") for v in require_list(val, "Array", non_empty=True)]
+    if tag in ("Slice", "Bytes"):
+        return [require_int(val, tag)]
+    raise pr.SsaError(f"unknown BufferSource variant: {tag!r}")
+
+
+def parse_buffer_select_out(pay: Mapping[str, Any]) -> list[Any]:
+    if (od := pay.get("output")) is not None:
+        d = require_mapping(od, "BufferSelect.output")
+        return [require_int(d.get("var"), "var"), d.get("shape"), d.get("element_type")]
+    return [require_int(pay.get("result"), "result"), None, None]

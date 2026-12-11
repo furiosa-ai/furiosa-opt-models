@@ -12,6 +12,8 @@ from cyclopts import App, Parameter
 
 from . import api
 from .cli_gates import (
+    DEFAULT_EMIT_OPTS,
+    EmitOpts,
     emit_out,
     ensure_rlir,
     format_attribution,
@@ -122,6 +124,7 @@ def solve(
     emit_schedule: str | None = None,
     emit_contractions: str | None = None,
     emit_visa: str | None = None,
+    emit_opts: EmitOpts = DEFAULT_EMIT_OPTS,
     opts: CommonOpts = DEFAULT_OPTS,
 ) -> int:
     _ = step
@@ -141,6 +144,8 @@ def solve(
         emit_contractions=emit_contractions,
         emit_cert=emit_cert,
         emit_visa=emit_visa,
+        spec=spec,
+        emit_opts=emit_opts,
     )
     out = {
         "program": sol.program_name,
