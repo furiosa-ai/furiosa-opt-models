@@ -57,9 +57,9 @@ pub(super) const CONTRACTIONS: &[Contraction] = &[
 pub(super) const ROW_TILES: &[RowTile] = &[
     RowTile::new((128, 2048), 128, (16, 128, 1)),
     RowTile::new((1792, 5376), 128, (64, 336, 1)),
-    RowTile::new((2048, 2048), 128, (16, 128, 1)),
+    RowTile::new((2048, 2048), 128, (32, 64, 2)),
     RowTile::new((2048, 3072), 128, (16, 192, 1)),
-    RowTile::new((2048, 6144), 128, (16, 384, 1)),
+    RowTile::new((2048, 6144), 128, (16, 128, 3)),
     RowTile::new((2048, 16384), 128, (16, 1024, 1)),
     RowTile::new((3584, 5376), 128, (64, 336, 1)),
     RowTile::new((5120, 5376), 128, (64, 336, 1)),

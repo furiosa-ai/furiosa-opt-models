@@ -560,6 +560,23 @@ where
         output
     }
 
+    pub(crate) fn forward_bf16_halves<R: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![R, In]>,
+        on_half_ready: impl FnMut(
+            &mut Device,
+            usize,
+            &HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        ),
+    ) {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_bf16_halves(device, input, on_half_ready);
+    }
+
     pub(crate) fn forward_quantized_halves<R: AxisName, const P: usize>(
         &self,
         device: &mut Device,
@@ -618,6 +635,24 @@ where
             scales: self.affine.weight.1.borrow(),
         };
         weight.forward_quantized_halves_split_block(device, input, on_half_ready)
+    }
+
+    pub(crate) fn forward_quantized_pair<R: AxisName, const P: usize>(
+        &self,
+        second: &Self,
+        device: &mut Device,
+        input: &QuantizedRows<R, In, P, Chips>,
+        on_half_ready: impl FnMut(&mut Device, usize, &HbmTensor<bf16, Chips, m![R, Out]>),
+    ) {
+        let first = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        let other = super::rows::grouped::PackedFp8 {
+            codes: second.affine.weight.0.borrow(),
+            scales: second.affine.weight.1.borrow(),
+        };
+        first.forward_quantized_pair(&other, device, input, on_half_ready);
     }
 }
 

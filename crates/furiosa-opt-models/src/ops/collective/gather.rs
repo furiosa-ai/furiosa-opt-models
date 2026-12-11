@@ -536,6 +536,49 @@ where
     }
 }
 
+#[derive(DeviceSend)]
+pub struct GatherLinearPair<L0, L1, P> {
+    pub first: L0,
+    pub second: L1,
+    _placement: PhantomData<P>,
+}
+
+impl<L0, L1, P> GatherLinearPair<L0, L1, P> {
+    pub fn new(first: L0, second: L1) -> Self {
+        Self {
+            first,
+            second,
+            _placement: PhantomData,
+        }
+    }
+}
+
+impl<'x, In: AxisName, O0: AxisName, O1: AxisName, S: AxisName, W0, W1> Op<&'x Rows<bf16, 2, S, In>>
+    for GatherLinearPair<
+        Linear<In, O0, ChipMap<2>, W0>,
+        Linear<In, O1, ChipMap<2>, W1>,
+        Parallel<2>,
+    >
+where
+    W0: Borrow<HbmTensor<bf16, ChipMap<2>, m![O0, In]>>,
+    W1: Borrow<HbmTensor<bf16, ChipMap<2>, m![O1, In]>>,
+{
+    type Output = (
+        Rows<bf16, 2, Pieces<S, 2>, In>,
+        Rows<bf16, 2, Pieces<S, 2>, O0>,
+        Rows<bf16, 2, Pieces<S, 2>, O1>,
+    );
+
+    fn forward(&self, device: &mut Device, input: &'x Rows<bf16, 2, S, In>) -> Self::Output {
+        crate::ops::linear::rows::forward_gathered_bf16_pair::<In, O0, O1, S>(
+            device,
+            input,
+            self.first.tensor(),
+            self.second.tensor(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

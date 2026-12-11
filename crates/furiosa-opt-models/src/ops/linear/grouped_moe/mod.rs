@@ -120,6 +120,55 @@ where
     }
 }
 
+/// Wrapper forwarding `(input, residual)` through a [`GroupedMoe`] whose routed leaf fuses `+ residual`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, DeviceSend, Load, Residency)]
+#[residency(children(M))]
+pub struct WithResidual<M>(#[load(rename = "")] pub M);
+
+impl<X, A, R, Y, S, const LOCAL_EXPERTS: usize, const TOP_K: usize, Router, Routed, Env: Copy>
+    Module<(X, A), Env, S> for WithResidual<GroupedMoe<LOCAL_EXPERTS, TOP_K, Router, Routed, ()>>
+where
+    Router: for<'d, 'x> Module<&'x X, Env, &'d mut (), Output = R>,
+    Routed: for<'x, 'r> Module<(&'x X, &'r R, A), Env, S, Output = Y>,
+{
+    type Output = Y;
+
+    fn forward(&self, device: &mut Device, env: Env, state: S, (input, residual): (X, A)) -> Y {
+        const {
+            assert!(LOCAL_EXPERTS > 0 && TOP_K > 0);
+        }
+        let route = self.0.router.forward(&mut *device, env, &mut (), &input);
+        self.0
+            .routed
+            .forward(device, env, state, (&input, &route, residual))
+    }
+}
+
+impl<X, L, A, R, Y, S, const LOCAL_EXPERTS: usize, const TOP_K: usize, Router, Routed, Env: Copy>
+    Module<(X, L, A), Env, S> for WithResidual<GroupedMoe<LOCAL_EXPERTS, TOP_K, Router, Routed, ()>>
+where
+    Router: for<'d> Module<L, Env, &'d mut (), Output = R>,
+    Routed: for<'x, 'r> Module<(&'x X, &'r R, A), Env, S, Output = Y>,
+{
+    type Output = Y;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        state: S,
+        (input, logits, residual): (X, L, A),
+    ) -> Y {
+        const {
+            assert!(LOCAL_EXPERTS > 0 && TOP_K > 0);
+        }
+        let route = self.0.router.forward(&mut *device, env, &mut (), logits);
+        self.0
+            .routed
+            .forward(device, env, state, (&input, &route, residual))
+    }
+}
+
 /// Returns whether `live_rows` uses the direct DM small-batch path rather than histogram compaction.
 pub const fn is_direct_small(live_rows: u16) -> bool {
     live_rows > 0 && live_rows <= DIRECT_SMALL_MAX_ROWS

@@ -217,6 +217,23 @@ impl<I: AxisName, O: AxisName, R: AxisName> Tiling<I, O> for Chunked<I, O, R> {
             .tile::<m![O / ({ Np<I, O, R> })], 1, m![O % ({ Np<I, O, R> }) # O, { K }]>(at)
             .to_dm(&mut device.tdma)
     }
+
+    fn to_dm_stacked<D: MaterializableScalar, X: M, Exp: AxisName, K: M, E: M>(
+        device: &mut Device,
+        tensor: &HbmTensor<D, X, m![Exp, O, { K }]>,
+        expert: usize,
+        at: usize,
+    ) -> DmTensor<D, X, Cluster<R>, Slices<I, O, R>, E> {
+        tensor
+            .view()
+            .tile::<m![Exp], 1, m![Exp = 1 # Exp, O, { K }]>(expert)
+            .tile::<m![O / ({ Np<I, O, R> })], 1, m![
+                Exp = 1 # Exp,
+                O % ({ Np<I, O, R> }) # O,
+                { K }
+            ]>(at)
+            .to_dm(&mut device.tdma)
+    }
 }
 
 /// Outputs a slice computes in a pass.
@@ -388,7 +405,8 @@ impl<R: AxisName, W: AxisName, const P: usize, Chips: M> Op<&HbmTensor<bf16, Chi
             assert!(R::SIZE.is_multiple_of(128));
             assert!(W::SIZE.is_multiple_of(P));
             assert!(256usize.is_multiple_of(P));
-            assert!(QuantStageRows::<P>::SIZE == 8);
+            assert!(QuantStageRows::<P>::SIZE >= 4 && QuantStageRows::<P>::SIZE <= 8);
+            assert!(QuantStageRows::<P>::SIZE.is_power_of_two());
             assert!(KChunk::<W, P>::SIZE.is_multiple_of(8));
         }
 
@@ -416,7 +434,7 @@ impl<R: AxisName, W: AxisName, const P: usize, Chips: M> Op<&HbmTensor<bf16, Chi
                 Chips,
                 m![R % 128 / 64],
                 m![R % 64 / ({ Sr<P> }), { Cp<P> }],
-                m![R % ({ Sr<P> })],
+                m![R % ({ Sr<P> }), 1 # 8],
             > = device
                 .main
                 .begin(src.view())
@@ -438,27 +456,26 @@ impl<R: AxisName, W: AxisName, const P: usize, Chips: M> Op<&HbmTensor<bf16, Chi
                     m![R % ({ Sr<P> })],
                 >(InterSliceReduceOpF32::Max)
                 .vector_final()
-                .transpose::<m![R % ({ Sr<P> }) / 2], m![R % 2 # 8]>()
-                .commit_trim::<m![R % 2]>()
+                .commit_trim::<m![1 # 8]>()
                 .commit();
             // SAFETY: every K-part slice holds the same reduced FP8 row scales.
             let sc_view = unsafe {
                 scales_dm.view().reshape::<Chips, m![R % 128 / 64], m![
                     R % 64 / ({ Sr<P> }),
                     W / ({ Kc<W, P> })
-                ], m![R % ({ Sr<P> })]>()
+                ], m![R % ({ Sr<P> }), 1 # 8]>()
             };
             let sc_vrf: VrfTensor<
                 f32,
                 Chips,
                 m![R % 128 / 64],
                 m![R % 64 / ({ Sr<P> }), W / ({ Kc<W, P> })],
-                m![R % ({ Sr<P> })],
+                m![R % ({ Sr<P> }), 1 # 8],
             > = device
                 .sub
                 .begin(sc_view)
-                .fetch::<m![1], m![R % ({ Sr<P> })]>()
-                .collect::<m![1], m![R % ({ Sr<P> })]>()
+                .fetch::<m![R % ({ Sr<P> })], m![1 # 8]>()
+                .collect::<m![R % ({ Sr<P> })], m![1 # 8]>()
                 .to_vrf();
             device
                 .main
@@ -475,13 +492,28 @@ impl<R: AxisName, W: AxisName, const P: usize, Chips: M> Op<&HbmTensor<bf16, Chi
                 .cast::<f8e4m3, m![W % 8 # 32]>()
                 .commit_trim::<m![W % 8]>()
                 .commit_view(out_f8.view_mut());
+            let mut gathered: DmTensor<
+                f32,
+                Chips,
+                m![R % 128 / 64],
+                m![R % 64 / 8 # 256],
+                m![R % 8, 1 # 8],
+            > = DmTensor::new();
             scales_dm
                 .view()
                 .slice_tile::<m![{ Cp<P> }], 1, m![
                     R % 64 / ({ Sr<P> }),
                     { Cp<P> } = 1 # ({ Cp<P> })
                 ]>(0)
-                .to_dm_view(&mut device.tdma, out_sc.view_mut());
+                .to_dm_view(&mut device.tdma, gathered.view_mut());
+            device
+                .main
+                .begin(gathered.view())
+                .fetch::<m![R % 8], m![1 # 8]>()
+                .collect::<m![R % 8], m![1 # 8]>()
+                .transpose::<m![R % 8 / 2], m![R % 2 # 8]>()
+                .commit_trim::<m![R % 2]>()
+                .commit_view(out_sc.view_mut());
         };
         let mut store_tile = |device: &mut Device,
                               out_f8: &StagedDm<f8e4m3, R, W, P, Chips>,
@@ -785,19 +817,20 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
         // The first rows are written ahead of the weight, which the first contraction waits for
         // anyway.
         rows.to_dm(device, 0, &mut first);
-        if const { <Bs<R> as M>::SIZE > 1 } {
-            rows.to_dm(device, 1, &mut second);
-        }
         let slab = self.slab(device, pass);
         let offsets = bias.pass(device, pass);
         if const { <Bs<R> as M>::SIZE == 2 } {
             let register = fill(device, &first);
+            rows.to_dm(device, 1, &mut second);
             Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &register, &mut kept);
             let next = fill(device, &second);
             store(device, &kept, 0);
             Bias::contract::<D, SinkOrder>(device, (&slab, &offsets), &next, &mut held);
             store(device, &held, 1);
             return;
+        }
+        if const { <Bs<R> as M>::SIZE > 1 } {
+            rows.to_dm(device, 1, &mut second);
         }
         // Block b contracts while block b + 1 fills and block b + 2 arrives.
         for pair in 0..blocks / 2 {
@@ -1704,6 +1737,140 @@ pub(super) fn store_half_shard_block<
     }
 }
 
+pub(super) fn store_chip_ordered_clusters<
+    D: MaterializableScalar,
+    I: AxisName,
+    O: AxisName,
+    S: AxisName,
+    E: M,
+>(
+    dst: &mut HbmTensor<
+        D,
+        m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        m![{ Symbol<crate::ops::collective::Pieces<S, 2>> }, O],
+    >,
+    device: &mut Device,
+    kept: DmTensorView<
+        '_,
+        D,
+        m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        Cluster<crate::ops::collective::Pieces<S, 2>>,
+        Kept<I, O, crate::ops::collective::Pieces<S, 2>>,
+        E,
+    >,
+    pass: usize,
+    split_clusters: bool,
+    is_remote: bool,
+) {
+    type Sh = Symbol<crate::tensor::parallel::Shard<2>>;
+    type TwoChips = m![{ Sh }];
+    type R<S> = crate::ops::collective::Pieces<S, 2>;
+    const {
+        assert!(S::SIZE.is_multiple_of(128));
+        assert!(<Hr<R<S>> as M>::SIZE == 128);
+    }
+    let store_pair = |device: &mut Device,
+                      src: &DmTensorView<'_, D, TwoChips, Cluster<R<S>>, Kept<I, O, R<S>>, E>,
+                      dst: &mut HbmTensor<D, TwoChips, m![{ Symbol<R<S>> }, O]>,
+                      chip: usize,
+                      cluster: usize,
+                      shard: usize,
+                      row_half: usize| {
+        // SAFETY: `Pieces<S, 2>` splits into `[Shard<2>, S / 128, B<R> % Hr<R>, O]` with `Hr<R> == 128`.
+        let blocked = unsafe {
+            dst.view_mut()
+                .reshape::<TwoChips, m![{ Sh }, S / 128, { B<R<S>> } % ({ Hr<R<S>> }), O]>()
+        };
+        let tile = blocked
+            .chip_tile::<TwoChips, 1, m![{ Sh } = 1 #{!} 2]>(chip)
+            .tile::<m![{ Sh }], 1, m![{ Sh } = 1 #{!} 2, S / 128, { B<R<S>> } % ({ Hr<R<S>> }), O]>(
+                shard,
+            )
+            .tile::<m![S / 128], 1, m![
+                { Sh } = 1 #{!} 2,
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                O
+            ]>(row_half)
+            .tile::<m![O / ({ Np<I, O, R<S>> })], 1, m![
+                { Sh } = 1 #{!} 2,
+                S / 128 = 1 #{!} (S / 128),
+                { B<R<S>> } % ({ Hr<R<S>> }),
+                O / ({ Np<I, O, R<S>> }) = 1 #{!} (O / ({ Np<I, O, R<S>> })),
+                O % ({ Np<I, O, R<S>> })
+            ]>(pass);
+        src.chip_tile::<TwoChips, 1, m![{ Sh } = 1 # 2]>(chip)
+            .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 # 2]>(cluster)
+            .to_hbm_view(&mut device.tdma, tile);
+    };
+    if const {
+        let bytes = D::BITS / 8;
+        !(KeptOutputs::<I, O, R<S>>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+            && (PassOutputs::<I, O, R<S>>::SIZE * bytes).is_multiple_of(HBM_UNIT)
+    } {
+        let mut staged: BurstDm<D, R<S>, O, PassOutputs<I, O, R<S>>, TwoChips> = DmTensor::new();
+        kept.to_dm_view(&mut device.tdma, staged.view_mut());
+        let store_burst = |device: &mut Device,
+                           dst: &mut HbmTensor<D, TwoChips, m![{ Symbol<R<S>> }, O]>,
+                           chip: usize,
+                           cluster: usize,
+                           shard: usize,
+                           row_half: usize| {
+            // SAFETY: `Pieces<S, 2>` splits into `[Shard<2>, S / 128, B<R> % Hr<R>, O]` with `Hr<R> == 128`.
+            let blocked = unsafe {
+                dst.view_mut()
+                    .reshape::<TwoChips, m![{ Sh }, S / 128, { B<R<S>> } % ({ Hr<R<S>> }), O]>()
+            };
+            let tile = blocked
+                .chip_tile::<TwoChips, 1, m![{ Sh } = 1 #{!} 2]>(chip)
+                .tile::<m![{ Sh }], 1, m![{ Sh } = 1 #{!} 2, S / 128, { B<R<S>> } % ({ Hr<R<S>> }), O]>(
+                    shard,
+                )
+                .tile::<m![S / 128], 1, m![
+                    { Sh } = 1 #{!} 2,
+                    S / 128 = 1 #{!} (S / 128),
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    O
+                ]>(row_half)
+                .tile::<m![O / ({ Np<I, O, R<S>> })], 1, m![
+                    { Sh } = 1 #{!} 2,
+                    S / 128 = 1 #{!} (S / 128),
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    O / ({ Np<I, O, R<S>> }) = 1 #{!} (O / ({ Np<I, O, R<S>> })),
+                    O % ({ Np<I, O, R<S>> })
+                ]>(pass);
+            staged
+                .view()
+                .chip_tile::<TwoChips, 1, m![{ Sh } = 1 # 2]>(chip)
+                .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 # 2]>(cluster)
+                .to_hbm_view(&mut device.tdma, tile);
+        };
+        if split_clusters {
+            store_burst(device, dst, 0, 0, 0, 0);
+            store_burst(device, dst, 0, 1, 1, 0);
+            store_burst(device, dst, 1, 0, 1, 0);
+            store_burst(device, dst, 1, 1, 0, 0);
+        } else {
+            let (s0, s1) = if is_remote { (1, 0) } else { (0, 1) };
+            store_burst(device, dst, 0, 0, s0, 0);
+            store_burst(device, dst, 0, 1, s0, 1);
+            store_burst(device, dst, 1, 0, s1, 0);
+            store_burst(device, dst, 1, 1, s1, 1);
+        }
+    } else if split_clusters {
+        store_pair(device, &kept, dst, 0, 0, 0, 0);
+        store_pair(device, &kept, dst, 0, 1, 1, 0);
+        store_pair(device, &kept, dst, 1, 0, 1, 0);
+        store_pair(device, &kept, dst, 1, 1, 0, 0);
+    } else {
+        let (s0, s1) = if is_remote { (1, 0) } else { (0, 1) };
+        store_pair(device, &kept, dst, 0, 0, s0, 0);
+        store_pair(device, &kept, dst, 0, 1, s0, 1);
+        store_pair(device, &kept, dst, 1, 0, s1, 0);
+        store_pair(device, &kept, dst, 1, 1, s1, 1);
+    }
+}
+
 pub(super) fn store_rows_view<
     D: MaterializableScalar,
     I: AxisName,
@@ -1986,13 +2153,13 @@ where
     }
 }
 
-pub(crate) fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+pub(super) fn fill_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
     device: &mut Device,
-    landed: &InDm<I, O, R, Chips, E>,
+    landed: DmTensorView<'_, bf16, Chips, Cluster<R>, Slices<I, O, R>, E>,
 ) -> Register<I, O, R, Chips> {
     device
         .sub
-        .begin(landed.view())
+        .begin(landed)
         .fetch::<
             m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32],
             m![{ B<R> } % 32 / 8, I % 4],
@@ -2015,6 +2182,243 @@ const fn burst_cols(half: usize, width: usize, bytes: usize) -> usize {
         cols /= 2;
     }
     1
+}
+
+pub(crate) fn fill<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+    device: &mut Device,
+    landed: &InDm<I, O, R, Chips, E>,
+) -> Register<I, O, R, Chips> {
+    fill_view::<I, O, R, Chips, E>(device, landed.view())
+}
+
+pub(crate) fn forward_gathered_bf16_pair<I: AxisName, O0: AxisName, O1: AxisName, S: AxisName>(
+    device: &mut Device,
+    rows: &HbmTensor<bf16, m![{ Symbol<crate::tensor::parallel::Shard<2>> }], m![S, I]>,
+    w0: &HbmTensor<bf16, m![{ Symbol<crate::tensor::parallel::Shard<2>> }], m![O0, I]>,
+    w1: &HbmTensor<bf16, m![{ Symbol<crate::tensor::parallel::Shard<2>> }], m![O1, I]>,
+) -> (
+    HbmTensor<
+        bf16,
+        m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        m![{ Symbol<crate::ops::collective::Pieces<S, 2>> }, I],
+    >,
+    HbmTensor<
+        bf16,
+        m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        m![{ Symbol<crate::ops::collective::Pieces<S, 2>> }, O0],
+    >,
+    HbmTensor<
+        bf16,
+        m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        m![{ Symbol<crate::ops::collective::Pieces<S, 2>> }, O1],
+    >,
+) {
+    type Sh = Symbol<crate::tensor::parallel::Shard<2>>;
+    type TwoChips = m![{ Sh }];
+    type R<S> = crate::ops::collective::Pieces<S, 2>;
+    const {
+        assert!(S::SIZE == 128 || S::SIZE == 256);
+        assert!(<Hr<R<S>> as M>::SIZE == 128);
+        assert!(Passes::<I, O0, R<S>>::SIZE == 1);
+        assert!(Passes::<I, O1, R<S>>::SIZE == 1);
+        assert!(Chunked::<I, O0, R<S>>::SIZE == Chunked::<I, O1, R<S>>::SIZE);
+    }
+    let mut full: HbmTensor<bf16, TwoChips, m![{ Symbol<R<S>> }, I]> = HbmTensor::new();
+    let mut out0: HbmTensor<bf16, TwoChips, m![{ Symbol<R<S>> }, O0]> = HbmTensor::new();
+    let mut out1: HbmTensor<bf16, TwoChips, m![{ Symbol<R<S>> }, O1]> = HbmTensor::new();
+
+    let copy_shard = |device: &mut Device,
+                      src: &HbmTensor<bf16, TwoChips, m![S, I]>,
+                      dst: &mut HbmTensor<bf16, TwoChips, m![{ Symbol<R<S>> }, I]>,
+                      is_remote: bool| {
+        let (s0, s1) = if is_remote { (1, 0) } else { (0, 1) };
+        let copy_chip = |device: &mut Device,
+                         dst: &mut HbmTensor<bf16, TwoChips, m![{ Symbol<R<S>> }, I]>,
+                         chip: usize,
+                         shard: usize| {
+            // SAFETY: `Pieces<S, 2>` splits into `[Shard<2>, S]` in chip order.
+            let blocked = unsafe { dst.view_mut().reshape::<TwoChips, m![{ Sh }, S, I]>() };
+            let tile = blocked
+                .chip_tile::<TwoChips, 1, m![{ Sh } = 1 #{!} 2]>(chip)
+                .tile::<m![{ Sh }], 1, m![{ Sh } = 1 #{!} 2, S, I]>(shard);
+            src.view()
+                .chip_tile::<TwoChips, 1, m![{ Sh } = 1 # 2]>(chip)
+                .to_hbm_view(&mut device.tdma, tile);
+        };
+        copy_chip(device, dst, 0, s0);
+        copy_chip(device, dst, 1, s1);
+    };
+
+    let load_half =
+        |device: &mut Device,
+         src: &HbmTensor<bf16, TwoChips, m![S, I]>,
+         src_half: usize,
+         dst_cluster: usize,
+         dst: &mut InDm<I, O0, R<S>, TwoChips, Lines<I, O0, R<S>>>| {
+            // SAFETY: `S` is a multiple of `128 == Hr<R>`.
+            let blocked = unsafe {
+                src.view()
+                    .reshape::<TwoChips, m![S / 128, { B<R<S>> } % ({ Hr<R<S>> }), I]>()
+            };
+            let dst_c = dst
+                .view_mut()
+                .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 #{!} 2]>(
+                    dst_cluster,
+                );
+            blocked
+                .tile::<m![S / 128], 1, m![
+                    S / 128 = 1 # (S / 128),
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    I
+                ]>(src_half)
+                .to_dm_view(&mut device.tdma, dst_c);
+        };
+
+    let mut in_dm: InDm<I, O0, R<S>, TwoChips, Lines<I, O0, R<S>>> = DmTensor::new();
+    let slab0 =
+        <HbmTensor<bf16, TwoChips, m![O0, I]> as Slab<I, O0, R<S>, TwoChips>>::slab(w0, device, 0);
+    let slab1 =
+        <HbmTensor<bf16, TwoChips, m![O1, I]> as Slab<I, O1, R<S>, TwoChips>>::slab(w1, device, 0);
+    let mut kept0: Result<bf16, I, O0, R<S>, TwoChips, Rows<I, O0, R<S>>> = DmTensor::new();
+    let mut kept1: Result<bf16, I, O1, R<S>, TwoChips, Rows<I, O1, R<S>>> = DmTensor::new();
+
+    if const { S::SIZE == 128 } {
+        load_half(device, rows, 0, 0, &mut in_dm);
+        let remote = rows.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+        copy_shard(device, rows, &mut full, false);
+        load_half(device, &remote, 0, 1, &mut in_dm);
+        copy_shard(device, &remote, &mut full, true);
+        let reg0 = fill::<I, O0, R<S>, TwoChips, _>(device, &in_dm);
+        <() as Offset<I, O0, R<S>, TwoChips>>::contract::<bf16, Rows<I, O0, R<S>>>(
+            device,
+            (&slab0, &()),
+            &reg0,
+            &mut kept0,
+        );
+        // SAFETY: `O0` and `O1` share identical `parts` (`Chunked`), so `Slices` and `Lines` match.
+        let in_dm1: DmTensorView<
+            '_,
+            bf16,
+            TwoChips,
+            Cluster<R<S>>,
+            Slices<I, O1, R<S>>,
+            Lines<I, O1, R<S>>,
+        > = unsafe { in_dm.view().reshape() };
+        let reg1 = fill_view::<I, O1, R<S>, TwoChips, _>(device, in_dm1);
+        store_chip_ordered_clusters::<bf16, I, O0, S, _>(
+            &mut out0,
+            device,
+            kept0.view(),
+            0,
+            true,
+            false,
+        );
+        <() as Offset<I, O1, R<S>, TwoChips>>::contract::<bf16, Rows<I, O1, R<S>>>(
+            device,
+            (&slab1, &()),
+            &reg1,
+            &mut kept1,
+        );
+        store_chip_ordered_clusters::<bf16, I, O1, S, _>(
+            &mut out1,
+            device,
+            kept1.view(),
+            0,
+            true,
+            false,
+        );
+        return (full, out0, out1);
+    }
+
+    load_half(device, rows, 0, 0, &mut in_dm);
+    load_half(device, rows, 1, 1, &mut in_dm);
+    let remote = rows.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+    let reg0_l = fill::<I, O0, R<S>, TwoChips, _>(device, &in_dm);
+    <() as Offset<I, O0, R<S>, TwoChips>>::contract::<bf16, Rows<I, O0, R<S>>>(
+        device,
+        (&slab0, &()),
+        &reg0_l,
+        &mut kept0,
+    );
+    // SAFETY: `O0` and `O1` share identical `parts` (`Chunked`), so `Slices` and `Lines` match.
+    let in_dm1_l: DmTensorView<
+        '_,
+        bf16,
+        TwoChips,
+        Cluster<R<S>>,
+        Slices<I, O1, R<S>>,
+        Lines<I, O1, R<S>>,
+    > = unsafe { in_dm.view().reshape() };
+    let reg1_l = fill_view::<I, O1, R<S>, TwoChips, _>(device, in_dm1_l);
+    <() as Offset<I, O1, R<S>, TwoChips>>::contract::<bf16, Rows<I, O1, R<S>>>(
+        device,
+        (&slab1, &()),
+        &reg1_l,
+        &mut kept1,
+    );
+    load_half(device, &remote, 0, 0, &mut in_dm);
+    load_half(device, &remote, 1, 1, &mut in_dm);
+    let reg0_r = fill::<I, O0, R<S>, TwoChips, _>(device, &in_dm);
+    let mut kept0_r: Result<bf16, I, O0, R<S>, TwoChips, Rows<I, O0, R<S>>> = DmTensor::new();
+    let mut kept1_r: Result<bf16, I, O1, R<S>, TwoChips, Rows<I, O1, R<S>>> = DmTensor::new();
+    <() as Offset<I, O0, R<S>, TwoChips>>::contract::<bf16, Rows<I, O0, R<S>>>(
+        device,
+        (&slab0, &()),
+        &reg0_r,
+        &mut kept0_r,
+    );
+    copy_shard(device, rows, &mut full, false);
+    store_chip_ordered_clusters::<bf16, I, O0, S, _>(
+        &mut out0,
+        device,
+        kept0.view(),
+        0,
+        false,
+        false,
+    );
+    // SAFETY: `O0` and `O1` share identical `parts` (`Chunked`), so `Slices` and `Lines` match.
+    let in_dm1_r: DmTensorView<
+        '_,
+        bf16,
+        TwoChips,
+        Cluster<R<S>>,
+        Slices<I, O1, R<S>>,
+        Lines<I, O1, R<S>>,
+    > = unsafe { in_dm.view().reshape() };
+    let reg1_r = fill_view::<I, O1, R<S>, TwoChips, _>(device, in_dm1_r);
+    store_chip_ordered_clusters::<bf16, I, O1, S, _>(
+        &mut out1,
+        device,
+        kept1.view(),
+        0,
+        false,
+        false,
+    );
+    <() as Offset<I, O1, R<S>, TwoChips>>::contract::<bf16, Rows<I, O1, R<S>>>(
+        device,
+        (&slab1, &()),
+        &reg1_r,
+        &mut kept1_r,
+    );
+    copy_shard(device, &remote, &mut full, true);
+    store_chip_ordered_clusters::<bf16, I, O0, S, _>(
+        &mut out0,
+        device,
+        kept0_r.view(),
+        0,
+        false,
+        true,
+    );
+    store_chip_ordered_clusters::<bf16, I, O1, S, _>(
+        &mut out1,
+        device,
+        kept1_r.view(),
+        0,
+        false,
+        true,
+    );
+
+    (full, out0, out1)
 }
 
 #[cfg(test)]
