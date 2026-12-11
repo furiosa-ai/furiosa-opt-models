@@ -5,7 +5,7 @@
 //! - [`codec`]: [`RecordCodec`], encoding and decoding fixed-scale FP8 key records and
 //!   block-scaled UE8M0 latent + rotary records.
 
-pub use codec::{BlockScaled, CodecMap, Fp8Key, LatentRecord, RecordCodec};
+pub use codec::{BlockScaled, CodecMap, Fp8Key, Key4, Key4Record, LatentRecord, RecordCodec};
 pub use pool::{OnlinePool, PoolMap};
 
 pub mod codec;

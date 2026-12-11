@@ -2,7 +2,8 @@
 
 pub use cluster_nvfp4::{
     ActRows8, ClusterNvfp4SwiGlu, CsDnTable, CsGuTable, DispatchPlan, EpSlotCombine,
-    PackedNvfp4Experts, PipeState, SlotTable,
+    LayeredCsDnTable, LayeredCsGuTable, PackedNvfp4Experts, PipeState, SlotTable,
+    run_cluster_nvfp4_layer,
 };
 pub use stacked::{
     StackedFp8, StackedSwiGlu, pack_down_fp8, pack_down_scales, pack_gate_up_fp8,

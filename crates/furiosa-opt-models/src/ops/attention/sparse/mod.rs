@@ -4,12 +4,17 @@ pub use attend::{
     DenseHistory, HistorySource, LatentQuery, LocalWindow, OnlineState, PagedGqa, PagedGqaBlocks,
     PagedLatent, RowQuery, SparseAttendMap, SparseHistory, SparseLatentAttend, WindowOnly,
 };
+pub use batched::{
+    AttnOutFp8, BatchedIndexSelect, BatchedSparseLatentAttend, BlockOffsets, IndexCandOffsets,
+    IndexQueryFp8, IndexScoresBf16, PagedKey4, PagedLatentFp8, QueryFp8,
+};
 pub use index::{
     BlockIndexTable, BlockSelection, IndexMap, IndexQuery, IndexSelect, IndexTable, PagedKeyBlocks,
     PagedKeys, Selection, TopK, TopKBlocks,
 };
 
 pub mod attend;
+pub mod batched;
 pub mod index;
 
 #[cfg(test)]

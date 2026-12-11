@@ -71,6 +71,14 @@ pub type CsGuTable<Experts, Chips = Chip> =
 pub type CsDnTable<Experts, Chips = Chip> =
     HbmTensor<i8, Chips, m![{ Grp<Experts> }, E4, F2, Own, Fh / 128, Q36, B1]>;
 
+/// Indexed per-layer HBM `gate_up` NVFP4 table (`[Layers, Groups, E4, F2, Kh, Q73, B1]`).
+pub type LayeredCsGuTable<Layers, Experts, Chips = Chip> =
+    HbmTensor<i8, Chips, m![Layers, { Grp<Experts> }, E4, F2, Kh, Q73, B1]>;
+
+/// Indexed per-layer HBM `down` NVFP4 table (`[Layers, Groups, E4, F2, Own, Fh / 128, Q36, B1]`).
+pub type LayeredCsDnTable<Layers, Experts, Chips = Chip> =
+    HbmTensor<i8, Chips, m![Layers, { Grp<Experts> }, E4, F2, Own, Fh / 128, Q36, B1]>;
+
 /// Pre-quantized `f8e4m3` global activation rows `[GlobalRows, Kh(64), Kq(64)]`.
 pub type ActRows8<GlobalRows, Chips = Chip> = HbmTensor<f8e4m3, Chips, m![GlobalRows, Kh, Kq]>;
 
@@ -547,7 +555,7 @@ fn down_bf16_half<R: AxisName, Chips: M>(
     half_units: usize,
 ) {
     // SAFETY: `R / 16 == (R / 192, R % 192 / 16)` splits `ContribDm` into two 192-row halves.
-    let mut dst_h = unsafe {
+    let dst_h = unsafe {
         dst.view_mut()
             .reshape::<Chips, C, DRedHalf<R>, m![R / 192, R % 192 / 16, R % 8, Out % 128]>()
     };
@@ -977,6 +985,65 @@ where
             );
         }
     }
+}
+
+/// Runs layer `layer` of an indexed per-layer NVFP4 expert stack into `slots` (`0` outer DM pages).
+#[allow(clippy::too_many_arguments)]
+pub fn run_cluster_nvfp4_layer<
+    Layers: AxisName,
+    Experts: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    MaxRows: AxisName,
+    GlobalRows: AxisName,
+    Slots: AxisName,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    gu_layers: &LayeredCsGuTable<Layers, Experts, Chips>,
+    dn_layers: &LayeredCsDnTable<Layers, Experts, Chips>,
+    layer: usize,
+    x: &ActRows8<GlobalRows, Chips>,
+    plan: &DispatchPlan<Experts, MaxRows, Chips>,
+    slots: &mut SlotTable<Slots, Chips>,
+) {
+    // SAFETY: `tile(layer)` selects one layer's disjoint `[Groups, ...]` slice without mutation.
+    let gu: CsGuTable<Experts, Chips> = unsafe {
+        gu_layers
+            .view()
+            .tile::<m![Layers], 1, m![Layers = 1 # Layers, { Grp<Experts> }, E4, F2, Kh, Q73, B1]>(
+                layer,
+            )
+            .alias()
+    };
+    let dn: CsDnTable<Experts, Chips> = unsafe {
+        dn_layers
+            .view()
+            .tile::<
+                m![Layers],
+                1,
+                m![Layers = 1 # Layers, { Grp<Experts> }, E4, F2, Own, Fh / 128, Q36, B1],
+            >(layer)
+            .alias()
+    };
+    let leaf = ClusterNvfp4SwiGlu::<
+        Experts,
+        Hidden,
+        Intermediate,
+        MaxRows,
+        GlobalRows,
+        Slots,
+        Chips,
+        PackedNvfp4Experts<
+            Experts,
+            Hidden,
+            Intermediate,
+            Chips,
+            &CsGuTable<Experts, Chips>,
+            &CsDnTable<Experts, Chips>,
+        >,
+    >::new(PackedNvfp4Experts::new(&gu, &dn));
+    leaf.run_into(device, x, plan, slots);
 }
 
 impl<

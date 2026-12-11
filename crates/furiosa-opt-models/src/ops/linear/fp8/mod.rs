@@ -15,6 +15,13 @@ use crate::{
 };
 use furiosa_opt_std::prelude::*;
 
+pub mod batched;
+pub use batched::{
+    BatchedFp8Linear, BatchedFp8SwiGlu, Bf16Rows, Fp8Rows, Fp8Weight, LayeredFp8Weight,
+    WideFp8Linear, WideFp8Weight, forward_wide_qkv_pair, quantize_rows_fp8,
+    run_shared_down_and_alltoall, run_wide_shared_gate_up,
+};
+
 use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Partials, Reduced, Slices};
 

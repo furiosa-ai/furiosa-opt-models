@@ -15,6 +15,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 axes![Halves = 2];
+pub type Key4PairAxis = Halves;
 
 /// Mantissa rounding bump for `ceil(log2 x) = (bits(x) + CEIL) >> 23`.
 const CEIL: i32 = 0x007f_ffff;
@@ -73,6 +74,13 @@ impl<const BLOCK: usize> AxisName for BlockWidth<BLOCK> {
 /// Standard fixed-scale FP8 key record format (`2^EXP_SHIFT` encode scale).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Load, Residency)]
 pub struct Fp8Key<const EXP_SHIFT: i32 = 3>;
+
+/// Compact 4-bit E2M1 key record format (`64 B` per `128`-dim key, `128-B` coalesced pair scatter).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Load, Residency)]
+pub struct Key4<const EXP_SHIFT: i32 = 1>;
+
+/// Packed 4-bit E2M1 key record over `Dim` channels (`Dim / 2` bytes = `64 B` for `Dim = 128`) in DM.
+pub type Key4Record<Dim, Chips, Cl, Sl> = DmTensor<i8, Chips, Cl, Sl, m![Dim / 2]>;
 
 /// Block-scaled UE8M0 FP8 latent + BF16 rotary record format.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Load, Residency)]
@@ -421,6 +429,172 @@ impl<Dim: AxisName, Rotary: AxisName, const EXP_SHIFT: i32, Chips: M>
             .prefix::<m![Items], _>(live, 0)
             .to_dm_view(&mut device.tdma, record.view_mut());
         record
+    }
+}
+
+impl<Dim: AxisName, Rotary: AxisName, const EXP_SHIFT: i32, Chips: M>
+    RecordCodec<Dim, Rotary, Key4<EXP_SHIFT>, Chips>
+{
+    pub const fn scale() -> f32 {
+        assert!(EXP_SHIFT >= -100 && EXP_SHIFT <= 100);
+        f32::from_bits(((127 + EXP_SHIFT) as u32) << 23)
+    }
+
+    /// Encodes BF16 keys into `64-B` packed `f4e2m1` (`Key4`) records (`2` E2M1 nibbles per byte).
+    pub fn encode_key4<Cl: M, Sl: M>(
+        &self,
+        device: &mut Device,
+        entry: &Entry<Dim, Chips, Cl, Sl>,
+    ) -> Key4Record<Dim, Chips, Cl, Sl> {
+        const {
+            assert!(Dim::SIZE >= 64 && Dim::SIZE.is_multiple_of(64));
+            assert!(EXP_SHIFT >= -100 && EXP_SHIFT <= 100);
+        }
+        let scale = Self::scale();
+        let neg = TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+        let g2 = TagGuard::matches([BitReq::Ignore, BitReq::Ignore, BitReq::One, BitReq::Ignore]);
+        let g3 = TagGuard::matches([BitReq::Ignore, BitReq::Ignore, BitReq::Ignore, BitReq::One]);
+        let paired = unsafe { entry.view().reshape::<Chips, Cl, Sl, m![Halves, Dim / 2]>() };
+        let quant_half = |device: &mut Device,
+                          half: usize,
+                          _shift: i32|
+         -> DmTensor<i32, Chips, Cl, Sl, m![Dim / 2]> {
+            device
+                .main
+                .begin(
+                    paired
+                        .clone()
+                        .tile::<m![Halves], 1, m![Halves = 1 # 2, Dim / 2]>(half),
+                )
+                .fetch::<m![Dim / 2 / 16], m![Dim / 2 % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Dim / 2 / 8], m![Dim / 2 % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Less(0.0f32),
+                    Cmp::Greater(0.5f32),
+                    Cmp::Greater(1.5f32),
+                    Cmp::Greater(3.0f32),
+                ]))
+                .vector_narrow_split::<m![Dim / 2 / 4], m![Dim / 2 % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+                .vector_widen_concat::<m![Dim / 2 / 8], m![Dim / 2 % 8]>()
+                .vector_reinterpret::<i32>()
+                .vector_clip(
+                    ClipBinaryOpI32::Max,
+                    Branched::imm(g3, 5i32)
+                        .imm(g2, 3i32)
+                        .imm(TagGuard::all(), 1i32),
+                )
+                .vector_clip(
+                    ClipBinaryOpI32::Min,
+                    Branched::imm(g3, 5i32)
+                        .imm(g2, 3i32)
+                        .imm(TagGuard::all(), 1i32),
+                )
+                .vector_clip(
+                    ClipBinaryOpI32::AddFxp,
+                    Branched::imm(neg, 8i32).imm(TagGuard::all(), 0i32),
+                )
+                .vector_final()
+                .commit_trim::<m![Dim / 2 % 8]>()
+                .commit()
+        };
+        let lo = quant_half(device, 0, 0);
+        let hi = quant_half(device, 1, 4);
+        let hi_vrf: VrfTensor<i32, Chips, Cl, Sl, m![Dim / 2]> = device
+            .sub
+            .begin(hi.view())
+            .fetch::<m![Dim / 2 / 8], m![Dim / 2 % 8]>()
+            .collect::<m![Dim / 2 / 8], m![Dim / 2 % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(lo.view())
+            .fetch::<m![Dim / 2 / 8], m![Dim / 2 % 8]>()
+            .collect::<m![Dim / 2 / 8], m![Dim / 2 % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::MulInt, 16i32)
+            .vector_clip(ClipBinaryOpI32::AddFxp, &hi_vrf)
+            .vector_final()
+            .cast::<i8, m![Dim / 2 % 8 # 32]>()
+            .commit_trim::<m![Dim / 2 % 8]>()
+            .commit()
+    }
+
+    /// Decodes `64-B` `Key4` (`f4e2m1` nibbles) directly to `f8e4m3` via hardware LUT.
+    pub fn decode_key4_to_f8<Cl: M, Sl: M>(
+        &self,
+        device: &mut Device,
+        record: &Key4Record<Dim, Chips, Cl, Sl>,
+    ) -> Fp8Record<Dim, Chips, Cl, Sl> {
+        const {
+            assert!(Dim::SIZE >= 64 && Dim::SIZE.is_multiple_of(64));
+        }
+        let view = unsafe { record.view().reinterpret::<f4e2m1, m![Dim]>() };
+        device
+            .main
+            .begin(view)
+            .fetch::<m![Dim / 32], m![Dim % 32]>()
+            .fetch_table_lookup::<f8e4m3>()
+            .collect::<m![Dim / 32], m![Dim % 32]>()
+            .commit_trim::<m![Dim % 32]>()
+            .commit()
+    }
+
+    /// Encodes `live` BF16 rows (`[MaxRows, Dim]`) into `64-B Key4` and scatters `128-B` pairs.
+    pub fn encode_and_scatter_128b<MaxRows: AxisName, Pages: AxisName>(
+        &self,
+        device: &mut Device,
+        keys_bf16: &HbmTensor<bf16, Chips, m![MaxRows, Dim]>,
+        pair_offsets: &HbmTensor<i32, Chips, m![MaxRows / 2]>,
+        live: &crate::tensor::scalar::Value<Chips>,
+        pages: &mut HbmTensor<i8, Chips, m![Pages, Halves, Dim / 2]>,
+    ) where
+        Chips: 'static,
+    {
+        const {
+            assert!(Dim::SIZE == 128);
+            assert!(MaxRows::SIZE >= 64 && MaxRows::SIZE.is_multiple_of(64));
+        }
+        let n_rows = live.extent::<m![MaxRows]>();
+        let waves = (n_rows + 511) / 512;
+        if waves == 0 {
+            return;
+        }
+        let in_w = unsafe {
+            keys_bf16
+                .view()
+                .reshape::<Chips, m![MaxRows / 512, 2, 128, Halves, Dim]>()
+        };
+        let off_w = unsafe {
+            pair_offsets
+                .view()
+                .reshape::<Chips, m![MaxRows / 512, 2, 128]>()
+        };
+        for w in 0..waves {
+            let x_dm: DmTensor<bf16, Chips, m![2], m![128, Halves], m![Dim]> = in_w
+                .clone()
+                .tile::<m![MaxRows / 512], 1, m![MaxRows / 512 = 1 # (MaxRows / 512), 2, 128, Halves, Dim]>(w)
+                .to_dm(&mut device.tdma);
+            let k4 = self.encode_key4(device, &x_dm);
+            let k4_pair: DmTensor<i8, Chips, m![2], m![128 # 256], m![Halves, Dim / 2]> =
+                k4.to_dm(&mut device.tdma);
+            let wave_off: HbmTensor<i32, Chips, m![2, 128]> = unsafe {
+                off_w
+                    .clone()
+                    .tile::<m![MaxRows / 512], 1, m![MaxRows / 512 = 1 # (MaxRows / 512), 2, 128]>(
+                        w,
+                    )
+                    .alias()
+            };
+            pages
+                .view_mut()
+                .scatter::<m![Pages], m![Halves, Dim / 2]>()
+                .by_byte_offsets::<m![2, 128]>(wave_off.view())
+                .from_dm(&mut device.tdma, k4_pair);
+        }
     }
 }
 
