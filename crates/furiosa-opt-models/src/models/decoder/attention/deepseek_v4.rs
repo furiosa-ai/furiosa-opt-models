@@ -152,7 +152,7 @@ pub const COMPRESSION: [usize; LAYERS] = {
 };
 
 const EPSILON: usize = 1e-6_f32.to_bits() as usize;
-const ROUTED_SCALE: u32 = 1.5_f32.to_bits();
+pub const ROUTED_SCALE: u32 = 1.5_f32.to_bits();
 const ATTN_SCALE: usize = geometry::scale(512);
 
 pub type Placement = Parallel<4>;

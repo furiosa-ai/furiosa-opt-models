@@ -21,7 +21,7 @@ use crate::ops::{
             batched::{Key4Page, Key4Super256},
         },
     },
-    collective::{ExchangedFp4, FastAllReduceFp8, FastEpSlotCombine, Pieces},
+    collective::{ExchangedFp4, FastAllReduceFp8, FastEpSlotCombine, Pieces, decode_exchanged_add},
     hyper::{
         Dest, GatedDownLayout, GatedResidualRead, GatedResidualWrite, GatedUpLayout, Joined,
         StreamsHbm,
@@ -29,8 +29,8 @@ use crate::ops::{
     linear::{
         fp8::{
             Bf16Rows, Fp8Rows, LayeredFp8Weight, WideDownWeight, WideFp8Linear, WideFp8Weight,
-            forward_wide_qkv_pair, forward_wide_wob_bf16, forward_wide_wqb_fp8,
-            run_shared_down_wide_and_alltoall, run_wide_shared_gate_up_raw4,
+            WideProjWeightDm, load_proj_weight, run_wide_shared_gate_up_raw4, shared_down_a2a,
+            wide_pair_preload, wide_wob_loaded, wide_wqb_loaded,
         },
         grouped_moe::{
             ActRows4, DispatchPlanE8, LayeredDnE8, LayeredGuE8, SlotTableFp8,
@@ -67,7 +67,6 @@ axes![
     C4Key4Pages = 2304,
     C4Key4Pairs = 1152,
     C4TopKBlocks = 4,
-    C4CandIters = 5,
     C4FullIters = 2
 ];
 
@@ -540,12 +539,14 @@ impl<
                 &mut state.act_fp8,
             );
         } else {
-            writer.forward_write_and_read_fp8(
+            writer.forward_exchanged_bridge(
                 device,
                 &state.streams_mid,
-                &state.branch_bf16,
+                &state.exchanged_4,
+                &state.shared_out_bf16,
                 &read_norm,
                 input.live_local,
+                1.0f32,
                 QUANT_INV_SCALE,
                 &mut state.streams,
                 &mut state.act_fp8,
@@ -583,7 +584,8 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             );
             assert!(fits_sram::<f8e4m3, StrictFp8DmMap>());
         }
-        forward_wide_qkv_pair::<StrictLayerAxis<L>, C4Hidden, C4QLora, C4HeadDim, C4LocalRows, Chips>(
+        let mut wqb_dm: WideProjWeightDm<C4QLora, C4QOut, Chips> = DmTensor::new();
+        wide_pair_preload::<StrictLayerAxis<L>, C4Hidden, C4QLora, C4HeadDim, C4LocalRows, Chips>(
             device,
             &self.q_a,
             &self.kv_a,
@@ -593,11 +595,11 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             QKV_SCALE,
             &mut state.q_lora_fp8,
             &mut state.kv_a_fp8,
+            |dev| load_proj_weight(dev, &self.wq_b, layer, &mut wqb_dm),
         );
-        forward_wide_wqb_fp8::<StrictLayerAxis<L>, C4QLora, C4QOut, C4LocalRows, Chips>(
+        wide_wqb_loaded::<C4QLora, C4QOut, C4LocalRows, Chips>(
             device,
-            &self.wq_b,
-            layer,
+            &wqb_dm,
             &state.q_lora_fp8,
             input.live_local,
             QB_SCALE,
@@ -800,7 +802,8 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             OA_SCALE,
             &mut state.oa_fp8,
         );
-        FastAllReduceFp8::<C4LocalRows, C4OLora>::new().reduce_4bit_into(
+        let mut wob_dm: WideProjWeightDm<C4OLora, C4Hidden, Chips> = DmTensor::new();
+        FastAllReduceFp8::<C4LocalRows, C4OLora>::new().reduce_4bit_overlap(
             device,
             &state.oa_fp8,
             input.live_local,
@@ -808,11 +811,11 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             &mut state.oa_4,
             &mut state.ar4_olora_4,
             &mut state.oa_reduced_fp8,
+            |dev| load_proj_weight(dev, &self.wo_b, layer, &mut wob_dm),
         );
-        forward_wide_wob_bf16::<StrictLayerAxis<L>, C4OLora, C4Hidden, C4LocalRows, Chips>(
+        wide_wob_loaded::<C4OLora, C4Hidden, C4LocalRows, Chips>(
             device,
-            &self.wo_b,
-            layer,
+            &wob_dm,
             &state.oa_reduced_fp8,
             input.live_local,
             OB_SCALE,
@@ -964,7 +967,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             1.0f32,
             &mut state.local_global_4,
         );
-        run_shared_down_wide_and_alltoall::<StrictLayerAxis<L>, C4Inter, C4Hidden, C4LocalRows>(
+        shared_down_a2a::<StrictLayerAxis<L>, C4Inter, C4Hidden, C4LocalRows>(
             device,
             &self.shared_down,
             layer,
@@ -973,9 +976,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             &mut state.shared_out_bf16,
             input.live_local,
             SHARED_DOWN_SCALE,
-            1.0f32,
             &mut state.exchanged_4,
-            &mut state.branch_bf16,
         );
     }
 }
@@ -1077,6 +1078,14 @@ pub fn run_strict_c4_layer<const L: usize>(
         (layer, input),
     );
     run_strict_c4_body(device, model, state, layer, input);
+    decode_exchanged_add::<C4LocalRows, C4Hidden>(
+        device,
+        &state.exchanged_4,
+        &state.shared_out_bf16,
+        input.live_local,
+        1.0f32,
+        &mut state.branch_bf16,
+    );
     model.gr_moe_write.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
@@ -1138,6 +1147,14 @@ pub fn dsv4_tp4_strict_c4_1n1(
         );
     }
     run_strict_c4_body(device, model, state, 3, &input);
+    decode_exchanged_add::<C4LocalRows, C4Hidden>(
+        device,
+        &state.exchanged_4,
+        &state.shared_out_bf16,
+        input.live_local,
+        1.0f32,
+        &mut state.branch_bf16,
+    );
     model.gr_moe_write.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
@@ -1199,6 +1216,14 @@ pub fn dsv4_tp4_strict_c4_1_1_1(
         );
     }
     run_strict_c4_body(device, model, state, 2, &input);
+    decode_exchanged_add::<C4LocalRows, C4Hidden>(
+        device,
+        &state.exchanged_4,
+        &state.shared_out_bf16,
+        input.live_local,
+        1.0f32,
+        &mut state.branch_bf16,
+    );
     model.gr_moe_write.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,

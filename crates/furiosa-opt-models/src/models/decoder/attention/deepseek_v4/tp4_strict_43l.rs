@@ -1,12 +1,17 @@
-//! Full rolled `43L + Tail` 4-chip DeepSeek-V4 (`REAP64`) real-`8.7K` step built strictly from
-//! `Method<Context, Transfer, Quant>`-typed atomic `ops/*` leaves (`0` `_: Env`, `0` hand-edited
-//! schedules):
-//! - `2× SWA` (`layers 0..2`, `128`-token window = `4` `16-KiB` pages, `Hash` MoE),
-//! - `1× C4` (`layer 2`, `4:1` `2,176`-key `2,048-B` page indexer + `TopK=512` `16`-page attend, `Hash` MoE),
-//! - `20× C128` (`odd layers 3..41`, `128` window + `68` `C128` entries = `8` `16-KiB` pages = `2` blocks, `Routed` MoE),
-//! - `20× C4` (`even layers 4..42`, `2,176`-key indexer + `TopK=512` `16`-page attend, `Routed` MoE),
-//! - `VocabShard` `129,280` Tail (`32,768` vocab/chip, online SRAM max + 4-chip AllGather),
-//! - Real `30,003`-page (`960,096`-token) paged KV & `Key4` HBM pool.
+//! Full rolled `43L + Tail` 4-chip DeepSeek-V4 (`REAP64`) serving-complete real-`8.7K` step
+//! built strictly from `Method<Context, Transfer, Quant>`-typed atomic `ops/*` leaves (`0` `_: Env`,
+//! `0` hand-edited schedules):
+//! - `2× SWA` (`layers 0..2`, `128`-token window `Attend<1>`, `TableRouter`, `256`-expert Hash MoE),
+//! - `1× C4` (`layer 2`, `KvCodec` + `2,176`-key `Key4` indexer + on-device `PageTopK` + `640`-entry
+//!   `Attend<5>`, `TableRouter`, `256`-expert Hash MoE),
+//! - `20× C128` (`odd layers 3..41`, `KvCodec` + `Attend<2>`, `4096->64` gate + `GroupScoreRouter`,
+//!   `64`-expert Routed MoE),
+//! - `20× C4` (`even layers 4..42`, `KvCodec` + `2,176`-key `Key4` indexer + on-device `PageTopK` +
+//!   `640`-entry `Attend<5>`, `4096->64` gate + `GroupScoreRouter`, `64`-expert Routed MoE),
+//! - Hoisted `Sinkhorn<20>` `ManifoldSite` 4-stream hyper-connections across all `86` sites,
+//! - Lossless FP8 (`8-bit`) `o_lora=1024` AllReduce across all `43` layers,
+//! - `VocabShard` `129,280` `1`-launch draws (`-inf` padding mask `129,280..131,072` + exact 4-chip
+//!   `(global_max_f32, global_argmax_i32)`).
 
 use furiosa_opt_core::{
     Context, Mapping, Method, Module, Quant, Transfer, fits_sram, is_legal_convert,
@@ -16,10 +21,10 @@ use furiosa_opt_std::prelude::*;
 
 use super::Chips;
 use super::tp4_c4_1n1::{
-    C4CandIters, C4Experts, C4GlobalRows, C4HeadDim, C4Hidden, C4IndexDim, C4IndexHeads, C4Inter,
+    C4Experts, C4FullIters, C4GlobalRows, C4HeadDim, C4Hidden, C4IndexDim, C4IndexHeads, C4Inter,
     C4LocalHeads, C4LocalRows, C4LowRank, C4MaxGroups, C4MaxRows, C4OLora, C4OaIn, C4QLora, C4QOut,
-    C4Rotary, C4SlotRows, C4Slots, C4SlotsPerRow, C4Streams, C4TopKBlocks, OA_SCALE, OB_SCALE,
-    QB_SCALE, QKV_SCALE, QUANT_INV_SCALE, SHARED_DOWN_SCALE, SHARED_GATE_SCALE, SHARED_UP_SCALE,
+    C4Rotary, C4SlotRows, C4Slots, C4SlotsPerRow, C4Streams, OA_SCALE, OB_SCALE, QB_SCALE,
+    QKV_SCALE, QUANT_INV_SCALE, SHARED_DOWN_SCALE, SHARED_GATE_SCALE, SHARED_UP_SCALE,
     StrictAttendDmMap, StrictDispatchPlan, StrictDown, StrictExchanged4, StrictFp8DmMap,
     StrictFp8HbmMap, StrictInject, StrictLayerAxis, StrictLive, StrictLocalBf16, StrictLocalFp8,
     StrictMoeDmMap, StrictNorm, StrictRouteWeights, StrictSlotTable, StrictStreamsHbm,
@@ -29,40 +34,54 @@ use crate::ops::{
     attention::{
         compressed::{Key4, RecordCodec, codec::Key4PairAxis as CodecHalves},
         sparse::{
-            AttnOutFp8, BatchedIndexSelect, BatchedSparseLatentAttend, IndexPageOffsets,
-            IndexQueryFp8, IndexScoresBf16, PageBlockOffsets, PagedKey4Blocks, PagedLatentBlocks,
-            QueryFp8, batched::Key4Page,
+            AttnOutFp8, BatchedIndexSelect, BatchedSparseLatentAttend, IndexCandKvPages,
+            IndexQueryFp8, IndexSuper256Offsets, IndexTail32Offsets, PageBlockOffsets,
+            PagedKey4Blocks, PagedKey4Blocks256, PagedLatentBlocks, QueryFp8,
+            batched::{GrpPad, Key4Page, Key4Super256},
         },
     },
     collective::{FastAllReduceFp8, FastEpSlotCombine, Pieces},
     hyper::{Dest, GatedDownLayout, GatedResidualRead, GatedResidualWrite, GatedUpLayout, Joined},
     linear::{
         fp8::{
-            Fp8Rows, LayeredFp8Weight, LowMulticastWeight, VocabShardHead, WideDownWeight,
-            WideFp8Linear, WideFp8Weight, forward_wide_qkv_pair, forward_wide_wob_bf16,
-            forward_wide_wqb_fp8, run_shared_down_wide_and_alltoall, run_vocab_shard_tail,
-            run_wide_shared_gate_up_raw4,
+            Bf16Rows, Fp8Rows, LayeredFp8Weight, VocabShardHead, WideDownWeight, WideFp8Linear,
+            WideFp8Weight, WideProjWeightDm, forward_wide_gate_bf16, load_proj_weight,
+            run_vocab_shard_tail, run_wide_shared_gate_up_raw4, shared_down_a2a, wide_pair_preload,
+            wide_wob_loaded, wide_wqb_loaded,
         },
         grouped_moe::{
-            ActRows4, LayeredDnE8, LayeredGuE8,
+            ActRows4, DispatchPlanE8, LayeredDnE8, LayeredGuE8,
             cluster_nvfp4_e8::{Kh, Kq},
             run_cluster_e8_layer,
         },
     },
+    routing::{GroupScoreRouter, RouteSlots, TableMapping, TableRouter},
 };
 
-pub use crate::ops::linear::fp8::vocab_head::Peers4 as TailPeers4;
+pub use crate::ops::linear::fp8::vocab_head::{Peers4 as TailPeers4, TailLane};
 
 axes![
     PhysPages30k = 30003,
     PhysSlots30k = 960096,
     PhysKeyPairs30k = 480048,
-    MaxTailLocal = 512
+    PhysKey4Slots = 960256,
+    PhysKey4Pairs = 480128,
+    MaxTailLocal = 512,
+    C4FullBlocks = 5,
+    HashExperts = 256,
+    HashMaxGroups = 32,
+    HashVocab = 131072,
+    C4RouterGroups = 8,
+    C4RouterTopGroups = 4
 ];
 
 pub const HEAD_SCALE: f32 = 1.0 / 64.0;
+pub const ROUTER_GATE_SCALE: f32 = 1.0 / 64.0;
 
 type LA<const L: usize> = Symbol<StrictLayerAxis<L>>;
+
+pub type HashDispatchPlan<const L: usize> =
+    DispatchPlanE8<StrictLayerAxis<L>, HashMaxGroups, C4MaxRows, Chips>;
 
 pub struct StrictTailDmMap;
 impl Mapping for StrictTailDmMap {
@@ -76,6 +95,9 @@ impl Mapping for StrictTailDmMap {
 const _: () = {
     assert!(PhysPages30k::SIZE * 32 == PhysSlots30k::SIZE);
     assert!(PhysKeyPairs30k::SIZE * 2 == PhysSlots30k::SIZE);
+    assert!(PhysKey4Pairs::SIZE * 2 == PhysKey4Slots::SIZE);
+    assert!(PhysKey4Slots::SIZE.is_multiple_of(256));
+    assert!(PhysKey4Slots::SIZE >= PhysSlots30k::SIZE);
     assert!(is_legal_mapping::<StrictStreamsHbmMap>());
     assert!(fits_sram::<f8e4m3, StrictFp8DmMap>());
     assert!(fits_sram::<f8e4m3, StrictAttendDmMap>());
@@ -84,16 +106,17 @@ const _: () = {
 };
 
 #[derive(DeviceSend)]
-pub struct Strict43LGrRead<const L: usize, const FROM_MID: bool = false> {
+pub struct Strict43LHyperRead<const L: usize, const FROM_MID: bool = false> {
     pub norm: StrictNorm<L>,
     pub down: StrictDown<L>,
     pub up: StrictUp<L>,
 }
 
 #[derive(DeviceSend)]
-pub struct Strict43LGrWrite<const L: usize, const TO_MID: bool = false> {
+pub struct Strict43LHyperBridge<const L: usize, const TO_MID: bool = true> {
     pub norm: StrictNorm<L>,
     pub inject: StrictInject<L>,
+    pub read_norm: StrictNorm<L>,
 }
 
 #[derive(DeviceSend)]
@@ -123,10 +146,11 @@ pub struct Strict43LMoeCombineA2a<const L: usize> {
 #[derive(DeviceSend, Default)]
 pub struct Strict43LKvCodecLeaf;
 
-#[derive(DeviceSend, Default)]
-pub struct Strict43LIndexerLeaf;
+#[derive(DeviceSend)]
+pub struct Strict43LIndexerTopKLeaf {
+    pub cand_ranks: HbmTensor<i32, Chips, m![GrpPad]>,
+}
 
-/// Parameterized sparse/compressed latent attention leaf (`1`=SWA, `2`=C128, `4`=C4 TopK=512).
 #[derive(DeviceSend)]
 pub struct Strict43LAttendLeaf<const BLOCKS: usize>;
 
@@ -136,20 +160,35 @@ impl<const BLOCKS: usize> Default for Strict43LAttendLeaf<BLOCKS> {
     }
 }
 
-/// Indexed `L`-layer `TP4 E8` NVFP4 routed/hash expert weights (`KIND`: `0`=SWA, `1`=C4h, `2`=C128, `3`=C4).
+#[derive(DeviceSend)]
+pub struct Strict43LHashRouterLeaf<const L: usize> {
+    pub tables: HbmTensor<i32, Chips, m![{ LA<L> }, { TableMapping<HashVocab, C4SlotsPerRow> }]>,
+}
+
+#[derive(DeviceSend)]
+pub struct Strict43LGroupRouterLeaf<const L: usize> {
+    pub gate_w: WideFp8Weight<StrictLayerAxis<L>, C4Hidden, C4Experts, Chips>,
+    pub bias: HbmTensor<f32, Chips, m![{ LA<L> }, C4Experts]>,
+    pub ranks: HbmTensor<i32, Chips, m![C4Experts]>,
+}
+
+#[derive(DeviceSend)]
+pub struct Strict43LHashMoe<const L: usize, const KIND: usize> {
+    pub gu: LayeredGuE8<StrictLayerAxis<L>, HashExperts, Chips>,
+    pub dn: LayeredDnE8<StrictLayerAxis<L>, HashExperts, Chips>,
+}
+
 #[derive(DeviceSend)]
 pub struct Strict43LRoutedMoe<const L: usize, const KIND: usize> {
     pub gu: LayeredGuE8<StrictLayerAxis<L>, C4Experts, Chips>,
     pub dn: LayeredDnE8<StrictLayerAxis<L>, C4Experts, Chips>,
 }
 
-/// Final RMSNorm + `VocabShard` (`32,768/chip` = `131,072` padded / `129,280` vocab) FP8 LM Head.
 #[derive(DeviceSend)]
 pub struct StrictTailLeaf {
     pub head: VocabShardHead<C4Hidden, Chips>,
 }
 
-/// Shared HBM workspace carried across the rolled `43L + Tail` step (`0` pinned outer DM pages).
 #[derive(DeviceSend)]
 pub struct Strict43LState {
     pub streams: StrictStreamsHbm,
@@ -161,9 +200,13 @@ pub struct Strict43LState {
     pub q_heads_fp8: Fp8Rows<C4LocalRows, C4QOut, Chips>,
     pub attn_out_fp8: AttnOutFp8<C4LocalRows, C4LocalHeads, C4HeadDim, Chips>,
     pub oa_fp8: Fp8Rows<C4LocalRows, C4OLora, Chips>,
-    pub oa_4: HbmTensor<i8, Chips, m![C4LocalRows, C4OLora / 2]>,
-    pub ar4_olora_4: HbmTensor<i8, Chips, m![{ Symbol<Pieces<C4LocalRows, 4>> }, C4OLora / 2]>,
+    pub ar_olora_fp8: HbmTensor<f8e4m3, Chips, m![{ Symbol<Pieces<C4LocalRows, 4>> }, C4OLora]>,
     pub oa_reduced_fp8: Fp8Rows<C4LocalRows, C4OLora, Chips>,
+    pub router_logits: Bf16Rows<C4LocalRows, C4Experts, Chips>,
+    pub hash_route_ids: RouteSlots<i32, C4LocalRows, C4SlotsPerRow, Chips>,
+    pub hash_route_weights: RouteSlots<f32, C4LocalRows, C4SlotsPerRow, Chips>,
+    pub routed_ids: RouteSlots<i32, C4LocalRows, C4SlotsPerRow, Chips>,
+    pub routed_weights: RouteSlots<f32, C4LocalRows, C4SlotsPerRow, Chips>,
     pub local_x4: HbmTensor<i8, Chips, m![C4LocalRows, C4Hidden / 2]>,
     pub global_x4: HbmTensor<i8, Chips, m![{ Symbol<Pieces<C4LocalRows, 4>> }, C4Hidden / 2]>,
     pub shared_mid_fp8: Fp8Rows<C4LocalRows, C4Inter, Chips>,
@@ -171,28 +214,33 @@ pub struct Strict43LState {
     pub slots: StrictSlotTable,
     pub local_global_4: HbmTensor<i8, Chips, m![{ Symbol<Pieces<C4LocalRows, 4>> }, C4Hidden / 2]>,
     pub exchanged_4: StrictExchanged4,
-    pub key4_pages: HbmTensor<i8, Chips, m![PhysKeyPairs30k, CodecHalves, C4IndexDim / 2]>,
-    pub idx_scores: IndexScoresBf16<C4LocalRows, C4CandIters, Chips>,
+    pub key4_pages: HbmTensor<i8, Chips, m![PhysKey4Pairs, CodecHalves, C4IndexDim / 2]>,
+    pub c4_block_offsets: PageBlockOffsets<C4LocalRows, C4FullBlocks, Chips>,
     pub tail_local_fp8: Fp8Rows<MaxTailLocal, C4Hidden, Chips>,
     pub tail_global_fp8:
         HbmTensor<f8e4m3, Chips, m![{ Symbol<Pieces<MaxTailLocal, 4>> }, C4Hidden]>,
     pub tail_local_max: HbmTensor<f32, Chips, m![{ Symbol<Pieces<MaxTailLocal, 4>> }]>,
+    pub tail_local_argmax: HbmTensor<i32, Chips, m![{ Symbol<Pieces<MaxTailLocal, 4>> }]>,
     pub tail_gathered_max:
         HbmTensor<f32, Chips, m![TailPeers4, { Symbol<Pieces<MaxTailLocal, 4>> }]>,
+    pub tail_gathered_argmax:
+        HbmTensor<i32, Chips, m![TailPeers4, { Symbol<Pieces<MaxTailLocal, 4>> }]>,
     pub tail_global_max: HbmTensor<f32, Chips, m![{ Symbol<Pieces<MaxTailLocal, 4>> }]>,
+    pub tail_global_argmax: HbmTensor<i32, Chips, m![{ Symbol<Pieces<MaxTailLocal, 4>> }]>,
 }
 
-/// Borrowed per-step inputs: `30,003`-page paged KV, `16`-page TopK=512 offsets, `2,176`-key `C4`
-/// page offsets, per-layer `TP4 E8` dispatch plans (`3× Hash` + `40× Routed`), and live row counts.
 pub struct Strict43LInput<'a> {
     pub kv_cache: &'a PagedLatentBlocks<PhysSlots30k, C4HeadDim, Chips>,
-    pub block_offsets: &'a PageBlockOffsets<C4LocalRows, C4TopKBlocks, Chips>,
+    pub block_offsets: &'a PageBlockOffsets<C4LocalRows, C4FullBlocks, Chips>,
     pub idx_queries: &'a IndexQueryFp8<C4LocalRows, C4IndexHeads, C4IndexDim, Chips>,
     pub key4_in_bf16: &'a HbmTensor<bf16, Chips, m![C4LocalRows, C4IndexDim]>,
     pub key4_pair_offsets: &'a HbmTensor<i32, Chips, m![C4LocalRows / 2]>,
-    pub idx_cand_offsets: &'a IndexPageOffsets<C4LocalRows, C4CandIters, Chips>,
-    pub swa_plan: &'a StrictDispatchPlan<2>,
-    pub c4h_plan: &'a StrictDispatchPlan<1>,
+    pub idx_off_256: &'a IndexSuper256Offsets<C4LocalRows, C4FullIters, Chips>,
+    pub idx_off_32: &'a IndexTail32Offsets<C4LocalRows, Chips>,
+    pub cand_kv_pages: &'a IndexCandKvPages<C4LocalRows, Chips>,
+    pub token_ids: &'a HbmTensor<i32, Chips, m![C4LocalRows]>,
+    pub swa_plan: &'a HashDispatchPlan<2>,
+    pub c4h_plan: &'a HashDispatchPlan<1>,
     pub c128_plan: &'a StrictDispatchPlan<20>,
     pub c4_plan: &'a StrictDispatchPlan<20>,
     pub moe_weights: &'a StrictRouteWeights,
@@ -207,7 +255,7 @@ impl<
     const TRANSFER: Transfer,
     const QUANT: Quant,
 > Module<(usize, &Strict43LInput<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut Strict43LState>
-    for Strict43LGrRead<L, FROM_MID>
+    for Strict43LHyperRead<L, FROM_MID>
 {
     type Output = ();
 
@@ -220,18 +268,12 @@ impl<
     ) {
         let _ = method;
         const {
-            assert!(
-                matches!(CONTEXT, Context::Main),
-                "StrictGrRead runs its norm and projection on Main"
-            );
-            assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Hbm | Transfer::Tdma),
-                "StrictGrRead requires local Hbm/Tdma/Noop transfer"
-            );
-            assert!(
-                matches!(QUANT, Quant::Fp8 | Quant::Inherit),
-                "StrictGrRead outputs FP8 activations"
-            );
+            assert!(matches!(CONTEXT, Context::Main));
+            assert!(matches!(
+                TRANSFER,
+                Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+            ));
+            assert!(matches!(QUANT, Quant::Fp8 | Quant::Inherit));
             assert!(is_legal_mapping::<StrictStreamsHbmMap>());
             assert!(fits_sram::<f8e4m3, StrictFp8DmMap>());
         }
@@ -295,7 +337,7 @@ impl<
     const TRANSFER: Transfer,
     const QUANT: Quant,
 > Module<(usize, &Strict43LInput<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut Strict43LState>
-    for Strict43LGrWrite<L, TO_MID>
+    for Strict43LHyperBridge<L, TO_MID>
 {
     type Output = ();
 
@@ -308,19 +350,14 @@ impl<
     ) {
         let _ = method;
         const {
-            assert!(
-                matches!(CONTEXT, Context::Main),
-                "StrictGrWrite executes on Main"
-            );
-            assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Hbm | Transfer::Tdma),
-                "StrictGrWrite requires local Hbm/Tdma/Noop transfer"
-            );
-            assert!(
-                matches!(QUANT, Quant::Bf16 | Quant::Inherit),
-                "StrictGrWrite updates BF16 streams"
-            );
+            assert!(matches!(CONTEXT, Context::Main));
+            assert!(matches!(
+                TRANSFER,
+                Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+            ));
+            assert!(matches!(QUANT, Quant::Fp8 | Quant::Inherit));
             assert!(is_legal_mapping::<StrictStreamsHbmMap>());
+            assert!(fits_sram::<f8e4m3, StrictFp8DmMap>());
         }
         let norm: HbmTensor<bf16, Chips, m![C4Streams, C4Hidden]> = unsafe {
             self.norm
@@ -344,25 +381,41 @@ impl<
                 ]>(layer)
                 .alias()
         };
+        let read_norm: HbmTensor<bf16, Chips, m![C4Streams, C4Hidden]> = unsafe {
+            self.read_norm
+                .view()
+                .tile::<m![{ LA<L> }], 1, m![{ LA<L> } = 1 # ({ LA<L> }), C4Streams, C4Hidden]>(
+                    layer,
+                )
+                .alias()
+        };
         let writer =
             GatedResidualWrite::<C4Streams, C4Hidden, { super::EPSILON }, Chips, _, _>::new(
                 &norm, &inject,
             );
         if const { TO_MID } {
-            writer.forward_into_fast(
+            writer.forward_write_and_read_fp8(
                 device,
                 &state.streams,
                 &state.branch_bf16,
+                &read_norm,
                 input.live_local,
+                QUANT_INV_SCALE,
                 &mut state.streams_mid,
+                &mut state.act_fp8,
             );
         } else {
-            writer.forward_into_fast(
+            writer.forward_exchanged_bridge(
                 device,
                 &state.streams_mid,
-                &state.branch_bf16,
+                &state.exchanged_4,
+                &state.shared_out_bf16,
+                &read_norm,
                 input.live_local,
+                1.0f32,
+                QUANT_INV_SCALE,
                 &mut state.streams,
+                &mut state.act_fp8,
             );
         }
     }
@@ -383,21 +436,16 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
     ) {
         let _ = method;
         const {
-            assert!(
-                matches!(CONTEXT, Context::Main),
-                "StrictMlaQkv runs on Main"
-            );
-            assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Hbm | Transfer::Tdma),
-                "StrictMlaQkv requires Hbm/Tdma/Noop transfer"
-            );
-            assert!(
-                matches!(QUANT, Quant::Fp8 | Quant::Inherit),
-                "StrictMlaQkv contracts FP8 weights"
-            );
+            assert!(matches!(CONTEXT, Context::Main));
+            assert!(matches!(
+                TRANSFER,
+                Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+            ));
+            assert!(matches!(QUANT, Quant::Fp8 | Quant::Inherit));
             assert!(fits_sram::<f8e4m3, StrictFp8DmMap>());
         }
-        forward_wide_qkv_pair::<StrictLayerAxis<L>, C4Hidden, C4QLora, C4HeadDim, C4LocalRows, Chips>(
+        let mut wqb_dm: WideProjWeightDm<C4QLora, C4QOut, Chips> = DmTensor::new();
+        wide_pair_preload::<StrictLayerAxis<L>, C4Hidden, C4QLora, C4HeadDim, C4LocalRows, Chips>(
             device,
             &self.q_a,
             &self.kv_a,
@@ -407,11 +455,11 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             QKV_SCALE,
             &mut state.q_lora_fp8,
             &mut state.kv_a_fp8,
+            |dev| load_proj_weight(dev, &self.wq_b, layer, &mut wqb_dm),
         );
-        forward_wide_wqb_fp8::<StrictLayerAxis<L>, C4QLora, C4QOut, C4LocalRows, Chips>(
+        wide_wqb_loaded::<C4QLora, C4QOut, C4LocalRows, Chips>(
             device,
-            &self.wq_b,
-            layer,
+            &wqb_dm,
             &state.q_lora_fp8,
             input.live_local,
             QB_SCALE,
@@ -435,18 +483,12 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     ) {
         let _ = method;
         const {
-            assert!(
-                matches!(CONTEXT, Context::Main | Context::Sub),
-                "StrictKvCodecLeaf executes on Main or Sub"
-            );
-            assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Hbm | Transfer::Tdma),
-                "StrictKvCodecLeaf requires local transfer"
-            );
-            assert!(
-                matches!(QUANT, Quant::Nvfp4 | Quant::Fp8 | Quant::Inherit),
-                "StrictKvCodecLeaf encodes 4-bit Key4 records"
-            );
+            assert!(matches!(CONTEXT, Context::Main | Context::Sub));
+            assert!(matches!(
+                TRANSFER,
+                Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+            ));
+            assert!(matches!(QUANT, Quant::Nvfp4 | Quant::Fp8 | Quant::Inherit));
         }
         RecordCodec::<C4IndexDim, C4Rotary, Key4<1>, Chips>::new().encode_and_scatter_128b(
             device,
@@ -460,7 +502,7 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
 
 impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     Module<(usize, &Strict43LInput<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut Strict43LState>
-    for Strict43LIndexerLeaf
+    for Strict43LIndexerTopKLeaf
 {
     type Output = ();
 
@@ -473,37 +515,41 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     ) {
         let _ = method;
         const {
-            assert!(
-                matches!(CONTEXT, Context::Main),
-                "StrictIndexerLeaf contracts Key4 keys on Main"
-            );
-            assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Hbm | Transfer::Tdma),
-                "StrictIndexerLeaf requires local transfer"
-            );
-            assert!(
-                matches!(QUANT, Quant::Nvfp4 | Quant::Fp8 | Quant::Inherit),
-                "StrictIndexerLeaf decodes Key4 E2M1 into FP8 DPE"
-            );
-            assert!(C4CandIters::SIZE * 512 >= 2176);
+            assert!(matches!(CONTEXT, Context::Main));
+            assert!(matches!(
+                TRANSFER,
+                Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+            ));
+            assert!(matches!(QUANT, Quant::Nvfp4 | Quant::Fp8 | Quant::Inherit));
+            assert!(C4FullIters::SIZE * 1024 + 128 == 2176);
         }
-        let key4_blocks: PagedKey4Blocks<PhysSlots30k, C4IndexDim, Chips> = unsafe {
+        let keys_256: PagedKey4Blocks256<PhysKey4Slots, C4IndexDim, Chips> = unsafe {
             state
                 .key4_pages
                 .view()
-                .reshape::<Chips, m![PhysSlots30k / 32, Key4Page, C4IndexDim / 2]>()
+                .reshape::<Chips, m![PhysKey4Slots / 256, Key4Super256, C4IndexDim / 2]>()
+                .alias()
+        };
+        let keys_32: PagedKey4Blocks<PhysKey4Slots, C4IndexDim, Chips> = unsafe {
+            state
+                .key4_pages
+                .view()
+                .reshape::<Chips, m![PhysKey4Slots / 32, Key4Page, C4IndexDim / 2]>()
                 .alias()
         };
         BatchedIndexSelect::<C4IndexHeads, C4IndexDim, C4LocalRows, Chips>::new()
-            .score_key4_pages::<PhysSlots30k, C4CandIters, C4Rotary>(
+            .score_key4_256_plus_tail_topk::<PhysKey4Slots, C4FullIters, C4Rotary, C4FullBlocks>(
                 device,
                 input.idx_queries,
-                &key4_blocks,
-                input.idx_cand_offsets,
+                &keys_256,
+                &keys_32,
+                input.idx_off_256,
+                input.idx_off_32,
+                input.cand_kv_pages,
+                &self.cand_ranks,
                 input.live_local,
-                C4CandIters::SIZE,
                 0.0625f32,
-                &mut state.idx_scores,
+                &mut state.c4_block_offsets,
             );
     }
 }
@@ -523,19 +569,13 @@ impl<const BLOCKS: usize, const CONTEXT: Context, const TRANSFER: Transfer, cons
     ) {
         let _ = method;
         const {
-            assert!(
-                matches!(CONTEXT, Context::Main),
-                "Strict43LAttendLeaf executes QK/PV contractions on Main"
-            );
-            assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Hbm | Transfer::Tdma),
-                "Strict43LAttendLeaf requires local transfer"
-            );
-            assert!(
-                matches!(QUANT, Quant::Fp8 | Quant::Inherit),
-                "Strict43LAttendLeaf attends FP8 latent KV"
-            );
-            assert!(BLOCKS >= 1 && BLOCKS <= C4TopKBlocks::SIZE);
+            assert!(matches!(CONTEXT, Context::Main));
+            assert!(matches!(
+                TRANSFER,
+                Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+            ));
+            assert!(matches!(QUANT, Quant::Fp8 | Quant::Inherit));
+            assert!(BLOCKS >= 1 && BLOCKS <= C4FullBlocks::SIZE);
             assert!(fits_sram::<f8e4m3, StrictAttendDmMap>());
         }
         let q_3d: QueryFp8<C4LocalRows, C4LocalHeads, C4HeadDim, Chips> = unsafe {
@@ -545,12 +585,17 @@ impl<const BLOCKS: usize, const CONTEXT: Context, const TRANSFER: Transfer, cons
                 .reshape::<Chips, m![C4LocalRows, C4HeadDim / 128, C4LocalHeads, C4HeadDim % 128]>()
                 .alias()
         };
+        let offsets = if const { BLOCKS == C4FullBlocks::SIZE } {
+            &state.c4_block_offsets
+        } else {
+            input.block_offsets
+        };
         BatchedSparseLatentAttend::<C4LocalHeads, C4HeadDim, C4LocalRows, Chips>::new()
-            .attend_block_pages::<PhysSlots30k, C4TopKBlocks, BLOCKS>(
+            .attend_block_pages::<PhysSlots30k, C4FullBlocks, BLOCKS>(
                 device,
                 &q_3d,
                 input.kv_cache,
-                input.block_offsets,
+                offsets,
                 input.live_local,
                 f32::from_bits(super::ATTN_SCALE as u32),
                 &mut state.attn_out_fp8,
@@ -573,18 +618,9 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
     ) {
         let _ = method;
         const {
-            assert!(
-                matches!(CONTEXT, Context::Main | Context::Pdma),
-                "StrictMlaOut runs Main projections with Pdma AllReduce"
-            );
-            assert!(
-                matches!(TRANSFER, Transfer::Pdma),
-                "StrictMlaOut crosses 4 chips via Transfer::Pdma"
-            );
-            assert!(
-                matches!(QUANT, Quant::Fp8 | Quant::Inherit),
-                "StrictMlaOut contracts FP8 weights"
-            );
+            assert!(matches!(CONTEXT, Context::Main | Context::Pdma));
+            assert!(matches!(TRANSFER, Transfer::Pdma));
+            assert!(matches!(QUANT, Quant::Fp8 | Quant::Inherit));
             assert!(is_legal_convert::<StrictFp8HbmMap, StrictSyncHbmMap>(
                 TRANSFER
             ));
@@ -605,23 +641,124 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             OA_SCALE,
             &mut state.oa_fp8,
         );
-        FastAllReduceFp8::<C4LocalRows, C4OLora>::new().reduce_4bit_into(
+        let mut wob_dm: WideProjWeightDm<C4OLora, C4Hidden, Chips> = DmTensor::new();
+        FastAllReduceFp8::<C4LocalRows, C4OLora>::new().reduce_into_overlap(
             device,
             &state.oa_fp8,
             input.live_local,
             0.25f32,
-            &mut state.oa_4,
-            &mut state.ar4_olora_4,
+            &mut state.ar_olora_fp8,
             &mut state.oa_reduced_fp8,
+            |dev| load_proj_weight(dev, &self.wo_b, layer, &mut wob_dm),
         );
-        forward_wide_wob_bf16::<StrictLayerAxis<L>, C4OLora, C4Hidden, C4LocalRows, Chips>(
+        wide_wob_loaded::<C4OLora, C4Hidden, C4LocalRows, Chips>(
             device,
-            &self.wo_b,
-            layer,
+            &wob_dm,
             &state.oa_reduced_fp8,
             input.live_local,
             OB_SCALE,
             &mut state.branch_bf16,
+        );
+    }
+}
+
+impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<(usize, &Strict43LInput<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut Strict43LState>
+    for Strict43LHashRouterLeaf<L>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut Strict43LState,
+        (layer, input): (usize, &Strict43LInput<'_>),
+    ) {
+        let _ = method;
+        const {
+            assert!(matches!(CONTEXT, Context::Main));
+            assert!(matches!(
+                TRANSFER,
+                Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+            ));
+            assert!(matches!(QUANT, Quant::Bf16 | Quant::Inherit));
+        }
+        let table: HbmTensor<i32, Chips, TableMapping<HashVocab, C4SlotsPerRow>> = unsafe {
+            self.tables
+                .view()
+                .tile::<
+                    m![{ LA<L> }],
+                    1,
+                    m![{ LA<L> } = 1 # ({ LA<L> }), { TableMapping<HashVocab, C4SlotsPerRow> }],
+                >(layer)
+                .alias()
+        };
+        TableRouter::<C4SlotsPerRow, HashVocab, { super::ROUTED_SCALE }, Chips, _>::new(&table)
+            .forward_into(
+                device,
+                input.token_ids,
+                input.live_local,
+                &mut state.hash_route_ids,
+                &mut state.hash_route_weights,
+            );
+    }
+}
+
+impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<(usize, &Strict43LInput<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut Strict43LState>
+    for Strict43LGroupRouterLeaf<L>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut Strict43LState,
+        (layer, input): (usize, &Strict43LInput<'_>),
+    ) {
+        let _ = method;
+        const {
+            assert!(matches!(CONTEXT, Context::Main));
+            assert!(matches!(
+                TRANSFER,
+                Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+            ));
+            assert!(matches!(QUANT, Quant::Fp8 | Quant::Bf16 | Quant::Inherit));
+        }
+        forward_wide_gate_bf16::<StrictLayerAxis<L>, C4Hidden, C4Experts, C4LocalRows, Chips>(
+            device,
+            &self.gate_w,
+            layer,
+            &state.act_fp8,
+            input.live_local,
+            ROUTER_GATE_SCALE,
+            &mut state.router_logits,
+        );
+        let bias: HbmTensor<f32, Chips, m![C4Experts]> = unsafe {
+            self.bias
+                .view()
+                .tile::<m![{ LA<L> }], 1, m![{ LA<L> } = 1 # ({ LA<L> }), C4Experts]>(layer)
+                .alias()
+        };
+        GroupScoreRouter::<
+            C4Experts,
+            C4RouterGroups,
+            C4RouterTopGroups,
+            C4SlotsPerRow,
+            true,
+            { super::ROUTED_SCALE },
+            Chips,
+            _,
+            _,
+        >::new(&bias, &self.ranks)
+        .forward_dual_into(
+            device,
+            &state.router_logits,
+            input.live_local,
+            &mut state.routed_ids,
+            &mut state.routed_weights,
         );
     }
 }
@@ -641,18 +778,9 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
     ) {
         let _ = method;
         const {
-            assert!(
-                matches!(CONTEXT, Context::Main | Context::Pdma),
-                "StrictSharedExpert overlaps Broadcast<4> with Main gate/up"
-            );
-            assert!(
-                matches!(TRANSFER, Transfer::Pdma),
-                "StrictSharedExpert crosses 4 chips via Transfer::Pdma"
-            );
-            assert!(
-                matches!(QUANT, Quant::Fp8 | Quant::Inherit),
-                "StrictSharedExpert contracts FP8 gate/up weights"
-            );
+            assert!(matches!(CONTEXT, Context::Main | Context::Pdma));
+            assert!(matches!(TRANSFER, Transfer::Pdma));
+            assert!(matches!(QUANT, Quant::Fp8 | Quant::Inherit));
         }
         run_wide_shared_gate_up_raw4::<StrictLayerAxis<L>, C4Hidden, C4Inter, C4LocalRows>(
             device,
@@ -668,6 +796,63 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             &mut state.shared_mid_fp8,
         );
     }
+}
+
+macro_rules! impl_strict_43l_hash_moe {
+    ($L:literal, $KIND:literal, $plan_field:ident) => {
+        impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+            Module<
+                (usize, &Strict43LInput<'_>),
+                Method<CONTEXT, TRANSFER, QUANT>,
+                &mut Strict43LState,
+            > for Strict43LHashMoe<$L, $KIND>
+        {
+            type Output = ();
+
+            fn forward(
+                &self,
+                device: &mut Device,
+                method: Method<CONTEXT, TRANSFER, QUANT>,
+                state: &mut Strict43LState,
+                (layer, input): (usize, &Strict43LInput<'_>),
+            ) {
+                let _ = method;
+                const {
+                    assert!(matches!(CONTEXT, Context::Main));
+                    assert!(matches!(
+                        TRANSFER,
+                        Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+                    ));
+                    assert!(matches!(QUANT, Quant::Nvfp4 | Quant::Inherit));
+                    assert!(fits_sram::<i8, StrictMoeDmMap>());
+                }
+                let x4: ActRows4<C4GlobalRows, Chips> = unsafe {
+                    state
+                        .global_x4
+                        .view()
+                        .reshape::<Chips, m![C4GlobalRows, Kh / 8, Kh % 8, Kq / 2]>()
+                        .alias()
+                };
+                run_cluster_e8_layer::<
+                    StrictLayerAxis<$L>,
+                    HashExperts,
+                    HashMaxGroups,
+                    C4MaxRows,
+                    C4GlobalRows,
+                    C4Slots,
+                    Chips,
+                >(
+                    device,
+                    &self.gu,
+                    &self.dn,
+                    layer,
+                    &x4,
+                    input.$plan_field,
+                    &mut state.slots,
+                );
+            }
+        }
+    };
 }
 
 macro_rules! impl_strict_43l_moe {
@@ -690,18 +875,12 @@ macro_rules! impl_strict_43l_moe {
             ) {
                 let _ = method;
                 const {
-                    assert!(
-                        matches!(CONTEXT, Context::Main),
-                        "Strict43LRoutedMoe runs NVFP4 experts on Main"
-                    );
-                    assert!(
-                        matches!(TRANSFER, Transfer::Noop | Transfer::Hbm | Transfer::Tdma),
-                        "Strict43LRoutedMoe uses local HBM/DM gathers"
-                    );
-                    assert!(
-                        matches!(QUANT, Quant::Nvfp4 | Quant::Inherit),
-                        "Strict43LRoutedMoe requires Quant::Nvfp4"
-                    );
+                    assert!(matches!(CONTEXT, Context::Main));
+                    assert!(matches!(
+                        TRANSFER,
+                        Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+                    ));
+                    assert!(matches!(QUANT, Quant::Nvfp4 | Quant::Inherit));
                     assert!(fits_sram::<i8, StrictMoeDmMap>());
                 }
                 let x4: ActRows4<C4GlobalRows, Chips> = unsafe {
@@ -733,8 +912,8 @@ macro_rules! impl_strict_43l_moe {
     };
 }
 
-impl_strict_43l_moe!(2, 0, swa_plan);
-impl_strict_43l_moe!(1, 1, c4h_plan);
+impl_strict_43l_hash_moe!(2, 0, swa_plan);
+impl_strict_43l_hash_moe!(1, 1, c4h_plan);
 impl_strict_43l_moe!(20, 2, c128_plan);
 impl_strict_43l_moe!(20, 3, c4_plan);
 
@@ -753,18 +932,9 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
     ) {
         let _ = method;
         const {
-            assert!(
-                matches!(CONTEXT, Context::Pdma | Context::Main),
-                "StrictMoeCombineA2a executes AllToAll + Shared down"
-            );
-            assert!(
-                matches!(TRANSFER, Transfer::Pdma),
-                "StrictMoeCombineA2a requires Transfer::Pdma"
-            );
-            assert!(
-                matches!(QUANT, Quant::Fp8 | Quant::Bf16 | Quant::Inherit),
-                "StrictMoeCombineA2a combines FP8/BF16 routed and shared outputs"
-            );
+            assert!(matches!(CONTEXT, Context::Pdma | Context::Main));
+            assert!(matches!(TRANSFER, Transfer::Pdma));
+            assert!(matches!(QUANT, Quant::Fp8 | Quant::Bf16 | Quant::Inherit));
         }
         let slots_3d: HbmTensor<f8e4m3, Chips, m![C4SlotRows, C4SlotsPerRow, C4Hidden]> = unsafe {
             state
@@ -781,7 +951,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             1.0f32,
             &mut state.local_global_4,
         );
-        run_shared_down_wide_and_alltoall::<StrictLayerAxis<L>, C4Inter, C4Hidden, C4LocalRows>(
+        shared_down_a2a::<StrictLayerAxis<L>, C4Inter, C4Hidden, C4LocalRows>(
             device,
             &self.shared_down,
             layer,
@@ -790,9 +960,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             &mut state.shared_out_bf16,
             input.live_local,
             SHARED_DOWN_SCALE,
-            1.0f32,
             &mut state.exchanged_4,
-            &mut state.branch_bf16,
         );
     }
 }
@@ -812,18 +980,9 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     ) {
         let _ = method;
         const {
-            assert!(
-                matches!(CONTEXT, Context::Main | Context::Pdma),
-                "StrictTailLeaf runs RMSNorm/LM Head on Main with Pdma AllGather"
-            );
-            assert!(
-                matches!(TRANSFER, Transfer::Pdma),
-                "StrictTailLeaf exchanges tail rows and global max across 4 chips via Transfer::Pdma"
-            );
-            assert!(
-                matches!(QUANT, Quant::Fp8 | Quant::Inherit),
-                "StrictTailLeaf projects FP8 vocabulary shards"
-            );
+            assert!(matches!(CONTEXT, Context::Main | Context::Pdma));
+            assert!(matches!(TRANSFER, Transfer::Pdma));
+            assert!(matches!(QUANT, Quant::Fp8 | Quant::Inherit));
             assert!(fits_sram::<f8e4m3, StrictTailDmMap>());
             assert!(is_legal_convert::<StrictFp8HbmMap, StrictSyncHbmMap>(
                 TRANSFER
@@ -840,67 +999,79 @@ impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
             &mut state.tail_local_fp8,
             &mut state.tail_global_fp8,
             &mut state.tail_local_max,
+            &mut state.tail_local_argmax,
             &mut state.tail_gathered_max,
+            &mut state.tail_gathered_argmax,
             &mut state.tail_global_max,
+            &mut state.tail_global_argmax,
         );
     }
 }
 
-/// `2× SWA + Hash MoE` stack (`128`-token window = `4` `16-KiB` pages).
 #[derive(DeviceSend)]
 pub struct Tp4StrictSwaStack<const L: usize> {
-    pub gr_attn_read: Strict43LGrRead<L, false>,
+    pub hc_attn_read: Strict43LHyperRead<L, false>,
     pub mla_qkv: Strict43LMlaQkv<L>,
     pub attend: Strict43LAttendLeaf<1>,
     pub mla_out: Strict43LMlaOut<L>,
-    pub gr_attn_write: Strict43LGrWrite<L, true>,
-    pub gr_moe_read: Strict43LGrRead<L, true>,
+    pub gr_attn_bridge: Strict43LHyperBridge<L, true>,
+    pub router: Strict43LHashRouterLeaf<L>,
     pub moe_shared: Strict43LSharedExpert<L>,
-    pub moe_routed: Strict43LRoutedMoe<L, 0>,
+    pub moe_hash: Strict43LHashMoe<L, 0>,
     pub moe_combine_a2a: Strict43LMoeCombineA2a<L>,
-    pub gr_moe_write: Strict43LGrWrite<L, false>,
+    pub gr_moe_bridge: Strict43LHyperBridge<L, false>,
 }
 
-/// `20× C128 + Routed MoE` stack (`128` window + `68` `C128` entries = `8` `16-KiB` pages = `2` blocks).
 #[derive(DeviceSend)]
 pub struct Tp4StrictC128Stack<const L: usize> {
-    pub gr_attn_read: Strict43LGrRead<L, false>,
     pub mla_qkv: Strict43LMlaQkv<L>,
     pub kv_codec: Strict43LKvCodecLeaf,
     pub attend: Strict43LAttendLeaf<2>,
     pub mla_out: Strict43LMlaOut<L>,
-    pub gr_attn_write: Strict43LGrWrite<L, true>,
-    pub gr_moe_read: Strict43LGrRead<L, true>,
+    pub gr_attn_bridge: Strict43LHyperBridge<L, true>,
+    pub router: Strict43LGroupRouterLeaf<L>,
     pub moe_shared: Strict43LSharedExpert<L>,
     pub moe_routed: Strict43LRoutedMoe<L, 2>,
     pub moe_combine_a2a: Strict43LMoeCombineA2a<L>,
-    pub gr_moe_write: Strict43LGrWrite<L, false>,
+    pub gr_moe_bridge: Strict43LHyperBridge<L, false>,
 }
 
-/// `C4` stack (`1× C4 + Hash` with `KIND=1`, `20× C4 + Routed` with `KIND=3`).
 #[derive(DeviceSend)]
-pub struct Tp4StrictC4FullStack<const L: usize, const KIND: usize> {
-    pub gr_attn_read: Strict43LGrRead<L, false>,
+pub struct Tp4StrictC4HashStack<const L: usize> {
     pub mla_qkv: Strict43LMlaQkv<L>,
     pub kv_codec: Strict43LKvCodecLeaf,
-    pub indexer: Strict43LIndexerLeaf,
-    pub attend: Strict43LAttendLeaf<4>,
+    pub indexer_topk: Strict43LIndexerTopKLeaf,
+    pub attend: Strict43LAttendLeaf<5>,
     pub mla_out: Strict43LMlaOut<L>,
-    pub gr_attn_write: Strict43LGrWrite<L, true>,
-    pub gr_moe_read: Strict43LGrRead<L, true>,
+    pub gr_attn_bridge: Strict43LHyperBridge<L, true>,
+    pub router: Strict43LHashRouterLeaf<L>,
     pub moe_shared: Strict43LSharedExpert<L>,
-    pub moe_routed: Strict43LRoutedMoe<L, KIND>,
+    pub moe_hash: Strict43LHashMoe<L, 1>,
     pub moe_combine_a2a: Strict43LMoeCombineA2a<L>,
-    pub gr_moe_write: Strict43LGrWrite<L, false>,
+    pub gr_moe_bridge: Strict43LHyperBridge<L, false>,
 }
 
-/// Complete `43L + Tail` 4-chip DeepSeek-V4 (`REAP64`) real-`8.7K` model container.
+#[derive(DeviceSend)]
+pub struct Tp4StrictC4RoutedStack<const L: usize> {
+    pub mla_qkv: Strict43LMlaQkv<L>,
+    pub kv_codec: Strict43LKvCodecLeaf,
+    pub indexer_topk: Strict43LIndexerTopKLeaf,
+    pub attend: Strict43LAttendLeaf<5>,
+    pub mla_out: Strict43LMlaOut<L>,
+    pub gr_attn_bridge: Strict43LHyperBridge<L, true>,
+    pub router: Strict43LGroupRouterLeaf<L>,
+    pub moe_shared: Strict43LSharedExpert<L>,
+    pub moe_routed: Strict43LRoutedMoe<L, 3>,
+    pub moe_combine_a2a: Strict43LMoeCombineA2a<L>,
+    pub gr_moe_bridge: Strict43LHyperBridge<L, false>,
+}
+
 #[derive(DeviceSend)]
 pub struct Tp4Strict43LModel {
     pub swa_hash: Tp4StrictSwaStack<2>,
-    pub c4_hash: Tp4StrictC4FullStack<1, 1>,
+    pub c4_hash: Tp4StrictC4HashStack<1>,
     pub c128_routed: Tp4StrictC128Stack<20>,
-    pub c4_routed: Tp4StrictC4FullStack<20, 3>,
+    pub c4_routed: Tp4StrictC4RoutedStack<20>,
     pub tail: StrictTailLeaf,
 }
 
@@ -912,12 +1083,6 @@ fn run_swa_layer(
     layer: usize,
     input: &Strict43LInput<'_>,
 ) {
-    stack.gr_attn_read.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
-        state,
-        (layer, input),
-    );
     stack.mla_qkv.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
@@ -936,15 +1101,15 @@ fn run_swa_layer(
         state,
         (layer, input),
     );
-    stack.gr_attn_write.forward(
+    stack.gr_attn_bridge.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
         state,
         (layer, input),
     );
-    stack.gr_moe_read.forward(
+    stack.router.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
         state,
         (layer, input),
     );
@@ -954,7 +1119,7 @@ fn run_swa_layer(
         state,
         (layer, input),
     );
-    stack.moe_routed.forward(
+    stack.moe_hash.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Nvfp4 }>,
         state,
@@ -966,9 +1131,85 @@ fn run_swa_layer(
         state,
         (layer, input),
     );
-    stack.gr_moe_write.forward(
+    stack.gr_moe_bridge.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+}
+
+#[inline(always)]
+fn run_c4_hash_layer(
+    device: &mut Device,
+    stack: &Tp4StrictC4HashStack<1>,
+    state: &mut Strict43LState,
+    layer: usize,
+    input: &Strict43LInput<'_>,
+) {
+    stack.mla_qkv.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.kv_codec.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Nvfp4 }>,
+        state,
+        (layer, input),
+    );
+    stack.indexer_topk.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Nvfp4 }>,
+        state,
+        (layer, input),
+    );
+    stack.attend.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.mla_out.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Pdma }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.gr_attn_bridge.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.router.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
+        state,
+        (layer, input),
+    );
+    stack.moe_shared.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Pdma }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.moe_hash.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Nvfp4 }>,
+        state,
+        (layer, input),
+    );
+    stack.moe_combine_a2a.forward(
+        device,
+        Method::<{ Context::Pdma }, { Transfer::Pdma }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.gr_moe_bridge.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
         state,
         (layer, input),
     );
@@ -982,12 +1223,6 @@ fn run_c128_layer(
     layer: usize,
     input: &Strict43LInput<'_>,
 ) {
-    stack.gr_attn_read.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
-        state,
-        (layer, input),
-    );
     stack.mla_qkv.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
@@ -1012,13 +1247,13 @@ fn run_c128_layer(
         state,
         (layer, input),
     );
-    stack.gr_attn_write.forward(
+    stack.gr_attn_bridge.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
         state,
         (layer, input),
     );
-    stack.gr_moe_read.forward(
+    stack.router.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
         state,
@@ -1042,105 +1277,90 @@ fn run_c128_layer(
         state,
         (layer, input),
     );
-    stack.gr_moe_write.forward(
+    stack.gr_moe_bridge.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
         state,
         (layer, input),
     );
 }
 
-macro_rules! define_run_c4_layer {
-    ($fn_name:ident, $L:literal, $KIND:literal) => {
-        #[inline(always)]
-        fn $fn_name(
-            device: &mut Device,
-            stack: &Tp4StrictC4FullStack<$L, $KIND>,
-            state: &mut Strict43LState,
-            layer: usize,
-            input: &Strict43LInput<'_>,
-        ) {
-            stack.gr_attn_read.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
-                state,
-                (layer, input),
-            );
-            stack.mla_qkv.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
-                state,
-                (layer, input),
-            );
-            stack.kv_codec.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Nvfp4 }>,
-                state,
-                (layer, input),
-            );
-            stack.indexer.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Nvfp4 }>,
-                state,
-                (layer, input),
-            );
-            stack.attend.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
-                state,
-                (layer, input),
-            );
-            stack.mla_out.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Pdma }, { Quant::Fp8 }>,
-                state,
-                (layer, input),
-            );
-            stack.gr_attn_write.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
-                state,
-                (layer, input),
-            );
-            stack.gr_moe_read.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
-                state,
-                (layer, input),
-            );
-            stack.moe_shared.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Pdma }, { Quant::Fp8 }>,
-                state,
-                (layer, input),
-            );
-            stack.moe_routed.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Nvfp4 }>,
-                state,
-                (layer, input),
-            );
-            stack.moe_combine_a2a.forward(
-                device,
-                Method::<{ Context::Pdma }, { Transfer::Pdma }, { Quant::Fp8 }>,
-                state,
-                (layer, input),
-            );
-            stack.gr_moe_write.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
-                state,
-                (layer, input),
-            );
-        }
-    };
+#[inline(always)]
+fn run_c4_routed_layer(
+    device: &mut Device,
+    stack: &Tp4StrictC4RoutedStack<20>,
+    state: &mut Strict43LState,
+    layer: usize,
+    input: &Strict43LInput<'_>,
+) {
+    stack.mla_qkv.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.kv_codec.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Nvfp4 }>,
+        state,
+        (layer, input),
+    );
+    stack.indexer_topk.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Nvfp4 }>,
+        state,
+        (layer, input),
+    );
+    stack.attend.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.mla_out.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Pdma }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.gr_attn_bridge.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.router.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.moe_shared.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Pdma }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.moe_routed.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Nvfp4 }>,
+        state,
+        (layer, input),
+    );
+    stack.moe_combine_a2a.forward(
+        device,
+        Method::<{ Context::Pdma }, { Transfer::Pdma }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
+    stack.gr_moe_bridge.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (layer, input),
+    );
 }
 
-define_run_c4_layer!(run_c4_hash_layer, 1, 1);
-define_run_c4_layer!(run_c4_routed_layer, 20, 3);
-
-/// Full rolled `43L + Tail` 4-chip DeepSeek-V4 real-`8.7K` step:
-/// `2× SWA (Hash)` -> `1× C4 (Hash)` -> `20× (C128 + C4) (Routed)` -> `VocabShard 129,280 Tail`.
 #[device(chip = 4)]
 #[allow(clippy::too_many_arguments)]
 pub fn dsv4_tp4_strict_43l_tail(
@@ -1148,13 +1368,16 @@ pub fn dsv4_tp4_strict_43l_tail(
     model: &Tp4Strict43LModel,
     state: &mut Strict43LState,
     kv_cache: &PagedLatentBlocks<PhysSlots30k, C4HeadDim, Chips>,
-    block_offsets: &PageBlockOffsets<C4LocalRows, C4TopKBlocks, Chips>,
+    block_offsets: &PageBlockOffsets<C4LocalRows, C4FullBlocks, Chips>,
     idx_queries: &IndexQueryFp8<C4LocalRows, C4IndexHeads, C4IndexDim, Chips>,
     key4_in_bf16: &HbmTensor<bf16, Chips, m![C4LocalRows, C4IndexDim]>,
     key4_pair_offsets: &HbmTensor<i32, Chips, m![C4LocalRows / 2]>,
-    idx_cand_offsets: &IndexPageOffsets<C4LocalRows, C4CandIters, Chips>,
-    swa_plan: &StrictDispatchPlan<2>,
-    c4h_plan: &StrictDispatchPlan<1>,
+    idx_off_256: &IndexSuper256Offsets<C4LocalRows, C4FullIters, Chips>,
+    idx_off_32: &IndexTail32Offsets<C4LocalRows, Chips>,
+    cand_kv_pages: &IndexCandKvPages<C4LocalRows, Chips>,
+    token_ids: &HbmTensor<i32, Chips, m![C4LocalRows]>,
+    swa_plan: &HashDispatchPlan<2>,
+    c4h_plan: &HashDispatchPlan<1>,
     c128_plan: &StrictDispatchPlan<20>,
     c4_plan: &StrictDispatchPlan<20>,
     moe_weights: &StrictRouteWeights,
@@ -1167,7 +1390,10 @@ pub fn dsv4_tp4_strict_43l_tail(
         idx_queries,
         key4_in_bf16,
         key4_pair_offsets,
-        idx_cand_offsets,
+        idx_off_256,
+        idx_off_32,
+        cand_kv_pages,
+        token_ids,
         swa_plan,
         c4h_plan,
         c128_plan,
@@ -1176,6 +1402,12 @@ pub fn dsv4_tp4_strict_43l_tail(
         live_local,
         tail_live_local,
     };
+    model.swa_hash.hc_attn_read.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        state,
+        (0, &input),
+    );
     for l in 0..2 {
         run_swa_layer(device, &model.swa_hash, state, l, &input);
     }

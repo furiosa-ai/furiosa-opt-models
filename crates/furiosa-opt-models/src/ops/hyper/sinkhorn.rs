@@ -212,6 +212,218 @@ impl<Streams, const ITERS: usize, const EPSILON: usize> Sinkhorn<Streams, ITERS,
             .commit_view(into);
     }
 
+    pub(crate) fn balance_dm_rolled<
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        LocalRows: M,
+        Source: AxisName,
+        Target: AxisName,
+    >(
+        device: &mut Device,
+        logits: DmTensorView<'_, f32, Chips, Cluster, Slice, m![{ LocalRows }, Source, Target]>,
+    ) -> LogitsDm<Chips, Cluster, Slice, LocalRows, Source, Target>
+    where
+        Streams: AxisName,
+    {
+        const {
+            assert!(Streams::SIZE >= 1 && Streams::SIZE <= 4);
+            assert!(Source::SIZE == Streams::SIZE && Target::SIZE == Streams::SIZE);
+            assert!(ITERS >= 2);
+        }
+
+        let eps = const { decode_eps::<EPSILON>() };
+        let eps_term = const { decode_eps::<EPSILON>() / Streams::SIZE as f32 };
+
+        let top: RowScale<Chips, Cluster, Slice, LocalRows, Source> = device
+            .main
+            .begin(logits.clone())
+            .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![Target # 4]>()
+            .vector_intra_slice_reduce::<Target, m![{ LocalRows }, Source], m![1 # 4]>(
+                IntraSliceReduceOpF32::Max,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+
+        let total: RowScale<Chips, Cluster, Slice, LocalRows, Source> = device
+            .main
+            .begin(logits.clone())
+            .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![Target # 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, &top)
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_intra_slice_reduce::<Target, m![{ LocalRows }, Source], m![1 # 4]>(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+
+        let matrix: LogitsDm<Chips, Cluster, Slice, LocalRows, Source, Target> = device
+            .main
+            .begin(logits)
+            .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![Target # 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, &top)
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_fp_div(&total)
+            .vector_widen_pad::<m![Target # 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, eps)
+            .vector_final()
+            .commit_trim::<m![Target]>()
+            .commit();
+
+        let mut v_dm: DmTensor<f32, Chips, Cluster, Slice, m![{ LocalRows }, Target # 8]> = device
+            .main
+            .begin(matrix.view())
+            .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
+            .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![Target # 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, eps_term)
+            .vector_intra_slice_reduce::<Source, m![{ LocalRows }], m![Target # 4]>(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
+            .vector_widen_pad::<m![Target # 8]>()
+            .vector_final()
+            .commit_trim::<m![Target # 8]>()
+            .commit();
+
+        let v0: ColScale<Chips, Cluster, Slice, LocalRows, Target> = device
+            .sub
+            .begin(v_dm.view())
+            .fetch::<m![{ LocalRows }], m![Target # 8]>()
+            .collect::<m![{ LocalRows }], m![Target # 8]>()
+            .to_vrf();
+
+        let mut u_dm: DmTensor<f32, Chips, Cluster, Slice, m![{ LocalRows }, Source, 1 # 8]> =
+            device
+                .main
+                .begin(matrix.view())
+                .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
+                .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![Target # 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &v0)
+                .vector_fp_binary(FpBinaryOp::AddF, eps_term)
+                .vector_intra_slice_reduce::<Target, m![{ LocalRows }, Source], m![1 # 4]>(
+                    IntraSliceReduceOpF32::Add,
+                )
+                .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0f32)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+        drop(v0);
+
+        for _ in 0..const { ITERS - 1 } {
+            let u_vrf: RowScale<Chips, Cluster, Slice, LocalRows, Source> = device
+                .sub
+                .begin(u_dm.view())
+                .fetch::<m![{ LocalRows }, Source], m![1 # 8]>()
+                .collect::<m![{ LocalRows }, Source], m![1 # 8]>()
+                .to_vrf();
+            let v_vrf: ColScale<Chips, Cluster, Slice, LocalRows, Target> = device
+                .sub
+                .begin(v_dm.view())
+                .fetch::<m![{ LocalRows }], m![Target # 8]>()
+                .collect::<m![{ LocalRows }], m![Target # 8]>()
+                .to_vrf();
+            v_dm = device
+                .main
+                .begin(matrix.view())
+                .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
+                .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![Target # 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &u_vrf)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &v_vrf)
+                .vector_fp_binary(FpBinaryOp::AddF, eps_term)
+                .vector_intra_slice_reduce::<Source, m![{ LocalRows }], m![Target # 4]>(
+                    IntraSliceReduceOpF32::Add,
+                )
+                .vector_fp_div_with_mode(BinaryArgMode::Mode10, &v_vrf)
+                .vector_widen_pad::<m![Target # 8]>()
+                .vector_final()
+                .commit_trim::<m![Target # 8]>()
+                .commit();
+            drop(v_vrf);
+
+            let v_next: ColScale<Chips, Cluster, Slice, LocalRows, Target> = device
+                .sub
+                .begin(v_dm.view())
+                .fetch::<m![{ LocalRows }], m![Target # 8]>()
+                .collect::<m![{ LocalRows }], m![Target # 8]>()
+                .to_vrf();
+            u_dm = device
+                .main
+                .begin(matrix.view())
+                .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
+                .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![Target # 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &u_vrf)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &v_next)
+                .vector_fp_binary(FpBinaryOp::AddF, eps_term)
+                .vector_intra_slice_reduce::<Target, m![{ LocalRows }, Source], m![1 # 4]>(
+                    IntraSliceReduceOpF32::Add,
+                )
+                .vector_fp_div_with_mode(BinaryArgMode::Mode10, &u_vrf)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            drop(u_vrf);
+            drop(v_next);
+        }
+
+        let u_fin: RowScale<Chips, Cluster, Slice, LocalRows, Source> = device
+            .sub
+            .begin(u_dm.view())
+            .fetch::<m![{ LocalRows }, Source], m![1 # 8]>()
+            .collect::<m![{ LocalRows }, Source], m![1 # 8]>()
+            .to_vrf();
+        let v_fin: ColScale<Chips, Cluster, Slice, LocalRows, Target> = device
+            .sub
+            .begin(v_dm.view())
+            .fetch::<m![{ LocalRows }], m![Target # 8]>()
+            .collect::<m![{ LocalRows }], m![Target # 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(matrix.view())
+            .fetch::<m![{ LocalRows }, Source], m![Target # 8]>()
+            .collect::<m![{ LocalRows }, Source], m![Target # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![Target # 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &u_fin)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &v_fin)
+            .vector_widen_pad::<m![Target # 8]>()
+            .vector_final()
+            .commit_trim::<m![Target]>()
+            .commit()
+    }
+
     fn row_step<
         Chips: M,
         Cluster: M,

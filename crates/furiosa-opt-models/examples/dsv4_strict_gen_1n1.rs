@@ -445,7 +445,9 @@ async fn build_e8_cell(
     let dn_expert_bytes = ((Fh512::SIZE / 64) * Own::SIZE * Q18::SIZE * B1::SIZE) as i32;
     let row_x4_bytes = (C4Hidden::SIZE / 2) as i32;
     let slot_bytes = C4Hidden::SIZE as i32;
-    let dump_slot_byte = ((C4Slots::SIZE - 1) as i32) * slot_bytes;
+    let dump_base_slot = NUM_CHIPS * C4LocalRows::SIZE * C4SlotsPerRow::SIZE;
+    let dump_slot_span = C4Slots::SIZE - dump_base_slot;
+    assert!(dump_slot_span >= 64);
 
     let scaled = scale_counts(raw_layer0, global_rows);
     let raw_peak = *scaled.iter().max().unwrap();
@@ -501,8 +503,9 @@ async fn build_e8_cell(
     let mut gu_offsets = vec![0i32; NUM_CHIPS * L * max_g * E8::SIZE];
     let mut dn_offsets = vec![0i32; NUM_CHIPS * L * max_g * E8::SIZE];
     let mut gather_offsets = vec![0i32; NUM_CHIPS * L * max_g * E8::SIZE * max_r];
-    let mut scatter_offsets =
-        vec![dump_slot_byte; NUM_CHIPS * L * max_g * (max_r / 64) * E8::SIZE * 64];
+    let mut scatter_offsets: Vec<i32> = (0..(NUM_CHIPS * L * max_g * (max_r / 64) * E8::SIZE * 64))
+        .map(|i| ((dump_base_slot + (i % dump_slot_span)) as i32) * slot_bytes)
+        .collect();
     let mut row_lens = vec![0i32; NUM_CHIPS * L * max_g * E8::SIZE];
     let mut group_quarters = vec![1i32; NUM_CHIPS * L * max_g * E8::SIZE];
     let mut group_blocks = vec![1i32; NUM_CHIPS * L * max_g * E8::SIZE];

@@ -27,7 +27,9 @@ axes![
     Out = 512,
     Y1024 = 1024,
     L8 = 8,
-    I2 = 2
+    I2 = 2,
+    Sb2 = 2,
+    Sb4 = 4
 ];
 
 /// Flat 1-D axis of size `Layers * E8` for runtime-indexed `active_groups` extents.
@@ -87,7 +89,7 @@ type DownF8<Chips> =
 type ScaleGuTrf<Chips> = TrfTensor<f8e4m3, Chips, C, Sl, m![1], m![Pr, Fh512, Kq / 16]>;
 type ScaleDnTrf<Chips> =
     TrfTensor<f8e4m3, Chips, C, DSl, m![1], m![Out / 2, Fh512 % 64 / 32, Out % 2, Fh512 % 32 / 16]>;
-type Rows4Dm<R, Chips> = DmTensor<i8, Chips, C, LandSl4<R>, m![R % 8, R / 64, Kh % 8, Kq / 2]>;
+type Rows4Dm<R, Chips> = DmTensor<i8, Chips, C, LandSl4<R>, m![R / 64, R % 8, Kh % 8, Kq / 2]>;
 type Rows8Dm<R, Chips> = DmTensor<f8e4m3, Chips, C, LandSl4<R>, m![R / 64, R % 8, Kh % 8, Kq]>;
 type Held<R, Chips> = TrfTensor<f8e4m3, Chips, C, Sl, m![R % 8], m![R / 8, Kq]>;
 type SumsDm<R, Chips> = DmTensor<f32, Chips, C, Red<R>, m![R / 32, Pr, R % 8, Fh512 % 32]>;
@@ -283,11 +285,12 @@ fn decode_x4<R: AxisName, Chips: M>(
     device: &mut Device,
     rows4: &Rows4Dm<R, Chips>,
     rows8: &mut Rows8Dm<R, Chips>,
+    blocks64: usize,
 ) {
     let f4 = unsafe {
         rows4
             .view()
-            .reinterpret::<f4e2m1, m![R % 8, R / 64, Kh % 8, Kq]>()
+            .reinterpret::<f4e2m1, m![R / 64, R % 8, Kh % 8, Kq]>()
     };
     device
         .main
@@ -296,7 +299,7 @@ fn decode_x4<R: AxisName, Chips: M>(
         .fetch_table_lookup::<f8e4m3>()
         .collect::<m![R / 64, R % 8, Kh % 8, Kq / 32], m![Kq % 32]>()
         .commit_trim::<m![Kq % 32]>()
-        .commit_view(rows8.view_mut());
+        .commit_prefix::<m![R / 64], _, _>(rows8.view_mut(), blocks64);
 }
 
 fn hold_x<R: AxisName, Chips: M>(
@@ -488,24 +491,93 @@ fn scatter_fp8<R: AxisName, S: AxisName, Chips: M + 'static>(
         DRed<R>,
         m![R / 64, R % 64 / 32, R % 8, Out % 256],
     > = unsafe { out.view().reshape() };
-    for b in 0..blocks64 {
-        let off_b: HbmTensor<i32, Chips, m![E8, R % 64]> = unsafe {
+    // Single-shot power-of-2 prefix scatter replaces the per-64-row loop so each group emits one ClusterSync.
+    if blocks64 <= 1 {
+        let off_1: HbmTensor<i32, Chips, m![E8, R % 64]> = unsafe {
             scatter_grp
                 .view()
-                .tile::<m![R / 64], 1, m![R / 64 = 1 # (R / 64), E8, R % 64]>(b)
+                .tile::<m![R / 64], 1, m![R / 64 = 1 # (R / 64), E8, R % 64]>(0)
                 .alias()
         };
-        let dm_b = out_b.clone().tile::<m![R / 64], 1, m![
+        let dm_1 = out_b.tile::<m![R / 64], 1, m![
             R / 64 = 1 # (R / 64),
             R % 64 / 32,
             R % 8,
             Out % 256
-        ]>(b);
+        ]>(0);
         slots
             .view_mut()
             .scatter::<m![S], m![Own, Out]>()
-            .by_byte_offsets::<m![E8, R % 64]>(off_b.view())
-            .from_dm_view(&mut device.tdma, dm_b);
+            .by_byte_offsets::<m![E8, R % 64]>(off_1.view())
+            .from_dm_view(&mut device.tdma, dm_1);
+    } else if blocks64 <= 2 {
+        let off_2: HbmTensor<i32, Chips, m![Sb2, E8, R % 64]> = unsafe {
+            scatter_grp
+                .view()
+                .reshape::<Chips, m![R / 128, Sb2, E8, R % 64]>()
+                .tile::<m![R / 128], 1, m![R / 128 = 1 # (R / 128), Sb2, E8, R % 64]>(0)
+                .alias()
+        };
+        let dm_2: DmTensorView<
+            '_,
+            f8e4m3,
+            Chips,
+            C,
+            DRed<R>,
+            m![R / 128 = 1 # (R / 128), Sb2, R % 64 / 32, R % 8, Out % 256],
+        > = unsafe {
+            out_b
+                .reshape::<Chips, C, DRed<R>, m![R / 128, Sb2, R % 64 / 32, R % 8, Out % 256]>()
+                .tile::<m![R / 128], 1, m![
+                    R / 128 = 1 # (R / 128),
+                    Sb2,
+                    R % 64 / 32,
+                    R % 8,
+                    Out % 256
+                ]>(0)
+        };
+        slots
+            .view_mut()
+            .scatter::<m![S], m![Own, Out]>()
+            .by_byte_offsets::<m![Sb2, E8, R % 64]>(off_2.view())
+            .from_dm_view(&mut device.tdma, dm_2);
+    } else if blocks64 <= 4 {
+        let off_4: HbmTensor<i32, Chips, m![Sb4, E8, R % 64]> = unsafe {
+            scatter_grp
+                .view()
+                .reshape::<Chips, m![R / 256, Sb4, E8, R % 64]>()
+                .tile::<m![R / 256], 1, m![R / 256 = 1 # (R / 256), Sb4, E8, R % 64]>(0)
+                .alias()
+        };
+        let dm_4: DmTensorView<
+            '_,
+            f8e4m3,
+            Chips,
+            C,
+            DRed<R>,
+            m![R / 256 = 1 # (R / 256), Sb4, R % 64 / 32, R % 8, Out % 256],
+        > = unsafe {
+            out_b
+                .reshape::<Chips, C, DRed<R>, m![R / 256, Sb4, R % 64 / 32, R % 8, Out % 256]>()
+                .tile::<m![R / 256], 1, m![
+                    R / 256 = 1 # (R / 256),
+                    Sb4,
+                    R % 64 / 32,
+                    R % 8,
+                    Out % 256
+                ]>(0)
+        };
+        slots
+            .view_mut()
+            .scatter::<m![S], m![Own, Out]>()
+            .by_byte_offsets::<m![Sb4, E8, R % 64]>(off_4.view())
+            .from_dm_view(&mut device.tdma, dm_4);
+    } else {
+        slots
+            .view_mut()
+            .scatter::<m![S], m![Own, Out]>()
+            .by_byte_offsets::<m![R / 64, E8, R % 64]>(scatter_grp.view())
+            .from_dm_view(&mut device.tdma, out_b);
     }
 }
 
@@ -529,7 +601,7 @@ pub fn run_cluster_e8_layer<
     slots: &mut SlotTableFp8<Slots, Chips>,
 ) {
     const {
-        assert!(Experts::SIZE == 64);
+        assert!(Experts::SIZE >= E8::SIZE && Experts::SIZE.is_multiple_of(E8::SIZE));
         assert!(MaxRows::SIZE == 512);
     }
     let active_t: HbmTensor<i32, Chips, m![E8]> = unsafe {
@@ -664,7 +736,8 @@ pub fn run_cluster_e8_layer<
 
     load_gu::<Experts, Chips>(device, &gu_layer, &get_gu_off(0), &mut gu_a);
     land_x4::<GlobalRows, MaxRows, Chips>(device, x4, &get_gather(0), &get_lens(0), &mut rows_a);
-    decode_x4::<MaxRows, Chips>(device, &rows_a, &mut r8_a);
+    let b0_init = get_b(0);
+    decode_x4::<MaxRows, Chips>(device, &rows_a, &mut r8_a, b0_init);
 
     let run_group = |dev: &mut Device,
                      g: usize,
@@ -692,6 +765,11 @@ pub fn run_cluster_e8_layer<
             hold_x::<MaxRows, Chips>(dev, r8_cur, blocks64)
         };
 
+        if has_prev {
+            let pb = get_b(g - 1);
+            scatter_fp8::<MaxRows, Slots, Chips>(dev, out_prev, slots, &get_scatter(g - 1), pb);
+        }
+
         let mut sums: SumsDm<MaxRows, Chips> = DmTensor::new();
         gateup::<MaxRows, Chips>(dev, &w_gu, &held, &mut sums, quarters);
         let g_scale = load_scalar::<MaxRows, Chips, 128>(dev, gu_cur);
@@ -699,10 +777,6 @@ pub fn run_cluster_e8_layer<
         drop(held);
         drop(w_gu);
 
-        if has_prev {
-            let pb = get_b(g - 1);
-            scatter_fp8::<MaxRows, Slots, Chips>(dev, out_prev, slots, &get_scatter(g - 1), pb);
-        }
         if has_next {
             land_x4::<GlobalRows, MaxRows, Chips>(
                 dev,
@@ -729,7 +803,8 @@ pub fn run_cluster_e8_layer<
             restore_dn::<Chips>(dev, &cur_dn, &sc_dn, &mut w_dn);
             let dh = down_hold::<MaxRows, Chips>(dev, &act, quarters);
             if has_next {
-                decode_x4::<MaxRows, Chips>(dev, rows_next, r8_next);
+                let nb = get_b(g + 1);
+                decode_x4::<MaxRows, Chips>(dev, rows_next, r8_next, nb);
             }
             drop(sc_dn);
             dh
