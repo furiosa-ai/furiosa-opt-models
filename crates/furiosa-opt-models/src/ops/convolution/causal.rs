@@ -767,4 +767,94 @@ mod tests {
             }
         }
     }
+
+    axes![ChBlock = 2048, Rows64 = 64];
+
+    #[device(chip = 1)]
+    fn conv_block_r64(
+        device: &mut Device,
+        conv: &CausalConv1d<Taps, ChBlock, Chip>,
+        state: &mut ConvState<Taps, ChBlock, Chip>,
+        input: &HbmTensor<bf16, Chip, m![Rows64, ChBlock]>,
+    ) -> HbmTensor<bf16, Chip, m![Rows64, ChBlock]> {
+        conv.forward(device, (), state, input)
+    }
+
+    /// Block causal conv1d matches reference taps and carries 3-row ring state across steps.
+    #[tokio::test(flavor = "current_thread")]
+    async fn block_causal_conv1d_matches_reference_and_carries_state() {
+        let mut device = crate::tests::open(conv_block_r64.topology());
+        let w_vals: Vec<f32> = (0..Taps::SIZE * ChBlock::SIZE)
+            .map(|i| {
+                let tap = i / ChBlock::SIZE;
+                let c = i % ChBlock::SIZE;
+                (tap as f32 + 1.0) * 0.25 + (c % 4) as f32 * 0.0625
+            })
+            .collect();
+        let weight = HostTensor::<bf16, m![Taps, ChBlock]>::from_vec(
+            w_vals.iter().map(|&v| bf16::from_f32(v)),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let conv = CausalConv1d::<Taps, ChBlock, Chip>::new(weight);
+        let mut state = HostTensor::<bf16, m![Taps, ChBlock]>::from_vec(vec![
+            bf16::from_f32(0.0);
+            Taps::SIZE * ChBlock::SIZE
+        ])
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+
+        let mut hist = vec![vec![0.0f32; ChBlock::SIZE]; 3];
+        for step in 0..2 {
+            let x_vals: Vec<f32> = (0..Rows64::SIZE * ChBlock::SIZE)
+                .map(|i| {
+                    let r = i / ChBlock::SIZE;
+                    let c = i % ChBlock::SIZE;
+                    bf16::from_f32(
+                        ((step * 64 + r + 1) as f32) * 0.0625 + (c % 8) as f32 * 0.03125,
+                    )
+                    .to_f32()
+                })
+                .collect();
+            let input = HostTensor::<bf16, m![Rows64, ChBlock]>::from_vec(
+                x_vals.iter().map(|&v| bf16::from_f32(v)),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+            let out = launch(conv_block_r64, (&mut device, &conv, &mut state, &input))
+                .await
+                .unwrap()
+                .to_host::<m![Rows64, ChBlock]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+
+            for r in 0..Rows64::SIZE {
+                let cur: Vec<f32> = (0..ChBlock::SIZE)
+                    .map(|c| x_vals[r * ChBlock::SIZE + c])
+                    .collect();
+                for c in 0..ChBlock::SIZE {
+                    let w0 = bf16::from_f32(w_vals[c]).to_f32();
+                    let w1 = bf16::from_f32(w_vals[ChBlock::SIZE + c]).to_f32();
+                    let w2 = bf16::from_f32(w_vals[2 * ChBlock::SIZE + c]).to_f32();
+                    let w3 = bf16::from_f32(w_vals[3 * ChBlock::SIZE + c]).to_f32();
+                    let expected = bf16::from_f32(
+                        hist[0][c] * w0 + hist[1][c] * w1 + hist[2][c] * w2 + cur[c] * w3,
+                    )
+                    .to_f32();
+                    let got = out[r * ChBlock::SIZE + c].to_f32();
+                    assert!(
+                        (got - expected).abs() <= 1e-2,
+                        "step={step} r={r} c={c} got={got} expected={expected}"
+                    );
+                }
+                hist[0] = hist[1].clone();
+                hist[1] = hist[2].clone();
+                hist[2] = cur;
+            }
+        }
+    }
 }
