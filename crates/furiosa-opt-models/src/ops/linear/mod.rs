@@ -36,6 +36,7 @@ mod decode;
 pub(crate) mod experts;
 pub(crate) mod fp8;
 pub use fp8::batched as fp8_batched;
+pub use fp8::vocab_head as fp8_vocab_head;
 mod grouped;
 pub mod grouped_moe;
 pub(crate) mod kernel;
