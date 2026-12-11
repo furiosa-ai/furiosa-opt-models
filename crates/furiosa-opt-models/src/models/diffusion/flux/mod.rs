@@ -137,18 +137,18 @@ impl<T: AxisName, G: Guidance, Env: Copy> Module<((&Time, &G::Input), &Encoded<T
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
+        _: Env,
         _: &mut (),
         ((time, guidance), text): ((&Time, &G::Input), &Encoded<T>),
     ) -> Vector {
         let time = self
             .time
-            .forward(&mut *device, env, &mut Default::default(), time);
+            .forward(&mut *device, (), &mut Default::default(), time);
         let time = self.guidance.add(&mut *device, (time, guidance));
         let text = self
             .text
-            .forward(&mut *device, env, &mut Default::default(), &text.pooled);
-        Add.forward(device, env, &mut (), (&time, &text))
+            .forward(&mut *device, (), &mut Default::default(), &text.pooled);
+        Add.forward(device, (), &mut (), (&time, &text))
     }
 }
 

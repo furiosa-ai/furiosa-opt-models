@@ -3,12 +3,15 @@
 use super::{
     Chunk, Cluster, DmTile, FeatureSlices, Lines, Spread, Tile, TilePart, TileParts, TileRows,
 };
-use crate::Op;
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::linear::rows::{Half, KChunk, Quantized, QuantizedRows, RowDm};
+use crate::schedule::algebra::{
+    Context as ExecContext, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
+};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::{Dm, residency::Residency};
 use crate::tensor::{axis::Single, live::Live, scalar, scalar::Value};
+use crate::{Module, Op};
 use core::borrow::Borrow;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::stage::{Standalone, VeOrder::IntraFirst, Way::Way4};
@@ -131,15 +134,20 @@ impl<Width: AxisName, const EPSILON: usize, Chips: M> UnitRmsNorm<Width, EPSILON
     }
 }
 
-impl<I, Width: AxisName, const EPSILON: usize, Chips: M, T> crate::Op<I>
+impl<I, Width: AxisName, const EPSILON: usize, Chips: M, T> !crate::Op<I>
+    for UnitRmsNorm<Width, EPSILON, Chips, T>
+{
+}
+
+impl<I, E, S, Width: AxisName, const EPSILON: usize, Chips: M, T> Module<I, E, S>
     for UnitRmsNorm<Width, EPSILON, Chips, T>
 where
-    Unit<Width, EPSILON, Chips, T>: crate::Op<I>,
+    Unit<Width, EPSILON, Chips, T>: Module<I, E, S>,
 {
-    type Output = <Unit<Width, EPSILON, Chips, T> as crate::Op<I>>::Output;
+    type Output = <Unit<Width, EPSILON, Chips, T> as Module<I, E, S>>::Output;
 
-    fn forward(&self, device: &mut Device, input: I) -> Self::Output {
-        Op::forward(&self.0, device, input)
+    fn forward(&self, device: &mut Device, env: E, state: S, input: I) -> Self::Output {
+        self.0.forward(device, env, state, input)
     }
 }
 
@@ -179,22 +187,82 @@ impl<'t, 's, Width: AxisName, const EPSILON: usize, Chips: M, T>
 }
 
 impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    Op<&'x Spread<Width, Rows, Chips>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+    !Op<&'x Spread<Width, Rows, Chips>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+{
+}
+
+impl<
+    'x,
+    Width: AxisName,
+    Rows: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+    Parameter,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&'x Spread<Width, Rows, Chips>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for RmsNorm<Width, EPSILON, Chips, Parameter>
 where
     Parameter: Learned<Width, Chips>,
 {
     type Output = Spread<Width, Rows, Chips>;
 
-    fn forward(&self, device: &mut Device, input: &'x Spread<Width, Rows, Chips>) -> Self::Output {
-        self.normalized::<m![Rows], _>(device, input.view())
-            .commit()
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &'x Spread<Width, Rows, Chips>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, ExecContext::Main | ExecContext::Sub),
+                "RmsNorm executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop),
+                "RmsNorm on Spread preserves mapping and requires Transfer::Noop"
+            );
+        }
+        if const { matches!(CONTEXT, ExecContext::Sub) } {
+            self.normalized_sub::<m![Rows], _>(device, input.view())
+                .commit()
+        } else {
+            self.normalized::<m![Rows], _>(device, input.view())
+                .commit()
+        }
     }
 }
+
+impl_plain_env!(
+    ['x ; Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter]
+    for RmsNorm<Width, EPSILON, Chips, Parameter>,
+    input = &'x Spread<Width, Rows, Chips>,
+    output = Spread<Width, Rows, Chips>,
+    default_method = Method<{ ExecContext::Main }>
+    where Parameter: Learned<Width, Chips>
+);
 
 /// Every row of the envelope is normalized alone, so the live rows give what they give in a
 /// launch of their own.
 impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter>
-    Op<&'x Live<Spread<Width, Rows, Chips>, Rows>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+    !Op<&'x Live<Spread<Width, Rows, Chips>, Rows>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+{
+}
+
+impl<
+    'x,
+    Width: AxisName,
+    Rows: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+    Parameter,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&'x Live<Spread<Width, Rows, Chips>, Rows>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for RmsNorm<Width, EPSILON, Chips, Parameter>
 where
     Parameter: Learned<Width, Chips>,
 {
@@ -203,8 +271,20 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         input: &'x Live<Spread<Width, Rows, Chips>, Rows>,
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, ExecContext::Main | ExecContext::Sub),
+                "RmsNorm executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop),
+                "RmsNorm on Live<Spread> preserves mapping and requires Transfer::Noop"
+            );
+        }
         if const { Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) } {
             let mut output = Spread::<Width, Rows, Chips>::new();
             let bands = input.count::<crate::ops::linear::kernel::Band<Rows>>();
@@ -219,14 +299,28 @@ where
                     1,
                     m![Rows / 64 = 1 #{!} (Rows / 64), Rows % 64, Width % ({ Symbol<Chunk<Width>> })],
                 >(band);
-                self.normalized::<m![Rows % 64], _>(device, slice)
-                    .commit_view(dst);
+                if const { matches!(CONTEXT, ExecContext::Sub) } {
+                    self.normalized_sub::<m![Rows % 64], _>(device, slice)
+                        .commit_view(dst);
+                } else {
+                    self.normalized::<m![Rows % 64], _>(device, slice)
+                        .commit_view(dst);
+                }
             }
             return input.with(output);
         }
-        input.with(self.forward(device, input.value()))
+        input.with(Module::forward(self, device, method, state, input.value()))
     }
 }
+
+impl_plain_env!(
+    ['x ; Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter]
+    for RmsNorm<Width, EPSILON, Chips, Parameter>,
+    input = &'x Live<Spread<Width, Rows, Chips>, Rows>,
+    output = Live<Spread<Width, Rows, Chips>, Rows>,
+    default_method = Method<{ ExecContext::Main }>
+    where Parameter: Learned<Width, Chips>
+);
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
     Op<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Parameter>
@@ -241,9 +335,159 @@ where
         input: &HbmTensor<bf16, Chips, m![Width]>,
     ) -> Self::Output {
         let input: Spread<Width, Single, Chips> = input.to_dm(&mut device.tdma);
-        self.forward(&mut *device, &input).to_hbm(&mut device.tdma)
+        Module::forward(self, &mut *device, (), &mut (), &input).to_hbm(&mut device.tdma)
     }
 }
+
+/// Arbitrary row-complete DM mapping `[P, Width]` across any `(Chips, Cl, Sl)` under `Main`/`Sub`.
+impl<'x, D, Cl: M, Sl: M, P: M, Width: AxisName, const EPSILON: usize, T, Chips: M>
+    !Op<&'x DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>>
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+{
+}
+
+impl<D, Cl: M, Sl: M, P: M, Width: AxisName, const EPSILON: usize, T, Chips: M>
+    !Op<DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>>
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+{
+}
+
+type RowDmLanes<P, W> =
+    Lanes<m![{ P }, W / 8], m![W % 8], m![{ P }, W / 8, W % 8 / 4 % 2], m![W % 4]>;
+
+impl<
+    'x,
+    D,
+    Cl: M,
+    Sl: M,
+    P: M,
+    Width: AxisName,
+    const EPSILON: usize,
+    T,
+    Chips: M,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        &'x DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = DmTensor<bf16, Chips, Cl, Sl, m![{ P }, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &'x DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                is_legal_mapping::<DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>>(),
+                "RmsNorm DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                matches!(CONTEXT, ExecContext::Main | ExecContext::Sub),
+                "RmsNorm executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop),
+                "RmsNorm on DM preserves mapping and requires Transfer::Noop"
+            );
+        }
+        let mean: DmTensor<f32, Chips, Cl, Sl, m![{ P }, 1 # 8]> =
+            if const { matches!(CONTEXT, ExecContext::Sub) } {
+                Squares::<RowDmLanes<P, Width>, Width, P, m![1], EPSILON>::of(
+                    &mut device.sub,
+                    input.view(),
+                )
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit()
+            } else {
+                Squares::<RowDmLanes<P, Width>, Width, P, m![1], EPSILON>::of(
+                    &mut device.main,
+                    input.view(),
+                )
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit()
+            };
+        let inverse: VrfTensor<f32, Chips, Cl, Sl, m![{ P }, 1 # 8]> =
+            Root::<P, m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square).to_vrf();
+        let weight: DmTensor<bf16, Chips, Cl, Sl, m![Width]> =
+            self.weight.tensor().to_dm(&mut device.tdma);
+        let weight: VrfTensor<f32, Chips, Cl, Sl, m![Width]> = device
+            .sub
+            .begin(weight.view())
+            .fetch::<m![Width / 16], m![Width % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Width / 8], m![Width % 8]>()
+            .to_vrf();
+        if const { matches!(CONTEXT, ExecContext::Sub) } {
+            Scale::<RowDmLanes<P, Width>>::of(&mut device.sub, input.view(), &inverse, &weight)
+                .commit()
+        } else {
+            Scale::<RowDmLanes<P, Width>>::of(&mut device.main, input.view(), &inverse, &weight)
+                .commit()
+        }
+    }
+}
+
+impl<
+    D,
+    Cl: M,
+    Sl: M,
+    P: M,
+    Width: AxisName,
+    const EPSILON: usize,
+    T,
+    Chips: M,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = DmTensor<bf16, Chips, Cl, Sl, m![{ P }, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        input: DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>,
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, &input)
+    }
+}
+
+impl_plain_env!(
+    ['x ; D, Cl: M, Sl: M, P: M, Width: AxisName, const EPSILON: usize, T, Chips: M]
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>,
+    input = &'x DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>,
+    output = DmTensor<bf16, Chips, Cl, Sl, m![{ P }, Width]>,
+    default_method = Method<{ ExecContext::Main }>
+    where D: MaterializableScalar + FetchCast<f32>, T: Borrow<HbmTensor<bf16, Chips, m![Width]>>
+);
+
+impl_plain_env!(
+    [D, Cl: M, Sl: M, P: M, Width: AxisName, const EPSILON: usize, T, Chips: M]
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>,
+    input = DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>,
+    output = DmTensor<bf16, Chips, Cl, Sl, m![{ P }, Width]>,
+    default_method = Method<{ ExecContext::Main }>
+    where D: MaterializableScalar + FetchCast<f32>, T: Borrow<HbmTensor<bf16, Chips, m![Width]>>
+);
 
 /// `input * weight / sqrt(mean(input^2) + epsilon)` over each of the `P` head rows of every slice,
 /// the squares summed in one pass and scaled in another; `EPSILON` holds epsilon's FP32 bits.
@@ -304,9 +548,24 @@ type TileLanes<W> = Lanes<
 >;
 
 /// Rows of `D` normalized by their RMS and the learned weight, rounded once to BF16, a tile at a
-/// time: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
+/// time on `Main` or `Sub`: tile t computes while tile t + 1 arrives and tile t - 1 is stored.
 impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
-    Op<&HbmTensor<D, Chips, m![R, Width]>>
+    !Op<&HbmTensor<D, Chips, m![R, Width]>>
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+{
+}
+
+impl<
+    D,
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+    T,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&HbmTensor<D, Chips, m![R, Width]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
 where
     D: MaterializableScalar + FetchCast<f32>,
@@ -317,47 +576,90 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         input: &HbmTensor<D, Chips, m![R, Width]>,
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, ExecContext::Main | ExecContext::Sub),
+                "RmsNorm executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "RmsNorm on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+        }
         let weight = super::tile_feature::<R, Width, VECTORS, Chips>(device, self.weight.tensor());
         super::tile_loop::<D, R, Width, VECTORS, Chips>(
             device,
             input,
             |device, rows, normalized| {
                 let mean: DmTensor<
-                f32,
-                Chips,
-                m![
-                    R % ({ Symbol<TileRows<Width, VECTORS>> }) / ({ Symbol<Lines<Width, VECTORS>> })
-                ],
-                m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
-                m![1 # 8],
-            > = Squares::<
-                TileLanes<Width>,
-                Width,
-                m![1],
-                m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
-                EPSILON,
-            >::of(&mut device.main, rows.view())
-            .vector_inter_slice_reduce::<
-                m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
-                m![1],
-            >(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+                    f32,
+                    Chips,
+                    m![
+                        R % ({ Symbol<TileRows<Width, VECTORS>> }) / ({ Symbol<Lines<Width, VECTORS>> })
+                    ],
+                    m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+                    m![1 # 8],
+                > = if const { matches!(CONTEXT, ExecContext::Sub) } {
+                    Squares::<
+                        TileLanes<Width>,
+                        Width,
+                        m![1],
+                        m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
+                        EPSILON,
+                    >::of(&mut device.sub, rows.view())
+                    .vector_inter_slice_reduce::<
+                        m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+                        m![1],
+                    >(InterSliceReduceOpF32::Add)
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit()
+                } else {
+                    Squares::<
+                        TileLanes<Width>,
+                        Width,
+                        m![1],
+                        m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))],
+                        EPSILON,
+                    >::of(&mut device.main, rows.view())
+                    .vector_inter_slice_reduce::<
+                        m![R % ({ Symbol<Lines<Width, VECTORS>> }), { Symbol<TileParts<Width, VECTORS>> }],
+                        m![1],
+                    >(InterSliceReduceOpF32::Add)
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit()
+                };
                 // SAFETY: every slice of a row holds the same statistic.
                 let mean: Tile<f32, R, Width, VECTORS, Chips, m![1 # 8]> =
                     unsafe { mean.reshape() };
                 let inverse =
                     Root::<m![1], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| square)
                         .to_vrf::<m![1 # 8]>();
-                Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
-                    .commit_view(normalized.view_mut());
+                if const { matches!(CONTEXT, ExecContext::Sub) } {
+                    Scale::<TileLanes<Width>>::of(&mut device.sub, rows.view(), &inverse, &weight)
+                        .commit_view(normalized.view_mut());
+                } else {
+                    Scale::<TileLanes<Width>>::of(&mut device.main, rows.view(), &inverse, &weight)
+                        .commit_view(normalized.view_mut());
+                }
             },
         )
     }
 }
+
+impl_plain_env!(
+    [D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T]
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>,
+    input = &HbmTensor<D, Chips, m![R, Width]>,
+    output = HbmTensor<bf16, Chips, m![R, Width]>,
+    default_method = Method<{ ExecContext::Main }>
+    where D: MaterializableScalar + FetchCast<f32>, T: Borrow<HbmTensor<bf16, Chips, m![Width]>>
+);
 
 impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
     Op<&HbmTensor<D, Chips, m![R, Width]>>
@@ -437,7 +739,7 @@ where
         {
             self.forward_prefix::<D, R, 64>(device, input)
         } else {
-            self.forward(device, input)
+            Module::forward(self, device, (), &mut (), input)
         }
     }
 }
@@ -759,9 +1061,9 @@ impl<D: Scalar, Source: Scalar, Width: AxisName, Count: AxisName, Chips: M + 'st
 type Reduced = m![256];
 
 /// A norm's rows as the stream its caller commits.
-pub(super) type Commit<'l, Width, Rows, Chips> = CommitTrimTensor<
+pub(super) type Commit<'l, Width, Rows, Chips, const U: Tu = { Tu::Main }> = CommitTrimTensor<
     'l,
-    { Tu::Main },
+    U,
     bf16,
     Chips,
     Cluster,
@@ -823,12 +1125,19 @@ impl<
     >
 {
     /// The mean squares of `input`'s rows, as the stream a caller reduces over slices and commits.
-    pub(crate) fn of<'l, D: MaterializableScalar + FetchCast<f32>, X: M, C: M, S: M, E: M>(
-        main: &'l mut TuContext<{ Tu::Main }>,
+    pub(crate) fn of<
+        'l,
+        const U: Tu,
+        D: MaterializableScalar + FetchCast<f32>,
+        X: M,
+        C: M,
+        S: M,
+        E: M,
+    >(
+        tu: &'l mut TuContext<U>,
         input: DmTensorView<'l, D, X, C, S, E>,
-    ) -> VectorClipTensor<'l, { Tu::Main }, f32, X, C, S, Rows, m![1 # 8], Spent, { IntraFirst }>
-    {
-        let rows = main
+    ) -> VectorClipTensor<'l, U, f32, X, C, S, Rows, m![1 # 8], Spent, { IntraFirst }> {
+        let rows = tu
             .begin(input)
             .fetch::<FetchTime, FetchPacket>()
             .fetch_cast::<f32>()
@@ -950,19 +1259,19 @@ impl<Time: M, Packet: M, Narrow: M, Half: M, FetchTime: M, FetchPacket: M, Store
     Scale<Lanes<Time, Packet, Narrow, Half, FetchTime, FetchPacket, Stored>>
 {
     /// Each row of `input` times its `inverse` and the `gain`, as the stream its caller commits.
-    pub(crate) fn of<'l, D, X: M, C: M, S: M, E: M, R: M, G>(
-        main: &'l mut TuContext<{ Tu::Main }>,
+    pub(crate) fn of<'l, const U: Tu, D, X: M, C: M, S: M, E: M, R: M, G>(
+        tu: &'l mut TuContext<U>,
         input: DmTensorView<'l, D, X, C, S, E>,
         inverse: &VrfTensor<f32, X, C, S, R>,
         gain: G,
-    ) -> CommitTrimTensor<'l, { Tu::Main }, bf16, X, C, S, Time, Stored>
+    ) -> CommitTrimTensor<'l, U, bf16, X, C, S, Time, Stored>
     where
         D: MaterializableScalar + FetchCast<f32>,
         G: IntoBranchedOperand<f32, VeTensorShape<X, C, S, Time, Half>>
             + IntoBranchedOperand<f32, VeTensorShape<X, C, S, Narrow, Half>>
             + StashTransition<Fresh, f32, { Way4 }, Next = Fresh>,
     {
-        let rows = main
+        let rows = tu
             .begin(input)
             .fetch::<FetchTime, FetchPacket>()
             .fetch_cast::<f32>()
@@ -997,30 +1306,59 @@ type Parts<Width> = m![Width / ({ Symbol<Chunk<Width>> })];
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter: Learned<Width, Chips>>
     RmsNorm<Width, EPSILON, Chips, Parameter>
 {
-    /// Each of the `Rows` rows of every feature slice divided by its root mean square and scaled
-    /// by the gain, whose lanes are written once the inverse is in the vector register file.
+    fn spread_factors<const U: Tu, Rows: M, E: M>(
+        &self,
+        device: &mut Device,
+        input: DmTensorView<'_, bf16, Chips, Cluster, FeatureSlices<Width>, E>,
+    ) -> (
+        VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![{ Rows }, 1 # 8]>,
+        Features<Width, Chips>,
+    ) {
+        let variance: DmTensor<f32, Chips, Cluster, Reduced, m![{ Rows }, 1 # 8]> =
+            if const { matches!(U, Tu::Sub) } {
+                Squares::<SpreadLanes<Width, Rows>, Width, Rows, Parts<Width>, EPSILON>::of(
+                    &mut device.sub,
+                    input,
+                )
+                .vector_inter_slice_reduce::<Reduced, Rows>(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit()
+            } else {
+                Squares::<SpreadLanes<Width, Rows>, Width, Rows, Parts<Width>, EPSILON>::of(
+                    &mut device.main,
+                    input,
+                )
+                .vector_inter_slice_reduce::<Reduced, Rows>(InterSliceReduceOpF32::Add)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit()
+            };
+        // Every slice holds the same row scalar; each row keeps its original address.
+        let variance: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![{ Rows }, 1 # 8]> =
+            unsafe { variance.reshape() };
+        let inverse =
+            Root::<Rows, m![1 # 8]>::of(&mut device.sub, variance.view(), |sq| sq).to_vrf();
+        let scale = self.weight.lanes(device);
+        (inverse, scale)
+    }
+
     pub(super) fn normalized<'l, Rows: M, E: M>(
         &self,
         device: &'l mut Device,
         input: DmTensorView<'l, bf16, Chips, Cluster, FeatureSlices<Width>, E>,
     ) -> Commit<'l, Width, Rows, Chips> {
-        let variance: DmTensor<f32, Chips, Cluster, Reduced, m![{ Rows }, 1 # 8]> =
-            Squares::<SpreadLanes<Width, Rows>, Width, Rows, Parts<Width>, EPSILON>::of(
-                &mut device.main,
-                input.clone(),
-            )
-            .vector_inter_slice_reduce::<Reduced, Rows>(InterSliceReduceOpF32::Add)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        // Every slice holds the same row scalar; each row keeps its original address.
-        let variance: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![{ Rows }, 1 # 8]> =
-            unsafe { variance.reshape() };
-        let inverse: VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![{ Rows }, 1 # 8]> =
-            Root::<Rows, m![1 # 8]>::of(&mut device.sub, variance.view(), |square| square).to_vrf();
-        // The learned scale is shared by every row.
-        let scale = self.weight.lanes(device);
+        let (inverse, scale) = self.spread_factors::<{ Tu::Main }, Rows, E>(device, input.clone());
         Scale::<SpreadLanes<Width, Rows>>::of(&mut device.main, input, &inverse, &scale)
+    }
+
+    pub(super) fn normalized_sub<'l, Rows: M, E: M>(
+        &self,
+        device: &'l mut Device,
+        input: DmTensorView<'l, bf16, Chips, Cluster, FeatureSlices<Width>, E>,
+    ) -> Commit<'l, Width, Rows, Chips, { Tu::Sub }> {
+        let (inverse, scale) = self.spread_factors::<{ Tu::Sub }, Rows, E>(device, input.clone());
+        Scale::<SpreadLanes<Width, Rows>>::of(&mut device.sub, input, &inverse, &scale)
     }
 }
 
@@ -1378,7 +1716,7 @@ mod tests {
         output: &mut Rows<Width, Count>,
     ) {
         let input: super::Spread<Width, Count> = input.to_dm(&mut device.tdma);
-        norm.forward(&mut *device, &input)
+        crate::Module::forward(norm, &mut *device, (), &mut (), &input)
             .view()
             .to_hbm_view(&mut device.tdma, output.view_mut());
     }
@@ -1509,7 +1847,7 @@ mod tests {
         norm: &RmsNorm<W, RESIDUAL_EPSILON>,
         input: &HbmTensor<D, Chip, m![R, W]>,
     ) -> HbmTensor<bf16, Chip, m![R, W]> {
-        norm.forward(device, input)
+        crate::Module::forward(norm, device, (), &mut (), input)
     }
 
     /// Each row of `D` is normalized by its own RMS and the learned weight, as the FP64 definition
@@ -1570,5 +1908,37 @@ mod tests {
         let round = |v: f32| bf16::from_f32(v).to_f32();
         normalizes::<bf16, Tokens, Samples>(bf16::from_f32, round).await;
         normalizes::<bf16, Tokens, Embed>(bf16::from_f32, round).await;
+    }
+
+    /// `RmsNorm` honors `Method<{ Context::Main }>` and `Method<{ Context::Sub }>` across
+    /// arbitrary row-complete DM, `Spread`, and HBM input mappings.
+    #[test]
+    fn rms_norm_honors_method_context_over_dm_spread_and_hbm() {
+        use super::EPSILON;
+        use crate::Module;
+        use crate::schedule::algebra::{Context as ExecContext, Method, Quant, Transfer};
+
+        axes![TileRows = 128, TileWidth = 256, PerSlice = 2];
+        type DmA = DmTensor<bf16, Chip, m![2], m![64], m![PerSlice, TileWidth]>;
+        type DmB = DmTensor<bf16, Chip, m![1 # 2], m![64], m![PerSlice, TileWidth]>;
+        type Hbm = HbmTensor<bf16, Chip, m![TileRows, TileWidth]>;
+        type SpreadIn = super::Spread<TileWidth, TileRows, Chip>;
+        type MainBf16 = Method<{ ExecContext::Main }, { Transfer::Noop }, { Quant::Bf16 }>;
+        type SubBf16 = Method<{ ExecContext::Sub }, { Transfer::Noop }, { Quant::Bf16 }>;
+
+        let _check: fn(
+            &mut Device,
+            &RmsNorm<TileWidth, EPSILON, Chip>,
+            &DmA,
+            DmB,
+            &SpreadIn,
+            &Hbm,
+        ) -> (DmA, DmB, SpreadIn, Hbm) = |device, norm, dm_a, dm_b, spread, hbm| {
+            let a = Module::forward(norm, &mut *device, SubBf16::default(), &mut (), dm_a);
+            let b = Module::forward(norm, &mut *device, MainBf16::default(), &mut (), dm_b);
+            let s = Module::forward(norm, &mut *device, SubBf16::default(), &mut (), spread);
+            let h = Module::forward(norm, device, SubBf16::default(), &mut (), hbm);
+            (a, b, s, h)
+        };
     }
 }

@@ -15,7 +15,7 @@ use std::marker::PhantomData;
 type Vector<W, Chips = Chip> = HbmTensor<bf16, Chips, m![W]>;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Rows<W>(PhantomData<W>);
+pub struct Rows<W>(PhantomData<W>);
 
 impl<W: AxisName> AxisName for Rows<W> {
     const NAME: Ident = Ident::new("Rows");

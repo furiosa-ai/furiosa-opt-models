@@ -243,7 +243,7 @@ impl<'a, A, B, K: AxisName, All: AxisName, const N: usize>
             let selected = crate::Op::forward(&Multiply, &mut *device, (&shrunk, &selection));
             let mut update = HbmTensor::new();
             crate::Op::forward(&term.lora_b, &mut *device, (rows, &selected, &mut update));
-            lines = crate::Op::forward(&Add, &mut *device, (&lines, &update));
+            lines = crate::Module::forward(&Add, &mut *device, (), &mut (), (&lines, &update));
         }
         lines
     }

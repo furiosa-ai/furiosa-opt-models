@@ -1,13 +1,16 @@
 //! Activation functions: each one function of one element.
 
-use super::{Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Window};
-use crate::Op;
+use super::{Flat, Float, Registers, Rows, Segment, SpreadPacket, SpreadTime, Width, Window};
 use crate::load::Load;
 use crate::ops::index::packed::Timestep;
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector::Silu as _;
+use crate::schedule::algebra::{
+    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
+};
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 /// Elementwise activation selected by a model's configuration.
@@ -211,17 +214,59 @@ impl<D: Float, S: M + 'static, Chips: M + 'static> Op<&HbmTensor<D, Chips, S>> f
     }
 }
 
-/// x * sigmoid(x), preserving any input chip mapping.
+/// x * sigmoid(x), preserving any input chip or DM mapping under `Method` (`Main` or `Sub`).
 #[derive(Clone, Copy, Default, DeviceSend, Load, Residency)]
 pub struct Silu;
 
-impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Silu {
-    type Output = HbmTensor<D, Chips, S>;
+impl Silu {
+    fn dm_on<const U: Tu, D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>(
+        tu: &mut TuContext<U>,
+        input: DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        const {
+            assert!(
+                is_legal_mapping::<DmTensor<D, Chips, Cluster, Slice, InSlice>>(),
+                "Silu DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                InSlice::SIZE > 0 && InSlice::SIZE.is_multiple_of(8),
+                "Silu DM input requires an eight-element-aligned InSlice"
+            );
+        }
+        type Elem<E> = Symbol<Flat<E>>;
+        // SAFETY: flattening local elements preserves cluster/slice ownership and wire order.
+        let flat = unsafe { input.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let stream = tu
+            .begin(flat)
+            .fetch::<m![{ Elem<InSlice> } / 8], m![{ Elem<InSlice> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Elem<InSlice> } / 8], m![{ Elem<InSlice> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Elem<InSlice> } / 4], m![{ Elem<InSlice> } % 4]>()
+            .vector_silu()
+            .vector_widen_concat::<m![{ Elem<InSlice> } / 8], m![{ Elem<InSlice> } % 8]>()
+            .vector_final();
+        let output = D::commit_dm::<U, Chips, Cluster, Slice, Flat<InSlice>>(stream);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
+    }
 
-    /// Each window's `x * sigmoid(x)` in FP32, `x` held in the stash.
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
-        Window::<S>::map(device, input, |device, input| {
-            Window::<S>::stream(&mut device.main, &input)
+    fn hbm_on<const CONTEXT: Context, D: Float, S: M + 'static, Chips: M>(
+        device: &mut Device,
+        input: &HbmTensor<D, Chips, S>,
+    ) -> HbmTensor<D, Chips, S> {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Silu executes on Main or Sub"
+            );
+        }
+        fn apply<const U: Tu, D: Float, S: M + 'static, Chips: M>(
+            tu: &mut TuContext<U>,
+            input: &Rows<D, S, Chips>,
+        ) -> Rows<f32, S, Chips> {
+            Window::<S>::stream_on(tu, input)
                 .vector_silu()
                 .vector_widen_concat::<
                     m![{ Width<S> } % ({ Segment<S> }) / 8],
@@ -230,9 +275,144 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Silu {
                 .vector_final()
                 .commit_trim::<m![{ Width<S> } % 8]>()
                 .commit()
+        }
+        Window::<S>::map_on::<CONTEXT, _, _>(device, input, |device, input| {
+            if const { matches!(CONTEXT, Context::Sub) } {
+                apply(&mut device.sub, &input)
+            } else {
+                apply(&mut device.main, &input)
+            }
         })
     }
 }
+
+impl<D: Float, S: M + 'static, Chips: M> !Op<&HbmTensor<D, Chips, S>> for Silu {}
+
+impl<
+    D: Float,
+    S: M + 'static,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&HbmTensor<D, Chips, S>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()> for Silu
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &HbmTensor<D, Chips, S>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Silu on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+        }
+        Self::hbm_on::<CONTEXT, _, _, _>(device, input)
+    }
+}
+
+impl_plain_env!(
+    [D: Float, S: M + 'static, Chips: M]
+    for Silu,
+    input = &HbmTensor<D, Chips, S>,
+    output = HbmTensor<D, Chips, S>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<&DmTensor<D, Chips, Cluster, Slice, InSlice>> for Silu
+{
+}
+
+impl<D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<DmTensor<D, Chips, Cluster, Slice, InSlice>> for Silu
+{
+}
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&DmTensor<D, Chips, Cluster, Slice, InSlice>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for Silu
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Silu executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop),
+                "Silu on DM preserves mapping and requires Transfer::Noop"
+            );
+        }
+        if const { matches!(CONTEXT, Context::Sub) } {
+            Self::dm_on(&mut device.sub, input.view())
+        } else {
+            Self::dm_on(&mut device.main, input.view())
+        }
+    }
+}
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<DmTensor<D, Chips, Cluster, Slice, InSlice>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for Silu
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        input: DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, &input)
+    }
+}
+
+impl_plain_env!(
+    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for Silu,
+    input = &DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl_plain_env!(
+    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for Silu,
+    input = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }>
+);
 
 /// 1 / (1 + exp(-x)), preserving any input chip mapping.
 #[derive(Clone, Copy, Default, DeviceSend, Load)]
@@ -482,5 +662,35 @@ mod tests {
         };
         matches::<_, m![Gates]>(NewGelu, definition).await;
         matches::<_, m![Rows, Expanded]>(NewGelu, definition).await;
+    }
+
+    /// `Silu` honors `Method<{ Context::Main }>` and `Method<{ Context::Sub }>` over arbitrary DM
+    /// and HBM mappings.
+    #[test]
+    fn silu_honors_method_context_over_dm_and_hbm_mappings() {
+        use super::Silu;
+        use crate::Module;
+        use crate::schedule::algebra::{Context, Method, Quant, Transfer};
+
+        axes![TileRows = 8, TileWidth = 512];
+        type DmA = DmTensor<
+            bf16,
+            m![1],
+            m![TileWidth / 256],
+            m![TileWidth % 256 / 16 # 64],
+            m![TileRows, TileWidth % 16],
+        >;
+        type DmB =
+            DmTensor<f32, m![1], m![1 # 2], m![TileWidth / 16 # 64], m![TileRows, TileWidth % 16]>;
+        type Hbm = HbmTensor<bf16, m![1], m![TileRows, TileWidth]>;
+        type MainBf16 = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>;
+        type SubBf16 = Method<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>;
+
+        let _check: fn(&mut Device, &DmA, DmB, &Hbm) -> (DmA, DmB, Hbm) = |device, a, b, hbm| {
+            let a = Module::forward(&Silu, &mut *device, SubBf16::default(), &mut (), a);
+            let b = Module::forward(&Silu, &mut *device, MainBf16::default(), &mut (), b);
+            let h = Module::forward(&Silu, device, SubBf16::default(), &mut (), hbm);
+            (a, b, h)
+        };
     }
 }
