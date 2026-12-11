@@ -879,12 +879,18 @@ where
     ) -> Self::Output {
         const {
             assert!(
-                matches!(CONTEXT, ExecContext::Main | ExecContext::Sub),
-                "RmsNorm executes on Main or Sub"
+                matches!(
+                    CONTEXT,
+                    ExecContext::Main | ExecContext::Sub | ExecContext::Tdma | ExecContext::Pdma
+                ),
+                "RmsNorm executes on Main, Sub, Tdma, or Pdma"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "RmsNorm on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(
+                    TRANSFER,
+                    Transfer::Noop | Transfer::Tdma | Transfer::Pdma | Transfer::Hbm
+                ),
+                "RmsNorm on HBM requires Transfer::Noop, Transfer::Tdma, Transfer::Pdma, or Transfer::Hbm"
             );
         }
         if const {
@@ -965,19 +971,39 @@ where
             return normalized.to_hbm(&mut device.tdma);
         }
         if const { R::SIZE < TileRows::<Width, VECTORS>::SIZE } {
+            #[derive(Clone, Debug)]
+            struct SmallSpreadRows<R>(PhantomData<R>);
+            impl<R: AxisName> AxisName for SmallSpreadRows<R> {
+                const NAME: Ident = Ident::new("SmallSpreadRows");
+                const SIZE: usize = if R::SIZE <= 256 { R::SIZE } else { 256 };
+            }
+            type Ssr<R> = Symbol<SmallSpreadRows<R>>;
             let staged: DmTensor<
                 D,
                 Chips,
                 super::Cluster,
                 super::FeatureSlices<Width>,
-                super::Element<Width, R>,
-            > = input.to_dm(&mut device.tdma);
-            let variance: DmTensor<f32, Chips, super::Cluster, Reduced, m![R, 1 # 8]> =
-                Squares::<SpreadLanes<Width, m![R]>, Width, m![R], Parts<Width>, EPSILON>::of(
-                    &mut device.main,
-                    staged.view(),
-                )
-                .vector_inter_slice_reduce::<Reduced, m![R]>(InterSliceReduceOpF32::Add)
+                super::Element<Width, SmallSpreadRows<R>>,
+            > = unsafe {
+                input
+                    .view()
+                    .reshape::<Chips, m![R / ({ Ssr<R> }), { Ssr<R> }, Width]>()
+            }
+            .tile::<m![R / ({ Ssr<R> })], 1, m![
+                R / ({ Ssr<R> }) = 1 # (R / ({ Ssr<R> })),
+                { Ssr<R> },
+                Width
+            ]>(0)
+            .to_dm(&mut device.tdma);
+            let variance: DmTensor<f32, Chips, super::Cluster, Reduced, m![{ Ssr<R> }, 1 # 8]> =
+                Squares::<
+                    SpreadLanes<Width, m![{ Ssr<R> }]>,
+                    Width,
+                    m![{ Ssr<R> }],
+                    Parts<Width>,
+                    EPSILON,
+                >::of(&mut device.main, staged.view())
+                .vector_inter_slice_reduce::<Reduced, m![{ Ssr<R> }]>(InterSliceReduceOpF32::Add)
                 .vector_final()
                 .commit_trim::<m![1 # 8]>()
                 .commit();
@@ -986,26 +1012,41 @@ where
                 Chips,
                 super::Cluster,
                 super::FeatureSlices<Width>,
-                m![R, 1 # 8],
+                m![{ Ssr<R> }, 1 # 8],
             > = unsafe { variance.reshape() };
             let inverse: VrfTensor<
                 f32,
                 Chips,
                 super::Cluster,
                 super::FeatureSlices<Width>,
-                m![R, 1 # 8],
-            > = Root::<m![R], m![1 # 8]>::of(&mut device.sub, variance.view(), |square| square)
-                .to_vrf();
+                m![{ Ssr<R> }, 1 # 8],
+            > = Root::<m![{ Ssr<R> }], m![1 # 8]>::of(&mut device.sub, variance.view(), |square| {
+                square
+            })
+            .to_vrf();
             let scale = self.weight.lanes(device);
-            let normalized: super::Spread<Width, R, Chips> =
-                Scale::<SpreadLanes<Width, m![R]>>::of(
+            let normalized: super::Spread<Width, SmallSpreadRows<R>, Chips> =
+                Scale::<SpreadLanes<Width, m![{ Ssr<R> }]>>::of(
                     &mut device.main,
                     staged.view(),
                     &inverse,
                     &scale,
                 )
                 .commit();
-            return normalized.to_hbm(&mut device.tdma);
+            let mut out: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
+            normalized.view().to_hbm_view(
+                &mut device.tdma,
+                unsafe {
+                    out.view_mut()
+                        .reshape::<Chips, m![R / ({ Ssr<R> }), { Ssr<R> }, Width]>()
+                }
+                .tile::<m![R / ({ Ssr<R> })], 1, m![
+                    R / ({ Ssr<R> }) = 1 #{!} (R / ({ Ssr<R> })),
+                    { Ssr<R> },
+                    Width
+                ]>(0),
+            );
+            return out;
         }
         let weight = super::tile_feature::<R, Width, VECTORS, Chips>(device, self.weight.tensor());
         super::tile_loop::<D, R, Width, VECTORS, Chips>(
@@ -2659,12 +2700,20 @@ where
                         Width % ({ Kc<Width, P> })
                     ]>(at),
                 );
-                packed_scales.view().to_hbm_view(
-                    &mut device.tdma,
-                    scales
-                        .view_mut()
-                        .tile::<m![R / 128], 1, m![R / 128 = 1 #{!} (R / 128), R % 128]>(at),
-                );
+                packed_scales
+                    .view()
+                    .slice_tile::<m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))], 1, m![
+                        R % ({ Symbol<Lines<Width, VECTORS>> }) / 8
+                            # ({ Symbol<Lines<Width, VECTORS>> }),
+                        Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> })) =
+                            1 # ({ Symbol<TileParts<Width, VECTORS>> })
+                    ]>(0)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        scales
+                            .view_mut()
+                            .tile::<m![R / 128], 1, m![R / 128 = 1 #{!} (R / 128), R % 128]>(at),
+                    );
             };
 
             let tiles = R::SIZE / 128;

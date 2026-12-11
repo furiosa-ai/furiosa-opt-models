@@ -59,7 +59,7 @@ pub type FlashStreams = HbmTensor<bf16, Chips, m![{ Symbol<LayerTile> }, Streams
 pub type FlashGdnState = GdnState<LocalKeyHeads, GdnGroups, DeltaKey, DeltaVal, Chips>;
 pub type FlashGdnGates = GdnGates<GdnChunks, LocalKeyHeads, GdnGroups, Chips>;
 pub type FlashGdnScan =
-    ChunkWy<LocalKeyHeads, GdnGroups, DeltaKey, DeltaVal, GdnChunks, GdnChunkLen, GdnValWidth>;
+    ChunkWy<LocalKeyHeads, GdnGroups, DeltaKey, DeltaVal, GdnChunks, GdnChunkLen, GdnValWidth, 3>;
 pub type FlashIndexQuery = IndexQuery<LayerTile, IndexerHeads, IndexerHeadDim, Chips>;
 pub type FlashIndexKeys = PagedKeyBlocks<SparsePages, SparseBlock, IndexerHeadDim, Chips>;
 pub type FlashIndexTable = BlockIndexTable<LayerTile, SparsePages, Chips>;
@@ -346,6 +346,7 @@ pub type PrefillGdnScan = ChunkWy<
     GdnPrefillChunks,
     GdnChunkLen,
     GdnValWidth,
+    3,
 >;
 pub type PrefillIndexQuery = IndexQuery<PrefillTile, IndexerHeads, IndexerHeadDim, Chips>;
 pub type PrefillIndexTable = BlockIndexTable<PrefillTile, SparsePages, Chips>;

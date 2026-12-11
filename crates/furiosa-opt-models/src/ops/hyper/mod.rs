@@ -314,9 +314,18 @@ impl<Rows: AxisName> AxisName for BurstMaxParts<Rows> {
     const SIZE: usize = 256 / WaveSlices::<Rows>::SIZE;
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct WaveSlicePad<Rows>(PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for WaveSlicePad<Rows> {
+    const NAME: Ident = Ident::new("WaveSlicePad");
+    const SIZE: usize = 256 / BurstMaxParts::<Rows>::SIZE;
+}
+
 /// Single-wave slice mapping splitting `Hidden` into 256-byte-aligned [`BurstWidth`] segments.
 pub(crate) type BurstSlice<Rows, Hidden> = m![
-    Rows % ({ Symbol<WaveRows<Rows>> }) % ({ Symbol<WaveSlices<Rows>> }),
+    Rows % ({ Symbol<WaveRows<Rows>> }) % ({ Symbol<WaveSlices<Rows>> })
+        # ({ Symbol<WaveSlicePad<Rows>> }),
     Hidden / ({ Symbol<BurstWidth<Rows, Hidden>> }) # ({ Symbol<BurstMaxParts<Rows>> })
 ];
 pub(crate) type BurstDm<D, Chips, Rows, Hidden, E> =

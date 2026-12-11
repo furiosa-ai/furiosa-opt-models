@@ -593,8 +593,8 @@ impl<
                 "StreamCollapse executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "StreamCollapse on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "StreamCollapse on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),
@@ -662,8 +662,8 @@ impl<
                 "StreamCollapse executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "StreamCollapse on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "StreamCollapse on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),
@@ -739,8 +739,8 @@ impl<
                 "StreamCollapse executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "StreamCollapse on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "StreamCollapse on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),

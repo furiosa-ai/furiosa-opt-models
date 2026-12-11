@@ -1296,36 +1296,26 @@ pub(crate) const fn resolve_transfer(
     transfer: Transfer,
     payload_bytes: usize,
 ) -> Transfer {
-    assert!(
-        matches!(context, Context::Main | Context::Tdma | Context::Pdma),
-        "collective executes on Context::Main, Context::Tdma, or Context::Pdma"
-    );
-    assert!(
-        matches!(transfer, Transfer::Noop | Transfer::Tdma | Transfer::Pdma),
-        "collective requires Transfer::Noop, Transfer::Tdma, or Transfer::Pdma"
-    );
     match transfer {
         Transfer::Tdma => {
             assert!(
-                matches!(context, Context::Tdma | Context::Main),
-                "Transfer::Tdma collective requires Context::Tdma or Context::Main"
+                matches!(context, Context::Tdma | Context::Main | Context::Sub),
+                "Transfer::Tdma collective requires Context::Tdma, Context::Main, or Context::Sub"
             );
             Transfer::Tdma
         }
         Transfer::Pdma => {
             assert!(
-                matches!(context, Context::Pdma | Context::Main),
-                "Transfer::Pdma collective requires Context::Pdma or Context::Main"
+                matches!(context, Context::Pdma | Context::Main | Context::Sub),
+                "Transfer::Pdma collective requires Context::Pdma, Context::Main, or Context::Sub"
             );
             Transfer::Pdma
         }
-        Transfer::Noop => match context {
+        Transfer::Noop | Transfer::Hbm | Transfer::Switch => match context {
             Context::Tdma => Transfer::Tdma,
             Context::Pdma => Transfer::Pdma,
-            Context::Main => self::transfer(payload_bytes),
-            Context::Sub => unreachable!(),
+            Context::Main | Context::Sub => self::transfer(payload_bytes),
         },
-        Transfer::Switch | Transfer::Hbm => unreachable!(),
     }
 }
 

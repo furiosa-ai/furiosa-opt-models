@@ -87,6 +87,20 @@ impl<Width: AxisName, Chips: M, Weight: Gain<Width, Chips>> Op<&HbmTensor<bf16, 
     }
 }
 
+#[derive(Clone, Debug)]
+struct GainTileRows<Rows>(core::marker::PhantomData<Rows>);
+
+impl<Rows: AxisName> AxisName for GainTileRows<Rows> {
+    const NAME: Ident = Ident::new("GainTileRows");
+    const SIZE: usize = {
+        let mut t = if Rows::SIZE <= 256 { Rows::SIZE } else { 256 };
+        while t > 1 && !Rows::SIZE.is_multiple_of(t) {
+            t -= 1;
+        }
+        t
+    };
+}
+
 impl<Width: AxisName, Rows: AxisName, Chips: M, Weight: Gain<Width, Chips>>
     Op<&HbmTensor<bf16, Chips, m![Rows, Width]>> for Rms<Weight, Epsilon<Chips>>
 {
@@ -97,10 +111,56 @@ impl<Width: AxisName, Rows: AxisName, Chips: M, Weight: Gain<Width, Chips>>
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![Rows, Width]>,
     ) -> Self::Output {
-        let input: Spread<Width, Rows, Chips> = input.to_dm(&mut device.tdma);
-        self.weight
-            .normalize(&mut *device, &input, &self.epsilon)
-            .to_hbm(&mut device.tdma)
+        type Tile<R> = GainTileRows<R>;
+        type TileSym<R> = Symbol<Tile<R>>;
+        if const { Tile::<Rows>::SIZE == Rows::SIZE } {
+            let dm: Spread<Width, Tile<Rows>, Chips> =
+                // SAFETY: `Tile<Rows> == Rows`, so reshaping preserves every element.
+                unsafe { input.view().reshape::<Chips, m![{ TileSym<Rows> }, Width]>() }
+                    .to_dm(&mut device.tdma);
+            let out: HbmTensor<bf16, Chips, m![{ TileSym<Rows> }, Width]> = self
+                .weight
+                .normalize(&mut *device, &dm, &self.epsilon)
+                .to_hbm(&mut device.tdma);
+            // SAFETY: inverse of `Tile<Rows> == Rows`.
+            unsafe { out.reshape() }
+        } else {
+            let mut out: HbmTensor<bf16, Chips, m![Rows, Width]> = HbmTensor::new();
+            let tiles = const { Rows::SIZE / Tile::<Rows>::SIZE };
+            for t in 0..tiles {
+                // SAFETY: `Rows` is a multiple of `Tile<Rows>`.
+                let dm: Spread<Width, Tile<Rows>, Chips> = unsafe {
+                    input
+                        .view()
+                        .reshape::<Chips, m![Rows / ({ TileSym<Rows> }), { TileSym<Rows> }, Width]>(
+                        )
+                }
+                .tile::<m![Rows / ({ TileSym<Rows> })], 1, m![
+                    Rows / ({ TileSym<Rows> }) = 1 # (Rows / ({ TileSym<Rows> })),
+                    { TileSym<Rows> },
+                    Width
+                ]>(t)
+                .to_dm(&mut device.tdma);
+                let norm = self.weight.normalize(&mut *device, &dm, &self.epsilon);
+                norm.view().to_hbm_view(
+                    &mut device.tdma,
+                    // SAFETY: `Rows` is a multiple of `Tile<Rows>`.
+                    unsafe {
+                        out.view_mut().reshape::<Chips, m![
+                            Rows / ({ TileSym<Rows> }),
+                            { TileSym<Rows> },
+                            Width
+                        ]>()
+                    }
+                    .tile::<m![Rows / ({ TileSym<Rows> })], 1, m![
+                        Rows / ({ TileSym<Rows> }) = 1 #{!} (Rows / ({ TileSym<Rows> })),
+                        { TileSym<Rows> },
+                        Width
+                    ]>(t),
+                );
+            }
+            out
+        }
     }
 }
 

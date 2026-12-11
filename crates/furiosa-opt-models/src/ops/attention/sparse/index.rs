@@ -552,12 +552,12 @@ impl<
                 "IndexSelect executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "IndexSelect requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "IndexSelect requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
-                matches!(QUANT, Quant::Inherit | Quant::Bf16),
-                "IndexSelect requires Quant::Inherit or Quant::Bf16"
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "IndexSelect requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
             );
         }
         Self::run_live(device, query, keys, table, Rows::SIZE)
@@ -642,12 +642,12 @@ impl<
                 "IndexSelect executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "IndexSelect requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "IndexSelect requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
-                matches!(QUANT, Quant::Inherit | Quant::Bf16),
-                "IndexSelect requires Quant::Inherit or Quant::Bf16"
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "IndexSelect requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
             );
         }
         let count = live.extent::<m![Rows]>();
@@ -865,12 +865,12 @@ impl<
                 "IndexSelect executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "IndexSelect requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "IndexSelect requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
-                matches!(QUANT, Quant::Inherit | Quant::Bf16),
-                "IndexSelect requires Quant::Inherit or Quant::Bf16"
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "IndexSelect requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
             );
             assert!(
                 Block::SIZE >= 16 && Block::SIZE.is_multiple_of(16),

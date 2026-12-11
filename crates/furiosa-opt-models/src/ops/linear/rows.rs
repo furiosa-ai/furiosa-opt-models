@@ -384,12 +384,12 @@ impl<const P: usize> QuantizeRows<P> {
         }
 
         if const { P == 16 && R::SIZE.is_multiple_of(256) } {
-            type Staged256<D, R, W, const P: usize, Chips> = DmTensor<
+            type Staged256<D, R, W, Chips> = DmTensor<
                 D,
                 Chips,
                 m![R % 256 / 128],
-                m![R % 128 / 8, W / ({ Kc<W, P> })],
-                m![R % 8, W % ({ Kc<W, P> })],
+                m![R % 128 / 8, W / ({ Kc<W, 16> })],
+                m![R % 8, W % ({ Kc<W, 16> })],
             >;
             type PackedScales256<R, Chips> =
                 DmTensor<f32, Chips, m![R % 256 / 128], m![R % 128 / 8 # 256], m![R % 8]>;
@@ -402,39 +402,39 @@ impl<const P: usize> QuantizeRows<P> {
             let mut scales: HbmTensor<f32, Chips, m![R]> = HbmTensor::new();
 
             let load_tile =
-                |device: &mut Device, at: usize, dst: &mut Staged256<bf16, R, W, P, Chips>| {
+                |device: &mut Device, at: usize, dst: &mut Staged256<bf16, R, W, Chips>| {
                     input
                         .view()
                         .tile::<m![R / 256], 1, m![R / 256 = 1 # (R / 256), R % 256, W]>(at)
                         .to_dm_view(&mut device.tdma, dst.view_mut());
                 };
             let quant_tile = |device: &mut Device,
-                              src: &Staged256<bf16, R, W, P, Chips>,
-                              out_f8: &mut Staged256<f8e4m3, R, W, P, Chips>,
+                              src: &Staged256<bf16, R, W, Chips>,
+                              out_f8: &mut Staged256<f8e4m3, R, W, Chips>,
                               out_sc: &mut PackedScales256<R, Chips>| {
                 let scales_dm: DmTensor<
                     f32,
                     Chips,
                     m![R % 256 / 128],
-                    m![R % 128 / 8, { Cp<P> }],
+                    m![R % 128 / 8, { Cp<16> }],
                     m![R % 8],
                 > = device
                     .main
                     .begin(src.view())
-                    .fetch::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .fetch::<m![R % 8, W % ({ Kc<W, 16> }) / 8], m![W % 8]>()
                     .fetch_cast::<f32>()
-                    .collect::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .collect::<m![R % 8, W % ({ Kc<W, 16> }) / 8], m![W % 8]>()
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
                     .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
-                    .vector_narrow_split::<m![R % 8, W % ({ Kc<W, P> }) / 4], m![W % 4]>()
+                    .vector_narrow_split::<m![R % 8, W % ({ Kc<W, 16> }) / 4], m![W % 4]>()
                     .vector_intra_slice_reduce::<W, m![R % 8], m![1 # 4]>(
                         IntraSliceReduceOpF32::Max,
                     )
                     .vector_fp_div(448.0_f32)
                     .vector_widen_pad::<m![1 # 8]>()
                     .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
-                    .vector_inter_slice_reduce::<m![R % 128 / 8, { Cp<P> }], m![R % 8]>(
+                    .vector_inter_slice_reduce::<m![R % 128 / 8, { Cp<16> }], m![R % 8]>(
                         InterSliceReduceOpF32::Max,
                     )
                     .vector_final()
@@ -444,14 +444,14 @@ impl<const P: usize> QuantizeRows<P> {
                 let sc_view = unsafe {
                     scales_dm.view().reshape::<Chips, m![R % 256 / 128], m![
                         R % 128 / 8,
-                        W / ({ Kc<W, P> })
+                        W / ({ Kc<W, 16> })
                     ], m![R % 8]>()
                 };
                 let sc_vrf: VrfTensor<
                     f32,
                     Chips,
                     m![R % 256 / 128],
-                    m![R % 128 / 8, W / ({ Kc<W, P> })],
+                    m![R % 128 / 8, W / ({ Kc<W, 16> })],
                     m![R % 8],
                 > = device
                     .sub
@@ -462,37 +462,37 @@ impl<const P: usize> QuantizeRows<P> {
                 device
                     .main
                     .begin(src.view())
-                    .fetch::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .fetch::<m![R % 8, W % ({ Kc<W, 16> }) / 8], m![W % 8]>()
                     .fetch_cast::<f32>()
-                    .collect::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .collect::<m![R % 8, W % ({ Kc<W, 16> }) / 8], m![W % 8]>()
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![R % 8, W % ({ Kc<W, P> }) / 4], m![W % 4]>()
+                    .vector_narrow_split::<m![R % 8, W % ({ Kc<W, 16> }) / 4], m![W % 4]>()
                     .vector_fp_div(&sc_vrf)
-                    .vector_widen_concat::<m![R % 8, W % ({ Kc<W, P> }) / 8], m![W % 8]>()
+                    .vector_widen_concat::<m![R % 8, W % ({ Kc<W, 16> }) / 8], m![W % 8]>()
                     .vector_final()
                     .cast::<f8e4m3, m![W % 8 # 32]>()
                     .commit_trim::<m![W % 8]>()
                     .commit_view(out_f8.view_mut());
                 scales_dm
                     .view()
-                    .slice_tile::<m![{ Cp<P> }], 1, m![
+                    .slice_tile::<m![{ Cp<16> }], 1, m![
                         R % 128 / 8,
-                        { Cp<P> } = 1 # ({ Cp<P> })
+                        { Cp<16> } = 1 # ({ Cp<16> })
                     ]>(0)
                     .to_dm_view(&mut device.tdma, out_sc.view_mut());
             };
             let mut store_tile = |device: &mut Device,
-                                  out_f8: &Staged256<f8e4m3, R, W, P, Chips>,
+                                  out_f8: &Staged256<f8e4m3, R, W, Chips>,
                                   out_sc: &PackedScales256<R, Chips>,
                                   at: usize| {
                 let dst_c = unsafe {
                     codes.view_mut().reshape::<Chips, m![
                         R / 256,
                         R % 256 / 128,
-                        W / ({ Kc<W, P> }),
+                        W / ({ Kc<W, 16> }),
                         R % 128,
-                        W % ({ Kc<W, P> })
+                        W % ({ Kc<W, 16> })
                     ]>()
                 };
                 out_f8.view().to_hbm_view(
@@ -500,9 +500,9 @@ impl<const P: usize> QuantizeRows<P> {
                     dst_c.tile::<m![R / 256], 1, m![
                         R / 256 = 1 #{!} (R / 256),
                         R % 256 / 128,
-                        W / ({ Kc<W, P> }),
+                        W / ({ Kc<W, 16> }),
                         R % 128,
-                        W % ({ Kc<W, P> })
+                        W % ({ Kc<W, 16> })
                     ]>(at),
                 );
                 out_sc.view().to_hbm_view(
@@ -512,13 +512,11 @@ impl<const P: usize> QuantizeRows<P> {
                         .tile::<m![R / 256], 1, m![R / 256 = 1 #{!} (R / 256), R % 256]>(at),
                 );
             };
-            let (mut a, mut b): (
-                Staged256<bf16, R, W, P, Chips>,
-                Staged256<bf16, R, W, P, Chips>,
-            ) = (DmTensor::new(), DmTensor::new());
+            let (mut a, mut b): (Staged256<bf16, R, W, Chips>, Staged256<bf16, R, W, Chips>) =
+                (DmTensor::new(), DmTensor::new());
             let (mut fa, mut fb): (
-                Staged256<f8e4m3, R, W, P, Chips>,
-                Staged256<f8e4m3, R, W, P, Chips>,
+                Staged256<f8e4m3, R, W, Chips>,
+                Staged256<f8e4m3, R, W, Chips>,
             ) = (DmTensor::new(), DmTensor::new());
             let (mut sa, mut sb): (PackedScales256<R, Chips>, PackedScales256<R, Chips>) =
                 (DmTensor::new(), DmTensor::new());
@@ -2078,10 +2076,10 @@ pub(super) fn store_half_shard_cluster<
 ) {
     type R<S> = crate::ops::collective::Pieces<S, 2>;
     type HalfO<O> = crate::tensor::parallel::Part<O, 2>;
+    assert!(S::SIZE == 128);
+    assert!(<Hr<R<S>> as M>::SIZE == 128);
+    assert!(<Bs<R<S>> as M>::SIZE == 1);
     const {
-        assert!(S::SIZE == 128);
-        assert!(<Hr<R<S>> as M>::SIZE == 128);
-        assert!(<Bs<R<S>> as M>::SIZE == 1);
         assert!(Passes::<I, O, R<S>>::SIZE >= 2 && Passes::<I, O, R<S>>::SIZE.is_multiple_of(2));
         assert!(
             HalfO::<O>::SIZE == HalfPasses::<I, O, R<S>>::SIZE * PassOutputs::<I, O, R<S>>::SIZE
@@ -2092,19 +2090,28 @@ pub(super) fn store_half_shard_cluster<
          dst: &mut HbmTensor<D, Chips, m![S, { Symbol<HalfO<O>> }]>,
          cluster: usize,
          src: &DmTensor<D, Chips, Cluster<R<S>>, Kept<I, O, R<S>>, E>| {
-            // SAFETY: `S == 128 == Hr<R>` and `HalfO` splits into `HalfPasses` passes.
+            // SAFETY: `S` splits into `S / 128` 128-row halves (`1` when `S == 128`) and `HalfO` splits into `HalfPasses`.
             let blocked = unsafe {
                 dst.view_mut().reshape::<Chips, m![
+                    S / 128,
                     { B<R<S>> } % ({ Hr<R<S>> }),
                     { Symbol<HalfPasses<I, O, R<S>>> },
                     O % ({ Np<I, O, R<S>> })
                 ]>()
             };
-            let tile = blocked.tile::<m![{ Symbol<HalfPasses<I, O, R<S>>> }], 1, m![
-                { B<R<S>> } % ({ Hr<R<S>> }),
-                { Symbol<HalfPasses<I, O, R<S>>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R<S>>> }),
-                O % ({ Np<I, O, R<S>> })
-            ]>(local_pass);
+            let tile = blocked
+                .tile::<m![S / 128], 1, m![
+                    S / 128 = 1 #{!} (S / 128),
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    { Symbol<HalfPasses<I, O, R<S>>> },
+                    O % ({ Np<I, O, R<S>> })
+                ]>(0)
+                .tile::<m![{ Symbol<HalfPasses<I, O, R<S>>> }], 1, m![
+                    S / 128 = 1 #{!} (S / 128),
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    { Symbol<HalfPasses<I, O, R<S>>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R<S>>> }),
+                    O % ({ Np<I, O, R<S>> })
+                ]>(local_pass);
             src.view()
                 .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 # 2]>(cluster)
                 .to_hbm_view(&mut device.tdma, tile);
@@ -2114,19 +2121,28 @@ pub(super) fn store_half_shard_cluster<
          dst: &mut HbmTensor<D, Chips, m![S, { Symbol<HalfO<O>> }]>,
          cluster: usize,
          src: &BurstDm<D, R<S>, O, PassOutputs<I, O, R<S>>, Chips>| {
-            // SAFETY: `S == 128 == Hr<R>` and `HalfO` splits into `HalfPasses` passes.
+            // SAFETY: `S` splits into `S / 128` 128-row halves (`1` when `S == 128`) and `HalfO` splits into `HalfPasses`.
             let blocked = unsafe {
                 dst.view_mut().reshape::<Chips, m![
+                    S / 128,
                     { B<R<S>> } % ({ Hr<R<S>> }),
                     { Symbol<HalfPasses<I, O, R<S>>> },
                     O % ({ Np<I, O, R<S>> })
                 ]>()
             };
-            let tile = blocked.tile::<m![{ Symbol<HalfPasses<I, O, R<S>>> }], 1, m![
-                { B<R<S>> } % ({ Hr<R<S>> }),
-                { Symbol<HalfPasses<I, O, R<S>>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R<S>>> }),
-                O % ({ Np<I, O, R<S>> })
-            ]>(local_pass);
+            let tile = blocked
+                .tile::<m![S / 128], 1, m![
+                    S / 128 = 1 #{!} (S / 128),
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    { Symbol<HalfPasses<I, O, R<S>>> },
+                    O % ({ Np<I, O, R<S>> })
+                ]>(0)
+                .tile::<m![{ Symbol<HalfPasses<I, O, R<S>>> }], 1, m![
+                    S / 128 = 1 #{!} (S / 128),
+                    { B<R<S>> } % ({ Hr<R<S>> }),
+                    { Symbol<HalfPasses<I, O, R<S>>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R<S>>> }),
+                    O % ({ Np<I, O, R<S>> })
+                ]>(local_pass);
             src.view()
                 .cluster_tile::<Cluster<R<S>>, 1, m![{ B<R<S>> } / ({ Hr<R<S>> }) = 1 # 2]>(cluster)
                 .to_hbm_view(&mut device.tdma, tile);
@@ -2169,12 +2185,34 @@ pub(super) fn store_half_shard_block<
     >,
     (block, local_pass): (usize, usize),
 ) {
+    #[derive(Clone, Debug)]
+    struct BlockCount256<S>(PhantomData<S>);
+    impl<S: AxisName> AxisName for BlockCount256<S> {
+        const NAME: Ident = Ident::new("BlockCount256");
+        const SIZE: usize = if S::SIZE.is_multiple_of(256) {
+            S::SIZE / 256
+        } else {
+            1
+        };
+    }
+    #[derive(Clone, Debug)]
+    struct BlockRows256<S>(PhantomData<S>);
+    impl<S: AxisName> AxisName for BlockRows256<S> {
+        const NAME: Ident = Ident::new("BlockRows256");
+        const SIZE: usize = if S::SIZE.is_multiple_of(256) {
+            256
+        } else {
+            S::SIZE
+        };
+    }
+    type Bc256<S> = Symbol<BlockCount256<S>>;
+    type Br256<S> = Symbol<BlockRows256<S>>;
     type R<S> = crate::ops::collective::Pieces<S, 2>;
     type HalfO<O> = crate::tensor::parallel::Part<O, 2>;
+    assert!(S::SIZE.is_multiple_of(256));
+    assert!(<Hr<R<S>> as M>::SIZE == 128);
+    assert!(<Bs<R<S>> as M>::SIZE >= 2 && <Bs<R<S>> as M>::SIZE.is_multiple_of(2));
     const {
-        assert!(S::SIZE.is_multiple_of(256));
-        assert!(<Hr<R<S>> as M>::SIZE == 128);
-        assert!(<Bs<R<S>> as M>::SIZE >= 2 && <Bs<R<S>> as M>::SIZE.is_multiple_of(2));
         assert!(Passes::<I, O, R<S>>::SIZE >= 2 && Passes::<I, O, R<S>>::SIZE.is_multiple_of(2));
         assert!(
             HalfO::<O>::SIZE == HalfPasses::<I, O, R<S>>::SIZE * PassOutputs::<I, O, R<S>>::SIZE
@@ -2185,25 +2223,25 @@ pub(super) fn store_half_shard_block<
          dst: &mut HbmTensor<D, Chips, m![S, { Symbol<HalfO<O>> }]>,
          dst_block: usize,
          src: &DmTensor<D, Chips, Cluster<R<S>>, Kept<I, O, R<S>>, E>| {
-            // SAFETY: `S` splits into `S / 256` 256-row blocks (`B<R> == 256`), and `HalfO` splits into `HalfPasses` passes.
+            // SAFETY: `S` splits into `Bc256` blocks of `Br256` rows (`256` when `S % 256 == 0`), and `HalfO` splits into `HalfPasses` passes.
             let blocked = unsafe {
                 dst.view_mut().reshape::<Chips, m![
-                    S / 256,
-                    { B<R<S>> },
+                    { Bc256<S> },
+                    { Br256<S> },
                     { Symbol<HalfPasses<I, O, R<S>>> },
                     O % ({ Np<I, O, R<S>> })
                 ]>()
             };
             let tile = blocked
-            .tile::<m![S / 256], 1, m![
-                S / 256 = 1 #{!} (S / 256),
-                { B<R<S>> },
+            .tile::<m![{ Bc256<S> }], 1, m![
+                { Bc256<S> } = 1 #{!} ({ Bc256<S> }),
+                { Br256<S> },
                 { Symbol<HalfPasses<I, O, R<S>>> },
                 O % ({ Np<I, O, R<S>> })
             ]>(dst_block)
             .tile::<m![{ Symbol<HalfPasses<I, O, R<S>>> }], 1, m![
-                S / 256 = 1 #{!} (S / 256),
-                { B<R<S>> },
+                { Bc256<S> } = 1 #{!} ({ Bc256<S> }),
+                { Br256<S> },
                 { Symbol<HalfPasses<I, O, R<S>>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R<S>>> }),
                 O % ({ Np<I, O, R<S>> })
             ]>(local_pass);
@@ -2214,25 +2252,25 @@ pub(super) fn store_half_shard_block<
          dst: &mut HbmTensor<D, Chips, m![S, { Symbol<HalfO<O>> }]>,
          dst_block: usize,
          src: &BurstDm<D, R<S>, O, PassOutputs<I, O, R<S>>, Chips>| {
-            // SAFETY: `S` splits into `S / 256` 256-row blocks (`B<R> == 256`), and `HalfO` splits into `HalfPasses` passes.
+            // SAFETY: `S` splits into `Bc256` blocks of `Br256` rows (`256` when `S % 256 == 0`), and `HalfO` splits into `HalfPasses` passes.
             let blocked = unsafe {
                 dst.view_mut().reshape::<Chips, m![
-                    S / 256,
-                    { B<R<S>> },
+                    { Bc256<S> },
+                    { Br256<S> },
                     { Symbol<HalfPasses<I, O, R<S>>> },
                     O % ({ Np<I, O, R<S>> })
                 ]>()
             };
             let tile = blocked
-            .tile::<m![S / 256], 1, m![
-                S / 256 = 1 #{!} (S / 256),
-                { B<R<S>> },
+            .tile::<m![{ Bc256<S> }], 1, m![
+                { Bc256<S> } = 1 #{!} ({ Bc256<S> }),
+                { Br256<S> },
                 { Symbol<HalfPasses<I, O, R<S>>> },
                 O % ({ Np<I, O, R<S>> })
             ]>(dst_block)
             .tile::<m![{ Symbol<HalfPasses<I, O, R<S>>> }], 1, m![
-                S / 256 = 1 #{!} (S / 256),
-                { B<R<S>> },
+                { Bc256<S> } = 1 #{!} ({ Bc256<S> }),
+                { Br256<S> },
                 { Symbol<HalfPasses<I, O, R<S>>> } = 1 #{!} ({ Symbol<HalfPasses<I, O, R<S>>> }),
                 O % ({ Np<I, O, R<S>> })
             ]>(local_pass);

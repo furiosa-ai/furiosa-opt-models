@@ -664,13 +664,11 @@ impl<
                     &mut out,
                 );
             } else {
-                const {
-                    assert!(super::Pack::<Rows, Heads, 32>::SIZE > 1);
-                    assert!(
-                        <super::PackedTiles<Rows, Heads, 32> as M>::SIZE >= 2
-                            && <super::PackedTiles<Rows, Heads, 32> as M>::SIZE.is_multiple_of(2)
-                    );
-                }
+                assert!(super::Pack::<Rows, Heads, 32>::SIZE > 1);
+                assert!(
+                    <super::PackedTiles<Rows, Heads, 32> as M>::SIZE >= 2
+                        && <super::PackedTiles<Rows, Heads, 32> as M>::SIZE.is_multiple_of(2)
+                );
                 self.packed_pairs_hbm::<Rows, Windows, _, Chips, 32>(
                     device,
                     (q_heads, &history, &read.bias, rest),
@@ -678,13 +676,11 @@ impl<
                 );
             }
         } else {
-            const {
-                assert!(super::Pack::<Rows, Heads, 16>::SIZE > 1);
-                assert!(
-                    <super::PackedTiles<Rows, Heads, 16> as M>::SIZE >= 2
-                        && <super::PackedTiles<Rows, Heads, 16> as M>::SIZE.is_multiple_of(2)
-                );
-            }
+            assert!(super::Pack::<Rows, Heads, 16>::SIZE > 1);
+            assert!(
+                <super::PackedTiles<Rows, Heads, 16> as M>::SIZE >= 2
+                    && <super::PackedTiles<Rows, Heads, 16> as M>::SIZE.is_multiple_of(2)
+            );
             self.packed_pairs_hbm::<Rows, Windows, _, Chips, 16>(
                 device,
                 (q_heads, &history, &read.bias, rest),

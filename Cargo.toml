@@ -20,3 +20,7 @@ debug = false
 
 [profile.dev.package.furiosa-opt-models]
 debug = false
+
+# Device kernels compile from MIR in furiosa-opt-driver; host LLVM -O3 stalls on unoptimized stubs.
+[profile.release.package.furiosa-opt-models]
+opt-level = 0

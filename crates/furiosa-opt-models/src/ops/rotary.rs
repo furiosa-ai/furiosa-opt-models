@@ -1503,46 +1503,53 @@ impl<
             &Rotation<Head, Chips, RotRows>,
         ),
     ) -> Self::Output {
-        type Strip64 = crate::tensor::axis::Rows<64>;
+        type Pad<W, H> = tiles::Strip<W, H>;
+        type PadSym<W, H> = Symbol<Pad<W, H>>;
         const {
-            assert!(Strip64::SIZE.is_multiple_of(R::SIZE));
-            assert!(Strip64::SIZE <= RotRows::SIZE);
+            assert!(Pad::<Width, Head>::SIZE.is_multiple_of(R::SIZE));
+            assert!(Pad::<Width, Head>::SIZE <= RotRows::SIZE);
         }
-        let mut padded_in: HbmTensor<bf16, Chips, m![Strip64, Total]> = HbmTensor::new();
+        let mut padded_in: HbmTensor<bf16, Chips, m![{ PadSym<Width, Head> }, Total]> =
+            HbmTensor::new();
         #[unroll]
-        for t in 0..Strip64::SIZE / R::SIZE {
-            // SAFETY: `Strip64` splits evenly into `Strip64 / R` tiles of `R` finite rows.
+        for t in 0..Pad::<Width, Head>::SIZE / R::SIZE {
+            // SAFETY: `Pad` splits evenly into `Pad / R` tiles of `R` finite rows.
             input.0.view().to_hbm_view(
                 &mut device.tdma,
                 unsafe {
                     padded_in
                         .view_mut()
-                        .reshape::<Chips, m![Strip64 / R, R, Total]>()
+                        .reshape::<Chips, m![{ PadSym<Width, Head> } / R, R, Total]>()
                 }
-                .tile::<m![Strip64 / R], 1, m![Strip64 / R = 1 #{!} (Strip64 / R), R, Total]>(t),
+                .tile::<m![{ PadSym<Width, Head> } / R], 1, m![
+                    { PadSym<Width, Head> } / R = 1 #{!} ({ PadSym<Width, Head> } / R),
+                    R,
+                    Total
+                ]>(t),
             );
         }
-        let mut low: HbmTensor<bf16, Chips, m![Strip64, Head]> = HbmTensor::new();
-        let mut high: HbmTensor<bf16, Chips, m![Strip64, Head]> = HbmTensor::new();
-        // SAFETY: padded outer `RotRows` selects the first 64 rotation rows.
+        let mut low: HbmTensor<bf16, Chips, m![{ PadSym<Width, Head> }, Head]> = HbmTensor::new();
+        let mut high: HbmTensor<bf16, Chips, m![{ PadSym<Width, Head> }, Head]> = HbmTensor::new();
+        // SAFETY: padded outer `RotRows` selects the first `Pad` rotation rows.
         unsafe {
             rotation
                 .low
                 .view()
-                .reshape::<Chips, m![Strip64 # RotRows, Head]>()
+                .reshape::<Chips, m![{ PadSym<Width, Head> } # RotRows, Head]>()
         }
         .to_hbm_view(&mut device.tdma, low.view_mut());
-        // SAFETY: padded outer `RotRows` selects the first 64 rotation rows.
+        // SAFETY: padded outer `RotRows` selects the first `Pad` rotation rows.
         unsafe {
             rotation
                 .high
                 .view()
-                .reshape::<Chips, m![Strip64 # RotRows, Head]>()
+                .reshape::<Chips, m![{ PadSym<Width, Head> } # RotRows, Head]>()
         }
         .to_hbm_view(&mut device.tdma, high.view_mut());
-        let rot = Rotation::<Head, Chips, Strip64> { low, high };
-        let mut padded_out: HbmTensor<bf16, Chips, m![Strip64, Width]> = HbmTensor::new();
-        tiles::Strips::<Strip64, Width, Head, _, Chips, tiles::Rows<Width, Head>>(
+        let rot = Rotation::<Head, Chips, Pad<Width, Head>> { low, high };
+        let mut padded_out: HbmTensor<bf16, Chips, m![{ PadSym<Width, Head> }, Width]> =
+            HbmTensor::new();
+        tiles::Strips::<Pad<Width, Head>, Width, Head, _, Chips, tiles::Rows<Width, Head>>(
             PhantomData,
             Rotate { rotation: &rot },
         )
@@ -1552,9 +1559,13 @@ impl<
         unsafe {
             padded_out
                 .view()
-                .reshape::<Chips, m![Strip64 / R, R, Width]>()
+                .reshape::<Chips, m![{ PadSym<Width, Head> } / R, R, Width]>()
         }
-        .tile::<m![Strip64 / R], 1, m![Strip64 / R = 1 # (Strip64 / R), R, Width]>(0)
+        .tile::<m![{ PadSym<Width, Head> } / R], 1, m![
+            { PadSym<Width, Head> } / R = 1 # ({ PadSym<Width, Head> } / R),
+            R,
+            Width
+        ]>(0)
         .to_hbm_view(&mut device.tdma, out.view_mut());
         crate::tensor::live::Small(out)
     }
