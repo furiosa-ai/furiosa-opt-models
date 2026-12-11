@@ -468,8 +468,11 @@ impl<S: M + 'static> Window<S> {
     ) -> HbmTensor<D, Chips, S> {
         const {
             assert!(
-                matches!(CONTEXT, Context::Main | Context::Sub),
-                "pointwise combine executes on Main or Sub"
+                matches!(
+                    CONTEXT,
+                    Context::Main | Context::Sub | Context::Tdma | Context::Pdma
+                ),
+                "pointwise combine executes on Main, Sub, Tdma, or Pdma"
             );
         }
         if const { S::SIZE >= 512 * 8 && S::SIZE <= 512 * 1024 && S::SIZE.is_multiple_of(512 * 8) }

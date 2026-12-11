@@ -860,8 +860,8 @@ impl<
                 "ManifoldMix executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "ManifoldMix on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),
@@ -933,8 +933,8 @@ impl<
                 "ManifoldMix executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "ManifoldMix on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),
@@ -1012,8 +1012,8 @@ impl<
                 "ManifoldMix executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "ManifoldMix on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),
@@ -1094,8 +1094,8 @@ impl<
                 "ManifoldMix executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "ManifoldMix on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),
@@ -1177,8 +1177,8 @@ where
                 "ManifoldMix executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "ManifoldMix on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),
@@ -1268,8 +1268,8 @@ impl<
                 "ManifoldMix executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "ManifoldMix on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),
@@ -1352,8 +1352,8 @@ where
                 "ManifoldMix executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "ManifoldMix on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),
@@ -1492,8 +1492,8 @@ where
                 "ManifoldMix executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "ManifoldMix on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "ManifoldMix on HBM requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),

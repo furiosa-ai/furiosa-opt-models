@@ -1865,7 +1865,7 @@ where
     ) -> Self::Output {
         const {
             assert!(TileRows::<Width, 1>::SIZE == 128);
-            assert!(S::SIZE == 128);
+            assert!(S::SIZE.is_multiple_of(128));
             assert!(Width::SIZE.is_multiple_of(2));
             assert!(Width::SIZE.is_multiple_of(K));
             assert!(K.is_multiple_of(TileParts::<Width, 1>::SIZE));
@@ -1874,18 +1874,33 @@ where
         }
         let mut peer0 = None;
         let mut peer1 = None;
-        let (local0, local1) = self.linear.forward_quantized_halves_split_cluster(
-            device,
-            input,
-            |device, half, remote| {
-                let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
-                if half == 0 {
-                    peer0 = Some(exchanged);
-                } else {
-                    peer1 = Some(exchanged);
-                }
-            },
-        );
+        let (local0, local1) = if const { S::SIZE == 128 } {
+            self.linear.forward_quantized_halves_split_cluster(
+                device,
+                input,
+                |device, half, remote| {
+                    let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+                    if half == 0 {
+                        peer0 = Some(exchanged);
+                    } else {
+                        peer1 = Some(exchanged);
+                    }
+                },
+            )
+        } else {
+            self.linear.forward_quantized_halves_split_block(
+                device,
+                input,
+                |device, half, remote| {
+                    let exchanged = remote.hbm_chip_shuffle(&mut device.tdma, &[1, 0]);
+                    if half == 0 {
+                        peer0 = Some(exchanged);
+                    } else {
+                        peer1 = Some(exchanged);
+                    }
+                },
+            )
+        };
         let peer0 = peer0.unwrap();
         let peer1 = peer1.unwrap();
         reduce_scatter_norm_tiles::<S, Width, EPSILON, K>(

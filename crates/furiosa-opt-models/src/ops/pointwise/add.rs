@@ -124,8 +124,11 @@ impl<
     ) -> Self::Output {
         const {
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "Add on HBM requires Transfer::Noop or Transfer::Tdma"
+                matches!(
+                    TRANSFER,
+                    Transfer::Noop | Transfer::Tdma | Transfer::Pdma | Transfer::Hbm
+                ),
+                "Add on HBM requires Transfer::Noop, Transfer::Tdma, Transfer::Pdma, or Transfer::Hbm"
             );
         }
         Window::<S>::combine_on::<CONTEXT, _, false, Chips>(device, left, right)

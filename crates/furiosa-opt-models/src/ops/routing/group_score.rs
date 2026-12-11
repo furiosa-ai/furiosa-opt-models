@@ -460,8 +460,57 @@ where
         type Tile<R> = RouterTile<R>;
         type Ts<R> = Symbol<Tile<R>>;
         if const { Rows::SIZE <= 256 } {
-            let logits: PerExpert<D, Rows, Experts, Chips> = logits.to_dm(&mut device.tdma);
-            return self.route_dm(device, &logits).to_hbm(device);
+            let tiled = unsafe {
+                logits
+                    .view()
+                    .reshape::<Chips, m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, Experts]>()
+            };
+            let tile_dm: PerExpert<D, Tile<Rows>, Experts, Chips> = tiled
+                .tile::<
+                    m![Rows / ({ Ts<Rows> })],
+                    1,
+                    m![Rows / ({ Ts<Rows> }) = 1 # (Rows / ({ Ts<Rows> })), { Ts<Rows> }, Experts],
+                >(0)
+                .to_dm(&mut device.tdma);
+            let dm = self.route_dm(device, &tile_dm);
+            let mut indices: HbmTensor<
+                i32,
+                Chips,
+                m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, TopK, Lane],
+            > = HbmTensor::new();
+            let mut weights: HbmTensor<
+                f32,
+                Chips,
+                m![Rows / ({ Ts<Rows> }), { Ts<Rows> }, TopK, Lane],
+            > = HbmTensor::new();
+            unsafe {
+                dm.indices
+                    .view()
+                    .reshape::<Chips, Cluster, m![{ Ts<Rows> } # 256], m![TopK, Lane]>()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        indices.view_mut().tile::<
+                            m![Rows / ({ Ts<Rows> })],
+                            1,
+                            m![Rows / ({ Ts<Rows> }) = 1 #{!} (Rows / ({ Ts<Rows> })), { Ts<Rows> }, TopK, Lane],
+                        >(0),
+                    );
+                dm.weights
+                    .view()
+                    .reshape::<Chips, Cluster, m![{ Ts<Rows> } # 256], m![TopK, Lane]>()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        weights.view_mut().tile::<
+                            m![Rows / ({ Ts<Rows> })],
+                            1,
+                            m![Rows / ({ Ts<Rows> }) = 1 #{!} (Rows / ({ Ts<Rows> })), { Ts<Rows> }, TopK, Lane],
+                        >(0),
+                    );
+                return Routes {
+                    indices: indices.reshape(),
+                    weights: weights.reshape(),
+                };
+            }
         }
         let tiles = Rows::SIZE / Tile::<Rows>::SIZE;
         let mut indices: HbmTensor<
@@ -767,7 +816,7 @@ pub(super) fn select_topk_dm<
                     .tile::<m![TopK], 1, m![TopK = 1 # (TopK), 1 # 2]>(at),
             )
             .fetch::<m![1], m![1 # 2]>()
-            .collect::<m![1], m![1 # 2]>()
+            .collect::<m![1], m![1 # 8]>()
             .to_vrf();
         let rank_diff: PerExpert<i32, Rows, Experts, Chips> = device
             .main

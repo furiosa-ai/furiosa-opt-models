@@ -74,6 +74,14 @@ impl<In: AxisName, Out: AxisName, Chips: M, T> Linear<In, Out, Chips, T> {
     }
 }
 
+#[derive(Clone, Debug)]
+struct SmallBf16Pad<P>(PhantomData<P>);
+
+impl<P: AxisName> AxisName for SmallBf16Pad<P> {
+    const NAME: Ident = Ident::new("SmallBf16Pad");
+    const SIZE: usize = if P::SIZE <= 128 { 128 } else { P::SIZE };
+}
+
 impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M>
     Op<&'x crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, In]>>>
     for Linear<In, Out, Chips, HbmTensor<bf16, Chips, m![Out, In]>>
@@ -85,9 +93,27 @@ impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M>
         device: &mut Device,
         input: &'x crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, In]>>,
     ) -> crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Out]>> {
-        let mut output: HbmTensor<bf16, Chips, m![P, Out]> = HbmTensor::new();
-        Op::forward(self, device, (&input.0, &mut output));
-        crate::tensor::live::Small(output)
+        type Pad<P> = Symbol<SmallBf16Pad<P>>;
+        const {
+            assert!(SmallBf16Pad::<P>::SIZE.is_multiple_of(128));
+        }
+        let pad_in: HbmTensor<bf16, Chips, m![{ Pad<P> }, In]> = HbmTensor::new();
+        // SAFETY: `P <= SmallBf16Pad<P>` embeds live rows in the leading rows of the padded buffer.
+        let mut dst: HbmTensor<bf16, Chips, m![P # ({ Pad<P> }), In]> = unsafe { pad_in.reshape() };
+        input.0.view().to_hbm_view(&mut device.tdma, dst.view_mut());
+        // SAFETY: restores the full padded `[SmallBf16Pad<P>, In]` view over the same allocation.
+        let padded: HbmTensor<bf16, Chips, m![{ Pad<P> }, In]> = unsafe { dst.reshape() };
+        let full = Op::forward(self, device, &padded);
+        // SAFETY: leading `P` rows of `full` hold the projected output rows.
+        let out_view: HbmTensor<bf16, Chips, m![P, Out]> = unsafe {
+            let pad: HbmTensor<bf16, Chips, m![P # ({ Pad<P> }), Out]> = full.view().alias();
+            pad.view().alias()
+        };
+        let mut owned: HbmTensor<bf16, Chips, m![P, Out]> = HbmTensor::new();
+        out_view
+            .view()
+            .to_hbm_view(&mut device.tdma, owned.view_mut());
+        crate::tensor::live::Small(owned)
     }
 }
 

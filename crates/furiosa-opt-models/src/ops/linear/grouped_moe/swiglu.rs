@@ -729,8 +729,8 @@ where
                 "GroupedSwiGlu executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "GroupedSwiGlu requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
@@ -839,8 +839,8 @@ where
                 "GroupedSwiGlu executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "GroupedSwiGlu requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
@@ -950,8 +950,8 @@ where
                 "GroupedSwiGlu executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "GroupedSwiGlu requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
@@ -1086,8 +1086,8 @@ where
                 "GroupedSwiGlu executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "GroupedSwiGlu requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
@@ -1262,8 +1262,8 @@ where
                 "GroupedSwiGlu executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "GroupedSwiGlu requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
@@ -1491,8 +1491,8 @@ where
                 "GroupedSwiGlu executes on Main"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
-                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "GroupedSwiGlu requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
             );
             assert!(
                 matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
