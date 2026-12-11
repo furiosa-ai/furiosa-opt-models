@@ -178,7 +178,7 @@ impl<Width: AxisName> Prepare<Width> for () {
 }
 impl<Width: AxisName, const EPSILON: usize> Prepare<Width> for &RmsNorm<Width, EPSILON, Chip> {
     fn apply<R: AxisName>(&self, device: &mut Device, rows: Spread<Width, R>) -> Spread<Width, R> {
-        crate::Op::forward(*self, device, &rows)
+        crate::Module::forward(*self, device, (), &mut (), &rows)
     }
 }
 

@@ -3,6 +3,7 @@
 
 use crate::load::Load;
 use crate::ops::normalization::Chunk;
+use crate::schedule::algebra::Context;
 use crate::specialize::pointwise;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
@@ -147,10 +148,21 @@ type DualRegisters<S, Chips> = VrfTensor<
 
 /// Scalars widened to FP32 for arithmetic and converted back at the window boundary.
 pub(crate) trait Float: MaterializableScalar + FetchCast<f32> {
+    fn commit_dm<const U: Tu, Chips: M, Cluster: M, Slice: M, Width: AxisName>(
+        stream: VectorFinalTensor<'_, U, f32, Chips, Cluster, Slice, m![Width / 8], m![Width % 8]>,
+    ) -> DmTensor<Self, Chips, Cluster, Slice, m![Width]>;
+
+    fn narrow_on<const U: Tu, S: M + 'static, Chips: M>(
+        tu: &mut TuContext<U>,
+        input: Rows<f32, S, Chips>,
+    ) -> Rows<Self, S, Chips>;
+
     fn narrow<S: M + 'static, Chips: M>(
         device: &mut Device,
         input: Rows<f32, S, Chips>,
-    ) -> Rows<Self, S, Chips>;
+    ) -> Rows<Self, S, Chips> {
+        Self::narrow_on(&mut device.main, input)
+    }
 
     fn narrow_dual<S: M + 'static, Chips: M>(
         device: &mut Device,
@@ -159,8 +171,14 @@ pub(crate) trait Float: MaterializableScalar + FetchCast<f32> {
 }
 
 impl Float for f32 {
-    fn narrow<S: M + 'static, Chips: M>(
-        _: &mut Device,
+    fn commit_dm<const U: Tu, Chips: M, Cluster: M, Slice: M, Width: AxisName>(
+        stream: VectorFinalTensor<'_, U, f32, Chips, Cluster, Slice, m![Width / 8], m![Width % 8]>,
+    ) -> DmTensor<Self, Chips, Cluster, Slice, m![Width]> {
+        stream.commit_trim::<m![Width % 8]>().commit()
+    }
+
+    fn narrow_on<const U: Tu, S: M + 'static, Chips: M>(
+        _: &mut TuContext<U>,
         input: Rows<f32, S, Chips>,
     ) -> Rows<Self, S, Chips> {
         input
@@ -175,13 +193,20 @@ impl Float for f32 {
 }
 
 impl Float for bf16 {
-    fn narrow<S: M + 'static, Chips: M>(
-        device: &mut Device,
+    fn commit_dm<const U: Tu, Chips: M, Cluster: M, Slice: M, Width: AxisName>(
+        stream: VectorFinalTensor<'_, U, f32, Chips, Cluster, Slice, m![Width / 8], m![Width % 8]>,
+    ) -> DmTensor<Self, Chips, Cluster, Slice, m![Width]> {
+        stream
+            .cast::<bf16, m![Width % 8 # 16]>()
+            .commit_trim::<m![Width % 8]>()
+            .commit()
+    }
+
+    fn narrow_on<const U: Tu, S: M + 'static, Chips: M>(
+        tu: &mut TuContext<U>,
         input: Rows<f32, S, Chips>,
     ) -> Rows<Self, S, Chips> {
-        device
-            .main
-            .begin(input.view())
+        tu.begin(input.view())
             .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
             .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
             .cast::<bf16, m![{ Width<S> } % 8 # 16]>()
@@ -205,13 +230,35 @@ impl Float for bf16 {
 }
 
 impl<S: M + 'static> Window<S> {
-    /// `input` through `formula` window by window, computed in FP32 in DM and rounded once to `D`
-    /// on its way back; a single element pads to a vector of eight.
+    /// `input` through `formula` window by window on `Main`, computed in FP32 in DM and rounded
+    /// once to `D` on its way back; a single element pads to a vector of eight.
     pub(in crate::ops) fn map<D: Float, Chips: M>(
         device: &mut Device,
         input: &HbmTensor<D, Chips, S>,
         formula: impl Fn(&mut Device, Rows<D, S, Chips>) -> Rows<f32, S, Chips>,
     ) -> HbmTensor<D, Chips, S> {
+        Self::map_on::<{ Context::Main }, D, Chips>(device, input, formula)
+    }
+
+    /// `input` through `formula` window by window on `CONTEXT` (`Main` or `Sub`), rounded once.
+    pub(in crate::ops) fn map_on<const CONTEXT: Context, D: Float, Chips: M>(
+        device: &mut Device,
+        input: &HbmTensor<D, Chips, S>,
+        formula: impl Fn(&mut Device, Rows<D, S, Chips>) -> Rows<f32, S, Chips>,
+    ) -> HbmTensor<D, Chips, S> {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "pointwise window maps execute on Main or Sub"
+            );
+        }
+        let narrow = |device: &mut Device, output: Rows<f32, S, Chips>| {
+            if const { matches!(CONTEXT, Context::Sub) } {
+                D::narrow_on(&mut device.sub, output)
+            } else {
+                D::narrow_on(&mut device.main, output)
+            }
+        };
         if const { S::SIZE == 1 } {
             // Padded to a part (eight cells here) rather than to 8: this branch is instantiated for
             // every `S`, and the reshape below asserts equal sizes for each.
@@ -224,7 +271,7 @@ impl<S: M + 'static> Window<S> {
             let input: Rows<D, S, Chips> = unsafe { input.reshape() };
             let mut result = HbmTensor::<D, Chips, m![{ Symbol<Flat<S>> }]>::new();
             let output = formula(&mut *device, input);
-            D::narrow(device, output)
+            narrow(&mut *device, output)
                 .view()
                 .tile::<m![{ Width<S> }], 1, m![{ Width<S> } = 1 # 8]>(0)
                 .to_hbm_view(
@@ -244,7 +291,7 @@ impl<S: M + 'static> Window<S> {
                     .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index)
                     .to_dm(&mut device.tdma);
             let output = formula(&mut *device, input);
-            D::narrow(device, output).view().to_hbm_view(
+            narrow(&mut *device, output).view().to_hbm_view(
                 &mut device.tdma,
                 result
                     .view_mut()
@@ -253,6 +300,31 @@ impl<S: M + 'static> Window<S> {
         }
         // SAFETY: flattening preserves the contiguous element order.
         unsafe { result.reshape() }
+    }
+
+    /// Each window's values in FP32, and the same values narrowed to four lanes, on `tu`.
+    fn stream_on<'l, const U: Tu, D: Float, Chips: M>(
+        tu: &'l mut TuContext<U>,
+        input: &'l Rows<D, S, Chips>,
+    ) -> VectorNarrowTensor<
+        'l,
+        U,
+        f32,
+        Chips,
+        m![1 # 2],
+        Slices<S>,
+        m![{ Width<S> } % ({ Segment<S> }) / 4],
+        m![{ Width<S> } % 4],
+        Fresh,
+        { stage::VeOrder::IntraFirst },
+    > {
+        tu.begin(input.view())
+            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
     }
 
     /// Each window's values in FP32, and the same values narrowed to four lanes, as the stream a
@@ -272,13 +344,7 @@ impl<S: M + 'static> Window<S> {
         Fresh,
         { stage::VeOrder::IntraFirst },
     > {
-        main.begin(input.view())
-            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
+        Self::stream_on(main, input)
     }
 }
 
@@ -288,6 +354,25 @@ impl<S: M + 'static> Window<S> {
         lhs: &HbmTensor<D, Chips, S>,
         rhs: &HbmTensor<D, Chips, S>,
     ) -> HbmTensor<D, Chips, S> {
+        Self::combine_on::<{ Context::Main }, D, MULTIPLY, Chips>(device, lhs, rhs)
+    }
+
+    pub(in crate::ops) fn combine_on<
+        const CONTEXT: Context,
+        D: Float,
+        const MULTIPLY: bool,
+        Chips: M,
+    >(
+        device: &mut Device,
+        lhs: &HbmTensor<D, Chips, S>,
+        rhs: &HbmTensor<D, Chips, S>,
+    ) -> HbmTensor<D, Chips, S> {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "pointwise combine executes on Main or Sub"
+            );
+        }
         if const { S::SIZE >= 512 * 8 && S::SIZE <= 512 * 1024 && S::SIZE.is_multiple_of(512 * 8) }
         {
             // SAFETY: flattening preserves contiguous element order in HBM.
@@ -300,36 +385,48 @@ impl<S: M + 'static> Window<S> {
                 unsafe { rhs.view().reshape::<Chips, m![{ Width<S> }]>() }
                     .tile::<m![{ Width<S> } / ({ Ds<S> })], 1, DualTile<S>>(0)
                     .to_dm(&mut device.tdma);
-            let r_vrf: DualRegisters<S, Chips> = device
-                .sub
-                .begin(r_dm.view())
-                .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
-                .to_vrf();
-            let output: DualRows<f32, S, Chips> = device
-                .main
-                .begin(l_dm.view())
-                .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![{ Width<S> } % ({ Dc<S> }) / 4], m![{ Width<S> } % 4]>()
-                .vector_fp_binary(
-                    if MULTIPLY {
-                        FpBinaryOp::MulF(FpMulAlu::Mul0)
-                    } else {
-                        FpBinaryOp::AddF
-                    },
-                    &r_vrf,
-                )
-                .vector_widen_concat::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
-                .vector_final()
-                .commit_trim::<m![{ Width<S> } % 8]>()
-                .commit();
             let mut flat = HbmTensor::<D, Chips, m![{ Width<S> }]>::new();
-            D::narrow_dual(device, output).view().to_hbm_view(
+            let narrowed: DualRows<D, S, Chips> =
+                if const { matches!(CONTEXT, Context::Sub) && !MULTIPLY } {
+                    add::Add::dm_on(&mut device.sub, (l_dm.view(), r_dm.view()))
+                } else {
+                    let r_vrf: DualRegisters<S, Chips> = device
+                        .sub
+                        .begin(r_dm.view())
+                        .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                        .fetch_cast::<f32>()
+                        .collect::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                        .to_vrf();
+                    let output: DualRows<f32, S, Chips> = device
+                        .main
+                        .begin(l_dm.view())
+                        .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                        .fetch_cast::<f32>()
+                        .collect::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<
+                            m![{ Width<S> } % ({ Dc<S> }) / 4],
+                            m![{ Width<S> } % 4],
+                        >()
+                        .vector_fp_binary(
+                            if MULTIPLY {
+                                FpBinaryOp::MulF(FpMulAlu::Mul0)
+                            } else {
+                                FpBinaryOp::AddF
+                            },
+                            &r_vrf,
+                        )
+                        .vector_widen_concat::<
+                            m![{ Width<S> } % ({ Dc<S> }) / 8],
+                            m![{ Width<S> } % 8],
+                        >()
+                        .vector_final()
+                        .commit_trim::<m![{ Width<S> } % 8]>()
+                        .commit();
+                    D::narrow_dual(device, output)
+                };
+            narrowed.view().to_hbm_view(
                 &mut device.tdma,
                 flat.view_mut()
                     .tile::<m![{ Width<S> } / ({ Ds<S> })], 1, DualTileMut<S>>(0),
@@ -345,35 +442,47 @@ impl<S: M + 'static> Window<S> {
             let rhs: Rows<D, S, Chips> = unsafe { rhs.view().reshape::<Chips, m![{ Width<S> }]>() }
                 .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index)
                 .to_dm(&mut device.tdma);
-            let rhs: Registers<S, Chips> = device
-                .sub
-                .begin(rhs.view())
-                .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .fetch_cast::<f32>()
-                .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-                .to_vrf();
-            let output: Rows<f32, S, Chips> = device
-            .main
-            .begin(lhs.view())
-            .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Width<S> } % ({ Segment<S> }) / 4], m![{ Width<S> } % 4]>()
-            .vector_fp_binary(
-                if MULTIPLY {
-                    FpBinaryOp::MulF(FpMulAlu::Mul0)
-                } else {
-                    FpBinaryOp::AddF
-                },
-                &rhs,
-            )
-            .vector_widen_concat::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
-            .vector_final()
-            .commit_trim::<m![{ Width<S> } % 8]>()
-            .commit();
-            D::narrow(device, output).view().to_hbm_view(
+            let narrowed: Rows<D, S, Chips> = if const { matches!(CONTEXT, Context::Sub) && !MULTIPLY }
+            {
+                add::Add::dm_on(&mut device.sub, (lhs.view(), rhs.view()))
+            } else {
+                let rhs: Registers<S, Chips> = device
+                    .sub
+                    .begin(rhs.view())
+                    .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                    .to_vrf();
+                let output: Rows<f32, S, Chips> = device
+                        .main
+                        .begin(lhs.view())
+                        .fetch::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                        .fetch_cast::<f32>()
+                        .collect::<m![{ Width<S> } % ({ Segment<S> }) / 8], m![{ Width<S> } % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<
+                            m![{ Width<S> } % ({ Segment<S> }) / 4],
+                            m![{ Width<S> } % 4],
+                        >()
+                        .vector_fp_binary(
+                            if MULTIPLY {
+                                FpBinaryOp::MulF(FpMulAlu::Mul0)
+                            } else {
+                                FpBinaryOp::AddF
+                            },
+                            &rhs,
+                        )
+                        .vector_widen_concat::<
+                            m![{ Width<S> } % ({ Segment<S> }) / 8],
+                            m![{ Width<S> } % 8],
+                        >()
+                        .vector_final()
+                        .commit_trim::<m![{ Width<S> } % 8]>()
+                        .commit();
+                D::narrow(device, output)
+            };
+            narrowed.view().to_hbm_view(
                 &mut device.tdma,
                 result
                     .view_mut()
@@ -430,7 +539,7 @@ mod tests {
         device: &mut Device,
         (gate, up): (&HbmTensor<bf16, m![1], Row>, &HbmTensor<bf16, m![1], Row>),
     ) -> HbmTensor<bf16, m![1], Row> {
-        let active = Silu.forward(&mut *device, gate);
+        let active = crate::Module::forward(&Silu, &mut *device, (), &mut (), gate);
         Multiply.forward(device, (&active, up))
     }
 
@@ -501,9 +610,9 @@ mod tests {
         device: &mut Device,
         (gate, up): (&HbmTensor<bf16, m![1], Row>, &HbmTensor<bf16, m![1], Row>),
     ) -> HbmTensor<bf16, m![1], Row> {
-        let active = Silu.forward(&mut *device, gate);
+        let active = crate::Module::forward(&Silu, &mut *device, (), &mut (), gate);
         let product = Multiply.forward(&mut *device, (&active, up));
-        Add.forward(device, (&product, up))
+        crate::Module::forward(&Add, device, (), &mut (), (&product, up))
     }
 
     /// Live rows that start past the envelope's first row, at a group boundary and across one,

@@ -925,7 +925,7 @@ where
         let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Hidden>> }]> = HbmTensor::new();
         crate::Module::forward(&self.first, &mut *device, (), &mut (), (&first, &mut sums));
         let hidden = crate::Module::forward(&self.first, &mut *device, (), &mut (), (&sums,));
-        let hidden = Silu.forward(&mut *device, &hidden);
+        let hidden = crate::Module::forward(&Silu, &mut *device, (), &mut (), &hidden);
         let second = Sides::<Hidden>::new().forward(&mut *device, &hidden);
         let mut sums: HbmTensor<f32, X, m![R, { Symbol<Stacked<Out>> }]> = HbmTensor::new();
         crate::Module::forward(

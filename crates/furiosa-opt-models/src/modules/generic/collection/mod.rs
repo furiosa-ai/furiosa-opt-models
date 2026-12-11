@@ -255,7 +255,10 @@ mod tests {
         }
     }
 
-    impl<Env: Copy> Module<Plane, Env, &mut ()> for Layer {
+    impl<Env: Copy> Module<Plane, Env, &mut ()> for Layer
+    where
+        RmsNorm<Features>: for<'x, 's> Module<&'x Plane, Env, &'s mut (), Output = Plane>,
+    {
         type Output = Plane;
 
         fn forward(&self, device: &mut Device, env: Env, state: &mut (), rows: Plane) -> Plane {

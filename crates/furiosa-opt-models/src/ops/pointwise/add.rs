@@ -1,13 +1,16 @@
 //! Elementwise sums, in FP32 and rounded once.
 
 use super::{Flat, Float, Registers, Rows, Segment, Width, Window};
-use crate::Op;
 use crate::load::Load;
 use crate::ops::normalization::span::{self, Owned};
 use crate::ops::normalization::{Chunk, Offset, Spread, Tile, TilePart, TileRows};
 use crate::ops::pointwise::gated;
+use crate::schedule::algebra::{
+    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
+};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::{axis::Single, live::Live};
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 /// Elementwise sum of two tensors in the same layout.
@@ -90,51 +93,177 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&(Rows<D, S, Chips>, Rows<D, S, Chip
 }
 
 // --8<-- [start:add]
-/// HBM inputs and output retain their element type and physical layout.
-impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
+impl<D: Float, S: M + 'static, Chips: M> !Op<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
     for Add
+{
+}
+
+/// HBM inputs and output retain their element type and physical layout under `Main` or `Sub`.
+impl<
+    D: Float,
+    S: M + 'static,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Add
 {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
-        Window::<S>::combine::<_, false, Chips>(device, left, right)
+        const {
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Add on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+        }
+        Window::<S>::combine_on::<CONTEXT, _, false, Chips>(device, left, right)
     }
 }
 
-/// DM rows accumulate in f32 and round the result to bf16.
-impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<(
-        &'x Spread<Hidden, Rows, Chips>,
-        &'y Spread<Hidden, Rows, Chips>,
+impl_plain_env!(
+    [D: Float, S: M + 'static, Chips: M]
+    for Add,
+    input = (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
+    output = HbmTensor<D, Chips, S>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<'x, 'y, D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<(
+        &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
     )> for Add
 {
-    type Output = Spread<Hidden, Rows, Chips>;
+}
+
+impl<D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<(
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    )> for Add
+{
+}
+
+/// Arbitrary matching DM layouts accumulate in FP32 and round once to `D` on `Main` or `Sub`.
+impl<
+    'x,
+    'y,
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Add
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (lhs, rhs): (
-            &'x Spread<Hidden, Rows, Chips>,
-            &'y Spread<Hidden, Rows, Chips>,
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
         ),
     ) -> Self::Output {
-        Add::of::<
-            m![Rows],
-            m![Hidden % ({ Symbol<Chunk<Hidden>> }) / 8],
-            m![Hidden % 8],
-            Term,
-            _,
-            _,
-            _,
-            _,
-        >(device, (lhs, rhs))
-        .commit()
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Add executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop),
+                "Add on DM preserves mapping and requires Transfer::Noop"
+            );
+        }
+        if const { matches!(CONTEXT, Context::Sub) } {
+            Self::dm_on(&mut device.sub, (lhs.view(), rhs.view()))
+        } else {
+            Self::dm_on(&mut device.main, (lhs.view(), rhs.view()))
+        }
     }
 }
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Add
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        (lhs, rhs): (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, (&lhs, &rhs))
+    }
+}
+
+impl_plain_env!(
+    ['x, 'y ; D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for Add,
+    input = (
+        &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ),
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl_plain_env!(
+    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for Add,
+    input = (
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ),
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }>
+);
 
 /// Both terms are the same rows of one launch, all of them or one span; the sum keeps their live
 /// rows.
@@ -172,7 +301,13 @@ impl<'x, 'y, Hidden: AxisName, Rows: AxisName, Chips: M + 'static>
             );
             return lhs.with(sum);
         }
-        lhs.with(self.forward(device, (lhs.value(), rhs.value())))
+        lhs.with(Module::forward(
+            self,
+            device,
+            (),
+            &mut (),
+            (lhs.value(), rhs.value()),
+        ))
     }
 }
 
@@ -361,6 +496,82 @@ impl AxisName for Term {
 }
 
 impl Add {
+    /// Sum two DM views in FP32 on `tu` (`Main` or `Sub`) without rounding or allocating.
+    pub(crate) fn stream_on<
+        'l,
+        const U: Tu,
+        D: MaterializableScalar + FetchCast<f32>,
+        Fetched: M,
+        Time: M,
+        Packet: M,
+        Inputs: AxisName,
+        Chip: M,
+        Cluster: M,
+        Slice: M,
+        Element: M,
+    >(
+        tu: &'l mut TuContext<U>,
+        (left, right): (
+            DmTensorView<'l, D, Chip, Cluster, Slice, Element>,
+            DmTensorView<'l, D, Chip, Cluster, Slice, Element>,
+        ),
+    ) -> VectorFinalTensor<'l, U, f32, Chip, Cluster, Slice, Time, Packet> {
+        tu.begin_interleaved::<Inputs, _, _, _, _, _>(left, right)
+            .fetch::<Fetched, Packet>()
+            .fetch_cast::<f32>()
+            .collect::<Fetched, Packet>()
+            .vector_init()
+            .vector_intra_slice_unzip::<Inputs, Time>()
+            .vector_clip_zip(ClipBinaryOpF32::Add)
+            .vector_final()
+    }
+
+    /// Sum two matching DM views in FP32 and commit once to `D` on `tu`, for any legal DM mapping.
+    pub(crate) fn dm_on<
+        const U: Tu,
+        D: Float,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        InSlice: M + 'static,
+    >(
+        tu: &mut TuContext<U>,
+        (left, right): (
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        const {
+            assert!(
+                is_legal_mapping::<DmTensor<D, Chips, Cluster, Slice, InSlice>>(),
+                "Add DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                InSlice::SIZE > 0 && InSlice::SIZE.is_multiple_of(8),
+                "Add DM input requires an eight-element-aligned InSlice"
+            );
+        }
+        type Elem<E> = Symbol<Flat<E>>;
+        // SAFETY: flattening local elements preserves cluster/slice ownership and wire order.
+        let left = unsafe { left.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let right = unsafe { right.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let stream = Self::stream_on::<
+            U,
+            D,
+            m![{ Elem<InSlice> } / 8, Term],
+            m![{ Elem<InSlice> } / 8],
+            m![{ Elem<InSlice> } % 8],
+            Term,
+            _,
+            _,
+            _,
+            _,
+        >(tu, (left, right));
+        let output = D::commit_dm::<U, Chips, Cluster, Slice, Flat<InSlice>>(stream);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
+    }
+
     /// Sum two DM views in FP32 without rounding or allocating. `Fetched` includes the
     /// two-term `Inputs` axis; `Time` omits it. The caller commits or rounds the stream,
     /// retaining its layout and any live-row prefix.
@@ -382,16 +593,18 @@ impl Add {
             DmTensorView<'l, D, Chip, Cluster, Slice, Element>,
         ),
     ) -> VectorFinalTensor<'l, { Tu::Main }, f32, Chip, Cluster, Slice, Time, Packet> {
-        device
-            .main
-            .begin_interleaved::<Inputs, _, _, _, _, _>(left, right)
-            .fetch::<Fetched, Packet>()
-            .fetch_cast::<f32>()
-            .collect::<Fetched, Packet>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Inputs, Time>()
-            .vector_clip_zip(ClipBinaryOpF32::Add)
-            .vector_final()
+        Self::stream_on::<
+            { Tu::Main },
+            D,
+            Fetched,
+            Time,
+            Packet,
+            Inputs,
+            Chip,
+            Cluster,
+            Slice,
+            Element,
+        >(&mut device.main, (left, right))
     }
 
     /// `left + right` in FP32, rounded once to BF16, the terms read interleaved along `Inputs` in
@@ -463,7 +676,7 @@ mod tests {
     fn summed(device: &mut Device, lhs: &Rows, rhs: &Rows, output: &mut Rows) {
         let lhs: Spread<Pinned, Eight> = lhs.to_dm(&mut device.tdma);
         let rhs: Spread<Pinned, Eight> = rhs.to_dm(&mut device.tdma);
-        Add.forward(&mut *device, (&lhs, &rhs))
+        crate::Module::forward(&Add, &mut *device, (), &mut (), (&lhs, &rhs))
             .view()
             .to_hbm_view(&mut device.tdma, output.view_mut());
     }
@@ -561,5 +774,34 @@ mod tests {
                 index / Quarters::SIZE
             );
         }
+    }
+
+    /// `Add` honors `Method<{ Context::Main }>` and `Method<{ Context::Sub }>` over arbitrary DM
+    /// and HBM mappings.
+    #[test]
+    fn add_honors_method_context_over_dm_and_hbm_mappings() {
+        use crate::schedule::algebra::{Context, Method, Quant, Transfer};
+
+        axes![TileRows = 8, TileWidth = 512];
+        type DmA = DmTensor<
+            bf16,
+            m![1],
+            m![TileWidth / 256],
+            m![TileWidth % 256 / 16 # 64],
+            m![TileRows, TileWidth % 16],
+        >;
+        type DmB =
+            DmTensor<f32, m![1], m![1 # 2], m![TileWidth / 16 # 64], m![TileRows, TileWidth % 16]>;
+        type Hbm = HbmTensor<bf16, m![1], m![TileRows, TileWidth]>;
+        type MainBf16 = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>;
+        type SubBf16 = Method<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>;
+
+        let _check: fn(&mut Device, (&DmA, &DmA), (DmB, DmB), (&Hbm, &Hbm)) -> (DmA, DmB, Hbm) =
+            |device, a, b, hbm| {
+                let a = crate::Module::forward(&Add, &mut *device, SubBf16::default(), &mut (), a);
+                let b = crate::Module::forward(&Add, &mut *device, MainBf16::default(), &mut (), b);
+                let h = crate::Module::forward(&Add, device, SubBf16::default(), &mut (), hbm);
+                (a, b, h)
+            };
     }
 }

@@ -5,9 +5,12 @@ use core::marker::PhantomData;
 
 use crate::load::Load;
 use crate::ops::pointwise::cast::convert;
+use crate::schedule::algebra::{
+    Context, Method, Quant, Transfer, impl_plain_env, is_legal_convert, is_legal_mapping,
+};
 use crate::tensor::form::BlockScaled;
 use crate::{
-    Op,
+    Module, Op,
     tensor::{parallel::Chip, scalar},
 };
 use furiosa_opt_std::prelude::*;
@@ -23,6 +26,7 @@ pub(crate) type Vector<W, D = bf16, Chips = Chip> = HbmTensor<D, Chips, m![W]>;
 
 type Elements<O, const ROWS: usize> = m![O % ({ Block<O> }) = { ROWS }];
 type Input<I, O, D, Chips> = DmTensor<D, Chips, Cluster, Slices<I, O>, m![I % (I / 2)]>;
+type OutputDm<O, D, Chips> = DmTensor<D, Chips, Cluster, Reduced<O>, m![O % ({ Block<O> })]>;
 
 type Tile<I, O, const ROWS: usize, Chips> =
     DmTensor<f8e4m3, Chips, Cluster, Slices<I, O>, m![{ Elements<O, ROWS> }, I % (I / 2)]>;
@@ -102,6 +106,36 @@ where
     where
         f32: CastEngineCast<T>,
     {
+        let input: DmTensor<bf16, Chips, Cluster, m![64, 1 # 2, I / (I / 2)], m![I % (I / 2)]> =
+            input.to_dm(&mut device.tdma);
+        let input: Input<I, Out, bf16, Chips> = unsafe { input.reshape() };
+        self.tiled_dm::<T, ROWS>(device, input.view())
+            .to_hbm(&mut device.tdma)
+    }
+
+    fn forward_dm(
+        &self,
+        device: &mut Device,
+        input: DmTensorView<'_, bf16, Chips, Cluster, Slices<I, Out>, m![I % (I / 2)]>,
+    ) -> OutputDm<Out, D, Chips> {
+        if const { D::BITS != 8 } {
+            self.tiled_dm::<D, 4>(device, input)
+        } else if const { Out::SIZE.is_multiple_of(64 * 8) } {
+            self.tiled_dm::<D, 8>(device, input)
+        } else {
+            let wide: OutputDm<Out, bf16, Chips> = self.tiled_dm::<bf16, 4>(device, input);
+            convert(device, wide)
+        }
+    }
+
+    fn tiled_dm<T: MaterializableScalar, const ROWS: usize>(
+        &self,
+        device: &mut Device,
+        input: DmTensorView<'_, bf16, Chips, Cluster, Slices<I, Out>, m![I % (I / 2)]>,
+    ) -> OutputDm<Out, T, Chips>
+    where
+        f32: CastEngineCast<T>,
+    {
         const {
             assert!(
                 I::SIZE > 0
@@ -120,15 +154,12 @@ where
             self.weight_scale.borrow(),
             self.input_scale.borrow(),
         );
-        let input: DmTensor<bf16, Chips, Cluster, m![64, 1 # 2, I / (I / 2)], m![I % (I / 2)]> =
-            input.to_dm(&mut device.tdma);
-        let input: Input<I, Out, bf16, Chips> = unsafe { input.reshape() };
         let scale: DmTensor<f32, Chips, Cluster, Slices<I, Out>, m![1 # 8]> =
             input_scale.to_dm(&mut device.tdma);
         let scale = scalar::register(device, &scale);
         let input: Input<I, Out, f8e4m3, Chips> = device
             .main
-            .begin(input.view())
+            .begin(input)
             .fetch::<m![I % (I / 2) / 16], m![I % 16]>()
             .fetch_cast::<f32>()
             .collect::<m![I % (I / 2) / 8], m![I % 8]>()
@@ -154,24 +185,21 @@ where
         let weight_scale: DmTensor<f32, Chips, Cluster, Reduced<Out>, m![1 # 8]> =
             weight_scale.to_dm(&mut device.tdma);
         let weight_scale = scalar::register(device, &weight_scale);
-        let mut output: DmTensor<T, Chips, Cluster, Reduced<Out>, m![Out % ({ Block<Out> })]> =
-            DmTensor::new();
+        let mut output: OutputDm<Out, T, Chips> = DmTensor::new();
         for index in 0..(Out::SIZE / (64 * ROWS)) {
             let index = if const { Out::SIZE == 64 * ROWS } {
                 0
             } else {
                 ROWS * index
             };
-            let weight: Tile<
-                I,
-                Out,
-                ROWS,
-                Chips,
-            > = weight.view().tile::<
-                m![Out % ({ Block<Out> })],
-                ROWS,
-                m![Out / ({ Block<Out> }), { Elements<Out, ROWS> } # ({ Block<Out> }), I],
-            >(index).to_dm(&mut device.tdma);
+            let weight: Tile<I, Out, ROWS, Chips> = weight
+                .view()
+                .tile::<
+                    m![Out % ({ Block<Out> })],
+                    ROWS,
+                    m![Out / ({ Block<Out> }), { Elements<Out, ROWS> } # ({ Block<Out> }), I],
+                >(index)
+                .to_dm(&mut device.tdma);
             let partial: DmTensor<
                 f32,
                 Chips,
@@ -190,20 +218,147 @@ where
                 .commit();
             value.view().to_dm_view(
                 &mut device.tdma,
-                output
-                    .view_mut()
-                    .tile::<
-                        m![Out % ({ Block<Out> })],
-                        ROWS,
-                        m![{ Elements<Out, ROWS> } #{!} ({ Block<Out> })],
-                    >(
-                        index,
-                    ),
+                output.view_mut().tile::<
+                    m![Out % ({ Block<Out> })],
+                    ROWS,
+                    m![{ Elements<Out, ROWS> } #{!} ({ Block<Out> })],
+                >(index),
             );
         }
-        output.to_hbm(&mut device.tdma)
+        output
     }
 }
+
+impl<I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S, Cl: M, Sl: M, E: M>
+    !Op<&DmTensor<bf16, Chips, Cl, Sl, E>> for TensorScaled<I, Out, D, Chips, W, S>
+{
+}
+
+impl<I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S, Cl: M, Sl: M, E: M>
+    !Op<DmTensor<bf16, Chips, Cl, Sl, E>> for TensorScaled<I, Out, D, Chips, W, S>
+{
+}
+
+impl<
+    I: AxisName,
+    Out: AxisName,
+    D: MaterializableScalar,
+    Chips: M,
+    W,
+    S,
+    Cl: M,
+    Sl: M,
+    E: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&DmTensor<bf16, Chips, Cl, Sl, E>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for TensorScaled<I, Out, D, Chips, W, S>
+where
+    f32: CastEngineCast<D>,
+    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
+    S: Borrow<Scale<Chips>>,
+{
+    type Output = OutputDm<Out, D, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &DmTensor<bf16, Chips, Cl, Sl, E>,
+    ) -> Self::Output {
+        type InDm<C, Cl, Sl, E> = DmTensor<bf16, C, Cl, Sl, E>;
+        const {
+            assert!(
+                is_legal_mapping::<InDm<Chips, Cl, Sl, E>>(),
+                "FP8 TensorScaled DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "FP8 TensorScaled contraction executes on Main"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "FP8 TensorScaled requires Quant::Inherit or Quant::Fp8"
+            );
+            assert!(
+                is_legal_convert::<InDm<Chips, Cl, Sl, E>, Input<I, Out, bf16, Chips>>(TRANSFER),
+                "FP8 TensorScaled DM input requires matching mapping for Transfer::Noop or an explicit Transfer"
+            );
+        }
+        if const { matches!(TRANSFER, Transfer::Noop) } {
+            // SAFETY: `is_legal_convert(..., Transfer::Noop)` enforces identical per-level sizes.
+            let view = unsafe {
+                input
+                    .view()
+                    .reshape::<Chips, Cluster, Slices<I, Out>, m![I % (I / 2)]>()
+            };
+            self.forward_dm(device, view)
+        } else {
+            let staged: Input<I, Out, bf16, Chips> =
+                input.to_dm::<Chips, Cluster, Slices<I, Out>, m![I % (I / 2)]>(&mut device.tdma);
+            self.forward_dm(device, staged.view())
+        }
+    }
+}
+
+impl<
+    I: AxisName,
+    Out: AxisName,
+    D: MaterializableScalar,
+    Chips: M,
+    W,
+    S,
+    Cl: M,
+    Sl: M,
+    E: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<DmTensor<bf16, Chips, Cl, Sl, E>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for TensorScaled<I, Out, D, Chips, W, S>
+where
+    f32: CastEngineCast<D>,
+    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
+    S: Borrow<Scale<Chips>>,
+{
+    type Output = OutputDm<Out, D, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        input: DmTensor<bf16, Chips, Cl, Sl, E>,
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, &input)
+    }
+}
+
+impl_plain_env!(
+    [I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S, Cl: M, Sl: M, E: M]
+    for TensorScaled<I, Out, D, Chips, W, S>,
+    input = &DmTensor<bf16, Chips, Cl, Sl, E>,
+    output = OutputDm<Out, D, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>
+    where
+        f32: CastEngineCast<D>,
+        W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
+        S: Borrow<Scale<Chips>>
+);
+
+impl_plain_env!(
+    [I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S, Cl: M, Sl: M, E: M]
+    for TensorScaled<I, Out, D, Chips, W, S>,
+    input = DmTensor<bf16, Chips, Cl, Sl, E>,
+    output = OutputDm<Out, D, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>
+    where
+        f32: CastEngineCast<D>,
+        W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
+        S: Borrow<Scale<Chips>>
+);
 
 impl<I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S>
     Op<&Vector<I, bf16, Chips>> for TensorScaled<I, Out, D, Chips, W, S>
@@ -215,7 +370,7 @@ where
     type Output = Vector<Out, D, Chips>;
 
     fn forward(&self, device: &mut Device, input: &Vector<I, bf16, Chips>) -> Self::Output {
-        self.forward(device, input.view())
+        Op::forward(self, device, input.view())
     }
 }
 
@@ -244,7 +399,7 @@ where
         const { assert!(I::SIZE == Heads::SIZE * Head::SIZE) };
         // SAFETY: the heads of a row are its `I` inputs in order.
         let input: HbmTensorView<'_, bf16, Chips, m![I]> = unsafe { input.view().reshape() };
-        self.forward(device, input)
+        Op::forward(self, device, input)
     }
 }
 
@@ -273,7 +428,7 @@ mod tests {
     where
         f32: CastEngineCast<D>,
     {
-        linear.forward(device, input)
+        Op::forward(linear, device, input)
     }
 
     /// E4M3 activation rounding and saturation match the host cast before restoring both scales.
@@ -400,8 +555,7 @@ mod tests {
     ) -> HbmTensor<bf16, Chip, RowMajor<O, Sixteen>> {
         let value = input.to_dm(&mut device.tdma);
         let input: Live<Spread<I, Sixteen>, Sixteen> = Live::<(), Sixteen>::read(live).with(value);
-        affine
-            .forward(&mut *device, &input)
+        Op::forward(affine, &mut *device, &input)
             .value()
             .to_hbm(&mut device.tdma)
     }
@@ -520,6 +674,29 @@ mod tests {
         quantized::<geometry::QueryWidth<2048>, Hidden>(&mut device).await;
         quantized::<Hidden, Intermediate>(&mut device).await;
         quantized::<Intermediate, Hidden>(&mut device).await;
+    }
+
+    /// `TensorScaled` honors `Method<Context::Main, Transfer, Quant>` across matching zero-copy DM
+    /// inputs (`Transfer::Noop`) and repartitioned DM inputs (`Transfer::Switch` / `Transfer::Tdma`).
+    #[test]
+    fn tensor_scaled_honors_method_and_arbitrary_dm_mappings() {
+        type NativeDm = super::Input<Input, Output, bf16, Chip>;
+        type ShiftedDm = DmTensor<bf16, Chip, Cluster, m![Input / 16 # 64], m![Input % 16]>;
+        type OutDm = OutputDm<Output, bf16, Chip>;
+        type DirectFp8 = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>;
+        type SwitchInherit = Method<{ Context::Main }, { Transfer::Switch }, { Quant::Inherit }>;
+
+        let _check: fn(
+            &mut Device,
+            &TensorScaled<Input, Output, bf16, Chip>,
+            &NativeDm,
+            ShiftedDm,
+        ) -> (OutDm, OutDm) = |device, linear, native, shifted| {
+            let direct =
+                Module::forward(linear, &mut *device, DirectFp8::default(), &mut (), native);
+            let moved = Module::forward(linear, device, SwitchInherit::default(), &mut (), shifted);
+            (direct, moved)
+        };
     }
 }
 

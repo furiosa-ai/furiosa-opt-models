@@ -69,7 +69,7 @@ impl<T: Borrow<Time>, Env: Copy> Module<(&Sample, (&Label, T)), Env, &mut ()> fo
         };
         let hidden =
             self.embedding
-                .forward(&mut *device, env, &mut Default::default(), (sample, sample));
+                .forward(&mut *device, (), &mut Default::default(), (sample, sample));
         let hidden = self.layers.forward(
             &mut *device,
             (&condition, ()),
@@ -78,7 +78,7 @@ impl<T: Borrow<Time>, Env: Copy> Module<(&Sample, (&Label, T)), Env, &mut ()> fo
         );
         let hidden = self.head.forward(
             &mut *device,
-            env,
+            (),
             &mut Default::default(),
             (&hidden, &condition),
         );
@@ -118,11 +118,11 @@ impl<'s, Env: Copy> Module<&ConditioningInput<'_>, Env, &'s mut (((), ((), ((), 
     fn forward(
         &self,
         device: &mut Device,
-        env: Env,
+        _: Env,
         state: &'s mut (((), ((), ((), ()))), ()),
         input: &ConditioningInput<'_>,
     ) -> Self::Output {
-        self.forward(device, env, state, (input.time, input.label))
+        self.forward(device, (), state, (input.time, input.label))
     }
 }
 

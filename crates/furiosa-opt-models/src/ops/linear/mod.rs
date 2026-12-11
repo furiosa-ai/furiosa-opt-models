@@ -7,6 +7,7 @@ pub use experts::{ExpertMap, Experts};
 pub use grouped::{GroupedFp8, GroupedOut, PackedTile};
 pub use grouped_moe::MoeGroupMap;
 pub use kernel::ContractionMap;
+pub use projection::Rows as ProjectionRows;
 pub(crate) use rows::Projection;
 pub use rows::{
     ColumnSlice, ExtractUnits, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes,
