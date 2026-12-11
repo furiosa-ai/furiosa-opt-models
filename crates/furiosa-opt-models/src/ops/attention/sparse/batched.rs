@@ -135,6 +135,61 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
         };
 
         let pos = TagGuard::matches([BitReq::One, BitReq::Ignore, BitReq::Ignore, BitReq::Ignore]);
+        let score_one =
+            |dev: &mut Device,
+             w: usize,
+             it: usize,
+             k4_buf: &DmTensor<i8, Chips, Cl, IdxSl, m![Kblk / 4, Key4Grp, IndexDim / 2]>,
+             q_trf: &TrfTensor<
+                f8e4m3,
+                Chips,
+                Cl,
+                IdxSl,
+                m![IndexHeads % 8],
+                m![IndexHeads / 8, IndexDim],
+            >,
+             scores_out: &mut IndexScoresBf16<MaxRows, CandIters, Chips>| {
+                let k_f4_view =
+                    unsafe { k4_buf.view().reinterpret::<f4e2m1, m![Kblk, IndexDim]>() };
+                let s_dm: DmTensor<bf16, Chips, Cl, IdxSl, m![Kblk]> = dev
+                .main
+                .begin(k_f4_view)
+                .fetch::<m![Kblk, IndexDim / 32], m![IndexDim % 32]>()
+                .fetch_table_lookup::<f8e4m3>()
+                .collect::<m![Kblk, IndexDim / 32], m![IndexDim % 32]>()
+                .contract_outer::<m![Kblk, IndexDim / 64, IndexHeads / 8], m![IndexDim % 64], _, _, _>(q_trf)
+                .contract_packet::<m![1]>()
+                .contract_time::<m![Kblk, IndexHeads / 8]>()
+                .contract_lane::<m![Kblk, IndexHeads / 8], m![IndexHeads % 8]>(
+                    LaneMode::Interleaved,
+                )
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([Cmp::Greater(0.0f32); 4]))
+                .vector_narrow_split::<
+                    m![Kblk, IndexHeads / 8, IndexHeads % 8 / 4],
+                    m![IndexHeads % 4],
+                >()
+                .vector_fp_binary(
+                    FpBinaryOp::MulF(FpMulAlu::Mul0),
+                    Branched::imm(pos, scale).imm(TagGuard::all(), 0.0f32),
+                )
+                .vector_intra_slice_reduce::<IndexHeads, m![Kblk], m![1 # 4]>(
+                    IntraSliceReduceOpF32::Add,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .cast::<bf16, m![1 # 16]>()
+                .transpose::<m![Kblk / 4], m![Kblk % 4 # 16]>()
+                .commit_trim::<m![Kblk % 4]>()
+                .commit();
+                s_dm.view().to_hbm_view(
+                &mut dev.tdma,
+                scores_out
+                    .view_mut()
+                    .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 #{!} (MaxRows / 128), CandIters, Rw, IdxGrp, Kblk]>(w)
+                    .tile::<m![CandIters], 1, m![MaxRows / 128 = 1 #{!} (MaxRows / 128), CandIters = 1 #{!} CandIters, Rw, IdxGrp, Kblk]>(it),
+            );
+            };
         let run_wave =
             |dev: &mut Device,
              w: usize,
@@ -158,110 +213,27 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
                 .collect::<m![IndexHeads % 8, IndexHeads / 8, IndexDim / 32], m![IndexDim % 32]>()
                 .to_trf();
 
-                if active_iters == 1 {
+                let iter_pairs = active_iters / 2;
+                for ip in 0..iter_pairs {
+                    let it0 = ip * 2;
+                    let it1 = it0 + 1;
+                    gather_k4(dev, w, it1, k4_other);
+                    score_one(dev, w, it0, k4_cur, &q_trf, scores_out);
+                    if it1 + 1 < active_iters {
+                        gather_k4(dev, w, it1 + 1, k4_cur);
+                    } else if has_next_wave {
+                        load_q(dev, w + 1, q_next);
+                        gather_k4(dev, w + 1, 0, k4_cur);
+                    }
+                    score_one(dev, w, it1, k4_other, &q_trf, scores_out);
+                }
+                if active_iters % 2 == 1 {
+                    let last = active_iters - 1;
                     if has_next_wave {
                         load_q(dev, w + 1, q_next);
                         gather_k4(dev, w + 1, 0, k4_other);
                     }
-                    let k_f4_view =
-                        unsafe { k4_cur.view().reinterpret::<f4e2m1, m![Kblk, IndexDim]>() };
-                    let s_dm: DmTensor<bf16, Chips, Cl, IdxSl, m![Kblk]> = dev
-                    .main
-                    .begin(k_f4_view)
-                    .fetch::<m![Kblk, IndexDim / 32], m![IndexDim % 32]>()
-                    .fetch_table_lookup::<f8e4m3>()
-                    .collect::<m![Kblk, IndexDim / 32], m![IndexDim % 32]>()
-                    .contract_outer::<m![Kblk, IndexDim / 64, IndexHeads / 8], m![IndexDim % 64], _, _, _>(&q_trf)
-                    .contract_packet::<m![1]>()
-                    .contract_time::<m![Kblk, IndexHeads / 8]>()
-                    .contract_lane::<m![Kblk, IndexHeads / 8], m![IndexHeads % 8]>(
-                        LaneMode::Interleaved,
-                    )
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Comparison([Cmp::Greater(0.0f32); 4]))
-                    .vector_narrow_split::<
-                        m![Kblk, IndexHeads / 8, IndexHeads % 8 / 4],
-                        m![IndexHeads % 4],
-                    >()
-                    .vector_fp_binary(
-                        FpBinaryOp::MulF(FpMulAlu::Mul0),
-                        Branched::imm(pos, scale).imm(TagGuard::all(), 0.0f32),
-                    )
-                    .vector_intra_slice_reduce::<IndexHeads, m![Kblk], m![1 # 4]>(
-                        IntraSliceReduceOpF32::Add,
-                    )
-                    .vector_widen_pad::<m![1 # 8]>()
-                    .vector_final()
-                    .cast::<bf16, m![1 # 16]>()
-                    .transpose::<m![Kblk / 4], m![Kblk % 4 # 16]>()
-                    .commit_trim::<m![Kblk % 4]>()
-                    .commit();
-                    s_dm.view().to_hbm_view(
-                    &mut dev.tdma,
-                    scores_out
-                        .view_mut()
-                        .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 #{!} (MaxRows / 128), CandIters, Rw, IdxGrp, Kblk]>(w)
-                        .tile::<m![CandIters], 1, m![MaxRows / 128 = 1 #{!} (MaxRows / 128), CandIters = 1 #{!} CandIters, Rw, IdxGrp, Kblk]>(0),
-                );
-                } else {
-                    for it in 0..active_iters {
-                        let mut k4_next: DmTensor<
-                            i8,
-                            Chips,
-                            Cl,
-                            IdxSl,
-                            m![Kblk / 4, Key4Grp, IndexDim / 2],
-                        > = DmTensor::new();
-                        if it + 1 < active_iters {
-                            gather_k4(dev, w, it + 1, &mut k4_next);
-                        } else if has_next_wave {
-                            load_q(dev, w + 1, q_next);
-                            gather_k4(dev, w + 1, 0, k4_other);
-                        }
-                        let k_f4_view =
-                            unsafe { k4_cur.view().reinterpret::<f4e2m1, m![Kblk, IndexDim]>() };
-                        let s_dm: DmTensor<bf16, Chips, Cl, IdxSl, m![Kblk]> = dev
-                        .main
-                        .begin(k_f4_view)
-                        .fetch::<m![Kblk, IndexDim / 32], m![IndexDim % 32]>()
-                        .fetch_table_lookup::<f8e4m3>()
-                        .collect::<m![Kblk, IndexDim / 32], m![IndexDim % 32]>()
-                        .contract_outer::<m![Kblk, IndexDim / 64, IndexHeads / 8], m![IndexDim % 64], _, _, _>(&q_trf)
-                        .contract_packet::<m![1]>()
-                        .contract_time::<m![Kblk, IndexHeads / 8]>()
-                        .contract_lane::<m![Kblk, IndexHeads / 8], m![IndexHeads % 8]>(
-                            LaneMode::Interleaved,
-                        )
-                        .vector_init()
-                        .vector_intra_slice_tag(TagMode::Comparison([Cmp::Greater(0.0f32); 4]))
-                        .vector_narrow_split::<
-                            m![Kblk, IndexHeads / 8, IndexHeads % 8 / 4],
-                            m![IndexHeads % 4],
-                        >()
-                        .vector_fp_binary(
-                            FpBinaryOp::MulF(FpMulAlu::Mul0),
-                            Branched::imm(pos, scale).imm(TagGuard::all(), 0.0f32),
-                        )
-                        .vector_intra_slice_reduce::<IndexHeads, m![Kblk], m![1 # 4]>(
-                            IntraSliceReduceOpF32::Add,
-                        )
-                        .vector_widen_pad::<m![1 # 8]>()
-                        .vector_final()
-                        .cast::<bf16, m![1 # 16]>()
-                        .transpose::<m![Kblk / 4], m![Kblk % 4 # 16]>()
-                        .commit_trim::<m![Kblk % 4]>()
-                        .commit();
-                        if it + 1 < active_iters {
-                            *k4_cur = k4_next;
-                        }
-                        s_dm.view().to_hbm_view(
-                        &mut dev.tdma,
-                        scores_out
-                            .view_mut()
-                            .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 #{!} (MaxRows / 128), CandIters, Rw, IdxGrp, Kblk]>(w)
-                            .tile::<m![CandIters], 1, m![MaxRows / 128 = 1 #{!} (MaxRows / 128), CandIters = 1 #{!} CandIters, Rw, IdxGrp, Kblk]>(it),
-                    );
-                    }
+                    score_one(dev, w, last, k4_cur, &q_trf, scores_out);
                 }
             };
 
@@ -275,34 +247,66 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
         gather_k4(device, 0, 0, &mut k4_a);
 
         let pairs = waves / 2;
-        for pair in 0..pairs {
-            let w0 = pair * 2;
-            let w1 = w0 + 1;
-            run_wave(
-                device, w0, true, &q_a, &mut q_b, &mut k4_a, &mut k4_b, scores_out,
-            );
-            run_wave(
-                device,
-                w1,
-                w1 + 1 < waves,
-                &q_b,
-                &mut q_a,
-                &mut k4_b,
-                &mut k4_a,
-                scores_out,
-            );
-        }
-        if waves % 2 == 1 {
-            run_wave(
-                device,
-                waves - 1,
-                false,
-                &q_a,
-                &mut q_b,
-                &mut k4_a,
-                &mut k4_b,
-                scores_out,
-            );
+        if active_iters % 2 == 1 {
+            for pair in 0..pairs {
+                let w0 = pair * 2;
+                let w1 = w0 + 1;
+                run_wave(
+                    device, w0, true, &q_a, &mut q_b, &mut k4_a, &mut k4_b, scores_out,
+                );
+                run_wave(
+                    device,
+                    w1,
+                    w1 + 1 < waves,
+                    &q_b,
+                    &mut q_a,
+                    &mut k4_b,
+                    &mut k4_a,
+                    scores_out,
+                );
+            }
+            if waves % 2 == 1 {
+                run_wave(
+                    device,
+                    waves - 1,
+                    false,
+                    &q_a,
+                    &mut q_b,
+                    &mut k4_a,
+                    &mut k4_b,
+                    scores_out,
+                );
+            }
+        } else {
+            for pair in 0..pairs {
+                let w0 = pair * 2;
+                let w1 = w0 + 1;
+                run_wave(
+                    device, w0, true, &q_a, &mut q_b, &mut k4_a, &mut k4_b, scores_out,
+                );
+                run_wave(
+                    device,
+                    w1,
+                    w1 + 1 < waves,
+                    &q_b,
+                    &mut q_a,
+                    &mut k4_a,
+                    &mut k4_b,
+                    scores_out,
+                );
+            }
+            if waves % 2 == 1 {
+                run_wave(
+                    device,
+                    waves - 1,
+                    false,
+                    &q_a,
+                    &mut q_b,
+                    &mut k4_a,
+                    &mut k4_b,
+                    scores_out,
+                );
+            }
         }
     }
 }
