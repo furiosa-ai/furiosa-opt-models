@@ -263,6 +263,117 @@ where
     }
 }
 
+/// Branchless QKV sink: writes Q, K, and full scratch V row-major while simultaneously scattering
+/// interior 256-row V blocks directly into head-major `flash::Tokens` (boundary blocks land in a
+/// trailing scratch slot cleared by `PackKeys::clear_trailing`).
+pub(crate) struct QkvPackedSink<'a, Chips: M, R: AxisName, W: AxisName, S: AxisName> {
+    pub query: &'a mut HbmTensor<bf16, Chips, m![R, W]>,
+    pub key: &'a mut HbmTensor<bf16, Chips, m![R, W]>,
+    pub boundary_value: &'a mut HbmTensor<bf16, Chips, m![R, W]>,
+    pub values: &'a mut crate::ops::attention::flash::Tokens<
+        S,
+        crate::ops::attention::flash::HeadPairs<W>,
+        Chips,
+    >,
+    pub direct: [(usize, usize, usize); 4],
+}
+
+impl<I, O, R, Chips, W, S> Sink<bf16, I, O, R, Chips> for QkvPackedSink<'_, Chips, R, W, S>
+where
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    W: AxisName,
+    S: AxisName,
+{
+    type Order = Rows<I, O, R>;
+
+    fn store(
+        &mut self,
+        device: &mut Device,
+        kept: &Result<bf16, I, O, R, Chips, Self::Order>,
+        (block, _): (usize, usize),
+    ) {
+        use crate::ops::attention::flash::{Duo, Head, HeadPairs, Span};
+        use crate::ops::attention::full::KeyRows;
+        type P<W> = Symbol<HeadPairs<W>>;
+        type K<S> = Symbol<KeyRows<S>>;
+        const {
+            assert!(
+                O::SIZE == 3 * W::SIZE && <Passes<I, O, R> as AxisName>::SIZE == 1,
+                "one pass holds the three parts"
+            );
+            assert!(
+                (W::SIZE * 2).is_multiple_of(UNIT),
+                "a part's row ends inside an HBM unit"
+            );
+            assert!(<RowBlock<R> as AxisName>::SIZE == 256);
+            assert!(KeyRows::<S>::SIZE >= 256);
+            assert!(W::SIZE.is_multiple_of(Duo::SIZE * Head::SIZE));
+            assert!(Span::SIZE == 2048);
+        };
+        let mut rows: Staged<bf16, I, O, R, Chips> = DmTensor::new();
+        kept.view().to_dm_view(&mut device.tdma, rows.view_mut());
+        let leave = |device: &mut Device,
+                     part: usize,
+                     output: &mut HbmTensor<bf16, Chips, m![R, W]>| {
+            // SAFETY: a row's outputs are its three parts in order.
+            let parts = unsafe {
+                rows.view()
+                    .reshape::<Chips, Cluster<R>, RowSlices<R>, m![Parts, W]>()
+            };
+            // SAFETY: blocks split `R` in row order.
+            let tile = unsafe { output.view_mut().reshape::<Chips, Blocked<R, W>>() }
+                .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, W]>(block);
+            parts
+                .tile::<m![Parts], 1, m![Parts = 1 # 3, W]>(part)
+                .to_hbm_view(&mut device.tdma, tile);
+        };
+        leave(device, 0, &mut *self.query);
+        leave(device, 1, &mut *self.key);
+        leave(device, 2, &mut *self.boundary_value);
+
+        let scratch = const { KeyRows::<S>::SIZE - 256 };
+        let [(a0, b0, d0), (a1, b1, d1), (a2, b2, d2), (a3, b3, d3)] = self.direct;
+        let dest_row = if block >= a0 && block < b0 {
+            d0 + (block - a0) * 256
+        } else if block >= a1 && block < b1 {
+            d1 + (block - a1) * 256
+        } else if block >= a2 && block < b2 {
+            d2 + (block - a2) * 256
+        } else if block >= a3 && block < b3 {
+            d3 + (block - a3) * 256
+        } else {
+            scratch
+        };
+        let to = dest_row.min(scratch);
+        // SAFETY: a row's outputs are its three parts in order, and `W` splits into `(HeadPairs, Duo, Head)`.
+        let v_parts = unsafe {
+            rows.view()
+                .reshape::<Chips, Cluster<R>, RowSlices<R>, m![Parts, { P<W> }, Duo, Head]>()
+        }
+        .tile::<m![Parts], 1, m![Parts = 1 # 3, { P<W> }, Duo, Head]>(2);
+        // SAFETY: a head's keys across all spans are its keys in order.
+        let target = unsafe {
+            self.values
+                .view_mut()
+                .reshape::<Chips, m![{ P<W> }, Duo, { K<S> }, Head]>()
+        }
+        .tile::<m![{ K<S> }], 256, m![
+            { P<W> },
+            Duo,
+            { K<S> } = ({ B<R> }) #{!} ({ K<S> }),
+            Head
+        ]>(to);
+        // SAFETY: `RowBlock::SIZE == 256`, so renaming the tiled axis to `B<R>` preserves coordinates.
+        let target = unsafe {
+            target.reshape::<Chips, m![{ P<W> }, Duo, { B<R> } #{!} ({ K<S> }), Head]>()
+        };
+        v_parts.to_hbm_view(&mut device.tdma, target);
+    }
+}
+
 /// A result a trips stores once its first contraction is issued: nothing, or the last result of
 /// the trips before it and its block of the rows, so the tensor unit runs on from one to the next.
 pub(super) trait Pending<D: Scalar, I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M> {

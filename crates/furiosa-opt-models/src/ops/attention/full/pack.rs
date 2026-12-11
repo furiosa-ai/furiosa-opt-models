@@ -20,6 +20,13 @@ type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
 type Source<'a, R, W, C> = Live<&'a Rows<R, W, C>, R>;
 type ZeroAllSpans<W, C> =
     DmTensor<bf16, C, m![Duo], m![Span / 8], m![{ Symbol<flash::HeadPairs<W>> }, Span % 8, Head]>;
+type ZeroTail<W, C> = DmTensor<
+    bf16,
+    C,
+    m![Duo],
+    m![{ Symbol<super::Run<256>> }],
+    m![{ Symbol<flash::HeadPairs<W>> }, Head],
+>;
 
 #[derive(Clone, Copy, Default)]
 struct Placement {
@@ -302,6 +309,40 @@ impl<S: AxisName> PackKeys<S> {
         output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
     ) {
         self.clear::<W, C>(device, output, plan.keys / flash::Span::SIZE);
+    }
+
+    /// Clears the final 256-row scratch slot of `output` with finite zeros after direct writes.
+    pub(crate) fn clear_scratch_tail<W: AxisName, C: M>(
+        &self,
+        device: &mut Device,
+        output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
+    ) {
+        type P<W> = Symbol<flash::HeadPairs<W>>;
+        type K<S> = Symbol<KeyRows<S>>;
+        type L = Symbol<super::Run<256>>;
+        const {
+            assert!(KeyRows::<S>::SIZE >= 256);
+        }
+        let mut zero: ZeroTail<W, C> = DmTensor::new();
+        zero.view_mut()
+            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+        // SAFETY: a head's keys across all spans are its keys in order.
+        let target = unsafe {
+            output
+                .view_mut()
+                .reshape::<C, m![{ P<W> }, Duo, { K<S> }, Head]>()
+        }
+        .tile::<m![{ K<S> }], 256, m![
+            { P<W> },
+            Duo,
+            { K<S> } = ({ L }) #{!} ({ K<S> }),
+            Head
+        ]>(const { KeyRows::<S>::SIZE - 256 });
+        // SAFETY: renaming the tiled 256-row axis to `L` preserves every coordinate.
+        let target = unsafe {
+            target.reshape::<C, m![{ P<W> }, Duo, { L } #{!} ({ K<S> }), Head]>()
+        };
+        zero.view().to_hbm_view(&mut device.tdma, target);
     }
 
     /// Writes a head-major DM rotary strip (`Columns`) directly into `output` at `dest_row`.

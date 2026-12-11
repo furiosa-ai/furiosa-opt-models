@@ -23,6 +23,8 @@ pub(crate) mod grouped;
 mod live;
 mod tiled;
 
+pub(crate) use tiled::QkvPackedSink;
+
 /// Five-level hardware placement of a register-resident row-tile projection weight slab.
 pub(crate) struct RowTileMap<I, O, R, Chips = m![1]>(PhantomData<(I, O, R, Chips)>);
 
