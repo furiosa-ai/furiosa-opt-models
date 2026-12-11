@@ -58,17 +58,32 @@ impl<In: AxisName, Out: AxisName, Tile: AxisName> AxisName for PacketBlock<In, O
     };
 }
 
-/// Innermost K elements per contiguous E4M3 fetch packet: 8 for native W8A8 when `Chunk % 8 == 0`,
-/// else 4 for W8A16 table lookup.
+/// Innermost K elements per contiguous E4M3 fetch packet: 32 for full-rate W8A8 when
+/// `Chunk % 32 == 0`, 8 for W8A8 when `Chunk % 8 == 0`, else 4 for W8A16 table lookup.
 #[derive(Clone, Debug)]
 pub struct PacketK<In, Out, Tile = DefaultTile>(PhantomData<(In, Out, Tile)>);
 
 impl<In: AxisName, Out: AxisName, Tile: AxisName> AxisName for PacketK<In, Out, Tile> {
     const NAME: Ident = Ident::new("PacketK");
-    const SIZE: usize = if Chunk::<In, Out, Tile>::SIZE.is_multiple_of(8) {
+    const SIZE: usize = if Chunk::<In, Out, Tile>::SIZE.is_multiple_of(32) {
+        32
+    } else if Chunk::<In, Out, Tile>::SIZE.is_multiple_of(8) {
         8
     } else {
         4
+    };
+}
+
+/// Output rows grouped per E4M3 fetch packet: 2 for 32-element K packets (64 B fetch), else 8.
+#[derive(Clone, Debug)]
+pub struct PacketOut<In, Out, Tile = DefaultTile>(PhantomData<(In, Out, Tile)>);
+
+impl<In: AxisName, Out: AxisName, Tile: AxisName> AxisName for PacketOut<In, Out, Tile> {
+    const NAME: Ident = Ident::new("PacketOut");
+    const SIZE: usize = if PacketK::<In, Out, Tile>::SIZE == 32 {
+        2
+    } else {
+        8
     };
 }
 
@@ -77,9 +92,9 @@ impl<In: AxisName, Out: AxisName, Tile: AxisName> AxisName for PacketK<In, Out, 
 pub type Packets<In, Out, Tile = DefaultTile> = m![
     Out / ({ Symbol<PacketBlock<In, Out, Tile>> }),
     In / ({ Symbol<Chunk<In, Out, Tile>> }),
-    Out % ({ Symbol<PacketBlock<In, Out, Tile>> }) / 8,
+    Out % ({ Symbol<PacketBlock<In, Out, Tile>> }) / ({ Symbol<PacketOut<In, Out, Tile>> }),
     In % ({ Symbol<Chunk<In, Out, Tile>> }) / ({ Symbol<PacketK<In, Out, Tile>> }),
-    Out % 8,
+    Out % ({ Symbol<PacketOut<In, Out, Tile>> }),
     In % ({ Symbol<PacketK<In, Out, Tile>> })
 ];
 
@@ -292,11 +307,12 @@ pub fn pack_packets<In: AxisName, Out: AxisName, Chips: M, Tile: AxisName>(
     let block = PacketBlock::<In, Out, Tile>::SIZE;
     let chunk = Chunk::<In, Out, Tile>::SIZE;
     let pk = PacketK::<In, Out, Tile>::SIZE;
+    let po = PacketOut::<In, Out, Tile>::SIZE;
     let parts = In::SIZE / chunk;
     let out_blocks = Out::SIZE / block;
-    let out_eights = block / 8;
+    let out_groups = block / po;
     let k_packets = chunk / pk;
-    let pkt_elems = 8 * pk;
+    let pkt_elems = po * pk;
     let src = host.into_vec();
     let total = src.len();
     let mut dst = vec![f8e4m3::from_f32(0.0); total];
@@ -311,13 +327,13 @@ pub fn pack_packets<In: AxisName, Out: AxisName, Chips: M, Tile: AxisName>(
             for part in 0..parts {
                 let dst_part = &mut blk[part * block * chunk..][..block * chunk];
                 let part_off = part * chunk;
-                for o8 in 0..out_eights {
+                for og in 0..out_groups {
                     for q in 0..k_packets {
                         let dst_pkt =
-                            &mut dst_part[(o8 * k_packets + q) * pkt_elems..][..pkt_elems];
+                            &mut dst_part[(og * k_packets + q) * pkt_elems..][..pkt_elems];
                         let k_off = part_off + q * pk;
-                        for r in 0..8 {
-                            let s = src_base + (o8 * 8 + r) * In::SIZE + k_off;
+                        for r in 0..po {
+                            let s = src_base + (og * po + r) * In::SIZE + k_off;
                             dst_pkt[r * pk..][..pk].copy_from_slice(&src[s..s + pk]);
                         }
                     }

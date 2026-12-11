@@ -49,6 +49,7 @@ use furiosa_opt_std::prelude::*;
 
 pub mod block;
 pub mod fp8;
+pub mod fp8_block;
 
 /// A published Qwen3 checkpoint size, by its hub spelling.
 pub struct Size<const N: &'static str>;

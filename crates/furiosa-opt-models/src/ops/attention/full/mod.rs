@@ -1707,6 +1707,49 @@ pub(crate) mod heads {
                 input: &HbmTensor<bf16, Chips, m![Count, Total]>,
                 output: &mut HbmTensor<bf16, Chips, m![Count, Width]>,
             ) {
+                self.forward_column_slice_tiles::<Total, OFFSET, COUNT>(
+                    device,
+                    input,
+                    output,
+                    Strips::<Count, Width, Head>::SIZE,
+                );
+            }
+
+            pub(crate) fn forward_column_slice_live<
+                Total: AxisName,
+                const OFFSET: usize,
+                const COUNT: usize,
+            >(
+                &self,
+                device: &mut Device,
+                input: &HbmTensor<bf16, Chips, m![Count, Total]>,
+                live: usize,
+                output: &mut HbmTensor<bf16, Chips, m![Count, Width]>,
+            ) {
+                let strip = Strip::<Width, Head>::SIZE;
+                let max_tiles = Strips::<Count, Width, Head>::SIZE;
+                let tiles = if live == 0 {
+                    1
+                } else {
+                    let t = (live + strip - 1) / strip;
+                    if t > max_tiles { max_tiles } else { t }
+                };
+                self.forward_column_slice_tiles::<Total, OFFSET, COUNT>(
+                    device, input, output, tiles,
+                );
+            }
+
+            fn forward_column_slice_tiles<
+                Total: AxisName,
+                const OFFSET: usize,
+                const COUNT: usize,
+            >(
+                &self,
+                device: &mut Device,
+                input: &HbmTensor<bf16, Chips, m![Count, Total]>,
+                output: &mut HbmTensor<bf16, Chips, m![Count, Width]>,
+                tiles: usize,
+            ) {
                 const {
                     assert!(Total::SIZE.is_multiple_of(Head::SIZE));
                     assert!(
@@ -1725,7 +1768,7 @@ pub(crate) mod heads {
                 type Sp<Width, Head, const C: usize> = Symbol<SlicePad<Width, Head, C>>;
                 run_pairs(
                     device,
-                    (0, Strips::<Count, Width, Head>::SIZE),
+                    (0, tiles),
                     || Tile::<bf16, Width, Head, Chips, Rows<Width, Head>>::new(),
                     |d, at, t| {
                         let banded = unsafe {
@@ -1826,13 +1869,54 @@ pub(crate) mod heads {
                                         { COUNT } # ({ Sp<Width, Head, COUNT> }),
                                     { UnitGroups<Width, Head, COUNT> },
                                     { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
-                                ]>(0)
-                                .reshape::<Chips, Half<Width, Head>, Slices<Width, Head>, m![
-                                    { Rows<Width, Head> },
+                                ],
+                                m![
+                                    { T<Width, Head> } % ({ D<Width, Head> }),
+                                    { UnitHeads<Width, Head, COUNT> } % ({ K<Width, Head> }),
                                     Head
-                                ]>()
+                                ],
+                            > = DmTensor::new();
+                            #[unroll]
+                            for u in 0..COUNT {
+                                strip
+                                    .tile::<m![{ TotalUnits<Total, Width, COUNT> }], 1, m![
+                                        { S<Count, Width, Head> } = 1 # ({ S<Count, Width, Head> }),
+                                        { T<Width, Head> },
+                                        { TotalUnits<Total, Width, COUNT> } =
+                                            1 # ({ TotalUnits<Total, Width, COUNT> }),
+                                        { UnitHeads<Width, Head, COUNT> },
+                                        Head
+                                    ]>(unit_offset + u)
+                                    .to_dm_view(
+                                        &mut d.tdma,
+                                        pad.view_mut().slice_tile::<
+                                            m![{ Sp<Width, Head, COUNT> }],
+                                            1,
+                                            m![
+                                                { Sp<Width, Head, COUNT> } =
+                                                    1 #{!} ({ Sp<Width, Head, COUNT> }),
+                                                { UnitHeads<Width, Head, COUNT> } / ({ K<Width, Head> }),
+                                                { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
+                                            ],
+                                        >(u),
+                                    );
+                            }
+                            // SAFETY: first `COUNT` unit slots hold all `H<Width, Head>` heads matching `t`.
+                            unsafe {
+                                pad.view()
+                                    .slice_tile::<m![{ Sp<Width, Head, COUNT> }], COUNT, m![
+                                        { Sp<Width, Head, COUNT> } =
+                                            { COUNT } # ({ Sp<Width, Head, COUNT> }),
+                                        { UnitHeads<Width, Head, COUNT> } / ({ K<Width, Head> }),
+                                        { T<Width, Head> } % ({ G<Width, Head> }) / ({ D<Width, Head> })
+                                    ]>(0)
+                                    .reshape::<Chips, Half<Width, Head>, Slices<Width, Head>, m![
+                                        { Rows<Width, Head> },
+                                        Head
+                                    ]>()
+                            }
+                            .to_dm_view(&mut d.tdma, t.view_mut());
                         }
-                        .to_dm_view(&mut d.tdma, t.view_mut());
                     },
                     |d, t, at, out| self.1.apply(d, t, at, out),
                     |d, t, at| output.store(d, t, at),
@@ -1977,13 +2061,15 @@ pub(crate) mod heads {
                     .fetch::<m![Head / 8], m![Head % 8]>()
                     .collect::<m![Head / 8], m![Head % 8]>()
                     .to_vrf();
+                let mut eps_local: HbmTensor<f32, Chips, m![1]> = HbmTensor::new();
+                epsilon.view().to_hbm_view(&mut device.tdma, eps_local.view_mut());
                 let epsilon: DmTensor<
                     f32,
                     Chips,
                     Half<Width, Head>,
                     Slices<Width, Head>,
                     m![1 # 8],
-                > = epsilon.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
+                > = eps_local.view().pad::<m![1 # 8]>().to_dm(&mut device.tdma);
                 let epsilon = device
                     .sub
                     .begin(epsilon.view())
@@ -2004,26 +2090,54 @@ pub(crate) mod heads {
                 _: usize,
                 normalized: &mut Tile<bf16, Width, Head, Chips, Q>,
             ) {
-                let mean: Statistic<Width, Head, Chips, Q> =
+                type Norm16<Q, Head> = crate::ops::normalization::Lanes<
+                    m![{ Q }, Head / 8],
+                    m![Head % 8],
+                    m![{ Q }, Head / 8, Head % 8 / 4 % 2],
+                    m![Head % 4],
+                    m![{ Q }, Head / 16],
+                    m![Head % 16],
+                    m![Head % 8],
+                >;
+                let mean: Statistic<Width, Head, Chips, Q> = if const { Head::SIZE.is_multiple_of(16) } {
+                    Squares::<Norm16<Q, Head>, Head, m![{ Q }], m![1], 0>::of(
+                        &mut device.main,
+                        rows.view(),
+                    )
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit()
+                } else {
                     Squares::<super::Norm<Q, Head>, Head, m![{ Q }], m![1], 0>::of(
                         &mut device.main,
                         rows.view(),
                     )
                     .vector_final()
                     .commit_trim::<m![1 # 8]>()
-                    .commit();
+                    .commit()
+                };
                 let inverse: RowOperand<Width, Head, Chips, Q> =
                     Root::<m![{ Q }], m![1 # 8]>::of(&mut device.sub, mean.view(), |square| {
                         square.vector_fp_binary(FpBinaryOp::AddF, &self.epsilon)
                     })
                     .to_vrf();
-                Scale::<super::Norm<Q, Head>>::of(
-                    &mut device.main,
-                    rows.view(),
-                    &inverse,
-                    &self.weight,
-                )
-                .commit_view(normalized.view_mut());
+                if const { Head::SIZE.is_multiple_of(16) } {
+                    Scale::<Norm16<Q, Head>>::of(
+                        &mut device.main,
+                        rows.view(),
+                        &inverse,
+                        &self.weight,
+                    )
+                    .commit_view(normalized.view_mut());
+                } else {
+                    Scale::<super::Norm<Q, Head>>::of(
+                        &mut device.main,
+                        rows.view(),
+                        &inverse,
+                        &self.weight,
+                    )
+                    .commit_view(normalized.view_mut());
+                }
             }
         }
 
@@ -2253,21 +2367,36 @@ pub(crate) mod heads {
             let (mut first, mut second) = (alloc(), alloc());
             let (mut kept, mut held) = (alloc(), alloc());
             load(device, first_tile, &mut first);
-            if tiles > 1 {
+            if tiles <= 1 {
+                apply(device, &first, first_tile, &mut kept);
+                store(device, &kept, first_tile);
+            } else {
                 load(device, first_tile + 1, &mut second);
-            }
-            for pair in 0..tiles / 2 {
-                let at = 2 * pair;
-                apply(device, &first, first_tile + at, &mut kept);
-                load(device, first_tile + (at + 2).min(tiles - 1), &mut first);
-                store(device, &kept, first_tile + at);
-                apply(device, &second, first_tile + at + 1, &mut held);
-                load(device, first_tile + (at + 3).min(tiles - 1), &mut second);
-                store(device, &held, first_tile + at + 1);
-            }
-            if tiles % 2 == 1 {
-                apply(device, &first, first_tile + tiles - 1, &mut kept);
-                store(device, &kept, first_tile + tiles - 1);
+                let pairs = (tiles - 2) / 2;
+                for pair in 0..pairs {
+                    let at = 2 * pair;
+                    apply(device, &first, first_tile + at, &mut kept);
+                    load(device, first_tile + at + 2, &mut first);
+                    store(device, &kept, first_tile + at);
+                    apply(device, &second, first_tile + at + 1, &mut held);
+                    load(device, first_tile + at + 3, &mut second);
+                    store(device, &held, first_tile + at + 1);
+                }
+                if tiles % 2 == 1 {
+                    let at = tiles - 3;
+                    apply(device, &first, first_tile + at, &mut kept);
+                    load(device, first_tile + tiles - 1, &mut first);
+                    store(device, &kept, first_tile + at);
+                    apply(device, &second, first_tile + tiles - 2, &mut held);
+                    store(device, &held, first_tile + tiles - 2);
+                    apply(device, &first, first_tile + tiles - 1, &mut kept);
+                    store(device, &kept, first_tile + tiles - 1);
+                } else {
+                    apply(device, &first, first_tile + tiles - 2, &mut kept);
+                    store(device, &kept, first_tile + tiles - 2);
+                    apply(device, &second, first_tile + tiles - 1, &mut held);
+                    store(device, &held, first_tile + tiles - 1);
+                }
             }
         }
     }

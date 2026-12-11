@@ -1084,6 +1084,539 @@ pub(crate) trait Partition: Sized {
             .commit();
         (folded, statistic)
     }
+
+    fn attend_online_first<Count: M, Q: M, K: M, B: M>(
+        device: &mut Device,
+        query: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, Q>,
+        key: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, K>,
+        value: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, K>,
+        bias: DmTensorView<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, B>,
+    ) -> (Partial<Self, Count>, Local<Self, Count>, Local<Self, Count>) {
+        let logits = qk_logits_fast::<Self, Count, _, _, _>(device, query, key, bias);
+        let m: Local<Self, Count> = device
+            .main
+            .begin(logits.view())
+            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Count }, { Self::Groups }, { Self::Keys } / 4], m![
+                { Self::Keys } % 4
+            ]>()
+            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
+                IntraSliceReduceOpF32::Max,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let m_vrf = operand::<Self, Count>(device, &m);
+        let weight: Slots<Self, Count> = device
+            .main
+            .begin(logits.view())
+            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+            .vector_narrow_split::<m![{ Count }, { Self::Groups }, { Self::Keys } / 4], m![
+                { Self::Keys } % 4
+            ]>()
+            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &m_vrf))
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_concat::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![
+                { Self::Keys } % 8
+            ]>()
+            .vector_final()
+            .cast::<bf16, m![{ Self::Keys } % 8 # 16]>()
+            .commit_trim::<m![{ Self::Keys } % 8]>()
+            .commit();
+        drop(logits);
+        drop(m_vrf);
+        let l: Local<Self, Count> = device
+            .main
+            .begin(weight.view())
+            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Count }, { Self::Groups }, { Self::Keys } / 4], m![
+                { Self::Keys } % 4
+            ]>()
+            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let o = pv_unnorm::<Self, Count, _>(device, &weight, value);
+        (o, m, l)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attend_online_next<Count: M, Q: M, K: M, B: M>(
+        device: &mut Device,
+        query: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, Q>,
+        key: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, K>,
+        value: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, K>,
+        bias: DmTensorView<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, B>,
+        o_acc: Partial<Self, Count>,
+        m_acc: Local<Self, Count>,
+        l_acc: Local<Self, Count>,
+    ) -> (Partial<Self, Count>, Local<Self, Count>, Local<Self, Count>) {
+        let logits = qk_logits_fast::<Self, Count, _, _, _>(device, query, key, bias);
+        let m_win: Local<Self, Count> = device
+            .main
+            .begin(logits.view())
+            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Count }, { Self::Groups }, { Self::Keys } / 4], m![
+                { Self::Keys } % 4
+            ]>()
+            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
+                IntraSliceReduceOpF32::Max,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let m_old_vrf = operand::<Self, Count>(device, &m_acc);
+        let m_new: Local<Self, Count> = device
+            .main
+            .begin(m_win.view())
+            .fetch::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Max, &m_old_vrf)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(m_old_vrf);
+        drop(m_win);
+        let m_new_vrf = operand::<Self, Count>(device, &m_new);
+        let alpha_vrf: Statistics<Self, Count> = device
+            .main
+            .begin(m_acc.view())
+            .fetch::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &m_new_vrf))
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        drop(m_acc);
+        let o_scaled: Partial<Self, Count> = device
+            .main
+            .begin(o_acc.view())
+            .fetch::<m![{ Count }, { Self::Groups }, { Self::Head } / 8], m![{ Self::Head } % 8]>()
+            .collect::<m![{ Count }, { Self::Groups }, { Self::Head } / 8], m![{ Self::Head } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![{ Count }, { Self::Groups }, { Self::Head } / 8, { Self::Head } % 8 / 4],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha_vrf)
+            .vector_widen_concat::<m![{ Count }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit();
+        drop(o_acc);
+        let l_scaled: Local<Self, Count> = device
+            .main
+            .begin(l_acc.view())
+            .fetch::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha_vrf)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(l_acc);
+        drop(alpha_vrf);
+        let weight: Slots<Self, Count> = device
+            .main
+            .begin(logits.view())
+            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+            .vector_narrow_split::<m![{ Count }, { Self::Groups }, { Self::Keys } / 4], m![
+                { Self::Keys } % 4
+            ]>()
+            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &m_new_vrf))
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_concat::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![
+                { Self::Keys } % 8
+            ]>()
+            .vector_final()
+            .cast::<bf16, m![{ Self::Keys } % 8 # 16]>()
+            .commit_trim::<m![{ Self::Keys } % 8]>()
+            .commit();
+        drop(logits);
+        drop(m_new_vrf);
+        let l_win_vrf: Statistics<Self, Count> = device
+            .main
+            .begin(weight.view())
+            .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Count }, { Self::Groups }, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Count }, { Self::Groups }, { Self::Keys } / 4], m![
+                { Self::Keys } % 4
+            ]>()
+            .vector_intra_slice_reduce::<Self::Key, m![{ Count }, { Self::Groups }], m![1 # 4]>(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        let pv = pv_unnorm::<Self, Count, _>(device, &weight, value);
+        drop(weight);
+        let l_next: Local<Self, Count> = device
+            .main
+            .begin(l_scaled.view())
+            .fetch::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &l_win_vrf)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(l_scaled);
+        drop(l_win_vrf);
+        let o_next: Partial<Self, Count> = device
+            .main
+            .begin_interleaved::<Summand, _, _, _, _, _>(o_scaled.view(), pv.view())
+            .fetch::<m![{ Count }, { Self::Groups }, { Self::Head } / 8, Summand], m![
+                { Self::Head } % 8
+            ]>()
+            .collect::<m![{ Count }, { Self::Groups }, { Self::Head } / 8, Summand], m![
+                { Self::Head } % 8
+            ]>()
+            .vector_init()
+            .vector_zip::<
+                Summand,
+                m![{ Count }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Count }, { Self::Groups }, { Self::Head } / 4],
+                m![{ Self::Head } % 4],
+            >(FpBinaryOp::AddF)
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit();
+        drop(o_scaled);
+        drop(pv);
+        (o_next, m_new, l_next)
+    }
+
+    fn fold_online(
+        device: &mut Device,
+        (o0, m0, l0): (Partial<Self>, Local<Self>, Local<Self>),
+        (o1, m1, l1): (Partial<Self>, Local<Self>, Local<Self>),
+    ) -> (Partial<Self>, Local<Self>, Local<Self>) {
+        let m0_vrf = operand::<Self, Self::Rows>(device, &m0);
+        let m_new: Local<Self> = device
+            .main
+            .begin(m1.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Max, &m0_vrf)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(m0_vrf);
+        let m_new_vrf = operand::<Self, Self::Rows>(device, &m_new);
+        let a0: Statistics<Self> = device
+            .main
+            .begin(m0.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &m_new_vrf))
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        drop(m0);
+        let a1: Statistics<Self> = device
+            .main
+            .begin(m1.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &m_new_vrf))
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        drop(m1);
+        drop(m_new_vrf);
+        let l0_s: Local<Self> = device
+            .main
+            .begin(l0.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &a0)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(l0);
+        let l1_vrf: Statistics<Self> = device
+            .main
+            .begin(l1.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &a1)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        drop(l1);
+        let l_new: Local<Self> = device
+            .main
+            .begin(l0_s.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &l1_vrf)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(l0_s);
+        drop(l1_vrf);
+        let o0_s: Partial<Self> = device
+            .main
+            .begin(o0.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, { Self::Head } % 8 / 4],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &a0)
+            .vector_widen_concat::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit();
+        drop(o0);
+        drop(a0);
+        let o1_s: Partial<Self> = device
+            .main
+            .begin(o1.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, { Self::Head } % 8 / 4],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &a1)
+            .vector_widen_concat::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit();
+        drop(o1);
+        drop(a1);
+        let o_new: Partial<Self> = device
+            .main
+            .begin_interleaved::<Summand, _, _, _, _, _>(o0_s.view(), o1_s.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand], m![
+                { Self::Head } % 8
+            ]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, Summand], m![
+                { Self::Head } % 8
+            ]>()
+            .vector_init()
+            .vector_zip::<
+                Summand,
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 4],
+                m![{ Self::Head } % 4],
+            >(FpBinaryOp::AddF)
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit();
+        (o_new, m_new, l_new)
+    }
+
+    fn merge_online(
+        device: &mut Device,
+        o: Partial<Self>,
+        m: Local<Self>,
+        l: Local<Self>,
+    ) -> Attended<Self> {
+        let m_global_raw: DmTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Agreed,
+            m![{ Self::Rows }, { Self::Groups }, 1 # 8],
+        > = device
+            .main
+            .begin(m.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_inter_slice_reduce::<Self::Agreed, m![{ Self::Rows }, { Self::Groups }]>(
+                InterSliceReduceOpF32::Max,
+            )
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        // SAFETY: inter-slice reduce writes identical group maximum to every shard slice.
+        let m_global: Local<Self> = unsafe { m_global_raw.reshape() };
+        let m_global_vrf = operand::<Self, Self::Rows>(device, &m_global);
+        drop(m_global);
+        let beta_dm: Local<Self> = device
+            .main
+            .begin(m.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &m_global_vrf))
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(m);
+        drop(m_global_vrf);
+        let beta_vrf = operand::<Self, Self::Rows>(device, &beta_dm);
+        let l_global_raw: DmTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Agreed,
+            m![{ Self::Rows }, { Self::Groups }, 1 # 8],
+        > = device
+            .main
+            .begin(l.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &beta_vrf)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, const { 1e-6f32 / Self::SHARDS as f32 })
+            .vector_inter_slice_reduce::<Self::Agreed, m![{ Self::Rows }, { Self::Groups }]>(
+                InterSliceReduceOpF32::Add,
+            )
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(l);
+        drop(beta_vrf);
+        // SAFETY: inter-slice reduce writes identical group denominator to every shard slice.
+        let l_global: Local<Self> = unsafe { l_global_raw.reshape() };
+        let l_global_vrf = operand::<Self, Self::Rows>(device, &l_global);
+        drop(l_global);
+        let share_vrf: Statistics<Self> = device
+            .main
+            .begin(beta_dm.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_div(&l_global_vrf)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub);
+        drop(beta_dm);
+        drop(l_global_vrf);
+        let merged_raw: DmTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Agreed,
+            m![{ Self::Rows }, { Self::Groups }, { Self::Head }],
+        > = device
+            .main
+            .begin(o.view())
+            .fetch::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .collect::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8, { Self::Head } % 8 / 4],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &share_vrf)
+            .vector_widen_concat::<m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .vector_inter_slice_reduce::<
+                Self::Agreed,
+                m![{ Self::Rows }, { Self::Groups }, { Self::Head } / 8],
+            >(InterSliceReduceOpF32::Add)
+            .vector_final()
+            .cast::<bf16, m![{ Self::Head } % 8 # 16]>()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit();
+        // SAFETY: every shard slice holds the merged output; `Merged` selects shard 0 (`1 # SHARDS`).
+        unsafe { merged_raw.reshape() }
+    }
 }
 
 trait SlotScalar: MaterializableScalar + FetchCast<f32> {
@@ -1627,6 +2160,138 @@ fn softmax_weights_and_lse<G: Partition, Count: M, D: SlotScalar, L: M, const PA
         .commit_trim::<m![1 # 8]>()
         .commit_view(lse);
     weight
+}
+
+fn qk_logits_fast<G: Partition, Count: M, Q: M, K: M, B: M>(
+    device: &mut Device,
+    query: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, Q>,
+    chunk: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, K>,
+    bias: DmTensorView<'_, f32, Chip<G>, G::Cluster, G::Slices, B>,
+) -> Slots<G, Count> {
+    let q_trf: TrfTensor<
+        bf16,
+        Chip<G>,
+        G::Cluster,
+        G::Slices,
+        G::Groups,
+        m![{ Count }, { G::Head }],
+    > = device
+        .sub
+        .begin(query)
+        .fetch::<m![{ G::Groups }, { Count }, { G::Head } / 16], m![{ G::Head } % 16]>()
+        .collect::<m![{ G::Groups }, { Count }, { G::Head } / 16], m![{ G::Head } % 16]>()
+        .to_trf();
+    let raw: DmTensor<
+        f32,
+        Chip<G>,
+        G::Cluster,
+        G::Slices,
+        m![{ Count }, { G::Keys } / 8, { G::Groups }, { G::Keys } % 8],
+    > = device
+        .main
+        .begin(chunk)
+        .fetch::<m![{ Count }, { G::Keys } / 8, { G::Keys } % 8, { G::Head } / 16], m![
+            { G::Head } % 16
+        ]>()
+        .collect::<m![{ Count }, { G::Keys } / 8, { G::Keys } % 8, { G::Head } / 16], m![
+            { G::Head } % 16
+        ]>()
+        .contract_outer::<
+            m![{ Count }, { G::Keys } / 8, { G::Keys } % 8, { G::Head } / 32],
+            m![{ G::Head } % 32],
+            _,
+            _,
+            _,
+        >(&q_trf)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![{ Count }, { G::Keys } / 8, { G::Keys } % 8]>()
+        .contract_lane::<m![{ Count }, { G::Keys } / 8, { G::Keys } % 8], m![{ G::Groups } # 8]>(
+            LaneMode::Interleaved,
+        )
+        .vector_init()
+        .vector_scale(const { 1.0f32 / G::DIVISOR })
+        .vector_final()
+        .transpose::<
+            m![{ Count }, { G::Keys } / 8, { G::Keys } % 8 / 2, { G::Groups }],
+            m![{ G::Keys } % 2 # 8],
+        >()
+        .commit_trim::<m![{ G::Keys } % 2]>()
+        .commit();
+    drop(q_trf);
+    let bias_vrf: Mask<G, Count> = device
+        .sub
+        .begin(bias)
+        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .to_vrf();
+    device
+        .main
+        .begin(raw.view())
+        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_clip(ClipBinaryOpF32::Add, &bias_vrf)
+        .vector_final()
+        .cast::<bf16, m![{ G::Keys } % 8 # 16]>()
+        .commit_trim::<m![{ G::Keys } % 8]>()
+        .commit()
+}
+
+fn pv_unnorm<G: Partition, Count: M, K: M>(
+    device: &mut Device,
+    weight: &Slots<G, Count>,
+    chunk: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, K>,
+) -> Partial<G, Count> {
+    let v_bank: DmTensor<
+        bf16,
+        Chip<G>,
+        G::Cluster,
+        G::Slices,
+        m![{ Count }, { G::Head } / 32, { G::Keys }, { G::Head } % 32],
+    > = device
+        .main
+        .begin(chunk)
+        .fetch::<m![{ Count }, { G::Keys }, { G::Head } / 16], m![{ G::Head } % 16]>()
+        .collect::<m![{ Count }, { G::Keys }, { G::Head } / 16], m![{ G::Head } % 16]>()
+        .commit_trim::<m![{ G::Head } % 16]>()
+        .commit();
+    let w_trf: TrfTensor<
+        bf16,
+        Chip<G>,
+        G::Cluster,
+        G::Slices,
+        G::Groups,
+        m![{ Count }, { G::Keys }],
+    > = device
+        .sub
+        .begin(weight.view())
+        .fetch::<m![{ G::Groups }, { Count }, { G::Keys } / 16], m![{ G::Keys } % 16]>()
+        .collect::<m![{ G::Groups }, { Count }, { G::Keys } / 16], m![{ G::Keys } % 16]>()
+        .to_trf();
+    device
+        .main
+        .begin(v_bank.view())
+        .fetch::<m![{ Count }, { G::Head } / 32, { G::Keys }], m![{ G::Head } % 32]>()
+        .collect::<
+            m![{ Count }, { G::Head } / 32, { G::Keys }, { G::Head } % 32 / 16],
+            m![{ G::Head } % 16],
+        >()
+        .contract_outer::<
+            m![{ Count }, { G::Head } / 32, { G::Keys }],
+            m![{ G::Head } % 32],
+            _,
+            _,
+            _,
+        >(&w_trf)
+        .contract_packet::<m![{ G::Head } % 32]>()
+        .contract_time::<m![{ Count }, { G::Head } / 32]>()
+        .contract_lane::<
+            m![{ Count }, { G::Head } / 32, { G::Groups }, { G::Head } % 32 / 8],
+            m![{ G::Head } % 8],
+        >(LaneMode::Sequential)
+        .commit_trim::<m![{ G::Head } % 8]>()
+        .commit()
 }
 
 fn operand<G: Partition, Count: M>(
