@@ -42,7 +42,7 @@ axes![
     DeltaChunks1k = 16,
     DeltaChunkLen = 64,
     ShardRows1k = 512,
-    SmallRows = 32
+    SmallRows = 8
 ];
 
 pub type SmallLayerRows = Small<HbmTensor<bf16, Chips, m![SmallRows, Hidden]>>;
