@@ -2,7 +2,8 @@
 
 use crate::Op;
 use crate::schedule::algebra::{Mapping, Transfer, is_legal_convert};
-use furiosa_opt_std::prelude::{Device, DeviceSend};
+use furiosa_opt_core::{AsDm, AsHbm, Convert as CoreConvert, DmOf, HbmOf};
+use furiosa_opt_std::prelude::{Device, DeviceSend, MaterializableScalar};
 use std::marker::PhantomData;
 
 /// Maximum slice span of a single intra-DMN switch broadcast ring.
@@ -30,6 +31,42 @@ impl<From: Mapping, To: Mapping, const TRANSFER: Transfer> Convert<From, To, TRA
     /// Returns whether converting `From` into `To` over `TRANSFER` satisfies boundary rules.
     pub const fn is_legal() -> bool {
         legal_boundary::<From, To>(TRANSFER)
+    }
+
+    /// Stages an HBM tensor in `From` into a DM tensor in `To` via TDMA.
+    pub fn to_dm<I>(device: &mut Device, input: I) -> DmOf<I::Scalar, To>
+    where
+        From: Mapping<Chip = To::Chip>,
+        I: AsHbm<From::Chip, From::InSlice>,
+    {
+        CoreConvert::<From, To, TRANSFER>::to_dm(device, input)
+    }
+
+    /// Commits a DM tensor in `From` into an HBM tensor in `To` via TDMA.
+    pub fn to_hbm<I>(device: &mut Device, input: I) -> HbmOf<I::Scalar, To>
+    where
+        From: Mapping<Chip = To::Chip>,
+        I: AsDm<From::Chip, From::Cluster, From::Slice, From::InSlice>,
+    {
+        CoreConvert::<From, To, TRANSFER>::to_hbm(device, input)
+    }
+
+    /// Repartitions a DM tensor from `From` into `To` via TDMA, Switch, or PDMA.
+    pub fn repartition<I>(device: &mut Device, input: I) -> DmOf<I::Scalar, To>
+    where
+        I: AsDm<From::Chip, From::Cluster, From::Slice, From::InSlice>,
+    {
+        CoreConvert::<From, To, TRANSFER>::repartition(device, input)
+    }
+
+    /// Repacks an HBM tensor from `From` into `To` via TDMA or PDMA.
+    pub fn repack<I>(device: &mut Device, input: I) -> HbmOf<I::Scalar, To>
+    where
+        From: Mapping<Chip = To::Chip>,
+        I: AsHbm<From::Chip, From::InSlice>,
+        I::Scalar: MaterializableScalar,
+    {
+        CoreConvert::<From, To, TRANSFER>::repack(device, input)
     }
 }
 
