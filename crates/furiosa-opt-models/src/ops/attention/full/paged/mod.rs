@@ -503,7 +503,13 @@ mod tests {
         >::default();
         let heads: Heads<R, KvHeads, G, Head> = query.to_dm(&mut device.tdma);
         let query = Live::<(), R>::read(live).with(heads);
-        let output = Op::forward(&attention, &mut *device, (&query, &*pool, pages));
+        let output = crate::Module::forward(
+            &attention,
+            &mut *device,
+            (),
+            &mut (),
+            (&query, &*pool, pages),
+        );
         output
             .value()
             .view()

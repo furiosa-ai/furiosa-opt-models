@@ -125,8 +125,21 @@ mod tests {
                 &mut (),
                 dense_in,
             );
-            let sparse_out =
-                Module::forward(&attend, device, MainBf16::default(), &mut (), sparse_in);
+            let sparse_out = Module::forward(
+                &attend,
+                &mut *device,
+                MainBf16::default(),
+                &mut (),
+                sparse_in,
+            );
+            let _tdma_select = Module::forward(
+                &select,
+                &mut *device,
+                Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>,
+                &mut (),
+                select_in,
+            );
+            let _plain_select = Module::forward(&select, device, (), &mut (), select_in);
             (picked, window_out, dense_out, sparse_out)
         };
     }

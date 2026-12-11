@@ -21,6 +21,7 @@ use crate::ops::pointwise::SwiGlu;
 use crate::ops::routing::{Compaction, Routes};
 use crate::ops::swiglu::GateUp;
 use crate::ops::vector::Silu as _;
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::form::{fp8, grouped::Packets};
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::residency::Residency;
@@ -650,35 +651,11 @@ impl<
     Chips: M,
     First,
 >
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
         &Routes<Rows, TopK, Chips>,
     )> for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
-where
-    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-    WeightForm: for<'a> Op<
-            &'a HbmTensor<bf16, Chips, m![Hidden]>,
-            Output = HbmTensor<bf16, Chips, m![Hidden]>,
-        >,
 {
-    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (activations, routes): (
-            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-            &Routes<Rows, TopK, Chips>,
-        ),
-    ) -> Self::Output {
-        self.eval_direct(
-            device,
-            activations,
-            &routes.indices,
-            &routes.weights,
-            Rows::SIZE,
-        )
-    }
 }
 
 impl<
@@ -690,12 +667,18 @@ impl<
     TopK: AxisName,
     Chips: M,
     First,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
 >
-    Op<(
-        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-        &Routes<Rows, TopK, Chips>,
-        &Value<Chips>,
-    )> for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Routes<Rows, TopK, Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
 where
     First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
     WeightForm: for<'a> Op<
@@ -708,12 +691,137 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        (activations, routes): (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Routes<Rows, TopK, Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "GroupedSwiGlu executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
+                "GroupedSwiGlu requires Quant::Fp8, Quant::Nvfp4, or Quant::Inherit"
+            );
+        }
+        self.eval_direct(
+            device,
+            activations,
+            &routes.indices,
+            &routes.weights,
+            Rows::SIZE,
+        )
+    }
+}
+
+impl_plain_env!(
+    [
+        WeightForm,
+        Rows: AxisName,
+        Hidden: AxisName,
+        Intermediate: AxisName,
+        const LOCAL_EXPERTS: usize,
+        TopK: AxisName,
+        Chips: M,
+        First
+    ]
+    for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>,
+    input = (
+        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        &Routes<Rows, TopK, Chips>,
+    ),
+    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>
+    where
+        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+        WeightForm: for<'a> Op<
+                &'a HbmTensor<bf16, Chips, m![Hidden]>,
+                Output = HbmTensor<bf16, Chips, m![Hidden]>,
+            >
+);
+
+impl<
+    WeightForm,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    const LOCAL_EXPERTS: usize,
+    TopK: AxisName,
+    Chips: M,
+    First,
+>
+    !Op<(
+        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        &Routes<Rows, TopK, Chips>,
+        &Value<Chips>,
+    )> for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+{
+}
+
+impl<
+    WeightForm,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    const LOCAL_EXPERTS: usize,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Routes<Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    WeightForm: for<'a> Op<
+            &'a HbmTensor<bf16, Chips, m![Hidden]>,
+            Output = HbmTensor<bf16, Chips, m![Hidden]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (activations, routes, count): (
             &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
             &Routes<Rows, TopK, Chips>,
             &Value<Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "GroupedSwiGlu executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
+                "GroupedSwiGlu requires Quant::Fp8, Quant::Nvfp4, or Quant::Inherit"
+            );
+        }
         let live_rows = count.extent::<m![Rows]>();
         self.eval_direct(
             device,
@@ -724,6 +832,33 @@ where
         )
     }
 }
+
+impl_plain_env!(
+    [
+        WeightForm,
+        Rows: AxisName,
+        Hidden: AxisName,
+        Intermediate: AxisName,
+        const LOCAL_EXPERTS: usize,
+        TopK: AxisName,
+        Chips: M,
+        First
+    ]
+    for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>,
+    input = (
+        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        &Routes<Rows, TopK, Chips>,
+        &Value<Chips>,
+    ),
+    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>
+    where
+        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+        WeightForm: for<'a> Op<
+                &'a HbmTensor<bf16, Chips, m![Hidden]>,
+                Output = HbmTensor<bf16, Chips, m![Hidden]>,
+            >
+);
 
 impl<
     WeightForm,
@@ -736,10 +871,35 @@ impl<
     Chips: M,
     First,
 >
-    Op<(
+    !Op<(
         &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
         &Routes<Rows, TopK, Chips>,
     )> for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+{
+}
+
+impl<
+    WeightForm,
+    Aux,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    const LOCAL_EXPERTS: usize,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
+            &Routes<Rows, TopK, Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
 where
     First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
     WeightForm: for<'a> Op<
@@ -752,11 +912,27 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         ((activations, _, count), routes): (
             &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
             &Routes<Rows, TopK, Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "GroupedSwiGlu executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
+                "GroupedSwiGlu requires Quant::Fp8, Quant::Nvfp4, or Quant::Inherit"
+            );
+        }
         let live_rows = count.extent::<m![Rows]>();
         self.eval_direct(
             device,
@@ -767,6 +943,33 @@ where
         )
     }
 }
+
+impl_plain_env!(
+    [
+        WeightForm,
+        Aux,
+        Rows: AxisName,
+        Hidden: AxisName,
+        Intermediate: AxisName,
+        const LOCAL_EXPERTS: usize,
+        TopK: AxisName,
+        Chips: M,
+        First
+    ]
+    for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>,
+    input = (
+        &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
+        &Routes<Rows, TopK, Chips>,
+    ),
+    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>
+    where
+        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+        WeightForm: for<'a> Op<
+                &'a HbmTensor<bf16, Chips, m![Hidden]>,
+                Output = HbmTensor<bf16, Chips, m![Hidden]>,
+            >
+);
 
 impl<
     Gate,
@@ -781,11 +984,48 @@ impl<
     Chips: M,
     First,
 >
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
         &Compaction<LocalExperts, Rows, TopK, Chips>,
         &Value<Chips>,
     )>
+    for GroupedSwiGlu<
+        ExpertProj<Gate, Up, Down, Hidden, Intermediate, Chips>,
+        Hidden,
+        Intermediate,
+        LOCAL_EXPERTS,
+        TopK,
+        Chips,
+        First,
+    >
+{
+}
+
+impl<
+    Gate,
+    Up,
+    Down,
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    const LOCAL_EXPERTS: usize,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    >
     for GroupedSwiGlu<
         ExpertProj<Gate, Up, Down, Hidden, Intermediate, Chips>,
         Hidden,
@@ -807,16 +1047,70 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (activations, compaction, count): (
             &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
             &Compaction<LocalExperts, Rows, TopK, Chips>,
             &Value<Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "GroupedSwiGlu executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
+                "GroupedSwiGlu requires Quant::Fp8, Quant::Nvfp4, or Quant::Inherit"
+            );
+        }
         let live_rows = count.extent::<m![Rows]>();
         self.eval_compacted(device, activations, compaction, live_rows)
     }
 }
+
+impl_plain_env!(
+    [
+        Gate,
+        Up,
+        Down,
+        LocalExperts: AxisName,
+        Rows: AxisName,
+        Hidden: AxisName,
+        Intermediate: AxisName,
+        const LOCAL_EXPERTS: usize,
+        TopK: AxisName,
+        Chips: M,
+        First
+    ]
+    for GroupedSwiGlu<
+        ExpertProj<Gate, Up, Down, Hidden, Intermediate, Chips>,
+        Hidden,
+        Intermediate,
+        LOCAL_EXPERTS,
+        TopK,
+        Chips,
+        First,
+    >,
+    input = (
+        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        &Compaction<LocalExperts, Rows, TopK, Chips>,
+        &Value<Chips>,
+    ),
+    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>
+    where
+        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+        ExpertProj<Gate, Up, Down, Hidden, Intermediate, Chips>: for<'a> Op<
+                &'a HbmTensor<bf16, Chips, m![Hidden]>,
+                Output = HbmTensor<bf16, Chips, m![Hidden]>,
+            >
+);
 
 impl<
     W,
@@ -832,11 +1126,60 @@ impl<
     Chips: M,
     First,
 >
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
         &Compaction<LocalExperts, Rows, TopK, Chips>,
         &Value<Chips>,
     )>
+    for GroupedSwiGlu<
+        ExpertBatched<
+            Linear<
+                Hidden,
+                GateUp<Intermediate>,
+                Chips,
+                fp8::Rows<m![Hidden], m![{ Symbol<GateUp<Intermediate>> }], W, S, PackedTile<Tile>>,
+            >,
+            DownProj,
+            Hidden,
+            Intermediate,
+            Chips,
+        >,
+        Hidden,
+        Intermediate,
+        LOCAL_EXPERTS,
+        TopK,
+        Chips,
+        First,
+    >
+{
+}
+
+impl<
+    W,
+    S,
+    Tile: AxisName,
+    DownProj,
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    const LOCAL_EXPERTS: usize,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    >
     for GroupedSwiGlu<
         ExpertBatched<
             Linear<
@@ -883,12 +1226,28 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (activations, compaction, count): (
             &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
             &Compaction<LocalExperts, Rows, TopK, Chips>,
             &Value<Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "GroupedSwiGlu executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
+                "GroupedSwiGlu requires Quant::Fp8, Quant::Nvfp4, or Quant::Inherit"
+            );
+        }
         type GuLinear<H, I, C, W, S, T> = Linear<
             H,
             GateUp<I>,
@@ -939,7 +1298,7 @@ where
             let gu0 = self.experts[e0]
                 .gate_up
                 .forward_w8a8_c0_kept_dm::<Rows, 32>(&mut *device, &operand);
-            let mid0 = SwiGlu.forward(&mut *device, &gu0);
+            let mid0 = Op::forward(&SwiGlu, &mut *device, &gu0);
             let out0 = self.experts[e0].down.forward(&mut *device, (&mid0, count));
             let mut accum = scale_to_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 8>(
                 device,
@@ -956,7 +1315,7 @@ where
                 let gu = self.experts[e]
                     .gate_up
                     .forward_w8a8_c0_kept_dm::<Rows, 32>(&mut *device, &operand);
-                let mid = SwiGlu.forward(&mut *device, &gu);
+                let mid = Op::forward(&SwiGlu, &mut *device, &gu);
                 let out = self.experts[e].down.forward(&mut *device, (&mid, count));
                 accum = fma_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 8>(
                     device,
@@ -986,7 +1345,7 @@ where
             let gu0 = self.experts[e0]
                 .gate_up
                 .forward_w8a8_c0_kept_dm::<Rows, 64>(&mut *device, &operand);
-            let mid0 = SwiGlu.forward(&mut *device, &gu0);
+            let mid0 = Op::forward(&SwiGlu, &mut *device, &gu0);
             let out0 = self.experts[e0].down.forward(&mut *device, (&mid0, count));
             let mut accum = scale_to_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 64>(
                 device,
@@ -1003,7 +1362,7 @@ where
                 let gu = self.experts[e]
                     .gate_up
                     .forward_w8a8_c0_kept_dm::<Rows, 64>(&mut *device, &operand);
-                let mid = SwiGlu.forward(&mut *device, &gu);
+                let mid = Op::forward(&SwiGlu, &mut *device, &gu);
                 let out = self.experts[e].down.forward(&mut *device, (&mid, count));
                 accum = fma_accum_prefix::<LocalExperts, Rows, Hidden, Chips, 64>(
                     device,
@@ -1024,7 +1383,7 @@ where
             let gu0 = self.experts[e0]
                 .gate_up
                 .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
-            let mid0 = crate::ops::linear::GroupedOut(SwiGlu).forward(&mut *device, &gu0);
+            let mid0 = Op::forward(&crate::ops::linear::GroupedOut(SwiGlu), &mut *device, &gu0);
             let out0 = self.experts[e0].down.forward(&mut *device, (&mid0, count));
             let mut accum = scale_to_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
                 device,
@@ -1042,7 +1401,7 @@ where
                 let gu = self.experts[e]
                     .gate_up
                     .forward_w8a8_kept_dm::<Rows>(&mut *device, &operand);
-                let mid = crate::ops::linear::GroupedOut(SwiGlu).forward(&mut *device, &gu);
+                let mid = Op::forward(&crate::ops::linear::GroupedOut(SwiGlu), &mut *device, &gu);
                 let out = self.experts[e].down.forward(&mut *device, (&mid, count));
                 accum = fma_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
                     device,
@@ -1058,6 +1417,70 @@ where
     }
 }
 
+impl_plain_env!(
+    [
+        W,
+        S,
+        Tile: AxisName,
+        DownProj,
+        LocalExperts: AxisName,
+        Rows: AxisName,
+        Hidden: AxisName,
+        Intermediate: AxisName,
+        const LOCAL_EXPERTS: usize,
+        TopK: AxisName,
+        Chips: M,
+        First
+    ]
+    for GroupedSwiGlu<
+        ExpertBatched<
+            Linear<
+                Hidden,
+                GateUp<Intermediate>,
+                Chips,
+                fp8::Rows<m![Hidden], m![{ Symbol<GateUp<Intermediate>> }], W, S, PackedTile<Tile>>,
+            >,
+            DownProj,
+            Hidden,
+            Intermediate,
+            Chips,
+        >,
+        Hidden,
+        Intermediate,
+        LOCAL_EXPERTS,
+        TopK,
+        Chips,
+        First,
+    >,
+    input = (
+        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        &Compaction<LocalExperts, Rows, TopK, Chips>,
+        &Value<Chips>,
+    ),
+    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>
+    where
+        W: Borrow<HbmTensor<f8e4m3, Chips, Packets<Hidden, GateUp<Intermediate>, Tile>>>,
+        S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<Intermediate>> }]>>,
+        DownProj: for<'a> Op<
+                (
+                    &'a HbmTensor<
+                        bf16,
+                        Chips,
+                        m![
+                            Intermediate
+                                / ({ Symbol<crate::ops::linear::SliceOutputs<Hidden, GateUp<Intermediate>, Rows>> }),
+                            Rows,
+                            Intermediate
+                                % ({ Symbol<crate::ops::linear::SliceOutputs<Hidden, GateUp<Intermediate>, Rows>> })
+                        ],
+                    >,
+                    &'a Value<Chips>,
+                ),
+                Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            >
+);
+
 impl<
     WeightForm,
     Aux,
@@ -1070,10 +1493,36 @@ impl<
     Chips: M,
     First,
 >
-    Op<(
+    !Op<(
         &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
         &Compaction<LocalExperts, Rows, TopK, Chips>,
     )> for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+{
+}
+
+impl<
+    WeightForm,
+    Aux,
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    const LOCAL_EXPERTS: usize,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
 where
     First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
     WeightForm: for<'a> Op<
@@ -1086,15 +1535,59 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         ((activations, _, count), compaction): (
             &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
             &Compaction<LocalExperts, Rows, TopK, Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "GroupedSwiGlu executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "GroupedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Fp8 | Quant::Nvfp4 | Quant::Inherit),
+                "GroupedSwiGlu requires Quant::Fp8, Quant::Nvfp4, or Quant::Inherit"
+            );
+        }
         let live_rows = count.extent::<m![Rows]>();
         self.eval_compacted(device, activations, compaction, live_rows)
     }
 }
+
+impl_plain_env!(
+    [
+        WeightForm,
+        Aux,
+        LocalExperts: AxisName,
+        Rows: AxisName,
+        Hidden: AxisName,
+        Intermediate: AxisName,
+        const LOCAL_EXPERTS: usize,
+        TopK: AxisName,
+        Chips: M,
+        First
+    ]
+    for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>,
+    input = (
+        &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
+        &Compaction<LocalExperts, Rows, TopK, Chips>,
+    ),
+    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>
+    where
+        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+        WeightForm: for<'a> Op<
+                &'a HbmTensor<bf16, Chips, m![Hidden]>,
+                Output = HbmTensor<bf16, Chips, m![Hidden]>,
+            >
+);
 
 #[derive(Clone, Debug)]
 struct MoePrefixRows<const P: usize>;

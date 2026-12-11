@@ -10,15 +10,16 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::BitReq::{Ignore, One, Zero};
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
 use crate::load::Load;
 use crate::ops::linear::kernel::Rounded;
 use crate::ops::routing::Routes;
 use crate::ops::swiglu::Term;
 use crate::ops::vector::{Quantization, Silu as _};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
+use crate::{Module, Op};
 
 const MATCHED: TagGuard = TagGuard::matches([One, Ignore, Ignore, Ignore]);
 const NOT_MATCHED: TagGuard = TagGuard::matches([Zero, Ignore, Ignore, Ignore]);
@@ -513,10 +514,51 @@ impl<
     LocalIds,
     RowRanks,
 >
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
         &Routes<Rows, TopK, Chips>,
     )>
+    for StackedSwiGlu<
+        Rows,
+        Hidden,
+        Intermediate,
+        Experts,
+        TopK,
+        Wave,
+        Chips,
+        StackedFp8<Experts, Hidden, Intermediate, Chips, GuCodes, GuScales, DownCodes, DownScales>,
+        LocalIds,
+        RowRanks,
+    >
+{
+}
+
+impl<
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    Experts: AxisName,
+    TopK: AxisName,
+    Wave: AxisName,
+    Chips: M,
+    GuCodes,
+    GuScales,
+    DownCodes,
+    DownScales,
+    LocalIds,
+    RowRanks,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Routes<Rows, TopK, Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    >
     for StackedSwiGlu<
         Rows,
         Hidden,
@@ -542,12 +584,26 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (x, routes): (
             &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
             &Routes<Rows, TopK, Chips>,
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StackedSwiGlu executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StackedSwiGlu requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Fp8 | Quant::Inherit),
+                "StackedSwiGlu requires Quant::Fp8 or Quant::Inherit"
+            );
             assert!(Rows::SIZE >= 16 && Rows::SIZE <= 512 && Rows::SIZE.is_power_of_two());
             assert!(
                 Experts::SIZE >= SuperGroup::SIZE * 2
@@ -3201,6 +3257,49 @@ where
     }
 }
 
+impl_plain_env!(
+    [
+        Rows: AxisName,
+        Hidden: AxisName,
+        Intermediate: AxisName,
+        Experts: AxisName,
+        TopK: AxisName,
+        Wave: AxisName,
+        Chips: M,
+        GuCodes,
+        GuScales,
+        DownCodes,
+        DownScales,
+        LocalIds,
+        RowRanks
+    ]
+    for StackedSwiGlu<
+        Rows,
+        Hidden,
+        Intermediate,
+        Experts,
+        TopK,
+        Wave,
+        Chips,
+        StackedFp8<Experts, Hidden, Intermediate, Chips, GuCodes, GuScales, DownCodes, DownScales>,
+        LocalIds,
+        RowRanks,
+    >,
+    input = (
+        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+        &Routes<Rows, TopK, Chips>,
+    ),
+    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>
+    where
+        GuCodes: Borrow<HbmTensor<f8e4m3, Chips, GuPackets<Experts, Hidden, Intermediate>>>,
+        GuScales: Borrow<HbmTensor<f32, Chips, GuScaleLayout<Experts, Intermediate>>>,
+        DownCodes: Borrow<HbmTensor<f8e4m3, Chips, DownPackets<Experts, Hidden, Intermediate>>>,
+        DownScales: Borrow<HbmTensor<f32, Chips, DownScaleLayout<Experts, Hidden, Intermediate>>>,
+        LocalIds: Borrow<HbmTensor<i32, Chips, m![Experts, 1 # 2]>>,
+        RowRanks: Borrow<HbmTensor<i32, Chips, m![Rows, 1 # 2]>>
+);
+
 /// Repack `[Chips, E, Term(2), I, H]` FP8 E4M3 weights into [`GuPackets`] in parallel.
 pub fn pack_gate_up_fp8<E: AxisName, H: AxisName, I: AxisName, Chips: M>(
     src: &[f8e4m3],
@@ -4889,4 +4988,36 @@ fn combine_topk<Rows: AxisName, Hidden: AxisName, TopK: AxisName, Chips: M>(
     }
 
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `StackedSwiGlu` honors `Method<{ Context::Main }, { Transfer::Noop|Tdma }, { Quant::Fp8|Inherit }>` and plain env.
+    #[test]
+    fn stacked_swiglu_honors_method_and_plain_env() {
+        axes![R = 64, H = 4096, I = 512, E = 64, K = 8, W = 32];
+        type Leaf = StackedSwiGlu<R, H, I, E, K, W, Chip>;
+        type MainFp8 = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>;
+        type MainNoop = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>;
+
+        let _witness: fn(
+            &mut Device,
+            &Leaf,
+            &HbmTensor<bf16, Chip, m![R, H]>,
+            &Routes<R, K, Chip>,
+        ) -> HbmTensor<bf16, Chip, m![R, H]> = |device, leaf, x, routes| {
+            let _a = Module::forward(leaf, &mut *device, MainFp8::default(), &mut (), (x, routes));
+            let _b = Module::forward(
+                leaf,
+                &mut *device,
+                MainNoop::default(),
+                &mut (),
+                (x, routes),
+            );
+            Module::forward(leaf, device, (), &mut (), (x, routes))
+        };
+        let _ = _witness;
+    }
 }

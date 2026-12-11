@@ -6,12 +6,13 @@
 //!   earlier entries, finds the exact `TOP_K`-th key by bit bisection, and compacts the selected
 //!   entry indices and visibility masks.
 
-use crate::Op;
 use crate::load::Load;
+use crate::schedule::algebra::{Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
+use crate::{Module, Op};
 use furiosa_opt_core::{Context, Mapping};
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
@@ -477,25 +478,12 @@ impl<
     Entries: AxisName,
     Chips: M + 'static,
 >
-    Op<(
+    !Op<(
         &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
         &PagedKeys<IndexDim, Chips>,
         &IndexTable<Rows, Entries, Chips>,
     )> for IndexSelect<TOP_K, IndexHeads, IndexDim>
 {
-    type Output = Selection<Rows, TOP_K, Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, keys, table): (
-            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
-            &PagedKeys<IndexDim, Chips>,
-            &IndexTable<Rows, Entries, Chips>,
-        ),
-    ) -> Self::Output {
-        Self::run_live(device, query, keys, table, Rows::SIZE)
-    }
 }
 
 impl<
@@ -505,19 +493,116 @@ impl<
     Rows: AxisName,
     Entries: AxisName,
     Chips: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
 >
-    Op<(
-        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
-        &PagedKeys<IndexDim, Chips>,
-        &IndexTable<Rows, Entries, Chips>,
-        &Value<Chips>,
-    )> for IndexSelect<TOP_K, IndexHeads, IndexDim>
+    Module<
+        (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeys<IndexDim, Chips>,
+            &IndexTable<Rows, Entries, Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for IndexSelect<TOP_K, IndexHeads, IndexDim>
 {
     type Output = Selection<Rows, TOP_K, Chips>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        (query, keys, table): (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeys<IndexDim, Chips>,
+            &IndexTable<Rows, Entries, Chips>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "IndexSelect executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "IndexSelect requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "IndexSelect requires Quant::Inherit or Quant::Bf16"
+            );
+        }
+        Self::run_live(device, query, keys, table, Rows::SIZE)
+    }
+}
+
+impl_plain_env!(
+    [
+        const TOP_K: usize,
+        IndexHeads: AxisName,
+        IndexDim: AxisName,
+        Rows: AxisName,
+        Entries: AxisName,
+        Chips: M + 'static
+    ]
+    for IndexSelect<TOP_K, IndexHeads, IndexDim>,
+    input = (
+        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+        &PagedKeys<IndexDim, Chips>,
+        &IndexTable<Rows, Entries, Chips>,
+    ),
+    output = Selection<Rows, TOP_K, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
+
+impl<
+    const TOP_K: usize,
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    Entries: AxisName,
+    Chips: M + 'static,
+>
+    !Op<(
+        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+        &PagedKeys<IndexDim, Chips>,
+        &IndexTable<Rows, Entries, Chips>,
+        &Value<Chips>,
+    )> for IndexSelect<TOP_K, IndexHeads, IndexDim>
+{
+}
+
+impl<
+    const TOP_K: usize,
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    Entries: AxisName,
+    Chips: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeys<IndexDim, Chips>,
+            &IndexTable<Rows, Entries, Chips>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for IndexSelect<TOP_K, IndexHeads, IndexDim>
+{
+    type Output = Selection<Rows, TOP_K, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, keys, table, live): (
             &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
             &PagedKeys<IndexDim, Chips>,
@@ -525,10 +610,44 @@ impl<
             &Value<Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "IndexSelect executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "IndexSelect requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "IndexSelect requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let count = live.extent::<m![Rows]>();
         Self::run_live(device, query, keys, table, count)
     }
 }
+
+impl_plain_env!(
+    [
+        const TOP_K: usize,
+        IndexHeads: AxisName,
+        IndexDim: AxisName,
+        Rows: AxisName,
+        Entries: AxisName,
+        Chips: M + 'static
+    ]
+    for IndexSelect<TOP_K, IndexHeads, IndexDim>,
+    input = (
+        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+        &PagedKeys<IndexDim, Chips>,
+        &IndexTable<Rows, Entries, Chips>,
+        &Value<Chips>,
+    ),
+    output = Selection<Rows, TOP_K, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
 
 /// Number of low bits reserved to distinguish `entries` positions (`1..=14`).
 #[derive(Clone, Debug)]
@@ -667,18 +786,46 @@ impl<
     Block: AxisName,
     Chips: M + 'static,
 >
-    Op<(
+    !Op<(
         &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
         &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
         &BlockIndexTable<Rows, RowBlocks, Chips>,
         &Value<Chips>,
     )> for IndexSelect<TOP_K, IndexHeads, IndexDim>
 {
+}
+
+impl<
+    const TOP_K: usize,
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    Pages: AxisName,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    Chips: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+            &BlockIndexTable<Rows, RowBlocks, Chips>,
+            &Value<Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for IndexSelect<TOP_K, IndexHeads, IndexDim>
+{
     type Output = BlockSelection<Rows, TOP_K, Block, Chips>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, keys, table, live): (
             &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
             &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
@@ -687,6 +834,18 @@ impl<
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "IndexSelect executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "IndexSelect requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "IndexSelect requires Quant::Inherit or Quant::Bf16"
+            );
             assert!(
                 Block::SIZE >= 16 && Block::SIZE.is_multiple_of(16),
                 "Block must be a positive multiple of 16"
@@ -904,6 +1063,28 @@ impl<
         BlockSelection { pages, mask }
     }
 }
+
+impl_plain_env!(
+    [
+        const TOP_K: usize,
+        IndexHeads: AxisName,
+        IndexDim: AxisName,
+        Rows: AxisName,
+        Pages: AxisName,
+        RowBlocks: AxisName,
+        Block: AxisName,
+        Chips: M + 'static
+    ]
+    for IndexSelect<TOP_K, IndexHeads, IndexDim>,
+    input = (
+        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+        &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+        &BlockIndexTable<Rows, RowBlocks, Chips>,
+        &Value<Chips>,
+    ),
+    output = BlockSelection<Rows, TOP_K, Block, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
+);
 
 pub const fn rank_bits(entries: usize) -> u32 {
     assert!(
