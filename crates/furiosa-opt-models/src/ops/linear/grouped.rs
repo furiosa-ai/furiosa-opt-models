@@ -6,12 +6,14 @@ use core::marker::PhantomData;
 use super::Linear;
 use super::rows::{KeptDm, QuantizedRows, RowDm};
 use crate::Op;
+use crate::ops::collective::Pieces;
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::GateUp;
 use crate::tensor::form::fp8;
 use crate::tensor::form::grouped::{DefaultTile, Grouped, Layout, Packets};
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::memory::Dm;
+use crate::tensor::parallel::Shard;
 use crate::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 
@@ -535,12 +537,67 @@ where
             usize,
             &HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
         ),
+    ) -> (
+        HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        HbmTensor<bf16, Chips, m![R, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
     ) {
         let weight = super::rows::grouped::PackedFp8 {
             codes: self.affine.weight.0.borrow(),
             scales: self.affine.weight.1.borrow(),
         };
-        weight.forward_quantized_halves(device, input, on_half_ready);
+        weight.forward_quantized_halves(device, input, on_half_ready)
+    }
+
+    pub(crate) fn forward_quantized_halves_split<SRow: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<Pieces<SRow, 2>, In, P, Chips>,
+        on_half_ready: impl FnMut(
+            &mut Device,
+            usize,
+            &HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        ),
+    ) -> (
+        HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+        HbmTensor<bf16, Chips, m![SRow, { Symbol<crate::tensor::parallel::Part<Out, 2>> }]>,
+    ) {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_quantized_halves_split(device, input, on_half_ready)
+    }
+}
+
+impl<In: AxisName, Out: AxisName, W, S, Format>
+    Linear<In, Out, m![{ Symbol<Shard<2>> }], fp8::Rows<m![In], m![Out], W, S, Format>>
+where
+    W: Borrow<HbmTensor<f8e4m3, m![{ Symbol<Shard<2>> }], Packets<In, Out>>>,
+    S: Borrow<HbmTensor<f32, m![{ Symbol<Shard<2>> }], m![Out]>>,
+{
+    pub(crate) fn forward_gathered<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<R, In, P, m![{ Symbol<Shard<2>> }]>,
+        output: &mut HbmTensor<bf16, m![{ Symbol<Shard<2>> }], m![{ Symbol<Pieces<R, 2>> }, Out]>,
+    ) {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_gathered(device, input, output);
+    }
+
+    pub(crate) fn forward_gathered_kept_dm<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        input: &QuantizedRows<R, In, P, m![{ Symbol<Shard<2>> }]>,
+    ) -> KeptDm<bf16, In, Out, Pieces<R, 2>, m![{ Symbol<Shard<2>> }]> {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_gathered_kept_dm(device, input)
     }
 }
 

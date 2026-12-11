@@ -5,12 +5,15 @@ use super::{ChipMap, Rows, Shard, resolve_transfer};
 use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::{
     Module, Op,
-    ops::linear::{KChunk, QuantizedRows},
+    ops::linear::{KChunk, KeptDm, Linear, QuantizedRows},
     tensor::{
+        form::{fp8, grouped::Packets},
         live::{BlockPrefix, Live, Partitioned},
+        memory::Dm,
         parallel::{Parallel, Part},
     },
 };
+use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
@@ -450,6 +453,65 @@ impl<const N: usize, const T: usize, const K: usize, const HEAD: usize>
             }
         }
         Tiled(tiles, PhantomData)
+    }
+}
+
+#[derive(DeviceSend)]
+pub struct GatherLinear<L, P> {
+    pub linear: L,
+    _placement: PhantomData<P>,
+}
+
+impl<L, P> GatherLinear<L, P> {
+    pub fn new(linear: L) -> Self {
+        Self {
+            linear,
+            _placement: PhantomData,
+        }
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, S: AxisName, const P: usize, W, Sc, Format>
+    Op<&'x QuantizedRows<S, In, P, ChipMap<2>>>
+    for GatherLinear<
+        Linear<In, Out, ChipMap<2>, fp8::Rows<m![In], m![Out], W, Sc, Format>>,
+        Parallel<2>,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Out>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, ChipMap<2>, m![{ Symbol<Pieces<S, 2>> }, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x QuantizedRows<S, In, P, ChipMap<2>>,
+    ) -> Self::Output {
+        let mut output = HbmTensor::new();
+        self.linear.forward_gathered(device, input, &mut output);
+        output
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, S: AxisName, const P: usize, W, Sc, Format>
+    Op<&'x QuantizedRows<S, In, P, ChipMap<2>>>
+    for GatherLinear<
+        Dm<Linear<In, Out, ChipMap<2>, fp8::Rows<m![In], m![Out], W, Sc, Format>>>,
+        Parallel<2>,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Out>>>,
+    Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Out]>>,
+{
+    type Output = KeptDm<bf16, In, Out, Pieces<S, 2>, ChipMap<2>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x QuantizedRows<S, In, P, ChipMap<2>>,
+    ) -> Self::Output {
+        self.linear.0.forward_gathered_kept_dm(device, input)
     }
 }
 

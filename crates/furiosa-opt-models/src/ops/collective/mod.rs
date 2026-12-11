@@ -16,8 +16,13 @@ use crate::{
 };
 pub use alltoall::AllToAll;
 use furiosa_opt_std::prelude::*;
-pub use gather::{AllGather, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole};
-pub use scatter::{LinearScatter, LinearScatterNorm, ReduceScatter, ReduceScatterNorm, ReduceScatterRms};
+pub use gather::{
+    AllGather, GatherLinear, InTiles, Pieces, Tile as GatherTile, TileRows, Tiled, Whole,
+};
+pub use scatter::{
+    Canonical, LinearScatter, LinearScatterNorm, LocalRemote, ReduceScatter, ReduceScatterNorm,
+    ReduceScatterRms,
+};
 
 mod alltoall;
 mod gather;
