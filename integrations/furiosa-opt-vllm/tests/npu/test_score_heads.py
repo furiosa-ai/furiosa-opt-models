@@ -13,8 +13,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 import pytest
-from conftest import Reference, leased_llm
+from conftest import leased_llm
 from integrations.conftest import INVENTORY
+from integrations.reference import ScoreReference
 from pydantic import JsonValue, TypeAdapter
 
 if TYPE_CHECKING:
@@ -45,9 +46,11 @@ class Head(NamedTuple):
     task: Literal["classify", "token_classify"] = "classify"
 
 
+CALIBRATED = Head(3, None, bias=True, calibrated=True)
+"""Three labels with a bias, which the pooler calibrates: the head token scores run with."""
 HEADS = [
     Head(1, None, bias=False),
-    Head(3, None, bias=True, calibrated=True),
+    CALIBRATED,
     Head(256, "multi_label_classification", bias=False),
     Head(2, "regression", bias=True),
 ]
@@ -164,7 +167,7 @@ def test_scores_last(served: Served, decoder: PreTrainedModel) -> None:
     if served.head.calibrated:
         # vLLM calibrates before it activates: (logit - MEAN) / SIGMA.
         actual = actual * SIGMA + MEAN
-    Reference(decoder, served.weight, served.bias).check(actual, torch.stack(rows))
+    ScoreReference(decoder, served.weight, served.bias).check(actual, torch.stack(rows))
 
 
 @heads
@@ -238,7 +241,7 @@ def test_refuses_classifier(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "head", [HEADS[0]._replace(task="token_classify")], ids=["tokens"], scope="module"
+    "head", [CALIBRATED._replace(task="token_classify")], ids=["tokens"], scope="module"
 )
 @pytest.mark.feature("Classification and rewards from a score head")
 def test_scores_tokens(served: Served, decoder: PreTrainedModel) -> None:
@@ -256,13 +259,7 @@ def test_scores_tokens(served: Served, decoder: PreTrainedModel) -> None:
         ids = torch.tensor([unactivated.prompt_token_ids])
         with torch.inference_mode():
             rows = decoder(input_ids=ids).last_hidden_state[0]
-        logits = unactivated.outputs.data
-        if served.head.calibrated:
-            logits = logits * SIGMA + MEAN
-        Reference(decoder, served.weight, served.bias).check(logits, rows)
-        expected = (
-            unactivated.outputs.data.sigmoid()
-            if served.head.labels == 1 and served.head.problem is None
-            else unactivated.outputs.data.softmax(-1)
+        ScoreReference(decoder, served.weight, served.bias).check(
+            unactivated.outputs.data * SIGMA + MEAN, rows
         )
-        torch.testing.assert_close(scored.outputs.data, expected)
+        torch.testing.assert_close(scored.outputs.data, unactivated.outputs.data.softmax(-1))

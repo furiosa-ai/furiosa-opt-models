@@ -71,6 +71,26 @@ def test_score_rows_are_not_pooled_again(monkeypatch: pytest.MonkeyPatch) -> Non
     assert torch.equal(output.embeddings[:, 0], torch.tensor([1.0, 3.0]))
 
 
+def test_score_rows_join_calls_and_keep_their_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Score rows of several calls join in order, each cut to the head's three label columns."""
+    scores = torch.arange(2 * 256, dtype=torch.float32).reshape(2, 256)
+
+    def run(*args: object, every: bool, **kwargs: object) -> object:
+        return iter([(None, Block(scores[:1])), (None, Block(scores[1:]))])
+
+    monkeypatch.setattr(embedding.sequence, "forward", run)
+    model = SimpleNamespace(
+        core=SimpleNamespace(
+            model=SimpleNamespace(output=engine.decoder.Output.SCORES, num_labels=3)
+        ),
+        pooler=None,
+    )
+
+    output = embedding.pool(object(), model, scheduled_batch(), forward_batch())
+
+    assert torch.equal(output.embeddings, scores[:, :3])
+
+
 def test_hidden_rows_keep_last_pooling(monkeypatch: pytest.MonkeyPatch) -> None:
     """Hidden-row embeddings still select each sequence's final row with the LAST pooler."""
     rows = torch.tensor([[0.0, 1.0], [2.0, 3.0], [4.0, 5.0]])

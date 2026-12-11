@@ -404,7 +404,7 @@ Asking for a feature that is not supported yet has one of three outcomes:
 Why each feature is not served yet:
 
 - **Sampling, logprobs and logit changes**: structured outputs (and so a `required` or named tool choice), custom logits processors, watermarking, penalties and logit bias. A decoder call returns each row's greedy token, not the scores of the vocabulary.
-- **Other score heads**: only the pinned Qwen3 sequence-classification checkpoint in [Qwen3 sequence score head](../models/qwen3-reranker.md) is verified. The engine can convert `classifier_from_token` weights to a score head, but these serving adapters do not expose that vocabulary-token input/output path. The original Qwen3 reranker also relies on its yes/no scoring prompt; engine conversion alone does not connect that behavior to either framework's rerank request path.
+- **Other score heads**: only a Qwen3 sequence-classification head is served; [Qwen3 Reranker](../models/qwen3-reranker.md#supported-sequence-score-head) explains why `classifier_from_token` and the original Qwen3 reranker are not.
 - **Prompt embeddings**: a decoder call takes token IDs.
 - **Multimodal inputs**: no served checkpoint answers about images, video or audio; Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but the engine serves no language model of it.
 - **Speculative methods other than ngram, suffix and draft model** (vLLM) or NGRAM and STANDALONE (SGLang).

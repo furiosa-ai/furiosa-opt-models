@@ -51,6 +51,7 @@ The platform disables CUDA graphs and piecewise CUDA graphs, and sets the schedu
 | Speculative decoding | 16 | Off | Off |
 
 A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
+[Integrating frameworks](../engine/frameworks.md#sglang-specifics) explains the overlap schedule and mixed chunks.
 
 ## Sequence score head
 
@@ -64,7 +65,6 @@ python -m sglang.launch_server \
 ```
 
 `/encode` returns the checkpoint's raw label scores in `embedding`. The engine selects the final score row for each sequence; the adapter returns those rows directly without SGLang pooling or embedding normalization. With no Qwen3 token-logprob chat template, the native cross-encoder `/v1/rerank` route orders documents by the raw score. Requests for `dimensions` and `return_pooled_hidden_states` are refused for scores.
-[Integrating frameworks](../engine/frameworks.md#sglang-specifics) explains the overlap schedule and mixed chunks.
 
 ## Speculative decoding
 

@@ -580,23 +580,22 @@ impl<'a, H: AxisName> Load<&'a Checkpoint> for Classifier<H> {
                 })
             });
             let weights = weights.collect::<Result<Vec<_>, _>>()?;
-            let bias_name = cx.field("bias", "bias", |cx| cx.name());
-            let bias_rows = classifier_bias(from, &bias_name, labels)?;
-            let biases = match bias_rows {
-                Some(rows) => {
-                    cx.read(&bias_name);
-                    rows.into_iter()
-                        .enumerate()
-                        .map(|(label, row)| {
-                            cx.field(&label.to_string(), "", |cx| {
-                                cx.upload::<f32, m![1], m![4], m![4]>(&HostTensor::from_vec(
-                                    row.to_vec(),
-                                ))
-                            })
+            // vLLM's conversion of the vocabulary head adds no bias, whatever `score.bias` holds.
+            let biases = match tokens {
+                Some(_) => Vec::new(),
+                None => cx.field("bias", "bias", |cx| {
+                    let name = cx.name();
+                    let Some(rows) = classifier_bias(from, &name, labels)? else {
+                        return Ok(Vec::new());
+                    };
+                    cx.read(&name);
+                    let biases = rows.into_iter().enumerate().map(|(label, row)| {
+                        cx.field(&label.to_string(), "", |cx| {
+                            cx.upload::<f32, m![1], m![4], m![4]>(&HostTensor::from_vec(row))
                         })
-                        .collect::<Result<Vec<_>, _>>()?
-                }
-                None => Vec::new(),
+                    });
+                    biases.collect::<Result<Vec<_>, _>>()
+                })?,
             };
             Ok(Self(Affine::new(Slice::from(weights), Slice::from(biases))))
         })
@@ -663,7 +662,7 @@ fn classifier_bias(
     from: &Checkpoint,
     name: &str,
     labels: usize,
-) -> Result<Option<Vec<[f32; 4]>>, LoadError> {
+) -> Result<Option<Vec<Vec<f32>>>, LoadError> {
     let Some(view) = from.get(name) else {
         return Ok(None);
     };
@@ -682,7 +681,7 @@ fn classifier_bias(
     Ok(Some(
         values
             .into_iter()
-            .map(|value| [value, 0.0, 0.0, 0.0])
+            .map(|value| vec![value, 0.0, 0.0, 0.0])
             .collect(),
     ))
 }
@@ -700,6 +699,8 @@ mod tests {
     /// selection.
     const LIVE: usize = 151_936 - 256;
 
+    /// A classifier bias is optional, one float a label, padded to its HBM row; another shape or
+    /// a non-float dtype is invalid data under the bias's name.
     #[test]
     fn classifier_bias_is_optional_and_padded_per_label() {
         let mut checkpoint = Checkpoint::default();
@@ -715,8 +716,19 @@ mod tests {
             .unwrap();
         assert_eq!(
             classifier_bias(&checkpoint, "score.bias", 2).unwrap(),
-            Some(vec![[1.25, 0.0, 0.0, 0.0], [-2.5, 0.0, 0.0, 0.0]])
+            Some(vec![vec![1.25, 0.0, 0.0, 0.0], vec![-2.5, 0.0, 0.0, 0.0]])
         );
+        let invalid = |result: Result<_, LoadError>| match result {
+            Err(LoadError::InvalidData { name, .. }) => name == "score.bias",
+            _ => false,
+        };
+        assert!(invalid(classifier_bias(&checkpoint, "score.bias", 3)));
+
+        let mut checkpoint = Checkpoint::default();
+        checkpoint
+            .insert("score.bias", safetensors::Dtype::I32, &[2], vec![0; 8])
+            .unwrap();
+        assert!(invalid(classifier_bias(&checkpoint, "score.bias", 2)));
     }
 
     #[device(chip = 1)]

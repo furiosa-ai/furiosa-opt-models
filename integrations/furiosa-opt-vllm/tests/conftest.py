@@ -23,7 +23,6 @@ from typing import TYPE_CHECKING, Any, Final, Required, TypeVar
 import pytest
 from integrations.conftest import INVENTORY, Device, Row, Session
 from integrations.features import FeatureTable
-from integrations.score_reference import ScoreReference as Reference  # noqa: F401
 from pydantic import ConfigDict, JsonValue, TypeAdapter, ValidationError, with_config
 from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
@@ -218,13 +217,7 @@ def serving() -> list[str]:
 def server(row: Row, flags: list[str], serving: list[str]) -> Generator[str]:
     """`vllm serve` with the row's documented flags and the module's `serving` ones, on a chip of
     its own."""
-    arguments = [
-        row["id"],
-        *(["--revision", row["revision"]] if row.get("revision") else []),
-        *flags,
-        *serving,
-    ]
-    with serve(arguments) as url:
+    with serve([row["id"], "--revision", row["revision"], *flags, *serving]) as url:
         yield url
 
 

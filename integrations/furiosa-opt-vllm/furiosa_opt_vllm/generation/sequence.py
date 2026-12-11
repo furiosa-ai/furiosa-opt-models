@@ -164,8 +164,6 @@ def forward(
                             )
                         read = Sampled(paged.forward(runner, model.model.forward, call, feed))
                     case engine.decoder.Output.SCORES:
-                        if runner.pooler is None:
-                            raise RuntimeError("a sequence score head requires a pooling runner")
                         scores = paged.forward(runner, model.model.forward, call, feed)
                         num_labels = model.model.num_labels
                         if num_labels is None:

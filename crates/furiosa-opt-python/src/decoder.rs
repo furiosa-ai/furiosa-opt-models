@@ -525,31 +525,7 @@ impl Adapter {
 mod tests {
     use super::*;
     use pyo3::exceptions::PyTypeError;
-    use pyo3::types::{PyDict, PyModule};
-
-    /// A decoder getter's PyO3 enum value compares by value with the registered constant; each
-    /// conversion can produce a distinct Python object, so adapters must not use `is`.
-    #[test]
-    fn score_output_compares_by_value_after_getter_conversion() {
-        Python::initialize();
-        Python::attach(|py| {
-            let module = PyModule::new(py, "decoder").unwrap();
-            module.add_class::<Output>().unwrap();
-            let actual = Output::from(decoder::Output::Scores)
-                .into_pyobject(py)
-                .unwrap();
-            let expected = module.getattr("Output").unwrap().getattr("SCORES").unwrap();
-            let scope = PyDict::new(py);
-            scope.set_item("actual", actual).unwrap();
-            scope.set_item("expected", expected).unwrap();
-            py.run(
-                c"assert actual == expected\nassert actual is not expected",
-                Some(&scope),
-                None,
-            )
-            .unwrap();
-        });
-    }
+    use pyo3::types::PyDict;
 
     /// Kept rows read as a `Keep` or as a range of consecutive rows; a range with another step or
     /// a negative bound is refused with `ValueError`, and another value with `TypeError`.

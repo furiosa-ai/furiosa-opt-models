@@ -17,7 +17,7 @@ The platform accepts these values:
 | `--max-model-len` | At most the decoder's compiled window, which startup names otherwise |
 | `--kv-cache-dtype` | `auto`, `bfloat16`; startup refuses a dtype the model does not cache in with the engine's reason ([FP8 KV cache](index.md#features-not-supported-yet) is not supported yet) |
 | `--tensor-parallel-size` | 1, or a chip count the model is compiled to split over; a refused count names the accepted ones |
-| `--convert classify` | The pinned [Qwen3 sequence score head](../models/qwen3-reranker.md) |
+| `--convert classify` | A `Qwen3ForSequenceClassification` checkpoint with a score head of 1 to 256 labels; `classifier_from_token` is refused ([Qwen3 Reranker](../models/qwen3-reranker.md#supported-sequence-score-head)) |
 | `head_dtype` in `--hf-overrides` | `float32`, the pooling default, for a score head |
 | `rope_parameters` and `max_position_embeddings` in `--hf-overrides` | A `rope_type` the engine computes, with `rope_theta`, within the compiled window ([Extend the context](index.md#extend-the-context-past-the-trained-length)) |
 | Data, prefill context and decode context parallel degrees, `--nnodes` | 1 |

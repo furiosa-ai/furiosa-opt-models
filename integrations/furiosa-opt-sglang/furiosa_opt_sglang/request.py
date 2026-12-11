@@ -96,15 +96,15 @@ def validate_request(
         case EmbeddingReqInput():
             audio = None
             _ = Embedding.parse(obj)
+            if is_sequence_classifier(
+                cast("PretrainedConfig", manager.model_config.hf_config).architectures or []
+            ):
+                if obj.dimensions is not None:
+                    raise ValueError("a score head does not support embedding dimensions")
+                if obj.return_pooled_hidden_states:
+                    raise ValueError("a score head does not return pooled hidden states")
         case _:
             assert_never(obj)
-    if isinstance(obj, EmbeddingReqInput) and is_sequence_classifier(
-        cast("PretrainedConfig", manager.model_config.hf_config).architectures or []
-    ):
-        if obj.dimensions is not None:
-            raise ValueError("a score head does not support embedding dimensions")
-        if obj.return_pooled_hidden_states:
-            raise ValueError("a score head does not return pooled hidden states")
     acoustic = manager.model_config.is_encoder_decoder and hasattr(
         # SGLang leaves the checkpoint's Transformers config untyped.
         cast("PretrainedConfig", manager.model_config.hf_config),

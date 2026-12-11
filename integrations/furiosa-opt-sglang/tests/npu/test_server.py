@@ -20,7 +20,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 from integrations.conftest import INVENTORY, Device, Session
-from integrations.score_reference import ScoreReference
+from integrations.reference import ScoreReference
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -91,15 +91,7 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
     }.get(metafunc.function.__name__)
     if rows is not None:
         selected = Session.of(metafunc.config).select(rows)
-        if metafunc.function.__name__ == "test_reranks_with_score_head":
-            metafunc.parametrize(
-                ("row", "server"),
-                [(row, row) for row in selected],
-                indirect=["server"],
-                ids=[row["id"] for row in selected],
-            )
-        else:
-            metafunc.parametrize("server", served(selected), indirect=True)
+        metafunc.parametrize("server", served(selected), indirect=True)
 
 
 def served(rows: Sequence[Mapping[str, Any]]) -> list[Any]:
@@ -1008,7 +1000,6 @@ def test_detects_watermark(server: Callable[..., HTTPResponse]) -> None:
 def test_classifies(server: Callable[..., HTTPResponse]) -> None:
     """Compare label scores to the BF16 backbone and FP32 checkpoint projection."""
     import torch
-    from transformers import AutoModelForSequenceClassification
 
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
@@ -1016,13 +1007,7 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
         prompts: list[list[int]] = json.load(response)["tokens"]
     with server("/encode", {"input_ids": prompts}) as response:
         actual = torch.tensor([item["embedding"] for item in json.load(response)])
-    revision = INVENTORY.revisions.get(checkpoint)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        checkpoint, revision=revision, dtype=torch.float32
-    )
-    model.base_model.to(dtype=torch.bfloat16)
-    model.eval()
-    reference = ScoreReference(model, model.score.weight, model.score.bias)
+    reference = ScoreReference.load(checkpoint, INVENTORY.revisions.get(checkpoint))
     with torch.inference_mode():
         rows = torch.stack([tokens[-1] for tokens in reference.rows(prompts)])
     assert actual.shape == (len(prompts), reference.weight.shape[0])
@@ -1049,7 +1034,8 @@ def test_classifies(server: Callable[..., HTTPResponse]) -> None:
 def test_refuses_embedding_options_for_score_head(
     server: Callable[..., HTTPResponse], path: str, body: dict[str, object], reason: str
 ) -> None:
-    """Score heads refuse embedding-only request options with their specific reason."""
+    """Score heads refuse embedding-only request options with HTTP 400 and their specific reason,
+    and the server goes on scoring."""
     from urllib.error import HTTPError
 
     if path == "/v1/embeddings":
@@ -1057,17 +1043,21 @@ def test_refuses_embedding_options_for_score_head(
             body = body | {"model": json.load(response)["model_path"]}
     with pytest.raises(HTTPError) as error:
         server(path, body)
+    assert error.value.code == 400
     refusal = json.load(error.value)
     # SGLang's OpenAI routes answer with a flat error object; its native routes nest it.
     message = refusal["message"] if path.startswith("/v1/") else refusal["error"]["message"]
     assert reason in message
+    with server("/encode", {"text": PROMPTS}) as response:
+        assert response.status == 200
+        assert len(json.load(response)) == len(PROMPTS)
 
 
 @pytest.mark.feature("Reranking")
-def test_reranks_with_score_head(row: dict[str, Any], server: Callable[..., HTTPResponse]) -> None:
+def test_reranks_with_score_head(server: Callable[..., HTTPResponse]) -> None:
     """SGLang's cross-encoder route orders documents by the checkpoint's raw score head."""
     import torch
-    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+    from transformers import AutoTokenizer
 
     request = {
         "query": "What is the capital of France?",
@@ -1075,15 +1065,11 @@ def test_reranks_with_score_head(row: dict[str, Any], server: Callable[..., HTTP
     }
     with server("/model_info") as response:
         checkpoint = json.load(response)["model_path"]
-    revision = row["revision"]
+    revision = INVENTORY.revisions.get(checkpoint)
     with server("/v1/rerank", request) as response:
         actual = json.load(response)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
-    model = AutoModelForSequenceClassification.from_pretrained(
-        checkpoint, revision=revision, dtype=torch.float32
-    ).eval()
-    model.base_model.to(dtype=torch.bfloat16)
-    reference = ScoreReference(model, model.score.weight, model.score.bias)
+    reference = ScoreReference.load(checkpoint, revision)
     encoded = tokenizer(
         [request["query"]] * len(request["documents"]),
         request["documents"],

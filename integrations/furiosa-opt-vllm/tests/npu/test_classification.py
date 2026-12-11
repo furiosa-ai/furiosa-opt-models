@@ -7,8 +7,9 @@ from collections.abc import Generator
 from typing import TYPE_CHECKING, Final
 
 import pytest
-from conftest import Reference, leased_llm, post
+from conftest import leased_llm, post
 from integrations.conftest import Session
+from integrations.reference import ScoreReference
 
 if TYPE_CHECKING:
     import torch
@@ -35,18 +36,22 @@ def rows_for(_name: str, rows: list[Row], session: Session) -> list[Row]:
 
 
 @pytest.fixture(scope="module")
-def reference(row: Row) -> Reference:
-    import torch
-    from transformers import AutoModelForSequenceClassification
+def reference(row: Row) -> ScoreReference:
+    return ScoreReference.load(row["id"], row["revision"])
 
-    revision = row.get("revision")
-    model = AutoModelForSequenceClassification.from_pretrained(
-        row["id"], revision=revision, dtype=torch.float32
-    )
-    # The engine keeps the score projection in FP32 and runs the backbone in BF16.
-    model.base_model.to(dtype=torch.bfloat16)
-    model.eval()
-    return Reference(model, model.score.weight, model.score.bias)
+
+@pytest.fixture(scope="module", autouse=True)
+def batch_invariant() -> Generator[None]:
+    """Serve this module's engines batch invariant, before `llm` and `server` start them.
+
+    `test_ignores_batching` and `test_matches_offline` compare scores across calls and engines bit
+    for bit, which only a batch invariant load keeps: otherwise a row's last bits follow the rows
+    that share its steps, and chunked prefill with the prefix cache shares them differently from
+    call to call.
+    """
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
+        yield
 
 
 @pytest.fixture(scope="module")
@@ -76,7 +81,7 @@ def raw(llm: LLM, prompts: list[str]) -> tuple[torch.Tensor, list[list[int]]]:
 
 
 @pytest.mark.feature("Classification and rewards from a score head")
-def test_matches_transformers(llm: LLM, reference: Reference) -> None:
+def test_matches_transformers(llm: LLM, reference: ScoreReference) -> None:
     import torch
 
     actual, ids = raw(llm, PROMPTS)
@@ -114,7 +119,7 @@ def test_ignores_batching(llm: LLM) -> None:
 
 
 @pytest.mark.feature("Classification and rewards from a score head")
-def test_scores_pairs(llm: LLM, reference: Reference) -> None:
+def test_scores_pairs(llm: LLM, reference: ScoreReference) -> None:
     import torch
     from vllm import PoolingParams
 

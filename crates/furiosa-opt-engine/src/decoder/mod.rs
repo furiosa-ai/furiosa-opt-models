@@ -340,7 +340,7 @@ pub trait Root {
     type Adapting: Adapting<Self::Size>;
 
     /// The number of score labels, or `None` when this root has no score head.
-    fn score_label_count(&self) -> Option<usize> {
+    fn num_labels(&self) -> Option<usize> {
         None
     }
 }
@@ -374,7 +374,7 @@ impl<S: Geometry + Decode + 'static, B, P> Root
     type Row = m![{ Symbol<Columns> }];
     type Adapting = Infallible;
 
-    fn score_label_count(&self) -> Option<usize> {
+    fn num_labels(&self) -> Option<usize> {
         Some(self.score.num_labels())
     }
 }
@@ -581,7 +581,7 @@ where
     type Adapter = <R::Adapting as Adapting<R::Size>>::Adapter;
 
     fn num_labels(&self) -> Option<usize> {
-        Root::score_label_count(self)
+        Root::num_labels(self)
     }
 
     fn limits(&self, tiling: Tiling) -> Limits {
