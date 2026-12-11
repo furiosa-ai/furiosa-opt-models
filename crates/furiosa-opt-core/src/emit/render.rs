@@ -282,6 +282,7 @@ fn emit_stmts(stmts: &[Stmt], depth: usize, maps: &HashMap<&str, &MappingSpec>, 
         match stmt {
             Stmt::Run {
                 bind,
+                assign,
                 path,
                 context,
                 transfer,
@@ -291,38 +292,41 @@ fn emit_stmts(stmts: &[Stmt], depth: usize, maps: &HashMap<&str, &MappingSpec>, 
             } => {
                 let m = method_expr(*context, *transfer, *quantization);
                 let a = format_args(args);
+                let lhs = if *assign { "" } else { "let " };
                 let _ = writeln!(
                     out,
-                    "{indent}let {bind} = model.{path}.forward(device, {m}, {state_expr}, {a});"
+                    "{indent}{lhs}{bind} = model.{path}.forward(device, {m}, {state_expr}, {a});"
                 );
             }
             Stmt::Convert {
                 bind,
+                assign,
                 from_map,
                 to_map,
                 transfer,
                 arg,
             } => {
                 let tr = transfer_token(*transfer);
+                let lhs = if *assign { "" } else { "let " };
                 let _ = writeln!(
                     out,
                     "{indent}const {{ assert!(is_legal_convert::<{from_map}, {to_map}>({tr})); }}"
                 );
                 match convert_form(from_map, to_map, *transfer, maps) {
                     ConvertForm::PassThrough => {
-                        let _ = writeln!(out, "{indent}let {bind} = {arg};");
+                        let _ = writeln!(out, "{indent}{lhs}{bind} = {arg};");
                     }
                     ConvertForm::Marker(op) => {
                         let _ = writeln!(
                             out,
-                            "{indent}let {bind} = Convert::<{from_map}, {to_map}, {{ {tr} }}>::{op}(device, {arg});"
+                            "{indent}{lhs}{bind} = Convert::<{from_map}, {to_map}, {{ {tr} }}>::{op}(device, {arg});"
                         );
                     }
                     ConvertForm::Module => {
                         let m = method_expr(transfer.context(), *transfer, None);
                         let _ = writeln!(
                             out,
-                            "{indent}let {bind} = Convert::<{from_map}, {to_map}, {{ {tr} }}>::new().forward(device, {m}, &mut (), {arg});"
+                            "{indent}{lhs}{bind} = Convert::<{from_map}, {to_map}, {{ {tr} }}>::new().forward(device, {m}, &mut (), {arg});"
                         );
                     }
                 }
@@ -599,5 +603,49 @@ mod tests {
             impl<E> Module<usize, E, &mut ()> for Leaf {{ type Output = usize; fn forward(&self, _: &mut Device, _: E, _: &mut (), x: usize) -> usize {{ x }} }}\n"
         );
         compile_against_core("pruned-maps", &harness);
+    }
+
+    /// Loop-carried assignment omits `let ` when `assign: true` while defaulting to `let ` otherwise.
+    #[test]
+    fn assign_flag_toggles_let_binding_and_compiles() {
+        let spec = r#"{
+            "fn_name": "carry_loop",
+            "model_type": "CarryModel",
+            "state_type": "()",
+            "result_type": "usize",
+            "params": [{"name": "mut acc", "ty": "usize"}],
+            "mappings": [
+                {"name": "M", "sequence": "1", "chip": "1", "cluster": "1", "slice": "1", "in_slice": "1"}
+            ],
+            "stmts": [
+                {"kind": "Run", "bind": "mut carry", "path": "step", "context": "Main", "transfer": "Noop", "state_expr": "&mut ()", "args": ["acc"]},
+                {"kind": "For", "var": "_i", "bound": "2", "body": [
+                    {"kind": "Run", "bind": "carry", "assign": true, "path": "step", "context": "Main", "transfer": "Noop", "state_expr": "&mut ()", "args": ["carry"]},
+                    {"kind": "Convert", "bind": "acc", "assign": true, "from_map": "M", "to_map": "M", "transfer": "Noop", "arg": "carry"}
+                ]}
+            ],
+            "result": "acc"
+        }"#;
+        let emitted = ScheduleSpec::from_json(spec).unwrap().emit_rust().unwrap();
+        assert!(
+            emitted.contains("let mut carry = model.step.forward("),
+            "missing default `let ` binding in:\n{emitted}"
+        );
+        assert!(
+            emitted.contains("        carry = model.step.forward(")
+                && !emitted.contains("        let carry = model.step.forward("),
+            "expected reassignment without `let ` for Run in:\n{emitted}"
+        );
+        assert!(
+            emitted.contains("        acc = carry;")
+                && !emitted.contains("        let acc = carry;"),
+            "expected reassignment without `let ` for Convert in:\n{emitted}"
+        );
+        let harness = format!(
+            "{emitted}\n\
+            pub struct Leaf; pub struct CarryModel {{ pub step: Leaf }}\n\
+            impl<E> Module<usize, E, &mut ()> for Leaf {{ type Output = usize; fn forward(&self, _: &mut Device, _: E, _: &mut (), x: usize) -> usize {{ x }} }}\n"
+        );
+        compile_against_core("assign-carry", &harness);
     }
 }

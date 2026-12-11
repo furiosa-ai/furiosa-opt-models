@@ -75,6 +75,8 @@ pub struct MappingSpec {
 pub enum Stmt {
     Run {
         bind: String,
+        #[serde(default)]
+        assign: bool,
         path: String,
         context: Context,
         transfer: Transfer,
@@ -85,6 +87,8 @@ pub enum Stmt {
     },
     Convert {
         bind: String,
+        #[serde(default)]
+        assign: bool,
         from_map: String,
         to_map: String,
         transfer: Transfer,
@@ -129,7 +133,7 @@ impl ScheduleSpec {
         require_nonempty("model_type", &self.model_type)?;
         require_nonempty("state_type", &self.state_type)?;
         for param in &self.params {
-            require_ident("params.name", &param.name)?;
+            require_binding("params.name", &param.name)?;
             require_nonempty("params.ty", &param.ty)?;
         }
         for map in &self.mappings {
@@ -177,22 +181,32 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), EmitError> {
         match stmt {
             Stmt::Run {
                 bind,
+                assign,
                 path,
                 state_expr,
                 ..
             } => {
-                require_binding("Run.bind", bind)?;
+                if *assign {
+                    require_ident("Run.bind", bind)?;
+                } else {
+                    require_binding("Run.bind", bind)?;
+                }
                 require_nonempty("Run.path", path)?;
                 require_nonempty("Run.state_expr", state_expr)?;
             }
             Stmt::Convert {
                 bind,
+                assign,
                 from_map,
                 to_map,
                 arg,
                 ..
             } => {
-                require_binding("Convert.bind", bind)?;
+                if *assign {
+                    require_ident("Convert.bind", bind)?;
+                } else {
+                    require_binding("Convert.bind", bind)?;
+                }
                 require_nonempty("Convert.from_map", from_map)?;
                 require_nonempty("Convert.to_map", to_map)?;
                 require_nonempty("Convert.arg", arg)?;
