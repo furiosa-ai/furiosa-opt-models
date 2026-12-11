@@ -5,6 +5,9 @@ pub use cluster_nvfp4::{
     LayeredCsDnTable, LayeredCsGuTable, PackedNvfp4Experts, PipeState, SlotTable,
     run_cluster_nvfp4_layer,
 };
+pub use cluster_nvfp4_e8::{
+    ActRows4, DispatchPlanE8, LayeredDnE8, LayeredGuE8, SlotTableFp8, run_cluster_e8_layer,
+};
 pub use stacked::{
     StackedFp8, StackedSwiGlu, pack_down_fp8, pack_down_scales, pack_gate_up_fp8,
     pack_gate_up_scales,
@@ -19,6 +22,7 @@ use furiosa_opt_std::prelude::*;
 use std::marker::PhantomData;
 
 pub mod cluster_nvfp4;
+pub mod cluster_nvfp4_e8;
 mod compact_c0;
 pub mod stacked;
 pub mod swiglu;

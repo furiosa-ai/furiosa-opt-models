@@ -18,8 +18,9 @@ use furiosa_opt_std::prelude::*;
 pub mod batched;
 pub use batched::{
     BatchedFp8Linear, BatchedFp8SwiGlu, Bf16Rows, Fp8Rows, Fp8Weight, LayeredFp8Weight,
-    WideFp8Linear, WideFp8Weight, forward_wide_qkv_pair, quantize_rows_fp8,
-    run_shared_down_and_alltoall, run_wide_shared_gate_up,
+    LowMulticastWeight, WideDownWeight, WideFp8Linear, WideFp8Weight, forward_wide_qkv_pair,
+    forward_wide_wob_bf16, forward_wide_wqb_fp8, quantize_rows_fp8, run_shared_down_and_alltoall,
+    run_shared_down_wide_and_alltoall, run_wide_shared_gate_up, run_wide_shared_gate_up_raw4,
 };
 
 use super::kernel::Contraction;
