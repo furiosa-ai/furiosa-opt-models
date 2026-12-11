@@ -3,171 +3,317 @@
 use furiosa_opt_core::prelude::*;
 use furiosa_opt_core::{Context, Mapping, Method, Module, Quant, Transfer, is_legal_convert};
 
-pub struct DmAttnMap;
+pub struct HbmS1C1K1P1I128;
 
-impl Mapping for DmAttnMap {
-    type Sequence = m![2];
-    type Chip = m![1];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![8, 1, 64, 128];
-}
-
-pub struct DmMlpMap;
-
-impl Mapping for DmMlpMap {
-    type Sequence = m![1];
-    type Chip = m![1];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![64, 16];
-}
-
-pub struct DmSpreadMap;
-
-impl Mapping for DmSpreadMap {
-    type Sequence = m![1];
-    type Chip = m![1];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![64, 16];
-}
-
-pub struct HbmHiddenMap;
-
-impl Mapping for HbmHiddenMap {
+impl Mapping for HbmS1C1K1P1I128 {
     type Sequence = m![1];
     type Chip = m![1];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![64, 1024];
+    type InSlice = m![128];
+}
+
+pub struct HbmS1C1K1P1I131072;
+
+impl Mapping for HbmS1C1K1P1I131072 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![131072];
+}
+
+pub struct HbmS1C1K1P1I16384;
+
+impl Mapping for HbmS1C1K1P1I16384 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![16384];
+}
+
+pub struct HbmS1C1K1P1I2048;
+
+impl Mapping for HbmS1C1K1P1I2048 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![2048];
+}
+
+pub struct HbmS1C1K1P1I256;
+
+impl Mapping for HbmS1C1K1P1I256 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![256];
+}
+
+pub struct HbmS1C1K1P1I262144;
+
+impl Mapping for HbmS1C1K1P1I262144 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![262144];
+}
+
+pub struct HbmS1C1K1P1I4096;
+
+impl Mapping for HbmS1C1K1P1I4096 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![4096];
+}
+
+pub struct HbmS1C1K1P1I512;
+
+impl Mapping for HbmS1C1K1P1I512 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![512];
+}
+
+pub struct HbmS1C1K1P1I65536;
+
+impl Mapping for HbmS1C1K1P1I65536 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![65536];
+}
+
+pub struct VrfS1C1K2P256I128;
+
+impl Mapping for VrfS1C1K2P256I128 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![2];
+    type Slice = m![256];
+    type InSlice = m![128];
+}
+
+pub struct VrfS1C1K2P256I32;
+
+impl Mapping for VrfS1C1K2P256I32 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![2];
+    type Slice = m![256];
+    type InSlice = m![32];
 }
 
 pub fn dit_block_step(
     device: &mut Device,
     model: &crate::schedule::diffusion::adaptive::DitLargeBlock,
     state: &mut crate::schedule::diffusion::adaptive::DitLayerState<'_>,
-    x: &crate::schedule::decoder::block::BlockRows<crate::schedule::encoder::EncoderHidden>,
+    input: &crate::schedule::decoder::block::LiveRows<'_, crate::schedule::encoder::EncoderHidden>,
 ) -> crate::schedule::decoder::block::BlockRows<crate::schedule::encoder::EncoderHidden> {
-    let h0 = model.stage_in.forward(
+    let stage_in = model.stage_in.forward(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        x,
+        input,
     );
-    const {
-        assert!(is_legal_convert::<HbmHiddenMap, DmSpreadMap>(
-            Transfer::Tdma
-        ));
-    }
-    let h0_dm = h0;
-    let n1 = model.norm1.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        &h0_dm,
-    );
-    let m1 = model.mod_attn.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut *state,
-        &n1,
-    );
-    let q = model.self_attn.q_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &m1,
-    );
-    let k = model.self_attn.k_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &m1,
-    );
-    let v = model.self_attn.v_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &m1,
-    );
-    const {
-        assert!(is_legal_convert::<DmSpreadMap, DmAttnMap>(Transfer::Switch));
-    }
-    let attn_in = (&q, &k, &v);
-    let attn = model.self_attn.attend.forward(
+    let norm1 = model.norm1.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut state.attn,
-        attn_in,
+        &mut (),
+        &stage_in,
     );
     const {
-        assert!(is_legal_convert::<DmAttnMap, DmSpreadMap>(Transfer::Switch));
+        assert!(is_legal_convert::<HbmS1C1K1P1I262144, HbmS1C1K1P1I65536>(
+            Transfer::Hbm
+        ));
     }
-    let attn_dm = attn;
-    let o = model.self_attn.o_proj.forward(
+    let attend_in0 = &norm1;
+    let attend = model.attend.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &attn_dm,
-    );
-    let res1 = model.gate_attn.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
-        (&h0_dm, &o),
-    );
-    let n2 = model.norm2.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        &res1,
-    );
-    let m2 = model.mod_mlp.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut *state,
-        &n2,
-    );
-    let up = model.mlp.up_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &m2,
+        attend_in0,
     );
     const {
-        assert!(is_legal_convert::<DmSpreadMap, DmMlpMap>(Transfer::Switch));
+        assert!(is_legal_convert::<HbmS1C1K1P1I262144, HbmS1C1K1P1I2048>(
+            Transfer::Hbm
+        ));
     }
-    let act_in = up;
-    let act = model.mlp.act.forward(
+    let self_attn_q_proj_in0 = &attend;
+    let self_attn_q_proj = model.self_attn.q_proj.forward(
         device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &act_in,
-    );
-    let down = model.mlp.down_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &act,
-    );
-    let res2 = model.gate_mlp.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut *state,
-        (&res1, &down),
+        self_attn_q_proj_in0,
     );
     const {
-        assert!(is_legal_convert::<DmSpreadMap, HbmHiddenMap>(
+        assert!(is_legal_convert::<HbmS1C1K1P1I262144, HbmS1C1K1P1I2048>(
+            Transfer::Hbm
+        ));
+    }
+    let self_attn_k_proj_in0 = &attend;
+    let self_attn_k_proj = model.self_attn.k_proj.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        self_attn_k_proj_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I262144, HbmS1C1K1P1I2048>(
+            Transfer::Hbm
+        ));
+    }
+    let self_attn_v_proj_in0 = &attend;
+    let self_attn_v_proj = model.self_attn.v_proj.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        self_attn_v_proj_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I128, HbmS1C1K1P1I512>(
+            Transfer::Hbm
+        ));
+    }
+    let self_attn_attend_in0 = &self_attn_q_proj;
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I128, VrfS1C1K2P256I32>(
             Transfer::Tdma
         ));
     }
-    let out_dm = res2;
-    let out = model.stage_out.forward(
+    let self_attn_attend_in1 = &self_attn_k_proj;
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I128, VrfS1C1K2P256I32>(
+            Transfer::Tdma
+        ));
+    }
+    let self_attn_attend_in2 = &self_attn_v_proj;
+    let self_attn_attend = model.self_attn.attend.forward(
         device,
-        Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
-        &mut (),
-        &out_dm,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut *state,
+        (
+            self_attn_attend_in0,
+            self_attn_attend_in1,
+            self_attn_attend_in2,
+        ),
     );
-    out
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I256, HbmS1C1K1P1I2048>(
+            Transfer::Hbm
+        ));
+    }
+    let self_attn_o_proj_in0 = &self_attn_attend;
+    let self_attn_o_proj = model.self_attn.o_proj.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        self_attn_o_proj_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I262144, HbmS1C1K1P1I65536>(
+            Transfer::Hbm
+        ));
+    }
+    let self_attn_attend_in0_2 = &stage_in;
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I128, VrfS1C1K2P256I128>(
+            Transfer::Tdma
+        ));
+    }
+    let self_attn_attend_in1_2 = &self_attn_o_proj;
+    let self_attn_attend_2 = model.self_attn.attend.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut *state,
+        (self_attn_attend_in0_2, self_attn_attend_in1_2),
+    );
+    let mlp_norm = model.mlp.norm.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        &self_attn_attend_2,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I262144, HbmS1C1K1P1I65536>(
+            Transfer::Hbm
+        ));
+    }
+    let mlp_attend_in0 = &mlp_norm;
+    let mlp_attend = model.mlp.attend.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut *state,
+        mlp_attend_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I262144, HbmS1C1K1P1I16384>(
+            Transfer::Hbm
+        ));
+    }
+    let mlp_up_proj_in0 = &mlp_attend;
+    let mlp_up_proj = model.mlp.up_proj.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        mlp_up_proj_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I4096, HbmS1C1K1P1I131072>(
+            Transfer::Hbm
+        ));
+    }
+    let mlp_act_in0 = &mlp_up_proj;
+    let mlp_act = model.mlp.act.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        mlp_act_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I131072, HbmS1C1K1P1I16384>(
+            Transfer::Hbm
+        ));
+    }
+    let mlp_down_proj_in0 = &mlp_act;
+    let mlp_down_proj = model.mlp.down_proj.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        mlp_down_proj_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I262144, HbmS1C1K1P1I65536>(
+            Transfer::Hbm
+        ));
+    }
+    let self_attn_attend_in0_3 = &self_attn_attend_2;
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I4096, VrfS1C1K2P256I128>(
+            Transfer::Tdma
+        ));
+    }
+    let self_attn_attend_in1_3 = &mlp_down_proj;
+    let self_attn_attend_3 = model.self_attn.attend.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut *state,
+        (self_attn_attend_in0_3, self_attn_attend_in1_3),
+    );
+    let stage_out = model.stage_out.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        &self_attn_attend_3,
+    );
+    stage_out
 }

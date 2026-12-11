@@ -45,8 +45,14 @@ impl Block {
         device: &mut Device,
         state: &mut crate::schedule::decoder::block::BlockState<'_>,
         x: &crate::schedule::decoder::block::BlockRows,
+        live: &crate::tensor::scalar::Value,
     ) -> crate::schedule::decoder::block::BlockRows {
-        crate::schedule::generated::llama_block::llama_block_step(device, self, state, x)
+        crate::schedule::generated::llama_block::llama_block_step(
+            device,
+            self,
+            state,
+            &crate::schedule::decoder::block::LiveRows { rows: x, live },
+        )
     }
 }
 

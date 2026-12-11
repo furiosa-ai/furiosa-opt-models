@@ -28,13 +28,13 @@ const SCALE: usize = geometry::scale(Head::SIZE);
 
 pub type AttentionBias = HbmTensor<f32, Chip, m![Rows, ContextWindows, Cache]>;
 pub type BlockRows<H = Hidden> = HbmTensor<bf16, Chip, m![Rows, H]>;
-pub type ContextWindows = Windows<2>;
+pub type ContextWindows = Windows<64>;
 pub type Groups = geometry::QueryGroups<4>;
 pub type Hidden = geometry::Hidden<4096>;
 pub type KvRows<K = KvWidth> = HbmTensor<bf16, Chip, m![Rows, K]>;
 pub type KvWidth = geometry::ProjectionWidth<1024>;
 pub type Queries = geometry::QueryWidth<4096>;
-pub type Rows = axis::Rows<64>;
+pub type Rows = axis::Rows<256>;
 
 type GateUpRows<I> = HbmTensor<bf16, Chip, m![Rows, { Symbol<swiglu::GateUp<I>> }]>;
 type HeadRows<KH = KvHeads, G = Groups, HD = Head> = HbmTensor<bf16, Chip, m![Rows, KH, G, HD]>;
@@ -74,9 +74,15 @@ pub struct GateUpAct;
 #[derive(Clone, Copy, Default, DeviceSend, Load)]
 pub struct GeluGateUpAct;
 
-/// Paged GQA attention over `ctx = 1024` (`2 x 512`) KV windows with live K/V store.
+/// Paged GQA attention over up to `32,768` (`64 x 512`) KV windows with live K/V store.
 #[derive(DeviceSend, Load)]
 pub struct GqaAttend<G = Groups, const SCORE_SCALE: usize = SCALE>(PhantomData<G>);
+
+/// Borrowed HBM hidden rows paired with the launch's runtime live-row count.
+pub struct LiveRows<'a, H: AxisName = Hidden> {
+    pub rows: &'a BlockRows<H>,
+    pub live: &'a Value,
+}
 
 /// Sandwich-norm BF16 decoder layer with pre/post attention and feedforward norms.
 #[derive(DeviceSend, Load)]
@@ -94,11 +100,10 @@ pub struct SandwichDecoderBlock<
     pub input_layernorm: RmsNorm<H, EPSILON, Chip>,
     pub self_attn: SelfAttention<H, Q, KW, G, SCORE_SCALE>,
     pub post_attention_layernorm: RmsNorm<H, EPSILON, Chip>,
-    pub attn_add: Add,
+    pub add: Add,
     pub pre_feedforward_layernorm: RmsNorm<H, EPSILON, Chip>,
     pub mlp: SwiGluMlp<Intermediate, H, Act>,
     pub post_feedforward_layernorm: RmsNorm<H, EPSILON, Chip>,
-    pub mlp_add: Add,
     pub stage_out: StageOut,
 }
 
@@ -142,7 +147,7 @@ impl<'x, Intermediate: AxisName> Op<&'x SpreadRows<swiglu::GateUp<Intermediate>>
         device: &mut Device,
         input: &'x SpreadRows<swiglu::GateUp<Intermediate>>,
     ) -> Self::Output {
-        let hbm: GateUpRows<Intermediate> = Op::forward(&Store, &mut *device, input.value());
+        let hbm: GateUpRows<Intermediate> = Op::forward(&Store, &mut *device, input);
         // SAFETY: packed gate/up rows lay out gate then up halves contiguously per row.
         let split: SplitGateUp<'_, Intermediate> = unsafe { hbm.view().reshape() };
         let gate: Spread<Intermediate, Rows> = split
@@ -166,7 +171,7 @@ impl<'x, Intermediate: AxisName> Op<&'x SpreadRows<swiglu::GateUp<Intermediate>>
         device: &mut Device,
         input: &'x SpreadRows<swiglu::GateUp<Intermediate>>,
     ) -> Self::Output {
-        let hbm: GateUpRows<Intermediate> = Op::forward(&Store, &mut *device, input.value());
+        let hbm: GateUpRows<Intermediate> = Op::forward(&Store, &mut *device, input);
         // SAFETY: packed gate/up rows lay out gate then up halves contiguously per row.
         let split: SplitGateUp<'_, Intermediate> = unsafe { hbm.view().reshape() };
         let mut gate_hbm = HbmTensor::<bf16, Chip, m![Rows, Intermediate]>::new();
@@ -241,8 +246,7 @@ where
             &mut *device,
             ((v.value(), v.with(())), &mut *state.v_out),
         );
-        let q_hbm: HbmTensor<bf16, Chip, m![Rows, Q]> =
-            Op::forward(&Store, &mut *device, q.value());
+        let q_hbm: HbmTensor<bf16, Chip, m![Rows, Q]> = Op::forward(&Store, &mut *device, q);
         // SAFETY: compile-time assert above proves `Q == KH * G * HD`.
         let q_heads: gqa::Heads<Rows, KH, G, HD> =
             unsafe { q_hbm.view().reshape::<Chip, m![Rows, KH, G, HD]>() }.to_dm(&mut device.tdma);
@@ -270,10 +274,30 @@ impl<'x, H: AxisName> Op<&'x BlockRows<H>> for StageIn {
     }
 }
 
+impl<'x, 'l, H: AxisName> Op<(&'x BlockRows<H>, &'l Value)> for StageIn {
+    type Output = SpreadRows<H>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, live): (&'x BlockRows<H>, &'l Value),
+    ) -> Self::Output {
+        Live::read(live).with(input.to_dm(&mut device.tdma))
+    }
+}
+
+impl<'x, 'a, H: AxisName> Op<&'x LiveRows<'a, H>> for StageIn {
+    type Output = SpreadRows<H>;
+
+    fn forward(&self, device: &mut Device, input: &'x LiveRows<'a, H>) -> Self::Output {
+        Live::read(input.live).with(input.rows.to_dm(&mut device.tdma))
+    }
+}
+
 impl<'x, H: AxisName> Op<&'x SpreadRows<H>> for StageOut {
     type Output = BlockRows<H>;
 
     fn forward(&self, device: &mut Device, input: &'x SpreadRows<H>) -> Self::Output {
-        Op::forward(&Store, device, input.value())
+        Op::forward(&Store, device, input)
     }
 }

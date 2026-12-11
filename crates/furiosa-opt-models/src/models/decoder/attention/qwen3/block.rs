@@ -21,7 +21,13 @@ impl Block {
         device: &mut Device,
         state: &mut BlockState<'_>,
         x: &BlockRows,
+        live: &crate::tensor::scalar::Value,
     ) -> BlockRows {
-        crate::schedule::generated::qwen3_block::qwen3_block_step(device, self, state, x)
+        crate::schedule::generated::qwen3_block::qwen3_block_step(
+            device,
+            self,
+            state,
+            &crate::schedule::decoder::block::LiveRows { rows: x, live },
+        )
     }
 }

@@ -148,8 +148,14 @@ impl Block {
         device: &mut Device,
         state: &mut BlockState<'_>,
         x: &crate::schedule::decoder::block::BlockRows<Hidden>,
+        live: &crate::tensor::scalar::Value,
     ) -> crate::schedule::decoder::block::BlockRows<Hidden> {
-        crate::schedule::generated::gemma4_block::gemma4_block_step(device, self, state, x)
+        crate::schedule::generated::gemma4_block::gemma4_block_step(
+            device,
+            self,
+            state,
+            &crate::schedule::decoder::block::LiveRows { rows: x, live },
+        )
     }
 }
 

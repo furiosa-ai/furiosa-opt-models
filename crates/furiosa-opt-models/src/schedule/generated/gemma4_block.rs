@@ -3,173 +3,306 @@
 use furiosa_opt_core::prelude::*;
 use furiosa_opt_core::{Context, Mapping, Method, Module, Quant, Transfer, is_legal_convert};
 
-pub struct DmAttnMap;
+pub struct HbmS1C1K1P1I115200;
 
-impl Mapping for DmAttnMap {
-    type Sequence = m![2];
-    type Chip = m![1];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![4, 2, 64, 256];
-}
-
-pub struct DmMlpMap;
-
-impl Mapping for DmMlpMap {
-    type Sequence = m![2];
-    type Chip = m![1];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![64, 120];
-}
-
-pub struct DmSpreadMap;
-
-impl Mapping for DmSpreadMap {
-    type Sequence = m![1];
-    type Chip = m![1];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![64, 16];
-}
-
-pub struct HbmHiddenMap;
-
-impl Mapping for HbmHiddenMap {
+impl Mapping for HbmS1C1K1P1I115200 {
     type Sequence = m![1];
     type Chip = m![1];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![64, 3840];
+    type InSlice = m![115200];
+}
+
+pub struct HbmS1C1K1P1I128;
+
+impl Mapping for HbmS1C1K1P1I128 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![128];
+}
+
+pub struct HbmS1C1K1P1I15360;
+
+impl Mapping for HbmS1C1K1P1I15360 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![15360];
+}
+
+pub struct HbmS1C1K1P1I1920;
+
+impl Mapping for HbmS1C1K1P1I1920 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![1920];
+}
+
+pub struct HbmS1C1K1P1I245760;
+
+impl Mapping for HbmS1C1K1P1I245760 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![245760];
+}
+
+pub struct HbmS1C1K1P1I256;
+
+impl Mapping for HbmS1C1K1P1I256 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![256];
+}
+
+pub struct HbmS1C1K1P1I30720;
+
+impl Mapping for HbmS1C1K1P1I30720 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![30720];
+}
+
+pub struct HbmS1C1K1P1I3932160;
+
+impl Mapping for HbmS1C1K1P1I3932160 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![3932160];
+}
+
+pub struct HbmS1C1K1P1I512;
+
+impl Mapping for HbmS1C1K1P1I512 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![512];
+}
+
+pub struct HbmS1C1K1P1I960;
+
+impl Mapping for HbmS1C1K1P1I960 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![960];
+}
+
+pub struct HbmS1C1K1P1I983040;
+
+impl Mapping for HbmS1C1K1P1I983040 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![1];
+    type Slice = m![1];
+    type InSlice = m![983040];
+}
+
+pub struct VrfS1C1K2P256I32;
+
+impl Mapping for VrfS1C1K2P256I32 {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![2];
+    type Slice = m![256];
+    type InSlice = m![32];
 }
 
 pub fn gemma4_block_step(
     device: &mut Device,
     model: &crate::models::decoder::attention::gemma4::Block,
     state: &mut crate::models::decoder::attention::gemma4::BlockState<'_>,
-    x: &crate::schedule::decoder::block::BlockRows<
+    input: &crate::schedule::decoder::block::LiveRows<
+        '_,
         crate::models::decoder::attention::gemma4::Hidden,
     >,
 ) -> crate::schedule::decoder::block::BlockRows<crate::models::decoder::attention::gemma4::Hidden> {
-    let h0 = model.stage_in.forward(
+    let stage_in = model.stage_in.forward(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        x,
+        input,
+    );
+    let input_layernorm = model.input_layernorm.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        &stage_in,
     );
     const {
-        assert!(is_legal_convert::<HbmHiddenMap, DmSpreadMap>(
+        assert!(is_legal_convert::<HbmS1C1K1P1I983040, HbmS1C1K1P1I30720>(
+            Transfer::Hbm
+        ));
+    }
+    let self_attn_q_proj_in0 = &input_layernorm;
+    let self_attn_q_proj = model.self_attn.q_proj.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        self_attn_q_proj_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I983040, HbmS1C1K1P1I15360>(
+            Transfer::Hbm
+        ));
+    }
+    let self_attn_k_proj_in0 = &input_layernorm;
+    let self_attn_k_proj = model.self_attn.k_proj.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        self_attn_k_proj_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I983040, HbmS1C1K1P1I15360>(
+            Transfer::Hbm
+        ));
+    }
+    let self_attn_v_proj_in0 = &input_layernorm;
+    let self_attn_v_proj = model.self_attn.v_proj.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        self_attn_v_proj_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I256, HbmS1C1K1P1I512>(
+            Transfer::Hbm
+        ));
+    }
+    let self_attn_attend_in0 = &self_attn_q_proj;
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I128, VrfS1C1K2P256I32>(
             Transfer::Tdma
         ));
     }
-    let h0_dm = h0;
-    let norm1 = model.input_layernorm.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        &h0_dm,
-    );
-    let q = model.self_attn.q_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &norm1,
-    );
-    let k = model.self_attn.k_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &norm1,
-    );
-    let v = model.self_attn.v_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &norm1,
-    );
+    let self_attn_attend_in1 = &self_attn_k_proj;
     const {
-        assert!(is_legal_convert::<DmSpreadMap, DmAttnMap>(Transfer::Switch));
+        assert!(is_legal_convert::<HbmS1C1K1P1I128, VrfS1C1K2P256I32>(
+            Transfer::Tdma
+        ));
     }
-    let attn_in = (&q, &k, &v);
-    let attn = model.self_attn.attend.forward(
+    let self_attn_attend_in2 = &self_attn_v_proj;
+    let self_attn_attend = model.self_attn.attend.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
-        attn_in,
+        (
+            self_attn_attend_in0,
+            self_attn_attend_in1,
+            self_attn_attend_in2,
+        ),
     );
     const {
-        assert!(is_legal_convert::<DmAttnMap, DmSpreadMap>(Transfer::Switch));
-    }
-    let attn_dm = attn;
-    let o = model.self_attn.o_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &attn_dm,
-    );
-    let post_attn = model.post_attention_layernorm.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        &o,
-    );
-    let res1 = model.attn_add.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        (&h0_dm, &post_attn),
-    );
-    let pre_mlp = model.pre_feedforward_layernorm.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        &res1,
-    );
-    let gate_up = model.mlp.gate_up.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Switch }, { Quant::Bf16 }>,
-        &mut (),
-        &pre_mlp,
-    );
-    const {
-        assert!(is_legal_convert::<DmSpreadMap, DmMlpMap>(Transfer::Switch));
-    }
-    let act_in = gate_up;
-    let act = model.mlp.act.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        &act_in,
-    );
-    let down = model.mlp.down_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
-        &mut (),
-        &act,
-    );
-    let post_mlp = model.post_feedforward_layernorm.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        &down,
-    );
-    let res2 = model.mlp_add.forward(
-        device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        (&res1, &post_mlp),
-    );
-    const {
-        assert!(is_legal_convert::<DmSpreadMap, HbmHiddenMap>(
-            Transfer::Tdma
+        assert!(is_legal_convert::<HbmS1C1K1P1I128, HbmS1C1K1P1I30720>(
+            Transfer::Hbm
         ));
     }
-    let res2_hbm = res2;
-    let out = model.stage_out.forward(
+    let self_attn_o_proj_in0 = &self_attn_attend;
+    let self_attn_o_proj = model.self_attn.o_proj.forward(
         device,
-        Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &res2_hbm,
+        self_attn_o_proj_in0,
     );
-    out
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I1920, HbmS1C1K1P1I983040>(
+            Transfer::Hbm
+        ));
+    }
+    let post_attention_layernorm_in0 = &self_attn_o_proj;
+    let post_attention_layernorm = model.post_attention_layernorm.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        post_attention_layernorm_in0,
+    );
+    let add = model.add.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        (&stage_in, &post_attention_layernorm),
+    );
+    let pre_feedforward_layernorm = model.pre_feedforward_layernorm.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        &add,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I983040, HbmS1C1K1P1I115200>(
+            Transfer::Hbm
+        ));
+    }
+    let mlp_gate_up_in0 = &pre_feedforward_layernorm;
+    let mlp_gate_up = model.mlp.gate_up.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        mlp_gate_up_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I960, HbmS1C1K1P1I3932160>(
+            Transfer::Hbm
+        ));
+    }
+    let mlp_act_in0 = &mlp_gate_up;
+    let mlp_act = model.mlp.act.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        mlp_act_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I3932160, HbmS1C1K1P1I115200>(
+            Transfer::Hbm
+        ));
+    }
+    let mlp_down_proj_in0 = &mlp_act;
+    let mlp_down_proj = model.mlp.down_proj.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        mlp_down_proj_in0,
+    );
+    const {
+        assert!(is_legal_convert::<HbmS1C1K1P1I960, HbmS1C1K1P1I983040>(
+            Transfer::Hbm
+        ));
+    }
+    let post_feedforward_layernorm_in0 = &mlp_down_proj;
+    let post_feedforward_layernorm = model.post_feedforward_layernorm.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        post_feedforward_layernorm_in0,
+    );
+    let add_2 = model.add.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        (&add, &post_feedforward_layernorm),
+    );
+    let stage_out = model.stage_out.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
+        &add_2,
+    );
+    stage_out
 }
