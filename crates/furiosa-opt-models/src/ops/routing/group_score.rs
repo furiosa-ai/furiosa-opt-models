@@ -13,13 +13,16 @@ use furiosa_opt_std::prelude::BitReq::{Ignore, One};
 use furiosa_opt_std::prelude::*;
 
 use super::{DmRoutes, Routes};
-use crate::Op;
 use crate::load::Load;
 use crate::ops::pointwise::Float;
+use crate::schedule::algebra::{
+    Context, Method, Quant, Transfer, impl_plain_env, is_legal_convert, is_legal_mapping,
+};
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
+use crate::{Module, Op};
 
 /// FP32 bit pattern of the default unity routing weight scale.
 pub const UNIT_SCALE: u32 = 1.0_f32.to_bits();
@@ -106,10 +109,10 @@ impl<
         f32::from_bits(SCALE)
     }
 
-    fn route_dm<D: Float, Rows: AxisName>(
+    fn route_dm_on<const CONTEXT: Context, D: Float, Rows: AxisName>(
         &self,
         device: &mut Device,
-        logits: &PerExpert<D, Rows, Experts, Chips>,
+        logits: DmTensorView<'_, D, Chips, Cluster, m![Rows # 256], m![Experts]>,
     ) -> DmRoutes<Rows, TopK, Chips>
     where
         Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
@@ -145,34 +148,19 @@ impl<
             .collect::<m![Experts / 8], m![Experts % 8]>()
             .to_vrf();
 
-        let scores: PerExpert<f32, Rows, Experts, Chips> = device
-            .main
-            .begin(logits.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-            .vector_fp_unary(FpUnaryOp::Sigmoid)
-            .vector_widen_concat::<m![Experts / 8], m![Experts % 8]>()
-            .vector_final()
-            .commit_trim::<m![Experts % 8]>()
-            .commit();
-
-        let biased: PerExpert<f32, Rows, Experts, Chips> = device
-            .main
-            .begin(scores.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, &bias)
-            .vector_widen_concat::<m![Experts / 8], m![Experts % 8]>()
-            .vector_final()
-            .commit_trim::<m![Experts % 8]>()
-            .commit();
+        let (scores, biased) = if const { matches!(CONTEXT, Context::Sub) } {
+            scores_and_bias_on::<{ Tu::Sub }, D, Rows, Experts, Chips>(
+                &mut device.sub,
+                logits,
+                &bias,
+            )
+        } else {
+            scores_and_bias_on::<{ Tu::Main }, D, Rows, Experts, Chips>(
+                &mut device.main,
+                logits,
+                &bias,
+            )
+        };
 
         let mut eligible = ordered_keys::<Rows, Experts, Chips>(device, &biased);
         if const { TopGroups::SIZE < Groups::SIZE } {
@@ -185,11 +173,63 @@ impl<
             device, &scores, eligible, &ranks_dm, &ranks_vrf,
         )
     }
+
+    fn route_dm<D: Float, Rows: AxisName>(
+        &self,
+        device: &mut Device,
+        logits: &PerExpert<D, Rows, Experts, Chips>,
+    ) -> DmRoutes<Rows, TopK, Chips>
+    where
+        Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+        Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
+    {
+        self.route_dm_on::<{ Context::Main }, D, Rows>(device, logits.view())
+    }
+}
+
+fn scores_and_bias_on<const U: Tu, D: Float, Rows: AxisName, Experts: AxisName, Chips: M>(
+    tu: &mut TuContext<U>,
+    logits: DmTensorView<'_, D, Chips, Cluster, m![Rows # 256], m![Experts]>,
+    bias: &OpExpert<f32, Rows, Experts, Chips>,
+) -> (
+    PerExpert<f32, Rows, Experts, Chips>,
+    PerExpert<f32, Rows, Experts, Chips>,
+) {
+    let scores: PerExpert<f32, Rows, Experts, Chips> = tu
+        .begin(logits)
+        .fetch::<m![Experts / 8], m![Experts % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Experts / 8], m![Experts % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+        .vector_fp_unary(FpUnaryOp::Sigmoid)
+        .vector_widen_concat::<m![Experts / 8], m![Experts % 8]>()
+        .vector_final()
+        .commit_trim::<m![Experts % 8]>()
+        .commit();
+
+    let biased: PerExpert<f32, Rows, Experts, Chips> = tu
+        .begin(scores.view())
+        .fetch::<m![Experts / 8], m![Experts % 8]>()
+        .collect::<m![Experts / 8], m![Experts % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+        .vector_fp_binary(FpBinaryOp::AddF, bias)
+        .vector_widen_concat::<m![Experts / 8], m![Experts % 8]>()
+        .vector_final()
+        .commit_trim::<m![Experts % 8]>()
+        .commit();
+
+    (scores, biased)
 }
 
 impl<
     D: Float,
     Rows: AxisName,
+    Cl: M,
+    E: M,
     Experts: AxisName,
     Groups: AxisName,
     TopGroups: AxisName,
@@ -199,7 +239,48 @@ impl<
     Chips: M,
     Bias,
     Ranks,
-> Op<&PerExpert<D, Rows, Experts, Chips>>
+> !Op<&DmTensor<D, Chips, Cl, m![Rows # 256], E>>
+    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
+{
+}
+
+impl<
+    D: Float,
+    Rows: AxisName,
+    Cl: M,
+    E: M,
+    Experts: AxisName,
+    Groups: AxisName,
+    TopGroups: AxisName,
+    TopK: AxisName,
+    const RENORMALIZE: bool,
+    const SCALE: u32,
+    Chips: M,
+    Bias,
+    Ranks,
+> !Op<DmTensor<D, Chips, Cl, m![Rows # 256], E>>
+    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
+{
+}
+
+impl<
+    D: Float,
+    Rows: AxisName,
+    Cl: M,
+    E: M,
+    Experts: AxisName,
+    Groups: AxisName,
+    TopGroups: AxisName,
+    TopK: AxisName,
+    const RENORMALIZE: bool,
+    const SCALE: u32,
+    Chips: M,
+    Bias,
+    Ranks,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&DmTensor<D, Chips, Cl, m![Rows # 256], E>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
 where
     Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
@@ -210,11 +291,132 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        logits: &PerExpert<D, Rows, Experts, Chips>,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        logits: &DmTensor<D, Chips, Cl, m![Rows # 256], E>,
     ) -> Self::Output {
-        self.route_dm(device, logits)
+        type InDm<D, C, Cl, R, E> = DmTensor<D, C, Cl, m![R # 256], E>;
+        const {
+            assert!(
+                is_legal_mapping::<InDm<D, Chips, Cl, Rows, E>>(),
+                "GroupScoreRouter DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "GroupScoreRouter executes on Main or Sub"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "GroupScoreRouter requires Quant::Inherit or Quant::Bf16"
+            );
+            assert!(
+                is_legal_convert::<InDm<D, Chips, Cl, Rows, E>, PerExpert<D, Rows, Experts, Chips>>(
+                    TRANSFER
+                ),
+                "GroupScoreRouter DM input requires matching mapping for Transfer::Noop or an explicit Transfer"
+            );
+        }
+        if const { matches!(TRANSFER, Transfer::Noop) } {
+            // SAFETY: `is_legal_convert(..., Transfer::Noop)` enforces identical per-level sizes.
+            let view = unsafe {
+                logits
+                    .view()
+                    .reshape::<Chips, Cluster, m![Rows # 256], m![Experts]>()
+            };
+            self.route_dm_on::<CONTEXT, D, Rows>(device, view)
+        } else {
+            let staged: PerExpert<D, Rows, Experts, Chips> =
+                logits.to_dm::<Chips, Cluster, m![Rows # 256], m![Experts]>(&mut device.tdma);
+            self.route_dm_on::<CONTEXT, D, Rows>(device, staged.view())
+        }
     }
 }
+
+impl<
+    D: Float,
+    Rows: AxisName,
+    Cl: M,
+    E: M,
+    Experts: AxisName,
+    Groups: AxisName,
+    TopGroups: AxisName,
+    TopK: AxisName,
+    const RENORMALIZE: bool,
+    const SCALE: u32,
+    Chips: M,
+    Bias,
+    Ranks,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<DmTensor<D, Chips, Cl, m![Rows # 256], E>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
+where
+    Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+    Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
+{
+    type Output = DmRoutes<Rows, TopK, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        logits: DmTensor<D, Chips, Cl, m![Rows # 256], E>,
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, &logits)
+    }
+}
+
+impl_plain_env!(
+    [
+        D: Float,
+        Rows: AxisName,
+        Cl: M,
+        E: M,
+        Experts: AxisName,
+        Groups: AxisName,
+        TopGroups: AxisName,
+        TopK: AxisName,
+        const RENORMALIZE: bool,
+        const SCALE: u32,
+        Chips: M,
+        Bias,
+        Ranks
+    ]
+    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>,
+    input = &DmTensor<D, Chips, Cl, m![Rows # 256], E>,
+    output = DmRoutes<Rows, TopK, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>
+    where
+        Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+        Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>
+);
+
+impl_plain_env!(
+    [
+        D: Float,
+        Rows: AxisName,
+        Cl: M,
+        E: M,
+        Experts: AxisName,
+        Groups: AxisName,
+        TopGroups: AxisName,
+        TopK: AxisName,
+        const RENORMALIZE: bool,
+        const SCALE: u32,
+        Chips: M,
+        Bias,
+        Ranks
+    ]
+    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>,
+    input = DmTensor<D, Chips, Cl, m![Rows # 256], E>,
+    output = DmRoutes<Rows, TopK, Chips>,
+    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>
+    where
+        Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+        Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>
+);
 
 impl<
     D: Float,
@@ -1231,5 +1433,32 @@ mod tests {
                 "expected 2 * sigmoid(0) = 1.0, got {w}"
             );
         }
+    }
+
+    /// `GroupScoreRouter` honors `Method<{ Context::Main | Sub }, Noop | Tdma>` on DM logits.
+    #[test]
+    fn group_score_router_dm_honors_method_and_plain_env() {
+        axes![R = 8, E = 32, G = 4, TG = 2, K = 4];
+        type Router = GroupScoreRouter<E, G, TG, K>;
+        type Matched = PerExpert<bf16, R, E, Chip>;
+        type Other = DmTensor<bf16, Chip, m![1 # 2], m![R # 256], m![E]>;
+        let _check: fn(&mut Device, &Router, &Matched, &Other) -> DmRoutes<R, K, Chip> =
+            |device, router, matched, other| {
+                let _ = Module::forward(
+                    router,
+                    device,
+                    Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>,
+                    &mut (),
+                    matched,
+                );
+                let _ = Module::forward(
+                    router,
+                    device,
+                    Method::<{ Context::Sub }, { Transfer::Tdma }, { Quant::Bf16 }>,
+                    &mut (),
+                    other,
+                );
+                Module::forward(router, device, (), &mut (), matched)
+            };
     }
 }

@@ -3,13 +3,13 @@
 
 use std::marker::PhantomData;
 
-use super::{ChipMap, O, PCIE_THRESHOLD, Pieces, Rows};
-use crate::Op;
+use super::{ChipMap, O, PCIE_THRESHOLD, Pieces, Rows, resolve_transfer};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
 use crate::tensor::{
     live::Live,
     parallel::{Parallel, Part, Shard},
 };
-use furiosa_opt_core::{Context, Transfer};
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 const _: () = {
@@ -53,47 +53,129 @@ impl<const N: usize> AllToAll<Parallel<N>> {
     }
 }
 
-impl<D: Scalar, W: AxisName> Op<HbmTensor<D, m![1], m![W]>> for AllToAll<Parallel<1>> {
+impl<P, I> !Op<I> for AllToAll<P> {}
+
+impl<D: Scalar, W: AxisName, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<HbmTensor<D, m![1], m![W]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for AllToAll<Parallel<1>>
+{
     type Output = HbmTensor<D, m![1], m![W]>;
 
-    fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, W::SIZE * D::BITS / 8);
+        }
         input
     }
 }
 
-impl<D: Scalar, R: AxisName, W: AxisName> Op<HbmTensor<D, m![1], m![R, W]>>
+impl_plain_env!(
+    [D: Scalar, W: AxisName]
+    for AllToAll<Parallel<1>>,
+    input = HbmTensor<D, m![1], m![W]>,
+    output = HbmTensor<D, m![1], m![W]>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<
+    D: Scalar,
+    R: AxisName,
+    W: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<HbmTensor<D, m![1], m![R, W]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for AllToAll<Parallel<1>>
 {
     type Output = HbmTensor<D, m![1], m![R, W]>;
 
-    fn forward(&self, _: &mut Device, input: Self::Output) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, R::SIZE * W::SIZE * D::BITS / 8);
+        }
         input
     }
 }
 
-impl<X, R> Op<Live<X, R>> for AllToAll<Parallel<1>> {
+impl_plain_env!(
+    [D: Scalar, R: AxisName, W: AxisName]
+    for AllToAll<Parallel<1>>,
+    input = HbmTensor<D, m![1], m![R, W]>,
+    output = HbmTensor<D, m![1], m![R, W]>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<Live<X, R>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()> for AllToAll<Parallel<1>>
+{
     type Output = Live<X, R>;
 
-    fn forward(&self, _: &mut Device, input: Live<X, R>) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Live<X, R>,
+    ) -> Self::Output {
+        const {
+            let _ = resolve_transfer(CONTEXT, TRANSFER, 0);
+        }
         input
     }
 }
+
+impl_plain_env!(
+    [X, R]
+    for AllToAll<Parallel<1>>,
+    input = Live<X, R>,
+    output = Live<X, R>,
+    default_method = Method<{ Context::Main }>
+);
 
 /// Exchange `N` equal segments of `V` across chips so chip `dst` receives segment `dst` from every
 /// source chip in chip order.
-impl<D: MaterializableScalar, V: AxisName, const N: usize> Op<HbmTensor<D, ChipMap<N>, m![V]>>
+impl<
+    D: MaterializableScalar,
+    V: AxisName,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<HbmTensor<D, ChipMap<N>, m![V]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for AllToAll<Parallel<N>>
 {
     type Output = HbmTensor<D, ChipMap<N>, m![V]>;
 
-    fn forward(&self, device: &mut Device, input: Self::Output) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
         type P<V, const N: usize> = Part<V, N>;
         type Exchanged<D, V, const N: usize> =
             HbmTensor<D, m![{ O<N> }], m![{ Symbol<Shard<N>> }, { Symbol<P<V, N>> }]>;
-        const {
+        let use_pdma = const {
             assert!(N > 0);
             assert!(V::SIZE == P::<V, N>::SIZE * N);
-        }
+            matches!(
+                resolve_transfer(CONTEXT, TRANSFER, V::SIZE * D::BITS / 8),
+                Transfer::Pdma
+            )
+        };
         // SAFETY: `V` splits evenly into `N` contiguous destination partitions.
         let source = unsafe {
             input
@@ -101,33 +183,79 @@ impl<D: MaterializableScalar, V: AxisName, const N: usize> Op<HbmTensor<D, ChipM
                 .reshape::<ChipMap<N>, m![{ O<N> }, { Symbol<P<V, N>> }]>()
         };
         let mut output: Exchanged<D, V, N> = HbmTensor::new();
-        source.to_hbm_view(&mut device.tdma, output.view_mut());
+        if use_pdma {
+            source.to_hbm_view(&mut device.pdma, output.view_mut());
+        } else {
+            source.to_hbm_view(&mut device.tdma, output.view_mut());
+        }
         // SAFETY: each destination chip holds `N` contiguous source segments in chip order.
         unsafe { output.reshape::<ChipMap<N>, m![V]>() }
     }
 }
 
+impl_plain_env!(
+    [D: MaterializableScalar, V: AxisName, const N: usize]
+    for AllToAll<Parallel<N>>,
+    input = HbmTensor<D, ChipMap<N>, m![V]>,
+    output = HbmTensor<D, ChipMap<N>, m![V]>,
+    default_method = Method<{ Context::Main }>
+);
+
 /// Exchange `N` contiguous `S`-row blocks across chips so chip `dst` receives block `dst` from
 /// every source chip in chip order.
-impl<D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize>
-    Op<Rows<D, N, Pieces<S, N>, W>> for AllToAll<Parallel<N>>
+impl<
+    D: MaterializableScalar,
+    S: AxisName,
+    W: AxisName,
+    const N: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<Rows<D, N, Pieces<S, N>, W>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for AllToAll<Parallel<N>>
 {
     type Output = Rows<D, N, Pieces<S, N>, W>;
 
-    fn forward(&self, device: &mut Device, input: Self::Output) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: Self::Output,
+    ) -> Self::Output {
         type Exchanged<D, S, W, const N: usize> =
             HbmTensor<D, m![{ O<N> }], m![{ Symbol<Shard<N>> }, S, W]>;
-        const {
+        let use_pdma = const {
             assert!(N > 0);
-        }
+            matches!(
+                resolve_transfer(
+                    CONTEXT,
+                    TRANSFER,
+                    Pieces::<S, N>::SIZE * W::SIZE * D::BITS / 8
+                ),
+                Transfer::Pdma
+            )
+        };
         // SAFETY: `Pieces<S, N>` is `N` contiguous `S`-row blocks, one per destination chip.
         let source = unsafe { input.view().reshape::<ChipMap<N>, m![{ O<N> }, S, W]>() };
         let mut output: Exchanged<D, S, W, N> = HbmTensor::new();
-        source.to_hbm_view(&mut device.tdma, output.view_mut());
+        if use_pdma {
+            source.to_hbm_view(&mut device.pdma, output.view_mut());
+        } else {
+            source.to_hbm_view(&mut device.tdma, output.view_mut());
+        }
         // SAFETY: each destination chip holds `N` contiguous `S`-row source blocks in chip order.
         unsafe { output.reshape::<ChipMap<N>, m![{ Symbol<Pieces<S, N>> }, W]>() }
     }
 }
+
+impl_plain_env!(
+    [D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize]
+    for AllToAll<Parallel<N>>,
+    input = Rows<D, N, Pieces<S, N>, W>,
+    output = Rows<D, N, Pieces<S, N>, W>,
+    default_method = Method<{ Context::Main }>
+);
 
 #[cfg(test)]
 mod tests {

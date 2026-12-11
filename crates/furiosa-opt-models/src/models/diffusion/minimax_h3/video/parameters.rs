@@ -186,7 +186,7 @@ where
         let bias: &HbmTensor<bf16, C, m![Hidden]> = self.norm.bias.borrow();
         let epsilon: &HbmTensor<f32, C, m![1]> = self.norm.epsilon.borrow();
         let norm: LayerNorm<_, _, EPSILON> = LayerNorm::new(weight, bias, epsilon);
-        Op::forward(&norm, device, input)
+        Module::forward(&norm, device, (), &mut (), input)
     }
 }
 

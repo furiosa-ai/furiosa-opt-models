@@ -111,7 +111,7 @@ impl<Env: Copy> Module<(&Pixels, &Aspect), Env, &mut ()> for Embedding {
             .positions
             .forward(&mut *device, env, &mut (), (&hidden, aspect));
         let hidden: HbmTensor<bf16, m![1], m![Source, VisionWidth]> = unsafe { hidden.reshape() };
-        let hidden = self.norm.forward(&mut *device, env, &mut (), &hidden);
+        let hidden = self.norm.forward(&mut *device, (), &mut (), &hidden);
         let hidden: vision::Features<bf16, Tiles, Tokens, VisionWidth> =
             unsafe { hidden.reshape() };
         let hidden = self.pad.forward(&mut *device, env, &mut (), &hidden);

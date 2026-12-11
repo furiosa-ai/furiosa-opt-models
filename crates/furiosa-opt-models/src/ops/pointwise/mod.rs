@@ -349,14 +349,6 @@ impl<S: M + 'static> Window<S> {
 }
 
 impl<S: M + 'static> Window<S> {
-    pub(in crate::ops) fn combine<D: Float, const MULTIPLY: bool, Chips: M>(
-        device: &mut Device,
-        lhs: &HbmTensor<D, Chips, S>,
-        rhs: &HbmTensor<D, Chips, S>,
-    ) -> HbmTensor<D, Chips, S> {
-        Self::combine_on::<{ Context::Main }, D, MULTIPLY, Chips>(device, lhs, rhs)
-    }
-
     pub(in crate::ops) fn combine_on<
         const CONTEXT: Context,
         D: Float,
@@ -386,18 +378,21 @@ impl<S: M + 'static> Window<S> {
                     .tile::<m![{ Width<S> } / ({ Ds<S> })], 1, DualTile<S>>(0)
                     .to_dm(&mut device.tdma);
             let mut flat = HbmTensor::<D, Chips, m![{ Width<S> }]>::new();
-            let narrowed: DualRows<D, S, Chips> =
-                if const { matches!(CONTEXT, Context::Sub) && !MULTIPLY } {
-                    add::Add::dm_on(&mut device.sub, (l_dm.view(), r_dm.view()))
+            let narrowed: DualRows<D, S, Chips> = if const { matches!(CONTEXT, Context::Sub) } {
+                if const { MULTIPLY } {
+                    multiply::Multiply::dm_on(&mut device.sub, (l_dm.view(), r_dm.view()))
                 } else {
-                    let r_vrf: DualRegisters<S, Chips> = device
-                        .sub
-                        .begin(r_dm.view())
-                        .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
-                        .fetch_cast::<f32>()
-                        .collect::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
-                        .to_vrf();
-                    let output: DualRows<f32, S, Chips> = device
+                    add::Add::dm_on(&mut device.sub, (l_dm.view(), r_dm.view()))
+                }
+            } else {
+                let r_vrf: DualRegisters<S, Chips> = device
+                    .sub
+                    .begin(r_dm.view())
+                    .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
+                    .to_vrf();
+                let output: DualRows<f32, S, Chips> = device
                         .main
                         .begin(l_dm.view())
                         .fetch::<m![{ Width<S> } % ({ Dc<S> }) / 8], m![{ Width<S> } % 8]>()
@@ -424,8 +419,8 @@ impl<S: M + 'static> Window<S> {
                         .vector_final()
                         .commit_trim::<m![{ Width<S> } % 8]>()
                         .commit();
-                    D::narrow_dual(device, output)
-                };
+                D::narrow_dual(device, output)
+            };
             narrowed.view().to_hbm_view(
                 &mut device.tdma,
                 flat.view_mut()
@@ -442,9 +437,12 @@ impl<S: M + 'static> Window<S> {
             let rhs: Rows<D, S, Chips> = unsafe { rhs.view().reshape::<Chips, m![{ Width<S> }]>() }
                 .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index)
                 .to_dm(&mut device.tdma);
-            let narrowed: Rows<D, S, Chips> = if const { matches!(CONTEXT, Context::Sub) && !MULTIPLY }
-            {
-                add::Add::dm_on(&mut device.sub, (lhs.view(), rhs.view()))
+            let narrowed: Rows<D, S, Chips> = if const { matches!(CONTEXT, Context::Sub) } {
+                if const { MULTIPLY } {
+                    multiply::Multiply::dm_on(&mut device.sub, (lhs.view(), rhs.view()))
+                } else {
+                    add::Add::dm_on(&mut device.sub, (lhs.view(), rhs.view()))
+                }
             } else {
                 let rhs: Registers<S, Chips> = device
                     .sub
@@ -540,7 +538,7 @@ mod tests {
         (gate, up): (&HbmTensor<bf16, m![1], Row>, &HbmTensor<bf16, m![1], Row>),
     ) -> HbmTensor<bf16, m![1], Row> {
         let active = crate::Module::forward(&Silu, &mut *device, (), &mut (), gate);
-        Multiply.forward(device, (&active, up))
+        crate::Module::forward(&Multiply, device, (), &mut (), (&active, up))
     }
 
     /// A call's live rows in feature slices pass the activation and product exactly as each row
@@ -611,7 +609,7 @@ mod tests {
         (gate, up): (&HbmTensor<bf16, m![1], Row>, &HbmTensor<bf16, m![1], Row>),
     ) -> HbmTensor<bf16, m![1], Row> {
         let active = crate::Module::forward(&Silu, &mut *device, (), &mut (), gate);
-        let product = Multiply.forward(&mut *device, (&active, up));
+        let product = crate::Module::forward(&Multiply, &mut *device, (), &mut (), (&active, up));
         crate::Module::forward(&Add, device, (), &mut (), (&product, up))
     }
 

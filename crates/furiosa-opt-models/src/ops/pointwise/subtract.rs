@@ -1,28 +1,267 @@
 //! Elementwise differences, computed in FP32 and rounded once to the source element type.
 
 use super::sum::Windowed;
-use super::{Float, Registers, Rows, Segment, Width};
-use crate::Op;
+use super::{Batch, BatchMut, Extent, Flat, Float, Registers, Rows, Segment, Width, Window};
 use crate::load::Load;
+use crate::ops::vector::Zip;
+use crate::schedule::algebra::{
+    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
+};
 use crate::tensor::memory::residency::Residency;
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
+
+axes![DiffTerms = 2];
 
 /// `left - right` in the operands' common layout and precision.
 #[derive(Clone, Default, DeviceSend, Load, Residency)]
 pub struct Subtract;
 
-/// Each difference is narrowed before it reaches HBM or another pointwise operation.
-impl<D: Float, S: M + 'static, Chips: M> Op<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
+impl<D: Float, S: M + 'static, Chips: M> !Op<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>)>
     for Subtract
+{
+}
+
+/// Each difference is narrowed before it reaches HBM or another pointwise operation.
+impl<
+    D: Float,
+    S: M + 'static,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Subtract
 {
     type Output = HbmTensor<D, Chips, S>;
 
     fn forward(
         &self,
         device: &mut Device,
-        operands: (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        (left, right): (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
     ) -> Self::Output {
-        Windowed::<S>::map(operands, device, self)
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Subtract executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Subtract on HBM requires Transfer::Noop or Transfer::Tdma"
+            );
+        }
+        if const { matches!(CONTEXT, Context::Sub) } {
+            let mut result = HbmTensor::<D, Chips, m![{ Width<S> }]>::new();
+            for index in 0..S::SIZE / Window::<S>::SIZE {
+                // SAFETY: flattening preserves contiguous element order in HBM.
+                let lhs: Rows<D, S, Chips> =
+                    unsafe { left.view().reshape::<Chips, m![{ Width<S> }]>() }
+                        .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index)
+                        .to_dm(&mut device.tdma);
+                let rhs: Rows<D, S, Chips> =
+                    unsafe { right.view().reshape::<Chips, m![{ Width<S> }]>() }
+                        .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, Batch<S>>(index)
+                        .to_dm(&mut device.tdma);
+                Self::dm_on(&mut device.sub, (lhs.view(), rhs.view()))
+                    .view()
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        result
+                            .view_mut()
+                            .tile::<m![{ Width<S> } / ({ Extent<S> })], 1, BatchMut<S>>(index),
+                    );
+            }
+            // SAFETY: inverse of the flattening above.
+            unsafe { result.reshape() }
+        } else {
+            Windowed::<S>::map((left, right), device, self)
+        }
+    }
+}
+
+impl_plain_env!(
+    [D: Float, S: M + 'static, Chips: M]
+    for Subtract,
+    input = (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
+    output = HbmTensor<D, Chips, S>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl<'x, 'y, D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<(
+        &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    )> for Subtract
+{
+}
+
+impl<D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
+    !Op<(
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    )> for Subtract
+{
+}
+
+impl<
+    'x,
+    'y,
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Subtract
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        (lhs, rhs): (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Subtract executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop),
+                "Subtract on DM preserves mapping and requires Transfer::Noop"
+            );
+        }
+        if const { matches!(CONTEXT, Context::Sub) } {
+            Self::dm_on(&mut device.sub, (lhs.view(), rhs.view()))
+        } else {
+            Self::dm_on(&mut device.main, (lhs.view(), rhs.view()))
+        }
+    }
+}
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Subtract
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        (lhs, rhs): (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, (&lhs, &rhs))
+    }
+}
+
+impl_plain_env!(
+    ['x, 'y ; D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for Subtract,
+    input = (
+        &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ),
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl_plain_env!(
+    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
+    for Subtract,
+    input = (
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ),
+    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    default_method = Method<{ Context::Main }>
+);
+
+impl Subtract {
+    pub(crate) fn dm_on<
+        const U: Tu,
+        D: Float,
+        Chips: M,
+        Cluster: M,
+        Slice: M,
+        InSlice: M + 'static,
+    >(
+        tu: &mut TuContext<U>,
+        (left, right): (
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+            DmTensorView<'_, D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        const {
+            assert!(
+                is_legal_mapping::<DmTensor<D, Chips, Cluster, Slice, InSlice>>(),
+                "Subtract DM input must satisfy five-level Mapping bounds"
+            );
+            assert!(
+                InSlice::SIZE > 0 && InSlice::SIZE.is_multiple_of(8),
+                "Subtract DM input requires an eight-element-aligned InSlice"
+            );
+        }
+        type Elem<E> = Symbol<Flat<E>>;
+        // SAFETY: flattening local elements preserves cluster/slice ownership and wire order.
+        let left = unsafe { left.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let right = unsafe { right.reshape::<Chips, Cluster, Slice, m![{ Elem<InSlice> }]>() };
+        let stream = tu
+            .begin_interleaved::<DiffTerms, _, _, _, _, _>(left, right)
+            .fetch::<m![{ Elem<InSlice> } / 8, DiffTerms], m![{ Elem<InSlice> } % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Elem<InSlice> } / 8, DiffTerms], m![{ Elem<InSlice> } % 8]>()
+            .vector_init()
+            .vector_zip::<
+                DiffTerms,
+                m![{ Elem<InSlice> } / 8],
+                m![{ Elem<InSlice> } / 4],
+                m![{ Elem<InSlice> } % 4],
+            >(FpBinaryOp::SubF)
+            .vector_final();
+        let output = D::commit_dm::<U, Chips, Cluster, Slice, Flat<InSlice>>(stream);
+        // SAFETY: inverse of the local flattening above.
+        unsafe { output.reshape() }
     }
 }
 
@@ -64,7 +303,8 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&(Rows<D, S, Chips>, Rows<D, S, Chip
 #[cfg(test)]
 pub(super) mod tests {
     use super::Subtract;
-    use crate::Op;
+    use crate::Module;
+    use crate::schedule::algebra::{Context, Method, Transfer};
     use crate::tensor::axis::{Eight, Single};
     use crate::tensor::parallel::Shard;
     use furiosa_opt_std::{prelude::*, runtime::launch};
@@ -130,7 +370,51 @@ pub(super) mod tests {
         left: &Part<R, F>,
         right: &Part<R, F>,
     ) -> Part<R, F> {
-        Subtract.forward(device, (left, right))
+        Module::forward(&Subtract, device, (), &mut (), (left, right))
+    }
+
+    /// `Subtract` accepts `Method<{ Context::Main | Sub }>` over arbitrary legal DM and HBM inputs.
+    #[test]
+    fn subtract_honors_method_main_and_sub() {
+        axes![DmSlice = 16, DmElem = 64];
+        type Dm = DmTensor<bf16, m![1], m![1 # 2], m![DmSlice # 256], m![DmElem]>;
+        let _check: fn(
+            &mut Device,
+            &Dm,
+            &Dm,
+            &Part<Single, Eight>,
+            &Part<Single, Eight>,
+        ) -> (Dm, Part<Single, Eight>) = |device, dl, dr, hl, hr| {
+            let dm_main = Module::forward(
+                &Subtract,
+                device,
+                Method::<{ Context::Main }>,
+                &mut (),
+                (dl, dr),
+            );
+            let dm_sub = Module::forward(
+                &Subtract,
+                device,
+                Method::<{ Context::Sub }>,
+                &mut (),
+                (&dm_main, dr),
+            );
+            let _ = Module::forward(
+                &Subtract,
+                device,
+                Method::<{ Context::Main }, { Transfer::Tdma }>,
+                &mut (),
+                (hl, hr),
+            );
+            let hbm_sub = Module::forward(
+                &Subtract,
+                device,
+                Method::<{ Context::Sub }, { Transfer::Tdma }>,
+                &mut (),
+                (hl, hr),
+            );
+            (dm_sub, hbm_sub)
+        };
     }
 
     async fn matches<R: AxisName, F: AxisName>((left, right): (Vec<bf16>, Vec<bf16>)) {
