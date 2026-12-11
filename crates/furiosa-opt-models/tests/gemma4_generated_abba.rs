@@ -160,6 +160,7 @@ fn run_gemma4_block(
     lengths: &BlockCounts<Rows, ContextWindows>,
     bias: &AttentionBias,
     rest: &Value,
+    live: &Value,
     k_out: &mut KvRows<KvWidth>,
     v_out: &mut KvRows<KvWidth>,
 ) -> Gemma4Rows {
@@ -174,7 +175,7 @@ fn run_gemma4_block(
         k_out,
         v_out,
     };
-    block.forward_scheduled(device, &mut state, input)
+    block.forward_scheduled(device, &mut state, input, live)
 }
 
 fn write_bf16_bin(path: &Path, values: &[bf16]) {
@@ -207,7 +208,7 @@ async fn gemma4_12b_generated_sandwich_block_m64_ctx1k() {
             o_proj: matrix::<Hidden, Queries>(&mut device, 0x214).await,
         },
         post_attention_layernorm: norm(&mut device, 0x222).await,
-        attn_add: Add,
+        add: Add,
         pre_feedforward_layernorm: norm(&mut device, 0x311).await,
         mlp: SwiGluMlp {
             gate_up: matrix::<GateUp, Hidden>(&mut device, 0x411).await,
@@ -215,7 +216,6 @@ async fn gemma4_12b_generated_sandwich_block_m64_ctx1k() {
             down_proj: matrix::<Hidden, Intermediate>(&mut device, 0x412).await,
         },
         post_feedforward_layernorm: norm(&mut device, 0x422).await,
-        mlp_add: Add,
         stage_out: Default::default(),
     };
     let input = HostTensor::<bf16, m![Rows, Hidden]>::from_vec(fill_bf16(
@@ -290,6 +290,10 @@ async fn gemma4_12b_generated_sandwich_block_m64_ctx1k() {
         Vec::new(),
         None,
     );
+    let live = HostTensor::<i32, m![1]>::from_vec(vec![Rows::SIZE as i32])
+        .to_hbm::<Chip, m![1]>(&mut device.pdma)
+        .await
+        .expect("upload live");
     for step in 0..warmup + iters {
         spans.lock().expect("lock").clear();
         let t0 = Instant::now();
@@ -304,6 +308,7 @@ async fn gemma4_12b_generated_sandwich_block_m64_ctx1k() {
                 &lengths,
                 &bias,
                 &rest,
+                &live,
                 &mut k_out,
                 &mut v_out,
             ),
