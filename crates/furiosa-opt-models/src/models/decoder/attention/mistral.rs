@@ -195,8 +195,14 @@ impl Block {
         device: &mut Device,
         state: &mut crate::schedule::decoder::block::BlockState<'_>,
         x: &crate::schedule::decoder::block::BlockRows<Hidden>,
+        live: &crate::tensor::scalar::Value,
     ) -> crate::schedule::decoder::block::BlockRows<Hidden> {
-        crate::schedule::generated::mistral_block::mistral_block_step(device, self, state, x)
+        crate::schedule::generated::mistral_block::mistral_block_step(
+            device,
+            self,
+            state,
+            &crate::schedule::decoder::block::LiveRows { rows: x, live },
+        )
     }
 }
 

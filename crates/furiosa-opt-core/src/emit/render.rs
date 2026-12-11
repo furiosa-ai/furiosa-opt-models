@@ -48,7 +48,9 @@ pub(super) fn emit_schedule(spec: &ScheduleSpec) -> String {
     };
     let _ = writeln!(out, "use furiosa_opt_core::prelude::{std_import};\n");
 
-    for map in &spec.mappings {
+    let mut sorted_maps: Vec<_> = spec.mappings.iter().collect();
+    sorted_maps.sort_by(|a, b| a.name.cmp(&b.name));
+    for map in sorted_maps {
         let _ = writeln!(
             out,
             "pub struct {};\n\nimpl Mapping for {} {{",

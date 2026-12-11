@@ -309,11 +309,11 @@ mod tests {
     /// MoE, and recurrent/hybrid families satisfy mapping legality and typecheck over real leaves.
     #[test]
     fn all_generated_family_blocks_typecheck_and_satisfy_mappings() {
-        assert!(is_legal_mapping::<bert_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<bert_block::HbmS1C1K1P1I262144>());
         assert!(is_legal_mapping::<encoder_block::DmSpreadMap>());
-        assert!(is_legal_mapping::<t5_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<t5_block::HbmS1C1K1P1I262144>());
         assert!(is_legal_mapping::<whisper_block::DmSpreadMap>());
-        assert!(is_legal_mapping::<dit_block::DmSpreadMap>());
+        assert!(is_legal_mapping::<dit_block::HbmS1C1K1P1I262144>());
         assert!(is_legal_mapping::<flux_block::DmSpreadMap>());
         assert!(is_legal_mapping::<moe_decoder_block::DmSpreadMap>());
         assert!(is_legal_mapping::<mamba_block::DmSpreadMap>());
@@ -329,6 +329,10 @@ mod tests {
             moe_decoder_block::moe_decoder_block_step as fn(_, _, _, _) -> _,
             mamba_block::mamba_block_step as fn(_, _, _, _) -> _,
             bamba_block::bamba_block_step as fn(_, _, _, _) -> _,
+            qwen3_block::qwen3_block_step as fn(_, _, _, _) -> _,
+            llama_block::llama_block_step as fn(_, _, _, _) -> _,
+            mistral_block::mistral_block_step as fn(_, _, _, _) -> _,
+            gemma4_block::gemma4_block_step as fn(_, _, _, _) -> _,
         );
     }
 }

@@ -13,10 +13,11 @@ use crate::ops::normalization::{LayerNorm, Spread};
 use crate::ops::pointwise::activation::{Gelu, QuickGelu};
 use crate::ops::pointwise::add::Add;
 use crate::schedule::decoder::block::{
-    BlockRows, BlockState, Rows, SelfAttention, StageIn, StageOut,
+    BlockRows, BlockState, LiveRows, Rows, SelfAttention, StageIn, StageOut,
 };
 use crate::tensor::live::Live;
 use crate::tensor::parallel::Chip;
+use crate::tensor::scalar::Value;
 
 const SCALE: usize = geometry::scale(Head::SIZE);
 
@@ -112,8 +113,14 @@ impl BertLargeBlock {
         device: &mut Device,
         state: &mut EncoderState<'_>,
         x: &BlockRows<EncoderHidden>,
+        live: &Value,
     ) -> BlockRows<EncoderHidden> {
-        crate::schedule::generated::bert_block::bert_block_step(device, self, state, x)
+        crate::schedule::generated::bert_block::bert_block_step(
+            device,
+            self,
+            state,
+            &LiveRows { rows: x, live },
+        )
     }
 }
 
@@ -138,8 +145,7 @@ where
     type Output = SpreadRows<I>;
 
     fn forward(&self, device: &mut Device, input: &'x SpreadRows<I>) -> Self::Output {
-        let hbm: HbmTensor<bf16, Chip, m![Rows, I]> =
-            Op::forward(&Store, &mut *device, input.value());
+        let hbm: HbmTensor<bf16, Chip, m![Rows, I]> = Op::forward(&Store, &mut *device, input);
         let out = Op::forward(&self.0, &mut *device, &hbm);
         input.with(out.to_dm(&mut device.tdma))
     }

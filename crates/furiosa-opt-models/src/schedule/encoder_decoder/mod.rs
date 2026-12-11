@@ -16,7 +16,8 @@ use crate::ops::normalization::{RmsNorm, Spread};
 use crate::ops::pointwise::activation::{Gelu, Relu};
 use crate::ops::pointwise::add::Add;
 use crate::schedule::decoder::block::{
-    AttentionBias, BlockRows, BlockState, ContextWindows, Rows, SelfAttention, StageIn, StageOut,
+    AttentionBias, BlockRows, BlockState, ContextWindows, GqaAttend, LiveRows, Rows, SelfAttention,
+    StageIn, StageOut,
 };
 use crate::schedule::encoder::{
     EncoderGroups, EncoderHidden, EncoderIntermediate, EncoderKvWidth, EncoderLayerNorm,
@@ -84,6 +85,7 @@ pub struct CrossDecoderBlock<
     pub stage_in: StageIn,
     pub norm1: Norm,
     pub self_attn: SelfAttention<H, Q, KW, EncoderGroups, SCORE_SCALE>,
+    pub attn_add: Add,
     pub self_add: Add,
     pub norm2: Norm,
     pub cross_attn: CrossAttention<H, Q, EncoderGroups, SCORE_SCALE>,
@@ -145,8 +147,7 @@ where
         const {
             assert!(Q::SIZE == KH::SIZE * G::SIZE * HD::SIZE);
         }
-        let q_hbm: HbmTensor<bf16, Chip, m![Rows, Q]> =
-            Op::forward(&Store, &mut *device, q.value());
+        let q_hbm: HbmTensor<bf16, Chip, m![Rows, Q]> = Op::forward(&Store, &mut *device, q);
         // SAFETY: compile-time assert above proves `Q == KH * G * HD`.
         let q_heads: gqa::Heads<Rows, KH, G, HD> =
             unsafe { q_hbm.view().reshape::<Chip, m![Rows, KH, G, HD]>() }.to_dm(&mut device.tdma);
@@ -166,14 +167,76 @@ where
     }
 }
 
+impl<'q, 's, 'a, E, Q, KW, KH, G, HD, const SCORE_SCALE: usize>
+    Module<&'q SpreadRows<Q>, E, &'s mut CrossDecoderState<'a, KH, HD, KW>>
+    for CrossAttend<G, SCORE_SCALE>
+where
+    Q: AxisName,
+    KW: AxisName,
+    KH: AxisName,
+    G: AxisName,
+    HD: AxisName,
+    Self: Module<&'q SpreadRows<Q>, E, &'s mut BlockState<'a, KH, HD, KW>, Output = SpreadRows<Q>>,
+{
+    type Output = SpreadRows<Q>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut CrossDecoderState<'a, KH, HD, KW>,
+        q: &'q SpreadRows<Q>,
+    ) -> Self::Output {
+        Module::forward(self, device, env, &mut state.cross_state, q)
+    }
+}
+
+impl<'q, 'k, 'v, 's, 'a, E, Q, KW, KH, G, HD, const SCORE_SCALE: usize>
+    Module<
+        (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+        E,
+        &'s mut CrossDecoderState<'a, KH, HD, KW>,
+    > for GqaAttend<G, SCORE_SCALE>
+where
+    Q: AxisName,
+    KW: AxisName,
+    KH: AxisName,
+    G: AxisName,
+    HD: AxisName,
+    Self: Module<
+            (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+            E,
+            &'s mut BlockState<'a, KH, HD, KW>,
+            Output = SpreadRows<Q>,
+        >,
+{
+    type Output = SpreadRows<Q>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut CrossDecoderState<'a, KH, HD, KW>,
+        qkv: (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+    ) -> Self::Output {
+        Module::forward(self, device, env, &mut state.self_state, qkv)
+    }
+}
+
 impl T5LargeBlock {
     pub fn forward_scheduled(
         &self,
         device: &mut Device,
         state: &mut CrossDecoderLayerState<'_>,
         x: &BlockRows<EncoderHidden>,
+        live: &Value,
     ) -> BlockRows<EncoderHidden> {
-        crate::schedule::generated::t5_block::t5_block_step(device, self, state, x)
+        crate::schedule::generated::t5_block::t5_block_step(
+            device,
+            self,
+            state,
+            &LiveRows { rows: x, live },
+        )
     }
 }
 

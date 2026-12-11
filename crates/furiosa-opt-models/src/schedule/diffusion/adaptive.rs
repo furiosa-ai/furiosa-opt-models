@@ -1,4 +1,4 @@
-//! Shared `M = 64` BF16 adaptive-normalization diffusion block containers for `@generated`
+//! Shared BF16 adaptive-normalization diffusion block containers for `@generated`
 //! schedules across DiT (single-stream) and FLUX (dual-stream) families.
 
 use furiosa_opt_std::prelude::*;
@@ -6,28 +6,62 @@ use furiosa_opt_std::prelude::*;
 use crate::load::Load;
 use crate::models::decoder::attention::{Head, KvHeads};
 use crate::ops::attention::geometry;
-use crate::ops::normalization::Spread;
+use crate::ops::linear::Affine;
+use crate::ops::linear::kernel::Band;
+use crate::ops::normalization::{Chunk, Cluster, FeatureSlices, Spread};
 use crate::ops::pointwise::activation::NewGelu;
-use crate::ops::pointwise::add::Add;
-use crate::ops::pointwise::multiply::Multiply;
 use crate::schedule::decoder::block::{
-    BlockRows, BlockState, Rows, SelfAttention, StageIn, StageOut,
+    BlockRows, BlockState, GqaAttend, LiveRows, Rows, SelfAttention, StageIn, StageOut,
 };
 use crate::schedule::encoder::{
     EncoderGroups, EncoderHidden, EncoderIntermediate, EncoderKvWidth, EncoderLayerNorm,
-    EncoderMlp, EncoderQueries,
+    EncoderMlp, EncoderQueries, SpreadActivation,
 };
 use crate::tensor::live::Live;
+use crate::tensor::parallel::Chip;
+use crate::tensor::scalar::Value;
 use crate::{Module, Op};
 
 const SCALE: usize = geometry::scale(Head::SIZE);
 
-pub type DitLargeBlock = DitBlock<EncoderHidden, EncoderIntermediate>;
+pub type DitLargeBlock = AdaptiveBlock<EncoderHidden, EncoderIntermediate>;
 pub type DitLayerState<'a> = AdaptiveState<'a, EncoderHidden, KvHeads, Head, EncoderKvWidth>;
 pub type FluxDualBlock = FluxBlock<EncoderHidden, EncoderIntermediate>;
 pub type FluxLayerState<'a> = FluxState<'a, EncoderHidden, KvHeads, Head, EncoderKvWidth>;
 
+type Projection<In, Out> = Affine<HbmTensor<bf16, Chip, m![Out, In]>, ()>;
 type SpreadRows<W> = Live<Spread<W, Rows>, Rows>;
+
+/// Adaptive-norm single-stream diffusion transformer block for zero-hand-edit `@generated` schedules.
+#[derive(DeviceSend, Load)]
+pub struct AdaptiveBlock<
+    H: AxisName,
+    I: AxisName,
+    Q: AxisName = EncoderQueries,
+    KW: AxisName = EncoderKvWidth,
+    const SCORE_SCALE: usize = SCALE,
+> {
+    pub stage_in: StageIn,
+    pub norm1: EncoderLayerNorm<H>,
+    pub attend: ModulateMsa,
+    pub self_attn: SelfAttention<H, Q, KW, EncoderGroups, SCORE_SCALE>,
+    pub mlp: AdaptiveMlp<H, I, NewGelu>,
+    pub stage_out: StageOut,
+}
+
+/// Adaptive-norm MLP carrying its pre-norm and adaptive modulation/gate leaf.
+#[derive(DeviceSend, Load)]
+pub struct AdaptiveMlp<H: AxisName, I: AxisName, Act> {
+    pub norm: EncoderLayerNorm<H>,
+    pub up_proj: Projection<H, I>,
+    pub act: SpreadActivation<Act>,
+    pub down_proj: Projection<I, H>,
+    pub attend: AdaptiveMlpOp,
+}
+
+/// Dispatches MLP adaLN-Zero modulation (`&norm`) and gated residual add (`(&x, &down)`).
+#[derive(Clone, Copy, Default, DeviceSend, Load)]
+pub struct AdaptiveMlpOp;
 
 /// Runtime attention state plus DM-resident adaLN-Zero shift, scale, and gate factors.
 pub struct AdaptiveState<'a, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName> {
@@ -102,8 +136,14 @@ impl DitLargeBlock {
         device: &mut Device,
         state: &mut DitLayerState<'_>,
         x: &BlockRows<EncoderHidden>,
+        live: &Value,
     ) -> BlockRows<EncoderHidden> {
-        crate::schedule::generated::dit_block::dit_block_step(device, self, state, x)
+        crate::schedule::generated::dit_block::dit_block_step(
+            device,
+            self,
+            state,
+            &LiveRows { rows: x, live },
+        )
     }
 }
 
@@ -116,6 +156,97 @@ impl FluxDualBlock {
         txt_x: &BlockRows<EncoderHidden>,
     ) -> (BlockRows<EncoderHidden>, BlockRows<EncoderHidden>) {
         crate::schedule::generated::flux_block::flux_block_step(device, self, state, img_x, txt_x)
+    }
+}
+
+impl<'x, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
+    Module<&'x SpreadRows<H>, E, &'s mut AdaptiveState<'a, H, KH, HD, KW>> for AdaptiveMlpOp
+{
+    type Output = SpreadRows<H>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
+        x: &'x SpreadRows<H>,
+    ) -> Self::Output {
+        ModulateMlp.forward(device, env, state, x)
+    }
+}
+
+impl<'x, 'd, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
+    Module<(&'x SpreadRows<H>, &'d SpreadRows<H>), E, &'s mut AdaptiveState<'a, H, KH, HD, KW>>
+    for AdaptiveMlpOp
+{
+    type Output = SpreadRows<H>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
+        pair: (&'x SpreadRows<H>, &'d SpreadRows<H>),
+    ) -> Self::Output {
+        GateAddMlp.forward(device, env, state, pair)
+    }
+}
+
+impl<'q, 'k, 'v, 's, 'a, E, H, Q, KW, KH, G, HD, const SCORE_SCALE: usize>
+    Module<
+        (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+        E,
+        &'s mut AdaptiveState<'a, H, KH, HD, KW>,
+    > for GqaAttend<G, SCORE_SCALE>
+where
+    H: AxisName,
+    Q: AxisName,
+    KW: AxisName,
+    KH: AxisName,
+    G: AxisName,
+    HD: AxisName,
+    Self: Module<
+            (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+            E,
+            &'s mut BlockState<'a, KH, HD, KW>,
+            Output = SpreadRows<Q>,
+        >,
+{
+    type Output = SpreadRows<Q>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
+        qkv: (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+    ) -> Self::Output {
+        Module::forward(self, device, env, &mut state.attn, qkv)
+    }
+}
+
+impl<'x, 'd, 's, 'a, E, H, KW, KH, G, HD, const SCORE_SCALE: usize>
+    Module<(&'x SpreadRows<H>, &'d SpreadRows<H>), E, &'s mut AdaptiveState<'a, H, KH, HD, KW>>
+    for GqaAttend<G, SCORE_SCALE>
+where
+    H: AxisName,
+    KW: AxisName,
+    KH: AxisName,
+    G: AxisName,
+    HD: AxisName,
+{
+    type Output = SpreadRows<H>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
+        pair: (&'x SpreadRows<H>, &'d SpreadRows<H>),
+    ) -> Self::Output {
+        let out = GateAddMsa.forward(device, env, state, pair);
+        core::mem::swap(&mut state.gate_msa, &mut state.gate_mlp);
+        out
     }
 }
 
@@ -132,9 +263,7 @@ impl<'x, 'd, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
         state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
         (x, delta): (&'x SpreadRows<H>, &'d SpreadRows<H>),
     ) -> Self::Output {
-        let gate = x.with(state.gate_mlp.to_dm(&mut device.tdma));
-        let scaled = Op::forward(&Multiply, &mut *device, (delta, &gate));
-        Op::forward(&Add, device, (x, &scaled))
+        affine_spread(device, delta, state.gate_mlp, Ok(x.value()))
     }
 }
 
@@ -151,9 +280,7 @@ impl<'x, 'd, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
         state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
         (x, delta): (&'x SpreadRows<H>, &'d SpreadRows<H>),
     ) -> Self::Output {
-        let gate = x.with(state.gate_msa.to_dm(&mut device.tdma));
-        let scaled = Op::forward(&Multiply, &mut *device, (delta, &gate));
-        Op::forward(&Add, device, (x, &scaled))
+        affine_spread(device, delta, state.gate_msa, Ok(x.value()))
     }
 }
 
@@ -169,10 +296,7 @@ impl<'x, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
         state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
         x: &'x SpreadRows<H>,
     ) -> Self::Output {
-        let scale = x.with(state.scale_mlp.to_dm(&mut device.tdma));
-        let shift = x.with(state.shift_mlp.to_dm(&mut device.tdma));
-        let scaled = Op::forward(&Multiply, &mut *device, (x, &scale));
-        Op::forward(&Add, device, (&scaled, &shift))
+        affine_spread(device, x, state.scale_mlp, Err(state.shift_mlp))
     }
 }
 
@@ -188,9 +312,139 @@ impl<'x, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
         state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
         x: &'x SpreadRows<H>,
     ) -> Self::Output {
-        let scale = x.with(state.scale_msa.to_dm(&mut device.tdma));
-        let shift = x.with(state.shift_msa.to_dm(&mut device.tdma));
-        let scaled = Op::forward(&Multiply, &mut *device, (x, &scale));
-        Op::forward(&Add, device, (&scaled, &shift))
+        affine_spread(device, x, state.scale_msa, Err(state.shift_msa))
     }
+}
+
+fn affine_spread<H: AxisName>(
+    device: &mut Device,
+    x: &SpreadRows<H>,
+    scale: &BlockRows<H>,
+    addend: Result<&Spread<H, Rows>, &BlockRows<H>>,
+) -> SpreadRows<H> {
+    const {
+        assert!(Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64));
+    }
+    let mut out = Spread::<H, Rows>::new();
+    let bands = x.count::<Band<Rows>>();
+    for band in 0..bands {
+        let mut x_dm: DmTensor<
+            bf16,
+            Chip,
+            Cluster,
+            FeatureSlices<H>,
+            m![Rows % 64, H % ({ Symbol<Chunk<H>> })],
+        > = DmTensor::new();
+        x.value()
+            .view()
+            .tile::<
+                m![Rows / 64],
+                1,
+                m![Rows / 64 = 1 # (Rows / 64), Rows % 64, H % ({ Symbol<Chunk<H>> })],
+            >(band)
+            .to_dm_view(&mut device.tdma, x_dm.view_mut());
+        let mut s_dm: DmTensor<
+            bf16,
+            Chip,
+            Cluster,
+            FeatureSlices<H>,
+            m![Rows % 64, H % ({ Symbol<Chunk<H>> })],
+        > = DmTensor::new();
+        scale
+            .view()
+            .tile::<m![Rows / 64], 1, m![Rows / 64 = 1 # (Rows / 64), Rows % 64, H]>(band)
+            .to_dm_view(&mut device.tdma, s_dm.view_mut());
+        let s_vrf: VrfTensor<
+            f32,
+            Chip,
+            Cluster,
+            FeatureSlices<H>,
+            m![Rows % 64, H % ({ Symbol<Chunk<H>> })],
+        > = device
+            .sub
+            .begin(s_dm.view())
+            .fetch::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+            .to_vrf();
+        let prod: DmTensor<
+            f32,
+            Chip,
+            Cluster,
+            FeatureSlices<H>,
+            m![Rows % 64, H % ({ Symbol<Chunk<H>> })],
+        > = device
+            .main
+            .begin(x_dm.view())
+            .fetch::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 4], m![H % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &s_vrf)
+            .vector_widen_concat::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+            .vector_final()
+            .commit_trim::<m![H % 8]>()
+            .commit();
+        let add_vrf: VrfTensor<
+            f32,
+            Chip,
+            Cluster,
+            FeatureSlices<H>,
+            m![Rows % 64, H % ({ Symbol<Chunk<H>> })],
+        > = match addend {
+            Ok(dm) => {
+                let a_b = dm.view().tile::<
+                    m![Rows / 64],
+                    1,
+                    m![Rows / 64 = 1 # (Rows / 64), Rows % 64, H % ({ Symbol<Chunk<H>> })],
+                >(band);
+                device
+                    .sub
+                    .begin(a_b)
+                    .fetch::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+                    .to_vrf()
+            }
+            Err(hbm) => {
+                let mut a_dm: DmTensor<
+                    bf16,
+                    Chip,
+                    Cluster,
+                    FeatureSlices<H>,
+                    m![Rows % 64, H % ({ Symbol<Chunk<H>> })],
+                > = DmTensor::new();
+                hbm.view()
+                    .tile::<m![Rows / 64], 1, m![Rows / 64 = 1 # (Rows / 64), Rows % 64, H]>(band)
+                    .to_dm_view(&mut device.tdma, a_dm.view_mut());
+                device
+                    .sub
+                    .begin(a_dm.view())
+                    .fetch::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+                    .to_vrf()
+            }
+        };
+        let dst = out.view_mut().tile::<
+            m![Rows / 64],
+            1,
+            m![Rows / 64 = 1 #{!} (Rows / 64), Rows % 64, H % ({ Symbol<Chunk<H>> })],
+        >(band);
+        device
+            .main
+            .begin(prod.view())
+            .fetch::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+            .collect::<m![Rows % 64, H % ({ Symbol<Chunk<H>> }) / 8], m![H % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpF32::Add, &add_vrf)
+            .vector_final()
+            .cast::<bf16, m![H % 8 # 16]>()
+            .commit_trim::<m![H % 8]>()
+            .commit_view(dst);
+    }
+    x.with(out)
 }
