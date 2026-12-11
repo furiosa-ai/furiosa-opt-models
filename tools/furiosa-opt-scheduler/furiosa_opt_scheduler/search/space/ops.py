@@ -15,6 +15,7 @@ from .attend import attend_candidates
 from .collective import pcie_candidates
 from .contraction import contraction_candidates
 from .cuts import CutCandidate, DominanceWitness, Step, make_candidate, make_tpl, prune_dominated
+from .dma_modes import dma_hw_modes, gather_hw_modes
 from .fusion import (
     build_io_cuts,
     detect_fusable_ops,
@@ -78,14 +79,12 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
             in_sp = (
                 ins[0].space if (ins and ins[0] and ins[0].space != Space.UNKNOWN) else Space.HBM
             )
-            if (
-                in_sp == Space.DM
-                and (
-                    rmw := unaligned_store_candidates(
-                        op, ins, outs, ip, tb, m, prefix="dma", scatter_layout=False
-                    )
+            if (hw := dma_hw_modes(op, ins, outs, ip, tb, m)) is not None:
+                return tuple(hw)
+            if in_sp == Space.DM and (
+                rmw := unaligned_store_candidates(
+                    op, ins, outs, ip, tb, m, prefix="dma", scatter_layout=False
                 )
-                is not None
             ):
                 return tuple(rmw)
             us = contiguous_dma_us(m, tb) if tb > 0 else m.store_launch_us
@@ -107,6 +106,8 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
         if op.op_type == "dmagather":
             out_b = int(op.attrs["transfer_nbytes"]) if "transfer_nbytes" in op.attrs else out_b
         gb = out_b if op.op_type == "dmagather" else nb
+        if (ghw := gather_hw_modes(op, ins, outs, ip, gb, m)) is not None:
+            return tuple(ghw)
         us = (laws.gather(m, gb) + m.gather_issuer_hold_us) if gb > 0 else m.gather_start_us
         ic = tuple(make_tpl(t, Space.HBM) for t in ins)
         out_g = []

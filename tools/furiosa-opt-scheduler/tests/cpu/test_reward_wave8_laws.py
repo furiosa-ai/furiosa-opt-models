@@ -7,10 +7,10 @@ import pytest
 from furiosa_opt_scheduler import Machine, ratchet
 from furiosa_opt_scheduler.machine import (
     collective_laws as cl,
-    dispatch_laws as dl,
     redistribute_laws as xd,
     routing_laws as rl,
 )
+from tests.calibration import dispatch_laws as dl
 
 
 def test_cross_pe_4x_and_16x_dmtodm_bcast_lose_to_hbm_roundtrip_red_to_green() -> None:

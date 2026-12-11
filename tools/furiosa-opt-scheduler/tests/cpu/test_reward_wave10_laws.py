@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 from furiosa_opt_scheduler import Machine, ratchet
-from furiosa_opt_scheduler.machine import switch_laws as sw, sync_laws as sl
+from furiosa_opt_scheduler.machine import switch_laws as sw
+from tests.calibration import sync_laws as sl
 
 
 def test_gqa_packed_head_slots_and_double_buffer_red_to_green() -> None:

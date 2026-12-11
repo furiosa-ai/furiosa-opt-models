@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Final, Literal, NamedTuple, assert_never
 
-from .link_laws import require_nonneg
-from .spec import Machine
+from furiosa_opt_scheduler.machine.link_laws import require_nonneg
+from furiosa_opt_scheduler.machine.spec import Machine
 
 F_SPLIT_FULL_INTERCEPT_US: Final[float] = 100.0
 F_SPLIT_FULL_SLOPE_US: Final[float] = 0.31455

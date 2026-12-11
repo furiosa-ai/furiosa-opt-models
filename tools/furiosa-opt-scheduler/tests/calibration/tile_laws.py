@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import assert_never
 
-from .link_laws import require_nonneg
-from .spec import Machine
+from furiosa_opt_scheduler.machine.link_laws import require_nonneg
+from furiosa_opt_scheduler.machine.spec import Machine
 
 
 class AttentionMassMode(StrEnum):

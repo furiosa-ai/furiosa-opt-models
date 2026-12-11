@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 
 from furiosa_opt_scheduler import Machine, ratchet
-from furiosa_opt_scheduler.machine import routing_laws as rl, sync_laws as sl
+from furiosa_opt_scheduler.machine import routing_laws as rl
 from furiosa_opt_scheduler.search.codegen.contraction import RoutingKind, widest_contraction
+from tests.calibration import sync_laws as sl
 
 
 def test_chunk_scaled_tdma_fanout_three_point_law_and_spread_chunk() -> None:

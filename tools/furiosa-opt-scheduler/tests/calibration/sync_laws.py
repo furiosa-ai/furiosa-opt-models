@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from .link_laws import require_nonneg
-from .spec import Machine
+from furiosa_opt_scheduler.machine.link_laws import require_nonneg
+from furiosa_opt_scheduler.machine.spec import Machine
 
 INLINE_PREFIX_MAX_ENTRIES = 32
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import pytest
 
 import furiosa_opt_scheduler as fos
@@ -14,6 +16,7 @@ from furiosa_opt_scheduler import (
 )
 from furiosa_opt_scheduler.cost.timeline import (
     BarrierKind,
+    DmPortMode,
     FifoShare,
     TimelineStep,
     simulate_timeline,
@@ -481,4 +484,236 @@ def test_verify_rlir_enclosure_and_synthetic_defect_pinpointing() -> None:
     assert DefectKind.TASK_SPLIT in kinds
     assert DefectKind.GATHER_DRAIN in kinds
     assert DefectKind.DMA_AMPLIFY in kinds
+    assert DefectKind.BRANCH_DRAIN in kinds
+
+
+def dma_prog(
+    name: str,
+    nbytes: int,
+    *,
+    op_type: str = "dma",
+    role: OpRole = OpRole.GATHER,
+    attrs: Mapping[str, object] | None = None,
+) -> Program:
+    ts = {
+        0: TensorSpec(0, "src", Space.HBM, "fp8", FrozenMapping({"B": nbytes}), nbytes),
+        1: TensorSpec(1, "dst", Space.DM, "fp8", FrozenMapping({"B": nbytes}), nbytes),
+    }
+    op = Op("x", op_type, role, (0,), (1,), attrs=FrozenMapping(attrs or {}))
+    return Program(name, (0,), (1,), (op,), FrozenMapping(ts))
+
+
+def test_solver_dma_and_gather_hw_modes() -> None:
+    """Real solver selects optimal alignment, burst, HBM cluster/PE/slice, and gather modes."""
+    m = Machine(chips=1)
+    cases = (
+        ("kblk", "dma", {"chunk_stride_bytes": 4096, "kblocked_fp8": True}, "dma_kblocked_aligned"),
+        (
+            "pad",
+            "dma",
+            {"inner_pad": True, "slices": 128, "bytes_per_slice": 256},
+            "dma_dense_burst",
+        ),
+        ("fsp", "dma", {"feature_slices": 8, "burst_bytes": 128}, "dma_single_wave"),
+        ("cl2", "dma", {"active_clusters": 1}, "dma_dual_cluster"),
+        ("bp", "dma", {"burst_parts": 8, "burst_bytes": 512}, "dma_burst_4part"),
+        ("kgrp", "dma", {"k_groups": 32, "rows": 64, "group_k": 64}, "dma_k_grouped"),
+        ("pe", "dma", {"active_pes_per_cluster": 2}, "dma_full_pe_port"),
+        ("sl", "dma", {"active_slices_per_pe": 32}, "dma_full_slice_occ"),
+        ("dest", "dmagather", {"dest_burst_bytes": 32}, "gather_burst_256b"),
+        ("ind", "dmagather", {"entry_bytes": 256, "entries": 512}, "gather_block_pool"),
+        ("bp_g", "dmagather", {"queued_tdma_ahead_us": 18.0}, "gather_unblocked"),
+    )
+    for tag, op_t, attrs, want in cases:
+        prog = dma_prog(f"hw_{tag}", 5_242_880, op_type=op_t, attrs=attrs)
+        sol = fos.solve(prog, SearchSpec(machine=m))
+        assert sol.verdict.verified
+        assert sol.chosen["x"] == want
+
+
+def test_solver_multicast_contraction_attend_and_shard_modes() -> None:
+    """Real solver exercises switch, redistribute, contraction, attend, shard, and timeline laws."""
+    m = Machine(chips=1)
+    mc_cases = (
+        (
+            "tx",
+            {"transfers_per_cluster": 2048, "bytes_per_transfer": 64},
+            "dm_tx_direct_bypass",
+        ),
+        (
+            "red",
+            {"redistribute": True, "fanout_slices": 64, "k_slices": 64, "run_bytes": 128},
+            "hbm_multicast_load",
+        ),
+        (
+            "b01",
+            {"sharded_bcast01": True, "flits_per_slice": 8, "ring_size": 16},
+            "sharded_bcast01",
+        ),
+        (
+            "ix",
+            {"inter_transpose": True, "slice_bytes": 1024, "slice1": 16},
+            "switch_inter_transpose",
+        ),
+        ("fan", {"input_dim": 4096, "chunk": 16, "fanout_mib": 1.0}, "tdma_ring_route"),
+    )
+    for tag, attrs, want in mc_cases:
+        prog = dma_prog(
+            f"mc_{tag}", 65_536, op_type="multicast", role=OpRole.MULTICAST, attrs=attrs
+        )
+        sol = fos.solve(prog, SearchSpec(machine=m))
+        assert sol.verdict.verified
+        assert sol.chosen["x"] == want
+
+    p_trf = proj_prog("c_trf", 64, 2048, 2048, fp8=True, attrs={"trf_db_passes": 4})
+    sol_trf = fos.solve(p_trf, SearchSpec(machine=m))
+    pk_trf = populate_all(p_trf, m).raw["proj"]
+    assert sol_trf.verdict.verified and sol_trf.chosen["proj"].startswith("w8a8_unrolled_trf_db_")
+    assert not any(c.name.startswith("w8a8_rolled_trf_db_") for c in pk_trf)
+
+    p_tu = proj_prog("c_tu", 64, 2048, 2048, fp8=True, attrs={"tu_calls": 8})
+    sol_tu = fos.solve(p_tu, SearchSpec(machine=m))
+    pk_tu = populate_all(p_tu, m).raw["proj"]
+    assert sol_tu.verdict.verified and sol_tu.chosen["proj"].startswith("tu_batched_group_")
+    assert not any(c.name.startswith("tu_sequential_calls_") for c in pk_tu)
+
+    p_isr = proj_prog("c_isr", 64, 2048, 2048, fp8=True, attrs={"reduce_slices": 64})
+    sol_isr = fos.solve(p_isr, SearchSpec(machine=m))
+    pk_isr = populate_all(p_isr, m).raw["proj"]
+    assert sol_isr.verdict.verified and sol_isr.chosen["proj"].startswith("isr_intra_pe_")
+    assert not any(c.name.startswith("isr_cross_pe_") for c in pk_isr)
+
+    p_pk = proj_prog("c_pk", 64, 2048, 2048, fp8=True, attrs={"packet_k": 8})
+    pk_pk = populate_all(p_pk, m).raw["proj"]
+    w8 = [c for c in pk_pk if c.name.startswith("w8a8_packet_k8_")]
+    w16 = [c for c in pk_pk if c.name.startswith("w8a16_lut_dequant_")]
+    assert w8 and w16 and min(c.cp_us() for c in w8) < min(c.cp_us() for c in w16)
+
+    p_fp4 = proj_prog("c_fp4", 64, 2048, 2048, fp8=True, attrs={"expanded_projs": 2})
+    pk_fp4 = populate_all(p_fp4, m).raw["proj"]
+    assert any(c.name.startswith("weight_packed_4bit_") for c in pk_fp4)
+    assert any(c.name.startswith("weight_expanded_fp8_") for c in pk_fp4)
+
+    p_vau = proj_prog("c_vau", 16, 1024, 1024, fp8=True, attrs={"vau_fmas": 51_200})
+    pk_vau = populate_all(p_vau, m).raw["proj"]
+    tu_o = [c for c in pk_vau if c.name.startswith("tu_contract_outer_")]
+    vau_o = [c for c in pk_vau if c.name.startswith("vau_scalar_fma_")]
+    assert tu_o and vau_o and min(c.cp_us() for c in tu_o) < min(c.cp_us() for c in vau_o)
+
+    att = attend_prog(
+        "att_hw",
+        64,
+        2048,
+        2048,
+        512,
+        attrs={
+            "block_bytes": 4096,
+            "blocks": 256,
+            "small_operand_trf": True,
+            "pack_gqa_slots": True,
+            "prefix_windows": 4,
+        },
+    )
+    a_raw = populate_all(att, m).raw["attn"]
+    assert any("block_pool_multi" in c.name for c in a_raw)
+    assert any("trf_small_op" in c.name for c in a_raw)
+    assert any("gqa_packed_slots" in c.name for c in a_raw)
+    assert any("prefix_fused" in c.name for c in a_raw)
+    assert fos.solve(att, SearchSpec(machine=m)).verdict.verified
+
+    m2 = Machine(chips=2)
+    ts_c = {
+        0: TensorSpec(0, "x", Space.DM, "bf16", FrozenMapping({"Rows": 8, "H": 5120}), 81_920),
+        1: TensorSpec(1, "y", Space.DM, "bf16", FrozenMapping({"Rows": 8, "H": 5120}), 81_920),
+    }
+    p_sh = Program(
+        "shard_coll",
+        (0,),
+        (1,),
+        (
+            Op(
+                "ar",
+                "allreduce",
+                OpRole.PCIE,
+                (0,),
+                (1,),
+                attrs=FrozenMapping({"shard_elems": 5120}),
+            ),
+        ),
+        FrozenMapping(ts_c),
+    )
+    sol_sh = fos.solve(p_sh, SearchSpec(machine=m2, chips=2))
+    assert sol_sh.verdict.verified
+    assert sol_sh.chosen["ar"].startswith("fused_shard_")
+
+    iso = simulate_timeline(
+        (
+            TimelineStep("main", Engine.MAIN, 10.0, ()),
+            TimelineStep("dma", Engine.DMA, 10.0, (), dm_port=DmPortMode.NONE),
+        ),
+        m,
+    )
+    cont = simulate_timeline(
+        (
+            TimelineStep("main", Engine.MAIN, 10.0, ()),
+            TimelineStep("dma", Engine.DMA, 10.0, (), dm_port=DmPortMode.SRAM_XCLUSTER),
+        ),
+        m,
+    )
+    assert cont.contention_us > iso.contention_us == 0.0
+    assert cont.makespan_us > iso.makespan_us
+
+
+def test_verify_rlir_detects_extra_compiler_defects() -> None:
+    """verify_rlir pinpoints DM bank timeout, merge-pending sync, Sub/TDMA, and source barriers."""
+    m = Machine(chips=1)
+    prog = proj_prog("rlir_extra", 64, 2048, 2048, fp8=True)
+    sol = fos.solve(prog, SearchSpec(machine=m))
+    assert sol.verdict.verified
+
+    bad_rlir = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(0, "root/m0", "TuExec", "Main", "mm0", 0, 20_000, detail="InterSliceReduce"),
+            make_cmd(1, "root/d0", "Dma", "DMA", "xcl_tdma", 0, 25_000, detail="SRAM -> SRAM"),
+            make_cmd(
+                2,
+                "root/sub0",
+                "SubExec",
+                "Sub",
+                "sub_bcast",
+                5_000,
+                15_000,
+                deps=["root/d0"],
+                detail="CustomBroadcast inner_stride=128",
+            ),
+            make_cmd(
+                3,
+                "root/loop/s0",
+                "CoreSync",
+                "Sync",
+                "dram_reuse_sync",
+                25_000,
+                35_000,
+                deps=["root/m0", "root/d0"],
+                detail="dram_reuse loop_limit=4",
+            ),
+            make_cmd(
+                4,
+                "root/br0",
+                "Branch",
+                "Control",
+                "cf_if",
+                20_000,
+                21_000,
+                deps=["root/d0"],
+            ),
+        ),
+    )
+    res = verify_rlir(sol.certificate, bad_rlir, m, tol=0.05)
+    kinds = {d.kind for d in res.defects}
+    assert DefectKind.DM_BANK_TIMEOUT in kinds
+    assert DefectKind.MERGE_SYNC in kinds
+    assert DefectKind.SUB_TDMA_STALL in kinds
+    assert DefectKind.SOURCE_BARRIER in kinds
     assert DefectKind.BRANCH_DRAIN in kinds

@@ -8,6 +8,7 @@ from enum import StrEnum
 from typing import assert_never
 
 from ..ir.program import Engine, FrozenMapping
+from ..machine.redistribute_laws import sram_to_sram_main_contention_us
 from ..machine.spec import Machine
 from .clock import ZERO_CLOCK
 
@@ -20,6 +21,11 @@ class FifoShare(StrEnum):
 class BarrierKind(StrEnum):
     NONE = "none"
     GATHER_DRAIN = "gather_drain"
+
+
+class DmPortMode(StrEnum):
+    NONE = "none"
+    SRAM_XCLUSTER = "sram_xcluster"
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +42,7 @@ class TimelineStep:
     trf_half: int = -1
     fifo_share: FifoShare = FifoShare.NONE
     barrier: BarrierKind = BarrierKind.NONE
+    dm_port: DmPortMode = DmPortMode.NONE
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +105,8 @@ def simulate_timeline(
     sub_sw: list[StreamInterval] = []
     main_trf: list[StreamInterval] = []
     sub_trf: list[StreamInterval] = []
+    main_all: list[StreamInterval] = []
+    sram_xc: list[StreamInterval] = []
     for i, st in enumerate(steps):
         ready = max(free.at(st.engine), prev_issue) if in_order else free.at(st.engine)
         match st.fifo_share:
@@ -133,11 +142,20 @@ def simulate_timeline(
             prev_issue = ready
         if dur <= 0.0:
             continue
-        if st.engine == Engine.DMA and st.hbm_bytes > 0:
-            dma_spans.append(StreamInterval(ready, end, st.hbm_bytes))
+        if st.engine == Engine.DMA:
+            if st.hbm_bytes > 0:
+                dma_spans.append(StreamInterval(ready, end, st.hbm_bytes))
+            match st.dm_port:
+                case DmPortMode.NONE:
+                    pass
+                case DmPortMode.SRAM_XCLUSTER:
+                    sram_xc.append(StreamInterval(ready, end))
+                case unreachable:
+                    assert_never(unreachable)
         elif st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
             pcie_spans.append(StreamInterval(ready, end, st.pcie_bytes))
         elif st.engine == Engine.MAIN:
+            main_all.append(StreamInterval(ready, end))
             if st.switch_active:
                 main_sw.append(StreamInterval(ready, end))
             if st.trf_half >= 0:
@@ -165,6 +183,13 @@ def simulate_timeline(
     cont += pair_overlap_penalty(
         main_trf, sub_trf, machine.trf_write_contention_us, match_trf_half=True
     )
+    if main_all and sram_xc:
+        for ms in main_all:
+            for xs in sram_xc:
+                ov = min(ms.end_us, xs.end_us) - max(ms.start_us, xs.start_us)
+                if ov > 0.0:
+                    sc = sram_to_sram_main_contention_us(machine, ms.end_us - ms.start_us, ov)
+                    cont += max(0.0, sc.stretched_main_us - (ms.end_us - ms.start_us))
     peak_sram = max((s.sram_pages for s in steps), default=0)
     return TimelineResult(
         max(ends) + cont, busy.to_mapping(), cont, peak_sram, tuple(starts), tuple(ends)

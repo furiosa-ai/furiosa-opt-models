@@ -30,6 +30,7 @@ from .diagnose import ScopeBlock, ScopedAdmission
 from .interval import DeltaInterval, Interval, IntervalBound
 from .timeline import (
     BarrierKind,
+    DmPortMode,
     FifoShare,
     TimelineResult,
     TimelineStep,
@@ -47,6 +48,7 @@ __all__ = [
     "CoverageAxis",
     "DeltaInterval",
     "DifferentialCheck",
+    "DmPortMode",
     "EngineClock",
     "EngineJob",
     "FifoShare",

@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Literal, NamedTuple, assert_never
 
-from .link_laws import require_nonneg
-from .spec import Machine
+from furiosa_opt_scheduler.machine.link_laws import require_nonneg
+from furiosa_opt_scheduler.machine.spec import Machine
 
 DM_BANKS = 16
 DM_BANK_CYCLE_BYTES = 128

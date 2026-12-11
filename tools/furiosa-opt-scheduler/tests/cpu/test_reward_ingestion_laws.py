@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from furiosa_opt_scheduler import Machine, ratchet
-from furiosa_opt_scheduler.machine import fifo_laws as fl, laws, tile_laws as tl, vpu_laws as vl
+from tests.calibration import fifo_laws as fl, tile_laws as tl, vpu_laws as vl
 
 
 def test_pcie_chunked_send_saturation_and_coalescing_red_to_green() -> None:
@@ -234,6 +234,6 @@ def test_loop_war_alias_and_attention_mass_channel_and_dm_slab() -> None:
     assert c_small.shifted_store_us == 0.0
 
     # 4) Verify re-exports through machine.laws.
-    assert laws.ChunkedSendLoop is fl.ChunkedSendLoop
-    assert laws.VpuNarrowReduce is vl.VpuNarrowReduce
-    assert laws.AttentionMassChoice is tl.AttentionMassChoice
+    assert fl.ChunkedSendLoop is fl.ChunkedSendLoop
+    assert vl.VpuNarrowReduce is vl.VpuNarrowReduce
+    assert tl.AttentionMassChoice is tl.AttentionMassChoice

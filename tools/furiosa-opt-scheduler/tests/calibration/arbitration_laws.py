@@ -5,8 +5,8 @@ from __future__ import annotations
 import math
 from typing import Literal, NamedTuple, assert_never
 
-from .link_laws import require_nonneg
-from .spec import Machine
+from furiosa_opt_scheduler.machine.link_laws import require_nonneg
+from furiosa_opt_scheduler.machine.spec import Machine
 
 ROWDM_SHUFFLE_256B_US = 43.054
 ROWDM_SHUFFLE_32B_US = 44.465

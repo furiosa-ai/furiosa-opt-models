@@ -6,6 +6,7 @@ import pytest
 
 from furiosa_opt_scheduler import Machine, ratchet
 from furiosa_opt_scheduler.machine import laws
+from tests.calibration import fifo_laws, step_laws
 
 
 def test_strided_sram_to_dram_store_monotonicity_and_burst_dm_alignment() -> None:
@@ -79,16 +80,16 @@ def test_pcie_rs_ag_allreduce_beats_f32_recursive_doubling() -> None:
     """4-chip BF16 ReduceScatter+AllGather strictly beats FP32 recursive doubling."""
     m = Machine(chips=4)
     iv = m.interval_pair()
-    gather = laws.pcie_dram_to_dram_gather_us(m, 491_520, static_us=7.446)
+    gather = fifo_laws.pcie_dram_to_dram_gather_us(m, 491_520, static_us=7.446)
     assert 10.5 <= gather <= 12.0
     assert (
-        laws.pcie_dram_to_dram_gather_us(iv.lo, 491_520, static_us=7.446)
+        fifo_laws.pcie_dram_to_dram_gather_us(iv.lo, 491_520, static_us=7.446)
         < gather
-        < laws.pcie_dram_to_dram_gather_us(iv.hi, 491_520, static_us=7.446)
+        < fifo_laws.pcie_dram_to_dram_gather_us(iv.hi, 491_520, static_us=7.446)
     )
 
-    rs_ag = laws.pcie_allreduce_algorithm_us(m, 983_040, algorithm="rs_ag", chips=4)
-    doubling = laws.pcie_allreduce_algorithm_us(
+    rs_ag = fifo_laws.pcie_allreduce_algorithm_us(m, 983_040, algorithm="rs_ag", chips=4)
+    doubling = fifo_laws.pcie_allreduce_algorithm_us(
         m, 2_621_440, algorithm="recursive_doubling", chips=4
     )
     assert rs_ag < doubling - 60.0
@@ -100,9 +101,9 @@ def test_pcie_rs_ag_allreduce_beats_f32_recursive_doubling() -> None:
     )
     assert pair.status() == ratchet.RankStatus.OK
     assert (
-        laws.pcie_allreduce_algorithm_us(iv.lo, 983_040, algorithm="rs_ag", chips=4)
+        fifo_laws.pcie_allreduce_algorithm_us(iv.lo, 983_040, algorithm="rs_ag", chips=4)
         < rs_ag
-        < laws.pcie_allreduce_algorithm_us(iv.hi, 983_040, algorithm="rs_ag", chips=4)
+        < fifo_laws.pcie_allreduce_algorithm_us(iv.hi, 983_040, algorithm="rs_ag", chips=4)
     )
 
 
@@ -110,14 +111,14 @@ def test_rolled_loop_parity_and_sub_window_compatibility_laws() -> None:
     """Odd-peel 2x-unroll DMA collision and complementary Sub VE/Transpose placement laws."""
     m = Machine()
     iv = m.interval_pair()
-    even = laws.rolled_loop_parity_penalty_us(m, 14, 2, 25.33, units=7, base_us=4710.82)
-    odd = laws.rolled_loop_parity_penalty_us(m, 15, 2, 25.33, units=7, base_us=4710.82)
+    even = step_laws.rolled_loop_parity_penalty_us(m, 14, 2, 25.33, units=7, base_us=4710.82)
+    odd = step_laws.rolled_loop_parity_penalty_us(m, 15, 2, 25.33, units=7, base_us=4710.82)
     assert even == pytest.approx(4710.82)
     assert odd == pytest.approx(4710.82 + 7 * 25.33)
     assert (
-        laws.rolled_loop_parity_penalty_us(iv.lo, 15, 2, 25.33, units=7)
+        step_laws.rolled_loop_parity_penalty_us(iv.lo, 15, 2, 25.33, units=7)
         < odd - 4710.82
-        < laws.rolled_loop_parity_penalty_us(iv.hi, 15, 2, 25.33, units=7)
+        < step_laws.rolled_loop_parity_penalty_us(iv.hi, 15, 2, 25.33, units=7)
     )
 
     assert (
@@ -171,12 +172,12 @@ def test_binary_tail_pack_carried_trf_fill_and_slab_prefetch_hol() -> None:
     assert carried.wall_us < post_edge.wall_us
     assert post_edge.serialized_penalty_us == pytest.approx(4 * 18 * 2.85)
 
-    paced = laws.slab_prefetch_hol_stall_us(m, 71.64, 4, 23.1, 1.6, 44.2, 6, base_us=11569.0)
-    mono = laws.slab_prefetch_hol_stall_us(m, 71.64, 1, 23.1, 1.6, 44.2, 6, base_us=11569.0)
+    paced = fifo_laws.slab_prefetch_hol_stall_us(m, 71.64, 4, 23.1, 1.6, 44.2, 6, base_us=11569.0)
+    mono = fifo_laws.slab_prefetch_hol_stall_us(m, 71.64, 1, 23.1, 1.6, 44.2, 6, base_us=11569.0)
     assert paced == pytest.approx(11569.0)
     assert mono > paced + 300.0
     assert (
-        laws.slab_prefetch_hol_stall_us(iv.lo, 71.64, 1, 23.1, 1.6, 44.2, 6)
+        fifo_laws.slab_prefetch_hol_stall_us(iv.lo, 71.64, 1, 23.1, 1.6, 44.2, 6)
         < mono - 11569.0
-        < laws.slab_prefetch_hol_stall_us(iv.hi, 71.64, 1, 23.1, 1.6, 44.2, 6)
+        < fifo_laws.slab_prefetch_hol_stall_us(iv.hi, 71.64, 1, 23.1, 1.6, 44.2, 6)
     )

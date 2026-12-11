@@ -10,6 +10,7 @@ from ...machine import broadcast_rmw_laws as brl, fusion_laws as fl, laws
 from ...machine.routing_laws import RING_MAX_IN, ring_broadcast_us, spread_chunk
 from . import factorize as fac
 from .collective import SpCollectiveSpec, StepChain, monolithic_allreduce_steps
+from .contraction_hw import emit_hw_modes
 from .contraction_modes import (
     DEFAULT_OPTS,
     ContractionOptions,
@@ -149,6 +150,7 @@ def emit_active_contraction_modes(
     need_ar, tp = (w.eff_c >= 2 and w.tcut is None and w.tm.tag == "tp_k"), (w.topo or w.tm.tag)
     ep_u = laws.ve(m, max(1, math.ceil((mc * nc) / m.slices_per_chip))) * 0.25
     emit_rowgroup_modes(w, seen, cands, sp_meta, ep_u=ep_u, need_ar=need_ar, tp=tp, opts=opts)
+    emit_hw_modes(w, seen, cands, sp_meta, ep_u=ep_u, need_ar=need_ar, tp=tp, hw=opts.hw)
 
     want_dp = target_names is None or any("dp_pair" in nm for nm in target_names)
     if (

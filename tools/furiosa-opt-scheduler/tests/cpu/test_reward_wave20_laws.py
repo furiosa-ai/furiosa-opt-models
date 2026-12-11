@@ -6,7 +6,8 @@ import pytest
 
 from furiosa_opt_scheduler import Machine, ratchet
 from furiosa_opt_scheduler.ir.rlir import audit_rlir, load_rlir, resolve_trip_weights
-from furiosa_opt_scheduler.machine import broadcast_rmw_laws as brl, moe_repack_laws as mrl
+from furiosa_opt_scheduler.machine import broadcast_rmw_laws as brl
+from tests.calibration import moe_repack_laws as mrl
 
 
 def test_hbm_broadcast_sram_write_and_1_to_n_stos_red_to_green() -> None:

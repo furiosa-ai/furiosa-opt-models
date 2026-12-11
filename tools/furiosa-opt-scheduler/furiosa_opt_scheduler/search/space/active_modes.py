@@ -16,6 +16,7 @@ from ...machine import (
 )
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, make_candidate, make_tpl
+from .dma_modes import multicast_hw_modes
 from .fusion import build_io_cuts
 
 
@@ -59,7 +60,9 @@ def switch_ring_cands(
                 1,
             )
         )
-    if "ring_size" in op.attrs or bool(op.attrs.get("custom_broadcast", False)):
+    if ("ring_size" in op.attrs and not bool(op.attrs.get("sharded_bcast01", False))) or bool(
+        op.attrs.get("custom_broadcast", False)
+    ):
         rsz = max(2, attr_int(op, "ring_size", 256))
         pkts = max(1, attr_int(op, "packets", max(1, math.ceil(src_b / max(1, m.flit_bytes)))))
         rc = pfl.switch_ring_broadcast_vs_stos_us(m, max(1, src_b), ring_size=rsz, packets=pkts)
@@ -83,6 +86,7 @@ def switch_ring_cands(
                 1,
             )
         )
+    out.extend(multicast_hw_modes(op, ic, oc, ip_k, src_b, m))
     return out
 
 

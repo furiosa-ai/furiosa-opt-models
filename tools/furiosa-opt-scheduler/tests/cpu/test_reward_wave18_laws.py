@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 from furiosa_opt_scheduler import Machine, ratchet
-from furiosa_opt_scheduler.machine import branch_seam_laws as bsl, window_sweep_laws as wsl
+from furiosa_opt_scheduler.machine import window_sweep_laws as wsl
+from tests.calibration import branch_seam_laws as bsl
 
 
 def test_tdma_fanout_per_pe_occupancy_and_slab_outer_flip_red_to_green() -> None:

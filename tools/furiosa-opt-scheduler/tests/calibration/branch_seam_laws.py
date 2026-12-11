@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Final, Literal, NamedTuple, assert_never
 
-from .link_laws import require_nonneg
-from .spec import Machine
+from furiosa_opt_scheduler.machine.link_laws import require_nonneg
+from furiosa_opt_scheduler.machine.spec import Machine
 
 OWNED_TODM_BOUNCE_R256_US: Final[float] = 430.0
 OWNED_TODM_BOUNCE_R1024_US: Final[float] = 700.0

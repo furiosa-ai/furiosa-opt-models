@@ -51,3 +51,6 @@ typeCheckingMode = "standard"
 include = ["furiosa_opt_scheduler", "tests"]
 extraPaths = ["."]
 exclude = ["**/__pycache__", "**/.venv", "**/build", "**/dist"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

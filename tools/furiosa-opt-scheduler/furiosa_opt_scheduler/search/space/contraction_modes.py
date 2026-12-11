@@ -16,9 +16,10 @@ from ...machine import (
     merge_bcast_laws as mbl,
 )
 from . import factorize as fac
-from .collective import SpCollectiveSpec, StepChain, monolithic_allreduce_steps
+from .collective import SpCollectiveSpec, StepChain
+from .contraction_hw import DEFAULT_HW, CandSink, HwOptions, parse_hw_opts
 from .cuts import CutCandidate, Step
-from .loop_steps import SP_PAIRS, IoMap, SliceWork, build_contraction_steps, build_io
+from .loop_steps import SP_PAIRS, SliceWork, build_contraction_steps, build_io
 
 
 @dataclass(frozen=True, slots=True)
@@ -28,63 +29,24 @@ class ContractionOptions:
     active_experts: int = 0
     allow_row_groups: bool = False
     in_dm_fanout: int = 0
+    hw: HwOptions = DEFAULT_HW
 
 
 DEFAULT_OPTS = ContractionOptions()
 
 
-@dataclass(frozen=True, slots=True)
-class CandSink:
-    w: SliceWork
-    io_m: IoMap
-    need_ar: bool
-    tp: str
-    cands: list[CutCandidate]
-    sp_meta: dict[str, SpCollectiveSpec]
-
-    def add(
-        self,
-        cn: str,
-        bch: StepChain,
-        asp: Space,
-        osp: Space,
-        sram: int,
-        buf: int,
-        mode: str,
-        ab_eff: int,
-        ob_eff: int,
-    ) -> None:
-        ch = (
-            monolithic_allreduce_steps(self.w.m, bch.steps, ob_eff, self.w.eff_c)
-            if self.need_ar
-            else bch
-        )
-        inc, outc = self.io_m[(asp, osp)]
-        mc, nc = self.w.dims[1], self.w.dims[3]
-        args = (cn, "__tmpl__", inc, outc, ch.steps, (ch.out_idx,) * len(outc), sram)
-        self.cands.append(
-            CutCandidate(
-                *args, float(self.w.m.trf_half_kib), 4.0, mc, buf, cn, self.tp, "generated", mode
-            )
-        )
-        if self.w.eff_c >= 2 and self.w.tcut is None:
-            self.sp_meta[cn] = SpCollectiveSpec(
-                bch.steps, self.w.tm.tag, self.w.eff_c, ab_eff, ob_eff, nc
-            )
-
-
 def parse_contraction_opts(op: pr.Op) -> ContractionOptions:
-    ps, ae, fan = (
-        op.attrs.get("passes", 0),
-        op.attrs.get("active_experts", 0),
-        op.attrs.get("in_dm_fanout", 0),
-    )
+    def ai(key: str, default: int = 0) -> int:
+        v = op.attrs.get(key)
+        return int(v) if isinstance(v, (int, float)) else default
+
     return ContractionOptions(
         routing_mode=str(op.attrs.get("routing", "")).lower(),
-        passes_override=int(ps) if isinstance(ps, (int, float)) else 0,
-        active_experts=int(ae) if isinstance(ae, (int, float)) else 0,
+        passes_override=ai("passes"),
+        active_experts=ai("active_experts"),
         allow_row_groups=bool(op.attrs.get("allow_row_groups", False)),
-        in_dm_fanout=int(fan) if isinstance(fan, (int, float)) else 0,
+        in_dm_fanout=ai("in_dm_fanout"),
+        hw=parse_hw_opts(op),
     )
 
 

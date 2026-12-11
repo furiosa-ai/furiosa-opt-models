@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from enum import StrEnum
 from typing import NamedTuple
 
 from ...ir import rlir_guards as rg
@@ -12,21 +11,13 @@ from ...ir.rlir import RlirCommand, RlirGraph, audit_rlir, command_engine, price
 from ...ir.schemas import strided_store_geom
 from ...machine.spec import Machine
 from .cert import HierarchicalCertificate, ProofCertificate
-
-
-class DefectKind(StrEnum):
-    CLUSTER_SYNC = "cluster_sync"
-    GATHER_DRAIN = "gather_drain"
-    TASK_SPLIT = "task_split"
-    DMA_AMPLIFY = "dma_amplify"
-    BRANCH_DRAIN = "branch_drain"
-
-
-class RlirDefect(NamedTuple):
-    kind: DefectKind
-    path: str
-    us: float
-    detail: str
+from .rlir_defects import (
+    DefectKind as DefectKind,
+    RlirDefect as RlirDefect,
+    cmd_hay,
+    cmd_scope,
+    detect_extra_defects,
+)
 
 
 class RlirVerdict(NamedTuple):
@@ -35,14 +26,6 @@ class RlirVerdict(NamedTuple):
     lb_us: float
     ub_us: float
     defects: Sequence[RlirDefect]
-
-
-def cmd_hay(cmd: RlirCommand) -> str:
-    return f"{cmd.kind} {cmd.name} {cmd.detail}".lower()
-
-
-def cmd_scope(path: str) -> str:
-    return path.rsplit("/", 1)[0] if "/" in path else "root"
 
 
 def is_gather_cmd(cmd: RlirCommand) -> bool:
@@ -160,6 +143,7 @@ def detect_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
             if cmd.end > last_main_end.get(scope, -1):
                 last_main_end[scope] = cmd.end
 
+    defects.extend(detect_extra_defects(graph, machine))
     return defects
 
 

@@ -26,7 +26,8 @@ from furiosa_opt_scheduler.ir.program import (
     Space,
     TensorSpec,
 )
-from furiosa_opt_scheduler.machine import laws, overlap_laws
+from furiosa_opt_scheduler.machine import laws
+from tests.calibration import step_laws, vpu_laws
 
 
 def test_coverage_axis_export_and_type_safety() -> None:
@@ -61,7 +62,7 @@ def test_collective_split_fixed_sync_floor_red_to_green() -> None:
     )
     assert red.status() == ratchet.RankStatus.FLIPPED
 
-    fine = laws.collective_split_us(m, 524_288, 3, 28.0, splits=2, layers=64, base_us=50_258.4)
+    fine = step_laws.collective_split_us(m, 524_288, 3, 28.0, splits=2, layers=64, base_us=50_258.4)
     assert not fine.prefer_split
     assert fine.extra_sync_us == pytest.approx(64 * 45.0)
     assert fine.split_us > fine.unsplit_us
@@ -74,11 +75,11 @@ def test_collective_split_fixed_sync_floor_red_to_green() -> None:
     assert green.status() == ratchet.RankStatus.OK
 
     # Coarse step-level Main (>= 100 us) strictly amortizes extra sync barriers.
-    coarse = laws.collective_split_us(m, 524_288, 2, 122.0, splits=2, layers=64)
+    coarse = step_laws.collective_split_us(m, 524_288, 2, 122.0, splits=2, layers=64)
     assert coarse.prefer_split and coarse.split_us < coarse.unsplit_us
 
-    lo = laws.collective_split_us(iv.lo, 524_288, 3, 28.0, splits=2, layers=64)
-    hi = laws.collective_split_us(iv.hi, 524_288, 3, 28.0, splits=2, layers=64)
+    lo = step_laws.collective_split_us(iv.lo, 524_288, 3, 28.0, splits=2, layers=64)
+    hi = step_laws.collective_split_us(iv.hi, 524_288, 3, 28.0, splits=2, layers=64)
     assert lo.unsplit_us <= fine.unsplit_us - 50_258.4 + 1e-9 <= hi.unsplit_us + 1e-9
     assert lo.split_us <= fine.split_us - 50_258.4 + 1e-9 <= hi.split_us + 1e-9
 
@@ -87,13 +88,13 @@ def test_branch_seam_spill_mixed_vs_single_branch() -> None:
     """Extra sibling-branch pages fit alone but spill SRAM when both runtime branches execute."""
     m = Machine(chips=2)
     iv = m.interval_pair()
-    single = overlap_laws.branch_seam_spill_us(
+    single = step_laws.branch_seam_spill_us(
         m, 10, 9, both_branches_active=False, layers=16, base_us=50_000.0
     )
-    compact = overlap_laws.branch_seam_spill_us(
+    compact = step_laws.branch_seam_spill_us(
         m, 10, 6, both_branches_active=True, layers=16, base_us=65_774.0
     )
-    spilled = overlap_laws.branch_seam_spill_us(
+    spilled = step_laws.branch_seam_spill_us(
         m, 10, 9, both_branches_active=True, layers=16, base_us=65_774.0
     )
     assert not single.spills and single.spill_us == 0.0
@@ -101,8 +102,8 @@ def test_branch_seam_spill_mixed_vs_single_branch() -> None:
     assert spilled.spills and spilled.overflow_pages == 3
     assert spilled.total_us > compact.total_us + 2_000.0
 
-    lo = overlap_laws.branch_seam_spill_us(iv.lo, 10, 9, both_branches_active=True, layers=16)
-    hi = overlap_laws.branch_seam_spill_us(iv.hi, 10, 9, both_branches_active=True, layers=16)
+    lo = step_laws.branch_seam_spill_us(iv.lo, 10, 9, both_branches_active=True, layers=16)
+    hi = step_laws.branch_seam_spill_us(iv.hi, 10, 9, both_branches_active=True, layers=16)
     assert lo.spill_us <= spilled.spill_us + 1e-9 <= hi.spill_us + 1e-9
 
 
@@ -144,7 +145,7 @@ def test_microbatch_branch_barrier_and_tiled_tdma_pipeline() -> None:
     """Fixed-schedule branch exit drains PDMA, penalizes 2-mb reload/guards, and checks code."""
     m = Machine(chips=2)
     iv = m.interval_pair()
-    dag_mb2 = overlap_laws.microbatch_branch_barrier_cost(
+    dag_mb2 = step_laws.microbatch_branch_barrier_cost(
         m,
         111.2,
         order_mode="dag",
@@ -154,7 +155,7 @@ def test_microbatch_branch_barrier_and_tiled_tdma_pipeline() -> None:
         layers=40,
         base_us=40_294.0,
     )
-    src_mb2 = overlap_laws.microbatch_branch_barrier_cost(
+    src_mb2 = step_laws.microbatch_branch_barrier_cost(
         m,
         111.2,
         order_mode="source",
@@ -167,7 +168,7 @@ def test_microbatch_branch_barrier_and_tiled_tdma_pipeline() -> None:
         base_us=40_294.0,
         code_bytes=2_564_096,
     )
-    one_stream = overlap_laws.microbatch_branch_barrier_cost(
+    one_stream = step_laws.microbatch_branch_barrier_cost(
         m,
         79.65,
         order_mode="source",
@@ -183,19 +184,19 @@ def test_microbatch_branch_barrier_and_tiled_tdma_pipeline() -> None:
     assert one_stream.total_us < src_mb2.total_us
     assert src_mb2.total_us == pytest.approx(47_800.0)
 
-    lo = overlap_laws.microbatch_branch_barrier_cost(
+    lo = step_laws.microbatch_branch_barrier_cost(
         iv.lo, 111.2, order_mode="source", runtime_branch_guarded=True
     )
-    nom = overlap_laws.microbatch_branch_barrier_cost(
+    nom = step_laws.microbatch_branch_barrier_cost(
         m, 111.2, order_mode="source", runtime_branch_guarded=True
     )
-    hi = overlap_laws.microbatch_branch_barrier_cost(
+    hi = step_laws.microbatch_branch_barrier_cost(
         iv.hi, 111.2, order_mode="source", runtime_branch_guarded=True
     )
     assert nom.total_us == pytest.approx(118.4)
     assert lo.total_us <= nom.total_us <= hi.total_us
 
-    pipe = overlap_laws.tiled_tdma_pipeline_us(m, 58.9, 2, 14.8, hoist_shuffles=True)
+    pipe = step_laws.tiled_tdma_pipeline_us(m, 58.9, 2, 14.8, hoist_shuffles=True)
     assert pipe.prefer_hoisted
     assert pipe.hoisted_us == pytest.approx(58.9)
     assert pipe.interleaved_us == pytest.approx(88.5)
@@ -255,7 +256,7 @@ def test_sub_dm_bandwidth_guard_register_sub_vs_loadscore_sub_red_to_green() -> 
     )
     assert red.status() == ratchet.RankStatus.FLIPPED
 
-    opt = laws.SubDmBandwidthGuard(
+    opt = vpu_laws.SubDmBandwidthGuard(
         compute_a_us=16.94,
         compute_b_us=18.21,
         register_on_sub=False,
@@ -263,7 +264,7 @@ def test_sub_dm_bandwidth_guard_register_sub_vs_loadscore_sub_red_to_green() -> 
         concurrent_dma_active=True,
         carried_trf_hole_reuse=True,
     ).evaluate(m)
-    reg_sub = laws.SubDmBandwidthGuard(
+    reg_sub = vpu_laws.SubDmBandwidthGuard(
         compute_a_us=16.94,
         compute_b_us=18.21,
         register_on_sub=True,
@@ -271,7 +272,7 @@ def test_sub_dm_bandwidth_guard_register_sub_vs_loadscore_sub_red_to_green() -> 
         concurrent_dma_active=True,
         carried_trf_hole_reuse=True,
     ).evaluate(m)
-    pinned = laws.SubDmBandwidthGuard(
+    pinned = vpu_laws.SubDmBandwidthGuard(
         compute_a_us=16.94,
         compute_b_us=18.21,
         register_on_sub=False,
@@ -279,7 +280,7 @@ def test_sub_dm_bandwidth_guard_register_sub_vs_loadscore_sub_red_to_green() -> 
         concurrent_dma_active=True,
         carried_trf_hole_reuse=False,
     ).evaluate(m)
-    main_base = laws.SubDmBandwidthGuard(
+    main_base = vpu_laws.SubDmBandwidthGuard(
         compute_a_us=16.94,
         compute_b_us=18.21,
         register_on_sub=False,
@@ -306,7 +307,7 @@ def test_sub_dm_bandwidth_guard_register_sub_vs_loadscore_sub_red_to_green() -> 
     )
     assert green.status() == ratchet.RankStatus.OK
 
-    law = laws.SubDmBandwidthGuard(compute_a_us=16.94, compute_b_us=18.21, register_on_sub=True)
+    law = vpu_laws.SubDmBandwidthGuard(compute_a_us=16.94, compute_b_us=18.21, register_on_sub=True)
     assert law.cost(iv.lo) <= law.cost(m) <= law.cost(iv.hi)
 
 
@@ -322,7 +323,7 @@ def test_rolled_chunk_prefix_tdma_loop_regression_red_to_green() -> None:
     )
     assert red.status() == ratchet.RankStatus.FLIPPED
 
-    static_pf = laws.rolled_chunk_prefix_cost(
+    static_pf = step_laws.rolled_chunk_prefix_cost(
         m,
         1024,
         compute_tiles=4,
@@ -333,7 +334,7 @@ def test_rolled_chunk_prefix_tdma_loop_regression_red_to_green() -> None:
         layers=48,
         base_us=97_800.0,
     )
-    rolled_pf = laws.rolled_chunk_prefix_cost(
+    rolled_pf = step_laws.rolled_chunk_prefix_cost(
         m,
         1024,
         compute_tiles=4,
@@ -355,7 +356,7 @@ def test_rolled_chunk_prefix_tdma_loop_regression_red_to_green() -> None:
     )
     assert green.status() == ratchet.RankStatus.OK
 
-    rolled_b64 = laws.rolled_chunk_prefix_cost(
+    rolled_b64 = step_laws.rolled_chunk_prefix_cost(
         m,
         64,
         compute_tiles=1,
@@ -369,7 +370,7 @@ def test_rolled_chunk_prefix_tdma_loop_regression_red_to_green() -> None:
     assert rolled_b64.recommended_chunk_rows == 64
     assert 550.0 <= rolled_b64.overhead_us <= 660.0
 
-    lo = laws.rolled_chunk_prefix_cost(
+    lo = step_laws.rolled_chunk_prefix_cost(
         iv.lo,
         1024,
         compute_tiles=4,
@@ -379,7 +380,7 @@ def test_rolled_chunk_prefix_tdma_loop_regression_red_to_green() -> None:
         dm_store_barrier=True,
         layers=48,
     )
-    hi = laws.rolled_chunk_prefix_cost(
+    hi = step_laws.rolled_chunk_prefix_cost(
         iv.hi,
         1024,
         compute_tiles=4,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from furiosa_opt_scheduler import Machine, ratchet
-from furiosa_opt_scheduler.machine import arbitration_laws as al
+from tests.calibration import arbitration_laws as al
 
 
 def test_rowdm_indm_shuffle_cliff_beats_naive_residency_assumption_red_to_green() -> None:

@@ -35,36 +35,39 @@ from furiosa_opt_scheduler.ir.program import (
 )
 from furiosa_opt_scheduler.machine import (
     alignment_laws as allaws,
-    arbitration_laws as alaws,
     batch_tu_laws as btlaws,
-    branch_seam_laws as bslaws,
     broadcast_rmw_laws as brlaws,
     collective_laws as claws,
     decode_skew_laws as dslaws,
-    dispatch_laws as dlaws,
     dpe_rate_laws as drlaws,
     engine_laws as el,
     expert_dispatch_laws as edlaws,
-    fifo_laws as fl,
     fusion_laws as fulaws,
     hbm_laws as hlaws,
     kernel_laws as kl,
     laws,
     merge_bcast_laws as mblaws,
-    moe_repack_laws as mrlaws,
-    pacing_laws as plaws,
     pdma_fifo_laws as pflaws,
     port_laws as ptlaws,
     redistribute_laws as xdlaws,
     routing_laws as rlaws,
     sparse_block_laws as sblaws,
     switch_laws as swlaws,
-    sync_laws as slaws,
-    tile_laws as tl,
-    vpu_laws as vl,
     window_sweep_laws as wslaws,
 )
 from furiosa_opt_scheduler.search.space import translayout
+from tests.calibration import (
+    arbitration_laws as alaws,
+    branch_seam_laws as bslaws,
+    dispatch_laws as dlaws,
+    fifo_laws as fl,
+    moe_repack_laws as mrlaws,
+    pacing_laws as plaws,
+    step_laws as stlaws,
+    sync_laws as slaws,
+    tile_laws as tl,
+    vpu_laws as vl,
+)
 
 CORPUS_PATH = Path(__file__).resolve().parents[1] / "calibration" / "corpus.json"
 
@@ -267,7 +270,7 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         return eval_interval(
             m,
             lambda x: (
-                laws.microbatch_branch_barrier_cost(
+                stlaws.microbatch_branch_barrier_cost(
                     x,
                     float(params.get("in_flight_pdma_us", 0.0)),
                     order_mode="source"
@@ -355,7 +358,7 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
     if law == "pcie_dram_to_dram_gather":
         return eval_interval(
             m,
-            lambda x: laws.pcie_dram_to_dram_gather_us(
+            lambda x: fl.pcie_dram_to_dram_gather_us(
                 x,
                 int(params["remote_bytes_per_chip"]),
                 static_us=float(params.get("static_us", 0.0)),
@@ -580,7 +583,7 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         alg = "rs_ag" if str(params["algorithm"]) == "rs_ag" else "recursive_doubling"
         return eval_interval(
             m,
-            lambda x: laws.pcie_allreduce_algorithm_us(
+            lambda x: fl.pcie_allreduce_algorithm_us(
                 x,
                 int(params["wire_bytes_per_chip"]),
                 algorithm=alg,
@@ -2183,7 +2186,7 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         return eval_interval(
             m,
             lambda x: (
-                laws.microbatch_branch_barrier_cost(
+                stlaws.microbatch_branch_barrier_cost(
                     x,
                     float(params.get("in_flight_pdma_us", 0.0)),
                     order_mode="source"
@@ -2205,7 +2208,7 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         return eval_interval(
             m,
             lambda x: (
-                laws.rolled_chunk_prefix_cost(
+                stlaws.rolled_chunk_prefix_cost(
                     x,
                     int(params["live_rows"]),
                     compute_tiles=int(params.get("compute_tiles", 1)),
@@ -2271,7 +2274,7 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
     if law == "rolled_loop_parity_penalty":
         return eval_interval(
             m,
-            lambda x: laws.rolled_loop_parity_penalty_us(
+            lambda x: stlaws.rolled_loop_parity_penalty_us(
                 x,
                 int(params["rolled_trips"]),
                 int(params["unroll_factor"]),
@@ -2284,7 +2287,7 @@ def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
     if law == "slab_prefetch_hol_stall":
         return eval_interval(
             m,
-            lambda x: laws.slab_prefetch_hol_stall_us(
+            lambda x: fl.slab_prefetch_hol_stall_us(
                 x,
                 float(params["prefetch_dma_us"]),
                 int(params["chunks"]),
@@ -3421,10 +3424,10 @@ def _eval_tp2_skeleton_burstdm_rs_ag(x: Machine, params: Mapping[str, Any]) -> f
     d_sc = 1.005 / x.gather_tbps
     base = float(params.get("base_us", 180.95)) * d_sc
     if bool(params.get("burstdm_rs_ag", True)):
-        ar = laws.pcie_allreduce_algorithm_us(x, 1_048_576, algorithm="rs_ag", chips=2)
+        ar = fl.pcie_allreduce_algorithm_us(x, 1_048_576, algorithm="rs_ag", chips=2)
         st = rlaws.burstdm_hbm_store_us(x, 262_144, 256, dm_stage_us=1.74)
         return base + ar + st
-    ar = laws.pcie_allreduce_algorithm_us(x, 2_097_152, algorithm="recursive_doubling", chips=2)
+    ar = fl.pcie_allreduce_algorithm_us(x, 2_097_152, algorithm="recursive_doubling", chips=2)
     st = laws.strided_sram_to_dram_store(x, 262_144, 64, active_slices=256)
     return base + ar + st
 
@@ -3625,7 +3628,7 @@ def _eval_fp8_packets_overlap_block(x: Machine, params: Mapping[str, Any]) -> fl
             + 8.0 * laws.strided_sram_to_dram_store(x, 1_114_112, 16, active_slices=128)
             + 4.0 * laws.strided_sram_to_dram_store(x, 655_360, 16, active_slices=128)
         )
-        ar = laws.pcie_allreduce_algorithm_us(x, 5_242_880, algorithm="recursive_doubling", chips=2)
+        ar = fl.pcie_allreduce_algorithm_us(x, 5_242_880, algorithm="recursive_doubling", chips=2)
         return wt + st + ar + 340.0 * m_sc + aux
     q = (
         rlaws.packets_fp8_hbm_read_us(x, 15_728_640, 2560, aligned_256b=True)
@@ -3675,12 +3678,11 @@ def _eval_wide_collective_block(x: Machine, params: Mapping[str, Any]) -> float:
         if str(params.get("allreduce_algorithm", "rs_ag")) == "rs_ag"
         else "recursive_doubling"
     )
-    ar = laws.pcie_allreduce_algorithm_us(
+    ar = fl.pcie_allreduce_algorithm_us(
         x, int(params["allreduce_wire_bytes"]), algorithm=ar_alg, chips=int(params.get("chips", 4))
     )
     rs = (
-        laws.pcie_dram_to_dram_gather_us(x, int(params["reducescatter_bytes"]))
-        + x.multi_chip_sync_us
+        fl.pcie_dram_to_dram_gather_us(x, int(params["reducescatter_bytes"])) + x.multi_chip_sync_us
     )
     sync = 8.0 * x.core_sync_us + 4.0 * x.sync_us
     return wt + act + main + st + ar + rs + sync
@@ -4035,7 +4037,7 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             base_us=float(params.get("base_us", 0.0)),
         ).cost(m)
     if law == "collective_split":
-        cs = laws.collective_split_us(
+        cs = stlaws.collective_split_us(
             m,
             int(params["payload_bytes"]),
             int(params["collectives_per_layer"]),
@@ -4054,7 +4056,7 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             block_paged=bool(params.get("block_paged", True)),
         )
     if law == "branch_seam_spill":
-        return laws.branch_seam_spill_us(
+        return stlaws.branch_seam_spill_us(
             m,
             int(params["branch_a_pages"]),
             int(params["branch_b_pages"]),
@@ -4064,7 +4066,7 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             extra_loop_us=float(params.get("extra_loop_us", 0.0)),
         ).total_us
     if law == "microbatch_branch_barrier":
-        return laws.microbatch_branch_barrier_cost(
+        return stlaws.microbatch_branch_barrier_cost(
             m,
             float(params.get("in_flight_pdma_us", 0.0)),
             order_mode="source" if str(params.get("order_mode", "source")) == "source" else "dag",
@@ -4093,7 +4095,7 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             m, hb, concurrent_hbm_traffic=True, include_bounce=False
         ) + laws.pdma_hbm_shuffle(m, hb, concurrent_hbm_traffic=False, include_bounce=False)
     if law == "tiled_tdma_pipeline":
-        tp = laws.tiled_tdma_pipeline_us(
+        tp = stlaws.tiled_tdma_pipeline_us(
             m,
             float(params["total_tdma_us"]),
             int(params["dead_gaps"]),
@@ -4118,7 +4120,7 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             base_us=float(params.get("base_us", 0.0)),
         ).cost(m)
     if law == "rolled_chunk_prefix":
-        return laws.rolled_chunk_prefix_cost(
+        return stlaws.rolled_chunk_prefix_cost(
             m,
             int(params["live_rows"]),
             compute_tiles=int(params.get("compute_tiles", 1)),
@@ -4171,13 +4173,13 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
         )
     if law == "pcie_allreduce_algorithm":
         alg = "rs_ag" if str(params["algorithm"]) == "rs_ag" else "recursive_doubling"
-        return laws.pcie_allreduce_algorithm_us(
+        return fl.pcie_allreduce_algorithm_us(
             m, int(params["wire_bytes_per_chip"]), algorithm=alg, chips=int(params.get("chips", 4))
         )
     if law == "hbm_leaf_chain_plus_wide_collectives":
         return _eval_wide_collective_block(m, params)
     if law == "rolled_loop_parity_penalty":
-        return laws.rolled_loop_parity_penalty_us(
+        return stlaws.rolled_loop_parity_penalty_us(
             m,
             int(params["rolled_trips"]),
             int(params["unroll_factor"]),
@@ -4216,7 +4218,7 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             loop_carried_trf_fill=bool(params["loop_carried_trf_fill"]),
         ).wall_us
     if law == "slab_prefetch_hol_stall":
-        return laws.slab_prefetch_hol_stall_us(
+        return fl.slab_prefetch_hol_stall_us(
             m,
             float(params["prefetch_dma_us"]),
             int(params["chunks"]),

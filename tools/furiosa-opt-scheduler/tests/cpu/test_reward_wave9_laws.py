@@ -5,7 +5,8 @@ from __future__ import annotations
 import pytest
 
 from furiosa_opt_scheduler import Machine, ratchet
-from furiosa_opt_scheduler.machine import collective_laws as cl, routing_laws as rl, sync_laws as sl
+from furiosa_opt_scheduler.machine import collective_laws as cl, routing_laws as rl
+from tests.calibration import sync_laws as sl
 
 
 def test_tdma_fanout_source_slice_occupancy_and_non_decoder_ring_wins() -> None:

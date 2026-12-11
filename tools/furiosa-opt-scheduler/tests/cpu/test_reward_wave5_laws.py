@@ -6,7 +6,7 @@ import pytest
 
 from furiosa_opt_scheduler import Machine, ratchet
 from furiosa_opt_scheduler.ir.rlir import audit_rlir, load_rlir, resolve_trip_weights
-from furiosa_opt_scheduler.machine import dispatch_laws as dl
+from tests.calibration import dispatch_laws as dl
 
 
 def test_broadcast4_tdma_drains_inflight_pdma_red_to_green() -> None:

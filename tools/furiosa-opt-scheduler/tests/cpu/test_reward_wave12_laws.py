@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from furiosa_opt_scheduler import Machine, ratchet
-from furiosa_opt_scheduler.machine import pacing_laws as pl
+from tests.calibration import pacing_laws as pl
 
 
 def test_dm_bank_spread_noc_timeout_and_step0_branch_order_red_to_green() -> None:
