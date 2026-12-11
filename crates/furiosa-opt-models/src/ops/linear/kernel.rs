@@ -597,6 +597,269 @@ where
     }
 }
 
+impl<W> Affine<W, ()> {
+    fn project_banded_slab<In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M>(
+        &self,
+        device: &mut Device,
+        input: &Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>,
+        weight: &Resident<In, Out>,
+        band: usize,
+        slab: usize,
+        groups: usize,
+        res: &mut Result<In, Out, Line>,
+    ) where
+        W: Matrix<In = In, Out = Out>,
+    {
+        type BandSel<R> = m![{ Of<R> } = 1 # ({ Of<R> })];
+        // SAFETY: Bands<Rows> * Line == Rows in row order.
+        let banded = unsafe {
+            input
+                .value()
+                .view()
+                .reshape::<m![1], Chips, S, m![{ Of<Rows> }, Line, { F }]>()
+        }
+        .tile::<m![{ Of<Rows> }], 1, m![{ BandSel<Rows> }, Line, { F }]>(band);
+        if groups == <Groups<Line> as M>::SIZE {
+            let rows =
+                Stage::<In, Out, Line, Batch<In, Out, Line>>(PhantomData).forward(device, banded);
+            Contraction::<In, Out>::batches::<Line, Batch<In, Out, Line>, m![1], _>(
+                device, &rows, weight, &Rounded, res, slab,
+            );
+            return;
+        }
+        let group_view = |at: usize| {
+            banded.clone().tile::<
+                Layout<Line>::Groups,
+                1,
+                m![{ BandSel<Rows> }, { Layout<Line>::Selected }, { Layout<Line>::Lanes }, { F }],
+            >(at)
+        };
+        let rows = match const { Staged::<In, Out, Line>::route::<axis::Lanes<Line>>() } {
+            Routing::Replicated => {
+                let mut rows: Replicated<In, Out, Line> = DmTensor::new();
+                for at in 0..groups {
+                    group_view(at).copy(
+                        &mut *device,
+                        rows.view_mut().tile::<
+                            Layout<Line>::Groups,
+                            1,
+                            Layout<Line>::GroupMut<Chunked<In, Out>>,
+                        >(at),
+                    );
+                }
+                Staged::<In, Out, Line>::Replicated(rows)
+            }
+            Routing::Transposed => {
+                let mut rows: Transposed<In, Out, Line> = DmTensor::new();
+                for at in 0..groups {
+                    group_view(at).copy(
+                        &mut *device,
+                        rows.view_mut().tile::<
+                            Layout<Line>::Groups,
+                            1,
+                            m![1, { Layout<Line>::SelectedMut }, In % ({ Packet<Line> })],
+                        >(at),
+                    );
+                }
+                Staged::<In, Out, Line>::Transposed(rows)
+            }
+            Routing::Ring => {
+                let mut rows: Ring<In, Out, Line> = DmTensor::new();
+                for at in 0..groups {
+                    group_view(at).copy(
+                        &mut *device,
+                        rows.view_mut().tile::<
+                            Layout<Line>::Groups,
+                            1,
+                            m![1, { Layout<Line>::GroupMut<m![In % 16]> }],
+                        >(at),
+                    );
+                }
+                Staged::<In, Out, Line>::Ring(rows)
+            }
+            Routing::Chunk => {
+                let mut rows: ChunkRows<In, Out, Line> = DmTensor::new();
+                for at in 0..groups {
+                    group_view(at).copy(
+                        &mut *device,
+                        rows.view_mut().tile::<
+                            Layout<Line>::Groups,
+                            1,
+                            m![1, { Layout<Line>::GroupMut<Chunked<In, Out>> }],
+                        >(at),
+                    );
+                }
+                Staged::<In, Out, Line>::Chunk(rows)
+            }
+        };
+        for group in 0..groups {
+            let lanes = rows.forward(&mut *device, (group, PhantomData::<axis::Lanes<Line>>));
+            Rounded.store(
+                Contraction::<In, Out>::sums(device, weight, &lanes),
+                res,
+                slab,
+                group,
+            );
+        }
+    }
+
+    /// Projects single-pass `Rows` (> `BAND`) by `BAND`-row bands directly into `Spread<Out, Rows>`.
+    pub(super) fn project_banded_dm_single<
+        In: AxisName,
+        Out: AxisName,
+        Rows: AxisName,
+        Chips: M,
+        S: M,
+        F: M,
+    >(
+        &self,
+        device: &mut Device,
+        input: &Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>,
+    ) -> crate::ops::normalization::Spread<Out, Rows>
+    where
+        W: Matrix<In = In, Out = Out>,
+    {
+        use crate::ops::normalization::{
+            Chunk as SpreadChunk, Cluster as SpreadCluster, FeatureSlices, Spread,
+        };
+        type BandSelMut<R> = m![{ Of<R> } = 1 #{!} ({ Of<R> })];
+        let bands = input.count::<Band<Rows>>();
+        let mut output = Spread::<Out, Rows>::new();
+        #[unroll]
+        for slab in 0..1 {
+            let weight = self.weight.tile::<Contraction<In, Out>>(device, slab);
+            for band in 0..bands {
+                let rows = input.subrange(band * BAND, BAND).rows();
+                let groups = Live::<(), Line>::all()
+                    .subrange(0, rows)
+                    .count::<axis::Lanes<Line>>();
+                let mut res = DmTensor::new();
+                self.project_banded_slab(device, input, &weight, band, slab, groups, &mut res);
+                res.view().to_dm_view(
+                    &mut device.tdma,
+                    // SAFETY: Bands<Rows> * Line == Rows in row order.
+                    unsafe {
+                        output.view_mut().reshape::<
+                            m![1],
+                            SpreadCluster,
+                            FeatureSlices<Out>,
+                            m![{ Of<Rows> }, Line, Out % ({ Symbol<SpreadChunk<Out>> })],
+                        >()
+                    }
+                    .tile::<
+                        m![{ Of<Rows> }],
+                        1,
+                        m![{ BandSelMut<Rows> }, Line, Out % ({ Symbol<SpreadChunk<Out>> })],
+                    >(band),
+                );
+            }
+        }
+        output
+    }
+
+    /// Projects multi-pass `Rows` (> `BAND`) into HBM: band-outer for `Replicated` (1x broadcast
+    /// per band) and slab-outer for non-replicated (1x weight read per slab).
+    pub(super) fn project_banded_dm_multi<
+        In: AxisName,
+        Out: AxisName,
+        Rows: AxisName,
+        Chips: M,
+        S: M,
+        F: M,
+    >(
+        &self,
+        device: &mut Device,
+        input: &Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>,
+    ) -> HbmTensor<bf16, m![1], m![Rows, Out]>
+    where
+        W: Matrix<In = In, Out = Out>,
+    {
+        type BandSel<R> = m![{ Of<R> } = 1 # ({ Of<R> })];
+        type BandSelMut<R> = m![{ Of<R> } = 1 #{!} ({ Of<R> })];
+        let bands = input.count::<Band<Rows>>();
+        let mut hbm: HbmTensor<bf16, m![1], m![Rows, Out]> = HbmTensor::new();
+        if const {
+            matches!(
+                Staged::<In, Out, Line>::route::<Batch<In, Out, Line>>(),
+                Routing::Replicated
+            )
+        } {
+            for band in 0..bands {
+                let rows = input.subrange(band * BAND, BAND).rows();
+                // SAFETY: Bands<Rows> * Line == Rows in row order.
+                let banded = unsafe {
+                    input
+                        .value()
+                        .view()
+                        .reshape::<m![1], Chips, S, m![{ Of<Rows> }, Line, { F }]>()
+                }
+                .tile::<m![{ Of<Rows> }], 1, m![{ BandSel<Rows> }, Line, { F }]>(band);
+                let projected = self.forward(
+                    &mut *device,
+                    (
+                        Live::<(), Line>::all().subrange(0, rows).with(PhantomData),
+                        banded.clone(),
+                        |at: usize| {
+                            banded.clone().tile::<Layout<Line>::Groups, 1, m![
+                                { BandSel<Rows> },
+                                { Layout<Line>::Selected },
+                                { Layout<Line>::Lanes },
+                                { F }
+                            ]>(at)
+                        },
+                    ),
+                );
+                projected.view().to_hbm_view(
+                    &mut device.tdma,
+                    // SAFETY: Bands<Rows> * Line == Rows in row order.
+                    unsafe {
+                        hbm.view_mut()
+                            .reshape::<m![1], m![{ Of<Rows> }, Line, Out]>()
+                    }
+                    .tile::<m![{ Of<Rows> }], 1, m![{ BandSelMut<Rows> }, Line, Out]>(band),
+                );
+            }
+            return hbm;
+        }
+
+        #[unroll]
+        for slab in 0..<Passes<In, Out> as M>::SIZE {
+            let weight = self.weight.tile::<Contraction<In, Out>>(device, slab);
+            for band in 0..bands {
+                let rows = input.subrange(band * BAND, BAND).rows();
+                let groups = Live::<(), Line>::all()
+                    .subrange(0, rows)
+                    .count::<axis::Lanes<Line>>();
+                let mut res = DmTensor::new();
+                self.project_banded_slab(device, input, &weight, band, slab, groups, &mut res);
+                res.view()
+                    .tile::<SlabIndex<In, Out>, 1, m![
+                        { SlabIndex<In, Out> } = 1 # ({ SlabIndex<In, Out> }),
+                        Line,
+                        Out % ({ Block<In, Out> }) / 4,
+                        Out % 4
+                    ]>(slab)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        // SAFETY: Bands<Rows> * Line == Rows in row order.
+                        unsafe {
+                            hbm.view_mut()
+                                .reshape::<m![1], m![{ Of<Rows> }, Line, Out]>()
+                        }
+                        .tile::<m![{ Of<Rows> }], 1, m![{ BandSelMut<Rows> }, Line, Out]>(band)
+                        .tile::<SlabIndex<In, Out>, 1, m![
+                            { BandSelMut<Rows> },
+                            Line,
+                            { SlabSelected<In, Out> },
+                            Out % (Out / ({ Passes<In, Out> }))
+                        ]>(slab),
+                    );
+            }
+        }
+        hbm
+    }
+}
+
 /// Rows in HBM as a contraction reads and writes them a band of [`BAND`] rows at a time: a band
 /// whole, which it stages at once when all its rows are live, or one lane group of it.
 pub(crate) trait Stored {

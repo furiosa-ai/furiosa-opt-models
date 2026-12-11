@@ -237,66 +237,52 @@ where
     }
 }
 
-impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M>
-    Op<&'x Spread<Width, Rows, Chips>>
-    for LayerNorm<HbmTensor<bf16, Chips, m![Width]>, HbmTensor<f32, Chips, m![1]>, EPSILON>
+impl<Width: AxisName, const EPSILON: usize, Chips: M>
+    LayerNorm<HbmTensor<bf16, Chips, m![Width]>, HbmTensor<f32, Chips, m![1]>, EPSILON>
 {
-    type Output = Spread<Width, Rows, Chips>;
-
-    fn forward(&self, device: &mut Device, input: &'x Spread<Width, Rows, Chips>) -> Self::Output {
+    fn normalize_spread<Rows: M, E: M, O: M>(
+        &self,
+        device: &mut Device,
+        weight_dm: &InDm<Width, Chips>,
+        bias_dm: &InDm<Width, Chips>,
+        eps_dm: &DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]>,
+        input: DmTensorView<'_, bf16, Chips, Cluster, FeatureSlices<Width>, E>,
+        output: DmTensorViewMut<'_, bf16, Chips, Cluster, FeatureSlices<Width>, O>,
+    ) {
         type Reduced = m![1 # 256];
-        type Time<W, R> = m![R, W % ({ Symbol<Chunk<W>> }) / 8];
-        type Narrow<W, R> = m![R, W % ({ Symbol<Chunk<W>> }) / 4];
+        type Time<W, R> = m![{ R }, W % ({ Symbol<Chunk<W>> }) / 8];
+        type Narrow<W, R> = m![{ R }, W % ({ Symbol<Chunk<W>> }) / 4];
 
-        let weight = {
-            let in_dm: InDm<Width, Chips> = self.weight.to_dm(&mut device.tdma);
-            in_dm.lanes(device)
-        };
-        let bias = {
-            let in_dm: InDm<Width, Chips> = self.bias.to_dm(&mut device.tdma);
-            in_dm.lanes(device)
-        };
-        let eps_dm: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]> = self
-            .epsilon
-            .view()
-            .pad::<m![1 # 8]>()
-            .to_dm(&mut device.tdma);
-        let epsilon: VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]> = device
-            .sub
-            .begin(eps_dm.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .to_vrf();
-
-        let total: DmTensor<f32, Chips, Cluster, Reduced, m![Rows, 1 # 8]> = device
+        let total: DmTensor<f32, Chips, Cluster, Reduced, m![{ Rows }, 1 # 8]> = device
             .main
-            .begin(input.view())
+            .begin(input.clone())
             .fetch::<Time<Width, Rows>, m![Width % 8]>()
             .fetch_cast::<f32>()
             .collect::<Time<Width, Rows>, m![Width % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_narrow_split::<Narrow<Width, Rows>, m![Width % 4]>()
-            .vector_intra_slice_reduce::<Width, m![Rows], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+            .vector_intra_slice_reduce::<Width, Rows, m![1 # 4]>(IntraSliceReduceOpF32::Add)
             .vector_fp_div(const { Width::SIZE as f32 })
             .vector_widen_pad::<m![1 # 8]>()
-            .vector_inter_slice_reduce::<Reduced, m![Rows]>(InterSliceReduceOpF32::Add)
+            .vector_inter_slice_reduce::<Reduced, Rows>(InterSliceReduceOpF32::Add)
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
         // SAFETY: every feature slice holds the same reduced row mean.
-        let total: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]> =
+        let total: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![{ Rows }, 1 # 8]> =
             unsafe { total.reshape() };
-        let mean: VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]> = device
-            .sub
-            .begin(total.view())
-            .fetch::<m![Rows], m![1 # 8]>()
-            .collect::<m![Rows], m![1 # 8]>()
-            .to_vrf();
+        let mean: VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![{ Rows }, 1 # 8]> =
+            device
+                .sub
+                .begin(total.view())
+                .fetch::<Rows, m![1 # 8]>()
+                .collect::<Rows, m![1 # 8]>()
+                .to_vrf();
 
-        let spread: DmTensor<f32, Chips, Cluster, Reduced, m![Rows, 1 # 8]> = device
+        let spread: DmTensor<f32, Chips, Cluster, Reduced, m![{ Rows }, 1 # 8]> = device
             .main
-            .begin(input.view())
+            .begin(input.clone())
             .fetch::<Time<Width, Rows>, m![Width % 8]>()
             .fetch_cast::<f32>()
             .collect::<Time<Width, Rows>, m![Width % 8]>()
@@ -306,25 +292,33 @@ impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M>
             .vector_fp_binary(FpBinaryOp::SubF, &mean)
             .vector_stash()
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), Stash)
-            .vector_intra_slice_reduce::<Width, m![Rows], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+            .vector_intra_slice_reduce::<Width, Rows, m![1 # 4]>(IntraSliceReduceOpF32::Add)
             .vector_fp_div(const { Width::SIZE as f32 })
             .vector_widen_pad::<m![1 # 8]>()
-            .vector_inter_slice_reduce::<Reduced, m![Rows]>(InterSliceReduceOpF32::Add)
+            .vector_inter_slice_reduce::<Reduced, Rows>(InterSliceReduceOpF32::Add)
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
         // SAFETY: every feature slice holds the same reduced row variance.
-        let spread: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]> =
+        let spread: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![{ Rows }, 1 # 8]> =
             unsafe { spread.reshape() };
-        let inverse: VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![Rows, 1 # 8]> =
-            Root::<m![Rows], m![1 # 8]>::of(&mut device.sub, spread.view(), |sq| {
+        let epsilon: VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]> = device
+            .sub
+            .begin(eps_dm.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .to_vrf();
+        let inverse: VrfTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![{ Rows }, 1 # 8]> =
+            Root::<Rows, m![1 # 8]>::of(&mut device.sub, spread.view(), |sq| {
                 sq.vector_fp_binary(FpBinaryOp::AddF, &epsilon)
             })
             .to_vrf();
+        let weight = weight_dm.lanes(device);
+        let bias = bias_dm.lanes(device);
 
         device
             .main
-            .begin(input.view())
+            .begin(input)
             .fetch::<Time<Width, Rows>, m![Width % 8]>()
             .fetch_cast::<f32>()
             .collect::<Time<Width, Rows>, m![Width % 8]>()
@@ -339,7 +333,34 @@ impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M>
             .vector_final()
             .cast::<bf16, m![Width % 8 # 16]>()
             .commit_trim::<m![Width % 8]>()
-            .commit()
+            .commit_view(output);
+    }
+}
+
+impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M>
+    Op<&'x Spread<Width, Rows, Chips>>
+    for LayerNorm<HbmTensor<bf16, Chips, m![Width]>, HbmTensor<f32, Chips, m![1]>, EPSILON>
+{
+    type Output = Spread<Width, Rows, Chips>;
+
+    fn forward(&self, device: &mut Device, input: &'x Spread<Width, Rows, Chips>) -> Self::Output {
+        let weight_dm: InDm<Width, Chips> = self.weight.to_dm(&mut device.tdma);
+        let bias_dm: InDm<Width, Chips> = self.bias.to_dm(&mut device.tdma);
+        let eps_dm: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]> = self
+            .epsilon
+            .view()
+            .pad::<m![1 # 8]>()
+            .to_dm(&mut device.tdma);
+        let mut output = Spread::<Width, Rows, Chips>::new();
+        self.normalize_spread::<m![Rows], _, _>(
+            device,
+            &weight_dm,
+            &bias_dm,
+            &eps_dm,
+            input.view(),
+            output.view_mut(),
+        );
+        output
     }
 }
 
@@ -354,6 +375,33 @@ impl<'x, Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M>
         device: &mut Device,
         input: &'x Live<Spread<Width, Rows, Chips>, Rows>,
     ) -> Self::Output {
+        if const { Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) } {
+            let weight_dm: InDm<Width, Chips> = self.weight.to_dm(&mut device.tdma);
+            let bias_dm: InDm<Width, Chips> = self.bias.to_dm(&mut device.tdma);
+            let eps_dm: DmTensor<f32, Chips, Cluster, FeatureSlices<Width>, m![1 # 8]> = self
+                .epsilon
+                .view()
+                .pad::<m![1 # 8]>()
+                .to_dm(&mut device.tdma);
+            let mut output = Spread::<Width, Rows, Chips>::new();
+            let bands = input.count::<crate::ops::linear::kernel::Band<Rows>>();
+            for band in 0..bands {
+                let slice = input.value().view().tile::<
+                    m![Rows / 64],
+                    1,
+                    m![Rows / 64 = 1 # (Rows / 64), Rows % 64, Width % ({ Symbol<Chunk<Width>> })],
+                >(band);
+                let dst = output.view_mut().tile::<
+                    m![Rows / 64],
+                    1,
+                    m![Rows / 64 = 1 #{!} (Rows / 64), Rows % 64, Width % ({ Symbol<Chunk<Width>> })],
+                >(band);
+                self.normalize_spread::<m![Rows % 64], _, _>(
+                    device, &weight_dm, &bias_dm, &eps_dm, slice, dst,
+                );
+            }
+            return input.with(output);
+        }
         input.with(self.forward(device, input.value()))
     }
 }

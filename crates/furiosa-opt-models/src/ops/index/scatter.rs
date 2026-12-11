@@ -129,6 +129,70 @@ impl<Width: AxisName, Rows: AxisName, Chips: M + 'static>
             &mut HiddenRows<Chips, Width, Rows>,
         ),
     ) {
+        if const { Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) } {
+            type Slice<W> = Symbol<Chunk<W>>;
+            let bands = live.count::<crate::ops::linear::kernel::Band<Rows>>();
+            for band in 0..bands {
+                let slice = input.view().tile::<
+                    m![Rows / 64],
+                    1,
+                    m![Rows / 64 = 1 # (Rows / 64), Rows % 64, Width % ({ Slice<Width> })],
+                >(band);
+                let mut stored: DmTensor<
+                    bf16,
+                    Chips,
+                    m![2],
+                    m![Width / ({ Spanned<Width> }) # 16, 1 # 16],
+                    m![Rows % 64, Width % ({ Spanned<Width> })],
+                > = DmTensor::new();
+                if const { <Chunk<Width> as AxisName>::SIZE == 16 } {
+                    device
+                        .main
+                        .begin(slice)
+                        .fetch::<m![Rows % 64], m![Width % 16]>()
+                        .switch::<m![Width / ({ Spanned<Width> }) # 16, 1 # 16], m![
+                            Rows % 64,
+                            Width % ({ Spanned<Width> }) / 16
+                        ]>(SwitchConfig::Broadcast1 {
+                            slice1: 16,
+                            slice0: 1,
+                        })
+                        .collect::<m![Rows % 64, Width % ({ Spanned<Width> }) / 16], m![Width % 16]>(
+                        )
+                        .commit_trim::<m![Width % 16]>()
+                        .commit_view(stored.view_mut());
+                } else {
+                    device
+                        .main
+                        .begin(slice)
+                        .fetch::<m![Rows % 64, Width % ({ Slice<Width> }) / 16], m![Width % 16]>()
+                        .switch::<m![Width / ({ Spanned<Width> }) # 16, 1 # 16], m![
+                            Rows % 64,
+                            Width % ({ Slice<Width> }) / 16,
+                            Width % ({ Spanned<Width> }) / ({ Slice<Width> })
+                        ]>(SwitchConfig::Broadcast1 {
+                            slice1: 16,
+                            slice0: 1,
+                        })
+                        .collect::<m![
+                            Rows % 64,
+                            Width % ({ Slice<Width> }) / 16,
+                            Width % ({ Spanned<Width> }) / ({ Slice<Width> })
+                        ], m![Width % 16]>()
+                        .commit_trim::<m![Width % 16]>()
+                        .commit_view(stored.view_mut());
+                }
+                stored.view().to_hbm_view(
+                    &mut device.tdma,
+                    output.view_mut().tile::<
+                        m![Rows / 64],
+                        1,
+                        m![Rows / 64 = 1 #{!} (Rows / 64), Rows % 64, Width],
+                    >(band),
+                );
+            }
+            return;
+        }
         let rows = Self::rows(device, input);
         live.cover::<Lanes<Rows>, _>(
             &mut (device, output),
