@@ -19,6 +19,7 @@ from .clock import (
 PCIE_UNIDIR_4CHIP_GBPS: Final[float] = 34.0
 PCIE_UNIDIR_SETUP_US: Final[float] = 5.0
 SRAM_WRITE_TBPS: Final[float] = 1.22
+GATHER_DM_STRETCH: Final[float] = 0.14
 
 
 class FifoShare(StrEnum):
@@ -36,6 +37,7 @@ class BarrierKind(StrEnum):
 class DmPortMode(StrEnum):
     NONE = "none"
     SRAM_XCLUSTER = "sram_xcluster"
+    GATHER_DM_CONTEND = "gather_dm_contend"
 
 
 class PcieFloorMode(StrEnum):
@@ -107,6 +109,7 @@ def simulate_timeline(
     sub_trf: list[StreamInterval] = []
     main_all: list[StreamInterval] = []
     sram_xc: list[StreamInterval] = []
+    gather_dm: list[StreamInterval] = []
     for i, st in enumerate(steps):
         fifo = step_fifo(st)
         ready = max(free.at(st.engine), prev_issue) if in_order else free.at(st.engine)
@@ -171,6 +174,8 @@ def simulate_timeline(
                     pass
                 case DmPortMode.SRAM_XCLUSTER:
                     sram_xc.append(StreamInterval(ready, end))
+                case DmPortMode.GATHER_DM_CONTEND:
+                    gather_dm.append(StreamInterval(ready, end))
                 case unreachable:
                     assert_never(unreachable)
         elif st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
@@ -211,6 +216,14 @@ def simulate_timeline(
                 if ov > 0.0:
                     sc = sram_to_sram_main_contention_us(machine, ms.end_us - ms.start_us, ov)
                     cont += max(0.0, sc.stretched_main_us - (ms.end_us - ms.start_us))
+    if main_all and gather_dm:
+        for gs in gather_dm:
+            ov = sum(
+                max(0.0, min(ms.end_us, gs.end_us) - max(ms.start_us, gs.start_us))
+                for ms in main_all
+            )
+            if ov > 0.0:
+                cont += GATHER_DM_STRETCH * min(ov, gs.end_us - gs.start_us)
     peak_sram = max((s.sram_pages for s in steps), default=0)
     return TimelineResult(
         max(ends) + cont, busy.to_mapping(), cont, peak_sram, tuple(starts), tuple(ends)

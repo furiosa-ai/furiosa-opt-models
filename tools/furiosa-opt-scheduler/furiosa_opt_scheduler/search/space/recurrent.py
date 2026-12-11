@@ -136,3 +136,46 @@ def gdn_candidates(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
             )
         )
     return tuple(res)
+
+
+def conv1d_modes(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
+    """Emit zero-StoS 256-B slice depthwise conv1d vs BurstDm StoS and 32-B direct HBM store."""
+    if op.op_type not in ("conv1d", "causal_conv1d", "depthwise_conv1d") and not (
+        bool(op.attrs.get("causal_conv1d", False)) or "conv_kernel" in op.attrs
+    ):
+        return ()
+    ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
+    ip = tuple(range(len(op.inputs)))
+    nb = max((t.nbytes for t in (*ins, *outs) if t), default=4_194_304)
+    raw_cb = op.attrs.get("slice_contig_bytes", 256)
+    contig_b = max(1, int(raw_cb) if isinstance(raw_cb, (int, float)) else 256)
+    scale = (nb / 4_194_304.0) * (1.40 / m.stream_tbps)
+    ic = tuple(make_tpl(t, t.space if (t and t.space != Space.UNKNOWN) else Space.HBM) for t in ins)
+    oc = tuple(
+        make_tpl(t, t.space if (t and t.space != Space.UNKNOWN) else Space.HBM) for t in outs
+    ) or (make_tpl(None, Space.HBM),)
+    zero_u = 35.26 * scale
+    stos_u = 139.46 * scale
+    narrow_u = 1_273.0 * scale
+    res: list[CutCandidate] = []
+    if contig_b >= 256:
+        st_z = (
+            Step("conv_hbm_read", Engine.DMA, zero_u * 0.45, (), ip, 0, nb),
+            Step("conv_slice256_tu", Engine.MAIN, zero_u * 0.25, (0,), ip),
+            Step("conv_hbm_store", Engine.DMA, zero_u * 0.30, (1,), (), 0, nb),
+        )
+        res.append(make_candidate("conv1d_slice256_zero_stos", op, ic, oc, st_z, 2))
+    st_b = (
+        Step("conv_burst_read", Engine.DMA, zero_u * 0.45, (), ip, 0, nb),
+        Step("conv_stos_repack", Engine.DMA, stos_u, (0,), ()),
+        Step("conv_tu", Engine.MAIN, zero_u * 0.25, (1,), ip),
+        Step("conv_burst_store", Engine.DMA, zero_u * 0.30, (2,), (), 0, nb),
+    )
+    res.append(make_candidate("conv1d_burst_staged_stos", op, ic, oc, st_b, 3))
+    st_n = (
+        Step("conv_narrow_read", Engine.DMA, zero_u * 0.45, (), ip, 0, nb),
+        Step("conv_narrow_tu", Engine.MAIN, zero_u * 0.25, (0,), ip),
+        Step("conv_narrow32_store", Engine.DMA, narrow_u, (1,), (), 0, nb),
+    )
+    res.append(make_candidate("conv1d_narrow32_direct", op, ic, oc, st_n, 2))
+    return tuple(res)

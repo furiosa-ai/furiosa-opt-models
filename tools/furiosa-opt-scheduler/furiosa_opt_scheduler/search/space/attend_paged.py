@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from ...ir.program import Engine, Op, ShapeTemplate, Space, TensorSpec
 from ...machine import decode_skew_laws as dsl, kernel_laws as kl, laws
 from ...machine.spec import Machine
+from .attend_shared import emit_shared_prefix
 from .attend_sparse import emit_sparse_attend
 from .cuts import CutCandidate, Step, make_candidate, make_tpl
 
@@ -216,6 +217,7 @@ def emit_paged_attend(
             64,
         )
         emit_pipe_cands(op, ic, outs, m, pm, res)
+    emit_shared_prefix(op, ic, outs, m, rows=rows, kv_b=kv_b, qk=qk, pv=pv, fp8_o=fp8_o, res=res)
     emit_sparse_attend(
         op,
         ic,

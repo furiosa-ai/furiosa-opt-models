@@ -16,6 +16,7 @@ SPM_REUSE_MIN_NS = 3_000
 SPM_REUSE_SEVERE_NS = 5_000
 PERT_CODE_LIMIT_BYTES = 2_286_848
 VECTOR_FP_DIV_MIN_US = 1.0
+GATHER_LSE_STALL_NS = 1_000
 
 
 class DefectKind(StrEnum):
@@ -37,6 +38,8 @@ class DefectKind(StrEnum):
     RETURNING_MC_SYNC = "returning_mc_sync"
     EXTENT_RANK_HBM = "extent_rank_hbm"
     SLICE_MAPPING_ILLEGAL = "slice_mapping_illegal"
+    TDMA_SHUFFLE_HOL = "tdma_shuffle_hol"
+    SPLIT_DM_SHUFFLE = "split_dm_shuffle"
 
 
 class RlirDefect(NamedTuple):
@@ -84,6 +87,10 @@ def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
             return machine.core_imp_cmd_us
         case DefectKind.SLICE_MAPPING_ILLEGAL:
             return machine.sync_us
+        case DefectKind.TDMA_SHUFFLE_HOL:
+            return machine.multi_chip_once_us
+        case DefectKind.SPLIT_DM_SHUFFLE:
+            return machine.multi_chip_once_us
         case unreachable:
             assert_never(unreachable)
 

@@ -13,12 +13,14 @@ from ...machine.spec import Machine
 from .cert import HierarchicalCertificate, ProofCertificate
 from .rlir_checks import detect_compiler_defects
 from .rlir_defects import (
+    GATHER_LSE_STALL_NS,
     DefectKind as DefectKind,
     RlirDefect as RlirDefect,
     cmd_hay,
     cmd_scope,
     defect_floor_us,
     detect_extra_defects,
+    parse_tag,
 )
 
 
@@ -147,7 +149,92 @@ def detect_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
 
     defects.extend(detect_extra_defects(graph, machine))
     defects.extend(detect_compiler_defects(graph, machine))
+    defects.extend(detect_transfer_defects(graph, machine))
     return defects
+
+
+def detect_transfer_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
+    """Detect Main->DmaCommandGather reduction stalls, TDMA shuffle HOL, and split DM shuffles."""
+    out: list[RlirDefect] = []
+    by_path = {cmd.path: cmd for cmd in graph.commands}
+    for cmd in graph.commands:
+        eng = command_engine(cmd)
+        hay = cmd_hay(cmd)
+        cmd_us = price_rlir_command_us(machine, cmd)
+        if is_gather_cmd(cmd) or "dmacommandgather" in hay:
+            lse_ns = parse_tag(hay, "lse_stall_ns")
+            dep_mains = [
+                by_path[d]
+                for d in cmd.deps
+                if d in by_path
+                and command_engine(by_path[d]) == Engine.MAIN
+                and any(k in cmd_hay(by_path[d]) for k in ("lse", "to_trf", "reduce"))
+            ]
+            bad_lse = (lse_ns is not None and lse_ns >= GATHER_LSE_STALL_NS) or (
+                bool(dep_mains)
+                and (lse_ns is None or lse_ns >= GATHER_LSE_STALL_NS)
+                and any((cmd.begin - dm.begin) >= GATHER_LSE_STALL_NS for dm in dep_mains)
+            )
+            if bad_lse:
+                stall_u = max(
+                    lse_ns / 1000.0 if lse_ns is not None else 0.0,
+                    max(((dm.end - dm.begin) / 1000.0 for dm in dep_mains), default=0.0),
+                    defect_floor_us(DefectKind.GATHER_DRAIN, machine),
+                )
+                out.append(
+                    RlirDefect(
+                        DefectKind.GATHER_DRAIN,
+                        cmd.path,
+                        stall_u,
+                        cmd.name or "Main->DmaCommandGather barrier stalls reduction",
+                    )
+                )
+        if "hbm_chip_shuffle" in hay or (eng == Engine.COLLECTIVE and "chip_shuffle" in hay):
+            bs = parse_tag(hay, "bs")
+            slab_deps = [
+                by_path[d]
+                for d in cmd.deps
+                if d in by_path
+                and command_engine(by_path[d]) == Engine.DMA
+                and any(k in cmd_hay(by_path[d]) for k in ("slab", "preload"))
+            ]
+            if "tdma_hol" in hay or (
+                slab_deps
+                and (
+                    bs == 1
+                    or any(
+                        k in cmd_hay(d)
+                        for d in slab_deps
+                        for k in ("slab2", "slab3", "before_shuffle")
+                    )
+                )
+            ):
+                lag_u = max(
+                    sum(price_rlir_command_us(machine, d) for d in slab_deps),
+                    defect_floor_us(DefectKind.TDMA_SHUFFLE_HOL, machine),
+                )
+                out.append(
+                    RlirDefect(
+                        DefectKind.TDMA_SHUFFLE_HOL,
+                        cmd.path,
+                        lag_u,
+                        cmd.name or "slab preload delays hbm_chip_shuffle on TDMA",
+                    )
+                )
+        if "chip_shuffle" in hay and ("to_dm" in hay or "dm_chip_shuffle" in hay):
+            splits = parse_tag(hay, "split_dm_shuffle")
+            onces = parse_tag(hay, "chip_once")
+            if (splits is not None and splits >= 2) or (onces is not None and onces >= 4):
+                cnt = max(splits or 2, (onces or 4) // 2) * 2
+                out.append(
+                    RlirDefect(
+                        DefectKind.SPLIT_DM_SHUFFLE,
+                        cmd.path,
+                        max(cmd_us, defect_floor_us(DefectKind.SPLIT_DM_SHUFFLE, machine)),
+                        f"split DM chip_shuffle emits {cnt}x ChipOnce",
+                    )
+                )
+    return out
 
 
 def verify_rlir(

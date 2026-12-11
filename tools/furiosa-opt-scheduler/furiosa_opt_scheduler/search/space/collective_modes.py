@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import NamedTuple
+from typing import Final, NamedTuple
 
 from ...cost.timeline import PCIE_UNIDIR_4CHIP_GBPS, PCIE_UNIDIR_SETUP_US
 from ...ir.program import Op
 from ...machine import decode_skew_laws as dsl, laws, window_sweep_laws as wsl
 from ...machine.spec import Machine
 
+CHIP_ONCE_DM_US: Final[float] = 2.25
 TP4_ONLY_COLLECTIVES = frozenset(
     {"reduce_scatter", "all_gather", "broadcast", "all_to_all", "fast_allreduce"}
 )
@@ -131,11 +132,32 @@ def shard_reduce_alts(op: Op, m: Machine, pay: int, *, hbm: bool, tag: str) -> S
     )
 
 
+def dm_shuffle_alts(op: Op, m: Machine, pay: int, *, hbm: bool, tag: str) -> Sequence[PairAlt]:
+    """Price 2x ChipOnce barrier cost per DM-to-DM chip_shuffle (merged vs split shuffles)."""
+    if hbm or pay <= 0:
+        return ()
+    if "dm_shuffle_splits" not in op.attrs and not bool(op.attrs.get("split_dm_shuffle", False)):
+        return ()
+    raw_sp = op.attrs.get("dm_shuffle_splits", 2)
+    splits = max(2, int(raw_sp) if isinstance(raw_sp, (int, float)) else 2)
+    raw_ov = op.attrs.get("split_overlap_us", 0.0)
+    ov_u = max(0.0, float(raw_ov) if isinstance(raw_ov, (int, float)) else 0.0)
+    wire_u = laws.tdma_chip_shuffle(m, pay)
+    once_u = 2.0 * CHIP_ONCE_DM_US * (2.0 / m.clock_ghz)
+    merged_u = wire_u + once_u
+    split_u = max(0.0, wire_u - ov_u) + splits * once_u
+    return (
+        PairAlt(f"dm_shuffle_merged_{tag}_dm", merged_u, pay),
+        PairAlt(f"dm_shuffle_split{splits}_{tag}_dm", split_u, pay),
+    )
+
+
 def tp2_small_alts(
     op: Op, m: Machine, pay: int, full_rows: int, *, hbm: bool, tag: str
 ) -> Sequence[PairAlt]:
-    """Emit 1-hop BF16 DM-to-DM reduce_pair_hbm + fused AllReduceSmallNorm vs FP32 doubling."""
+    """Emit 1-hop BF16 DM-to-DM reduce_pair_hbm, fused AllReduceSmallNorm, and DM shuffle modes."""
     out: list[PairAlt] = list(shard_reduce_alts(op, m, pay, hbm=hbm, tag=tag))
+    out.extend(dm_shuffle_alts(op, m, pay, hbm=hbm, tag=tag))
     if pay <= 0 or not (0 < full_rows <= 64):
         return out
     sp = "hbm" if hbm else "dm"

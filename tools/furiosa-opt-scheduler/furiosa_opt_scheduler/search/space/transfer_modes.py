@@ -18,9 +18,29 @@ from .cuts import CutCandidate, Step, make_candidate, make_tpl
 from .fusion import build_io_cuts
 from .loop_steps import SP_PAIRS, SliceWork, build_contraction_steps, build_io
 
-INDIRECT_256B_TBPS: Final[float] = 0.30
+INDIRECT_CURVE = ((256, 0.30), (512, 0.51), (2_048, 0.635), (16_384, 1.20))
+INDIRECT_DESC_RATE: Final[float] = 1200.0
 STRIDED_64B_TBPS: Final[float] = 0.287
 WIDE_256B_TBPS: Final[float] = 1.30
+
+
+def indirect_gather_us(m: Machine, gb: int, atom_b: int, descs: int = 0) -> float:
+    """Price indirect DmaGather across (atom_bytes, descs) burst and descriptor-rate floors."""
+    if gb <= 0:
+        return m.gather_start_us
+    ab = max(1, atom_b)
+    tbps = INDIRECT_CURVE[-1][1]
+    if ab <= INDIRECT_CURVE[0][0]:
+        tbps = INDIRECT_CURVE[0][1] * (ab / INDIRECT_CURVE[0][0])
+    else:
+        for (x0, y0), (x1, y1) in zip(INDIRECT_CURVE, INDIRECT_CURVE[1:], strict=False):
+            if ab <= x1:
+                tbps = y0 + (y1 - y0) * ((ab - x0) / (x1 - x0))
+                break
+    eff_descs = descs if descs > 0 else max(1, math.ceil(gb / ab))
+    desc_u = eff_descs / (INDIRECT_DESC_RATE * (m.clock_ghz / 2.0))
+    bw_u = gb / (tbps * (m.gather_tbps / 1.005) * 1e6)
+    return m.gather_start_us + max(bw_u, desc_u)
 
 
 def attr_int(op: Op, key: str, default: int = 0) -> int:
@@ -102,9 +122,11 @@ def indirect_gather_modes(
     gb: int,
     m: Machine,
 ) -> list[CutCandidate]:
-    """Price 256-B indirect DmaGather ~0.30 TB/s saturation vs row-shared pool broadcast."""
+    """Price indirect DmaGather (atom_bytes, descs) curve vs wider page gathers and row sharing."""
     has_ind = (
         "indirect_burst_bytes" in op.attrs
+        or "indirect_atom_bytes" in op.attrs
+        or "indirect_descs" in op.attrs
         or "rows_per_wave" in op.attrs
         or bool(op.attrs.get("by_byte_offsets", False))
     )
@@ -113,15 +135,9 @@ def indirect_gather_modes(
     ip_t = tuple(ip)
     ic_h = build_io_cuts(op, list(ins), list(outs), Space.HBM).in_cuts
     oc_d = build_io_cuts(op, list(ins), list(outs), Space.DM).out_cuts
-    bb = max(1, attr_int(op, "indirect_burst_bytes", 256))
-    bw_scale = m.gather_tbps / 1.005
-    if bb <= 256:
-        eff_tbps = INDIRECT_256B_TBPS * bw_scale * (bb / 256.0)
-    elif bb <= 512:
-        eff_tbps = m.random_512b_paged_gather_tbps
-    else:
-        eff_tbps = m.stream_tbps
-    ind_u = m.gather_start_us + gb / (eff_tbps * 1e6) + m.gather_issuer_hold_us
+    bb = max(1, attr_int(op, "indirect_burst_bytes", attr_int(op, "indirect_atom_bytes", 256)))
+    descs = attr_int(op, "indirect_descs", 0)
+    ind_u = indirect_gather_us(m, gb, bb, descs)
     out: list[CutCandidate] = [
         make_candidate(
             f"gather_indirect_{bb}b",
@@ -132,6 +148,24 @@ def indirect_gather_modes(
             2,
         )
     ]
+    pg_attr = attr_int(op, "page_atom_bytes", 0)
+    if (
+        pg_attr > bb
+        or attr_int(op, "page_entries", 0) >= 32
+        or bool(op.attrs.get("allow_page_gather", False))
+    ):
+        pg_b = pg_attr if pg_attr > bb else (2_048 if bb <= 256 else 16_384)
+        pg_u = indirect_gather_us(m, gb, pg_b, math.ceil(gb / pg_b))
+        out.append(
+            make_candidate(
+                f"gather_page_{pg_b}b",
+                op,
+                ic_h,
+                oc_d,
+                (Step(f"g_pg_{pg_b}b", Engine.DMA, pg_u, (), ip_t, 0, gb),),
+                2,
+            )
+        )
     rpw = attr_int(op, "rows_per_wave", 1)
     if rpw > 1:
         uniq_b = max(256, math.ceil(gb / rpw))

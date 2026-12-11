@@ -22,6 +22,7 @@ from .collective_modes import cluster_imbalance_us
 from .contraction_hw import DEFAULT_HW, CandSink, HwOptions, parse_hw_opts
 from .cuts import CutCandidate, Step
 from .loop_steps import SP_PAIRS, SliceWork, build_contraction_steps, build_io
+from .sp2_modes import DEFAULT_SP2, Sp2Options, parse_sp2_opts
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +35,7 @@ class ContractionOptions:
     hw: HwOptions = DEFAULT_HW
     active_groups: int = 0
     cluster_loads: Sequence[float] = ()
+    sp2: Sp2Options = DEFAULT_SP2
 
 
 DEFAULT_OPTS = ContractionOptions()
@@ -59,6 +61,7 @@ def parse_contraction_opts(op: pr.Op) -> ContractionOptions:
         hw=parse_hw_opts(op),
         active_groups=ai("active_groups"),
         cluster_loads=cl_loads,
+        sp2=parse_sp2_opts(op),
     )
 
 

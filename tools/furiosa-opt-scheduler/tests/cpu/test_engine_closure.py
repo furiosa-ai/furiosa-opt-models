@@ -1706,3 +1706,370 @@ def test_verify_rlir_detects_returning_mc_sync_spm_weighting_extent_rank_and_sli
     assert DefectKind.RETURNING_MC_SYNC not in clean_kinds
     assert DefectKind.EXTENT_RANK_HBM not in clean_kinds
     assert DefectKind.SLICE_MAPPING_ILLEGAL not in clean_kinds
+
+
+def test_indirect_gather_atom_desc_bw_scaling_and_page32_preference() -> None:
+    """CP-SAT prices indirect DmaGather (atom_bytes, descs) curve and prefers 2KB/16KB pages."""
+    from furiosa_opt_scheduler.search.space.transfer_modes import indirect_gather_us
+
+    m = Machine(chips=1)
+    u_256 = indirect_gather_us(m, 4_194_304, 256, 16_384)
+    u_512 = indirect_gather_us(m, 8_388_608, 512, 16_384)
+    u_2k = indirect_gather_us(m, 4_194_304, 2_048, 2_048)
+    u_16k = indirect_gather_us(m, 8_388_608, 16_384, 512)
+    assert 13.5 <= u_256 <= 15.5
+    assert 16.0 <= u_512 <= 18.0
+    assert 6.2 <= u_2k <= 7.8
+    assert 6.8 <= u_16k <= 8.5
+    assert indirect_gather_us(m, 4_194_304, 2_048, 32_768) > u_2k * 2.0
+
+    gb = 4_194_304
+    ts_g = {
+        0: TensorSpec(0, "tbl", Space.HBM, "bf16", FrozenMapping({"T": 67_108_864}), 134_217_728),
+        1: TensorSpec(1, "idx", Space.HBM, "i32", FrozenMapping({"I": 16_384}), 65_536),
+        2: TensorSpec(2, "out", Space.DM, "bf16", FrozenMapping({"V": gb // 2}), gb),
+    }
+    op_k4 = Op(
+        "g_k4",
+        "dmagather",
+        OpRole.GATHER,
+        (0, 1),
+        (2,),
+        attrs=FrozenMapping(
+            {
+                "indirect_burst_bytes": 256,
+                "indirect_descs": 16_384,
+                "page_atom_bytes": 2_048,
+                "by_byte_offsets": True,
+            }
+        ),
+    )
+    prog_k4 = Program("ind_page_2k", (0, 1), (2,), (op_k4,), FrozenMapping(ts_g))
+    pack_k4 = populate_all(prog_k4, m)
+    sol_k4 = fos.solve(prog_k4, SearchSpec(machine=m))
+    assert sol_k4.verdict.verified
+    assert verify_certificate(
+        prog_k4, sol_k4.certificate, pack_k4.pruned, m, raw_domains=pack_k4.raw
+    ).verified
+    c_256 = next(c for c in pack_k4.raw["g_k4"] if c.name == "gather_indirect_256b")
+    c_2k = next(c for c in pack_k4.raw["g_k4"] if c.name == "gather_page_2048b")
+    assert c_2k.cp_us() < c_256.cp_us() * 0.55
+    assert sol_k4.chosen["g_k4"] == "gather_page_2048b"
+
+    sp_attn = attend_prog(
+        "sparse_page32", 64, 16_384, 4096, 512, kv_dtype="fp8", attrs={"page_32": True}
+    )
+    sp_pack = populate_all(sp_attn, m)
+    c_pg32 = [c for c in sp_pack.raw["attn"] if "page32_gather" in c.name]
+    c_tok = [c for c in sp_pack.raw["attn"] if "token_512b_gather" in c.name]
+    assert c_pg32 and c_tok
+    assert (
+        min(c.engine_us(Engine.DMA) for c in c_pg32)
+        < min(c.engine_us(Engine.DMA) for c in c_tok) * 0.55
+    )
+
+
+def test_conv1d_zero_stos_shared_prefix_dbuf_and_gather_dm_contention() -> None:
+    """CP-SAT picks 256-B zero-StoS Conv1d, shared-prefix dbuf, and prices +14% DM stretch."""
+    m = Machine(chips=2)
+
+    nb = 4_194_304
+    ts_c = {
+        0: TensorSpec(0, "x", Space.HBM, "bf16", FrozenMapping({"Rows": 256, "C": 8192}), nb),
+        1: TensorSpec(1, "y", Space.HBM, "bf16", FrozenMapping({"Rows": 256, "C": 8192}), nb),
+    }
+    op_ok = Op(
+        "conv",
+        "causal_conv1d",
+        OpRole.VE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"conv_kernel": 4, "slice_contig_bytes": 256}),
+    )
+    prog_ok = Program("conv1d_256b", (0,), (1,), (op_ok,), FrozenMapping(ts_c))
+    pack_ok = populate_all(prog_ok, m)
+    sol_ok = fos.solve(prog_ok, SearchSpec(machine=m, chips=2))
+    assert sol_ok.verdict.verified
+    c_z = next(c for c in pack_ok.raw["conv"] if c.name == "conv1d_slice256_zero_stos")
+    c_b = next(c for c in pack_ok.raw["conv"] if c.name == "conv1d_burst_staged_stos")
+    c_n = next(c for c in pack_ok.raw["conv"] if c.name == "conv1d_narrow32_direct")
+    assert 30.0 <= c_z.cp_us() <= 40.0
+    assert 160.0 <= c_b.cp_us() <= 190.0
+    assert c_n.cp_us() > 1_100.0
+    assert sol_ok.chosen["conv"].startswith("conv1d_slice256_zero_stos")
+
+    op_nar = Op(
+        "conv",
+        "causal_conv1d",
+        OpRole.VE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"conv_kernel": 4, "slice_contig_bytes": 64}),
+    )
+    prog_nar = Program("conv1d_64b", (0,), (1,), (op_nar,), FrozenMapping(ts_c))
+    sol_nar = fos.solve(prog_nar, SearchSpec(machine=m, chips=2))
+    assert sol_nar.verdict.verified
+    assert sol_nar.chosen["conv"].startswith("conv1d_burst_staged_stos")
+
+    pfx_p = attend_prog(
+        "shared_pfx_2cl",
+        256,
+        2_048,
+        4096,
+        1024,
+        attrs={
+            "shared_prefix_clusters": 2,
+            "prefix_windows": 4,
+            "prefix_multicast": 8,
+            "window_bytes": 2_097_152,
+        },
+    )
+    pfx_pack = populate_all(pfx_p, m, chips=2)
+    c_db = [c for c in pfx_pack.raw["attn"] if c.name.startswith("attend_shared_pfx_dbuf_")]
+    c_sr = [c for c in pfx_pack.raw["attn"] if c.name.startswith("attend_shared_pfx_serial_")]
+    c_ht = [c for c in pfx_pack.raw["attn"] if c.name.startswith("attend_hetero_pfx_gather_")]
+    assert c_db and c_sr and c_ht
+    per_win_gather = min(c.engine_us(Engine.DMA) for c in c_sr) / 4.0
+    assert 33.0 <= per_win_gather <= 41.0
+    assert (
+        min(c.cp_us() for c in c_db) < min(c.cp_us() for c in c_sr) < min(c.cp_us() for c in c_ht)
+    )
+    assert min(c.engine_us(Engine.DMA) for c in c_ht) / 4.0 > 380.0
+
+    tl_zero = simulate_timeline(
+        (
+            TimelineStep("main_v", Engine.MAIN, 58.06, ()),
+            TimelineStep("kv_gather", Engine.DMA, 58.06, (), hbm_bytes=2_097_152),
+        ),
+        m,
+    )
+    tl_cont = simulate_timeline(
+        (
+            TimelineStep("main_v", Engine.MAIN, 58.06, ()),
+            TimelineStep(
+                "kv_gather",
+                Engine.DMA,
+                58.06,
+                (),
+                hbm_bytes=2_097_152,
+                dm_port=DmPortMode.GATHER_DM_CONTEND,
+            ),
+        ),
+        m,
+    )
+    tl_ser = simulate_timeline(
+        (
+            TimelineStep("main_v", Engine.MAIN, 58.06, ()),
+            TimelineStep(
+                "kv_gather",
+                Engine.DMA,
+                58.06,
+                (),
+                hbm_bytes=2_097_152,
+                barrier=BarrierKind.GATHER_DRAIN,
+            ),
+        ),
+        m,
+        in_order=True,
+    )
+    assert tl_zero.makespan_us < tl_cont.makespan_us < tl_ser.makespan_us
+    assert 65.5 <= tl_cont.makespan_us <= 66.8
+
+
+def test_sp2_crossover_bs1_remote_first_chiponce_and_static_halves() -> None:
+    """CP-SAT picks R<=64 TP2 vs R>=128 SP2, Bs=1 remote-first, 2x ChipOnce, and Static Halves."""
+    m2 = Machine(chips=2)
+
+    p64 = proj_prog("sp2_r64", 64, 5120, 5120, fp8=True, attrs={"allow_sp2_crossover": True})
+    pk64 = populate_all(p64, m2, chips=2)
+    c64_tp2 = [c for c in pk64.raw["proj"] if c.name.startswith("repl_tp2_c0dp_")]
+    c64_sp2 = [c for c in pk64.raw["proj"] if c.name.startswith("sp2_inlocal_remote_")]
+    assert c64_tp2 and c64_sp2
+    assert min(c.cp_us() for c in c64_tp2) < min(c.cp_us() for c in c64_sp2)
+
+    p128 = proj_prog("sp2_r128", 128, 5120, 5120, fp8=True, attrs={"allow_sp2_crossover": True})
+    pk128 = populate_all(p128, m2, chips=2)
+    c128_tp2 = [c for c in pk128.raw["proj"] if c.name.startswith("repl_tp2_c0dp_")]
+    c128_sp2 = [c for c in pk128.raw["proj"] if c.name.startswith("sp2_inlocal_remote_")]
+    c128_sl0 = [c for c in pk128.raw["proj"] if c.name.startswith("sp2_slab0_first_")]
+    assert c128_tp2 and c128_sp2 and c128_sl0
+    assert min(c.cp_us() for c in c128_sp2) < min(c.cp_us() for c in c128_sl0)
+    assert min(c.cp_us() for c in c128_sp2) < min(c.cp_us() for c in c128_tp2)
+
+    p_bs1 = proj_prog(
+        "sp2_bs1",
+        256,
+        5120,
+        5120,
+        fp8=True,
+        attrs={"allow_sp2_crossover": True, "sp2_block_slots": 1},
+    )
+    pk_bs1 = populate_all(p_bs1, m2, chips=2)
+    c_rf = [c for c in pk_bs1.raw["proj"] if c.name.startswith("sp2_remote_first_")]
+    c_sf = [c for c in pk_bs1.raw["proj"] if c.name.startswith("sp2_slab0_first_")]
+    assert c_rf and c_sf
+    assert min(c.cp_us() for c in c_rf) < min(c.cp_us() for c in c_sf)
+
+    pay = 655_360
+    ts_sh = {
+        0: TensorSpec(0, "x", Space.DM, "bf16", FrozenMapping({"Rows": 64, "H": 5120}), pay),
+        1: TensorSpec(1, "y", Space.DM, "bf16", FrozenMapping({"Rows": 64, "H": 5120}), pay),
+    }
+    op_sp = Op(
+        "sh",
+        "chip_shuffle",
+        OpRole.PCIE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"dm_shuffle_splits": 2, "split_overlap_us": 0.0}),
+    )
+    prog_sp = Program("dm_shuf_no_ov", (0,), (1,), (op_sp,), FrozenMapping(ts_sh))
+    pk_sp = populate_all(prog_sp, m2, chips=2)
+    c_mg = next(c for c in pk_sp.raw["sh"] if c.name == "dm_shuffle_merged_pair_dm")
+    c_s2 = next(c for c in pk_sp.raw["sh"] if c.name == "dm_shuffle_split2_pair_dm")
+    assert c_mg.cp_us() + 4.0 <= c_s2.cp_us()
+
+    op_ov = Op(
+        "sh",
+        "chip_shuffle",
+        OpRole.PCIE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"dm_shuffle_splits": 2, "split_overlap_us": 15.0}),
+    )
+    prog_ov = Program("dm_shuf_ov", (0,), (1,), (op_ov,), FrozenMapping(ts_sh))
+    pk_ov = populate_all(prog_ov, m2, chips=2)
+    c_mg2 = next(c for c in pk_ov.raw["sh"] if c.name == "dm_shuffle_merged_pair_dm")
+    c_s22 = next(c for c in pk_ov.raw["sh"] if c.name == "dm_shuffle_split2_pair_dm")
+    assert c_s22.cp_us() < c_mg2.cp_us()
+
+    p_hf = proj_prog(
+        "static_halves_1k", 1024, 5120, 5120, fp8=True, attrs={"allow_static_halves": True}
+    )
+    pk_hf = populate_all(p_hf, m2, chips=2)
+    c_hv = [c for c in pk_hf.raw["proj"] if c.name.startswith("static_halves_fp8_")]
+    c_sr = [c for c in pk_hf.raw["proj"] if c.name.startswith("static_sp2_rowtile_")]
+    c_dr = [c for c in pk_hf.raw["proj"] if c.name.startswith("dynamic_sp2_rowtile_")]
+    assert c_hv and c_sr and c_dr
+    assert (
+        min(c.cp_us() for c in c_hv) < min(c.cp_us() for c in c_sr) < min(c.cp_us() for c in c_dr)
+    )
+    hv_pcie = sum(s.pcie_bytes for s in min(c_hv, key=lambda c: c.cp_us()).steps)
+    sr_pcie = sum(s.pcie_bytes for s in min(c_sr, key=lambda c: c.cp_us()).steps)
+    assert hv_pcie > 0 and hv_pcie <= sr_pcie * 0.42
+
+
+def test_verify_rlir_flags_gather_lse_barrier_tdma_hol_and_split_dm_shuffle() -> None:
+    """TCB verify_rlir flags Main->Gather lse stall, TDMA shuffle HOL, and split DM shuffle."""
+    m = Machine(chips=2)
+    prog = proj_prog("rlir_transfer_ref", 64, 1024, 1024, fp8=True)
+    sol = fos.solve(prog, SearchSpec(machine=m, chips=2))
+
+    bad = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(
+                0, "root/v_trf", "TuExec", "Main", "lse_reduce", 0, 40_000, detail="lse to_trf"
+            ),
+            make_cmd(
+                1,
+                "root/g0",
+                "DmaCommandGather",
+                "DMA",
+                "kv_gather",
+                40_000,
+                98_000,
+                deps=["root/v_trf"],
+                detail="Main->DmaCommandGather lse_stall_ns=40000",
+            ),
+            make_cmd(
+                2,
+                "root/sl0",
+                "Dma",
+                "DMA",
+                "slab0_preload",
+                100_000,
+                115_000,
+                detail="slab0 bs=1 before_shuffle",
+            ),
+            make_cmd(
+                3,
+                "root/sh0",
+                "Collective",
+                "Collective",
+                "hbm_chip_shuffle",
+                115_000,
+                134_000,
+                deps=["root/sl0"],
+                detail="hbm_chip_shuffle tdma_hol bs=1",
+            ),
+            make_cmd(
+                4,
+                "root/dm_sh0",
+                "Collective",
+                "Collective",
+                "dm_chip_shuffle_a",
+                140_000,
+                146_000,
+                detail="chip_shuffle to_dm chip_once=2 split_dm_shuffle=2",
+            ),
+        ),
+    )
+    kinds = {d.kind for d in verify_rlir(sol.certificate, bad, m, tol=0.05).defects}
+    assert DefectKind.GATHER_DRAIN in kinds
+    assert DefectKind.TDMA_SHUFFLE_HOL in kinds
+    assert DefectKind.SPLIT_DM_SHUFFLE in kinds
+
+    clean = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(
+                0, "root/v_trf", "TuExec", "Main", "lse_reduce", 0, 40_000, detail="lse to_trf"
+            ),
+            make_cmd(
+                1,
+                "root/g0",
+                "DmaCommandGather",
+                "DMA",
+                "kv_gather",
+                230,
+                66_400,
+                detail="lse_stall_ns=230",
+            ),
+            make_cmd(
+                2,
+                "root/sh0",
+                "Collective",
+                "Collective",
+                "hbm_chip_shuffle",
+                70_000,
+                89_000,
+                detail="hbm_chip_shuffle remote_first bs=1",
+            ),
+            make_cmd(
+                3,
+                "root/sl0",
+                "Dma",
+                "DMA",
+                "slab0_load",
+                89_000,
+                103_000,
+                deps=["root/sh0"],
+                detail="slab0 after_remote",
+            ),
+            make_cmd(
+                4,
+                "root/dm_sh0",
+                "Collective",
+                "Collective",
+                "dm_chip_shuffle_merged",
+                110_000,
+                116_000,
+                detail="chip_shuffle to_dm chip_once=2 split_dm_shuffle=1",
+            ),
+        ),
+    )
+    clean_kinds = {d.kind for d in verify_rlir(sol.certificate, clean, m, tol=0.05).defects}
+    assert DefectKind.GATHER_DRAIN not in clean_kinds
+    assert DefectKind.TDMA_SHUFFLE_HOL not in clean_kinds
+    assert DefectKind.SPLIT_DM_SHUFFLE not in clean_kinds
