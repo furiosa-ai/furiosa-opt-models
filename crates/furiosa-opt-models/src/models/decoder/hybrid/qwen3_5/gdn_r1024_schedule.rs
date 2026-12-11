@@ -13,227 +13,155 @@ impl Mapping for HbmIo {
     type InSlice = m![512, 5120];
 }
 
-pub struct HbmS1C2K1P1I2621440;
+pub struct Map0;
 
-impl Mapping for HbmS1C2K1P1I2621440 {
+impl Mapping for Map0 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![2621440];
+    type InSlice = m![1];
 }
 
-pub struct HbmS1C2K1P1I41943040;
+pub struct Map1;
 
-impl Mapping for HbmS1C2K1P1I41943040 {
+impl Mapping for Map1 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![41943040];
+    type InSlice = m![1];
 }
 
-pub struct HbmS1C2K1P1I15728640;
+pub struct Map2;
 
-impl Mapping for HbmS1C2K1P1I15728640 {
+impl Mapping for Map2 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![15728640];
+    type InSlice = m![1];
 }
 
-pub struct HbmS1C2K1P1I89128960;
+pub struct Map3;
 
-impl Mapping for HbmS1C2K1P1I89128960 {
+impl Mapping for Map3 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![89128960];
+    type InSlice = m![1];
 }
 
-pub struct HbmS1C2K1P1I44564480;
+pub struct Map4;
 
-impl Mapping for HbmS1C2K1P1I44564480 {
+impl Mapping for Map4 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![44564480];
+    type InSlice = m![1];
 }
 
-pub struct DmS1C2K2P256I5120;
+pub struct Map5;
 
-impl Mapping for DmS1C2K2P256I5120 {
+impl Mapping for Map5 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![2];
     type Slice = m![256];
-    type InSlice = m![5120];
+    type InSlice = m![1];
 }
 
-pub struct DmS1C2K1P128I8192;
+pub struct Map6;
 
-impl Mapping for DmS1C2K1P128I8192 {
+impl Mapping for Map6 {
     type Sequence = m![1];
     type Chip = m![2];
-    type Cluster = m![1];
-    type Slice = m![128];
-    type InSlice = m![8192];
+    type Cluster = m![2];
+    type Slice = m![256];
+    type InSlice = m![1];
 }
 
-pub struct HbmS1C2K1P1I1310720;
+pub struct Map7;
 
-impl Mapping for HbmS1C2K1P1I1310720 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![1];
-    type Slice = m![1];
-    type InSlice = m![1310720];
-}
-
-pub struct HbmS1C2K1P1I20971520;
-
-impl Mapping for HbmS1C2K1P1I20971520 {
+impl Mapping for Map7 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![20971520];
+    type InSlice = m![1];
 }
 
-pub struct DmS1C2K2P256I6144;
+pub struct Map8;
 
-impl Mapping for DmS1C2K2P256I6144 {
+impl Mapping for Map8 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![2];
     type Slice = m![256];
-    type InSlice = m![6144];
+    type InSlice = m![1];
 }
 
-pub struct DmS1C2K2P256I16384;
+pub struct Map9;
 
-impl Mapping for DmS1C2K2P256I16384 {
+impl Mapping for Map9 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![2];
     type Slice = m![256];
-    type InSlice = m![16384];
+    type InSlice = m![1];
 }
 
-pub struct DmS2C2K2P128I320;
+pub struct Map10;
 
-impl Mapping for DmS2C2K2P128I320 {
-    type Sequence = m![2];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![128];
-    type InSlice = m![320];
-}
-
-pub struct HbmS1C2K1P1I786432;
-
-impl Mapping for HbmS1C2K1P1I786432 {
+impl Mapping for Map10 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![786432];
+    type InSlice = m![1];
 }
 
-pub struct HbmS1C2K1P1I7864320;
+pub struct Map11;
 
-impl Mapping for HbmS1C2K1P1I7864320 {
+impl Mapping for Map11 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![7864320];
+    type InSlice = m![1];
 }
 
-pub struct DmS1C2K2P256I544;
+pub struct Map12;
 
-impl Mapping for DmS1C2K2P256I544 {
+impl Mapping for Map12 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![544];
-}
-
-pub struct DmS2C2K2P256I80;
-
-impl Mapping for DmS2C2K2P256I80 {
-    type Sequence = m![2];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![80];
-}
-
-pub struct HbmS1C2K1P1I22282240;
-
-impl Mapping for HbmS1C2K1P1I22282240 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![22282240];
+    type InSlice = m![1];
 }
 
-pub struct DmS1C2K2P256I17408;
+pub struct Map13;
 
-impl Mapping for DmS1C2K2P256I17408 {
+impl Mapping for Map13 {
     type Sequence = m![1];
     type Chip = m![2];
     type Cluster = m![2];
     type Slice = m![256];
-    type InSlice = m![17408];
-}
-
-pub struct DmS1C2K2P256I34816;
-
-impl Mapping for DmS1C2K2P256I34816 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![34816];
-}
-
-pub struct DmS1C2K2P256I1280;
-
-impl Mapping for DmS1C2K2P256I1280 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![1280];
-}
-
-pub struct DmS1C2K2P16I34816;
-
-impl Mapping for DmS1C2K2P16I34816 {
-    type Sequence = m![1];
-    type Chip = m![2];
-    type Cluster = m![2];
-    type Slice = m![16];
-    type InSlice = m![34816];
+    type InSlice = m![1];
 }
 
 pub fn gdn_step_r1024(
     device: &mut Device,
     model: &super::layers::GdnLayer1k,
-    state: &mut super::layers::GdnLayerState,
+    state: &mut super::layers::GdnFullState,
     x: &super::layers::ShardLayerRows1k,
     gates: &super::layers::GdnLayerGates1k,
 ) -> super::layers::ShardLayerRows1k {
     const {
-        assert!(is_legal_convert::<HbmS1C2K1P1I2621440, DmS1C2K2P256I5120>(
-            Transfer::Tdma
-        ));
+        assert!(is_legal_convert::<Map0, Map6>(Transfer::Tdma));
     }
     let c_0 = x;
     let v_0 = model.attn_norm.forward(
@@ -243,9 +171,7 @@ pub fn gdn_step_r1024(
         c_0,
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I5120, HbmS1C2K1P1I1310720>(
-            Transfer::Pdma
-        ));
+        assert!(is_legal_convert::<HbmIo, HbmIo>(Transfer::Noop));
     }
     let c_1 = &v_0;
     let v_1 = model.qkvz_proj.forward(
@@ -255,76 +181,74 @@ pub fn gdn_step_r1024(
         c_1,
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K1P128I8192, DmS1C2K2P256I16384>(
-            Transfer::Switch
-        ));
+        assert!(is_legal_convert::<HbmIo, HbmIo>(Transfer::Noop));
     }
     let c_2 = &v_1;
-    let v_2 = model.recurrence.forward(
+    let v_2 = model.conv.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut *state,
-        (c_2, gates),
+        &mut state.1,
+        c_2,
     );
     const {
-        assert!(is_legal_convert::<HbmIo, HbmS1C2K1P1I2621440>(
-            Transfer::Noop
-        ));
+        assert!(is_legal_convert::<HbmIo, HbmIo>(Transfer::Noop));
     }
     let c_3 = &v_2;
-    let v_3 = model.quant_out.forward(
+    let v_3 = model.recurrence.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        c_3,
+        &mut state.0,
+        (c_3, gates),
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I6144, HbmS1C2K1P1I786432>(
-            Transfer::Tdma
-        ));
+        assert!(is_legal_convert::<HbmIo, HbmIo>(Transfer::Noop));
     }
     let c_4 = &v_3;
-    let v_4 = model.out_scatter_norm.forward(
+    let v_4 = model.quant_out.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
         c_4,
     );
     const {
-        assert!(is_legal_convert::<DmS2C2K2P128I320, DmS2C2K2P256I80>(
-            Transfer::Tdma
-        ));
+        assert!(is_legal_convert::<HbmIo, HbmIo>(Transfer::Noop));
     }
     let c_5 = &v_4;
-    let v_5 = model.gate_up.forward(
+    let v_5 = model.out_scatter_norm.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
         c_5,
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I544, DmS1C2K2P256I34816>(
-            Transfer::Switch
-        ));
+        assert!(is_legal_convert::<Map10, Map12>(Transfer::Switch));
     }
     let c_6 = &v_5;
-    let v_6 = model.swiglu.forward(
+    let v_6 = model.gate_up.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
         c_6,
     );
     const {
-        assert!(is_legal_convert::<DmS1C2K2P256I17408, DmS1C2K2P16I34816>(
-            Transfer::Switch
-        ));
+        assert!(is_legal_convert::<HbmIo, HbmIo>(Transfer::Noop));
     }
     let c_7 = &v_6;
-    let v_7 = model.down_scatter.forward(
+    let v_7 = model.swiglu.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
         c_7,
     );
-    v_7
+    const {
+        assert!(is_legal_convert::<HbmIo, HbmIo>(Transfer::Noop));
+    }
+    let c_8 = &v_7;
+    let v_8 = model.down_scatter.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        &mut (),
+        c_8,
+    );
+    v_8
 }

@@ -16,7 +16,7 @@ impl Mapping for HbmSmall {
 pub fn gdn_small_step(
     device: &mut Device,
     model: &super::layers::GdnFusedLayer,
-    state: &mut super::layers::GdnLayerState,
+    state: &mut super::layers::GdnFullState,
     x: &super::layers::SmallLayerRows,
     gates: &super::layers::GdnLayerGates,
 ) -> super::layers::SmallLayerRows {
@@ -26,35 +26,41 @@ pub fn gdn_small_step(
         &mut (),
         x,
     );
-    let v_1 = model.recurrence.forward(
+    let v_1 = model.conv.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut *state,
-        (&v_0, gates),
+        &mut state.1,
+        &v_0,
     );
-    let v_2 = model.out_scatter_norm.forward(
+    let v_2 = model.recurrence.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
-        &mut (),
-        &v_1,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut state.0,
+        (&v_1, gates),
     );
-    let v_3 = model.gate_up.forward(
+    let v_3 = model.out_scatter_norm.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
         &v_2,
     );
-    let v_4 = model.swiglu.0.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut (),
-        &v_3,
-    );
-    let v_5 = model.down_scatter_norm.forward(
+    let v_4 = model.gate_up.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
+        &v_3,
+    );
+    let v_5 = model.swiglu.0.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut (),
         &v_4,
     );
-    v_5
+    let v_6 = model.down_scatter_norm.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        &mut (),
+        &v_5,
+    );
+    v_6
 }

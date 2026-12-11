@@ -16,7 +16,7 @@ impl Mapping for HbmIo {
 pub fn step_64l_r1024(
     device: &mut Device,
     model: &super::layers::Step64L1k,
-    state: &mut super::layers::GdnLayerState,
+    state: &mut super::layers::GdnFullState,
     x: &super::layers::ShardLayerRows1k,
     gates: &super::layers::GdnLayerGates1k,
     rotation: &super::layers::AttnRotation1k,
