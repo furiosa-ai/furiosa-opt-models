@@ -96,13 +96,13 @@ pub fn full_step_40l(
     );
     let gathered = model.final_gather.forward(
         device,
-        Method::<{ Context::Pdma }, { Transfer::Pdma }, { Quant::Bf16 }>,
+        Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
         &normed,
     );
     let logits = model.lm_head.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut (),
         (&gathered, select_offsets),
     );

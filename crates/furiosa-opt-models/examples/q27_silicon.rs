@@ -27,7 +27,9 @@ use furiosa_opt_models::ops::attention::gqa::{Cache, Pages, Windowed};
 use furiosa_opt_models::ops::collective::{GatherLinear, LinearScatter, LinearScatterNorm, Pieces};
 use furiosa_opt_models::ops::convolution::causal::CausalConv1d;
 use furiosa_opt_models::ops::index::table::{BlockCounts, BlockIndex};
-use furiosa_opt_models::ops::linear::{ColumnSlice, ExtractUnits, Linear, QuantizeRows, Quantized};
+use furiosa_opt_models::ops::linear::{
+    ColumnSlice, DequantizeRows, ExtractUnits, Linear, QuantizeRows, Quantized,
+};
 use furiosa_opt_models::ops::normalization::RmsNorm;
 use furiosa_opt_models::ops::pointwise::{SwiGlu, gated::SigmoidMul};
 use furiosa_opt_models::ops::recurrent::gated_delta::{ChunkWy, GdnGates};
@@ -873,11 +875,12 @@ async fn run_step_64l(
         down_scatter: LinearScatter::new(tail_down),
     };
 
+    let _ = attn_tail;
     let model = Step64L {
         entry_norm: Quantized(RmsNorm::new(Weight::new(entry_norm_w))),
         gdn,
         attn,
-        attn_tail,
+        dequant: DequantizeRows,
     };
     let input: ShardLayerRows = upload_shard_input::<ShardRows>(device).await;
     let mut state: GdnFullState = upload_gdn_full_state(device).await;
@@ -1109,11 +1112,12 @@ async fn run_step_64l_r1024(
         down_scatter: LinearScatter::new(tail_down),
     };
 
+    let _ = attn_tail;
     let model = Step64L1k {
         entry_norm: Quantized(RmsNorm::new(Weight::new(entry_norm_w))),
         gdn,
         attn,
-        attn_tail,
+        dequant: DequantizeRows,
     };
     let input: ShardLayerRows1k = upload_shard_input::<ShardRows1k>(device).await;
     let mut state: GdnFullState = upload_gdn_full_state(device).await;
@@ -2041,11 +2045,12 @@ async fn run_step_64l_decode(
         down_scatter: LinearScatter::new(tail_down),
     };
 
+    let _ = attn_tail;
     let model = Step64L {
         entry_norm: Quantized(RmsNorm::new(Weight::new(entry_norm_w))),
         gdn,
         attn,
-        attn_tail,
+        dequant: DequantizeRows,
     };
     let input: ShardLayerRows = upload_shard_input::<ShardRows>(device).await;
     let mut state: GdnFullState = upload_gdn_full_state(device).await;
@@ -2467,11 +2472,12 @@ async fn run_step_64l_chunked_mixed(
         swiglu: Quantized(SwiGlu),
         down_scatter: LinearScatter::new(tail_down),
     };
+    let _ = attn_tail;
     let model = Step64L {
         entry_norm: Quantized(RmsNorm::new(Weight::new(entry_norm_w))),
         gdn,
         attn,
-        attn_tail,
+        dequant: DequantizeRows,
     };
     let input: ShardLayerRows = upload_shard_input::<ShardRows>(device).await;
     let mut state: GdnFullState = upload_gdn_full_state(device).await;

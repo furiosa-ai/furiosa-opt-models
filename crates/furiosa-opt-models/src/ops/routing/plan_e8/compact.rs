@@ -4,11 +4,9 @@ use furiosa_opt_std::prelude::BitReq::{Ignore, One, Zero};
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    Chips4, CountDm, ExpCl, ExpSl, GlobalRows, HalfLocal, HalfRows, KeyStream, ListDm,
-    PlanBuilderE8Constants, PlanBuilderE8Workspace, PlanGlobalRows, PlanHalfRows, PlanI2,
-    PlanKeyStream, PlanL8, PlanPeers4, PlanRow64,
+    Chips4, CountDm, ExpCl, ExpSl, GlobalRows, KeyStream, ListDm, PlanBuilderE8Constants,
+    PlanBuilderE8Workspace, PlanGlobalRows, PlanI2, PlanKeyStream, PlanL8, PlanRow64,
 };
-use crate::tensor::scalar::Value;
 
 fn filter_lists<
     Experts: AxisName,
@@ -273,76 +271,38 @@ pub(super) fn compact_experts<
     device: &mut Device,
     consts: &PlanBuilderE8Constants<Experts, MaxGroups, MaxRows, LocalRows, Chips4>,
     ws: &PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
-    live_local: &Value<Chips4>,
 ) -> (
     CountDm<Chips4, Experts>,
     ListDm<Chips4, Experts, LocalRows>,
     ListDm<Chips4, Experts, LocalRows>,
 ) {
-    let n_local = live_local.extent::<m![LocalRows]>();
     let mut count: CountDm<Chips4, Experts> = DmTensor::new();
     let mut dispatch_list: ListDm<Chips4, Experts, LocalRows> = DmTensor::new();
     let mut scatter_list: ListDm<Chips4, Experts, LocalRows> = DmTensor::new();
 
-    if n_local <= HalfLocal::<LocalRows>::SIZE {
-        let rowed_raw: DmTensor<
-            i32,
-            Chips4,
-            m![2],
-            m![PlanPeers4, { HalfLocal<LocalRows> } / ({ HalfLocal<LocalRows> } / 64)],
-            m![{ HalfLocal<LocalRows> } % ({ HalfLocal<LocalRows> } / 64), PlanL8],
-        > = unsafe {
-            ws.global_keys
-                .view()
-                .reshape::<Chips4, m![PlanPeers4, { HalfLocal<LocalRows> } # LocalRows, PlanL8]>()
-        }
-        .to_dm(&mut device.tdma);
-        let rowed: DmTensor<
-            i32,
-            Chips4,
-            m![2],
-            m![{ HalfRows<LocalRows> } / ({ HalfRows<LocalRows> } / 256)],
-            m![{ HalfRows<LocalRows> } % ({ HalfRows<LocalRows> } / 256), PlanL8],
-        > = unsafe { rowed_raw.reshape() };
-        let dist =
-            broadcast_dist::<Experts, PlanHalfRows<LocalRows>>(device, &consts.expert_shift, rowed);
-        filter_lists::<Experts, PlanHalfRows<LocalRows>, LocalRows, TopK, GATHER_SHIFT>(
-            device,
-            dist,
-            &consts.expert_dump_base,
-            &consts.row_dump_off,
-            &mut count,
-            &mut dispatch_list,
-            &mut scatter_list,
-        );
-    } else {
-        let rowed: DmTensor<
-            i32,
-            Chips4,
-            m![2],
-            m![{ GlobalRows<LocalRows> } / ({ GlobalRows<LocalRows> } / 256)],
-            m![{ GlobalRows<LocalRows> } % ({ GlobalRows<LocalRows> } / 256), PlanL8],
-        > = unsafe {
-            ws.global_keys
-                .view()
-                .reshape::<Chips4, m![{ GlobalRows<LocalRows> }, PlanL8]>()
-        }
-        .to_dm(&mut device.tdma);
-        let dist = broadcast_dist::<Experts, PlanGlobalRows<LocalRows>>(
-            device,
-            &consts.expert_shift,
-            rowed,
-        );
-        filter_lists::<Experts, PlanGlobalRows<LocalRows>, LocalRows, TopK, GATHER_SHIFT>(
-            device,
-            dist,
-            &consts.expert_dump_base,
-            &consts.row_dump_off,
-            &mut count,
-            &mut dispatch_list,
-            &mut scatter_list,
-        );
+    let rowed: DmTensor<
+        i32,
+        Chips4,
+        m![2],
+        m![{ GlobalRows<LocalRows> } / ({ GlobalRows<LocalRows> } / 256)],
+        m![{ GlobalRows<LocalRows> } % ({ GlobalRows<LocalRows> } / 256), PlanL8],
+    > = unsafe {
+        ws.global_keys
+            .view()
+            .reshape::<Chips4, m![{ GlobalRows<LocalRows> }, PlanL8]>()
     }
+    .to_dm(&mut device.tdma);
+    let dist =
+        broadcast_dist::<Experts, PlanGlobalRows<LocalRows>>(device, &consts.expert_shift, rowed);
+    filter_lists::<Experts, PlanGlobalRows<LocalRows>, LocalRows, TopK, GATHER_SHIFT>(
+        device,
+        dist,
+        &consts.expert_dump_base,
+        &consts.row_dump_off,
+        &mut count,
+        &mut dispatch_list,
+        &mut scatter_list,
+    );
 
     (count, dispatch_list, scatter_list)
 }

@@ -16,16 +16,24 @@ use crate::{
 use furiosa_opt_std::prelude::*;
 
 pub mod batched;
-pub mod vocab_head;
-pub use batched::{
-    BatchedFp8Linear, BatchedFp8SwiGlu, Bf16Rows, Fp8Rows, Fp8Weight, LayeredFp8Weight,
-    LowMulticastWeight, WideDownWeight, WideFp8Linear, WideFp8Weight, WideOutDm, WideOutSl,
-    WideProjWeightDm, forward_wide_gate_bf16, forward_wide_qkv_pair, forward_wide_wob_bf16,
-    forward_wide_wqb_fp8, load_proj_weight, quantize_rows_fp8, run_shared_down_and_alltoall,
-    run_shared_down_wide_and_alltoall, run_wide_shared_gate_up, shared_down_a2a, wide_pair_preload,
-    wide_shared_gate_up, wide_wob_loaded, wide_wob_loaded_dm, wide_wqb_loaded,
+pub mod bf16_linear;
+pub mod block_fused;
+pub mod block_fused_out;
+pub mod block_linear;
+pub mod block_low;
+pub mod block_pair;
+pub mod block_types;
+pub mod fused_quant;
+pub mod quant;
+pub use batched::{Bf16Rows, Fp8Rows};
+pub use bf16_linear::{Bf16Linear, Bf16Weight};
+pub use block_linear::BlockLinear;
+pub use block_types::{
+    BlockFp8Scale, BlockFp8Weight, BlockScales, GroupedBlockScales, GroupedFp8Scale,
+    GroupedFp8Weight,
 };
-pub use vocab_head::{VocabShardHead, run_vocab_shard_tail};
+pub use fused_quant::{RmsQuant, SwiGluQuant};
+pub use quant::BlockQuant;
 
 use super::kernel::Contraction;
 use super::projection::{Block, Cluster, Partials, Reduced, Slices};

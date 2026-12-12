@@ -60,7 +60,7 @@ pub mod attn_tail_r1024_schedule;
 pub mod attn_tail_schedule;
 #[allow(clippy::let_and_return)]
 pub mod attn_tail_small_schedule;
-#[allow(clippy::let_and_return)]
+#[allow(clippy::let_and_return, unused_assignments)]
 pub mod full_step_64l_r1024_schedule;
 #[allow(clippy::let_and_return, unused_assignments)]
 pub mod full_step_64l_schedule;
@@ -79,7 +79,7 @@ pub mod layer_schedule;
 pub mod layers;
 #[allow(clippy::let_and_return)]
 pub mod schedule;
-#[allow(clippy::let_and_return)]
+#[allow(clippy::let_and_return, unused_assignments)]
 pub mod step_64l_r1024_schedule;
 #[allow(clippy::let_and_return, unused_assignments)]
 pub mod step_64l_schedule;

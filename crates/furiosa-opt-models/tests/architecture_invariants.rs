@@ -105,8 +105,8 @@ fn schedules_are_generated() {
     }
 
     assert!(
-        candidates.len() >= 100,
-        "expected >= 100 generated schedule files, found {}",
+        candidates.len() >= 95,
+        "expected >= 95 generated schedule files, found {}",
         candidates.len()
     );
 

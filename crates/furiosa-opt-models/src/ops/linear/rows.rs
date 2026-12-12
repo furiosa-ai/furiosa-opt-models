@@ -2388,7 +2388,7 @@ pub(super) fn store_half_shard_block<
     #[derive(Clone, Debug)]
     struct BlockRows256<S>(PhantomData<S>);
     impl<S: AxisName> AxisName for BlockRows256<S> {
-        const NAME: Ident = Ident::new("BlockRows256");
+        const NAME: Ident = Ident::new("RowBlock");
         const SIZE: usize = if S::SIZE.is_multiple_of(256) {
             256
         } else {
@@ -3423,10 +3423,31 @@ impl<S: AxisName, Width: AxisName, Chips: M, const K: usize>
         device: &mut Device,
         input: &QuantizedRows<S, Width, K, Chips>,
     ) -> Self::Output {
+        #[derive(Clone, Debug)]
+        struct DequantRows<const K: usize>;
+        impl<const K: usize> AxisName for DequantRows<K> {
+            const NAME: Ident = Ident::new("DequantRows");
+            const SIZE: usize = K / 4;
+        }
+        #[derive(Clone, Debug)]
+        struct DequantScaleFetch<const K: usize>;
+        impl<const K: usize> AxisName for DequantScaleFetch<K> {
+            const NAME: Ident = Ident::new("DequantScaleFetch");
+            const SIZE: usize = if K / 4 < 8 { K / 4 } else { 8 };
+        }
+        #[derive(Clone, Debug)]
+        struct DequantGroups<const K: usize>;
+        impl<const K: usize> AxisName for DequantGroups<K> {
+            const NAME: Ident = Ident::new("DequantGroups");
+            const SIZE: usize = K;
+        }
         type Kc<W, const K: usize> = Symbol<KChunk<W, K>>;
+        type Dr<const K: usize> = Symbol<DequantRows<K>>;
+        type Df<const K: usize> = Symbol<DequantScaleFetch<K>>;
+        type Dg<const K: usize> = Symbol<DequantGroups<K>>;
         const {
             assert!(S::SIZE.is_multiple_of(128));
-            assert!(K == 16);
+            assert!(matches!(K, 16 | 32 | 64));
             assert!(Width::SIZE.is_multiple_of(K) && KChunk::<Width, K>::SIZE.is_multiple_of(16));
         }
         let mut out: HbmTensor<bf16, Chips, m![S, Width]> = HbmTensor::new();
@@ -3435,8 +3456,8 @@ impl<S: AxisName, Width: AxisName, Chips: M, const K: usize>
                 f8e4m3,
                 Chips,
                 m![S % 128 / 64],
-                m![S % 64 / 4, Width / ({ Kc<Width, K> })],
-                m![S % 4, Width % ({ Kc<Width, K> })],
+                m![S % 64 / ({ Dr<K> }), Width / ({ Kc<Width, K> })],
+                m![S % ({ Dr<K> }), Width % ({ Kc<Width, K> })],
             > = DmTensor::new();
             input
                 .codes
@@ -3448,66 +3469,77 @@ impl<S: AxisName, Width: AxisName, Chips: M, const K: usize>
                     Width % ({ Kc<Width, K> })
                 ]>(blk)
                 .to_dm_view(&mut device.tdma, c_dm.view_mut());
-            let s_raw: DmTensor<f32, Chips, m![S % 128 / 64], m![S % 64 / 4, 16], m![S % 4]> =
-                input
-                    .scales
-                    .view()
-                    .tile::<m![S / 128], 1, m![S / 128 = 1 # (S / 128), S % 128]>(blk)
-                    .to_dm(&mut device.tdma);
+            let s_raw: DmTensor<
+                f32,
+                Chips,
+                m![S % 128 / 64],
+                m![S % 64 / ({ Dr<K> }), { Dg<K> }],
+                m![S % ({ Dr<K> })],
+            > = input
+                .scales
+                .view()
+                .tile::<m![S / 128], 1, m![S / 128 = 1 # (S / 128), S % 128]>(blk)
+                .to_dm(&mut device.tdma);
             // SAFETY: Every K-chunk slice holds identical per-row scales.
             let s_dm: DmTensor<
                 f32,
                 Chips,
                 m![S % 128 / 64],
-                m![S % 64 / 4, Width / ({ Kc<Width, K> })],
-                m![S % 4],
+                m![S % 64 / ({ Dr<K> }), Width / ({ Kc<Width, K> })],
+                m![S % ({ Dr<K> })],
             > = unsafe { s_raw.reshape() };
             let s_t: DmTensor<
                 f32,
                 Chips,
                 m![S % 128 / 64],
-                m![S % 64 / 4, Width / ({ Kc<Width, K> })],
-                m![S % 4, 1 # 8],
+                m![S % 64 / ({ Dr<K> }), Width / ({ Kc<Width, K> })],
+                m![S % ({ Dr<K> }), 1 # 8],
             > = device
                 .main
                 .begin(s_dm.view())
-                .fetch::<m![1], m![S % 4]>()
-                .collect::<m![1], m![S % 4 # 8]>()
+                .fetch::<m![S % ({ Dr<K> }) / ({ Df<K> })], m![S % ({ Df<K> })]>()
+                .collect::<m![S % ({ Dr<K> }) / ({ Df<K> })], m![S % ({ Df<K> }) # 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
                 .vector_final()
-                .transpose::<m![S % 4], m![1 # 8]>()
+                .transpose::<m![S % ({ Dr<K> })], m![1 # 8]>()
                 .commit_trim::<m![1 # 8]>()
                 .commit();
             let s_vrf: VrfTensor<
                 f32,
                 Chips,
                 m![S % 128 / 64],
-                m![S % 64 / 4, Width / ({ Kc<Width, K> })],
-                m![S % 4, 1 # 8],
+                m![S % 64 / ({ Dr<K> }), Width / ({ Kc<Width, K> })],
+                m![S % ({ Dr<K> }), 1 # 8],
             > = device
                 .sub
                 .begin(s_t.view())
-                .fetch::<m![S % 4], m![1 # 8]>()
-                .collect::<m![S % 4], m![1 # 8]>()
+                .fetch::<m![S % ({ Dr<K> })], m![1 # 8]>()
+                .collect::<m![S % ({ Dr<K> })], m![1 # 8]>()
                 .to_vrf();
             let bf_dm: DmTensor<
                 bf16,
                 Chips,
                 m![S % 128 / 64],
-                m![S % 64 / 4, Width / ({ Kc<Width, K> })],
-                m![S % 4, Width % ({ Kc<Width, K> })],
+                m![S % 64 / ({ Dr<K> }), Width / ({ Kc<Width, K> })],
+                m![S % ({ Dr<K> }), Width % ({ Kc<Width, K> })],
             > = device
                 .main
                 .begin(c_dm.view())
-                .fetch::<m![S % 4, Width % ({ Kc<Width, K> }) / 16], m![Width % 16]>()
+                .fetch::<m![S % ({ Dr<K> }), Width % ({ Kc<Width, K> }) / 16], m![Width % 16]>()
                 .fetch_cast::<f32>()
-                .collect::<m![S % 4, Width % ({ Kc<Width, K> }) / 8], m![Width % 8]>()
+                .collect::<m![S % ({ Dr<K> }), Width % ({ Kc<Width, K> }) / 8], m![Width % 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![S % 4, Width % ({ Kc<Width, K> }) / 4], m![Width % 4]>()
+                .vector_narrow_split::<
+                    m![S % ({ Dr<K> }), Width % ({ Kc<Width, K> }) / 4],
+                    m![Width % 4],
+                >()
                 .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &s_vrf)
-                .vector_widen_concat::<m![S % 4, Width % ({ Kc<Width, K> }) / 8], m![Width % 8]>()
+                .vector_widen_concat::<
+                    m![S % ({ Dr<K> }), Width % ({ Kc<Width, K> }) / 8],
+                    m![Width % 8],
+                >()
                 .vector_final()
                 .cast::<bf16, m![Width % 8 # 16]>()
                 .commit_trim::<m![Width % 8]>()

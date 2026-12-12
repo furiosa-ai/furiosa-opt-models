@@ -86,7 +86,7 @@ pub fn full_step_40l(
         }
         collapsed = model.qsa.collapse.forward(
             device,
-            Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
             &mut (),
             (
                 &s,
@@ -163,7 +163,7 @@ pub fn full_step_40l(
         }
         collapsed = model.qsa.collapse.forward(
             device,
-            Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
             &mut (),
             (&streams, live),
         );
@@ -176,7 +176,7 @@ pub fn full_step_40l(
     );
     let logits = model.lm_head.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Pdma }, { Quant::Fp8 }>,
         &mut (),
         (&normed, select_offsets),
     );

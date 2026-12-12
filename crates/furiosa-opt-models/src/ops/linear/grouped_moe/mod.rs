@@ -6,7 +6,7 @@ pub use cluster_nvfp4::{
     run_cluster_nvfp4_layer,
 };
 pub use cluster_nvfp4_e8::{
-    ActRows4, DispatchPlanE8, LayeredDnE8, LayeredGuE8, SlotTableFp8, run_cluster_e8_layer,
+    ActRows8E8, ClusterE8, DispatchPlanE8, LayeredDnE8, LayeredGuE8, SlotTableBf16,
 };
 pub use leaves::{ExpertCombine, GroupedExpertFfn, InFlightCombine};
 pub use stacked::{
@@ -19,6 +19,11 @@ pub use stacked_blocked::{
     pack_blocked_gate_up_scales,
 };
 pub use swiglu::{ExpertBatched, ExpertProj, GroupedSwiGlu};
+pub use tp2_nvfp4::{
+    DispatchPlanE4, FlatGroupE4, FlatLayersE4, LayerGroupsE4, LayeredTp2Nvfp4, PairActFp8,
+    PairSlotTableBf16, TP2_EXPERT_BYTES, fold_eighth_e4m3, pack_tp2_expert, run_tp2_layer,
+    snake_e4_slot,
+};
 
 use crate::Module;
 use crate::load::Load;
@@ -35,6 +40,7 @@ pub mod leaves;
 pub mod stacked;
 pub mod stacked_blocked;
 pub mod swiglu;
+pub mod tp2_nvfp4;
 
 /// Row threshold at or below which direct DM group-2 execution beats histogram compaction.
 pub const DIRECT_SMALL_MAX_ROWS: u16 = 8;

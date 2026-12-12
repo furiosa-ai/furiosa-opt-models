@@ -3544,7 +3544,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
 
         let shared_w0 = if const {
             <Pack<Rows, KvHeads, N> as AxisName>::SIZE == <MaxPack<KvHeads> as AxisName>::SIZE
-                && Head::SIZE <= 256
+                && Head::SIZE <= 128
+                && Rows::SIZE * Groups::SIZE * Head::SIZE <= 786_432
         } {
             history.shared_window_diff(device, 0)
         } else {
@@ -4035,7 +4036,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         };
 
         let tiles = <PackedTiles<Rows, KvHeads, N> as M>::SIZE;
-        if let Some(diff_flag) = history.shared_all_diff(device, rest) {
+        let shared_all =
+            if const { Head::SIZE <= 128 && Rows::SIZE * Groups::SIZE * Head::SIZE <= 786_432 } {
+                history.shared_all_diff(device, rest)
+            } else {
+                None
+            };
+        if let Some(diff_flag) = shared_all {
             if diff_flag.extent::<m![2]>() == 0 {
                 type SharedHalf<Head> = m![KeyValue = 1 # 2, Cache % 64, Head];
                 if const {
@@ -5484,7 +5491,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
 
         let shared_w0 = if const {
             <Pack<Rows, KvHeads, N> as AxisName>::SIZE == <MaxPack<KvHeads> as AxisName>::SIZE
-                && Head::SIZE <= 256
+                && Head::SIZE <= 128
+                && Rows::SIZE * Groups::SIZE * Head::SIZE <= 786_432
         } {
             history.shared_window_diff(device, 0)
         } else {

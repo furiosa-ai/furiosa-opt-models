@@ -35,7 +35,7 @@ pub fn step_64l(
             &mut (),
             (x, core::marker::PhantomData::<super::layers::SmallRows>),
         );
-        for _block in 0..15 {
+        for _block in 0..16 {
             for _g in 0..3 {
                 s = model.gdn.forward(
                     device,
@@ -51,19 +51,11 @@ pub fn step_64l(
                 (&s, rotation, cache, pages),
             );
         }
-        for _g in 0..3 {
-            s = model.gdn.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
-                &mut *state,
-                (&s, gates),
-            );
-        }
-        out = model.attn_tail.forward(
+        out = model.dequant.forward(
             device,
-            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
             &mut (),
-            (&s, rotation, cache, pages),
+            (&s, core::marker::PhantomData::<super::ShardRows>),
         );
     } else {
         let mut q = model.entry_norm.forward(
@@ -72,7 +64,7 @@ pub fn step_64l(
             &mut (),
             x,
         );
-        for _block in 0..15 {
+        for _block in 0..16 {
             for _g in 0..3 {
                 q = model.gdn.forward(
                     device,
@@ -88,19 +80,11 @@ pub fn step_64l(
                 (&q, rotation, cache, pages),
             );
         }
-        for _g in 0..3 {
-            q = model.gdn.forward(
-                device,
-                Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
-                &mut *state,
-                (&q, gates),
-            );
-        }
-        out = model.attn_tail.forward(
+        out = model.dequant.forward(
             device,
-            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
             &mut (),
-            (&q, rotation, cache, pages),
+            &q,
         );
     }
     out

@@ -515,7 +515,14 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
             output
         } else {
             let mut hbm: HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]> = HbmTensor::new();
-            input.view().to_hbm_view(&mut device.tdma, hbm.view_mut());
+            // SAFETY: `RowBlocks<R> * RowBlock<R> == R`; axis split preserves every cell.
+            let hbm_b = unsafe {
+                hbm.view_mut().reshape::<
+                    Chips,
+                    m![{ Symbol<RowBlocks<R>> }, { Symbol<RowBlock<R>> }, { Symbol<GateUp<I>> }],
+                >()
+            };
+            input.view().to_hbm_view(&mut device.tdma, hbm_b);
             Op::forward(self, device, &hbm)
         }
     }
@@ -1060,6 +1067,30 @@ impl<R: AxisName, U: AxisName, const K: usize> AxisName for HbmStageRows<R, U, K
 }
 
 #[derive(Clone, Debug)]
+struct GateFetch<In, I, R>(PhantomData<(In, I, R)>);
+
+impl<In: AxisName, I: AxisName, R: AxisName> AxisName for GateFetch<In, I, R> {
+    const NAME: Ident = Ident::new("GateFetch");
+    const SIZE: usize = if KeptOutputs::<In, GateUp<I>, R>::SIZE.is_multiple_of(16) {
+        16
+    } else {
+        8
+    };
+}
+
+#[derive(Clone, Debug)]
+struct GateMulChunk<In, I, R>(PhantomData<(In, I, R)>);
+
+impl<In: AxisName, I: AxisName, R: AxisName> AxisName for GateMulChunk<In, I, R> {
+    const NAME: Ident = Ident::new("GateMulChunk");
+    const SIZE: usize = if KeptOutputs::<In, GateUp<I>, R>::SIZE.is_multiple_of(64) {
+        64
+    } else {
+        KeptOutputs::<In, GateUp<I>, R>::SIZE
+    };
+}
+
+#[derive(Clone, Debug)]
 struct KeptChunkStageRows<const K: usize>;
 
 impl<const K: usize> AxisName for KeptChunkStageRows<K> {
@@ -1092,6 +1123,8 @@ pub(super) fn quantize_kept_blocks<
     type B<R> = Symbol<RowBlock<R>>;
     type Hr<R> = Symbol<Half<R>>;
     type Fc<In, I, R> = Symbol<GateFeatCopy<In, I, R>>;
+    type Fg<In, I, R> = Symbol<GateFetch<In, I, R>>;
+    type Mc<In, I, R> = Symbol<GateMulChunk<In, I, R>>;
     type Sr<const K: usize> = Symbol<KeptChunkStageRows<K>>;
     type Kc<I, const K: usize> = Symbol<KChunk<I, K>>;
     type HalfKept<In, I, R> = m![
@@ -1167,7 +1200,7 @@ pub(super) fn quantize_kept_blocks<
         > = device
             .main
             .begin(gate)
-            .fetch::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 16], m![I % 16]>()
+            .fetch::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / ({ Fg<In, I, R> })], m![I % ({ Fg<In, I, R> })]>()
             .fetch_cast::<f32>()
             .collect::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
             .vector_init()
@@ -1217,9 +1250,9 @@ pub(super) fn quantize_kept_blocks<
                 m![
                     I / ({ Np<In, I, R> }),
                     { B<R> } % 8,
-                    I % ({ Nr<In, I, R> }) / 64,
+                    I % ({ Nr<In, I, R> }) / ({ Mc<In, I, R> }),
                     Term,
-                    I % 64 / 8
+                    I % ({ Mc<In, I, R> }) / 8
                 ],
                 m![I % 8],
             >()
@@ -1228,9 +1261,9 @@ pub(super) fn quantize_kept_blocks<
                 m![
                     I / ({ Np<In, I, R> }),
                     { B<R> } % 8,
-                    I % ({ Nr<In, I, R> }) / 64,
+                    I % ({ Nr<In, I, R> }) / ({ Mc<In, I, R> }),
                     Term,
-                    I % 64 / 8
+                    I % ({ Mc<In, I, R> }) / 8
                 ],
                 m![I % 8],
             >()
@@ -1389,7 +1422,10 @@ pub(super) fn quantize_kept_blocks<
                     I % ({ Nr<In, I, R> })
                 ]>(block),
             );
-        } else if const { KChunk::<I, K>::SIZE == KeptOutputs::<In, GateUp<I>, R>::SIZE } {
+        } else if const {
+            KChunk::<I, K>::SIZE == KeptOutputs::<In, GateUp<I>, R>::SIZE
+                && KeptOutputs::<In, GateUp<I>, R>::SIZE.is_multiple_of(256)
+        } {
             // SAFETY: when `Kc == Nr`, `prod_f8`'s `(8, Nr)` slice runs map 1-to-1 to `[R/128, I/Kc, R%128, I%Kc]` with zero `StoS`.
             let codes_dst = unsafe {
                 codes.view_mut().reshape::<Chips, m![
@@ -1580,7 +1616,7 @@ pub(super) fn quantize_paired_c0_kept<
     let activated: HalfDm<bf16, In, I, R, Chips, C0> = device
         .main
         .begin(gate)
-        .fetch::<m![I / ({ Np<In, I, R> }), { Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> }) / 16], m![I % 16]>()
+        .fetch::<m![I / ({ Np<In, I, R> }), { Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> }) / ({ Symbol<GateFetch<In, I, R>> })], m![I % ({ Symbol<GateFetch<In, I, R>> })]>()
         .fetch_cast::<f32>()
         .collect::<m![I / ({ Np<In, I, R> }), { Symbol<C0Rows<In, GateUp<I>, R, C0>> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
         .vector_init()

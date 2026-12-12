@@ -17,7 +17,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 use super::RouteSlots;
-use crate::ops::collective::{Ep4TokenDispatch, Pieces};
+use crate::ops::collective::{Pieces, TokenDispatch};
 use crate::ops::linear::grouped_moe::cluster_nvfp4_e8::{
     B1, DispatchPlanE8, E8, Fh512, Kh, Own, Q18, Q37,
 };
@@ -106,22 +106,6 @@ impl<LocalRows: AxisName> AxisName for PlanGlobalRows<LocalRows> {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct PlanHalfLocal<LocalRows>(PhantomData<LocalRows>);
-
-impl<LocalRows: AxisName> AxisName for PlanHalfLocal<LocalRows> {
-    const NAME: Ident = Ident::new("PlanHalfLocal");
-    const SIZE: usize = LocalRows::SIZE / 2;
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct PlanHalfRows<LocalRows>(PhantomData<LocalRows>);
-
-impl<LocalRows: AxisName> AxisName for PlanHalfRows<LocalRows> {
-    const NAME: Ident = Ident::new("PlanHalfRows");
-    const SIZE: usize = (LocalRows::SIZE / 2) * PlanPeers4::SIZE;
-}
-
-#[derive(Clone, Copy, Debug)]
 pub struct PlanKeyStream<Rows>(PhantomData<Rows>);
 
 impl<Rows: AxisName> AxisName for PlanKeyStream<Rows> {
@@ -141,8 +125,6 @@ pub(super) type Rivals<E> = Symbol<PlanRival<E>>;
 pub(super) type GPlus1<G> = Symbol<PlanGroupsPlus1<G>>;
 pub(super) type FlatSlots<G> = Symbol<PlanFlatSlots<G>>;
 pub(super) type GlobalRows<L> = Symbol<PlanGlobalRows<L>>;
-pub(super) type HalfLocal<L> = Symbol<PlanHalfLocal<L>>;
-pub(super) type HalfRows<L> = Symbol<PlanHalfRows<L>>;
 pub(super) type KeyStream<R> = Symbol<PlanKeyStream<R>>;
 pub(super) type ListBlocks<L, M> = Symbol<PlanListBlocks<L, M>>;
 
@@ -248,13 +230,13 @@ impl<
         device: &mut Device,
         consts: &PlanBuilderE8Constants<Experts, MaxGroups, MaxRows, LocalRows, Chips4>,
         ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
-        live_local: &Value<Chips4>,
+        _live_local: &Value<Chips4>,
         layer: usize,
         plan: &mut DispatchPlanE8<Layers, MaxGroups, MaxRows, Chips4>,
     ) {
         let (count, dispatch_list, scatter_list) =
             compact::compact_experts::<Experts, MaxGroups, MaxRows, LocalRows, TopK, GATHER_SHIFT>(
-                device, consts, ws, live_local,
+                device, consts, ws,
             );
         let ordered = order::order_groups::<Experts, MaxGroups, MaxRows, LocalRows, Layers>(
             device, consts, count, layer, plan,
@@ -311,21 +293,28 @@ impl<
         global_weights: &mut HbmTensor<f32, Chips4, m![SlotRows, PlanW16]>,
         global_x: &mut HbmTensor<f8e4m3, Chips4, m![{ Symbol<Pieces<LocalRows, 4>> }, Hidden]>,
     ) {
-        self.stage_broadcast(
-            device,
-            consts,
-            ws,
-            local_ids,
-            local_weights,
-            live_local,
-            global_weights,
-        );
-        Ep4TokenDispatch::<LocalRows, Hidden>::new().dispatch_pdma_overlap(
+        TokenDispatch::<LocalRows, Hidden>::new().dispatch_chunks(
             device,
             local_x,
             live_local,
             global_x,
-            |dev| self.build_plan(dev, consts, ws, live_local, layer, plan),
+            |dev, c, chunks| {
+                let last = chunks - 1;
+                if c == 1usize.min(last) {
+                    self.stage_broadcast(
+                        dev,
+                        consts,
+                        ws,
+                        local_ids,
+                        local_weights,
+                        live_local,
+                        global_weights,
+                    );
+                }
+                if c == last {
+                    self.build_plan(dev, consts, ws, live_local, layer, plan);
+                }
+            },
         );
     }
 }

@@ -17,7 +17,8 @@ use crate::ops::attention::gqa::{Pages, Windowed};
 use crate::ops::collective::{GatherLinear, LinearScatter, LinearScatterNorm, LocalRemote, Pieces};
 use crate::ops::convolution::causal::{CausalConv1d, ConvState};
 use crate::ops::linear::{
-    ColumnSlice, ExtractUnits, QuantizeRows, Quantized, QuantizedRows, RowSelectedLmHead,
+    ColumnSlice, DequantizeRows, ExtractUnits, QuantizeRows, Quantized, QuantizedRows,
+    RowSelectedLmHead,
 };
 use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::{SwiGlu, gated::SigmoidMul};
@@ -78,6 +79,8 @@ pub type GdnLayerGates = GdnGates<DeltaChunks, LocalKeyHeads, DeltaGroups, Chips
 pub type GdnLayerGates1k = GdnGates<DeltaChunks1k, LocalKeyHeads, DeltaGroups, Chips>;
 
 pub type OutScatterNorm<In> =
+    LinearScatterNorm<Fp8Linear<In, Hidden>, Placement, Hidden, EPSILON, 64, Chips>;
+pub type OutScatterNorm1k<In> =
     LinearScatterNorm<Fp8Linear<In, Hidden>, Placement, Hidden, EPSILON, 64, Chips>;
 pub type DownScatter =
     LinearScatter<Fp8Linear<LocalIntermediate, Hidden>, Placement, LocalRemote<false>>;
@@ -180,7 +183,7 @@ pub struct AttnLayer1k {
     pub attend: Windowed<LocalKvHeads, QueryGroups<6>, Head, ATTN_SCALE>,
     pub gate_mul: ColumnSlice<SigmoidMul, LocalQueries, 3072, 3>,
     pub quant_o: QuantizeRows<32>,
-    pub o_scatter_norm: OutScatterNorm<LocalQueries>,
+    pub o_scatter_norm: OutScatterNorm1k<LocalQueries>,
     pub gate_up: GatherGateUp,
     pub swiglu: Quantized<SwiGlu, 64>,
     pub down_scatter: DownScatter1k,
@@ -214,7 +217,7 @@ pub struct GdnLayer1k {
         3,
     >,
     pub quant_out: QuantizeRows<32>,
-    pub out_scatter_norm: OutScatterNorm<LocalValWidth>,
+    pub out_scatter_norm: OutScatterNorm1k<LocalValWidth>,
     pub gate_up: GatherGateUp,
     pub swiglu: Quantized<SwiGlu, 64>,
     pub down_scatter: DownScatter1k,
@@ -466,7 +469,7 @@ pub struct Step64L {
     pub entry_norm: Quantized<RmsNorm<Hidden, EPSILON, Chips>, 64>,
     pub gdn: GdnFusedLayer,
     pub attn: AttnFusedLayer,
-    pub attn_tail: AttnTailLayer,
+    pub dequant: DequantizeRows,
 }
 
 #[device(chip = 2)]
@@ -491,7 +494,7 @@ pub struct FullStep64L {
     pub entry_norm: Quantized<RmsNorm<Hidden, EPSILON, Chips>, 64>,
     pub gdn: GdnFusedLayer,
     pub attn: AttnFusedLayer,
-    pub attn_tail: AttnTailLayer,
+    pub dequant: DequantizeRows,
     pub final_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub final_gather: Gather,
     pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, LocalVocabulary>>,
@@ -540,7 +543,7 @@ pub struct GdnFusedLayer1k {
         3,
     >,
     pub quant_out: QuantizeRows<32>,
-    pub out_scatter_norm: OutScatterNorm<LocalValWidth>,
+    pub out_scatter_norm: OutScatterNorm1k<LocalValWidth>,
     pub gate_up: GatherGateUp,
     pub swiglu: Quantized<SwiGlu, 64>,
     pub down_scatter_norm: DownScatterNorm1k,
@@ -570,7 +573,7 @@ pub struct AttnFusedLayer1k {
     pub attend: Windowed<LocalKvHeads, QueryGroups<6>, Head, ATTN_SCALE>,
     pub gate_mul: ColumnSlice<SigmoidMul, LocalQueries, 3072, 3>,
     pub quant_o: QuantizeRows<32>,
-    pub o_scatter_norm: OutScatterNorm<LocalQueries>,
+    pub o_scatter_norm: OutScatterNorm1k<LocalQueries>,
     pub gate_up: GatherGateUp,
     pub swiglu: Quantized<SwiGlu, 64>,
     pub down_scatter_norm: DownScatterNorm1k,
@@ -623,7 +626,7 @@ pub struct AttnTailLayer1k {
     pub attend: Windowed<LocalKvHeads, QueryGroups<6>, Head, ATTN_SCALE>,
     pub gate_mul: ColumnSlice<SigmoidMul, LocalQueries, 3072, 3>,
     pub quant_o: QuantizeRows<32>,
-    pub o_scatter_norm: OutScatterNorm<LocalQueries>,
+    pub o_scatter_norm: OutScatterNorm1k<LocalQueries>,
     pub gate_up: GatherGateUp,
     pub swiglu: Quantized<SwiGlu, 64>,
     pub down_scatter: DownScatter1k,
@@ -673,7 +676,7 @@ pub struct Step64L1k {
     pub entry_norm: Quantized<RmsNorm<Hidden, EPSILON, Chips>, 64>,
     pub gdn: GdnFusedLayer1k,
     pub attn: AttnFusedLayer1k,
-    pub attn_tail: AttnTailLayer1k,
+    pub dequant: DequantizeRows,
 }
 
 #[device(chip = 2)]
@@ -697,7 +700,7 @@ pub struct FullStep64L1k {
     pub entry_norm: Quantized<RmsNorm<Hidden, EPSILON, Chips>, 64>,
     pub gdn: GdnFusedLayer1k,
     pub attn: AttnFusedLayer1k,
-    pub attn_tail: AttnTailLayer1k,
+    pub dequant: DequantizeRows,
     pub final_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub final_gather: Gather,
     pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, LocalVocabulary>>,

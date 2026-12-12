@@ -5,11 +5,9 @@ pub use attend::{
     PagedLatent, RowQuery, SparseAttendMap, SparseHistory, SparseLatentAttend, WindowOnly,
 };
 pub use batched::{
-    AttnOutFp8, BatchedIndexSelect, BatchedSparseLatentAttend, BlockOffsets, IndexBlockOffsets,
-    IndexCandKvPages, IndexCandOffsets, IndexPageOffsets, IndexQueryFp8, IndexScores32Bf16,
-    IndexScores256Bf16, IndexScoresBf16, IndexSuper256Offsets, IndexTail32Offsets,
-    PageBlockOffsets, PagedKey4, PagedKey4Blocks, PagedKey4Blocks256, PagedKey4SuperBlocks,
-    PagedLatentBlocks, PagedLatentFp8, QueryFp8,
+    BatchedIndexSelect, IndexCandKvPages, IndexPrep, IndexQueryFp8, IndexSuper256Offsets,
+    IndexTail32Offsets, MaskBiasBlocks, PageBlockOffsets, PagedKey4Blocks, PagedKey4Blocks256,
+    PagedLatentBlocks, PoolCompress, QueryFp8, RotaryQuant, SparseAttend,
 };
 pub use index::{
     BlockIndexTable, BlockSelection, IndexMap, IndexQuery, IndexSelect, IndexTable, PagedKeyBlocks,

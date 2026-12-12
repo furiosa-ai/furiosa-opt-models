@@ -4,8 +4,8 @@ use furiosa_opt_std::prelude::BitReq::{Ignore, Zero};
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    Chips4, GlobalRows, HalfLocal, PlanBuilderE8Constants, PlanBuilderE8Workspace, PlanL8,
-    PlanLane2, PlanW16, dead_expert,
+    Chips4, GlobalRows, PlanBuilderE8Constants, PlanBuilderE8Workspace, PlanL8, PlanLane2, PlanW16,
+    dead_expert,
 };
 use crate::ops::routing::RouteSlots;
 use crate::tensor::{parallel::Shard, scalar::Value};
@@ -42,7 +42,6 @@ pub(super) fn pack_broadcast<
         assert!(MaxGroups::SIZE >= 1);
     }
 
-    let n_local = live_local.extent::<m![LocalRows]>();
     let dead_shifted = dead_expert::<Experts>() << 16;
 
     let live_hbm: HbmTensor<i32, Chips4, m![1 # 8]> = live_local.to_hbm(&mut device.tdma);
@@ -272,23 +271,10 @@ pub(super) fn pack_broadcast<
     });
 
     let mut gw: HbmTensor<f32, Chips4, m![{ GlobalRows<LocalRows> }, PlanW16]> = HbmTensor::new();
-    if n_local <= HalfLocal::<LocalRows>::SIZE {
-        let lw_pad: HbmTensor<f32, Chips4, m![{ HalfLocal<LocalRows> } # LocalRows, PlanW16]> =
-            unsafe { ws.local_w16.view().alias() };
-        let lw_half: HbmTensor<f32, Chips4, m![{ HalfLocal<LocalRows> }, PlanW16]> =
-            unsafe { lw_pad.view().alias() };
-        lw_half.view().to_hbm_view(&mut device.tdma, unsafe {
-            gw.view_mut().reshape::<
-                Broadcast<4>,
-                m![{ Symbol<Shard<4>> }, { HalfLocal<LocalRows> } # LocalRows, PlanW16],
-            >()
-        });
-    } else {
-        ws.local_w16.view().to_hbm_view(&mut device.tdma, unsafe {
-            gw.view_mut()
-                .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, LocalRows, PlanW16]>()
-        });
-    }
+    ws.local_w16.view().to_hbm_view(&mut device.tdma, unsafe {
+        gw.view_mut()
+            .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, LocalRows, PlanW16]>()
+    });
     gw.view().to_hbm_view(&mut device.tdma, unsafe {
         global_weights
             .view_mut()

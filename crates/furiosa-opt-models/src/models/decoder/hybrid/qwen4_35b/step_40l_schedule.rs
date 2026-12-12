@@ -54,7 +54,7 @@ pub fn step_40l(
         }
         let collapsed_s = model.qsa.collapse.forward(
             device,
-            Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
             &mut (),
             (&s, live),
         );
@@ -96,7 +96,7 @@ pub fn step_40l(
         }
         let collapsed = model.qsa.collapse.forward(
             device,
-            Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
+            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
             &mut (),
             (&streams, live),
         );

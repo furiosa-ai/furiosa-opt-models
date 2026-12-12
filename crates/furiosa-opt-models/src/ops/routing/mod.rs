@@ -14,9 +14,9 @@ pub use group_score::{GroupScoreRouter, NORM_FLOOR, UNIT_SCALE, route_group_scor
 pub use plan::RoutePlan;
 pub use plan_e8::{
     Chips4, PlanBlk8, PlanBuilderE8, PlanBuilderE8Constants, PlanBuilderE8Workspace,
-    PlanFlatChunks, PlanFlatSlots, PlanGlobalRows, PlanGroupsPlus1, PlanHalfLocal, PlanHalfRows,
-    PlanKeyStream, PlanL8, PlanListBlocks, PlanRow64, PlanW16, dead_expert, dn_stride, dump_base,
-    dump_span, gu_stride, slot_stride,
+    PlanFlatChunks, PlanFlatSlots, PlanGlobalRows, PlanGroupsPlus1, PlanKeyStream, PlanL8,
+    PlanListBlocks, PlanRow64, PlanW16, dead_expert, dn_stride, dump_base, dump_span, gu_stride,
+    slot_stride,
 };
 pub use softmax::{SoftmaxTopKRouter, route_softmax_topk};
 pub use table::{TableMapping, TableRouter, route_table};

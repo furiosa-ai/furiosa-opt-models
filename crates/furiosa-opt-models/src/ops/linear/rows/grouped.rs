@@ -3384,7 +3384,7 @@ impl<I: AxisName, O: AxisName> AxisName for SafeDpHalfPasses<I, O> {
 struct SafeDpPair<I, O>(PhantomData<(I, O)>);
 
 impl<I: AxisName, O: AxisName> AxisName for SafeDpPair<I, O> {
-    const NAME: Ident = Ident::new("SafeDpPair");
+    const NAME: Ident = DpPair::NAME;
     const SIZE: usize = {
         let p = Passes::<I, O, DefaultTile>::SIZE;
         if p >= 2 && p.is_multiple_of(2) { 2 } else { p }
@@ -5249,15 +5249,7 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                 >(&register)
                 .contract_packet::<m![O % ({ Po<I, O, DefaultTile> })]> ()
                 .contract_time::<m![O % ({ Ns<I, O, DefaultTile> }) / ({ Po<I, O, DefaultTile> }), DpPad32 / 8]>()
-                .contract_lane::<
-                    m![
-                        O % ({ Ns<I, O, DefaultTile> }) / ({ Nr<I, O, DefaultTile> }),
-                        O % ({ Nr<I, O, DefaultTile> }) / 8,
-                        DpPad32 / 8,
-                        O % 8
-                    ],
-                    m![DpPad32 % 8],
-                >(LaneMode::Interleaved)
+                .contract_lane::<DpFolded<I, O, DpPad32>, m![DpPad32 % 8]>(LaneMode::Interleaved)
                 .vector_init()
                 .vector_inter_slice_reduce::<
                     DpKept<I, O, DpPad32>,
@@ -5701,15 +5693,7 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                 >(&register)
                 .contract_packet::<m![O % ({ Po<I, O, DefaultTile> })]> ()
                 .contract_time::<m![O % ({ Ns<I, O, DefaultTile> }) / ({ Po<I, O, DefaultTile> }), DpPad32 / 8]>()
-                .contract_lane::<
-                    m![
-                        O % ({ Ns<I, O, DefaultTile> }) / ({ Nr<I, O, DefaultTile> }),
-                        O % ({ Nr<I, O, DefaultTile> }) / 8,
-                        DpPad32 / 8,
-                        O % 8
-                    ],
-                    m![DpPad32 % 8],
-                >(LaneMode::Interleaved)
+                .contract_lane::<DpFolded<I, O, DpPad32>, m![DpPad32 % 8]>(LaneMode::Interleaved)
                 .vector_init()
                 .vector_inter_slice_reduce::<
                     DpKept<I, O, DpPad32>,
@@ -6840,11 +6824,12 @@ pub(crate) struct C0FillBlock<I, O, R, const C0: usize>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName, const C0: usize> AxisName for C0FillBlock<I, O, R, C0> {
     const NAME: Ident = Ident::new("C0FillBlock");
-    const SIZE: usize = if C0Rows::<I, O, R, C0>::SIZE < 32 {
-        8
-    } else {
-        32
-    };
+    const SIZE: usize =
+        if C0Rows::<I, O, R, C0>::SIZE < 32 || Ks::<I, O, R>::SIZE.is_multiple_of(32) {
+            8
+        } else {
+            32
+        };
 }
 
 #[derive(Clone, Debug)]
@@ -6852,11 +6837,12 @@ pub(crate) struct C0FillK<I, O, R, const C0: usize>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName, const C0: usize> AxisName for C0FillK<I, O, R, C0> {
     const NAME: Ident = Ident::new("C0FillK");
-    const SIZE: usize = if C0Rows::<I, O, R, C0>::SIZE < 32 {
-        32
-    } else {
-        8
-    };
+    const SIZE: usize =
+        if C0Rows::<I, O, R, C0>::SIZE < 32 || Ks::<I, O, R>::SIZE.is_multiple_of(32) {
+            32
+        } else {
+            8
+        };
 }
 
 type Hnp<I, O, R> = Symbol<HalfPassOutputs<I, O, R>>;

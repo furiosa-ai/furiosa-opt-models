@@ -16,7 +16,7 @@ use crate::{
 };
 pub use alltoall::AllToAll;
 pub use ep4::{
-    Ep4AllToAllReduce, Ep4TokenDispatch, ExchangedFp8, FastAllReduceFp8, FastEpSlotCombine, O4,
+    ExchangedInt8, ExchangedScale, GlobalRows, O4, PeerExchange, SlotCombine, TokenDispatch,
 };
 use furiosa_opt_std::prelude::*;
 pub use gather::{
@@ -28,12 +28,16 @@ pub use scatter::{
     Canonical, LinearScatter, LinearScatterNorm, LinearScatterRms, LocalRemote,
     LocalRemoteQuarters, ReduceScatter, ReduceScatterNorm, ReduceScatterRms,
 };
+pub use tp2::{
+    PairI8, PairScale, Tp2PairCombineReduce, Tp2PairDispatch, exchange_pair_i8, quantize_scaled_fp8,
+};
 
 mod alltoall;
 pub mod ep4;
 mod gather;
 pub mod prefix;
 mod scatter;
+pub mod tp2;
 
 /// Payload size at which cross-chip transfers switch from TDMA to PDMA over PCIe (2 MiB).
 pub(crate) const PCIE_THRESHOLD: usize = 2 * 1024 * 1024;

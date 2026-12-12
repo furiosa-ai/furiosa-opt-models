@@ -9,12 +9,12 @@ use std::time::Instant;
 
 use furiosa_opt_models::models::decoder::hybrid::qwen3_5::layers::{
     ATTN_SCALE, AttnBlocks, AttnFusedLayer, AttnFusedLayer1k, AttnPages, AttnPages1k, AttnQkvGate,
-    AttnRotation, AttnRotation1k, AttnTailLayer, AttnTailLayer1k, AttnWindows, AttnWindows1k,
-    ConvTaps, DeltaChunks, DeltaChunks1k, DeltaGroups, DeltaKeyHead, DeltaValHead, FullStep64L,
-    FullStep64L1k, GdnConv, GdnConvState, GdnFullState, GdnFusedLayer, GdnFusedLayer1k,
-    GdnLayerGates, GdnLayerGates1k, GdnLayerState, LayerRowAxis, LayerRowAxis1k, LocalKvHeads,
-    LocalQkvzWidth, LocalQueries, LocalValWidth, LocalVocabulary, SelectedOffsets, SelectedRows,
-    ShardLayerRows1k, ShardRows1k, q27_full_step_64l, q27_full_step_64l_r1024,
+    AttnRotation, AttnRotation1k, AttnWindows, AttnWindows1k, ConvTaps, DeltaChunks, DeltaChunks1k,
+    DeltaGroups, DeltaKeyHead, DeltaValHead, FullStep64L, FullStep64L1k, GdnConv, GdnConvState,
+    GdnFullState, GdnFusedLayer, GdnFusedLayer1k, GdnLayerGates, GdnLayerGates1k, GdnLayerState,
+    LayerRowAxis, LayerRowAxis1k, LocalKvHeads, LocalQkvzWidth, LocalQueries, LocalValWidth,
+    LocalVocabulary, SelectedOffsets, SelectedRows, ShardLayerRows1k, ShardRows1k,
+    q27_full_step_64l, q27_full_step_64l_r1024,
 };
 use furiosa_opt_models::models::decoder::hybrid::qwen3_5::{
     Chips, Fp8Linear, Gather, Head, Hidden, LocalIntermediate, LocalKeyHeads, ShardLayerRows,
@@ -22,11 +22,11 @@ use furiosa_opt_models::models::decoder::hybrid::qwen3_5::{
 };
 use furiosa_opt_models::ops::attention::geometry::QueryGroups;
 use furiosa_opt_models::ops::attention::gqa::{Cache, Pages, Windowed};
-use furiosa_opt_models::ops::collective::{GatherLinear, LinearScatter, LinearScatterNorm};
+use furiosa_opt_models::ops::collective::{GatherLinear, LinearScatterNorm};
 use furiosa_opt_models::ops::convolution::causal::CausalConv1d;
 use furiosa_opt_models::ops::index::table::{BlockCounts, BlockIndex};
 use furiosa_opt_models::ops::linear::{
-    ColumnSlice, ExtractUnits, Linear, QuantizeRows, Quantized, RowSelectedLmHead,
+    ColumnSlice, DequantizeRows, ExtractUnits, Linear, QuantizeRows, Quantized, RowSelectedLmHead,
 };
 use furiosa_opt_models::ops::normalization::RmsNorm;
 use furiosa_opt_models::ops::pointwise::{SwiGlu, gated::SigmoidMul};
@@ -643,32 +643,13 @@ async fn run_full_step_256(
         swiglu: Quantized(SwiGlu),
         down_scatter_norm: LinearScatterNorm::new(attn_down, Weight::new(attn_next_norm_w)),
     };
-    let tail_q_gate_kv = upload_fp8::<Hidden, AttnQkvGate>(device, 0.5, 1.0 / 4096.0).await;
-    let tail_o_proj = upload_fp8::<LocalQueries, Hidden>(device, 0.75, 1.0 / 3072.0).await;
-    let tail_mlp_norm_w = upload::<m![Hidden]>(device, 1.0).await;
-    let tail_gate_up =
-        upload_fp8::<Hidden, GateUp<LocalIntermediate>>(device, 0.75, 1.0 / 3072.0).await;
-    let tail_down = upload_fp8::<LocalIntermediate, Hidden>(device, 0.75, 1.0 / 6144.0).await;
-    let attn_tail = AttnTailLayer {
-        attn_gather: Gather::default(),
-        q_gate_kv: tail_q_gate_kv,
-        extract_kv: ExtractUnits::new(),
-        rotary: ColumnSlice::new(Rotary::new()),
-        attend: Windowed::<LocalKvHeads, QueryGroups<6>, Head, ATTN_SCALE>::default(),
-        gate_mul: ColumnSlice::new(SigmoidMul),
-        quant_o: QuantizeRows::new(),
-        o_scatter_norm: LinearScatterNorm::new(tail_o_proj, Weight::new(tail_mlp_norm_w)),
-        gate_up: GatherLinear::new(Dm(tail_gate_up)),
-        swiglu: Quantized(SwiGlu),
-        down_scatter: LinearScatter::new(tail_down),
-    };
     let final_norm_w = upload::<m![Hidden]>(device, 1.0).await;
     let (lm_head, sampler, select_offsets) = upload_sampler_and_offsets(device).await;
     let model = FullStep64L {
         entry_norm: Quantized(RmsNorm::new(Weight::new(entry_norm_w))),
         gdn,
         attn,
-        attn_tail,
+        dequant: DequantizeRows,
         final_norm: RmsNorm::new(Weight::new(final_norm_w)),
         final_gather: Gather::default(),
         lm_head,
@@ -923,31 +904,13 @@ async fn run_full_step_r1024(
         swiglu: Quantized(SwiGlu),
         down_scatter_norm: LinearScatterNorm::new(attn_down, Weight::new(attn_next_norm_w)),
     };
-    let tail_q_gate_kv = upload_fp8::<Hidden, AttnQkvGate>(device, 0.5, 1.0 / 4096.0).await;
-    let tail_o_proj = upload_fp8::<LocalQueries, Hidden>(device, 0.75, 1.0 / 3072.0).await;
-    let tail_mlp_norm_w = upload::<m![Hidden]>(device, 1.0).await;
-    let tail_gate_up =
-        upload_fp8::<Hidden, GateUp<LocalIntermediate>>(device, 0.75, 1.0 / 3072.0).await;
-    let tail_down = upload_fp8::<LocalIntermediate, Hidden>(device, 0.75, 1.0 / 6144.0).await;
-    let attn_tail = AttnTailLayer1k {
-        q_gate_kv: GatherLinear::new(tail_q_gate_kv),
-        extract_kv: ExtractUnits::new(),
-        rotary: ColumnSlice::new(Rotary::new()),
-        attend: Windowed::<LocalKvHeads, QueryGroups<6>, Head, ATTN_SCALE>::default(),
-        gate_mul: ColumnSlice::new(SigmoidMul),
-        quant_o: QuantizeRows::new(),
-        o_scatter_norm: LinearScatterNorm::new(tail_o_proj, Weight::new(tail_mlp_norm_w)),
-        gate_up: GatherLinear::new(Dm(tail_gate_up)),
-        swiglu: Quantized(SwiGlu),
-        down_scatter: LinearScatter::new(tail_down),
-    };
     let final_norm_w = upload::<m![Hidden]>(device, 1.0).await;
     let (lm_head, sampler, select_offsets) = upload_sampler_and_offsets(device).await;
     let model = FullStep64L1k {
         entry_norm: Quantized(RmsNorm::new(Weight::new(entry_norm_w))),
         gdn,
         attn,
-        attn_tail,
+        dequant: DequantizeRows,
         final_norm: RmsNorm::new(Weight::new(final_norm_w)),
         final_gather: Gather::default(),
         lm_head,
