@@ -94,6 +94,7 @@ class LeafBranchLowerer(SpecLowerer):
     ) -> list[si.ScheduleStmt]:
         prev_ch, prev_by = self.chosen, self.by_op
         prev_sig, prev_ct, prev_sc = dict(self.env_sig), dict(self.carry_targets), self.scoped
+        prev_br = self.phases.enter_branch()
         self.chosen, self.by_op, self.scoped = arm_chosen, arm_by_op, True
         self.carry_targets = {**prev_ct, **carry}
         try:
@@ -111,6 +112,7 @@ class LeafBranchLowerer(SpecLowerer):
                     )
             return stmts
         finally:
+            self.phases.leave_branch(prev_br)
             self.chosen, self.by_op, self.env_sig = prev_ch, prev_by, prev_sig
             self.carry_targets, self.scoped = prev_ct, prev_sc
 

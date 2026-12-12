@@ -8,7 +8,7 @@ from ...ir import program as ir
 from ..space.cuts import CutCandidate, infer_rows
 from . import module_lift as ml, schedule_ir as si
 from .mapping_expr import LogicalTensorSig, count_vid_uses, logical_tensor_sig
-from .module_lift import op_context_and_quant as op_context_and_quant
+from .method_emit import PhaseTracker, op_context_and_quant as op_context_and_quant, op_transfer
 
 
 class SpecLowerer:
@@ -36,6 +36,7 @@ class SpecLowerer:
         self.env_sig: dict[int, LogicalTensorSig] = {}
         self.is_ref: set[int] = set()
         self.use_counts, self.scoped = count_vid_uses(program), False
+        self.phases = PhaseTracker()
 
     def map_spec(
         self, tpl: ir.ShapeTemplate, tile_rows: int, ts: ir.TensorSpec | None = None
@@ -65,15 +66,8 @@ class SpecLowerer:
             in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
             br = self.bridges.get(f"{op.name}:{port}")
             conv = ml.build_edge_convert(
-                env_map.get(vid),
-                self.env_sig.get(vid),
-                in_tpl,
-                self.program.tensors.get(vid),
-                tr=tr,
-                chips=self.chips,
-                raw_bridge=br,
-                pdma=pdma,
-                mappings=self.mappings,
+                env_map.get(vid), self.env_sig.get(vid), in_tpl, self.program.tensors.get(vid),
+                tr=tr, chips=self.chips, raw_bridge=br, pdma=pdma, mappings=self.mappings,
             )
             borrowed = vid not in self.is_ref and self.use_counts.get(vid, 0) > 1
             arg_e = f"&{src_var}" if borrowed else src_var
@@ -89,21 +83,14 @@ class SpecLowerer:
             arg_refs.append(False)
         if len(args) > 1 and any(arg_refs):
             args = [a if is_r else f"&{a}" for a, is_r in zip(args, arg_refs, strict=True)]
-        op_xfer: si.ScheduleTransfer = "Pdma" if pdma else ("Tdma" if ctx == "Tdma" else "Noop")
+        op_xfer = op_transfer(op, cand, ctx)
         live = self.used_vids if self.scoped else (self.used_vids | self.top_outs)
-        bind = self.fresh(op.name, "op", unused=not any(v in live for v in op.outputs))
         st_expr = ml.resolve_state_expr(op, self.carry_targets)
-        stmts.append(
-            si.RunStmt(
-                bind=bind,
-                path=si.sanitize_path(op.name),
-                context=ctx,
-                transfer=op_xfer,
-                quantization=quant,
-                state_expr=st_expr,
-                args=args,
-            )
+        stmt, bind = self.phases.emit_op(
+            op, op.name, ctx, op_xfer, quant, st_expr, args, self.fresh,
+            unused=not any(v in live for v in op.outputs),
         )
+        stmts.append(stmt)
         for port, vid in enumerate(op.outputs):
             ot = cand.out_cuts[port] if port < len(cand.out_cuts) else None
             o_ts = self.program.tensors.get(vid)
@@ -180,7 +167,11 @@ class SpecLowerer:
         for arm in node.arms:
             if arm.active and all(op.name in self.chosen for op in ir.collect_ops(arm.body)):
                 dn, dm = dict(env_name), dict(env_map)
-                arms.append(self.lower_scoped(arm.body, dn, dm))
+                prev_sc = self.phases.enter_branch()
+                try:
+                    arms.append(self.lower_scoped(arm.body, dn, dm))
+                finally:
+                    self.phases.leave_branch(prev_sc)
                 if first_arm is None:
                     first_arm, first_map = arm, dm
         out: list[si.ScheduleStmt] = []

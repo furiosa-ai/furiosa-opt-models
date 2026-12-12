@@ -10,6 +10,11 @@ from ...ir import program as ir
 from ..space.cuts import CutCandidate, infer_rows
 from . import module_blocks as mb, schedule_ir as si
 from .mapping_expr import LogicalTensorSig, has_axis_expr, logical_tensor_sig, same_logical_tensor
+from .method_emit import (
+    PhaseTracker,
+    op_context_and_quant as op_context_and_quant,
+    op_transfer as op_transfer,
+)
 from .module_groups import LiftedCall, extract_weight_fields
 
 
@@ -24,28 +29,6 @@ class EmitOptions:
 
 
 DEFAULT_EMIT_OPTIONS = EmitOptions()
-
-
-def op_context_and_quant(op: ir.Op, cand: CutCandidate) -> si.OpMethod:
-    engs = {s.engine for s in cand.steps}
-    if op.role == ir.OpRole.PCIE:
-        ctx: si.ScheduleContext = "Pdma"
-    elif ir.Engine.MAIN in engs:
-        ctx = "Main"
-    elif ir.Engine.SUB in engs:
-        ctx = "Sub"
-    elif ir.Engine.COLLECTIVE in engs:
-        ctx = "Pdma"
-    else:
-        ctx = "Tdma" if ir.Engine.DMA in engs else "Main"
-    ref = cand.in_cuts[1] if len(cand.in_cuts) >= 2 else (cand.in_cuts[0] if cand.in_cuts else None)
-    dt, sh = ref.dtype.lower().strip() if ref else "bf16", op.shape
-    quant: si.ScheduleQuant = "Bf16"
-    if (sh and sh.fp4) or dt in ("fp4", "f4", "e2m1"):
-        quant = "Nvfp4"
-    elif (sh and sh.fp8) or dt in ("fp8", "f8", "e4m3", "e5m2"):
-        quant = "Fp8"
-    return si.OpMethod(ctx, quant)
 
 
 def apply_emit_options(spec: si.ScheduleIr, opts: EmitOptions) -> si.ScheduleIr:
@@ -191,6 +174,7 @@ def lift_module_schedule(
     params: list[si.ScheduleParam] = []
     used: set[str] = set()
     env = mb.LiftEnv({}, {}, {}, {})
+    phases = PhaseTracker()
 
     def map_spec(
         tpl: ir.ShapeTemplate, tr: int, ts: ir.TensorSpec | None = None
@@ -250,21 +234,22 @@ def lift_module_schedule(
                 args.append(cvar)
             else:
                 args.append(ref_expr)
-        op_xfer: si.ScheduleTransfer = "Pdma" if pdma else ("Tdma" if ctx == "Tdma" else "Noop")
-        bind = fresh(call.path, "op", unused=not (call.out_vids & used_vids))
-        out_s.append(
-            si.RunStmt(
-                bind=bind,
-                path=si.sanitize_path(call.path),
-                context=ctx,
-                transfer=op_xfer,
-                quantization=quant,
-                state_expr="&mut *state" if call.stateful else "&mut ()",
-                args=args,
-            )
+        op_xfer = op_transfer(op, cand, ctx)
+        st_expr = "&mut *state" if call.stateful else "&mut ()"
+        stmt, out_name = phases.emit_op(
+            op,
+            call.path,
+            ctx,
+            op_xfer,
+            quant,
+            st_expr,
+            args,
+            fresh,
+            unused=not (call.out_vids & used_vids),
         )
+        out_s.append(stmt)
         for v in call.out_vids:
-            cur.names[v], cur.maps[v], cur.sigs[v], cur.refs[v] = bind, out_m, out_sig, False
+            cur.names[v], cur.maps[v], cur.sigs[v], cur.refs[v] = out_name, out_m, out_sig, False
         return out_s
 
     stmts = mb.emit_lifted_items(items, env, emit_call, fresh, params)

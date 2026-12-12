@@ -12,6 +12,7 @@ WEIGHT_LEAVES = STORAGE_LEAVES | frozenset(
     "norm down up gate inject q_a kv_a wq_b wo_a wo_b gu dn shared_down "
     "q_proj k_proj v_proj o_proj in_proj out_proj proj linear router embed lm_head".split()
 )
+ATOMIC_ROLES = frozenset((ir.OpRole.NORM, ir.OpRole.ADD, ir.OpRole.ACT, ir.OpRole.PCIE))
 WEIGHT_ROOTS = frozenset(("model", "weights", "params"))
 
 
@@ -84,7 +85,9 @@ def summarize_node(
     stateful = any(v in state_vids for o in ops for v in o.inputs) or any(
         "ops/attention/" in s for s in srcs
     )
-    if wfs and (
+    if any(str(o.attrs.get("phase", "")).lower() in ("begin", "finish") for o in ops):
+        kind = "phase"
+    elif wfs and (
         any("ops/linear/" in s for s in srcs) or any(o.role == ir.OpRole.PROJ for o in ops)
     ):
         kind = "linear_core"
@@ -100,6 +103,8 @@ def summarize_node(
         kind = "attend"
     elif any("ops/pointwise/activation" in s or "ops/pointwise/multiply" in s for s in srcs):
         kind = "act"
+    elif not srcs and len(ops) == 1 and ops[0].role in ATOMIC_ROLES:
+        kind = "atomic"
     else:
         kind = "stage"
     return NodeSummary(idx, kind, ops, wfs, ext_ins, frozenset(produced), stateful)
@@ -116,6 +121,9 @@ def partition_spans(
         for i in indices:
             owner[i] = gid
 
+    for i, s in enumerate(sums):
+        if s.kind in ("phase", "atomic") and owner[i] < 0:
+            claim([i])
     for i, s in enumerate(sums):
         if s.kind == "linear_core" and owner[i] < 0:
             span = [i]
@@ -189,6 +197,10 @@ def derive_call_path(
     if wfs:
         return wfs[0]
     kinds, outs = {s.kind for s in span}, frozenset().union(*(s.outs for s in span))
+    if "phase" in kinds and span[0].ops:
+        return str(span[0].ops[0].attrs.get("pair_with") or span[0].ops[0].name)
+    if "atomic" in kinds and span[0].ops:
+        return span[0].ops[0].name
     if "attend" in kinds or "act" in kinds:
         leaf = "attend" if "attend" in kinds else "act"
         parents = [p.rsplit(".", 1)[0] for v in in_vids if "." in (p := prod_path.get(v, ""))]
@@ -238,17 +250,15 @@ def build_node_calls(
         if not ops:
             continue
         outs = frozenset().union(*(s.outs for s in span))
-        ext = list(
-            dict.fromkeys(v for s in span for v in s.ext_ins if v not in outs and v in prod_rank)
+        ext = sorted(
+            dict.fromkeys(v for s in span for v in s.ext_ins if v not in outs and v in prod_rank),
+            key=prod_rank.__getitem__,
         )
-        ext = sorted(ext, key=lambda v: prod_rank[v])
-        stateful = any(s.stateful for s in span)
+        stf = any(s.stateful for s in span)
         path = derive_call_path(span, ext, prod_path, act_in, prog_outs)
-        fallback_v = next((v for o in reversed(ops) for v in reversed(o.outputs)), -1)
-        out_vid = next((v for v in prog_outs if v in outs), fallback_v)
-        calls.append(
-            LiftedCall(path, ops, pick_primary_op(ops, stateful), ext, outs, out_vid, stateful)
-        )
+        fb = next((v for o in reversed(ops) for v in reversed(o.outputs)), -1)
+        ov = next((v for v in prog_outs if v in outs), fb)
+        calls.append(LiftedCall(path, ops, pick_primary_op(ops, stf), ext, outs, ov, stf))
         for v in outs:
             prod_rank[v], prod_path[v] = rank_base + gi, path
     return calls
@@ -257,12 +267,10 @@ def build_node_calls(
 def build_lifted_calls(program: ir.Program, wfields: Mapping[int, str]) -> list[LiftedCall]:
     first_ops = ir.collect_ops((program.nodes[0],)) if program.nodes else ()
     entry_ins = set(first_ops[0].inputs) if first_ops else set()
-    act_in = frozenset(v for v in program.inputs if v not in wfields and v in entry_ins)
-    if not act_in:
-        act_in = frozenset(v for v in program.inputs if v not in wfields)
-    state_vids = frozenset(v for v in program.inputs if v not in wfields and v not in act_in)
-    prod_rank: dict[int, int] = {v: -1 for v in act_in}
-    prod_path: dict[int, str] = {}
+    non_w = [v for v in program.inputs if v not in wfields]
+    act_in = frozenset(v for v in non_w if v in entry_ins) or frozenset(non_w)
+    state_vids = frozenset(v for v in non_w if v not in act_in)
     return build_node_calls(
-        program.nodes, wfields, act_in, state_vids, frozenset(program.outputs), prod_rank, prod_path
+        program.nodes, wfields, act_in, state_vids, frozenset(program.outputs),
+        {v: -1 for v in act_in}, {},
     )

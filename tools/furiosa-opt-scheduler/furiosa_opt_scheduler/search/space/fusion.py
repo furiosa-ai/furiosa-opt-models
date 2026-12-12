@@ -206,9 +206,11 @@ def ve_norm_candidates(
             laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 * m.sub_switch_parity
             + m.sync_us
         )
+    sw_sub = op.role == OpRole.NORM
     for tp, sfx, cut in specs:
         io = build_io_cuts(op, ins, outs, Space.DM, cut, tmap.tagged_vids)
-        add(f"{op.role.value}_sub_dm{sfx}", io, (Step("ve_sub", Engine.SUB, sub_u, (), ip),), 2, tp)
+        sub_st = (Step("ve_sub", Engine.SUB, sub_u, (), ip, switch_active=sw_sub),)
+        add(f"{op.role.value}_sub_dm{sfx}", io, sub_st, 2, tp)
 
     if bool(op.attrs.get("in_dm_fold", False)):
         fold_c = laws.in_dm_substep_fold_choice(

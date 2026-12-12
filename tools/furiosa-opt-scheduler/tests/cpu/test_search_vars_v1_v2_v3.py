@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import pytest
 
+from furiosa_opt_scheduler import api
 from furiosa_opt_scheduler.ir.program import (
     AxisCut,
+    Branch,
+    BranchArm,
     ContractionShape,
     Engine,
     FrozenMapping,
@@ -14,6 +17,7 @@ from furiosa_opt_scheduler.ir.program import (
     Program,
     ShapeTemplate,
     Space,
+    SsaError,
     TensorSpec,
 )
 from furiosa_opt_scheduler.machine.spec import Machine
@@ -21,9 +25,11 @@ from furiosa_opt_scheduler.search.codegen.leaf_branch import build_multicell_sch
 from furiosa_opt_scheduler.search.codegen.mapping_expr import has_axis_expr
 from furiosa_opt_scheduler.search.codegen.module_lift import EmitOptions
 from furiosa_opt_scheduler.search.codegen.schedule_ir import (
+    BeginStmt,
     BranchStmt,
     ConvertStmt,
     ForStmt,
+    RunStmt,
     ScheduleStmt,
     build_schedule_ir,
     mapping_spec,
@@ -447,3 +453,141 @@ def test_v1_multicell_1d_dp_multi_regime_and_runtime_loop_lowering() -> None:
     assert "true" not in conds
     assert any("live_rows.div_ceil(128)" == lp.bound for lp in loops)
     assert populate_all(cells[0], m).pruned["proj"]
+
+
+def test_v3_main_tdma_sub_offload_hoisted_begin_and_chiponce_branch_guard() -> None:
+    """fos.solve emits (Main, Tdma), Sub on non-saturated pointwise, and hoisted BeginStmt."""
+    m = Machine(chips=2)
+    nb = 65_536
+    sh = ContractionShape(16, 2048, 2048, fp8=True)
+    ts = {
+        0: TensorSpec(0, "x", Space.HBM, "bf16", FrozenMapping({"Rows": 16, "Hidden": 2048}), nb),
+        1: TensorSpec(
+            1,
+            "o_proj.weight",
+            Space.HBM,
+            "fp8",
+            FrozenMapping({"Hidden": 2048, "Out": 2048}),
+            2048 * 2048,
+            weight_bytes=2048 * 2048,
+            fp8=True,
+        ),
+        2: TensorSpec(
+            2, "own", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb, contraction=sh
+        ),
+        3: TensorSpec(3, "peer", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb),
+        4: TensorSpec(4, "side_a", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb),
+        5: TensorSpec(5, "sum_out", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb),
+        6: TensorSpec(6, "y", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb),
+        7: TensorSpec(
+            7, "side_mm", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb,
+            contraction=sh,
+        ),
+        8: TensorSpec(8, "z", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb),
+    }
+    ops = (
+        Op("o_proj", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh),
+        Op(
+            "reduce_begin",
+            "chip_shuffle",
+            OpRole.PCIE,
+            (2,),
+            (3,),
+            effectful=True,
+            attrs=FrozenMapping(
+                {
+                    "phase": "begin",
+                    "pair_with": "reduce",
+                    "transfer": "Tdma",
+                    "collective": "all_reduce",
+                }
+            ),
+        ),
+        Op("side_proj", "mm", OpRole.PROJ, (0, 1), (7,), shape=sh),
+        Op("side_add", "add", OpRole.ADD, (2, 2), (4,)),
+        Op(
+            "reduce_finish",
+            "add_peer",
+            OpRole.ADD,
+            (2, 3),
+            (5,),
+            attrs=FrozenMapping({"phase": "finish", "pair_with": "reduce"}),
+        ),
+        Op("merge_a", "add", OpRole.ADD, (5, 4), (6,)),
+        Op("merge_b", "add", OpRole.ADD, (6, 7), (8,)),
+    )
+    prog = Program("dual_eng_begin", (0, 1), (8,), ops, FrozenMapping(ts), chips_hint=2)
+    sol = api.solve(prog, api.SearchSpec(machine=m, chips=2))
+    assert sol.verdict.verified
+    spec = api.parse_schedule_json(sol.schedule_json)
+
+    runs = [s for s in spec.stmts if isinstance(s, RunStmt)]
+    begins = [s for s in spec.stmts if isinstance(s, BeginStmt)]
+    assert any(r.path == "o_proj" and r.context == "Main" and r.transfer == "Tdma" for r in runs)
+    assert any(r.context == "Sub" for r in runs)
+    assert len(begins) == 1
+    assert begins[0].path == "reduce" and begins[0].context == "Tdma"
+    finish_run = next(r for r in runs if r.path == "reduce")
+    assert begins[0].state_bind in finish_run.args
+    assert spec.stmts.index(begins[0]) < spec.stmts.index(finish_run)
+
+    bad_ops = (
+        Op(
+            "reduce_begin",
+            "chip_shuffle",
+            OpRole.PCIE,
+            (0,),
+            (3,),
+            attrs=FrozenMapping({"phase": "begin", "pair_with": "reduce", "transfer": "Tdma"}),
+        ),
+        Branch(
+            "guard",
+            (
+                BranchArm(
+                    "arm0",
+                    (
+                        Op(
+                            "reduce_finish",
+                            "add_peer",
+                            OpRole.ADD,
+                            (0, 3),
+                            (5,),
+                            attrs=FrozenMapping({"phase": "finish", "pair_with": "reduce"}),
+                        ),
+                    ),
+                    (5,),
+                ),
+            ),
+            (5,),
+        ),
+    )
+    bad_prog = Program("bad_cross_branch", (0,), (5,), bad_ops, FrozenMapping(ts), chips_hint=2)
+    dm_t = ShapeTemplate(Space.DM, "bf16", (("Rows", 16), ("Out", 2048)), (), 512, 256)
+    bad_doms = {
+        "reduce_begin": (
+            make_candidate(
+                "rb0",
+                bad_ops[0],
+                (dm_t,),
+                (dm_t,),
+                (Step("tdma_shuffle", Engine.COLLECTIVE, 4.0, (), (0,), nb),),
+            ),
+        ),
+        "reduce_finish": (
+            make_candidate(
+                "rf0",
+                bad_ops[1].arms[0].body[0],  # type: ignore[arg-type]
+                (dm_t, dm_t),
+                (dm_t,),
+                (Step("ve_main", Engine.MAIN, 1.0, (), (0, 1)),),
+            ),
+        ),
+    }
+    with pytest.raises(SsaError, match="BranchStmt"):
+        build_schedule_ir(
+            bad_prog,
+            {"reduce_begin": "rb0", "reduce_finish": "rf0"},
+            bad_doms,
+            chips=2,
+            opts=EmitOptions(module_lift=False),
+        )
