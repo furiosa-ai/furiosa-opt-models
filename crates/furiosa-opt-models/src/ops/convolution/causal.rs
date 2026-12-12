@@ -421,39 +421,36 @@ where
                             Channels
                         ]>(0),
                     );
-                    #[unroll]
-                    for g in 0..PREV {
-                        let prev_tail = chunk_in()
-                            .tile::<m![{ SGrp<R, Channels, TILE, GROUPS> }], 1, m![
-                                { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
-                                { SGrp<R, Channels, TILE, GROUPS> } = 1 # ({ SGrp<R, Channels, TILE, GROUPS> }),
-                                { SRow<R, Channels, TILE, GROUPS, ROWS> },
-                                Channels
-                            ]>(g)
-                            .tile::<m![{ SRow<R, Channels, TILE, GROUPS, ROWS> }], 3, m![
-                                { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
-                                { SGrp<R, Channels, TILE, GROUPS> } = 1 # ({ SGrp<R, Channels, TILE, GROUPS> }),
-                                { SRow<R, Channels, TILE, GROUPS, ROWS> } = 3 # ({ SRow<R, Channels, TILE, GROUPS, ROWS> }),
-                                Channels
-                            ]>(ROWS - 3);
-                        // SAFETY: group `g + 1` receives the trailing 3 rows of group `g`.
-                        unsafe {
-                            prev_tail.reshape::<Chips, m![
-                                { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
-                                { SGrp<R, Channels, TILE, GROUPS> } = 1 # ({ SGrp<R, Channels, TILE, GROUPS> }),
-                                ConvHist # ({ SRow<R, Channels, TILE, GROUPS, ROWS> }),
-                                Channels
-                            ]>()
-                        }
-                        .to_hbm_view(
-                            &mut device.tdma,
-                            halo.view_mut().tile::<m![{ Grp<Channels, GROUPS> }], 1, m![
-                                { Grp<Channels, GROUPS> } = 1 #{!} ({ Grp<Channels, GROUPS> }),
-                                ConvHist,
-                                Channels
-                            ]>(g + 1),
-                        );
+                    let prev_tail = chunk_in()
+                        .tile::<m![{ SGrp<R, Channels, TILE, GROUPS> }], PREV, m![
+                            { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                            { SGrp<R, Channels, TILE, GROUPS> } = { PREV } # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                            { SRow<R, Channels, TILE, GROUPS, ROWS> },
+                            Channels
+                        ]>(0)
+                        .tile::<m![{ SRow<R, Channels, TILE, GROUPS, ROWS> }], 3, m![
+                            { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                            { SGrp<R, Channels, TILE, GROUPS> } = { PREV } # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                            { SRow<R, Channels, TILE, GROUPS, ROWS> } = 3 # ({ SRow<R, Channels, TILE, GROUPS, ROWS> }),
+                            Channels
+                        ]>(ROWS - 3);
+                    // SAFETY: groups `1..GROUPS` receive the trailing 3 rows of groups `0..GROUPS-1`.
+                    unsafe {
+                        prev_tail.reshape::<Chips, m![
+                            { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                            { SGrp<R, Channels, TILE, GROUPS> } = { PREV } # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                            ConvHist # ({ SRow<R, Channels, TILE, GROUPS, ROWS> }),
+                            Channels
+                        ]>()
                     }
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        halo.view_mut().tile::<m![{ Grp<Channels, GROUPS> }], PREV, m![
+                            { Grp<Channels, GROUPS> } = { PREV } #{!} ({ Grp<Channels, GROUPS> }),
+                            ConvHist,
+                            Channels
+                        ]>(1),
+                    );
                     // SAFETY: `ext[0..3]` holds the 3 halo rows for each slice group.
                     halo.view().to_dm_view(&mut device.tdma, unsafe {
                         ext.view_mut()

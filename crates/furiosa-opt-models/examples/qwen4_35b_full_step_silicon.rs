@@ -709,11 +709,12 @@ fn main() {
                 let lm_head = RowSelectedLmHead::new(
                     upload_fp8::<Hidden, LocalVocabPad>(&mut device, 0.5, 1.0 / 2048.0).await,
                 );
-                let vocab_ranks: Vec<i32> = (0..LocalVocabPad::SIZE)
-                    .map(|v| (LocalVocabPad::SIZE - 1 - v) as i32)
-                    .collect();
+                let vocab_ranks = ArgmaxSampler::<LocalVocabPad, Chips>::sharded_ranks(2);
                 let sampler = ArgmaxSampler::new(
-                    upload_i32_vec::<m![LocalVocabPad]>(&mut device, vocab_ranks).await,
+                    HostTensor::<i32, m![{ Chips }, LocalVocabPad]>::from_vec(vocab_ranks)
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
                 );
                 let model = FullStep40L {
                     gdn: GdnFullLayer {
@@ -782,7 +783,7 @@ fn main() {
                 let valid = host_tokens
                     .iter()
                     .step_by(4)
-                    .all(|&t| t >= 0 && (t as usize) < LocalVocabPad::SIZE);
+                    .all(|&t| t >= 0 && (t as usize) < 2 * LocalVocabPad::SIZE);
                 let mut host_sorted = host_us.clone();
                 host_sorted.sort_by(f64::total_cmp);
                 let mut task_sorted = task_us.clone();
@@ -814,11 +815,12 @@ fn main() {
                 let lm_head = RowSelectedLmHead::new(
                     upload_fp8::<Hidden, LocalVocabPad>(&mut device, 0.5, 1.0 / 2048.0).await,
                 );
-                let vocab_ranks: Vec<i32> = (0..LocalVocabPad::SIZE)
-                    .map(|v| (LocalVocabPad::SIZE - 1 - v) as i32)
-                    .collect();
+                let vocab_ranks = ArgmaxSampler::<LocalVocabPad, Chips>::sharded_ranks(2);
                 let sampler = ArgmaxSampler::new(
-                    upload_i32_vec::<m![LocalVocabPad]>(&mut device, vocab_ranks).await,
+                    HostTensor::<i32, m![{ Chips }, LocalVocabPad]>::from_vec(vocab_ranks)
+                        .to_hbm(&mut device.pdma)
+                        .await
+                        .unwrap(),
                 );
                 let model = FullStep40L512 {
                     gdn: GdnFullLayer512 {
@@ -883,7 +885,7 @@ fn main() {
                 let valid = host_tokens
                     .iter()
                     .step_by(4)
-                    .all(|&t| t >= 0 && (t as usize) < LocalVocabPad::SIZE);
+                    .all(|&t| t >= 0 && (t as usize) < 2 * LocalVocabPad::SIZE);
                 let mut host_sorted = host_us.clone();
                 host_sorted.sort_by(f64::total_cmp);
                 let mut task_sorted = task_us.clone();
