@@ -4,20 +4,23 @@
 #![feature(proc_macro_hygiene)]
 #![register_tool(furiosa_opt)]
 
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use furiosa_opt_models::models::decoder::attention::Geometry;
 use furiosa_opt_models::models::decoder::attention::pixtral_12b::{
-    AttnBlocks, AttnPages, AttnRotation, Bf16Linear, BlockRows, ContextWindows, EPSILON, Fp8Layer,
-    Fp8Linear, GateUp, Groups, Head, Hidden, Intermediate, KvHeads, LAYERS, QkvWidth, Queries,
-    Rows, Step40L, step_1l,
+    Block as Fp8Layer, Size, Step as Step40L,
 };
 use furiosa_opt_models::ops::attention::gqa::{Cache, Pages, Windowed};
 use furiosa_opt_models::ops::index::table::{BlockCounts, BlockIndex};
-use furiosa_opt_models::ops::linear::{ColumnSlice, Linear, Quantized};
+use furiosa_opt_models::ops::linear::{ColumnSlice, Linear, QuantizeRows, Quantized};
 use furiosa_opt_models::ops::normalization::RmsNorm;
-use furiosa_opt_models::ops::pointwise::add::Add;
 use furiosa_opt_models::ops::rotary::Rotary;
+use furiosa_opt_models::schedule::decoder::fp8_block::{
+    AttnBlocks, AttnPages, AttnRotation, BlockRows, DefaultRows as Rows,
+    DefaultWindows as ContextWindows, Fp8Linear, GateUp, KvRows, QkvWidth,
+};
 use furiosa_opt_models::tensor::cache::{Block, Blocks, KeyValue};
 use furiosa_opt_models::tensor::form::{Weight, fp8, grouped};
 use furiosa_opt_models::tensor::memory::{self, Dm};
@@ -26,6 +29,29 @@ use furiosa_opt_models::tensor::scalar::Value;
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
 use tracing::field::{Field, Visit};
+
+type G = Size<"Pixtral-12B">;
+type Hidden = <G as Geometry>::Hidden;
+type Queries = <G as Geometry>::Queries;
+type Intermediate = <G as Geometry>::Intermediate;
+type KvHeads = <G as Geometry>::KvHeads;
+type Groups = <G as Geometry>::Groups;
+type Head = <G as Geometry>::Head;
+const LAYERS: usize = G::LAYERS;
+const EPSILON: usize = G::EPSILON;
+
+#[device(chip = 1)]
+fn step_1l(
+    device: &mut Device,
+    model: &Step40L,
+    x: &BlockRows<G>,
+    rotation: &AttnRotation<G>,
+    cache: &AttnBlocks<G>,
+    pages: &AttnPages,
+    live: &Value,
+) -> (BlockRows<G>, KvRows<G>) {
+    model.forward_one(device, (x, rotation, cache, pages, live))
+}
 
 const EPS_F64: f64 = 1e-5;
 const POOL_BLOCKS: usize = 4096;
@@ -115,10 +141,6 @@ fn weight_scale(o: usize, seed: usize) -> f32 {
     0.008 + (((o * 11 + seed * 5) % 9) as f32) * 0.001
 }
 
-fn bf16_weight(o: usize, i: usize, seed: usize) -> bf16 {
-    bf16::from_f32(weight_code(o, i, seed).to_f32() * weight_scale(o, seed))
-}
-
 fn norm_gain(c: usize, seed: usize) -> f32 {
     0.85 + (((c * 7 + seed * 3) % 13) as f32) * 0.025
 }
@@ -156,25 +178,6 @@ async fn upload_fp8<In: AxisName, Out: AxisName>(
             .await
             .unwrap();
     Linear::new(Weight::new(fp8::Rows::new(codes, scales)))
-}
-
-async fn upload_bf16_grouped<In: AxisName, Out: AxisName>(
-    device: &mut Device,
-    seed: usize,
-) -> Bf16Linear<In, Out> {
-    let mut raw = Vec::with_capacity(Out::SIZE * In::SIZE);
-    for o in 0..Out::SIZE {
-        for i in 0..In::SIZE {
-            raw.push(bf16_weight(o, i, seed));
-        }
-    }
-    let packed = grouped::Grouped::<In, Out, Chip>::pack(
-        HostTensor::<bf16, m![{ Chip }, Out, In]>::from_vec(raw),
-    )
-    .to_hbm(&mut device.pdma)
-    .await
-    .unwrap();
-    Linear::new(Weight::new(grouped::Grouped::new(Weight::new(packed))))
 }
 
 async fn upload_norm(device: &mut Device, seed: usize) -> RmsNorm<Hidden, EPSILON, Chip> {
@@ -223,18 +226,6 @@ fn cpu_linear_fp8(x: &[f64], out_dim: usize, seed: usize) -> Vec<f64> {
         .collect()
 }
 
-fn cpu_linear_bf16(x: &[f64], out_dim: usize, seed: usize) -> Vec<f64> {
-    let in_dim = x.len();
-    (0..out_dim)
-        .map(|o| {
-            let dot: f64 = (0..in_dim)
-                .map(|i| x[i] * f64::from(bf16_weight(o, i, seed).to_f32()))
-                .sum();
-            f64::from(bf16::from_f32(dot as f32).to_f32())
-        })
-        .collect()
-}
-
 fn cpu_rotary(v: &[f64], heads: usize, cos_v: f64, sin_v: f64) -> Vec<f64> {
     let mut out = vec![0.0_f64; heads * Head::SIZE];
     let half = Head::SIZE / 2;
@@ -255,7 +246,7 @@ fn cpu_ref_row(row: usize, cell: &CellSpec, row_blocks: &[usize]) -> Vec<f64> {
         .map(|c| f64::from(input_val(row, c).to_f32()))
         .collect();
     let x_q = cpu_rms_quant(&x, 1);
-    let qkv = cpu_linear_fp8(&x_q, QkvWidth::SIZE, 2);
+    let qkv = cpu_linear_fp8(&x_q, QkvWidth::<G>::SIZE, 2);
     let q_rot = cpu_rotary(
         &qkv[0..Queries::SIZE],
         KvHeads::SIZE * Groups::SIZE,
@@ -308,12 +299,13 @@ fn cpu_ref_row(row: usize, cell: &CellSpec, row_blocks: &[usize]) -> Vec<f64> {
             }
         }
     }
-    let o = cpu_linear_bf16(&attn, Hidden::SIZE, 5);
+    let attn_q = cpu_quant(&attn);
+    let o = cpu_linear_fp8(&attn_q, Hidden::SIZE, 5);
     let res1: Vec<f64> = (0..Hidden::SIZE)
         .map(|c| f64::from(bf16::from_f32((x[c] + o[c]) as f32).to_f32()))
         .collect();
     let norm2_q = cpu_rms_quant(&res1, 6);
-    let gu = cpu_linear_fp8(&norm2_q, GateUp::SIZE, 7);
+    let gu = cpu_linear_fp8(&norm2_q, GateUp::<G>::SIZE, 7);
     let act: Vec<f64> = (0..Intermediate::SIZE)
         .map(|i| {
             let g = gu[i];
@@ -330,11 +322,11 @@ fn cpu_ref_row(row: usize, cell: &CellSpec, row_blocks: &[usize]) -> Vec<f64> {
 }
 
 fn theoretical_sol_us(cell: &CellSpec) -> (f64, f64, f64) {
-    let fp8_weights = (Hidden::SIZE * QkvWidth::SIZE
-        + Hidden::SIZE * GateUp::SIZE
+    let fp8_weights = (Hidden::SIZE * QkvWidth::<G>::SIZE
+        + Queries::SIZE * Hidden::SIZE
+        + Hidden::SIZE * GateUp::<G>::SIZE
         + Intermediate::SIZE * Hidden::SIZE) as f64;
-    let bf16_o_elems = (Queries::SIZE * Hidden::SIZE) as f64;
-    let weight_bytes = fp8_weights + 2.0 * bf16_o_elems;
+    let weight_bytes = fp8_weights;
     let kv_tokens = if cell.shared_prefix {
         cell.ctx
     } else {
@@ -343,15 +335,13 @@ fn theoretical_sol_us(cell: &CellSpec) -> (f64, f64, f64) {
     let kv_bytes = (kv_tokens * 2 * KvHeads::SIZE * Head::SIZE * 2) as f64;
     let hbm_us = (weight_bytes + kv_bytes) / (RNGD_HBM3_GBPS * 1e3);
     let fp8_flops = 2.0 * (cell.live as f64) * fp8_weights;
-    let bf16_o_flops = 2.0 * (cell.live as f64) * bf16_o_elems;
     let attn_tokens = if cell.shared_prefix {
         (cell.live * (cell.live + 1)) as f64 / 2.0
     } else {
         (cell.live * cell.ctx) as f64
     };
     let attn_flops = 4.0 * attn_tokens * (KvHeads::SIZE * Groups::SIZE * Head::SIZE) as f64;
-    let compute_us = fp8_flops / (RNGD_FP8_TFLOPS * 1e6)
-        + (bf16_o_flops + attn_flops) / (RNGD_BF16_TFLOPS * 1e6);
+    let compute_us = fp8_flops / (RNGD_FP8_TFLOPS * 1e6) + attn_flops / (RNGD_BF16_TFLOPS * 1e6);
     (hbm_us, compute_us, hbm_us.max(compute_us))
 }
 
@@ -367,17 +357,17 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
     let model = Step40L {
         entry_norm: Quantized(upload_norm(&mut device, 1).await),
         layer: Fp8Layer {
-            qkv_proj: upload_fp8::<Hidden, QkvWidth>(&mut device, 2).await,
-            q_rotary: ColumnSlice::new(Rotary::default()),
-            k_rotary: ColumnSlice::new(Rotary::default()),
+            qkv_proj: upload_fp8::<Hidden, QkvWidth<G>>(&mut device, 2).await,
+            q_front: ColumnSlice::new(Rotary::default()),
+            k_front: ColumnSlice::new(Rotary::default()),
             attend: Windowed::default(),
-            o_proj: upload_bf16_grouped::<Queries, Hidden>(&mut device, 5).await,
-            add_attn: Add,
+            quant_o: QuantizeRows::new(),
+            o_proj: upload_fp8::<Queries, Hidden>(&mut device, 5).await,
             post_norm: Quantized(upload_norm(&mut device, 6).await),
-            gate_up_swiglu: Quantized(Dm(upload_fp8::<Hidden, GateUp>(&mut device, 7).await)),
+            gate_up_swiglu: Quantized(Dm(upload_fp8::<Hidden, GateUp<G>>(&mut device, 7).await)),
             down_proj: upload_fp8::<Intermediate, Hidden>(&mut device, 8).await,
-            add_mlp: Add,
             next_norm: Quantized(upload_norm(&mut device, 9).await),
+            envelope: PhantomData,
         },
     };
 
@@ -387,7 +377,7 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
             x_vec.push(input_val(r, c));
         }
     }
-    let x: BlockRows = HostTensor::<bf16, m![Rows, Hidden]>::from_vec(x_vec)
+    let x: BlockRows<G> = HostTensor::<bf16, m![Rows, Hidden]>::from_vec(x_vec)
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
@@ -401,7 +391,7 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
             high_vec.push(bf16::from_f32(if j < half { -0.6 } else { 0.8 }));
         }
     }
-    let rotation = AttnRotation {
+    let rotation: AttnRotation<G> = AttnRotation::<G> {
         low: HostTensor::<bf16, m![Rows, Head]>::from_vec(low_vec)
             .to_hbm(&mut device.pdma)
             .await
@@ -431,12 +421,12 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
             .await
             .unwrap()
             .into_buffer();
-    let cache: AttnBlocks = Blocks {
-        tokens: memory::blocks(kv_buf, AttnBlocks::BLOCK_STRIDE as usize)
+    let cache: AttnBlocks<G> = Blocks {
+        tokens: memory::blocks(kv_buf, AttnBlocks::<G>::BLOCK_STRIDE as usize)
             .unwrap()
             .into(),
     };
-    let stride = AttnBlocks::BLOCK_STRIDE;
+    let stride = AttnBlocks::<G>::BLOCK_STRIDE;
 
     let cells = [
         CellSpec {
