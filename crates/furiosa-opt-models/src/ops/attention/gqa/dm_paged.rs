@@ -13,11 +13,12 @@ use super::{
     Cache, Cluster, KeyValue, Layout, Merged, Paged, TileRows, Tiles, Windowed, flash_pe,
     flash_pe_wide, flash_shared, shard,
 };
-use crate::Op;
 use crate::ops::index::table::BlockIndex;
 use crate::ops::linear::{DmHalf2, DmLane8, DmRowGrp8, DmRows, KChunk};
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::memory::Dm;
+use crate::{Module, Op};
 
 axes![
     PeChunks2 = 2,
@@ -1142,18 +1143,46 @@ impl<
     Chips: M,
     const SCALE: usize,
 >
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![Rows, Queries]>,
         &Blocks<Heads, Head, bf16, Chips>,
         &Pages<Rows, Windows, Chips>,
         usize,
     )> for Dm<Windowed<Heads, Groups, Head, SCALE>>
 {
+}
+
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M,
+    const SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Dm<Windowed<Heads, Groups, Head, SCALE>>
+{
     type Output = DmRows<Rows, Queries, 32, Chips>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, blocks, read, raw_live): (
             &HbmTensor<bf16, Chips, m![Rows, Queries]>,
             &Blocks<Heads, Head, bf16, Chips>,
@@ -1162,6 +1191,18 @@ impl<
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "Dm<gqa::Windowed> executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Dm<gqa::Windowed> requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Dm<gqa::Windowed> requires Quant::Inherit or Quant::Bf16"
+            );
             assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
             assert!(Heads::SIZE * Groups::SIZE == 32);
             assert!(Head::SIZE == 128);
@@ -1662,5 +1703,52 @@ impl<
             }
             output
         }
+    }
+}
+
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M,
+    const SCALE: usize,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Dm<Windowed<Heads, Groups, Head, SCALE>>
+{
+    type Output = DmRows<Rows, Queries, 32, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
     }
 }

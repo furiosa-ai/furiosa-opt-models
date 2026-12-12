@@ -25,10 +25,11 @@ use super::{
 };
 use crate::ops::linear::Linear;
 use crate::ops::linear::grouped::PackedTile;
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::form::fp8;
 use crate::tensor::form::grouped::{DefaultTile, PacketBlock, PacketK, PacketOut, Packets};
 use crate::tensor::memory::Dm;
-use crate::{Begin, Op};
+use crate::{Begin, Module, Op};
 
 type Pb<I, O, Tile> = Symbol<PacketBlock<I, O, Tile>>;
 type Pk<I, O, Tile> = Symbol<PacketK<I, O, Tile>>;
@@ -818,7 +819,26 @@ impl<
     W,
     S,
     Tile: AxisName,
-> Op<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>>
+> !Op<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>>
+    for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+{
+}
+
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
@@ -829,8 +849,24 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         Begin((_, live)): Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Tdma | Context::Main),
+                "Fp8Slab prefetch executes on Tdma or Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Fp8Slab prefetch requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "Fp8Slab prefetch requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let weight = PackedFp8::<In, Out, Chips, Tile> {
             codes: self.0.affine.weight.0.borrow(),
             scales: self.0.affine.weight.1.borrow(),
@@ -860,7 +896,64 @@ impl<
     W,
     S,
     Tile: AxisName,
-> Op<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>>
+    PlainEnvArg: PlainEnv,
+> Module<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>, PlainEnvArg, &mut ()>
+    for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = (Fp8Slab<In, Out, R, Chips, Tile>, ());
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+> !Op<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>>
+    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+{
+}
+
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
@@ -871,8 +964,24 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         Begin((_, live)): Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
     ) -> (Fp8Slab<In, Out, R, Chips, Tile>, ()) {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Tdma | Context::Main),
+                "Fp8Slab prefetch executes on Tdma or Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Fp8Slab prefetch requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "Fp8Slab prefetch requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let weight = PackedFp8::<In, Out, Chips, Tile> {
             codes: self.affine.weight.0.borrow(),
             scales: self.affine.weight.1.borrow(),
@@ -888,12 +997,72 @@ where
                 (),
             )
         }
+    }
+}
+
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+> Module<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>, PlainEnvArg, &mut ()>
+    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = (Fp8Slab<In, Out, R, Chips, Tile>, ());
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
+    ) -> (Fp8Slab<In, Out, R, Chips, Tile>, ()) {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
 impl<'a, In: AxisName, Out: AxisName, R: AxisName, W0: AxisName, Chips: M, W, S, Tile: AxisName>
-    Op<Begin<(&'a HbmTensor<bf16, Chips, m![R, W0]>, usize)>>
+    !Op<Begin<(&'a HbmTensor<bf16, Chips, m![R, W0]>, usize)>>
     for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+{
+}
+
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        Begin<(&'a HbmTensor<bf16, Chips, m![R, W0]>, usize)>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
     S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
@@ -903,8 +1072,24 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         Begin((_, live)): Begin<(&'a HbmTensor<bf16, Chips, m![R, W0]>, usize)>,
     ) -> (Fp8Slab<In, Out, R, Chips, Tile>, ()) {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Tdma | Context::Main),
+                "Fp8Slab prefetch executes on Tdma or Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Fp8Slab prefetch requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "Fp8Slab prefetch requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let weight = PackedFp8::<In, Out, Chips, Tile> {
             codes: self.affine.weight.0.borrow(),
             scales: self.affine.weight.1.borrow(),
@@ -923,12 +1108,75 @@ where
     }
 }
 
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+> Module<Begin<(&'a HbmTensor<bf16, Chips, m![R, W0]>, usize)>, PlainEnvArg, &mut ()>
+    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = (Fp8Slab<In, Out, R, Chips, Tile>, ());
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Begin<(&'a HbmTensor<bf16, Chips, m![R, W0]>, usize)>,
+    ) -> (Fp8Slab<In, Out, R, Chips, Tile>, ()) {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, const P: usize, Chips: M, W, S, Tile: AxisName>
-    Op<(
+    !Op<(
         &'x Fp8Slab<In, Out, R, Chips, Tile>,
         &'x DmQuantized<R, In, P, Chips>,
         usize,
     )> for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+{
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &'x Fp8Slab<In, Out, R, Chips, Tile>,
+            &'x DmQuantized<R, In, P, Chips>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
     S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
@@ -938,12 +1186,28 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (slab0, input, live): (
             &'x Fp8Slab<In, Out, R, Chips, Tile>,
             &'x DmQuantized<R, In, P, Chips>,
             usize,
         ),
     ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "FP8 row projection executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "FP8 row projection requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "FP8 row projection requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let weight = PackedFp8::<In, Out, Chips, Tile> {
             codes: self.affine.weight.0.borrow(),
             scales: self.affine.weight.1.borrow(),
@@ -954,9 +1218,76 @@ where
     }
 }
 
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &'x Fp8Slab<In, Out, R, Chips, Tile>,
+            &'x DmQuantized<R, In, P, Chips>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &'x Fp8Slab<In, Out, R, Chips, Tile>,
+            &'x DmQuantized<R, In, P, Chips>,
+            usize,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 /// DM-resident input -> HBM output (`qkv_proj`).
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, const P: usize, Chips: M, W, S, Tile: AxisName>
-    Op<(&'x DmQuantized<R, In, P, Chips>, usize)>
+    !Op<(&'x DmQuantized<R, In, P, Chips>, usize)>
+    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+{
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&'x DmQuantized<R, In, P, Chips>, usize), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
@@ -967,8 +1298,24 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, live): (&'x DmQuantized<R, In, P, Chips>, usize),
     ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "FP8 row projection executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "FP8 row projection requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "FP8 row projection requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let weight = PackedFp8::<In, Out, Chips, Tile> {
             codes: self.affine.weight.0.borrow(),
             scales: self.affine.weight.1.borrow(),
@@ -979,13 +1326,76 @@ where
     }
 }
 
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+> Module<(&'x DmQuantized<R, In, P, Chips>, usize), PlainEnvArg, &mut ()>
+    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&'x DmQuantized<R, In, P, Chips>, usize),
+    ) -> HbmTensor<bf16, Chips, m![R, Out]> {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 /// DM-resident input + prefetched pass-0 codes -> `DmRows` output (`o_proj`).
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, const P: usize, Chips: M, W, S, Tile: AxisName>
-    Op<(
+    !Op<(
         &'x DmQuantized<R, In, P, Chips>,
         &'x Fp8Slab<In, Out, R, Chips, Tile>,
         usize,
     )> for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+{
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &'x DmQuantized<R, In, P, Chips>,
+            &'x Fp8Slab<In, Out, R, Chips, Tile>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
     S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
@@ -995,12 +1405,28 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, slab0, live): (
             &'x DmQuantized<R, In, P, Chips>,
             &'x Fp8Slab<In, Out, R, Chips, Tile>,
             usize,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "DM FP8 row projection executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "DM FP8 row projection requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "DM FP8 row projection requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let weight = PackedFp8::<In, Out, Chips, Tile> {
             codes: self.0.affine.weight.0.borrow(),
             scales: self.0.affine.weight.1.borrow(),
@@ -1009,12 +1435,87 @@ where
     }
 }
 
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &'x DmQuantized<R, In, P, Chips>,
+            &'x Fp8Slab<In, Out, R, Chips, Tile>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = DmRows<R, Out, 32, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &'x DmQuantized<R, In, P, Chips>,
+            &'x Fp8Slab<In, Out, R, Chips, Tile>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, const P: usize, Chips: M, W, S, Tile: AxisName>
-    Op<(
+    !Op<(
         &'x QuantizedRows<R, In, P, Chips>,
         &'x Fp8Slab<In, Out, R, Chips, Tile>,
         usize,
     )> for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+{
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &'x QuantizedRows<R, In, P, Chips>,
+            &'x Fp8Slab<In, Out, R, Chips, Tile>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
     S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
@@ -1024,17 +1525,82 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, slab0, live): (
             &'x QuantizedRows<R, In, P, Chips>,
             &'x Fp8Slab<In, Out, R, Chips, Tile>,
             usize,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "DM FP8 row projection executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "DM FP8 row projection requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "DM FP8 row projection requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let weight = PackedFp8::<In, Out, Chips, Tile> {
             codes: self.0.affine.weight.0.borrow(),
             scales: self.0.affine.weight.1.borrow(),
         };
         weight.forward_dm_down_rows::<R, P, 32>(device, input, slab0, live)
+    }
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &'x QuantizedRows<R, In, P, Chips>,
+            &'x Fp8Slab<In, Out, R, Chips, Tile>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = DmRows<R, Out, 32, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &'x QuantizedRows<R, In, P, Chips>,
+            &'x Fp8Slab<In, Out, R, Chips, Tile>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

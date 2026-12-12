@@ -14,8 +14,9 @@ use super::{
     StationaryLinear, StationaryWeight, Weights, Wide, contract_bf16, contract_panel_bf16,
     fill_trf, load_fill_into, load_tile_into,
 };
-use crate::Op;
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::parallel::{Part, Shard};
+use crate::{Module, Op};
 
 pub type TwoChips = m![{ Symbol<Shard<2>> }];
 axes![Owner = 2, Term = 2];
@@ -68,13 +69,76 @@ impl<H: AxisName, Out: AxisName, const EPSILON: usize, const INV_SCALE: usize>
 }
 
 impl<H: AxisName, Out: AxisName, R: AxisName, const EPSILON: usize, const INV_SCALE: usize>
-    Op<&HalfRows<R, H>> for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+    !Op<&HalfRows<R, H>> for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+{
+}
+
+impl<
+    H: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&HalfRows<R, H>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
 {
     type Output = CodedHalf<R, H, Out>;
 
-    fn forward(&self, device: &mut Device, input: &HalfRows<R, H>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &HalfRows<R, H>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "HalvesRmsNorm executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "HalvesRmsNorm requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "HalvesRmsNorm requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let rows: NormDm<bf16, R, H, Out> = input.to_dm(&mut device.tdma);
         norm_dm_to_coded::<H, Out, R, EPSILON, INV_SCALE>(device, &rows, &self.weight)
+    }
+}
+
+impl<
+    H: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<&HalfRows<R, H>, PlainEnvArg, &mut ()> for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+{
+    type Output = CodedHalf<R, H, Out>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &HalfRows<R, H>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -85,15 +149,46 @@ impl<
     R: AxisName,
     const EPSILON: usize,
     const INV_SCALE: usize,
-> Op<&GroupedOut<In, Part<H, 2>, R, TwoChips>> for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+> !Op<&GroupedOut<In, Part<H, 2>, R, TwoChips>> for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+{
+}
+
+impl<
+    In: AxisName,
+    H: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&GroupedOut<In, Part<H, 2>, R, TwoChips>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
 {
     type Output = CodedHalf<R, H, Out>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         input: &GroupedOut<In, Part<H, 2>, R, TwoChips>,
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "HalvesRmsNorm executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "HalvesRmsNorm requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "HalvesRmsNorm requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         // SAFETY: `GroupedOut` stores `R` rows x `HalfH` in contiguous `8 x Block` bursts.
         let flat = unsafe {
             input.view().reshape::<TwoChips, m![
@@ -110,6 +205,37 @@ impl<
     }
 }
 
+impl<
+    In: AxisName,
+    H: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<&GroupedOut<In, Part<H, 2>, R, TwoChips>, PlainEnvArg, &mut ()>
+    for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+{
+    type Output = CodedHalf<R, H, Out>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &GroupedOut<In, Part<H, 2>, R, TwoChips>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 /// Stages chip-local `LocalHeadSpill` into DM `CodedHalf` for overlapped per-fill `Broadcast<2>`
 /// inside the following `O_half` projection.
 #[derive(DeviceSend)]
@@ -122,17 +248,44 @@ impl<Q: AxisName, Out: AxisName> Default for HalvesHeadGather<Q, Out> {
 }
 
 impl<Q: AxisName, LocalQ: AxisName, Out: AxisName, R: AxisName>
-    Op<&LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>> for HalvesHeadGather<Q, Out>
+    !Op<&LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>> for HalvesHeadGather<Q, Out>
+{
+}
+
+impl<
+    Q: AxisName,
+    LocalQ: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for HalvesHeadGather<Q, Out>
 {
     type Output = CodedHalf<R, Q, Out>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         input: &LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>,
     ) -> Self::Output {
         type Ch<Q, Out> = Chunk<Q, Out>;
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub | Context::Tdma),
+                "HalvesHeadGather executes on Main, Sub, or Tdma"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "HalvesHeadGather requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "HalvesHeadGather requires Quant::Inherit or Quant::Fp8"
+            );
             assert!(LocalQ::SIZE * 2 == Q::SIZE);
             assert!(R::SIZE.is_multiple_of(Wide::SIZE));
             assert!(LocalQ::SIZE.is_multiple_of(super::PartInputs::<Q, Out>::SIZE));
@@ -153,13 +306,69 @@ impl<Q: AxisName, LocalQ: AxisName, Out: AxisName, R: AxisName>
     }
 }
 
+impl<Q: AxisName, LocalQ: AxisName, Out: AxisName, R: AxisName, PlainEnvArg: PlainEnv>
+    Module<&LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>, PlainEnvArg, &mut ()>
+    for HalvesHeadGather<Q, Out>
+{
+    type Output = CodedHalf<R, Q, Out>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 /// Overlapped per-fill `Broadcast<2>` + `StationaryLinear` (hides fill `f+1` PCIe behind fill `f` contraction).
-impl<In: AxisName, Out: AxisName, R: AxisName> Op<&CodedHalf<R, In, Out>>
+impl<In: AxisName, Out: AxisName, R: AxisName> !Op<&CodedHalf<R, In, Out>>
+    for StationaryLinear<In, Out, TwoChips>
+{
+}
+
+impl<
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&CodedHalf<R, In, Out>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryLinear<In, Out, TwoChips>
 {
     type Output = HbmTensor<bf16, TwoChips, m![R, Out]>;
 
-    fn forward(&self, device: &mut Device, coded: &CodedHalf<R, In, Out>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        coded: &CodedHalf<R, In, Out>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryLinear executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryLinear requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryLinear requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let mut spill: Spill<In, Out, R, TwoChips> = HbmTensor::new();
         broadcast_half_fill(device, coded, &mut spill, 0);
         let scale = self.weight.load_scale(device);
@@ -252,13 +461,68 @@ impl<In: AxisName, Out: AxisName, R: AxisName> Op<&CodedHalf<R, In, Out>>
     }
 }
 
+impl<In: AxisName, Out: AxisName, R: AxisName, PlainEnvArg: PlainEnv>
+    Module<&CodedHalf<R, In, Out>, PlainEnvArg, &mut ()> for StationaryLinear<In, Out, TwoChips>
+{
+    type Output = HbmTensor<bf16, TwoChips, m![R, Out]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &CodedHalf<R, In, Out>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 /// Overlapped per-fill `Broadcast<2>` + `StationaryGrouped` (for `O_half` FP8 head-gather).
-impl<In: AxisName, Out: AxisName, R: AxisName> Op<&CodedHalf<R, In, Out>>
+impl<In: AxisName, Out: AxisName, R: AxisName> !Op<&CodedHalf<R, In, Out>>
+    for StationaryGrouped<In, Out, TwoChips>
+{
+}
+
+impl<
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&CodedHalf<R, In, Out>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryGrouped<In, Out, TwoChips>
 {
     type Output = GroupedOut<In, Out, R, TwoChips>;
 
-    fn forward(&self, device: &mut Device, coded: &CodedHalf<R, In, Out>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        coded: &CodedHalf<R, In, Out>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryGrouped executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryGrouped requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryGrouped requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let mut spill: Spill<In, Out, R, TwoChips> = HbmTensor::new();
         broadcast_half_fill(device, coded, &mut spill, 0);
         let scale = self.weight.load_scale(device);
@@ -340,6 +604,29 @@ impl<In: AxisName, Out: AxisName, R: AxisName> Op<&CodedHalf<R, In, Out>>
     }
 }
 
+impl<In: AxisName, Out: AxisName, R: AxisName, PlainEnvArg: PlainEnv>
+    Module<&CodedHalf<R, In, Out>, PlainEnvArg, &mut ()> for StationaryGrouped<In, Out, TwoChips>
+{
+    type Output = GroupedOut<In, Out, R, TwoChips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &CodedHalf<R, In, Out>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 #[derive(DeviceSend)]
 pub struct StationaryDownHalves<I: AxisName, H: AxisName, NextOut: AxisName> {
     pub weight: StationaryWeight<I, H, TwoChips>,
@@ -358,16 +645,73 @@ impl<I: AxisName, H: AxisName, NextOut: AxisName> StationaryDownHalves<I, H, Nex
     }
 }
 
-impl<I: AxisName, H: AxisName, NextOut: AxisName, R: AxisName> Op<&Spill<I, H, R, TwoChips>>
+impl<I: AxisName, H: AxisName, NextOut: AxisName, R: AxisName> !Op<&Spill<I, H, R, TwoChips>>
+    for StationaryDownHalves<I, H, NextOut>
+{
+}
+
+impl<
+    I: AxisName,
+    H: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&Spill<I, H, R, TwoChips>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryDownHalves<I, H, NextOut>
 {
     type Output = HalfRows<R, H>;
 
-    fn forward(&self, device: &mut Device, spill: &Spill<I, H, R, TwoChips>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        spill: &Spill<I, H, R, TwoChips>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryDownHalves executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryDownHalves requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "StationaryDownHalves requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
+            );
+        }
         let summed = down_reduce_to_dm::<I, H, NextOut, R>(device, &self.weight, spill);
         let mut out: HalfRows<R, H> = HbmTensor::new();
         summed.view().to_hbm_view(&mut device.tdma, out.view_mut());
         out
+    }
+}
+
+impl<I: AxisName, H: AxisName, NextOut: AxisName, R: AxisName, PlainEnvArg: PlainEnv>
+    Module<&Spill<I, H, R, TwoChips>, PlainEnvArg, &mut ()>
+    for StationaryDownHalves<I, H, NextOut>
+{
+    type Output = HalfRows<R, H>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &Spill<I, H, R, TwoChips>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -407,13 +751,79 @@ impl<
     R: AxisName,
     const EPSILON: usize,
     const INV_SCALE: usize,
-> Op<&Spill<I, H, R, TwoChips>> for StationaryDownHalvesNorm<I, H, NextOut, EPSILON, INV_SCALE>
+> !Op<&Spill<I, H, R, TwoChips>> for StationaryDownHalvesNorm<I, H, NextOut, EPSILON, INV_SCALE>
+{
+}
+
+impl<
+    I: AxisName,
+    H: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&Spill<I, H, R, TwoChips>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for StationaryDownHalvesNorm<I, H, NextOut, EPSILON, INV_SCALE>
 {
     type Output = CodedHalf<R, H, NextOut>;
 
-    fn forward(&self, device: &mut Device, spill: &Spill<I, H, R, TwoChips>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        spill: &Spill<I, H, R, TwoChips>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryDownHalvesNorm executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryDownHalvesNorm requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryDownHalvesNorm requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let summed = down_reduce_to_dm::<I, H, NextOut, R>(device, &self.weight, spill);
         norm_dm_to_coded::<H, NextOut, R, EPSILON, INV_SCALE>(device, &summed, &self.norm)
+    }
+}
+
+impl<
+    I: AxisName,
+    H: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<&Spill<I, H, R, TwoChips>, PlainEnvArg, &mut ()>
+    for StationaryDownHalvesNorm<I, H, NextOut, EPSILON, INV_SCALE>
+{
+    type Output = CodedHalf<R, H, NextOut>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &Spill<I, H, R, TwoChips>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -446,11 +856,45 @@ impl<H: AxisName, I: AxisName, NextOut: AxisName, const DOWN_INV_SCALE: usize>
 }
 
 impl<H: AxisName, I: AxisName, NextOut: AxisName, R: AxisName, const DOWN_INV_SCALE: usize>
-    Op<&CodedHalf<R, H, I>> for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
+    !Op<&CodedHalf<R, H, I>> for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
+{
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const DOWN_INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&CodedHalf<R, H, I>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
 {
     type Output = HalfRows<R, H>;
 
-    fn forward(&self, device: &mut Device, coded: &CodedHalf<R, H, I>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        coded: &CodedHalf<R, H, I>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryMlpHalves executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryMlpHalves requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "StationaryMlpHalves requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
+            );
+        }
         let (spill, down_w, down_s, down_r0) =
             self.gated.forward_land_down(device, coded, &self.down);
         let summed = down_reduce_preloaded_to_dm::<I, H, NextOut, R>(
@@ -459,6 +903,36 @@ impl<H: AxisName, I: AxisName, NextOut: AxisName, R: AxisName, const DOWN_INV_SC
         let mut out: HalfRows<R, H> = HbmTensor::new();
         summed.view().to_hbm_view(&mut device.tdma, out.view_mut());
         out
+    }
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const DOWN_INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<&CodedHalf<R, H, I>, PlainEnvArg, &mut ()>
+    for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
+{
+    type Output = HalfRows<R, H>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &CodedHalf<R, H, I>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -509,18 +983,86 @@ impl<
     const EPSILON: usize,
     const DOWN_INV_SCALE: usize,
     const NEXT_INV_SCALE: usize,
-> Op<&CodedHalf<R, H, I>>
+> !Op<&CodedHalf<R, H, I>>
+    for StationaryMlpHalvesNorm<H, I, NextOut, EPSILON, DOWN_INV_SCALE, NEXT_INV_SCALE>
+{
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const DOWN_INV_SCALE: usize,
+    const NEXT_INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&CodedHalf<R, H, I>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryMlpHalvesNorm<H, I, NextOut, EPSILON, DOWN_INV_SCALE, NEXT_INV_SCALE>
 {
     type Output = CodedHalf<R, H, NextOut>;
 
-    fn forward(&self, device: &mut Device, coded: &CodedHalf<R, H, I>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        coded: &CodedHalf<R, H, I>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryMlpHalvesNorm executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryMlpHalvesNorm requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryMlpHalvesNorm requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let (spill, down_w, down_s, down_r0) =
             self.gated.forward_land_down(device, coded, &self.down);
         let summed = down_reduce_preloaded_to_dm::<I, H, NextOut, R>(
             device, down_w, down_s, down_r0, &spill,
         );
         norm_dm_to_coded::<H, NextOut, R, EPSILON, NEXT_INV_SCALE>(device, &summed, &self.norm)
+    }
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const DOWN_INV_SCALE: usize,
+    const NEXT_INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<&CodedHalf<R, H, I>, PlainEnvArg, &mut ()>
+    for StationaryMlpHalvesNorm<H, I, NextOut, EPSILON, DOWN_INV_SCALE, NEXT_INV_SCALE>
+{
+    type Output = CodedHalf<R, H, NextOut>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &CodedHalf<R, H, I>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -531,15 +1073,45 @@ fn wide_fills<R: AxisName>(live: usize) -> usize {
 }
 
 impl<H: AxisName, Out: AxisName, R: AxisName, const EPSILON: usize, const INV_SCALE: usize>
-    Op<(&HalfRows<R, H>, usize)> for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+    !Op<(&HalfRows<R, H>, usize)> for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+{
+}
+
+impl<
+    H: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&HalfRows<R, H>, usize), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
 {
     type Output = CodedHalf<R, H, Out>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, live): (&HalfRows<R, H>, usize),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "HalvesRmsNorm executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "HalvesRmsNorm requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "HalvesRmsNorm requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let mut out: CodedHalf<R, H, Out> = DmTensor::new();
         if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
@@ -598,22 +1170,87 @@ impl<H: AxisName, Out: AxisName, R: AxisName, const EPSILON: usize, const INV_SC
 }
 
 impl<
+    H: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<(&HalfRows<R, H>, usize), PlainEnvArg, &mut ()>
+    for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+{
+    type Output = CodedHalf<R, H, Out>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&HalfRows<R, H>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
     In: AxisName,
     H: AxisName,
     Out: AxisName,
     R: AxisName,
     const EPSILON: usize,
     const INV_SCALE: usize,
-> Op<(&GroupedOut<In, Part<H, 2>, R, TwoChips>, usize)>
+> !Op<(&GroupedOut<In, Part<H, 2>, R, TwoChips>, usize)>
     for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+{
+}
+
+impl<
+    In: AxisName,
+    H: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (&GroupedOut<In, Part<H, 2>, R, TwoChips>, usize),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
 {
     type Output = CodedHalf<R, H, Out>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, live): (&GroupedOut<In, Part<H, 2>, R, TwoChips>, usize),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "HalvesRmsNorm executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "HalvesRmsNorm requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "HalvesRmsNorm requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let mut out: CodedHalf<R, H, Out> = DmTensor::new();
         if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
@@ -676,24 +1313,94 @@ impl<
     R: AxisName,
     const EPSILON: usize,
     const INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<(&GroupedOut<In, Part<H, 2>, R, TwoChips>, usize), PlainEnvArg, &mut ()>
+    for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+{
+    type Output = CodedHalf<R, H, Out>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&GroupedOut<In, Part<H, 2>, R, TwoChips>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    In: AxisName,
+    H: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
 >
-    Op<(
+    !Op<(
         &GroupedOut<In, Part<H, 2>, R, TwoChips>,
         &HalfRows<R, H>,
         usize,
     )> for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+{
+}
+
+impl<
+    In: AxisName,
+    H: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &GroupedOut<In, Part<H, 2>, R, TwoChips>,
+            &HalfRows<R, H>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
 {
     type Output = (HalfRows<R, H>, CodedHalf<R, H, Out>);
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, residual, live): (
             &GroupedOut<In, Part<H, 2>, R, TwoChips>,
             &HalfRows<R, H>,
             usize,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "HalvesRmsNorm executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "HalvesRmsNorm requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "HalvesRmsNorm requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let mut res_out: HalfRows<R, H> = HbmTensor::new();
         let mut out: CodedHalf<R, H, Out> = DmTensor::new();
         if live > NARROW_LIMIT {
@@ -745,18 +1452,92 @@ impl<
     }
 }
 
+impl<
+    In: AxisName,
+    H: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &GroupedOut<In, Part<H, 2>, R, TwoChips>,
+            &HalfRows<R, H>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for HalvesRmsNorm<H, Out, EPSILON, INV_SCALE>
+{
+    type Output = (HalfRows<R, H>, CodedHalf<R, H, Out>);
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &GroupedOut<In, Part<H, 2>, R, TwoChips>,
+            &HalfRows<R, H>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<Q: AxisName, LocalQ: AxisName, Out: AxisName, R: AxisName>
-    Op<(&LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>, usize)> for HalvesHeadGather<Q, Out>
+    !Op<(&LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>, usize)> for HalvesHeadGather<Q, Out>
+{
+}
+
+impl<
+    Q: AxisName,
+    LocalQ: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (&LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>, usize),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for HalvesHeadGather<Q, Out>
 {
     type Output = CodedHalf<R, Q, Out>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, live): (&LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>, usize),
     ) -> Self::Output {
         type Ch<Q, Out> = Chunk<Q, Out>;
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub | Context::Tdma),
+                "HalvesHeadGather executes on Main, Sub, or Tdma"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "HalvesHeadGather requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "HalvesHeadGather requires Quant::Inherit or Quant::Fp8"
+            );
             assert!(LocalQ::SIZE * 2 == Q::SIZE);
             assert!(R::SIZE.is_multiple_of(Wide::SIZE));
             assert!(LocalQ::SIZE.is_multiple_of(super::PartInputs::<Q, Out>::SIZE));
@@ -805,7 +1586,43 @@ impl<Q: AxisName, LocalQ: AxisName, Out: AxisName, R: AxisName>
     }
 }
 
-impl<In: AxisName, Out: AxisName, R: AxisName> Op<(&CodedHalf<R, In, Out>, usize)>
+impl<Q: AxisName, LocalQ: AxisName, Out: AxisName, R: AxisName, PlainEnvArg: PlainEnv>
+    Module<(&LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>, usize), PlainEnvArg, &mut ()>
+    for HalvesHeadGather<Q, Out>
+{
+    type Output = CodedHalf<R, Q, Out>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&LocalHeadSpill<Q, LocalQ, Out, R, TwoChips>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<In: AxisName, Out: AxisName, R: AxisName> !Op<(&CodedHalf<R, In, Out>, usize)>
+    for StationaryLinear<In, Out, TwoChips>
+{
+}
+
+impl<
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&CodedHalf<R, In, Out>, usize), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryLinear<In, Out, TwoChips>
 {
     type Output = HbmTensor<bf16, TwoChips, m![R, Out]>;
@@ -813,8 +1630,24 @@ impl<In: AxisName, Out: AxisName, R: AxisName> Op<(&CodedHalf<R, In, Out>, usize
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (coded, live): (&CodedHalf<R, In, Out>, usize),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryLinear executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryLinear requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryLinear requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let mut output: HbmTensor<bf16, TwoChips, m![R, Out]> = HbmTensor::new();
         if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
@@ -923,7 +1756,43 @@ impl<In: AxisName, Out: AxisName, R: AxisName> Op<(&CodedHalf<R, In, Out>, usize
     }
 }
 
-impl<In: AxisName, Out: AxisName, R: AxisName> Op<(&CodedHalf<R, In, Out>, usize)>
+impl<In: AxisName, Out: AxisName, R: AxisName, PlainEnvArg: PlainEnv>
+    Module<(&CodedHalf<R, In, Out>, usize), PlainEnvArg, &mut ()>
+    for StationaryLinear<In, Out, TwoChips>
+{
+    type Output = HbmTensor<bf16, TwoChips, m![R, Out]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&CodedHalf<R, In, Out>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<In: AxisName, Out: AxisName, R: AxisName> !Op<(&CodedHalf<R, In, Out>, usize)>
+    for StationaryGrouped<In, Out, TwoChips>
+{
+}
+
+impl<
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&CodedHalf<R, In, Out>, usize), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryGrouped<In, Out, TwoChips>
 {
     type Output = GroupedOut<In, Out, R, TwoChips>;
@@ -931,8 +1800,24 @@ impl<In: AxisName, Out: AxisName, R: AxisName> Op<(&CodedHalf<R, In, Out>, usize
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (coded, live): (&CodedHalf<R, In, Out>, usize),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryGrouped executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryGrouped requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryGrouped requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let mut output: GroupedOut<In, Out, R, TwoChips> = HbmTensor::new();
         if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
@@ -1030,16 +1915,70 @@ impl<In: AxisName, Out: AxisName, R: AxisName> Op<(&CodedHalf<R, In, Out>, usize
     }
 }
 
+impl<In: AxisName, Out: AxisName, R: AxisName, PlainEnvArg: PlainEnv>
+    Module<(&CodedHalf<R, In, Out>, usize), PlainEnvArg, &mut ()>
+    for StationaryGrouped<In, Out, TwoChips>
+{
+    type Output = GroupedOut<In, Out, R, TwoChips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&CodedHalf<R, In, Out>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<H: AxisName, I: AxisName, NextOut: AxisName, R: AxisName, const DOWN_INV_SCALE: usize>
-    Op<(&CodedHalf<R, H, I>, usize)> for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
+    !Op<(&CodedHalf<R, H, I>, usize)> for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
+{
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const DOWN_INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&CodedHalf<R, H, I>, usize), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
 {
     type Output = HalfRows<R, H>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (coded, live): (&CodedHalf<R, H, I>, usize),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryMlpHalves executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryMlpHalves requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "StationaryMlpHalves requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
+            );
+        }
         let mut out: HalfRows<R, H> = HbmTensor::new();
         if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
@@ -1100,10 +2039,56 @@ impl<
     I: AxisName,
     NextOut: AxisName,
     R: AxisName,
+    const DOWN_INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<(&CodedHalf<R, H, I>, usize), PlainEnvArg, &mut ()>
+    for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
+{
+    type Output = HalfRows<R, H>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&CodedHalf<R, H, I>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
     const EPSILON: usize,
     const DOWN_INV_SCALE: usize,
     const NEXT_INV_SCALE: usize,
-> Op<(&CodedHalf<R, H, I>, usize)>
+> !Op<(&CodedHalf<R, H, I>, usize)>
+    for StationaryMlpHalvesNorm<H, I, NextOut, EPSILON, DOWN_INV_SCALE, NEXT_INV_SCALE>
+{
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const DOWN_INV_SCALE: usize,
+    const NEXT_INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&CodedHalf<R, H, I>, usize), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryMlpHalvesNorm<H, I, NextOut, EPSILON, DOWN_INV_SCALE, NEXT_INV_SCALE>
 {
     type Output = CodedHalf<R, H, NextOut>;
@@ -1111,8 +2096,24 @@ impl<
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (coded, live): (&CodedHalf<R, H, I>, usize),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryMlpHalvesNorm executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryMlpHalvesNorm requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryMlpHalvesNorm requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let mut out: CodedHalf<R, H, NextOut> = DmTensor::new();
         if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
@@ -1177,8 +2178,54 @@ impl<
     }
 }
 
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const DOWN_INV_SCALE: usize,
+    const NEXT_INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<(&CodedHalf<R, H, I>, usize), PlainEnvArg, &mut ()>
+    for StationaryMlpHalvesNorm<H, I, NextOut, EPSILON, DOWN_INV_SCALE, NEXT_INV_SCALE>
+{
+    type Output = CodedHalf<R, H, NextOut>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&CodedHalf<R, H, I>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<H: AxisName, I: AxisName, NextOut: AxisName, R: AxisName, const DOWN_INV_SCALE: usize>
-    Op<(&CodedHalf<R, H, I>, &HalfRows<R, H>, usize)>
+    !Op<(&CodedHalf<R, H, I>, &HalfRows<R, H>, usize)>
+    for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
+{
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const DOWN_INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&CodedHalf<R, H, I>, &HalfRows<R, H>, usize), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
 {
     type Output = HalfRows<R, H>;
@@ -1186,8 +2233,24 @@ impl<H: AxisName, I: AxisName, NextOut: AxisName, R: AxisName, const DOWN_INV_SC
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (coded, residual, live): (&CodedHalf<R, H, I>, &HalfRows<R, H>, usize),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryMlpHalves executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryMlpHalves requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "StationaryMlpHalves requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
+            );
+        }
         let mut out: HalfRows<R, H> = HbmTensor::new();
         if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
@@ -1241,10 +2304,56 @@ impl<
     I: AxisName,
     NextOut: AxisName,
     R: AxisName,
+    const DOWN_INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<(&CodedHalf<R, H, I>, &HalfRows<R, H>, usize), PlainEnvArg, &mut ()>
+    for StationaryMlpHalves<H, I, NextOut, DOWN_INV_SCALE>
+{
+    type Output = HalfRows<R, H>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&CodedHalf<R, H, I>, &HalfRows<R, H>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
     const EPSILON: usize,
     const DOWN_INV_SCALE: usize,
     const NEXT_INV_SCALE: usize,
-> Op<(&CodedHalf<R, H, I>, &HalfRows<R, H>, usize)>
+> !Op<(&CodedHalf<R, H, I>, &HalfRows<R, H>, usize)>
+    for StationaryMlpHalvesNorm<H, I, NextOut, EPSILON, DOWN_INV_SCALE, NEXT_INV_SCALE>
+{
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const DOWN_INV_SCALE: usize,
+    const NEXT_INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&CodedHalf<R, H, I>, &HalfRows<R, H>, usize), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryMlpHalvesNorm<H, I, NextOut, EPSILON, DOWN_INV_SCALE, NEXT_INV_SCALE>
 {
     type Output = (HalfRows<R, H>, CodedHalf<R, H, NextOut>);
@@ -1252,8 +2361,24 @@ impl<
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (coded, residual, live): (&CodedHalf<R, H, I>, &HalfRows<R, H>, usize),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryMlpHalvesNorm executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryMlpHalvesNorm requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryMlpHalvesNorm requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let mut res_out: HalfRows<R, H> = HbmTensor::new();
         let mut out: CodedHalf<R, H, NextOut> = DmTensor::new();
         if live > NARROW_LIMIT {
@@ -1318,6 +2443,38 @@ impl<
             );
         }
         (res_out, out)
+    }
+}
+
+impl<
+    H: AxisName,
+    I: AxisName,
+    NextOut: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const DOWN_INV_SCALE: usize,
+    const NEXT_INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<(&CodedHalf<R, H, I>, &HalfRows<R, H>, usize), PlainEnvArg, &mut ()>
+    for StationaryMlpHalvesNorm<H, I, NextOut, EPSILON, DOWN_INV_SCALE, NEXT_INV_SCALE>
+{
+    type Output = (HalfRows<R, H>, CodedHalf<R, H, NextOut>);
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&CodedHalf<R, H, I>, &HalfRows<R, H>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

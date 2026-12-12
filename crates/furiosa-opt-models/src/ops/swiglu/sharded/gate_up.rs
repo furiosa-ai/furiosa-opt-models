@@ -15,9 +15,10 @@ use crate::ops::linear::rows::{
 };
 use crate::ops::linear::{Linear, PackedTile};
 use crate::ops::swiglu::{GateUp, Term};
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::form::fp8;
 use crate::tensor::form::grouped::Packets;
-use crate::{Begin, Op};
+use crate::{Begin, Module, Op};
 
 fn load_sharded_gu_codes<In: AxisName, I: AxisName, R: AxisName, Chips: M, Tile: AxisName>(
     device: &mut Device,
@@ -825,7 +826,33 @@ impl<
     W,
     S,
     Tile: AxisName,
-> Op<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>>
+> !Op<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>>
+    for Sharded<
+        Linear<
+            In,
+            GateUp<I>,
+            Chips,
+            fp8::Rows<m![In], m![{ Symbol<GateUp<I>> }], W, S, PackedTile<Tile>>,
+        >,
+    >
+{
+}
+
+impl<
+    'a,
+    In: AxisName,
+    I: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for Sharded<
         Linear<
             In,
@@ -843,8 +870,24 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         Begin((_, _live)): Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Tdma | Context::Main | Context::Sub),
+                "Sharded gate-up slab prefetch executes on Tdma, Main, or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Sharded gate-up slab prefetch requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "Sharded gate-up slab prefetch requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let codes = load_sharded_gu_codes::<In, I, R, Chips, Tile>(
             device,
             self.0.affine.weight.0.borrow(),
@@ -854,12 +897,91 @@ where
     }
 }
 
+impl<
+    'a,
+    In: AxisName,
+    I: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+> Module<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>, PlainEnvArg, &mut ()>
+    for Sharded<
+        Linear<
+            In,
+            GateUp<I>,
+            Chips,
+            fp8::Rows<m![In], m![{ Symbol<GateUp<I>> }], W, S, PackedTile<Tile>>,
+        >,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, GateUp<I>, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<I>> }]>>,
+{
+    type Output = (ShardedGateSlab<In, I, R, Chips, Tile>, ());
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<'x, In: AxisName, I: AxisName, R: AxisName, const P: usize, Chips: M, W, S, Tile: AxisName>
-    Op<(
+    !Op<(
         &'x DmQuantized<R, In, P, Chips>,
         &'x ShardedGateSlab<In, I, R, Chips, Tile>,
         usize,
     )>
+    for Sharded<
+        Linear<
+            In,
+            GateUp<I>,
+            Chips,
+            fp8::Rows<m![In], m![{ Symbol<GateUp<I>> }], W, S, PackedTile<Tile>>,
+        >,
+    >
+{
+}
+
+impl<
+    'x,
+    In: AxisName,
+    I: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &'x DmQuantized<R, In, P, Chips>,
+            &'x ShardedGateSlab<In, I, R, Chips, Tile>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    >
     for Sharded<
         Linear<
             In,
@@ -877,6 +999,8 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, slab0, live): (
             &'x DmQuantized<R, In, P, Chips>,
             &'x ShardedGateSlab<In, I, R, Chips, Tile>,
@@ -884,6 +1008,18 @@ where
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Sharded gate-up projection executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Sharded gate-up projection requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "Sharded gate-up projection requires Quant::Inherit or Quant::Fp8"
+            );
             assert!(Half::<R>::SIZE == 128);
             assert!(R::SIZE == 8 * 128);
             assert!(Passes::<In, GateUp<I>, R>::SIZE == 4);
@@ -1013,5 +1149,62 @@ where
             );
         }
         output
+    }
+}
+
+impl<
+    'x,
+    In: AxisName,
+    I: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &'x DmQuantized<R, In, P, Chips>,
+            &'x ShardedGateSlab<In, I, R, Chips, Tile>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    >
+    for Sharded<
+        Linear<
+            In,
+            GateUp<I>,
+            Chips,
+            fp8::Rows<m![In], m![{ Symbol<GateUp<I>> }], W, S, PackedTile<Tile>>,
+        >,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, GateUp<I>, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<I>> }]>>,
+{
+    type Output = DmShardedGateUp<In, I, R, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &'x DmQuantized<R, In, P, Chips>,
+            &'x ShardedGateSlab<In, I, R, Chips, Tile>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }

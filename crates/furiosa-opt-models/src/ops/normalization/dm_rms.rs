@@ -11,9 +11,10 @@ use super::rms_norm::{
 };
 use crate::ops::linear::rows::dm::{DmHalf2, DmLane8, DmParts, DmQuantized, DmRowGrp8, DmRows};
 use crate::ops::linear::rows::{KChunk, Quantized, QuantizedRows};
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::Dm;
-use crate::{Begin, Op};
+use crate::{Begin, Module, Op};
 
 #[derive(Clone, Debug)]
 struct NormC0Rows<const N: usize>;
@@ -50,12 +51,45 @@ pub struct NormGainDm<Width: AxisName, const P: usize, Chips: M = m![1]>(
     >,
 );
 
-impl<Width: AxisName, const EPSILON: usize, const P: usize, Chips: M> Op<Begin<()>>
+impl<Width: AxisName, const EPSILON: usize, const P: usize, Chips: M> !Op<Begin<()>>
+    for Quantized<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>, P>
+{
+}
+
+impl<
+    Width: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<Begin<()>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for Quantized<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>, P>
 {
     type Output = (NormGainDm<Width, P, Chips>, ());
 
-    fn forward(&self, device: &mut Device, _: Begin<()>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        _: Begin<()>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Tdma | Context::Main | Context::Sub),
+                "NormGainDm prefetch executes on Tdma, Main, or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "NormGainDm prefetch requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "NormGainDm prefetch requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
+            );
+        }
         type Kc<W0, const P0: usize> = Symbol<KChunk<W0, P0>>;
         let w_dm: DmTensor<
             bf16,
@@ -68,24 +102,81 @@ impl<Width: AxisName, const EPSILON: usize, const P: usize, Chips: M> Op<Begin<(
     }
 }
 
+impl<Width: AxisName, const EPSILON: usize, const P: usize, Chips: M, PlainEnvArg: PlainEnv>
+    Module<Begin<()>, PlainEnvArg, &mut ()>
+    for Quantized<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>, P>
+{
+    type Output = (NormGainDm<Width, P, Chips>, ());
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Begin<()>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 pub struct EntryStaged<R: AxisName, Width: AxisName, const P: usize, Chips: M = m![1]> {
     res: DmRows<R, Width, P, Chips>,
     w: NormGainDm<Width, P, Chips>,
 }
 
 impl<'a, Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chips: M>
-    Op<Begin<(&'a HbmTensor<bf16, Chips, m![R, Width]>, usize)>>
+    !Op<Begin<(&'a HbmTensor<bf16, Chips, m![R, Width]>, usize)>>
     for Quantized<Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>>, P>
+{
+}
+
+impl<
+    'a,
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        Begin<(&'a HbmTensor<bf16, Chips, m![R, Width]>, usize)>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Quantized<Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>>, P>
 {
     type Output = (EntryStaged<R, Width, P, Chips>, ());
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         Begin((x, live)): Begin<(&'a HbmTensor<bf16, Chips, m![R, Width]>, usize)>,
     ) -> Self::Output {
         type Kc<W0, const P0: usize> = Symbol<KChunk<W0, P0>>;
         const {
+            assert!(
+                matches!(CONTEXT, Context::Tdma | Context::Main | Context::Sub),
+                "Quantized<Dm<RmsNorm>> staging executes on Tdma, Main, or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Quantized<Dm<RmsNorm>> staging requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "Quantized<Dm<RmsNorm>> staging requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
+            );
             assert!(P == 32);
             assert!(R::SIZE.is_multiple_of(256));
             assert!(Width::SIZE.is_multiple_of(P));
@@ -186,24 +277,94 @@ impl<'a, Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chi
     }
 }
 
+impl<
+    'a,
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    PlainEnvArg: PlainEnv,
+> Module<Begin<(&'a HbmTensor<bf16, Chips, m![R, Width]>, usize)>, PlainEnvArg, &mut ()>
+    for Quantized<Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>>, P>
+{
+    type Output = (EntryStaged<R, Width, P, Chips>, ());
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Begin<(&'a HbmTensor<bf16, Chips, m![R, Width]>, usize)>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<'a, Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chips: M>
-    Op<(
+    !Op<(
         &'a HbmTensor<bf16, Chips, m![R, Width]>,
         EntryStaged<R, Width, P, Chips>,
         usize,
     )> for Quantized<Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>>, P>
+{
+}
+
+impl<
+    'a,
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &'a HbmTensor<bf16, Chips, m![R, Width]>,
+            EntryStaged<R, Width, P, Chips>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Quantized<Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>>, P>
 {
     type Output = (DmRows<R, Width, P, Chips>, DmQuantized<R, Width, P, Chips>);
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (x, staged, live): (
             &'a HbmTensor<bf16, Chips, m![R, Width]>,
             EntryStaged<R, Width, P, Chips>,
             usize,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Quantized<Dm<RmsNorm>> executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Quantized<Dm<RmsNorm>> requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "Quantized<Dm<RmsNorm>> requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
+            );
+        }
         let mut out_q = DmQuantized::<R, Width, P, Chips> {
             codes: DmTensor::new(),
             scales: DmTensor::new(),
@@ -259,9 +420,66 @@ impl<'a, Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chi
     }
 }
 
+impl<
+    'a,
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &'a HbmTensor<bf16, Chips, m![R, Width]>,
+            EntryStaged<R, Width, P, Chips>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Quantized<Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>>, P>
+{
+    type Output = (DmRows<R, Width, P, Chips>, DmQuantized<R, Width, P, Chips>);
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &'a HbmTensor<bf16, Chips, m![R, Width]>,
+            EntryStaged<R, Width, P, Chips>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 /// Entry norm: loads `x` into DM (`live <= 128`) or runs fast HBM tiles (`live > 128`).
 impl<Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chips: M>
-    Op<(&HbmTensor<bf16, Chips, m![R, Width]>, usize)>
+    !Op<(&HbmTensor<bf16, Chips, m![R, Width]>, usize)>
+    for Quantized<Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>>, P>
+{
+}
+
+impl<
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&HbmTensor<bf16, Chips, m![R, Width]>, usize), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for Quantized<Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>>, P>
 {
     type Output = (DmRows<R, Width, P, Chips>, DmQuantized<R, Width, P, Chips>);
@@ -269,27 +487,104 @@ impl<Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chips: 
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         (x, live): (&HbmTensor<bf16, Chips, m![R, Width]>, usize),
     ) -> Self::Output {
-        let (staged, ()) = self.forward(device, Begin((x, live)));
-        self.forward(device, (x, staged, live))
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Quantized<Dm<RmsNorm>> executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Quantized<Dm<RmsNorm>> requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "Quantized<Dm<RmsNorm>> requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
+            );
+        }
+        let (staged, ()) = Module::forward(
+            self,
+            device,
+            <Method<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            &mut *state,
+            Begin((x, live)),
+        );
+        Module::forward(self, device, method, state, (x, staged, live))
+    }
+}
+
+impl<
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    PlainEnvArg: PlainEnv,
+> Module<(&HbmTensor<bf16, Chips, m![R, Width]>, usize), PlainEnvArg, &mut ()>
+    for Quantized<Dm<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>>, P>
+{
+    type Output = (DmRows<R, Width, P, Chips>, DmQuantized<R, Width, P, Chips>);
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&HbmTensor<bf16, Chips, m![R, Width]>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
 /// Zero-TDMA residual add + RMSNorm + FP8 quantize using pre-loaded `NormGainDm` (`post_norm`).
 impl<Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chips: M>
-    Op<(
+    !Op<(
         &DmRows<R, Width, P, Chips>,
         &DmRows<R, Width, P, Chips>,
         &NormGainDm<Width, P, Chips>,
         usize,
     )> for Quantized<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>, P>
 {
+}
+
+impl<
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &DmRows<R, Width, P, Chips>,
+            &DmRows<R, Width, P, Chips>,
+            &NormGainDm<Width, P, Chips>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Quantized<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>, P>
+{
     type Output = (DmRows<R, Width, P, Chips>, DmQuantized<R, Width, P, Chips>);
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (residual, branch, w_dm, live): (
             &DmRows<R, Width, P, Chips>,
             &DmRows<R, Width, P, Chips>,
@@ -298,6 +593,18 @@ impl<Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chips: 
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Quantized<RmsNorm> DM residual executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Quantized<RmsNorm> DM residual requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "Quantized<RmsNorm> DM residual requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
+            );
             assert!(P == 32);
             assert!(R::SIZE.is_multiple_of(256));
             assert!(Width::SIZE.is_multiple_of(P));
@@ -364,27 +671,157 @@ impl<Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chips: 
     }
 }
 
+impl<
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &DmRows<R, Width, P, Chips>,
+            &DmRows<R, Width, P, Chips>,
+            &NormGainDm<Width, P, Chips>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Quantized<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>, P>
+{
+    type Output = (DmRows<R, Width, P, Chips>, DmQuantized<R, Width, P, Chips>);
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &DmRows<R, Width, P, Chips>,
+            &DmRows<R, Width, P, Chips>,
+            &NormGainDm<Width, P, Chips>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 /// Convenience overload for `next_norm` (loads `w_dm` internally).
 impl<Width: AxisName, R: AxisName, const EPSILON: usize, const P: usize, Chips: M>
-    Op<(
+    !Op<(
         &DmRows<R, Width, P, Chips>,
         &DmRows<R, Width, P, Chips>,
         usize,
     )> for Quantized<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>, P>
+{
+}
+
+impl<
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &DmRows<R, Width, P, Chips>,
+            &DmRows<R, Width, P, Chips>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Quantized<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>, P>
 {
     type Output = (DmRows<R, Width, P, Chips>, DmQuantized<R, Width, P, Chips>);
 
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         (residual, branch, live): (
             &DmRows<R, Width, P, Chips>,
             &DmRows<R, Width, P, Chips>,
             usize,
         ),
     ) -> Self::Output {
-        let (w_dm, ()) = self.forward(device, Begin(()));
-        self.forward(device, (residual, branch, &w_dm, live))
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Quantized<RmsNorm> DM residual executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Quantized<RmsNorm> DM residual requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16 | Quant::Fp8),
+                "Quantized<RmsNorm> DM residual requires Quant::Inherit, Quant::Bf16, or Quant::Fp8"
+            );
+        }
+        let (w_dm, ()) = Module::forward(
+            self,
+            device,
+            <Method<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            &mut *state,
+            Begin(()),
+        );
+        Module::forward(self, device, method, state, (residual, branch, &w_dm, live))
+    }
+}
+
+impl<
+    Width: AxisName,
+    R: AxisName,
+    const EPSILON: usize,
+    const P: usize,
+    Chips: M,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &DmRows<R, Width, P, Chips>,
+            &DmRows<R, Width, P, Chips>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Quantized<RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips>>, P>
+{
+    type Output = (DmRows<R, Width, P, Chips>, DmQuantized<R, Width, P, Chips>);
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &DmRows<R, Width, P, Chips>,
+            &DmRows<R, Width, P, Chips>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

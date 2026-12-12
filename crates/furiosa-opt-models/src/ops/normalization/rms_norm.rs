@@ -2413,10 +2413,10 @@ pub(super) fn quantize_residual_2cl_kchunk<
         (lhs, rhs)
     };
 
-    let mut run_tile = |device: &mut Device,
-                        lhs: &Tile2Cl<bf16, R, Width, Chips, P>,
-                        rhs: &Tile2Cl<bf16, R, Width, Chips, P>,
-                        at: usize| {
+    let add_pair = |device: &mut Device,
+                    lhs: Tile2Cl<bf16, R, Width, Chips, P>,
+                    rhs: Tile2Cl<bf16, R, Width, Chips, P>|
+     -> Tile2Cl<bf16, R, Width, Chips, P> {
         axes![Summand = 2];
         let sum: Tile2Cl<bf16, R, Width, Chips, P> = crate::ops::pointwise::add::Add::stream::<
             bf16,
@@ -2432,7 +2432,14 @@ pub(super) fn quantize_residual_2cl_kchunk<
         .cast::<bf16, m![Width % 8 # 16]>()
         .commit_trim::<m![Width % 8]>()
         .commit();
+        drop(lhs);
+        drop(rhs);
+        sum
+    };
 
+    let mut finish_tile = |device: &mut Device,
+                           sum: Tile2Cl<bf16, R, Width, Chips, P>,
+                           at: usize| {
         sum.view().to_hbm_view(
             &mut device.tdma,
             updated
@@ -2611,28 +2618,28 @@ pub(super) fn quantize_residual_2cl_kchunk<
 
     let tiles = R::SIZE / 256;
     if live_tiles256 <= 1 {
-        let (lhs_a, rhs_a) = load_pair(device, 0);
-        run_tile(device, &lhs_a, &rhs_a, 0);
+        let (lhs, rhs) = load_pair(device, 0);
+        let sum = add_pair(device, lhs, rhs);
+        finish_tile(device, sum, 0);
     } else if live_tiles256 == tiles {
-        let (mut lhs_a, mut rhs_a) = load_pair(device, 0);
+        let (mut lhs, mut rhs) = load_pair(device, 0);
         #[unroll]
-        for pair in 0..tiles / 2 {
-            let at = 2 * pair;
-            let (lhs_b, rhs_b) = load_pair(device, at + 1);
-            run_tile(device, &lhs_a, &rhs_a, at);
-            if at + 2 < tiles {
-                (lhs_a, rhs_a) = load_pair(device, at + 2);
-            }
-            run_tile(device, &lhs_b, &rhs_b, at + 1);
+        for at in 0..tiles - 1 {
+            let sum = add_pair(device, lhs, rhs);
+            (lhs, rhs) = load_pair(device, at + 1);
+            finish_tile(device, sum, at);
         }
-        if const { (R::SIZE / 256) % 2 == 1 } {
-            run_tile(device, &lhs_a, &rhs_a, tiles - 1);
-        }
+        let sum = add_pair(device, lhs, rhs);
+        finish_tile(device, sum, tiles - 1);
     } else {
-        for at in 0..live_tiles256 {
-            let (lhs_a, rhs_a) = load_pair(device, at);
-            run_tile(device, &lhs_a, &rhs_a, at);
+        let (mut lhs, mut rhs) = load_pair(device, 0);
+        for at in 0..live_tiles256 - 1 {
+            let sum = add_pair(device, lhs, rhs);
+            (lhs, rhs) = load_pair(device, at + 1);
+            finish_tile(device, sum, at);
         }
+        let sum = add_pair(device, lhs, rhs);
+        finish_tile(device, sum, live_tiles256 - 1);
     }
 }
 

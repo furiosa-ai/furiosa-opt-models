@@ -9,7 +9,8 @@ use super::{
     Projected, Reduced, Replicas, ScaleTensor, ScaleVrf, Slabs, Spill, SpillTile, StationaryWeight,
     Weights, Wide, contract_panel_bf16, fill_trf, load_fill, load_tile_into,
 };
-use crate::Op;
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
+use crate::{Module, Op};
 
 axes![Factor = 2];
 
@@ -308,7 +309,21 @@ impl<In: AxisName, I: AxisName, DownOut: AxisName, const DOWN_INV_SCALE: usize>
 }
 
 impl<In: AxisName, I: AxisName, DownOut: AxisName, R: AxisName, const DOWN_INV_SCALE: usize>
-    Op<&super::halves::CodedHalf<R, In, I>>
+    !Op<&super::halves::CodedHalf<R, In, I>>
+    for StationaryGated<In, I, DownOut, super::halves::TwoChips, DOWN_INV_SCALE>
+{
+}
+
+impl<
+    In: AxisName,
+    I: AxisName,
+    DownOut: AxisName,
+    R: AxisName,
+    const DOWN_INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&super::halves::CodedHalf<R, In, I>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryGated<In, I, DownOut, super::halves::TwoChips, DOWN_INV_SCALE>
 {
     type Output = Spill<I, DownOut, R, super::halves::TwoChips>;
@@ -316,8 +331,24 @@ impl<In: AxisName, I: AxisName, DownOut: AxisName, R: AxisName, const DOWN_INV_S
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         coded: &super::halves::CodedHalf<R, In, I>,
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryGated executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryGated requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryGated requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         self.forward_with_broadcast(device, |dev, spill, at| {
             super::halves::broadcast_half_fill(dev, coded, spill, at);
         })
@@ -329,14 +360,77 @@ impl<
     I: AxisName,
     DownOut: AxisName,
     R: AxisName,
+    const DOWN_INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<&super::halves::CodedHalf<R, In, I>, PlainEnvArg, &mut ()>
+    for StationaryGated<In, I, DownOut, super::halves::TwoChips, DOWN_INV_SCALE>
+{
+    type Output = Spill<I, DownOut, R, super::halves::TwoChips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &super::halves::CodedHalf<R, In, I>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    In: AxisName,
+    I: AxisName,
+    DownOut: AxisName,
+    R: AxisName,
     Chips: M,
     const DOWN_INV_SCALE: usize,
-> Op<&Spill<In, I, R, Chips>> for StationaryGated<In, I, DownOut, Chips, DOWN_INV_SCALE>
+> !Op<&Spill<In, I, R, Chips>> for StationaryGated<In, I, DownOut, Chips, DOWN_INV_SCALE>
+{
+}
+
+impl<
+    In: AxisName,
+    I: AxisName,
+    DownOut: AxisName,
+    R: AxisName,
+    Chips: M,
+    const DOWN_INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&Spill<In, I, R, Chips>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for StationaryGated<In, I, DownOut, Chips, DOWN_INV_SCALE>
 {
     type Output = Spill<I, DownOut, R, Chips>;
 
-    fn forward(&self, device: &mut Device, spill: &Spill<In, I, R, Chips>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        spill: &Spill<In, I, R, Chips>,
+    ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryGated executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryGated requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryGated requires Quant::Inherit or Quant::Fp8"
+            );
             assert!(PanelCount::<In, I>::SIZE == 2);
             assert!(Fills::<R>::SIZE >= 2 && Fills::<R>::SIZE.is_multiple_of(2));
         }
@@ -399,6 +493,37 @@ impl<
         }
         swiglu_to_spill(device, &g1, &u1, inv_scale, &mut out_spill, fills - 1);
         out_spill
+    }
+}
+
+impl<
+    In: AxisName,
+    I: AxisName,
+    DownOut: AxisName,
+    R: AxisName,
+    Chips: M,
+    const DOWN_INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+> Module<&Spill<In, I, R, Chips>, PlainEnvArg, &mut ()>
+    for StationaryGated<In, I, DownOut, Chips, DOWN_INV_SCALE>
+{
+    type Output = Spill<I, DownOut, R, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &Spill<In, I, R, Chips>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

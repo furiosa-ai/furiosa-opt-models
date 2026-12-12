@@ -4,12 +4,13 @@ use super::{
     ClusterI, DmRowGrp16, DmShardedActQ, DmShardedGateUp, DnKs, GuKept, GuNr, GuNs, Hi, Sharded,
     ShardedC0Rows,
 };
-use crate::Op;
 use crate::ops::linear::rows::dm::{DmHalf2, DmLane8, DmRowGrp8};
 use crate::ops::linear::rows::{KChunk, QuantizedRows};
 use crate::ops::pointwise::SwiGlu;
 use crate::ops::swiglu::Term;
 use crate::ops::vector::{Silu as _, Zip};
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
+use crate::{Module, Op};
 
 axes![ClPair2 = 2, Blk2 = 2];
 
@@ -609,16 +610,44 @@ fn swiglu_phase2_quant2<In: AxisName, I: AxisName, O: AxisName, R: AxisName, Chi
 }
 
 impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
-    Op<(&'x DmShardedGateUp<In, I, R, Chips>, usize)> for Sharded<SwiGlu>
+    !Op<(&'x DmShardedGateUp<In, I, R, Chips>, usize)> for Sharded<SwiGlu>
+{
+}
+
+impl<
+    'x,
+    In: AxisName,
+    I: AxisName,
+    R: AxisName,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&'x DmShardedGateUp<In, I, R, Chips>, usize), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for Sharded<SwiGlu>
 {
     type Output = DmShardedActQ<I, In, R, Chips>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, live): (&'x DmShardedGateUp<In, I, R, Chips>, usize),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Sharded SwiGlu executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Sharded SwiGlu requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "Sharded SwiGlu requires Quant::Inherit or Quant::Fp8"
+            );
             assert!(R::SIZE == 8 * 128);
             assert!(<GuNr<In, I, R> as M>::SIZE == 2 * <DnKs<I, In, R> as M>::SIZE);
             assert!(KChunk::<I, 64>::SIZE == <DnKs<I, In, R> as M>::SIZE);
@@ -668,5 +697,29 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
             }
         }
         output
+    }
+}
+
+impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M, PlainEnvArg: PlainEnv>
+    Module<(&'x DmShardedGateUp<In, I, R, Chips>, usize), PlainEnvArg, &mut ()>
+    for Sharded<SwiGlu>
+{
+    type Output = DmShardedActQ<I, In, R, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&'x DmShardedGateUp<In, I, R, Chips>, usize),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }

@@ -13,10 +13,11 @@ use crate::ops::linear::rows::grouped::{
 };
 use crate::ops::linear::rows::{Half, KChunk, Slices};
 use crate::ops::linear::{Linear, PackedTile};
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::form::fp8;
 use crate::tensor::form::grouped::Packets;
 use crate::tensor::memory::Dm;
-use crate::{Begin, Op};
+use crate::{Begin, Module, Op};
 
 fn load_paired_act_scale_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, const C0: usize>(
     device: &mut Device,
@@ -199,7 +200,26 @@ impl<
     W,
     S,
     Tile: AxisName,
-> Op<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>>
+> !Op<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>>
+    for Dm<Sharded<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>>
+{
+}
+
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for Dm<Sharded<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>>
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
@@ -210,8 +230,24 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         Begin((_, _live)): Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Tdma | Context::Main | Context::Sub),
+                "Sharded down slab prefetch executes on Tdma, Main, or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Sharded down slab prefetch requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "Sharded down slab prefetch requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let weight = PackedFp8::<In, Out, Chips, Tile> {
             codes: self.0.0.affine.weight.0.borrow(),
             scales: self.0.0.affine.weight.1.borrow(),
@@ -223,12 +259,75 @@ where
     }
 }
 
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+> Module<Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>, PlainEnvArg, &mut ()>
+    for Dm<Sharded<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = (ShardedDownSlab<In, Out, R, Chips, Tile>, ());
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
-    Op<(
+    !Op<(
         &'x DmShardedActQ<In, Out, R, Chips>,
         &'x ShardedDownSlab<In, Out, R, Chips, Tile>,
         usize,
     )> for Dm<Sharded<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>>
+{
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &'x DmShardedActQ<In, Out, R, Chips>,
+            &'x ShardedDownSlab<In, Out, R, Chips, Tile>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Dm<Sharded<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>>
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
     S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
@@ -238,6 +337,8 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, slab0, live): (
             &'x DmShardedActQ<In, Out, R, Chips>,
             &'x ShardedDownSlab<In, Out, R, Chips, Tile>,
@@ -245,6 +346,18 @@ where
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Sharded down projection executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Sharded down projection requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "Sharded down projection requires Quant::Inherit or Quant::Fp8"
+            );
             assert!(Half::<R>::SIZE == 128);
             assert!(R::SIZE == 8 * 128);
             assert!(PairedHalfPasses::<In, Out, R>::SIZE == 1);
@@ -286,5 +399,53 @@ where
             weight.run_hbm_blocks_paired_pref::<R, 64>(device, &input.hbm, slab0, &mut output.hbm);
         }
         output
+    }
+}
+
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &'x DmShardedActQ<In, Out, R, Chips>,
+            &'x ShardedDownSlab<In, Out, R, Chips, Tile>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Dm<Sharded<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = DmRows<R, Out, 32, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &'x DmShardedActQ<In, Out, R, Chips>,
+            &'x ShardedDownSlab<In, Out, R, Chips, Tile>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }

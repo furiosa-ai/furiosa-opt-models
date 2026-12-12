@@ -144,9 +144,27 @@ fn run_qwen3_fp8_1l(
     live: &Value,
 ) -> BlockRows {
     let live_n = model.read_live.forward(device, live);
-    let (entry_s, ()) = model.entry_norm.forward(device, Begin((x, live_n)));
-    let (qkv0, ()) = model.layer.qkv_proj.forward(device, Begin((x, live_n)));
-    let (res, entry_q) = model.entry_norm.forward(device, (x, entry_s, live_n));
+    let (entry_s, ()) = furiosa_opt_models::Module::forward(
+        &model.entry_norm,
+        device,
+        (),
+        &mut (),
+        Begin((x, live_n)),
+    );
+    let (qkv0, ()) = furiosa_opt_models::Module::forward(
+        &model.layer.qkv_proj,
+        device,
+        (),
+        &mut (),
+        Begin((x, live_n)),
+    );
+    let (res, entry_q) = furiosa_opt_models::Module::forward(
+        &model.entry_norm,
+        device,
+        (),
+        &mut (),
+        (x, entry_s, live_n),
+    );
     let (res1, down) = model.layer.forward_scheduled(
         device, k_out, &res, &entry_q, &qkv0, rotation, cache, pages, live_n,
     );

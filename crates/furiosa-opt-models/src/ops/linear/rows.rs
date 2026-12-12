@@ -385,16 +385,47 @@ impl<const P: usize> QuantizeRows<P> {
             assert!(KChunk::<W, P>::SIZE.is_multiple_of(8));
         }
 
-        if const { P == 16 && R::SIZE.is_multiple_of(256) } {
-            type Staged256<D, R, W, Chips> = DmTensor<
+        if const {
+            (P == 16 || P == 32 || P == 64)
+                && R::SIZE.is_multiple_of(256)
+                && KChunk::<W, P>::SIZE.is_multiple_of(16)
+        } {
+            #[derive(Clone, Debug)]
+            struct Rows256<const P0: usize>;
+            impl<const P0: usize> AxisName for Rows256<P0> {
+                const NAME: Ident = Ident::new("QuantRows256");
+                const SIZE: usize = if P0 == 16 || P0 == 32 || P0 == 64 {
+                    P0 / 2
+                } else {
+                    8
+                };
+            }
+            #[derive(Clone, Debug)]
+            struct Parts256<const P0: usize>;
+            impl<const P0: usize> AxisName for Parts256<P0> {
+                const NAME: Ident = Ident::new("QuantParts256");
+                const SIZE: usize = if P0 == 16 || P0 == 32 || P0 == 64 {
+                    P0
+                } else {
+                    16
+                };
+            }
+            type R256<const P0: usize> = Symbol<Rows256<P0>>;
+            type Cp256<const P0: usize> = Symbol<Parts256<P0>>;
+            type Staged256<D, R, W, const P0: usize, Chips> = DmTensor<
                 D,
                 Chips,
                 m![R % 256 / 128],
-                m![R % 128 / 8, W / ({ Kc<W, 16> })],
-                m![R % 8, W % ({ Kc<W, 16> })],
+                m![R % 128 / ({ R256<P0> }), W / ({ Kc<W, P0> })],
+                m![R % ({ R256<P0> }), W % ({ Kc<W, P0> })],
             >;
-            type PackedScales256<R, Chips> =
-                DmTensor<f32, Chips, m![R % 256 / 128], m![R % 128 / 8 # 256], m![R % 8]>;
+            type PackedScales256<R, const P0: usize, Chips> = DmTensor<
+                f32,
+                Chips,
+                m![R % 256 / 128],
+                m![R % 128 / ({ R256<P0> }) # 256],
+                m![R % ({ R256<P0> })],
+            >;
             let tiles = R::SIZE / 256;
             let mut codes: HbmTensor<
                 f8e4m3,
@@ -404,97 +435,105 @@ impl<const P: usize> QuantizeRows<P> {
             let mut scales: HbmTensor<f32, Chips, m![R]> = HbmTensor::new();
 
             let load_tile =
-                |device: &mut Device, at: usize, dst: &mut Staged256<bf16, R, W, Chips>| {
+                |device: &mut Device, at: usize, dst: &mut Staged256<bf16, R, W, P, Chips>| {
                     input
                         .view()
                         .tile::<m![R / 256], 1, m![R / 256 = 1 # (R / 256), R % 256, W]>(at)
                         .to_dm_view(&mut device.tdma, dst.view_mut());
                 };
-            let quant_tile = |device: &mut Device,
-                              src: &Staged256<bf16, R, W, Chips>,
-                              out_f8: &mut Staged256<f8e4m3, R, W, Chips>,
-                              out_sc: &mut PackedScales256<R, Chips>| {
-                let scales_dm: DmTensor<
+            let quant_tile =
+                |device: &mut Device,
+                 src: &Staged256<bf16, R, W, P, Chips>,
+                 out_f8: &mut Staged256<f8e4m3, R, W, P, Chips>,
+                 out_sc: &mut PackedScales256<R, P, Chips>| {
+                    let scales_dm: DmTensor<
                     f32,
                     Chips,
                     m![R % 256 / 128],
-                    m![R % 128 / 8, { Cp<16> }],
-                    m![R % 8],
+                    m![R % 128 / ({ R256<P> }), { Cp256<P> }],
+                    m![R % ({ R256<P> })],
                 > = device
                     .main
                     .begin(src.view())
-                    .fetch::<m![R % 8, W % ({ Kc<W, 16> }) / 8], m![W % 8]>()
+                    .fetch::<m![R % ({ R256<P> }), W % ({ Kc<W, P> }) / 16], m![W % 16]>()
                     .fetch_cast::<f32>()
-                    .collect::<m![R % 8, W % ({ Kc<W, 16> }) / 8], m![W % 8]>()
+                    .collect::<m![R % ({ R256<P> }), W % ({ Kc<W, P> }) / 8], m![W % 8]>()
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
                     .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
-                    .vector_narrow_split::<m![R % 8, W % ({ Kc<W, 16> }) / 4], m![W % 4]>()
-                    .vector_intra_slice_reduce::<W, m![R % 8], m![1 # 4]>(
+                    .vector_narrow_split::<m![R % ({ R256<P> }), W % ({ Kc<W, P> }) / 4], m![W % 4]>()
+                    .vector_intra_slice_reduce::<W, m![R % ({ R256<P> })], m![1 # 4]>(
                         IntraSliceReduceOpF32::Max,
                     )
                     .vector_fp_div(448.0_f32)
                     .vector_widen_pad::<m![1 # 8]>()
                     .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
-                    .vector_inter_slice_reduce::<m![R % 128 / 8, { Cp<16> }], m![R % 8]>(
-                        InterSliceReduceOpF32::Max,
-                    )
+                    .vector_inter_slice_reduce::<
+                        m![R % 128 / ({ R256<P> }), { Cp256<P> }],
+                        m![R % ({ R256<P> })],
+                    >(InterSliceReduceOpF32::Max)
                     .vector_final()
-                    .transpose::<m![R % 8 / 2], m![R % 2 # 8]>()
+                    .transpose::<m![R % ({ R256<P> }) / 2], m![R % 2 # 8]>()
                     .commit_trim::<m![R % 2]>()
                     .commit();
-                let sc_view = unsafe {
-                    scales_dm.view().reshape::<Chips, m![R % 256 / 128], m![
-                        R % 128 / 8,
-                        W / ({ Kc<W, 16> })
-                    ], m![R % 8]>()
-                };
-                let sc_vrf: VrfTensor<
-                    f32,
-                    Chips,
-                    m![R % 256 / 128],
-                    m![R % 128 / 8, W / ({ Kc<W, 16> })],
-                    m![R % 8],
-                > = device
-                    .sub
-                    .begin(sc_view)
-                    .fetch::<m![1], m![R % 8]>()
-                    .collect::<m![1], m![R % 8]>()
-                    .to_vrf();
-                device
+                    let sc_view = unsafe {
+                        scales_dm.view().reshape::<Chips, m![R % 256 / 128], m![
+                            R % 128 / ({ R256<P> }),
+                            W / ({ Kc<W, P> })
+                        ], m![R % ({ R256<P> })]>()
+                    };
+                    let inv_sc_vrf: VrfTensor<
+                        f32,
+                        Chips,
+                        m![R % 256 / 128],
+                        m![R % 128 / ({ R256<P> }), W / ({ Kc<W, P> })],
+                        m![R % ({ R256<P> })],
+                    > = device
+                        .sub
+                        .begin(sc_view)
+                        .fetch::<m![R % ({ R256<P> }) / 8], m![R % 8]>()
+                        .collect::<m![R % ({ R256<P> }) / 8], m![R % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![R % ({ R256<P> }) / 4], m![R % 4]>()
+                        .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0_f32)
+                        .vector_widen_concat::<m![R % ({ R256<P> }) / 8], m![R % 8]>()
+                        .vector_final()
+                        .to_vrf();
+                    device
                     .main
                     .begin(src.view())
-                    .fetch::<m![R % 8, W % ({ Kc<W, 16> }) / 8], m![W % 8]>()
+                    .fetch::<m![R % ({ R256<P> }), W % ({ Kc<W, P> }) / 16], m![W % 16]>()
                     .fetch_cast::<f32>()
-                    .collect::<m![R % 8, W % ({ Kc<W, 16> }) / 8], m![W % 8]>()
+                    .collect::<m![R % ({ R256<P> }), W % ({ Kc<W, P> }) / 8], m![W % 8]>()
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![R % 8, W % ({ Kc<W, 16> }) / 4], m![W % 4]>()
-                    .vector_fp_div(&sc_vrf)
-                    .vector_widen_concat::<m![R % 8, W % ({ Kc<W, 16> }) / 8], m![W % 8]>()
+                    .vector_narrow_split::<m![R % ({ R256<P> }), W % ({ Kc<W, P> }) / 4], m![W % 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inv_sc_vrf)
+                    .vector_widen_concat::<m![R % ({ R256<P> }), W % ({ Kc<W, P> }) / 8], m![W % 8]>()
                     .vector_final()
                     .cast::<f8e4m3, m![W % 8 # 32]>()
                     .commit_trim::<m![W % 8]>()
                     .commit_view(out_f8.view_mut());
-                scales_dm
-                    .view()
-                    .slice_tile::<m![{ Cp<16> }], 1, m![
-                        R % 128 / 8,
-                        { Cp<16> } = 1 # ({ Cp<16> })
-                    ]>(0)
-                    .to_dm_view(&mut device.tdma, out_sc.view_mut());
-            };
+                    scales_dm
+                        .view()
+                        .slice_tile::<m![{ Cp256<P> }], 1, m![
+                            R % 128 / ({ R256<P> }),
+                            { Cp256<P> } = 1 # ({ Cp256<P> })
+                        ]>(0)
+                        .to_dm_view(&mut device.tdma, out_sc.view_mut());
+                };
             let mut store_tile = |device: &mut Device,
-                                  out_f8: &Staged256<f8e4m3, R, W, Chips>,
-                                  out_sc: &PackedScales256<R, Chips>,
+                                  out_f8: &Staged256<f8e4m3, R, W, P, Chips>,
+                                  out_sc: &PackedScales256<R, P, Chips>,
                                   at: usize| {
                 let dst_c = unsafe {
                     codes.view_mut().reshape::<Chips, m![
                         R / 256,
                         R % 256 / 128,
-                        W / ({ Kc<W, 16> }),
+                        W / ({ Kc<W, P> }),
                         R % 128,
-                        W % ({ Kc<W, 16> })
+                        W % ({ Kc<W, P> })
                     ]>()
                 };
                 out_f8.view().to_hbm_view(
@@ -502,9 +541,9 @@ impl<const P: usize> QuantizeRows<P> {
                     dst_c.tile::<m![R / 256], 1, m![
                         R / 256 = 1 #{!} (R / 256),
                         R % 256 / 128,
-                        W / ({ Kc<W, 16> }),
+                        W / ({ Kc<W, P> }),
                         R % 128,
-                        W % ({ Kc<W, 16> })
+                        W % ({ Kc<W, P> })
                     ]>(at),
                 );
                 out_sc.view().to_hbm_view(
@@ -514,16 +553,48 @@ impl<const P: usize> QuantizeRows<P> {
                         .tile::<m![R / 256], 1, m![R / 256 = 1 #{!} (R / 256), R % 256]>(at),
                 );
             };
-            let (mut a, mut b): (Staged256<bf16, R, W, Chips>, Staged256<bf16, R, W, Chips>) =
-                (DmTensor::new(), DmTensor::new());
-            let (mut fa, mut fb): (
-                Staged256<f8e4m3, R, W, Chips>,
-                Staged256<f8e4m3, R, W, Chips>,
+            let (mut a, mut b): (
+                Staged256<bf16, R, W, P, Chips>,
+                Staged256<bf16, R, W, P, Chips>,
             ) = (DmTensor::new(), DmTensor::new());
-            let (mut sa, mut sb): (PackedScales256<R, Chips>, PackedScales256<R, Chips>) =
+            let (mut fa, mut fb): (
+                Staged256<f8e4m3, R, W, P, Chips>,
+                Staged256<f8e4m3, R, W, P, Chips>,
+            ) = (DmTensor::new(), DmTensor::new());
+            let (mut sa, mut sb): (PackedScales256<R, P, Chips>, PackedScales256<R, P, Chips>) =
                 (DmTensor::new(), DmTensor::new());
             load_tile(device, 0, &mut a);
-            if const { R::SIZE / 256 == 1 } {
+            if let Some(count128) = live_tiles {
+                let count = (count128 + 1) / 2;
+                if count <= 1 {
+                    quant_tile(device, &a, &mut fa, &mut sa);
+                    store_tile(device, &fa, &sa, 0);
+                } else if count == tiles {
+                    load_tile(device, 1, &mut b);
+                    #[unroll]
+                    for pair in 0..tiles / 2 {
+                        let at = 2 * pair;
+                        quant_tile(device, &a, &mut fa, &mut sa);
+                        load_tile(device, (at + 2).min(tiles - 1), &mut a);
+                        store_tile(device, &fa, &sa, at);
+                        quant_tile(device, &b, &mut fb, &mut sb);
+                        load_tile(device, (at + 3).min(tiles - 1), &mut b);
+                        store_tile(device, &fb, &sb, at + 1);
+                    }
+                    if const { (R::SIZE / 256) % 2 == 1 } {
+                        quant_tile(device, &a, &mut fa, &mut sa);
+                        store_tile(device, &fa, &sa, tiles - 1);
+                    }
+                } else {
+                    quant_tile(device, &a, &mut fa, &mut sa);
+                    store_tile(device, &fa, &sa, 0);
+                    for step in 0..count - 1 {
+                        load_tile(device, step + 1, &mut a);
+                        quant_tile(device, &a, &mut fa, &mut sa);
+                        store_tile(device, &fa, &sa, step + 1);
+                    }
+                }
+            } else if const { R::SIZE / 256 == 1 } {
                 quant_tile(device, &a, &mut fa, &mut sa);
                 store_tile(device, &fa, &sa, 0);
             } else {

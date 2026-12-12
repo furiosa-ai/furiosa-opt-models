@@ -5,12 +5,13 @@ use std::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
 use crate::ops::attention::full::paged::causal_chunk::{CausalChunkPages, ChunkTiles};
 use crate::ops::attention::full::paged::gqa::items::{Items, ItemsShape, PagedItems, Records};
 use crate::ops::linear::stationary::halves::LocalHeadSpill;
 use crate::ops::linear::stationary::{NARROW16_LIMIT, Narrow16, PartInputs, Wide};
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
+use crate::{Module, Op};
 
 axes![Keys = 2048, Queries = 1024, Term = 2];
 
@@ -257,23 +258,67 @@ impl<
     const SCALE: usize,
     const INV_SCALE: usize,
 >
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![All, QueriesW]>,
         &Blocks<KvHeads, Head, f8e4m3, Chips>,
         &CausalChunkPages<W, Chips>,
     )> for KeyStationaryCausalSpill<KvHeads, Groups, Head, Q, Out, SCALE, INV_SCALE>
+{
+}
+
+impl<
+    Chips: M + 'static,
+    All: AxisName,
+    QueriesW: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Q: AxisName,
+    Out: AxisName,
+    W: AxisName,
+    const SCALE: usize,
+    const INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![All, QueriesW]>,
+            &Blocks<KvHeads, Head, f8e4m3, Chips>,
+            &CausalChunkPages<W, Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for KeyStationaryCausalSpill<KvHeads, Groups, Head, Q, Out, SCALE, INV_SCALE>
 {
     type Output = LocalHeadSpill<Q, QueriesW, Out, All, Chips>;
 
     fn forward(
         &self,
         context: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, pool, pages): (
             &HbmTensor<bf16, Chips, m![All, QueriesW]>,
             &Blocks<KvHeads, Head, f8e4m3, Chips>,
             &CausalChunkPages<W, Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Pdma),
+                "KeyStationaryCausalSpill executes on Main or Pdma"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Pdma),
+                "KeyStationaryCausalSpill requires Transfer::Noop, Transfer::Tdma, or Transfer::Pdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "KeyStationaryCausalSpill requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let mut out: LocalHeadSpill<Q, QueriesW, Out, All, Chips> = HbmTensor::new();
         attend_key_stationary_into::<
             Chips,
@@ -289,6 +334,54 @@ impl<
             INV_SCALE,
         >(context, (query, pool, pages), &mut out);
         out
+    }
+}
+
+impl<
+    Chips: M + 'static,
+    All: AxisName,
+    QueriesW: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Q: AxisName,
+    Out: AxisName,
+    W: AxisName,
+    const SCALE: usize,
+    const INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![All, QueriesW]>,
+            &Blocks<KvHeads, Head, f8e4m3, Chips>,
+            &CausalChunkPages<W, Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for KeyStationaryCausalSpill<KvHeads, Groups, Head, Q, Out, SCALE, INV_SCALE>
+{
+    type Output = LocalHeadSpill<Q, QueriesW, Out, All, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        context: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![All, QueriesW]>,
+            &Blocks<KvHeads, Head, f8e4m3, Chips>,
+            &CausalChunkPages<W, Chips>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            context,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -339,7 +432,7 @@ impl<
     const SCALE: usize,
     const INV_SCALE: usize,
 >
-    Op<(
+    !Op<(
         &HbmTensor<bf16, Chips, m![All, QueriesW]>,
         &Blocks<KvHeads, Head, f8e4m3, Chips>,
         &Items<KvHeads, Groups, Head, Waves, Chips, Time, f8e4m3>,
@@ -348,11 +441,46 @@ impl<
         usize,
     )> for HybridPagedAttend<KvHeads, Groups, Head, Q, Out, SCALE, INV_SCALE>
 {
+}
+
+impl<
+    Chips: M + 'static,
+    All: AxisName,
+    QueriesW: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Q: AxisName,
+    Out: AxisName,
+    Waves: AxisName,
+    Time: AxisName,
+    W: AxisName,
+    const SCALE: usize,
+    const INV_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![All, QueriesW]>,
+            &Blocks<KvHeads, Head, f8e4m3, Chips>,
+            &Items<KvHeads, Groups, Head, Waves, Chips, Time, f8e4m3>,
+            &ItemsShape<<f8e4m3 as Records>::Shape>,
+            &CausalChunkPages<W, Chips>,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for HybridPagedAttend<KvHeads, Groups, Head, Q, Out, SCALE, INV_SCALE>
+{
     type Output = LocalHeadSpill<Q, QueriesW, Out, All, Chips>;
 
     fn forward(
         &self,
         context: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (query, pool, items, shape, pages, live): (
             &HbmTensor<bf16, Chips, m![All, QueriesW]>,
             &Blocks<KvHeads, Head, f8e4m3, Chips>,
@@ -363,6 +491,18 @@ impl<
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Pdma),
+                "HybridPagedAttend executes on Main or Pdma"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Pdma),
+                "HybridPagedAttend requires Transfer::Noop, Transfer::Tdma, or Transfer::Pdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "HybridPagedAttend requires Quant::Inherit or Quant::Fp8"
+            );
             assert!(All::SIZE.is_multiple_of(Wide::SIZE));
             assert!(QueriesW::SIZE.is_multiple_of(PartInputs::<Q, Out>::SIZE));
             assert!((QueriesW::SIZE / PartInputs::<Q, Out>::SIZE) * 8 == crate::specialize::SLICES);
@@ -395,7 +535,7 @@ impl<
             // SAFETY: drops only rows beyond `Wide` (`live <= Wide` for paged decode items).
             let q_narrow: HbmTensor<bf16, Chips, m![Wide, QueriesW]> =
                 unsafe { q_pad.view().alias() };
-            let attended = self.items.forward(context, (&q_narrow, pool, items, shape));
+            let attended = Op::forward(&self.items, context, (&q_narrow, pool, items, shape));
             if live <= NARROW16_LIMIT {
                 quantize_16_to_head_spill::<Chips, All, QueriesW, Q, Out>(
                     context, &attended, inv_scale, &mut out,
@@ -407,6 +547,62 @@ impl<
             }
         }
         out
+    }
+}
+
+impl<
+    Chips: M + 'static,
+    All: AxisName,
+    QueriesW: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Q: AxisName,
+    Out: AxisName,
+    Waves: AxisName,
+    Time: AxisName,
+    W: AxisName,
+    const SCALE: usize,
+    const INV_SCALE: usize,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![All, QueriesW]>,
+            &Blocks<KvHeads, Head, f8e4m3, Chips>,
+            &Items<KvHeads, Groups, Head, Waves, Chips, Time, f8e4m3>,
+            &ItemsShape<<f8e4m3 as Records>::Shape>,
+            &CausalChunkPages<W, Chips>,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for HybridPagedAttend<KvHeads, Groups, Head, Q, Out, SCALE, INV_SCALE>
+{
+    type Output = LocalHeadSpill<Q, QueriesW, Out, All, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        context: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![All, QueriesW]>,
+            &Blocks<KvHeads, Head, f8e4m3, Chips>,
+            &Items<KvHeads, Groups, Head, Waves, Chips, Time, f8e4m3>,
+            &ItemsShape<<f8e4m3 as Records>::Shape>,
+            &CausalChunkPages<W, Chips>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            context,
+            <Method<{ Context::Pdma }, { Transfer::Pdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

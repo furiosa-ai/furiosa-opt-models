@@ -5,9 +5,10 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use crate::Op;
 use crate::ops::linear::kernel::Rounded;
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::specialize::{SLICES, TRF};
+use crate::{Module, Op};
 
 pub mod gated;
 pub mod halves;
@@ -283,12 +284,45 @@ impl<In: AxisName, Out: AxisName, Chips: M> StationaryLinear<In, Out, Chips> {
     }
 }
 
-impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M> Op<&Spill<In, Out, R, Chips>>
+impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M> !Op<&Spill<In, Out, R, Chips>>
+    for StationaryLinear<In, Out, Chips>
+{
+}
+
+impl<
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&Spill<In, Out, R, Chips>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryLinear<In, Out, Chips>
 {
     type Output = HbmTensor<bf16, Chips, m![R, Out]>;
 
-    fn forward(&self, device: &mut Device, spill: &Spill<In, Out, R, Chips>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        spill: &Spill<In, Out, R, Chips>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryLinear executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryLinear requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryLinear requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let weights = self.weight.land_all(device);
         let scale = self.weight.load_scale(device);
         let mut output: HbmTensor<bf16, Chips, m![R, Out]> = HbmTensor::new();
@@ -343,6 +377,29 @@ impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M> Op<&Spill<In, Out, R, C
     }
 }
 
+impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M, PlainEnvArg: PlainEnv>
+    Module<&Spill<In, Out, R, Chips>, PlainEnvArg, &mut ()> for StationaryLinear<In, Out, Chips>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &Spill<In, Out, R, Chips>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 /// Contiguous-burst `GroupedOut` stationary linear (avoids strided `[R, Out]` scatter writes).
 #[derive(DeviceSend)]
 pub struct StationaryGrouped<In: AxisName, Out: AxisName, Chips: M> {
@@ -357,12 +414,45 @@ impl<In: AxisName, Out: AxisName, Chips: M> StationaryGrouped<In, Out, Chips> {
     }
 }
 
-impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M> Op<&Spill<In, Out, R, Chips>>
+impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M> !Op<&Spill<In, Out, R, Chips>>
+    for StationaryGrouped<In, Out, Chips>
+{
+}
+
+impl<
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&Spill<In, Out, R, Chips>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for StationaryGrouped<In, Out, Chips>
 {
     type Output = GroupedOut<In, Out, R, Chips>;
 
-    fn forward(&self, device: &mut Device, spill: &Spill<In, Out, R, Chips>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        spill: &Spill<In, Out, R, Chips>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StationaryGrouped executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "StationaryGrouped requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "StationaryGrouped requires Quant::Inherit or Quant::Fp8"
+            );
+        }
         let weights = self.weight.land_all(device);
         let scale = self.weight.load_scale(device);
         let mut output: GroupedOut<In, Out, R, Chips> = HbmTensor::new();
@@ -403,6 +493,29 @@ impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M> Op<&Spill<In, Out, R, C
         contract_bf16(device, &weights, &l, &scale, &mut proj);
         write_fill(device, &proj, &mut output, fills - 1);
         output
+    }
+}
+
+impl<In: AxisName, Out: AxisName, R: AxisName, Chips: M, PlainEnvArg: PlainEnv>
+    Module<&Spill<In, Out, R, Chips>, PlainEnvArg, &mut ()> for StationaryGrouped<In, Out, Chips>
+{
+    type Output = GroupedOut<In, Out, R, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &Spill<In, Out, R, Chips>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

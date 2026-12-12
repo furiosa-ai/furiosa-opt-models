@@ -1152,7 +1152,15 @@ pub(crate) trait Partition: Sized {
         value: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, K>,
         bias: DmTensorView<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, B>,
     ) -> (Partial<Self, Count>, Local<Self, Count>, Local<Self, Count>) {
-        let logits = qk_logits_fast::<Self, Count, _, _, _>(device, query, key, bias);
+        let logits: Slots<Self, Count> = if const { matches!(<Self::Groups as M>::SIZE, 1 | 2 | 4 | 8) }
+        {
+            qk_logits_fast::<Self, Count, _, _, _>(device, query, key, bias)
+        } else {
+            qk_logits::<Self, Count, _, _, _, bf16>(device, query, key, bias)
+                .cast::<bf16, m![{ Self::Keys } % 8 # 16]>()
+                .commit_trim::<m![{ Self::Keys } % 8]>()
+                .commit()
+        };
         let m: Local<Self, Count> = device
             .main
             .begin(logits.view())
@@ -1212,7 +1220,11 @@ pub(crate) trait Partition: Sized {
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
-        let o = pv_unnorm::<Self, Count, _>(device, &weight, value);
+        let o = if const { matches!(<Self::Groups as M>::SIZE, 1 | 2 | 4 | 8) } {
+            pv_unnorm::<Self, Count, _>(device, &weight, value)
+        } else {
+            pv_unnorm_val_trf::<Self, Count, _>(device, &weight, value)
+        };
         (o, m, l)
     }
 
@@ -1227,7 +1239,15 @@ pub(crate) trait Partition: Sized {
         m_acc: Local<Self, Count>,
         l_acc: Local<Self, Count>,
     ) -> (Partial<Self, Count>, Local<Self, Count>, Local<Self, Count>) {
-        let logits = qk_logits_fast::<Self, Count, _, _, _>(device, query, key, bias);
+        let logits: Slots<Self, Count> = if const { matches!(<Self::Groups as M>::SIZE, 1 | 2 | 4 | 8) }
+        {
+            qk_logits_fast::<Self, Count, _, _, _>(device, query, key, bias)
+        } else {
+            qk_logits::<Self, Count, _, _, _, bf16>(device, query, key, bias)
+                .cast::<bf16, m![{ Self::Keys } % 8 # 16]>()
+                .commit_trim::<m![{ Self::Keys } % 8]>()
+                .commit()
+        };
         let m_win: Local<Self, Count> = device
             .main
             .begin(logits.view())
@@ -1350,7 +1370,11 @@ pub(crate) trait Partition: Sized {
             .vector_widen_pad::<m![1 # 8]>()
             .vector_final()
             .to_vrf(&mut device.sub);
-        let pv = pv_unnorm::<Self, Count, _>(device, &weight, value);
+        let pv = if const { matches!(<Self::Groups as M>::SIZE, 1 | 2 | 4 | 8) } {
+            pv_unnorm::<Self, Count, _>(device, &weight, value)
+        } else {
+            pv_unnorm_val_trf::<Self, Count, _>(device, &weight, value)
+        };
         drop(weight);
         let l_next: Local<Self, Count> = device
             .main
@@ -2854,6 +2878,72 @@ fn pv_unnorm<G: Partition, Count: M, K: M>(
             m![{ Count }, { G::Head } / 32, { G::Groups }, { G::Head } % 32 / 8],
             m![{ G::Head } % 8],
         >(LaneMode::Sequential)
+        .commit_trim::<m![{ G::Head } % 8]>()
+        .commit()
+}
+
+fn pv_unnorm_val_trf<G: Partition, Count: M, K: M>(
+    device: &mut Device,
+    weight: &Slots<G, Count>,
+    chunk: DmTensorView<'_, bf16, Chip<G>, G::Cluster, G::Slices, K>,
+) -> Partial<G, Count> {
+    let value: DmTensor<
+        bf16,
+        Chip<G>,
+        G::Cluster,
+        G::Slices,
+        m![{ Count }, { G::Head }, { G::Keys }],
+    > = device
+        .main
+        .begin(chunk)
+        .fetch::<m![{ Count }, { G::Head } / 8, { G::Keys }], m![{ G::Head } % 8 # 16]>()
+        .collect::<m![{ Count }, { G::Head } / 8, { G::Keys }], m![{ G::Head } % 8 # 16]>()
+        .transpose::<
+            m![{ Count }, { G::Head } / 8, { G::Keys } / 4, { G::Head } % 8],
+            m![{ G::Keys } % 4 # 16],
+        >()
+        .commit_trim::<m![{ G::Keys } % 4]>()
+        .commit();
+    let value: TrfTensor<
+        bf16,
+        Chip<G>,
+        G::Cluster,
+        G::Slices,
+        m![{ G::Head } % 8],
+        m![{ Count }, { G::Head } / 8, { G::Keys }],
+    > = device
+        .sub
+        .begin(value.view())
+        .fetch::<m![
+            { G::Head } % 8,
+            { Count },
+            { G::Head } / 8,
+            { G::Keys } / 16
+        ], m![{ G::Keys } % 16]>()
+        .collect::<m![
+            { G::Head } % 8,
+            { Count },
+            { G::Head } / 8,
+            { G::Keys } / 16
+        ], m![{ G::Keys } % 16]>()
+        .to_trf();
+    device
+        .main
+        .begin(weight.view())
+        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 16], m![{ G::Keys } % 16]>()
+        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 16], m![{ G::Keys } % 16]>()
+        .contract_outer::<
+            m![{ Count }, { G::Groups }, { G::Keys } / 16, { G::Head } / 8],
+            m![{ G::Keys } % 16],
+            _,
+            _,
+            _,
+        >(&value)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![{ Count }, { G::Groups }, { G::Head } / 8]>()
+        .contract_lane::<m![{ Count }, { G::Groups }, { G::Head } / 8], m![{ G::Head } % 8]>(
+            LaneMode::Interleaved,
+        )
         .commit_trim::<m![{ G::Head } % 8]>()
         .commit()
 }
