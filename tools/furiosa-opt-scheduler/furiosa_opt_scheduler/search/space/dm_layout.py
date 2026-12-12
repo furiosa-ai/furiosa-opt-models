@@ -122,6 +122,11 @@ def ve_dm_variants(
             out.append(DmCutVariant("", (), -1))
         elif not out and (sp_cuts := tuple(spread_norm_cuts(ot, tile_rows))):
             out.append(DmCutVariant("", sp_cuts, -1))
+        if (w256 := tuple(width_256b_cuts(ot))) and not any(v.cuts == w256 for v in out):
+            if norm_dm_vrf_fits(
+                ShapeTemplate(Space.DM, "bf16", base_tpl.dims, w256, 512), min(tile_rows, 64)
+            ):
+                out.append(DmCutVariant("_w256", w256, -1))
         return tuple(out)
     if part_dm:
         if r_cuts := tuple(row_partition_cuts(ot)):

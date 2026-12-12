@@ -75,11 +75,22 @@ def op_transfer(op: ir.Op, cand: CutCandidate, ctx: si.ScheduleContext) -> si.Sc
     return "Noop"
 
 
+def op_module_path(op: ir.Op) -> str:
+    explicit = op.attrs.get("module_path")
+    if isinstance(explicit, str) and explicit:
+        return explicit
+    stage = op.attrs.get("fold_stage")
+    if isinstance(stage, str) and stage and op.name.endswith(f".{stage}"):
+        return op.name[: -(len(stage) + 1)]
+    return op.name
+
+
 @dataclass
 class PhaseTracker:
     handles: dict[str, str] = field(default_factory=dict)
     scopes: dict[str, int] = field(default_factory=dict)
     pair_convs: dict[str, str] = field(default_factory=dict)
+    handle_vars: set[str] = field(default_factory=set)
     scope_id: int = 0
     next_scope: int = 1
 
@@ -91,6 +102,9 @@ class PhaseTracker:
 
     def leave_branch(self, prev: int) -> None:
         self.scope_id = prev
+
+    def is_handle_var(self, name: str) -> bool:
+        return name in self.handle_vars
 
     def emit_op(
         self,
@@ -107,11 +121,15 @@ class PhaseTracker:
     ) -> tuple[si.ScheduleStmt, str]:
         phase = str(op.attrs.get("phase", "")).lower()
         pair = str(op.attrs.get("pair_with") or path)
+        stage = str(op.attrs.get("fold_stage", ""))
+        key = f"{pair}@{stage}" if stage else pair
         if phase == "begin":
             handle = fresh(f"{pair}_peer", "handle")
             bind = fresh(f"{pair}_begin", "begin", unused=True)
-            self.handles[pair] = handle
-            self.scopes[pair] = self.scope_id
+            self.handles[key] = handle
+            self.handles.setdefault(pair, handle)
+            self.scopes[key] = self.scope_id
+            self.handle_vars.add(handle)
             stmt: si.ScheduleStmt = si.BeginStmt(
                 bind=bind,
                 state_bind=handle,
@@ -122,9 +140,9 @@ class PhaseTracker:
             )
             return (stmt, handle)
         if phase == "finish":
-            if pair in self.scopes and self.scopes[pair] != self.scope_id:
+            if key in self.scopes and self.scopes[key] != self.scope_id:
                 raise ir.SsaError(f"Begin/Finish pair {pair!r} cannot cross a BranchStmt boundary")
-            h = self.handles.get(pair)
+            h = self.handles.get(key) or self.handles.get(pair)
             eff_args = [a.lstrip("&") if a.lstrip("&") == h else a for a in args]
             if h is not None and h not in eff_args:
                 eff_args.append(h)

@@ -101,6 +101,11 @@ def lift_module_schedule(
             if vid not in cur.names:
                 continue
             src_var = cur.names[vid]
+            if phases.is_handle_var(src_var):
+                if src_var not in seen_args:
+                    seen_args.add(src_var)
+                    args.append(src_var)
+                continue
             ref_expr = src_var if cur.refs.get(vid, False) else f"&{src_var}"
             in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
             raw_br = bridges.get(

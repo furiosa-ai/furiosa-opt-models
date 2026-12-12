@@ -117,9 +117,17 @@ def lower_fold_node(
     for iv, cov, ov in zip(node.init, node.carry_out, node.outputs, strict=True):
         cm, im, acc = in_m.get(cov), env_map.get(iv), acc_by_out[ov]
         if cm is not None and im is not None and cm.name != im.name:
-            b_nm = low.fresh(f"{node.name}_carry", "carry", unused=True)
             xfer = si.resolve_transfer(None, cm, im)
-            body.append(et.make_convert(b_nm, cm.name, im.name, xfer, in_n.get(cov, acc)))
+            body.append(
+                si.ConvertStmt(
+                    bind=acc,
+                    assign=True,
+                    from_map=cm.name,
+                    to_map=im.name,
+                    transfer=xfer,
+                    arg=in_n.get(cov, acc),
+                )
+            )
             env_map[ov] = im
         elif (fm := cm or im) is not None:
             env_map[ov] = fm

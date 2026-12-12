@@ -260,28 +260,25 @@ def emit_rust_via_core_cli(spec: ScheduleIr, *, core_cli: str | Path | None = No
 
 def build_schedule_ir(
     program: ir.Program,
-    chosen: Mapping[str, str],
-    domains: Mapping[str, Sequence[CutCandidate]],
+    chosen: Mapping[str, str] | object,
+    domains: Mapping[str, Sequence[CutCandidate]] | None = None,
     *,
     op_order: Sequence[str] | None = None,
     edge_bridges: Mapping[str, str] | None = None,
     chips: int | None = None,
     opts: object | None = None,
 ) -> ScheduleIr:
-    from .module_groups import extract_weight_fields
-    from .module_lift import EmitOptions
-    from .schedule_lower import SpecLowerer
-    from .schedule_verify import verify_schedule_ir
+    from .emit_types import lower_or_adapt_schedule_ir
 
-    eo = opts if isinstance(opts, EmitOptions) else EmitOptions()
-    spec = SpecLowerer(
-        program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges, chips=chips, opts=eo
-    ).build()
-    forbid_raw = eo.module_lift and bool(extract_weight_fields(program))
-    if errs := verify_schedule_ir(spec, forbid_raw_visa_paths=forbid_raw):
-        msg = "; ".join(errs[:4])
-        raise ir.SsaError(f"invalid generated ScheduleIr for {program.name!r}: {msg}")
-    return spec
+    return lower_or_adapt_schedule_ir(
+        program,
+        chosen,
+        domains,
+        op_order=op_order,
+        edge_bridges=edge_bridges,
+        chips=chips,
+        opts=opts,
+    )
 
 
 def emit_schedule_json(

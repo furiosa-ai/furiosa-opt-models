@@ -90,16 +90,16 @@ def emit_dp_pair_modes(
         live_rows=mc,
         passes=2,
         clusters=m.clusters,
-        weight_bytes_per_layer=wb,
+        weight_bytes_per_layer=2 * wb,
         sharding="dp_pair",
     )
-    wdb, wdu = dp_c.effective_weight_bytes, dp_c.weight_dma_us
+    wdb, wdu = dp_c.effective_weight_bytes, min(dp_c.weight_dma_us, laws.gather(m, wb))
     uops = round(
         max(m.tu_min_m_rows, mc) * kc * max(nc, m.tu_min_n_cols) * (m.slices_per_chip / max(1, asl))
     )
     w_tiles = max(1, math.ceil((kc * nl * web) / max(1, pk * pn * 1024.0 * m.trf_half_kib)))
-    tw, buf = (max(2, min(w_tiles, 16)), 2) if w_tiles > 1 else (1, 1)
-    mac_u = laws.mac(m, uops, fp8=True, tu_cmds=tw) + w.qus + ep_u + m.core_sync_us
+    tw, buf = (max(8, min(w_tiles * 4, 16)), 2) if w_tiles > 1 else (1, 1)
+    mac_u = laws.mac(m, uops, fp8=True, tu_cmds=w_tiles) + w.qus + ep_u + m.core_sync_us
     sub_u = laws.sto_trf(m, max(0.05, (wdb / max(1, asl)) / m.slab_bytes), stationary=True)
     ost_u = laws.store(m, ob, orun, active_slices=oact) if ob > 0 else 0.0
     for asp, osp in SP_PAIRS:

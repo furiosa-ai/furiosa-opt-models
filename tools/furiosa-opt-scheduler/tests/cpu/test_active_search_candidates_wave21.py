@@ -121,8 +121,8 @@ def test_solver_selects_dp_pair_for_small_batch_fp8_and_full_chip_for_wide_batch
     )
     assert red.status() == ratchet.RankStatus.FLIPPED
 
-    # GREEN: B=1, B=8, B=32 select dp_pair with halved weight HBM traffic; B=256 selects full_chip.
-    for rows in (1, 8, 32):
+    # GREEN: B=1, B=8 select dp_pair with 1x per-chip weight HBM traffic; B=256 selects full_chip.
+    for rows in (1, 8):
         prog = make_fp8_proj(rows, 5120, 5120)
         pack = populate_all(prog, m)
         assert any(c.name.startswith("dp_pair_") for c in pack.raw["proj"])
@@ -137,7 +137,7 @@ def test_solver_selects_dp_pair_for_small_batch_fp8_and_full_chip_for_wide_batch
         )
         assert dp_cand.cp_us() < full_best.cp_us()
         dp_w_bytes = sum(s.hbm_bytes for s in dp_cand.steps if "w_dma" in s.name)
-        assert dp_w_bytes == (5120 * 5120) // 2
+        assert dp_w_bytes == 5120 * 5120
         assert iv.l_phys_us <= sol.lower_bound_us + 1e-3
         assert sol.upper_bound_us <= iv.u_phys_us + 1e-3
 

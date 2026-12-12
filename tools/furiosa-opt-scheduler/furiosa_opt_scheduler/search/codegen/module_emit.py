@@ -35,23 +35,30 @@ def emit_lifted_items(
                 for iv, cv, ov in zip(nd.init, nd.carry_in, nd.outputs, strict=True):
                     if iv in env.names:
                         acc = fresh(f"{nd.name}_acc", "acc")
-                        im = env.maps[iv].name if iv in env.maps else default_map
+                        im_map = env.maps.get(iv)
+                        im = im_map.name if im_map is not None else default_map
                         out_s.append(make_noop_convert(f"mut {acc}", im, env.names[iv]))
                         sub.names[cv], sub.refs[cv] = acc, False
                         mb.copy_vid_meta(sub, cv, env, iv)
-                        acc_by_ov[ov] = (acc, im)
+                        acc_by_ov[ov] = (acc, im, im_map)
                 bstmts = emit_sub(body, sub)
                 for cov, ov in zip(nd.carry_out, nd.outputs, strict=True):
                     if ov in acc_by_ov and cov in sub.names:
-                        acc, im = acc_by_ov[ov]
+                        acc, im, im_map = acc_by_ov[ov]
                         if (cv_nm := sub.names[cov]) != acc:
-                            cm = sub.maps[cov].name if cov in sub.maps else im
+                            cm_map = sub.maps.get(cov)
+                            cm = cm_map.name if cm_map is not None else im
+                            xfer: si.ScheduleTransfer = (
+                                si.resolve_transfer(None, cm_map, im_map)
+                                if cm_map is not None and im_map is not None and cm_map != im_map
+                                else "Noop"
+                            )
                             st = si.ConvertStmt(
                                 bind=acc,
                                 assign=True,
                                 from_map=cm,
                                 to_map=im,
-                                transfer="Noop",
+                                transfer=xfer,
                                 arg=cv_nm,
                             )
                             bstmts.append(st)

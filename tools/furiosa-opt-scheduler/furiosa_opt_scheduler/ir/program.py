@@ -65,9 +65,9 @@ class FetchTopology(StrEnum):
 
 def dtype_bytes(dtype: str) -> float:
     low = dtype.lower().strip()
-    if low in ("fp4", "f4", "e2m1", "int4", "i4", "u4"):
+    if low in ("fp4", "f4", "e2m1", "f4e2m1", "nvfp4", "float4", "int4", "i4", "u4"):
         return 0.5
-    if low in ("fp8", "f8", "e4m3", "e5m2", "int8", "i8", "u8"):
+    if low in ("fp8", "f8", "e4m3", "e5m2", "f8e4m3", "f8e5m2", "float8", "int8", "i8", "u8"):
         return 1.0
     return 4.0 if low in ("fp32", "f32", "i32", "u32", "int32") else 2.0
 

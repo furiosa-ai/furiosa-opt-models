@@ -100,7 +100,7 @@ def emit_moe_dispatch(
         ("supergroup" in nm or "single_expert" in nm or "pair_group" in nm) for nm in target_names
     ):
         return
-    _, web, oeb = (pr.dtype_bytes(d) for d in w.dts)
+    aeb, web, oeb = (pr.dtype_bytes(d) for d in w.dts)
     fp8 = w.sh.fp8 or w.dts[1].lower() == "fp8"
     act_e = min(gc, max(1, opts.active_experts)) if opts.active_experts > 0 else gc
     act_g = max(act_e, opts.active_groups) if opts.active_groups > 0 else act_e
@@ -108,6 +108,22 @@ def emit_moe_dispatch(
     pn = fac.pow2_divs(max(1, nc // 32), min(32, pcl))[-1]
     pm = fac.pow2_divs(max(1, mc // 16), max(1, min(8, pcl // pn)))[-1]
     pk = fac.pow2_divs(max(1, kc // 64), max(1, pcl // (pm * pn)))[-1]
+    lmc = min(mc, w.live_rows) if w.live_rows > 0 else mc
+    m_pre, m_post = kl_laws.moe_stage_costs(
+        m,
+        gc,
+        lmc,
+        kc,
+        nc,
+        ab,
+        ob,
+        aeb,
+        oeb,
+        pn,
+        w.rskew,
+        web=web,
+        explicit_routing=w.tcut is not None,
+    )
     sl, cl_g = fac.SliceFactor(pm, pk, pn), fac.ClusterSplit("G", 2)
     asl, oact = min(m.slices_per_chip, 2 * pm * pk * pn), min(m.slices_per_chip, 2 * pm * pn)
     orun = min(256, max(8, int(nc * oeb // max(1, pn))))
@@ -123,21 +139,17 @@ def emit_moe_dispatch(
     sub_u = laws.sto_trf(m, max(0.05, (act_wdb / max(1, asl)) / m.slab_bytes), stationary=True)
     ost_u = laws.store(m, act_ob, orun, active_slices=oact) if act_ob > 0 else 0.0
     ep_u = laws.ve(m, max(1, math.ceil((act_e * mcomp * nc) / m.slices_per_chip))) * 0.25
-    sink = CandSink(
-        w,
-        io_m,
-        w.eff_c >= 2 and w.tcut is None and w.tm.tag == "tp_k",
-        w.topo or w.tm.tag,
-        cands,
-        sp_meta,
-    )
+    need_ar = w.eff_c >= 2 and w.tcut is None and w.tm.tag == "tp_k"
+    sink = CandSink(w, io_m, need_ar, w.topo or w.tm.tag, cands, sp_meta)
     if opts.moe.active:
         req = PairMoeArgs(pk, pn, act_e, act_ab, act_ob, ost_u, opts.active_groups, opts.moe)
         emit_paircl_moe(w, seen, sink, req)
         return
     pg = max(1, math.ceil(act_e / 16))
-    sg_tax = 0.06 * mbl.SUPERGROUP_16PG_FIXED_US * d_sc
-    se_tax = act_e * 0.25 * edl.SINGLE_EXPERT_TOSPM_US * d_sc
+    sg_tax, se_tax = (
+        0.06 * mbl.SUPERGROUP_16PG_FIXED_US * d_sc,
+        act_e * 0.25 * edl.SINGLE_EXPERT_TOSPM_US * d_sc,
+    )
     base_o = w.qus + m.core_sync_us
     sg_mac = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=pg) * dpe_f + base_o + sg_tax
     se_mac = laws.mac(m, uops, fp8=fp8, fp32=w.sh.fp32, tu_cmds=act_e) * dpe_f + base_o + se_tax
@@ -161,7 +173,21 @@ def emit_moe_dispatch(
                 (laws.gather(m, act_ab), act_ab) if (asp == Space.HBM and act_ab > 0) else (0.0, 0)
             )
             bch = build_contraction_steps(
-                buf, tw, wdu, act_wdb, au, adb, sub_u, mac_u, ost_u, act_ob, ep_u, osp, mc
+                buf,
+                tw,
+                wdu,
+                act_wdb,
+                au,
+                adb,
+                sub_u,
+                mac_u,
+                ost_u,
+                act_ob,
+                ep_u,
+                osp,
+                mc,
+                m_pre,
+                m_post,
             )
             sink.add(cn, bch, asp, osp, 4 if buf == 2 else 3, buf, mode, act_ab, act_ob)
 
@@ -224,20 +250,18 @@ def emit_rowgroup_modes(
         )
         wdu = laws.gather(m, wb)
         for tag, land_u in (("direct_p32", p32.in_dm_linear_us), ("stos_8x", s8x.in_dm_linear_us)):
-            eff_a = max(laws.gather(m, ab), land_u)
+            eff_a, ahb = max(laws.gather(m, ab), land_u), (ab if tag == "direct_p32" else 0)
             for asp, osp in SP_PAIRS:
                 cn = f"{tag}_k{pk}_n{pn}_cN{w.ptag}_b1_{asp.lower()}_{osp.lower()}_{w.tm.tag}_r{mc}"
                 if cn in seen:
                     continue
                 seen.add(cn)
                 steps = [
-                    Step(
-                        "a_land", Engine.DMA, eff_a, (), (0,), 0, ab if tag == "direct_p32" else 0
-                    ),
+                    Step("a_land", Engine.DMA, eff_a, (), (0,), 0, ahb),
                     Step("w_dma", Engine.DMA, wdu, (0,), (1,), 0, wb),
                     Step("sto_trf", Engine.SUB, sub_u, (1,), (1,)),
                     Step("mac", Engine.MAIN, mac_b, (2,), (0, 1)),
                 ]
                 if osp == Space.HBM and ob > 0:
-                    steps.append(Step("o_store", Engine.DMA, ost_u, (len(steps) - 1,), (), 0, ob))
+                    steps.append(Step("o_store", Engine.DMA, ost_u, (3,), (), 0, ob))
                 sink.add(cn, StepChain(tuple(steps), len(steps) - 1), asp, osp, 3, 1, tag, ab, ob)

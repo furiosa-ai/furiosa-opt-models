@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 from collections.abc import Sequence
+from dataclasses import replace
 from functools import lru_cache
 from typing import NamedTuple
 
@@ -243,16 +244,17 @@ def contraction_candidates(
         bool(op.outputs and op.outputs[0] in tagged_vids),
     )
     rprec = tuple(str(x) for x in rp) if isinstance(rp, (list, tuple)) else None
-    mixed, allow_wp = (
-        bool(op.attrs.get("allow_mixed_precision", False)),
-        bool(op.attrs.get("allow_weight_packing", False)),
-    )
+    mixed = bool(op.attrs.get("allow_mixed_precision", False))
+    allow_wp = bool(op.attrs.get("allow_weight_packing", False))
     rskew = max(1.0, float(raw_sk)) if isinstance(raw_sk, (int, float)) else 1.0
     wp_mode, opts = str(op.attrs.get("weight_packing", "")).lower(), parse_contraction_opts(op)
     raw_lr = op.attrs.get("live_rows", 0)
     lr = raw_lr if type(raw_lr) is int and raw_lr > 0 else 0
+    ts_fp8 = eff_w if eff_w is not None else a_ts
+    is_f8 = ts_fp8 is not None and (ts_fp8.fp8 or pr.dtype_bytes(ts_fp8.dtype) == 1.0)
+    eff_sh = replace(shape, fp8=True) if (not shape.fp8 and not shape.fp4 and is_f8) else shape
     n_io = (len(op.inputs), len(op.outputs))
-    h = (shape, machine, ak, wk, ok, n_io, chips, has_explicit_collectives)
+    h = (eff_sh, machine, ak, wk, ok, n_io, chips, has_explicit_collectives)
     t = (topo_modes, tio, mixed, rprec, rskew, allow_wp, wp_mode, opts)
     base = cached_contractions(*h, *t, target_names=target_names, live_rows=lr)
     return tuple(align_resident_candidate(c, op.name, eff_specs) for c in base)

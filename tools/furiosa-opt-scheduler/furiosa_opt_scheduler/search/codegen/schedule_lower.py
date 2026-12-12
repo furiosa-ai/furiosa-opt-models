@@ -8,7 +8,12 @@ from ...ir import program as ir
 from ..space.cuts import CutCandidate, infer_rows
 from . import control_lower as cl, module_lift as ml, schedule_ir as si
 from .mapping_expr import LogicalTensorSig, count_vid_uses, logical_tensor_sig
-from .method_emit import PhaseTracker, op_context_and_quant as op_context_and_quant, op_transfer
+from .method_emit import (
+    PhaseTracker,
+    op_context_and_quant as op_context_and_quant,
+    op_module_path,
+    op_transfer,
+)
 
 
 class SpecLowerer:
@@ -91,6 +96,10 @@ class SpecLowerer:
         args, arg_refs = [], []
         for port, vid in enumerate(op.inputs):
             src_var = env_name[vid] if vid in env_name else self.bind_input(vid, env_name, env_map)
+            if self.phases.is_handle_var(src_var):
+                args.append(src_var)
+                arg_refs.append(False)
+                continue
             in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
             br = self.bridges.get(f"{op.name}:{port}")
             conv = ml.build_edge_convert(
@@ -126,13 +135,16 @@ class SpecLowerer:
                 args.append(cvar)
                 arg_refs.append(False)
         if len(args) > 1 and any(arg_refs):
-            args = [a if is_r else f"&{a}" for a, is_r in zip(args, arg_refs, strict=True)]
+            args = [
+                a if (is_r or self.phases.is_handle_var(a)) else f"&{a}"
+                for a, is_r in zip(args, arg_refs, strict=True)
+            ]
         op_xfer = op_transfer(op, cand, ctx)
         live = self.used_vids if self.scoped else (self.used_vids | self.top_outs)
         st_expr = ml.resolve_state_expr(op, self.carry_targets)
         stmt, bind = self.phases.emit_op(
             op,
-            op.name,
+            op_module_path(op),
             ctx,
             op_xfer,
             quant,

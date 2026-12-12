@@ -145,3 +145,56 @@ def build_edge_convert(
             raise ir.SsaError(f"convert between {src_m.name} and {dst_m.name} lacks axis symbols")
     xfer = si.resolve_transfer(raw_bridge, src_m, dst_m, pdma=pdma)
     return EdgeConvert(dst_m, xfer) if (src_m != dst_m or pdma or xfer != "Noop") else None
+
+
+def schedule_ir_from_solution(
+    program: ir.Program, schedule_json: str, opts: object | None = None
+) -> si.ScheduleIr:
+    from .module_groups import extract_weight_fields
+    from .schedule_verify import verify_schedule_ir
+
+    if not schedule_json:
+        raise ir.SsaError(f"solution for {program.name!r} has empty schedule_json")
+    eo = opts if isinstance(opts, EmitOptions) else DEFAULT_EMIT_OPTIONS
+    spec = si.prune_unused_mappings(apply_emit_options(si.parse_schedule_json(schedule_json), eo))
+    forbid_raw = eo.module_lift and bool(extract_weight_fields(program))
+    if errs := verify_schedule_ir(spec, forbid_raw_visa_paths=forbid_raw):
+        raise ir.SsaError(
+            f"invalid generated ScheduleIr for {program.name!r}: {'; '.join(errs[:4])}"
+        )
+    return spec
+
+
+def lower_or_adapt_schedule_ir(
+    program: ir.Program,
+    chosen: Mapping[str, str] | object,
+    domains: object | None,
+    *,
+    op_order: object | None = None,
+    edge_bridges: Mapping[str, str] | None = None,
+    chips: int | None = None,
+    opts: object | None = None,
+) -> si.ScheduleIr:
+    from collections.abc import Sequence
+
+    from ..space.cuts import CutCandidate
+    from .module_groups import extract_weight_fields
+    from .schedule_lower import SpecLowerer
+    from .schedule_verify import verify_schedule_ir
+
+    if domains is None and isinstance(sj := getattr(chosen, "schedule_json", None), str):
+        return schedule_ir_from_solution(program, sj, opts)
+    if not isinstance(chosen, Mapping) or not isinstance(domains, Mapping):
+        raise ir.SsaError("build_schedule_ir requires Solution or (chosen, domains)")
+    dom_m: Mapping[str, Sequence[CutCandidate]] = domains
+    ord_s: Sequence[str] | None = op_order if isinstance(op_order, Sequence) else None
+    eo = opts if isinstance(opts, EmitOptions) else DEFAULT_EMIT_OPTIONS
+    spec = SpecLowerer(
+        program, chosen, dom_m, op_order=ord_s, edge_bridges=edge_bridges, chips=chips, opts=eo
+    ).build()
+    forbid = eo.module_lift and bool(extract_weight_fields(program))
+    if errs := verify_schedule_ir(spec, forbid_raw_visa_paths=forbid):
+        raise ir.SsaError(
+            f"invalid generated ScheduleIr for {program.name!r}: {'; '.join(errs[:4])}"
+        )
+    return spec

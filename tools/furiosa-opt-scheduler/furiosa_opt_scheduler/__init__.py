@@ -3,6 +3,7 @@
 from . import api, cost, ir, machine, search
 from .api import (
     DefectKind,
+    EmitOptions,
     OpSearchBinding,
     RlirDefect,
     RlirVerdict,
@@ -15,6 +16,7 @@ from .api import (
     Source,
     attribute,
     bound,
+    build_schedule_ir,
     describe_search_space,
     emit_rust_via_core_cli,
     estimate,
@@ -80,6 +82,7 @@ __all__ = [
     "DefectKind",
     "DeltaInterval",
     "DifferentialCheck",
+    "EmitOptions",
     "FoldMode",
     "FoldStage",
     "FoldStageSpec",
@@ -124,6 +127,7 @@ __all__ = [
     "api",
     "attribute",
     "bound",
+    "build_schedule_ir",
     "cost",
     "coverage",
     "decompose_canonical_fold",

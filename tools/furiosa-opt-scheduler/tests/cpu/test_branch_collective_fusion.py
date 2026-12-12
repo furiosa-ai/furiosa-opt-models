@@ -170,7 +170,7 @@ def test_add_norm_quant_proj_fusion_and_rank3_rank4_gdn_equivalence() -> None:
     assert "rms_norm" in fnorms and "fp8_quant" in fquants
     sol = solve(prog, SearchSpec(machine=m))
     assert sol.verdict.verified
-    assert sol.chosen["rms_norm"] == "norm_fused_dm"
+    assert sol.chosen["rms_norm"].startswith("norm_fused_dm")
     assert sol.chosen["fp8_quant"] == "quant_fused_dm"
 
     st_b = 32 * 24 * 128 * 128 * 4
