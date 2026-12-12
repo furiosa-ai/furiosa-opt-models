@@ -704,43 +704,44 @@ async fn build_qsa_r512(
     }
 }
 
-macro_rules! run_timed {
-    ($tag:expr, $warmup:expr, $iters:expr, $spans:expr, $trace_out:expr, $call:expr) => {{
-        let mut last = None;
-        for _ in 0..$warmup {
-            $spans.lock().unwrap().clear();
-            last = Some($call.await.unwrap());
+async fn run_timed<T, E: std::fmt::Debug>(
+    (tag, warmup, iters, trace_out): (&str, usize, usize, Option<&str>),
+    spans: &Arc<Mutex<Vec<NpuSpan>>>,
+    mut call: impl AsyncFnMut() -> Result<T, E>,
+) -> (T, Vec<f64>, Vec<f64>) {
+    let mut last = None;
+    for _ in 0..warmup {
+        spans.lock().unwrap().clear();
+        last = Some(call().await.unwrap());
+    }
+    let mut host_us = Vec::with_capacity(iters);
+    let mut task_us = Vec::with_capacity(iters);
+    let mut last_spans = Vec::new();
+    for iter in 0..iters {
+        spans.lock().unwrap().clear();
+        let t0 = Instant::now();
+        let out = call().await.unwrap();
+        let dt = t0.elapsed().as_secs_f64() * 1e6;
+        let iter_spans: Vec<NpuSpan> = spans.lock().unwrap().drain(..).collect();
+        let t_us = task_us_from_spans(&iter_spans);
+        println!(
+            "ITER tag={tag} idx={iter} host_us={dt:.2} task_2ghz_us={} spans={}",
+            t_us.map_or_else(|| "none".to_owned(), |v| format!("{v:.2}")),
+            iter_spans.len()
+        );
+        host_us.push(dt);
+        if let Some(v) = t_us {
+            task_us.push(v);
         }
-        let mut host_us = Vec::with_capacity($iters);
-        let mut task_us = Vec::with_capacity($iters);
-        let mut last_spans = Vec::new();
-        for iter in 0..$iters {
-            $spans.lock().unwrap().clear();
-            let t0 = Instant::now();
-            let out = $call.await.unwrap();
-            let dt = t0.elapsed().as_secs_f64() * 1e6;
-            let iter_spans: Vec<NpuSpan> = $spans.lock().unwrap().drain(..).collect();
-            let t_us = task_us_from_spans(&iter_spans);
-            println!(
-                "ITER tag={} idx={iter} host_us={dt:.2} task_2ghz_us={} spans={}",
-                $tag,
-                t_us.map_or_else(|| "none".to_owned(), |v| format!("{v:.2}")),
-                iter_spans.len()
-            );
-            host_us.push(dt);
-            if let Some(v) = t_us {
-                task_us.push(v);
-            }
-            if iter + 1 == $iters {
-                last_spans = iter_spans;
-            }
-            last = Some(out);
+        if iter + 1 == iters {
+            last_spans = iter_spans;
         }
-        if let Some(path) = $trace_out {
-            write_trace(path, &last_spans);
-        }
-        (last.unwrap(), host_us, task_us)
-    }};
+        last = Some(out);
+    }
+    if let Some(path) = trace_out {
+        write_trace(path, &last_spans);
+    }
+    (last.unwrap(), host_us, task_us)
 }
 
 fn main() {
@@ -784,17 +785,18 @@ fn main() {
                 let gates: GdnLayerGates = upload_gdn_gates::<DeltaChunks>(&mut device).await;
                 let live = upload_live(&mut device, live_rows).await;
                 let tag = format!("gdn_r256_{pattern}");
-                let (out, host_us, task_us) = run_timed!(
-                    &tag,
-                    warmup,
-                    iters,
-                    spans,
-                    trace_out.as_deref(),
-                    launch(
-                        qwen4_35b_gdn_layer,
-                        (&mut device, &layer, &mut state, &input, &gates, &live)
-                    )
-                );
+                let (out, host_us, task_us) = run_timed(
+                    (&tag, warmup, iters, trace_out.as_deref()),
+                    &spans,
+                    async || {
+                        launch(
+                            qwen4_35b_gdn_layer,
+                            (&mut device, &layer, &mut state, &input, &gates, &live),
+                        )
+                        .await
+                    },
+                )
+                .await;
                 let host_out = out
                     .to_host::<m![{ Chips }, ShardRows, Hidden]>(&mut device.pdma)
                     .await
@@ -814,17 +816,18 @@ fn main() {
                 let gates: GdnLayerGates512 = upload_gdn_gates::<DeltaChunks512>(&mut device).await;
                 let live = upload_live(&mut device, live_rows).await;
                 let tag = format!("gdn_r512_{pattern}");
-                let (out, host_us, task_us) = run_timed!(
-                    &tag,
-                    warmup,
-                    iters,
-                    spans,
-                    trace_out.as_deref(),
-                    launch(
-                        qwen4_35b_gdn_layer_r512,
-                        (&mut device, &layer, &mut state, &input, &gates, &live)
-                    )
-                );
+                let (out, host_us, task_us) = run_timed(
+                    (&tag, warmup, iters, trace_out.as_deref()),
+                    &spans,
+                    async || {
+                        launch(
+                            qwen4_35b_gdn_layer_r512,
+                            (&mut device, &layer, &mut state, &input, &gates, &live),
+                        )
+                        .await
+                    },
+                )
+                .await;
                 let host_out = out
                     .to_host::<m![{ Chips }, ShardRows512, Hidden]>(&mut device.pdma)
                     .await
@@ -844,17 +847,18 @@ fn main() {
                     upload_qsa_inputs::<LayerRowAxis>(&mut device).await;
                 let live = upload_live(&mut device, live_rows).await;
                 let tag = format!("qsa_r256_{pattern}");
-                let (out, host_us, task_us) = run_timed!(
-                    &tag,
-                    warmup,
-                    iters,
-                    spans,
-                    trace_out.as_deref(),
-                    launch(
-                        qwen4_35b_qsa_layer,
-                        (&mut device, &layer, &input, &iq, &ik, &it, &kv, &live)
-                    )
-                );
+                let (out, host_us, task_us) = run_timed(
+                    (&tag, warmup, iters, trace_out.as_deref()),
+                    &spans,
+                    async || {
+                        launch(
+                            qwen4_35b_qsa_layer,
+                            (&mut device, &layer, &input, &iq, &ik, &it, &kv, &live),
+                        )
+                        .await
+                    },
+                )
+                .await;
                 let host_out = out
                     .to_host::<m![{ Chips }, ShardRows, Hidden]>(&mut device.pdma)
                     .await
@@ -874,17 +878,18 @@ fn main() {
                     upload_qsa_inputs::<LayerRowAxis512>(&mut device).await;
                 let live = upload_live(&mut device, live_rows).await;
                 let tag = format!("qsa_r512_{pattern}");
-                let (out, host_us, task_us) = run_timed!(
-                    &tag,
-                    warmup,
-                    iters,
-                    spans,
-                    trace_out.as_deref(),
-                    launch(
-                        qwen4_35b_qsa_layer_r512,
-                        (&mut device, &layer, &input, &iq, &ik, &it, &kv, &live)
-                    )
-                );
+                let (out, host_us, task_us) = run_timed(
+                    (&tag, warmup, iters, trace_out.as_deref()),
+                    &spans,
+                    async || {
+                        launch(
+                            qwen4_35b_qsa_layer_r512,
+                            (&mut device, &layer, &input, &iq, &ik, &it, &kv, &live),
+                        )
+                        .await
+                    },
+                )
+                .await;
                 let host_out = out
                     .to_host::<m![{ Chips }, ShardRows512, Hidden]>(&mut device.pdma)
                     .await
@@ -917,28 +922,29 @@ fn main() {
                 } else {
                     format!("step_40l_r256_b{live_rows}_{pattern}")
                 };
-                let (out, host_us, task_us) = run_timed!(
-                    &tag,
-                    warmup,
-                    iters,
-                    spans,
-                    trace_out.as_deref(),
-                    launch(
-                        qwen4_35b_step_40l,
-                        (
-                            &mut device,
-                            &model,
-                            &mut state,
-                            &input,
-                            &gates,
-                            &iq,
-                            &ik,
-                            &it,
-                            &kv,
-                            &live
+                let (out, host_us, task_us) = run_timed(
+                    (&tag, warmup, iters, trace_out.as_deref()),
+                    &spans,
+                    async || {
+                        launch(
+                            qwen4_35b_step_40l,
+                            (
+                                &mut device,
+                                &model,
+                                &mut state,
+                                &input,
+                                &gates,
+                                &iq,
+                                &ik,
+                                &it,
+                                &kv,
+                                &live,
+                            ),
                         )
-                    )
-                );
+                        .await
+                    },
+                )
+                .await;
                 let host_out = out
                     .to_host::<m![{ Chips }, ShardRows, Hidden]>(&mut device.pdma)
                     .await
@@ -967,28 +973,29 @@ fn main() {
                     upload_qsa_inputs::<LayerRowAxis512>(&mut device).await;
                 let live = upload_live(&mut device, live_rows).await;
                 let tag = format!("step_40l_r512_{pattern}");
-                let (out, host_us, task_us) = run_timed!(
-                    &tag,
-                    warmup,
-                    iters,
-                    spans,
-                    trace_out.as_deref(),
-                    launch(
-                        qwen4_35b_step_40l_r512,
-                        (
-                            &mut device,
-                            &model,
-                            &mut state,
-                            &input,
-                            &gates,
-                            &iq,
-                            &ik,
-                            &it,
-                            &kv,
-                            &live
+                let (out, host_us, task_us) = run_timed(
+                    (&tag, warmup, iters, trace_out.as_deref()),
+                    &spans,
+                    async || {
+                        launch(
+                            qwen4_35b_step_40l_r512,
+                            (
+                                &mut device,
+                                &model,
+                                &mut state,
+                                &input,
+                                &gates,
+                                &iq,
+                                &ik,
+                                &it,
+                                &kv,
+                                &live,
+                            ),
                         )
-                    )
-                );
+                        .await
+                    },
+                )
+                .await;
                 let host_out = out
                     .to_host::<m![{ Chips }, ShardRows512, Hidden]>(&mut device.pdma)
                     .await

@@ -4,9 +4,7 @@ use super::sum::Windowed;
 use super::{Batch, BatchMut, Extent, Flat, Float, Registers, Rows, Segment, Width, Window};
 use crate::load::Load;
 use crate::ops::vector::Zip;
-use crate::schedule::algebra::{
-    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
-};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, is_legal_mapping};
 use crate::tensor::memory::residency::Residency;
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
@@ -85,13 +83,29 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: Float, S: M + 'static, Chips: M]
-    for Subtract,
-    input = (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
-    output = HbmTensor<D, Chips, S>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: Float, S: M + 'static, Chips: M, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<(&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>), PlainEnvArg, &mut ()>
+    for Subtract
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&HbmTensor<D, Chips, S>, &HbmTensor<D, Chips, S>),
+    ) -> HbmTensor<D, Chips, S> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<'x, 'y, D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
     !Op<(
@@ -195,27 +209,87 @@ impl<
     }
 }
 
-impl_plain_env!(
-    ['x, 'y ; D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
-    for Subtract,
-    input = (
-        &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
-        &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    ),
-    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    'x,
+    'y,
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Subtract
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
 
-impl_plain_env!(
-    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
-    for Subtract,
-    input = (
-        DmTensor<D, Chips, Cluster, Slice, InSlice>,
-        DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    ),
-    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    default_method = Method<{ Context::Main }>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'y DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Subtract
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl Subtract {
     pub(crate) fn dm_on<

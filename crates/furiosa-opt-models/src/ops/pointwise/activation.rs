@@ -5,9 +5,7 @@ use crate::load::Load;
 use crate::ops::index::packed::Timestep;
 use crate::ops::normalization::{Chunk, Spread};
 use crate::ops::vector::Silu as _;
-use crate::schedule::algebra::{
-    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
-};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, is_legal_mapping};
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
 use crate::{Module, Op};
@@ -316,13 +314,28 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: Float, S: M + 'static, Chips: M]
-    for Silu,
-    input = &HbmTensor<D, Chips, S>,
-    output = HbmTensor<D, Chips, S>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: Float, S: M + 'static, Chips: M, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<&HbmTensor<D, Chips, S>, PlainEnvArg, &mut ()> for Silu
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &HbmTensor<D, Chips, S>,
+    ) -> HbmTensor<D, Chips, S> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static>
     !Op<&DmTensor<D, Chips, Cluster, Slice, InSlice>> for Silu
@@ -398,21 +411,63 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
-    for Silu,
-    input = &DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<&DmTensor<D, Chips, Cluster, Slice, InSlice>, PlainEnvArg, &mut ()> for Silu
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
 
-impl_plain_env!(
-    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
-    for Silu,
-    input = DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    default_method = Method<{ Context::Main }>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<DmTensor<D, Chips, Cluster, Slice, InSlice>, PlainEnvArg, &mut ()> for Silu
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: DmTensor<D, Chips, Cluster, Slice, InSlice>,
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// 1 / (1 + exp(-x)), preserving any input chip mapping.
 #[derive(Clone, Copy, Default, DeviceSend, Load)]

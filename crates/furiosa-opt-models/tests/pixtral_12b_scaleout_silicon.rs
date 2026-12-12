@@ -9,9 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use furiosa_opt_models::models::decoder::attention::Geometry;
-use furiosa_opt_models::models::decoder::attention::pixtral_12b::{
-    Block as Fp8Layer, Size, Step as Step40L,
-};
+use furiosa_opt_models::models::decoder::attention::pixtral_12b::{Block as Fp8Layer, Size};
 use furiosa_opt_models::ops::attention::gqa::{Cache, Pages, Windowed};
 use furiosa_opt_models::ops::index::table::{BlockCounts, BlockIndex};
 use furiosa_opt_models::ops::linear::{ColumnSlice, Linear, QuantizeRows, Quantized};
@@ -19,7 +17,7 @@ use furiosa_opt_models::ops::normalization::RmsNorm;
 use furiosa_opt_models::ops::rotary::Rotary;
 use furiosa_opt_models::schedule::decoder::fp8_block::{
     AttnBlocks, AttnPages, AttnRotation, BlockRows, DefaultRows as Rows,
-    DefaultWindows as ContextWindows, Fp8Linear, GateUp, KvRows, QkvWidth,
+    DefaultWindows as ContextWindows, Fp8DecoderSingle, Fp8Linear, GateUp, KvRows, QkvWidth,
 };
 use furiosa_opt_models::tensor::cache::{Block, Blocks, KeyValue};
 use furiosa_opt_models::tensor::form::{Weight, fp8, grouped};
@@ -40,10 +38,12 @@ type Head = <G as Geometry>::Head;
 const LAYERS: usize = G::LAYERS;
 const EPSILON: usize = G::EPSILON;
 
+type SingleLayer = Fp8DecoderSingle<G, 64>;
+
 #[device(chip = 1)]
 fn step_1l(
     device: &mut Device,
-    model: &Step40L,
+    model: &SingleLayer,
     x: &BlockRows<G>,
     rotation: &AttnRotation<G>,
     cache: &AttnBlocks<G>,
@@ -354,7 +354,7 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
     });
 
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).expect("open 1-chip RNGD");
-    let model = Step40L {
+    let model = SingleLayer {
         entry_norm: Quantized(upload_norm(&mut device, 1).await),
         layer: Fp8Layer {
             qkv_proj: upload_fp8::<Hidden, QkvWidth<G>>(&mut device, 2).await,
@@ -471,7 +471,7 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
         let mut table_vec = vec![0_i32; Rows::SIZE * ContextWindows::SIZE * BlockIndex::SIZE];
         let mut len_vec = vec![1_i32; ContextWindows::SIZE * Rows::SIZE];
         let mut bias_vec = vec![f32::NEG_INFINITY; Rows::SIZE * ContextWindows::SIZE * Cache::SIZE];
-        let mut row0_blocks = Vec::with_capacity(blocks_per_row);
+        let mut all_row_blocks = vec![Vec::with_capacity(blocks_per_row); cell.live];
 
         for r in 0..cell.live {
             for w in 0..n_win {
@@ -487,8 +487,8 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
                     };
                     table_vec[(r * ContextWindows::SIZE + w) * BlockIndex::SIZE + b] =
                         (phys as i32) * stride;
-                    if r == 0 && w * BlockIndex::SIZE + b < blocks_per_row {
-                        row0_blocks.push(phys);
+                    if w * BlockIndex::SIZE + b < blocks_per_row {
+                        all_row_blocks[r].push(phys);
                     }
                 }
                 let valid = if cell.shared_prefix {
@@ -574,6 +574,11 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
             }
             last_out = Some(out);
         }
+        assert!(
+            !times.is_empty(),
+            "{}: missing Task span in NPU trace",
+            cell.name
+        );
         times.sort_by(|a, b| a.total_cmp(b));
         let med_us = times[times.len() / 2];
 
@@ -598,20 +603,30 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
         assert_eq!(nans, 0, "{}: {nans} NaNs in output", cell.name);
         assert_eq!(infs, 0, "{}: {infs} Infs in output", cell.name);
 
-        let expected = cpu_ref_row(0, cell, &row0_blocks);
         let mut err_sq = 0.0_f64;
         let mut ref_sq = 0.0_f64;
-        for c in 0..Hidden::SIZE {
-            let got = f64::from(out_host[c].to_f32());
-            let want = expected[c];
-            err_sq += (got - want) * (got - want);
-            ref_sq += want * want;
+        let mut max_row_rel_l2 = 0.0_f64;
+        for (r, row_blocks) in all_row_blocks.iter().enumerate() {
+            let expected = cpu_ref_row(r, cell, row_blocks);
+            let mut row_err_sq = 0.0_f64;
+            let mut row_ref_sq = 0.0_f64;
+            let row_base = r * Hidden::SIZE;
+            for c in 0..Hidden::SIZE {
+                let got = f64::from(out_host[row_base + c].to_f32());
+                let want = expected[c];
+                row_err_sq += (got - want) * (got - want);
+                row_ref_sq += want * want;
+            }
+            let row_rel = (row_err_sq / row_ref_sq.max(1e-12)).sqrt();
+            max_row_rel_l2 = max_row_rel_l2.max(row_rel);
+            err_sq += row_err_sq;
+            ref_sq += row_ref_sq;
         }
         let rel_l2 = (err_sq / ref_sq.max(1e-12)).sqrt();
         let (hbm_us, compute_us, sol_us) = theoretical_sol_us(cell);
         let sol_pct = 100.0 * sol_us / med_us;
         eprintln!(
-            "{:<8} | {:>4} | {:>5} | {:>9.1} | {:>9.2} | {:>9.1} | {:>7.1}% | {:>10.5} (hbm={:.1}us, cmp={:.1}us)",
+            "{:<8} | {:>4} | {:>5} | {:>9.1} | {:>9.2} | {:>9.1} | {:>7.1}% | {:>10.5} (max_row={:.5}, hbm={:.1}us, cmp={:.1}us)",
             cell.name,
             cell.live,
             cell.ctx,
@@ -620,12 +635,13 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
             sol_us,
             sol_pct,
             rel_l2,
+            max_row_rel_l2,
             hbm_us,
             compute_us,
         );
         assert!(
-            rel_l2 < 2e-2,
-            "{}: CPU FP64/W8A8 parity failed rel_l2={rel_l2:.5} >= 2e-2",
+            rel_l2 < 2e-2 && max_row_rel_l2 < 2e-2,
+            "{}: CPU FP64/W8A8 full-row parity failed rel_l2={rel_l2:.5} max_row_rel_l2={max_row_rel_l2:.5} >= 2e-2",
             cell.name
         );
     }

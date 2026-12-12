@@ -5,7 +5,7 @@ use super::index::{BlockSelection, Selection, TopK, TopKBlocks};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::index::gather::Gather;
-use crate::schedule::algebra::{Method, Quant, Transfer, impl_plain_env};
+use crate::schedule::algebra::{Method, Quant, Transfer};
 use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
@@ -478,30 +478,55 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        Rows: AxisName,
-        Heads: AxisName,
-        Latent: AxisName,
-        Rotary: AxisName,
-        Window: AxisName,
-        const TOP_K: usize,
-        const BITS: usize,
-        Source,
-        Chips: M + 'static
-    ]
-    for SparseLatentAttend<Heads, Latent, Rotary, TOP_K, F32<BITS>>,
-    input = (
-        &LatentQuery<Rows, Heads, Latent, Rotary, Chips>,
-        &PagedLatent<Latent, Rotary, Chips>,
-        &LocalWindow<Rows, Window, Chips>,
-        Source,
-    ),
-    output = HeadRows<bf16, Rows, Heads, Latent, Chips>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-    where
-        Source: HistorySource<Rows, Heads, Latent, Rotary, Chips>
-);
+impl<
+    Rows: AxisName,
+    Heads: AxisName,
+    Latent: AxisName,
+    Rotary: AxisName,
+    Window: AxisName,
+    Source,
+    Chips: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const TOP_K: usize,
+    const BITS: usize,
+>
+    crate::Module<
+        (
+            &LatentQuery<Rows, Heads, Latent, Rotary, Chips>,
+            &PagedLatent<Latent, Rotary, Chips>,
+            &LocalWindow<Rows, Window, Chips>,
+            Source,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for SparseLatentAttend<Heads, Latent, Rotary, TOP_K, F32<BITS>>
+where
+    Source: HistorySource<Rows, Heads, Latent, Rotary, Chips>,
+{
+    type Output = HeadRows<bf16, Rows, Heads, Latent, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &LatentQuery<Rows, Heads, Latent, Rotary, Chips>,
+            &PagedLatent<Latent, Rotary, Chips>,
+            &LocalWindow<Rows, Window, Chips>,
+            Source,
+        ),
+    ) -> HeadRows<bf16, Rows, Heads, Latent, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 #[derive(Clone, Debug)]
 struct GqaGroups<Heads, KvHeads>(PhantomData<(Heads, KvHeads)>);
@@ -816,27 +841,52 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        Rows: AxisName,
-        Heads: AxisName,
-        KvHeads: AxisName,
-        Head: AxisName,
-        Rotary: AxisName,
-        const TOP_K: usize,
-        const BITS: usize,
-        Chips: M + 'static
-    ]
-    for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>,
-    input = (
-        &HeadRows<bf16, Rows, Heads, Head, Chips>,
-        &PagedGqa<KvHeads, Head, Chips>,
-        &Selection<Rows, TOP_K, Chips>,
-        &Value<Chips>,
-    ),
-    output = HeadRows<bf16, Rows, Heads, Head, Chips>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Rows: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    Chips: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const TOP_K: usize,
+    const BITS: usize,
+>
+    crate::Module<
+        (
+            &HeadRows<bf16, Rows, Heads, Head, Chips>,
+            &PagedGqa<KvHeads, Head, Chips>,
+            &Selection<Rows, TOP_K, Chips>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
+    type Output = HeadRows<bf16, Rows, Heads, Head, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HeadRows<bf16, Rows, Heads, Head, Chips>,
+            &PagedGqa<KvHeads, Head, Chips>,
+            &Selection<Rows, TOP_K, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> HeadRows<bf16, Rows, Heads, Head, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     Rows: AxisName,
@@ -917,28 +967,53 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        Rows: AxisName,
-        QWidth: AxisName,
-        Heads: AxisName,
-        KvHeads: AxisName,
-        Head: AxisName,
-        Rotary: AxisName,
-        const TOP_K: usize,
-        const BITS: usize,
-        Chips: M + 'static
-    ]
-    for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>,
-    input = (
-        &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
-        &PagedGqa<KvHeads, Head, Chips>,
-        &Selection<Rows, TOP_K, Chips>,
-        &Value<Chips>,
-    ),
-    output = HbmTensor<bf16, Chips, m![Rows, QWidth]>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Rows: AxisName,
+    QWidth: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    Chips: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const TOP_K: usize,
+    const BITS: usize,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+            &PagedGqa<KvHeads, Head, Chips>,
+            &Selection<Rows, TOP_K, Chips>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, QWidth]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+            &PagedGqa<KvHeads, Head, Chips>,
+            &Selection<Rows, TOP_K, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![Rows, QWidth]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     Rows: AxisName,
@@ -1326,29 +1401,54 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        Rows: AxisName,
-        Pages: AxisName,
-        Block: AxisName,
-        Heads: AxisName,
-        KvHeads: AxisName,
-        Head: AxisName,
-        Rotary: AxisName,
-        const TOP_K: usize,
-        const BITS: usize,
-        Chips: M + 'static
-    ]
-    for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>,
-    input = (
-        &HeadRows<bf16, Rows, Heads, Head, Chips>,
-        &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
-        &BlockSelection<Rows, TOP_K, Block, Chips>,
-        &Value<Chips>,
-    ),
-    output = HeadRows<bf16, Rows, Heads, Head, Chips>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Rows: AxisName,
+    Pages: AxisName,
+    Block: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    Chips: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const TOP_K: usize,
+    const BITS: usize,
+>
+    crate::Module<
+        (
+            &HeadRows<bf16, Rows, Heads, Head, Chips>,
+            &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+            &BlockSelection<Rows, TOP_K, Block, Chips>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
+    type Output = HeadRows<bf16, Rows, Heads, Head, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HeadRows<bf16, Rows, Heads, Head, Chips>,
+            &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+            &BlockSelection<Rows, TOP_K, Block, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> HeadRows<bf16, Rows, Heads, Head, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     Rows: AxisName,
@@ -1433,30 +1533,55 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        Rows: AxisName,
-        QWidth: AxisName,
-        Pages: AxisName,
-        Block: AxisName,
-        Heads: AxisName,
-        KvHeads: AxisName,
-        Head: AxisName,
-        Rotary: AxisName,
-        const TOP_K: usize,
-        const BITS: usize,
-        Chips: M + 'static
-    ]
-    for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>,
-    input = (
-        &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
-        &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
-        &BlockSelection<Rows, TOP_K, Block, Chips>,
-        &Value<Chips>,
-    ),
-    output = HbmTensor<bf16, Chips, m![Rows, QWidth]>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Rows: AxisName,
+    QWidth: AxisName,
+    Pages: AxisName,
+    Block: AxisName,
+    Heads: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Rotary: AxisName,
+    Chips: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const TOP_K: usize,
+    const BITS: usize,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+            &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+            &BlockSelection<Rows, TOP_K, Block, Chips>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for SparseLatentAttend<Heads, Head, Rotary, TOP_K, F32<BITS>>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, QWidth]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![Rows, QWidth]>,
+            &PagedGqaBlocks<Pages, Block, KvHeads, Head, Chips>,
+            &BlockSelection<Rows, TOP_K, Block, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![Rows, QWidth]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 #[derive(Clone, Debug)]
 struct GqaStepBlocks<W, KvHeads, Block, const TOP_K: usize>(PhantomData<(W, KvHeads, Block)>);

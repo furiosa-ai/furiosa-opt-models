@@ -16,7 +16,7 @@ use super::{DmRoutes, Routes};
 use crate::load::Load;
 use crate::ops::pointwise::Float;
 use crate::schedule::algebra::{
-    Context, Method, Quant, Transfer, impl_plain_env, is_legal_convert, is_legal_mapping,
+    Context, Method, Quant, Transfer, is_legal_convert, is_legal_mapping,
 };
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::residency::Residency;
@@ -368,55 +368,87 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        D: Float,
-        Rows: AxisName,
-        Cl: M,
-        E: M,
-        Experts: AxisName,
-        Groups: AxisName,
-        TopGroups: AxisName,
-        TopK: AxisName,
-        const RENORMALIZE: bool,
-        const SCALE: u32,
-        Chips: M,
-        Bias,
-        Ranks
-    ]
-    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>,
-    input = &DmTensor<D, Chips, Cl, m![Rows # 256], E>,
-    output = DmRoutes<Rows, TopK, Chips>,
-    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>
-    where
-        Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
-        Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>
-);
+impl<
+    D: Float,
+    Rows: AxisName,
+    Cl: M,
+    E: M,
+    Experts: AxisName,
+    Groups: AxisName,
+    TopGroups: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    Bias,
+    Ranks,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const RENORMALIZE: bool,
+    const SCALE: u32,
+> crate::Module<&DmTensor<D, Chips, Cl, m![Rows # 256], E>, PlainEnvArg, &mut ()>
+    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
+where
+    Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+    Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
+{
+    type Output = DmRoutes<Rows, TopK, Chips>;
 
-impl_plain_env!(
-    [
-        D: Float,
-        Rows: AxisName,
-        Cl: M,
-        E: M,
-        Experts: AxisName,
-        Groups: AxisName,
-        TopGroups: AxisName,
-        TopK: AxisName,
-        const RENORMALIZE: bool,
-        const SCALE: u32,
-        Chips: M,
-        Bias,
-        Ranks
-    ]
-    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>,
-    input = DmTensor<D, Chips, Cl, m![Rows # 256], E>,
-    output = DmRoutes<Rows, TopK, Chips>,
-    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>
-    where
-        Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
-        Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &DmTensor<D, Chips, Cl, m![Rows # 256], E>,
+    ) -> DmRoutes<Rows, TopK, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    D: Float,
+    Rows: AxisName,
+    Cl: M,
+    E: M,
+    Experts: AxisName,
+    Groups: AxisName,
+    TopGroups: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    Bias,
+    Ranks,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const RENORMALIZE: bool,
+    const SCALE: u32,
+> crate::Module<DmTensor<D, Chips, Cl, m![Rows # 256], E>, PlainEnvArg, &mut ()>
+    for GroupScoreRouter<Experts, Groups, TopGroups, TopK, RENORMALIZE, SCALE, Chips, Bias, Ranks>
+where
+    Bias: Borrow<HbmTensor<f32, Chips, m![Experts]>>,
+    Ranks: Borrow<HbmTensor<i32, Chips, m![Experts]>>,
+{
+    type Output = DmRoutes<Rows, TopK, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: DmTensor<D, Chips, Cl, m![Rows # 256], E>,
+    ) -> DmRoutes<Rows, TopK, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Single-wave tile height (`Rows` when `<= 256`, else `256`) so `Rows / RouterTile` always divides cleanly.
 #[derive(Clone, Debug)]

@@ -120,38 +120,46 @@ pub type Vocabulary = geometry::Vocabulary<151936>;
 
 const EPSILON: usize = 1e-6_f32.to_bits() as usize;
 
-macro_rules! const_axis {
-    ($($ty:ident = $def:tt => $name:literal;)*) => {$(
-        #[derive(Clone, Debug)]
-        pub struct $ty<const N: usize = $def>;
-        impl<const N: usize> AxisName for $ty<N> {
-            const NAME: Ident = Ident::new($name);
-            const SIZE: usize = N;
-        }
-    )*};
+#[derive(Clone, Debug)]
+pub struct Heads<const N: usize = 4>;
+impl<const N: usize> AxisName for Heads<N> {
+    const NAME: Ident = Ident::new("KvHeads");
+    const SIZE: usize = N;
 }
 
-const_axis! {
-    Heads = 4 => "KvHeads";
-    Queries = 32 => "Queries";
-    ExpertCount = EXPERTS => "ExpertCount";
-    Selected = 8 => "Selected";
+#[derive(Clone, Debug)]
+pub struct Queries<const N: usize = 32>;
+impl<const N: usize> AxisName for Queries<N> {
+    const NAME: Ident = Ident::new("Queries");
+    const SIZE: usize = N;
 }
 
-macro_rules! head_width {
-    ($($ty:ident<$p:ident = $def:ty> => $name:literal;)*) => {$(
-        #[derive(Clone, Debug)]
-        pub struct $ty<$p = $def>(PhantomData<$p>);
-        impl<$p: AxisName> AxisName for $ty<$p> {
-            const NAME: Ident = Ident::new($name);
-            const SIZE: usize = $p::SIZE * Head::SIZE;
-        }
-    )*};
+#[derive(Clone, Debug)]
+pub struct ExpertCount<const N: usize = EXPERTS>;
+impl<const N: usize> AxisName for ExpertCount<N> {
+    const NAME: Ident = Ident::new("ExpertCount");
+    const SIZE: usize = N;
 }
 
-head_width! {
-    QueryWidth<Q = Queries> => "QueryWidth";
-    KvWidth<K = Heads> => "KvWidth";
+#[derive(Clone, Debug)]
+pub struct Selected<const N: usize = 8>;
+impl<const N: usize> AxisName for Selected<N> {
+    const NAME: Ident = Ident::new("Selected");
+    const SIZE: usize = N;
+}
+
+#[derive(Clone, Debug)]
+pub struct QueryWidth<Q = Queries>(PhantomData<Q>);
+impl<Q: AxisName> AxisName for QueryWidth<Q> {
+    const NAME: Ident = Ident::new("QueryWidth");
+    const SIZE: usize = Q::SIZE * Head::SIZE;
+}
+
+#[derive(Clone, Debug)]
+pub struct KvWidth<K = Heads>(PhantomData<K>);
+impl<K: AxisName> AxisName for KvWidth<K> {
+    const NAME: Ident = Ident::new("KvWidth");
+    const SIZE: usize = K::SIZE * Head::SIZE;
 }
 
 #[derive(Clone, Debug)]
@@ -167,30 +175,38 @@ impl<Q: AxisName, K: AxisName> AxisName for Groups<Q, K> {
 /// A published Qwen3 MoE checkpoint size, by its hub spelling.
 pub struct Size<const N: &'static str>;
 
-macro_rules! size_geometry {
-    ($($size:literal => ($q:literal, $h:literal, $i:literal, $l:expr);)*) => {$(
-        impl Geometry for Size<$size> {
-            const SIZE: &'static str = $size;
-            const FAMILY: &'static str = "qwen3_moe";
-            type Queries = QueryWidth<Queries<$q>>;
-            type Hidden = geometry::Hidden<$h>;
-            type Intermediate = swiglu::Intermediate<$i>;
-            type Vocabulary = Vocabulary;
-            type KvHeads = Heads;
-            type Groups = Groups<Queries<$q>, Heads>;
-            type Head = Head;
-            type Layers<L> = [L; Self::LAYERS];
-            type Norm<W: AxisName, X: Memory> = WeightNorm<W, X, EPSILON>;
-            const LAYERS: usize = $l;
-            const EPSILON: usize = EPSILON;
-            const TIED_EMBEDDINGS: bool = false;
-        }
-    )*};
+impl Geometry for Size<"30B-A3B"> {
+    const SIZE: &'static str = "30B-A3B";
+    const FAMILY: &'static str = "qwen3_moe";
+    type Queries = QueryWidth<Queries<32>>;
+    type Hidden = geometry::Hidden<2048>;
+    type Intermediate = swiglu::Intermediate<768>;
+    type Vocabulary = Vocabulary;
+    type KvHeads = Heads;
+    type Groups = Groups<Queries<32>, Heads>;
+    type Head = Head;
+    type Layers<L> = [L; Self::LAYERS];
+    type Norm<W: AxisName, X: Memory> = WeightNorm<W, X, EPSILON>;
+    const LAYERS: usize = LAYERS;
+    const EPSILON: usize = EPSILON;
+    const TIED_EMBEDDINGS: bool = false;
 }
 
-size_geometry! {
-    "30B-A3B" => (32, 2048, 768, LAYERS);
-    "235B-A22B" => (64, 4096, 1536, 94);
+impl Geometry for Size<"235B-A22B"> {
+    const SIZE: &'static str = "235B-A22B";
+    const FAMILY: &'static str = "qwen3_moe";
+    type Queries = QueryWidth<Queries<64>>;
+    type Hidden = geometry::Hidden<4096>;
+    type Intermediate = swiglu::Intermediate<1536>;
+    type Vocabulary = Vocabulary;
+    type KvHeads = Heads;
+    type Groups = Groups<Queries<64>, Heads>;
+    type Head = Head;
+    type Layers<L> = [L; Self::LAYERS];
+    type Norm<W: AxisName, X: Memory> = WeightNorm<W, X, EPSILON>;
+    const LAYERS: usize = 94;
+    const EPSILON: usize = EPSILON;
+    const TIED_EMBEDDINGS: bool = false;
 }
 
 /// Family-specific fields of a Qwen3 MoE checkpoint.

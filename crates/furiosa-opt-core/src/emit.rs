@@ -151,27 +151,45 @@ impl ScheduleSpec {
                 require_nonempty(field, val)?;
             }
         }
-        let mut defined: HashSet<String> = ["device", "model", "state"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        let mut mutable: HashSet<String> =
-            ["device", "state"].into_iter().map(str::to_owned).collect();
+        let mut scope = Scope {
+            defined: ["device", "model", "state"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            mutable: ["device", "state"].into_iter().map(str::to_owned).collect(),
+        };
         for param in &self.params {
-            if let Some(name) = param.name.strip_prefix("mut ") {
-                defined.insert(name.to_owned());
-                mutable.insert(name.to_owned());
-            } else {
-                defined.insert(param.name.clone());
-            }
+            let (name, is_mut) = strip_mut(&param.name);
+            scope.bind(name, is_mut);
         }
         let maps: HashMap<&str, &MappingSpec> =
             self.mappings.iter().map(|m| (m.name.as_str(), m)).collect();
-        validate_stmts(&self.stmts, &maps, &mut defined, &mut mutable)?;
+        validate_stmts(&self.stmts, &maps, &mut scope)?;
         if !self.result.trim().is_empty() {
-            require_defined("result", &self.result, &defined)?;
+            require_defined("result", &self.result, &scope.defined)?;
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct Scope {
+    defined: HashSet<String>,
+    mutable: HashSet<String>,
+}
+
+impl Scope {
+    fn bind(&mut self, name: &str, is_mut: bool) {
+        self.defined.insert(name.to_owned());
+        if is_mut {
+            self.mutable.insert(name.to_owned());
+        } else {
+            self.mutable.remove(name);
+        }
+    }
+
+    fn is_mutable(&self, name: &str) -> bool {
+        self.defined.contains(name) && self.mutable.contains(name)
     }
 }
 
@@ -281,8 +299,7 @@ fn require_nonempty(field: &'static str, value: &str) -> Result<(), EmitError> {
 fn validate_stmts(
     stmts: &[Stmt],
     maps: &HashMap<&str, &MappingSpec>,
-    defined: &mut HashSet<String>,
-    mutable: &mut HashSet<String>,
+    scope: &mut Scope,
 ) -> Result<(), EmitError> {
     for stmt in stmts {
         match stmt {
@@ -301,23 +318,20 @@ fn validate_stmts(
                 }
                 require_nonempty("Run.path", path)?;
                 require_nonempty("Run.state_expr", state_expr)?;
-                require_defined("Run.state_expr", state_expr, defined)?;
+                require_defined("Run.state_expr", state_expr, &scope.defined)?;
                 for arg in args {
-                    require_defined("Run.args", arg, defined)?;
+                    require_defined("Run.args", arg, &scope.defined)?;
                 }
                 let (name, is_mut) = strip_mut(bind);
                 if *assign {
-                    if !defined.contains(name) || !mutable.contains(name) {
+                    if !scope.is_mutable(name) {
                         return Err(EmitError::InvalidField {
                             field: "Run.bind",
                             value: format!("assign target `{name}` must be a mutable var in scope"),
                         });
                     }
                 } else {
-                    defined.insert(name.to_owned());
-                    if is_mut {
-                        mutable.insert(name.to_owned());
-                    }
+                    scope.bind(name, is_mut);
                 }
             }
             Stmt::Convert {
@@ -336,7 +350,7 @@ fn validate_stmts(
                 require_nonempty("Convert.from_map", from_map)?;
                 require_nonempty("Convert.to_map", to_map)?;
                 require_nonempty("Convert.arg", arg)?;
-                require_defined("Convert.arg", arg, defined)?;
+                require_defined("Convert.arg", arg, &scope.defined)?;
                 if !(matches!(transfer, Transfer::Noop) && from_map == to_map) {
                     match (maps.get(from_map.as_str()), maps.get(to_map.as_str())) {
                         (Some(from), Some(to)) => {
@@ -380,17 +394,14 @@ fn validate_stmts(
                 }
                 let (name, is_mut) = strip_mut(bind);
                 if *assign {
-                    if !defined.contains(name) || !mutable.contains(name) {
+                    if !scope.is_mutable(name) {
                         return Err(EmitError::InvalidField {
                             field: "Convert.bind",
                             value: format!("assign target `{name}` must be a mutable var in scope"),
                         });
                     }
                 } else {
-                    defined.insert(name.to_owned());
-                    if is_mut {
-                        mutable.insert(name.to_owned());
-                    }
+                    scope.bind(name, is_mut);
                 }
             }
             Stmt::Begin {
@@ -404,26 +415,22 @@ fn validate_stmts(
                 require_binding("Begin.state_bind", state_bind)?;
                 require_nonempty("Begin.path", path)?;
                 for arg in args {
-                    require_defined("Begin.args", arg, defined)?;
+                    require_defined("Begin.args", arg, &scope.defined)?;
                 }
                 for raw in [bind, state_bind] {
                     let (name, is_mut) = strip_mut(raw);
-                    defined.insert(name.to_owned());
-                    if is_mut {
-                        mutable.insert(name.to_owned());
-                    }
+                    scope.bind(name, is_mut);
                 }
             }
             Stmt::For { var, bound, body } => {
                 require_ident("For.var", var)?;
                 require_nonempty("For.bound", bound)?;
                 if !bound.trim().chars().all(|c| c.is_ascii_digit()) {
-                    require_defined("For.bound", bound, defined)?;
+                    require_defined("For.bound", bound, &scope.defined)?;
                 }
-                let mut child_def = defined.clone();
-                let mut child_mut = mutable.clone();
-                child_def.insert(var.clone());
-                validate_stmts(body, maps, &mut child_def, &mut child_mut)?;
+                let mut child = scope.clone();
+                child.bind(var, false);
+                validate_stmts(body, maps, &mut child)?;
             }
             Stmt::Branch {
                 cond,
@@ -437,9 +444,9 @@ fn validate_stmts(
                         value: cond.clone(),
                     });
                 }
-                require_defined("Branch.cond", cond, defined)?;
-                validate_stmts(then_body, maps, &mut defined.clone(), &mut mutable.clone())?;
-                validate_stmts(else_body, maps, &mut defined.clone(), &mut mutable.clone())?;
+                require_defined("Branch.cond", cond, &scope.defined)?;
+                validate_stmts(then_body, maps, &mut scope.clone())?;
+                validate_stmts(else_body, maps, &mut scope.clone())?;
             }
         }
     }
@@ -508,5 +515,46 @@ mod tests {
             "result": "y"
         }"#;
         assert!(ScheduleSpec::from_json(noop_same).is_ok());
+    }
+
+    /// Shadowing a mutable variable with an immutable binding revokes assignability.
+    #[test]
+    fn rejects_assign_after_immutable_shadow() {
+        let run_shadow = r#"{
+            "fn_name": "s", "model_type": "M", "state_type": "S",
+            "params": [{"name": "x", "ty": "usize"}],
+            "stmts": [
+                {"kind": "Run", "bind": "mut y", "path": "a", "context": "Main", "transfer": "Noop", "state_expr": "state", "args": ["x"]},
+                {"kind": "Run", "bind": "y", "path": "b", "context": "Main", "transfer": "Noop", "state_expr": "state", "args": ["y"]},
+                {"kind": "Run", "bind": "y", "assign": true, "path": "c", "context": "Main", "transfer": "Noop", "state_expr": "state", "args": ["y"]}
+            ],
+            "result": "y"
+        }"#;
+        assert!(ScheduleSpec::from_json(run_shadow).is_err());
+
+        let convert_shadow = r#"{
+            "fn_name": "s", "model_type": "M", "state_type": "S",
+            "params": [{"name": "x", "ty": "usize"}],
+            "mappings": [{"name": "A", "sequence": "1", "chip": "1", "cluster": "1", "slice": "1", "in_slice": "256"}],
+            "stmts": [
+                {"kind": "Run", "bind": "mut y", "path": "a", "context": "Main", "transfer": "Noop", "state_expr": "state", "args": ["x"]},
+                {"kind": "Convert", "bind": "y", "from_map": "A", "to_map": "A", "transfer": "Noop", "arg": "y"},
+                {"kind": "Convert", "bind": "y", "assign": true, "from_map": "A", "to_map": "A", "transfer": "Noop", "arg": "y"}
+            ],
+            "result": "y"
+        }"#;
+        assert!(ScheduleSpec::from_json(convert_shadow).is_err());
+
+        let for_shadow = r#"{
+            "fn_name": "s", "model_type": "M", "state_type": "S",
+            "params": [{"name": "mut i", "ty": "usize"}],
+            "stmts": [
+                {"kind": "For", "var": "i", "bound": "2", "body": [
+                    {"kind": "Run", "bind": "i", "assign": true, "path": "a", "context": "Main", "transfer": "Noop", "state_expr": "state", "args": ["i"]}
+                ]}
+            ],
+            "result": "i"
+        }"#;
+        assert!(ScheduleSpec::from_json(for_shadow).is_err());
     }
 }

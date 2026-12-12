@@ -8,9 +8,7 @@ use crate::ops::linear::rows::{ColumnSlice, KChunk, Quantized, QuantizedRows};
 use crate::ops::normalization::adaptive::blocks::{Block, Part};
 use crate::ops::normalization::adaptive::{gated_pairs, rows, table_row};
 use crate::ops::vector::Zip;
-use crate::schedule::algebra::{
-    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
-};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, is_legal_mapping};
 use crate::tensor::image::{Rows, Vector};
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
@@ -338,29 +336,92 @@ impl<
     }
 }
 
-impl_plain_env!(
-    ['x, 'b, 'g ; D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
-    for Add,
-    input = (
-        &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
-        &'b DmTensor<D, Chips, Cluster, Slice, InSlice>,
-        &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    ),
-    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    'x,
+    'b,
+    'g,
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'b DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Add
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
 
-impl_plain_env!(
-    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
-    for Add,
-    input = (
-        DmTensor<D, Chips, Cluster, Slice, InSlice>,
-        DmTensor<D, Chips, Cluster, Slice, InSlice>,
-        DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    ),
-    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &'x DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'b DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Add
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 #[derive(Clone, Debug)]
 struct DualElems<R, W>(core::marker::PhantomData<(R, W)>);
@@ -549,27 +610,87 @@ impl<
     }
 }
 
-impl_plain_env!(
-    ['v, 'g ; D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
-    for SigmoidMul,
-    input = (
-        &'v DmTensor<D, Chips, Cluster, Slice, InSlice>,
-        &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    ),
-    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    'v,
+    'g,
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &'v DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for SigmoidMul
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
 
-impl_plain_env!(
-    [D: Float, Chips: M, Cluster: M, Slice: M, InSlice: M + 'static]
-    for SigmoidMul,
-    input = (
-        DmTensor<D, Chips, Cluster, Slice, InSlice>,
-        DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    ),
-    output = DmTensor<D, Chips, Cluster, Slice, InSlice>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &'v DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            &'g DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    D: Float,
+    Chips: M,
+    Cluster: M,
+    Slice: M,
+    InSlice: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for SigmoidMul
+{
+    type Output = DmTensor<D, Chips, Cluster, Slice, InSlice>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+            DmTensor<D, Chips, Cluster, Slice, InSlice>,
+        ),
+    ) -> DmTensor<D, Chips, Cluster, Slice, InSlice> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<R: AxisName, W: AxisName, Chips: M>
     !Op<(
@@ -673,16 +794,38 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [R: AxisName, W: AxisName, Chips: M]
-    for SigmoidMul,
-    input = (
-        &HbmTensor<bf16, Chips, m![R, W]>,
-        &HbmTensor<bf16, Chips, m![R, W]>,
-    ),
-    output = HbmTensor<bf16, Chips, m![R, W]>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<R: AxisName, W: AxisName, Chips: M, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![R, W]>,
+            &HbmTensor<bf16, Chips, m![R, W]>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for SigmoidMul
+{
+    type Output = HbmTensor<bf16, Chips, m![R, W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![R, W]>,
+            &HbmTensor<bf16, Chips, m![R, W]>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![R, W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 #[derive(Clone, Debug)]
 struct GateTotalUnits<Total, const U: usize>(core::marker::PhantomData<Total>);

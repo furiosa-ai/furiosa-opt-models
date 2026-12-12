@@ -297,193 +297,256 @@ impl<From: Mapping, To: Mapping, const TRANSFER: Transfer> Default for Convert<F
     }
 }
 
-macro_rules! impl_convert_pair {
-    (
-        $from:ty => $to:ty,
-        [$($gen:tt)*],
-        check: |$tr:ident| $check:expr,
-        run_owned: |$device_o:ident, $input_o:ident| $body_owned:expr,
-        run: |$device:ident, $input:ident| $body:expr
-    ) => {
-        impl<$($gen)*, const TRANSFER: Transfer, const CTX: Context, const TR: Transfer, const Q: Quant>
-            Module<$from, Method<CTX, TR, Q>, &mut ()> for Convert<$from, $to, TRANSFER>
-        {
-            type Output = $to;
-
-            fn forward(
-                &self,
-                $device_o: &mut Device,
-                _: Method<CTX, TR, Q>,
-                _: &mut (),
-                $input_o: $from,
-            ) -> Self::Output {
-                const {
-                    assert!(is_legal_convert::<$from, $to>(TRANSFER));
-                    assert!(
-                        matches!(TR, Transfer::Noop) || same_transfer(TR, TRANSFER),
-                        "Method Transfer conflicts with Convert Transfer"
-                    );
-                    let $tr = TRANSFER;
-                    $check;
-                }
-                $body_owned
-            }
-        }
-
-        impl<$($gen)*, const TRANSFER: Transfer, const CTX: Context, const TR: Transfer, const Q: Quant>
-            Module<&$from, Method<CTX, TR, Q>, &mut ()> for Convert<$from, $to, TRANSFER>
-        {
-            type Output = $to;
-
-            fn forward(
-                &self,
-                $device: &mut Device,
-                _: Method<CTX, TR, Q>,
-                _: &mut (),
-                $input: &$from,
-            ) -> Self::Output {
-                const {
-                    assert!(is_legal_convert::<$from, $to>(TRANSFER));
-                    assert!(
-                        matches!(TR, Transfer::Noop) || same_transfer(TR, TRANSFER),
-                        "Method Transfer conflicts with Convert Transfer"
-                    );
-                    let $tr = TRANSFER;
-                    $check;
-                }
-                $body
-            }
-        }
-
-        impl<$($gen)*, const TRANSFER: Transfer> Module<$from, (), &mut ()>
-            for Convert<$from, $to, TRANSFER>
-        {
-            type Output = $to;
-
-            fn forward(&self, $device_o: &mut Device, _: (), _: &mut (), $input_o: $from) -> Self::Output {
-                const {
-                    assert!(is_legal_convert::<$from, $to>(TRANSFER));
-                    let $tr = TRANSFER;
-                    $check;
-                }
-                $body_owned
-            }
-        }
-
-        impl<$($gen)*, const TRANSFER: Transfer> Module<&$from, (), &mut ()>
-            for Convert<$from, $to, TRANSFER>
-        {
-            type Output = $to;
-
-            fn forward(&self, $device: &mut Device, _: (), _: &mut (), $input: &$from) -> Self::Output {
-                const {
-                    assert!(is_legal_convert::<$from, $to>(TRANSFER));
-                    let $tr = TRANSFER;
-                    $check;
-                }
-                $body
-            }
-        }
-    };
-    (
-        $from:ty => $to:ty,
-        [$($gen:tt)*],
-        check: |$tr:ident| $check:expr,
-        run: |$device:ident, $input:ident| $body:expr
-    ) => {
-        impl_convert_pair!(
-            $from => $to,
-            [$($gen)*],
-            check: |$tr| $check,
-            run_owned: |$device, $input| {
-                let $input = &$input;
-                $body
-            },
-            run: |$device, $input| $body
-        );
-    };
+/// Environment accepted by [`Convert`]: either plain `()` or a compatible [`Method`].
+pub trait ConvertEnv {
+    const CHECK_TRANSFER: Option<Transfer>;
 }
 
-// HBM -> DM via TDMA.
-impl_convert_pair!(
-    HbmTensor<D, C, E1> => DmTensor<D, C, K2, S2, E2>,
-    [D: Scalar, C: M, E1: M, K2: M, S2: M, E2: M],
-    check: |tr| assert!(
-        matches!(tr, Transfer::Tdma),
-        "HBM -> DM Convert requires Transfer::Tdma"
-    ),
-    run: |device, input| input.to_dm::<K2, S2, E2>(&mut device.tdma)
-);
+impl ConvertEnv for () {
+    const CHECK_TRANSFER: Option<Transfer> = None;
+}
 
-// DM -> HBM via TDMA.
-impl_convert_pair!(
-    DmTensor<D, C, K1, S1, E1> => HbmTensor<D, C, E2>,
-    [D: Scalar, C: M, K1: M, S1: M, E1: M, E2: M],
-    check: |tr| assert!(
-        matches!(tr, Transfer::Tdma),
-        "DM -> HBM Convert requires Transfer::Tdma"
-    ),
-    run: |device, input| input.to_hbm::<E2>(&mut device.tdma)
-);
+impl<const CTX: Context, const TR: Transfer, const Q: Quant> ConvertEnv for Method<CTX, TR, Q> {
+    const CHECK_TRANSFER: Option<Transfer> = Some(TR);
+}
 
-// DM -> DM via Noop, TDMA, Switch, or cross-chip PDMA.
-impl_convert_pair!(
-    DmTensor<D, C1, K1, S1, E1> => DmTensor<D, C2, K2, S2, E2>,
-    [D: Scalar, C1: M, K1: M, S1: M, E1: M, C2: M, K2: M, S2: M, E2: M],
-    check: |tr| {
+const fn assert_convert_env<From: Mapping, To: Mapping, E: ConvertEnv, const TRANSFER: Transfer>() {
+    assert!(is_legal_convert::<From, To>(TRANSFER));
+    if let Some(tr) = E::CHECK_TRANSFER {
         assert!(
-            matches!(
-                tr,
-                Transfer::Noop | Transfer::Tdma | Transfer::Switch | Transfer::Pdma
-            ),
-            "DM -> DM Convert requires Transfer::Noop, Transfer::Tdma, Transfer::Switch, or Transfer::Pdma"
+            matches!(tr, Transfer::Noop) || same_transfer(tr, TRANSFER),
+            "Method Transfer conflicts with Convert Transfer"
         );
-        if matches!(tr, Transfer::Switch) {
+    }
+}
+
+impl<D: Scalar, C: M, E1: M, K2: M, S2: M, E2: M, E: ConvertEnv, const TRANSFER: Transfer>
+    Module<HbmTensor<D, C, E1>, E, &mut ()>
+    for Convert<HbmTensor<D, C, E1>, DmTensor<D, C, K2, S2, E2>, TRANSFER>
+{
+    type Output = DmTensor<D, C, K2, S2, E2>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &mut (),
+        input: HbmTensor<D, C, E1>,
+    ) -> Self::Output {
+        self.forward(device, env, state, &input)
+    }
+}
+
+impl<D: Scalar, C: M, E1: M, K2: M, S2: M, E2: M, E: ConvertEnv, const TRANSFER: Transfer>
+    Module<&HbmTensor<D, C, E1>, E, &mut ()>
+    for Convert<HbmTensor<D, C, E1>, DmTensor<D, C, K2, S2, E2>, TRANSFER>
+{
+    type Output = DmTensor<D, C, K2, S2, E2>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: E,
+        _: &mut (),
+        input: &HbmTensor<D, C, E1>,
+    ) -> Self::Output {
+        const {
+            assert_convert_env::<HbmTensor<D, C, E1>, DmTensor<D, C, K2, S2, E2>, E, TRANSFER>();
             assert!(
-                is_legal_switch::<DmTensor<D, C1, K1, S1, E1>, DmTensor<D, C2, K2, S2, E2>>(),
-                "Transfer::Switch requires matching non-HBM Chip, Cluster, and Slice counts"
+                matches!(TRANSFER, Transfer::Tdma),
+                "HBM -> DM Convert requires Transfer::Tdma"
             );
         }
-    },
-    run_owned: |device, input| {
+        input.to_dm::<K2, S2, E2>(&mut device.tdma)
+    }
+}
+
+impl<D: Scalar, C: M, K1: M, S1: M, E1: M, E2: M, E: ConvertEnv, const TRANSFER: Transfer>
+    Module<DmTensor<D, C, K1, S1, E1>, E, &mut ()>
+    for Convert<DmTensor<D, C, K1, S1, E1>, HbmTensor<D, C, E2>, TRANSFER>
+{
+    type Output = HbmTensor<D, C, E2>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &mut (),
+        input: DmTensor<D, C, K1, S1, E1>,
+    ) -> Self::Output {
+        self.forward(device, env, state, &input)
+    }
+}
+
+impl<D: Scalar, C: M, K1: M, S1: M, E1: M, E2: M, E: ConvertEnv, const TRANSFER: Transfer>
+    Module<&DmTensor<D, C, K1, S1, E1>, E, &mut ()>
+    for Convert<DmTensor<D, C, K1, S1, E1>, HbmTensor<D, C, E2>, TRANSFER>
+{
+    type Output = HbmTensor<D, C, E2>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: E,
+        _: &mut (),
+        input: &DmTensor<D, C, K1, S1, E1>,
+    ) -> Self::Output {
+        const {
+            assert_convert_env::<DmTensor<D, C, K1, S1, E1>, HbmTensor<D, C, E2>, E, TRANSFER>();
+            assert!(
+                matches!(TRANSFER, Transfer::Tdma),
+                "DM -> HBM Convert requires Transfer::Tdma"
+            );
+        }
+        input.to_hbm::<E2>(&mut device.tdma)
+    }
+}
+
+const fn assert_dm_convert<
+    D: Scalar,
+    C1: M,
+    K1: M,
+    S1: M,
+    E1: M,
+    C2: M,
+    K2: M,
+    S2: M,
+    E2: M,
+    E: ConvertEnv,
+    const TRANSFER: Transfer,
+>() {
+    assert_convert_env::<DmTensor<D, C1, K1, S1, E1>, DmTensor<D, C2, K2, S2, E2>, E, TRANSFER>();
+    assert!(
+        matches!(
+            TRANSFER,
+            Transfer::Noop | Transfer::Tdma | Transfer::Switch | Transfer::Pdma
+        ),
+        "DM -> DM Convert requires Transfer::Noop, Transfer::Tdma, Transfer::Switch, or Transfer::Pdma"
+    );
+    if matches!(TRANSFER, Transfer::Switch) {
+        assert!(
+            is_legal_switch::<DmTensor<D, C1, K1, S1, E1>, DmTensor<D, C2, K2, S2, E2>>(),
+            "Transfer::Switch requires matching non-HBM Chip, Cluster, and Slice counts"
+        );
+    }
+}
+
+impl<
+    D: Scalar,
+    C1: M,
+    K1: M,
+    S1: M,
+    E1: M,
+    C2: M,
+    K2: M,
+    S2: M,
+    E2: M,
+    E: ConvertEnv,
+    const TRANSFER: Transfer,
+> Module<DmTensor<D, C1, K1, S1, E1>, E, &mut ()>
+    for Convert<DmTensor<D, C1, K1, S1, E1>, DmTensor<D, C2, K2, S2, E2>, TRANSFER>
+{
+    type Output = DmTensor<D, C2, K2, S2, E2>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: E,
+        _: &mut (),
+        input: DmTensor<D, C1, K1, S1, E1>,
+    ) -> Self::Output {
+        const { assert_dm_convert::<D, C1, K1, S1, E1, C2, K2, S2, E2, E, TRANSFER>() }
         if const { matches!(TRANSFER, Transfer::Noop) } {
             assert!(
-                same_layout::<m![{ C1 }, { K1 }, { S1 }, { E1 }], m![{ C2 }, { K2 }, { S2 }, { E2 }]>(),
+                same_layout::<m![{ C1 }, { K1 }, { S1 }, { E1 }], m![{ C2 }, { K2 }, { S2 }, { E2 }]>(
+                ),
                 "Transfer::Noop requires identical physical DM layout"
             );
             // SAFETY: identical wire layout was verified by same_layout above.
             unsafe { input.reshape::<C2, K2, S2, E2>() }
         } else {
-            dispatch_dm::<
-                DmTensor<D, C1, K1, S1, E1>,
-                DmTensor<D, C2, K2, S2, E2>,
-                D,
-                TRANSFER,
-            >(device, &input)
+            dispatch_dm::<DmTensor<D, C1, K1, S1, E1>, DmTensor<D, C2, K2, S2, E2>, D, TRANSFER>(
+                device, &input,
+            )
         }
-    },
-    run: |device, input| dispatch_dm::<
-        DmTensor<D, C1, K1, S1, E1>,
-        DmTensor<D, C2, K2, S2, E2>,
-        D,
-        TRANSFER,
-    >(device, input)
-);
-
-// HBM -> HBM repack via Hbm/Tdma (TDMA) or Pdma (PDMA).
-impl_convert_pair!(
-    HbmTensor<D, C, E1> => HbmTensor<D, C, E2>,
-    [D: MaterializableScalar, C: M, E1: M, E2: M],
-    check: |tr| assert!(
-        matches!(tr, Transfer::Hbm | Transfer::Tdma | Transfer::Pdma),
-        "HBM -> HBM Convert requires Transfer::Hbm, Transfer::Tdma, or Transfer::Pdma"
-    ),
-    run: |device, input| if const { matches!(TRANSFER, Transfer::Pdma) } {
-        input.to_hbm::<{ Dma::Pcie }, E2>(&mut device.pdma)
-    } else {
-        input.to_hbm::<{ Dma::Tensor }, E2>(&mut device.tdma)
     }
-);
+}
+
+impl<
+    D: Scalar,
+    C1: M,
+    K1: M,
+    S1: M,
+    E1: M,
+    C2: M,
+    K2: M,
+    S2: M,
+    E2: M,
+    E: ConvertEnv,
+    const TRANSFER: Transfer,
+> Module<&DmTensor<D, C1, K1, S1, E1>, E, &mut ()>
+    for Convert<DmTensor<D, C1, K1, S1, E1>, DmTensor<D, C2, K2, S2, E2>, TRANSFER>
+{
+    type Output = DmTensor<D, C2, K2, S2, E2>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: E,
+        _: &mut (),
+        input: &DmTensor<D, C1, K1, S1, E1>,
+    ) -> Self::Output {
+        const { assert_dm_convert::<D, C1, K1, S1, E1, C2, K2, S2, E2, E, TRANSFER>() }
+        dispatch_dm::<DmTensor<D, C1, K1, S1, E1>, DmTensor<D, C2, K2, S2, E2>, D, TRANSFER>(
+            device, input,
+        )
+    }
+}
+
+impl<D: MaterializableScalar, C: M, E1: M, E2: M, E: ConvertEnv, const TRANSFER: Transfer>
+    Module<HbmTensor<D, C, E1>, E, &mut ()>
+    for Convert<HbmTensor<D, C, E1>, HbmTensor<D, C, E2>, TRANSFER>
+{
+    type Output = HbmTensor<D, C, E2>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &mut (),
+        input: HbmTensor<D, C, E1>,
+    ) -> Self::Output {
+        self.forward(device, env, state, &input)
+    }
+}
+
+impl<D: MaterializableScalar, C: M, E1: M, E2: M, E: ConvertEnv, const TRANSFER: Transfer>
+    Module<&HbmTensor<D, C, E1>, E, &mut ()>
+    for Convert<HbmTensor<D, C, E1>, HbmTensor<D, C, E2>, TRANSFER>
+{
+    type Output = HbmTensor<D, C, E2>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: E,
+        _: &mut (),
+        input: &HbmTensor<D, C, E1>,
+    ) -> Self::Output {
+        const {
+            assert_convert_env::<HbmTensor<D, C, E1>, HbmTensor<D, C, E2>, E, TRANSFER>();
+            assert!(
+                matches!(TRANSFER, Transfer::Hbm | Transfer::Tdma | Transfer::Pdma),
+                "HBM -> HBM Convert requires Transfer::Hbm, Transfer::Tdma, or Transfer::Pdma"
+            );
+        }
+        if const { matches!(TRANSFER, Transfer::Pdma) } {
+            input.to_hbm::<{ Dma::Pcie }, E2>(&mut device.pdma)
+        } else {
+            input.to_hbm::<{ Dma::Tensor }, E2>(&mut device.tdma)
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

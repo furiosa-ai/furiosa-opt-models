@@ -2382,34 +2382,14 @@ impl<
                 Rows::SIZE - 1,
             )
             .to_hbm_view(&mut device.tdma, entries.view_mut());
-        macro_rules! gather_broadcast {
-            ($pack:tt, $heads:tt) => {{
-                let broadcast: DmTensor<
-                    D,
-                    Chips,
-                    m![2],
-                    m![$pack, KvHeads # $heads, 4, BlockIndex / 4],
-                    m![KeyValue, BlockIndex % 4, Block, Head],
-                > = self
-                    .blocks
-                    .tokens
-                    .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
-                    .by_byte_offsets(&entries)
-                    .prefix::<m![BlockIndex], _>(length, 0)
-                    .overfetch()
-                    .to_dm(&mut device.tdma);
-                // SAFETY: broadcast factors match `Cluster`, `PackedSlices`, and 4 blocks == 64 slots.
-                unsafe { broadcast.reshape() }
-            }};
-        }
         if const { MaxPack::<KvHeads>::SIZE == 4 } {
-            gather_broadcast!(4, 2)
+            self.gather_shared_broadcast::<N, m![4], m![2]>(device, &entries, length)
         } else if const { MaxPack::<KvHeads>::SIZE == 2 } {
-            gather_broadcast!(2, 4)
+            self.gather_shared_broadcast::<N, m![2], m![4]>(device, &entries, length)
         } else if const { MaxPack::<KvHeads>::SIZE == 8 } {
-            gather_broadcast!(8, 1)
+            self.gather_shared_broadcast::<N, m![8], m![1]>(device, &entries, length)
         } else {
-            gather_broadcast!(1, 8)
+            self.gather_shared_broadcast::<N, m![1], m![8]>(device, &entries, length)
         }
     }
 }
@@ -2423,6 +2403,30 @@ impl<
     D: shard::KvScalar,
 > Paged<'_, Rows, KvHeads, Head, Windows, Chips, D>
 {
+    fn gather_shared_broadcast<const N: usize, Pack: M, Heads: M + Count>(
+        &self,
+        device: &mut Device,
+        entries: &HbmTensor<i32, Chips, m![BlockIndex]>,
+        length: &HbmTensor<i32, Chips, m![1]>,
+    ) -> SharedChunk<Rows, KvHeads, Head, N, Chips, D> {
+        let broadcast: DmTensor<
+            D,
+            Chips,
+            m![2],
+            m![{ Pack }, KvHeads # ({ Heads }), 4, BlockIndex / 4],
+            m![KeyValue, BlockIndex % 4, Block, Head],
+        > = self
+            .blocks
+            .tokens
+            .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
+            .by_byte_offsets(entries)
+            .prefix::<m![BlockIndex], _>(length, 0)
+            .overfetch()
+            .to_dm(&mut device.tdma);
+        // SAFETY: broadcast factors match `Cluster`, `PackedSlices`, and 4 blocks == 64 slots.
+        unsafe { broadcast.reshape() }
+    }
+
     fn window_tile_diff<const N: usize>(
         &self,
         device: &mut Device,

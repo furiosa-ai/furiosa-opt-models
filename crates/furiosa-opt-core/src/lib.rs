@@ -15,7 +15,7 @@ pub use mapping::{
     PAGE_BYTES, fits_sram, is_hbm, is_legal_convert, is_legal_mapping, same_mapping, slice_bytes,
     sram_pages,
 };
-pub use method::{Context, Method, Quant, Quantization, Transfer, schema_json};
+pub use method::{Context, Method, PlainEnv, Quant, Quantization, Transfer, schema_json};
 pub use module::{Begin, Module, Op};
 
 mod convert;

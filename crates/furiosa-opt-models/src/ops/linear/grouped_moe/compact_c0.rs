@@ -162,6 +162,53 @@ fn copy_dm_pow2<
         );
 }
 
+fn try_copy_dm_exact<
+    D: MaterializableScalar,
+    Chips: M,
+    E: AxisName,
+    Axis: M + Count,
+    Inner: M,
+    const AXIS: usize,
+    const K: usize,
+>(
+    device: &mut Device,
+    (src, dst): (
+        &DmTensorView<'_, D, Chips, CompactCl, CompactSl<E>, m![{ Axis }, { Inner }]>,
+        &mut DmTensor<D, Chips, CompactCl, CompactSl<E>, m![{ Axis }, { Inner }]>,
+    ),
+    (src_off, dst_off, rem): (usize, usize, usize),
+) -> bool {
+    if const { Axis::SIZE == AXIS } && rem == K {
+        copy_dm_pow2::<D, Chips, E, Axis, Inner, K>(device, src, dst, src_off, dst_off);
+        true
+    } else {
+        false
+    }
+}
+
+fn step_copy_dm<
+    D: MaterializableScalar,
+    Chips: M,
+    E: AxisName,
+    Axis: M + Count,
+    Inner: M,
+    const K: usize,
+>(
+    device: &mut Device,
+    (src, dst): (
+        &DmTensorView<'_, D, Chips, CompactCl, CompactSl<E>, m![{ Axis }, { Inner }]>,
+        &mut DmTensor<D, Chips, CompactCl, CompactSl<E>, m![{ Axis }, { Inner }]>,
+    ),
+    (src_off, dst_off, rem): (&mut usize, &mut usize, &mut usize),
+) {
+    if const { Axis::SIZE >= K } && *rem >= K {
+        copy_dm_pow2::<D, Chips, E, Axis, Inner, K>(device, src, dst, *src_off, *dst_off);
+        *src_off += K;
+        *dst_off += K;
+        *rem -= K;
+    }
+}
+
 fn copy_dm_span<D: MaterializableScalar, Chips: M, E: AxisName, Axis: M + Count, Inner: M>(
     device: &mut Device,
     src: &DmTensorView<'_, D, Chips, CompactCl, CompactSl<E>, m![{ Axis }, { Inner }]>,
@@ -170,50 +217,123 @@ fn copy_dm_span<D: MaterializableScalar, Chips: M, E: AxisName, Axis: M + Count,
     mut dst_off: usize,
     mut rem: usize,
 ) {
-    macro_rules! exact {
-        ($axis:literal, $k:literal) => {
-            if const { Axis::SIZE == $axis } && rem == $k {
-                copy_dm_pow2::<D, Chips, E, Axis, Inner, $k>(device, src, dst, src_off, dst_off);
-                return;
-            }
-        };
+    let exact = try_copy_dm_exact::<D, Chips, E, Axis, Inner, 512, 511>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 256, 255>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 256, 254>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 128, 127>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 128, 126>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 64, 63>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 64, 62>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 64, 60>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 64, 56>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 64, 48>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 32, 31>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 32, 30>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 32, 28>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 32, 24>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 16, 15>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 16, 14>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, E, Axis, Inner, 16, 12>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    );
+    if exact {
+        return;
     }
-    exact!(512, 511);
-    exact!(256, 255);
-    exact!(256, 254);
-    exact!(128, 127);
-    exact!(128, 126);
-    exact!(64, 63);
-    exact!(64, 62);
-    exact!(64, 60);
-    exact!(64, 56);
-    exact!(64, 48);
-    exact!(32, 31);
-    exact!(32, 30);
-    exact!(32, 28);
-    exact!(32, 24);
-    exact!(16, 15);
-    exact!(16, 14);
-    exact!(16, 12);
-    macro_rules! step {
-        ($k:literal) => {
-            if const { Axis::SIZE >= $k } && rem >= $k {
-                copy_dm_pow2::<D, Chips, E, Axis, Inner, $k>(device, src, dst, src_off, dst_off);
-                src_off += $k;
-                dst_off += $k;
-                rem -= $k;
-            }
-        };
-    }
-    step!(256);
-    step!(128);
-    step!(64);
-    step!(32);
-    step!(16);
-    step!(8);
-    step!(4);
-    step!(2);
-    step!(1);
+    step_copy_dm::<D, Chips, E, Axis, Inner, 256>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, E, Axis, Inner, 128>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, E, Axis, Inner, 64>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, E, Axis, Inner, 32>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, E, Axis, Inner, 16>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, E, Axis, Inner, 8>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, E, Axis, Inner, 4>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, E, Axis, Inner, 2>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, E, Axis, Inner, 1>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
     let _ = (src_off, dst_off, rem);
 }
 
@@ -330,45 +450,48 @@ fn shift_packed<N: AxisName, E: AxisName, Chips: M, const STEP: usize>(
     }
 }
 
+fn prefix_scan_step<N: AxisName, E: AxisName, Chips: M, const STEP: usize>(
+    device: &mut Device,
+    s: PackedVec<i32, E, N, Chips>,
+) -> PackedVec<i32, E, N, Chips> {
+    if const { STEP < N::SIZE } {
+        let shifted = shift_packed::<N, E, Chips, STEP>(device, &s, 0, false);
+        let sh_vrf: PackedOp<i32, E, N, Chips> = device
+            .sub
+            .begin(shifted.view())
+            .fetch::<m![N / 8], m![N % 8]>()
+            .collect::<m![N / 8], m![N % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(s.view())
+            .fetch::<m![N / 8], m![N % 8]>()
+            .collect::<m![N / 8], m![N % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::AddFxp, &sh_vrf)
+            .vector_final()
+            .commit_trim::<m![N % 8]>()
+            .commit()
+    } else {
+        s
+    }
+}
+
 fn exclusive_prefix_sum<N: AxisName, E: AxisName, Chips: M>(
     device: &mut Device,
     vals: &PackedVec<i32, E, N, Chips>,
 ) -> PackedVec<i32, E, N, Chips> {
-    let mut s = shift_packed::<N, E, Chips, 1>(device, vals, 0, false);
-    macro_rules! scan_step {
-        ($step:literal) => {
-            if const { $step < N::SIZE } {
-                let shifted = shift_packed::<N, E, Chips, $step>(device, &s, 0, false);
-                let sh_vrf: PackedOp<i32, E, N, Chips> = device
-                    .sub
-                    .begin(shifted.view())
-                    .fetch::<m![N / 8], m![N % 8]>()
-                    .collect::<m![N / 8], m![N % 8]>()
-                    .to_vrf();
-                s = device
-                    .main
-                    .begin(s.view())
-                    .fetch::<m![N / 8], m![N % 8]>()
-                    .collect::<m![N / 8], m![N % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_fxp(FxpBinaryOp::AddFxp, &sh_vrf)
-                    .vector_final()
-                    .commit_trim::<m![N % 8]>()
-                    .commit();
-            }
-        };
-    }
-    scan_step!(1);
-    scan_step!(2);
-    scan_step!(4);
-    scan_step!(8);
-    scan_step!(16);
-    scan_step!(32);
-    scan_step!(64);
-    scan_step!(128);
-    scan_step!(256);
-    s
+    let s = shift_packed::<N, E, Chips, 1>(device, vals, 0, false);
+    let s = prefix_scan_step::<N, E, Chips, 1>(device, s);
+    let s = prefix_scan_step::<N, E, Chips, 2>(device, s);
+    let s = prefix_scan_step::<N, E, Chips, 4>(device, s);
+    let s = prefix_scan_step::<N, E, Chips, 8>(device, s);
+    let s = prefix_scan_step::<N, E, Chips, 16>(device, s);
+    let s = prefix_scan_step::<N, E, Chips, 32>(device, s);
+    let s = prefix_scan_step::<N, E, Chips, 64>(device, s);
+    let s = prefix_scan_step::<N, E, Chips, 128>(device, s);
+    prefix_scan_step::<N, E, Chips, 256>(device, s)
 }
 
 fn butterfly_step_pair<N: AxisName, E: AxisName, Chips: M, const STEP: usize>(

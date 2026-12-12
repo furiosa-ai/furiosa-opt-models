@@ -1,7 +1,7 @@
 use super::partition::Geometry;
 use super::{Attended, Cache, Paged, Windowed, shard};
 use crate::ops::index::table::{BlockCounts, BlockIndex};
-use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
 use crate::tensor::live::Live;
 use crate::tensor::scalar::Value;
@@ -229,33 +229,57 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        Heads: AxisName,
-        Groups: AxisName,
-        Head: AxisName,
-        Windows: AxisName,
-        Queries: AxisName,
-        const SCALE: usize,
-        D: MaterializableScalar + FetchCast<f32>,
-        Chip: M
-    ]
-    for Windowed<Heads, Groups, Head, SCALE>,
-    input = (
-        &Query<Queries, Head, Chip>,
-        &Blocks<Heads, Head, D, Chip>,
-        &Read<Windows, Chip>,
-    ),
-    output = Query<Queries, Head, Chip>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-    where
-        Convert<bf16>: for<'s> crate::Module<
-                CacheTile<Heads, Head, D, Chip>,
-                (),
-                &'s mut (),
-                Output = CacheTile<Heads, Head, bf16, Chip>,
-            >
-);
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Queries: AxisName,
+    D: MaterializableScalar + FetchCast<f32>,
+    Chip: M,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const SCALE: usize,
+>
+    crate::Module<
+        (
+            &Query<Queries, Head, Chip>,
+            &Blocks<Heads, Head, D, Chip>,
+            &Read<Windows, Chip>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Windowed<Heads, Groups, Head, SCALE>
+where
+    Convert<bf16>: for<'s> crate::Module<
+            CacheTile<Heads, Head, D, Chip>,
+            (),
+            &'s mut (),
+            Output = CacheTile<Heads, Head, bf16, Chip>,
+        >,
+{
+    type Output = Query<Queries, Head, Chip>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &Query<Queries, Head, Chip>,
+            &Blocks<Heads, Head, D, Chip>,
+            &Read<Windows, Chip>,
+        ),
+    ) -> Query<Queries, Head, Chip> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -552,24 +576,48 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        Heads: AxisName,
-        Groups: AxisName,
-        Head: AxisName,
-        Windows: AxisName,
-        Rows: AxisName,
-        const SCALE: usize
-    ]
-    for Windowed<Heads, Groups, Head, SCALE>,
-    input = (
-        &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
-        &Blocks<Heads, Head>,
-        &Pages<Rows, Windows>,
-    ),
-    output = Live<Attended<Rows, Heads, Groups, Head>, Rows>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const SCALE: usize,
+>
+    crate::Module<
+        (
+            &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
+            &Blocks<Heads, Head>,
+            &Pages<Rows, Windows>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Windowed<Heads, Groups, Head, SCALE>
+{
+    type Output = Live<Attended<Rows, Heads, Groups, Head>, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &Live<super::super::Heads<Rows, Heads, Groups, Head>, Rows>,
+            &Blocks<Heads, Head>,
+            &Pages<Rows, Windows>,
+        ),
+    ) -> Live<Attended<Rows, Heads, Groups, Head>, Rows> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Full-envelope HBM row-major queries attended over paged multi-chip KV blocks.
 impl<
@@ -692,27 +740,51 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        Heads: AxisName,
-        Groups: AxisName,
-        Head: AxisName,
-        Windows: AxisName,
-        Rows: AxisName,
-        Queries: AxisName,
-        Chips: M,
-        D: super::shard::KvScalar,
-        const SCALE: usize
-    ]
-    for Windowed<Heads, Groups, Head, SCALE>,
-    input = (
-        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
-        &Blocks<Heads, Head, D, Chips>,
-        &Pages<Rows, Windows, Chips>,
-    ),
-    output = HbmTensor<bf16, Chips, m![Rows, Queries]>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M,
+    D: super::shard::KvScalar,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const SCALE: usize,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, D, Chips>,
+            &Pages<Rows, Windows, Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Windowed<Heads, Groups, Head, SCALE>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, D, Chips>,
+            &Pages<Rows, Windows, Chips>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![Rows, Queries]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     Heads: AxisName,

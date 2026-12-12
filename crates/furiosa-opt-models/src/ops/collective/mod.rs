@@ -4,7 +4,7 @@
 
 use std::marker::PhantomData;
 
-use crate::schedule::algebra::{Context, Mapping, Method, Quant, Transfer, impl_plain_env};
+use crate::schedule::algebra::{Context, Mapping, Method, Quant, Transfer};
 use crate::specialize::{SLICES, collective};
 use crate::{
     Module, Op,
@@ -340,13 +340,28 @@ impl<D: Scalar, W: AxisName, const CONTEXT: Context, const TRANSFER: Transfer, c
     }
 }
 
-impl_plain_env!(
-    [D: Scalar, W: AxisName]
-    for AllReduce<Parallel<1>>,
-    input = HbmTensor<D, m![1], m![W]>,
-    output = HbmTensor<D, m![1], m![W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: Scalar, W: AxisName, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<HbmTensor<D, m![1], m![W]>, PlainEnvArg, &mut ()> for AllReduce<Parallel<1>>
+{
+    type Output = HbmTensor<D, m![1], m![W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, m![1], m![W]>,
+    ) -> HbmTensor<D, m![1], m![W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// One chip's rows are already the sum.
 impl<
@@ -375,13 +390,28 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: Scalar, R: AxisName, W: AxisName]
-    for AllReduce<Parallel<1>>,
-    input = HbmTensor<D, m![1], m![R, W]>,
-    output = HbmTensor<D, m![1], m![R, W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: Scalar, R: AxisName, W: AxisName, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<HbmTensor<D, m![1], m![R, W]>, PlainEnvArg, &mut ()> for AllReduce<Parallel<1>>
+{
+    type Output = HbmTensor<D, m![1], m![R, W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, m![1], m![R, W]>,
+    ) -> HbmTensor<D, m![1], m![R, W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// One chip's rows of a launch are already the sum.
 impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
@@ -403,13 +433,28 @@ impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     }
 }
 
-impl_plain_env!(
-    [X, R]
-    for AllReduce<Parallel<1>>,
-    input = Live<X, R>,
-    output = Live<X, R>,
-    default_method = Method<{ Context::Main }>
-);
+impl<X, R, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<Live<X, R>, PlainEnvArg, &mut ()> for AllReduce<Parallel<1>>
+{
+    type Output = Live<X, R>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Live<X, R>,
+    ) -> Live<X, R> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     D: OutputScalar,
@@ -438,13 +483,29 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: OutputScalar, W: AxisName, const N: usize]
-    for AllReduce<Parallel<N>>,
-    input = HbmTensor<D, ChipMap<N>, m![W]>,
-    output = HbmTensor<D, ChipMap<N>, m![W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: OutputScalar, W: AxisName, PlainEnvArg: crate::schedule::algebra::PlainEnv, const N: usize>
+    crate::Module<HbmTensor<D, ChipMap<N>, m![W]>, PlainEnvArg, &mut ()>
+    for AllReduce<Parallel<N>>
+{
+    type Output = HbmTensor<D, ChipMap<N>, m![W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, ChipMap<N>, m![W]>,
+    ) -> HbmTensor<D, ChipMap<N>, m![W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Every row summed over the chips as the vector sum is: FP32 pairwise rounds, then one narrowing.
 impl<
@@ -493,13 +554,34 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: OutputScalar, R: AxisName, W: AxisName, const N: usize]
-    for AllReduce<Parallel<N>>,
-    input = HbmTensor<D, ChipMap<N>, m![R, W]>,
-    output = HbmTensor<D, ChipMap<N>, m![R, W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    D: OutputScalar,
+    R: AxisName,
+    W: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const N: usize,
+> crate::Module<HbmTensor<D, ChipMap<N>, m![R, W]>, PlainEnvArg, &mut ()>
+    for AllReduce<Parallel<N>>
+{
+    type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, ChipMap<N>, m![R, W]>,
+    ) -> HbmTensor<D, ChipMap<N>, m![R, W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     D: OutputScalar,
@@ -557,35 +639,66 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        D: OutputScalar,
-        R: AxisName,
-        W: AxisName,
-        KvHeads: AxisName,
-        G: AxisName,
-        Head: AxisName,
-        Waves: AxisName,
-        Time: AxisName,
-        Rec: crate::ops::attention::full::paged::Records,
-        const N: usize
-    ]
-    for AllReduce<Parallel<N>>,
-    input = (
-        HbmTensor<D, ChipMap<N>, m![R, W]>,
-        &crate::ops::attention::full::paged::Items<
-            KvHeads,
-            G,
-            Head,
-            Waves,
-            ChipMap<N>,
-            Time,
-            Rec,
-        >,
-    ),
-    output = HbmTensor<D, ChipMap<N>, m![R, W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    D: OutputScalar,
+    R: AxisName,
+    W: AxisName,
+    KvHeads: AxisName,
+    G: AxisName,
+    Head: AxisName,
+    Waves: AxisName,
+    Time: AxisName,
+    Rec: crate::ops::attention::full::paged::Records,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const N: usize,
+>
+    crate::Module<
+        (
+            HbmTensor<D, ChipMap<N>, m![R, W]>,
+            &crate::ops::attention::full::paged::Items<
+                KvHeads,
+                G,
+                Head,
+                Waves,
+                ChipMap<N>,
+                Time,
+                Rec,
+            >,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for AllReduce<Parallel<N>>
+{
+    type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            HbmTensor<D, ChipMap<N>, m![R, W]>,
+            &crate::ops::attention::full::paged::Items<
+                KvHeads,
+                G,
+                Head,
+                Waves,
+                ChipMap<N>,
+                Time,
+                Rec,
+            >,
+        ),
+    ) -> HbmTensor<D, ChipMap<N>, m![R, W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 #[derive(Clone, Debug)]
 struct PrefixRows<const P: usize>;
 
@@ -635,13 +748,34 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: OutputScalar, R: AxisName, W: AxisName, const N: usize]
-    for AllReduce<Parallel<N>>,
-    input = (HbmTensor<D, ChipMap<N>, m![R, W]>, &Value<ChipMap<N>>),
-    output = HbmTensor<D, ChipMap<N>, m![R, W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    D: OutputScalar,
+    R: AxisName,
+    W: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const N: usize,
+> crate::Module<(HbmTensor<D, ChipMap<N>, m![R, W]>, &Value<ChipMap<N>>), PlainEnvArg, &mut ()>
+    for AllReduce<Parallel<N>>
+{
+    type Output = HbmTensor<D, ChipMap<N>, m![R, W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (HbmTensor<D, ChipMap<N>, m![R, W]>, &Value<ChipMap<N>>),
+    ) -> HbmTensor<D, ChipMap<N>, m![R, W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<D: OutputScalar, R: AxisName, W: AxisName, const N: usize, Env>
     Module<crate::tensor::live::Small<HbmTensor<D, ChipMap<N>, m![R, W]>>, Env, &mut ()>

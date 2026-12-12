@@ -7,9 +7,7 @@ use super::{
     WeightPart,
 };
 use crate::load::Load;
-use crate::schedule::algebra::{
-    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
-};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, is_legal_mapping};
 use crate::tensor::axis::Eight;
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
@@ -767,47 +765,97 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        Chips: M,
-        Cl: M,
-        Sl: M,
-        Streams: AxisName,
-        Hidden: AxisName,
-        Target: AxisName,
-        WeightPad: AxisName
-    ]
-    for ManifoldMix<Streams, ()>,
-    input = (
-        &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
-        &RowsDm<Chips, Cl, Sl, Hidden>,
-        &MatrixDm<Chips, Cl, Sl, Streams, Target>,
-        &RowVecDm<Chips, Cl, Sl, WeightPad>,
-    ),
-    output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Target: AxisName,
+    WeightPad: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            &RowsDm<Chips, Cl, Sl, Hidden>,
+            &MatrixDm<Chips, Cl, Sl, Streams, Target>,
+            &RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
+{
+    type Output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>;
 
-impl_plain_env!(
-    [
-        Chips: M,
-        Cl: M,
-        Sl: M,
-        Streams: AxisName,
-        Hidden: AxisName,
-        Target: AxisName,
-        WeightPad: AxisName
-    ]
-    for ManifoldMix<Streams, ()>,
-    input = (
-        StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
-        RowsDm<Chips, Cl, Sl, Hidden>,
-        MatrixDm<Chips, Cl, Sl, Streams, Target>,
-        RowVecDm<Chips, Cl, Sl, WeightPad>,
-    ),
-    output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            &RowsDm<Chips, Cl, Sl, Hidden>,
+            &MatrixDm<Chips, Cl, Sl, Streams, Target>,
+            &RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+    ) -> StreamsDm<Chips, Cl, Sl, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Target: AxisName,
+    WeightPad: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            RowsDm<Chips, Cl, Sl, Hidden>,
+            MatrixDm<Chips, Cl, Sl, Streams, Target>,
+            RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
+{
+    type Output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            RowsDm<Chips, Cl, Sl, Hidden>,
+            MatrixDm<Chips, Cl, Sl, Streams, Target>,
+            RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+    ) -> StreamsDm<Chips, Cl, Sl, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Target: AxisName>
     !Op<(
@@ -873,18 +921,49 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Target: AxisName]
-    for ManifoldMix<Streams, ()>,
-    input = (
-        &StreamsHbm<Chips, Rows, Streams, Hidden>,
-        &RowsHbm<Chips, Rows, Hidden>,
-        &MatrixHbm<Chips, Rows, Streams, Target>,
-        &RowVecHbm<Chips, Rows, Target>,
-    ),
-    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Target: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &MatrixHbm<Chips, Rows, Streams, Target>,
+            &RowVecHbm<Chips, Rows, Target>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &MatrixHbm<Chips, Rows, Streams, Target>,
+            &RowVecHbm<Chips, Rows, Target>,
+        ),
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
     !Op<(
@@ -953,17 +1032,46 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName]
-    for ManifoldMix<Streams, ()>,
-    input = (
-        &StreamsHbm<Chips, Rows, Streams, Hidden>,
-        &RowsHbm<Chips, Rows, Hidden>,
-        &SiteWeights<Chips, Rows, Streams>,
-    ),
-    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+        ),
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
     !Op<(
@@ -1032,17 +1140,46 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName]
-    for ManifoldMix<Streams, ()>,
-    input = (
-        &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
-        &RowsHbm<Chips, Rows, Hidden>,
-        &SiteWeights<Chips, Rows, Streams>,
-    ),
-    output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
+{
+    type Output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+        ),
+    ) -> Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
     !Op<(
@@ -1114,18 +1251,48 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName]
-    for ManifoldMix<Streams, ()>,
-    input = (
-        &StreamsHbm<Chips, Rows, Streams, Hidden>,
-        &RowsHbm<Chips, Rows, Hidden>,
-        &SiteWeights<Chips, Rows, Streams>,
-        &Value<Chips>,
-    ),
-    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for ManifoldMix<Streams, ()>
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &SiteWeights<Chips, Rows, Streams>,
+            &Value<Chips>,
+        ),
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
     !Op<(
@@ -1198,21 +1365,50 @@ where
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params]
-    for ManifoldMix<Streams, Params>,
-    input = (
-        &StreamsHbm<Chips, Rows, Streams, Hidden>,
-        &RowsHbm<Chips, Rows, Hidden>,
-    ),
-    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-    where
-        Params: for<'x> Op<
-                &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
-                Output = SiteWeights<Chips, Rows, Streams>,
-            >
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Params,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for ManifoldMix<Streams, Params>
+where
+    Params: for<'x> Op<
+            &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
+            Output = SiteWeights<Chips, Rows, Streams>,
+        >,
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+        ),
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
     !Op<(
@@ -1288,19 +1484,51 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params]
-    for ManifoldMix<Streams, Params>,
-    input = (
-        &StreamsHbm<Chips, Rows, Streams, Hidden>,
-        &(
-            RowsHbm<Chips, Rows, Hidden>,
-            SiteWeights<Chips, Rows, Streams>,
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Params,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &(
+                RowsHbm<Chips, Rows, Hidden>,
+                SiteWeights<Chips, Rows, Streams>,
+            ),
         ),
-    ),
-    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+        PlainEnvArg,
+        &mut (),
+    > for ManifoldMix<Streams, Params>
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &(
+                RowsHbm<Chips, Rows, Hidden>,
+                SiteWeights<Chips, Rows, Streams>,
+            ),
+        ),
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params>
     !Op<(
@@ -1373,21 +1601,50 @@ where
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Params]
-    for ManifoldMix<Streams, Params>,
-    input = (
-        &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
-        &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
-    ),
-    output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-    where
-        Params: for<'x> Op<
-                &'x Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
-                Output = Live<SiteWeights<Chips, Rows, Streams>, Rows>,
-            >
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Params,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for ManifoldMix<Streams, Params>
+where
+    Params: for<'x> Op<
+            &'x Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            Output = Live<SiteWeights<Chips, Rows, Streams>, Rows>,
+        >,
+{
+    type Output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
+        ),
+    ) -> Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     Chips: M,
@@ -1629,63 +1886,88 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        Chips: M,
-        Rows: AxisName,
-        Streams: AxisName,
-        Hidden: AxisName,
-        const ITERS: usize,
-        const EPSILON: usize,
-        Parts,
-        Scale,
-        Base
-    ]
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Parts,
+    Scale,
+    Base,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const ITERS: usize,
+    const EPSILON: usize,
+>
+    crate::Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    >
     for ManifoldMix<
         Streams,
         super::Coefficients<Streams, Hidden, ITERS, EPSILON, Chips, Parts, Scale, Base>,
-    >,
-    input = (
-        &StreamsHbm<Chips, Rows, Streams, Hidden>,
-        &RowsHbm<Chips, Rows, Hidden>,
-        &Value<Chips>,
-    ),
-    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-    where
-        Parts: core::borrow::Borrow<
-                HbmTensor<
-                    bf16,
-                    Chips,
-                    m![
-                        { Symbol<super::Groups<Streams>> },
-                        { Symbol<super::Dest<Streams>> },
-                        { Symbol<super::WeightPart> },
-                        { Symbol<super::Joined<Streams, Hidden>> }
-                    ],
-                >,
+    >
+where
+    Parts: core::borrow::Borrow<
+            HbmTensor<
+                bf16,
+                Chips,
+                m![
+                    { Symbol<super::Groups<Streams>> },
+                    { Symbol<super::Dest<Streams>> },
+                    { Symbol<super::WeightPart> },
+                    { Symbol<super::Joined<Streams, Hidden>> }
+                ],
             >,
-        Scale: core::borrow::Borrow<
-                HbmTensor<
-                    f32,
-                    Chips,
-                    m![
-                        { Symbol<super::Groups<Streams>> },
-                        { Symbol<super::Dest<Streams>> }
-                    ],
-                >,
+        >,
+    Scale: core::borrow::Borrow<
+            HbmTensor<
+                f32,
+                Chips,
+                m![
+                    { Symbol<super::Groups<Streams>> },
+                    { Symbol<super::Dest<Streams>> }
+                ],
             >,
-        Base: core::borrow::Borrow<
-                HbmTensor<
-                    f32,
-                    Chips,
-                    m![
-                        { Symbol<super::Groups<Streams>> },
-                        { Symbol<super::Dest<Streams>> }
-                    ],
-                >,
-            >
-);
+        >,
+    Base: core::borrow::Borrow<
+            HbmTensor<
+                f32,
+                Chips,
+                m![
+                    { Symbol<super::Groups<Streams>> },
+                    { Symbol<super::Dest<Streams>> }
+                ],
+            >,
+        >,
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowsHbm<Chips, Rows, Hidden>,
+            &Value<Chips>,
+        ),
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Collapses `Streams` into one branch input using a learned weight projection (`HeadWeights` or
 /// `Coefficients`), pairing naturally with [`ManifoldMix`] inside [`crate::modules::residual::HyperMix`].
@@ -1750,18 +2032,42 @@ where
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Cl: M, Sl: M, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName, Weights]
-    for WeightedCollapse<Streams, Weights>,
-    input = &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
-    output = RowsDm<Chips, Cl, Sl, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-    where
-        Weights: for<'x> Op<
-                &'x StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
-                Output = RowVecDm<Chips, Cl, Sl, WeightPad>,
-            >
-);
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    Weights,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<&StreamsDm<Chips, Cl, Sl, Streams, Hidden>, PlainEnvArg, &mut ()>
+    for WeightedCollapse<Streams, Weights>
+where
+    Weights: for<'x> Op<
+            &'x StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            Output = RowVecDm<Chips, Cl, Sl, WeightPad>,
+        >,
+{
+    type Output = RowsDm<Chips, Cl, Sl, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+    ) -> RowsDm<Chips, Cl, Sl, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Weights>
     !Op<&StreamsHbm<Chips, Rows, Streams, Hidden>> for WeightedCollapse<Streams, Weights>
@@ -1806,18 +2112,41 @@ where
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName, Weights]
-    for WeightedCollapse<Streams, Weights>,
-    input = &StreamsHbm<Chips, Rows, Streams, Hidden>,
-    output = RowsHbm<Chips, Rows, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-    where
-        Weights: for<'x> Op<
-                &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
-                Output = RowVecHbm<Chips, Rows, WeightPad>,
-            >
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    Weights,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<&StreamsHbm<Chips, Rows, Streams, Hidden>, PlainEnvArg, &mut ()>
+    for WeightedCollapse<Streams, Weights>
+where
+    Weights: for<'x> Op<
+            &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
+            Output = RowVecHbm<Chips, Rows, WeightPad>,
+        >,
+{
+    type Output = RowsHbm<Chips, Rows, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &StreamsHbm<Chips, Rows, Streams, Hidden>,
+    ) -> RowsHbm<Chips, Rows, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Weights>
     !Op<&Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>>
@@ -1866,18 +2195,40 @@ where
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Weights]
-    for WeightedCollapse<Streams, Weights>,
-    input = &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
-    output = Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-    where
-        Weights: for<'x> Op<
-                &'x Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
-                Output = Live<RowVecHbm<Chips, Rows, Eight>, Rows>,
-            >
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    Weights,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<&Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>, PlainEnvArg, &mut ()>
+    for WeightedCollapse<Streams, Weights>
+where
+    Weights: for<'x> Op<
+            &'x Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            Output = Live<RowVecHbm<Chips, Rows, Eight>, Rows>,
+        >,
+{
+    type Output = Live<RowsHbm<Chips, Rows, Hidden>, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+    ) -> Live<RowsHbm<Chips, Rows, Hidden>, Rows> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, Weights>
     !Op<(&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>)>
@@ -1930,18 +2281,41 @@ where
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName, Weights]
-    for WeightedCollapse<Streams, Weights>,
-    input = (&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>),
-    output = RowsHbm<Chips, Rows, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-    where
-        Weights: for<'x, 'c> Op<
-                (
-                    &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
-                    &'c Value<Chips>,
-                ),
-                Output = RowVecHbm<Chips, Rows, WeightPad>,
-            >
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    Weights,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<(&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>), PlainEnvArg, &mut ()>
+    for WeightedCollapse<Streams, Weights>
+where
+    Weights: for<'x, 'c> Op<
+            (
+                &'x StreamsHbm<Chips, Rows, Streams, Hidden>,
+                &'c Value<Chips>,
+            ),
+            Output = RowVecHbm<Chips, Rows, WeightPad>,
+        >,
+{
+    type Output = RowsHbm<Chips, Rows, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&StreamsHbm<Chips, Rows, Streams, Hidden>, &Value<Chips>),
+    ) -> RowsHbm<Chips, Rows, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}

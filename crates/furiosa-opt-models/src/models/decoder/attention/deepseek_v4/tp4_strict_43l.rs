@@ -798,124 +798,143 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
     }
 }
 
-macro_rules! impl_strict_43l_hash_moe {
-    ($L:literal, $KIND:literal, $plan_field:ident) => {
-        impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
-            Module<
-                (usize, &Strict43LInput<'_>),
-                Method<CONTEXT, TRANSFER, QUANT>,
-                &mut Strict43LState,
-            > for Strict43LHashMoe<$L, $KIND>
-        {
-            type Output = ();
-
-            fn forward(
-                &self,
-                device: &mut Device,
-                method: Method<CONTEXT, TRANSFER, QUANT>,
-                state: &mut Strict43LState,
-                (layer, input): (usize, &Strict43LInput<'_>),
-            ) {
-                let _ = method;
-                const {
-                    assert!(matches!(CONTEXT, Context::Main));
-                    assert!(matches!(
-                        TRANSFER,
-                        Transfer::Noop | Transfer::Hbm | Transfer::Tdma
-                    ));
-                    assert!(matches!(QUANT, Quant::Nvfp4 | Quant::Inherit));
-                    assert!(fits_sram::<i8, StrictMoeDmMap>());
-                }
-                let x4: ActRows4<C4GlobalRows, Chips> = unsafe {
-                    state
-                        .global_x4
-                        .view()
-                        .reshape::<Chips, m![C4GlobalRows, Kh / 8, Kh % 8, Kq / 2]>()
-                        .alias()
-                };
-                run_cluster_e8_layer::<
-                    StrictLayerAxis<$L>,
-                    HashExperts,
-                    HashMaxGroups,
-                    C4MaxRows,
-                    C4GlobalRows,
-                    C4Slots,
-                    Chips,
-                >(
-                    device,
-                    &self.gu,
-                    &self.dn,
-                    layer,
-                    &x4,
-                    input.$plan_field,
-                    &mut state.slots,
-                );
-            }
-        }
+fn forward_strict_43l_moe<
+    const L: usize,
+    Experts: AxisName,
+    MaxGroups: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>(
+    device: &mut Device,
+    weights: (
+        &LayeredGuE8<StrictLayerAxis<L>, Experts, Chips>,
+        &LayeredDnE8<StrictLayerAxis<L>, Experts, Chips>,
+    ),
+    (state, layer, plan): (
+        &mut Strict43LState,
+        usize,
+        &DispatchPlanE8<StrictLayerAxis<L>, MaxGroups, C4MaxRows, Chips>,
+    ),
+) {
+    const {
+        assert!(matches!(CONTEXT, Context::Main));
+        assert!(matches!(
+            TRANSFER,
+            Transfer::Noop | Transfer::Hbm | Transfer::Tdma
+        ));
+        assert!(matches!(QUANT, Quant::Nvfp4 | Quant::Inherit));
+        assert!(fits_sram::<i8, StrictMoeDmMap>());
+    }
+    let x4: ActRows4<C4GlobalRows, Chips> = unsafe {
+        state
+            .global_x4
+            .view()
+            .reshape::<Chips, m![C4GlobalRows, Kh / 8, Kh % 8, Kq / 2]>()
+            .alias()
     };
+    run_cluster_e8_layer::<
+        StrictLayerAxis<L>,
+        Experts,
+        MaxGroups,
+        C4MaxRows,
+        C4GlobalRows,
+        C4Slots,
+        Chips,
+    >(
+        device,
+        weights.0,
+        weights.1,
+        layer,
+        &x4,
+        plan,
+        &mut state.slots,
+    );
 }
 
-macro_rules! impl_strict_43l_moe {
-    ($L:literal, $KIND:literal, $plan_field:ident) => {
-        impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
-            Module<
-                (usize, &Strict43LInput<'_>),
-                Method<CONTEXT, TRANSFER, QUANT>,
-                &mut Strict43LState,
-            > for Strict43LRoutedMoe<$L, $KIND>
-        {
-            type Output = ();
+impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<(usize, &Strict43LInput<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut Strict43LState>
+    for Strict43LHashMoe<2, 0>
+{
+    type Output = ();
 
-            fn forward(
-                &self,
-                device: &mut Device,
-                method: Method<CONTEXT, TRANSFER, QUANT>,
-                state: &mut Strict43LState,
-                (layer, input): (usize, &Strict43LInput<'_>),
-            ) {
-                let _ = method;
-                const {
-                    assert!(matches!(CONTEXT, Context::Main));
-                    assert!(matches!(
-                        TRANSFER,
-                        Transfer::Noop | Transfer::Hbm | Transfer::Tdma
-                    ));
-                    assert!(matches!(QUANT, Quant::Nvfp4 | Quant::Inherit));
-                    assert!(fits_sram::<i8, StrictMoeDmMap>());
-                }
-                let x4: ActRows4<C4GlobalRows, Chips> = unsafe {
-                    state
-                        .global_x4
-                        .view()
-                        .reshape::<Chips, m![C4GlobalRows, Kh / 8, Kh % 8, Kq / 2]>()
-                        .alias()
-                };
-                run_cluster_e8_layer::<
-                    StrictLayerAxis<$L>,
-                    C4Experts,
-                    C4MaxGroups,
-                    C4MaxRows,
-                    C4GlobalRows,
-                    C4Slots,
-                    Chips,
-                >(
-                    device,
-                    &self.gu,
-                    &self.dn,
-                    layer,
-                    &x4,
-                    input.$plan_field,
-                    &mut state.slots,
-                );
-            }
-        }
-    };
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut Strict43LState,
+        (layer, input): (usize, &Strict43LInput<'_>),
+    ) {
+        forward_strict_43l_moe::<2, HashExperts, HashMaxGroups, CONTEXT, TRANSFER, QUANT>(
+            device,
+            (&self.gu, &self.dn),
+            (state, layer, input.swa_plan),
+        );
+    }
 }
 
-impl_strict_43l_hash_moe!(2, 0, swa_plan);
-impl_strict_43l_hash_moe!(1, 1, c4h_plan);
-impl_strict_43l_moe!(20, 2, c128_plan);
-impl_strict_43l_moe!(20, 3, c4_plan);
+impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<(usize, &Strict43LInput<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut Strict43LState>
+    for Strict43LHashMoe<1, 1>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut Strict43LState,
+        (layer, input): (usize, &Strict43LInput<'_>),
+    ) {
+        forward_strict_43l_moe::<1, HashExperts, HashMaxGroups, CONTEXT, TRANSFER, QUANT>(
+            device,
+            (&self.gu, &self.dn),
+            (state, layer, input.c4h_plan),
+        );
+    }
+}
+
+impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<(usize, &Strict43LInput<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut Strict43LState>
+    for Strict43LRoutedMoe<20, 2>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut Strict43LState,
+        (layer, input): (usize, &Strict43LInput<'_>),
+    ) {
+        forward_strict_43l_moe::<20, C4Experts, C4MaxGroups, CONTEXT, TRANSFER, QUANT>(
+            device,
+            (&self.gu, &self.dn),
+            (state, layer, input.c128_plan),
+        );
+    }
+}
+
+impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<(usize, &Strict43LInput<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut Strict43LState>
+    for Strict43LRoutedMoe<20, 3>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut Strict43LState,
+        (layer, input): (usize, &Strict43LInput<'_>),
+    ) {
+        forward_strict_43l_moe::<20, C4Experts, C4MaxGroups, CONTEXT, TRANSFER, QUANT>(
+            device,
+            (&self.gu, &self.dn),
+            (state, layer, input.c4_plan),
+        );
+    }
+}
 
 impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     Module<(usize, &Strict43LInput<'_>), Method<CONTEXT, TRANSFER, QUANT>, &mut Strict43LState>

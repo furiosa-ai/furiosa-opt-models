@@ -2,9 +2,7 @@
 
 use super::{PrefixRows, RowsDm, RowsHbm, StreamsDm, StreamsHbm, TileHeight};
 use crate::load::Load;
-use crate::schedule::algebra::{
-    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
-};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, is_legal_mapping};
 use crate::tensor::live::{Live, Small};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::scalar::Value;
@@ -205,21 +203,63 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Cl: M, Sl: M, Streams: AxisName, Hidden: AxisName]
-    for StreamExpand<Streams>,
-    input = &RowsDm<Chips, Cl, Sl, Hidden>,
-    output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<&RowsDm<Chips, Cl, Sl, Hidden>, PlainEnvArg, &mut ()> for StreamExpand<Streams>
+{
+    type Output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>;
 
-impl_plain_env!(
-    [Chips: M, Cl: M, Sl: M, Streams: AxisName, Hidden: AxisName]
-    for StreamExpand<Streams>,
-    input = RowsDm<Chips, Cl, Sl, Hidden>,
-    output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &RowsDm<Chips, Cl, Sl, Hidden>,
+    ) -> StreamsDm<Chips, Cl, Sl, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<RowsDm<Chips, Cl, Sl, Hidden>, PlainEnvArg, &mut ()> for StreamExpand<Streams>
+{
+    type Output = StreamsDm<Chips, Cl, Sl, Streams, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: RowsDm<Chips, Cl, Sl, Hidden>,
+    ) -> StreamsDm<Chips, Cl, Sl, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
     !Op<&RowsHbm<Chips, Rows, Hidden>> for StreamExpand<Streams>
@@ -264,13 +304,33 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName]
-    for StreamExpand<Streams>,
-    input = &RowsHbm<Chips, Rows, Hidden>,
-    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<&RowsHbm<Chips, Rows, Hidden>, PlainEnvArg, &mut ()> for StreamExpand<Streams>
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &RowsHbm<Chips, Rows, Hidden>,
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
     !Op<&Live<RowsHbm<Chips, Rows, Hidden>, Rows>> for StreamExpand<Streams>
@@ -316,13 +376,34 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName]
-    for StreamExpand<Streams>,
-    input = &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
-    output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<&Live<RowsHbm<Chips, Rows, Hidden>, Rows>, PlainEnvArg, &mut ()>
+    for StreamExpand<Streams>
+{
+    type Output = Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
+    ) -> Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName>
     !Op<(&RowsHbm<Chips, Rows, Hidden>, &Value<Chips>)> for StreamExpand<Streams>
@@ -435,13 +516,34 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName]
-    for StreamExpand<Streams>,
-    input = (&RowsHbm<Chips, Rows, Hidden>, &Value<Chips>),
-    output = StreamsHbm<Chips, Rows, Streams, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<(&RowsHbm<Chips, Rows, Hidden>, &Value<Chips>), PlainEnvArg, &mut ()>
+    for StreamExpand<Streams>
+{
+    type Output = StreamsHbm<Chips, Rows, Streams, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&RowsHbm<Chips, Rows, Hidden>, &Value<Chips>),
+    ) -> StreamsHbm<Chips, Rows, Streams, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, P: AxisName, Streams: AxisName, Hidden: AxisName>
     Op<(&RowsHbm<Chips, Rows, Hidden>, PhantomData<P>)> for StreamExpand<Streams>

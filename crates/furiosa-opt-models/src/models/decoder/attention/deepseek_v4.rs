@@ -287,18 +287,27 @@ pub struct Config {
     quantization_config: Quantization,
 }
 
-macro_rules! size_family {
-    ($($name:literal => $reap64:expr;)*) => {$(
-        impl Family for Size<$name> { type Hf = Config; }
-        impl TryFrom<Config> for Size<$name> {
-            type Error = io::Error;
-            fn try_from(config: Config) -> io::Result<Self> {
-                config.check($name, $reap64).map(|()| Self)
-            }
-        }
-    )*};
+impl Family for Size<"Flash"> {
+    type Hf = Config;
 }
-size_family!("Flash" => false; "Flash-REAP64" => true;);
+
+impl TryFrom<Config> for Size<"Flash"> {
+    type Error = io::Error;
+    fn try_from(config: Config) -> io::Result<Self> {
+        config.check("Flash", false).map(|()| Self)
+    }
+}
+
+impl Family for Size<"Flash-REAP64"> {
+    type Hf = Config;
+}
+
+impl TryFrom<Config> for Size<"Flash-REAP64"> {
+    type Error = io::Error;
+    fn try_from(config: Config) -> io::Result<Self> {
+        config.check("Flash-REAP64", true).map(|()| Self)
+    }
+}
 
 impl Config {
     fn check(self, size: &str, reap64: bool) -> io::Result<()> {

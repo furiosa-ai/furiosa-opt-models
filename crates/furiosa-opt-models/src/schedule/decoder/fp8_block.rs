@@ -125,10 +125,17 @@ pub type LayerIn<'a, G, const P: usize, E = SingleChip> = (
     &'a AttnPages<E>,
     &'a Value<<E as Envelope>::Chips>,
 );
-pub type StepIn<'a, G, E = SingleChip> = (
+pub type SingleIn<'a, G, E = SingleChip> = (
     &'a BlockRows<G, E>,
     &'a AttnRotation<G, E>,
     &'a AttnBlocks<G, E>,
+    &'a AttnPages<E>,
+    &'a Value<<E as Envelope>::Chips>,
+);
+pub type StepIn<'a, G, E = SingleChip> = (
+    &'a BlockRows<G, E>,
+    &'a AttnRotation<G, E>,
+    &'a <G as Geometry>::Layers<AttnBlocks<G, E>>,
     &'a AttnPages<E>,
     &'a Value<<E as Envelope>::Chips>,
 );
@@ -214,9 +221,22 @@ pub struct Fp8DecoderLayer<
     pub envelope: PhantomData<E>,
 }
 
-/// Entry RMS norm paired with a reusable [`Fp8DecoderLayer`] for rolled multi-layer execution.
+/// Entry RMS norm paired with per-layer [`Fp8DecoderLayer`] weights for rolled multi-layer execution.
 #[derive(DeviceSend)]
 pub struct Fp8DecoderStep<
+    G: Geometry + 'static,
+    const P: usize,
+    F: QkFront<G, E::Chips> = PlainRotary,
+    const PO: usize = 32,
+    E: Envelope = SingleChip,
+> {
+    pub entry_norm: Quantized<G::Norm<G::Hidden, Hbm>, P>,
+    pub layers: G::Layers<Fp8DecoderLayer<G, P, F, PO, E>>,
+}
+
+/// Entry RMS norm paired with one [`Fp8DecoderLayer`] for isolated single-layer execution.
+#[derive(DeviceSend)]
+pub struct Fp8DecoderSingle<
     G: Geometry + 'static,
     const P: usize,
     F: QkFront<G, E::Chips> = PlainRotary,
@@ -276,12 +296,18 @@ where
     pub fn forward_scheduled(&self, d: &mut Device, x: StepIn<'_, G, E>) -> StepOut<G, E> {
         G::run_step(d, self, x)
     }
+}
 
+impl<G, const P: usize, F: QkFront<G, E::Chips>, const PO: usize, E: Envelope>
+    Fp8DecoderSingle<G, P, F, PO, E>
+where
+    G: Fp8Scheduled<P, F, PO, E>,
+{
     /// Runs entry normalization followed by a single scheduled decoder layer.
     pub fn forward_one(
         &self,
         d: &mut Device,
-        (x, rot, cache, pages, live): StepIn<'_, G, E>,
+        (x, rot, cache, pages, live): SingleIn<'_, G, E>,
     ) -> StepOut<G, E>
     where
         Quantized<G::Norm<G::Hidden, Hbm>, P>: for<'a> Module<

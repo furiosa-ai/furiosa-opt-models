@@ -13,9 +13,9 @@ pub fn step(
     rotation: &crate::schedule::decoder::fp8_block::AttnRotation<
         crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
     >,
-    cache: &crate::schedule::decoder::fp8_block::AttnBlocks<
+    caches: &[crate::schedule::decoder::fp8_block::AttnBlocks<
         crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
-    >,
+    >; 40],
     pages: &crate::schedule::decoder::fp8_block::AttnPages,
     live: &crate::tensor::scalar::Value,
 ) -> (
@@ -32,18 +32,25 @@ pub fn step(
         &mut *state,
         (x, live),
     );
-    let mut carry = model.layer.forward(
+    let mut carry = model.layers[0].forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut *state,
-        (x, &entry_q, rotation, cache, pages, live),
+        (x, &entry_q, rotation, &caches[0], pages, live),
     );
-    for _layer in 0..39 {
-        carry = model.layer.forward(
+    for layer in 0..39 {
+        carry = model.layers[layer + 1].forward(
             device,
             Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
             &mut *state,
-            (&carry.0.0, &carry.0.1, rotation, cache, pages, live),
+            (
+                &carry.0.0,
+                &carry.0.1,
+                rotation,
+                &caches[layer + 1],
+                pages,
+                live,
+            ),
         );
     }
     (carry.0.0, carry.1)
