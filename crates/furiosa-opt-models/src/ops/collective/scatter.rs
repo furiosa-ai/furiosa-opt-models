@@ -2222,10 +2222,21 @@ where
     }
 }
 
-impl<'x, In: AxisName, Width: AxisName, P: AxisName, W, Sc, Format, Order>
+impl<'x, In: AxisName, Width: AxisName, P: AxisName, W, Sc, Order>
     Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
     for LinearScatter<
-        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Linear<
+            In,
+            Width,
+            ChipMap<2>,
+            fp8::Rows<
+                m![In],
+                m![Width],
+                W,
+                Sc,
+                crate::ops::linear::PackedTile<crate::tensor::form::grouped::DefaultTile>,
+            >,
+        >,
         Parallel<2>,
         Order,
     >
@@ -2260,12 +2271,22 @@ impl<
     const K: usize,
     W,
     Sc,
-    Format,
     T,
     Order,
 > Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
     for LinearScatterNorm<
-        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Linear<
+            In,
+            Width,
+            ChipMap<2>,
+            fp8::Rows<
+                m![In],
+                m![Width],
+                W,
+                Sc,
+                crate::ops::linear::PackedTile<crate::tensor::form::grouped::DefaultTile>,
+            >,
+        >,
         Parallel<2>,
         Width,
         EPSILON,
@@ -2834,10 +2855,21 @@ where
     }
 }
 
-impl<'x, In: AxisName, Width: AxisName, P: AxisName, const EPSILON: usize, W, Sc, Format, T>
+impl<'x, In: AxisName, Width: AxisName, P: AxisName, const EPSILON: usize, W, Sc, T>
     Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
     for LinearScatterRms<
-        Linear<In, Width, ChipMap<2>, fp8::Rows<m![In], m![Width], W, Sc, Format>>,
+        Linear<
+            In,
+            Width,
+            ChipMap<2>,
+            fp8::Rows<
+                m![In],
+                m![Width],
+                W,
+                Sc,
+                crate::ops::linear::PackedTile<crate::tensor::form::grouped::DefaultTile>,
+            >,
+        >,
         Parallel<2>,
         Width,
         EPSILON,

@@ -769,7 +769,8 @@ impl<V: AxisName, Chip: M> Op<&HbmTensor<bf16, Chip, m![V]>> for Argmax<V, Chip>
                 .to_vrf();
             argmax_dm_row::<V, Chip>(device, &logits_dm, &indices).to_hbm(&mut device.tdma)
         } else {
-            argmax_dm_row_chunked::<V, Chip>(device, &logits_dm, &indices_dm).to_hbm(&mut device.tdma)
+            argmax_dm_row_chunked::<V, Chip>(device, &logits_dm, &indices_dm)
+                .to_hbm(&mut device.tdma)
         }
     }
 }

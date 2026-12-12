@@ -51,6 +51,7 @@ use crate::tensor::{
     scalar::F32,
 };
 
+pub mod full_step;
 #[allow(clippy::let_and_return)]
 pub mod gdn_block_schedule;
 #[allow(clippy::let_and_return)]

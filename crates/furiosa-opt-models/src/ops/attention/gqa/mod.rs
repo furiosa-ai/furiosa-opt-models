@@ -6105,74 +6105,87 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         drop(val_trf0);
                         drop((wt0, wt1, wt2, wt3, sum0, sum1, sum2, sum3));
 
-                        let step_prefetch =
-                            |device: &mut Device,
-                             w: usize,
-                             next_w: usize,
-                             cur: SharedChunk<Rows, KvHeads, Head, N, Chips, Source::Scalar>,
-                             carry0: &mut shard::Partial<
-                                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-                            >,
-                             run0: &mut shard::Local<
-                                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-                            >,
-                             carry1: &mut shard::Partial<
-                                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-                            >,
-                             run1: &mut shard::Local<
-                                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-                            >,
-                             carry2: &mut shard::Partial<
-                                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-                            >,
-                             run2: &mut shard::Local<
-                                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-                            >,
-                             carry3: &mut shard::Partial<
-                                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-                            >,
-                             run3: &mut shard::Local<
-                                Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-                            >|
-                             -> SharedChunk<Rows, KvHeads, Head, N, Chips, Source::Scalar> {
-                                let key = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::load_shared_key(
+                        let step_prefetch = |device: &mut Device,
+                                             w: usize,
+                                             next_w: usize,
+                                             cur: SharedChunk<
+                            Rows,
+                            KvHeads,
+                            Head,
+                            N,
+                            Chips,
+                            Source::Scalar,
+                        >,
+                                             carry0: &mut shard::Partial<
+                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                        >,
+                                             run0: &mut shard::Local<
+                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                        >,
+                                             carry1: &mut shard::Partial<
+                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                        >,
+                                             run1: &mut shard::Local<
+                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                        >,
+                                             carry2: &mut shard::Partial<
+                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                        >,
+                                             run2: &mut shard::Local<
+                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                        >,
+                                             carry3: &mut shard::Partial<
+                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                        >,
+                                             run3: &mut shard::Local<
+                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
+                        >|
+                         -> SharedChunk<
+                            Rows,
+                            KvHeads,
+                            Head,
+                            N,
+                            Chips,
+                            Source::Scalar,
+                        > {
+                            let key = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::load_shared_key(
                                     device,
                                     cur.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(0),
                                 );
-                                let val_t = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::transpose_shared_val(
+                            let val_t = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::transpose_shared_val(
                                     device,
                                     cur.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(1),
                                 );
-                                drop(cur);
-                                let mut ad0 = DmTensor::new();
-                                load_bias(device, w, t0, &mut ad0);
-                                let mut ad1 = DmTensor::new();
-                                load_bias(device, w, t1, &mut ad1);
-                                let mut ad2 = DmTensor::new();
-                                load_bias(device, w, t2, &mut ad2);
-                                let mut ad3 = DmTensor::new();
-                                load_bias(device, w, t3, &mut ad3);
-                                let next = history.load_shared_suffix_window_at(
-                                    device,
-                                    next_w,
-                                    &shared_lengths,
-                                );
-                                let (wt0, sum0, lse0) = phase_a_one(device, &proj0, &key, &ad0);
-                                let (wt1, sum1, lse1) = phase_a_one(device, &proj1, &key, &ad1);
-                                let (wt2, sum2, lse2) = phase_a_one(device, &proj2, &key, &ad2);
-                                let (wt3, sum3, lse3) = phase_a_one(device, &proj3, &key, &ad3);
-                                drop(key);
-                                let val = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::load_shared_val_trf(
+                            drop(cur);
+                            let mut ad0 = DmTensor::new();
+                            load_bias(device, w, t0, &mut ad0);
+                            let mut ad1 = DmTensor::new();
+                            load_bias(device, w, t1, &mut ad1);
+                            let mut ad2 = DmTensor::new();
+                            load_bias(device, w, t2, &mut ad2);
+                            let mut ad3 = DmTensor::new();
+                            load_bias(device, w, t3, &mut ad3);
+                            let next = history.load_shared_suffix_window_at(
+                                device,
+                                next_w,
+                                &shared_lengths,
+                            );
+                            let (wt0, sum0, lse0) = phase_a_one(device, &proj0, &key, &ad0);
+                            let (wt1, sum1, lse1) = phase_a_one(device, &proj1, &key, &ad1);
+                            let (wt2, sum2, lse2) = phase_a_one(device, &proj2, &key, &ad2);
+                            let (wt3, sum3, lse3) = phase_a_one(device, &proj3, &key, &ad3);
+                            drop(key);
+                            let val = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::load_shared_val_trf(
                                     device,
                                     &val_t,
                                 );
-                                drop(val_t);
-                                phase_b_fold(device, &wt0, &sum0, &lse0, &val, carry0, run0);
-                                phase_b_fold(device, &wt1, &sum1, &lse1, &val, carry1, run1);
-                                phase_b_fold(device, &wt2, &sum2, &lse2, &val, carry2, run2);
-                                phase_b_fold(device, &wt3, &sum3, &lse3, &val, carry3, run3);
-                                next
-                            };
+                            drop(val_t);
+                            phase_b_fold(device, &wt0, &sum0, &lse0, &val, carry0, run0);
+                            phase_b_fold(device, &wt1, &sum1, &lse1, &val, carry1, run1);
+                            phase_b_fold(device, &wt2, &sum2, &lse2, &val, carry2, run2);
+                            phase_b_fold(device, &wt3, &sum3, &lse3, &val, carry3, run3);
+                            next
+                        };
 
                         let mid_pairs = (effective_rest - 1) / 2;
                         for p in 0..mid_pairs {

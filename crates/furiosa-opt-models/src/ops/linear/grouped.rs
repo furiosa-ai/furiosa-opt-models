@@ -745,9 +745,9 @@ where
     }
 }
 
-impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M, W, S, Format>
+impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M, W, S>
     Op<&'x Small<HbmTensor<bf16, Chips, m![P, In]>>>
-    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, Format>>
+    for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<DefaultTile>>>
 where
     W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out>>>,
     S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
@@ -766,6 +766,29 @@ where
         let mut output = HbmTensor::new();
         weight.forward_small(device, &input.0, &mut output);
         Small(output)
+    }
+}
+
+impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M, W, S, A: AxisName, const N: usize>
+    Op<&'x Small<HbmTensor<bf16, Chips, m![P, In]>>>
+    for Linear<
+        In,
+        Out,
+        Chips,
+        fp8::Rows<m![In], m![Out], W, S, PackedTile<crate::ops::collective::Pieces<A, N>>>,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, crate::ops::collective::Pieces<A, N>>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = Small<HbmTensor<bf16, Chips, m![P, Out]>>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x Small<HbmTensor<bf16, Chips, m![P, In]>>,
+    ) -> Small<HbmTensor<bf16, Chips, m![P, Out]>> {
+        Small(self.forward(device, &input.0))
     }
 }
 

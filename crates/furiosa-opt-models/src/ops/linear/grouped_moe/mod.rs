@@ -12,6 +12,11 @@ pub use stacked::{
     StackedFp8, StackedSwiGlu, pack_down_fp8, pack_down_scales, pack_gate_up_fp8,
     pack_gate_up_scales,
 };
+pub use stacked_blocked::{
+    DownBlockedPackets, DownScaleBlockLayout, GuBlockedPackets, GuScaleBlockLayout,
+    pack_blocked_down_fp8, pack_blocked_down_scales, pack_blocked_gate_up_fp8,
+    pack_blocked_gate_up_scales,
+};
 pub use swiglu::{ExpertBatched, ExpertProj, GroupedSwiGlu};
 
 use crate::Module;
@@ -25,6 +30,7 @@ pub mod cluster_nvfp4;
 pub mod cluster_nvfp4_e8;
 mod compact_c0;
 pub mod stacked;
+pub mod stacked_blocked;
 pub mod swiglu;
 
 /// Row threshold at or below which direct DM group-2 execution beats histogram compaction.

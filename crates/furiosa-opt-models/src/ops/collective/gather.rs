@@ -515,10 +515,21 @@ where
     }
 }
 
-impl<'x, In: AxisName, Out: AxisName, P: AxisName, W, Sc, Format>
+impl<'x, In: AxisName, Out: AxisName, P: AxisName, W, Sc>
     Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
     for GatherLinear<
-        Linear<In, Out, ChipMap<2>, fp8::Rows<m![In], m![Out], W, Sc, Format>>,
+        Linear<
+            In,
+            Out,
+            ChipMap<2>,
+            fp8::Rows<
+                m![In],
+                m![Out],
+                W,
+                Sc,
+                crate::ops::linear::PackedTile<crate::tensor::form::grouped::DefaultTile>,
+            >,
+        >,
         Parallel<2>,
     >
 where
@@ -536,10 +547,23 @@ where
     }
 }
 
-impl<'x, In: AxisName, Out: AxisName, P: AxisName, W, Sc, Format>
+impl<'x, In: AxisName, Out: AxisName, P: AxisName, W, Sc>
     Op<&'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>>
     for GatherLinear<
-        Dm<Linear<In, Out, ChipMap<2>, fp8::Rows<m![In], m![Out], W, Sc, Format>>>,
+        Dm<
+            Linear<
+                In,
+                Out,
+                ChipMap<2>,
+                fp8::Rows<
+                    m![In],
+                    m![Out],
+                    W,
+                    Sc,
+                    crate::ops::linear::PackedTile<crate::tensor::form::grouped::DefaultTile>,
+                >,
+            >,
+        >,
         Parallel<2>,
     >
 where
@@ -631,6 +655,26 @@ where
             .0
             .view()
             .to_hbm_view(&mut device.tdma, copy.view_mut());
+        if const {
+            P::SIZE == 64
+                && In::SIZE.is_multiple_of(16 * 8)
+                && P::SIZE * (In::SIZE / 16) * 2 <= crate::specialize::TRF
+                && O0::SIZE.is_multiple_of(In::SIZE / 16)
+                && O1::SIZE.is_multiple_of(In::SIZE / 16)
+                && O0::SIZE <= 4 * (In::SIZE / 16)
+                && O1::SIZE <= 4 * (In::SIZE / 16)
+                && O0::SIZE.is_multiple_of(16 * 16)
+                && O1::SIZE.is_multiple_of(16 * 16)
+        } {
+            let (o0, o1) =
+                crate::ops::linear::rows::forward_small_bf16_pair::<In, O0, O1, P, ChipMap<2>>(
+                    device,
+                    &input.0,
+                    self.first.affine.weight.borrow(),
+                    self.second.affine.weight.borrow(),
+                );
+            return (Small(copy), Small(o0), Small(o1));
+        }
         let mut padded: HbmTensor<bf16, ChipMap<2>, m![Pad128, In]> = HbmTensor::new();
         for blk in 0..Pad128::SIZE / P::SIZE {
             // SAFETY: `Pad128` is a multiple of `P`; repeating `P` rows keeps all rows finite.
