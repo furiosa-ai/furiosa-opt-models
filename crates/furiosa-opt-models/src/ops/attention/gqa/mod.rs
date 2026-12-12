@@ -295,6 +295,201 @@ type SharedChunk<Rows, KvHeads, Head, const N: usize, Chips = Chip, D = bf16> = 
     m![KeyValue, Cache % 64, Head],
 >;
 
+type SharedSingleSlices<Rows, KvHeads> = m![
+    { Symbol<QPack<Rows, KvHeads>> } # ({ Symbol<MaxPack<KvHeads>> }),
+    KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+    Cache / 64,
+    1 # 4
+];
+
+type SharedSingleKv<Rows, KvHeads, Head, Chips = Chip, D = bf16> = DmTensor<
+    D,
+    Chips,
+    Cluster<Rows>,
+    SharedSingleSlices<Rows, KvHeads>,
+    m![KeyValue, Cache % 64, Head],
+>;
+
+#[derive(Clone, Debug)]
+struct QRow8;
+
+impl AxisName for QRow8 {
+    const NAME: Ident = Ident::new("GqaQRow8");
+    const SIZE: usize = 8;
+}
+
+#[derive(Clone, Debug)]
+struct QPack<Rows, KvHeads>(PhantomData<(Rows, KvHeads)>);
+
+impl<Rows: AxisName, KvHeads: AxisName> AxisName for QPack<Rows, KvHeads> {
+    const NAME: Ident = Ident::new("GqaQPack");
+    const SIZE: usize = {
+        let unit = QRow8::SIZE * <Layout<Rows>::Lanes as M>::SIZE;
+        let max_p = MaxPack::<KvHeads>::SIZE;
+        if unit > 0 && Rows::SIZE >= unit && Rows::SIZE.is_multiple_of(unit) {
+            let avail = Rows::SIZE / unit;
+            let mut p = max_p;
+            while p > 1 {
+                if avail.is_multiple_of(p) {
+                    break;
+                }
+                p /= 2;
+            }
+            p
+        } else {
+            1
+        }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct QGrps<Rows, KvHeads>(PhantomData<(Rows, KvHeads)>);
+
+impl<Rows: AxisName, KvHeads: AxisName> AxisName for QGrps<Rows, KvHeads> {
+    const NAME: Ident = Ident::new("GqaQGrps");
+    const SIZE: usize = {
+        let denom = QRow8::SIZE * QPack::<Rows, KvHeads>::SIZE * <Layout<Rows>::Lanes as M>::SIZE;
+        if denom > 0 && Rows::SIZE.is_multiple_of(denom) {
+            Rows::SIZE / denom
+        } else {
+            1
+        }
+    };
+}
+
+type SharedOnlineSlices<Rows, KvHeads> = m![
+    { Symbol<QPack<Rows, KvHeads>> } # ({ Symbol<MaxPack<KvHeads>> }),
+    KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+    Cache / 64,
+    { Layout<Rows>::Lanes } # 8 % 4
+];
+
+type SharedMergeSlices<Rows, KvHeads> = m![
+    { Symbol<QPack<Rows, KvHeads>> } # ({ Symbol<MaxPack<KvHeads>> }),
+    KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+    { Layout<Rows>::Lanes } # 8 % 4,
+    Cache / 64
+];
+
+type SharedMergeAgreed<Rows, KvHeads> = m![
+    { Symbol<QPack<Rows, KvHeads>> } # ({ Symbol<MaxPack<KvHeads>> }),
+    KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+    { Layout<Rows>::Lanes } # 8 % 4,
+    8
+];
+
+type SharedMergeMerged<Rows, KvHeads> = m![
+    { Symbol<QPack<Rows, KvHeads>> } # ({ Symbol<MaxPack<KvHeads>> }),
+    KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+    { Layout<Rows>::Lanes } # 8 % 4,
+    1 # 8
+];
+
+type SharedOnlineShards<Rows, KvHeads, Groups, Head, const SCALE: usize, Chips = Chip> =
+    partition::Geometry<
+        Chips,
+        Cluster<Rows>,
+        SharedOnlineSlices<Rows, KvHeads>,
+        SharedMergeAgreed<Rows, KvHeads>,
+        SharedMergeMerged<Rows, KvHeads>,
+        m![QRow8],
+        m![Groups],
+        m![Head],
+        m![Cache % 64],
+        Cache,
+        8,
+        SCALE,
+    >;
+
+type SharedMergeShards<Rows, KvHeads, Groups, Head, const SCALE: usize, Chips = Chip> =
+    partition::Geometry<
+        Chips,
+        Cluster<Rows>,
+        SharedMergeSlices<Rows, KvHeads>,
+        SharedMergeAgreed<Rows, KvHeads>,
+        SharedMergeMerged<Rows, KvHeads>,
+        m![QRow8],
+        m![Groups],
+        m![Head],
+        m![Cache % 64],
+        Cache,
+        8,
+        SCALE,
+    >;
+
+#[derive(Clone, Debug)]
+struct PlanRowSl<Rows, KvHeads, Windows, const N: usize>(PhantomData<(Rows, KvHeads, Windows)>);
+
+impl<Rows: AxisName, KvHeads: AxisName, Windows: AxisName, const N: usize> AxisName
+    for PlanRowSl<Rows, KvHeads, Windows, N>
+{
+    const NAME: Ident = Ident::new("GqaPlanRowSl");
+    const SIZE: usize = {
+        let cap = if Windows::SIZE > 0 && Windows::SIZE <= 256 {
+            256 / Windows::SIZE
+        } else {
+            1
+        };
+        let half_ts = PackedTileSpan::<Rows, KvHeads, N>::SIZE / 2;
+        let bound = if half_ts > 0 { half_ts } else { 1 };
+        if cap <= bound { cap } else { bound }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct WinBlk8<Windows>(PhantomData<Windows>);
+
+impl<Windows: AxisName> AxisName for WinBlk8<Windows> {
+    const NAME: Ident = Ident::new("GqaWinBlk8");
+    const SIZE: usize = if Windows::SIZE >= 8 && Windows::SIZE.is_multiple_of(8) {
+        Windows::SIZE / 8
+    } else {
+        1
+    };
+}
+#[derive(Clone, Debug)]
+struct WinChunk8<Windows>(PhantomData<Windows>);
+
+impl<Windows: AxisName> AxisName for WinChunk8<Windows> {
+    const NAME: Ident = Ident::new("GqaWinChunk8");
+    const SIZE: usize = Windows::SIZE / WinBlk8::<Windows>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct PlanPadSl<Rows, KvHeads, Windows, const N: usize>(PhantomData<(Rows, KvHeads, Windows)>);
+
+impl<Rows: AxisName, KvHeads: AxisName, Windows: AxisName, const N: usize> AxisName
+    for PlanPadSl<Rows, KvHeads, Windows, N>
+{
+    const NAME: Ident = Ident::new("GqaPlanPadSl");
+    const SIZE: usize = {
+        let used = Windows::SIZE * PlanRowSl::<Rows, KvHeads, Windows, N>::SIZE;
+        if used > 0 && 256usize.is_multiple_of(used) {
+            256 / used
+        } else {
+            1
+        }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct PlanLocalRows<Rows, KvHeads, Windows, const N: usize>(PhantomData<(Rows, KvHeads, Windows)>);
+
+impl<Rows: AxisName, KvHeads: AxisName, Windows: AxisName, const N: usize> AxisName
+    for PlanLocalRows<Rows, KvHeads, Windows, N>
+{
+    const NAME: Ident = Ident::new("GqaPlanLocalRows");
+    const SIZE: usize = {
+        let ts = PackedTileSpan::<Rows, KvHeads, N>::SIZE;
+        let rs = PlanRowSl::<Rows, KvHeads, Windows, N>::SIZE;
+        if rs > 0 && ts.is_multiple_of(rs) {
+            ts / rs
+        } else {
+            1
+        }
+    };
+}
+
 type SharedTileChunk<Rows, KvHeads, Head, Chips = Chip> = DmTensor<
     bf16,
     Chips,
@@ -479,6 +674,15 @@ pub(crate) trait PackedSource<
         _lengths: &Self::SharedLengths,
     ) -> SharedChunk<Rows, KvHeads, Head, N, Chips, Self::Scalar> {
         unreachable!("shared suffix load is only called when shared_window_from returns Some")
+    }
+
+    fn load_shared_single_at(
+        &self,
+        _device: &mut Device,
+        _at: usize,
+        _lengths: &Self::SharedLengths,
+    ) -> SharedSingleKv<Rows, KvHeads, Head, Chips, bf16> {
+        unreachable!("shared single load is only called when shared_prefix_plan returns Some")
     }
 
     fn active_rest_tiles(&self, _device: &mut Device) -> Option<Value<Chips>> {
@@ -2063,6 +2267,570 @@ impl<
         } {
             return None;
         }
+        if const {
+            Windows::SIZE >= 2
+                && Windows::SIZE <= 64
+                && Windows::SIZE.is_power_of_two()
+                && PackedTileSpan::<Rows, KvHeads, N>::SIZE >= 8
+                && PlanRowSl::<Rows, KvHeads, Windows, N>::SIZE >= 2
+                && PlanRowSl::<Rows, KvHeads, Windows, N>::SIZE.is_power_of_two()
+                && PackedTileSpan::<Rows, KvHeads, N>::SIZE
+                    .is_multiple_of(PlanRowSl::<Rows, KvHeads, Windows, N>::SIZE)
+                && 256usize
+                    .is_multiple_of(Windows::SIZE * PlanRowSl::<Rows, KvHeads, Windows, N>::SIZE)
+        } {
+            type PadSl<Rows, KvHeads, Windows, const N: usize> =
+                Symbol<PlanPadSl<Rows, KvHeads, Windows, N>>;
+            type RowSl<Rows, KvHeads, Windows, const N: usize> =
+                Symbol<PlanRowSl<Rows, KvHeads, Windows, N>>;
+            type LocR<Rows, KvHeads, Windows, const N: usize> =
+                Symbol<PlanLocalRows<Rows, KvHeads, Windows, N>>;
+            type PlanSl<Rows, KvHeads, Windows, const N: usize> = m![
+                1 # ({ PadSl<Rows, KvHeads, Windows, N> }),
+                Windows,
+                { RowSl<Rows, KvHeads, Windows, N> }
+            ];
+            type PlanMerged<Rows, KvHeads, Windows, const N: usize> = m![
+                1 # ({ PadSl<Rows, KvHeads, Windows, N> }),
+                Windows,
+                1 # ({ RowSl<Rows, KvHeads, Windows, N> })
+            ];
+            let mut ref_dm: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                PlanMerged<Rows, KvHeads, Windows, N>,
+                m![BlockIndex],
+            > = DmTensor::new();
+            self.table
+                .view()
+                .tile::<m![Rows], 1, m![Rows = 1 # Rows, Windows, BlockIndex]>(Rows::SIZE - 1)
+                .to_dm_view(&mut device.tdma, ref_dm.view_mut());
+            let ref_vrf: VrfTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                PlanMerged<Rows, KvHeads, Windows, N>,
+                m![BlockIndex / 8, BlockIndex % 8],
+            > = device
+                .sub
+                .begin(ref_dm.view())
+                .fetch::<m![BlockIndex / 8], m![BlockIndex % 8]>()
+                .collect::<m![BlockIndex / 8], m![BlockIndex % 8]>()
+                .to_vrf();
+            let mut tab_all: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                PlanSl<Rows, KvHeads, Windows, N>,
+                m![{ Tc<Rows, KvHeads, N> }, { LocR<Rows, KvHeads, Windows, N> }, BlockIndex],
+            > = DmTensor::new();
+            // SAFETY: `Rows == Tc * RowSl * LocR` in contiguous row order.
+            unsafe {
+                self.table.view().reshape::<Chips, m![
+                    { Tc<Rows, KvHeads, N> },
+                    { RowSl<Rows, KvHeads, Windows, N> },
+                    { LocR<Rows, KvHeads, Windows, N> },
+                    Windows,
+                    BlockIndex
+                ]>()
+            }
+            .to_dm_view(&mut device.tdma, tab_all.view_mut());
+            let tile_hi: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                PlanMerged<Rows, KvHeads, Windows, N>,
+                m![{ Tc<Rows, KvHeads, N> }, BlockIndex],
+            > = device
+                .main
+                .begin(tab_all.view())
+                .fetch::<
+                    m![
+                        { Tc<Rows, KvHeads, N> },
+                        { LocR<Rows, KvHeads, Windows, N> },
+                        BlockIndex / 8
+                    ],
+                    m![BlockIndex % 8],
+                >()
+                .collect::<
+                    m![
+                        { Tc<Rows, KvHeads, N> },
+                        { LocR<Rows, KvHeads, Windows, N> },
+                        BlockIndex / 8
+                    ],
+                    m![BlockIndex % 8],
+                >()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![
+                        { Tc<Rows, KvHeads, N> },
+                        { LocR<Rows, KvHeads, Windows, N> },
+                        BlockIndex / 4
+                    ],
+                    m![BlockIndex % 4],
+                >()
+                .vector_intra_slice_reduce::<
+                    PlanLocalRows<Rows, KvHeads, Windows, N>,
+                    m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 4],
+                    m![BlockIndex % 4],
+                >(IntraSliceReduceOpI32::Max)
+                .vector_widen_concat::<m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 8], m![
+                    BlockIndex % 8
+                ]>()
+                .vector_inter_slice_reduce::<
+                    PlanMerged<Rows, KvHeads, Windows, N>,
+                    m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 8],
+                >(InterSliceReduceOpI32::Max)
+                .vector_final()
+                .commit_trim::<m![BlockIndex % 8]>()
+                .commit();
+            let tile_neg_lo: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                PlanMerged<Rows, KvHeads, Windows, N>,
+                m![{ Tc<Rows, KvHeads, N> }, BlockIndex],
+            > = device
+                .main
+                .begin(tab_all.view())
+                .fetch::<
+                    m![
+                        { Tc<Rows, KvHeads, N> },
+                        { LocR<Rows, KvHeads, Windows, N> },
+                        BlockIndex / 8
+                    ],
+                    m![BlockIndex % 8],
+                >()
+                .collect::<
+                    m![
+                        { Tc<Rows, KvHeads, N> },
+                        { LocR<Rows, KvHeads, Windows, N> },
+                        BlockIndex / 8
+                    ],
+                    m![BlockIndex % 8],
+                >()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::MulInt, -1)
+                .vector_narrow_split::<
+                    m![
+                        { Tc<Rows, KvHeads, N> },
+                        { LocR<Rows, KvHeads, Windows, N> },
+                        BlockIndex / 4
+                    ],
+                    m![BlockIndex % 4],
+                >()
+                .vector_intra_slice_reduce::<
+                    PlanLocalRows<Rows, KvHeads, Windows, N>,
+                    m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 4],
+                    m![BlockIndex % 4],
+                >(IntraSliceReduceOpI32::Max)
+                .vector_widen_concat::<m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 8], m![
+                    BlockIndex % 8
+                ]>()
+                .vector_inter_slice_reduce::<
+                    PlanMerged<Rows, KvHeads, Windows, N>,
+                    m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 8],
+                >(InterSliceReduceOpI32::Max)
+                .vector_final()
+                .commit_trim::<m![BlockIndex % 8]>()
+                .commit();
+            drop(tab_all);
+            let hi_diff: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                PlanMerged<Rows, KvHeads, Windows, N>,
+                m![{ Tc<Rows, KvHeads, N> }, 1 # 8],
+            > = device
+                .main
+                .begin(tile_hi.view())
+                .fetch::<m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 8], m![BlockIndex % 8]>()
+                .collect::<m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 8], m![BlockIndex % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::SubFxp, &ref_vrf)
+                .vector_narrow_split::<m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 4], m![
+                    BlockIndex % 4
+                ]>()
+                .vector_intra_slice_reduce::<BlockIndex, m![{ Tc<Rows, KvHeads, N> }], m![1 # 4]>(
+                    IntraSliceReduceOpI32::Max,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            let lo_diff: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                PlanMerged<Rows, KvHeads, Windows, N>,
+                m![{ Tc<Rows, KvHeads, N> }, 1 # 8],
+            > = device
+                .main
+                .begin(tile_neg_lo.view())
+                .fetch::<m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 8], m![BlockIndex % 8]>()
+                .collect::<m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 8], m![BlockIndex % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::AddFxp, &ref_vrf)
+                .vector_narrow_split::<m![{ Tc<Rows, KvHeads, N> }, BlockIndex / 4], m![
+                    BlockIndex % 4
+                ]>()
+                .vector_intra_slice_reduce::<BlockIndex, m![{ Tc<Rows, KvHeads, N> }], m![1 # 4]>(
+                    IntraSliceReduceOpI32::Max,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            drop(tile_hi);
+            drop(tile_neg_lo);
+            drop(ref_vrf);
+            drop(ref_dm);
+            let lo_vrf: VrfTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                PlanMerged<Rows, KvHeads, Windows, N>,
+                m![{ Tc<Rows, KvHeads, N> }, 1 # 8],
+            > = device
+                .sub
+                .begin(lo_diff.view())
+                .fetch::<m![{ Tc<Rows, KvHeads, N> }], m![1 # 8]>()
+                .collect::<m![{ Tc<Rows, KvHeads, N> }], m![1 # 8]>()
+                .to_vrf();
+            let diff_win_dm: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                PlanMerged<Rows, KvHeads, Windows, N>,
+                m![{ Tc<Rows, KvHeads, N> }, 1 # 8],
+            > = device
+                .main
+                .begin(hi_diff.view())
+                .fetch::<m![{ Tc<Rows, KvHeads, N> }], m![1 # 8]>()
+                .collect::<m![{ Tc<Rows, KvHeads, N> }], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpI32::Max, &lo_vrf)
+                .vector_clip(ClipBinaryOpI32::Min, 1)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            let zero_win_dm: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                PlanMerged<Rows, KvHeads, Windows, N>,
+                m![{ Tc<Rows, KvHeads, N> }, 1 # 8],
+            > = device
+                .main
+                .begin(hi_diff.view())
+                .fetch::<m![{ Tc<Rows, KvHeads, N> }], m![1 # 8]>()
+                .collect::<m![{ Tc<Rows, KvHeads, N> }], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::MulInt, 0)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            drop(hi_diff);
+            drop(lo_diff);
+            drop(lo_vrf);
+            let mut diff_win_hbm: HbmTensor<
+                i32,
+                Chips,
+                m![Windows, { Tc<Rows, KvHeads, N> }, 1 # 8],
+            > = HbmTensor::new();
+            diff_win_dm
+                .view()
+                .to_hbm_view(&mut device.tdma, diff_win_hbm.view_mut());
+            let mut masked_hbm: HbmTensor<
+                i32,
+                Chips,
+                m![Windows, { Tc<Rows, KvHeads, N> }, 1 # 8],
+            > = HbmTensor::new();
+            zero_win_dm
+                .view()
+                .to_hbm_view(&mut device.tdma, masked_hbm.view_mut());
+            drop(diff_win_dm);
+            drop(zero_win_dm);
+            let total_w = rest + 1;
+            let chunk_w = WinChunk8::<Windows>::SIZE;
+            if const { WinBlk8::<Windows>::SIZE > 1 } {
+                type Wb<Windows> = Symbol<WinBlk8<Windows>>;
+                type Wc<Windows> = Symbol<WinChunk8<Windows>>;
+                for blk in 0..total_w / chunk_w {
+                    // SAFETY: `Windows == WinBlk8 * WinChunk8` in contiguous window order.
+                    unsafe {
+                        diff_win_hbm.view().reshape::<Chips, m![
+                            { Wb<Windows> },
+                            { Wc<Windows> },
+                            { Tc<Rows, KvHeads, N> },
+                            1 # 8
+                        ]>()
+                    }
+                    .tile::<m![{ Wb<Windows> }], 1, m![
+                        { Wb<Windows> } = 1 # ({ Wb<Windows> }),
+                        { Wc<Windows> },
+                        { Tc<Rows, KvHeads, N> },
+                        1 # 8
+                    ]>(blk)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        unsafe {
+                            masked_hbm.view_mut().reshape::<Chips, m![
+                                { Wb<Windows> },
+                                { Wc<Windows> },
+                                { Tc<Rows, KvHeads, N> },
+                                1 # 8
+                            ]>()
+                        }
+                        .tile::<m![{ Wb<Windows> }], 1, m![
+                            { Wb<Windows> } = 1 #{!} ({ Wb<Windows> }),
+                            { Wc<Windows> },
+                            { Tc<Rows, KvHeads, N> },
+                            1 # 8
+                        ]>(blk),
+                    );
+                }
+                let base = (total_w / chunk_w) * chunk_w;
+                for r in 0..total_w % chunk_w {
+                    let w = base + r;
+                    diff_win_hbm
+                        .view()
+                        .tile::<m![Windows], 1, m![
+                            Windows = 1 # Windows,
+                            { Tc<Rows, KvHeads, N> },
+                            1 # 8
+                        ]>(w)
+                        .to_hbm_view(
+                            &mut device.tdma,
+                            masked_hbm.view_mut().tile::<m![Windows], 1, m![
+                                Windows = 1 #{!} Windows,
+                                { Tc<Rows, KvHeads, N> },
+                                1 # 8
+                            ]>(w),
+                        );
+                }
+            } else {
+                for w in 0..total_w {
+                    diff_win_hbm
+                        .view()
+                        .tile::<m![Windows], 1, m![
+                            Windows = 1 # Windows,
+                            { Tc<Rows, KvHeads, N> },
+                            1 # 8
+                        ]>(w)
+                        .to_hbm_view(
+                            &mut device.tdma,
+                            masked_hbm.view_mut().tile::<m![Windows], 1, m![
+                                Windows = 1 #{!} Windows,
+                                { Tc<Rows, KvHeads, N> },
+                                1 # 8
+                            ]>(w),
+                        );
+                }
+            }
+            let mut masked_dm: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                BroadcastSlices,
+                m![Windows, { Tc<Rows, KvHeads, N> }, 1 # 8],
+            > = DmTensor::new();
+            masked_hbm
+                .view()
+                .to_dm_view(&mut device.tdma, masked_dm.view_mut());
+            let final_comb: DmTensor<
+                i32,
+                Chips,
+                BroadcastClusters,
+                BroadcastSlices,
+                m![{ Tc<Rows, KvHeads, N> }, 1 # 8],
+            > = device
+                .main
+                .begin(masked_dm.view())
+                .fetch::<m![{ Tc<Rows, KvHeads, N> }, Windows], m![1 # 8]>()
+                .collect::<m![{ Tc<Rows, KvHeads, N> }, Windows], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![1 # 4]>()
+                .vector_intra_slice_reduce::<Windows, m![{ Tc<Rows, KvHeads, N> }], m![1 # 4]>(
+                    IntraSliceReduceOpI32::Max,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            drop(masked_dm);
+            let zero_dm: DmTensor<i32, Chips, BroadcastClusters, BroadcastSlices, m![1 # 8]> =
+                device
+                    .main
+                    .begin(
+                        final_comb
+                            .view()
+                            .tile::<m![{ Tc<Rows, KvHeads, N> }], 1, m![
+                                { Tc<Rows, KvHeads, N> } = 1 # ({ Tc<Rows, KvHeads, N> }),
+                                1 # 8
+                            ]>(0),
+                    )
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::MulInt, 0)
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+            let from_val = Self::suffix_start_from_diff::<N>(device, &final_comb);
+            let shared_from_u =
+                from_val.extent::<m![{ Symbol<ActiveTileBound<Rows, KvHeads, N>> }]>();
+            let tiles = PackedTileCount::<Rows, KvHeads, N>::SIZE;
+            let mut shared_from: Value<Chips> = HbmTensor::new();
+            let mut shared_rest: Value<Chips> = HbmTensor::new();
+            from_val
+                .view()
+                .to_hbm_view(&mut device.tdma, shared_from.view_mut());
+            if shared_from_u == 0 || shared_from_u + 2 > tiles {
+                zero_dm
+                    .view()
+                    .to_hbm_view(&mut device.tdma, shared_rest.view_mut());
+            } else {
+                let mut win_idx_hbm: HbmTensor<i32, Chips, m![1 # 8]> = HbmTensor::new();
+                zero_dm
+                    .view()
+                    .to_hbm_view(&mut device.tdma, win_idx_hbm.view_mut());
+                let mut last_active_hbm: HbmTensor<i32, Chips, m![1 # 8]> = HbmTensor::new();
+                zero_dm
+                    .view()
+                    .to_hbm_view(&mut device.tdma, last_active_hbm.view_mut());
+                for step in 0..rest {
+                    let at = step + 1;
+                    let mut cur_idx: DmTensor<
+                        i32,
+                        Chips,
+                        BroadcastClusters,
+                        BroadcastSlices,
+                        m![1 # 8],
+                    > = DmTensor::new();
+                    win_idx_hbm
+                        .view()
+                        .to_dm_view(&mut device.tdma, cur_idx.view_mut());
+                    let next_idx: DmTensor<
+                        i32,
+                        Chips,
+                        BroadcastClusters,
+                        BroadcastSlices,
+                        m![1 # 8],
+                    > = device
+                        .main
+                        .begin(cur_idx.view())
+                        .fetch::<m![1], m![1 # 8]>()
+                        .collect::<m![1], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_fxp(FxpBinaryOp::AddFxp, 1)
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    next_idx
+                        .view()
+                        .to_hbm_view(&mut device.tdma, win_idx_hbm.view_mut());
+                    let max_len_hbm = self.suffix_max_length_hbm::<N>(device, at, shared_from_u);
+                    let mut max_len: DmTensor<
+                        i32,
+                        Chips,
+                        BroadcastClusters,
+                        BroadcastSlices,
+                        m![1 # 8],
+                    > = DmTensor::new();
+                    max_len_hbm
+                        .view()
+                        .to_dm_view(&mut device.tdma, max_len.view_mut());
+                    let has_tok_vrf: VrfTensor<
+                        i32,
+                        Chips,
+                        BroadcastClusters,
+                        BroadcastSlices,
+                        m![1 # 8],
+                    > = device
+                        .main
+                        .begin(max_len.view())
+                        .fetch::<m![1], m![1 # 8]>()
+                        .collect::<m![1], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_clip(ClipBinaryOpI32::Max, 0)
+                        .vector_clip(ClipBinaryOpI32::Min, 1)
+                        .vector_final()
+                        .to_vrf(&mut device.sub);
+                    let cand_vrf: VrfTensor<
+                        i32,
+                        Chips,
+                        BroadcastClusters,
+                        BroadcastSlices,
+                        m![1 # 8],
+                    > = device
+                        .main
+                        .begin(next_idx.view())
+                        .fetch::<m![1], m![1 # 8]>()
+                        .collect::<m![1], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_fxp(FxpBinaryOp::MulInt, &has_tok_vrf)
+                        .vector_final()
+                        .to_vrf(&mut device.sub);
+                    let mut cur_active: DmTensor<
+                        i32,
+                        Chips,
+                        BroadcastClusters,
+                        BroadcastSlices,
+                        m![1 # 8],
+                    > = DmTensor::new();
+                    last_active_hbm
+                        .view()
+                        .to_dm_view(&mut device.tdma, cur_active.view_mut());
+                    let next_active: DmTensor<
+                        i32,
+                        Chips,
+                        BroadcastClusters,
+                        BroadcastSlices,
+                        m![1 # 8],
+                    > = device
+                        .main
+                        .begin(cur_active.view())
+                        .fetch::<m![1], m![1 # 8]>()
+                        .collect::<m![1], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_clip(ClipBinaryOpI32::Max, &cand_vrf)
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    next_active
+                        .view()
+                        .to_hbm_view(&mut device.tdma, last_active_hbm.view_mut());
+                }
+                let mut final_active: DmTensor<
+                    i32,
+                    Chips,
+                    BroadcastClusters,
+                    BroadcastSlices,
+                    m![1 # 8],
+                > = DmTensor::new();
+                last_active_hbm
+                    .view()
+                    .to_dm_view(&mut device.tdma, final_active.view_mut());
+                final_active
+                    .view()
+                    .to_hbm_view(&mut device.tdma, shared_rest.view_mut());
+            }
+            return Some((shared_from, shared_rest));
+        }
         let combined_init = self.window_tile_diff::<N>(device, 0);
         let w0_from_val = Self::suffix_start_from_diff::<N>(device, &combined_init);
         let w0_from = w0_from_val.extent::<m![{ Symbol<ActiveTileBound<Rows, KvHeads, N>> }]>();
@@ -2465,6 +3233,36 @@ impl<
             self.gather_shared_broadcast::<N, m![1], m![8]>(device, &entries, length)
         }
     }
+
+    fn load_shared_single_at(
+        &self,
+        device: &mut Device,
+        at: usize,
+        lengths: &Self::SharedLengths,
+    ) -> SharedSingleKv<Rows, KvHeads, Head, Chips, bf16> {
+        let mut length: HbmTensor<i32, Chips, m![1]> = HbmTensor::new();
+        lengths
+            .view()
+            .tile::<m![Windows], 1, m![Windows = 1 # Windows, 1 # 8]>(at)
+            .to_hbm_view(&mut device.tdma, length.view_mut());
+        // SAFETY: row `Rows - 1`'s `BlockIndex` entries for window `at` are contiguous in HBM.
+        let entries: HbmTensor<i32, Chips, m![BlockIndex]> = unsafe {
+            self.table
+                .view()
+                .tile::<m![Rows], 1, m![Rows = 1 # Rows, Windows, BlockIndex]>(Rows::SIZE - 1)
+                .tile::<m![Windows], 1, m![Rows = 1 # Rows, Windows = 1 # Windows, BlockIndex]>(at)
+                .alias()
+        };
+        if const { MaxPack::<KvHeads>::SIZE == 4 } {
+            self.gather_shared_quad::<m![4], m![2]>(device, &entries, &length)
+        } else if const { MaxPack::<KvHeads>::SIZE == 2 } {
+            self.gather_shared_quad::<m![2], m![4]>(device, &entries, &length)
+        } else if const { MaxPack::<KvHeads>::SIZE == 8 } {
+            self.gather_shared_quad::<m![8], m![1]>(device, &entries, &length)
+        } else {
+            self.gather_shared_quad::<m![1], m![8]>(device, &entries, &length)
+        }
+    }
 }
 
 impl<
@@ -2476,6 +3274,30 @@ impl<
     D: shard::KvScalar,
 > Paged<'_, Rows, KvHeads, Head, Windows, Chips, D>
 {
+    fn gather_shared_quad<Pack: M, Heads: M + Count>(
+        &self,
+        device: &mut Device,
+        entries: &HbmTensor<i32, Chips, m![BlockIndex]>,
+        length: &HbmTensor<i32, Chips, m![1]>,
+    ) -> SharedSingleKv<Rows, KvHeads, Head, Chips, bf16> {
+        let raw: DmTensor<
+            D,
+            Chips,
+            m![2],
+            m![{ Pack }, KvHeads # ({ Heads }), BlockIndex / 4, 1 # 4],
+            m![KeyValue, BlockIndex % 4, Block, Head],
+        > = self
+            .blocks
+            .tokens
+            .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
+            .by_byte_offsets(entries)
+            .prefix::<m![BlockIndex], _>(length, 0)
+            .overfetch()
+            .to_dm(&mut device.tdma);
+        // SAFETY: `Cluster == m![2]`, `Pack == MaxPack`, and `4` blocks == `64` cache slots.
+        let quad: SharedSingleKv<Rows, KvHeads, Head, Chips, D> = unsafe { raw.reshape() };
+        shard::KvScalar::decode_single_kv(device, quad)
+    }
     fn gather_shared_broadcast<const N: usize, Pack: M, Heads: M + Count>(
         &self,
         device: &mut Device,
@@ -6273,6 +7095,401 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         type GrpCount<Rows, KvHeads, const N: usize> =
                             m![{ Sga<Rows, KvHeads, N> }, { TileRows<Rows, N> }];
                         if const {
+                            QPack::<Rows, KvHeads>::SIZE == MaxPack::<KvHeads>::SIZE
+                                && QGrps::<Rows, KvHeads>::SIZE
+                                    * QRow8::SIZE
+                                    * QPack::<Rows, KvHeads>::SIZE
+                                    * <Layout<Rows>::Lanes as M>::SIZE
+                                    == Rows::SIZE
+                                && Groups::SIZE.is_multiple_of(2)
+                                && Groups::SIZE <= 8
+                                && Groups::SIZE * Head::SIZE * 8 * 2 <= 32_768
+                                && Groups::SIZE * 64 * 8 * 2 <= 32_768
+                                && Head::SIZE.is_multiple_of(32)
+                                && MaxPack::<KvHeads>::SIZE * 4 <= 256
+                                && <Layout<Rows>::Lanes as M>::SIZE == 8
+                        } {
+                            type QShards<Rows, KvHeads, Groups, Head, const SCALE: usize, Chips> =
+                                SharedOnlineShards<Rows, KvHeads, Groups, Head, SCALE, Chips>;
+                            type MShards<Rows, KvHeads, Groups, Head, const SCALE: usize, Chips> =
+                                SharedMergeShards<Rows, KvHeads, Groups, Head, SCALE, Chips>;
+                            type Qg<Rows, KvHeads> = Symbol<QGrps<Rows, KvHeads>>;
+                            type Qp<Rows, KvHeads> = Symbol<QPack<Rows, KvHeads>>;
+                            let ring_size = 4usize;
+                            let load_bias_online = |device: &mut Device,
+                                                    at: usize,
+                                                    mb: usize,
+                                                    admitted: &mut DmTensor<
+                                f32,
+                                Chips,
+                                Cluster<Rows>,
+                                SharedOnlineSlices<Rows, KvHeads>,
+                                m![QRow8, Cache % 64],
+                            >| {
+                                // SAFETY: `Rows == QGrps * QRow8 * QPack * Lanes`.
+                                unsafe {
+                                    bias.view().reshape::<Chips, m![
+                                        { Qg<Rows, KvHeads> },
+                                        QRow8,
+                                        { Qp<Rows, KvHeads> },
+                                        { Layout<Rows>::Lanes },
+                                        Windows,
+                                        Cache
+                                    ]>()
+                                }
+                                .tile::<m![Windows], 1, m![
+                                    { Qg<Rows, KvHeads> },
+                                    QRow8,
+                                    { Qp<Rows, KvHeads> },
+                                    { Layout<Rows>::Lanes },
+                                    Windows = 1 # Windows,
+                                    Cache
+                                ]>(at)
+                                .tile::<m![{ Qg<Rows, KvHeads> }], 1, m![
+                                    { Qg<Rows, KvHeads> } = 1 # ({ Qg<Rows, KvHeads> }),
+                                    QRow8,
+                                    { Qp<Rows, KvHeads> },
+                                    { Layout<Rows>::Lanes },
+                                    Windows = 1 # Windows,
+                                    Cache
+                                ]>(mb)
+                                .to_dm_view(&mut device.tdma, admitted.view_mut());
+                            };
+                            for mb in 0..QGrps::<Rows, KvHeads>::SIZE {
+                                let mut staged_mb: DmTensor<
+                                    bf16,
+                                    Chips,
+                                    Cluster<Rows>,
+                                    SharedMergeMerged<Rows, KvHeads>,
+                                    m![QRow8, Groups, Head],
+                                > = DmTensor::new();
+                                // SAFETY: `Rows == QGrps * QRow8 * QPack * Lanes`.
+                                unsafe {
+                                    query.clone().reshape::<Chips, m![
+                                        { Qg<Rows, KvHeads> },
+                                        QRow8,
+                                        { Qp<Rows, KvHeads> },
+                                        { Layout<Rows>::Lanes },
+                                        KvHeads,
+                                        Groups,
+                                        Head
+                                    ]>()
+                                }
+                                .tile::<m![{ Qg<Rows, KvHeads> }], 1, m![
+                                    { Qg<Rows, KvHeads> } = 1 # ({ Qg<Rows, KvHeads> }),
+                                    QRow8,
+                                    { Qp<Rows, KvHeads> },
+                                    { Layout<Rows>::Lanes },
+                                    KvHeads,
+                                    Groups,
+                                    Head
+                                ]>(mb)
+                                .to_dm_view(&mut device.tdma, staged_mb.view_mut());
+                                let proj_merge: DmTensor<
+                                    bf16,
+                                    Chips,
+                                    Cluster<Rows>,
+                                    SharedMergeSlices<Rows, KvHeads>,
+                                    m![QRow8, Groups, Head],
+                                > = device
+                                    .sub
+                                    .begin(staged_mb.view())
+                                    .fetch::<m![QRow8, Groups, Head / 16], m![Head % 16]>()
+                                    .switch::<SharedMergeSlices<Rows, KvHeads>, m![
+                                        QRow8,
+                                        Groups,
+                                        Head / 16
+                                    ]>(SwitchConfig::CustomBroadcast {
+                                        ring_size: 8,
+                                    })
+                                    .collect::<m![QRow8, Groups, Head / 16], m![Head % 16]>()
+                                    .commit_trim::<m![Head % 16]>()
+                                    .commit();
+                                drop(staged_mb);
+                                let q_trf: shard::QStatTrf<
+                                    QShards<Rows, KvHeads, Groups, Head, SCALE, Chips>,
+                                    QRow8,
+                                > = device
+                                    .sub
+                                    .begin(proj_merge.view())
+                                    .fetch::<m![QRow8, Groups, Head / 16], m![Head % 16]>()
+                                    .switch::<
+                                        SharedOnlineSlices<Rows, KvHeads>,
+                                        m![QRow8, Groups, Head / 16],
+                                    >(SwitchConfig::Transpose {
+                                        slice1: ring_size,
+                                        slice0: 8,
+                                    })
+                                    .collect::<m![QRow8, Groups, Head / 16], m![Head % 16]>()
+                                    .to_trf();
+                                drop(proj_merge);
+
+                                let shared0 =
+                                    history.load_shared_single_at(device, 0, &shared_lengths);
+                                let mut ad0 = DmTensor::new();
+                                load_bias_online(device, 0, mb, &mut ad0);
+                                let mut shared_cur =
+                                    history.load_shared_single_at(device, 1, &shared_lengths);
+                                let mut ad_cur = DmTensor::new();
+                                load_bias_online(device, 1, mb, &mut ad_cur);
+                                let (mut o_acc, mut m_acc, mut l_acc) = <QShards<
+                                    Rows,
+                                    KvHeads,
+                                    Groups,
+                                    Head,
+                                    SCALE,
+                                    Chips,
+                                > as shard::Partition>::shared_qstat_first::<
+                                    QRow8,
+                                    _,
+                                    _,
+                                    _,
+                                    _,
+                                >(
+                                    device,
+                                    &q_trf,
+                                    shared0.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(0),
+                                    shared0.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(1),
+                                    ad0.view(),
+                                    ring_size,
+                                );
+                                drop(shared0);
+                                drop(ad0);
+
+                                type OnlineBias<Rows, KvHeads, Chips> = DmTensor<
+                                    f32,
+                                    Chips,
+                                    Cluster<Rows>,
+                                    SharedOnlineSlices<Rows, KvHeads>,
+                                    m![QRow8, Cache % 64],
+                                >;
+                                let step_qstat = |device: &mut Device,
+                                                  next_w: usize,
+                                                  cur: SharedSingleKv<
+                                    Rows,
+                                    KvHeads,
+                                    Head,
+                                    Chips,
+                                    bf16,
+                                >,
+                                                  cur_ad: OnlineBias<Rows, KvHeads, Chips>,
+                                                  o_acc: &mut shard::QStatOut<
+                                    QShards<Rows, KvHeads, Groups, Head, SCALE, Chips>,
+                                    QRow8,
+                                >,
+                                                  m_acc: &mut shard::QStatStat<
+                                    QShards<Rows, KvHeads, Groups, Head, SCALE, Chips>,
+                                    QRow8,
+                                >,
+                                                  l_acc: &mut shard::QStatPad<
+                                    QShards<Rows, KvHeads, Groups, Head, SCALE, Chips>,
+                                    QRow8,
+                                >|
+                                 -> (
+                                    SharedSingleKv<Rows, KvHeads, Head, Chips, bf16>,
+                                    OnlineBias<Rows, KvHeads, Chips>,
+                                ) {
+                                    let next = history.load_shared_single_at(
+                                        device,
+                                        next_w,
+                                        &shared_lengths,
+                                    );
+                                    let mut next_ad = DmTensor::new();
+                                    load_bias_online(device, next_w, mb, &mut next_ad);
+                                    <QShards<Rows, KvHeads, Groups, Head, SCALE, Chips> as shard::Partition>::shared_qstat_next::<
+                                        QRow8,
+                                        _,
+                                        _,
+                                        _,
+                                        _,
+                                    >(
+                                        device,
+                                        &q_trf,
+                                        cur.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(0),
+                                        cur.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(1),
+                                        cur_ad.view(),
+                                        ring_size,
+                                        o_acc,
+                                        m_acc,
+                                        l_acc,
+                                    );
+                                    drop(cur);
+                                    drop(cur_ad);
+                                    (next, next_ad)
+                                };
+
+                                let mid_pairs = (effective_rest - 1) / 2;
+                                for p in 0..mid_pairs {
+                                    let w_b = 2 * p + 2;
+                                    let (shared_next, ad_next) = step_qstat(
+                                        device, w_b, shared_cur, ad_cur, &mut o_acc, &mut m_acc,
+                                        &mut l_acc,
+                                    );
+                                    (shared_cur, ad_cur) = step_qstat(
+                                        device,
+                                        w_b + 1,
+                                        shared_next,
+                                        ad_next,
+                                        &mut o_acc,
+                                        &mut m_acc,
+                                        &mut l_acc,
+                                    );
+                                }
+                                if (effective_rest - 1) % 2 == 1 {
+                                    let (last_s, last_a) = step_qstat(
+                                        device,
+                                        effective_rest,
+                                        shared_cur,
+                                        ad_cur,
+                                        &mut o_acc,
+                                        &mut m_acc,
+                                        &mut l_acc,
+                                    );
+                                    <QShards<Rows, KvHeads, Groups, Head, SCALE, Chips> as shard::Partition>::shared_qstat_next::<
+                                        QRow8,
+                                        _,
+                                        _,
+                                        _,
+                                        _,
+                                    >(
+                                        device,
+                                        &q_trf,
+                                        last_s.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(0),
+                                        last_s.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(1),
+                                        last_a.view(),
+                                        ring_size,
+                                        &mut o_acc,
+                                        &mut m_acc,
+                                        &mut l_acc,
+                                    );
+                                    drop(last_s);
+                                    drop(last_a);
+                                } else {
+                                    <QShards<Rows, KvHeads, Groups, Head, SCALE, Chips> as shard::Partition>::shared_qstat_next::<
+                                        QRow8,
+                                        _,
+                                        _,
+                                        _,
+                                        _,
+                                    >(
+                                        device,
+                                        &q_trf,
+                                        shared_cur.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(0),
+                                        shared_cur.view().tile::<m![KeyValue], 1, SharedHalf<Head>>(1),
+                                        ad_cur.view(),
+                                        ring_size,
+                                        &mut o_acc,
+                                        &mut m_acc,
+                                        &mut l_acc,
+                                    );
+                                    drop(shared_cur);
+                                    drop(ad_cur);
+                                }
+                                drop(q_trf);
+
+                                let o_merge: shard::Partial<
+                                    MShards<Rows, KvHeads, Groups, Head, SCALE, Chips>,
+                                    m![QRow8],
+                                > = device
+                                    .main
+                                    .begin(o_acc.view())
+                                    .fetch::<m![QRow8, Groups, Head / 8], m![Head % 8]>()
+                                    .switch::<
+                                        SharedMergeSlices<Rows, KvHeads>,
+                                        m![QRow8, Groups, Head / 8],
+                                    >(SwitchConfig::Transpose {
+                                        slice1: 8,
+                                        slice0: ring_size,
+                                    })
+                                    .collect::<m![QRow8, Groups, Head / 8], m![Head % 8]>()
+                                    .commit_trim::<m![Head % 8]>()
+                                    .commit();
+                                drop(o_acc);
+                                let m_pad: DmTensor<
+                                    f32,
+                                    Chips,
+                                    Cluster<Rows>,
+                                    SharedOnlineSlices<Rows, KvHeads>,
+                                    m![Groups, QRow8, 1 # 8],
+                                > = device
+                                    .main
+                                    .begin(m_acc.view())
+                                    .fetch::<m![Groups, 1], m![QRow8]>()
+                                    .collect::<m![Groups, 1], m![QRow8]>()
+                                    .transpose::<m![Groups, QRow8], m![1 # 8]>()
+                                    .commit_trim::<m![1 # 8]>()
+                                    .commit();
+                                drop(m_acc);
+                                let m_merge: shard::Local<
+                                    MShards<Rows, KvHeads, Groups, Head, SCALE, Chips>,
+                                    m![QRow8],
+                                > = device
+                                    .main
+                                    .begin(m_pad.view())
+                                    .fetch::<m![QRow8, Groups], m![1 # 8]>()
+                                    .switch::<SharedMergeSlices<Rows, KvHeads>, m![QRow8, Groups]>(
+                                        SwitchConfig::Transpose {
+                                            slice1: 8,
+                                            slice0: ring_size,
+                                        },
+                                    )
+                                    .collect::<m![QRow8, Groups], m![1 # 8]>()
+                                    .commit_trim::<m![1 # 8]>()
+                                    .commit();
+                                drop(m_pad);
+                                let l_merge: shard::Local<
+                                    MShards<Rows, KvHeads, Groups, Head, SCALE, Chips>,
+                                    m![QRow8],
+                                > = device
+                                    .main
+                                    .begin(l_acc.view())
+                                    .fetch::<m![QRow8, Groups], m![1 # 8]>()
+                                    .switch::<SharedMergeSlices<Rows, KvHeads>, m![QRow8, Groups]>(
+                                        SwitchConfig::Transpose {
+                                            slice1: 8,
+                                            slice0: ring_size,
+                                        },
+                                    )
+                                    .collect::<m![QRow8, Groups], m![1 # 8]>()
+                                    .commit_trim::<m![1 # 8]>()
+                                    .commit();
+                                drop(l_acc);
+                                let merged = <MShards<
+                                    Rows,
+                                    KvHeads,
+                                    Groups,
+                                    Head,
+                                    SCALE,
+                                    Chips,
+                                > as shard::Partition>::merge_online_count::<m![QRow8]>(
+                                    device, o_merge, m_merge, l_merge,
+                                );
+                                // SAFETY: `Rows == QGrps * QRow8 * QPack * Lanes`.
+                                let dst = unsafe {
+                                    out.view_mut().reshape::<Chips, m![
+                                        { Qg<Rows, KvHeads> },
+                                        QRow8,
+                                        { Qp<Rows, KvHeads> },
+                                        { Layout<Rows>::Lanes },
+                                        KvHeads,
+                                        Groups,
+                                        Head
+                                    ]>()
+                                };
+                                merged.view().to_hbm_view(
+                                    &mut device.tdma,
+                                    dst.tile::<m![{ Qg<Rows, KvHeads> }], 1, m![
+                                        { Qg<Rows, KvHeads> } = 1 #{!} ({ Qg<Rows, KvHeads> }),
+                                        QRow8,
+                                        { Qp<Rows, KvHeads> },
+                                        { Layout<Rows>::Lanes },
+                                        KvHeads,
+                                        Groups,
+                                        Head
+                                    ]>(mb),
+                                );
+                            }
+                        } else if const {
                             <GrpCount<Rows, KvHeads, N> as M>::SIZE * 64 * 4 <= 4096
                                 && <GrpCount<Rows, KvHeads, N> as M>::SIZE * Groups::SIZE * 32
                                     <= 2048
@@ -8159,12 +9376,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         let total_wins = rest + 1;
         let quads = total_wins / 4;
         let (ch0, ad0) = load_quad(device, 0);
-        let mut carry4 = shard::Partial::<
-            SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
-        >::new();
-        let mut run4 = shard::Local::<
-            SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
-        >::new();
         let attend_init_quad = |device: &mut Device,
                                 ch: &SplitChunk<PageRows, KvHeads, Head, WinQuad, Chips>,
                                 ad: &SplitBias<PageRows, KvHeads, Groups, WinQuad, Chips>,
@@ -8191,150 +9402,204 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 run.view_mut(),
             );
         };
-        attend_init_quad(device, &ch0, &ad0, &mut carry4, &mut run4);
-        drop((ch0, ad0));
-        let rest_quads = quads - 1;
-        let groups5 = rest_quads / 5;
-        for g in 0..groups5 {
-            let q0 = 5 * g + 1;
-            let (c0, a0) = load_quad(device, q0);
-            let (c1, a1) = load_quad(device, q0 + 1);
-            attend_fold_quad(device, &c0, &a0, &mut carry4, &mut run4);
-            drop((c0, a0));
-            let (c2, a2) = load_quad(device, q0 + 2);
-            attend_fold_quad(device, &c1, &a1, &mut carry4, &mut run4);
-            drop((c1, a1));
-            let (c3, a3) = load_quad(device, q0 + 3);
-            attend_fold_quad(device, &c2, &a2, &mut carry4, &mut run4);
-            drop((c2, a2));
-            let (c4, a4) = load_quad(device, q0 + 4);
-            attend_fold_quad(device, &c3, &a3, &mut carry4, &mut run4);
-            drop((c3, a3));
-            attend_fold_quad(device, &c4, &a4, &mut carry4, &mut run4);
-        }
-        let tail = rest_quads % 5;
-        for r in 0..tail {
-            let q_idx = 5 * groups5 + 1 + r;
-            let (c, a) = load_quad(device, q_idx);
-            attend_fold_quad(device, &c, &a, &mut carry4, &mut run4);
-        }
-
-        let mut c_lo = shard::Partial::<
-            SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinPair, Chips>,
-        >::new();
-        let mut c_hi = shard::Partial::<
-            SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinPair, Chips>,
-        >::new();
-        let mut r_lo = shard::Local::<
-            SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinPair, Chips>,
-        >::new();
-        let mut r_hi = shard::Local::<
-            SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinPair, Chips>,
-        >::new();
-        let carry4_split = unsafe {
-            carry4.view().reshape::<Chips, Cluster<PageRows>, m![
-                WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2),
-                WinPair,
-                KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
-                { Layout<PageRows>::Lanes } # 8 % 4,
-                Cache / 64
-            ], m![WinOne, Groups, Head]>()
-        };
-        let run4_split = unsafe {
-            run4.view().reshape::<Chips, Cluster<PageRows>, m![
-                WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2),
-                WinPair,
-                KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
-                { Layout<PageRows>::Lanes } # 8 % 4,
-                Cache / 64
-            ], m![WinOne, Groups, 1 # 8]>()
-        };
-        carry4_split
-            .slice_tile::<m![WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2)], 1, m![
-                WinHalf = 1 # ({ Symbol<MaxPack<KvHeads>> } / 2),
-                WinPair,
-                KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
-                { Layout<PageRows>::Lanes } # 8 % 4,
-                Cache / 64
-            ]>(0)
-            .to_dm_view(&mut device.tdma, c_lo.view_mut());
-        carry4_split
-            .slice_tile::<m![WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2)], 1, m![
-                WinHalf = 1 # ({ Symbol<MaxPack<KvHeads>> } / 2),
-                WinPair,
-                KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
-                { Layout<PageRows>::Lanes } # 8 % 4,
-                Cache / 64
-            ]>(1)
-            .to_dm_view(&mut device.tdma, c_hi.view_mut());
-        run4_split
-            .slice_tile::<m![WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2)], 1, m![
-                WinHalf = 1 # ({ Symbol<MaxPack<KvHeads>> } / 2),
-                WinPair,
-                KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
-                { Layout<PageRows>::Lanes } # 8 % 4,
-                Cache / 64
-            ]>(0)
-            .to_dm_view(&mut device.tdma, r_lo.view_mut());
-        run4_split
-            .slice_tile::<m![WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2)], 1, m![
-                WinHalf = 1 # ({ Symbol<MaxPack<KvHeads>> } / 2),
-                WinPair,
-                KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
-                { Layout<PageRows>::Lanes } # 8 % 4,
-                Cache / 64
-            ]>(1)
-            .to_dm_view(&mut device.tdma, r_hi.view_mut());
-        let (carry2, run2) = <SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinPair, Chips> as shard::Partition>::fold(
-            device, &c_lo, &r_lo, &c_hi, &r_hi,
-        );
-        let (mut carry1, mut run1) = fold_pair_to_one(device, &carry2, &run2);
-
-        let rem_w = total_wins % 4;
-        if rem_w > 0 {
-            let mut proj1: SplitProj<PageRows, KvHeads, Groups, Head, WinOne, Chips> =
-                DmTensor::new();
-            proj4
-                .view()
-                .slice_tile::<m![WinQuad], 1, m![
-                    WinQuad = 1 # ({ Symbol<MaxPack<KvHeads>> }),
+        let mut finish_quad4 = |device: &mut Device,
+                                carry4: &shard::Partial<
+            SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
+        >,
+                                run4: &shard::Local<
+            SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
+        >| {
+            let mut c_lo = shard::Partial::<
+                SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinPair, Chips>,
+            >::new();
+            let mut c_hi = shard::Partial::<
+                SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinPair, Chips>,
+            >::new();
+            let mut r_lo = shard::Local::<
+                SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinPair, Chips>,
+            >::new();
+            let mut r_hi = shard::Local::<
+                SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinPair, Chips>,
+            >::new();
+            let carry4_split = unsafe {
+                carry4.view().reshape::<Chips, Cluster<PageRows>, m![
+                    WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2),
+                    WinPair,
+                    KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+                    { Layout<PageRows>::Lanes } # 8 % 4,
+                    Cache / 64
+                ], m![WinOne, Groups, Head]>()
+            };
+            let run4_split = unsafe {
+                run4.view().reshape::<Chips, Cluster<PageRows>, m![
+                    WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2),
+                    WinPair,
+                    KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+                    { Layout<PageRows>::Lanes } # 8 % 4,
+                    Cache / 64
+                ], m![WinOne, Groups, 1 # 8]>()
+            };
+            carry4_split
+                .slice_tile::<m![WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2)], 1, m![
+                    WinHalf = 1 # ({ Symbol<MaxPack<KvHeads>> } / 2),
+                    WinPair,
                     KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
                     { Layout<PageRows>::Lanes } # 8 % 4,
                     Cache / 64
                 ]>(0)
-                .to_dm_view(&mut device.tdma, proj1.view_mut());
-            for r in 0..rem_w {
-                let w = 4 * quads + r;
-                let (ch, ad) = load_one(device, w);
-                let mut part = shard::Partial::<
-                    SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinOne, Chips>,
-                >::new();
-                let mut lse = shard::Local::<
-                    SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinOne, Chips>,
-                >::new();
-                <SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinOne, Chips> as shard::Partition>::attend::<
-                    m![WinOne],
-                    _,
-                    _,
-                    _,
-                    _,
-                    _,
-                >(
-                    device,
-                    proj1.view(),
-                    ch.view().tile::<m![KeyValue], 1, SplitHalf<Head>>(0),
-                    ch.view().tile::<m![KeyValue], 1, SplitHalf<Head>>(1),
-                    ad.view(),
-                    part.view_mut(),
-                    lse.view_mut(),
-                );
-                (carry1, run1) = <SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinOne, Chips> as shard::Partition>::fold(
-                    device, &carry1, &run1, &part, &lse,
-                );
+                .to_dm_view(&mut device.tdma, c_lo.view_mut());
+            carry4_split
+                .slice_tile::<m![WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2)], 1, m![
+                    WinHalf = 1 # ({ Symbol<MaxPack<KvHeads>> } / 2),
+                    WinPair,
+                    KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+                    { Layout<PageRows>::Lanes } # 8 % 4,
+                    Cache / 64
+                ]>(1)
+                .to_dm_view(&mut device.tdma, c_hi.view_mut());
+            run4_split
+                .slice_tile::<m![WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2)], 1, m![
+                    WinHalf = 1 # ({ Symbol<MaxPack<KvHeads>> } / 2),
+                    WinPair,
+                    KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+                    { Layout<PageRows>::Lanes } # 8 % 4,
+                    Cache / 64
+                ]>(0)
+                .to_dm_view(&mut device.tdma, r_lo.view_mut());
+            run4_split
+                .slice_tile::<m![WinHalf # ({ Symbol<MaxPack<KvHeads>> } / 2)], 1, m![
+                    WinHalf = 1 # ({ Symbol<MaxPack<KvHeads>> } / 2),
+                    WinPair,
+                    KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+                    { Layout<PageRows>::Lanes } # 8 % 4,
+                    Cache / 64
+                ]>(1)
+                .to_dm_view(&mut device.tdma, r_hi.view_mut());
+            let (carry2, run2) = <SplitShards<
+                PageRows,
+                KvHeads,
+                Groups,
+                Head,
+                SCALE,
+                WinPair,
+                Chips,
+            > as shard::Partition>::fold(
+                device, &c_lo, &r_lo, &c_hi, &r_hi
+            );
+            let (mut carry1, mut run1) = fold_pair_to_one(device, &carry2, &run2);
+
+            let rem_w = total_wins % 4;
+            if rem_w > 0 {
+                let mut proj1: SplitProj<PageRows, KvHeads, Groups, Head, WinOne, Chips> =
+                    DmTensor::new();
+                proj4
+                    .view()
+                    .slice_tile::<m![WinQuad], 1, m![
+                        WinQuad = 1 # ({ Symbol<MaxPack<KvHeads>> }),
+                        KvHeads # ({ Symbol<HeadSlots<KvHeads>> }),
+                        { Layout<PageRows>::Lanes } # 8 % 4,
+                        Cache / 64
+                    ]>(0)
+                    .to_dm_view(&mut device.tdma, proj1.view_mut());
+                for r in 0..rem_w {
+                    let w = 4 * quads + r;
+                    let (ch, ad) = load_one(device, w);
+                    let mut part = shard::Partial::<
+                        SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinOne, Chips>,
+                    >::new();
+                    let mut lse = shard::Local::<
+                        SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinOne, Chips>,
+                    >::new();
+                    <SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinOne, Chips> as shard::Partition>::attend::<
+                        m![WinOne],
+                        _,
+                        _,
+                        _,
+                        _,
+                        _,
+                    >(
+                        device,
+                        proj1.view(),
+                        ch.view().tile::<m![KeyValue], 1, SplitHalf<Head>>(0),
+                        ch.view().tile::<m![KeyValue], 1, SplitHalf<Head>>(1),
+                        ad.view(),
+                        part.view_mut(),
+                        lse.view_mut(),
+                    );
+                    (carry1, run1) = <SplitShards<
+                        PageRows,
+                        KvHeads,
+                        Groups,
+                        Head,
+                        SCALE,
+                        WinOne,
+                        Chips,
+                    > as shard::Partition>::fold(
+                        device, &carry1, &run1, &part, &lse
+                    );
+                }
+                finish_one(device, &carry1, &run1);
+            } else {
+                finish_one(device, &carry1, &run1);
             }
-            finish_one(device, &carry1, &run1);
+        };
+
+        let rest_quads = quads - 1;
+        if const { Windows::SIZE >= 64 } && rest_quads == 15 {
+            let mut carry4 = shard::Partial::<
+                SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
+            >::new();
+            let mut run4 = shard::Local::<
+                SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
+            >::new();
+            let (mut cur_c, mut cur_a) = load_quad(device, 1);
+            attend_init_quad(device, &ch0, &ad0, &mut carry4, &mut run4);
+            drop((ch0, ad0));
+            #[unroll]
+            for k in 1..15 {
+                let (next_c, next_a) = load_quad(device, k + 1);
+                attend_fold_quad(device, &cur_c, &cur_a, &mut carry4, &mut run4);
+                drop((cur_c, cur_a));
+                cur_c = next_c;
+                cur_a = next_a;
+            }
+            attend_fold_quad(device, &cur_c, &cur_a, &mut carry4, &mut run4);
+            drop((cur_c, cur_a));
+            finish_quad4(device, &carry4, &run4);
         } else {
-            finish_one(device, &carry1, &run1);
+            let mut carry4 = shard::Partial::<
+                SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
+            >::new();
+            let mut run4 = shard::Local::<
+                SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
+            >::new();
+            attend_init_quad(device, &ch0, &ad0, &mut carry4, &mut run4);
+            drop((ch0, ad0));
+            let groups5 = rest_quads / 5;
+            for g in 0..groups5 {
+                let q0 = 5 * g + 1;
+                let (c0, a0) = load_quad(device, q0);
+                let (c1, a1) = load_quad(device, q0 + 1);
+                attend_fold_quad(device, &c0, &a0, &mut carry4, &mut run4);
+                drop((c0, a0));
+                let (c2, a2) = load_quad(device, q0 + 2);
+                attend_fold_quad(device, &c1, &a1, &mut carry4, &mut run4);
+                drop((c1, a1));
+                let (c3, a3) = load_quad(device, q0 + 3);
+                attend_fold_quad(device, &c2, &a2, &mut carry4, &mut run4);
+                drop((c2, a2));
+                let (c4, a4) = load_quad(device, q0 + 4);
+                attend_fold_quad(device, &c3, &a3, &mut carry4, &mut run4);
+                drop((c3, a3));
+                attend_fold_quad(device, &c4, &a4, &mut carry4, &mut run4);
+            }
+            let tail = rest_quads % 5;
+            for r in 0..tail {
+                let q_idx = 5 * groups5 + 1 + r;
+                let (c, a) = load_quad(device, q_idx);
+                attend_fold_quad(device, &c, &a, &mut carry4, &mut run4);
+            }
+            finish_quad4(device, &carry4, &run4);
         }
     }
 

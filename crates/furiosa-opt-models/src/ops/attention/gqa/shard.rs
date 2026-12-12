@@ -1,5 +1,7 @@
+use super::Cache;
 use crate::ops::attention::softmax::merge::merge;
 use crate::ops::vector::Zip;
+use crate::tensor::cache::KeyValue;
 use furiosa_opt_std::prelude::*;
 
 type Chip<G> = <G as Partition>::Chip;
@@ -126,6 +128,11 @@ pub(crate) trait KvScalar: MaterializableScalar + FetchCast<f32> {
         device: &mut Device,
         raw: super::SharedSingleDm<KvHeads, Head, Chips, Self>,
     ) -> super::SharedSingleDm<KvHeads, Head, Chips, bf16>;
+
+    fn decode_single_kv<Cluster: M, Slices: M, Head: AxisName, Chips: M>(
+        device: &mut Device,
+        raw: DmTensor<Self, Chips, Cluster, Slices, m![KeyValue, Cache % 64, Head]>,
+    ) -> DmTensor<bf16, Chips, Cluster, Slices, m![KeyValue, Cache % 64, Head]>;
 }
 
 impl KvScalar for bf16 {
@@ -208,6 +215,13 @@ impl KvScalar for bf16 {
         _: &mut Device,
         raw: super::SharedSingleDm<KvHeads, Head, Chips, Self>,
     ) -> super::SharedSingleDm<KvHeads, Head, Chips, bf16> {
+        raw
+    }
+
+    fn decode_single_kv<Cluster: M, Slices: M, Head: AxisName, Chips: M>(
+        _: &mut Device,
+        raw: DmTensor<Self, Chips, Cluster, Slices, m![KeyValue, Cache % 64, Head]>,
+    ) -> DmTensor<bf16, Chips, Cluster, Slices, m![KeyValue, Cache % 64, Head]> {
         raw
     }
 }
@@ -344,7 +358,54 @@ impl KvScalar for f8e4m3 {
             .commit_trim::<m![Head % 16]>()
             .commit()
     }
+
+    fn decode_single_kv<Cluster: M, Slices: M, Head: AxisName, Chips: M>(
+        device: &mut Device,
+        raw: DmTensor<Self, Chips, Cluster, Slices, m![KeyValue, Cache % 64, Head]>,
+    ) -> DmTensor<bf16, Chips, Cluster, Slices, m![KeyValue, Cache % 64, Head]> {
+        device
+            .main
+            .begin(raw.view())
+            .fetch::<m![KeyValue, Cache % 64, Head / 16], m![Head % 16]>()
+            .fetch_table_lookup::<bf16>()
+            .collect::<m![KeyValue, Cache % 64, Head / 16], m![Head % 16]>()
+            .commit_trim::<m![Head % 16]>()
+            .commit()
+    }
 }
+
+pub(crate) type QStatTrf<G, R8> = TrfTensor<
+    bf16,
+    Chip<G>,
+    <G as Partition>::Cluster,
+    <G as Partition>::Slices,
+    m![R8],
+    m![{ <G as Partition>::Groups }, { <G as Partition>::Head }],
+>;
+
+pub(crate) type QStatOut<G, R8> = DmTensor<
+    f32,
+    Chip<G>,
+    <G as Partition>::Cluster,
+    <G as Partition>::Slices,
+    m![{ <G as Partition>::Groups }, R8, { <G as Partition>::Head }],
+>;
+
+pub(crate) type QStatStat<G, R8> = DmTensor<
+    f32,
+    Chip<G>,
+    <G as Partition>::Cluster,
+    <G as Partition>::Slices,
+    m![{ <G as Partition>::Groups }, R8],
+>;
+
+pub(crate) type QStatPad<G, R8> = DmTensor<
+    f32,
+    Chip<G>,
+    <G as Partition>::Cluster,
+    <G as Partition>::Slices,
+    m![{ <G as Partition>::Groups }, R8, 1 # 8],
+>;
 
 pub(crate) type SharedValDm<G> = DmTensor<
     bf16,
@@ -1935,6 +1996,745 @@ pub(crate) trait Partition: Sized {
             .vector_final()
             .commit_trim::<m![{ Self::Head } % 8]>()
             .commit();
+        drop(o_scaled);
+        drop(pv);
+        *o_acc = o_next;
+        *m_acc = m_new;
+        *l_acc = l_next;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shared_qstat_first<R8: AxisName, SingleSl: M, K: M, V: M, B: M>(
+        device: &mut Device,
+        q_trf: &QStatTrf<Self, R8>,
+        key_single: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, SingleSl, K>,
+        val_single: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, SingleSl, V>,
+        bias: DmTensorView<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, B>,
+        ring_size: usize,
+    ) -> (QStatOut<Self, R8>, QStatStat<Self, R8>, QStatPad<Self, R8>) {
+        let bias_t: DmTensor<f32, Chip<Self>, Self::Cluster, Self::Slices, m![{ Self::Keys }, R8]> =
+            device
+                .main
+                .begin(bias)
+                .fetch::<m![{ Self::Keys } / 8, R8], m![{ Self::Keys } % 8]>()
+                .collect::<m![{ Self::Keys } / 8, R8], m![{ Self::Keys } % 8]>()
+                .transpose::<m![{ Self::Keys } / 8, R8 / 2, { Self::Keys } % 8], m![R8 % 2 # 8]>()
+                .commit_trim::<m![R8 % 2]>()
+                .commit();
+        let bias_vrf: VrfTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Keys }, R8],
+        > = device
+            .sub
+            .begin(bias_t.view())
+            .fetch::<m![{ Self::Keys }], m![R8]>()
+            .collect::<m![{ Self::Keys }], m![R8]>()
+            .to_vrf();
+        drop(bias_t);
+        let logits: DmTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Keys }, { Self::Groups }, R8],
+        > = device
+            .main
+            .begin(key_single)
+            .fetch::<m![{ Self::Keys }, { Self::Head } / 16], m![{ Self::Head } % 16]>()
+            .switch::<Self::Slices, m![{ Self::Keys }, { Self::Head } / 16]>(
+                SwitchConfig::CustomBroadcast { ring_size },
+            )
+            .collect::<m![{ Self::Keys }, { Self::Head } / 16], m![{ Self::Head } % 16]>()
+            .contract_outer::<
+                m![{ Self::Keys }, { Self::Head } / 32, { Self::Groups }],
+                m![{ Self::Head } % 32],
+                _,
+                _,
+                _,
+            >(q_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![{ Self::Keys }, { Self::Groups }]>()
+            .contract_lane::<m![{ Self::Keys }, { Self::Groups }], m![R8]>(LaneMode::Interleaved)
+            .vector_init()
+            .vector_scale(const { 1.0f32 / Self::DIVISOR })
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpF32::Add, &bias_vrf)
+            .vector_final()
+            .commit_trim::<m![R8]>()
+            .commit();
+        drop(bias_vrf);
+        let m: QStatStat<Self, R8> = device
+            .main
+            .begin(logits.view())
+            .fetch::<m![{ Self::Groups }, { Self::Keys }], m![R8]>()
+            .collect::<m![{ Self::Groups }, { Self::Keys }], m![R8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Self::Groups }, { Self::Keys }, R8 / 4], m![R8 % 4]>()
+            .vector_intra_slice_reduce::<Self::Key, m![{ Self::Groups }, R8 / 4], m![R8 % 4]>(
+                IntraSliceReduceOpF32::Max,
+            )
+            .vector_widen_concat::<m![{ Self::Groups }], m![R8]>()
+            .vector_final()
+            .commit_trim::<m![R8]>()
+            .commit();
+        let m_vrf: VrfTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Groups }, R8],
+        > = device
+            .sub
+            .begin(m.view())
+            .fetch::<m![{ Self::Groups }], m![R8]>()
+            .collect::<m![{ Self::Groups }], m![R8]>()
+            .to_vrf();
+        let v_bcast: DmTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Keys }, { Self::Head }],
+        > = device
+            .sub
+            .begin(val_single)
+            .fetch::<m![{ Self::Keys }, { Self::Head } / 16], m![{ Self::Head } % 16]>()
+            .switch::<Self::Slices, m![{ Self::Keys }, { Self::Head } / 16]>(
+                SwitchConfig::CustomBroadcast { ring_size },
+            )
+            .collect::<m![{ Self::Keys }, { Self::Head } / 16], m![{ Self::Head } % 16]>()
+            .commit_trim::<m![{ Self::Head } % 16]>()
+            .commit();
+        let weight_raw: DmTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Keys }, { Self::Groups }, R8],
+        > = device
+            .main
+            .begin(logits.view())
+            .fetch::<m![{ Self::Keys }, { Self::Groups }], m![R8]>()
+            .collect::<m![{ Self::Keys }, { Self::Groups }], m![R8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+            .vector_narrow_split::<m![{ Self::Keys }, { Self::Groups }, R8 / 4], m![R8 % 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &m_vrf))
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_concat::<m![{ Self::Keys }, { Self::Groups }], m![R8]>()
+            .vector_final()
+            .cast::<bf16, m![R8 # 16]>()
+            .commit_trim::<m![R8]>()
+            .commit();
+        drop(logits);
+        drop(m_vrf);
+        let weight_t: DmTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Groups }, R8, { Self::Keys }],
+        > = device
+            .main
+            .begin(weight_raw.view())
+            .fetch::<m![{ Self::Groups }, { Self::Keys }], m![R8 # 16]>()
+            .collect::<m![{ Self::Groups }, { Self::Keys }], m![R8 # 16]>()
+            .transpose::<m![{ Self::Groups }, { Self::Keys } / 4, R8], m![
+                { Self::Keys } % 4 # 16
+            ]>()
+            .commit_trim::<m![{ Self::Keys } % 4]>()
+            .commit();
+        drop(weight_raw);
+        let w_trf0: TrfTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![R8],
+            m![{ Self::Groups } / 2, { Self::Keys }],
+        > = device
+            .sub
+            .begin(weight_t.view().tile::<m![{ Self::Groups } % 2], 1, m![
+                { Self::Groups } / 2,
+                { Self::Groups } % 2 = 1 # 2,
+                R8,
+                { Self::Keys }
+            ]>(0))
+            .fetch::<m![R8, { Self::Groups } / 2, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .collect::<m![R8, { Self::Groups } / 2, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .to_trf();
+        let l: QStatPad<Self, R8> = device
+            .main
+            .begin(weight_t.view())
+            .fetch::<m![{ Self::Groups }, R8, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Self::Groups }, R8, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Self::Groups }, R8, { Self::Keys } / 4], m![
+                { Self::Keys } % 4
+            ]>()
+            .vector_intra_slice_reduce::<Self::Key, m![{ Self::Groups }, R8], m![1 # 4]>(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let mut o: QStatOut<Self, R8> = DmTensor::new();
+        device
+            .main
+            .begin(v_bcast.view())
+            .fetch::<m![{ Self::Head } / 32, { Self::Keys }, { Self::Head } % 32 / 16], m![
+                { Self::Head } % 16
+            ]>()
+            .collect::<m![{ Self::Head } / 32, { Self::Keys }, { Self::Head } % 32 / 16], m![
+                { Self::Head } % 16
+            ]>()
+            .contract_outer::<
+                m![{ Self::Head } / 32, { Self::Keys }, { Self::Groups } / 2],
+                m![{ Self::Head } % 32],
+                _,
+                _,
+                _,
+            >(&w_trf0)
+            .contract_packet::<m![{ Self::Head } % 32]>()
+            .contract_time::<m![{ Self::Head } / 32, { Self::Groups } / 2]>()
+            .contract_lane::<
+                m![{ Self::Head } / 32, { Self::Groups } / 2, R8, { Self::Head } % 32 / 8],
+                m![{ Self::Head } % 8],
+            >(LaneMode::Sequential)
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit_view(o.view_mut().tile::<m![{ Self::Groups } % 2], 1, m![
+                { Self::Groups } / 2,
+                { Self::Groups } % 2 = 1 #{!} 2,
+                R8,
+                { Self::Head }
+            ]>(0));
+        drop(w_trf0);
+        let w_trf1: TrfTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![R8],
+            m![{ Self::Groups } / 2, { Self::Keys }],
+        > = device
+            .sub
+            .begin(weight_t.view().tile::<m![{ Self::Groups } % 2], 1, m![
+                { Self::Groups } / 2,
+                { Self::Groups } % 2 = 1 # 2,
+                R8,
+                { Self::Keys }
+            ]>(1))
+            .fetch::<m![R8, { Self::Groups } / 2, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .collect::<m![R8, { Self::Groups } / 2, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .to_trf();
+        drop(weight_t);
+        device
+            .main
+            .begin(v_bcast.view())
+            .fetch::<m![{ Self::Head } / 32, { Self::Keys }, { Self::Head } % 32 / 16], m![
+                { Self::Head } % 16
+            ]>()
+            .collect::<m![{ Self::Head } / 32, { Self::Keys }, { Self::Head } % 32 / 16], m![
+                { Self::Head } % 16
+            ]>()
+            .contract_outer::<
+                m![{ Self::Head } / 32, { Self::Keys }, { Self::Groups } / 2],
+                m![{ Self::Head } % 32],
+                _,
+                _,
+                _,
+            >(&w_trf1)
+            .contract_packet::<m![{ Self::Head } % 32]>()
+            .contract_time::<m![{ Self::Head } / 32, { Self::Groups } / 2]>()
+            .contract_lane::<
+                m![{ Self::Head } / 32, { Self::Groups } / 2, R8, { Self::Head } % 32 / 8],
+                m![{ Self::Head } % 8],
+            >(LaneMode::Sequential)
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit_view(o.view_mut().tile::<m![{ Self::Groups } % 2], 1, m![
+                { Self::Groups } / 2,
+                { Self::Groups } % 2 = 1 #{!} 2,
+                R8,
+                { Self::Head }
+            ]>(1));
+        drop(w_trf1);
+        drop(v_bcast);
+        (o, m, l)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shared_qstat_next<R8: AxisName, SingleSl: M, K: M, V: M, B: M>(
+        device: &mut Device,
+        q_trf: &QStatTrf<Self, R8>,
+        key_single: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, SingleSl, K>,
+        val_single: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, SingleSl, V>,
+        bias: DmTensorView<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, B>,
+        ring_size: usize,
+        o_acc: &mut QStatOut<Self, R8>,
+        m_acc: &mut QStatStat<Self, R8>,
+        l_acc: &mut QStatPad<Self, R8>,
+    ) where
+        Self::Groups: Count,
+    {
+        let bias_t: DmTensor<f32, Chip<Self>, Self::Cluster, Self::Slices, m![{ Self::Keys }, R8]> =
+            device
+                .main
+                .begin(bias)
+                .fetch::<m![{ Self::Keys } / 8, R8], m![{ Self::Keys } % 8]>()
+                .collect::<m![{ Self::Keys } / 8, R8], m![{ Self::Keys } % 8]>()
+                .transpose::<m![{ Self::Keys } / 8, R8 / 2, { Self::Keys } % 8], m![R8 % 2 # 8]>()
+                .commit_trim::<m![R8 % 2]>()
+                .commit();
+        let bias_vrf: VrfTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Keys }, R8],
+        > = device
+            .sub
+            .begin(bias_t.view())
+            .fetch::<m![{ Self::Keys }], m![R8]>()
+            .collect::<m![{ Self::Keys }], m![R8]>()
+            .to_vrf();
+        drop(bias_t);
+        let logits: DmTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Keys }, { Self::Groups }, R8],
+        > = device
+            .main
+            .begin(key_single)
+            .fetch::<m![{ Self::Keys }, { Self::Head } / 16], m![{ Self::Head } % 16]>()
+            .switch::<Self::Slices, m![{ Self::Keys }, { Self::Head } / 16]>(
+                SwitchConfig::CustomBroadcast { ring_size },
+            )
+            .collect::<m![{ Self::Keys }, { Self::Head } / 16], m![{ Self::Head } % 16]>()
+            .contract_outer::<
+                m![{ Self::Keys }, { Self::Head } / 32, { Self::Groups }],
+                m![{ Self::Head } % 32],
+                _,
+                _,
+                _,
+            >(q_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![{ Self::Keys }, { Self::Groups }]>()
+            .contract_lane::<m![{ Self::Keys }, { Self::Groups }], m![R8]>(LaneMode::Interleaved)
+            .vector_init()
+            .vector_scale(const { 1.0f32 / Self::DIVISOR })
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_clip(ClipBinaryOpF32::Add, &bias_vrf)
+            .vector_final()
+            .commit_trim::<m![R8]>()
+            .commit();
+        drop(bias_vrf);
+        let m_old_vrf: VrfTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Groups }, R8],
+        > = device
+            .sub
+            .begin(m_acc.view())
+            .fetch::<m![{ Self::Groups }], m![R8]>()
+            .collect::<m![{ Self::Groups }], m![R8]>()
+            .to_vrf();
+        let m_new: QStatStat<Self, R8> = device
+            .main
+            .begin(logits.view())
+            .fetch::<m![{ Self::Groups }, { Self::Keys }], m![R8]>()
+            .collect::<m![{ Self::Groups }, { Self::Keys }], m![R8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Self::Groups }, { Self::Keys }, R8 / 4], m![R8 % 4]>()
+            .vector_intra_slice_reduce::<Self::Key, m![{ Self::Groups }, R8 / 4], m![R8 % 4]>(
+                IntraSliceReduceOpF32::Max,
+            )
+            .vector_widen_concat::<m![{ Self::Groups }], m![R8]>()
+            .vector_clip(ClipBinaryOpF32::Max, &m_old_vrf)
+            .vector_final()
+            .commit_trim::<m![R8]>()
+            .commit();
+        drop(m_old_vrf);
+        let m_new_vrf: VrfTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Groups }, R8],
+        > = device
+            .sub
+            .begin(m_new.view())
+            .fetch::<m![{ Self::Groups }], m![R8]>()
+            .collect::<m![{ Self::Groups }], m![R8]>()
+            .to_vrf();
+        let alpha_dm: QStatPad<Self, R8> = device
+            .main
+            .begin(m_acc.view())
+            .fetch::<m![{ Self::Groups }], m![R8]>()
+            .collect::<m![{ Self::Groups }], m![R8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+            .vector_narrow_split::<m![{ Self::Groups }, R8 / 4], m![R8 % 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &m_new_vrf))
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_concat::<m![{ Self::Groups }, 1], m![R8]>()
+            .vector_final()
+            .transpose::<m![{ Self::Groups }, R8], m![1 # 8]>()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let weight_raw: DmTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Keys }, { Self::Groups }, R8],
+        > = device
+            .main
+            .begin(logits.view())
+            .fetch::<m![{ Self::Keys }, { Self::Groups }], m![R8]>()
+            .collect::<m![{ Self::Keys }, { Self::Groups }], m![R8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(f32::NEG_INFINITY); 4]))
+            .vector_narrow_split::<m![{ Self::Keys }, { Self::Groups }, R8 / 4], m![R8 % 4]>()
+            .vector_fp_binary(FpBinaryOp::SubF, Branched::rf(PRESENT, &m_new_vrf))
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_concat::<m![{ Self::Keys }, { Self::Groups }], m![R8]>()
+            .vector_final()
+            .cast::<bf16, m![R8 # 16]>()
+            .commit_trim::<m![R8]>()
+            .commit();
+        drop(logits);
+        drop(m_new_vrf);
+        let alpha_vrf: VrfTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Groups }, R8, 1 # 8],
+        > = device
+            .sub
+            .begin(alpha_dm.view())
+            .fetch::<m![{ Self::Groups }, R8], m![1 # 8]>()
+            .collect::<m![{ Self::Groups }, R8], m![1 # 8]>()
+            .to_vrf();
+        drop(alpha_dm);
+        let v_bcast: DmTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Keys }, { Self::Head }],
+        > = device
+            .sub
+            .begin(val_single)
+            .fetch::<m![{ Self::Keys }, { Self::Head } / 16], m![{ Self::Head } % 16]>()
+            .switch::<Self::Slices, m![{ Self::Keys }, { Self::Head } / 16]>(
+                SwitchConfig::CustomBroadcast { ring_size },
+            )
+            .collect::<m![{ Self::Keys }, { Self::Head } / 16], m![{ Self::Head } % 16]>()
+            .commit_trim::<m![{ Self::Head } % 16]>()
+            .commit();
+        let weight_t: DmTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Groups }, R8, { Self::Keys }],
+        > = device
+            .main
+            .begin(weight_raw.view())
+            .fetch::<m![{ Self::Groups }, { Self::Keys }], m![R8 # 16]>()
+            .collect::<m![{ Self::Groups }, { Self::Keys }], m![R8 # 16]>()
+            .transpose::<m![{ Self::Groups }, { Self::Keys } / 4, R8], m![
+                { Self::Keys } % 4 # 16
+            ]>()
+            .commit_trim::<m![{ Self::Keys } % 4]>()
+            .commit();
+        drop(weight_raw);
+        let l_win: QStatPad<Self, R8> = device
+            .main
+            .begin(weight_t.view())
+            .fetch::<m![{ Self::Groups }, R8, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Self::Groups }, R8, { Self::Keys } / 8], m![{ Self::Keys } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Self::Groups }, R8, { Self::Keys } / 4], m![
+                { Self::Keys } % 4
+            ]>()
+            .vector_intra_slice_reduce::<Self::Key, m![{ Self::Groups }, R8], m![1 # 4]>(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let w_trf0: TrfTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![R8],
+            m![{ Self::Groups } / 2, { Self::Keys }],
+        > = device
+            .sub
+            .begin(weight_t.view().tile::<m![{ Self::Groups } % 2], 1, m![
+                { Self::Groups } / 2,
+                { Self::Groups } % 2 = 1 # 2,
+                R8,
+                { Self::Keys }
+            ]>(0))
+            .fetch::<m![R8, { Self::Groups } / 2, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .collect::<m![R8, { Self::Groups } / 2, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .to_trf();
+        let o_scaled: QStatOut<Self, R8> = device
+            .main
+            .begin(o_acc.view())
+            .fetch::<m![{ Self::Groups }, R8, { Self::Head } / 8], m![{ Self::Head } % 8]>()
+            .collect::<m![{ Self::Groups }, R8, { Self::Head } / 8], m![{ Self::Head } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![{ Self::Groups }, R8, { Self::Head } / 8, { Self::Head } % 8 / 4],
+                m![{ Self::Head } % 4],
+            >()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha_vrf)
+            .vector_widen_concat::<m![{ Self::Groups }, R8, { Self::Head } / 8], m![
+                { Self::Head } % 8
+            ]>()
+            .vector_final()
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit();
+        let l_scaled: QStatPad<Self, R8> = device
+            .main
+            .begin(l_acc.view())
+            .fetch::<m![{ Self::Groups }, R8], m![1 # 8]>()
+            .collect::<m![{ Self::Groups }, R8], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha_vrf)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(alpha_vrf);
+        let mut pv: QStatOut<Self, R8> = DmTensor::new();
+        device
+            .main
+            .begin(v_bcast.view())
+            .fetch::<m![{ Self::Head } / 32, { Self::Keys }, { Self::Head } % 32 / 16], m![
+                { Self::Head } % 16
+            ]>()
+            .collect::<m![{ Self::Head } / 32, { Self::Keys }, { Self::Head } % 32 / 16], m![
+                { Self::Head } % 16
+            ]>()
+            .contract_outer::<
+                m![{ Self::Head } / 32, { Self::Keys }, { Self::Groups } / 2],
+                m![{ Self::Head } % 32],
+                _,
+                _,
+                _,
+            >(&w_trf0)
+            .contract_packet::<m![{ Self::Head } % 32]>()
+            .contract_time::<m![{ Self::Head } / 32, { Self::Groups } / 2]>()
+            .contract_lane::<
+                m![{ Self::Head } / 32, { Self::Groups } / 2, R8, { Self::Head } % 32 / 8],
+                m![{ Self::Head } % 8],
+            >(LaneMode::Sequential)
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit_view(pv.view_mut().tile::<m![{ Self::Groups } % 2], 1, m![
+                { Self::Groups } / 2,
+                { Self::Groups } % 2 = 1 #{!} 2,
+                R8,
+                { Self::Head }
+            ]>(0));
+        drop(w_trf0);
+        let w_trf1: TrfTensor<
+            bf16,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![R8],
+            m![{ Self::Groups } / 2, { Self::Keys }],
+        > = device
+            .sub
+            .begin(weight_t.view().tile::<m![{ Self::Groups } % 2], 1, m![
+                { Self::Groups } / 2,
+                { Self::Groups } % 2 = 1 # 2,
+                R8,
+                { Self::Keys }
+            ]>(1))
+            .fetch::<m![R8, { Self::Groups } / 2, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .collect::<m![R8, { Self::Groups } / 2, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
+            .to_trf();
+        drop(weight_t);
+        device
+            .main
+            .begin(v_bcast.view())
+            .fetch::<m![{ Self::Head } / 32, { Self::Keys }, { Self::Head } % 32 / 16], m![
+                { Self::Head } % 16
+            ]>()
+            .collect::<m![{ Self::Head } / 32, { Self::Keys }, { Self::Head } % 32 / 16], m![
+                { Self::Head } % 16
+            ]>()
+            .contract_outer::<
+                m![{ Self::Head } / 32, { Self::Keys }, { Self::Groups } / 2],
+                m![{ Self::Head } % 32],
+                _,
+                _,
+                _,
+            >(&w_trf1)
+            .contract_packet::<m![{ Self::Head } % 32]>()
+            .contract_time::<m![{ Self::Head } / 32, { Self::Groups } / 2]>()
+            .contract_lane::<
+                m![{ Self::Head } / 32, { Self::Groups } / 2, R8, { Self::Head } % 32 / 8],
+                m![{ Self::Head } % 8],
+            >(LaneMode::Sequential)
+            .commit_trim::<m![{ Self::Head } % 8]>()
+            .commit_view(pv.view_mut().tile::<m![{ Self::Groups } % 2], 1, m![
+                { Self::Groups } / 2,
+                { Self::Groups } % 2 = 1 #{!} 2,
+                R8,
+                { Self::Head }
+            ]>(1));
+        drop(w_trf1);
+        drop(v_bcast);
+        let l_win_vrf: VrfTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Self::Groups }, R8, 1 # 8],
+        > = device
+            .sub
+            .begin(l_win.view())
+            .fetch::<m![{ Self::Groups }, R8], m![1 # 8]>()
+            .collect::<m![{ Self::Groups }, R8], m![1 # 8]>()
+            .to_vrf();
+        drop(l_win);
+        let l_next: QStatPad<Self, R8> = device
+            .main
+            .begin(l_scaled.view())
+            .fetch::<m![{ Self::Groups }, R8], m![1 # 8]>()
+            .collect::<m![{ Self::Groups }, R8], m![1 # 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_trim::<m![1 # 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, &l_win_vrf)
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(l_scaled);
+        drop(l_win_vrf);
+        let mut o_next: QStatOut<Self, R8> = DmTensor::new();
+        let load_pv = |device: &mut Device,
+                       g: usize,
+                       r2: usize|
+         -> VrfTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![R8 % 2, { Self::Head }],
+        > {
+            device
+                .sub
+                .begin(
+                    pv.view()
+                        .tile::<Self::Groups, 1, m![
+                            { Self::Groups } = 1 # ({ Self::Groups }),
+                            R8,
+                            { Self::Head }
+                        ]>(g)
+                        .tile::<m![R8 / 2], 1, m![
+                            { Self::Groups } = 1 # ({ Self::Groups }),
+                            R8 / 2 = 1 # (R8 / 2),
+                            R8 % 2,
+                            { Self::Head }
+                        ]>(r2),
+                )
+                .fetch::<m![R8 % 2, { Self::Head } / 8], m![{ Self::Head } % 8]>()
+                .collect::<m![R8 % 2, { Self::Head } / 8], m![{ Self::Head } % 8]>()
+                .to_vrf()
+        };
+        let mut add_tile = |device: &mut Device,
+                            g: usize,
+                            r2: usize,
+                            pv_vrf: &VrfTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![R8 % 2, { Self::Head }],
+        >| {
+            device
+                .main
+                .begin(
+                    o_scaled
+                        .view()
+                        .tile::<Self::Groups, 1, m![
+                            { Self::Groups } = 1 # ({ Self::Groups }),
+                            R8,
+                            { Self::Head }
+                        ]>(g)
+                        .tile::<m![R8 / 2], 1, m![
+                            { Self::Groups } = 1 # ({ Self::Groups }),
+                            R8 / 2 = 1 # (R8 / 2),
+                            R8 % 2,
+                            { Self::Head }
+                        ]>(r2),
+                )
+                .fetch::<m![R8 % 2, { Self::Head } / 8], m![{ Self::Head } % 8]>()
+                .collect::<m![R8 % 2, { Self::Head } / 8], m![{ Self::Head } % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Add, pv_vrf)
+                .vector_final()
+                .commit_trim::<m![{ Self::Head } % 8]>()
+                .commit_view(
+                    o_next
+                        .view_mut()
+                        .tile::<Self::Groups, 1, m![
+                            { Self::Groups } = 1 #{!} ({ Self::Groups }),
+                            R8,
+                            { Self::Head }
+                        ]>(g)
+                        .tile::<m![R8 / 2], 1, m![
+                            { Self::Groups } = 1 #{!} ({ Self::Groups }),
+                            R8 / 2 = 1 #{!} (R8 / 2),
+                            R8 % 2,
+                            { Self::Head }
+                        ]>(r2),
+                );
+        };
+        let groups_n = <Self::Groups as M>::SIZE;
+        for g in 0..groups_n {
+            let pv0 = load_pv(device, g, 0);
+            let pv1 = load_pv(device, g, 1);
+            add_tile(device, g, 0, &pv0);
+            drop(pv0);
+            let pv2 = load_pv(device, g, 2);
+            add_tile(device, g, 1, &pv1);
+            drop(pv1);
+            let pv3 = load_pv(device, g, 3);
+            add_tile(device, g, 2, &pv2);
+            drop(pv2);
+            add_tile(device, g, 3, &pv3);
+            drop(pv3);
+        }
         drop(o_scaled);
         drop(pv);
         *o_acc = o_next;

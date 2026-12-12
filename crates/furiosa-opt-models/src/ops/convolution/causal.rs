@@ -802,8 +802,12 @@ where
                 "CausalConv1d requires Quant::Inherit or Quant::Bf16"
             );
         }
-        if const { R::SIZE >= 128 && R::SIZE.is_multiple_of(128) && SliceGroups::<Channels>::SIZE >= 32 }
+        if const { R::SIZE >= 256 && R::SIZE.is_multiple_of(256) && SliceGroups::<Channels>::SIZE >= 32 }
         {
+            self.convolve_tiled::<R, 256, 32, 31, 8, false>(device, state, input, R::SIZE)
+        } else if const {
+            R::SIZE >= 128 && R::SIZE.is_multiple_of(128) && SliceGroups::<Channels>::SIZE >= 32
+        } {
             self.convolve_tiled::<R, 128, 32, 31, 4, false>(device, state, input, R::SIZE)
         } else if const { R::SIZE >= 256 && R::SIZE.is_multiple_of(256) } {
             self.convolve_tiled::<R, 256, 8, 7, 32, false>(device, state, input, R::SIZE)
@@ -902,9 +906,15 @@ where
             );
         }
         let count = live.extent::<m![R]>().clamp(1, R::SIZE);
-        if const { R::SIZE >= 128 && R::SIZE.is_multiple_of(128) && SliceGroups::<Channels>::SIZE >= 32 }
+        if const { R::SIZE >= 512 && R::SIZE.is_multiple_of(256) && SliceGroups::<Channels>::SIZE >= 32 }
         {
+            self.convolve_tiled::<R, 256, 32, 31, 8, true>(device, state, input, count)
+        } else if const {
+            R::SIZE >= 128 && R::SIZE.is_multiple_of(128) && SliceGroups::<Channels>::SIZE >= 32
+        } {
             self.convolve_tiled::<R, 128, 32, 31, 4, true>(device, state, input, count)
+        } else if const { R::SIZE >= 256 && R::SIZE.is_multiple_of(256) } {
+            self.convolve_tiled::<R, 256, 8, 7, 32, true>(device, state, input, count)
         } else if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
             self.convolve_tiled::<R, 32, 8, 7, 4, true>(device, state, input, count)
         } else {

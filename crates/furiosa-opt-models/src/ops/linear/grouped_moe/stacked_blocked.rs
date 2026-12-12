@@ -335,10 +335,12 @@ impl<H: AxisName, I: AxisName> AxisName for ScatterH<H, I> {
 type Sp<H, I> = Symbol<ScatterPack<H, I>>;
 type Sh<H, I> = Symbol<ScatterH<H, I>>;
 type Gcp<H, I> = Symbol<GuCopyParts<H, I>>;
+type Dhp<I> = Symbol<DownHParts<I>>;
 
 type GuSlices<H, I> = m![I / ({ Gb<H, I> }), H / ({ Gk<H, I> })];
 type GuScaleCopySlices<H, I> = m![I / ({ Gb<H, I> }), { Gcp<H, I> }];
 type GuKept<H, I> = m![I / ({ Gb<H, I> }), 1 # ({ Gcp<H, I> })];
+type DownKept<I> = m![I / ({ Dk<I> }), 1 # ({ Dhp<I> })];
 type DownSlices<H, I> = m![H / ({ Dhb<H, I> }), I / ({ Dk<I> })];
 type DownOutSlices<H, I, W> = m![H / ({ Dhb<H, I> }), W / 8, 1 # ({ Di<I, W> })];
 type DownOutGrpSlices<E, H, I> = m![
@@ -1294,6 +1296,59 @@ where
             packed.to_dm(&mut device.tdma)
         }
 
+        fn mid_dm_local<
+            Hidden: AxisName,
+            Intermediate: AxisName,
+            Wave: AxisName,
+            Chips: M,
+            Cl: M,
+            HbmCl: M,
+        >(
+            device: &mut Device,
+            mid_kept: MidDm<Hidden, Intermediate, Wave, Chips, Cl>,
+        ) -> MidLocalDm<Hidden, Intermediate, Wave, Chips, Cl> {
+            if const {
+                BlockedGuBlock::<Hidden, Intermediate>::SIZE == BlockedDownK::<Intermediate>::SIZE
+            } {
+                // SAFETY: `Gb == Dk` makes `GuKept == DownKept` and `I % Gb == I % Dk`.
+                let src: DmTensor<
+                    bf16,
+                    Chips,
+                    Cl,
+                    DownKept<Intermediate>,
+                    m![Intermediate % ({ Dk<Intermediate> }) / 16, Wave, Intermediate % 16],
+                > = unsafe { mid_kept.reshape() };
+                src.to_dm(&mut device.tdma)
+            } else {
+                let mid_staged: HbmTensor<
+                    bf16,
+                    Chips,
+                    m![
+                        { HbmCl },
+                        Intermediate / ({ Gb<Hidden, Intermediate> }),
+                        Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                        Wave,
+                        Intermediate % 16
+                    ],
+                > = mid_kept.to_hbm(&mut device.tdma);
+                drop(mid_kept);
+                // SAFETY: `(I / Gb, I % Gb / 16) == (I / DownK, I % DownK / 16)`.
+                let mid_packed: HbmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    m![
+                        { HbmCl },
+                        Intermediate / ({ Dk<Intermediate> }),
+                        Intermediate % ({ Dk<Intermediate> }) / 16,
+                        Wave,
+                        Intermediate % 16
+                    ],
+                > = unsafe { mid_staged.view().reshape() };
+                mid_packed.to_dm(&mut device.tdma)
+            }
+        }
+
         let live_rows = if let Some(live_hbm) = live {
             live_hbm.extent::<m![Rows]>()
         } else {
@@ -1733,22 +1788,27 @@ where
                 DownOutSlices<Hidden, Intermediate, DirectDownWave>,
                 m![DirectSmallCap, Hidden % ({ Dhb<Hidden, Intermediate> })],
             >| {
-                let mut row_hbm: HbmTensor<bf16, Chips, m![Hidden]> = HbmTensor::new();
-                down_out_buf
-                    .view()
-                    .cluster_tile::<m![ClusterHalf], 1, m![ClusterHalf = 1 # ClusterHalf]>(0)
-                    .tile::<m![DirectDownWave % 8], 1, m![
-                        DirectDownWave % 8 = 1 # 8,
-                        Hidden % ({ Dhb<Hidden, Intermediate> })
-                    ]>(0)
-                    .to_hbm_view(&mut device.tdma, row_hbm.view_mut());
-                let single_row: DmTensor<
+                // SAFETY: Cluster 0 of `PairCl` has identical physical layout to `Cluster (1 # 2)`.
+                let single_row: DmTensorView<
+                    '_,
                     bf16,
                     Chips,
                     Cluster,
                     DownOutSlices<Hidden, Intermediate, DirectDownWave>,
-                    m![Hidden % ({ Dhb<Hidden, Intermediate> })],
-                > = row_hbm.to_dm(&mut device.tdma);
+                    m![
+                        DirectDownWave % 8 = 1 # 8,
+                        Hidden % ({ Dhb<Hidden, Intermediate> })
+                    ],
+                > = unsafe {
+                    down_out_buf
+                        .view()
+                        .cluster_tile::<m![ClusterHalf], 1, m![ClusterHalf = 1 # ClusterHalf]>(0)
+                        .tile::<m![DirectDownWave % 8], 1, m![
+                            DirectDownWave % 8 = 1 # 8,
+                            Hidden % ({ Dhb<Hidden, Intermediate> })
+                        ]>(0)
+                        .reshape()
+                };
                 let w_dm_raw: DmTensor<f32, Chips, Cluster, m![256], m![1 # 2]> = routes
                     .weights
                     .view()
@@ -1794,7 +1854,7 @@ where
                     .to_vrf();
                 device
                         .main
-                        .begin(single_row.view())
+                        .begin(single_row)
                         .fetch::<m![Hidden % ({ Dhb<Hidden, Intermediate> }) / 16], m![Hidden % 16]>()
                         .fetch_cast::<f32>()
                         .collect::<m![Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![Hidden % 8]>()
@@ -1949,70 +2009,50 @@ where
                         Intermediate % 16 / 8
                     ], m![Intermediate % 8]>()
                     .to_vrf();
-                device
-                    .main
-                    .begin(gu_out_low.tile::<m![Term], 1, m![
-                        Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                        Term = 1 # 2,
-                        ClusterHalf = 1 # ClusterHalf,
-                        DirectDownWave,
-                        Intermediate % 16
-                    ]>(0))
-                    .fetch::<m![
-                        Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                        DirectDownWave
-                    ], m![Intermediate % 16]>()
-                    .fetch_cast::<f32>()
-                    .collect::<m![
-                        Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                        DirectDownWave,
-                        Intermediate % 16 / 8
-                    ], m![Intermediate % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_split::<m![
-                        Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                        DirectDownWave,
-                        Intermediate % 16 / 4
-                    ], m![Intermediate % 4]>()
-                    .vector_silu()
-                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
-                    .vector_widen_concat::<m![
-                        Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                        DirectDownWave,
-                        Intermediate % 16 / 8
-                    ], m![Intermediate % 8]>()
-                    .vector_final()
-                    .cast::<bf16, m![Intermediate % 8 # 16]>()
-                    .commit_trim::<m![Intermediate % 8]>()
-                    .commit_view(mid_kept.view_mut());
-
-                let mid_staged: HbmTensor<
-                    bf16,
-                    Chips,
-                    m![
-                        ClusterHalf,
-                        Intermediate / ({ Gb<Hidden, Intermediate> }),
-                        Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                        DirectDownWave,
-                        Intermediate % 16
-                    ],
-                > = mid_kept.to_hbm(&mut device.tdma);
-                // SAFETY: `(I / Gb, I % Gb / 16) == (I / DownK, I % DownK / 16)`.
-                let mid_packed: HbmTensorView<
-                    '_,
-                    bf16,
-                    Chips,
-                    m![
-                        ClusterHalf,
-                        Intermediate / ({ Dk<Intermediate> }),
-                        Intermediate % ({ Dk<Intermediate> }) / 16,
-                        DirectDownWave,
-                        Intermediate % 16
-                    ],
-                > = unsafe { mid_staged.view().reshape() };
-                let mid_local: MidLocalDm<Hidden, Intermediate, DirectDownWave, Chips, PairCl> =
-                    mid_packed.to_dm(&mut device.tdma);
+                let mid_local_in: MidDm<Hidden, Intermediate, DirectDownWave, Chips, PairCl> =
+                    device
+                        .main
+                        .begin(gu_out_low.tile::<m![Term], 1, m![
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            Term = 1 # 2,
+                            ClusterHalf = 1 # ClusterHalf,
+                            DirectDownWave,
+                            Intermediate % 16
+                        ]>(0))
+                        .fetch::<m![
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            DirectDownWave
+                        ], m![Intermediate % 16]>()
+                        .fetch_cast::<f32>()
+                        .collect::<m![
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            DirectDownWave,
+                            Intermediate % 16 / 8
+                        ], m![Intermediate % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            DirectDownWave,
+                            Intermediate % 16 / 4
+                        ], m![Intermediate % 4]>()
+                        .vector_silu()
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
+                        .vector_widen_concat::<m![
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            DirectDownWave,
+                            Intermediate % 16 / 8
+                        ], m![Intermediate % 8]>()
+                        .vector_final()
+                        .cast::<bf16, m![Intermediate % 8 # 16]>()
+                        .commit_trim::<m![Intermediate % 8]>()
+                        .commit();
+                let _ = mid_kept;
+                let mid_local =
+                    mid_dm_local::<Hidden, Intermediate, DirectDownWave, Chips, PairCl, PairCl>(
+                        device,
+                        mid_local_in,
+                    );
 
                 let down_scale_tail_vrf: DownScaleVrf<
                     Hidden,
@@ -4161,30 +4201,10 @@ where
                                         ],
                                     >(sub));
                             }
-                            let mid_staged: HbmTensor<
-                                bf16,
-                                Chips,
-                                m![
-                                    Intermediate / ({ Gb<Hidden, Intermediate> }),
-                                    Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                                    Wave,
-                                    Intermediate % 16
-                                ],
-                            > = mid_kept.to_hbm(&mut device.tdma);
-                            // SAFETY: `(I / Gb, I % Gb / 16) == (I / DownK, I % DownK / 16)`.
-                            let mid_packed: HbmTensorView<
-                                '_,
-                                bf16,
-                                Chips,
-                                m![
-                                    Intermediate / ({ Dk<Intermediate> }),
-                                    Intermediate % ({ Dk<Intermediate> }) / 16,
-                                    Wave,
-                                    Intermediate % 16
-                                ],
-                            > = unsafe { mid_staged.view().reshape() };
-                            let mid_local: MidLocalDm<Hidden, Intermediate, Wave, Chips, Cluster> =
-                                mid_packed.to_dm(&mut device.tdma);
+                            let mid_local =
+                                mid_dm_local::<Hidden, Intermediate, Wave, Chips, Cluster, m![1]>(
+                                    device, mid_kept,
+                                );
 
                             let mid_trf = load_mid_trf::<Hidden, Intermediate, Wave, Chips, Cluster>(
                                 device,

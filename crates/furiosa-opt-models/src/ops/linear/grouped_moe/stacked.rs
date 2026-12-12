@@ -2767,18 +2767,28 @@ fn run_slot_out_with<
             compact_keys_to_waves::<Rows, Hidden, Experts, TopK, Wave, Chips>(
                 device, &keys, &ranks_dm,
             );
-        let (max_waves_hbm, num_active_hbm, num_overflow_hbm) =
-            wave_stats::<Experts, Chips>(device, &waves_pair);
+        let waves_all = gather_waves_all::<Experts, Chips>(device, &waves_pair);
+        let (max_waves_hbm, num_active_hbm) = wave_stats::<Experts, Chips>(device, &waves_all);
 
         let max_waves_val = max_waves_hbm.view().to_spm(&mut device.tdma) as usize;
         let num_active_val = num_active_hbm.view().to_spm(&mut device.tdma) as usize;
-        // Hardware crossover: burst PairGroups beat serialized per-expert loads once active experts cluster.
         let active_supergroup_threshold: usize = const { if Rows::SIZE <= 64 { 54 } else { 48 } };
+        let mut group_mask: DmTensor<
+            i32,
+            Chips,
+            Cluster,
+            m![1 # 256],
+            m![{ Symbol<GroupCount<Experts>> }, 1 # 2],
+        > = DmTensor::new();
+        let mut active_groups: usize = 0;
+        let mut has_group_mask = false;
         let run_supergroup = if const { Experts::SIZE / PairGroup::SIZE > 1 } {
             if num_active_val >= active_supergroup_threshold {
                 true
             } else if num_active_val > 0 {
-                let (_, active_groups) = active_group_mask::<Experts, Chips>(device, &waves_pair);
+                active_groups =
+                    active_group_mask_into::<Experts, Chips>(device, &waves_all, &mut group_mask);
+                has_group_mask = true;
                 let min_active = if const { Rows::SIZE <= 64 } {
                     2 * active_groups + 2
                 } else {
@@ -3725,9 +3735,19 @@ fn run_slot_out_with<
                 };
                 let mut use_all = num_active_val > (static_threshold - 1) * PairGroup::SIZE;
                 if !use_all {
-                    let (active_grps, n_active) = compact_active_pair_groups::<Experts, Chips>(
+                    let n_active = if has_group_mask {
+                        active_groups
+                    } else {
+                        active_group_mask_into::<Experts, Chips>(
+                            device,
+                            &waves_all,
+                            &mut group_mask,
+                        )
+                    };
+                    let active_grps = compact_active_pair_groups::<Experts, Chips>(
                         device,
-                        &waves_pair,
+                        &group_mask,
+                        n_active,
                         local_ids,
                     );
                     let read_grp = |device: &mut Device, idx: usize| -> usize {
@@ -5028,6 +5048,7 @@ fn run_slot_out_with<
                 }
                 .to_hbm_view(&mut device.tdma, scatter_all.view_mut());
 
+                let num_overflow_hbm = count_waves_gt::<Experts, Chips>(device, &waves_all, 1);
                 num_overflow_hbm
                     .view()
                     .to_hbm_view(&mut device.tdma, num_work_hbm.view_mut());
@@ -7539,87 +7560,123 @@ fn build_keys_packed<Rows: AxisName, Experts: AxisName, TopK: AxisName, Chips: M
         unsafe { keys_halves.reshape() }
     };
     if let Some(live) = live_rows {
-        let mut live_dm: DmTensor<i32, Chips, CompactCl, m![256], m![1 # 8]> = DmTensor::new();
-        live.view().to_dm_view(&mut device.tdma, live_dm.view_mut());
-        // SAFETY: Every expert slice receives the same scalar `live_rows` count.
-        let live_view: DmTensorView<'_, i32, Chips, CompactCl, CompactSl<Experts>, m![1 # 8]> =
-            unsafe { live_dm.view().reshape() };
-        let thresh_dm: DmTensor<i32, Chips, CompactCl, CompactSl<Experts>, m![1 # 8]> = device
-            .main
-            .begin(live_view)
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp_with_mode(
-                FxpBinaryOp::SubFxp,
-                BinaryArgMode::Mode10,
-                const { Rows::SIZE as i32 },
-            )
-            .vector_fxp(FxpBinaryOp::LeftShift, 8)
-            .vector_clip(ClipBinaryOpI32::Max, 0)
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let thresh_vrf: ExpertRowOp<i32, Experts, Chips> = device
-            .sub
-            .begin(thresh_dm.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .to_vrf();
-        let diff: ExpertPacked<i32, Experts, Rows, Chips> = device
-            .main
-            .begin(keys.view())
-            .fetch::<m![Rows / 8], m![Rows % 8]>()
-            .collect::<m![Rows / 8], m![Rows % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxpSat, &thresh_vrf)
-            .vector_final()
-            .commit_trim::<m![Rows % 8]>()
-            .commit();
-        let keys_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
-            .sub
-            .begin(keys.view())
-            .fetch::<m![Rows / 8], m![Rows % 8]>()
-            .collect::<m![Rows / 8], m![Rows % 8]>()
-            .to_vrf();
-        keys = device
-            .main
-            .begin(diff.view())
-            .fetch::<m![Rows / 8], m![Rows % 8]>()
-            .collect::<m![Rows / 8], m![Rows % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Less(0),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-            .vector_logic(
-                LogicBinaryOpI32::BitOr,
-                Branched::imm(MATCHED, -1).rf(NOT_MATCHED, &keys_vrf),
-            )
-            .vector_final()
-            .commit_trim::<m![Rows % 8]>()
-            .commit();
+        if (live.view().to_spm(&mut device.tdma) as usize) < Rows::SIZE {
+            let mut live_dm: DmTensor<i32, Chips, CompactCl, m![256], m![1 # 8]> = DmTensor::new();
+            live.view().to_dm_view(&mut device.tdma, live_dm.view_mut());
+            // SAFETY: Every expert slice receives the same scalar `live_rows` count.
+            let live_view: DmTensorView<'_, i32, Chips, CompactCl, CompactSl<Experts>, m![1 # 8]> =
+                unsafe { live_dm.view().reshape() };
+            let thresh_dm: DmTensor<i32, Chips, CompactCl, CompactSl<Experts>, m![1 # 8]> = device
+                .main
+                .begin(live_view)
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp_with_mode(
+                    FxpBinaryOp::SubFxp,
+                    BinaryArgMode::Mode10,
+                    const { Rows::SIZE as i32 },
+                )
+                .vector_fxp(FxpBinaryOp::LeftShift, 8)
+                .vector_clip(ClipBinaryOpI32::Max, 0)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            let thresh_vrf: ExpertRowOp<i32, Experts, Chips> = device
+                .sub
+                .begin(thresh_dm.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .to_vrf();
+            let diff: ExpertPacked<i32, Experts, Rows, Chips> = device
+                .main
+                .begin(keys.view())
+                .fetch::<m![Rows / 8], m![Rows % 8]>()
+                .collect::<m![Rows / 8], m![Rows % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_fxp(FxpBinaryOp::SubFxpSat, &thresh_vrf)
+                .vector_final()
+                .commit_trim::<m![Rows % 8]>()
+                .commit();
+            let keys_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
+                .sub
+                .begin(keys.view())
+                .fetch::<m![Rows / 8], m![Rows % 8]>()
+                .collect::<m![Rows / 8], m![Rows % 8]>()
+                .to_vrf();
+            keys = device
+                .main
+                .begin(diff.view())
+                .fetch::<m![Rows / 8], m![Rows % 8]>()
+                .collect::<m![Rows / 8], m![Rows % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Less(0),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                .vector_logic(
+                    LogicBinaryOpI32::BitOr,
+                    Branched::imm(MATCHED, -1).rf(NOT_MATCHED, &keys_vrf),
+                )
+                .vector_final()
+                .commit_trim::<m![Rows % 8]>()
+                .commit();
+        }
     }
     (keys, ranks_dm)
 }
-fn wave_stats<Experts: AxisName, Chips: M>(
+
+fn gather_waves_all<Experts: AxisName, Chips: M>(
     device: &mut Device,
     waves_pair: &ExpertPair<i32, Experts, Chips>,
-) -> (
-    HbmTensor<i32, Chips, m![1]>,
-    HbmTensor<i32, Chips, m![1]>,
-    HbmTensor<i32, Chips, m![1]>,
-) {
+) -> DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> {
     let mut all: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> = DmTensor::new();
     waves_pair
         .view()
         .to_dm_view(&mut device.tdma, all.view_mut());
-    let max_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 2]> = device
+    all
+}
+
+fn count_waves_gt<Experts: AxisName, Chips: M>(
+    device: &mut Device,
+    all: &DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]>,
+    thresh: i32,
+) -> HbmTensor<i32, Chips, m![1]> {
+    let cnt_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 2]> = device
+        .main
+        .begin(all.view())
+        .fetch::<m![Experts], m![1 # 2]>()
+        .collect::<m![Experts], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Greater(thresh),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(MATCHED, 1))
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpI32::AddSat)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 2]>()
+        .commit();
+    let mut out = HbmTensor::<i32, Chips, m![1]>::new();
+    cnt_dm.view().to_hbm_view(&mut device.tdma, out.view_mut());
+    out
+}
+
+fn wave_stats<Experts: AxisName, Chips: M>(
+    device: &mut Device,
+    all: &DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]>,
+) -> (HbmTensor<i32, Chips, m![1]>, HbmTensor<i32, Chips, m![1]>) {
+    let reduced: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 2]> = device
         .main
         .begin(all.view())
         .fetch::<m![Experts], m![1 # 2]>()
@@ -7633,37 +7690,11 @@ fn wave_stats<Experts: AxisName, Chips: M>(
         .commit_trim::<m![1 # 2]>()
         .commit();
     let mut max_hbm = HbmTensor::<i32, Chips, m![1]>::new();
-    max_dm
+    reduced
         .view()
         .to_hbm_view(&mut device.tdma, max_hbm.view_mut());
-    let count_gt = |device: &mut Device, thresh: i32| -> HbmTensor<i32, Chips, m![1]> {
-        let cnt_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 2]> = device
-            .main
-            .begin(all.view())
-            .fetch::<m![Experts], m![1 # 2]>()
-            .collect::<m![Experts], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Greater(thresh),
-                Cmp::False,
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-            .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(MATCHED, 1))
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpI32::AddSat)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit();
-        let mut out = HbmTensor::<i32, Chips, m![1]>::new();
-        cnt_dm.view().to_hbm_view(&mut device.tdma, out.view_mut());
-        out
-    };
-    let active_hbm = count_gt(device, 0);
-    let overflow_hbm = count_gt(device, 1);
-    (max_hbm, active_hbm, overflow_hbm)
+    let active_hbm = count_waves_gt::<Experts, Chips>(device, all, 0);
+    (max_hbm, active_hbm)
 }
 
 #[derive(Clone, Debug)]
@@ -7674,27 +7705,27 @@ impl<E: AxisName> AxisName for GroupCount<E> {
     const SIZE: usize = E::SIZE / PairGroup::SIZE;
 }
 
-fn active_group_mask<Experts: AxisName, Chips: M>(
+fn active_group_mask_into<Experts: AxisName, Chips: M>(
     device: &mut Device,
-    waves_pair: &ExpertPair<i32, Experts, Chips>,
-) -> (
-    DmTensor<i32, Chips, Cluster, m![1 # 256], m![{ Symbol<GroupCount<Experts>> }, 1 # 2]>,
-    usize,
-) {
+    all: &DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]>,
+    reduced: &mut DmTensor<
+        i32,
+        Chips,
+        Cluster,
+        m![1 # 256],
+        m![{ Symbol<GroupCount<Experts>> }, 1 # 2],
+    >,
+) -> usize {
     type Gc<E> = Symbol<GroupCount<E>>;
     const {
         assert!(PairGroup::SIZE == 16);
     }
-    let mut all: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> = DmTensor::new();
-    waves_pair
-        .view()
-        .to_dm_view(&mut device.tdma, all.view_mut());
     // SAFETY: `Experts == GroupCount * PairGroup` in contiguous expert order.
     let grouped = unsafe {
         all.view()
             .reshape::<Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, PairGroup, 1 # 2]>()
     };
-    let reduced: DmTensor<i32, Chips, Cluster, m![1 # 256], m![{ Gc<Experts> }, 1 # 2]> = device
+    device
         .main
         .begin(grouped)
         .fetch::<m![{ Gc<Experts> }, PairGroup], m![1 # 2]>()
@@ -7708,7 +7739,7 @@ fn active_group_mask<Experts: AxisName, Chips: M>(
         .vector_widen_pad::<m![1 # 8]>()
         .vector_final()
         .commit_trim::<m![1 # 2]>()
-        .commit();
+        .commit_view(reduced.view_mut());
 
     let count_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 8]> = device
         .main
@@ -7736,20 +7767,22 @@ fn active_group_mask<Experts: AxisName, Chips: M>(
     count_dm
         .view()
         .to_hbm_view(&mut device.tdma, count_hbm.view_mut());
-    let n_active = count_hbm.extent::<m![{ Gc<Experts> }]>();
-    (reduced, n_active)
+    count_hbm.extent::<m![{ Gc<Experts> }]>()
 }
 
 fn compact_active_pair_groups<Experts: AxisName, Chips: M>(
     device: &mut Device,
-    waves_pair: &ExpertPair<i32, Experts, Chips>,
+    reduced: &DmTensor<
+        i32,
+        Chips,
+        Cluster,
+        m![1 # 256],
+        m![{ Symbol<GroupCount<Experts>> }, 1 # 2],
+    >,
+    n_active: usize,
     local_ids: &HbmTensor<i32, Chips, m![Experts, 1 # 2]>,
-) -> (
-    HbmTensor<i32, Chips, m![{ Symbol<GroupCount<Experts>> }, 1 # 2]>,
-    usize,
-) {
+) -> HbmTensor<i32, Chips, m![{ Symbol<GroupCount<Experts>> }, 1 # 2]> {
     type Gc<E> = Symbol<GroupCount<E>>;
-    let (reduced, n_active) = active_group_mask::<Experts, Chips>(device, waves_pair);
 
     let ids_all: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> =
         local_ids.to_dm(&mut device.tdma);
@@ -7888,7 +7921,7 @@ fn compact_active_pair_groups<Experts: AxisName, Chips: M>(
     let active_hbm: HbmTensor<i32, Chips, m![{ Gc<Experts> }, 2]> =
         active_dense.to_hbm(&mut device.tdma);
     // SAFETY: odd lanes of `2` are `1 # 2` padding.
-    (unsafe { active_hbm.reshape() }, n_active)
+    unsafe { active_hbm.reshape() }
 }
 
 fn compact_active_experts<Experts: AxisName, Chips: M, const MIN_WAVES: i32>(
