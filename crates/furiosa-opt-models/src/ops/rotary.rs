@@ -2192,6 +2192,48 @@ impl<
     Width: AxisName,
     R: AxisName,
     Chips: M,
+    const OFFSET: usize,
+    const COUNT: usize,
+>
+    crate::Op<(
+        &'q HbmTensor<bf16, Chips, m![R, Total]>,
+        &Rotation<Head, Chips, R>,
+        usize,
+    )> for ColumnSlice<Rotary<Head, Head, bf16, Chips>, Width, OFFSET, COUNT>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, rotation, live): (
+            &'q HbmTensor<bf16, Chips, m![R, Total]>,
+            &Rotation<Head, Chips, R>,
+            usize,
+        ),
+    ) -> Self::Output {
+        let mut output: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
+        tiles::Strips::<R, Width, Head, _, Chips, tiles::Rows<Width, Head>>(
+            PhantomData,
+            Rotate { rotation },
+        )
+        .forward_column_slice_live::<Total, OFFSET, COUNT>(
+            device,
+            input,
+            live,
+            &mut output,
+        );
+        output
+    }
+}
+
+impl<
+    'q,
+    Head: AxisName,
+    Total: AxisName,
+    Width: AxisName,
+    R: AxisName,
+    Chips: M,
     W: Borrow<HbmTensor<f32, Chips, m![Head]>>,
     E: Borrow<HbmTensor<f32, Chips, m![1]>>,
     const EPS: usize,

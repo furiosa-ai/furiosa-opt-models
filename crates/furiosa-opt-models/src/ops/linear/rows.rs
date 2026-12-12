@@ -1059,6 +1059,60 @@ impl<Out, Unit, const OFFSET: usize, const COUNT: usize> ExtractUnits<Out, Unit,
     pub const fn new() -> Self {
         Self(PhantomData)
     }
+
+    pub(crate) fn write_into<R: AxisName, Total: AxisName, Chips: M>(
+        &self,
+        device: &mut Device,
+        joint: &HbmTensor<bf16, Chips, m![R, Total]>,
+        out: &mut HbmTensor<bf16, Chips, m![R, Out]>,
+    ) where
+        Out: AxisName,
+        Unit: AxisName,
+    {
+        type U<Total, Unit> = Symbol<SplitUnits<Total, Unit>>;
+        type C<const N: usize> = Symbol<SplitCount<N>>;
+        const {
+            assert!(Total::SIZE.is_multiple_of(Unit::SIZE));
+            assert!(Out::SIZE == COUNT * Unit::SIZE);
+            assert!(OFFSET + COUNT <= Total::SIZE / Unit::SIZE);
+        }
+        // SAFETY: `Total == SplitUnits * Unit`, preserving row-major cell order.
+        let units = unsafe {
+            joint
+                .view()
+                .reshape::<Chips, m![R, { U<Total, Unit> }, Unit]>()
+        };
+        // SAFETY: `Out == COUNT * Unit`, preserving row-major cell order.
+        let dst = unsafe { out.view_mut().reshape::<Chips, m![R, { C<COUNT> }, Unit]>() };
+        // SAFETY: `COUNT` contiguous units inside `SplitUnits` match `SplitCount<COUNT> # SplitUnits`.
+        unsafe {
+            units
+                .tile::<m![{ U<Total, Unit> }], COUNT, m![
+                    R,
+                    { U<Total, Unit> } = { COUNT } # ({ U<Total, Unit> }),
+                    Unit
+                ]>(OFFSET)
+                .reshape::<Chips, m![R, { C<COUNT> } # ({ U<Total, Unit> }), Unit]>()
+        }
+        .to_hbm_view(&mut device.tdma, dst);
+    }
+}
+
+#[derive(Clone, Copy, Default, DeviceSend)]
+pub struct ReadLive<R>(PhantomData<R>);
+
+impl<R> ReadLive<R> {
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<R: AxisName, Chips: M> Op<&crate::tensor::scalar::Value<Chips>> for ReadLive<R> {
+    type Output = usize;
+
+    fn forward(&self, _device: &mut Device, count: &crate::tensor::scalar::Value<Chips>) -> usize {
+        count.extent::<m![R]>()
+    }
 }
 
 impl<
@@ -1078,33 +1132,110 @@ impl<
         device: &mut Device,
         joint: &HbmTensor<bf16, Chips, m![R, Total]>,
     ) -> Self::Output {
+        let mut out: HbmTensor<bf16, Chips, m![R, Out]> = HbmTensor::new();
+        self.write_into(device, joint, &mut out);
+        out
+    }
+}
+
+impl<
+    R: AxisName,
+    Total: AxisName,
+    Out: AxisName,
+    Unit: AxisName,
+    Chips: M,
+    const OFFSET: usize,
+    const COUNT: usize,
+> Op<(&HbmTensor<bf16, Chips, m![R, Total]>, usize)> for ExtractUnits<Out, Unit, OFFSET, COUNT>
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Out]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (joint, live): (&HbmTensor<bf16, Chips, m![R, Total]>, usize),
+    ) -> Self::Output {
         type U<Total, Unit> = Symbol<SplitUnits<Total, Unit>>;
         type C<const N: usize> = Symbol<SplitCount<N>>;
         const {
+            assert!(R::SIZE.is_multiple_of(256));
             assert!(Total::SIZE.is_multiple_of(Unit::SIZE));
             assert!(Out::SIZE == COUNT * Unit::SIZE);
             assert!(OFFSET + COUNT <= Total::SIZE / Unit::SIZE);
         }
-        // SAFETY: `Total == SplitUnits * Unit`, preserving row-major cell order.
-        let units = unsafe {
-            joint
-                .view()
-                .reshape::<Chips, m![R, { U<Total, Unit> }, Unit]>()
-        };
         let mut out: HbmTensor<bf16, Chips, m![R, Out]> = HbmTensor::new();
-        // SAFETY: `Out == COUNT * Unit`, preserving row-major cell order.
-        let dst = unsafe { out.view_mut().reshape::<Chips, m![R, { C<COUNT> }, Unit]>() };
-        // SAFETY: `COUNT` contiguous units inside `SplitUnits` match `SplitCount<COUNT> # SplitUnits`.
-        unsafe {
-            units
-                .tile::<m![{ U<Total, Unit> }], COUNT, m![
-                    R,
-                    { U<Total, Unit> } = { COUNT } # ({ U<Total, Unit> }),
+        if live <= 16 {
+            // SAFETY: `R == (R / 16) * 16` and `Total == SplitUnits * Unit`.
+            let src = unsafe {
+                joint
+                    .view()
+                    .reshape::<Chips, m![R / 16, R % 16, { U<Total, Unit> }, Unit]>()
+                    .tile::<m![R / 16], 1, m![R / 16 = 1 # (R / 16), R % 16, { U<Total, Unit> }, Unit]>(0)
+                    .tile::<m![{ U<Total, Unit> }], COUNT, m![
+                        R / 16 = 1 # (R / 16),
+                        R % 16,
+                        { U<Total, Unit> } = { COUNT } # ({ U<Total, Unit> }),
+                        Unit
+                    ]>(OFFSET)
+                    .reshape::<Chips, m![
+                        R / 16 = 1 # (R / 16),
+                        R % 16,
+                        { C<COUNT> } # ({ U<Total, Unit> }),
+                        Unit
+                    ]>()
+            };
+            // SAFETY: `Out == COUNT * Unit`, preserving row-major order.
+            let dst = unsafe {
+                out.view_mut()
+                    .reshape::<Chips, m![R / 16, R % 16, { C<COUNT> }, Unit]>()
+            }
+            .tile::<m![R / 16], 1, m![R / 16 = 1 #{!} (R / 16), R % 16, { C<COUNT> }, Unit]>(0);
+            src.to_hbm_view(&mut device.tdma, dst);
+        } else {
+            let fills = live.div_ceil(256).min(R::SIZE / 256);
+            // SAFETY: `R == (R / 256) * 256` and `Total == SplitUnits * Unit`.
+            let src_all = unsafe {
+                joint
+                    .view()
+                    .reshape::<Chips, m![R / 256, R % 256, { U<Total, Unit> }, Unit]>()
+            };
+            for f in 0..fills {
+                // SAFETY: `COUNT` contiguous units inside `SplitUnits` match `C<COUNT> # U`.
+                let src = unsafe {
+                    src_all
+                        .tile::<m![R / 256], 1, m![
+                            R / 256 = 1 # (R / 256),
+                            R % 256,
+                            { U<Total, Unit> },
+                            Unit
+                        ]>(f)
+                        .tile::<m![{ U<Total, Unit> }], COUNT, m![
+                            R / 256 = 1 # (R / 256),
+                            R % 256,
+                            { U<Total, Unit> } = { COUNT } # ({ U<Total, Unit> }),
+                            Unit
+                        ]>(OFFSET)
+                        .reshape::<Chips, m![
+                            R / 256 = 1 # (R / 256),
+                            R % 256,
+                            { C<COUNT> } # ({ U<Total, Unit> }),
+                            Unit
+                        ]>()
+                };
+                // SAFETY: `Out == COUNT * Unit`, preserving row-major order.
+                let dst = unsafe {
+                    out.view_mut()
+                        .reshape::<Chips, m![R / 256, R % 256, { C<COUNT> }, Unit]>()
+                }
+                .tile::<m![R / 256], 1, m![
+                    R / 256 = 1 #{!} (R / 256),
+                    R % 256,
+                    { C<COUNT> },
                     Unit
-                ]>(OFFSET)
-                .reshape::<Chips, m![R, { C<COUNT> } # ({ U<Total, Unit> }), Unit]>()
+                ]>(f);
+                src.to_hbm_view(&mut device.tdma, dst);
+            }
         }
-        .to_hbm_view(&mut device.tdma, dst);
         out
     }
 }

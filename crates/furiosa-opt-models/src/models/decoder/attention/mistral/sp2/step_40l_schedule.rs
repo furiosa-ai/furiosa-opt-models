@@ -10,42 +10,51 @@ impl Mapping for HbmIo {
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![32, 5120];
+    type InSlice = m![2048, 2560];
 }
 
-pub fn nemo_step_40l_decode32_fused(
+pub fn nemo_step_40l(
     device: &mut Device,
-    model: &super::Step40LDecode32Fused,
+    model: &super::Step40L,
     state: &mut (),
-    x: &super::DecodeRows32,
+    x: &super::HalvesOut,
+    rotation: &super::AttnRotation,
     cache: &super::AttnBlocks,
-    pages: &super::DecodePages32,
-) -> super::DecodeRows32 {
-    let shape = model.read_pages.forward(
+    items: &super::DecodeItems,
+    pages: &super::AttnPages,
+    live: &super::LiveCount,
+) -> super::HalvesOut {
+    let live_n = model.read_live.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
-        pages,
+        live,
+    );
+    let shape = model.read_items.forward(
+        device,
+        Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Bf16 }>,
+        &mut *state,
+        items,
     );
     let mut h = model.entry_norm.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut *state,
-        x,
+        (x, live_n),
     );
     for _layer in 0..39 {
         h = model.layer.forward(
             device,
             Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
             &mut *state,
-            (&h, cache, pages, &shape),
+            (&h, rotation, cache, items, &shape, pages, live_n),
         );
     }
     let out = model.tail.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut *state,
-        (&h, cache, pages, &shape),
+        (&h, rotation, cache, items, &shape, pages, live_n),
     );
     out
 }

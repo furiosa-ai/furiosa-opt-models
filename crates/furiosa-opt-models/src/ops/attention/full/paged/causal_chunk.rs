@@ -20,6 +20,8 @@ use crate::tensor::scalar::Value;
 
 axes![ChunkCache = 128, Limits = 3, Term = 2];
 
+pub(crate) type ChunkCacheAxis = ChunkCache;
+
 const NONE: usize = 0;
 const DIAGONAL: usize = 1;
 const NEXT: usize = 2;
@@ -444,7 +446,7 @@ impl<
             scale,
             (&q_heads, &pages.table, &pages.slots, pool),
             (rows, history),
-            &mut out_heads,
+            &mut |ctx, product, block| normalize(ctx, product, (&mut out_heads, block)),
         );
         // SAFETY: inverse of `QueriesW == KvHeads * Groups * Head`.
         unsafe { out_heads.reshape() }
@@ -467,6 +469,70 @@ struct Sequence<
     products: Products<Chips, QAxis, KvHeads, Groups, Head>,
 }
 
+pub(crate) fn attend_spill_into<
+    Chips: M + 'static,
+    All: AxisName,
+    QueriesW: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Q: AxisName,
+    Out: AxisName,
+    W: AxisName,
+    D: MaterializableScalar + FetchCast<f32>,
+    const SCALE: usize,
+    const INV_SCALE: usize,
+>(
+    context: &mut Device,
+    (query, pool, pages): (
+        &HbmTensor<bf16, Chips, m![All, QueriesW]>,
+        &Blocks<KvHeads, Head, D, Chips>,
+        &CausalChunkPages<W, Chips>,
+    ),
+    codes: &mut crate::ops::linear::stationary::halves::LocalHeadSpill<
+        Q,
+        QueriesW,
+        Out,
+        All,
+        Chips,
+    >,
+) {
+    use crate::ops::linear::stationary::{PartInputs, Wide};
+    const {
+        assert!(QueriesW::SIZE == KvHeads::SIZE * Groups::SIZE * Head::SIZE);
+        assert!(Head::SIZE.is_multiple_of(PartInputs::<Q, Out>::SIZE));
+        assert!(All::SIZE.is_multiple_of(Queries::<KvHeads>::SIZE));
+        assert!(Queries::<KvHeads>::SIZE.is_multiple_of(Wide::SIZE));
+    }
+    let scale = f32::from_bits(SCALE as u32);
+    let inv_scale = const { f32::from_bits(INV_SCALE as u32) };
+    // SAFETY: `QueriesW == KvHeads * Groups * Head`.
+    let q_heads: HbmTensor<bf16, Chips, m![All, KvHeads, Groups, Head]> = unsafe {
+        query
+            .view()
+            .reshape::<Chips, m![All, KvHeads, Groups, Head]>()
+            .alias()
+    };
+    let rows = pages.rows.extent::<m![All]>();
+    let history = pages
+        .history
+        .extent::<m![{ Symbol<ChunkTiles<W>> }, ChunkCache]>();
+    attend_chunk::<Chips, All, KvHeads, Groups, Head, D, W>(
+        context,
+        scale,
+        (&q_heads, &pages.table, &pages.slots, pool),
+        (rows, history),
+        &mut |ctx, product, block| {
+            normalize_static_spill::<Chips, KvHeads, Groups, Head, All, QueriesW, Q, Out>(
+                ctx,
+                product,
+                inv_scale,
+                (&mut *codes, block),
+            );
+        },
+    );
+}
+
 fn attend_chunk<
     Chips: M + 'static,
     All: AxisName,
@@ -485,7 +551,7 @@ fn attend_chunk<
         &Blocks<KvHeads, Head, D, Chips>,
     ),
     (rows, history): (usize, usize),
-    output: &mut HbmTensor<bf16, Chips, m![All, KvHeads, Groups, Head]>,
+    emit: &mut impl FnMut(&mut Device, &Product<Chips, KvHeads, Groups, Head>, usize),
 ) {
     let width = Keys::<KvHeads>::SIZE;
     let blocks = rows.div_ceil(width).min(QueryBlocks::<All, KvHeads>::SIZE);
@@ -538,7 +604,7 @@ fn attend_chunk<
                 &mut sequence,
                 (block, limit),
                 (opening, last),
-                &mut *output,
+                &mut *emit,
             );
         }
         landed = next;
@@ -708,7 +774,7 @@ fn pair<Chips: M + 'static, All: AxisName, KvHeads: AxisName, Groups: AxisName, 
     sequence: &mut Sequence<Chips, All, KvHeads, Groups, Head>,
     (block, limit): (usize, usize),
     (first, last): (usize, usize),
-    output: &mut HbmTensor<bf16, Chips, m![All, KvHeads, Groups, Head]>,
+    emit: &mut impl FnMut(&mut Device, &Product<Chips, KvHeads, Groups, Head>, usize),
 ) {
     let hidden = hidden::<Chips, KvHeads, Groups>(context, &sequence.excess, limit);
     let register: QueryRegister<Chips, KvHeads, Groups, Head> = context
@@ -738,7 +804,7 @@ fn pair<Chips: M + 'static, All: AxisName, KvHeads: AxisName, Groups: AxisName, 
         }
         let product = weighted(context, scale, &sequence.values, (&raw, &hidden, &top));
         for _ in 0..last {
-            normalize(context, &product, (&mut *output, block));
+            emit(context, &product, block);
         }
         for _ in 0..1 - last {
             keep(context, &product, &mut sequence.products, block);
@@ -749,7 +815,7 @@ fn pair<Chips: M + 'static, All: AxisName, KvHeads: AxisName, Groups: AxisName, 
         let product = weighted(context, scale, &sequence.values, (&raw, &hidden, &top));
         let merged = merge(context, (&sequence.products, block), (&product, &share));
         for _ in 0..last {
-            normalize(context, &merged, (&mut *output, block));
+            emit(context, &merged, block);
         }
         for _ in 0..1 - last {
             keep(context, &merged, &mut sequence.products, block);
@@ -1527,4 +1593,124 @@ fn normalize<
         &mut context.tdma,
         window_mut::<bf16, Chips, All, m![KvHeads, Groups, Head], Queries<KvHeads>>(output, row),
     );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn normalize_static_spill<
+    Chips: M + 'static,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    All: AxisName,
+    QueriesW: AxisName,
+    QAxis: AxisName,
+    Out: AxisName,
+>(
+    context: &mut Device,
+    product: &Product<Chips, KvHeads, Groups, Head>,
+    inv_scale: f32,
+    (codes, block): (
+        &mut crate::ops::linear::stationary::halves::LocalHeadSpill<
+            QAxis,
+            QueriesW,
+            Out,
+            All,
+            Chips,
+        >,
+        usize,
+    ),
+) {
+    use crate::ops::linear::stationary::{PartInputs, Wide};
+    type Ch<QAxis, Out> = Symbol<PartInputs<QAxis, Out>>;
+    let ones = product
+        .view()
+        .tile::<m![{ C<Head> }], 8, m![{ Q<KvHeads> } % 4, Groups, { C<Head> } = 8 # ({ C<Head> })]>(
+            Head::SIZE,
+        );
+    // SAFETY: every ones channel carries the row's mass.
+    let mass = unsafe {
+        ones.reshape::<Chips, Cluster<KvHeads>, Slices<KvHeads>, m![
+            { Q<KvHeads> } % 4,
+            Groups,
+            [1 # 8] # ({ C<Head> })
+        ]>()
+    };
+    let total: Share<Chips, KvHeads, Groups> = context
+        .sub
+        .begin(mass)
+        .fetch::<m![{ Q<KvHeads> } % 4, Groups], m![1 # 8]>()
+        .collect::<m![{ Q<KvHeads> } % 4, Groups], m![1 # 8]>()
+        .to_vrf();
+    // SAFETY: value channels precede the ones channels.
+    let values = unsafe {
+        product
+            .view()
+            .reshape::<Chips, Cluster<KvHeads>, Slices<KvHeads>, m![
+                { Q<KvHeads> } % 4,
+                Groups,
+                Head # ({ C<Head> })
+            ]>()
+    };
+    let attended: DmTensor<
+        f8e4m3,
+        Chips,
+        Cluster<KvHeads>,
+        Slices<KvHeads>,
+        m![{ Q<KvHeads> } % 4, Groups, Head],
+    > = context
+        .main
+        .begin(values)
+        .fetch::<m![{ Q<KvHeads> } % 4, Groups, Head / 8], m![Head % 8]>()
+        .collect::<m![{ Q<KvHeads> } % 4, Groups, Head / 8], m![Head % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![{ Q<KvHeads> } % 4, Groups, Head / 4], m![Head % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inv_scale)
+        .vector_fp_div(&total)
+        .vector_widen_concat::<m![{ Q<KvHeads> } % 4, Groups, Head / 8], m![Head % 8]>()
+        .vector_final()
+        .cast::<f8e4m3, m![Head % 8 # 32]>()
+        .commit_trim::<m![Head % 8]>()
+        .commit();
+    let grouped: DmTensor<
+        f8e4m3,
+        Chips,
+        Cluster<KvHeads>,
+        Slices<KvHeads>,
+        m![Groups, Head / ({ Ch<QAxis, Out> }), { Q<KvHeads> } % 4, Head % ({ Ch<QAxis, Out> })],
+    > = context
+        .main
+        .begin(attended.view())
+        .fetch::<
+            m![Groups, Head / ({ Ch<QAxis, Out> }), { Q<KvHeads> } % 4, Head % ({ Ch<QAxis, Out> }) / 32],
+            m![Head % 32],
+        >()
+        .collect::<
+            m![Groups, Head / ({ Ch<QAxis, Out> }), { Q<KvHeads> } % 4, Head % ({ Ch<QAxis, Out> }) / 32],
+            m![Head % 32],
+        >()
+        .commit_trim::<m![Head % 32]>()
+        .commit();
+    // SAFETY: `All / Wide == B * (Q / Wide)` and `QueriesW / Ch == KvHeads * Groups * (Head / Ch)`.
+    let dst = unsafe {
+        codes.view_mut().reshape::<Chips, m![
+            { B<All, KvHeads> },
+            { Q<KvHeads> } / Wide,
+            KvHeads,
+            Groups,
+            Head / ({ Ch<QAxis, Out> }),
+            { Q<KvHeads> } % Wide,
+            Head % ({ Ch<QAxis, Out> })
+        ]>()
+    }
+    .tile::<m![{ B<All, KvHeads> }], 1, m![
+        { B<All, KvHeads> } = 1 #{!} ({ B<All, KvHeads> }),
+        { Q<KvHeads> } / Wide,
+        KvHeads,
+        Groups,
+        Head / ({ Ch<QAxis, Out> }),
+        { Q<KvHeads> } % Wide,
+        Head % ({ Ch<QAxis, Out> })
+    ]>(block);
+    grouped.view().to_hbm_view(&mut context.tdma, dst);
 }

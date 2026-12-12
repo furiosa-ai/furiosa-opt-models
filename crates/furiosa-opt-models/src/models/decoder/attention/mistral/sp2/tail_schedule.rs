@@ -10,71 +10,68 @@ impl Mapping for HbmIo {
     type Chip = m![2];
     type Cluster = m![1];
     type Slice = m![1];
-    type InSlice = m![1024, 5120];
+    type InSlice = m![2048, 2560];
 }
 
-pub fn nemo_r2048_tail_step(
+pub fn nemo_tail_step(
     device: &mut Device,
-    model: &super::NemoTailLayer2k,
+    model: &super::TailLayer,
     state: &mut (),
-    x: &super::ShardQuantRows2k,
-    rotation: &super::AttnRotation2k,
+    x: &super::HalvesSpillQkv,
+    rotation: &super::AttnRotation,
     cache: &super::AttnBlocks,
-    pages: &super::AttnPages1k,
-) -> (super::ShardLayerRows2k, super::KvRows2k) {
+    items: &super::DecodeItems,
+    shape: &super::DecodeShape,
+    pages: &super::AttnPages,
+    live_n: usize,
+) -> (super::HalvesOut, super::KvRows) {
     let v_0 = model.qkv_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut *state,
-        x,
+        (x, live_n),
     );
     let v_1 = model.extract_kv.forward(
         device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
-        &v_0,
+        (&v_0, live_n),
     );
     let v_2 = model.rotary.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
-        (&v_0, rotation),
+        (&v_0, rotation, live_n),
     );
     let v_3 = model.attend.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Pdma }, { Transfer::Pdma }, { Quant::Fp8 }>,
         &mut *state,
-        (&v_2, cache, pages),
+        (&v_2, cache, items, shape, pages, live_n),
     );
-    let v_4 = model.quant_o.forward(
+    let v_4 = model.head_gather.forward(
+        device,
+        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>,
+        &mut *state,
+        (&v_3, live_n),
+    );
+    let v_5 = model.o_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut *state,
-        &v_3,
+        (&v_4, live_n),
     );
-    let v_5 = model.o_scatter_norm.forward(
+    let v_6 = model.o_norm.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut *state,
-        &v_4,
+        (&v_5, live_n),
     );
-    let v_6 = model.gate_up.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
-        &mut *state,
-        &v_5,
-    );
-    let v_7 = model.swiglu.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
-        &mut *state,
-        &v_6,
-    );
-    let v_8 = model.down_scatter.forward(
+    let v_7 = model.mlp_down.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
-        &v_7,
+        (&v_6, live_n),
     );
-    (v_8, v_1)
+    (v_7, v_1)
 }

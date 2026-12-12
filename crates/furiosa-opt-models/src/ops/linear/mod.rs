@@ -11,7 +11,7 @@ pub use projection::Rows as ProjectionRows;
 pub(crate) use rows::Projection;
 pub use rows::{
     ColumnSlice, ExtractUnits, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes,
-    QuantizeRows, Quantized, QuantizedRows, RowBlock, RowDm, SliceOutputs, Split3,
+    QuantizeRows, Quantized, QuantizedRows, ReadLive, RowBlock, RowDm, SliceOutputs, Split3,
 };
 
 use core::borrow::Borrow;
@@ -47,6 +47,7 @@ mod quantize;
 pub(crate) mod rows;
 pub use rows::DequantizeRows;
 pub(crate) mod split;
+pub mod stationary;
 pub(crate) mod stream;
 
 /// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
