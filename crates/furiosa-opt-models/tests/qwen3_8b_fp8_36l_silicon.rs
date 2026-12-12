@@ -10,13 +10,15 @@ use std::sync::{Arc, Mutex};
 
 use furiosa_opt_models::models::decoder::attention::qwen3::fp8_block::{
     AttnBlocks, AttnPages, AttnRotation, BlockRows, ContextWindows, Fp8Layer, Fp8Linear, GateUp,
-    Head, Hidden, Intermediate, KvHeads, KvRows, QkvWidth, Queries, Rows, Step36L,
+    Head, Hidden, Intermediate, KvHeads, KvRows, KvWidth, QkvWidth, Queries, Rows, Step36L,
 };
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
 use furiosa_opt_models::ops::attention::full::HeadNorm;
 use furiosa_opt_models::ops::attention::gqa::{Cache, Pages, Windowed};
 use furiosa_opt_models::ops::index::table::{BlockCounts, BlockIndex};
-use furiosa_opt_models::ops::linear::{ColumnSlice, Linear, QuantizeRows, Quantized};
+use furiosa_opt_models::ops::linear::{
+    ColumnSlice, Linear, QuantizeRows, Quantized, ReadLive, StoreDmRows,
+};
 use furiosa_opt_models::ops::normalization::RmsNorm;
 use furiosa_opt_models::ops::rotary::Rotary;
 use furiosa_opt_models::tensor::cache::{Block, Blocks, KeyValue};
@@ -38,6 +40,7 @@ axes![PoolBlocks = 8192];
 struct NpuSpan {
     name: String,
     kind: String,
+    tid: u64,
     begin: u64,
     end: u64,
 }
@@ -61,6 +64,7 @@ impl Visit for NpuSpan {
         match f.name() {
             "begin_cycle" => self.begin = v,
             "end_cycle" => self.end = v,
+            "tid" | "cluster" => self.tid = v,
             _ => {}
         }
     }
@@ -95,25 +99,39 @@ impl tracing::Subscriber for NpuSubscriber {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-fn task_max_ms(spans: &[NpuSpan]) -> Option<f64> {
-    spans
-        .iter()
-        .filter(|s| s.name == "Task" && s.end >= s.begin)
-        .map(|s| (s.end - s.begin) as f64 / 2_000_000.0)
-        .reduce(f64::max)
+fn task_total_ms(spans: &[NpuSpan]) -> Option<(f64, usize)> {
+    let mut sum_ticks = 0u64;
+    let mut cl0_tasks = 0usize;
+    for s in spans {
+        if s.name == "Task" && s.end >= s.begin && s.tid == 0 {
+            sum_ticks += s.end - s.begin;
+            cl0_tasks += 1;
+        }
+    }
+    if cl0_tasks > 0 {
+        Some((sum_ticks as f64 / 2_000_000.0, cl0_tasks))
+    } else {
+        let max_ms = spans
+            .iter()
+            .filter(|s| s.name == "Task" && s.end >= s.begin)
+            .map(|s| (s.end - s.begin) as f64 / 2_000_000.0)
+            .reduce(f64::max)?;
+        Some((max_ms, 1))
+    }
 }
 
 #[device(chip = 1)]
 fn run_qwen3_fp8_36l(
     device: &mut Device,
     model: &Step36L,
+    k_out: &mut KvRows,
     x: &BlockRows,
     rotation: &AttnRotation,
     cache: &AttnBlocks,
     pages: &AttnPages,
     live: &Value,
-) -> (BlockRows, KvRows) {
-    model.forward_scheduled(device, x, rotation, cache, pages, live)
+) -> BlockRows {
+    model.forward_scheduled(device, k_out, x, rotation, cache, pages, live)
 }
 
 fn weight_code(o: usize, i: usize, seed: usize) -> f8e4m3 {
@@ -211,7 +229,7 @@ fn cpu_rms_quant(x: &[f64], seed: usize) -> Vec<f64> {
     let normed: Vec<f64> = x
         .iter()
         .enumerate()
-        .map(|(c, &v)| v * inv * f64::from(norm_gain(c, seed)))
+        .map(|(c, &v)| v * inv * f64::from(bf16::from_f32(norm_gain(c, seed)).to_f32()))
         .collect();
     let amax = normed.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     let scale = (amax / 448.0).max(1.0 / (448.0 * 512.0));
@@ -282,20 +300,20 @@ fn cpu_head_norm_rotary(v: &[f64], heads: usize, seed: usize, cos_v: f64, sin_v:
     out
 }
 
-fn cpu_ref_36l_row0(cell: &CellSpec, row_blocks: &[usize]) -> Vec<f64> {
+fn cpu_ref_36l_row(cell: &CellSpec, row: usize, row_blocks: &[usize]) -> Vec<f64> {
     let mut res: Vec<f64> = (0..Hidden::SIZE)
-        .map(|c| f64::from(input_val(0, c).to_f32()))
+        .map(|c| f64::from(input_val(row, c).to_f32()))
         .collect();
     let mut norm_q = cpu_rms_quant(&res, 1);
     let (cos_v, sin_v) = (0.8_f64, 0.6_f64);
     let active_keys = if cell.shared_prefix {
-        cell.history + 1
+        cell.history + row + 1
     } else {
         cell.ctx
     };
     let inv_sqrt = 1.0 / (Head::SIZE as f64).sqrt();
 
-    for _layer in 0..36 {
+    for layer in 0..36 {
         let qkv = cpu_linear(&norm_q, QkvWidth::SIZE, 2);
         let q_rot = cpu_head_norm_rotary(&qkv[0..Queries::SIZE], 32, 3, cos_v, sin_v);
         let mut attn = vec![0.0_f64; Queries::SIZE];
@@ -359,7 +377,9 @@ fn cpu_ref_36l_row0(cell: &CellSpec, row_blocks: &[usize]) -> Vec<f64> {
         res = (0..Hidden::SIZE)
             .map(|c| f64::from(bf16::from_f32((res1[c] + down[c]) as f32).to_f32()))
             .collect();
-        norm_q = cpu_rms_quant(&res, 9);
+        if layer < 35 {
+            norm_q = cpu_rms_quant(&res, 9);
+        }
     }
     res
 }
@@ -374,7 +394,8 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
 
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).expect("open 1-chip RNGD");
     let model = Step36L {
-        entry_norm: Quantized(upload_norm(&mut device, 1).await),
+        read_live: ReadLive::new(),
+        entry_norm: Quantized(Dm(upload_norm(&mut device, 1).await)),
         layer: Fp8Layer {
             qkv_proj: upload_fp8::<Hidden, QkvWidth>(&mut device, 2).await,
             q_norm_rotary: ColumnSlice::new((
@@ -385,14 +406,22 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
                 upload_head_norm(&mut device, 4).await,
                 Rotary::default(),
             )),
-            attend: Windowed::default(),
-            quant_o: QuantizeRows::new(),
-            o_proj: upload_fp8::<Queries, Hidden>(&mut device, 5).await,
+            attend: Dm(Windowed::default()),
+            quant_o: Dm(QuantizeRows::new()),
+            o_proj: Dm(upload_fp8::<Queries, Hidden>(&mut device, 5).await),
             post_norm: Quantized(upload_norm(&mut device, 6).await),
-            gate_up_swiglu: Quantized(Dm(upload_fp8::<Hidden, GateUp>(&mut device, 7).await)),
-            down_proj: upload_fp8::<Intermediate, Hidden>(&mut device, 8).await,
+            gate_up: furiosa_opt_models::ops::swiglu::Sharded(
+                upload_fp8::<Hidden, GateUp>(&mut device, 7).await,
+            ),
+            swiglu_quant: furiosa_opt_models::ops::swiglu::Sharded(
+                furiosa_opt_models::ops::pointwise::SwiGlu,
+            ),
+            down_proj: Dm(furiosa_opt_models::ops::swiglu::Sharded(
+                upload_fp8::<Intermediate, Hidden>(&mut device, 8).await,
+            )),
             next_norm: Quantized(upload_norm(&mut device, 9).await),
         },
+        exit_store: StoreDmRows::new(),
     };
 
     let mut x_vec = Vec::with_capacity(Rows::SIZE * Hidden::SIZE);
@@ -571,6 +600,14 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
         "Cell", "Live", "Ctx", "36L(ms)", "Gist(ms)", "Floor(ms)", "vsGist", "Parity"
     );
 
+    let mut k_out: KvRows = HostTensor::<bf16, m![Rows, KvWidth]>::from_vec(vec![
+        bf16::from_f32(0.0);
+        Rows::SIZE * KvWidth::SIZE
+    ])
+    .to_hbm(&mut device.pdma)
+    .await
+    .unwrap();
+
     for cell in &cells {
         let total_ctx = if cell.shared_prefix {
             cell.history + cell.live
@@ -585,7 +622,9 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
         let mut len_vec = vec![0i32; ContextWindows::SIZE * Rows::SIZE];
         let mut bias_vec = vec![f32::NEG_INFINITY; Rows::SIZE * ContextWindows::SIZE * Cache::SIZE];
 
+        let last_row = cell.live - 1;
         let mut row0_blocks = Vec::with_capacity(blocks_per_row);
+        let mut last_row_blocks = Vec::with_capacity(blocks_per_row);
         for r in 0..cell.live {
             for w in 0..n_win {
                 let win_tokens = total_ctx.saturating_sub(w * Cache::SIZE).min(Cache::SIZE);
@@ -602,6 +641,9 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
                         (phys as i32) * stride;
                     if r == 0 && w * BlockIndex::SIZE + b < blocks_per_row {
                         row0_blocks.push(phys);
+                    }
+                    if r == last_row && w * BlockIndex::SIZE + b < blocks_per_row {
+                        last_row_blocks.push(phys);
                     }
                 }
                 let valid = if cell.shared_prefix {
@@ -655,6 +697,7 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
                     (
                         &mut device,
                         &model,
+                        &mut k_out,
                         &x,
                         &rotation,
                         &cache,
@@ -667,6 +710,7 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
             );
         }
         let mut times = Vec::with_capacity(7);
+        let mut last_tasks = 0usize;
         for _ in 0..7 {
             spans.lock().unwrap().clear();
             let out = launch(
@@ -674,6 +718,7 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
                 (
                     &mut device,
                     &model,
+                    &mut k_out,
                     &x,
                     &rotation,
                     &cache,
@@ -684,15 +729,16 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
             .await
             .expect("timed launch");
             let sp = spans.lock().unwrap();
-            if let Some(ms) = task_max_ms(&sp) {
+            if let Some((ms, ntasks)) = task_total_ms(&sp) {
                 times.push(ms);
+                last_tasks = ntasks;
             }
             last_out = Some(out);
         }
         times.sort_by(|a, b| a.total_cmp(b));
         let med_ms = times[times.len() / 2];
 
-        let (out_hbm, _k_hbm) = last_out.unwrap();
+        let out_hbm = last_out.unwrap();
         let out_host = out_hbm
             .to_host::<m![Rows, Hidden]>(&mut device.pdma)
             .await
@@ -710,19 +756,31 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
                 }
             }
         }
-        let ref0 = cpu_ref_36l_row0(cell, &row0_blocks);
-        let mut err2 = 0.0_f64;
-        let mut ref2 = 0.0_f64;
-        for c in 0..Hidden::SIZE {
-            let actual = f64::from(out_host[c].to_f32());
-            let d = actual - ref0[c];
-            err2 += d * d;
-            ref2 += ref0[c] * ref0[c];
-        }
-        let rel_l2 = (err2 / ref2.max(1e-12)).sqrt();
+        let (ref0, ref_last) = std::thread::scope(|s| {
+            let h0 = s.spawn(|| cpu_ref_36l_row(cell, 0, &row0_blocks));
+            let h1 = (last_row > 0)
+                .then(|| s.spawn(|| cpu_ref_36l_row(cell, last_row, &last_row_blocks)));
+            let r0 = h0.join().unwrap();
+            let r1 = h1.map(|h| h.join().unwrap());
+            (r0, r1)
+        });
+        let rel_err = |row: usize, expected: &[f64]| -> f64 {
+            let mut err2 = 0.0_f64;
+            let mut ref2 = 0.0_f64;
+            for c in 0..Hidden::SIZE {
+                let actual = f64::from(out_host[row * Hidden::SIZE + c].to_f32());
+                let d = actual - expected[c];
+                err2 += d * d;
+                ref2 += expected[c] * expected[c];
+            }
+            (err2 / ref2.max(1e-12)).sqrt()
+        };
+        let rel0 = rel_err(0, &ref0);
+        let rel_last = ref_last.as_deref().map_or(rel0, |e| rel_err(last_row, e));
+        let rel_l2 = rel0.max(rel_last);
         let ratio = cell.gist_ms / med_ms;
         eprintln!(
-            "{:<10} | {:>4} | {:>5} | {:>9.2} | {:>9.2} | {:>9.2} | {:>6.2}x | rel={:.2e} nan={}",
+            "{:<10} | {:>4} | {:>5} | {:>9.2} | {:>9.2} | {:>9.2} | {:>6.2}x | tasks={} rel0={:.2e} relN={:.2e} nan={}",
             cell.name,
             cell.live,
             total_ctx,
@@ -730,16 +788,20 @@ async fn qwen3_8b_fp8_36l_all_12_cells() {
             cell.gist_ms,
             cell.floor_ms,
             ratio,
-            rel_l2,
+            last_tasks,
+            rel0,
+            rel_last,
             nans
         );
+        assert_eq!(last_tasks, 1, "tasks != 1 in {}", cell.name);
         assert_eq!(nans, 0, "NaN in {}", cell.name);
         assert_eq!(infs, 0, "Inf in {}", cell.name);
         assert!(
-            rel_l2 < 8e-2,
-            "{} 36L parity failed: rel_l2 = {:.4e}",
+            rel_l2 < 1.5e-2,
+            "{} 36L multi-row parity failed: rel0 = {:.4e}, relN = {:.4e}",
             cell.name,
-            rel_l2
+            rel0,
+            rel_last
         );
     }
 }

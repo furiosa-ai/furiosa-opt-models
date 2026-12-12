@@ -27,18 +27,18 @@ use crate::tensor::form::grouped::{
 use crate::tensor::parallel::Shard;
 
 type TwoChips = m![{ Symbol<Shard<2>> }];
-type ScaleDm<I, O, R, Chips> =
+pub(super) type ScaleDm<I, O, R, Chips> =
     DmTensor<f32, Chips, Cluster<R>, Kept<I, O, R>, m![O % ({ Nr<I, O, R> })]>;
 pub(crate) type ActScaleDm<I, O, R, Chips> =
     DmTensor<f32, Chips, Cluster<R>, Kept<I, O, R>, m![{ B<R> } % 8]>;
-type AllCodedDm<I, O, R, Chips> = DmTensor<
+pub(super) type AllCodedDm<I, O, R, Chips> = DmTensor<
     f8e4m3,
     Chips,
     Cluster<R>,
     Slices<I, O, R>,
     m![{ Bs<R> }, { B<R> } % ({ Hr<R> }), I % ({ Ks<I, O, R> })],
 >;
-type AllActScaleDm<I, O, R, Chips> =
+pub(super) type AllActScaleDm<I, O, R, Chips> =
     DmTensor<f32, Chips, Cluster<R>, Kept<I, O, R>, m![{ Bs<R> }, { B<R> } % 8]>;
 type WeightScaleVrf<I, O, R, Chips> =
     VrfTensor<f32, Chips, Cluster<R>, Kept<I, O, R>, m![O % ({ Nr<I, O, R> }) / 8, O % 8]>;
@@ -79,6 +79,34 @@ struct KBurst<I, O, R>(PhantomData<(I, O, R)>);
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for KBurst<I, O, R> {
     const NAME: Ident = Ident::new("RowKBurst");
     const SIZE: usize = Chunked::<I, O, R>::SIZE * KGroup::<I, O, R>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct KGroupRowTile<I, O, R>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName> AxisName for KGroupRowTile<I, O, R> {
+    const NAME: Ident = Ident::new("RowKGroupTile");
+    const SIZE: usize = {
+        let kg = KGroup::<I, O, R>::SIZE;
+        if Half::<R>::SIZE.is_multiple_of(kg) {
+            Half::<R>::SIZE / kg
+        } else {
+            Half::<R>::SIZE
+        }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct KGroupC0RowTile<I, O, R, const C0: usize>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName, const C0: usize> AxisName
+    for KGroupC0RowTile<I, O, R, C0>
+{
+    const NAME: Ident = Ident::new("RowKGroupC0Tile");
+    const SIZE: usize = {
+        let kg = KGroup::<I, O, R>::SIZE;
+        if C0.is_multiple_of(kg) { C0 / kg } else { C0 }
+    };
 }
 type Pb<I, O, Tile> = Symbol<PacketBlock<I, O, Tile>>;
 type Pk<I, O, Tile> = Symbol<PacketK<I, O, Tile>>;
@@ -6928,7 +6956,7 @@ type C0QuantScalesDm<I, O, R, Chips, const C0: usize> = DmTensor<
     ],
     m![{ Symbol<C0Rows<I, O, R, C0>> }],
 >;
-type C0Folded<I, O, R, Tile, const C0: usize> = m![
+pub(super) type C0Folded<I, O, R, Tile, const C0: usize> = m![
     O % ({ Ns<I, O, R> }) / ({ Nr<I, O, R> }),
     O % ({ Nr<I, O, R> }) / ({ Po<I, O, Tile> }),
     { Symbol<C0Rows<I, O, R, C0>> } / 8,
@@ -6995,7 +7023,14 @@ fn contract_w8a16_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: Ax
     D::to_dm_view(sums, kept);
 }
 
-fn fill_fp8_trf_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName, E: M>(
+pub(super) fn fill_fp8_trf_view<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    E: M,
+>(
     device: &mut Device,
     coded: DmTensorView<'_, f8e4m3, Chips, Cluster<R>, Slices<I, O, R>, E>,
 ) -> Fp8Register<I, O, R, Chips, Tile> {
@@ -7028,7 +7063,7 @@ fn fill_fp8_trf<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName>
     fill_fp8_trf_view::<I, O, R, Chips, Tile, _>(device, coded.view())
 }
 
-fn load_quantized_block<
+pub(super) fn load_quantized_block<
     I: AxisName,
     O: AxisName,
     R: AxisName,
@@ -7047,7 +7082,52 @@ fn load_quantized_block<
     const {
         assert!(PacketK::<I, O, Tile>::SIZE >= 8);
     }
-    if const { P == 1 } {
+    if const { P == 1 && KGroup::<I, O, R>::SIZE > 1 } {
+        let mut burst_dm: DmTensor<
+            f8e4m3,
+            Chips,
+            Cluster<R>,
+            m![
+                O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
+                I / ({ Kb<I, O, R> }),
+                1 # ({ Kg<I, O, R> })
+            ],
+            m![
+                { B<R> } % ({ Hr<R> }),
+                I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+                I % ({ Ks<I, O, R> })
+            ],
+        > = DmTensor::new();
+        // SAFETY: when `P == 1`, `codes` is row-major `[R, I]`; grouping `Kg` K-chunks yields 256-B bursts.
+        let codes = unsafe {
+            input.codes.view().reshape::<Chips, m![
+                { Bs<R> },
+                { B<R> } / ({ Hr<R> }),
+                { B<R> } % ({ Hr<R> }),
+                I / ({ Kb<I, O, R> }),
+                I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+                I % ({ Ks<I, O, R> })
+            ]>()
+        };
+        codes
+            .tile::<m![{ Bs<R> }], 1, m![
+                { Bs<R> } = 1 # ({ Bs<R> }),
+                { B<R> } / ({ Hr<R> }),
+                { B<R> } % ({ Hr<R> }),
+                I / ({ Kb<I, O, R> }),
+                I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+                I % ({ Ks<I, O, R> })
+            ]>(block)
+            .to_dm_view(&mut device.tdma, burst_dm.view_mut());
+        burst_dm.view().to_dm_view(
+            &mut device.tdma,
+            coded.view_mut().tile::<m![{ Bs<R> }], 1, m![
+                { Bs<R> } = 1 #{!} ({ Bs<R> }),
+                { B<R> } % ({ Hr<R> }),
+                I % ({ Ks<I, O, R> })
+            ]>(block),
+        );
+    } else if const { P == 1 } {
         // SAFETY: when `P == 1`, `codes` is row-major `[R, I]` split across `[Bs, B/Hr, B%Hr, I/Ks, I%Ks]`.
         let codes = unsafe {
             input.codes.view().reshape::<Chips, m![
@@ -7119,7 +7199,7 @@ fn load_quantized_block<
         );
 }
 
-fn load_quantized_dm<
+pub(super) fn load_quantized_dm<
     I: AxisName,
     O: AxisName,
     R: AxisName,
@@ -7231,7 +7311,162 @@ fn load_quantized_dm<
         .to_dm_view(&mut device.tdma, row_scales.view_mut());
 }
 
-fn load_weight_scale_vrf<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
+pub(super) fn load_quantized_dm_owned<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    Tile: AxisName,
+>(
+    device: &mut Device,
+    input: &QuantizedRows<R, I, P, Chips>,
+    block: usize,
+) -> (
+    DmTensor<f8e4m3, Chips, Cluster<R>, Slices<I, O, R>, Lines<I, O, R>>,
+    ActScaleDm<I, O, R, Chips>,
+) {
+    const {
+        assert!(P == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts || P == 1);
+        assert!(<Hr<R> as M>::SIZE == 128);
+        assert!(PacketK::<I, O, Tile>::SIZE >= 8);
+    }
+    let coded: DmTensor<f8e4m3, Chips, Cluster<R>, Slices<I, O, R>, Lines<I, O, R>> = if const {
+        P == 1
+            && KGroup::<I, O, R>::SIZE > 1
+            && Half::<R>::SIZE.is_multiple_of(KGroup::<I, O, R>::SIZE)
+    } {
+        type Krt<I0, O0, R0> = Symbol<KGroupRowTile<I0, O0, R0>>;
+        // SAFETY: when `P == 1`, `codes` is row-major `[R, I]`; splitting rows across `Kg`
+        // keeps 256-B bursts while activating all 256 slices for the `StoS` transpose.
+        let burst_dm: DmTensor<
+            f8e4m3,
+            Chips,
+            Cluster<R>,
+            m![
+                O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
+                I / ({ Kb<I, O, R> }),
+                { B<R> } % ({ Hr<R> }) / ({ Krt<I, O, R> })
+            ],
+            m![
+                { B<R> } % ({ Krt<I, O, R> }),
+                I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+                I % ({ Ks<I, O, R> })
+            ],
+        > = unsafe {
+            input.codes.view().reshape::<Chips, m![
+                { Bs<R> },
+                { B<R> } / ({ Hr<R> }),
+                { B<R> } % ({ Hr<R> }),
+                I / ({ Kb<I, O, R> }),
+                I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+                I % ({ Ks<I, O, R> })
+            ]>()
+        }
+        .tile::<m![{ Bs<R> }], 1, m![
+            { Bs<R> } = 1 # ({ Bs<R> }),
+            { B<R> } / ({ Hr<R> }),
+            { B<R> } % ({ Hr<R> }),
+            I / ({ Kb<I, O, R> }),
+            I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+            I % ({ Ks<I, O, R> })
+        ]>(block)
+        .to_dm(&mut device.tdma);
+        let mut out: DmTensor<f8e4m3, Chips, Cluster<R>, Slices<I, O, R>, Lines<I, O, R>> =
+            DmTensor::new();
+        burst_dm.view().to_dm_view(&mut device.tdma, out.view_mut());
+        out
+    } else if const { P == 1 && KGroup::<I, O, R>::SIZE > 1 } {
+        // SAFETY: when `P == 1`, `codes` is row-major `[R, I]`; grouping `Kg` K-chunks yields 256-B bursts.
+        let burst_dm: DmTensor<
+            f8e4m3,
+            Chips,
+            Cluster<R>,
+            m![
+                O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
+                I / ({ Kb<I, O, R> }),
+                1 # ({ Kg<I, O, R> })
+            ],
+            m![
+                { B<R> } % ({ Hr<R> }),
+                I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+                I % ({ Ks<I, O, R> })
+            ],
+        > = unsafe {
+            input.codes.view().reshape::<Chips, m![
+                { Bs<R> },
+                { B<R> } / ({ Hr<R> }),
+                { B<R> } % ({ Hr<R> }),
+                I / ({ Kb<I, O, R> }),
+                I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+                I % ({ Ks<I, O, R> })
+            ]>()
+        }
+        .tile::<m![{ Bs<R> }], 1, m![
+            { Bs<R> } = 1 # ({ Bs<R> }),
+            { B<R> } / ({ Hr<R> }),
+            { B<R> } % ({ Hr<R> }),
+            I / ({ Kb<I, O, R> }),
+            I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+            I % ({ Ks<I, O, R> })
+        ]>(block)
+        .to_dm(&mut device.tdma);
+        let mut out: DmTensor<f8e4m3, Chips, Cluster<R>, Slices<I, O, R>, Lines<I, O, R>> =
+            DmTensor::new();
+        burst_dm.view().to_dm_view(&mut device.tdma, out.view_mut());
+        out
+    } else if const { P == 1 } {
+        // SAFETY: when `P == 1`, `codes` is row-major `[R, I]` split across `[Bs, B/Hr, B%Hr, I/Ks, I%Ks]`.
+        unsafe {
+            input.codes.view().reshape::<Chips, m![
+                { Bs<R> },
+                { B<R> } / ({ Hr<R> }),
+                { B<R> } % ({ Hr<R> }),
+                I / ({ Ks<I, O, R> }),
+                I % ({ Ks<I, O, R> })
+            ]>()
+        }
+        .tile::<m![{ Bs<R> }], 1, m![
+            { Bs<R> } = 1 # ({ Bs<R> }),
+            { B<R> } / ({ Hr<R> }),
+            { B<R> } % ({ Hr<R> }),
+            I / ({ Ks<I, O, R> }),
+            I % ({ Ks<I, O, R> })
+        ]>(block)
+        .to_dm(&mut device.tdma)
+    } else {
+        // SAFETY: `R / 128 == Bs<R> * 2` and `I / P == Chunked<I, O, R>`.
+        unsafe {
+            input.codes.view().reshape::<Chips, m![
+                { Bs<R> },
+                { B<R> } / ({ Hr<R> }),
+                I / ({ Ks<I, O, R> }),
+                { B<R> } % ({ Hr<R> }),
+                I % ({ Ks<I, O, R> })
+            ]>()
+        }
+        .tile::<m![{ Bs<R> }], 1, m![
+            { Bs<R> } = 1 # ({ Bs<R> }),
+            { B<R> } / ({ Hr<R> }),
+            I / ({ Ks<I, O, R> }),
+            { B<R> } % ({ Hr<R> }),
+            I % ({ Ks<I, O, R> })
+        ]>(block)
+        .to_dm(&mut device.tdma)
+    };
+    // SAFETY: `R == Bs<R> * B<R>`.
+    let row_scales: ActScaleDm<I, O, R, Chips> = unsafe {
+        input
+            .scales
+            .view()
+            .reshape::<Chips, m![{ Bs<R> }, { B<R> }]>()
+    }
+    .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 # ({ Bs<R> }), { B<R> }]>(block)
+    .to_dm(&mut device.tdma);
+    (coded, row_scales)
+}
+
+pub(super) fn load_weight_scale_vrf<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
     device: &mut Device,
     scale_dm: &ScaleDm<I, O, R, Chips>,
 ) -> WeightScaleVrf<I, O, R, Chips> {
@@ -7243,7 +7478,7 @@ fn load_weight_scale_vrf<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
         .to_vrf()
 }
 
-fn load_act_scale_vrf_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
+pub(super) fn load_act_scale_vrf_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, E: M>(
     device: &mut Device,
     row_scales: DmTensorView<'_, f32, Chips, Cluster<R>, Kept<I, O, R>, E>,
 ) -> ActScaleVrf<I, O, R, Chips> {
@@ -7262,7 +7497,15 @@ fn load_act_scale_vrf<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
     load_act_scale_vrf_view::<I, O, R, Chips, _>(device, row_scales.view())
 }
 
-fn contract_w8a8_vrf_view<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName, D, E>(
+pub(super) fn contract_w8a8_vrf_view<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    D,
+    E,
+>(
     device: &mut Device,
     codes: &Fp8Weight<I, O, R, Chips, Tile>,
     weight_scale: &WeightScaleVrf<I, O, R, Chips>,
@@ -7717,15 +7960,15 @@ impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PairedBurstRowPad<I, O,
     const SIZE: usize = 256 / (PassOutputs::<I, O, R>::SIZE / PairedBurstCols::<I, O, R>::SIZE);
 }
 
-type Pho<O> = Symbol<PairedHalfOut<O>>;
-type Php<I, O, R> = Symbol<PairedHalfPasses<I, O, R>>;
+pub(super) type Pho<O> = Symbol<PairedHalfOut<O>>;
+pub(super) type Php<I, O, R> = Symbol<PairedHalfPasses<I, O, R>>;
 pub(crate) type PairedCluster<O> = m![O / ({ Pho<O> })];
 pub(crate) type PairedKept<I, O, R, const C0: usize> = m![
     O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
     O % ({ Ns<I, O, R> }) / ({ Nr<I, O, R> }),
     { Symbol<C0Rows<I, O, R, C0>> } / 8 # ({ Symbol<C0RowGroupsPad<R>> })
 ];
-type PairedFp8Weight<I, O, R, Chips, Tile> = DmTensor<
+pub(super) type PairedFp8Weight<I, O, R, Chips, Tile> = DmTensor<
     f8e4m3,
     Chips,
     PairedCluster<O>,
@@ -7737,9 +7980,9 @@ type PairedFp8Weight<I, O, R, Chips, Tile> = DmTensor<
         I % ({ Pk<I, O, Tile> })
     ],
 >;
-type PairedScaleDm<I, O, R, Chips, const C0: usize> =
+pub(super) type PairedScaleDm<I, O, R, Chips, const C0: usize> =
     DmTensor<f32, Chips, PairedCluster<O>, PairedKept<I, O, R, C0>, m![O % ({ Nr<I, O, R> })]>;
-type PairedActScaleDm<I, O, R, Chips, const C0: usize> = DmTensor<
+pub(crate) type PairedActScaleDm<I, O, R, Chips, const C0: usize> = DmTensor<
     f32,
     Chips,
     PairedCluster<O>,
@@ -7747,7 +7990,7 @@ type PairedActScaleDm<I, O, R, Chips, const C0: usize> = DmTensor<
     m![{ Symbol<C0Rows<I, O, R, C0>> } % 8],
 >;
 #[derive(Clone, Debug)]
-struct PairedFillBlock<I, O, R, Tile, const C0: usize>(PhantomData<(I, O, R, Tile)>);
+pub(crate) struct PairedFillBlock<I, O, R, Tile, const C0: usize>(PhantomData<(I, O, R, Tile)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName, Tile: AxisName, const C0: usize> AxisName
     for PairedFillBlock<I, O, R, Tile, C0>
@@ -7766,7 +8009,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Tile: AxisName, const C0: usize> Axi
     };
 }
 
-type PairedFp8Register<I, O, R, Chips, Tile, const C0: usize> = TrfTensor<
+pub(crate) type PairedFp8Register<I, O, R, Chips, Tile, const C0: usize> = TrfTensor<
     f8e4m3,
     Chips,
     PairedCluster<O>,
@@ -7779,7 +8022,7 @@ type PairedFp8Register<I, O, R, Chips, Tile, const C0: usize> = TrfTensor<
         I % ({ Pk<I, O, Tile> })
     ],
 >;
-type PairedPassOut<I, O, R, Chips, const C0: usize> = DmTensor<
+pub(crate) type PairedPassOut<I, O, R, Chips, const C0: usize> = DmTensor<
     bf16,
     Chips,
     PairedCluster<O>,
@@ -7794,7 +8037,7 @@ pub(crate) type PairedKeptDm<I, O, R, Chips, const C0: usize> = DmTensor<
     m![{ Php<I, O, R> }, { Symbol<C0Rows<I, O, R, C0>> } % 8, O % ({ Nr<I, O, R> })],
 >;
 
-fn load_quantized_paired_c0<
+pub(super) fn load_quantized_paired_c0<
     I: AxisName,
     O: AxisName,
     R: AxisName,
@@ -7816,7 +8059,7 @@ fn load_quantized_paired_c0<
     >,
 ) {
     const {
-        assert!(P == CopyParts::<I, O, R>::SIZE || P == 1);
+        assert!(P == CopyParts::<I, O, R>::SIZE || P * 2 == CopyParts::<I, O, R>::SIZE || P == 1);
         assert!(Half::<R>::SIZE == 128);
         assert!(C0 <= 128 && C0.is_multiple_of(8));
         assert!(PacketK::<I, O, Tile>::SIZE >= 8);
@@ -7828,24 +8071,26 @@ fn load_quantized_paired_c0<
         Slices<I, O, R>,
         m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ Ks<I, O, R> })],
     > = DmTensor::new();
-    if const { P == 1 && KGroup::<I, O, R>::SIZE > 1 } {
-        let mut burst_dm: DmTensor<
+    if const { P * 2 == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts } {
+        type Pc<I0, O0, R0, const P0: usize> = Symbol<PairChunk<I0, O0, R0, P0>>;
+        type Prt<I0, O0, R0, const P0: usize, const C: usize> =
+            Symbol<PairRowTile<I0, O0, R0, P0, C>>;
+        // SAFETY: `P * 2 == parts` so `Pc == 2 * Ks`; split `C0` into 2 halves (`C0/2` rows x `Pc` = 256-B bursts) across 256 slices.
+        let pair_dm: DmTensor<
             f8e4m3,
             Chips,
             m![2],
             m![
                 O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
-                I / ({ Kb<I, O, R> }),
-                1 # ({ Kg<I, O, R> })
+                I / ({ Pc<I, O, R, P> }),
+                { Symbol<C0Rows<I, O, R, C0>> } / ({ Prt<I, O, R, P, C0> })
             ],
             m![
-                { Symbol<C0Rows<I, O, R, C0>> },
-                I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+                { Symbol<C0Rows<I, O, R, C0>> } % ({ Prt<I, O, R, P, C0> }),
+                I % ({ Pc<I, O, R, P> }) / ({ Ks<I, O, R> }),
                 I % ({ Ks<I, O, R> })
             ],
-        > = DmTensor::new();
-        // SAFETY: when `P == 1`, tile 0 is row-major `[128, I]`; grouping `Kg` K-chunks yields 256-B bursts.
-        unsafe {
+        > = unsafe {
             input
                 .codes
                 .view()
@@ -7857,14 +8102,14 @@ fn load_quantized_paired_c0<
                 ]>(0)
                 .reshape::<Chips, m![
                     R / 128 = 1 # (R / 128),
+                    I / ({ Pc<I, O, R, P> }),
                     { Symbol<C0Rows<I, O, R, C0>> } # 128,
-                    I / ({ Kb<I, O, R> }),
-                    I % ({ Kb<I, O, R> }) / ({ Ks<I, O, R> }),
+                    I % ({ Pc<I, O, R, P> }) / ({ Ks<I, O, R> }),
                     I % ({ Ks<I, O, R> })
                 ]>()
         }
-        .to_dm_view(&mut device.tdma, burst_dm.view_mut());
-        burst_dm
+        .to_dm(&mut device.tdma);
+        pair_dm
             .view()
             .to_dm_view(&mut device.tdma, coded_bcast.view_mut());
     } else if const { P == 1 } {
@@ -7963,7 +8208,432 @@ fn load_quantized_paired_c0<
     (register, act_scale)
 }
 
-fn contract_w8a8_paired_c0_view<
+pub(crate) type PairedCodedDm<I, O, R, Chips> = DmTensor<
+    f8e4m3,
+    Chips,
+    PairedCluster<O>,
+    Slices<I, O, R>,
+    m![{ Symbol<C0Rows<I, O, R, 128>> }, I % ({ Ks<I, O, R> })],
+>;
+
+#[derive(Clone, Debug)]
+struct PairFactor<I, O, R, const P: usize>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName, const P: usize> AxisName for PairFactor<I, O, R, P> {
+    const NAME: Ident = Ident::new("RowPairFactor");
+    const SIZE: usize = if P * 2 == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts {
+        2
+    } else {
+        1
+    };
+}
+
+#[derive(Clone, Debug)]
+struct PairChunk<I, O, R, const P: usize>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName, const P: usize> AxisName for PairChunk<I, O, R, P> {
+    const NAME: Ident = Ident::new("RowPairChunk");
+    const SIZE: usize = Chunked::<I, O, R>::SIZE * PairFactor::<I, O, R, P>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+struct PairRowTile<I, O, R, const P: usize, const C0: usize>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName, const P: usize, const C0: usize> AxisName
+    for PairRowTile<I, O, R, P, C0>
+{
+    const NAME: Ident = Ident::new("RowPairTile");
+    const SIZE: usize = C0 / PairFactor::<I, O, R, P>::SIZE;
+}
+
+pub(crate) fn load_quantized_paired_block<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    const P: usize,
+    Chips: M,
+    Tile: AxisName,
+>(
+    device: &mut Device,
+    input: &QuantizedRows<R, I, P, Chips>,
+    block128: usize,
+) -> (
+    PairedCodedDm<I, O, R, Chips>,
+    PairedActScaleDm<I, O, R, Chips, 128>,
+) {
+    const {
+        assert!(
+            P == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts
+                || P * 2 == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts
+                || P == 1
+        );
+        assert!(Half::<R>::SIZE == 128);
+        assert!(PacketK::<I, O, Tile>::SIZE >= 8);
+    }
+    let coded_bcast: DmTensor<
+        f8e4m3,
+        Chips,
+        m![2],
+        Slices<I, O, R>,
+        m![{ Symbol<C0Rows<I, O, R, 128>> }, I % ({ Ks<I, O, R> })],
+    > = if const { P * 2 == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts } {
+        type Pc<I0, O0, R0, const P0: usize> = Symbol<PairChunk<I0, O0, R0, P0>>;
+        type Prt<I0, O0, R0, const P0: usize> = Symbol<PairRowTile<I0, O0, R0, P0, 128>>;
+        // SAFETY: `P * 2 == parts` so `Pc == 2 * Ks`; 64 rows x `Pc` = 96 x 256-B bursts across 256 slices.
+        let pair_dm: DmTensor<
+            f8e4m3,
+            Chips,
+            m![2],
+            m![
+                O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
+                I / ({ Pc<I, O, R, P> }),
+                { Symbol<C0Rows<I, O, R, 128>> } / ({ Prt<I, O, R, P> })
+            ],
+            m![
+                { Symbol<C0Rows<I, O, R, 128>> } % ({ Prt<I, O, R, P> }),
+                I % ({ Pc<I, O, R, P> }) / ({ Ks<I, O, R> }),
+                I % ({ Ks<I, O, R> })
+            ],
+        > = unsafe {
+            input
+                .codes
+                .view()
+                .tile::<m![R / 128], 1, m![
+                    R / 128 = 1 # (R / 128),
+                    I / ({ Symbol<crate::ops::linear::rows::KChunk<I, P>> }),
+                    R % 128,
+                    I % ({ Symbol<crate::ops::linear::rows::KChunk<I, P>> })
+                ]>(block128)
+                .reshape::<Chips, m![
+                    R / 128 = 1 # (R / 128),
+                    I / ({ Pc<I, O, R, P> }),
+                    { Symbol<C0Rows<I, O, R, 128>> },
+                    I % ({ Pc<I, O, R, P> }) / ({ Ks<I, O, R> }),
+                    I % ({ Ks<I, O, R> })
+                ]>()
+        }
+        .to_dm(&mut device.tdma);
+        let mut out: DmTensor<
+            f8e4m3,
+            Chips,
+            m![2],
+            Slices<I, O, R>,
+            m![{ Symbol<C0Rows<I, O, R, 128>> }, I % ({ Ks<I, O, R> })],
+        > = DmTensor::new();
+        pair_dm.view().to_dm_view(&mut device.tdma, out.view_mut());
+        out
+    } else if const { P == 1 } {
+        // SAFETY: tile `block128` holds 128 row-major rows of `I`.
+        unsafe {
+            input
+                .codes
+                .view()
+                .tile::<m![R / 128], 1, m![
+                    R / 128 = 1 # (R / 128),
+                    I / ({ Symbol<crate::ops::linear::rows::KChunk<I, P>> }),
+                    R % 128,
+                    I % ({ Symbol<crate::ops::linear::rows::KChunk<I, P>> })
+                ]>(block128)
+                .reshape::<Chips, m![
+                    R / 128 = 1 # (R / 128),
+                    { Symbol<C0Rows<I, O, R, 128>> },
+                    I / ({ Ks<I, O, R> }),
+                    I % ({ Ks<I, O, R> })
+                ]>()
+        }
+        .to_dm(&mut device.tdma)
+    } else {
+        // SAFETY: tile `block128` holds 128 rows contiguously per K chunk (`I / P == Ks`).
+        unsafe {
+            input
+                .codes
+                .view()
+                .tile::<m![R / 128], 1, m![
+                    R / 128 = 1 # (R / 128),
+                    I / ({ Symbol<crate::ops::linear::rows::KChunk<I, P>> }),
+                    R % 128,
+                    I % ({ Symbol<crate::ops::linear::rows::KChunk<I, P>> })
+                ]>(block128)
+                .reshape::<Chips, m![
+                    R / 128 = 1 # (R / 128),
+                    I / ({ Ks<I, O, R> }),
+                    { Symbol<C0Rows<I, O, R, 128>> },
+                    I % ({ Ks<I, O, R> })
+                ]>()
+        }
+        .to_dm(&mut device.tdma)
+    };
+    // SAFETY: broadcast cluster `2` matches `PairedCluster<O>` with identical rows on both clusters.
+    let coded: PairedCodedDm<I, O, R, Chips> = unsafe { coded_bcast.reshape() };
+    // SAFETY: `R` splits into `R / 128` blocks of 128 row scales.
+    let scales_bcast: DmTensor<
+        f32,
+        Chips,
+        m![2],
+        PairedKept<I, O, R, 128>,
+        m![{ Symbol<C0Rows<I, O, R, 128>> } % 8],
+    > = unsafe {
+        input
+            .scales
+            .view()
+            .reshape::<Chips, m![R / 128, { Symbol<C0Rows<I, O, R, 128>> }]>()
+    }
+    .tile::<m![R / 128], 1, m![R / 128 = 1 # (R / 128), { Symbol<C0Rows<I, O, R, 128>> }]>(block128)
+    .to_dm(&mut device.tdma);
+    // SAFETY: broadcast cluster `2` matches `PairedCluster<O>`.
+    let row_scales: PairedActScaleDm<I, O, R, Chips, 128> = unsafe { scales_bcast.reshape() };
+    (coded, row_scales)
+}
+
+pub(crate) fn fill_paired_trf<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName>(
+    device: &mut Device,
+    coded: &PairedCodedDm<I, O, R, Chips>,
+) -> PairedFp8Register<I, O, R, Chips, Tile, 128> {
+    device
+        .sub
+        .begin(coded.view())
+        .fetch::<m![
+            { Symbol<C0Rows<I, O, R, 128>> } % 8,
+            I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+            { Symbol<C0Rows<I, O, R, 128>> } / ({ Symbol<PairedFillBlock<I, O, R, Tile, 128>> })
+        ], m![
+            { Symbol<C0Rows<I, O, R, 128>> } % ({ Symbol<PairedFillBlock<I, O, R, Tile, 128>> }) / 8,
+            I % ({ Pk<I, O, Tile> })
+        ]>()
+        .collect::<m![
+            { Symbol<C0Rows<I, O, R, 128>> } % 8,
+            I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+            { Symbol<C0Rows<I, O, R, 128>> } / ({ Symbol<PairedFillBlock<I, O, R, Tile, 128>> })
+        ], m![
+            { Symbol<C0Rows<I, O, R, 128>> } % ({ Symbol<PairedFillBlock<I, O, R, Tile, 128>> }) / 8,
+            I % ({ Pk<I, O, Tile> })
+        ]>()
+        .to_trf()
+}
+
+pub(crate) fn load_paired_act_scale_vrf<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
+    device: &mut Device,
+    row_scales: &PairedActScaleDm<I, O, R, Chips, 128>,
+) -> VrfTensor<
+    f32,
+    Chips,
+    PairedCluster<O>,
+    PairedKept<I, O, R, 128>,
+    m![{ Symbol<C0Rows<I, O, R, 128>> } % 8],
+> {
+    device
+        .sub
+        .begin(row_scales.view())
+        .fetch::<m![1], m![{ Symbol<C0Rows<I, O, R, 128>> } % 8]>()
+        .collect::<m![1], m![{ Symbol<C0Rows<I, O, R, 128>> } % 8]>()
+        .to_vrf()
+}
+
+pub(super) fn load_paired_weight_scale_vrf<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
+    device: &mut Device,
+    scale_dm: &PairedScaleDm<I, O, R, Chips, 128>,
+) -> VrfTensor<
+    f32,
+    Chips,
+    PairedCluster<O>,
+    PairedKept<I, O, R, 128>,
+    m![O % ({ Nr<I, O, R> }) / 8, O % 8],
+> {
+    device
+        .sub
+        .begin(scale_dm.view())
+        .fetch::<m![O % ({ Nr<I, O, R> }) / 8], m![O % 8]>()
+        .collect::<m![O % ({ Nr<I, O, R> }) / 8], m![O % 8]>()
+        .to_vrf()
+}
+
+pub(super) fn contract_paired_vrf_view<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    E: M,
+>(
+    device: &mut Device,
+    codes: DmTensorView<
+        '_,
+        f8e4m3,
+        Chips,
+        PairedCluster<O>,
+        Slices<I, O, R>,
+        m![
+            O % ({ Ns<I, O, R> }) / ({ Po<I, O, Tile> }),
+            I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+            O % ({ Po<I, O, Tile> }),
+            I % ({ Pk<I, O, Tile> })
+        ],
+    >,
+    weight_scale: &VrfTensor<
+        f32,
+        Chips,
+        PairedCluster<O>,
+        PairedKept<I, O, R, 128>,
+        m![O % ({ Nr<I, O, R> }) / 8, O % 8],
+    >,
+    register: &PairedFp8Register<I, O, R, Chips, Tile, 128>,
+    act_scale: &VrfTensor<
+        f32,
+        Chips,
+        PairedCluster<O>,
+        PairedKept<I, O, R, 128>,
+        m![{ Symbol<C0Rows<I, O, R, 128>> } % 8],
+    >,
+    kept: DmTensorViewMut<'_, bf16, Chips, PairedCluster<O>, PairedKept<I, O, R, 128>, E>,
+) {
+    type Wf<I0, O0, T0> = Symbol<Fp8WeightFetchOut<I0, O0, T0>>;
+    type Cf<I0, O0, T0> = Symbol<Fp8CollectOut<I0, O0, T0>>;
+    let sums = device
+        .main
+        .begin(codes)
+        .fetch::<
+            m![O % ({ Ns<I, O, R> }) / ({ Po<I, O, Tile> }), I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }), O % ({ Po<I, O, Tile> }) / ({ Wf<I, O, Tile> })],
+            m![O % ({ Wf<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+        >()
+        .collect::<
+            m![(O % ({ Ns<I, O, R> }) / ({ Po<I, O, Tile> }), I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> })), O % ({ Po<I, O, Tile> }) / ({ Cf<I, O, Tile> })],
+            m![O % ({ Cf<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+        >()
+        .contract_outer::<
+            m![
+                O % ({ Ns<I, O, R> }) / ({ Po<I, O, Tile> }),
+                I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+                { Symbol<C0Rows<I, O, R, 128>> } / 8
+            ],
+            m![O % ({ Po<I, O, Tile> }), I % ({ Pk<I, O, Tile> })],
+            _,
+            _,
+            _,
+        >(register)
+        .contract_packet::<m![O % ({ Po<I, O, Tile> })]>()
+        .contract_time::<m![O % ({ Ns<I, O, R> }) / ({ Po<I, O, Tile> }), { Symbol<C0Rows<I, O, R, 128>> } / 8]>()
+        .contract_lane::<C0Folded<I, O, R, Tile, 128>, m![{ Symbol<C0Rows<I, O, R, 128>> } % 8]>(
+            LaneMode::Interleaved,
+        )
+        .vector_init()
+        .vector_inter_slice_reduce::<PairedKept<I, O, R, 128>, m![O % ({ Nr<I, O, R> }) / 8, O % 8]>(
+            InterSliceReduceOpF32::Add,
+        )
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![O % ({ Nr<I, O, R> }) / 8, O % 8, { Symbol<C0Rows<I, O, R, 128>> } % 8 / 4],
+            m![{ Symbol<C0Rows<I, O, R, 128>> } % 4],
+        >()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), weight_scale)
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), act_scale)
+        .vector_widen_concat::<m![O % ({ Nr<I, O, R> }) / 8, O % 8], m![{ Symbol<C0Rows<I, O, R, 128>> } % 8]>()
+        .vector_final();
+    Rounded::tail::<
+        _,
+        _,
+        _,
+        _,
+        m![{ Symbol<C0Rows<I, O, R, 128>> } % 8],
+        m![O % ({ Nr<I, O, R> }) / 4, { Symbol<C0Rows<I, O, R, 128>> } % 8],
+        m![O % 4],
+        _,
+        _,
+    >(sums, kept);
+}
+
+pub(super) fn contract_paired_vrf<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    E: M,
+>(
+    device: &mut Device,
+    codes: &PairedFp8Weight<I, O, R, Chips, Tile>,
+    weight_scale: &VrfTensor<
+        f32,
+        Chips,
+        PairedCluster<O>,
+        PairedKept<I, O, R, 128>,
+        m![O % ({ Nr<I, O, R> }) / 8, O % 8],
+    >,
+    register: &PairedFp8Register<I, O, R, Chips, Tile, 128>,
+    act_scale: &VrfTensor<
+        f32,
+        Chips,
+        PairedCluster<O>,
+        PairedKept<I, O, R, 128>,
+        m![{ Symbol<C0Rows<I, O, R, 128>> } % 8],
+    >,
+    kept: DmTensorViewMut<'_, bf16, Chips, PairedCluster<O>, PairedKept<I, O, R, 128>, E>,
+) {
+    contract_paired_vrf_view(
+        device,
+        codes.view(),
+        weight_scale,
+        register,
+        act_scale,
+        kept,
+    );
+}
+
+pub(super) fn store_paired_block<I: AxisName, O: AxisName, R: AxisName, Chips: M>(
+    device: &mut Device,
+    kept: &PairedPassOut<I, O, R, Chips, 128>,
+    block128: usize,
+    pair_pass: usize,
+    output: &mut HbmTensor<bf16, Chips, m![R, O]>,
+) {
+    type Bc<I0, O0, R0> = Symbol<PairedBurstCols<I0, O0, R0>>;
+    type Brg<I0, O0, R0> = Symbol<PairedBurstRowGroup<I0, O0, R0, 128>>;
+    type Brp<I0, O0, R0> = Symbol<PairedBurstRowPad<I0, O0, R0>>;
+    // SAFETY: `R` splits into `R / 128` blocks of 128 rows and `O` splits into `[2, HalfPasses, Np]`.
+    let dst = unsafe {
+        output.view_mut().reshape::<Chips, m![
+            R / 128,
+            { Symbol<C0Rows<I, O, R, 128>> },
+            O / ({ Pho<O> }),
+            { Php<I, O, R> },
+            O % ({ Np<I, O, R> })
+        ]>()
+    }
+    .tile::<m![R / 128], 1, m![
+        R / 128 = 1 #{!} (R / 128),
+        { Symbol<C0Rows<I, O, R, 128>> },
+        O / ({ Pho<O> }),
+        { Php<I, O, R> },
+        O % ({ Np<I, O, R> })
+    ]>(block128)
+    .tile::<m![{ Php<I, O, R> }], 1, m![
+        R / 128 = 1 #{!} (R / 128),
+        { Symbol<C0Rows<I, O, R, 128>> },
+        O / ({ Pho<O> }),
+        { Php<I, O, R> } = 1 #{!} ({ Php<I, O, R> }),
+        O % ({ Np<I, O, R> })
+    ]>(pair_pass);
+    if const {
+        !(KeptOutputs::<I, O, R>::SIZE * 2).is_multiple_of(HBM_UNIT)
+            && (PassOutputs::<I, O, R>::SIZE * 2).is_multiple_of(HBM_UNIT)
+    } {
+        let mut staged: DmTensor<
+            bf16,
+            Chips,
+            PairedCluster<O>,
+            m![
+                O % ({ Np<I, O, R> }) / ({ Bc<I, O, R> }),
+                { Symbol<C0Rows<I, O, R, 128>> } / ({ Brg<I, O, R> }) # ({ Brp<I, O, R> })
+            ],
+            m![{ Symbol<C0Rows<I, O, R, 128>> } % ({ Brg<I, O, R> }), O % ({ Bc<I, O, R> })],
+        > = DmTensor::new();
+        kept.view().to_dm_view(&mut device.tdma, staged.view_mut());
+        staged.view().to_hbm_view(&mut device.tdma, dst);
+    } else {
+        kept.view().to_hbm_view(&mut device.tdma, dst);
+    }
+}
+
+pub(super) fn contract_w8a8_paired_c0_view<
     I: AxisName,
     O: AxisName,
     R: AxisName,
@@ -8055,7 +8725,7 @@ fn contract_w8a8_paired_c0_view<
 }
 
 impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chips, Tile> {
-    fn slab_paired_c0<R: AxisName, const C0: usize>(
+    pub(super) fn slab_paired_c0<R: AxisName, const C0: usize>(
         &self,
         device: &mut Device,
         pair_pass: usize,
@@ -8117,7 +8787,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         (codes, scales)
     }
 
-    fn store_paired_c0<R: AxisName, const C0: usize>(
+    pub(super) fn store_paired_c0<R: AxisName, const C0: usize>(
         device: &mut Device,
         kept: &PairedPassOut<I, O, R, Chips, C0>,
         pair_pass: usize,

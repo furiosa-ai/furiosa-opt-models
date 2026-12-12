@@ -1810,7 +1810,8 @@ pub(super) fn max_win0_blocks<Rows: AxisName, Windows: AxisName, Active: AxisNam
     out.extent::<m![6]>()
 }
 
-pub(super) fn attend_short_decode<
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attend_short_decode_dm<
     Rows: AxisName,
     RowGroups: AxisName,
     SeqsPerSlice: AxisName,
@@ -1824,11 +1825,10 @@ pub(super) fn attend_short_decode<
     const SCALE: usize,
 >(
     device: &mut Device,
-    query: HbmTensorView<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+    q_dm: DmTensor<bf16, Chips, m![Cl2], m![KvHeads, Sl32], m![SeqsPerSlice, Groups, Head]>,
     history: &Paged<'_, Rows, KvHeads, Head, Windows, Chips>,
     bias: &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
-    out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
-) {
+) -> DmTensor<bf16, Chips, m![Cl2], m![KvHeads, Sl32], m![SeqsPerSlice, Groups, Head]> {
     const {
         assert!(Rows::SIZE == RowGroups::SIZE * Cl2::SIZE * Sl32::SIZE * SeqsPerSlice::SIZE);
         assert!(KvHeads::SIZE == 8);
@@ -1840,21 +1840,6 @@ pub(super) fn attend_short_decode<
     }
 
     let divisor: f32 = f32::from_bits(SCALE as u32);
-    // SAFETY: `Rows == RowGroups * Cl2 * Sl32 * SeqsPerSlice`.
-    let q_dm: DmTensor<bf16, Chips, m![Cl2], m![KvHeads, Sl32], m![SeqsPerSlice, Groups, Head]> =
-        unsafe {
-            query.reshape::<Chips, m![RowGroups, Cl2, Sl32, SeqsPerSlice, KvHeads, Groups, Head]>()
-        }
-        .tile::<m![RowGroups], 1, m![
-            RowGroups = 1 # RowGroups,
-            Cl2,
-            Sl32,
-            SeqsPerSlice,
-            KvHeads,
-            Groups,
-            Head
-        ]>(0)
-        .to_dm(&mut device.tdma);
 
     let mut entries: HbmTensor<i32, Chips, m![Cl2, Sl32, SeqsPerSlice, ShortBlocks]> =
         HbmTensor::new();
@@ -2168,6 +2153,57 @@ pub(super) fn attend_short_decode<
         drop(sum_vrf);
     }
 
+    out_dm
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn attend_short_decode<
+    Rows: AxisName,
+    RowGroups: AxisName,
+    SeqsPerSlice: AxisName,
+    ShortBlocks: AxisName,
+    ShortKeys: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Chips: M,
+    const SCALE: usize,
+>(
+    device: &mut Device,
+    query: HbmTensorView<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+    history: &Paged<'_, Rows, KvHeads, Head, Windows, Chips>,
+    bias: &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
+    out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+) {
+    // SAFETY: `Rows == RowGroups * Cl2 * Sl32 * SeqsPerSlice`.
+    let q_dm: DmTensor<bf16, Chips, m![Cl2], m![KvHeads, Sl32], m![SeqsPerSlice, Groups, Head]> =
+        unsafe {
+            query.reshape::<Chips, m![RowGroups, Cl2, Sl32, SeqsPerSlice, KvHeads, Groups, Head]>()
+        }
+        .tile::<m![RowGroups], 1, m![
+            RowGroups = 1 # RowGroups,
+            Cl2,
+            Sl32,
+            SeqsPerSlice,
+            KvHeads,
+            Groups,
+            Head
+        ]>(0)
+        .to_dm(&mut device.tdma);
+    let out_dm = attend_short_decode_dm::<
+        Rows,
+        RowGroups,
+        SeqsPerSlice,
+        ShortBlocks,
+        ShortKeys,
+        KvHeads,
+        Groups,
+        Head,
+        Windows,
+        Chips,
+        SCALE,
+    >(device, q_dm, history, bias);
     // SAFETY: `Rows == RowGroups * Cl2 * Sl32 * SeqsPerSlice`.
     let out_view = unsafe {
         out.view_mut()

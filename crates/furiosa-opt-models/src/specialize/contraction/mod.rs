@@ -581,7 +581,7 @@ mod tests {
                 (entry.parts, entry.kept, entry.passes),
             );
         }
-        assert_eq!(generated::ROW_TILES.len(), 22);
+        assert_eq!(generated::ROW_TILES.len(), 24);
     }
 
     /// Unlisted shapes with `input <= 4096` select `Ring`, and shapes with `input > 4096` halve

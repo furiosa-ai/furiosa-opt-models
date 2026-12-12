@@ -6,6 +6,9 @@
 //!   projections, the SwiGLU, and the down projection, which takes its product in two steps
 //!   (staged, then projected). A schedule may land a tile's gate/up weights ahead of it.
 
+pub use dm_quant::DmGateUp;
+pub use sharded::Sharded;
+
 use furiosa_opt_std::prelude::*;
 
 pub use rows::SmallSwiGlu;
@@ -20,7 +23,9 @@ use crate::tensor::live::Live;
 use crate::{Module, Op};
 use core::marker::PhantomData;
 
+pub(crate) mod dm_quant;
 pub(crate) mod rows;
+pub(crate) mod sharded;
 pub mod spans;
 
 /// Five-level HBM hardware placement of gated MLP intermediate rows.
