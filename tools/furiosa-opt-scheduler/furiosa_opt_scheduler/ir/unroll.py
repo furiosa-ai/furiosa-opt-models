@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import NamedTuple
 
@@ -117,7 +117,11 @@ def validate_op_order(
 
 
 def unroll_program(
-    program: Program, nodes: Sequence[Node] | None = None, *, for_lb: bool = False
+    program: Program,
+    nodes: Sequence[Node] | None = None,
+    *,
+    for_lb: bool = False,
+    branch_choices: Mapping[str, int] | None = None,
 ) -> UnrollTrace:
     nvid = [max(program.tensors, default=0) + 1000]
     vmap, orig_of = {v: v for v in program.inputs}, {}
@@ -172,10 +176,14 @@ def unroll_program(
                 if trips > 0 and len(it_meta) == trips:
                     f_iters.append(tuple(it_meta))
                 for ov, val in zip(node.outputs, cur, strict=True):
-                    vm[ov], orig_of[val] = val, ov
+                    vm[ov] = val
+                    if val not in program.tensors:
+                        orig_of[val] = ov
             elif isinstance(node, Branch):
                 if node.active_arm is not None:
                     arm = node.arms[node.active_arm]
+                elif branch_choices is not None and node.name in branch_choices:
+                    arm = node.arms[branch_choices[node.name]]
                 else:
                     act_arms = [a for a in node.arms if a.active] or list(node.arms)
                     pick = min if for_lb else max
@@ -184,7 +192,8 @@ def unroll_program(
                 walk(arm.body, inner, depth + 1)
                 for ov, av in zip(node.outputs, arm.outputs, strict=True):
                     vm[ov] = val = inner.get(av, av)
-                    orig_of[val] = ov
+                    if val not in program.tensors:
+                        orig_of[val] = ov
             elif isinstance(node, Window):
                 p0 = len(out_ops)
                 walk(node.prologue, vm, depth + 1)

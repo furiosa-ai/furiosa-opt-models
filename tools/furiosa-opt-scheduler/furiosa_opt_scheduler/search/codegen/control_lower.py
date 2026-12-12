@@ -15,6 +15,13 @@ if TYPE_CHECKING:
     from .schedule_lower import SpecLowerer
 
 
+class LoweredArm(NamedTuple):
+    arm: ir.BranchArm
+    stmts: list[si.ScheduleStmt]
+    names: dict[int, str]
+    maps: dict[int, si.ScheduleMapping]
+
+
 class DiffSpanPlan(NamedTuple):
     span_outs: list[int]
     pre: list[si.ScheduleStmt]
@@ -143,35 +150,85 @@ def lower_branch_node(
                 if av in low.env_sig:
                     low.env_sig[ov] = low.env_sig[av]
         return stmts
-    arms: list[list[si.ScheduleStmt]] = []
-    first_arm: ir.BranchArm | None = None
-    first_map: dict[int, si.ScheduleMapping] = {}
-    for arm in node.arms:
-        if arm.active and all(op.name in low.chosen for op in ir.collect_ops(arm.body)):
-            dn, dm = dict(env_name), dict(env_map)
-            prev_sc = low.phases.enter_branch()
-            try:
-                arms.append(low.lower_scoped(arm.body, dn, dm))
-            finally:
-                low.phases.leave_branch(prev_sc)
-            if first_arm is None:
-                first_arm, first_map = arm, dm
-    out: list[si.ScheduleStmt] = []
-    if arms and any(arms):
-        else_b = arms[1] if len(arms) > 1 else []
-        cond = low.fresh(f"{node.name}_cond", "cond")
-        low.params.append(si.ScheduleParam(name=cond, ty="bool"))
-        out.append(si.BranchStmt(cond=cond, then_body=arms[0], else_body=else_b))
+    sel_arms = [a for a in node.arms if a.active] or list(node.arms)
+    if len(sel_arms) > 2:
+        raise ir.SsaError(f"dynamic Branch {node.name!r} with {len(sel_arms)} active arms")
+    lowered: list[LoweredArm] = []
+    for arm in sel_arms:
+        if missing := [op.name for op in ir.collect_ops(arm.body) if op.name not in low.chosen]:
+            raise ir.SsaError(f"dynamic Branch {node.name!r} missing chosen ops: {missing[:4]}")
+        dn, dm = dict(env_name), dict(env_map)
+        prev_sc = low.phases.enter_branch()
+        try:
+            lowered.append(LoweredArm(arm, low.lower_scoped(arm.body, dn, dm), dn, dm))
+        finally:
+            low.phases.leave_branch(prev_sc)
+    if len(lowered) == 1:
+        arm0, stmts0, dn0, dm0 = lowered[0]
+        for i, ov in enumerate(node.outputs):
+            if i < len(arm0.outputs) and (av := arm0.outputs[i]) in dn0:
+                env_name[ov] = dn0[av]
+                if av in dm0:
+                    env_map[ov] = dm0[av]
+                if av in low.env_sig:
+                    low.env_sig[ov] = low.env_sig[av]
+        return stmts0
+    (arm0, t_stmts, t_dn, t_dm), (arm1, e_stmts, e_dn, e_dm) = lowered[0], lowered[1]
+    pre: list[si.ScheduleStmt] = []
     fb = next(iter(env_name.values()), "()")
     for i, ov in enumerate(node.outputs):
-        if first_arm and i < len(first_arm.outputs):
-            av = first_arm.outputs[i]
-            if av in first_map:
-                env_map[ov] = first_map[av]
-            if av in low.env_sig:
-                low.env_sig[ov] = low.env_sig[av]
-        env_name.setdefault(ov, fb)
-    return out
+        v0 = arm0.outputs[i] if i < len(arm0.outputs) else -1
+        v1 = arm1.outputs[i] if i < len(arm1.outputs) else -1
+        t_nm, e_nm = t_dn.get(v0), e_dn.get(v1)
+        if t_nm is None or e_nm is None:
+            if ov not in low.used_vids and ov not in low.top_outs:
+                continue
+            raise ir.SsaError(f"dynamic Branch {node.name!r} output {ov} missing arm binding")
+        t_mp, e_mp = t_dm.get(v0), e_dm.get(v1)
+        if t_nm == e_nm and t_mp == e_mp:
+            env_name[ov] = t_nm
+            if t_mp is not None:
+                env_map[ov] = t_mp
+            if v0 in low.env_sig:
+                low.env_sig[ov] = low.env_sig[v0]
+            continue
+        jm = t_mp or e_mp
+        if jm is None:
+            ts = low.program.tensors.get(ov)
+            jm = low.map_spec(ir.ShapeTemplate(ts.space if ts else ir.Space.DM), infer_rows(ts), ts)
+        jvar = low.fresh(f"{node.name}_out_{i}", "branch_out")
+        init_arg = env_name.get(v0) or env_name.get(v1) or fb
+        pre.append(et.make_convert(f"mut {jvar}", jm.name, jm.name, "Noop", init_arg))
+        t_xf = si.resolve_transfer(None, t_mp, jm) if t_mp is not None and t_mp != jm else "Noop"
+        e_xf = si.resolve_transfer(None, e_mp, jm) if e_mp is not None and e_mp != jm else "Noop"
+        t_stmts.append(
+            si.ConvertStmt(
+                bind=jvar,
+                assign=True,
+                from_map=t_mp.name if t_mp is not None else jm.name,
+                to_map=jm.name,
+                transfer=t_xf,
+                arg=t_nm,
+            )
+        )
+        e_stmts.append(
+            si.ConvertStmt(
+                bind=jvar,
+                assign=True,
+                from_map=e_mp.name if e_mp is not None else jm.name,
+                to_map=jm.name,
+                transfer=e_xf,
+                arg=e_nm,
+            )
+        )
+        env_name[ov], env_map[ov] = jvar, jm
+        if (sg := low.env_sig.get(v0) or low.env_sig.get(v1)) is not None:
+            low.env_sig[ov] = sg
+    if t_stmts or e_stmts:
+        cond = low.fresh(f"{node.name}_cond", "cond")
+        low.params.append(si.ScheduleParam(name=cond, ty="bool"))
+        pre.append(si.BranchStmt(cond=cond, then_body=t_stmts, else_body=e_stmts))
+    return pre
 
 
 def lower_window_node(

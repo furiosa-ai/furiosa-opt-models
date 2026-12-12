@@ -13,6 +13,7 @@ DEAD_ARM_MIN_LINES = 64
 VRF_SLICE_SAFE_BYTES = 6_144
 VRF_TOTAL_SAFE_BYTES = 1_572_864
 TU_LOGIC_CHAIN_MAX = 2
+ZERO_TRIP_LOOP_BARRIER_US = 0.95
 
 
 class ClusterEtos(NamedTuple):
@@ -253,6 +254,17 @@ def detect_loop_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
                     us,
                     cmd.name
                     or "dead branch-exit ClusterSync or unpromoted inner-loop CoreSync(Spm)",
+                )
+            )
+
+        if "zero_trip_loop" in hay or parse_tag(hay, "loop_trips") == 0:
+            us = max(cmd_us, ZERO_TRIP_LOOP_BARRIER_US * (2.0 / machine.clock_ghz))
+            out.append(
+                RlirDefect(
+                    DefectKind.BRANCH_DEAD_SYNC,
+                    cmd.path,
+                    us,
+                    cmd.name or "zero-trip loop incurs CoreImpCmd + ClusterSync barrier",
                 )
             )
 

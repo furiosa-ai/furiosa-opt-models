@@ -148,22 +148,22 @@ def resolve_carry_slots(
         return {}
     def_at = {v: i for i, outs in enumerate(op_outputs) for v in outs}
     slots: dict[int, int] = {}
-
-    def root(vid: int) -> int:
-        seen: set[int] = set()
-        cur = vid
-        while cur in carry_aliases and cur not in seen:
-            seen.add(cur)
-            pv = carry_aliases[cur]
-            if pv in ext_out or last_use.get(pv, -1) > def_at.get(cur, -1):
-                break
-            cur = pv
-        return cur
-
-    for nv in carry_aliases:
-        r = root(nv)
-        if r != nv:
-            slots[nv] = r
+    handed: set[int] = set()
+    members: dict[int, list[int]] = {}
+    for nv in sorted(carry_aliases, key=lambda v: (def_at.get(v, 10**9), v)):
+        pv = carry_aliases[nv]
+        if nv == pv or nv not in def_at or pv in handed:
+            continue
+        d_nv = def_at[nv]
+        root = slots.get(pv, pv)
+        slot_vids = members.setdefault(root, [root])
+        if all(
+            m not in ext_out and def_at.get(m, -1) < d_nv and last_use.get(m, -1) <= d_nv
+            for m in slot_vids
+        ):
+            slots[nv] = root
+            handed.add(pv)
+            slot_vids.append(nv)
     return slots
 
 

@@ -217,9 +217,7 @@ def solve_hierarchical_exact(
     assert out.timeline is not None
 
     tl_lb = compute_timeline_lb(program, domains, machine, order_mode=order_mode)
-    olb = max(max(outer_e.values(), default=0.0), tl_lb)
-    if len(regions) == 1 and regions[0].count == 1 and regions[0].kind != "window":
-        olb = max(olb, regions[0].cert.lower_bound_us)
+    olb = tl_lb
     if olb > out.timeline.makespan_us and olb <= out.timeline.makespan_us + 1e-4:
         olb = out.timeline.makespan_us
     head = (program.name, pr.FrozenMapping(comb_c), olb, out.timeline.makespan_us)

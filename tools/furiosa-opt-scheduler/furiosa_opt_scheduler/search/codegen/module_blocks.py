@@ -241,12 +241,9 @@ def emit_lifted_items(
                     continue
                 t_env, e_env = env.copy(), env.copy()
                 t_body, e_body = emit_sub(ti, t_env), emit_sub(ei, e_env) if ei else []
-                if not t_body and not e_body:
-                    continue
-                cond = fresh(f"{nd.name}_cond", "cond")
-                params.append(si.ScheduleParam(name=cond, ty="bool"))
                 a0_o = nd.arms[0].outputs if nd.arms else ()
                 a1_o = nd.arms[1].outputs if len(nd.arms) > 1 else ()
+                fb = next(iter(env.names.values()), "()")
                 for idx, ov in enumerate(nd.outputs):
                     if used_vids and ov not in used_vids:
                         continue
@@ -255,22 +252,26 @@ def emit_lifted_items(
                     t_nm, e_nm = t_env.names.get(v0), e_env.names.get(v1)
                     if t_nm is None and e_nm is None:
                         continue
-                    fb = next(iter(env.names.values()), "()")
+                    if t_nm is not None and t_nm == e_nm:
+                        env.names[ov], env.refs[ov] = t_nm, False
+                        copy_vid_meta(env, ov, t_env, v0)
+                        continue
                     init_a = env.names.get(v1) or env.names.get(v0) or fb
                     mp = t_env.maps.get(v0) or e_env.maps.get(v1) or env.maps.get(v0)
                     mn = mp.name if mp else default_map
                     bvar = fresh(f"{nd.name}_out", "branch_out")
                     out_s.append(make_noop_convert(f"mut {bvar}", mn, init_a))
-                    if t_nm is not None and t_nm != init_a:
-                        t_body.append(make_noop_convert(bvar, mn, t_nm, assign=True))
-                    if e_nm is not None and e_nm != init_a:
-                        e_body.append(make_noop_convert(bvar, mn, e_nm, assign=True))
+                    t_body.append(make_noop_convert(bvar, mn, t_nm or init_a, assign=True))
+                    e_body.append(make_noop_convert(bvar, mn, e_nm or init_a, assign=True))
                     env.names[ov], env.refs[ov] = bvar, False
                     if mp is not None:
                         env.maps[ov] = mp
                     if (sg := t_env.sigs.get(v0) or e_env.sigs.get(v1)) is not None:
                         env.sigs[ov] = sg
-                out_s.append(si.BranchStmt(cond=cond, then_body=t_body, else_body=e_body))
+                if t_body or e_body:
+                    cond = fresh(f"{nd.name}_cond", "cond")
+                    params.append(si.ScheduleParam(name=cond, ty="bool"))
+                    out_s.append(si.BranchStmt(cond=cond, then_body=t_body, else_body=e_body))
             case unreachable:
                 assert_never(unreachable)
     return out_s

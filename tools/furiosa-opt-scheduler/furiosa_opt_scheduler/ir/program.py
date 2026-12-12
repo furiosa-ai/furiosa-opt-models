@@ -196,7 +196,7 @@ class Fold:
     dynamic_bound: bool = False
 
     def __post_init__(self) -> None:
-        if self.count < 1 or not (
+        if self.count < 0 or not (
             len(self.init) == len(self.carry_in) == len(self.carry_out) == len(self.outputs)
         ):
             raise ValueError("invalid Fold count or carry arity")

@@ -35,6 +35,7 @@ class BurstFloor:
     write_slices: int = 0
     read_run: int = 0
     read_rows: int = 0
+    pcie_slice_bytes: int = 0
 
 
 def pcie_dma_contention(
@@ -229,6 +230,16 @@ def dma_burst_us(burst: BurstFloor | None, hbm_bytes: int, m: Machine) -> float:
         write_64b_us(burst.write_run, burst.write_slices, m.stream_tbps),
         strided_read_us(burst.read_run, burst.read_rows, m.stream_tbps),
     )
+
+
+def pcie_burst_us(burst: BurstFloor | None, pcie_bytes: int, m: Machine) -> float:
+    """Price PCIe Broadcast<2> per-slice burst cliff (80B/slice ~10 GB/s vs >=320B ~38 GB/s)."""
+    if burst is None or burst.pcie_slice_bytes <= 0 or pcie_bytes <= 0:
+        return 0.0
+    sc_p = m.pcie_upstream_gbps / 45.90
+    if burst.pcie_slice_bytes < 320:
+        return 2.4 + pcie_bytes / (10.0 * sc_p * 1_000.0)
+    return 1.05 + pcie_bytes / (38.0 * sc_p * 1_000.0)
 
 
 def sub_step_us(ring_hops: int, burst: BurstFloor | None, m: Machine) -> float:

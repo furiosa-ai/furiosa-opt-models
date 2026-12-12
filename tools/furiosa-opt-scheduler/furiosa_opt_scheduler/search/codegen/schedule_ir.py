@@ -212,12 +212,16 @@ def prune_unused_mappings(spec: ScheduleIr) -> ScheduleIr:
 
 
 def collect_used_vids(program: ir.Program) -> set[int]:
-    used = {v for o in program.active_ops() for v in o.inputs}
+    used = {v for o in program.active_ops() for v in o.inputs} | set(program.outputs)
     stack = list(program.nodes)
     while stack:
         node = stack.pop()
         if isinstance(node, ir.Fold):
             used.update(node.init)
+        elif isinstance(node, ir.Branch):
+            for arm in node.arms:
+                if arm.active:
+                    used.update(arm.outputs)
         for blk in ir.child_blocks(node, active_only=True):
             stack.extend(blk)
     return used
@@ -264,6 +268,7 @@ def build_schedule_ir(
     chips: int | None = None,
     opts: object | None = None,
 ) -> ScheduleIr:
+    from .module_groups import extract_weight_fields
     from .module_lift import EmitOptions
     from .schedule_lower import SpecLowerer
     from .schedule_verify import verify_schedule_ir
@@ -272,7 +277,8 @@ def build_schedule_ir(
     spec = SpecLowerer(
         program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges, chips=chips, opts=eo
     ).build()
-    if errs := verify_schedule_ir(spec, forbid_raw_visa_paths=False):
+    forbid_raw = eo.module_lift and bool(extract_weight_fields(program))
+    if errs := verify_schedule_ir(spec, forbid_raw_visa_paths=forbid_raw):
         msg = "; ".join(errs[:4])
         raise ir.SsaError(f"invalid generated ScheduleIr for {program.name!r}: {msg}")
     return spec

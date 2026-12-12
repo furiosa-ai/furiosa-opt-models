@@ -49,6 +49,24 @@ def extract_root_idents(expr: str) -> list[str]:
     return out
 
 
+def branch_writes(stmts: Sequence[si.ScheduleStmt]) -> set[str]:
+    """Collect outer mutable variables written along every path through a statement sequence."""
+    written: set[str] = set()
+    for st in stmts:
+        if isinstance(st, si.RunStmt):
+            if st.assign:
+                written.add(strip_mut(st.bind)[0])
+            if st.state_expr.startswith("&mut "):
+                written.update(extract_root_idents(st.state_expr[5:]))
+        elif isinstance(st, si.ConvertStmt) and st.assign:
+            written.add(strip_mut(st.bind)[0])
+        elif isinstance(st, si.ForStmt):
+            written.update(branch_writes(st.body))
+        elif isinstance(st, si.BranchStmt):
+            written.update(branch_writes(st.then_body) & branch_writes(st.else_body))
+    return written
+
+
 def verify_stmts(
     stmts: Sequence[si.ScheduleStmt],
     defined: set[str],
@@ -77,6 +95,8 @@ def verify_stmts(
                 defined.add(name)
                 if is_mut:
                     mutable.add(name)
+                else:
+                    mutable.discard(name)
         elif isinstance(st, si.ConvertStmt):
             for ident in extract_root_idents(st.arg):
                 if ident not in defined:
@@ -91,6 +111,8 @@ def verify_stmts(
                 defined.add(name)
                 if is_mut:
                     mutable.add(name)
+                else:
+                    mutable.discard(name)
         elif isinstance(st, si.BeginStmt):
             if forbid_raw_visa_paths and RAW_VISA_PATH_RE.search(st.path):
                 errors.append(f"raw vISA op path leaked into BeginStmt: {st.path!r}")
@@ -103,6 +125,8 @@ def verify_stmts(
                 defined.add(name)
                 if is_mut:
                     mutable.add(name)
+                else:
+                    mutable.discard(name)
         elif isinstance(st, si.ForStmt):
             b_str = st.bound.strip()
             if not b_str.isdigit():
@@ -111,6 +135,7 @@ def verify_stmts(
                         errors.append(f"undefined loop bound variable {ident!r} in For({st.var})")
             child_def, child_mut = set(defined), set(mutable)
             child_def.add(st.var)
+            child_mut.discard(st.var)
             verify_stmts(
                 st.body, child_def, child_mut, errors, forbid_raw_visa_paths=forbid_raw_visa_paths
             )
@@ -136,6 +161,9 @@ def verify_stmts(
                 errors,
                 forbid_raw_visa_paths=forbid_raw_visa_paths,
             )
+            t_w, e_w = branch_writes(st.then_body), branch_writes(st.else_body)
+            for v in sorted(((t_w ^ e_w) & mutable) - {"device", "state"}):
+                errors.append(f"branch join variable {v!r} not written by both arms of {c_str!r}")
 
 
 def make_noop_convert(bind: str, mp: str, arg: str, *, assign: bool = False) -> si.ConvertStmt:
@@ -165,6 +193,8 @@ def verify_schedule_ir(
         defined.add(name)
         if is_mut:
             mutable.add(name)
+        else:
+            mutable.discard(name)
     errors: list[str] = []
     verify_stmts(spec.stmts, defined, mutable, errors, forbid_raw_visa_paths=forbid_raw_visa_paths)
     if spec.result.strip():

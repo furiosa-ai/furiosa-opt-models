@@ -233,11 +233,12 @@ def compute_fold_span(pay: Mapping[str, Any], consts: Mapping[int, Any]) -> int:
     ei = eval_scalar_expr(pay.get("end"), consts)
     ext = eval_scalar_expr(pay["extent"], consts) if pay.get("extent") is not None else None
     b_max = loop_hint_bound(pay.get("loop_hint"))
-    if ext is not None and ext > 0:
-        span = min(ei - bi, ext) if (bi is not None and ei is not None) else ext
-    else:
-        span = (ei - bi) if (bi is not None and ei is not None) else ((b_max or 1) - (bi or 0))
-    return max(1, span)
+    if ext is not None:
+        raw = min(max(0, ei - bi), ext) if (bi is not None and ei is not None) else ext
+        return max(0, raw)
+    if bi is not None and ei is not None:
+        return max(0, ei - bi)
+    return max(1, (b_max or 1) - (bi or 0))
 
 
 def is_dynamic_fold(pay: Mapping[str, Any], consts: Mapping[int, Any]) -> bool:

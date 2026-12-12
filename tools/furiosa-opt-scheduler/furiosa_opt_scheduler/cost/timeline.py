@@ -20,6 +20,7 @@ from .contention import (
     BurstFloor as BurstFloor,
     dma_burst_us,
     pair_overlap_penalty as pair_overlap_penalty,
+    pcie_burst_us,
     scatter_bank_us,
     sub_step_us,
     total_contention,
@@ -171,6 +172,7 @@ def simulate_timeline(
         elif st.engine == Engine.SUB:
             dur = max(dur, sub_step_us(st.ring_hops, st.burst, machine))
         if st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
+            dur = max(dur, pcie_burst_us(st.burst, st.pcie_bytes, machine))
             sc_p = machine.pcie_upstream_gbps / 45.90
             match st.pcie_floor:
                 case PcieFloorMode.NONE:

@@ -187,7 +187,7 @@ class BoundRunner:
         return True
 
     def step_block(
-        self, blk: tuple[int, ...], states: list[bs.BoundState], nlive: set[int]
+        self, blk: Sequence[int], states: list[bs.BoundState], nlive: set[int]
     ) -> list[bs.BoundState]:
         mx, is_s = max(blk), len(blk) == 1
         ancs = DagPoset.from_ops([self.tr.ops[i].op for i in blk]).ancestor_map()
@@ -236,31 +236,28 @@ def compute_timeline_lb(
     state_cap: int = 16,
     order_mode: str = "dag",
 ) -> float:
-    ckey = (id(program), id(domains), machine, order_mode, state_cap)
-    if (cached := bf.tlb_cache_get(ckey, program, domains)) is not None:
-        return cached
-    tr = unroll_program(program, for_lb=True)
-    if not tr.ops:
+    if (choices := bf.lb_branch_assignments(program)) is None:
         return 0.0
-    run = BoundRunner(tr, domains, machine, state_cap)
-    blks: list[tuple[int, ...]] = []
-    if order_mode == "dag":
-        for s, e in tr.run_spans:
-            blks.extend(DagPoset.from_ops([u.op for u in tr.ops[s:e]]).series_blocks(s))
-    else:
-        blks = [(i,) for i in range(len(tr.ops))]
-    f_end = bf.build_fold_table(tr, blks)
-    states, live, prev, bi = [bs.BoundState(ZERO_CLOCK, {}, {})], set(), {}, 0
-    while bi < len(blks):
-        blk = blks[bi]
-        mx = max(blk)
-        nl = {v for v in live if run.luse.get(v, -1) > mx}
-        nl.update(ov for i in blk for ov in tr.ops[i].op.outputs if run.luse.get(ov, -1) > mx)
-        if not (states := run.step_block(blk, states, nl)):
+    best = INF
+    for ch in choices:
+        tr = unroll_program(program, for_lb=True, branch_choices=ch or None)
+        if not tr.ops:
             return 0.0
-        live = nl
-        if (jumped := bf.try_fold_jump(mx, f_end, prev, states, live)) is not None:
-            states, live, bi = jumped
-            continue
-        bi += 1
-    return bf.tlb_cache_put(ckey, program, domains, min(s.clock.makespan for s in states))
+        run, blks = BoundRunner(tr, domains, machine, state_cap), bf.build_lb_blocks(tr, order_mode)
+        f_end = bf.build_fold_table(tr, blks)
+        states, live, prev, bi = [bs.BoundState(ZERO_CLOCK, {}, {})], set(), {}, 0
+        while bi < len(blks):
+            blk = blks[bi]
+            mx = max(blk)
+            nl = {v for v in live if run.luse.get(v, -1) > mx}
+            nl.update(ov for i in blk for ov in tr.ops[i].op.outputs if run.luse.get(ov, -1) > mx)
+            if not (states := run.step_block(blk, states, nl)):
+                return 0.0
+            live = nl
+            if (jumped := bf.try_fold_jump(mx, f_end, prev, states, live)) is not None:
+                states, live, bi = jumped
+                continue
+            bi += 1
+        cur = min(s.clock.makespan for s in states)
+        best = cur if cur < best else best
+    return 0.0 if best == INF else best

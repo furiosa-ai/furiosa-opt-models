@@ -6,7 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from ...cost.clock import EngineClock, EngineJob
-from ...ir.program import Space
+from ...ir.dag import DagPoset
+from ...ir.program import Branch, Fold, Node, Program, Space, Window
 from ...ir.unroll import UnrollTrace
 from ...machine.spec import Machine
 from . import bound_state as bs
@@ -119,7 +120,7 @@ def eval_ext_port(
     return dep, bt
 
 
-def build_fold_table(tr: UnrollTrace, blks: Sequence[tuple[int, ...]]) -> dict[int, FoldEntry]:
+def build_fold_table(tr: UnrollTrace, blks: Sequence[Sequence[int]]) -> dict[int, FoldEntry]:
     e2b = {max(b): bi for bi, b in enumerate(blks)}
     return {
         it[1] - 1: (len(fit) - 2 - k, it[2:], fit[-2][2:], e2b[fit[-2][1] - 1])
@@ -173,18 +174,54 @@ def try_fold_jump(
     return None
 
 
-TLB_CACHE: dict[object, object] = {}
+def lb_branch_assignments(program: Program, *, max_combos: int = 8) -> list[dict[str, int]] | None:
+    """Enumerate feasible arm choices for unknown branches; None if alternating or >max_combos."""
+    combos: list[dict[str, int]] = [{}]
+
+    def walk(nodes: Sequence[Node], multi_fold: bool) -> bool:
+        nonlocal combos
+        for nd in nodes:
+            if isinstance(nd, Fold):
+                trips = 0 if nd.dynamic_bound else nd.count
+                if trips > 0 and not walk(nd.body, multi_fold or trips >= 2):
+                    return False
+            elif isinstance(nd, Branch):
+                if nd.active_arm is not None:
+                    if not walk(nd.arms[nd.active_arm].body, multi_fold):
+                        return False
+                    continue
+                act = [i for i, a in enumerate(nd.arms) if a.active] or list(range(len(nd.arms)))
+                if len(act) == 1:
+                    for c in combos:
+                        c[nd.name] = act[0]
+                    if not walk(nd.arms[act[0]].body, multi_fold):
+                        return False
+                    continue
+                if multi_fold or len(combos) * len(act) > max_combos:
+                    return False
+                nxt: list[dict[str, int]] = []
+                for base in combos:
+                    for ai in act:
+                        combos = [{**base, nd.name: ai}]
+                        if not walk(nd.arms[ai].body, multi_fold):
+                            return False
+                        nxt.extend(combos)
+                        if len(nxt) > max_combos:
+                            return False
+                combos = nxt
+            elif isinstance(nd, Window):
+                for blk in (nd.prologue, nd.body, nd.epilogue):
+                    if not walk(blk, multi_fold):
+                        return False
+        return True
+
+    return combos if walk(program.nodes, False) else None
 
 
-def tlb_cache_get(ckey: object, program: object, domains: object) -> float | None:
-    hit = TLB_CACHE.get(ckey)
-    if isinstance(hit, tuple) and hit[0] is program and hit[1] is domains:
-        return float(hit[2])
-    return None
-
-
-def tlb_cache_put(ckey: object, program: object, domains: object, val: float) -> float:
-    if len(TLB_CACHE) > 8:
-        TLB_CACHE.clear()
-    TLB_CACHE[ckey] = (program, domains, val)
-    return val
+def build_lb_blocks(tr: UnrollTrace, order_mode: str) -> list[Sequence[int]]:
+    if order_mode != "dag":
+        return [(i,) for i in range(len(tr.ops))]
+    blks: list[Sequence[int]] = []
+    for s, e in tr.run_spans:
+        blks.extend(DagPoset.from_ops([u.op for u in tr.ops[s:e]]).series_blocks(s))
+    return blks

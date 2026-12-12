@@ -12,6 +12,7 @@ from . import cert as ct
 from .bound import compute_timeline_lb
 from .dual import LB_TOL, DualCheck, engine_dual_sum, verify_cp_dual, verify_leaf_cover
 from .replay import check_duplicate_names, replay_program_primal
+from .verify_bounds import verify_leaves_tcb, verify_regions_tcb
 
 __all__ = ["DualCheck", "verify_certificate", "verify_cp_dual", "verify_leaf_cover"]
 
@@ -99,21 +100,24 @@ def verify_certificate(
             vlb = max(vlb, chk.lower_bound_us) if chk.ok else vlb
             if not chk.ok:
                 reasons.append(chk.message)
-        if cov := verify_leaf_cover(
-            cert.leaves, [o.name for o in ops], domains, cert.lower_bound_us, LB_TOL
-        ):
-            reasons.append(cov)
-        elif cert.leaves:
-            f_lbs = [lf.lb_us for lf in cert.leaves if lf.status != "infeasible"]
-            vlb = max(vlb, min(f_lbs) if f_lbs else vlb)
+        lchk = verify_leaves_tcb(
+            program,
+            ops,
+            cert,
+            domains,
+            machine,
+            vlb,
+            out.timeline is not None and not out.errors,
+        )
+        if not lchk.ok:
+            reasons.append(lchk.message)
+        else:
+            vlb = max(vlb, lchk.lower_bound_us)
         if cert.lower_bound_us > vlb + max(1e-3, 1e-4 * max(1.0, vlb)):
             reasons.append(f"claimed LB {cert.lower_bound_us:.4f} > verified LB {vlb:.4f}")
     else:
-        es = [
-            sum(r.cert.engine_lbs.get(e, 0.0) * r.count for r in cert.regions)
-            for e in ("Main", "DMA", "Collective")
-        ]
-        vlb = max(compute_timeline_lb(program, domains, machine, order_mode=cert.order_mode), *es)
+        reasons.extend(verify_regions_tcb(program, cert, domains, machine))
+        vlb = compute_timeline_lb(program, domains, machine, order_mode=cert.order_mode)
         if cert.lower_bound_us > vlb + max(1e-3, 1e-4 * max(1.0, vlb)):
             reasons.append(f"hierarchical LB {cert.lower_bound_us:.4f} > outer LB {vlb:.4f}")
 
