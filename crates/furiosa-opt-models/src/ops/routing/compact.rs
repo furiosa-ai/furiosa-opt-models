@@ -1488,7 +1488,7 @@ where
 
 /// Pure-Rust routing compaction plan matching [`RouteDispatch`] semantics.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RoutePlan {
+pub struct HostRoutePlan {
     pub mode: DispatchMode,
     pub counts: Vec<usize>,
     pub offsets: Vec<usize>,
@@ -2078,13 +2078,13 @@ pub fn compact_routes(
     top_k: usize,
     first_expert: i32,
     local_experts: usize,
-) -> RoutePlan {
+) -> HostRoutePlan {
     assert_eq!(indices.len(), weights.len());
     assert!(live_rows * top_k <= indices.len());
     let mode = dispatch_mode(live_rows.min(u16::MAX as usize) as u16);
 
     if mode == DispatchMode::DirectSmall {
-        return RoutePlan {
+        return HostRoutePlan {
             mode,
             counts: vec![0; local_experts],
             offsets: vec![0; local_experts],
@@ -2123,7 +2123,7 @@ pub fn compact_routes(
         }
     }
 
-    RoutePlan {
+    HostRoutePlan {
         mode,
         counts,
         offsets,

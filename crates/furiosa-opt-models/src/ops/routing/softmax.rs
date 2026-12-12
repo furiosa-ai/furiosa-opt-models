@@ -10,14 +10,15 @@ use super::Routes;
 use super::group_score::{
     NORM_FLOOR, OpExpert, OpRow, PerExpert, PerRow, UNIT_SCALE, ordered_keys, select_topk,
 };
-use crate::Op;
 use crate::load::Load;
 use crate::ops::linear::Linear;
 use crate::ops::pointwise::Float;
+use crate::schedule::algebra::{Context, Method, Quant, Transfer};
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
+use crate::{Module, Op};
 
 axes![PackRows = 4];
 
@@ -1182,7 +1183,7 @@ impl<
         Routes::new(indices, weights)
     }
 
-    fn route_logits<D: Float, Rows: AxisName>(
+    pub(super) fn route_logits<D: Float, Rows: AxisName>(
         &self,
         device: &mut Device,
         logits: &HbmTensor<D, Chips, m![Rows, Experts]>,
@@ -1422,6 +1423,163 @@ where
     ) -> Self::Output {
         let logits_small = self.gate.forward(&mut *device, input);
         self.route_logits_dual(device, &logits_small.0)
+    }
+}
+
+const fn check_method(context: Context, transfer: Transfer, quant: Quant) {
+    assert!(matches!(context, Context::Main | Context::Sub));
+    assert!(matches!(
+        transfer,
+        Transfer::Noop | Transfer::Tdma | Transfer::Switch
+    ));
+    assert!(matches!(quant, Quant::Bf16 | Quant::Inherit));
+}
+
+impl<R: AxisName, E: AxisName, K: AxisName, H: AxisName, const RN: bool, const S: u32, C: M, G, Rk>
+    !Op<(&HbmTensor<bf16, C, m![R, H]>, &Value<C>)>
+    for SoftmaxTopKRouter<E, K, H, C, RN, S, G, Rk>
+{
+}
+
+impl<
+    R: AxisName,
+    E: AxisName,
+    K: AxisName,
+    H: AxisName,
+    const RN: bool,
+    const S: u32,
+    C: M,
+    Cl: M,
+    Sl: M,
+    InSl: M,
+    G,
+    Rk,
+> !Op<&DmTensor<bf16, C, Cl, Sl, m![R, { InSl }]>> for SoftmaxTopKRouter<E, K, H, C, RN, S, G, Rk>
+{
+}
+
+impl<
+    R: AxisName,
+    E: AxisName,
+    K: AxisName,
+    H: AxisName,
+    const RN: bool,
+    const S: u32,
+    C: M,
+    Cl: M,
+    Sl: M,
+    InSl: M,
+    G,
+    Rk,
+> !Op<(&DmTensor<bf16, C, Cl, Sl, m![R, { InSl }]>, &Value<C>)>
+    for SoftmaxTopKRouter<E, K, H, C, RN, S, G, Rk>
+{
+}
+
+impl<
+    R: AxisName,
+    E: AxisName,
+    K: AxisName,
+    H: AxisName,
+    const RN: bool,
+    const S: u32,
+    C: M,
+    G,
+    Rk,
+    const CTX: Context,
+    const TR: Transfer,
+    const Q: Quant,
+> Module<(&HbmTensor<bf16, C, m![R, H]>, &Value<C>), Method<CTX, TR, Q>, &mut ()>
+    for SoftmaxTopKRouter<E, K, H, C, RN, S, G, Rk>
+where
+    G: for<'a> Op<&'a HbmTensor<bf16, C, m![R, H]>, Output = HbmTensor<bf16, C, m![R, E]>>,
+    Rk: Borrow<HbmTensor<i32, C, m![E]>>,
+{
+    type Output = Routes<R, K, C>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CTX, TR, Q>,
+        _: &mut (),
+        (input, _live): (&HbmTensor<bf16, C, m![R, H]>, &Value<C>),
+    ) -> Self::Output {
+        const { check_method(CTX, TR, Q) }
+        let logits = self.gate.forward(&mut *device, input);
+        self.route_logits(device, &logits)
+    }
+}
+
+impl<
+    R: AxisName,
+    E: AxisName,
+    K: AxisName,
+    H: AxisName,
+    const RN: bool,
+    const S: u32,
+    C: M,
+    Cl: M,
+    Sl: M,
+    InSl: M,
+    G,
+    Rk,
+    const CTX: Context,
+    const TR: Transfer,
+    const Q: Quant,
+> Module<&DmTensor<bf16, C, Cl, Sl, m![R, { InSl }]>, Method<CTX, TR, Q>, &mut ()>
+    for SoftmaxTopKRouter<E, K, H, C, RN, S, G, Rk>
+where
+    G: for<'a> Op<&'a HbmTensor<bf16, C, m![R, H]>, Output = HbmTensor<bf16, C, m![R, E]>>,
+    Rk: Borrow<HbmTensor<i32, C, m![E]>>,
+{
+    type Output = Routes<R, K, C>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CTX, TR, Q>,
+        _: &mut (),
+        input: &DmTensor<bf16, C, Cl, Sl, m![R, { InSl }]>,
+    ) -> Self::Output {
+        const { check_method(CTX, TR, Q) }
+        let hbm: HbmTensor<bf16, C, m![R, H]> = input.to_hbm(&mut device.tdma);
+        let logits = self.gate.forward(&mut *device, &hbm);
+        self.route_logits(device, &logits)
+    }
+}
+
+impl<
+    R: AxisName,
+    E: AxisName,
+    K: AxisName,
+    H: AxisName,
+    const RN: bool,
+    const S: u32,
+    C: M,
+    Cl: M,
+    Sl: M,
+    InSl: M,
+    G,
+    Rk,
+    const CTX: Context,
+    const TR: Transfer,
+    const Q: Quant,
+> Module<(&DmTensor<bf16, C, Cl, Sl, m![R, { InSl }]>, &Value<C>), Method<CTX, TR, Q>, &mut ()>
+    for SoftmaxTopKRouter<E, K, H, C, RN, S, G, Rk>
+where
+    G: for<'a> Op<&'a HbmTensor<bf16, C, m![R, H]>, Output = HbmTensor<bf16, C, m![R, E]>>,
+    Rk: Borrow<HbmTensor<i32, C, m![E]>>,
+{
+    type Output = Routes<R, K, C>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CTX, TR, Q>,
+        state: &mut (),
+        (input, _live): (&DmTensor<bf16, C, Cl, Sl, m![R, { InSl }]>, &Value<C>),
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, input)
     }
 }
 

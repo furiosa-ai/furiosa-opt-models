@@ -8,9 +8,10 @@
 //!   between small-batch direct execution and wave-compacted histogram dispatch.
 
 pub use compact::{
-    Compaction, DispatchMode, RouteDispatch, RoutePlan, compact_routes, dispatch_mode,
+    Compaction, DispatchMode, HostRoutePlan, RouteDispatch, compact_routes, dispatch_mode,
 };
 pub use group_score::{GroupScoreRouter, NORM_FLOOR, UNIT_SCALE, route_group_score};
+pub use plan::RoutePlan;
 pub use plan_e8::{
     Chips4, PlanBlk8, PlanBuilderE8, PlanBuilderE8Constants, PlanBuilderE8Workspace,
     PlanFlatChunks, PlanFlatSlots, PlanGlobalRows, PlanGroupsPlus1, PlanHalfLocal, PlanHalfRows,
@@ -26,6 +27,7 @@ use furiosa_opt_std::prelude::*;
 
 pub mod compact;
 pub mod group_score;
+pub mod plan;
 pub mod plan_e8;
 pub mod softmax;
 pub mod table;
