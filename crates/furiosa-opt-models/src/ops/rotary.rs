@@ -29,6 +29,7 @@ use crate::tensor::axis;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 
 mod ahead;
+mod norm_2cl;
 
 /// Five-level DM hardware placement of rotary embedding row strips.
 pub(crate) struct RotaryTileMap<R, Width, Head, Chips = m![1]>(
@@ -2228,6 +2229,219 @@ impl<
 }
 
 impl<
+    Head: AxisName,
+    Width: AxisName,
+    Chips: M,
+    W: Borrow<HbmTensor<f32, Chips, m![Head]>>,
+    E: Borrow<HbmTensor<f32, Chips, m![1]>>,
+    const EPS: usize,
+    Rot: AxisName,
+    const OFFSET: usize,
+    const COUNT: usize,
+>
+    ColumnSlice<
+        (
+            crate::ops::attention::full::HeadNorm<Head, Chips, W, E, EPS, Rot>,
+            Rotary<Head, Head, bf16, Chips>,
+        ),
+        Width,
+        OFFSET,
+        COUNT,
+    >
+{
+    fn run_live_into<Total: AxisName, R: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![R, Total]>,
+        rotation: &Rotation<Head, Chips, R>,
+        live: usize,
+        output: &mut HbmTensor<bf16, Chips, m![R, Width]>,
+    ) {
+        if const {
+            Head::SIZE.is_multiple_of(16)
+                && (Head::SIZE / 2).is_multiple_of(16)
+                && R::SIZE >= 8
+                && (Width::SIZE / Head::SIZE).is_power_of_two()
+                && (Width::SIZE / Head::SIZE) * 8 <= 256
+                && Width::SIZE.is_multiple_of(COUNT * Head::SIZE)
+                && Total::SIZE.is_multiple_of(Width::SIZE / COUNT)
+                && OFFSET.is_multiple_of(Width::SIZE / COUNT)
+                && OFFSET + Width::SIZE <= Total::SIZE
+        } && live <= 8
+        {
+            RotateC0::run_normed::<R, Total, Width, Head, Chips, EPS, OFFSET, COUNT, 8>(
+                device,
+                self.0.0.weight.borrow(),
+                input,
+                rotation,
+                output,
+            );
+        } else if const {
+            Head::SIZE.is_multiple_of(16)
+                && (Head::SIZE / 2).is_multiple_of(16)
+                && R::SIZE >= 32
+                && (Width::SIZE / Head::SIZE).is_power_of_two()
+                && (Width::SIZE / Head::SIZE) <= 64
+                && C0Rps::<Width, Head, 32>::SIZE <= 4
+                && 32usize.is_multiple_of(C0Rps::<Width, Head, 32>::SIZE)
+                && Width::SIZE.is_multiple_of(COUNT * Head::SIZE)
+                && Total::SIZE.is_multiple_of(Width::SIZE / COUNT)
+                && OFFSET.is_multiple_of(Width::SIZE / COUNT)
+                && OFFSET + Width::SIZE <= Total::SIZE
+        } && live <= 32
+        {
+            RotateC0::run_normed::<R, Total, Width, Head, Chips, EPS, OFFSET, COUNT, 32>(
+                device,
+                self.0.0.weight.borrow(),
+                input,
+                rotation,
+                output,
+            );
+        } else if const { norm_2cl::supported::<R, Total, Width, Head, OFFSET, COUNT>() } {
+            norm_2cl::run_2cl::<R, Total, Width, Head, Chips, EPS, OFFSET, COUNT>(
+                device,
+                self.0.0.weight.borrow(),
+                input,
+                rotation,
+                live,
+                output,
+            );
+        } else if const {
+            Head::SIZE.is_multiple_of(16)
+                && (Head::SIZE / 2).is_multiple_of(16)
+                && R::SIZE >= 128
+                && tiles::Strip::<Width, Head>::SIZE > 128
+                && (Width::SIZE / Head::SIZE).is_power_of_two()
+                && (Width::SIZE / Head::SIZE) <= 32
+                && C0Rps::<Width, Head, 128>::SIZE <= 4
+                && 128usize.is_multiple_of(C0Rps::<Width, Head, 128>::SIZE)
+                && Width::SIZE.is_multiple_of(COUNT * Head::SIZE)
+                && Total::SIZE.is_multiple_of(Width::SIZE / COUNT)
+                && OFFSET.is_multiple_of(Width::SIZE / COUNT)
+                && OFFSET + Width::SIZE <= Total::SIZE
+        } && live <= 128
+        {
+            RotateC0::run_normed::<R, Total, Width, Head, Chips, EPS, OFFSET, COUNT, 128>(
+                device,
+                self.0.0.weight.borrow(),
+                input,
+                rotation,
+                output,
+            );
+        } else {
+            let norm = self.0.0.strip_normalize::<Width>(device);
+            tiles::Strips::<R, Width, Head, _, Chips, tiles::Rows<Width, Head>>(
+                PhantomData,
+                NormThenRotate::<Width, Head, R, Chips> {
+                    norm,
+                    rotate: Rotate { rotation },
+                },
+            )
+            .forward_column_slice_live::<Total, OFFSET, COUNT>(device, input, live, output);
+        }
+    }
+}
+
+impl<
+    'q,
+    Head: AxisName,
+    Total: AxisName,
+    Width: AxisName,
+    R: AxisName,
+    Chips: M,
+    W: Borrow<HbmTensor<f32, Chips, m![Head]>>,
+    E: Borrow<HbmTensor<f32, Chips, m![1]>>,
+    const EPS: usize,
+    Rot: AxisName,
+    const OFFSET: usize,
+    const COUNT: usize,
+>
+    crate::Op<(
+        &'q HbmTensor<bf16, Chips, m![R, Total]>,
+        &Rotation<Head, Chips, R>,
+        usize,
+    )>
+    for ColumnSlice<
+        (
+            crate::ops::attention::full::HeadNorm<Head, Chips, W, E, EPS, Rot>,
+            Rotary<Head, Head, bf16, Chips>,
+        ),
+        Width,
+        OFFSET,
+        COUNT,
+    >
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, rotation, live): (
+            &'q HbmTensor<bf16, Chips, m![R, Total]>,
+            &Rotation<Head, Chips, R>,
+            usize,
+        ),
+    ) -> Self::Output {
+        let mut output: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
+        self.run_live_into(device, input, rotation, live, &mut output);
+        output
+    }
+}
+
+impl<
+    'q,
+    'r,
+    's,
+    Env,
+    Head: AxisName,
+    Total: AxisName,
+    Width: AxisName,
+    R: AxisName,
+    Chips: M,
+    W: Borrow<HbmTensor<f32, Chips, m![Head]>>,
+    E: Borrow<HbmTensor<f32, Chips, m![1]>>,
+    const EPS: usize,
+    Rot: AxisName,
+    const OFFSET: usize,
+    const COUNT: usize,
+>
+    crate::Module<
+        (
+            &'q HbmTensor<bf16, Chips, m![R, Total]>,
+            &'r Rotation<Head, Chips, R>,
+            usize,
+        ),
+        Env,
+        &'s mut HbmTensor<bf16, Chips, m![R, Width]>,
+    >
+    for ColumnSlice<
+        (
+            crate::ops::attention::full::HeadNorm<Head, Chips, W, E, EPS, Rot>,
+            Rotary<Head, Head, bf16, Chips>,
+        ),
+        Width,
+        OFFSET,
+        COUNT,
+    >
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _env: Env,
+        output: &'s mut HbmTensor<bf16, Chips, m![R, Width]>,
+        (input, rotation, live): (
+            &'q HbmTensor<bf16, Chips, m![R, Total]>,
+            &'r Rotation<Head, Chips, R>,
+            usize,
+        ),
+    ) {
+        self.run_live_into(device, input, rotation, live, output);
+    }
+}
+
+impl<
     'q,
     Head: AxisName,
     Total: AxisName,
@@ -2268,86 +2482,7 @@ impl<
         ),
     ) -> Self::Output {
         let live = count.extent::<m![R]>();
-        let mut output: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
-        if const {
-            Head::SIZE.is_multiple_of(16)
-                && (Head::SIZE / 2).is_multiple_of(16)
-                && R::SIZE >= 8
-                && (Width::SIZE / Head::SIZE).is_power_of_two()
-                && (Width::SIZE / Head::SIZE) * 8 <= 256
-                && Width::SIZE.is_multiple_of(COUNT * Head::SIZE)
-                && Total::SIZE.is_multiple_of(Width::SIZE / COUNT)
-                && OFFSET.is_multiple_of(Width::SIZE / COUNT)
-                && OFFSET + Width::SIZE <= Total::SIZE
-        } && live <= 8
-        {
-            RotateC0::run_normed::<R, Total, Width, Head, Chips, EPS, OFFSET, COUNT, 8>(
-                device,
-                self.0.0.weight.borrow(),
-                input,
-                rotation,
-                &mut output,
-            );
-        } else if const {
-            Head::SIZE.is_multiple_of(16)
-                && (Head::SIZE / 2).is_multiple_of(16)
-                && R::SIZE >= 32
-                && (Width::SIZE / Head::SIZE).is_power_of_two()
-                && (Width::SIZE / Head::SIZE) <= 64
-                && C0Rps::<Width, Head, 32>::SIZE <= 4
-                && 32usize.is_multiple_of(C0Rps::<Width, Head, 32>::SIZE)
-                && Width::SIZE.is_multiple_of(COUNT * Head::SIZE)
-                && Total::SIZE.is_multiple_of(Width::SIZE / COUNT)
-                && OFFSET.is_multiple_of(Width::SIZE / COUNT)
-                && OFFSET + Width::SIZE <= Total::SIZE
-        } && live <= 32
-        {
-            RotateC0::run_normed::<R, Total, Width, Head, Chips, EPS, OFFSET, COUNT, 32>(
-                device,
-                self.0.0.weight.borrow(),
-                input,
-                rotation,
-                &mut output,
-            );
-        } else if const {
-            Head::SIZE.is_multiple_of(16)
-                && (Head::SIZE / 2).is_multiple_of(16)
-                && R::SIZE >= 128
-                && tiles::Strip::<Width, Head>::SIZE > 128
-                && (Width::SIZE / Head::SIZE).is_power_of_two()
-                && (Width::SIZE / Head::SIZE) <= 32
-                && C0Rps::<Width, Head, 128>::SIZE <= 4
-                && 128usize.is_multiple_of(C0Rps::<Width, Head, 128>::SIZE)
-                && Width::SIZE.is_multiple_of(COUNT * Head::SIZE)
-                && Total::SIZE.is_multiple_of(Width::SIZE / COUNT)
-                && OFFSET.is_multiple_of(Width::SIZE / COUNT)
-                && OFFSET + Width::SIZE <= Total::SIZE
-        } && live <= 128
-        {
-            RotateC0::run_normed::<R, Total, Width, Head, Chips, EPS, OFFSET, COUNT, 128>(
-                device,
-                self.0.0.weight.borrow(),
-                input,
-                rotation,
-                &mut output,
-            );
-        } else {
-            let norm = self.0.0.strip_normalize::<Width>(device);
-            tiles::Strips::<R, Width, Head, _, Chips, tiles::Rows<Width, Head>>(
-                PhantomData,
-                NormThenRotate::<Width, Head, R, Chips> {
-                    norm,
-                    rotate: Rotate { rotation },
-                },
-            )
-            .forward_column_slice_live::<Total, OFFSET, COUNT>(
-                device,
-                input,
-                live,
-                &mut output,
-            );
-        }
-        output
+        self.forward(device, (input, rotation, live))
     }
 }
 

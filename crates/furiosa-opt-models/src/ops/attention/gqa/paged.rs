@@ -887,13 +887,46 @@ impl<
             &Value<Chips>,
         ),
     ) -> Self::Output {
+        let raw_live = count.extent::<m![Rows]>();
+        Op::forward(self, device, (query, blocks, read, raw_live))
+    }
+}
+
+impl<
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    Chips: M,
+    const SCALE: usize,
+>
+    Op<(
+        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        &Blocks<Heads, Head, bf16, Chips>,
+        &Pages<Rows, Windows, Chips>,
+        usize,
+    )> for Windowed<Heads, Groups, Head, SCALE>
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Queries]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, blocks, read, raw_live): (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+            usize,
+        ),
+    ) -> Self::Output {
         const {
             assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
             assert!(Head::SIZE <= 128);
             assert!(Heads::SIZE > 0 && 16 % Heads::SIZE == 0 && Heads::SIZE <= 8);
             assert!(Rows::SIZE.is_multiple_of(32));
         }
-        let raw_live = count.extent::<m![Rows]>();
         let live = if raw_live > 0 { raw_live } else { 1 };
         let rest = read.rest.extent::<m![{ Symbol<super::Rest<Windows>> }]>();
         let mut out: HbmTensor<bf16, Chips, m![Rows, Heads, Groups, Head]> = HbmTensor::new();
@@ -1694,6 +1727,20 @@ impl<
             };
             if shared_hit {
                 if const {
+                    Rows::SIZE == 1024 && Heads::SIZE == 8 && Groups::SIZE == 4 && Head::SIZE == 128
+                } && live == Rows::SIZE
+                    && (rest == 1 || rest == 3)
+                {
+                    super::flash_pe_wide::attend_flash_pe_1024::<
+                        Rows,
+                        Heads,
+                        Groups,
+                        Head,
+                        Windows,
+                        Chips,
+                        SCALE,
+                    >(device, q_heads, &history, &read.bias, rest, &mut out);
+                } else if const {
                     Rows::SIZE == 1024 && Heads::SIZE == 8 && Groups::SIZE == 4 && Head::SIZE == 128
                 } && live == Rows::SIZE
                 {

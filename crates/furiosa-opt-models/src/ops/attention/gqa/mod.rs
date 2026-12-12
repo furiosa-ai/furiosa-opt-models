@@ -13,7 +13,9 @@ use std::marker::PhantomData;
 use crate::ops::linear;
 pub use paged::{Pages, Read};
 
+mod dm_paged;
 mod flash_pe;
+mod flash_pe_wide;
 mod flash_shared;
 mod paged;
 mod partition;
@@ -53,8 +55,15 @@ pub(crate) type Partition<
 >;
 
 /// The shards of the row groups of one `N`-row tile, which one pass attends.
-type TileShards<Rows, KvHeads, Groups, Head, const SCALE: usize, const N: usize, Chips = Chip> =
-    Partition<Rows, KvHeads, Groups, Head, SCALE, TileRows<Rows, N>, Chips>;
+pub(super) type TileShards<
+    Rows,
+    KvHeads,
+    Groups,
+    Head,
+    const SCALE: usize,
+    const N: usize,
+    Chips = Chip,
+> = Partition<Rows, KvHeads, Groups, Head, SCALE, TileRows<Rows, N>, Chips>;
 
 /// Windows a history may span after the first, which the bounded loop carries: the peeled first
 /// window is why the loop's envelope is one short of a history's.
@@ -77,17 +86,18 @@ type CacheSlices<Rows, KvHeads> = m![KvHeads # 8, { Layout<Rows>::Lanes } # 8 % 
 type Agreed<Rows, KvHeads> = m![KvHeads # 8, { Layout<Rows>::Lanes } # 8 % 4, 8];
 
 /// One slice per row and head holds the merged attention.
-type Merged<Rows, KvHeads> = m![KvHeads # 8, { Layout<Rows>::Lanes } # 8 % 4, 1 # 8];
+pub(super) type Merged<Rows, KvHeads> = m![KvHeads # 8, { Layout<Rows>::Lanes } # 8 % 4, 1 # 8];
 
 type RowGroups<Rows> = linear::Groups<Rows>;
 
 /// The row groups of an `N`-row tile; at 32 rows the four independent row groups that fill the
 /// 64 KiB register file, the most one pass attends.
-type TileRows<Rows, const N: usize = 32> =
+pub(super) type TileRows<Rows, const N: usize = 32> =
     m![{ RowGroups<Rows> } % ({ Symbol<TileGroups<Rows, N>> })];
 
 /// The `N`-row tile a row group belongs to.
-type Tiles<Rows, const N: usize = 32> = m![{ RowGroups<Rows> } / ({ Symbol<TileGroups<Rows, N>> })];
+pub(super) type Tiles<Rows, const N: usize = 32> =
+    m![{ RowGroups<Rows> } / ({ Symbol<TileGroups<Rows, N>> })];
 
 /// Pass `.0` over an envelope's `N`-row tiles: the row groups of that tile, attended together.
 #[derive(Clone, Copy)]
@@ -9282,7 +9292,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         }
     }
 
-    pub(super) fn pass_hbm_pipelined<
+    pub(super) fn pass_pipelined_with<
         Rows: AxisName,
         Windows: AxisName,
         Source,
@@ -9292,47 +9302,29 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
     >(
         &self,
         device: &mut Device,
-        (query, history, bias, rest): (
-            HbmTensorView<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+        (history, bias, rest): (
             &Source,
             &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
             usize,
         ),
         tile: usize,
-        out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+        staged: DmTensor<
+            bf16,
+            Chips,
+            Cluster<Rows>,
+            Merged<Rows, KvHeads>,
+            m![{ TileRows<Rows, N> }, Groups, Head],
+        >,
+        mut store_merged: impl FnMut(
+            &mut Device,
+            shard::Attended<TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>,
+        ),
     ) where
         Source: Op<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chips>>,
     {
         type Shards<Rows, KvHeads, Groups, Head, const SCALE: usize, const N: usize, Chips> =
             TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>;
 
-        let mut staged: DmTensor<
-            bf16,
-            Chips,
-            Cluster<Rows>,
-            Merged<Rows, KvHeads>,
-            m![{ TileRows<Rows, N> }, Groups, Head],
-        > = DmTensor::new();
-        // SAFETY: `Rows` splits into `[Tiles, TileRows, Lanes]` in row order.
-        unsafe {
-            query.reshape::<Chips, m![
-                { Tiles<Rows, N> },
-                { TileRows<Rows, N> },
-                { Layout<Rows>::Lanes },
-                KvHeads,
-                Groups,
-                Head
-            ]>()
-        }
-        .tile::<Tiles<Rows, N>, 1, m![
-            { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
-            { TileRows<Rows, N> },
-            { Layout<Rows>::Lanes },
-            KvHeads,
-            Groups,
-            Head
-        ]>(tile)
-        .to_dm_view(&mut device.tdma, staged.view_mut());
         let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>, Chips> = device
             .sub
             .begin(staged.view())
@@ -9358,34 +9350,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 ]>(tile)
                 .to_dm_view(&mut device.tdma, admitted.view_mut());
             (chunk, admitted)
-        };
-
-        let mut store_merged = |device: &mut Device,
-                                merged: shard::Attended<
-            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-        >| {
-            // SAFETY: `Rows` splits into `[Tiles, TileRows, Lanes]` in row order.
-            let dst = unsafe {
-                out.view_mut().reshape::<Chips, m![
-                    { Tiles<Rows, N> },
-                    { TileRows<Rows, N> },
-                    { Layout<Rows>::Lanes },
-                    KvHeads,
-                    Groups,
-                    Head
-                ]>()
-            };
-            merged.view().to_hbm_view(
-                &mut device.tdma,
-                dst.tile::<Tiles<Rows, N>, 1, m![
-                    { Tiles<Rows, N> } = 1 #{!} ({ Tiles<Rows, N> }),
-                    { TileRows<Rows, N> },
-                    { Layout<Rows>::Lanes },
-                    KvHeads,
-                    Groups,
-                    Head
-                ]>(tile),
-            );
         };
 
         if const { MODE == 0 } {
@@ -9594,7 +9558,513 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         }
     }
 
-    pub(super) fn pass_hbm_4tiles_2win<
+    pub(super) fn pass_hbm_pipelined<
+        Rows: AxisName,
+        Windows: AxisName,
+        Source,
+        Chips: M,
+        const N: usize,
+        const MODE: usize,
+    >(
+        &self,
+        device: &mut Device,
+        (query, history, bias, rest): (
+            HbmTensorView<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+            &Source,
+            &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
+            usize,
+        ),
+        tile: usize,
+        out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+    ) where
+        Source: Op<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chips>>,
+    {
+        let mut staged: DmTensor<
+            bf16,
+            Chips,
+            Cluster<Rows>,
+            Merged<Rows, KvHeads>,
+            m![{ TileRows<Rows, N> }, Groups, Head],
+        > = DmTensor::new();
+        // SAFETY: `Rows` splits into `[Tiles, TileRows, Lanes]` in row order.
+        unsafe {
+            query.reshape::<Chips, m![
+                { Tiles<Rows, N> },
+                { TileRows<Rows, N> },
+                { Layout<Rows>::Lanes },
+                KvHeads,
+                Groups,
+                Head
+            ]>()
+        }
+        .tile::<Tiles<Rows, N>, 1, m![
+            { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+            { TileRows<Rows, N> },
+            { Layout<Rows>::Lanes },
+            KvHeads,
+            Groups,
+            Head
+        ]>(tile)
+        .to_dm_view(&mut device.tdma, staged.view_mut());
+        self.pass_pipelined_with::<Rows, Windows, Source, Chips, N, MODE>(
+            device,
+            (history, bias, rest),
+            tile,
+            staged,
+            |device, merged| {
+                // SAFETY: `Rows` splits into `[Tiles, TileRows, Lanes]` in row order.
+                let dst = unsafe {
+                    out.view_mut().reshape::<Chips, m![
+                        { Tiles<Rows, N> },
+                        { TileRows<Rows, N> },
+                        { Layout<Rows>::Lanes },
+                        KvHeads,
+                        Groups,
+                        Head
+                    ]>()
+                };
+                merged.view().to_hbm_view(
+                    &mut device.tdma,
+                    dst.tile::<Tiles<Rows, N>, 1, m![
+                        { Tiles<Rows, N> } = 1 #{!} ({ Tiles<Rows, N> }),
+                        { TileRows<Rows, N> },
+                        { Layout<Rows>::Lanes },
+                        KvHeads,
+                        Groups,
+                        Head
+                    ]>(tile),
+                );
+            },
+        );
+    }
+
+    pub(super) fn pass_8win_paged_with<
+        Rows: AxisName,
+        Windows: AxisName,
+        Chips: M,
+        const N: usize,
+    >(
+        &self,
+        device: &mut Device,
+        (history, bias): (
+            &Paged<'_, Rows, KvHeads, Head, Windows, Chips>,
+            &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
+        ),
+        tile: usize,
+        staged: DmTensor<
+            bf16,
+            Chips,
+            Cluster<Rows>,
+            Merged<Rows, KvHeads>,
+            m![{ TileRows<Rows, N> }, Groups, Head],
+        >,
+        mut store_merged: impl FnMut(
+            &mut Device,
+            shard::Attended<TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>,
+        ),
+    ) {
+        axes![Win8 = 8];
+        type Shards<Rows, KvHeads, Groups, Head, const SCALE: usize, const N: usize, Chips> =
+            TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>;
+        const {
+            assert!(Windows::SIZE.is_multiple_of(8));
+        }
+
+        let mut entries8: HbmTensor<
+            i32,
+            Chips,
+            m![Win8, { TileRows<Rows, N> }, { Layout<Rows>::Lanes }, BlockIndex],
+        > = HbmTensor::new();
+        // SAFETY: `Windows` is a multiple of 8; pre-extract all 8 windows once so each gather avoids per-window HBM copy.
+        unsafe {
+            history.table.view().reshape::<Chips, m![
+                { Tiles<Rows, N> },
+                { TileRows<Rows, N> },
+                { Layout<Rows>::Lanes },
+                Windows / 8,
+                Win8,
+                BlockIndex
+            ]>()
+        }
+        .tile::<Tiles<Rows, N>, 1, m![
+            { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+            { TileRows<Rows, N> },
+            { Layout<Rows>::Lanes },
+            Windows / 8,
+            Win8,
+            BlockIndex
+        ]>(tile)
+        .tile::<m![Windows / 8], 1, m![
+            { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+            { TileRows<Rows, N> },
+            { Layout<Rows>::Lanes },
+            Windows / 8 = 1 # (Windows / 8),
+            Win8,
+            BlockIndex
+        ]>(0)
+        .to_hbm_view(&mut device.tdma, entries8.view_mut());
+
+        let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>, Chips> = device
+            .sub
+            .begin(staged.view())
+            .fetch::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
+            .switch::<CacheSlices<Rows, KvHeads>, m![{ TileRows<Rows, N> }, Groups, Head / 16]>(
+                SwitchConfig::CustomBroadcast { ring_size: 8 },
+            )
+            .collect::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
+            .commit_trim::<m![Head % 16]>()
+            .commit();
+
+        let load_win = |device: &mut Device, at: usize| {
+            // SAFETY: window `at` occupies contiguous slice `at` of `entries8`.
+            let entries: TileEntries<Rows, N, Chips> = unsafe {
+                entries8
+                    .view()
+                    .tile::<m![Win8], 1, m![
+                        Win8 = 1 # Win8,
+                        { TileRows<Rows, N> },
+                        { Layout<Rows>::Lanes },
+                        BlockIndex
+                    ]>(at)
+                    .alias()
+            };
+            let in_dm: InDm<Rows, KvHeads, Head, TileRows<Rows, N>, Chips> = history
+                .blocks
+                .tokens
+                .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
+                .by_byte_offsets(&entries)
+                .to_dm(&mut device.tdma);
+            // SAFETY: four 16-token blocks fill 64 shard slots in identical order.
+            let chunk: Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chips> =
+                unsafe { in_dm.reshape() };
+            let mut admitted = Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>, Chips>::new();
+            bias.view()
+                .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
+                .tile::<Tiles<Rows, N>, 1, m![
+                    { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+                    { TileRows<Rows, N> },
+                    { Layout<Rows>::Lanes },
+                    Windows = 1 # Windows,
+                    Cache
+                ]>(tile)
+                .to_dm_view(&mut device.tdma, admitted.view_mut());
+            (chunk, admitted)
+        };
+
+        let (mut chunk_cur, mut bias_cur) = load_win(device, 0);
+        let (chunk_1, bias_1) = load_win(device, 1);
+        let (mut o, mut m, mut l) =
+            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_first::<
+                TileRows<Rows, N>,
+                _,
+                _,
+                _,
+            >(
+                device,
+                projected.view(),
+                chunk_cur
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                chunk_cur
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                bias_cur.view(),
+            );
+        drop(chunk_cur);
+        drop(bias_cur);
+        chunk_cur = chunk_1;
+        bias_cur = bias_1;
+        #[unroll]
+        for at in 1..7 {
+            let (chunk_next, bias_next) = load_win(device, at + 1);
+            (o, m, l) =
+                <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_next::<
+                    TileRows<Rows, N>,
+                    _,
+                    _,
+                    _,
+                >(
+                    device,
+                    projected.view(),
+                    chunk_cur
+                        .view()
+                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                    chunk_cur
+                        .view()
+                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                    bias_cur.view(),
+                    o,
+                    m,
+                    l,
+                );
+            drop(chunk_cur);
+            drop(bias_cur);
+            chunk_cur = chunk_next;
+            bias_cur = bias_next;
+        }
+        (o, m, l) =
+            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_next::<
+                TileRows<Rows, N>,
+                _,
+                _,
+                _,
+            >(
+                device,
+                projected.view(),
+                chunk_cur
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                chunk_cur
+                    .view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                bias_cur.view(),
+                o,
+                m,
+                l,
+            );
+        drop(chunk_cur);
+        drop(bias_cur);
+        let merged =
+            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_online(
+                device, o, m, l,
+            );
+        store_merged(device, merged);
+    }
+
+    pub(super) fn pass_4tiles_2win_paged_with<
+        Rows: AxisName,
+        Windows: AxisName,
+        Chips: M,
+        const N: usize,
+    >(
+        &self,
+        device: &mut Device,
+        (history, bias): (
+            &Paged<'_, Rows, KvHeads, Head, Windows, Chips>,
+            &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
+        ),
+        load_staged: impl Fn(
+            &mut Device,
+            usize,
+        ) -> DmTensor<
+            bf16,
+            Chips,
+            Cluster<Rows>,
+            Merged<Rows, KvHeads>,
+            m![{ TileRows<Rows, N> }, Groups, Head],
+        >,
+        mut store_tile: impl FnMut(
+            &mut Device,
+            usize,
+            shard::Attended<TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>,
+        ),
+    ) {
+        axes![Tiles4 = 4, Win2 = 2];
+        type Shards<Rows, KvHeads, Groups, Head, const SCALE: usize, const N: usize, Chips> =
+            TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>;
+        const {
+            assert!(<Tiles<Rows, N> as M>::SIZE.is_multiple_of(4));
+            assert!(Windows::SIZE.is_multiple_of(2));
+        }
+
+        let mut entries4x2: HbmTensor<
+            i32,
+            Chips,
+            m![Tiles4, Win2, { TileRows<Rows, N> }, { Layout<Rows>::Lanes }, BlockIndex],
+        > = HbmTensor::new();
+        // SAFETY: pre-extract all 4 tiles x 2 windows once so every gather avoids per-window HBM copy.
+        unsafe {
+            history.table.view().reshape::<Chips, m![
+                { Tiles<Rows, N> } / 4,
+                Tiles4,
+                { TileRows<Rows, N> },
+                { Layout<Rows>::Lanes },
+                Windows / 2,
+                Win2,
+                BlockIndex
+            ]>()
+        }
+        .tile::<m![{ Tiles<Rows, N> } / 4], 1, m![
+            { Tiles<Rows, N> } / 4 = 1 # ({ Tiles<Rows, N> } / 4),
+            Tiles4,
+            { TileRows<Rows, N> },
+            { Layout<Rows>::Lanes },
+            Windows / 2,
+            Win2,
+            BlockIndex
+        ]>(0)
+        .tile::<m![Windows / 2], 1, m![
+            { Tiles<Rows, N> } / 4 = 1 # ({ Tiles<Rows, N> } / 4),
+            Tiles4,
+            { TileRows<Rows, N> },
+            { Layout<Rows>::Lanes },
+            Windows / 2 = 1 # (Windows / 2),
+            Win2,
+            BlockIndex
+        ]>(0)
+        .to_hbm_view(&mut device.tdma, entries4x2.view_mut());
+
+        let load_q = |device: &mut Device,
+                      tile: usize|
+         -> Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>, Chips> {
+            let staged = load_staged(device, tile);
+            device
+                .sub
+                .begin(staged.view())
+                .fetch::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
+                .switch::<CacheSlices<Rows, KvHeads>, m![{ TileRows<Rows, N> }, Groups, Head / 16]>(
+                    SwitchConfig::CustomBroadcast { ring_size: 8 },
+                )
+                .collect::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
+                .commit_trim::<m![Head % 16]>()
+                .commit()
+        };
+
+        let load_win = |device: &mut Device, tile: usize, at: usize| {
+            // SAFETY: `(tile, at)` is contiguous inside `entries4x2`.
+            let entries: TileEntries<Rows, N, Chips> = unsafe {
+                entries4x2
+                    .view()
+                    .tile::<m![Tiles4], 1, m![
+                        Tiles4 = 1 # Tiles4,
+                        Win2,
+                        { TileRows<Rows, N> },
+                        { Layout<Rows>::Lanes },
+                        BlockIndex
+                    ]>(tile)
+                    .tile::<m![Win2], 1, m![
+                        Tiles4 = 1 # Tiles4,
+                        Win2 = 1 # Win2,
+                        { TileRows<Rows, N> },
+                        { Layout<Rows>::Lanes },
+                        BlockIndex
+                    ]>(at)
+                    .alias()
+            };
+            let in_dm: InDm<Rows, KvHeads, Head, TileRows<Rows, N>, Chips> = history
+                .blocks
+                .tokens
+                .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
+                .by_byte_offsets(&entries)
+                .to_dm(&mut device.tdma);
+            // SAFETY: four 16-token blocks fill 64 shard slots in identical order.
+            let chunk: Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chips> =
+                unsafe { in_dm.reshape() };
+            let mut admitted = Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>, Chips>::new();
+            bias.view()
+                .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
+                .tile::<Tiles<Rows, N>, 1, m![
+                    { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+                    { TileRows<Rows, N> },
+                    { Layout<Rows>::Lanes },
+                    Windows = 1 # Windows,
+                    Cache
+                ]>(tile)
+                .to_dm_view(&mut device.tdma, admitted.view_mut());
+            (chunk, admitted)
+        };
+
+        let mut q_cur = load_q(device, 0);
+        let (mut ch0, mut b0) = load_win(device, 0, 0);
+        #[unroll]
+        for t in 0..3 {
+            let (ch1, b1) = load_win(device, t, 1);
+            let (o, m_s, l_s) =
+                <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_first::<
+                    TileRows<Rows, N>,
+                    _,
+                    _,
+                    _,
+                >(
+                    device,
+                    q_cur.view(),
+                    ch0.view()
+                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                    ch0.view()
+                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                    b0.view(),
+                );
+            drop(ch0);
+            drop(b0);
+            let q_next = load_q(device, t + 1);
+            let (ch_next0, b_next0) = load_win(device, t + 1, 0);
+            let (o, m_s, l_s) =
+                <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_next::<
+                    TileRows<Rows, N>,
+                    _,
+                    _,
+                    _,
+                >(
+                    device,
+                    q_cur.view(),
+                    ch1.view()
+                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                    ch1.view()
+                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                    b1.view(),
+                    o,
+                    m_s,
+                    l_s,
+                );
+            drop(ch1);
+            drop(b1);
+            drop(q_cur);
+            let merged =
+                <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_online(
+                    device, o, m_s, l_s,
+                );
+            store_tile(device, t, merged);
+            q_cur = q_next;
+            ch0 = ch_next0;
+            b0 = b_next0;
+        }
+        let (ch1, b1) = load_win(device, 3, 1);
+        let (o, m_s, l_s) =
+            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_first::<
+                TileRows<Rows, N>,
+                _,
+                _,
+                _,
+            >(
+                device,
+                q_cur.view(),
+                ch0.view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                ch0.view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                b0.view(),
+            );
+        drop(ch0);
+        drop(b0);
+        let (o, m_s, l_s) =
+            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_next::<
+                TileRows<Rows, N>,
+                _,
+                _,
+                _,
+            >(
+                device,
+                q_cur.view(),
+                ch1.view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                ch1.view()
+                    .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                b1.view(),
+                o,
+                m_s,
+                l_s,
+            );
+        drop(ch1);
+        drop(b1);
+        drop(q_cur);
+        let merged =
+            <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_online(
+                device, o, m_s, l_s,
+            );
+        store_tile(device, 3, merged);
+    }
+
+    pub(super) fn pass_4tiles_2win_with<
         Rows: AxisName,
         Windows: AxisName,
         Source,
@@ -9603,12 +10073,22 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
     >(
         &self,
         device: &mut Device,
-        (query, history, bias): (
-            HbmTensorView<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
-            &Source,
-            &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
+        (history, bias): (&Source, &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>),
+        load_staged: impl Fn(
+            &mut Device,
+            usize,
+        ) -> DmTensor<
+            bf16,
+            Chips,
+            Cluster<Rows>,
+            Merged<Rows, KvHeads>,
+            m![{ TileRows<Rows, N> }, Groups, Head],
+        >,
+        mut store_tile: impl FnMut(
+            &mut Device,
+            usize,
+            shard::Attended<TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>,
         ),
-        out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
     ) where
         Source: Op<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chips>>,
     {
@@ -9618,33 +10098,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         let load_q = |device: &mut Device,
                       tile: usize|
          -> Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>, Chips> {
-            let mut staged: DmTensor<
-                bf16,
-                Chips,
-                Cluster<Rows>,
-                Merged<Rows, KvHeads>,
-                m![{ TileRows<Rows, N> }, Groups, Head],
-            > = DmTensor::new();
-            // SAFETY: `Rows` splits into `[Tiles, TileRows, Lanes]` in row order.
-            unsafe {
-                query.clone().reshape::<Chips, m![
-                    { Tiles<Rows, N> },
-                    { TileRows<Rows, N> },
-                    { Layout<Rows>::Lanes },
-                    KvHeads,
-                    Groups,
-                    Head
-                ]>()
-            }
-            .tile::<Tiles<Rows, N>, 1, m![
-                { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
-                { TileRows<Rows, N> },
-                { Layout<Rows>::Lanes },
-                KvHeads,
-                Groups,
-                Head
-            ]>(tile)
-            .to_dm_view(&mut device.tdma, staged.view_mut());
+            let staged = load_staged(device, tile);
             device
                 .sub
                 .begin(staged.view())
@@ -9671,35 +10125,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 ]>(tile)
                 .to_dm_view(&mut device.tdma, admitted.view_mut());
             (chunk, admitted)
-        };
-
-        let mut store_tile = |device: &mut Device,
-                              tile: usize,
-                              merged: shard::Attended<
-            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-        >| {
-            // SAFETY: `Rows` splits into `[Tiles, TileRows, Lanes]` in row order.
-            let dst = unsafe {
-                out.view_mut().reshape::<Chips, m![
-                    { Tiles<Rows, N> },
-                    { TileRows<Rows, N> },
-                    { Layout<Rows>::Lanes },
-                    KvHeads,
-                    Groups,
-                    Head
-                ]>()
-            };
-            merged.view().to_hbm_view(
-                &mut device.tdma,
-                dst.tile::<Tiles<Rows, N>, 1, m![
-                    { Tiles<Rows, N> } = 1 #{!} ({ Tiles<Rows, N> }),
-                    { TileRows<Rows, N> },
-                    { Layout<Rows>::Lanes },
-                    KvHeads,
-                    Groups,
-                    Head
-                ]>(tile),
-            );
         };
 
         for pair in 0..2 {
@@ -9799,6 +10224,84 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 );
             store_tile(device, t1, m1);
         }
+    }
+
+    pub(super) fn pass_hbm_4tiles_2win<
+        Rows: AxisName,
+        Windows: AxisName,
+        Source,
+        Chips: M,
+        const N: usize,
+    >(
+        &self,
+        device: &mut Device,
+        (query, history, bias): (
+            HbmTensorView<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+            &Source,
+            &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
+        ),
+        out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+    ) where
+        Source: Op<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chips>>,
+    {
+        self.pass_4tiles_2win_with::<Rows, Windows, Source, Chips, N>(
+            device,
+            (history, bias),
+            |device, tile| {
+                let mut staged: DmTensor<
+                    bf16,
+                    Chips,
+                    Cluster<Rows>,
+                    Merged<Rows, KvHeads>,
+                    m![{ TileRows<Rows, N> }, Groups, Head],
+                > = DmTensor::new();
+                // SAFETY: `Rows` splits into `[Tiles, TileRows, Lanes]` in row order.
+                unsafe {
+                    query.clone().reshape::<Chips, m![
+                        { Tiles<Rows, N> },
+                        { TileRows<Rows, N> },
+                        { Layout<Rows>::Lanes },
+                        KvHeads,
+                        Groups,
+                        Head
+                    ]>()
+                }
+                .tile::<Tiles<Rows, N>, 1, m![
+                    { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+                    { TileRows<Rows, N> },
+                    { Layout<Rows>::Lanes },
+                    KvHeads,
+                    Groups,
+                    Head
+                ]>(tile)
+                .to_dm_view(&mut device.tdma, staged.view_mut());
+                staged
+            },
+            |device, tile, merged| {
+                // SAFETY: `Rows` splits into `[Tiles, TileRows, Lanes]` in row order.
+                let dst = unsafe {
+                    out.view_mut().reshape::<Chips, m![
+                        { Tiles<Rows, N> },
+                        { TileRows<Rows, N> },
+                        { Layout<Rows>::Lanes },
+                        KvHeads,
+                        Groups,
+                        Head
+                    ]>()
+                };
+                merged.view().to_hbm_view(
+                    &mut device.tdma,
+                    dst.tile::<Tiles<Rows, N>, 1, m![
+                        { Tiles<Rows, N> } = 1 #{!} ({ Tiles<Rows, N> }),
+                        { TileRows<Rows, N> },
+                        { Layout<Rows>::Lanes },
+                        KvHeads,
+                        Groups,
+                        Head
+                    ]>(tile),
+                );
+            },
+        );
     }
 }
 

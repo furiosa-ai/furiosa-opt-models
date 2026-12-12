@@ -9,6 +9,10 @@ pub use grouped_moe::MoeGroupMap;
 pub use kernel::ContractionMap;
 pub use projection::Rows as ProjectionRows;
 pub(crate) use rows::Projection;
+pub use rows::dm::{
+    DmHalf2, DmLane8, DmParts, DmQuantized, DmRowGrp8, DmRows, InitCarry, StoreDmRows,
+};
+pub use rows::dm_fp8::Fp8Slab;
 pub use rows::{
     ColumnSlice, ExtractUnits, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes,
     QuantizeRows, Quantized, QuantizedRows, ReadLive, RowBlock, RowDm, SliceOutputs, Split3,

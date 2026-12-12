@@ -21,6 +21,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 pub(crate) mod adaptive;
+pub(crate) mod dm_rms;
 mod gain;
 mod group_norm;
 mod layer_norm;

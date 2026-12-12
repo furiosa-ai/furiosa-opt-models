@@ -1075,7 +1075,13 @@ impl<const K: usize> AxisName for StageRowPad<K> {
     const SIZE: usize = 256 / K;
 }
 
-fn quantize_kept_blocks<In: AxisName, I: AxisName, R: AxisName, const K: usize, Chips: M>(
+pub(super) fn quantize_kept_blocks<
+    In: AxisName,
+    I: AxisName,
+    R: AxisName,
+    const K: usize,
+    Chips: M,
+>(
     device: &mut Device,
     input: &KeptDm<bf16, In, GateUp<I>, R, Chips>,
     live_blocks: Option<usize>,
@@ -1208,12 +1214,24 @@ fn quantize_kept_blocks<In: AxisName, I: AxisName, R: AxisName, const K: usize, 
             .main
             .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up_buf.view())
             .fetch::<
-                m![I / ({ Np<In, I, R> }), { B<R> } % 8, Term, I % ({ Nr<In, I, R> }) / 8],
+                m![
+                    I / ({ Np<In, I, R> }),
+                    { B<R> } % 8,
+                    I % ({ Nr<In, I, R> }) / 64,
+                    Term,
+                    I % 64 / 8
+                ],
                 m![I % 8],
             >()
             .fetch_cast::<f32>()
             .collect::<
-                m![I / ({ Np<In, I, R> }), { B<R> } % 8, Term, I % ({ Nr<In, I, R> }) / 8],
+                m![
+                    I / ({ Np<In, I, R> }),
+                    { B<R> } % 8,
+                    I % ({ Nr<In, I, R> }) / 64,
+                    Term,
+                    I % 64 / 8
+                ],
                 m![I % 8],
             >()
             .vector_init()
@@ -1371,6 +1389,31 @@ fn quantize_kept_blocks<In: AxisName, I: AxisName, R: AxisName, const K: usize, 
                     I % ({ Nr<In, I, R> })
                 ]>(block),
             );
+        } else if const { KChunk::<I, K>::SIZE == KeptOutputs::<In, GateUp<I>, R>::SIZE } {
+            // SAFETY: when `Kc == Nr`, `prod_f8`'s `(8, Nr)` slice runs map 1-to-1 to `[R/128, I/Kc, R%128, I%Kc]` with zero `StoS`.
+            let codes_dst = unsafe {
+                codes.view_mut().reshape::<Chips, m![
+                    { Bs<R> },
+                    { B<R> } / ({ Hr<R> }),
+                    I / ({ Np<In, I, R> }),
+                    I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                    I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
+                    { B<R> } % ({ Hr<R> }),
+                    I % ({ Nr<In, I, R> })
+                ]>()
+            };
+            prod_f8.view().to_hbm_view(
+                &mut device.tdma,
+                codes_dst.tile::<m![{ Bs<R> }], 1, m![
+                    { Bs<R> } = 1 #{!} ({ Bs<R> }),
+                    { B<R> } / ({ Hr<R> }),
+                    I / ({ Np<In, I, R> }),
+                    I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                    I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
+                    { B<R> } % ({ Hr<R> }),
+                    I % ({ Nr<In, I, R> })
+                ]>(block),
+            );
         } else {
             let mut staged: DmTensor<
                 f8e4m3,
@@ -1486,7 +1529,7 @@ impl<const C0: usize, const K: usize> AxisName for PairedQuantStageRows<C0, K> {
     };
 }
 
-fn quantize_paired_c0_kept<
+pub(super) fn quantize_paired_c0_kept<
     In: AxisName,
     I: AxisName,
     R: AxisName,

@@ -19,6 +19,8 @@ use crate::schedule::algebra::{Context, Mapping, Transfer, is_legal_mapping};
 use crate::specialize::contraction::{self, RowConfig};
 use furiosa_opt_std::prelude::*;
 
+pub(crate) mod dm;
+pub(crate) mod dm_fp8;
 pub(crate) mod grouped;
 mod live;
 mod tiled;
@@ -357,7 +359,7 @@ impl<const P: usize> QuantizeRows<P> {
         Self
     }
 
-    fn run_tiles<R: AxisName, W: AxisName, Chips: M>(
+    pub(super) fn run_tiles<R: AxisName, W: AxisName, Chips: M>(
         device: &mut Device,
         input: &HbmTensor<bf16, Chips, m![R, W]>,
         live_tiles: Option<usize>,
@@ -1272,7 +1274,8 @@ type Blocked<R, W> = m![{ Bs<R> }, { B<R> }, W];
 
 pub(crate) type Cluster<R> = m![{ B<R> } / ({ Hr<R> })];
 /// Output groups by K groups.
-type Slices<I, O, R> = m![O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }), I / ({ Ks<I, O, R> })];
+pub(crate) type Slices<I, O, R> =
+    m![O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }), I / ({ Ks<I, O, R> })];
 /// After the reduction: output groups, the outputs the K groups spread over, row groups.
 pub(crate) type Kept<I, O, R> = m![
     O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
@@ -1320,7 +1323,7 @@ pub(crate) type Register<I, O, R, Chips> = TrfTensor<
     m![I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32, { B<R> } % 32 / 8, I % 4],
 >;
 #[derive(Clone, Debug)]
-pub(super) struct Fp8WeightFetchOut<I, O, Tile = crate::tensor::form::grouped::DefaultTile>(
+pub(crate) struct Fp8WeightFetchOut<I, O, Tile = crate::tensor::form::grouped::DefaultTile>(
     PhantomData<(I, O, Tile)>,
 );
 
@@ -1334,7 +1337,7 @@ impl<I: AxisName, O: AxisName, Tile: AxisName> AxisName for Fp8WeightFetchOut<I,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct Fp8CollectOut<I, O, Tile = crate::tensor::form::grouped::DefaultTile>(
+pub(crate) struct Fp8CollectOut<I, O, Tile = crate::tensor::form::grouped::DefaultTile>(
     PhantomData<(I, O, Tile)>,
 );
 

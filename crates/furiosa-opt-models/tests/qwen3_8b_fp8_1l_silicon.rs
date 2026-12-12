@@ -8,16 +8,17 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use furiosa_opt_models::Op;
 use furiosa_opt_models::models::decoder::attention::qwen3::fp8_block::{
     AttnBlocks, AttnPages, AttnRotation, BlockRows, ContextWindows, Fp8Layer, Fp8Linear, GateUp,
-    Head, Hidden, Intermediate, KvHeads, KvRows, QkvWidth, Queries, Rows,
+    Head, Hidden, Intermediate, KvHeads, KvRows, KvWidth, QkvWidth, Queries, Rows,
 };
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
 use furiosa_opt_models::ops::attention::full::HeadNorm;
 use furiosa_opt_models::ops::attention::gqa::{Cache, Pages, Windowed};
 use furiosa_opt_models::ops::index::table::{BlockCounts, BlockIndex};
-use furiosa_opt_models::ops::linear::{ColumnSlice, Linear, QuantizeRows, Quantized};
+use furiosa_opt_models::ops::linear::{
+    ColumnSlice, Linear, QuantizeRows, Quantized, ReadLive, StoreDmRows,
+};
 use furiosa_opt_models::ops::normalization::RmsNorm;
 use furiosa_opt_models::ops::rotary::Rotary;
 use furiosa_opt_models::tensor::cache::{Block, Blocks, KeyValue};
@@ -25,6 +26,7 @@ use furiosa_opt_models::tensor::form::{Weight, fp8, grouped};
 use furiosa_opt_models::tensor::memory::{self, Dm};
 use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_models::tensor::scalar::Value;
+use furiosa_opt_models::{Begin, Op};
 use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::launch;
 use tracing::field::{Field, Visit};
@@ -101,35 +103,54 @@ impl tracing::Subscriber for NpuSubscriber {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-fn task_max_us(spans: &[NpuSpan]) -> Option<f64> {
-    spans
-        .iter()
-        .filter(|s| s.name == "Task" && s.end >= s.begin)
-        .map(|s| (s.end - s.begin) as f64 / 2000.0)
-        .reduce(f64::max)
+fn task_total_us(spans: &[NpuSpan]) -> Option<(f64, usize)> {
+    let mut sum_ticks = 0u64;
+    let mut cl0_tasks = 0usize;
+    for s in spans {
+        if s.name == "Task" && s.end >= s.begin && s.tid == 0 {
+            sum_ticks += s.end - s.begin;
+            cl0_tasks += 1;
+        }
+    }
+    if cl0_tasks > 0 {
+        Some((sum_ticks as f64 / 2000.0, cl0_tasks))
+    } else {
+        let max_us = spans
+            .iter()
+            .filter(|s| s.name == "Task" && s.end >= s.begin)
+            .map(|s| (s.end - s.begin) as f64 / 2000.0)
+            .reduce(f64::max)?;
+        Some((max_us, 1))
+    }
 }
 
 #[derive(DeviceSend)]
 struct LayerWithEntry {
-    entry_norm: Quantized<RmsNorm<Hidden, EPSILON, Chip>, 32>,
+    read_live: ReadLive<Rows>,
+    entry_norm: Quantized<Dm<RmsNorm<Hidden, EPSILON, Chip>>, 32>,
     layer: Fp8Layer,
+    exit_store: StoreDmRows<32>,
 }
 
 #[device(chip = 1)]
 fn run_qwen3_fp8_1l(
     device: &mut Device,
     model: &LayerWithEntry,
+    k_out: &mut KvRows,
     x: &BlockRows,
     rotation: &AttnRotation,
     cache: &AttnBlocks,
     pages: &AttnPages,
     live: &Value,
-) -> (BlockRows, KvRows) {
-    let entry_q = model.entry_norm.forward(device, (x, live));
-    let (carry, k_rot) = model
-        .layer
-        .forward_scheduled(device, x, &entry_q, rotation, cache, pages, live);
-    (carry.0, k_rot)
+) -> BlockRows {
+    let live_n = model.read_live.forward(device, live);
+    let (entry_s, ()) = model.entry_norm.forward(device, Begin((x, live_n)));
+    let (qkv0, ()) = model.layer.qkv_proj.forward(device, Begin((x, live_n)));
+    let (res, entry_q) = model.entry_norm.forward(device, (x, entry_s, live_n));
+    let (res1, down) = model.layer.forward_scheduled(
+        device, k_out, &res, &entry_q, &qkv0, rotation, cache, pages, live_n,
+    );
+    model.exit_store.forward(device, (&res1, &down, live_n))
 }
 
 fn weight_code(o: usize, i: usize, seed: usize) -> f8e4m3 {
@@ -227,7 +248,7 @@ fn cpu_rms_quant(x: &[f64], seed: usize) -> Vec<f64> {
     let normed: Vec<f64> = x
         .iter()
         .enumerate()
-        .map(|(c, &v)| v * inv * f64::from(norm_gain(c, seed)))
+        .map(|(c, &v)| v * inv * f64::from(bf16::from_f32(norm_gain(c, seed)).to_f32()))
         .collect();
     let amax = normed.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
     let scale = (amax / 448.0).max(1.0 / (448.0 * 512.0));
@@ -247,14 +268,30 @@ fn cpu_quant(x: &[f64]) -> Vec<f64> {
 
 fn cpu_linear(x: &[f64], out_dim: usize, seed: usize) -> Vec<f64> {
     let in_dim = x.len();
-    (0..out_dim)
-        .map(|o| {
-            let dot: f64 = (0..in_dim)
-                .map(|i| x[i] * f64::from(weight_code(o, i, seed).to_f32()))
-                .sum();
-            f64::from(bf16::from_f32((dot * f64::from(weight_scale(o, seed))) as f32).to_f32())
-        })
-        .collect()
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(32)
+        .min(out_dim.max(1));
+    let chunk = out_dim.div_ceil(workers);
+    let mut out = vec![0.0_f64; out_dim];
+    std::thread::scope(|s| {
+        for (idx, dst) in out.chunks_mut(chunk).enumerate() {
+            let base = idx * chunk;
+            s.spawn(move || {
+                for (offset, slot) in dst.iter_mut().enumerate() {
+                    let o = base + offset;
+                    let dot: f64 = (0..in_dim)
+                        .map(|i| x[i] * f64::from(weight_code(o, i, seed).to_f32()))
+                        .sum();
+                    *slot = f64::from(
+                        bf16::from_f32((dot * f64::from(weight_scale(o, seed))) as f32).to_f32(),
+                    );
+                }
+            });
+        }
+    });
+    out
 }
 
 fn cpu_head_norm_rotary(v: &[f64], heads: usize, seed: usize, cos_v: f64, sin_v: f64) -> Vec<f64> {
@@ -368,7 +405,8 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
 
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).expect("open 1-chip RNGD");
     let model = LayerWithEntry {
-        entry_norm: Quantized(upload_norm(&mut device, 1).await),
+        read_live: ReadLive::new(),
+        entry_norm: Quantized(Dm(upload_norm(&mut device, 1).await)),
         layer: Fp8Layer {
             qkv_proj: upload_fp8::<Hidden, QkvWidth>(&mut device, 2).await,
             q_norm_rotary: ColumnSlice::new((
@@ -379,14 +417,22 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
                 upload_head_norm(&mut device, 4).await,
                 Rotary::default(),
             )),
-            attend: Windowed::default(),
-            quant_o: QuantizeRows::new(),
-            o_proj: upload_fp8::<Queries, Hidden>(&mut device, 5).await,
+            attend: Dm(Windowed::default()),
+            quant_o: Dm(QuantizeRows::new()),
+            o_proj: Dm(upload_fp8::<Queries, Hidden>(&mut device, 5).await),
             post_norm: Quantized(upload_norm(&mut device, 6).await),
-            gate_up_swiglu: Quantized(Dm(upload_fp8::<Hidden, GateUp>(&mut device, 7).await)),
-            down_proj: upload_fp8::<Intermediate, Hidden>(&mut device, 8).await,
+            gate_up: furiosa_opt_models::ops::swiglu::Sharded(
+                upload_fp8::<Hidden, GateUp>(&mut device, 7).await,
+            ),
+            swiglu_quant: furiosa_opt_models::ops::swiglu::Sharded(
+                furiosa_opt_models::ops::pointwise::SwiGlu,
+            ),
+            down_proj: Dm(furiosa_opt_models::ops::swiglu::Sharded(
+                upload_fp8::<Intermediate, Hidden>(&mut device, 8).await,
+            )),
             next_norm: Quantized(upload_norm(&mut device, 9).await),
         },
+        exit_store: StoreDmRows::new(),
     };
 
     let mut x_vec = Vec::with_capacity(Rows::SIZE * Hidden::SIZE);
@@ -565,6 +611,7 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
         "Cell", "Live", "Ctx", "1L(us)", "36x(ms)", "Gist(ms)", "vsGist", "Parity"
     );
 
+    let mut parity_failures: Vec<String> = Vec::new();
     for cell in &cells {
         let total_ctx = if cell.shared_prefix {
             cell.history + cell.live
@@ -641,6 +688,14 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
                 .unwrap(),
         );
 
+        let mut k_out: KvRows = HostTensor::<bf16, m![Rows, KvWidth]>::from_vec(vec![
+            bf16::from_f32(0.0);
+            Rows::SIZE * KvWidth::SIZE
+        ])
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+
         let mut last_out = None;
         for _ in 0..2 {
             last_out = Some(
@@ -649,6 +704,7 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
                     (
                         &mut device,
                         &model,
+                        &mut k_out,
                         &x,
                         &rotation,
                         &cache,
@@ -661,6 +717,7 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
             );
         }
         let mut times = Vec::with_capacity(7);
+        let mut last_tasks = 0usize;
         let mut last_spans: Vec<NpuSpan> = Vec::new();
         for _ in 0..7 {
             spans.lock().unwrap().clear();
@@ -669,6 +726,7 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
                 (
                     &mut device,
                     &model,
+                    &mut k_out,
                     &x,
                     &rotation,
                     &cache,
@@ -679,8 +737,9 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
             .await
             .expect("timed launch");
             let sp = spans.lock().unwrap();
-            if let Some(us) = task_max_us(&sp) {
+            if let Some((us, ntasks)) = task_total_us(&sp) {
                 times.push(us);
+                last_tasks = ntasks;
             }
             last_spans = sp.clone();
             last_out = Some(out);
@@ -690,7 +749,14 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
         if std::env::var("TRACE_BREAKDOWN").is_ok()
             && matches!(
                 cell.name,
-                "D1@1K" | "D128(25k)" | "D32@4K" | "D1@16K" | "P128" | "P1024" | "P1024+1K"
+                "D1@1K"
+                    | "D128(25k)"
+                    | "D128@1K"
+                    | "D32@4K"
+                    | "D1@16K"
+                    | "P128"
+                    | "P1024"
+                    | "P1024+1K"
             )
         {
             use std::collections::BTreeMap;
@@ -708,14 +774,17 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
             for (k, (cnt, tot)) in &by_eng {
                 eprintln!("    {:<22} count={:>4} sum={:>8.1} us", k, cnt, tot);
             }
-            if matches!(cell.name, "D1@1K" | "D128(25k)" | "P1024") {
+            if matches!(
+                cell.name,
+                "D1@1K" | "D128(25k)" | "D32@4K" | "D128@1K" | "P128" | "P1024"
+            ) {
                 let t0 = last_spans
                     .iter()
                     .filter(|s| s.name == "Task")
                     .map(|s| s.begin)
                     .min()
                     .unwrap_or(0);
-                let min_ticks: u64 = if cell.name == "P1024" { 24_000 } else { 12_000 };
+                let min_ticks: u64 = 12_000;
                 let mut big: Vec<(f64, f64, f64, u64, String)> = last_spans
                     .iter()
                     .filter(|s| {
@@ -740,13 +809,13 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
                     cell.name,
                     min_ticks as f64 / 2000.0
                 );
-                for (st, en, dur, _tid, k) in big.iter().take(70) {
+                for (st, en, dur, _tid, k) in big.iter().take(160) {
                     eprintln!("    {:>7.1}..{:>7.1} ({:>6.1} us) {}", st, en, dur, k);
                 }
             }
         }
 
-        let (out_hbm, _k_hbm) = last_out.unwrap();
+        let out_hbm = last_out.unwrap();
         let out_host = out_hbm
             .to_host::<m![Rows, Hidden]>(&mut device.pdma)
             .await
@@ -777,16 +846,27 @@ async fn qwen3_8b_fp8_1l_all_12_cells() {
         let est_36_ms = med_us * 36.0 / 1000.0;
         let ratio = cell.gist_ms / est_36_ms;
         eprintln!(
-            "{:<10} | {:>4} | {:>5} | {:>9.1} | {:>9.2} | {:>9.2} | {:>6.2}x | rel={:.2e} nan={}",
-            cell.name, cell.live, total_ctx, med_us, est_36_ms, cell.gist_ms, ratio, rel_l2, nans
+            "{:<10} | {:>4} | {:>5} | {:>9.1} | {:>9.2} | {:>9.2} | {:>6.2}x | tasks={} rel={:.2e} nan={}",
+            cell.name,
+            cell.live,
+            total_ctx,
+            med_us,
+            est_36_ms,
+            cell.gist_ms,
+            ratio,
+            last_tasks,
+            rel_l2,
+            nans
         );
         assert_eq!(nans, 0, "NaN in {}", cell.name);
         assert_eq!(infs, 0, "Inf in {}", cell.name);
-        assert!(
-            rel_l2 < 5e-2,
-            "{} parity failed: rel_l2 = {:.4e}",
-            cell.name,
-            rel_l2
-        );
+        if rel_l2 >= 1.5e-2 {
+            parity_failures.push(format!("{} rel_l2={:.4e}", cell.name, rel_l2));
+        }
     }
+    assert!(
+        parity_failures.is_empty(),
+        "parity failed: {:?}",
+        parity_failures
+    );
 }

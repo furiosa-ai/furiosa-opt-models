@@ -34,7 +34,7 @@ type SwitchedKeys<KvHeads, Head> = m![KvHeads % 4, PanelKeys / 8 % 8, PanelKeys 
 type ValSlice<KvHeads, Head> = m![KvHeads % 4, Head / 16, PanelKeys / 16];
 type PeLanding<KvHeads> = m![KvHeads % 4, KvBlks8 # 64];
 
-type PeAcc<Tiles, KvHeads, Groups, Head, D, Chips> =
+pub(super) type PeAcc<Tiles, KvHeads, Groups, Head, D, Chips> =
     DmTensor<D, Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Tiles, PeQRows % 8, Head]>;
 type PeStat<Tiles, KvHeads, Groups, Chips> = DmTensor<
     f32,
@@ -471,9 +471,7 @@ fn seed_panel<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisNa
     PeState { o, m, l }
 }
 
-fn finish_chunk<
-    Rows: AxisName,
-    Chunks: AxisName,
+fn finalize_pe_dm<
     Tiles: AxisName,
     KvHeads: AxisName,
     Groups: AxisName,
@@ -482,9 +480,7 @@ fn finish_chunk<
 >(
     device: &mut Device,
     state: PeState<Tiles, KvHeads, Groups, Head, Chips>,
-    chunk: usize,
-    out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
-) {
+) -> PeAcc<Tiles, KvHeads, Groups, Head, bf16, Chips> {
     let PeState { o, m, l } = state;
     drop(m);
     let inv_l: PeStatVrf<Tiles, KvHeads, Groups, Chips> = device
@@ -517,6 +513,24 @@ fn finish_chunk<
         .commit();
     drop(o);
     drop(inv_l);
+    out_dm
+}
+
+fn finish_chunk<
+    Rows: AxisName,
+    Chunks: AxisName,
+    Tiles: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Chips: M,
+>(
+    device: &mut Device,
+    state: PeState<Tiles, KvHeads, Groups, Head, Chips>,
+    chunk: usize,
+    out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+) {
+    let out_dm = finalize_pe_dm(device, state);
     // SAFETY: `Rows == Chunks * Tiles * PeQRows`, preserving row-major head order.
     let dst = unsafe {
         out.view_mut().reshape::<Chips, m![
@@ -1131,6 +1145,146 @@ fn fold_window_masked<
     }
     drop(keys);
     fold_window(device, win_scores, vals, state)
+}
+
+pub(super) fn attend_flash_pe_dm128<
+    Rows: AxisName,
+    Chunks: AxisName,
+    Tiles: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Chips: M,
+    const SCALE: usize,
+>(
+    device: &mut Device,
+    q_dm: PeAcc<Tiles, KvHeads, Groups, Head, bf16, Chips>,
+    history: &Paged<'_, Rows, KvHeads, Head, Windows, Chips>,
+    bias: &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
+    rest: usize,
+) -> PeAcc<Tiles, KvHeads, Groups, Head, bf16, Chips> {
+    const {
+        assert!(Rows::SIZE == Chunks::SIZE * Tiles::SIZE * PeQRows::SIZE);
+        assert!(Chunks::SIZE == 8 && Tiles::SIZE == 1);
+        assert!(KvHeads::SIZE == 8 && Groups::SIZE == 4 && Head::SIZE == 128);
+        assert!(Cache::SIZE == Panels4::SIZE * PanelKeys::SIZE);
+    }
+    let scale: f32 = f32::from_bits(SCALE as u32);
+    if rest == 0 {
+        let mut len0: HbmTensor<i32, Chips, m![1]> = HbmTensor::new();
+        history
+            .lengths
+            .view()
+            .tile::<m![Windows], 1, m![Windows = 1 # Windows, Rows]>(0)
+            .tile::<m![Rows], 1, m![Windows = 1 # Windows, Rows = 1 # Rows]>(0)
+            .to_hbm_view(&mut device.tdma, len0.view_mut());
+        let win0_blks = len0.extent::<m![33]>();
+        if win0_blks <= KvBlks8::SIZE {
+            // SAFETY: first 8 block entries of row 0 window 0 are contiguous in HBM.
+            let entries: HbmTensor<i32, Chips, m![KvBlks8]> = unsafe {
+                history
+                    .table
+                    .view()
+                    .tile::<m![Rows], 1, m![Rows = 1 # Rows, Windows, BlockIndex]>(0)
+                    .tile::<m![Windows], 1, m![Rows = 1 # Rows, Windows = 1 # Windows, BlockIndex]>(
+                        0,
+                    )
+                    .reshape::<Chips, m![Rows = 1 # Rows, Windows = 1 # Windows, Panels4, KvBlks8]>(
+                    )
+                    .tile::<m![Panels4], 1, m![
+                        Rows = 1 # Rows,
+                        Windows = 1 # Windows,
+                        Panels4 = 1 # Panels4,
+                        KvBlks8
+                    ]>(0)
+                    .alias()
+            };
+            let landed: DmTensor<
+                bf16,
+                Chips,
+                PeCluster<KvHeads>,
+                PeLanding<KvHeads>,
+                m![Block, KeyValue, Head],
+            > = history
+                .blocks
+                .tokens
+                .gather::<m![1], m![Block, KeyValue, KvHeads, Head]>()
+                .by_byte_offsets(&entries)
+                .to_dm(&mut device.tdma);
+            // SAFETY: `KvBlks8 * Block == PanelKeys (128)`.
+            let rows = unsafe {
+                landed.view().reshape::<
+                    Chips,
+                    PeCluster<KvHeads>,
+                    m![KvHeads % 4, PanelKeys / 16 # 64],
+                    m![PanelKeys % 16, KeyValue, Head],
+                >()
+            };
+            let mut k0: DmTensor<
+                bf16,
+                Chips,
+                PeCluster<KvHeads>,
+                KeyStage<KvHeads>,
+                m![PanelKeys % 2, Head],
+            > = DmTensor::new();
+            let mut v0: DmTensor<
+                bf16,
+                Chips,
+                PeCluster<KvHeads>,
+                ValSlice<KvHeads, Head>,
+                m![PanelKeys % 16, Head % 16],
+            > = DmTensor::new();
+            rows.clone()
+                .tile::<m![KeyValue], 1, m![PanelKeys % 16, KeyValue = 1 # 2, Head]>(0)
+                .to_dm_view(&mut device.tdma, k0.view_mut());
+            rows.tile::<m![KeyValue], 1, m![PanelKeys % 16, KeyValue = 1 # 2, Head]>(1)
+                .to_dm_view(&mut device.tdma, v0.view_mut());
+            drop(landed);
+            let bias_dm = load_panel_bias::<Rows, Chunks, Tiles, KvHeads, Groups, Windows, Chips>(
+                device, bias, 0, 0, 0,
+            );
+            let k_trf = fill_keys::<KvHeads, Groups, Head, Chips, _>(device, k0.view());
+            drop(k0);
+            let scores = score_masked(device, &q_dm, &k_trf, bias_dm, scale);
+            drop(k_trf);
+            drop(q_dm);
+            let v_trf = fill_values::<KvHeads, Groups, Head, Chips, _>(device, v0.view());
+            drop(v0);
+            let state = seed_panel(device, scores, v_trf);
+            finalize_pe_dm(device, state)
+        } else {
+            let (keys0, vals0) = gather_window(device, history, 0);
+            let state =
+                seed_window_masked::<Rows, Chunks, Tiles, KvHeads, Groups, Head, Windows, Chips>(
+                    device, &q_dm, keys0, vals0, bias, 0, 0, scale,
+                );
+            drop(q_dm);
+            finalize_pe_dm(device, state)
+        }
+    } else {
+        let (keys0, vals0) = gather_window(device, history, 0);
+        let mut state =
+            seed_window_masked::<Rows, Chunks, Tiles, KvHeads, Groups, Head, Windows, Chips>(
+                device, &q_dm, keys0, vals0, bias, 0, 0, scale,
+            );
+        for step in 0..rest {
+            let (keys_w, vals_w) = gather_window(device, history, step + 1);
+            state = fold_window_masked::<Rows, Chunks, Tiles, KvHeads, Groups, Head, Windows, Chips>(
+                device,
+                &q_dm,
+                keys_w,
+                vals_w,
+                bias,
+                0,
+                step + 1,
+                scale,
+                state,
+            );
+        }
+        drop(q_dm);
+        finalize_pe_dm(device, state)
+    }
 }
 
 pub(super) fn attend_flash_pe<

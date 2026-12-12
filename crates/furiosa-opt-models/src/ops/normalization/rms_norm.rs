@@ -1759,7 +1759,7 @@ pub(crate) type QuantScaleDm<R, W, Chips> = DmTensor<
     m![R % 8],
 >;
 
-fn quantize_norm_tiles<
+pub(super) fn quantize_norm_tiles<
     D,
     Width: AxisName,
     R: AxisName,
@@ -2316,7 +2316,7 @@ fn quantize_residual_prefix_c0<
     packed.view().to_hbm_view(&mut device.tdma, scales_dst);
 }
 
-fn quantize_residual_2cl_kchunk<
+pub(super) fn quantize_residual_2cl_kchunk<
     Width: AxisName,
     R: AxisName,
     const EPSILON: usize,
@@ -2397,17 +2397,20 @@ fn quantize_residual_2cl_kchunk<
     drop(w_dm);
 
     let load_pair = |device: &mut Device,
-                     at: usize,
-                     lhs: &mut Tile2Cl<bf16, R, Width, Chips, P>,
-                     rhs: &mut Tile2Cl<bf16, R, Width, Chips, P>| {
-        residual
+                     at: usize|
+     -> (
+        Tile2Cl<bf16, R, Width, Chips, P>,
+        Tile2Cl<bf16, R, Width, Chips, P>,
+    ) {
+        let lhs = residual
             .view()
             .tile::<m![R / 256], 1, m![R / 256 = 1 # (R / 256), R % 256, Width]>(at)
-            .to_dm_view(&mut device.tdma, lhs.view_mut());
-        branch
+            .to_dm(&mut device.tdma);
+        let rhs = branch
             .view()
             .tile::<m![R / 256], 1, m![R / 256 = 1 # (R / 256), R % 256, Width]>(at)
-            .to_dm_view(&mut device.tdma, rhs.view_mut());
+            .to_dm(&mut device.tdma);
+        (lhs, rhs)
     };
 
     let mut run_tile = |device: &mut Device,
@@ -2608,29 +2611,17 @@ fn quantize_residual_2cl_kchunk<
 
     let tiles = R::SIZE / 256;
     if live_tiles256 <= 1 {
-        let (mut lhs_a, mut rhs_a): (
-            Tile2Cl<bf16, R, Width, Chips, P>,
-            Tile2Cl<bf16, R, Width, Chips, P>,
-        ) = (DmTensor::new(), DmTensor::new());
-        load_pair(device, 0, &mut lhs_a, &mut rhs_a);
+        let (lhs_a, rhs_a) = load_pair(device, 0);
         run_tile(device, &lhs_a, &rhs_a, 0);
     } else if live_tiles256 == tiles {
-        let (mut lhs_a, mut rhs_a): (
-            Tile2Cl<bf16, R, Width, Chips, P>,
-            Tile2Cl<bf16, R, Width, Chips, P>,
-        ) = (DmTensor::new(), DmTensor::new());
-        let (mut lhs_b, mut rhs_b): (
-            Tile2Cl<bf16, R, Width, Chips, P>,
-            Tile2Cl<bf16, R, Width, Chips, P>,
-        ) = (DmTensor::new(), DmTensor::new());
-        load_pair(device, 0, &mut lhs_a, &mut rhs_a);
+        let (mut lhs_a, mut rhs_a) = load_pair(device, 0);
         #[unroll]
         for pair in 0..tiles / 2 {
             let at = 2 * pair;
-            load_pair(device, at + 1, &mut lhs_b, &mut rhs_b);
+            let (lhs_b, rhs_b) = load_pair(device, at + 1);
             run_tile(device, &lhs_a, &rhs_a, at);
             if at + 2 < tiles {
-                load_pair(device, at + 2, &mut lhs_a, &mut rhs_a);
+                (lhs_a, rhs_a) = load_pair(device, at + 2);
             }
             run_tile(device, &lhs_b, &rhs_b, at + 1);
         }
@@ -2639,11 +2630,7 @@ fn quantize_residual_2cl_kchunk<
         }
     } else {
         for at in 0..live_tiles256 {
-            let (mut lhs_a, mut rhs_a): (
-                Tile2Cl<bf16, R, Width, Chips, P>,
-                Tile2Cl<bf16, R, Width, Chips, P>,
-            ) = (DmTensor::new(), DmTensor::new());
-            load_pair(device, at, &mut lhs_a, &mut rhs_a);
+            let (lhs_a, rhs_a) = load_pair(device, at);
             run_tile(device, &lhs_a, &rhs_a, at);
         }
     }
