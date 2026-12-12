@@ -2,7 +2,7 @@
 
 use crate::{Context, Quantization, Transfer};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 mod render;
@@ -100,6 +100,8 @@ pub enum Stmt {
         state_bind: String,
         path: String,
         context: Context,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        transfer: Option<Transfer>,
         args: Vec<String>,
     },
     For {
@@ -163,12 +165,27 @@ impl ScheduleSpec {
                 defined.insert(param.name.clone());
             }
         }
-        validate_stmts(&self.stmts, &mut defined, &mut mutable)?;
+        let maps: HashMap<&str, &MappingSpec> =
+            self.mappings.iter().map(|m| (m.name.as_str(), m)).collect();
+        validate_stmts(&self.stmts, &maps, &mut defined, &mut mutable)?;
         if !self.result.trim().is_empty() {
             require_defined("result", &self.result, &defined)?;
         }
         Ok(())
     }
+}
+
+pub(self) fn strip_m_macro(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix("m![")
+        .and_then(|rest| rest.strip_suffix(']'))
+        .map(str::trim)
+        .unwrap_or(trimmed)
+}
+
+fn has_axis_expr(raw: &str) -> bool {
+    strip_m_macro(raw).chars().any(|c| c.is_ascii_alphabetic())
 }
 
 fn strip_mut(value: &str) -> (&str, bool) {
@@ -263,6 +280,7 @@ fn require_nonempty(field: &'static str, value: &str) -> Result<(), EmitError> {
 
 fn validate_stmts(
     stmts: &[Stmt],
+    maps: &HashMap<&str, &MappingSpec>,
     defined: &mut HashSet<String>,
     mutable: &mut HashSet<String>,
 ) -> Result<(), EmitError> {
@@ -307,8 +325,8 @@ fn validate_stmts(
                 assign,
                 from_map,
                 to_map,
+                transfer,
                 arg,
-                ..
             } => {
                 if *assign {
                     require_ident("Convert.bind", bind)?;
@@ -319,6 +337,47 @@ fn validate_stmts(
                 require_nonempty("Convert.to_map", to_map)?;
                 require_nonempty("Convert.arg", arg)?;
                 require_defined("Convert.arg", arg, defined)?;
+                if !(matches!(transfer, Transfer::Noop) && from_map == to_map) {
+                    match (maps.get(from_map.as_str()), maps.get(to_map.as_str())) {
+                        (Some(from), Some(to)) => {
+                            if !has_axis_expr(&from.in_slice) {
+                                return Err(EmitError::InvalidField {
+                                    field: "Convert.from_map",
+                                    value: format!(
+                                        "mapping `{from_map}` lacks axis expression in `in_slice`: `{}`",
+                                        from.in_slice
+                                    ),
+                                });
+                            }
+                            if !has_axis_expr(&to.in_slice) {
+                                return Err(EmitError::InvalidField {
+                                    field: "Convert.to_map",
+                                    value: format!(
+                                        "mapping `{to_map}` lacks axis expression in `in_slice`: `{}`",
+                                        to.in_slice
+                                    ),
+                                });
+                            }
+                        }
+                        (Some(_), None) => {
+                            return Err(EmitError::InvalidField {
+                                field: "Convert.to_map",
+                                value: format!(
+                                    "mapping `{to_map}` missing from `mappings` (cannot mix with `{from_map}`)"
+                                ),
+                            });
+                        }
+                        (None, Some(_)) => {
+                            return Err(EmitError::InvalidField {
+                                field: "Convert.from_map",
+                                value: format!(
+                                    "mapping `{from_map}` missing from `mappings` (cannot mix with `{to_map}`)"
+                                ),
+                            });
+                        }
+                        (None, None) => {}
+                    }
+                }
                 let (name, is_mut) = strip_mut(bind);
                 if *assign {
                     if !defined.contains(name) || !mutable.contains(name) {
@@ -364,7 +423,7 @@ fn validate_stmts(
                 let mut child_def = defined.clone();
                 let mut child_mut = mutable.clone();
                 child_def.insert(var.clone());
-                validate_stmts(body, &mut child_def, &mut child_mut)?;
+                validate_stmts(body, maps, &mut child_def, &mut child_mut)?;
             }
             Stmt::Branch {
                 cond,
@@ -379,8 +438,8 @@ fn validate_stmts(
                     });
                 }
                 require_defined("Branch.cond", cond, defined)?;
-                validate_stmts(then_body, &mut defined.clone(), &mut mutable.clone())?;
-                validate_stmts(else_body, &mut defined.clone(), &mut mutable.clone())?;
+                validate_stmts(then_body, maps, &mut defined.clone(), &mut mutable.clone())?;
+                validate_stmts(else_body, maps, &mut defined.clone(), &mut mutable.clone())?;
             }
         }
     }
@@ -411,5 +470,43 @@ mod tests {
 
         let leaked = r#"{"fn_name":"s","model_type":"M","state_type":"S","params":[{"name":"x","ty":"usize"}],"stmts":[{"kind":"For","var":"_i","bound":"2","body":[{"kind":"Run","bind":"inner","path":"p","context":"Main","transfer":"Noop","state_expr":"&mut ()","args":["x"]}]}],"result":"inner"}"#;
         assert!(ScheduleSpec::from_json(leaked).is_err());
+    }
+
+    /// Distinct-mapping Convert without axis expressions or mixed with undefined mappings is rejected.
+    #[test]
+    fn rejects_phantom_convert_without_axis_expr() {
+        let numeric = r#"{
+            "fn_name": "s", "model_type": "M", "state_type": "S",
+            "params": [{"name": "x", "ty": "usize"}],
+            "mappings": [
+                {"name": "A", "sequence": "1", "chip": "1", "cluster": "2", "slice": "64", "in_slice": "256"},
+                {"name": "B", "sequence": "1", "chip": "1", "cluster": "2", "slice": "64", "in_slice": "512"}
+            ],
+            "stmts": [{"kind": "Convert", "bind": "y", "from_map": "A", "to_map": "B", "transfer": "Switch", "arg": "x"}],
+            "result": "y"
+        }"#;
+        assert!(ScheduleSpec::from_json(numeric).is_err());
+
+        let mixed = r#"{
+            "fn_name": "s", "model_type": "M", "state_type": "S",
+            "params": [{"name": "x", "ty": "usize"}],
+            "mappings": [
+                {"name": "A", "sequence": "1", "chip": "1", "cluster": "1", "slice": "1", "in_slice": "Rows, Hidden"}
+            ],
+            "stmts": [{"kind": "Convert", "bind": "y", "from_map": "A", "to_map": "Missing", "transfer": "Tdma", "arg": "x"}],
+            "result": "y"
+        }"#;
+        assert!(ScheduleSpec::from_json(mixed).is_err());
+
+        let noop_same = r#"{
+            "fn_name": "s", "model_type": "M", "state_type": "S",
+            "params": [{"name": "x", "ty": "usize"}],
+            "mappings": [
+                {"name": "A", "sequence": "1", "chip": "1", "cluster": "1", "slice": "1", "in_slice": "256"}
+            ],
+            "stmts": [{"kind": "Convert", "bind": "y", "from_map": "A", "to_map": "A", "transfer": "Noop", "arg": "x"}],
+            "result": "y"
+        }"#;
+        assert!(ScheduleSpec::from_json(noop_same).is_ok());
     }
 }

@@ -1,6 +1,6 @@
 //! Plain-ANF Rust source renderer for a validated [`ScheduleSpec`].
 
-use super::{MappingSpec, ScheduleSpec, Stmt};
+use super::{MappingSpec, ScheduleSpec, Stmt, strip_m_macro};
 use crate::{Context, Quant, Quantization, Transfer};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -22,21 +22,8 @@ enum ConvertForm {
     Module,
 }
 
-fn strip_m_macro(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed
-        .strip_prefix("m![")
-        .and_then(|rest| rest.strip_suffix(']'))
-        .map(str::trim)
-        .unwrap_or(trimmed)
-}
-
 fn is_unit_level(raw: &str) -> bool {
     strip_m_macro(raw) == "1"
-}
-
-fn has_axis_expr(raw: &str) -> bool {
-    strip_m_macro(raw).chars().any(|c| c.is_ascii_alphabetic())
 }
 
 fn is_hbm_spec(map: &MappingSpec) -> bool {
@@ -53,21 +40,23 @@ fn convert_form(
         return ConvertForm::PassThrough;
     }
     match (maps.get(from_map), maps.get(to_map)) {
-        (Some(from), Some(to)) => {
-            if has_axis_expr(&from.in_slice) && has_axis_expr(&to.in_slice) {
-                match (is_hbm_spec(from), is_hbm_spec(to)) {
-                    (true, false) => ConvertForm::Marker("to_dm"),
-                    (false, true) => ConvertForm::Marker("to_hbm"),
-                    (false, false) => ConvertForm::Marker("repartition"),
-                    (true, true) => ConvertForm::Marker("repack"),
-                }
-            } else {
-                ConvertForm::PassThrough
-            }
-        }
+        (Some(from), Some(to)) => match (is_hbm_spec(from), is_hbm_spec(to)) {
+            (true, false) => ConvertForm::Marker("to_dm"),
+            (false, true) => ConvertForm::Marker("to_hbm"),
+            (false, false) => ConvertForm::Marker("repartition"),
+            (true, true) => ConvertForm::Marker("repack"),
+        },
         (None, None) => ConvertForm::Module,
-        _ => ConvertForm::PassThrough,
+        _ => unreachable!("ScheduleSpec::validate rejects mixed mapping definitions"),
     }
+}
+
+fn begin_transfer(context: Context, transfer: Option<Transfer>) -> Transfer {
+    transfer.unwrap_or(match context {
+        Context::Tdma => Transfer::Tdma,
+        Context::Pdma => Transfer::Pdma,
+        Context::Main | Context::Sub => Transfer::Noop,
+    })
 }
 
 fn has_ident_token(expr: &str, ident: &str) -> bool {
@@ -336,9 +325,10 @@ fn emit_stmts(stmts: &[Stmt], depth: usize, maps: &HashMap<&str, &MappingSpec>, 
                 state_bind,
                 path,
                 context,
+                transfer,
                 args,
             } => {
-                let m = method_expr(*context, Transfer::Noop, None);
+                let m = method_expr(*context, begin_transfer(*context, *transfer), None);
                 let a = format_args(args);
                 let _ = writeln!(
                     out,
@@ -377,21 +367,21 @@ mod tests {
         "fn_name": "run_step", "model_type": "SampleModel", "state_type": "SampleState", "result_type": "usize",
         "params": [{"name": "x", "ty": "usize"}, {"name": "use_fast", "ty": "bool"}],
         "mappings": [
-            {"name": "DmAct", "sequence": "1", "chip": "1", "cluster": "2", "slice": "256", "in_slice": "256"},
-            {"name": "DmAttn", "sequence": "m![1]", "chip": "m![1]", "cluster": "m![2]", "slice": "m![128]", "in_slice": "m![512]"}
+            {"name": "DmAct", "sequence": "1", "chip": "1", "cluster": "Hidden / 256", "slice": "Hidden % 256 / 16 # 64", "in_slice": "Rows, Hidden % 16"},
+            {"name": "DmAttn", "sequence": "m![1]", "chip": "m![1]", "cluster": "m![Hidden / 256]", "slice": "m![Hidden % 256 / 8 # 64]", "in_slice": "m![Rows, Hidden % 8]"}
         ],
         "stmts": [
             {"kind": "Begin", "bind": "staged", "state_bind": "token", "path": "norm", "context": "Sub", "args": ["x"]},
             {"kind": "Convert", "bind": "aligned", "from_map": "DmAct", "to_map": "DmAttn", "transfer": "Switch", "arg": "staged"},
             {"kind": "For", "var": "i", "bound": "2", "body": [
-                {"kind": "Run", "bind": "_iter", "path": "attn", "context": "Main", "transfer": "Noop", "quantization": "Fp8", "state_expr": "&mut *state", "args": ["aligned", "i"]}
+                {"kind": "Run", "bind": "_iter", "path": "attn", "context": "Main", "transfer": "Noop", "quantization": "Fp8", "state_expr": "&mut *state", "args": ["&aligned", "i"]}
             ]},
             {"kind": "Branch", "cond": "use_fast", "then_body": [
                 {"kind": "Run", "bind": "_fast", "path": "mlp", "context": "Main", "transfer": "Noop", "state_expr": "&mut ()", "args": ["token"]}
             ], "else_body": [
                 {"kind": "Run", "bind": "_slow", "path": "mlp", "context": "Sub", "transfer": "Noop", "quantization": "Bf16", "state_expr": "&mut ()", "args": ["token"]}
             ]},
-            {"kind": "Run", "bind": "out", "path": "head", "context": "Tdma", "transfer": "Tdma", "state_expr": "&mut ()", "args": ["aligned"]}
+            {"kind": "Run", "bind": "out", "path": "head", "context": "Tdma", "transfer": "Tdma", "state_expr": "&mut ()", "args": ["&aligned"]}
         ],
         "result": "out"
     }"#;
@@ -500,10 +490,14 @@ mod tests {
             .unwrap();
         let harness = format!(
             "{emitted}\n\
+            axes![Rows = 8, Hidden = 512];\n\
+            type ActDm = furiosa_opt_core::DmOf<bf16, DmAct>;\n\
+            type AttnDm = furiosa_opt_core::DmOf<bf16, DmAttn>;\n\
             pub struct SampleState; pub struct Leaf;\n\
             pub struct SampleModel {{ pub norm: Leaf, pub attn: Leaf, pub mlp: Leaf, pub head: Leaf }}\n\
-            impl<E> Module<Begin<usize>, E, &mut ()> for Leaf {{ type Output = (usize, usize); fn forward(&self, _: &mut Device, _: E, _: &mut (), Begin(x): Begin<usize>) -> Self::Output {{ (x, x) }} }}\n\
-            impl<E> Module<(usize, usize), E, &mut SampleState> for Leaf {{ type Output = usize; fn forward(&self, _: &mut Device, _: E, _: &mut SampleState, (x, i): (usize, usize)) -> usize {{ x + i }} }}\n\
+            impl<E> Module<Begin<usize>, E, &mut ()> for Leaf {{ type Output = (ActDm, usize); fn forward(&self, _: &mut Device, _: E, _: &mut (), Begin(_): Begin<usize>) -> Self::Output {{ unreachable!() }} }}\n\
+            impl<E> Module<(&AttnDm, usize), E, &mut SampleState> for Leaf {{ type Output = usize; fn forward(&self, _: &mut Device, _: E, _: &mut SampleState, (_, i): (&AttnDm, usize)) -> usize {{ i }} }}\n\
+            impl<E> Module<&AttnDm, E, &mut ()> for Leaf {{ type Output = usize; fn forward(&self, _: &mut Device, _: E, _: &mut (), _: &AttnDm) -> usize {{ 0 }} }}\n\
             impl<E> Module<usize, E, &mut ()> for Leaf {{ type Output = usize; fn forward(&self, _: &mut Device, _: E, _: &mut (), x: usize) -> usize {{ x }} }}\n"
         );
         compile_against_core("emit", &harness);
@@ -647,5 +641,101 @@ mod tests {
             impl<E> Module<usize, E, &mut ()> for Leaf {{ type Output = usize; fn forward(&self, _: &mut Device, _: E, _: &mut (), x: usize) -> usize {{ x }} }}\n"
         );
         compile_against_core("assign-carry", &harness);
+    }
+
+    /// Distinct-mapping Convert always emits real Convert DMA ops (never phantom pass-through).
+    #[test]
+    fn distinct_convert_emits_real_ops_never_passthrough() {
+        let spec = r#"{
+            "fn_name": "real_converts",
+            "model_type": "()",
+            "state_type": "()",
+            "result_type": "HbmTensor<bf16, m![1], m![Hidden, Rows]>",
+            "params": [{"name": "x", "ty": "&HbmTensor<bf16, m![1], m![Rows, Hidden]>"}],
+            "mappings": [
+                {"name": "HbmA", "sequence": "1", "chip": "1", "cluster": "1", "slice": "1", "in_slice": "Rows, Hidden"},
+                {"name": "HbmB", "sequence": "1", "chip": "1", "cluster": "1", "slice": "1", "in_slice": "Hidden, Rows"},
+                {"name": "DmA", "sequence": "1", "chip": "1", "cluster": "Hidden / 256", "slice": "Hidden % 256 / 16 # 64", "in_slice": "Rows, Hidden % 16"},
+                {"name": "DmB", "sequence": "1", "chip": "1", "cluster": "Hidden / 256", "slice": "Hidden % 256 / 8 # 64", "in_slice": "Rows, Hidden % 8"}
+            ],
+            "stmts": [
+                {"kind": "Convert", "bind": "a", "from_map": "HbmA", "to_map": "DmA", "transfer": "Tdma", "arg": "x"},
+                {"kind": "Convert", "bind": "b", "from_map": "DmA", "to_map": "DmB", "transfer": "Switch", "arg": "&a"},
+                {"kind": "Convert", "bind": "c", "from_map": "DmB", "to_map": "HbmA", "transfer": "Tdma", "arg": "b"},
+                {"kind": "Convert", "bind": "d", "from_map": "HbmA", "to_map": "HbmB", "transfer": "Hbm", "arg": "&c"}
+            ],
+            "result": "d"
+        }"#;
+        let emitted = ScheduleSpec::from_json(spec).unwrap().emit_rust().unwrap();
+        for forbidden in ["let a = x;", "let b = &a;", "let c = b;", "let d = &c;"] {
+            assert!(
+                !emitted.contains(forbidden),
+                "unexpected phantom pass-through `{forbidden}` in:\n{emitted}"
+            );
+        }
+        for needle in [
+            "Convert::<HbmA, DmA, { Transfer::Tdma }>::to_dm(device, x)",
+            "Convert::<DmA, DmB, { Transfer::Switch }>::repartition(device, &a)",
+            "Convert::<DmB, HbmA, { Transfer::Tdma }>::to_hbm(device, b)",
+            "Convert::<HbmA, HbmB, { Transfer::Hbm }>::repack(device, &c)",
+        ] {
+            assert!(
+                emitted.contains(needle),
+                "missing `{needle}` in:\n{emitted}"
+            );
+        }
+        let harness = format!("{emitted}\naxes![Rows = 8, Hidden = 512];\n");
+        compile_against_core("real-converts", &harness);
+    }
+
+    /// Stmt::Begin emits Tdma/Pdma Transfer from context or explicit override and compiles cleanly.
+    #[test]
+    fn begin_stmt_emits_transfer_and_compiles() {
+        let spec = r#"{
+            "fn_name": "hoisted_combine",
+            "model_type": "CombineHost",
+            "state_type": "()",
+            "result_type": "usize",
+            "params": [{"name": "x", "ty": "usize"}],
+            "stmts": [
+                {"kind": "Begin", "bind": "_b0", "state_bind": "h0", "path": "combine", "context": "Tdma", "args": ["x"]},
+                {"kind": "Begin", "bind": "_b1", "state_bind": "h1", "path": "combine", "context": "Pdma", "args": ["x"]},
+                {"kind": "Begin", "bind": "_b2", "state_bind": "h2", "path": "combine", "context": "Main", "transfer": "Tdma", "args": ["x"]},
+                {"kind": "Run", "bind": "out", "path": "combine", "context": "Main", "transfer": "Noop", "state_expr": "&mut ()", "args": ["h0", "h1", "h2"]}
+            ],
+            "result": "out"
+        }"#;
+        let emitted = ScheduleSpec::from_json(spec).unwrap().emit_rust().unwrap();
+        for needle in [
+            "Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Inherit }>, &mut (), Begin(x)",
+            "Method::<{ Context::Pdma }, { Transfer::Pdma }, { Quant::Inherit }>, &mut (), Begin(x)",
+            "Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>, &mut (), Begin(x)",
+        ] {
+            assert!(
+                emitted.contains(needle),
+                "missing `{needle}` in:\n{emitted}"
+            );
+        }
+        let harness = format!(
+            "{emitted}\n\
+            pub struct Leaf; pub struct CombineHost {{ pub combine: Leaf }}\n\
+            impl Module<Begin<usize>, Method<{{ Context::Tdma }}, {{ Transfer::Tdma }}, {{ Quant::Inherit }}>, &mut ()> for Leaf {{\n\
+                type Output = ((), usize);\n\
+                fn forward(&self, _: &mut Device, _: Method<{{ Context::Tdma }}, {{ Transfer::Tdma }}, {{ Quant::Inherit }}>, _: &mut (), Begin(x): Begin<usize>) -> Self::Output {{ ((), x) }}\n\
+            }}\n\
+            impl Module<Begin<usize>, Method<{{ Context::Pdma }}, {{ Transfer::Pdma }}, {{ Quant::Inherit }}>, &mut ()> for Leaf {{\n\
+                type Output = ((), usize);\n\
+                fn forward(&self, _: &mut Device, _: Method<{{ Context::Pdma }}, {{ Transfer::Pdma }}, {{ Quant::Inherit }}>, _: &mut (), Begin(x): Begin<usize>) -> Self::Output {{ ((), x) }}\n\
+            }}\n\
+            impl Module<Begin<usize>, Method<{{ Context::Main }}, {{ Transfer::Tdma }}, {{ Quant::Inherit }}>, &mut ()> for Leaf {{\n\
+                type Output = ((), usize);\n\
+                fn forward(&self, _: &mut Device, _: Method<{{ Context::Main }}, {{ Transfer::Tdma }}, {{ Quant::Inherit }}>, _: &mut (), Begin(x): Begin<usize>) -> Self::Output {{ ((), x) }}\n\
+            }}\n\
+            impl Module<(usize, usize, usize), Method<{{ Context::Main }}, {{ Transfer::Noop }}, {{ Quant::Inherit }}>, &mut ()> for Leaf {{\n\
+                type Output = usize;\n\
+                fn forward(&self, _: &mut Device, _: Method<{{ Context::Main }}, {{ Transfer::Noop }}, {{ Quant::Inherit }}>, _: &mut (), (a, b, c): (usize, usize, usize)) -> usize {{ a + b + c }}\n\
+            }}\n"
+        );
+        compile_against_core("begin-transfer", &harness);
     }
 }
