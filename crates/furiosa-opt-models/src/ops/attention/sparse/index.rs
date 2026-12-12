@@ -548,8 +548,8 @@ impl<
     ) -> Self::Output {
         const {
             assert!(
-                matches!(CONTEXT, Context::Main),
-                "IndexSelect executes on Main"
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "IndexSelect executes on Main or Sub"
             );
             assert!(
                 matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
@@ -638,8 +638,8 @@ impl<
     ) -> Self::Output {
         const {
             assert!(
-                matches!(CONTEXT, Context::Main),
-                "IndexSelect executes on Main"
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "IndexSelect executes on Main or Sub"
             );
             assert!(
                 matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
@@ -861,8 +861,8 @@ impl<
     ) -> Self::Output {
         const {
             assert!(
-                matches!(CONTEXT, Context::Main),
-                "IndexSelect executes on Main"
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "IndexSelect executes on Main or Sub"
             );
             assert!(
                 matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
