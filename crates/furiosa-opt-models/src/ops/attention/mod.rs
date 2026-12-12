@@ -1,8 +1,8 @@
 //! Scaled dot-product attention: each query's softmax-weighted values over the keys it sees.
 
-use crate::Op;
 use crate::load::Load;
 use crate::ops::linear;
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::specialize::attention::{Flash, Strategy};
 use crate::tensor::cache::KeyValue;
 use crate::tensor::memory::residency::Residency;
@@ -12,6 +12,7 @@ use crate::tensor::{
     mapping::Rows as Layout,
     parallel::Chip,
 };
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 pub use split::{Packed, Split};
 use std::marker::PhantomData;
@@ -72,18 +73,45 @@ impl<
     Heads: AxisName,
     Bias,
 >
-    Op<(
+    !Op<(
         &Rows<D, Queries, Width>,
         &Rows<D, Keys, KvWidth>,
         &Rows<D, Keys, KvWidth>,
         Bias,
     )> for Attention<PhantomData<Heads>, Scale>
 {
+}
+
+impl<
+    D: Scalar,
+    Width: AxisName,
+    KvWidth: AxisName,
+    Queries: AxisName,
+    Keys: AxisName,
+    Heads: AxisName,
+    Bias,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &Rows<D, Queries, Width>,
+            &Rows<D, Keys, KvWidth>,
+            &Rows<D, Keys, KvWidth>,
+            Bias,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Attention<PhantomData<Heads>, Scale>
+{
     type Output = Rows<D, Queries, Width>;
 
     fn forward(
         &self,
         _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         _: (
             &Rows<D, Queries, Width>,
             &Rows<D, Keys, KvWidth>,
@@ -92,6 +120,18 @@ impl<
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Attention executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "Attention requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Attention requires Quant::Inherit or Quant::Bf16"
+            );
             assert!(Heads::SIZE > 0 && Width::SIZE > 0 && Width::SIZE % Heads::SIZE == 0);
             assert!(KvWidth::SIZE > 0 && KvWidth::SIZE % (Width::SIZE / Heads::SIZE) == 0);
             assert!(Width::SIZE % KvWidth::SIZE == 0);
@@ -107,25 +147,139 @@ impl<
     Queries: AxisName,
     Keys: AxisName,
     Heads: AxisName,
+    Bias,
+    PlainEnvArg: PlainEnv,
 >
-    Op<(
+    Module<
+        (
+            &Rows<D, Queries, Width>,
+            &Rows<D, Keys, KvWidth>,
+            &Rows<D, Keys, KvWidth>,
+            Bias,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Attention<PhantomData<Heads>, Scale>
+{
+    type Output = Rows<D, Queries, Width>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &Rows<D, Queries, Width>,
+            &Rows<D, Keys, KvWidth>,
+            &Rows<D, Keys, KvWidth>,
+            Bias,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    D: Scalar,
+    Width: AxisName,
+    KvWidth: AxisName,
+    Queries: AxisName,
+    Keys: AxisName,
+    Heads: AxisName,
+>
+    !Op<(
         &Rows<D, Queries, Width>,
         &Rows<D, Keys, KvWidth>,
         &Rows<D, Keys, KvWidth>,
     )> for Attention<PhantomData<Heads>, Scale>
+{
+}
+
+impl<
+    D: Scalar,
+    Width: AxisName,
+    KvWidth: AxisName,
+    Queries: AxisName,
+    Keys: AxisName,
+    Heads: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &Rows<D, Queries, Width>,
+            &Rows<D, Keys, KvWidth>,
+            &Rows<D, Keys, KvWidth>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Attention<PhantomData<Heads>, Scale>
 {
     type Output = Rows<D, Queries, Width>;
 
     fn forward(
         &self,
         device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
         (query, key, value): (
             &Rows<D, Queries, Width>,
             &Rows<D, Keys, KvWidth>,
             &Rows<D, Keys, KvWidth>,
         ),
     ) -> Self::Output {
-        self.forward(device, (query, key, value, ()))
+        Module::forward(self, device, method, state, (query, key, value, ()))
+    }
+}
+
+impl<
+    D: Scalar,
+    Width: AxisName,
+    KvWidth: AxisName,
+    Queries: AxisName,
+    Keys: AxisName,
+    Heads: AxisName,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &Rows<D, Queries, Width>,
+            &Rows<D, Keys, KvWidth>,
+            &Rows<D, Keys, KvWidth>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Attention<PhantomData<Heads>, Scale>
+{
+    type Output = Rows<D, Queries, Width>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &Rows<D, Queries, Width>,
+            &Rows<D, Keys, KvWidth>,
+            &Rows<D, Keys, KvWidth>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

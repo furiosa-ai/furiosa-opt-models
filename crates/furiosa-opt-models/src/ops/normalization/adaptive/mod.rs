@@ -8,6 +8,7 @@ use crate::Op;
 use crate::load::Load;
 use crate::ops::index::packed::{Group, Packed, Rows, Table};
 use crate::ops::normalization::{Lanes, Root, Scale, Squares};
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::residency::Residency;
 use furiosa_opt_std::prelude::*;
@@ -123,10 +124,35 @@ impl<
     const EPSILON: usize,
     G,
 >
-    Op<(
+    !Op<(
         &'x Rows<Packed<T, A, V>, Width, Chips>,
         &'m (Table<Width, Chips>, Table<Width, Chips>),
     )> for AdaptiveRms<Width, EPSILON, Chips, G>
+{
+}
+
+impl<
+    'x,
+    'm,
+    T: AxisName,
+    A: AxisName,
+    V: AxisName,
+    Width: AxisName,
+    Chips: M,
+    const EPSILON: usize,
+    G,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (
+            &'x Rows<Packed<T, A, V>, Width, Chips>,
+            &'m (Table<Width, Chips>, Table<Width, Chips>),
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for AdaptiveRms<Width, EPSILON, Chips, G>
 where
     G: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
 {
@@ -135,14 +161,76 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, modulation): (
             &'x Rows<Packed<T, A, V>, Width, Chips>,
             &'m (Table<Width, Chips>, Table<Width, Chips>),
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "AdaptiveRms executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "AdaptiveRms requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "AdaptiveRms requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let mut output = HbmTensor::new();
-        self.forward(device, (input, &mut output, modulation));
+        Op::forward(self, device, (input, &mut output, modulation));
         output
+    }
+}
+
+impl<
+    'x,
+    'm,
+    T: AxisName,
+    A: AxisName,
+    V: AxisName,
+    Width: AxisName,
+    Chips: M,
+    const EPSILON: usize,
+    G,
+    PlainEnvArg: PlainEnv,
+>
+    crate::Module<
+        (
+            &'x Rows<Packed<T, A, V>, Width, Chips>,
+            &'m (Table<Width, Chips>, Table<Width, Chips>),
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for AdaptiveRms<Width, EPSILON, Chips, G>
+where
+    G: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = Rows<Packed<T, A, V>, Width, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &'x Rows<Packed<T, A, V>, Width, Chips>,
+            &'m (Table<Width, Chips>, Table<Width, Chips>),
+        ),
+    ) -> Self::Output {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -169,7 +257,27 @@ impl<Width: AxisName, const EPSILON: usize, X: M> FinalNorm<Width, EPSILON, X> {
 pub type Shift<W, Chips = m![1]> = (HbmTensor<bf16, Chips, m![W]>, HbmTensor<bf16, Chips, m![W]>);
 
 impl<'x, 's, R: AxisName, Width: AxisName, const EPSILON: usize, X: M, T>
-    Op<(&'x Rows<R, Width, X>, &'s Shift<Width, X>)> for FinalNorm<Width, EPSILON, X, T>
+    !Op<(&'x Rows<R, Width, X>, &'s Shift<Width, X>)> for FinalNorm<Width, EPSILON, X, T>
+{
+}
+
+impl<
+    'x,
+    's,
+    R: AxisName,
+    Width: AxisName,
+    const EPSILON: usize,
+    X: M,
+    T,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (&'x Rows<R, Width, X>, &'s Shift<Width, X>),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for FinalNorm<Width, EPSILON, X, T>
 where
     T: Borrow<HbmTensor<bf16, X, m![Width]>>,
 {
@@ -178,10 +286,26 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, (shift, scale)): (&'x Rows<R, Width, X>, &'s Shift<Width, X>),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "FinalNorm executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "FinalNorm requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "FinalNorm requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let weight: Feature<bf16, Width, X> = self.weight.tensor().view().to_dm(&mut device.tdma);
-        let weight = self.forward(&mut *device, &weight);
+        let weight = Op::forward(self, &mut *device, &weight);
         let scale: Feature<bf16, Width, X> = scale.view().to_dm(&mut device.tdma);
         let gain: Operand<Width, X> = device
             .main
@@ -197,7 +321,7 @@ where
             .vector_final()
             .to_vrf(&mut device.sub);
         let shift: Feature<bf16, Width, X> = shift.view().to_dm(&mut device.tdma);
-        let shift = self.forward(&mut *device, &shift);
+        let shift = Op::forward(self, &mut *device, &shift);
         let mut output = HbmTensor::new();
         for tile in 0..Strips::<R>::SIZE {
             let rows: Tile<bf16, Width, X> = {
@@ -256,9 +380,39 @@ where
                 .cast::<bf16, m![Width % 8 # 16]>()
                 .commit_trim::<m![Width % 8]>()
                 .commit();
-            Strips::<R>::new().forward(&mut *device, (&modulated, &mut output, tile));
+            Op::forward(
+                &Strips::<R>::new(),
+                &mut *device,
+                (&modulated, &mut output, tile),
+            );
         }
         output
+    }
+}
+
+impl<'x, 's, R: AxisName, Width: AxisName, const EPSILON: usize, X: M, T, PlainEnvArg: PlainEnv>
+    crate::Module<(&'x Rows<R, Width, X>, &'s Shift<Width, X>), PlainEnvArg, &mut ()>
+    for FinalNorm<Width, EPSILON, X, T>
+where
+    T: Borrow<HbmTensor<bf16, X, m![Width]>>,
+{
+    type Output = Rows<R, Width, X>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&'x Rows<R, Width, X>, &'s Shift<Width, X>),
+    ) -> Self::Output {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -548,7 +702,7 @@ mod tests {
         input: &Rows<Packed<T, A, V>, Hidden>,
         modulation: &(Table<Hidden>, Table<Hidden>),
     ) -> Rows<Packed<T, A, V>, Hidden> {
-        norm.forward(device, (input, modulation))
+        crate::Module::forward(norm, device, (), &mut (), (input, modulation))
     }
 
     /// Every row is normalized and modulated by its span's table row, as the FP64 definition
@@ -567,7 +721,7 @@ mod tests {
         input: &Rows<Sequence, Hidden>,
         modulation: &Shift<Hidden>,
     ) -> Rows<Sequence, Hidden> {
-        norm.forward(device, (input, modulation))
+        crate::Module::forward(norm, device, (), &mut (), (input, modulation))
     }
     /// Each row's RMS normalization rounds to BF16 before its timestep's modulation, which rounds
     /// again: both roundings as the host computes them, within one BF16 step of a near tie.

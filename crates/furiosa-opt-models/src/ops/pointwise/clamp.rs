@@ -1,9 +1,10 @@
 //! torch's `clamp`: every element held between two bounds fixed when the kernel compiles.
 
 use super::{Float, Segment, Width, Window};
-use crate::Op;
 use crate::load::Load;
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::scalar::F32;
+use crate::{Module, Op};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -18,12 +19,48 @@ impl<Lower, Upper> Default for Clamp<Lower, Upper> {
 }
 
 impl<D: Float, S: M + 'static, Chips: M, const LOWER: usize, const UPPER: usize>
-    Op<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
+    !Op<&HbmTensor<D, Chips, S>> for Clamp<F32<LOWER>, F32<UPPER>>
+{
+}
+
+impl<
+    D: Float,
+    S: M + 'static,
+    Chips: M,
+    const LOWER: usize,
+    const UPPER: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&HbmTensor<D, Chips, S>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for Clamp<F32<LOWER>, F32<UPPER>>
 {
     type Output = HbmTensor<D, Chips, S>;
 
-    /// Each window raised to the lower bound, then lowered to the upper one, in one DM round trip.
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &HbmTensor<D, Chips, S>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Clamp executes on Main or Sub"
+            );
+            assert!(
+                matches!(
+                    TRANSFER,
+                    Transfer::Noop | Transfer::Tdma | Transfer::Pdma | Transfer::Hbm
+                ),
+                "Clamp requires Transfer::Noop, Transfer::Tdma, Transfer::Pdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Clamp requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         Window::<S>::map(device, input, |device, input| {
             device
                 .main
@@ -42,10 +79,39 @@ impl<D: Float, S: M + 'static, Chips: M, const LOWER: usize, const UPPER: usize>
     }
 }
 
+impl<
+    D: Float,
+    S: M + 'static,
+    Chips: M,
+    const LOWER: usize,
+    const UPPER: usize,
+    PlainEnvArg: PlainEnv,
+> Module<&HbmTensor<D, Chips, S>, PlainEnvArg, &mut ()> for Clamp<F32<LOWER>, F32<UPPER>>
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &HbmTensor<D, Chips, S>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Clamp;
-    use crate::Op;
+    use crate::Module;
     use crate::tensor::scalar::F32;
     use crate::tests::DEVICE;
     use furiosa_opt_std::{prelude::*, runtime::launch};
@@ -58,7 +124,7 @@ mod tests {
         device: &mut Device,
         input: &HbmTensor<f32, m![1], m![Features]>,
     ) -> HbmTensor<f32, m![1], m![Features]> {
-        Unit::default().forward(device, input)
+        Unit::default().forward(device, (), &mut (), input)
     }
 
     /// Every element equals torch's `clamp(x, -1, 1)`, bit for bit.

@@ -8,6 +8,7 @@ use furiosa_opt_std::prelude::*;
 use crate::Module;
 use crate::load::Load;
 use crate::ops::convolution::windowed::PadMode;
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::live::Small;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
@@ -659,9 +660,22 @@ where
     }
 }
 
-impl<'x, Taps, Channels, R, Chips, W, Env>
-    Module<&'x HbmTensor<bf16, Chips, m![R, Channels]>, Env, &mut ConvState<Taps, Channels, Chips>>
-    for CausalConv1d<Taps, Channels, Chips, W>
+impl<
+    'x,
+    Taps,
+    Channels,
+    R,
+    Chips,
+    W,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        &'x HbmTensor<bf16, Chips, m![R, Channels]>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut ConvState<Taps, Channels, Chips>,
+    > for CausalConv1d<Taps, Channels, Chips, W>
 where
     Taps: AxisName,
     Channels: AxisName,
@@ -674,10 +688,24 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        _env: Env,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut ConvState<Taps, Channels, Chips>,
         input: &'x HbmTensor<bf16, Chips, m![R, Channels]>,
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "CausalConv1d executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "CausalConv1d requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "CausalConv1d requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         if const { R::SIZE >= 128 && R::SIZE.is_multiple_of(128) && SliceGroups::<Channels>::SIZE >= 32 }
         {
             self.convolve_tiled::<R, 128, 32, 31, 4, false>(device, state, input, R::SIZE)
@@ -691,13 +719,57 @@ where
     }
 }
 
-impl<'x, 'l, Taps, Channels, R, Chips, W, Env>
+impl<'x, Taps, Channels, R, Chips, W, PlainEnvArg: PlainEnv>
+    Module<
+        &'x HbmTensor<bf16, Chips, m![R, Channels]>,
+        PlainEnvArg,
+        &mut ConvState<Taps, Channels, Chips>,
+    > for CausalConv1d<Taps, Channels, Chips, W>
+where
+    Taps: AxisName,
+    Channels: AxisName,
+    R: AxisName,
+    Chips: M,
+    W: Borrow<HbmTensor<bf16, Chips, m![Taps, Channels]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Channels]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut ConvState<Taps, Channels, Chips>,
+        input: &'x HbmTensor<bf16, Chips, m![R, Channels]>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    'x,
+    'l,
+    Taps,
+    Channels,
+    R,
+    Chips,
+    W,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
     Module<
         (
             &'x HbmTensor<bf16, Chips, m![R, Channels]>,
             &'l crate::tensor::scalar::Value<Chips>,
         ),
-        Env,
+        Method<CONTEXT, TRANSFER, QUANT>,
         &mut ConvState<Taps, Channels, Chips>,
     > for CausalConv1d<Taps, Channels, Chips, W>
 where
@@ -712,13 +784,27 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        _env: Env,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut ConvState<Taps, Channels, Chips>,
         (input, live): (
             &'x HbmTensor<bf16, Chips, m![R, Channels]>,
             &'l crate::tensor::scalar::Value<Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "CausalConv1d executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "CausalConv1d requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "CausalConv1d requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let count = live.extent::<m![R]>().clamp(1, R::SIZE);
         if const { R::SIZE >= 128 && R::SIZE.is_multiple_of(128) && SliceGroups::<Channels>::SIZE >= 32 }
         {
@@ -731,10 +817,59 @@ where
     }
 }
 
-impl<'x, Taps, Channels, R, Chips, W, Env>
+impl<'x, 'l, Taps, Channels, R, Chips, W, PlainEnvArg: PlainEnv>
+    Module<
+        (
+            &'x HbmTensor<bf16, Chips, m![R, Channels]>,
+            &'l crate::tensor::scalar::Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut ConvState<Taps, Channels, Chips>,
+    > for CausalConv1d<Taps, Channels, Chips, W>
+where
+    Taps: AxisName,
+    Channels: AxisName,
+    R: AxisName,
+    Chips: M,
+    W: Borrow<HbmTensor<bf16, Chips, m![Taps, Channels]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Channels]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut ConvState<Taps, Channels, Chips>,
+        input: (
+            &'x HbmTensor<bf16, Chips, m![R, Channels]>,
+            &'l crate::tensor::scalar::Value<Chips>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    'x,
+    Taps,
+    Channels,
+    R,
+    Chips,
+    W,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
     Module<
         &'x Small<HbmTensor<bf16, Chips, m![R, Channels]>>,
-        Env,
+        Method<CONTEXT, TRANSFER, QUANT>,
         &mut ConvState<Taps, Channels, Chips>,
     > for CausalConv1d<Taps, Channels, Chips, W>
 where
@@ -749,10 +884,24 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        _env: Env,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut ConvState<Taps, Channels, Chips>,
         input: &'x Small<HbmTensor<bf16, Chips, m![R, Channels]>>,
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "CausalConv1d executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "CausalConv1d requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "CausalConv1d requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let out = if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
             self.convolve_tiled::<R, 32, 8, 7, 4, false>(device, state, &input.0, R::SIZE)
         } else {
@@ -762,13 +911,57 @@ where
     }
 }
 
-impl<'x, 'l, Taps, Channels, R, Chips, W, Env>
+impl<'x, Taps, Channels, R, Chips, W, PlainEnvArg: PlainEnv>
+    Module<
+        &'x Small<HbmTensor<bf16, Chips, m![R, Channels]>>,
+        PlainEnvArg,
+        &mut ConvState<Taps, Channels, Chips>,
+    > for CausalConv1d<Taps, Channels, Chips, W>
+where
+    Taps: AxisName,
+    Channels: AxisName,
+    R: AxisName,
+    Chips: M,
+    W: Borrow<HbmTensor<bf16, Chips, m![Taps, Channels]>>,
+{
+    type Output = Small<HbmTensor<bf16, Chips, m![R, Channels]>>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut ConvState<Taps, Channels, Chips>,
+        input: &'x Small<HbmTensor<bf16, Chips, m![R, Channels]>>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    'x,
+    'l,
+    Taps,
+    Channels,
+    R,
+    Chips,
+    W,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
     Module<
         (
             &'x Small<HbmTensor<bf16, Chips, m![R, Channels]>>,
             &'l crate::tensor::scalar::Value<Chips>,
         ),
-        Env,
+        Method<CONTEXT, TRANSFER, QUANT>,
         &mut ConvState<Taps, Channels, Chips>,
     > for CausalConv1d<Taps, Channels, Chips, W>
 where
@@ -783,13 +976,27 @@ where
     fn forward(
         &self,
         device: &mut Device,
-        _env: Env,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut ConvState<Taps, Channels, Chips>,
         (input, live): (
             &'x Small<HbmTensor<bf16, Chips, m![R, Channels]>>,
             &'l crate::tensor::scalar::Value<Chips>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "CausalConv1d executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "CausalConv1d requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "CausalConv1d requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let count = live.extent::<m![R]>().clamp(1, R::SIZE);
         let out = if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
             self.convolve_tiled::<R, 32, 8, 7, 4, true>(device, state, &input.0, count)
@@ -797,6 +1004,45 @@ where
             self.convolve_tiled::<R, 8, 1, 1, 8, true>(device, state, &input.0, count)
         };
         Small(out)
+    }
+}
+
+impl<'x, 'l, Taps, Channels, R, Chips, W, PlainEnvArg: PlainEnv>
+    Module<
+        (
+            &'x Small<HbmTensor<bf16, Chips, m![R, Channels]>>,
+            &'l crate::tensor::scalar::Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut ConvState<Taps, Channels, Chips>,
+    > for CausalConv1d<Taps, Channels, Chips, W>
+where
+    Taps: AxisName,
+    Channels: AxisName,
+    R: AxisName,
+    Chips: M,
+    W: Borrow<HbmTensor<bf16, Chips, m![Taps, Channels]>>,
+{
+    type Output = Small<HbmTensor<bf16, Chips, m![R, Channels]>>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut ConvState<Taps, Channels, Chips>,
+        input: (
+            &'x Small<HbmTensor<bf16, Chips, m![R, Channels]>>,
+            &'l crate::tensor::scalar::Value<Chips>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

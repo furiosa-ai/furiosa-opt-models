@@ -7,6 +7,7 @@ use crate::ops::linear::Groups;
 use crate::ops::normalization::span::Owned;
 use crate::ops::normalization::{Blocked, Chunk, Spread};
 use crate::ops::pointwise::{Float, add::Add};
+use crate::schedule::algebra::{Context as ExecContext, Method, PlainEnv, Quant, Transfer};
 use crate::specialize::index::{
     FEATURES,
     embedding::{BLOCK, REST, SPAN},
@@ -635,12 +636,79 @@ impl<Weight> Lookup<Weight> {
 }
 
 impl<D: Scalar, Vocabulary: AxisName, Width: AxisName, Rows: AxisName, Chips: M + 'static>
-    Op<&HbmTensor<i32, Chips, m![Rows]>> for Lookup<HbmTensor<D, Chips, m![Vocabulary, Width]>>
+    !Op<&HbmTensor<i32, Chips, m![Rows]>> for Lookup<HbmTensor<D, Chips, m![Vocabulary, Width]>>
+{
+}
+
+impl<
+    D: Scalar,
+    Vocabulary: AxisName,
+    Width: AxisName,
+    Rows: AxisName,
+    Chips: M + 'static,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&HbmTensor<i32, Chips, m![Rows]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for Lookup<HbmTensor<D, Chips, m![Vocabulary, Width]>>
 {
     type Output = HbmTensor<D, Chips, m![Rows, Width]>;
 
-    fn forward(&self, _: &mut Device, _: &HbmTensor<i32, Chips, m![Rows]>) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        _: &HbmTensor<i32, Chips, m![Rows]>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(
+                    CONTEXT,
+                    ExecContext::Tdma | ExecContext::Main | ExecContext::Sub
+                ),
+                "Lookup executes on Tdma, Main, or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "Lookup requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Lookup requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         todo!("NPU embedding lookup into contiguous rows")
+    }
+}
+
+impl<
+    D: Scalar,
+    Vocabulary: AxisName,
+    Width: AxisName,
+    Rows: AxisName,
+    Chips: M + 'static,
+    PlainEnvArg: PlainEnv,
+> Module<&HbmTensor<i32, Chips, m![Rows]>, PlainEnvArg, &mut ()>
+    for Lookup<HbmTensor<D, Chips, m![Vocabulary, Width]>>
+{
+    type Output = HbmTensor<D, Chips, m![Rows, Width]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &HbmTensor<i32, Chips, m![Rows]>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Tdma }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

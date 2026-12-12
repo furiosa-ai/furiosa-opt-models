@@ -13,12 +13,13 @@ use furiosa_opt_std::prelude::BitReq::{Ignore, One};
 use furiosa_opt_std::prelude::*;
 
 use super::{RouteSlots, Routes};
-use crate::Op;
 use crate::load::Load;
 use crate::ops::linear::grouped_moe::{DIRECT_SMALL_MAX_ROWS, is_direct_small};
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::{self, Value};
+use crate::{Module, Op};
 
 axes![Two = 2, Lane = 2];
 
@@ -1445,7 +1446,23 @@ impl<
     const PACK_SLOTS: bool,
     First,
     LocalIds,
-> Op<(&Routes<Rows, TopK, Chips>, &Value<Chips>)>
+> !Op<(&Routes<Rows, TopK, Chips>, &Value<Chips>)>
+    for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
+{
+}
+
+impl<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    const PACK_SLOTS: bool,
+    First,
+    LocalIds,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&Routes<Rows, TopK, Chips>, &Value<Chips>), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
 where
     First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
@@ -1457,10 +1474,62 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (routes, count): (&Routes<Rows, TopK, Chips>, &Value<Chips>),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "RouteDispatch executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "RouteDispatch requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "RouteDispatch requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let live_rows = count.extent::<m![Rows]>();
         self.dispatch(device, routes, live_rows, Some(count))
+    }
+}
+
+impl<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    const PACK_SLOTS: bool,
+    First,
+    LocalIds,
+    PlainEnvArg: PlainEnv,
+> Module<(&Routes<Rows, TopK, Chips>, &Value<Chips>), PlainEnvArg, &mut ()>
+    for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+    PackSlotsDispatch<PACK_SLOTS>: PackSlotsRun,
+{
+    type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&Routes<Rows, TopK, Chips>, &Value<Chips>),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -1473,7 +1542,24 @@ impl<
     const PACK_SLOTS: bool,
     First,
     LocalIds,
-> Op<&Routes<Rows, TopK, Chips>> for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
+> !Op<&Routes<Rows, TopK, Chips>>
+    for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
+{
+}
+
+impl<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    const PACK_SLOTS: bool,
+    First,
+    LocalIds,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&Routes<Rows, TopK, Chips>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
 where
     First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
     LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
@@ -1481,8 +1567,64 @@ where
 {
     type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
 
-    fn forward(&self, device: &mut Device, routes: &Routes<Rows, TopK, Chips>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        routes: &Routes<Rows, TopK, Chips>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "RouteDispatch executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "RouteDispatch requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "RouteDispatch requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         self.dispatch(device, routes, Rows::SIZE, None)
+    }
+}
+
+impl<
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    const PACK_SLOTS: bool,
+    First,
+    LocalIds,
+    PlainEnvArg: PlainEnv,
+> Module<&Routes<Rows, TopK, Chips>, PlainEnvArg, &mut ()>
+    for RouteDispatch<LocalExperts, Chips, PACK_SLOTS, First, LocalIds>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    LocalIds: Borrow<HbmTensor<i32, Chips, m![LocalExperts, 1 # 2]>>,
+    PackSlotsDispatch<PACK_SLOTS>: PackSlotsRun,
+{
+    type Output = Compaction<LocalExperts, Rows, TopK, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &Routes<Rows, TopK, Chips>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

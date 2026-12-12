@@ -70,19 +70,24 @@ impl<
     const Q: Quant,
 > Module<(&Routes<R, K, C>, &Value<C>), Method<CTX, TR, Q>, &mut ()> for RoutePlan<E, C, PACK, D>
 where
-    D: for<'a> Op<(&'a Routes<R, K, C>, &'a Value<C>), Output = Compaction<E, R, K, C>>,
+    D: for<'a, 's> Module<
+            (&'a Routes<R, K, C>, &'a Value<C>),
+            Method<CTX, TR, Q>,
+            &'s mut (),
+            Output = Compaction<E, R, K, C>,
+        >,
 {
     type Output = Compaction<E, R, K, C>;
 
     fn forward(
         &self,
         device: &mut Device,
-        _: Method<CTX, TR, Q>,
-        _: &mut (),
+        method: Method<CTX, TR, Q>,
+        state: &mut (),
         input: (&Routes<R, K, C>, &Value<C>),
     ) -> Self::Output {
         const { check_plan(CTX, TR, Q) }
-        self.dispatch.forward(device, input)
+        self.dispatch.forward(device, method, state, input)
     }
 }
 
@@ -98,19 +103,24 @@ impl<
     const Q: Quant,
 > Module<&Routes<R, K, C>, Method<CTX, TR, Q>, &mut ()> for RoutePlan<E, C, PACK, D>
 where
-    D: for<'a> Op<&'a Routes<R, K, C>, Output = Compaction<E, R, K, C>>,
+    D: for<'a, 's> Module<
+            &'a Routes<R, K, C>,
+            Method<CTX, TR, Q>,
+            &'s mut (),
+            Output = Compaction<E, R, K, C>,
+        >,
 {
     type Output = Compaction<E, R, K, C>;
 
     fn forward(
         &self,
         device: &mut Device,
-        _: Method<CTX, TR, Q>,
-        _: &mut (),
+        method: Method<CTX, TR, Q>,
+        state: &mut (),
         routes: &Routes<R, K, C>,
     ) -> Self::Output {
         const { check_plan(CTX, TR, Q) }
-        self.dispatch.forward(device, routes)
+        self.dispatch.forward(device, method, state, routes)
     }
 }
 

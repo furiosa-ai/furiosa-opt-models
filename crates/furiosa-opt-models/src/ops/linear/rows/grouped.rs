@@ -7312,11 +7312,9 @@ pub(super) fn load_quantized_dm_owned<
     DmTensor<f8e4m3, Chips, Cluster<R>, Slices<I, O, R>, Lines<I, O, R>>,
     ActScaleDm<I, O, R, Chips>,
 ) {
-    const {
-        assert!(P == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts || P == 1);
-        assert!(<Hr<R> as M>::SIZE == 128);
-        assert!(PacketK::<I, O, Tile>::SIZE >= 8);
-    }
+    assert!(P == CopyParts::<I, O, R>::SIZE || P == 1);
+    assert!(<Hr<R> as M>::SIZE == 128);
+    assert!(PacketK::<I, O, Tile>::SIZE >= 8);
     let coded: DmTensor<f8e4m3, Chips, Cluster<R>, Slices<I, O, R>, Lines<I, O, R>> = if const {
         P == 1
             && KGroup::<I, O, R>::SIZE > 1
@@ -7906,7 +7904,10 @@ pub(crate) struct PairedHalfPasses<I, O, R>(PhantomData<(I, O, R)>);
 
 impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PairedHalfPasses<I, O, R> {
     const NAME: Ident = Ident::new("PairedHalfPasses");
-    const SIZE: usize = Passes::<I, O, R>::SIZE / 2;
+    const SIZE: usize = {
+        let half = Passes::<I, O, R>::SIZE / 2;
+        if half == 0 { 1 } else { half }
+    };
 }
 
 #[derive(Clone, Debug)]
@@ -7946,8 +7947,21 @@ impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PairedBurstRowPad<I, O,
     const SIZE: usize = 256 / (PassOutputs::<I, O, R>::SIZE / PairedBurstCols::<I, O, R>::SIZE);
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct PairedPassOutputs<I, O, R>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName> AxisName for PairedPassOutputs<I, O, R> {
+    const NAME: Ident = Ident::new("PairedPassOutputs");
+    const SIZE: usize = if Passes::<I, O, R>::SIZE.is_multiple_of(2) {
+        PassOutputs::<I, O, R>::SIZE
+    } else {
+        O::SIZE / 2
+    };
+}
+
 pub(super) type Pho<O> = Symbol<PairedHalfOut<O>>;
 pub(super) type Php<I, O, R> = Symbol<PairedHalfPasses<I, O, R>>;
+pub(super) type Pnp<I, O, R> = Symbol<PairedPassOutputs<I, O, R>>;
 pub(crate) type PairedCluster<O> = m![O / ({ Pho<O> })];
 pub(crate) type PairedKept<I, O, R, const C0: usize> = m![
     O % ({ Np<I, O, R> }) / ({ Ns<I, O, R> }),
@@ -8581,7 +8595,7 @@ pub(super) fn store_paired_block<I: AxisName, O: AxisName, R: AxisName, Chips: M
             { Symbol<C0Rows<I, O, R, 128>> },
             O / ({ Pho<O> }),
             { Php<I, O, R> },
-            O % ({ Np<I, O, R> })
+            O % ({ Pnp<I, O, R> })
         ]>()
     }
     .tile::<m![R / 128], 1, m![
@@ -8589,14 +8603,14 @@ pub(super) fn store_paired_block<I: AxisName, O: AxisName, R: AxisName, Chips: M
         { Symbol<C0Rows<I, O, R, 128>> },
         O / ({ Pho<O> }),
         { Php<I, O, R> },
-        O % ({ Np<I, O, R> })
+        O % ({ Pnp<I, O, R> })
     ]>(block128)
     .tile::<m![{ Php<I, O, R> }], 1, m![
         R / 128 = 1 #{!} (R / 128),
         { Symbol<C0Rows<I, O, R, 128>> },
         O / ({ Pho<O> }),
         { Php<I, O, R> } = 1 #{!} ({ Php<I, O, R> }),
-        O % ({ Np<I, O, R> })
+        O % ({ Pnp<I, O, R> })
     ]>(pair_pass);
     if const {
         !(KeptOutputs::<I, O, R>::SIZE * 2).is_multiple_of(HBM_UNIT)
@@ -8719,27 +8733,22 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         PairedFp8Weight<I, O, R, Chips, Tile>,
         PairedScaleDm<I, O, R, Chips, C0>,
     ) {
-        const {
-            assert!(<Passes<I, O, R> as AxisName>::SIZE.is_multiple_of(2));
-            assert!(
-                <Chunked<I, O, R> as AxisName>::SIZE == <Chunked<I, O, Tile> as AxisName>::SIZE
-            );
-            assert!(
-                <SliceOutputs<I, O, R> as AxisName>::SIZE
-                    .is_multiple_of(<PacketBlock<I, O, Tile> as AxisName>::SIZE)
-            );
-            assert!(
-                <Np<I, O, R> as M>::SIZE
-                    .is_multiple_of(<PacketBlock<I, O, Tile> as AxisName>::SIZE)
-            );
-            assert!(PacketK::<I, O, Tile>::SIZE >= 8);
-        }
+        assert!(<Passes<I, O, R> as AxisName>::SIZE.is_multiple_of(2));
+        assert!(<Chunked<I, O, R> as AxisName>::SIZE == <Chunked<I, O, Tile> as AxisName>::SIZE);
+        assert!(
+            <SliceOutputs<I, O, R> as AxisName>::SIZE
+                .is_multiple_of(<PacketBlock<I, O, Tile> as AxisName>::SIZE)
+        );
+        assert!(
+            <Np<I, O, R> as M>::SIZE.is_multiple_of(<PacketBlock<I, O, Tile> as AxisName>::SIZE)
+        );
+        assert!(PacketK::<I, O, Tile>::SIZE >= 8);
         // SAFETY: `O` splits evenly into `2` cluster halves, each holding `HalfPasses` passes of `Np`.
         let codes: PairedFp8Weight<I, O, R, Chips, Tile> = unsafe {
             self.codes.view().reshape::<Chips, m![
                 O / ({ Pho<O> }),
                 { Php<I, O, R> },
-                O % ({ Np<I, O, R> }) / ({ Pb<I, O, Tile> }),
+                O % ({ Pnp<I, O, R> }) / ({ Pb<I, O, Tile> }),
                 I / ({ Ks<I, O, Tile> }),
                 O % ({ Pb<I, O, Tile> }) / ({ Po<I, O, Tile> }),
                 I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
@@ -8750,7 +8759,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         .tile::<m![{ Php<I, O, R> }], 1, m![
             O / ({ Pho<O> }),
             { Php<I, O, R> } = 1 # ({ Php<I, O, R> }),
-            O % ({ Np<I, O, R> }) / ({ Pb<I, O, Tile> }),
+            O % ({ Pnp<I, O, R> }) / ({ Pb<I, O, Tile> }),
             I / ({ Ks<I, O, Tile> }),
             O % ({ Pb<I, O, Tile> }) / ({ Po<I, O, Tile> }),
             I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
@@ -8762,12 +8771,12 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         let scales: PairedScaleDm<I, O, R, Chips, C0> = unsafe {
             self.scales
                 .view()
-                .reshape::<Chips, m![O / ({ Pho<O> }), { Php<I, O, R> }, O % ({ Np<I, O, R> })]>()
+                .reshape::<Chips, m![O / ({ Pho<O> }), { Php<I, O, R> }, O % ({ Pnp<I, O, R> })]>()
         }
         .tile::<m![{ Php<I, O, R> }], 1, m![
             O / ({ Pho<O> }),
             { Php<I, O, R> } = 1 # ({ Php<I, O, R> }),
-            O % ({ Np<I, O, R> })
+            O % ({ Pnp<I, O, R> })
         ]>(pair_pass)
         .to_dm(&mut device.tdma);
         (codes, scales)
@@ -8788,14 +8797,14 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
                 { Symbol<C0Rows<I, O, R, C0>> } # R,
                 O / ({ Pho<O> }),
                 { Php<I, O, R> },
-                O % ({ Np<I, O, R> })
+                O % ({ Pnp<I, O, R> })
             ]>()
         }
         .tile::<m![{ Php<I, O, R> }], 1, m![
             { Symbol<C0Rows<I, O, R, C0>> } # R,
             O / ({ Pho<O> }),
             { Php<I, O, R> } = 1 #{!} ({ Php<I, O, R> }),
-            O % ({ Np<I, O, R> })
+            O % ({ Pnp<I, O, R> })
         ]>(pair_pass);
         if const {
             !(KeptOutputs::<I, O, R>::SIZE * 2).is_multiple_of(HBM_UNIT)

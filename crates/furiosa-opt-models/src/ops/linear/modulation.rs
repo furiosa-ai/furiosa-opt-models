@@ -7,6 +7,7 @@ use crate::ops::index::packed::{Modality, Table, Timestep};
 use crate::ops::linear::kernel;
 use crate::ops::normalization::Shift;
 use crate::ops::pointwise::activation::Silu;
+use crate::schedule::algebra::{Context as ExecContext, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::{self, Shard};
 use furiosa_opt_std::prelude::*;
@@ -59,7 +60,28 @@ impl<In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M>
 }
 
 impl<'x, In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T, B>
-    Op<&'x HbmTensor<f32, Chips, m![Timestep, In]>> for HeadModulation<In, W, TIMESTEP, Chips, T, B>
+    !Op<&'x HbmTensor<f32, Chips, m![Timestep, In]>>
+    for HeadModulation<In, W, TIMESTEP, Chips, T, B>
+{
+}
+
+impl<
+    'x,
+    In: AxisName,
+    W: AxisName,
+    const TIMESTEP: usize,
+    Chips: M,
+    T,
+    B,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        &'x HbmTensor<f32, Chips, m![Timestep, In]>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for HeadModulation<In, W, TIMESTEP, Chips, T, B>
 where
     T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<ShiftScale<W>> }, In]>>,
     B: Borrow<HbmTensor<f32, Chips, m![{ Symbol<ShiftScale<W>> }, 1 # 8]>>,
@@ -69,10 +91,27 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         time: &'x HbmTensor<f32, Chips, m![Timestep, In]>,
     ) -> Self::Output {
-        let activated = Silu.forward(&mut *device, time.view());
-        let projected = kernel::Biased::<Timestep>(PhantomData).forward(
+        const {
+            assert!(
+                matches!(CONTEXT, ExecContext::Main | ExecContext::Sub),
+                "HeadModulation executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "HeadModulation requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "HeadModulation requires Quant::Inherit or Quant::Bf16"
+            );
+        }
+        let activated = Op::forward(&Silu, &mut *device, time.view());
+        let projected = Op::forward(
+            &kernel::Biased::<Timestep>(PhantomData),
             &mut *device,
             ((self.weight.borrow(), self.bias.borrow()), activated.view()),
         );
@@ -100,6 +139,33 @@ where
             vector
         };
         (part(device, 0), part(device, 1))
+    }
+}
+
+impl<'x, In: AxisName, W: AxisName, const TIMESTEP: usize, Chips: M, T, B, PlainEnvArg: PlainEnv>
+    crate::Module<&'x HbmTensor<f32, Chips, m![Timestep, In]>, PlainEnvArg, &mut ()>
+    for HeadModulation<In, W, TIMESTEP, Chips, T, B>
+where
+    T: Borrow<HbmTensor<bf16, Chips, m![{ Symbol<ShiftScale<W>> }, In]>>,
+    B: Borrow<HbmTensor<f32, Chips, m![{ Symbol<ShiftScale<W>> }, 1 # 8]>>,
+{
+    type Output = Shift<W, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &'x HbmTensor<f32, Chips, m![Timestep, In]>,
+    ) -> Self::Output {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -582,7 +648,7 @@ mod tests {
         modulation: &HeadModulation<Time, Hidden, 1>,
         time: &HbmTensor<f32, m![1], m![Timestep, Time]>,
     ) -> Shift<Hidden> {
-        modulation.forward(device, time)
+        crate::Module::forward(modulation, device, (), &mut (), time)
     }
 
     /// The head modulation is `bf16(bf16(silu(t)) . w + b)` of the audio timestep, shift then

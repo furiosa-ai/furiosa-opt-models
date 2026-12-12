@@ -1,8 +1,9 @@
 //! torch's `softplus` with its default beta and threshold: `log(1 + exp(x))`, and `x` above 20.
 
 use super::{Float, Registers, Rows, Segment, Width, Window};
-use crate::Op;
 use crate::load::Load;
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 /// Above it torch's `softplus` returns its argument.
@@ -12,12 +13,43 @@ const THRESHOLD: f32 = 20.0;
 #[derive(Clone, Copy, Default, DeviceSend, Load)]
 pub struct Softplus;
 
-impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Softplus {
+impl<D: Float, S: M + 'static, Chips: M> !Op<&HbmTensor<D, Chips, S>> for Softplus {}
+
+impl<
+    D: Float,
+    S: M + 'static,
+    Chips: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&HbmTensor<D, Chips, S>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()> for Softplus
+{
     type Output = HbmTensor<D, Chips, S>;
 
-    /// Each window's `max(log(1 + exp(min(x, 20))), x)` in FP32, in three DM round trips; the log
-    /// exceeds `x` exactly where `x` is at most the threshold.
-    fn forward(&self, device: &mut Device, input: &HbmTensor<D, Chips, S>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &HbmTensor<D, Chips, S>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "Softplus executes on Main or Sub"
+            );
+            assert!(
+                matches!(
+                    TRANSFER,
+                    Transfer::Noop | Transfer::Tdma | Transfer::Pdma | Transfer::Hbm
+                ),
+                "Softplus requires Transfer::Noop, Transfer::Tdma, Transfer::Pdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Softplus requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         Window::<S>::map(device, input, |device, input| {
             let source: Registers<S, Chips> = device
                 .sub
@@ -62,10 +94,33 @@ impl<D: Float, S: M + 'static, Chips: M> Op<&HbmTensor<D, Chips, S>> for Softplu
     }
 }
 
+impl<D: Float, S: M + 'static, Chips: M, PlainEnvArg: PlainEnv>
+    Module<&HbmTensor<D, Chips, S>, PlainEnvArg, &mut ()> for Softplus
+{
+    type Output = HbmTensor<D, Chips, S>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &HbmTensor<D, Chips, S>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Softplus;
-    use crate::Op;
+    use crate::Module;
     use crate::tests::DEVICE;
     use furiosa_opt_std::{prelude::*, runtime::launch};
 
@@ -76,7 +131,7 @@ mod tests {
         device: &mut Device,
         input: &HbmTensor<f32, m![1], m![Steps]>,
     ) -> HbmTensor<f32, m![1], m![Steps]> {
-        Softplus.forward(device, input)
+        Softplus.forward(device, (), &mut (), input)
     }
 
     /// Every element is torch's `softplus(x)` to FP32 precision, `x` itself above the threshold.

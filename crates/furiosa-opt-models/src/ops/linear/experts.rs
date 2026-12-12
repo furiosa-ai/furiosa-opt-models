@@ -8,7 +8,7 @@
 use crate::Op;
 use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::{Chunk, FeatureSlices};
-use crate::schedule::algebra::Mapping;
+use crate::schedule::algebra::{Context, Mapping, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::axis::SixtyFour;
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::parallel::Chip;
@@ -211,37 +211,165 @@ impl<I: AxisName, Out: AxisName, const N: usize, C: M> Experts<I, Out, N, C> {
 }
 
 impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
-    Op<(&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>)> for Experts<I, Out, N, C>
+    !Op<(&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>)> for Experts<I, Out, N, C>
+{
+}
+
+impl<
+    I: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    K: AxisName,
+    const N: usize,
+    C: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    crate::Module<
+        (&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Experts<I, Out, N, C>
 {
     type Output = Rows<R, K, Out, C>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, indices): (&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "Experts projection executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "Experts projection requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Experts projection requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         self.evaluate(device, indices, |r, _| {
             input.view().tile::<m![R], 1, m![R = 1 # R, I]>(r)
         })
     }
 }
 
+impl<
+    I: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    K: AxisName,
+    const N: usize,
+    C: M,
+    PlainEnvArg: PlainEnv,
+> crate::Module<(&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>), PlainEnvArg, &mut ()>
+    for Experts<I, Out, N, C>
+{
+    type Output = Rows<R, K, Out, C>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&HbmTensor<bf16, C, m![R, I]>, &Indices<R, K, C>),
+    ) -> Self::Output {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<I: AxisName, Out: AxisName, R: AxisName, K: AxisName, const N: usize, C: M>
-    Op<(&Rows<R, K, I, C>, &Indices<R, K, C>)> for Experts<I, Out, N, C>
+    !Op<(&Rows<R, K, I, C>, &Indices<R, K, C>)> for Experts<I, Out, N, C>
+{
+}
+
+impl<
+    I: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    K: AxisName,
+    const N: usize,
+    C: M,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> crate::Module<(&Rows<R, K, I, C>, &Indices<R, K, C>), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for Experts<I, Out, N, C>
 {
     type Output = Rows<R, K, Out, C>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (input, indices): (&Rows<R, K, I, C>, &Indices<R, K, C>),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "Experts projection executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "Experts projection requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Experts projection requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         self.evaluate(device, indices, |r, k| {
             input
                 .view()
                 .tile::<m![R], 1, m![R = 1 # R, K, I]>(r)
                 .tile::<m![K], 1, m![R = 1 # R, K = 1 # K, I]>(k)
         })
+    }
+}
+
+impl<
+    I: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    K: AxisName,
+    const N: usize,
+    C: M,
+    PlainEnvArg: PlainEnv,
+> crate::Module<(&Rows<R, K, I, C>, &Indices<R, K, C>), PlainEnvArg, &mut ()>
+    for Experts<I, Out, N, C>
+{
+    type Output = Rows<R, K, Out, C>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&Rows<R, K, I, C>, &Indices<R, K, C>),
+    ) -> Self::Output {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -272,7 +400,7 @@ mod tests {
         input: &HbmTensor<bf16, Chip, m![Eight, In]>,
         indices: &Indices<Eight, Two>,
     ) -> Rows<Eight, Two, Out> {
-        experts.forward(device, (input, indices))
+        crate::Module::forward(experts, device, (), &mut (), (input, indices))
     }
 
     /// A selection of one of this chip's experts is its matrix's product with the row, rounded

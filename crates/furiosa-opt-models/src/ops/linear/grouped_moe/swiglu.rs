@@ -257,7 +257,7 @@ where
         input: &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
     ) -> Self::Output {
         let gate_up = self.gate_up.forward(&mut *device, input);
-        let mid = SwiGlu.forward(&mut *device, &gate_up);
+        let mid = crate::Module::forward(&SwiGlu, &mut *device, (), &mut (), &gate_up);
         self.down.forward(device, &mid)
     }
 }
@@ -1787,7 +1787,7 @@ where
 
         let e0 = read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, 0);
         let gu0 = self.experts[e0].gate_up.forward(&mut *device, activations);
-        let mid0 = SwiGlu.forward(&mut *device, &gu0);
+        let mid0 = crate::Module::forward(&SwiGlu, &mut *device, (), &mut (), &gu0);
         let out0 = self.experts[e0].down.forward(&mut *device, &mid0);
         let mut accum = scale_to_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
             device,
@@ -1799,7 +1799,7 @@ where
             let e =
                 read_active_expert::<LocalExperts, Chips>(device, &compaction.active_experts, idx);
             let gu = self.experts[e].gate_up.forward(&mut *device, activations);
-            let mid = SwiGlu.forward(&mut *device, &gu);
+            let mid = crate::Module::forward(&SwiGlu, &mut *device, (), &mut (), &gu);
             let out = self.experts[e].down.forward(&mut *device, &mid);
             accum = fma_accum_dm::<LocalExperts, Rows, Hidden, Chips>(
                 device,

@@ -1,6 +1,7 @@
 //! The selective scan: a state-space recurrence over live rows with caller-owned state.
 
-use crate::Op;
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 
 pub mod gated_delta;
@@ -23,7 +24,7 @@ pub struct SelectiveScan<Decay, Skip> {
 
 /// Selective state-space scan: a time step and an `A_log` per feature, `B` and `C` per state.
 impl<Width: AxisName, State: AxisName, Count: AxisName>
-    Op<(
+    !Op<(
         (
             &Rows<Width, Count>,
             &Rows<Width, Count>,
@@ -35,11 +36,38 @@ impl<Width: AxisName, State: AxisName, Count: AxisName>
     )>
     for SelectiveScan<HbmTensor<f32, m![1], m![Width, State]>, HbmTensor<f32, m![1], m![Width]>>
 {
+}
+
+impl<
+    Width: AxisName,
+    State: AxisName,
+    Count: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            (
+                &Rows<Width, Count>,
+                &Rows<Width, Count>,
+                &Rows<State, Count>,
+                &Rows<State, Count>,
+            ),
+            &Length,
+            &mut HbmTensor<f32, m![1], m![Width, State]>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SelectiveScan<HbmTensor<f32, m![1], m![Width, State]>, HbmTensor<f32, m![1], m![Width]>>
+{
     type Output = Rows<Width, Count, f32>;
 
     fn forward(
         &self,
         _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         _: (
             (
                 &Rows<Width, Count>,
@@ -51,7 +79,66 @@ impl<Width: AxisName, State: AxisName, Count: AxisName>
             &mut HbmTensor<f32, m![1], m![Width, State]>,
         ),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "SelectiveScan executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "SelectiveScan requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "SelectiveScan requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         todo!("NPU selective recurrence: FP32 history and output until gating")
+    }
+}
+
+impl<Width: AxisName, State: AxisName, Count: AxisName, PlainEnvArg: PlainEnv>
+    Module<
+        (
+            (
+                &Rows<Width, Count>,
+                &Rows<Width, Count>,
+                &Rows<State, Count>,
+                &Rows<State, Count>,
+            ),
+            &Length,
+            &mut HbmTensor<f32, m![1], m![Width, State]>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for SelectiveScan<HbmTensor<f32, m![1], m![Width, State]>, HbmTensor<f32, m![1], m![Width]>>
+{
+    type Output = Rows<Width, Count, f32>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            (
+                &Rows<Width, Count>,
+                &Rows<Width, Count>,
+                &Rows<State, Count>,
+                &Rows<State, Count>,
+            ),
+            &Length,
+            &mut HbmTensor<f32, m![1], m![Width, State]>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -65,7 +152,7 @@ impl<
     Head: AxisName,
     Count: AxisName,
 >
-    Op<(
+    !Op<(
         (
             &Rows<Width, Count>,
             &Rows<Heads, Count>,
@@ -76,11 +163,41 @@ impl<
         &mut HbmTensor<f32, m![1], m![Heads, Head, State]>,
     )> for SelectiveScan<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>
 {
+}
+
+impl<
+    Width: AxisName,
+    Groups: AxisName,
+    State: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    Count: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            (
+                &Rows<Width, Count>,
+                &Rows<Heads, Count>,
+                &HbmTensor<bf16, m![1], m![Count, Groups, State]>,
+                &HbmTensor<bf16, m![1], m![Count, Groups, State]>,
+            ),
+            &Length,
+            &mut HbmTensor<f32, m![1], m![Heads, Head, State]>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SelectiveScan<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>
+{
     type Output = Rows<Width, Count, f32>;
 
     fn forward(
         &self,
         _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         _: (
             (
                 &Rows<Width, Count>,
@@ -93,9 +210,74 @@ impl<
         ),
     ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "SelectiveScan executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "SelectiveScan requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "SelectiveScan requires Quant::Inherit or Quant::Bf16"
+            );
             assert!(Width::SIZE == Heads::SIZE * Head::SIZE);
             assert!(Heads::SIZE % Groups::SIZE == 0);
         }
         todo!()
+    }
+}
+
+impl<
+    Width: AxisName,
+    Groups: AxisName,
+    State: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    Count: AxisName,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            (
+                &Rows<Width, Count>,
+                &Rows<Heads, Count>,
+                &HbmTensor<bf16, m![1], m![Count, Groups, State]>,
+                &HbmTensor<bf16, m![1], m![Count, Groups, State]>,
+            ),
+            &Length,
+            &mut HbmTensor<f32, m![1], m![Heads, Head, State]>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for SelectiveScan<HbmTensor<f32, m![1], m![Heads]>, HbmTensor<f32, m![1], m![Heads]>>
+{
+    type Output = Rows<Width, Count, f32>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            (
+                &Rows<Width, Count>,
+                &Rows<Heads, Count>,
+                &HbmTensor<bf16, m![1], m![Count, Groups, State]>,
+                &HbmTensor<bf16, m![1], m![Count, Groups, State]>,
+            ),
+            &Length,
+            &mut HbmTensor<f32, m![1], m![Heads, Head, State]>,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
     }
 }

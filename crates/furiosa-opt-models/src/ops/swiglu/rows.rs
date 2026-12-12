@@ -540,7 +540,7 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
                 >()
             };
             input.view().to_hbm_view(&mut device.tdma, hbm_b);
-            Op::forward(self, device, &hbm)
+            crate::Module::forward(self, device, (), &mut (), &hbm)
         }
     }
 }
@@ -993,7 +993,7 @@ impl<'x, I: AxisName, R: AxisName, Chips: M>
         {
             prefix_swiglu::<I, R, Chips, 64>(device, input)
         } else {
-            self.forward(device, input)
+            crate::Module::forward(self, device, (), &mut (), input)
         }
     }
 }
@@ -1074,7 +1074,9 @@ pub(super) fn quantize_kept_blocks<
     input: &KeptDm<bf16, In, GateUp<I>, R, Chips>,
     live_blocks: Option<usize>,
 ) -> QuantizedRows<R, I, K, Chips> {
-    type Np<In, I, R> = Symbol<PassOutputs<In, GateUp<I>, R>>;
+    type Np<In, I, R> =
+        Symbol<crate::ops::linear::rows::grouped::PairedPassOutputs<In, GateUp<I>, R>>;
+    type RawNp<In, I, R> = Symbol<PassOutputs<In, GateUp<I>, R>>;
     type Ns<In, I, R> = Symbol<SliceOutputs<In, GateUp<I>, R>>;
     type Nr<In, I, R> = Symbol<KeptOutputs<In, GateUp<I>, R>>;
     type B<R> = Symbol<RowBlock<R>>;
@@ -1084,22 +1086,39 @@ pub(super) fn quantize_kept_blocks<
     type Mc<In, I, R> = Symbol<GateMulChunk<In, I, R>>;
     type Sr<const K: usize> = Symbol<KeptChunkStageRows<K>>;
     type Kc<I, const K: usize> = Symbol<KChunk<I, K>>;
+    #[derive(Clone, Debug)]
+    struct KeptBlkTerm<In, I, R>(PhantomData<(In, I, R)>);
+    impl<In: AxisName, I: AxisName, R: AxisName> AxisName for KeptBlkTerm<In, I, R> {
+        const NAME: Ident = Ident::new("SwiGluKeptBlkTerm");
+        const SIZE: usize = if Passes::<In, GateUp<I>, R>::SIZE.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+    }
+    type Kbt<In, I, R> = Symbol<KeptBlkTerm<In, I, R>>;
+    #[derive(Clone, Debug)]
+    struct HalfOutGroups<In, I, R>(PhantomData<(In, I, R)>);
+    impl<In: AxisName, I: AxisName, R: AxisName> AxisName for HalfOutGroups<In, I, R> {
+        const NAME: Ident = Ident::new("SwiGluHalfOutGroups");
+        const SIZE: usize =
+            PassOutputs::<In, GateUp<I>, R>::SIZE / SliceOutputs::<In, GateUp<I>, R>::SIZE;
+    }
+    type Hog<In, I, R> = Symbol<HalfOutGroups<In, I, R>>;
     type HalfKept<In, I, R> = m![
-        I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+        I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }) # ({ Hog<In, I, R> }),
         I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
         { B<R> } % ({ Hr<R> }) / 8
     ];
     type HalfElem<In, I, R> = m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> })];
 
-    const {
-        assert!(Half::<R>::SIZE == 128);
-        assert!(Passes::<In, GateUp<I>, R>::SIZE.is_multiple_of(2));
-        assert!(I::SIZE.is_multiple_of(PassOutputs::<In, GateUp<I>, R>::SIZE));
-        assert!(I::SIZE.is_multiple_of(K));
-        assert!(256usize.is_multiple_of(K));
-        assert!(KChunk::<I, K>::SIZE.is_multiple_of(8));
-        assert!(128usize.is_multiple_of(KeptChunkStageRows::<K>::SIZE));
-    }
+    assert!(Half::<R>::SIZE == 128);
+    assert!(Passes::<In, GateUp<I>, R>::SIZE.is_multiple_of(2));
+    assert!(I::SIZE.is_multiple_of(PassOutputs::<In, GateUp<I>, R>::SIZE));
+    assert!(I::SIZE.is_multiple_of(K));
+    assert!(256usize.is_multiple_of(K));
+    assert!(KChunk::<I, K>::SIZE.is_multiple_of(8));
+    assert!(128usize.is_multiple_of(KeptChunkStageRows::<K>::SIZE));
 
     let blocks = <Bs<R> as M>::SIZE;
     let mut codes: HbmTensor<
@@ -1112,7 +1131,7 @@ pub(super) fn quantize_kept_blocks<
     let start_block = |device: &mut Device, block: usize| {
         let blk = input.view().tile::<m![{ Bs<R> }], 1, m![
             { Bs<R> } = 1 # ({ Bs<R> }),
-            { Symbol<GateUp<I>> } / ({ Np<In, I, R> }),
+            { Symbol<GateUp<I>> } / ({ RawNp<In, I, R> }),
             { B<R> } % 8,
             { Symbol<GateUp<I>> } % ({ Nr<In, I, R> })
         ]>(block);
@@ -1120,22 +1139,22 @@ pub(super) fn quantize_kept_blocks<
         let paired = unsafe {
             blk.reshape::<Chips, m![{ B<R> } / ({ Hr<R> })], HalfKept<In, I, R>, m![
                 { Bs<R> } = 1 # ({ Bs<R> }),
-                Term,
+                { Kbt<In, I, R> },
                 I / ({ Np<In, I, R> }),
                 { B<R> } % 8,
                 I % ({ Nr<In, I, R> })
             ]>()
         };
-        let gate = paired.tile::<m![Term], 1, m![
+        let gate = paired.tile::<m![{ Kbt<In, I, R> }], 1, m![
             { Bs<R> } = 1 # ({ Bs<R> }),
-            Term = 1 # 2,
+            { Kbt<In, I, R> } = 1 # ({ Kbt<In, I, R> }),
             I / ({ Np<In, I, R> }),
             { B<R> } % 8,
             I % ({ Nr<In, I, R> })
         ]>(0);
-        let up = paired.tile::<m![Term], 1, m![
+        let up = paired.tile::<m![{ Kbt<In, I, R> }], 1, m![
             { Bs<R> } = 1 # ({ Bs<R> }),
-            Term = 1 # 2,
+            { Kbt<In, I, R> } = 1 # ({ Kbt<In, I, R> }),
             I / ({ Np<In, I, R> }),
             { B<R> } % 8,
             I % ({ Nr<In, I, R> })
@@ -1266,7 +1285,7 @@ pub(super) fn quantize_kept_blocks<
             m![{ B<R> } / ({ Hr<R> })],
             m![
                 { B<R> } % ({ Hr<R> }) / 8,
-                I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }) # ({ Hog<In, I, R> }),
                 I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> })
             ],
             m![{ B<R> } % 8],
@@ -1305,7 +1324,7 @@ pub(super) fn quantize_kept_blocks<
                 .view()
                 .reshape::<Chips, m![{ B<R> } / ({ Hr<R> })], m![
                     { B<R> } % ({ Hr<R> }) / 8,
-                    I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }),
+                    I % ({ Np<In, I, R> }) / ({ Ns<In, I, R> }) # ({ Hog<In, I, R> }),
                     I % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> })
                 ], m![{ B<R> } % 8]>()
         }

@@ -6138,7 +6138,10 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
 
         if rest > 0
             && active_tiles == tiles
-            && const { <PackedTiles<Rows, KvHeads, N> as M>::SIZE.is_multiple_of(4) }
+            && const {
+                <PackedTiles<Rows, KvHeads, N> as M>::SIZE.is_multiple_of(4)
+                    && (Head::SIZE <= 128 || <PackedTiles<Rows, KvHeads, N> as M>::SIZE >= 8)
+            }
         {
             if let Some((from_val, rest_val)) = history.shared_prefix_plan(device, rest) {
                 let shared_from =

@@ -57,7 +57,7 @@ where
                 bias: self.bias.borrow(),
                 pads: PhantomData,
             };
-        convolution.forward(device, input)
+        crate::Module::forward(&convolution, device, (), &mut (), input)
     }
 }
 

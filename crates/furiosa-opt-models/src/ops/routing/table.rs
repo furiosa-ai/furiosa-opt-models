@@ -12,12 +12,13 @@ use furiosa_opt_std::prelude::*;
 
 use super::Routes;
 use super::group_score::{NORM_FLOOR, UNIT_SCALE};
-use crate::Op;
 use crate::load::Load;
+use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
+use crate::{Module, Op};
 
 axes![Lane = 2, DualTableRows = 512];
 
@@ -87,7 +88,22 @@ impl<TopK: AxisName, Vocabulary: AxisName, const WEIGHT: u32, Chips: M, Table>
 
 /// Deterministic lookup assigning every selected expert the configured constant `WEIGHT`.
 impl<Rows: AxisName, TopK: AxisName, Vocabulary: AxisName, const WEIGHT: u32, Chips: M, Table>
-    Op<&HbmTensor<i32, Chips, m![Rows]>> for TableRouter<TopK, Vocabulary, WEIGHT, Chips, Table>
+    !Op<&HbmTensor<i32, Chips, m![Rows]>> for TableRouter<TopK, Vocabulary, WEIGHT, Chips, Table>
+{
+}
+
+impl<
+    Rows: AxisName,
+    TopK: AxisName,
+    Vocabulary: AxisName,
+    const WEIGHT: u32,
+    Chips: M,
+    Table,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<&HbmTensor<i32, Chips, m![Rows]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for TableRouter<TopK, Vocabulary, WEIGHT, Chips, Table>
 where
     Table: Borrow<HbmTensor<i32, Chips, m![Vocabulary, TopK, Lane]>>,
 {
@@ -96,8 +112,24 @@ where
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         tokens: &HbmTensor<i32, Chips, m![Rows]>,
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main | Context::Sub),
+                "TableRouter executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "TableRouter requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "TableRouter requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let chosen = self.lookup(device, tokens);
         let weights: PerSelection<f32, Rows, TopK, Chips> = device
             .main
@@ -119,6 +151,39 @@ where
     }
 }
 
+impl<
+    Rows: AxisName,
+    TopK: AxisName,
+    Vocabulary: AxisName,
+    const WEIGHT: u32,
+    Chips: M,
+    Table,
+    PlainEnvArg: PlainEnv,
+> Module<&HbmTensor<i32, Chips, m![Rows]>, PlainEnvArg, &mut ()>
+    for TableRouter<TopK, Vocabulary, WEIGHT, Chips, Table>
+where
+    Table: Borrow<HbmTensor<i32, Chips, m![Vocabulary, TopK, Lane]>>,
+{
+    type Output = Routes<Rows, TopK, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &HbmTensor<i32, Chips, m![Rows]>,
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<Act, Rows: AxisName, TopK: AxisName, Vocabulary: AxisName, const WEIGHT: u32, Chips: M, Table>
     Op<&(Act, HbmTensor<i32, Chips, m![Rows]>, Value<Chips>)>
     for TableRouter<TopK, Vocabulary, WEIGHT, Chips, Table>
@@ -132,7 +197,7 @@ where
         device: &mut Device,
         (_, tokens, _): &(Act, HbmTensor<i32, Chips, m![Rows]>, Value<Chips>),
     ) -> Self::Output {
-        Op::forward(self, device, tokens)
+        Module::forward(self, device, (), &mut (), tokens)
     }
 }
 

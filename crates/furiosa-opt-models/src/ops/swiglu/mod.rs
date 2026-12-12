@@ -17,7 +17,9 @@ use crate::Begin;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::normalization::span::Owned;
 use crate::ops::pointwise::SwiGlu;
-use crate::schedule::algebra::Mapping;
+use crate::schedule::algebra::{
+    Context as ExecContext, Mapping, Method, PlainEnv, Quant, Transfer,
+};
 use crate::tensor::form::Projections;
 use crate::tensor::live::Live;
 use crate::{Module, Op};
@@ -212,18 +214,75 @@ where
 /// Rows in HBM, a tile of rows at a time; as for rows on chip, the SiLU of the gate rounds to
 /// BF16 before it multiplies the up half.
 impl<'x, I: AxisName, R: AxisName, Chips: M>
-    Op<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>> for SwiGlu
+    !Op<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>> for SwiGlu
+{
+}
+
+impl<
+    'x,
+    I: AxisName,
+    R: AxisName,
+    Chips: M,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for SwiGlu
 {
     type Output = HbmTensor<bf16, Chips, m![R, I]>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         input: &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
     ) -> HbmTensor<bf16, Chips, m![R, I]> {
+        const {
+            assert!(
+                matches!(CONTEXT, ExecContext::Main | ExecContext::Sub),
+                "SwiGlu executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "SwiGlu requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "SwiGlu requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let mut output = HbmTensor::new();
         Op::forward(&SwiGlu, device, (input, &mut output));
         output
+    }
+}
+
+impl<'x, I: AxisName, R: AxisName, Chips: M, PlainEnvArg: PlainEnv>
+    Module<&'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>, PlainEnvArg, &mut ()>
+    for SwiGlu
+{
+    type Output = HbmTensor<bf16, Chips, m![R, I]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &'x HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>,
+    ) -> HbmTensor<bf16, Chips, m![R, I]> {
+        Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -416,7 +475,7 @@ mod tests {
         device: &mut Device,
         input: &HbmTensor<bf16, Chip, m![R, { Symbol<GateUp<I>> }]>,
     ) -> HbmTensor<bf16, Chip, m![R, I]> {
-        Op::forward(&SwiGlu, device, input)
+        Module::forward(&SwiGlu, device, (), &mut (), input)
     }
     #[device(chip = 1)]
     fn mlp_rows<H: AxisName, I: AxisName, R: AxisName>(

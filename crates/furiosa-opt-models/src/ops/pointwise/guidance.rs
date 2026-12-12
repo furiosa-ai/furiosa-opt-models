@@ -2,8 +2,9 @@
 //! variance.
 
 use super::{Flat, Part, Window};
-use crate::Op;
+use crate::schedule::algebra::{Context as ExecContext, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::scalar;
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Borrow, marker::PhantomData};
 
@@ -52,15 +53,43 @@ type Rows<S> = DmTensor<f32, m![1], m![1 # 2], Slices<S>, Elements<S>>;
 type Registers<S> = VrfTensor<f32, m![1], m![1 # 2], Slices<S>, Elements<S>>;
 
 impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
-    Op<(&[Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
+    !Op<(&[Values<Prediction>; 2], G)> for Combine<Prediction, Sample>
+{
+}
+
+impl<
+    Prediction: M + 'static,
+    Sample: M + 'static,
+    G: Borrow<Factor>,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<(&[Values<Prediction>; 2], G), Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for Combine<Prediction, Sample>
 {
     type Output = Values<Sample>;
 
     fn forward(
         &self,
         device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
         (predictions, scale): (&[Values<Prediction>; 2], G),
     ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, ExecContext::Main | ExecContext::Sub),
+                "Guidance Combine executes on Main or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "Guidance Combine requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Guidance Combine requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         let mut result = Values::<m![{Width<Sample>}]>::new();
         for index in 0..Sample::SIZE / Window::<Sample>::SIZE {
             // Indexed borrows, since `each_ref` builds raw pointers that device code cannot lower.
@@ -142,6 +171,29 @@ impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
     }
 }
 
+impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>, PlainEnvArg: PlainEnv>
+    Module<(&[Values<Prediction>; 2], G), PlainEnvArg, &mut ()> for Combine<Prediction, Sample>
+{
+    type Output = Values<Sample>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (&[Values<Prediction>; 2], G),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
 impl<Sample: M, G> Op<([Values<Sample>; 1], G)> for Combine<Sample, Sample> {
     type Output = Values<Sample>;
 
@@ -164,7 +216,7 @@ impl<Prediction: M + 'static, Sample: M + 'static, G: Borrow<Factor>>
         device: &mut Device,
         (predictions, scale): ([Values<Prediction>; 2], G),
     ) -> Values<Sample> {
-        self.forward(device, (&predictions, scale))
+        Module::forward(self, device, (), &mut (), (&predictions, scale))
     }
 }
 
@@ -181,7 +233,13 @@ impl<Prediction: M + 'static, Sample: M + 'static> Op<&mut Context<Prediction>>
     type Output = Values<Sample>;
 
     fn forward(&self, device: &mut Device, context: &mut Context<Prediction>) -> Values<Sample> {
-        self.forward(device, (&context.predictions, &context.scale))
+        Module::forward(
+            self,
+            device,
+            (),
+            &mut (),
+            (&context.predictions, &context.scale),
+        )
     }
 }
 

@@ -2374,7 +2374,7 @@ impl<D: Scalar, W: AxisName, R: AxisName, H: AxisName>
         device: &mut Device,
         (query, key, value): &(Rows<D, R, W>, Rows<D, R, W>, Rows<D, R, W>),
     ) -> Self::Output {
-        self.forward(device, (query, key, value))
+        crate::Module::forward(self, device, (), &mut (), (query, key, value))
     }
 }
 

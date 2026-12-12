@@ -27,6 +27,7 @@ use furiosa_opt_std::prelude::*;
 use crate::Op;
 use crate::load::{Checkpoint, Children, Context, Load, LoadError};
 use crate::ops::linear;
+use crate::schedule::algebra::{Context as ExecContext, Method, PlainEnv, Quant, Transfer};
 use crate::specialize::convolution::{Group, Narrow, Outputs, Slabs, Strategy};
 use crate::tensor::form::Weight;
 use crate::tensor::image::{Grid, Image};
@@ -71,7 +72,27 @@ pub type Bias<Out, X = Chip> = HbmTensor<f32, X, m![{ Symbol<Produced<Out>> }]>;
 
 /// The same length, taps `DILATION` samples apart and symmetric padding, in FP32; `input` holds
 /// zeros in its padding rows.
-impl<'x, D, In, Out, Tap, const DILATION: usize, P, S, X, T, B> Op<&'x Frames<D, In, S, X>>
+impl<'x, D, In, Out, Tap, const DILATION: usize, P, S, X, T, B> !Op<&'x Frames<D, In, S, X>>
+    for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, DILATION, P>
+{
+}
+
+impl<
+    'x,
+    D,
+    In,
+    Out,
+    Tap,
+    const DILATION: usize,
+    P,
+    S,
+    X,
+    T,
+    B,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> crate::Module<&'x Frames<D, In, S, X>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
     for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, DILATION, P>
 where
     D: MaterializableScalar + FetchCast<bf16>,
@@ -86,23 +107,78 @@ where
 {
     type Output = Frames<f32, Out, S, X>;
 
-    fn forward(&self, device: &mut Device, input: &'x Frames<D, In, S, X>) -> Self::Output {
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        input: &'x Frames<D, In, S, X>,
+    ) -> Self::Output {
         const {
+            assert!(
+                matches!(CONTEXT, ExecContext::Main),
+                "Convolution executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "Convolution requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Convolution requires Quant::Inherit or Quant::Bf16"
+            );
             assert!(matches!(
                 Strategy::of(1, Out::SIZE, Tap::SIZE, 1),
                 Strategy::Dense
             ));
             assert!(Tap::SIZE % 2 == 1 && (Tap::SIZE - 1) * DILATION / 2 <= LEAD);
         };
-        let output = Dense {
-            weight: self.weight.tensor(),
-            bias: self.bias.borrow(),
-        }
-        .forward(&mut *device, (input, DILATION));
+        let output = Op::forward(
+            &Dense {
+                weight: self.weight.tensor(),
+                bias: self.bias.borrow(),
+            },
+            &mut *device,
+            (input, DILATION),
+        );
         // SAFETY: the produced channels are the output channels.
         let mut output: Frames<f32, Out, S, X> = unsafe { output.reshape() };
         P::fill(device, &mut output);
         output
+    }
+}
+
+impl<'x, D, In, Out, Tap, const DILATION: usize, P, S, X, T, B, PlainEnvArg: PlainEnv>
+    crate::Module<&'x Frames<D, In, S, X>, PlainEnvArg, &mut ()>
+    for Convolution<Coefficients<In, Out, Tap, X, T>, B, 1, DILATION, P>
+where
+    D: MaterializableScalar + FetchCast<bf16>,
+    In: AxisName,
+    Out: AxisName,
+    Tap: AxisName,
+    P: Pads,
+    S: Window,
+    X: M,
+    T: Borrow<HbmTensor<bf16, X, m![{ Symbol<Produced<Out>> }, Tap, In]>>,
+    B: Borrow<Bias<Out, X>>,
+{
+    type Output = Frames<f32, Out, S, X>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &'x Frames<D, In, S, X>,
+    ) -> Self::Output {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
@@ -498,11 +574,67 @@ impl<I: AxisName, Out: AxisName, Tap: AxisName, T: AxisName> Op<&HbmTensor<f32, 
 #[derive(Default, DeviceSend, Load)]
 pub struct Transpose;
 
-impl<C: AxisName, T: AxisName> Op<&HbmTensor<f32, m![1], m![C, T]>> for Transpose {
+impl<C: AxisName, T: AxisName> !Op<&HbmTensor<f32, m![1], m![C, T]>> for Transpose {}
+
+impl<
+    C: AxisName,
+    T: AxisName,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> crate::Module<&HbmTensor<f32, m![1], m![C, T]>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for Transpose
+{
     type Output = HbmTensor<f32, m![1], m![T, C]>;
 
-    fn forward(&self, _: &mut Device, _: &HbmTensor<f32, m![1], m![C, T]>) -> Self::Output {
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        _: &HbmTensor<f32, m![1], m![C, T]>,
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(
+                    CONTEXT,
+                    ExecContext::Tdma | ExecContext::Main | ExecContext::Sub
+                ),
+                "Transpose executes on Tdma, Main, or Sub"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma | Transfer::Hbm),
+                "Transpose requires Transfer::Noop, Transfer::Tdma, or Transfer::Hbm"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Transpose requires Quant::Inherit or Quant::Bf16"
+            );
+        }
         todo!("NPU transpose from channel-first temporal features to contiguous feature rows")
+    }
+}
+
+impl<C: AxisName, T: AxisName, PlainEnvArg: PlainEnv>
+    crate::Module<&HbmTensor<f32, m![1], m![C, T]>, PlainEnvArg, &mut ()> for Transpose
+{
+    type Output = HbmTensor<f32, m![1], m![T, C]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &HbmTensor<f32, m![1], m![C, T]>,
+    ) -> Self::Output {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Main }, { Transfer::Tdma }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
     }
 }
 
