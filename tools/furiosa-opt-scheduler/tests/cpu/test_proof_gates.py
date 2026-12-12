@@ -2036,7 +2036,64 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                 / (attend_shared.MCAST_OV_DM_TBPS * (x.stream_tbps / 1.40) * 1e6)
             ),
         )
+    if law == "flash_fixed_base":
+        return eval_interval(m, lambda x: eval_fixed_base(x, params))
     raise AssertionError(f"unknown span law: {law}")
+
+
+def eval_fixed_base(m: Machine, params: Mapping[str, Any]) -> float:
+    """Solve 1-chip non-causal flash attention through the active attend engine."""
+    rows, ctx = int(params["rows"]), int(params["ctx"])
+    heads, hd = int(params["heads"]), int(params["head_dim"])
+    qd = heads * hd
+    allow_fb = str(params.get("mode", "fixed_base")) == "fixed_base"
+    ts = {
+        0: TensorSpec(
+            0,
+            "q",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"Rows": rows, "Heads": heads, "Head": hd}),
+            rows * qd * 2,
+        ),
+        1: TensorSpec(
+            1,
+            "k",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"Keys": ctx, "Heads": heads, "Head": hd}),
+            ctx * qd * 2,
+        ),
+        2: TensorSpec(
+            2,
+            "v",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"Keys": ctx, "Heads": heads, "Head": hd}),
+            ctx * qd * 2,
+        ),
+        3: TensorSpec(
+            3,
+            "o",
+            Space.HBM,
+            "bf16",
+            FrozenMapping({"Rows": rows, "Heads": heads, "Head": hd}),
+            rows * qd * 2,
+            macs=2 * rows * qd * ctx,
+        ),
+    }
+    op = Op(
+        "attend",
+        "attend",
+        OpRole.ATTEND,
+        (0, 1, 2),
+        (3,),
+        attrs=FrozenMapping(
+            {"ctx": ctx, "kv_heads": heads, "head_dim": hd, "allow_fixed_base": allow_fb}
+        ),
+    )
+    prog = Program("flash_1c", (0, 1, 2), (3,), (op,), FrozenMapping(ts), chips_hint=1)
+    return solve(prog, SearchSpec(machine=m, chips=1)).lower_bound_us
 
 
 def eval_window(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
@@ -5607,6 +5664,8 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
         )
         hit = next(s for s in specs if s.name == str(params["mode"]))
         return hit.dur_us
+    if law == "flash_fixed_base":
+        return eval_fixed_base(m, params)
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -5786,12 +5845,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 347 and not verdict.spans
+    assert len(spans) == 348 and not verdict.spans
     assert verdict.windows is not None and len(verdict.windows.windows) == 241
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 453
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 454
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

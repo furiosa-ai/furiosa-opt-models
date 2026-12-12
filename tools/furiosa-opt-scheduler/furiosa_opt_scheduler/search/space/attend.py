@@ -5,10 +5,11 @@ from __future__ import annotations
 import math
 from typing import NamedTuple
 
-from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec, dtype_bytes
+from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec
 from ...machine import kernel_laws as kl, laws
 from ...machine.spec import Machine
-from .attend_modes import append_attend_store, emit_attend_active_modes
+from .attend_modes import append_attend_store, emit_attend_active_modes, infer_attend_geom
+from .attend_overlap import fixed_base_us
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 
 
@@ -16,28 +17,6 @@ class AttendDma(NamedTuple):
     total: float
     pro: float
     kv_b: int
-
-
-def infer_attend_geom(
-    op: Op, ins: list[TensorSpec | None], rows: int, kv_b: int
-) -> tuple[int, int, int, bool]:
-    qt, qd = (ins[0] if ins else None), 4096
-    if qt is not None:
-        nr = [v for k, v in qt.axes.items() if k not in ("Rows", "B", "M", "D0")]
-        if nr:
-            qd = max(1, math.prod(nr))
-        elif qt.nbytes > 0:
-            qd = max(1, int(qt.nbytes / max(1.0, rows * dtype_bytes(qt.dtype))))
-    kvt = ins[1] if len(ins) >= 2 else None
-    kv_dim = kvt.axes.get("KV", 0) if kvt is not None else 0
-    causal, ca = bool(op.attrs.get("causal", False)), op.attrs.get("ctx")
-    if isinstance(ca, int) and ca > 0:
-        ctx = ca
-    elif kvt is not None and kvt.axes.get("Ctx", 0) > 0:
-        ctx = kvt.axes["Ctx"]
-    else:
-        ctx = rows if (causal and kv_b == 0) else 512
-    return qd, ctx, kv_dim, causal
 
 
 def infer_attend_macs(
@@ -208,6 +187,24 @@ def attend_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, 
             )
             s1.append(Step("attend_bf16_pv", Engine.MAIN, mb, (0,) if s1 else (), ip))
             emit(f"attend_bf16_pv_t{tr}_{s}", with_store(s1, su, ot), 4)
+            if (
+                long_flash
+                and not causal
+                and tr >= 256
+                and not bool(op.attrs.get("shared_prefix", False))
+                and bool(op.attrs.get("allow_fixed_base", True))
+            ):
+                core_fb = fixed_base_us(m, rows, qd, ctx, kv_dim, w, mac_b)
+                m_fb = core_fb + laws.fp4_restore(m, rest) + te_rest + vho
+                d_fb = AttendDma(dma.total, dma.total / pipe_n, dma.kv_b)
+                st_fb = piped_steps("attend_fixed_base", d_fb, m_fb, pipe_n, ip, su, ot)
+                emit(
+                    f"attend_fixed_base_t{tr}_{s}",
+                    st_fb,
+                    6 if d_fb.total > 0 else 4,
+                    2 if d_fb.total > 0 else 1,
+                    "fixed_base",
+                )
             if pw is not None:
                 d_mw_add = max(0.0, pw.multi_us - pw.merge_us)
                 d_mw = AttendDma(dma.total + d_mw_add, dma.pro + d_mw_add / pipe_w, dma.kv_b)

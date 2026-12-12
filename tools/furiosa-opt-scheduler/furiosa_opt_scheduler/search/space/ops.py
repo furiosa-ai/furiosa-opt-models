@@ -30,7 +30,7 @@ from .loop_mapping import add_loop_mapping_candidates
 from .loop_steps import select_weight_spec
 from .moe_leaves import moe_leaf_cands
 from .recurrent import gdn_candidates as gdn_candidates
-from .topology import detect_moe_topologies
+from .topology import detect_moe_topologies, sp_local
 from .transfer_modes import other_candidates
 
 
@@ -160,6 +160,7 @@ def populate_raw(
     for op in ops:
         if only_ops is not None and op.name not in only_ops:
             continue
+        op_c = 1 if sp_local(op) else eff_c
         if ml := moe_leaf_cands(op, program, machine, eff_c):
             raw = ml
         elif cv := conv1d_modes(op, program, machine):
@@ -183,7 +184,7 @@ def populate_raw(
                 a_ts=a_t,
                 w_ts=w_t,
                 o_ts=o_t,
-                chips=eff_c,
+                chips=op_c,
                 has_explicit_collectives=exp_c,
                 topo_modes=tmap.op_modes.get(op.name, ()),
                 tagged_vids=tmap.tagged_vids,
@@ -200,7 +201,7 @@ def populate_raw(
             raw = pcie_candidates(op, program, machine, eff_c, tmap)
         elif op.role in ve_r:
             raw = ve_div_candidates(op, program, machine) or ve_norm_candidates(
-                op, program, machine, tmap, eff_c=eff_c, has_coll=has_c, fusable=op.name in f_ops
+                op, program, machine, tmap, eff_c=op_c, has_coll=has_c, fusable=op.name in f_ops
             )
         else:
             raw = misc_candidates(op, program, machine)

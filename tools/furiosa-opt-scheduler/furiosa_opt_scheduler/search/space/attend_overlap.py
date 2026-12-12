@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Final
 
 from ...ir.program import Engine, Op, ShapeTemplate, Space, TensorSpec
+from ...machine import laws
 from ...machine.spec import Machine
 from .burst_modes import float_attr, int_attr
 from .cuts import CutCandidate, Step, make_candidate, make_tpl
@@ -21,6 +23,31 @@ FUSED_FOLD_GAIN_US: Final[float] = 9.79
 FUSED_FOLD_ZC_GAIN_US: Final[float] = 36.9
 FUSED_FOLD_PRESSURE_US: Final[float] = 4.60
 FUSED_FOLD_DM_CAP: Final[int] = 131_072
+FIXED_BASE_SFU_EXPOSED: Final[float] = 0.58
+
+
+def fixed_base_us(
+    m: Machine,
+    rows: int,
+    qd: int,
+    ctx: int,
+    kv_dim: int,
+    waves: int,
+    mac_b: float,
+) -> float:
+    """Price 1-pass fixed-base exp flash core without running-max or decay rescale."""
+    has_kv = 0 < kv_dim <= qd * 2
+    if has_kv and kv_dim % 512 == 0 and qd % 256 == 0 and qd > kv_dim:
+        hd = 256
+    else:
+        hd = 128 if (qd >= 128 and qd % 128 == 0) else max(64, qd)
+    qh = max(1, qd // hd)
+    kt = max(1, math.ceil(ctx / 2048))
+    tsteps = max(1, waves * kt)
+    sc_psl = max(1, math.ceil((rows * qh * ctx) / m.slices_per_chip))
+    ve_u = laws.ve(m, sc_psl, tu_cmds=tsteps)
+    sfu_u = laws.ve(m, sc_psl, sfu=True, tu_cmds=tsteps)
+    return max(mac_b, ve_u + sfu_u) + FIXED_BASE_SFU_EXPOSED * min(mac_b, sfu_u)
 
 
 def shared_fold_delta(tile_rows: int, dm_bytes: int, zerocopy: bool) -> float:

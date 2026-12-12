@@ -38,6 +38,12 @@ def is_chain(op: Op) -> bool:
     return op.role in CHAIN_ROLES and (op.role != OpRole.PROJ or is_grouped(op))
 
 
+def sp_local(op: Op) -> bool:
+    """Return True when op declares chip-local sequence-parallel placement."""
+    raw = op.attrs.get("parallel") or op.attrs.get("sharding")
+    return isinstance(raw, str) and raw.lower() in ("sp", "sequence_parallel")
+
+
 def detect_moe_topologies(program: Program, eff_c: int) -> TopoMap:
     ops = program.all_ops()
     if eff_c < 4 or not any(is_grouped(o) for o in ops):

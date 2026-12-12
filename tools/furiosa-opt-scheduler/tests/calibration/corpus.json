@@ -4306,6 +4306,20 @@
       "span": 45.3,
       "noise": 2.0,
       "wait_free": true
+    },
+    {
+      "name": "h3_flash_1chip_fixed_base",
+      "law": "flash_fixed_base",
+      "params": {
+        "rows": 4096,
+        "ctx": 37787,
+        "heads": 14,
+        "head_dim": 128,
+        "mode": "fixed_base"
+      },
+      "span": 4883.97,
+      "noise": 25.0,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -20370,6 +20384,33 @@
         }
       },
       "noise": 5.0
+    },
+    {
+      "id": "h3_flash_1chip_fixed_base_beats_single_pass",
+      "law": "flash_fixed_base",
+      "win": {
+        "tag": "fixed_base_4096x37787",
+        "silicon": 4883.97,
+        "params": {
+          "rows": 4096,
+          "ctx": 37787,
+          "heads": 14,
+          "head_dim": 128,
+          "mode": "fixed_base"
+        }
+      },
+      "lose": {
+        "tag": "single_pass_4096x37787",
+        "silicon": 5448.20,
+        "params": {
+          "rows": 4096,
+          "ctx": 37787,
+          "heads": 14,
+          "head_dim": 128,
+          "mode": "single_pass"
+        }
+      },
+      "noise": 25.0
     }
   ]
 }

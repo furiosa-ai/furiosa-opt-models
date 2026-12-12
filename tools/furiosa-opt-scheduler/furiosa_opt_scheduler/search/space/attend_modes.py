@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import NamedTuple
 
 from ...ir.program import Engine, Op, Program, Space, TensorSpec, dtype_bytes
 from ...machine import kernel_laws as kl, laws
@@ -12,9 +13,16 @@ from .attend_paged import AttendGeom, emit_paged_attend
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 
 
+class AttendShape(NamedTuple):
+    qd: int
+    ctx: int
+    kv_dim: int
+    causal: bool
+
+
 def infer_attend_geom(
     op: Op, ins: Sequence[TensorSpec | None], rows: int, kv_b: int
-) -> Sequence[int | bool]:
+) -> AttendShape:
     qt, qd = (ins[0] if ins else None), 4096
     if qt is not None:
         nr = [v for k, v in qt.axes.items() if k not in ("Rows", "B", "M", "D0")]
@@ -31,7 +39,7 @@ def infer_attend_geom(
         ctx = kvt.axes["Ctx"]
     else:
         ctx = rows if (causal and kv_b == 0) else 512
-    return (qd, ctx, kv_dim, causal)
+    return AttendShape(qd, ctx, kv_dim, causal)
 
 
 def append_attend_store(st: list[Step], su: float, ot: TensorSpec | None) -> Sequence[Step]:
