@@ -201,6 +201,16 @@ def lift_module_schedule(
         op = call.primary
         if (cand := by_op.get(op.name, {}).get(chosen.get(op.name, ""))) is None:
             raise ir.SsaError(f"missing chosen candidate for op {op.name!r}")
+        if cand.loop_mode == "elided" and call.in_vids:
+            iv = call.in_vids[0]
+            for v in call.out_vids:
+                cur.names[v] = cur.names.get(iv, f"v_{iv}")
+                if iv in cur.maps:
+                    cur.maps[v] = cur.maps[iv]
+                if iv in cur.sigs:
+                    cur.sigs[v] = cur.sigs[iv]
+                cur.refs[v] = cur.refs.get(iv, False)
+            return []
         tr = max(1, cand.tile_rows)
         out_tpl = cand.out_cuts[0] if cand.out_cuts else ir.ShapeTemplate(ir.Space.DM)
         out_ts = program.tensors.get(call.out_vid)

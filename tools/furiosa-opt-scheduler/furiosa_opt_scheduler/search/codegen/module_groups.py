@@ -6,11 +6,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from ...ir import program as ir
+from ..space.moe_leaves import is_moe_leaf
 
 STORAGE_LEAVES = frozenset("tensor weight bias scale epsilon gamma beta alpha".split())
 WEIGHT_LEAVES = STORAGE_LEAVES | frozenset(
     "norm down up gate inject q_a kv_a wq_b wo_a wo_b gu dn shared_down "
-    "q_proj k_proj v_proj o_proj in_proj out_proj proj linear router embed lm_head".split()
+    "q_proj k_proj v_proj o_proj in_proj out_proj proj linear router embed lm_head experts".split()
 )
 ATOMIC_ROLES = frozenset((ir.OpRole.NORM, ir.OpRole.ADD, ir.OpRole.ACT, ir.OpRole.PCIE))
 WEIGHT_ROOTS = frozenset(("model", "weights", "params"))
@@ -75,21 +76,17 @@ def summarize_node(
     raw_ins: list[int] = list(node.init) if isinstance(node, ir.Fold) else []
     for op in ops:
         raw_ins.extend(op.inputs)
-    ext_ins = list(
-        dict.fromkeys(
-            v for v in raw_ins if v not in produced and v not in wfields and v not in state_vids
-        )
-    )
+    skip_in = produced | set(wfields) | state_vids
+    ext_ins = list(dict.fromkeys(v for v in raw_ins if v not in skip_in))
     wfs = list(dict.fromkeys(wfields[v] for o in ops for v in o.inputs if v in wfields))
     srcs = {str(o.attrs.get("source", "")).split(":")[0] for o in ops if o.attrs.get("source")}
-    stateful = any(v in state_vids for o in ops for v in o.inputs) or any(
-        "ops/attention/" in s for s in srcs
-    )
+    has_st = any(v in state_vids for o in ops for v in o.inputs)
+    stateful = has_st or any("ops/attention/" in s for s in srcs)
+    is_atom = not srcs and len(ops) == 1 and (ops[0].role in ATOMIC_ROLES or is_moe_leaf(ops[0]))
+    is_lin = any("ops/linear/" in s for s in srcs) or any(o.role == ir.OpRole.PROJ for o in ops)
     if any(str(o.attrs.get("phase", "")).lower() in ("begin", "finish") for o in ops):
         kind = "phase"
-    elif wfs and (
-        any("ops/linear/" in s for s in srcs) or any(o.role == ir.OpRole.PROJ for o in ops)
-    ):
+    elif wfs and is_lin:
         kind = "linear_core"
     elif not wfs and srcs and all("ops/linear/kernel" in s for s in srcs):
         kind = "linear_pre"
@@ -103,7 +100,7 @@ def summarize_node(
         kind = "attend"
     elif any("ops/pointwise/activation" in s or "ops/pointwise/multiply" in s for s in srcs):
         kind = "act"
-    elif not srcs and len(ops) == 1 and ops[0].role in ATOMIC_ROLES:
+    elif is_atom:
         kind = "atomic"
     else:
         kind = "stage"

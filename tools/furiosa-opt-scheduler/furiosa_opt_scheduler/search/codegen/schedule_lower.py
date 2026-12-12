@@ -52,6 +52,14 @@ class SpecLowerer:
     ) -> list[si.ScheduleStmt]:
         if (cand := self.by_op.get(op.name, {}).get(self.chosen.get(op.name, ""))) is None:
             raise ir.SsaError(f"missing chosen candidate for op {op.name!r}")
+        if cand.loop_mode == "elided" and op.inputs and op.outputs:
+            iv, ov = op.inputs[0], op.outputs[0]
+            env_name[ov] = env_name.get(iv, f"v_{iv}")
+            if iv in env_map:
+                env_map[ov] = env_map[iv]
+            if iv in self.env_sig:
+                self.env_sig[ov] = self.env_sig[iv]
+            return []
         tr = max(1, cand.tile_rows)
         out_tpl = cand.out_cuts[0] if cand.out_cuts else ir.ShapeTemplate(ir.Space.DM)
         out_ts = self.program.tensors.get(op.outputs[0]) if op.outputs else None

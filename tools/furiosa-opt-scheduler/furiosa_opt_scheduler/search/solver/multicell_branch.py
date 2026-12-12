@@ -45,6 +45,10 @@ class LeafBranchSpec:
 
 
 def cell_rows(cell: Program) -> int:
+    for op in cell.all_ops():
+        raw = op.attrs.get("live_rows")
+        if isinstance(raw, (int, float)) and int(raw) > 0:
+            return int(raw)
     return infer_rows(cell.tensors.get(cell.inputs[0])) if cell.inputs else 0
 
 
@@ -89,6 +93,19 @@ def branch_constraint(
             if c_lo.topology != c_hi.topology or 0 < lo_b <= 256 * 1024:
                 return HardwareConstraint.COLLECT_FLIT
             return HardwareConstraint.PCIE
+    for c_lo, c_hi in pairs:
+        lo_sl = c_lo.out_cuts[0].active_slices if c_lo.out_cuts else 0
+        hi_sl = c_hi.out_cuts[0].active_slices if c_hi.out_cuts else 0
+        if (
+            lo_sl != hi_sl
+            and c_lo.trf_kib == c_hi.trf_kib
+            and c_lo.sram_pages == c_hi.sram_pages
+            and max(c_lo.tile_rows, c_hi.tile_rows) < machine.tu_min_m_rows
+        ):
+            return HardwareConstraint.SLICE_UTIL
+    for c_lo, c_hi in pairs:
+        if c_lo.sram_pages != c_hi.sram_pages and c_lo.trf_kib == c_hi.trf_kib:
+            return HardwareConstraint.SRAM
     for c_lo, c_hi in pairs:
         if (c_lo.trf_kib > 0.0 or c_hi.trf_kib > 0.0) and (
             c_lo.trf_kib != c_hi.trf_kib

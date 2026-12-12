@@ -232,6 +232,7 @@ def build_multicell_schedule(
     domains: Mapping[str, Sequence[CutCandidate]],
     *,
     low_domains: Mapping[str, Sequence[CutCandidate]] | None = None,
+    regime_domains: Sequence[Mapping[str, Sequence[CutCandidate]]] | None = None,
     op_order: Sequence[str] | None = None,
     edge_bridges: Mapping[str, str] | None = None,
     chips: int | None = None,
@@ -244,23 +245,22 @@ def build_multicell_schedule(
             dict(fb.to_dict()) if fb is not None else resolve_policy(result.policy_chosen, domains)
         )
         return si.build_schedule_ir(
-            program, chosen, domains,
-            op_order=op_order, edge_bridges=edge_bridges, chips=chips, opts=opts,
+            program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges,
+            chips=chips, opts=opts,
         )
     hi_fb = result.per_cell_chosen.get(rbs[-1].evidence.high_regime_cells[0])
     lo_dom = low_domains if low_domains is not None else domains
     arm_pols = [*(br.low_policy for br in rbs), rbs[-1].high_policy]
-    arm_doms = [lo_dom, *(domains for _ in range(len(arm_pols) - 1))]
-    arm_fbs = [
-        *(result.per_cell_chosen.get(br.evidence.low_regime_cells[-1]) for br in rbs),
-        hi_fb or fb,
-    ]
-    arm_ch = [
-        resolve_policy(p, d, f) for p, d, f in zip(arm_pols, arm_doms, arm_fbs, strict=True)
-    ]
+    arm_doms = (
+        list(regime_domains)
+        if regime_domains is not None and len(regime_domains) == len(arm_pols)
+        else [lo_dom, *(domains for _ in range(len(arm_pols) - 1))]
+    )
+    pcc = result.per_cell_chosen
+    arm_fbs = [*(pcc.get(br.evidence.low_regime_cells[-1]) for br in rbs), hi_fb or fb]
+    arm_ch = [resolve_policy(p, d, f) for p, d, f in zip(arm_pols, arm_doms, arm_fbs, strict=True)]
     return LeafBranchLowerer(
-        program, arm_ch[0], arm_ch[-1], domains, rbs[0],
-        low_domains=low_domains, regime_branches=rbs, regime_chosens=arm_ch,
-        regime_domains=arm_doms, op_order=op_order, edge_bridges=edge_bridges,
-        chips=chips, opts=opts,
+        program, arm_ch[0], arm_ch[-1], domains, rbs[0], low_domains=low_domains,
+        regime_branches=rbs, regime_chosens=arm_ch, regime_domains=arm_doms,
+        op_order=op_order, edge_bridges=edge_bridges, chips=chips, opts=opts,
     ).build()

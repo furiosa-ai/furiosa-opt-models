@@ -27,6 +27,7 @@ from .fusion import (
 from .loop_fusion import add_loop_fused_candidates
 from .loop_mapping import add_loop_mapping_candidates
 from .loop_steps import select_weight_spec
+from .moe_leaves import moe_leaf_cands
 from .recurrent import gdn_candidates as gdn_candidates
 from .topology import detect_moe_topologies
 from .transfer_modes import other_candidates
@@ -154,7 +155,9 @@ def populate_raw(
     for op in ops:
         if only_ops is not None and op.name not in only_ops:
             continue
-        if cv := conv1d_modes(op, program, machine):
+        if ml := moe_leaf_cands(op, program, machine, eff_c):
+            raw = ml
+        elif cv := conv1d_modes(op, program, machine):
             raw = cv
         elif op.role == OpRole.PROJ and op.shape is not None:
             in_ts = [t.get(v) for v in op.inputs]
