@@ -9,8 +9,11 @@ use crate::ops::linear::Affine;
 use crate::ops::normalization::RmsNorm;
 use crate::ops::pointwise::add::Add;
 use crate::ops::swiglu;
-use crate::schedule::decoder::block::{BlockRows, GateUpAct, Hidden, StageIn, StageOut, SwiGluMlp};
+use crate::schedule::decoder::block::{
+    BlockRows, GateUpAct, Hidden, LiveRows, StageIn, StageOut, SwiGluMlp,
+};
 use crate::tensor::parallel::Chip;
+use crate::tensor::scalar::Value;
 
 const EPSILON: usize = 1e-5_f32.to_bits() as usize;
 
@@ -53,8 +56,14 @@ impl BambaScheduledBlock {
         &self,
         device: &mut Device,
         x: &BlockRows<Hidden>,
+        live: &Value,
     ) -> BlockRows<Hidden> {
-        crate::schedule::generated::bamba_block::bamba_block_step(device, self, &mut (), x)
+        crate::schedule::generated::bamba_block::bamba_block_step(
+            device,
+            self,
+            &mut (),
+            &LiveRows { rows: x, live },
+        )
     }
 }
 
@@ -63,7 +72,13 @@ impl MambaScheduledBlock {
         &self,
         device: &mut Device,
         x: &BlockRows<MambaHidden>,
+        live: &Value,
     ) -> BlockRows<MambaHidden> {
-        crate::schedule::generated::mamba_block::mamba_block_step(device, self, &mut (), x)
+        crate::schedule::generated::mamba_block::mamba_block_step(
+            device,
+            self,
+            &mut (),
+            &LiveRows { rows: x, live },
+        )
     }
 }

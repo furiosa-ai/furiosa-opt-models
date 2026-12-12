@@ -993,8 +993,8 @@ impl<
                 "LayerNorm executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop),
-                "LayerNorm on Spread preserves mapping and requires Transfer::Noop"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "LayerNorm on Spread requires Transfer::Noop or Transfer::Tdma"
             );
         }
         let weight_dm: InDm<Width, Chips> = self.weight.to_dm(&mut device.tdma);
@@ -1074,8 +1074,8 @@ impl<
                 "LayerNorm executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop),
-                "LayerNorm on Live<Spread> preserves mapping and requires Transfer::Noop"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "LayerNorm on Live<Spread> requires Transfer::Noop or Transfer::Tdma"
             );
         }
         if const { Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) } {

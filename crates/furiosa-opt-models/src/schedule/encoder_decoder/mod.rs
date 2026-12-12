@@ -246,7 +246,13 @@ impl WhisperMediumBlock {
         device: &mut Device,
         state: &mut CrossDecoderLayerState<'_>,
         x: &BlockRows<EncoderHidden>,
+        live: &Value,
     ) -> BlockRows<EncoderHidden> {
-        crate::schedule::generated::whisper_block::whisper_block_step(device, self, state, x)
+        crate::schedule::generated::whisper_block::whisper_block_step(
+            device,
+            self,
+            state,
+            &LiveRows { rows: x, live },
+        )
     }
 }

@@ -398,10 +398,34 @@ impl<'x, 'a, H: AxisName> Op<&'x LiveRows<'a, H>> for StageIn {
     }
 }
 
+impl<'x, 'a, H: AxisName> Op<(&'x BlockRows<H>, &'x LiveRows<'a, H>)> for StageIn {
+    type Output = SpreadRows<H>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rows, live): (&'x BlockRows<H>, &'x LiveRows<'a, H>),
+    ) -> Self::Output {
+        Live::read(live.live).with(rows.to_dm(&mut device.tdma))
+    }
+}
+
 impl<'x, H: AxisName> Op<&'x SpreadRows<H>> for StageOut {
     type Output = BlockRows<H>;
 
     fn forward(&self, device: &mut Device, input: &'x SpreadRows<H>) -> Self::Output {
         Op::forward(&Store, device, input)
+    }
+}
+
+impl<'x, 'a, H: AxisName> Op<(&'x SpreadRows<H>, &'x LiveRows<'a, H>)> for StageOut {
+    type Output = (BlockRows<H>, &'a Value);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, live): (&'x SpreadRows<H>, &'x LiveRows<'a, H>),
+    ) -> Self::Output {
+        (Op::forward(&Store, device, input), live.live)
     }
 }
