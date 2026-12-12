@@ -9,18 +9,19 @@ use std::time::Instant;
 
 use furiosa_opt_models::models::decoder::hybrid::qwen4_exp::{
     Chips, Experts, Head, Hidden, IndexerHeadDim, IndexerHeads, Intermediate, LayerTile,
-    LocalExperts, LocalKeyHeads, LowRank, PackedFp8Linear, Reduce, Scatter, ShardRows, Streams,
+    LocalExperts, LocalKeyHeads, LowRank, PackedFp8Linear, Reduce, Scatter, Selected, ShardRows,
+    Streams,
     hybrid::{
-        DeltaKey, DeltaVal, FlashDispatch, FlashExpert, FlashGatedRead, FlashGatedWrite,
-        FlashGdnGates, FlashGdnScan, FlashGdnState, FlashIndexKeys, FlashIndexQuery,
-        FlashIndexSelect, FlashIndexTable, FlashPostMix, FlashPreBranch, FlashQsaAttend,
-        FlashQsaCache, FlashRouted, FlashRouter, GdnChunks, GdnGroups, GdnPrefillChunks,
-        GdnQkvzWidth, GdnValWidth, LocalKvHeads, LocalQWidth, NpuGdnHybridLayer,
-        NpuGdnPrefillLayer, NpuHybridLayer, NpuQsaHybridLayer, NpuQsaPrefillLayer, NpuStep48L,
-        NpuStep48LPrefill, PrefillExpert, PrefillFp8Linear, PrefillGdnGates, PrefillGdnScan,
-        PrefillIndexQuery, PrefillIndexTable, PrefillRouted, PrefillShardRows, PrefillTile,
-        SparseBlock, SparsePages, flash_next_gdn_hybrid_layer, flash_next_hybrid_layer,
-        flash_next_qsa_hybrid_layer, flash_next_step_48l, flash_next_step_48l_prefill,
+        DeltaKey, DeltaVal, FlashGatedRead, FlashGatedWrite, FlashGdnGates, FlashGdnScan,
+        FlashGdnState, FlashIndexKeys, FlashIndexQuery, FlashIndexSelect, FlashIndexTable,
+        FlashPostMix, FlashPreBranch, FlashQsaAttend, FlashQsaCache, FlashRouted, FlashRouter,
+        FlashWave, GdnChunks, GdnGroups, GdnPrefillChunks, GdnQkvzWidth, GdnValWidth, LocalKvHeads,
+        LocalQWidth, NpuGdnHybridLayer, NpuGdnPrefillLayer, NpuHybridLayer, NpuQsaHybridLayer,
+        NpuQsaPrefillLayer, NpuStep48L, NpuStep48LPrefill, PrefillFp8Linear, PrefillGdnGates,
+        PrefillGdnScan, PrefillIndexQuery, PrefillIndexTable, PrefillShardRows, PrefillTile,
+        PrefillWave, SparseBlock, SparsePages, flash_next_gdn_hybrid_layer,
+        flash_next_hybrid_layer, flash_next_qsa_hybrid_layer, flash_next_step_48l,
+        flash_next_step_48l_prefill,
     },
 };
 use furiosa_opt_models::ops::attention::geometry::QueryWidth;
@@ -31,12 +32,15 @@ use furiosa_opt_models::ops::hyper::{
     Coefficients, Dest, GatedDownLayout, GatedResidualRead, GatedResidualWrite, GatedUpLayout,
     Groups, HeadWeights, Joined, ManifoldMix, StreamExpand, WeightPart, WeightedCollapse,
 };
-use furiosa_opt_models::ops::linear::grouped_moe::{ExpertBatched, GroupedSwiGlu};
+use furiosa_opt_models::ops::linear::grouped_moe::{
+    DownBlockedPackets, DownScaleBlockLayout, GuBlockedPackets, GuScaleBlockLayout, StackedFp8,
+    StackedSwiGlu,
+};
 use furiosa_opt_models::ops::linear::{GroupedOut, Linear};
 use furiosa_opt_models::ops::normalization::RmsNorm;
 use furiosa_opt_models::ops::pointwise::{SwiGlu, add::Add};
 use furiosa_opt_models::ops::recurrent::gated_delta::GdnGates;
-use furiosa_opt_models::ops::routing::{GroupScoreRouter, RouteDispatch};
+use furiosa_opt_models::ops::routing::GroupScoreRouter;
 use furiosa_opt_models::ops::swiglu::GateUp;
 use furiosa_opt_models::tensor::form::grouped;
 use furiosa_opt_models::tensor::form::{Weight, fp8};
@@ -273,42 +277,53 @@ async fn upload_honest_router_proj<Tile: AxisName + 'static>(
     Linear::new(Weight::new(fp8::Rows::new(packed, scales)))
 }
 
-async fn upload_prefill_routed(
+async fn upload_stacked_routed<R: AxisName, W: AxisName>(
     device: &mut Device,
-    gu_packed: &[f8e4m3],
-    down_packed: &[f8e4m3],
-    first_vec: &[i32],
-) -> PrefillRouted {
-    type Gu = GateUp<Intermediate>;
-    let first_routed = HostTensor::<i32, m![{ Chips }, 1 # 8]>::from_vec(first_vec.to_vec())
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-    let mut expert_vec = Vec::with_capacity(LocalExperts::SIZE);
-    for _ in 0..LocalExperts::SIZE {
-        let gu_codes = HostTensor::<
-            f8e4m3,
-            m![{ Chips }, { grouped::Packets<Hidden, Gu, PrefillTile> }],
-        >::from_vec(gu_packed.to_vec())
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let gu_scales = upload_f32::<m![{ Symbol<Gu> }]>(device, 1.0 / 1024.0).await;
-        let gate_up = Linear::new(Weight::new(fp8::Rows::new(gu_codes, gu_scales)));
-        let down_codes = HostTensor::<
-            f8e4m3,
-            m![{ Chips }, { grouped::Packets<Intermediate, Hidden, PrefillTile> }],
-        >::from_vec(down_packed.to_vec())
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let down_scales = upload_f32::<m![Hidden]>(device, 1.0 / 512.0).await;
-        let down = Linear::new(Weight::new(fp8::Rows::new(down_codes, down_scales)));
-        expert_vec.push(ExpertBatched::new(gate_up, down));
+) -> StackedSwiGlu<
+    R,
+    Hidden,
+    Intermediate,
+    LocalExperts,
+    Selected,
+    W,
+    Chips,
+    furiosa_opt_models::models::decoder::hybrid::qwen4_exp::hybrid::FlashStackedFp8,
+> {
+    let gu_codes =
+        upload_f8::<GuBlockedPackets<LocalExperts, Hidden, Intermediate>>(device, 0.5).await;
+    let gu_scales =
+        upload_f32::<GuScaleBlockLayout<LocalExperts, Hidden, Intermediate>>(device, 1.0 / 1024.0)
+            .await;
+    let down_codes =
+        upload_f8::<DownBlockedPackets<LocalExperts, Hidden, Intermediate>>(device, 0.5).await;
+    let down_scales =
+        upload_f32::<DownScaleBlockLayout<LocalExperts, Hidden, Intermediate>>(device, 1.0 / 512.0)
+            .await;
+    let weights = StackedFp8::new(gu_codes, gu_scales, down_codes, down_scales);
+    let mut local_ids_vec = Vec::with_capacity(4 * LocalExperts::SIZE * 2);
+    for chip in 0..4 {
+        let base = chip * LocalExperts::SIZE;
+        for e in 0..LocalExperts::SIZE {
+            local_ids_vec.push((base + e) as i32);
+            local_ids_vec.push(0);
+        }
     }
-    let experts: [PrefillExpert; LocalExperts::SIZE] =
-        expert_vec.try_into().unwrap_or_else(|_| unreachable!());
-    GroupedSwiGlu::new(experts, first_routed)
+    let local_ids = HostTensor::<i32, m![{ Chips }, LocalExperts, 1 # 2]>::from_vec(local_ids_vec)
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    let mut row_ranks_vec = Vec::with_capacity(4 * R::SIZE * 2);
+    for _chip in 0..4 {
+        for r in 0..R::SIZE {
+            row_ranks_vec.push(((R::SIZE - 1 - r) as i32) << 8);
+            row_ranks_vec.push(0);
+        }
+    }
+    let row_ranks = HostTensor::<i32, m![{ Chips }, R, 1 # 2]>::from_vec(row_ranks_vec)
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    StackedSwiGlu::new(weights, local_ids, row_ranks)
 }
 
 async fn upload_f8<S: M + 'static>(device: &mut Device, value: f32) -> HbmTensor<f8e4m3, Chips, S> {
@@ -422,35 +437,7 @@ fn main() {
                     ranks_vec.push((Experts::SIZE - 1 - e) as i32);
                 }
             }
-            let mut first_vec = Vec::with_capacity(4 * 8);
-            for chip in 0..4 {
-                let base = (chip * LocalExperts::SIZE) as i32;
-                for lane in 0..8 {
-                    first_vec.push(if lane == 0 { base } else { 0 });
-                }
-            }
-            let mut local_ids_vec = Vec::with_capacity(4 * LocalExperts::SIZE * 2);
-            for _chip in 0..4 {
-                for e in 0..LocalExperts::SIZE {
-                    local_ids_vec.push(e as i32);
-                    local_ids_vec.push(0);
-                }
-            }
             type Gu = GateUp<Intermediate>;
-            let gu_packed = grouped::pack_packets::<Hidden, Gu, Chips, PrefillTile>(
-                HostTensor::<f8e4m3, m![{ Chips }, { m![Gu, Hidden] }]>::from_vec(vec![
-                    f8e4m3::from_f32(0.5);
-                    <m![{ Chips }, { m![Gu, Hidden] }] as M>::SIZE
-                ]),
-            )
-            .into_vec();
-            let down_packed = grouped::pack_packets::<Intermediate, Hidden, Chips, PrefillTile>(
-                HostTensor::<f8e4m3, m![{ Chips }, { m![Hidden, Intermediate] }]>::from_vec(vec![
-                    f8e4m3::from_f32(0.5);
-                    <m![{ Chips }, { m![Hidden, Intermediate] }] as M>::SIZE
-                ]),
-            )
-            .into_vec();
 
             let gdn_layer = NpuGdnPrefillLayer {
                 expand: StreamExpand::new(),
@@ -484,20 +471,7 @@ fn main() {
                         .await
                         .unwrap(),
                 ),
-                dispatch: RouteDispatch::new(
-                    HostTensor::<i32, m![{ Chips }, 1 # 8]>::from_vec(first_vec.clone())
-                        .to_hbm(&mut device.pdma)
-                        .await
-                        .unwrap(),
-                    HostTensor::<i32, m![{ Chips }, LocalExperts, 1 # 2]>::from_vec(
-                        local_ids_vec.clone(),
-                    )
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap(),
-                ),
-                routed: upload_prefill_routed(&mut device, &gu_packed, &down_packed, &first_vec)
-                    .await,
+                routed: upload_stacked_routed::<PrefillTile, PrefillWave>(&mut device).await,
                 shared_gate_up: upload_prefill_fp8::<Hidden, Gu>(&mut device, 0.5, 1.0 / 2048.0)
                     .await,
                 shared_swiglu: SwiGlu,
@@ -542,18 +516,7 @@ fn main() {
                         .await
                         .unwrap(),
                 ),
-                dispatch: RouteDispatch::new(
-                    HostTensor::<i32, m![{ Chips }, 1 # 8]>::from_vec(first_vec.clone())
-                        .to_hbm(&mut device.pdma)
-                        .await
-                        .unwrap(),
-                    HostTensor::<i32, m![{ Chips }, LocalExperts, 1 # 2]>::from_vec(local_ids_vec)
-                        .to_hbm(&mut device.pdma)
-                        .await
-                        .unwrap(),
-                ),
-                routed: upload_prefill_routed(&mut device, &gu_packed, &down_packed, &first_vec)
-                    .await,
+                routed: upload_stacked_routed::<PrefillTile, PrefillWave>(&mut device).await,
                 shared_gate_up: upload_prefill_fp8::<Hidden, Gu>(&mut device, 0.5, 1.0 / 2048.0)
                     .await,
                 shared_swiglu: SwiGlu,
@@ -812,78 +775,8 @@ fn main() {
             .unwrap();
         let router: FlashRouter = GroupScoreRouter::new(bias, ranks);
 
-        // EP4 shard offsets: chip c owns global experts [c*128 .. (c+1)*128].
-        let mut first_vec = Vec::with_capacity(4 * 8);
-        for chip in 0..4 {
-            let base = (chip * LocalExperts::SIZE) as i32;
-            for lane in 0..8 {
-                first_vec.push(if lane == 0 { base } else { 0 });
-            }
-        }
-        let first_dispatch = HostTensor::<i32, m![{ Chips }, 1 # 8]>::from_vec(first_vec.clone())
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-        let first_routed = HostTensor::<i32, m![{ Chips }, 1 # 8]>::from_vec(first_vec)
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-
-        let mut local_ids_vec = Vec::with_capacity(4 * LocalExperts::SIZE * 2);
-        for _chip in 0..4 {
-            for e in 0..LocalExperts::SIZE {
-                local_ids_vec.push(e as i32);
-                local_ids_vec.push(0);
-            }
-        }
-        let local_ids =
-            HostTensor::<i32, m![{ Chips }, LocalExperts, 1 # 2]>::from_vec(local_ids_vec)
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
-        let dispatch: FlashDispatch = RouteDispatch::new(first_dispatch, local_ids);
-
-        type Gu = GateUp<Intermediate>;
-        let gu_packed = grouped::pack_packets::<Hidden, Gu, Chips, LayerTile>(
-            HostTensor::<f8e4m3, m![{ Chips }, { m![Gu, Hidden] }]>::from_vec(vec![
-                f8e4m3::from_f32(0.5);
-                <m![{ Chips }, { m![Gu, Hidden] }] as M>::SIZE
-            ]),
-        )
-        .into_vec();
-        let down_packed = grouped::pack_packets::<Intermediate, Hidden, Chips, LayerTile>(
-            HostTensor::<f8e4m3, m![{ Chips }, { m![Hidden, Intermediate] }]>::from_vec(vec![
-                f8e4m3::from_f32(0.5);
-                <m![{ Chips }, { m![Hidden, Intermediate] }] as M>::SIZE
-            ]),
-        )
-        .into_vec();
-        let mut expert_vec = Vec::with_capacity(LocalExperts::SIZE);
-        for _ in 0..LocalExperts::SIZE {
-            let gu_codes = HostTensor::<
-                f8e4m3,
-                m![{ Chips }, { grouped::Packets<Hidden, GateUp<Intermediate>, LayerTile> }],
-            >::from_vec(gu_packed.clone())
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-            let gu_scales =
-                upload_f32::<m![{ Symbol<GateUp<Intermediate>> }]>(&mut device, 1.0 / 1024.0).await;
-            let gate_up = Linear::new(Weight::new(fp8::Rows::new(gu_codes, gu_scales)));
-            let down_codes = HostTensor::<
-                f8e4m3,
-                m![{ Chips }, { grouped::Packets<Intermediate, Hidden, LayerTile> }],
-            >::from_vec(down_packed.clone())
-            .to_hbm(&mut device.pdma)
-            .await
-            .unwrap();
-            let down_scales = upload_f32::<m![Hidden]>(&mut device, 1.0 / 512.0).await;
-            let down = Linear::new(Weight::new(fp8::Rows::new(down_codes, down_scales)));
-            expert_vec.push(ExpertBatched::new(gate_up, down));
-        }
-        let experts: [FlashExpert; LocalExperts::SIZE] =
-            expert_vec.try_into().unwrap_or_else(|_| unreachable!());
-        let routed: FlashRouted = GroupedSwiGlu::new(experts, first_routed);
+        let routed: FlashRouted =
+            upload_stacked_routed::<LayerTile, FlashWave>(&mut device).await;
 
         let shared_gate_up =
             upload_grouped_fp8::<Hidden, GateUp<Intermediate>>(&mut device, 0.5, 1.0 / 2048.0)
@@ -931,8 +824,7 @@ fn main() {
                     moe_norm: RmsNorm::new(Weight::new(moe_norm_w)),
                     router_proj,
                     router,
-                    dispatch,
-                    routed,
+            routed,
                     shared_gate_up: Dm(shared_gate_up),
                     shared_swiglu: SwiGlu,
                     shared_down,
@@ -1000,8 +892,7 @@ fn main() {
                     moe_norm: RmsNorm::new(Weight::new(moe_norm_w)),
                     router_proj,
                     router,
-                    dispatch,
-                    routed,
+            routed,
                     shared_gate_up: Dm(shared_gate_up),
                     shared_swiglu: SwiGlu,
                     shared_down,
@@ -1091,8 +982,7 @@ fn main() {
                     moe_norm: RmsNorm::new(Weight::new(moe_norm_w)),
                     router_proj,
                     router,
-                    dispatch,
-                    routed,
+            routed,
                     shared_gate_up: Dm(shared_gate_up),
                     shared_swiglu: SwiGlu,
                     shared_down,
@@ -1248,8 +1138,7 @@ fn main() {
                     moe_norm: RmsNorm::new(Weight::new(moe_norm_w)),
                     router_proj,
                     router,
-                    dispatch,
-                    routed,
+            routed,
                     shared_gate_up: Dm(shared_gate_up),
                     shared_swiglu: SwiGlu,
                     shared_down,
@@ -1279,65 +1168,8 @@ fn main() {
                         .to_hbm(&mut device.pdma)
                         .await
                         .unwrap();
-                let mut qsa_first_vec = Vec::with_capacity(4 * 8);
-                for chip in 0..4 {
-                    qsa_first_vec.push((chip * LocalExperts::SIZE) as i32);
-                    for _ in 1..8 {
-                        qsa_first_vec.push(0);
-                    }
-                }
-                let qsa_first_dispatch =
-                    HostTensor::<i32, m![{ Chips }, 1 # 8]>::from_vec(qsa_first_vec.clone())
-                        .to_hbm(&mut device.pdma)
-                        .await
-                        .unwrap();
-                let qsa_first_routed =
-                    HostTensor::<i32, m![{ Chips }, 1 # 8]>::from_vec(qsa_first_vec)
-                        .to_hbm(&mut device.pdma)
-                        .await
-                        .unwrap();
-                let mut qsa_local_ids_vec = Vec::with_capacity(4 * LocalExperts::SIZE * 2);
-                for _chip in 0..4 {
-                    for e in 0..LocalExperts::SIZE {
-                        qsa_local_ids_vec.push(e as i32);
-                        qsa_local_ids_vec.push(0);
-                    }
-                }
-                let qsa_local_ids =
-                    HostTensor::<i32, m![{ Chips }, LocalExperts, 1 # 2]>::from_vec(
-                        qsa_local_ids_vec,
-                    )
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
-                let mut qsa_expert_vec = Vec::with_capacity(LocalExperts::SIZE);
-                for _ in 0..LocalExperts::SIZE {
-                    let gu_codes = HostTensor::<
-                        f8e4m3,
-                        m![{ Chips }, { grouped::Packets<Hidden, GateUp<Intermediate>, LayerTile> }],
-                    >::from_vec(gu_packed.clone())
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
-                    let gu_scales = upload_f32::<m![{ Symbol<GateUp<Intermediate>> }]>(
-                        &mut device,
-                        1.0 / 1024.0,
-                    )
-                    .await;
-                    let gate_up = Linear::new(Weight::new(fp8::Rows::new(gu_codes, gu_scales)));
-                    let down_codes = HostTensor::<
-                        f8e4m3,
-                        m![{ Chips }, { grouped::Packets<Intermediate, Hidden, LayerTile> }],
-                    >::from_vec(down_packed.clone())
-                    .to_hbm(&mut device.pdma)
-                    .await
-                    .unwrap();
-                    let down_scales = upload_f32::<m![Hidden]>(&mut device, 1.0 / 512.0).await;
-                    let down = Linear::new(Weight::new(fp8::Rows::new(down_codes, down_scales)));
-                    qsa_expert_vec.push(ExpertBatched::new(gate_up, down));
-                }
-                let qsa_experts: [FlashExpert; LocalExperts::SIZE] =
-                    qsa_expert_vec.try_into().unwrap_or_else(|_| unreachable!());
+                let qsa_routed: FlashRouted =
+                    upload_stacked_routed::<LayerTile, FlashWave>(&mut device).await;
                 let qsa_shared_gu = upload_grouped_fp8::<Hidden, GateUp<Intermediate>>(
                     &mut device,
                     0.5,
@@ -1362,8 +1194,7 @@ fn main() {
                     moe_norm: RmsNorm::new(Weight::new(qsa_moe_norm_w)),
                     router_proj: qsa_router_proj,
                     router: GroupScoreRouter::new(qsa_router_bias, qsa_router_ranks),
-                    dispatch: RouteDispatch::new(qsa_first_dispatch, qsa_local_ids),
-                    routed: GroupedSwiGlu::new(qsa_experts, qsa_first_routed),
+                    routed: qsa_routed,
                     shared_gate_up: Dm(qsa_shared_gu),
                     shared_swiglu: SwiGlu,
                     shared_down: qsa_shared_down,

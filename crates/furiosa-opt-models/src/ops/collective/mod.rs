@@ -480,6 +480,10 @@ impl<
         } {
             self.reduce_pair_hbm::<D, Flat<R, W>>(device, flat)
         } else if const {
+            N >= 2 && Flat::<R, W>::SIZE <= 40_960 && Flat::<R, W>::SIZE.is_multiple_of(512)
+        } {
+            self.reduce_allgather_direct::<D, Flat<R, W>>(device, flat)
+        } else if const {
             N >= 2 && Flat::<R, W>::SIZE >= N * 4096 && Flat::<R, W>::SIZE.is_multiple_of(N * 512)
         } {
             self.reduce_scattered::<D, Flat<R, W>, CONTEXT, TRANSFER>(device, flat)
@@ -617,7 +621,9 @@ impl<
         (input, count): (HbmTensor<D, ChipMap<N>, m![R, W]>, &Value<ChipMap<N>>),
     ) -> Self::Output {
         let live = count.extent::<m![R]>();
-        if const { R::SIZE > 8 && R::SIZE.is_multiple_of(8) } && live <= 8 {
+        if const { R::SIZE > 4 && R::SIZE.is_multiple_of(4) } && live <= 4 {
+            self.reduce_prefix::<D, R, W, 4, CONTEXT, TRANSFER, QUANT>(device, method, input)
+        } else if const { R::SIZE > 8 && R::SIZE.is_multiple_of(8) } && live <= 8 {
             self.reduce_prefix::<D, R, W, 8, CONTEXT, TRANSFER, QUANT>(device, method, input)
         } else if const { R::SIZE > 16 && R::SIZE.is_multiple_of(16) } && live <= 16 {
             self.reduce_prefix::<D, R, W, 16, CONTEXT, TRANSFER, QUANT>(device, method, input)
@@ -753,6 +759,23 @@ impl<const N: usize> AllReduce<Parallel<N>> {
         output
     }
 
+    /// All-gather the full tensor in one collective round, then sum all `N` chip copies in FP32.
+    fn reduce_allgather_direct<D: OutputScalar, F: AxisName>(
+        &self,
+        device: &mut Device,
+        input: HbmTensor<D, ChipMap<N>, m![F]>,
+    ) -> HbmTensor<D, ChipMap<N>, m![F]> {
+        let mut gathered: HbmTensor<D, Broadcast<N>, m![{ Symbol<Shard<N>> }, F]> =
+            HbmTensor::new();
+        input
+            .view()
+            .to_hbm_view(&mut device.tdma, gathered.view_mut());
+        // SAFETY: `Broadcast<N>` replicates all `N` chip copies on every chip; re-tagging the chip
+        // axis as `O<N>` sums the identical `N` copies on every chip in canonical FP32 order.
+        let owned: HbmTensor<D, m![{ O<N> }], m![{ Symbol<Shard<N>> }, F]> =
+            unsafe { gathered.reshape() };
+        ReduceScatter::<Parallel<N>>::default().reduce_gathered::<D, F>(device, owned)
+    }
     /// Reduce-scatter in wire dtype `D`, sum shards in canonical FP32 order, then all-gather.
     fn reduce_scattered<
         D: OutputScalar,

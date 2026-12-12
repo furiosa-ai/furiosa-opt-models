@@ -586,254 +586,101 @@ impl<
         // SAFETY: Every cluster and slice holds the same reversed-rank vector.
         let ranks_dm: DualExpert<i32, Rows, Experts, Chips> = unsafe { ranks_raw.reshape() };
 
-        let logits_f32: DualExpert<f32, Rows, Experts, Chips> = device
-            .main
-            .begin(logits_dm.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_final()
-            .commit_trim::<m![Experts % 8]>()
-            .commit();
-
-        let row_max: DualRow<f32, Rows, Chips> = device
-            .main
-            .begin(logits_f32.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-            .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let row_max_vrf: DualRowOp<f32, Rows, Chips> = device
-            .sub
-            .begin(row_max.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .to_vrf();
-
-        let exp_shifted: DualExpert<f32, Rows, Experts, Chips> = device
-            .main
-            .begin(logits_f32.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-            .vector_fp_binary(FpBinaryOp::SubF, &row_max_vrf)
-            .vector_fp_unary(FpUnaryOp::Exp)
-            .vector_widen_concat::<m![Experts / 8], m![Experts % 8]>()
-            .vector_final()
-            .commit_trim::<m![Experts % 8]>()
-            .commit();
-
-        let exp_sum: DualRow<f32, Rows, Chips> = device
-            .main
-            .begin(exp_shifted.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-            .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let exp_inv_vrf: DualRowOp<f32, Rows, Chips> = device
-            .sub
-            .begin(exp_sum.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0_f32)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .to_vrf();
-
-        let probs: DualExpert<f32, Rows, Experts, Chips> = device
-            .main
-            .begin(exp_shifted.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &exp_inv_vrf)
-            .vector_widen_concat::<m![Experts / 8], m![Experts % 8]>()
-            .vector_final()
-            .commit_trim::<m![Experts % 8]>()
-            .commit();
-
-        let mut eligible: DualExpert<i32, Rows, Experts, Chips> = device
-            .main
-            .begin(probs.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Less(0.0),
-                Cmp::Equal(0.0),
-                Cmp::False,
-                Cmp::False,
-            ]))
-            .vector_reinterpret::<i32>()
-            .vector_logic(LogicBinaryOpI32::BitXor, Branched::imm(NEGATIVE, i32::MAX))
-            .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(ZERO, 0))
-            .vector_final()
-            .commit_trim::<m![Experts % 8]>()
-            .commit();
-        let scores_vrf: DualExpertOp<f32, Rows, Experts, Chips> = device
-            .sub
-            .begin(probs.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .to_vrf();
-        let ranks_vrf: DualExpertOp<i32, Rows, Experts, Chips> = device
-            .sub
-            .begin(ranks_dm.view())
-            .fetch::<m![Experts / 8], m![Experts % 8]>()
-            .collect::<m![Experts / 8], m![Experts % 8]>()
-            .to_vrf();
-
-        let mut chosen_ids: DualSel<i32, Rows, TopK, Chips> = DmTensor::new();
-        let mut chosen_scores: DualSel<f32, Rows, TopK, Chips> = DmTensor::new();
-        let not_matched = TagGuard::matches([BitReq::Zero, Ignore, Ignore, Ignore]);
-
-        #[unroll]
-        for at in 0..TopK::SIZE {
-            let best_key: DualRow<i32, Rows, Chips> = device
-                .main
-                .begin(eligible.view())
-                .fetch::<m![Experts / 8], m![Experts % 8]>()
-                .collect::<m![Experts / 8], m![Experts % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-                .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
-            let best_key: DualRowOp<i32, Rows, Chips> = device
+        let (chosen_ids, weights): (
+            DualSel<i32, Rows, TopK, Chips>,
+            DualSel<f32, Rows, TopK, Chips>,
+        ) = if const { RENORMALIZE && size_of::<D>() == 2 && Experts::SIZE <= 256 } {
+            let ranks_vrf: DualExpertOp<i32, Rows, Experts, Chips> = device
                 .sub
-                .begin(best_key.view())
-                .fetch::<m![1], m![1 # 8]>()
-                .collect::<m![1], m![1 # 8]>()
-                .to_vrf();
-            let key_diff: DualExpert<i32, Rows, Experts, Chips> = device
-                .main
-                .begin(eligible.view())
-                .fetch::<m![Experts / 8], m![Experts % 8]>()
-                .collect::<m![Experts / 8], m![Experts % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp(FxpBinaryOp::SubFxpSat, &best_key)
-                .vector_final()
-                .commit_trim::<m![Experts % 8]>()
-                .commit();
-            let best_rank: DualRow<i32, Rows, Chips> = device
-                .main
-                .begin(key_diff.view())
-                .fetch::<m![Experts / 8], m![Experts % 8]>()
-                .collect::<m![Experts / 8], m![Experts % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Comparison([
-                    Cmp::Equal(0),
-                    Cmp::False,
-                    Cmp::False,
-                    Cmp::False,
-                ]))
-                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-                .vector_logic(
-                    LogicBinaryOpI32::BitOr,
-                    Branched::imm(not_matched, i32::MIN).rf(MATCHED, &ranks_vrf),
-                )
-                .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-                .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
-            device
-                .main
-                .begin(best_rank.view())
-                .fetch::<m![1], m![1 # 8]>()
-                .collect::<m![1], m![1 # 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp_with_mode(
-                    FxpBinaryOp::SubFxp,
-                    BinaryArgMode::Mode10,
-                    (Experts::SIZE - 1) as i32,
-                )
-                .vector_final()
-                .commit_trim::<m![1 # 2]>()
-                .commit_view(
-                    chosen_ids
-                        .view_mut()
-                        .tile::<m![TopK], 1, m![TopK = 1 #{!} (TopK), 1 # 2]>(at),
-                );
-            let best_rank_vrf: DualRowOp<i32, Rows, Chips> = device
-                .sub
-                .begin(best_rank.view())
-                .fetch::<m![1], m![1 # 8]>()
-                .collect::<m![1], m![1 # 8]>()
-                .to_vrf();
-            let rank_diff: DualExpert<i32, Rows, Experts, Chips> = device
-                .main
                 .begin(ranks_dm.view())
                 .fetch::<m![Experts / 8], m![Experts % 8]>()
                 .collect::<m![Experts / 8], m![Experts % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp(FxpBinaryOp::SubFxpSat, &best_rank_vrf)
-                .vector_final()
-                .commit_trim::<m![Experts % 8]>()
-                .commit();
-            device
+                .to_vrf();
+            let ordered: DualExpert<i32, Rows, Experts, Chips> = device
                 .main
-                .begin(rank_diff.view())
+                .begin(logits_dm.view())
                 .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .fetch_cast::<f32>()
                 .collect::<m![Experts / 8], m![Experts % 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Comparison([
-                    Cmp::Equal(0),
-                    Cmp::False,
+                    Cmp::Less(0.0),
+                    Cmp::Equal(0.0),
                     Cmp::False,
                     Cmp::False,
                 ]))
-                .vector_reinterpret::<f32>()
-                .vector_logic(LogicBinaryOpF32::BitAnd, 0.0_f32)
-                .vector_logic(LogicBinaryOpF32::BitOr, Branched::rf(MATCHED, &scores_vrf))
-                .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
-                .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-                .vector_widen_pad::<m![1 # 8]>()
+                .vector_reinterpret::<i32>()
+                .vector_logic(LogicBinaryOpI32::BitXor, Branched::imm(NEGATIVE, i32::MAX))
+                .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(ZERO, 0))
                 .vector_final()
-                .commit_trim::<m![1 # 2]>()
-                .commit_view(
-                    chosen_scores
-                        .view_mut()
-                        .tile::<m![TopK], 1, m![TopK = 1 #{!} (TopK), 1 # 2]>(at),
-                );
-            if at + 1 < TopK::SIZE {
+                .commit_trim::<m![Experts % 8]>()
+                .commit();
+            let mut packed: DualExpert<i32, Rows, Experts, Chips> = device
+                .main
+                .begin(ordered.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_logic(LogicBinaryOpI32::BitAnd, -256_i32)
+                .vector_logic(LogicBinaryOpI32::BitOr, &ranks_vrf)
+                .vector_final()
+                .commit_trim::<m![Experts % 8]>()
+                .commit();
+
+            let mut chosen_packed: DualSel<i32, Rows, TopK, Chips> = DmTensor::new();
+            let not_matched = TagGuard::matches([BitReq::Zero, Ignore, Ignore, Ignore]);
+
+            for at in 0..TopK::SIZE {
+                device
+                    .main
+                    .begin(packed.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                    .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(
+                        IntraSliceReduceOpI32::Max,
+                    )
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit_view(
+                        chosen_packed
+                            .view_mut()
+                            .tile::<m![TopK], 1, m![TopK = 1 #{!} (TopK), 1 # 2]>(at),
+                    );
+                let best_vrf: DualRowOp<i32, Rows, Chips> = device
+                    .sub
+                    .begin(
+                        chosen_packed
+                            .view()
+                            .tile::<m![TopK], 1, m![TopK = 1 # (TopK), 1 # 2]>(at),
+                    )
+                    .fetch::<m![1], m![1 # 2]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                let diff: DualExpert<i32, Rows, Experts, Chips> = device
+                    .main
+                    .begin(packed.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::SubFxpSat, &best_vrf)
+                    .vector_final()
+                    .commit_trim::<m![Experts % 8]>()
+                    .commit();
                 let prev: DualExpertOp<i32, Rows, Experts, Chips> = device
                     .sub
-                    .begin(eligible.view())
+                    .begin(packed.view())
                     .fetch::<m![Experts / 8], m![Experts % 8]>()
                     .collect::<m![Experts / 8], m![Experts % 8]>()
                     .to_vrf();
-                eligible = device
+                packed = device
                     .main
-                    .begin(rank_diff.view())
+                    .begin(diff.view())
                     .fetch::<m![Experts / 8], m![Experts % 8]>()
                     .collect::<m![Experts / 8], m![Experts % 8]>()
                     .vector_init()
@@ -852,13 +699,69 @@ impl<
                     .commit_trim::<m![Experts % 8]>()
                     .commit();
             }
-        }
 
-        let scale = f32::from_bits(SCALE);
-        let weights: DualSel<f32, Rows, TopK, Chips> = if const { RENORMALIZE } {
+            let chosen_ids: DualSel<i32, Rows, TopK, Chips> = device
+                .main
+                .begin(chosen_packed.view())
+                .fetch::<m![TopK], m![1 # 2]>()
+                .collect::<m![TopK], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_logic(LogicBinaryOpI32::BitAnd, 0xFF_i32)
+                .vector_fxp_with_mode(
+                    FxpBinaryOp::SubFxp,
+                    BinaryArgMode::Mode10,
+                    (Experts::SIZE - 1) as i32,
+                )
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+            let chosen_logits: DualSel<f32, Rows, TopK, Chips> = device
+                .main
+                .begin(chosen_packed.view())
+                .fetch::<m![TopK], m![1 # 2]>()
+                .collect::<m![TopK], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Less(0_i32),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_logic(LogicBinaryOpI32::BitXor, Branched::imm(NEGATIVE, i32::MAX))
+                .vector_logic(LogicBinaryOpI32::BitAnd, -256_i32)
+                .vector_reinterpret::<f32>()
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+            let top_max_vrf: DualRowOp<f32, Rows, Chips> = device
+                .sub
+                .begin(
+                    chosen_logits
+                        .view()
+                        .tile::<m![TopK], 1, m![TopK = 1 # (TopK), 1 # 2]>(0),
+                )
+                .fetch::<m![1], m![1 # 2]>()
+                .collect::<m![1], m![1 # 8]>()
+                .to_vrf();
+            let chosen_exps: DualSel<f32, Rows, TopK, Chips> = device
+                .main
+                .begin(chosen_logits.view())
+                .fetch::<m![TopK], m![1 # 2]>()
+                .collect::<m![TopK], m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_trim::<m![1 # 4]>()
+                .vector_fp_binary(FpBinaryOp::SubF, &top_max_vrf)
+                .vector_fp_unary(FpUnaryOp::Exp)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 2]>()
+                .commit();
+            let scale = f32::from_bits(SCALE);
             let total: DualRow<f32, Rows, Chips> = device
                 .main
-                .begin(chosen_scores.view())
+                .begin(chosen_exps.view())
                 .fetch::<m![TopK], m![1 # 2]>()
                 .collect::<m![TopK], m![1 # 8]>()
                 .vector_init()
@@ -882,9 +785,9 @@ impl<
                 .vector_widen_pad::<m![1 # 8]>()
                 .vector_final()
                 .to_vrf();
-            device
+            let weights: DualSel<f32, Rows, TopK, Chips> = device
                 .main
-                .begin(chosen_scores.view())
+                .begin(chosen_exps.view())
                 .fetch::<m![TopK], m![1 # 2]>()
                 .collect::<m![TopK], m![1 # 8]>()
                 .vector_init()
@@ -894,21 +797,340 @@ impl<
                 .vector_widen_pad::<m![1 # 8]>()
                 .vector_final()
                 .commit_trim::<m![1 # 2]>()
-                .commit()
+                .commit();
+            (chosen_ids, weights)
         } else {
-            device
+            let logits_f32: DualExpert<f32, Rows, Experts, Chips> = device
                 .main
-                .begin(chosen_scores.view())
-                .fetch::<m![TopK], m![1 # 2]>()
-                .collect::<m![TopK], m![1 # 8]>()
+                .begin(logits_dm.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_final()
+                .commit_trim::<m![Experts % 8]>()
+                .commit();
+
+            let row_max: DualRow<f32, Rows, Chips> = device
+                .main
+                .begin(logits_f32.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Max)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            let row_max_vrf: DualRowOp<f32, Rows, Chips> = device
+                .sub
+                .begin(row_max.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
+                .to_vrf();
+
+            let exp_shifted: DualExpert<f32, Rows, Experts, Chips> = device
+                .main
+                .begin(logits_f32.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                .vector_fp_binary(FpBinaryOp::SubF, &row_max_vrf)
+                .vector_fp_unary(FpUnaryOp::Exp)
+                .vector_widen_concat::<m![Experts / 8], m![Experts % 8]>()
+                .vector_final()
+                .commit_trim::<m![Experts % 8]>()
+                .commit();
+
+            let exp_sum: DualRow<f32, Rows, Chips> = device
+                .main
+                .begin(exp_shifted.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            let exp_inv_vrf: DualRowOp<f32, Rows, Chips> = device
+                .sub
+                .begin(exp_sum.view())
+                .fetch::<m![1], m![1 # 8]>()
+                .collect::<m![1], m![1 # 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
                 .vector_narrow_trim::<m![1 # 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+                .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0_f32)
                 .vector_widen_pad::<m![1 # 8]>()
                 .vector_final()
-                .commit_trim::<m![1 # 2]>()
-                .commit()
+                .to_vrf();
+
+            let probs: DualExpert<f32, Rows, Experts, Chips> = device
+                .main
+                .begin(exp_shifted.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &exp_inv_vrf)
+                .vector_widen_concat::<m![Experts / 8], m![Experts % 8]>()
+                .vector_final()
+                .commit_trim::<m![Experts % 8]>()
+                .commit();
+
+            let mut eligible: DualExpert<i32, Rows, Experts, Chips> = device
+                .main
+                .begin(probs.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Less(0.0),
+                    Cmp::Equal(0.0),
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_reinterpret::<i32>()
+                .vector_logic(LogicBinaryOpI32::BitXor, Branched::imm(NEGATIVE, i32::MAX))
+                .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(ZERO, 0))
+                .vector_final()
+                .commit_trim::<m![Experts % 8]>()
+                .commit();
+            let scores_vrf: DualExpertOp<f32, Rows, Experts, Chips> = device
+                .sub
+                .begin(probs.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .to_vrf();
+            let ranks_vrf: DualExpertOp<i32, Rows, Experts, Chips> = device
+                .sub
+                .begin(ranks_dm.view())
+                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                .collect::<m![Experts / 8], m![Experts % 8]>()
+                .to_vrf();
+
+            let mut chosen_ids: DualSel<i32, Rows, TopK, Chips> = DmTensor::new();
+            let mut chosen_scores: DualSel<f32, Rows, TopK, Chips> = DmTensor::new();
+            let not_matched = TagGuard::matches([BitReq::Zero, Ignore, Ignore, Ignore]);
+
+            #[unroll]
+            for at in 0..TopK::SIZE {
+                let best_key: DualRow<i32, Rows, Chips> = device
+                    .main
+                    .begin(eligible.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                    .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(
+                        IntraSliceReduceOpI32::Max,
+                    )
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+                let best_key: DualRowOp<i32, Rows, Chips> = device
+                    .sub
+                    .begin(best_key.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                let key_diff: DualExpert<i32, Rows, Experts, Chips> = device
+                    .main
+                    .begin(eligible.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::SubFxpSat, &best_key)
+                    .vector_final()
+                    .commit_trim::<m![Experts % 8]>()
+                    .commit();
+                let best_rank: DualRow<i32, Rows, Chips> = device
+                    .main
+                    .begin(key_diff.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Comparison([
+                        Cmp::Equal(0),
+                        Cmp::False,
+                        Cmp::False,
+                        Cmp::False,
+                    ]))
+                    .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                    .vector_logic(
+                        LogicBinaryOpI32::BitOr,
+                        Branched::imm(not_matched, i32::MIN).rf(MATCHED, &ranks_vrf),
+                    )
+                    .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                    .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(
+                        IntraSliceReduceOpI32::Max,
+                    )
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+                device
+                    .main
+                    .begin(best_rank.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp_with_mode(
+                        FxpBinaryOp::SubFxp,
+                        BinaryArgMode::Mode10,
+                        (Experts::SIZE - 1) as i32,
+                    )
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit_view(
+                        chosen_ids
+                            .view_mut()
+                            .tile::<m![TopK], 1, m![TopK = 1 #{!} (TopK), 1 # 2]>(at),
+                    );
+                let best_rank_vrf: DualRowOp<i32, Rows, Chips> = device
+                    .sub
+                    .begin(best_rank.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .to_vrf();
+                let rank_diff: DualExpert<i32, Rows, Experts, Chips> = device
+                    .main
+                    .begin(ranks_dm.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_fxp(FxpBinaryOp::SubFxpSat, &best_rank_vrf)
+                    .vector_final()
+                    .commit_trim::<m![Experts % 8]>()
+                    .commit();
+                device
+                    .main
+                    .begin(rank_diff.view())
+                    .fetch::<m![Experts / 8], m![Experts % 8]>()
+                    .collect::<m![Experts / 8], m![Experts % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Comparison([
+                        Cmp::Equal(0),
+                        Cmp::False,
+                        Cmp::False,
+                        Cmp::False,
+                    ]))
+                    .vector_reinterpret::<f32>()
+                    .vector_logic(LogicBinaryOpF32::BitAnd, 0.0_f32)
+                    .vector_logic(LogicBinaryOpF32::BitOr, Branched::rf(MATCHED, &scores_vrf))
+                    .vector_narrow_split::<m![Experts / 4], m![Experts % 4]>()
+                    .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(
+                        IntraSliceReduceOpF32::Add,
+                    )
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit_view(
+                        chosen_scores
+                            .view_mut()
+                            .tile::<m![TopK], 1, m![TopK = 1 #{!} (TopK), 1 # 2]>(at),
+                    );
+                if at + 1 < TopK::SIZE {
+                    let prev: DualExpertOp<i32, Rows, Experts, Chips> = device
+                        .sub
+                        .begin(eligible.view())
+                        .fetch::<m![Experts / 8], m![Experts % 8]>()
+                        .collect::<m![Experts / 8], m![Experts % 8]>()
+                        .to_vrf();
+                    eligible = device
+                        .main
+                        .begin(rank_diff.view())
+                        .fetch::<m![Experts / 8], m![Experts % 8]>()
+                        .collect::<m![Experts / 8], m![Experts % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Comparison([
+                            Cmp::Equal(0),
+                            Cmp::False,
+                            Cmp::False,
+                            Cmp::False,
+                        ]))
+                        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                        .vector_logic(
+                            LogicBinaryOpI32::BitOr,
+                            Branched::imm(MATCHED, i32::MIN).rf(not_matched, &prev),
+                        )
+                        .vector_final()
+                        .commit_trim::<m![Experts % 8]>()
+                        .commit();
+                }
+            }
+
+            let scale = f32::from_bits(SCALE);
+            let weights: DualSel<f32, Rows, TopK, Chips> = if const { RENORMALIZE } {
+                let total: DualRow<f32, Rows, Chips> = device
+                    .main
+                    .begin(chosen_scores.view())
+                    .fetch::<m![TopK], m![1 # 2]>()
+                    .collect::<m![TopK], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_intra_slice_reduce::<TopK, m![1], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_clip(ClipBinaryOpF32::Add, f32::from_bits(NORM_FLOOR))
+                    .vector_final()
+                    .commit_trim::<m![1 # 8]>()
+                    .commit();
+                let inv_total: DualRowOp<f32, Rows, Chips> = device
+                    .sub
+                    .begin(total.view())
+                    .fetch::<m![1], m![1 # 8]>()
+                    .collect::<m![1], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_div_with_mode(BinaryArgMode::Mode10, scale)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .to_vrf();
+                device
+                    .main
+                    .begin(chosen_scores.view())
+                    .fetch::<m![TopK], m![1 # 2]>()
+                    .collect::<m![TopK], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inv_total)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit()
+            } else {
+                device
+                    .main
+                    .begin(chosen_scores.view())
+                    .fetch::<m![TopK], m![1 # 2]>()
+                    .collect::<m![TopK], m![1 # 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_trim::<m![1 # 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+                    .vector_widen_pad::<m![1 # 8]>()
+                    .vector_final()
+                    .commit_trim::<m![1 # 2]>()
+                    .commit()
+            };
+            (chosen_ids, weights)
         };
 
         // SAFETY: dense `2` keeps the `1 # 2` padding slot so repacking emits 256-B HBM bursts.

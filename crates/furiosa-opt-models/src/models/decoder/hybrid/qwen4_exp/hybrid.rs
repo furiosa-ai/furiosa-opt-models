@@ -24,12 +24,15 @@ use crate::ops::{
     },
     linear::{
         GroupedFp8, GroupedOut, Linear,
-        grouped_moe::{ExpertBatched, GroupedSwiGlu},
+        grouped_moe::{
+            DownBlockedPackets, DownScaleBlockLayout, GuBlockedPackets, GuScaleBlockLayout,
+            StackedFp8, StackedSwiGlu,
+        },
     },
     normalization::RmsNorm,
     pointwise::{SwiGlu, add::Add},
     recurrent::gated_delta::{ChunkWy, GdnGates, GdnState},
-    routing::{GroupScoreRouter, RouteDispatch, UNIT_SCALE},
+    routing::{GroupScoreRouter, UNIT_SCALE},
     swiglu::GateUp,
 };
 use crate::tensor::{
@@ -50,7 +53,9 @@ axes![
     LocalKvHeads = 1,
     LocalQWidth = 1536,
     SparseBlock = 64,
-    SparsePages = 64
+    SparsePages = 64,
+    FlashWave = 16,
+    PrefillWave = 32
 ];
 
 pub const QSA_SCALE: usize = 0.0625_f32.to_bits() as usize;
@@ -68,13 +73,6 @@ pub type FlashIndexSelect = IndexSelect<INDEXER_BUDGET, IndexerHeads, IndexerHea
 pub type FlashQsaAttend =
     SparseLatentAttend<LocalQHeads, Head, Rotated, INDEXER_BUDGET, F32<QSA_SCALE>>;
 
-pub type FlashExpert = ExpertBatched<
-    PackedFp8Linear<Hidden, GateUp<Intermediate>>,
-    PackedFp8Linear<Intermediate, Hidden>,
-    Hidden,
-    Intermediate,
-    Chips,
->;
 pub type FlashPreBranch = WeightedCollapse<Streams, HeadWeights<Streams, Hidden, EPSILON, Chips>>;
 pub type FlashPostMix =
     ManifoldMix<Streams, Coefficients<Streams, Hidden, SINKHORN_ITERS, EPSILON, Chips>>;
@@ -95,9 +93,27 @@ pub type FlashGatedRead = GatedResidualRead<
 pub type FlashGatedWrite = GatedResidualWrite<Streams, Hidden, EPSILON, Chips>;
 pub type FlashRouter =
     GroupScoreRouter<Experts, RouteGroups, RouteGroups, Selected, true, UNIT_SCALE, Chips>;
-pub type FlashDispatch = RouteDispatch<LocalExperts, Chips, false>;
-pub type FlashRouted =
-    GroupedSwiGlu<FlashExpert, Hidden, Intermediate, { LocalExperts::SIZE }, Selected, Chips>;
+pub type FlashStackedFp8 = StackedFp8<
+    LocalExperts,
+    Hidden,
+    Intermediate,
+    Chips,
+    HbmTensor<f8e4m3, Chips, GuBlockedPackets<LocalExperts, Hidden, Intermediate>>,
+    HbmTensor<f32, Chips, GuScaleBlockLayout<LocalExperts, Hidden, Intermediate>>,
+    HbmTensor<f8e4m3, Chips, DownBlockedPackets<LocalExperts, Hidden, Intermediate>>,
+    HbmTensor<f32, Chips, DownScaleBlockLayout<LocalExperts, Hidden, Intermediate>>,
+    true,
+>;
+pub type FlashRouted = StackedSwiGlu<
+    LayerTile,
+    Hidden,
+    Intermediate,
+    LocalExperts,
+    Selected,
+    FlashWave,
+    Chips,
+    FlashStackedFp8,
+>;
 
 /// Real 4-chip Flash-Next hybrid layer composing 4-stream hyper-connections, mixer projections,
 /// and 512-expert (128/chip EP4) packed-FP8 grouped MoE with shared expert.
@@ -114,7 +130,6 @@ pub struct NpuHybridLayer {
     pub moe_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub router_proj: PackedFp8Linear<Hidden, Experts>,
     pub router: FlashRouter,
-    pub dispatch: FlashDispatch,
     pub routed: FlashRouted,
     pub shared_gate_up: Dm<PackedFp8Linear<Hidden, GateUp<Intermediate>>>,
     pub shared_swiglu: SwiGlu,
@@ -153,7 +168,6 @@ pub struct NpuGdnHybridLayer {
     pub moe_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub router_proj: PackedFp8Linear<Hidden, Experts>,
     pub router: FlashRouter,
-    pub dispatch: FlashDispatch,
     pub routed: FlashRouted,
     pub shared_gate_up: Dm<PackedFp8Linear<Hidden, GateUp<Intermediate>>>,
     pub shared_swiglu: SwiGlu,
@@ -195,7 +209,6 @@ pub struct NpuQsaHybridLayer {
     pub moe_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub router_proj: PackedFp8Linear<Hidden, Experts>,
     pub router: FlashRouter,
-    pub dispatch: FlashDispatch,
     pub routed: FlashRouted,
     pub shared_gate_up: Dm<PackedFp8Linear<Hidden, GateUp<Intermediate>>>,
     pub shared_swiglu: SwiGlu,
@@ -350,22 +363,15 @@ pub type PrefillGdnScan = ChunkWy<
 >;
 pub type PrefillIndexQuery = IndexQuery<PrefillTile, IndexerHeads, IndexerHeadDim, Chips>;
 pub type PrefillIndexTable = BlockIndexTable<PrefillTile, SparsePages, Chips>;
-pub type PrefillExpert = ExpertBatched<
-    PrefillFp8Linear<Hidden, GateUp<Intermediate>>,
-    PrefillFp8Linear<Intermediate, Hidden>,
+pub type PrefillRouted = StackedSwiGlu<
+    PrefillTile,
     Hidden,
     Intermediate,
-    Chips,
->;
-pub type PrefillRouted = GroupedSwiGlu<
-    PrefillExpert,
-    Hidden,
-    Intermediate,
-    { LocalExperts::SIZE },
+    LocalExperts,
     Selected,
+    PrefillWave,
     Chips,
-    HbmTensor<i32, Chips, m![1 # 8]>,
-    false,
+    FlashStackedFp8,
 >;
 
 /// Wide-tile (`R = 512`, `2 x 256` W8A8 blocks) 4-chip GDN hybrid layer amortizing all weights `4x`.
@@ -383,7 +389,6 @@ pub struct NpuGdnPrefillLayer {
     pub moe_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub router_proj: PrefillFp8Linear<Hidden, Experts>,
     pub router: FlashRouter,
-    pub dispatch: FlashDispatch,
     pub routed: PrefillRouted,
     pub shared_gate_up: PrefillFp8Linear<Hidden, GateUp<Intermediate>>,
     pub shared_swiglu: SwiGlu,
@@ -411,7 +416,6 @@ pub struct NpuQsaPrefillLayer {
     pub moe_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub router_proj: PrefillFp8Linear<Hidden, Experts>,
     pub router: FlashRouter,
-    pub dispatch: FlashDispatch,
     pub routed: PrefillRouted,
     pub shared_gate_up: PrefillFp8Linear<Hidden, GateUp<Intermediate>>,
     pub shared_swiglu: SwiGlu,

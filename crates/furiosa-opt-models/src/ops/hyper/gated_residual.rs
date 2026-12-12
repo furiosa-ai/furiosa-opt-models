@@ -454,7 +454,7 @@ where
     Down: Borrow<DownWeightHbm<Chips, Streams, LowRank, Hidden>>,
     Up: Borrow<UpWeightHbm<Chips, Streams, LowRank, Hidden>>,
 {
-    fn run_read_down<Rows: AxisName>(
+    fn run_read_norm<Rows: AxisName>(
         device: &mut Device,
         x_dm: &DmTensor<
             bf16,
@@ -473,37 +473,20 @@ where
             ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
             m![Hidden % ({ Rc<Streams, LowRank, Hidden> })],
         >,
-        down_dm: &DmTensor<
-            bf16,
-            Chips,
-            Cl<BlockRows<Rows>>,
-            ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
-            m![LowRank, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
-        >,
-    ) -> (
-        DmTensor<
-            bf16,
-            Chips,
-            Cl<BlockRows<Rows>>,
-            ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
-            m![
-                { Br<Rows> } % ({ Rr<BlockRows<Rows>, Streams, LowRank, Hidden> }),
-                Hidden % ({ Rc<Streams, LowRank, Hidden> })
-            ],
-        >,
-        DmTensor<
-            bf16,
-            Chips,
-            Cl<BlockRows<Rows>>,
-            ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
-            m![{ Br<Rows> } % ({ Rr<BlockRows<Rows>, Streams, LowRank, Hidden> }), LowRank],
-        >,
-    ) {
+    ) -> DmTensor<
+        bf16,
+        Chips,
+        Cl<BlockRows<Rows>>,
+        ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
+        m![
+            { Br<Rows> } % ({ Rr<BlockRows<Rows>, Streams, LowRank, Hidden> }),
+            Hidden % ({ Rc<Streams, LowRank, Hidden> })
+        ],
+    > {
         type B<R> = BlockRows<R>;
         let eps_part =
             const { decode_eps::<EPS>() / ReadParts::<Streams, LowRank, Hidden>::SIZE as f32 };
         let inv_h = const { Hidden::SIZE as f32 };
-        let down_mul = const { decode_eps::<DOWN_SCALE>() / Streams::SIZE as f32 };
 
         let mean_sq: DmTensor<
             f32,
@@ -579,16 +562,7 @@ where
             .vector_final()
             .to_vrf();
 
-        let normed: DmTensor<
-            bf16,
-            Chips,
-            Cl<B<Rows>>,
-            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
-            m![
-                { Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }),
-                Hidden % ({ Rc<Streams, LowRank, Hidden> })
-            ],
-        > = device
+        device
             .main
             .begin(x_dm.view())
             .fetch::<m![
@@ -615,7 +589,37 @@ where
             .vector_final()
             .cast::<bf16, m![Hidden % 8 # 16]>()
             .commit_trim::<m![Hidden % 8]>()
-            .commit();
+            .commit()
+    }
+
+    fn run_read_down_proj<Rows: AxisName>(
+        device: &mut Device,
+        normed: &DmTensor<
+            bf16,
+            Chips,
+            Cl<BlockRows<Rows>>,
+            ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
+            m![
+                { Br<Rows> } % ({ Rr<BlockRows<Rows>, Streams, LowRank, Hidden> }),
+                Hidden % ({ Rc<Streams, LowRank, Hidden> })
+            ],
+        >,
+        down_dm: &DmTensor<
+            bf16,
+            Chips,
+            Cl<BlockRows<Rows>>,
+            ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
+            m![LowRank, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+        >,
+    ) -> DmTensor<
+        bf16,
+        Chips,
+        Cl<BlockRows<Rows>>,
+        ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
+        m![{ Br<Rows> } % ({ Rr<BlockRows<Rows>, Streams, LowRank, Hidden> }), LowRank],
+    > {
+        type B<R> = BlockRows<R>;
+        let down_mul = const { decode_eps::<DOWN_SCALE>() / Streams::SIZE as f32 };
 
         let down_trf: TrfTensor<
             bf16,
@@ -699,14 +703,56 @@ where
             .commit();
 
         // SAFETY: inter-slice add leaves every slice in each row group holding identical `act`.
-        let act_dm: DmTensor<
+        unsafe { act_bcast.reshape() }
+    }
+
+    fn run_read_down<Rows: AxisName>(
+        device: &mut Device,
+        x_dm: &DmTensor<
             bf16,
             Chips,
-            Cl<B<Rows>>,
-            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
-            m![{ Br<Rows> } % ({ Rr<B<Rows>, Streams, LowRank, Hidden> }), LowRank],
-        > = unsafe { act_bcast.reshape() };
-
+            Cl<BlockRows<Rows>>,
+            ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
+            m![
+                { Br<Rows> } % ({ Rr<BlockRows<Rows>, Streams, LowRank, Hidden> }),
+                Hidden % ({ Rc<Streams, LowRank, Hidden> })
+            ],
+        >,
+        gain_vrf: &VrfTensor<
+            f32,
+            Chips,
+            Cl<BlockRows<Rows>>,
+            ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
+            m![Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+        >,
+        down_dm: &DmTensor<
+            bf16,
+            Chips,
+            Cl<BlockRows<Rows>>,
+            ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
+            m![LowRank, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+        >,
+    ) -> (
+        DmTensor<
+            bf16,
+            Chips,
+            Cl<BlockRows<Rows>>,
+            ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
+            m![
+                { Br<Rows> } % ({ Rr<BlockRows<Rows>, Streams, LowRank, Hidden> }),
+                Hidden % ({ Rc<Streams, LowRank, Hidden> })
+            ],
+        >,
+        DmTensor<
+            bf16,
+            Chips,
+            Cl<BlockRows<Rows>>,
+            ReadSl<BlockRows<Rows>, Streams, LowRank, Hidden>,
+            m![{ Br<Rows> } % ({ Rr<BlockRows<Rows>, Streams, LowRank, Hidden> }), LowRank],
+        >,
+    ) {
+        let normed = Self::run_read_norm::<Rows>(device, x_dm, gain_vrf);
+        let act_dm = Self::run_read_down_proj::<Rows>(device, &normed, down_dm);
         (normed, act_dm)
     }
 
@@ -1013,28 +1059,20 @@ where
             );
         }
 
-        let gain_dm: DmTensor<
-            bf16,
-            Chips,
-            Cl<B<Rows>>,
-            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
-            m![Hidden % ({ Rc<Streams, LowRank, Hidden> })],
-        > = self.norm.borrow().to_dm(&mut device.tdma);
-
-        let down_f8: DmTensor<
-            f8e4m3,
-            Chips,
-            Cl<B<Rows>>,
-            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
-            m![LowRank, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
-        > = self.down.borrow().to_dm(&mut device.tdma);
-
         // SAFETY: `Rows == Blocks * BlockRows` splits outer rows contiguously.
         let streams_blk = unsafe {
             streams.reshape::<Chips, m![Rows / ({ Br<Rows> }), { Br<Rows> }, Streams, Hidden]>()
         };
 
         if const { Rows::SIZE <= MAX_BLOCK_ROWS } {
+            let gain_dm: DmTensor<
+                bf16,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+            > = self.norm.borrow().to_dm(&mut device.tdma);
+
             let x_dm: DmTensor<
                 bf16,
                 Chips,
@@ -1053,13 +1091,13 @@ where
                 ]>(0)
                 .to_dm(&mut device.tdma);
 
-            let up_f8: DmTensor<
+            let down_f8: DmTensor<
                 f8e4m3,
                 Chips,
                 Cl<B<Rows>>,
                 ReadSl<B<Rows>, Streams, LowRank, Hidden>,
-                m![Hidden % ({ Rc<Streams, LowRank, Hidden> }), LowRank],
-            > = self.up.borrow().to_dm(&mut device.tdma);
+                m![LowRank, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+            > = self.down.borrow().to_dm(&mut device.tdma);
 
             let gain_vrf: VrfTensor<
                 f32,
@@ -1074,6 +1112,18 @@ where
                 .fetch_cast::<f32>()
                 .collect::<m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8], m![Hidden % 8]>()
                 .to_vrf();
+            drop(gain_dm);
+
+            let normed = Self::run_read_norm::<Rows>(device, &x_dm, &gain_vrf);
+            drop(x_dm);
+
+            let up_f8: DmTensor<
+                f8e4m3,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![Hidden % ({ Rc<Streams, LowRank, Hidden> }), LowRank],
+            > = self.up.borrow().to_dm(&mut device.tdma);
 
             let down_dm: DmTensor<
                 bf16,
@@ -1095,9 +1145,8 @@ where
                 .commit();
             drop(down_f8);
 
-            let (normed, act_dm) = Self::run_read_down::<Rows>(device, &x_dm, &gain_vrf, &down_dm);
+            let act_dm = Self::run_read_down_proj::<Rows>(device, &normed, &down_dm);
             drop(down_dm);
-            drop(x_dm);
 
             let up_dm: DmTensor<
                 bf16,
@@ -1123,6 +1172,22 @@ where
             store_out(device, 0, burst.view());
             return;
         }
+
+        let gain_dm: DmTensor<
+            bf16,
+            Chips,
+            Cl<B<Rows>>,
+            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+            m![Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+        > = self.norm.borrow().to_dm(&mut device.tdma);
+
+        let down_f8: DmTensor<
+            f8e4m3,
+            Chips,
+            Cl<B<Rows>>,
+            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+            m![LowRank, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+        > = self.down.borrow().to_dm(&mut device.tdma);
 
         let up_f8: DmTensor<
             f8e4m3,
