@@ -4,8 +4,43 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from typing import NamedTuple
 
 from ...ir.program import AxisCut, ShapeTemplate, Space, TensorSpec, dtype_bytes
+
+
+class AppliedCuts(NamedTuple):
+    cluster: int
+    slice: int
+
+
+def applied_spatial_cuts(tpl: ShapeTemplate) -> AppliedCuts:
+    if not tpl.dims:
+        cl_p = math.prod((c.factor for c in tpl.cuts if c.level == "cluster"), start=1)
+        pe_p = max(1, min(4, math.prod((c.factor for c in tpl.cuts if c.level == "pe"), start=1)))
+        sl_p = pe_p * math.prod((c.factor for c in tpl.cuts if c.level == "slice"), start=1)
+        return AppliedCuts(cl_p, sl_p)
+    eff_cl, eff_sl = 1, 1
+    for ax, sz in tpl.dims:
+        rem = sz
+        f_seq = math.prod(
+            (c.factor for c in tpl.cuts if c.axis == ax and c.level == "time"), start=1
+        )
+        if f_seq > 1 and rem >= f_seq and rem % f_seq == 0:
+            rem //= f_seq
+        f_cl = math.prod(
+            (c.factor for c in tpl.cuts if c.axis == ax and c.level == "cluster"), start=1
+        )
+        if f_cl > 1 and rem >= f_cl and rem % f_cl == 0:
+            eff_cl *= f_cl
+            rem //= f_cl
+        f_sl = math.prod(
+            (c.factor for c in tpl.cuts if c.axis == ax and c.level in ("pe", "slice")), start=1
+        )
+        if f_sl > 1 and rem >= f_sl and rem % f_sl == 0:
+            eff_sl *= f_sl
+            rem //= f_sl
+    return AppliedCuts(eff_cl, eff_sl)
 
 
 def pow2_div(val: int, cap: int) -> int:
@@ -32,7 +67,8 @@ def dm_physical_copies(tpl: ShapeTemplate) -> int:
         if sl_p > 256
         else (sl_p if sl_p > 1 else max(1, act // cluster)),
     )
-    return (1 if cl_c else cluster) * (1 if (pe_c or sl_c) else sl)
+    app = applied_spatial_cuts(tpl)
+    return (1 if app.cluster > 1 else cluster) * (1 if app.slice > 1 else sl)
 
 
 def dm_physical_bytes(tpl: ShapeTemplate, logical_bytes: int = 0) -> int:
@@ -61,7 +97,8 @@ def dm_data_slices(tpl: ShapeTemplate, max_slices: int = 512) -> int:
     """Count spatial slices holding distinct partitions of a DM template."""
     if tpl.space != Space.DM or not tpl.cuts:
         return max(1, min(max_slices, tpl.active_slices))
-    sp = math.prod((c.factor for c in tpl.cuts if c.level in ("cluster", "pe", "slice")), start=1)
+    app = applied_spatial_cuts(tpl)
+    sp = app.cluster * app.slice
     return max(1, min(max_slices, sp if sp > 1 else tpl.active_slices))
 
 

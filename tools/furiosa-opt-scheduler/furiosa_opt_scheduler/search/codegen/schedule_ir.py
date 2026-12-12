@@ -96,6 +96,7 @@ class BeginStmt(BaseModel):
     state_bind: RustBinding
     path: NonEmptyStr
     context: ScheduleContext
+    transfer: ScheduleTransfer | None = None
     args: list[str]
 
 

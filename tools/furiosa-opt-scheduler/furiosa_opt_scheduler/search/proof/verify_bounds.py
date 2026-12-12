@@ -130,6 +130,7 @@ def verify_leaves_tcb(
             leaf_lbs.append(min(lf.lb_us, root_lb))
             continue
         fixed = dict(lf.prefix)
+        sub_d = {op: ([cand_map[op][fixed[op]]] if op in fixed else domains[op]) for op in domains}
         if len(lf.prefix) == len(ops):
             sub_out = replay_program_primal(program, fixed, domains, machine)
             is_inf = sub_out.timeline is None or bool(sub_out.errors)
@@ -139,16 +140,22 @@ def verify_leaves_tcb(
                 continue
             if is_inf or sub_out.timeline is None:
                 continue
-            derived = sub_out.timeline.makespan_us
+            if cert.order_mode == "fixed":
+                derived = sub_out.timeline.makespan_us
+            else:
+                elbs, err_e = multi_engine_dual_sum(
+                    engs, program, ops, sub_d, machine, dag.edges, internal, ext_c
+                )
+                tlb_sub = compute_timeline_lb(program, sub_d, machine, order_mode=cert.order_mode)
+                derived = max(tlb_sub, *(elbs if not err_e else ()))
             if lf.lb_us > derived + max(1e-3, 1e-4 * max(1.0, derived)):
                 return DualCheck(
                     False,
                     base_vlb,
-                    f"leaf {lf.prefix} claimed lb {lf.lb_us:.4f} > replay {derived:.4f}",
+                    f"leaf {lf.prefix} claimed lb {lf.lb_us:.4f} > TCB lb {derived:.4f}",
                 )
             leaf_lbs.append(min(lf.lb_us, derived))
             continue
-        sub_d = {op: ([cand_map[op][fixed[op]]] if op in fixed else domains[op]) for op in domains}
         elbs, err_e = multi_engine_dual_sum(
             engs, program, ops, sub_d, machine, dag.edges, internal, ext_c
         )
@@ -168,6 +175,27 @@ def verify_leaves_tcb(
     return DualCheck(True, max(base_vlb, min(leaf_lbs)) if leaf_lbs else base_vlb, "")
 
 
+def region_engine_lbs(
+    sub: Program,
+    fops: Sequence[pr.Op],
+    domains: Mapping[str, Sequence[CutCandidate]],
+    machine: Machine,
+) -> dict[str, float] | None:
+    if not sub.has_hierarchy():
+        sub_d = {o.name: domains[o.name] for o in fops if o.name in domains}
+        if len(sub_d) != len(fops):
+            return None
+        return compute_engine_lbs(sub, fops, sub_d, machine)
+    tot = {e.value: 0.0 for e in (Engine.MAIN, Engine.DMA, Engine.COLLECTIVE)}
+    for child in extract_ast_regions(sub):
+        c_elbs = region_engine_lbs(child.sub, child.fops, domains, machine)
+        if c_elbs is None:
+            return None
+        for k in tot:
+            tot[k] += c_elbs.get(k, 0.0) * child.trips
+    return tot
+
+
 def verify_regions_tcb(
     program: Program,
     cert: ct.HierarchicalCertificate,
@@ -182,6 +210,12 @@ def verify_regions_tcb(
             f"hierarchical region count mismatch: cert={len(cert.regions)} vs ast={len(expected)}"
         ]
     for reg, exp in zip(cert.regions, expected, strict=True):
+        if reg.region_name != exp.sub.name:
+            errs.append(
+                f"hierarchical region name mismatch: "
+                f"cert={reg.region_name!r} vs ast={exp.sub.name!r}"
+            )
+            continue
         if reg.kind != exp.kind or reg.count < 0 or reg.count > exp.trips:
             errs.append(
                 f"hierarchical region {reg.region_name!r} mismatch: "
@@ -193,17 +227,14 @@ def verify_regions_tcb(
                 f"hierarchical region {reg.region_name!r} active_arm "
                 f"{reg.active_arm} != {exp.active_arm}"
             )
-        if not exp.sub.has_hierarchy():
-            sub_d = {o.name: domains[o.name] for o in exp.fops if o.name in domains}
-            if len(sub_d) != len(exp.fops):
-                errs.append(f"hierarchical region {reg.region_name!r} missing op domains")
-                continue
-            exp_elbs = compute_engine_lbs(exp.sub, exp.fops, sub_d, machine)
-            for eng_k, claimed_v in reg.cert.engine_lbs.items():
-                ref_v = exp_elbs.get(eng_k, 0.0)
-                if claimed_v > ref_v + max(1e-3, 1e-4 * max(1.0, ref_v)):
-                    errs.append(
-                        f"region {reg.region_name!r} forged {eng_k} LB "
-                        f"{claimed_v:.4f} > {ref_v:.4f}"
-                    )
+        exp_elbs = region_engine_lbs(exp.sub, exp.fops, domains, machine)
+        if exp_elbs is None:
+            errs.append(f"hierarchical region {reg.region_name!r} missing op domains")
+            continue
+        for eng_k, claimed_v in reg.cert.engine_lbs.items():
+            ref_v = exp_elbs.get(eng_k, 0.0)
+            if claimed_v > ref_v + max(1e-3, 1e-4 * max(1.0, ref_v)):
+                errs.append(
+                    f"region {reg.region_name!r} forged {eng_k} LB {claimed_v:.4f} > {ref_v:.4f}"
+                )
     return errs

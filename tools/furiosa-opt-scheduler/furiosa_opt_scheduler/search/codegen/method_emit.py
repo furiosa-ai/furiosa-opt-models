@@ -117,6 +117,7 @@ class PhaseTracker:
                 state_bind=handle,
                 path=si.sanitize_path(pair),
                 context=ctx,
+                transfer=xfer if xfer != "Noop" else None,
                 args=args,
             )
             return (stmt, handle)

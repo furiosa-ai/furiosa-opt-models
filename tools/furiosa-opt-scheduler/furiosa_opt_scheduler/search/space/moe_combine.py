@@ -14,6 +14,8 @@ from .cuts import CutCandidate, Step, make_tpl
 from .dm_layout import (
     dm_data_slices,
     dm_physical_bytes,
+    dm_physical_copies,
+    make_cut_tpl,
     row_partition_cuts,
     width_256b_cuts,
     width_partition_cuts,
@@ -44,9 +46,12 @@ def expert_combine_cands(op: Op, prog: Program, m: Machine, eff_c: int) -> Seque
     r_cuts = tuple(row_partition_cuts(ref))
     act_nbytes = pay
     dm_ic = [
-        make_tpl(t, Space.DM, w_cuts if (t is None or t.nbytes == act_nbytes) else ()) for t in ins
+        make_cut_tpl(t, Space.DM, w_cuts if (t is None or t.nbytes == act_nbytes) else (), -1)
+        for t in ins
     ]
-    dm_oc = [make_tpl(t, Space.DM, w_cuts) for t in outs] or [make_tpl(None, Space.DM, w_cuts)]
+    dm_oc = [make_cut_tpl(t, Space.DM, w_cuts, -1) for t in outs] or [
+        make_cut_tpl(None, Space.DM, w_cuts, -1)
+    ]
     hbm_ic = [make_tpl(t, Space.HBM) for t in ins]
     hbm_oc = [make_tpl(t, Space.HBM) for t in outs] or [make_tpl(None, Space.HBM)]
     phase = str(op.attrs.get("phase", "")).lower()
@@ -55,24 +60,31 @@ def expert_combine_cands(op: Op, prog: Program, m: Machine, eff_c: int) -> Seque
         dm_variants = [("combine_tdma_chip_shuffle_dm", dm_ic, dm_oc)]
         if w256_cuts and w256_cuts != w_cuts:
             w256_ic = [
-                make_tpl(t, Space.DM, w256_cuts if (t is None or t.nbytes == act_nbytes) else ())
+                make_cut_tpl(
+                    t, Space.DM, w256_cuts if (t is None or t.nbytes == act_nbytes) else (), -1
+                )
                 for t in ins
             ]
-            w256_oc = [make_tpl(t, Space.DM, w256_cuts) for t in outs] or [
-                make_tpl(None, Space.DM, w256_cuts)
+            w256_oc = [make_cut_tpl(t, Space.DM, w256_cuts, -1) for t in outs] or [
+                make_cut_tpl(None, Space.DM, w256_cuts, -1)
             ]
             dm_variants.append(("combine_tdma_chip_shuffle_dm_w256", w256_ic, w256_oc))
         if r_cuts:
             r_ic = [
-                make_tpl(t, Space.DM, r_cuts if (t is None or t.nbytes == act_nbytes) else ())
+                make_cut_tpl(
+                    t, Space.DM, r_cuts if (t is None or t.nbytes == act_nbytes) else (), 0
+                )
                 for t in ins
             ]
-            r_oc = [make_tpl(t, Space.DM, r_cuts) for t in outs] or [
-                make_tpl(None, Space.DM, r_cuts)
+            r_oc = [make_cut_tpl(t, Space.DM, r_cuts, 0) for t in outs] or [
+                make_cut_tpl(None, Space.DM, r_cuts, 0)
             ]
             dm_variants.append(("combine_tdma_chip_shuffle_dm_row", r_ic, r_oc))
         for cname, vic, voc in dm_variants:
-            lead = vic[0] if vic else voc[0]
+            act_eps = [t for t in (*vic, *voc) if t.nbytes == act_nbytes] or [
+                vic[0] if vic else voc[0]
+            ]
+            lead = max(act_eps, key=dm_physical_copies)
             phys_pay = dm_physical_bytes(lead, pay)
             phys_half = dm_physical_bytes(lead, half_pay)
             if phys_half > m.tdma_shuffle_max_bytes:

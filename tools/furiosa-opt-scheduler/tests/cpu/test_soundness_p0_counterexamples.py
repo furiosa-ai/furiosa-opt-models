@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from typing import Any
 
@@ -26,8 +27,10 @@ from furiosa_opt_scheduler.ir.visa import load_visa_json
 from furiosa_opt_scheduler.ir.visa_scalar import compute_fold_span, is_dynamic_fold
 from furiosa_opt_scheduler.machine.spec import Machine
 from furiosa_opt_scheduler.search.codegen.schedule_ir import (
+    BeginStmt,
     BranchStmt,
     ConvertStmt,
+    ForStmt,
     ScheduleIr,
     ScheduleMapping,
     ScheduleParam,
@@ -505,3 +508,362 @@ def test_pcie_slice_burst_floor_and_zero_trip_loop_barrier_defect() -> None:
     )
     defects = detect_defects(graph, m2)
     assert any(d.kind == DefectKind.BRANCH_DEAD_SYNC and d.us >= 0.95 for d in defects)
+
+
+def test_counterexample_a_dag_leaf_optimality_and_nested_region_checks() -> None:
+    """Flat DAG leaf cannot claim single-order replay as LB; region names/nested LBs are checked."""
+    m = Machine()
+    ts = {
+        i: TensorSpec(i, f"t{i}", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 8192)
+        for i in range(4)
+    }
+    tpl = dm_tpl(8192)
+    long_op = Op("long", "ve", OpRole.VE, (0,), (1,))
+    launch_op = Op("launch", "ve", OpRole.VE, (0,), (2,))
+    drain_op = Op("drain", "ve", OpRole.VE, (2,), (3,))
+    prog = Program("dag_ce", (0,), (1, 3), (long_op, launch_op, drain_op), FrozenMapping(ts))
+    c_long = dm_cand("c_long", "long", 100.0)
+    c_launch = dm_cand("c_launch", "launch", 1.0)
+    c_drain = CutCandidate(
+        "c_drain",
+        "drain",
+        (tpl,),
+        (tpl,),
+        (Step("d", Engine.DMA, 100.0, (), (0,)),),
+        (0,),
+        1,
+        0.0,
+        1.0,
+    )
+    doms = {"long": (c_long,), "launch": (c_launch,), "drain": (c_drain,)}
+    chosen = FrozenMapping({"long": "c_long", "launch": "c_launch", "drain": "c_drain"})
+
+    rep_src = replay_program_primal(prog, chosen, doms, m)
+    assert rep_src.timeline is not None and not rep_src.errors
+    assert rep_src.timeline.makespan_us == pytest.approx(201.0, abs=1e-4)
+
+    rep_dag = replay_program_primal(prog, chosen, doms, m, op_order=("launch", "drain", "long"))
+    assert rep_dag.timeline is not None and not rep_dag.errors
+    assert rep_dag.timeline.makespan_us == pytest.approx(101.0, abs=1e-4)
+
+    leaf = LeafRecord(
+        (("long", "c_long"), ("launch", "c_launch"), ("drain", "c_drain")), 201.0, "evaluated"
+    )
+    forged_dag = ProofCertificate(
+        "dag_ce",
+        chosen,
+        201.0,
+        201.0,
+        FrozenMapping(),
+        dual_proofs=(),
+        leaves=(leaf,),
+        order_mode="dag",
+    )
+    assert not verify_certificate(prog, forged_dag, doms, m).verified
+
+    honest_fixed = replace(forged_dag, order_mode="fixed")
+    assert verify_certificate(prog, honest_fixed, doms, m).status == VerdictStatus.PROVEN_OPTIMAL
+
+    fts = {
+        i: TensorSpec(i, f"t{i}", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 8192)
+        for i in range(6)
+    }
+    f_op = Op("b0", "ve", OpRole.VE, (2,), (3,))
+    inner_f = Fold("inner", "j", 2, (1,), (2,), (3,), (4,), (f_op,), max_back_edge_pages=8)
+    outer_f = Fold("outer", "k", 2, (0,), (1,), (4,), (5,), (inner_f,), max_back_edge_pages=8)
+    n_prog = Program("nested", (0,), (5,), (outer_f,), FrozenMapping(fts))
+    n_doms = {"b0": (dm_cand("fast", "b0", 2.0), dm_cand("slow", "b0", 5.0))}
+    real_n = solve_hierarchical_exact(n_prog, n_doms, m)
+    assert verify_certificate(n_prog, real_n, n_doms, m).verified
+
+    renamed = replace(real_n, regions=(replace(real_n.regions[0], region_name="ghost"),))
+    assert not verify_certificate(n_prog, renamed, n_doms, m).verified
+
+    inflated_nested = replace(
+        real_n,
+        regions=(
+            replace(
+                real_n.regions[0],
+                cert=replace(real_n.regions[0].cert, engine_lbs=FrozenMapping({"Main": 999.0})),
+            ),
+        ),
+    )
+    assert not verify_certificate(n_prog, inflated_nested, n_doms, m).verified
+
+
+def test_counterexample_b_lifted_empty_branch_join_and_zero_trip_for_write() -> None:
+    """Lifted empty-body unknown Branch keeps live join; zero-trip For is not a definite write."""
+    ts = {
+        0: TensorSpec(0, "x0", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 8192),
+        1: TensorSpec(1, "x1", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 8192),
+        2: TensorSpec(
+            2, "model.proj.weight", Space.HBM, "bf16", FrozenMapping({"K": 64, "N": 64}), 8192
+        ),
+        3: TensorSpec(3, "p_out", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 8192),
+        4: TensorSpec(4, "out", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 8192),
+    }
+    proj = Op("proj", "linear", OpRole.PROJ, (0, 2), (3,))
+    br = Branch(
+        "pick",
+        (BranchArm("then", (), (3,), True), BranchArm("else", (), (1,), True)),
+        (4,),
+        active_arm=None,
+    )
+    prog = Program("lifted_join", (0, 1, 2), (4,), (proj, br), FrozenMapping(ts))
+    tpl = dm_tpl(8192)
+    c_proj = CutCandidate(
+        "c_proj",
+        "proj",
+        (tpl, tpl),
+        (tpl,),
+        (Step("m", Engine.MAIN, 2.0, (), (0,)),),
+        (0,),
+        1,
+        0.0,
+        1.0,
+    )
+    spec = build_schedule_ir(prog, {"proj": "c_proj"}, {"proj": (c_proj,)})
+    assert verify_schedule_ir(spec, forbid_raw_visa_paths=True) == ()
+    assert spec.result not in ("", "()")
+    pnames = {p.name for p in spec.params}
+    assert "x0" in pnames and "x1" in pnames
+    assert any(p.ty == "bool" for p in spec.params)
+    branches = [s for s in spec.stmts if isinstance(s, BranchStmt)]
+    assert len(branches) == 1
+    assert any(
+        isinstance(s, ConvertStmt) and s.assign and s.bind == spec.result
+        for s in branches[0].then_body
+    )
+    assert any(
+        isinstance(s, ConvertStmt) and s.assign and s.bind == spec.result
+        for s in branches[0].else_body
+    )
+
+    m0 = ScheduleMapping(name="M0", sequence="1", chip="1", cluster="1", slice="1", in_slice="1")
+    zero_for_br = ScheduleIr(
+        fn_name="zero_for_br",
+        model_type="M",
+        state_type="()",
+        params=[
+            ScheduleParam(name="x0", ty="usize"),
+            ScheduleParam(name="x1", ty="usize"),
+            ScheduleParam(name="cond", ty="bool"),
+        ],
+        mappings=[m0],
+        stmts=[
+            ConvertStmt(bind="mut j", from_map="M0", to_map="M0", transfer="Noop", arg="x0"),
+            BranchStmt(
+                cond="cond",
+                then_body=[
+                    ConvertStmt(
+                        bind="j", assign=True, from_map="M0", to_map="M0", transfer="Noop", arg="x0"
+                    )
+                ],
+                else_body=[
+                    ForStmt(
+                        var="_k",
+                        bound="0",
+                        body=[
+                            ConvertStmt(
+                                bind="j",
+                                assign=True,
+                                from_map="M0",
+                                to_map="M0",
+                                transfer="Noop",
+                                arg="x1",
+                            )
+                        ],
+                    )
+                ],
+            ),
+        ],
+        result="j",
+    )
+    errs = verify_schedule_ir(zero_for_br)
+    assert any("not written by both arms" in e for e in errs)
+
+
+def test_counterexample_c_canonical_fold_decompose_remaps_branch_arm_outputs() -> None:
+    """Canonical decomposition of empty Fold inside Branch arm must remap arm.outputs."""
+    from furiosa_opt_scheduler.search.space.fold_decompose import decompose_canonical_fold
+
+    ts = {
+        i: TensorSpec(i, f"t{i}", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 8192)
+        for i in range(6)
+    }
+    empty_fold = Fold("f_empty", "k", 2, (0,), (3,), (3,), (4,), (), max_back_edge_pages=8)
+    br = Branch(
+        "br",
+        (BranchArm("then", (empty_fold,), (4,), True), BranchArm("else", (), (1,), True)),
+        (5,),
+        active_arm=0,
+    )
+    prog = Program("ce_c", (0, 1), (5,), (br,), FrozenMapping(ts))
+    assert unroll_program(prog).ext_outputs == (0,)
+    decomp = decompose_canonical_fold(prog)
+    assert unroll_program(decomp).ext_outputs == (0,)
+    new_br = decomp.nodes[0]
+    assert isinstance(new_br, Branch) and new_br.arms[0].outputs == (0,)
+
+
+def test_counterexample_p0_5_unknown_branch_primal_ub_is_worst_case() -> None:
+    """Unknown Branch primal UB takes max over feasible arms; multi-trip alternating declines."""
+    m = Machine()
+    ts = {
+        i: TensorSpec(i, f"t{i}", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 8192)
+        for i in range(6)
+    }
+    heavy = Op("heavy", "ve", OpRole.VE, (0,), (1,))
+    lit_a = Op("lit_a", "ve", OpRole.VE, (0,), (2,))
+    lit_b = Op("lit_b", "ve", OpRole.VE, (2,), (3,))
+    arms = (BranchArm("then", (heavy,), (1,), True), BranchArm("else", (lit_a, lit_b), (3,), True))
+    doms = {
+        "heavy": (dm_cand("h100", "heavy", 100.0),),
+        "lit_a": (dm_cand("l1", "lit_a", 1.0),),
+        "lit_b": (dm_cand("l2", "lit_b", 1.0),),
+    }
+    p_unk = Program("unk", (0,), (4,), (Branch("br", arms, (4,), None),), FrozenMapping(ts))
+    chosen = {"heavy": "h100", "lit_a": "l1", "lit_b": "l2"}
+    rep = replay_program_primal(p_unk, chosen, doms, m)
+    assert rep.timeline is not None and not rep.errors
+    assert rep.timeline.makespan_us == pytest.approx(100.0, abs=1e-4)
+
+    hc = solve_hierarchical_exact(p_unk, doms, m)
+    vd = verify_certificate(p_unk, hc, doms, m)
+    assert vd.verified and vd.status == VerdictStatus.VALID_GAP
+    assert vd.lower_bound_us == pytest.approx(2.0, abs=1e-4)
+    assert vd.upper_bound_us == pytest.approx(100.0, abs=1e-4)
+
+    forged_opt = replace(hc, lower_bound_us=2.0, upper_bound_us=2.0)
+    assert not verify_certificate(p_unk, forged_opt, doms, m).verified
+
+    fld_br = Branch(
+        "inner_br",
+        (
+            BranchArm("then", (Op("fa", "ve", OpRole.VE, (1,), (2,)),), (2,), True),
+            BranchArm("else", (Op("fb", "ve", OpRole.VE, (1,), (3,)),), (3,), True),
+        ),
+        (4,),
+        active_arm=None,
+    )
+    fld = Fold("f_alt", "k", 4, (0,), (1,), (4,), (5,), (fld_br,), max_back_edge_pages=8)
+    p_alt = Program("fold_alt_br", (0,), (5,), (fld,), FrozenMapping(ts))
+    d_alt = {"fa": (dm_cand("ca", "fa", 5.0),), "fb": (dm_cand("cb", "fb", 5.0),)}
+    rep_alt = replay_program_primal(p_alt, {"fa": "ca", "fb": "cb"}, d_alt, m)
+    assert rep_alt.timeline is None and bool(rep_alt.errors)
+
+
+def test_p1_gap_ratio_begin_transfer_and_u1_mismatched_axis() -> None:
+    """P1s: L=0/U>0 gap_ratio is inf; Begin preserves explicit transfer; U1 prices axis mismatch."""
+    from furiosa_opt_scheduler.ir.program import AxisCut
+    from furiosa_opt_scheduler.search.codegen.mapping_expr import format_mapping_fields
+    from furiosa_opt_scheduler.search.codegen.method_emit import PhaseTracker
+    from furiosa_opt_scheduler.search.space.dm_cuts import dm_physical_copies
+    from furiosa_opt_scheduler.search.space.moe_combine import expert_combine_cands
+
+    m = Machine()
+    ts = {
+        i: TensorSpec(i, f"t{i}", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 64}), 8192)
+        for i in range(4)
+    }
+    dyn_f = Fold(
+        "f_dyn",
+        "k",
+        4,
+        (0,),
+        (1,),
+        (2,),
+        (3,),
+        (Op("b0", "ve", OpRole.VE, (1,), (2,)),),
+        max_back_edge_pages=8,
+        dynamic_bound=True,
+    )
+    p_dyn = Program("dyn_fold", (0,), (3,), (dyn_f,), FrozenMapping(ts))
+    d_dyn = {"b0": (dm_cand("c5", "b0", 5.0),)}
+    hc = solve_hierarchical_exact(p_dyn, d_dyn, m)
+    vd = verify_certificate(p_dyn, hc, d_dyn, m)
+    assert vd.verified and vd.status == VerdictStatus.VALID_GAP
+    assert vd.lower_bound_us == 0.0 and vd.upper_bound_us == pytest.approx(20.0, abs=1e-4)
+    assert math.isinf(vd.gap_ratio)
+
+    tr = PhaseTracker()
+    op_b = Op(
+        "comb_b",
+        "expert_combine",
+        OpRole.PCIE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"phase": "begin", "pair_with": "combine"}),
+    )
+    used: set[str] = set()
+
+    def fresh(raw: str, fb: str, *, unused: bool = False) -> str:
+        nm = f"_{raw}" if unused else raw
+        while nm in used:
+            nm = f"{nm}_2"
+        used.add(nm)
+        return nm
+
+    stmt_tdma, _ = tr.emit_op(
+        op_b, "combine", "Main", "Tdma", "Fp8", "&mut ()", ["x"], fresh, unused=False
+    )
+    assert isinstance(stmt_tdma, BeginStmt)
+    assert stmt_tdma.context == "Main" and stmt_tdma.transfer == "Tdma"
+    assert '"transfer":"Tdma"' in stmt_tdma.model_dump_json(exclude_none=True)
+    stmt_noop, _ = tr.emit_op(
+        op_b, "combine2", "Main", "Noop", "Bf16", "&mut ()", ["x"], fresh, unused=False
+    )
+    assert isinstance(stmt_noop, BeginStmt) and stmt_noop.transfer is None
+
+    bad_base = ShapeTemplate(
+        Space.DM,
+        "bf16",
+        (("Rows", 32), ("Hidden", 2048)),
+        (
+            AxisCut("OtherWidth", 2, "cluster"),
+            AxisCut("OtherWidth", 4, "pe"),
+            AxisCut("OtherWidth", 16, "slice"),
+        ),
+        512,
+        256,
+        False,
+        131_072,
+    )
+    bad_w256 = replace(
+        bad_base,
+        cuts=(
+            AxisCut("OtherWidth", 2, "cluster"),
+            AxisCut("OtherWidth", 4, "pe"),
+            AxisCut("OtherWidth", 2, "slice"),
+        ),
+    )
+    assert dm_physical_copies(bad_base) == 128
+    assert dm_physical_copies(bad_w256) == 16
+
+    nb = 32 * 2048 * 2
+    t_in = TensorSpec(0, "x_in", Space.DM, "bf16", FrozenMapping({"Rows": 32, "Hidden": 2048}), nb)
+    t_out = TensorSpec(
+        1, "y_out", Space.DM, "bf16", FrozenMapping({"Rows": 32, "OtherWidth": 2048}), nb
+    )
+    c_op = Op(
+        "comb",
+        "expert_combine",
+        OpRole.PCIE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"live_rows": 32, "hidden": 2048, "experts": 128}),
+    )
+    c_prog = Program(
+        "comb_mismatch", (0,), (1,), (c_op,), FrozenMapping({0: t_in, 1: t_out}), chips_hint=2
+    )
+    cands = [
+        c
+        for c in expert_combine_cands(c_op, c_prog, Machine(chips=2), 2)
+        if "tdma_chip_shuffle" in c.name
+    ]
+    assert cands
+    for c in cands:
+        assert dm_physical_copies(c.in_cuts[0]) == 1
+        assert dm_physical_copies(c.out_cuts[0]) == 1
+        fm_in = format_mapping_fields(c.in_cuts[0], 32, t_in, chips=2)
+        assert not fm_in.cluster.isdigit() and not fm_in.slice.isdigit()

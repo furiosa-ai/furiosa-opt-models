@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 
 from ...ir import program as ir
 from ..space.cuts import CutCandidate, infer_rows
-from . import module_blocks as mb, schedule_ir as si
+from . import module_blocks as mb, module_emit as me, schedule_ir as si
 from .emit_types import (
     DEFAULT_EMIT_OPTIONS as DEFAULT_EMIT_OPTIONS,
     EdgeConvert as EdgeConvert,
@@ -155,7 +155,11 @@ def lift_module_schedule(
         return out_s
 
     d_map = next(iter(mappings), None) or map_spec(ir.ShapeTemplate(ir.Space.HBM), 1, None).name
-    stmts = mb.emit_lifted_items(items, env, emit_call, fresh, params, frozenset(used_vids), d_map)
+    stmts = me.emit_lifted_items(items, env, emit_call, fresh, params, frozenset(used_vids), d_map)
+    if missing := [v for v in program.outputs if v not in env.names]:
+        raise ir.SsaError(
+            f"lifted ScheduleIr for {program.name!r} missing output vid(s): {missing[:4]}"
+        )
     fn = si.sanitize_ident(opts.fn_name or program.name, "schedule")
     pascal, has_state = default_type_stem(fn), mb.any_stateful(items)
     spec = si.prune_unused_mappings(

@@ -105,6 +105,14 @@ def clone_block(
     return [clone_node(nd, stage_tag, origin, vmap, pinned, tensors, nxt) for nd in nodes]
 
 
+def resolve_vid(vid: int, rmap: Mapping[int, int]) -> int:
+    seen: set[int] = set()
+    while vid in rmap and vid not in seen:
+        seen.add(vid)
+        vid = rmap[vid]
+    return vid
+
+
 def remap_node(node: Node, rmap: Mapping[int, int]) -> Node:
     if not rmap:
         return node
@@ -113,13 +121,18 @@ def remap_node(node: Node, rmap: Mapping[int, int]) -> Node:
         return [remap_node(b, rmap) for b in seq]
 
     def rids(vids: Sequence[int]) -> list[int]:
-        return [rmap.get(v, v) for v in vids]
+        return [resolve_vid(v, rmap) for v in vids]
 
     match node:
         case Op():
             return replace(node, inputs=tuple(rids(node.inputs)))
         case Fold():
-            return replace(node, init=tuple(rids(node.init)), body=tuple(rseq(node.body)))
+            return replace(
+                node,
+                init=tuple(rids(node.init)),
+                carry_out=tuple(rids(node.carry_out)),
+                body=tuple(rseq(node.body)),
+            )
         case Branch():
             arms = tuple(
                 replace(a, body=tuple(rseq(a.body)), outputs=tuple(rids(a.outputs)))

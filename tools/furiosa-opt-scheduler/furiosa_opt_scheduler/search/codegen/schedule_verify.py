@@ -60,8 +60,6 @@ def branch_writes(stmts: Sequence[si.ScheduleStmt]) -> set[str]:
                 written.update(extract_root_idents(st.state_expr[5:]))
         elif isinstance(st, si.ConvertStmt) and st.assign:
             written.add(strip_mut(st.bind)[0])
-        elif isinstance(st, si.ForStmt):
-            written.update(branch_writes(st.body))
         elif isinstance(st, si.BranchStmt):
             written.update(branch_writes(st.then_body) & branch_writes(st.else_body))
     return written

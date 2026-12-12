@@ -7,8 +7,8 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Final, assert_never
 
-from ...ir.program import Branch, Fold, FrozenMapping, Node, Program, TensorSpec
-from .fold_clone import alloc_vid, clone_block, remap_node
+from ...ir.program import Branch, Fold, FrozenMapping, Node, Program, TensorSpec, Window
+from .fold_clone import alloc_vid, clone_block, remap_node, resolve_vid
 from .overlap import microbatch_program
 from .sp_transform import sequence_parallel_program
 
@@ -115,35 +115,54 @@ def decompose_fold(
         nxt_cur = [vmap.get(co, co) for co in fold.carry_out]
         if is_last:
             for rv, ov in zip(nxt_cur, fold.outputs, strict=True):
-                if rv != ov:
-                    out_remap[ov] = rv
+                tgt = resolve_vid(rv, out_remap)
+                if tgt != ov:
+                    out_remap[ov] = tgt
         cur = nxt_cur
     return emitted
 
 
 def decompose_canonical_fold(program: Program) -> Program:
     """Rewrite static-bound Folds into exact full unroll (N < 5) or 1+1+1(N-4)+1+1."""
-    if not any(isinstance(n, (Fold, Branch)) for n in program.nodes):
+    if not any(isinstance(n, (Fold, Branch, Window)) for n in program.nodes):
         return program
     tensors = dict(program.tensors.items())
     nxt = [max(tensors, default=-1) + 1]
     out_remap: dict[int, int] = {}
 
-    def walk(nodes: Sequence[Node]) -> list[Node]:
+    def walk(nodes: Sequence[Node], rmap: dict[int, int]) -> list[Node]:
         res: list[Node] = []
         for raw_nd in nodes:
-            nd = remap_node(raw_nd, out_remap)
+            nd = remap_node(raw_nd, rmap)
             if isinstance(nd, Fold):
-                res.extend(decompose_fold(nd, tensors, nxt, out_remap))
+                if nd.dynamic_bound or nd.count == 0:
+                    fmap = dict(rmap)
+                    body = tuple(walk(nd.body, fmap))
+                    co = tuple(resolve_vid(v, fmap) for v in nd.carry_out)
+                    res.append(replace(nd, body=body, carry_out=co))
+                else:
+                    res.extend(decompose_fold(nd, tensors, nxt, rmap))
             elif isinstance(nd, Branch):
-                arms = tuple(replace(a, body=tuple(walk(a.body))) for a in nd.arms)
-                res.append(replace(nd, arms=arms))
+                arms = []
+                for a in nd.arms:
+                    amap = dict(rmap)
+                    abody = tuple(walk(a.body, amap))
+                    aouts = tuple(resolve_vid(v, amap) for v in a.outputs)
+                    arms.append(replace(a, body=abody, outputs=aouts))
+                res.append(replace(nd, arms=tuple(arms)))
+            elif isinstance(nd, Window):
+                wmap = dict(rmap)
+                pro = tuple(walk(nd.prologue, wmap))
+                bod = tuple(walk(nd.body, wmap))
+                epi = tuple(walk(nd.epilogue, wmap))
+                wouts = tuple(resolve_vid(v, wmap) for v in nd.outputs)
+                res.append(replace(nd, prologue=pro, body=bod, epilogue=epi, outputs=wouts))
             else:
                 res.append(nd)
         return res
 
-    new_nodes = tuple(walk(program.nodes))
-    new_outs = tuple(out_remap.get(v, v) for v in program.outputs)
+    new_nodes = tuple(walk(program.nodes, out_remap))
+    new_outs = tuple(resolve_vid(v, out_remap) for v in program.outputs)
     return replace(program, nodes=new_nodes, outputs=new_outs, tensors=FrozenMapping(tensors))
 
 

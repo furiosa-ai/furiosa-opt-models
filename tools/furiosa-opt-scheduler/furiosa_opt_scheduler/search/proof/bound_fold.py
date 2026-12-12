@@ -174,7 +174,9 @@ def try_fold_jump(
     return None
 
 
-def lb_branch_assignments(program: Program, *, max_combos: int = 8) -> list[dict[str, int]] | None:
+def lb_branch_assignments(
+    program: Program, *, max_combos: int = 8, for_lb: bool = True
+) -> list[dict[str, int]] | None:
     """Enumerate feasible arm choices for unknown branches; None if alternating or >max_combos."""
     combos: list[dict[str, int]] = [{}]
 
@@ -182,7 +184,7 @@ def lb_branch_assignments(program: Program, *, max_combos: int = 8) -> list[dict
         nonlocal combos
         for nd in nodes:
             if isinstance(nd, Fold):
-                trips = 0 if nd.dynamic_bound else nd.count
+                trips = 0 if (for_lb and nd.dynamic_bound) else nd.count
                 if trips > 0 and not walk(nd.body, multi_fold or trips >= 2):
                     return False
             elif isinstance(nd, Branch):

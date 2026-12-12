@@ -128,7 +128,7 @@ def verify_certificate(
         return ct.Verdict(
             ct.VerdictStatus.CONTRADICTION, False, lb, ub, ub / max(1e-9, lb), ("L > U",)
         )
-    gap = ub / lb if lb > 1e-12 else 1.0
+    gap = ub / lb if lb > 1e-12 else (float("inf") if ub > 1e-12 else 1.0)
     st = (
         ct.VerdictStatus.PROVEN_OPTIMAL
         if abs(ub - lb) <= max(LB_TOL, LB_TOL * max(1.0, ub))
