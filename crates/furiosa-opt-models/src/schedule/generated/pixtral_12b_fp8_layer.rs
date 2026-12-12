@@ -3,19 +3,33 @@
 use furiosa_opt_core::prelude::Device;
 use furiosa_opt_core::{Context, Method, Module, Quant, Transfer};
 
-pub fn pixtral_12b_fp8_layer_step(
+pub fn step(
     device: &mut Device,
-    model: &crate::models::decoder::attention::pixtral_12b::Fp8Layer,
+    model: &crate::models::decoder::attention::pixtral_12b::Block,
     state: &mut (),
-    res: &crate::models::decoder::attention::pixtral_12b::BlockRows,
-    norm_q: &crate::models::decoder::attention::pixtral_12b::QuantHidden,
-    rotation: &crate::models::decoder::attention::pixtral_12b::AttnRotation,
-    cache: &crate::models::decoder::attention::pixtral_12b::AttnBlocks,
-    pages: &crate::models::decoder::attention::pixtral_12b::AttnPages,
+    res: &crate::schedule::decoder::fp8_block::BlockRows<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+    >,
+    norm_q: &crate::schedule::decoder::fp8_block::QuantHidden<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+        64,
+    >,
+    rotation: &crate::schedule::decoder::fp8_block::AttnRotation<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+    >,
+    cache: &crate::schedule::decoder::fp8_block::AttnBlocks<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+    >,
+    pages: &crate::schedule::decoder::fp8_block::AttnPages,
     live: &crate::tensor::scalar::Value,
 ) -> (
-    crate::models::decoder::attention::pixtral_12b::LayerCarry,
-    crate::models::decoder::attention::pixtral_12b::KvRows,
+    crate::schedule::decoder::fp8_block::LayerCarry<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+        64,
+    >,
+    crate::schedule::decoder::fp8_block::KvRows<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+    >,
 ) {
     let qkv = model.qkv_proj.forward(
         device,
@@ -23,17 +37,17 @@ pub fn pixtral_12b_fp8_layer_step(
         &mut *state,
         (norm_q, live),
     );
-    let q_rot = model.q_rotary.forward(
+    let q_rot = model.q_front.forward(
         device,
         Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
-        (&qkv, rotation),
+        (&qkv, rotation, live),
     );
-    let k_rot = model.k_rotary.forward(
+    let k_rot = model.k_front.forward(
         device,
         Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
-        (&qkv, rotation),
+        (&qkv, rotation, live),
     );
     let attn = model.attend.forward(
         device,
@@ -41,29 +55,29 @@ pub fn pixtral_12b_fp8_layer_step(
         &mut *state,
         (&q_rot, cache, pages, live),
     );
+    let attn_q = model.quant_o.forward(
+        device,
+        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>,
+        &mut *state,
+        (&attn, live),
+    );
     let o = model.o_proj.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
-        &attn,
+        (&attn_q, live),
     );
-    let res1 = model.add_attn.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut *state,
-        (res, &o),
-    );
-    let post_q = model.post_norm.forward(
+    let post = model.post_norm.forward(
         device,
         Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
-        (&res1, live),
+        (res, &o, live),
     );
     let act_q = model.gate_up_swiglu.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
-        (&post_q, live),
+        (&post.1, live),
     );
     let down = model.down_proj.forward(
         device,
@@ -71,17 +85,11 @@ pub fn pixtral_12b_fp8_layer_step(
         &mut *state,
         (&act_q, live),
     );
-    let res2 = model.add_mlp.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
-        &mut *state,
-        (&res1, &down),
-    );
-    let next_q = model.next_norm.forward(
+    let next = model.next_norm.forward(
         device,
         Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
-        (&res2, live),
+        (&post.0, &down, live),
     );
-    ((res2, next_q), k_rot)
+    (next, k_rot)
 }

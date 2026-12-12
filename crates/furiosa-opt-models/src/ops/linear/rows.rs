@@ -629,28 +629,13 @@ impl<const P: usize> QuantizeRows<P> {
                 .cast::<f8e4m3, m![W % 8 # 32]>()
                 .commit_trim::<m![W % 8]>()
                 .commit_view(out_f8.view_mut());
-            let mut gathered: DmTensor<
-                f32,
-                Chips,
-                m![R % 128 / 64],
-                m![R % 64 / 8 # 256],
-                m![R % 8, 1 # 8],
-            > = DmTensor::new();
             scales_dm
                 .view()
                 .slice_tile::<m![{ Cp<P> }], 1, m![
                     R % 64 / 8 # ({ Rs<P> }),
                     { Cp<P> } = 1 # ({ Cp<P> })
                 ]>(0)
-                .to_dm_view(&mut device.tdma, gathered.view_mut());
-            device
-                .main
-                .begin(gathered.view())
-                .fetch::<m![R % 8], m![1 # 8]>()
-                .collect::<m![R % 8], m![1 # 8]>()
-                .transpose::<m![R % 8 / 2], m![R % 2 # 8]>()
-                .commit_trim::<m![R % 2]>()
-                .commit_view(out_sc.view_mut());
+                .to_dm_view(&mut device.tdma, out_sc.view_mut());
         };
         let mut store_tile = |device: &mut Device,
                               out_f8: &StagedDm<f8e4m3, R, W, P, Chips>,

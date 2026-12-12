@@ -45,6 +45,7 @@ use furiosa_opt_std::prelude::*;
 
 pub mod block;
 mod channel;
+pub mod fp8_block;
 pub mod moe;
 pub(crate) mod nvfp4;
 pub mod recurrent;

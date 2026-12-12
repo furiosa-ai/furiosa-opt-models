@@ -3,18 +3,28 @@
 use furiosa_opt_core::prelude::Device;
 use furiosa_opt_core::{Context, Method, Module, Quant, Transfer};
 
-pub fn pixtral_12b_fp8_step_40l(
+pub fn step(
     device: &mut Device,
-    model: &crate::models::decoder::attention::pixtral_12b::Step40L,
+    model: &crate::models::decoder::attention::pixtral_12b::Step,
     state: &mut (),
-    x: &crate::models::decoder::attention::pixtral_12b::BlockRows,
-    rotation: &crate::models::decoder::attention::pixtral_12b::AttnRotation,
-    cache: &crate::models::decoder::attention::pixtral_12b::AttnBlocks,
-    pages: &crate::models::decoder::attention::pixtral_12b::AttnPages,
+    x: &crate::schedule::decoder::fp8_block::BlockRows<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+    >,
+    rotation: &crate::schedule::decoder::fp8_block::AttnRotation<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+    >,
+    cache: &crate::schedule::decoder::fp8_block::AttnBlocks<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+    >,
+    pages: &crate::schedule::decoder::fp8_block::AttnPages,
     live: &crate::tensor::scalar::Value,
 ) -> (
-    crate::models::decoder::attention::pixtral_12b::BlockRows,
-    crate::models::decoder::attention::pixtral_12b::KvRows,
+    crate::schedule::decoder::fp8_block::BlockRows<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+    >,
+    crate::schedule::decoder::fp8_block::KvRows<
+        crate::models::decoder::attention::pixtral_12b::Size<"Pixtral-12B">,
+    >,
 ) {
     let entry_q = model.entry_norm.forward(
         device,
