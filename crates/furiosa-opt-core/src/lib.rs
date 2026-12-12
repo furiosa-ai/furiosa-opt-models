@@ -9,7 +9,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 #![warn(unreachable_pub)]
 
-pub use convert::{AsDm, AsHbm, Convert, DmOf, HbmOf};
+pub use convert::{AsDm, AsHbm, Convert, DmOf, HbmOf, is_legal_switch};
 pub use mapping::{
     MAPPING_LEVELS, MAX_CLUSTER, MAX_SLICES, MAX_SLICES_PER_CLUSTER, MAX_SRAM_PAGES, Mapping,
     PAGE_BYTES, fits_sram, is_hbm, is_legal_convert, is_legal_mapping, same_mapping, slice_bytes,
