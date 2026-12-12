@@ -21,6 +21,7 @@ LEAF_BRANCH_MAX_ROWS: Final[int] = 32
 DIRECT_MCAST_TBPS: Final[float] = 1.63
 MCAST_ROUNDTRIP_MULT: Final[float] = 2.25
 DM_CONTEND_TBPS: Final[float] = 1.60
+MCAST_OV_DM_TBPS: Final[float] = 0.74
 SHARED_PAGE_WAVE_US: Final[float] = 137.57
 
 
@@ -145,14 +146,20 @@ def shared_fold_modes(
             m.gather_start_us + win_b / (m.gather_tbps * 1e6),
             dm_b / (DIRECT_MCAST_TBPS * bw_sc * 1e6),
         )
-        rt_u = dir_u * MCAST_ROUNDTRIP_MULT
-        comp_u = max(1.0, attr_float(op, "compute_window_us", 69.0)) * clk
+        rt_u, comp_u = (
+            dir_u * MCAST_ROUNDTRIP_MULT,
+            max(1.0, attr_float(op, "compute_window_us", 69.0)) * clk,
+        )
         cont_u = (dm_b / (DM_CONTEND_TBPS * bw_sc * 1e6)) if dm_b >= 16_777_216 else 0.0
+        dir_ov = (
+            max(dir_u, dm_b / (MCAST_OV_DM_TBPS * bw_sc * 1e6))
+            if (mcast >= 16 and dm_b >= 16_777_216)
+            else dir_u
+        )
         for sp in (Space.DM, Space.HBM):
-            oc = tuple(make_tpl(t, sp) for t in outs) or (make_tpl(None, sp),)
-            sfx = sp.lower()
+            oc, sfx = tuple(make_tpl(t, sp) for t in outs) or (make_tpl(None, sp),), sp.lower()
             if want_dm:
-                d_tot = dir_u if wins == 1 else (dir_u + (wins - 1) * max(comp_u + cont_u, dir_u))
+                d_tot = dir_u if wins == 1 else (dir_u + (wins - 1) * max(comp_u + cont_u, dir_ov))
                 r_tot = (
                     rt_u
                     if wins == 1
@@ -168,9 +175,9 @@ def shared_fold_modes(
                     or op.attrs.get("shared_zerocopy_fold", False)
                 )
                 dm_b_ff = tr * attr_int(op, "kv_groups", 4) * attr_int(op, "head_dim", 256) * 24
-                unf_u = wins * max(comp_u + cont_u, dir_u)
+                unf_u = wins * max(comp_u + cont_u, dir_ov)
                 delta = shared_fold_delta(tr, dm_b_ff, zc) * clk
-                fus_u = wins * max(comp_u + cont_u + delta, dir_u)
+                fus_u = wins * max(comp_u + cont_u + delta, dir_ov)
                 for nm, u, pg in (
                     ("shared_fused_fold", fus_u, 6),
                     ("shared_unfused_fold", unf_u, 5),
@@ -238,18 +245,11 @@ def emit_shared_prefix(
     ip, ic_t = tuple(range(len(op.inputs))), tuple(ic)
     for sp in (Space.DM, Space.HBM):
         oc = tuple(make_tpl(t, sp) for t in outs) or (make_tpl(None, sp),)
+        rem_w = wins - 1
         st_db = (
             Step("pfx_g_pro", Engine.DMA, g_win, (), ip, 0, win_b),
-            Step(
-                "pfx_g_body",
-                Engine.DMA,
-                (wins - 1) * g_win,
-                (0,),
-                ip,
-                0,
-                (wins - 1) * win_b,
-            ),
-            Step("pfx_pa_body", Engine.MAIN, (wins - 1) * pa_u, (0,), ip),
+            Step("pfx_g_body", Engine.DMA, rem_w * g_win, (0,), ip, 0, rem_w * win_b),
+            Step("pfx_pa_body", Engine.MAIN, rem_w * pa_u, (0,), ip),
             Step("pfx_tail", Engine.MAIN, pa_u + wins * tl_u, (1, 2), ip),
         )
         st_sr = (

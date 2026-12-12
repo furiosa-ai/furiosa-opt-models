@@ -9,6 +9,7 @@ from functools import lru_cache
 from ...cost.timeline import TimelineStep
 from ...ir.program import AxisCut, Engine, FetchTopology, ShapeTemplate, Space
 from ...machine import laws
+from ...machine.pdma_fifo_laws import sram_pe_bcast_us
 from ...machine.spec import Machine
 
 TOPO_AXES = frozenset({"TP4", "TP2Pair", "EP4"})
@@ -181,11 +182,14 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
             )
             opts.append(TranslayoutOption("hbm_repack", topo, (s_st, s_ga)))
             chunk_b = min(src.run_bytes, dst.run_bytes)
-            tdma_u = (
-                laws.dm_strided_transpose_us(m, nb, chunk_bytes=chunk_b, cross_cluster=False)
-                if (not cross and ssl != dsl and chunk_b <= 256)
-                else laws.sram_tdma_copy(m, nb, cross_cluster=cross, repl_factor=repl)
-            )
+            if src.active_slices <= 8 and dst.active_slices >= 64:
+                tdma_u = sram_pe_bcast_us(m, nb, src_pes=1, cross_cluster=cross)
+            elif not cross and ssl != dsl and chunk_b <= 256:
+                tdma_u = laws.dm_strided_transpose_us(
+                    m, nb, chunk_bytes=chunk_b, cross_cluster=False
+                )
+            else:
+                tdma_u = laws.sram_tdma_copy(m, nb, cross_cluster=cross, repl_factor=repl)
             if ssl != dsl:
                 tdma_u = max(tdma_u, 6.5 * (2.0 / m.clock_ghz))
             opts.append(one("sram_tdma", Engine.DMA, tdma_u))

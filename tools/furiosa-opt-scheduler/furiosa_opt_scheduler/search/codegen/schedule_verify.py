@@ -12,7 +12,7 @@ from . import schedule_ir as si
 IDENT_RE: Final[re.Pattern[str]] = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
 RAW_VISA_PATH_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:^|\.)(?:lowlevelreshape|lowlevelslice|dma|dmagather|dmascatter|"
-    r"tu|stovrf|stotrf|memset|bufferselect|bufferwrite|spmwrite)_\d+$"
+    r"tu|stovrf|stotrf|memset|bufferselect|bufferwrite|spmwrite)_\d+$|\.attend$"
 )
 RUST_SKIP: Final[frozenset[str]] = frozenset(
     "device model state true false self Self crate super core std mut ref in as "
@@ -167,6 +167,24 @@ def verify_stmts(
 def make_noop_convert(bind: str, mp: str, arg: str, *, assign: bool = False) -> si.ConvertStmt:
     return si.ConvertStmt(
         bind=bind, assign=True if assign else None, from_map=mp, to_map=mp, transfer="Noop", arg=arg
+    )
+
+
+def make_carry_convert(
+    bind: str,
+    src_map: si.ScheduleMapping | None,
+    dst_map: si.ScheduleMapping | None,
+    dst_name: str,
+    arg: str,
+) -> si.ConvertStmt:
+    cm = src_map.name if src_map is not None else dst_name
+    xfer: si.ScheduleTransfer = (
+        si.resolve_transfer(None, src_map, dst_map)
+        if (src_map is not None and dst_map is not None)
+        else ("Noop" if cm == dst_name else "Tdma")
+    )
+    return si.ConvertStmt(
+        bind=bind, assign=True, from_map=cm, to_map=dst_name, transfer=xfer, arg=arg
     )
 
 

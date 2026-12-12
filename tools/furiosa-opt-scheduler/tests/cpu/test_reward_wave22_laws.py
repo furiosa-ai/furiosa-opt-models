@@ -274,10 +274,10 @@ def test_structured_mapping_spec_axis_expressions_and_unique_names() -> None:
         chips=1,
     )
     assert dm_a.cluster == "Hidden / 256"
-    assert dm_a.slice == "Hidden % 256 / 16 # 64"
+    assert dm_a.slice == "Hidden % 256 / 16 # 256"
     assert dm_a.in_slice == "Rows, Hidden % 16"
     assert dm_b.cluster == "Hidden / 256"
-    assert dm_b.slice == "Hidden % 256 / 8 # 64"
+    assert dm_b.slice == "Hidden % 256 / 8 # 256"
     assert dm_b.in_slice == "Rows, Hidden % 8"
     assert dm_a.name != dm_b.name
 

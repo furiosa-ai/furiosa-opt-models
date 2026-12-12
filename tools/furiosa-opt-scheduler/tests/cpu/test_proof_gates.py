@@ -55,7 +55,7 @@ from furiosa_opt_scheduler.machine import (
     switch_laws as swlaws,
     window_sweep_laws as wslaws,
 )
-from furiosa_opt_scheduler.search.space import translayout
+from furiosa_opt_scheduler.search.space import attend_shared, translayout
 from tests.calibration import (
     arbitration_laws as alaws,
     branch_seam_laws as bslaws,
@@ -2009,6 +2009,31 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
                     ),
                     field,
                 )
+            ),
+        )
+    if law == "pcie_prefix_bcast4":
+        return eval_interval(
+            m,
+            lambda x: pflaws.pcie_prefix_bcast4_us(
+                x,
+                int(params["payload_bytes"]),
+                live_rows=int(params["live_rows"]),
+                concurrent_ic_tdma_us=float(params.get("concurrent_ic_tdma_us", 0.0)),
+            ),
+        )
+    if law == "sram_pe_bcast":
+        return eval_interval(
+            m,
+            lambda x: pflaws.sram_pe_bcast_us(
+                x, int(params["nbytes"]), src_pes=int(params.get("src_pes", 1))
+            ),
+        )
+    if law == "mcast_ov_dm":
+        return eval_interval(
+            m,
+            lambda x: (
+                (int(params["window_bytes"]) * int(params["mcast"]))
+                / (attend_shared.MCAST_OV_DM_TBPS * (x.stream_tbps / 1.40) * 1e6)
             ),
         )
     raise AssertionError(f"unknown span law: {law}")
@@ -5474,6 +5499,33 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
                 field,
             )
         )
+    if law == "pcie_prefix_bcast4":
+        return pflaws.pcie_prefix_bcast4_us(
+            m,
+            int(params["payload_bytes"]),
+            live_rows=int(params["live_rows"]),
+            concurrent_ic_tdma_us=float(params.get("concurrent_ic_tdma_us", 0.0)),
+        ) + float(params.get("loop_barrier_us", 0.0))
+    if law == "sram_pe_bcast":
+        return pflaws.sram_pe_bcast_us(
+            m, int(params["nbytes"]), src_pes=int(params.get("src_pes", 1))
+        )
+    if law == "strided_store_128b":
+        nb, rb = int(params["nbytes"]), int(params["run_bytes"])
+        u = laws.store(m, nb, rb)
+        return (
+            max(u, translayout.strided_shatter_us(m, nb, rb, m.store_launch_us)) if rb < 256 else u
+        )
+    if law == "mcast_ov_dm":
+        wb, mc = int(params["window_bytes"]), int(params["mcast"])
+        dm_b = wb * mc
+        bw_sc = m.stream_tbps / 1.40
+        ov = (
+            dm_b / (attend_shared.MCAST_OV_DM_TBPS * bw_sc * 1e6)
+            if (mc >= 16 and dm_b >= 16_777_216)
+            else dm_b / (attend_shared.DIRECT_MCAST_TBPS * bw_sc * 1e6)
+        )
+        return max(float(params.get("comp_us", 0.0)), ov)
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -5653,12 +5705,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 336 and not verdict.spans
+    assert len(spans) == 347 and not verdict.spans
     assert verdict.windows is not None and len(verdict.windows.windows) == 241
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 440
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 446
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

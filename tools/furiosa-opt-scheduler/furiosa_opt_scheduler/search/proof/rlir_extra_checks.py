@@ -11,6 +11,7 @@ from .rlir_defects import (
     DefectKind,
     RlirDefect,
     cmd_hay,
+    defect_floor_us,
     overlaps,
     parse_tag,
 )
@@ -28,6 +29,7 @@ def detect_extra_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]
         and any(k in cmd_hay(c) for k in ("sram -> sram", "sram_to_sram", "tdma"))
     ]
     has_scatter = any("scatter" in cmd_hay(c) for c in graph.commands)
+    pdmas = [c for c in graph.commands if "pciedmadramtodram" in cmd_hay(c) or "pdma" in cmd_hay(c)]
 
     for cmd in graph.commands:
         eng, hay = command_engine(cmd), cmd_hay(cmd)
@@ -147,6 +149,54 @@ def detect_extra_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]
                     cmd.path,
                     stall_us,
                     cmd.name or "source-order barrier exposes DMA/VE stall",
+                )
+            )
+
+        is_pdma = "pciedmadramtodram" in hay or "pdma" in hay
+        is_prefix = "to_hbm_prefix" in hay or parse_tag(hay, "prefix_extent") == 1
+        if "pdma_loop_barrier" in hay or (is_pdma and in_loop and not is_prefix):
+            us = max(cmd_us, 30.0 * (2.0 / machine.clock_ghz))
+            defects.append(
+                RlirDefect(
+                    DefectKind.PDMA_LOOP_BARRIER,
+                    cmd.path,
+                    us,
+                    cmd.name or "loop-enclosed PcieDmaDramToDram stalls overlapped TU region",
+                )
+            )
+
+        is_stotab = "stotab" in hay or "fetch_table_lookup" in hay
+        if "stotab_in_pdma" in hay or (is_stotab and any(overlaps(cmd, pc) for pc in pdmas)):
+            us = max(cmd_us, defect_floor_us(DefectKind.PDMA_STOTAB_SERIAL, machine))
+            defects.append(
+                RlirDefect(
+                    DefectKind.PDMA_STOTAB_SERIAL,
+                    cmd.path,
+                    us,
+                    cmd.name or "StoTab inside pdma overlap window serializes PCIe entry",
+                )
+            )
+
+        is_h2h = "hbm_to_hbm" in hay or "dram -> dram" in hay or "dram_to_dram" in hay
+        bcast_sl = parse_tag(hay, "broadcast_slices") == 1
+        tail_b = parse_tag(hay, "sram_tail_bytes")
+        inner_b = parse_tag(hay, "inner_run_bytes")
+        bad_tail = (
+            eng == Engine.DMA
+            and not is_h2h
+            and not bcast_sl
+            and (
+                (tail_b is not None and 0 < tail_b < 8) or (inner_b is not None and 0 < inner_b < 8)
+            )
+        )
+        if "sram_tail_8b_align" in hay or bad_tail:
+            us = max(cmd_us, defect_floor_us(DefectKind.SRAM_TAIL_8B_ALIGN, machine))
+            defects.append(
+                RlirDefect(
+                    DefectKind.SRAM_TAIL_8B_ALIGN,
+                    cmd.path,
+                    us,
+                    cmd.name or "TDMA HBM<->DM inner contiguous run < 8 B violates alignment",
                 )
             )
     return defects

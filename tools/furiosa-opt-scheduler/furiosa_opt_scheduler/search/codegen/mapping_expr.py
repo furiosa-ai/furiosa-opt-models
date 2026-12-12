@@ -194,7 +194,7 @@ def format_mapping_fields(
     chip_cuts = collect_level_cuts((tpl,), "chip")
     chip = max(1, math.prod((c.factor for c in chip_cuts), start=1)) if chip_cuts else max(1, chips)
     if tpl.space == ir.Space.HBM:
-        cluster, sl, pfx = 1, 1, "Hbm"
+        cluster, sl, act, pfx = 1, 1, 1, "Hbm"
     else:
         act = max(1, min(512, tpl.active_slices))
         cl_p = math.prod((c.factor for c in collect_level_cuts((tpl,), "cluster")), start=1)
@@ -221,7 +221,7 @@ def format_mapping_fields(
             str(seq),
             str(chip),
             str(cluster),
-            str(sl),
+            f"{sl} # 256" if (tpl.space == ir.Space.DM and sl < 256) else str(sl),
             str(in_sl),
         )
     chip_s = str(chip)
@@ -260,14 +260,11 @@ def format_mapping_fields(
         seq_s = ", ".join(seq_parts) if seq_parts else str(seq)
         cl_s = ", ".join(cl_parts) if cl_parts else str(cluster)
         if sl_parts:
-            target_sl = max(sl, min(256, max(1, tpl.active_slices // cluster)))
-            if target_sl > sl_prod:
-                joined = sl_parts[0] if len(sl_parts) == 1 else f"({', '.join(sl_parts)})"
-                sl_s = f"{joined} # {target_sl}"
-            else:
-                sl_s = ", ".join(sl_parts)
+            target_sl = 256 if tpl.space == ir.Space.DM else max(sl, min(256, act // cluster))
+            joined = sl_parts[0] if len(sl_parts) == 1 else f"[{', '.join(sl_parts)}]"
+            sl_s = f"{joined} # {target_sl}" if target_sl > sl_prod else ", ".join(sl_parts)
         else:
-            sl_s = str(sl)
+            sl_s = f"{sl} # 256" if (tpl.space == ir.Space.DM and sl < 256) else str(sl)
         in_s = ", ".join(in_parts) if in_parts else f"{dims[-1].axis} % 1"
     stem = (
         "".join(

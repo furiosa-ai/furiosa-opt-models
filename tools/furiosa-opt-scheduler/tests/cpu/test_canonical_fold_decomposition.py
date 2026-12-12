@@ -146,7 +146,8 @@ def test_canonical_fold_36_and_40_layers_o1_codegen_and_overlap() -> None:
         assert sol_can.verdict.verified
         assert sol_can.lower_bound_us <= sol_can.upper_bound_us + 1e-6
         assert sol_can.upper_bound_us <= sol_ref.upper_bound_us + 1e-3
-        assert fos.verify(prog, sol_can.certificate, spec_can).verified
+        verdict = fos.verify(prog, sol_can.certificate, spec_can)
+        assert isinstance(verdict, fos.Verdict) and verdict.verified
         assert fos.prove_interval_bounds(prog, sol_can, spec_can).verified
 
         assert isinstance(sol_can.certificate, HierarchicalCertificate)

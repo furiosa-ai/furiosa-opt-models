@@ -237,3 +237,38 @@ def four_chip_routed_layer_scaling_us(
     lin_u = sparse_n * sparse_u + dense_history_layers * dense_u + window_table_layers * win_u
     ov_u = (total_layers - 1) * ROLLED_STEP_OVERLAP_PER_BOUNDARY_US * d_sc if rolled_step else 0.0
     return FourChipRoutedCost(per_l, lin_u, ov_u, lin_u - ov_u)
+
+
+def pcie_prefix_bcast4_us(
+    m: Machine,
+    payload_bytes: int,
+    *,
+    live_rows: int = 1,
+    concurrent_ic_tdma_us: float = 0.0,
+) -> float:
+    """Price single-command runtime-length 4-chip pdma Broadcast<4> (to_hbm_prefix)."""
+    require_nonneg(payload_bytes, live_rows, concurrent_ic_tdma_us)
+    clk = 2.0 / m.clock_ghz
+    if live_rows == 0 or payload_bytes == 0:
+        return 5.30 * clk
+    sc = m.pcie_upstream_gbps / 45.90
+    base = 11.30 * clk + (3.0 * payload_bytes) / (42.3 * sc * 1_000.0)
+    if concurrent_ic_tdma_us > 0.0:
+        base += 0.55 * concurrent_ic_tdma_us + 4.50 * clk
+    return base
+
+
+def sram_pe_bcast_us(
+    m: Machine,
+    nbytes: int,
+    *,
+    src_pes: int = 1,
+    cross_cluster: bool = False,
+) -> float:
+    """Price DM->DM fan-out capped by n_src_pes * per-PE SRAM read bandwidth (~105 GB/s/PE)."""
+    require_nonneg(nbytes, src_pes - 1)
+    if nbytes == 0:
+        return 0.0
+    bw_sc = m.stream_tbps / 1.40
+    eff_tbps = min(1.0 * bw_sc, src_pes * 0.105 * bw_sc)
+    return nbytes / (eff_tbps * 1e6) + (m.sync_us if cross_cluster else 0.0)

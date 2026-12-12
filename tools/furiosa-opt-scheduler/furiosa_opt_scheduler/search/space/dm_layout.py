@@ -112,21 +112,23 @@ def ve_dm_variants(
         return (DmCutVariant("", (), -1),)
     out: list[DmCutVariant] = []
     if is_norm:
-        base_tpl = ShapeTemplate(Space.DM, "bf16", tuple(ot.axes.items()) if ot else (), (), 512)
-        if part_dm and (r_cuts := tuple(row_partition_cuts(ot))):
-            if norm_dm_vrf_fits(
-                ShapeTemplate(Space.DM, "bf16", base_tpl.dims, r_cuts, 512), tile_rows
-            ):
-                out.append(DmCutVariant("_row", r_cuts, 0))
-        if norm_dm_vrf_fits(base_tpl, tile_rows) and not (part_dm and out):
+        dims = tuple(ot.axes.items()) if ot else ()
+
+        def fits(c: Sequence[AxisCut], r: int = tile_rows) -> bool:
+            return norm_dm_vrf_fits(ShapeTemplate(Space.DM, "bf16", dims, tuple(c), 512), r)
+
+        if part_dm and (r_cuts := tuple(row_partition_cuts(ot))) and fits(r_cuts):
+            out.append(DmCutVariant("_row", r_cuts, 0))
+        if fits(()) and not (part_dm and out):
             out.append(DmCutVariant("", (), -1))
-        elif not out and (sp_cuts := tuple(spread_norm_cuts(ot, tile_rows))):
-            out.append(DmCutVariant("", sp_cuts, -1))
         if (w256 := tuple(width_256b_cuts(ot))) and not any(v.cuts == w256 for v in out):
-            if norm_dm_vrf_fits(
-                ShapeTemplate(Space.DM, "bf16", base_tpl.dims, w256, 512), min(tile_rows, 64)
-            ):
+            if fits(w256, min(tile_rows, 64)):
                 out.append(DmCutVariant("_w256", w256, -1))
+        if not any(v.suffix in ("", "_row") for v in out):
+            if (sp_cuts := tuple(spread_norm_cuts(ot, tile_rows))) and not any(
+                v.cuts == sp_cuts for v in out
+            ):
+                out.append(DmCutVariant("", sp_cuts, -1))
         return tuple(out)
     if part_dm:
         if r_cuts := tuple(row_partition_cuts(ot)):

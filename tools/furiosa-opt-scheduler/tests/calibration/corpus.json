@@ -4185,6 +4185,127 @@
       "span": 17.47,
       "noise": 1.0,
       "wait_free": true
+    },
+    {
+      "name": "v17_bcast_0",
+      "law": "pcie_prefix_bcast4",
+      "params": {
+        "payload_bytes": 0,
+        "live_rows": 0
+      },
+      "span": 5.3,
+      "noise": 0.5,
+      "wait_free": true
+    },
+    {
+      "name": "v17_bcast_1",
+      "law": "pcie_prefix_bcast4",
+      "params": {
+        "payload_bytes": 4096,
+        "live_rows": 1
+      },
+      "span": 13.59,
+      "noise": 2.5,
+      "wait_free": true
+    },
+    {
+      "name": "v17_bcast_64",
+      "law": "pcie_prefix_bcast4",
+      "params": {
+        "payload_bytes": 262144,
+        "live_rows": 64
+      },
+      "span": 29.89,
+      "noise": 1.0,
+      "wait_free": true
+    },
+    {
+      "name": "v17_bcast_128",
+      "law": "pcie_prefix_bcast4",
+      "params": {
+        "payload_bytes": 524288,
+        "live_rows": 128
+      },
+      "span": 48.65,
+      "noise": 1.5,
+      "wait_free": true
+    },
+    {
+      "name": "v17_bcast_129",
+      "law": "pcie_prefix_bcast4",
+      "params": {
+        "payload_bytes": 528384,
+        "live_rows": 129
+      },
+      "span": 48.92,
+      "noise": 1.5,
+      "wait_free": true
+    },
+    {
+      "name": "v17_bcast_256",
+      "law": "pcie_prefix_bcast4",
+      "params": {
+        "payload_bytes": 1048576,
+        "live_rows": 256
+      },
+      "span": 85.5,
+      "noise": 2.0,
+      "wait_free": true
+    },
+    {
+      "name": "v17_bcast_448",
+      "law": "pcie_prefix_bcast4",
+      "params": {
+        "payload_bytes": 1835008,
+        "live_rows": 448
+      },
+      "span": 141.27,
+      "noise": 3.0,
+      "wait_free": true
+    },
+    {
+      "name": "v17_bcast_512",
+      "law": "pcie_prefix_bcast4",
+      "params": {
+        "payload_bytes": 2097152,
+        "live_rows": 512
+      },
+      "span": 160.5,
+      "noise": 3.0,
+      "wait_free": true
+    },
+    {
+      "name": "v17_bcast_1024",
+      "law": "pcie_prefix_bcast4",
+      "params": {
+        "payload_bytes": 4194304,
+        "live_rows": 1024
+      },
+      "span": 310.56,
+      "noise": 5.0,
+      "wait_free": true
+    },
+    {
+      "name": "1pe_to_32pe_dmdm_4mib",
+      "law": "sram_pe_bcast",
+      "params": {
+        "nbytes": 4194304,
+        "src_pes": 1
+      },
+      "span": 40.0,
+      "noise": 2.0,
+      "wait_free": true
+    },
+    {
+      "name": "mcast32_overlapped_dm_win",
+      "law": "mcast_ov_dm",
+      "params": {
+        "window_bytes": 1048576,
+        "mcast": 32
+      },
+      "span": 45.3,
+      "noise": 2.0,
+      "wait_free": true
     }
   ],
   "windows": [
@@ -19939,6 +20060,143 @@
         }
       },
       "noise": 200.0
+    },
+    {
+      "id": "v17_to_hbm_prefix_beats_chunk64_448rows",
+      "law": "pcie_prefix_bcast4",
+      "win": {
+        "tag": "to_hbm_prefix_448",
+        "silicon": 154.77,
+        "params": {
+          "payload_bytes": 1835008,
+          "live_rows": 448,
+          "concurrent_ic_tdma_us": 20.5
+        }
+      },
+      "lose": {
+        "tag": "chunk64_loop_448",
+        "silicon": 222.14,
+        "params": {
+          "payload_bytes": 1835008,
+          "live_rows": 448,
+          "concurrent_ic_tdma_us": 20.5,
+          "loop_barrier_us": 65.0
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "v17_to_hbm_prefix_beats_chunk64_512rows",
+      "law": "pcie_prefix_bcast4",
+      "win": {
+        "tag": "to_hbm_prefix_512",
+        "silicon": 177.01,
+        "params": {
+          "payload_bytes": 2097152,
+          "live_rows": 512,
+          "concurrent_ic_tdma_us": 20.5
+        }
+      },
+      "lose": {
+        "tag": "chunk64_loop_512",
+        "silicon": 246.42,
+        "params": {
+          "payload_bytes": 2097152,
+          "live_rows": 512,
+          "concurrent_ic_tdma_us": 20.5,
+          "loop_barrier_us": 65.0
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "v17_to_hbm_prefix_beats_chunk64_1024rows",
+      "law": "pcie_prefix_bcast4",
+      "win": {
+        "tag": "to_hbm_prefix_1024",
+        "silicon": 320.88,
+        "params": {
+          "payload_bytes": 4194304,
+          "live_rows": 1024,
+          "concurrent_ic_tdma_us": 20.5
+        }
+      },
+      "lose": {
+        "tag": "chunk64_loop_1024",
+        "silicon": 435.54,
+        "params": {
+          "payload_bytes": 4194304,
+          "live_rows": 1024,
+          "concurrent_ic_tdma_us": 20.5,
+          "loop_barrier_us": 95.0
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "multi_pe_sram_copy_beats_1pe_dmdm_fanout",
+      "law": "sram_pe_bcast",
+      "win": {
+        "tag": "8pe_dmdm_4mib",
+        "silicon": 5.0,
+        "params": {
+          "nbytes": 4194304,
+          "src_pes": 8
+        }
+      },
+      "lose": {
+        "tag": "1pe_dmdm_4mib",
+        "silicon": 40.0,
+        "params": {
+          "nbytes": 4194304,
+          "src_pes": 1
+        }
+      },
+      "noise": 1.0
+    },
+    {
+      "id": "contig_8k_store_beats_128b_strided_hbm_store",
+      "law": "strided_store_128b",
+      "win": {
+        "tag": "contig_8k_store",
+        "silicon": 10.0,
+        "params": {
+          "nbytes": 3848294,
+          "run_bytes": 8192
+        }
+      },
+      "lose": {
+        "tag": "strided_128b_store",
+        "silicon": 148.7,
+        "params": {
+          "nbytes": 3848294,
+          "run_bytes": 128
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "mcast8_shard_beats_mcast32_overlapped_dm",
+      "law": "mcast_ov_dm",
+      "win": {
+        "tag": "mcast_8x_ov",
+        "silicon": 27.83,
+        "params": {
+          "window_bytes": 1048576,
+          "mcast": 8,
+          "comp_us": 27.83
+        }
+      },
+      "lose": {
+        "tag": "mcast_32x_ov",
+        "silicon": 45.3,
+        "params": {
+          "window_bytes": 1048576,
+          "mcast": 32,
+          "comp_us": 27.83
+        }
+      },
+      "noise": 1.0
     }
   ]
 }

@@ -139,7 +139,7 @@ def test_mapping_spec_preserves_real_tensor_spec_axes_over_generic_kn() -> None:
     )
     ms = mapping_spec(tpl_k, 128, ts_hidden, chips=1)
     assert ms.cluster == "Rows / 64"
-    assert ms.slice == "Hidden / 16 # 32"
+    assert ms.slice == "Hidden / 16 # 256"
     assert ms.in_slice == "Rows % 64, Hidden % 16"
     assert "Hidden" in ms.name and "K" not in ms.in_slice
 

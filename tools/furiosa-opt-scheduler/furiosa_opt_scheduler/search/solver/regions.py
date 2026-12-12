@@ -9,6 +9,18 @@ from ...ir import program as pr
 from ..space.cuts import CutCandidate
 
 
+class CarryPair(NamedTuple):
+    out_vid: int
+    in_vid: int
+
+
+class CarryEdgeRef(NamedTuple):
+    src_idx: int
+    src_port: int
+    dst_idx: int
+    dst_port: int
+
+
 class RegionPlan(NamedTuple):
     name: str
     kind: str
@@ -17,6 +29,24 @@ class RegionPlan(NamedTuple):
     fops: Sequence[pr.Op]
     sub: pr.Program
     clim: Mapping[int, int] | None
+    carry_pairs: Sequence[CarryPair] = ()
+
+
+def resolve_carry_edges(ops: Sequence[pr.Op], pairs: Sequence[CarryPair]) -> list[CarryEdgeRef]:
+    """Map Fold (carry_out, carry_in) vid pairs to (producer, consumer) op-port edges."""
+    if not pairs:
+        return []
+    prods = {v: (i, po) for i, op in enumerate(ops) for po, v in enumerate(op.outputs)}
+    out: list[CarryEdgeRef] = []
+    for cp in pairs:
+        if (hit := prods.get(cp.out_vid)) is None:
+            continue
+        u, po = hit
+        for v, op in enumerate(ops):
+            for pi, iv in enumerate(op.inputs):
+                if iv == cp.in_vid:
+                    out.append(CarryEdgeRef(u, po, v, pi))
+    return out
 
 
 class RegionSplit(NamedTuple):
@@ -42,10 +72,11 @@ def build_regions(
         ins: Sequence[int],
         outs: Sequence[int],
         clim: Mapping[int, int] | None = None,
+        cpairs: Sequence[CarryPair] = (),
     ) -> None:
         if fops := pr.collect_ops(nodes):
             sub = pr.Program(rname, tuple(ins), tuple(outs), tuple(fops), *meta)
-            specs.append(RegionPlan(rname, kind, cnt, arm, fops, sub, clim))
+            specs.append(RegionPlan(rname, kind, cnt, arm, fops, sub, clim, cpairs))
 
     def flush(tag: int) -> None:
         if top_ops:
@@ -69,11 +100,18 @@ def build_regions(
             cl = (
                 dict.fromkeys(node.carry_out, node.max_back_edge_pages) if node.count >= 2 else None
             )
+            cpairs = (
+                tuple(
+                    CarryPair(co, ci) for co, ci in zip(node.carry_out, node.carry_in, strict=True)
+                )
+                if node.count >= 2
+                else ()
+            )
             lb_cnt = 0 if node.dynamic_bound else node.count
             if any(not isinstance(b, pr.Op) for b in node.body):
                 if fops := pr.collect_ops(node.body):
                     sub = pr.Program(node.name, node.carry_in, node.carry_out, node.body, *meta)
-                    specs.append(RegionPlan(node.name, "fold", lb_cnt, None, fops, sub, cl))
+                    specs.append(RegionPlan(node.name, "fold", lb_cnt, None, fops, sub, cl, cpairs))
             else:
                 add(
                     node.name,
@@ -84,6 +122,7 @@ def build_regions(
                     node.carry_in,
                     node.carry_out,
                     cl,
+                    cpairs,
                 )
         elif isinstance(node, pr.Branch):
             arms = node.arms

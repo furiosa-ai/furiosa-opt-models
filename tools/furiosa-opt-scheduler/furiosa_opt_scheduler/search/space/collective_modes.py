@@ -9,6 +9,7 @@ from typing import Final, NamedTuple
 from ...cost.timeline import PCIE_UNIDIR_4CHIP_GBPS, PCIE_UNIDIR_SETUP_US
 from ...ir.program import Op
 from ...machine import decode_skew_laws as dsl, laws, window_sweep_laws as wsl
+from ...machine.pdma_fifo_laws import pcie_prefix_bcast4_us
 from ...machine.spec import Machine
 from .peer_modes import PairAlt as PairAlt, peer_link_alts
 
@@ -77,12 +78,22 @@ def four_chip_alts(
     can_commute = 0 < ci < co
     wants_ov = bool(op.attrs.get("allow_mc_overlap", False)) or "tdma_ops_in_closure" in op.attrs
     wants_rnd = bool(op.attrs.get("allreduce_rounds", False)) or "allreduce_chips" in op.attrs
-    if not use_floor and not can_commute and not wants_ov and not wants_rnd:
+    wants_pfx = bool(op.attrs.get("to_hbm_prefix", False)) or "pdma_prefix_rows" in op.attrs
+    if not use_floor and not can_commute and not wants_ov and not wants_rnd and not wants_pfx:
         return ()
     sp = "hbm" if hbm else "dm"
     bounce = m.pdma_hbm_bounce_us if hbm else 0.0
     eb = max(0.5, in_eb)
     out: list[PairAlt] = []
+    if wants_pfx:
+        raw_nr = op.attrs.get("pdma_prefix_rows", 1)
+        n_live = max(0, int(raw_nr) if isinstance(raw_nr, (int, float)) else 1)
+        raw_ic = op.attrs.get("concurrent_ic_tdma_us", 0.0)
+        ic_u = max(0.0, float(raw_ic)) if isinstance(raw_ic, (int, float)) else 0.0
+        pfx_u = pcie_prefix_bcast4_us(m, pay, live_rows=n_live, concurrent_ic_tdma_us=ic_u)
+        out.append(PairAlt(f"pcie_{tag}_prefix_{sp}", pfx_u, 3 * pay if n_live > 0 else 0))
+        if not use_floor and not can_commute and not wants_ov and not wants_rnd:
+            return out
     if wants_rnd:
         raw_nc = op.attrs.get("allreduce_chips", m.chips)
         nc = max(2, int(raw_nc) if isinstance(raw_nc, (int, float)) else max(2, m.chips))

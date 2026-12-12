@@ -8,7 +8,7 @@ from typing import assert_never
 from ...ir import program as ir
 from . import module_blocks as mb, schedule_ir as si
 from .module_groups import LiftedCall
-from .schedule_verify import make_noop_convert, resolve_fold_bound
+from .schedule_verify import make_carry_convert, make_noop_convert, resolve_fold_bound
 
 
 def emit_lifted_items(
@@ -46,24 +46,14 @@ def emit_lifted_items(
                     if ov in acc_by_ov and cov in sub.names:
                         acc, im, im_map = acc_by_ov[ov]
                         if (cv_nm := sub.names[cov]) != acc:
-                            cm_map = sub.maps.get(cov)
-                            cm = cm_map.name if cm_map is not None else im
-                            xfer: si.ScheduleTransfer = (
-                                si.resolve_transfer(None, cm_map, im_map)
-                                if cm_map is not None and im_map is not None and cm_map != im_map
-                                else "Noop"
+                            bstmts.append(
+                                make_carry_convert(acc, sub.maps.get(cov), im_map, im, cv_nm)
                             )
-                            st = si.ConvertStmt(
-                                bind=acc,
-                                assign=True,
-                                from_map=cm,
-                                to_map=im,
-                                transfer=xfer,
-                                arg=cv_nm,
-                            )
-                            bstmts.append(st)
                         env.names[ov], env.refs[ov] = acc, False
-                        mb.copy_vid_meta(env, ov, sub, cov)
+                        if (om := im_map or sub.maps.get(cov)) is not None:
+                            env.maps[ov] = om
+                        if cov in sub.sigs:
+                            env.sigs[ov] = sub.sigs[cov]
                 bound = resolve_fold_bound(nd, fresh, params)
                 out_s.append(
                     si.ForStmt(var=fresh(nd.name, "layer", unused=True), bound=bound, body=bstmts)

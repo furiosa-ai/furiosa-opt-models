@@ -33,6 +33,7 @@ DIVERSE_TAGS: Sequence[str] = (
     "_eg",
     "_sepw",
     "_trfd",
+    "_w256",
 )
 
 

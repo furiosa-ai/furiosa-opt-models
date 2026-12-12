@@ -14,7 +14,7 @@ from ..space.cuts import CutCandidate, DominanceWitness
 from .cpsat import SolveBudget
 from .cpsat_constraints import enforce_global_code_budget
 from .polish import polish_region, solve_region_cpsat
-from .regions import RegionPlan, build_regions
+from .regions import CarryPair, RegionPlan, build_regions
 from .repair import fallback_feasible, repair_sram_liveness
 from .seam import FLAT_CHUNK_LIMIT, polish_seams, run_failfast, solve_chunked, wrap_hier_cert
 
@@ -30,6 +30,7 @@ def solve_flat_exact(
     chips: int = 1,
     order_mode: str = "dag",
     carry_limits: Mapping[int, int] | None = None,
+    carry_pairs: Sequence[CarryPair] = (),
     skip_timeline_lb: bool = False,
     time_limit_s: float | None = None,
 ) -> ct.ProofCertificate:
@@ -75,6 +76,7 @@ def solve_flat_exact(
                 machine,
                 order_mode=order_mode,
                 carry_limits=carry_limits,
+                carry_pairs=carry_pairs,
                 budget=budget,
                 sram_cap=slim,
             )
@@ -106,8 +108,23 @@ def solve_flat_exact(
         if bc is None:
             bc, bu = fallback_feasible(program, ops, domains, machine, carry_limits)
         bc, bb, bu = polish_region(
-            program, ops, bc, bo, bb, domains, machine, carry_limits, max_iters=2
+            program,
+            ops,
+            bc,
+            bo,
+            bb,
+            domains,
+            machine,
+            carry_limits,
+            carry_pairs=carry_pairs,
+            max_iters=2,
         )
+        if carry_pairs:
+            res_s = replay_program_primal(
+                program, bc, domains, machine, op_order=bo, edge_bridges=bb or None
+            )
+            if res_s.timeline is not None and not res_s.errors:
+                bu = res_s.timeline.makespan_us
     lb0 = bu if dual_lb > bu and dual_lb <= bu + 1e-4 else dual_lb
     co, cb = (None if bo == ir_ord else bo), (pr.FrozenMapping(bb) if bb else None)
     head = (program.name, pr.FrozenMapping(bc), lb0, bu, pr.FrozenMapping(elbs), duals)
@@ -159,6 +176,7 @@ def solve_hierarchical_exact(
             chips=chips,
             order_mode=order_mode,
             carry_limits=sp.clim,
+            carry_pairs=sp.carry_pairs,
             skip_timeline_lb=multi,
             time_limit_s=time_limit_s,
         )

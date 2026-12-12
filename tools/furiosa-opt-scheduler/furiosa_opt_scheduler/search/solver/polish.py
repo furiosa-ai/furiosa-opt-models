@@ -12,9 +12,10 @@ from ...machine.spec import Machine
 from ..proof.replay import replay_program_primal
 from ..space import loop_fusion, translayout
 from ..space.cuts import CutCandidate
-from . import cpsat_flow as cf
+from . import cpsat_carry as cy, cpsat_flow as cf
 from .cpsat import CpSatOutcome, SolveBudget, solve_schedule
 from .cpsat_constraints import DIVERSE_TAGS
+from .regions import CarryPair, resolve_carry_edges
 
 
 def stage2_pool(winner: CutCandidate, pool: Sequence[CutCandidate]) -> tuple[CutCandidate, ...]:
@@ -54,6 +55,7 @@ def solve_region_cpsat(
     *,
     order_mode: str = "dag",
     carry_limits: Mapping[int, int] | None = None,
+    carry_pairs: Sequence[CarryPair] = (),
     budget: SolveBudget | None = None,
     sram_cap: int | None = None,
 ) -> CpSatOutcome | None:
@@ -76,7 +78,9 @@ def solve_region_cpsat(
                 for o in ops
             ]
             if all(pools):
-                out = solve_schedule(program, ops, pools, dag, machine, order_mode, b, eff)
+                out = solve_schedule(
+                    program, ops, pools, dag, machine, order_mode, b, eff, carry_pairs
+                )
                 if out is not None and (best is None or out.objective_us < best.objective_us):
                     best = out
         return best
@@ -92,7 +96,7 @@ def solve_region_cpsat(
                 jobs.append(FlowJob(sq, pools))
 
     def run_flow(job: FlowJob) -> FlowHit | None:
-        fl = cf.solve_flow(program, ops, job.pools, dag, machine, b)
+        fl = cf.solve_flow(program, ops, job.pools, dag, machine, b, carry_pairs)
         return FlowHit(fl[0], job.sq, fl[1], job.pools) if fl is not None else None
 
     if len(jobs) > 1:
@@ -118,9 +122,9 @@ def solve_region_cpsat(
             stage2_pool(next((c for c in p if c.name == h.chosen.get(op.name)), p[0]), p)
             for op, p in zip(ops, h.pools, strict=True)
         ]
-        out = solve_schedule(program, ops, nar, dag, machine, order_mode, b, eff)
+        out = solve_schedule(program, ops, nar, dag, machine, order_mode, b, eff, carry_pairs)
         if out is None and order_mode == "dag":
-            out = solve_schedule(program, ops, nar, dag, machine, "fixed", b, eff)
+            out = solve_schedule(program, ops, nar, dag, machine, "fixed", b, eff, carry_pairs)
         if out is None:
             return None
         pc, pb, pu = polish_region(
@@ -132,6 +136,7 @@ def solve_region_cpsat(
             domains,
             machine,
             carry_limits,
+            carry_pairs=carry_pairs,
             max_iters=1,
         )
         return CpSatOutcome(pc, out.op_order, pb, out.status_name, pu) if pu < float("inf") else out
@@ -174,11 +179,18 @@ def polish_region(
     m: Machine,
     clim: Mapping[int, int] | None,
     *,
+    carry_pairs: Sequence[CarryPair] = (),
     max_iters: int = 2,
 ) -> tuple[dict[str, str], dict[str, str], float]:
     cur_c, cur_b = dict(chosen), dict(bridges)
     by_op = {o.name: {c.name: c for c in domains[o.name]} for o in ops}
-    best_u = replay_mini(prog, cur_c, by_op, m, order, cur_b or None)
+    carry_e = resolve_carry_edges(ops, carry_pairs)
+
+    def score(tc: Mapping[str, str], tb: Mapping[str, str] | None) -> float:
+        u = replay_mini(prog, tc, by_op, m, order, tb)
+        return u + cy.carry_bridge_us(ops, carry_e, tc, by_op, m) if u < float("inf") else u
+
+    best_u = score(cur_c, cur_b or None)
     if best_u == float("inf"):
         return cur_c, cur_b, best_u
     dag = DagPoset.from_ops(ops)
@@ -212,7 +224,7 @@ def polish_region(
                     for k, v in cur_b.items()
                     if not k.startswith(f"{op.name}:") and k not in dk
                 }
-                if (uv := replay_mini(prog, tc, by_op, m, order, tb or None)) < best_u - 1e-6:
+                if (uv := score(tc, tb or None)) < best_u - 1e-6:
                     cur_c, cur_b, best_u, cur_cand, improved = tc, tb, uv, cand, True
             for u_nm, po, pi in in_by[op.name]:
                 cu = by_op[u_nm][cur_c[u_nm]]
@@ -225,9 +237,7 @@ def polish_region(
                 for opt in opts:
                     tb = dict(cur_b)
                     tb.pop(ek, None) if opt.mode == "noop" else tb.__setitem__(ek, opt.mode)
-                    if (
-                        uv := replay_mini(prog, cur_c, by_op, m, order, tb or None)
-                    ) < best_u - 1e-6:
+                    if (uv := score(cur_c, tb or None)) < best_u - 1e-6:
                         cur_b, best_u, improved = tb, uv, True
         for ch_ops in chains:
             if not all(o.name in cur_c for o in ch_ops):
@@ -251,7 +261,7 @@ def polish_region(
                     for k, v in cur_b.items()
                     if k.split(":", 1)[0] not in ch_names and k not in drop_k
                 }
-                if (uv := replay_mini(prog, tc, by_op, m, order, tb or None)) < best_u - 1e-6:
+                if (uv := score(tc, tb or None)) < best_u - 1e-6:
                     cur_c, cur_b, best_u, improved = tc, tb, uv, True
         if not improved:
             break

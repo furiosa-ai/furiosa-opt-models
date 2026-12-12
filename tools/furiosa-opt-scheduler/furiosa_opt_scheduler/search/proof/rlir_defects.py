@@ -59,6 +59,9 @@ class DefectKind(StrEnum):
     SPLIT_K_PREPARE_SERIAL = "split_k_prepare_serial"
     WAR_MULTICHIP_SYNC = "war_multichip_sync"
     BRANCH_DEAD_SYNC = "branch_dead_sync"
+    PDMA_LOOP_BARRIER = "pdma_loop_barrier"
+    PDMA_STOTAB_SERIAL = "pdma_stotab_serial"
+    SRAM_TAIL_8B_ALIGN = "sram_tail_8b_align"
 
 
 class RlirDefect(NamedTuple):
@@ -86,6 +89,7 @@ def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
             | DefectKind.HBM_RESHAPE_AFTER_TILE
             | DefectKind.SPLIT_K_PREPARE_SERIAL
             | DefectKind.BRANCH_DEAD_SYNC
+            | DefectKind.SRAM_TAIL_8B_ALIGN
         ):
             return machine.sync_us
         case DefectKind.TASK_SPLIT | DefectKind.SPM_FRAGMENTATION | DefectKind.WAR_CORESYNC_MISSING:
@@ -112,6 +116,8 @@ def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
             | DefectKind.SPLIT_DM_SHUFFLE
             | DefectKind.BROADCAST_DMA_SERIAL
             | DefectKind.WAR_MULTICHIP_SYNC
+            | DefectKind.PDMA_LOOP_BARRIER
+            | DefectKind.PDMA_STOTAB_SERIAL
         ):
             return machine.multi_chip_once_us
         case DefectKind.VECTOR_FP_DIV:

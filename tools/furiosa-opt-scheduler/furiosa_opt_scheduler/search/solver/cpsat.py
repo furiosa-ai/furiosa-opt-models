@@ -11,8 +11,9 @@ from ...ir.program import Engine, Op, Program, ShapeKey
 from ...machine.spec import Machine
 from ..space import bridge as br
 from ..space.cuts import CutCandidate
-from . import cpsat_constraints as cc, cpsat_flow as cf
+from . import cpsat_carry as cy, cpsat_constraints as cc, cpsat_flow as cf
 from .cpsat_flow import CpSatOutcome as CpSatOutcome, SolveBudget as SolveBudget
+from .regions import CarryPair, resolve_carry_edges
 
 
 def add_opt(
@@ -71,8 +72,12 @@ def solve_schedule(
     order_mode: str,
     b: SolveBudget,
     eff_sram: int,
+    carry_pairs: Sequence[CarryPair] = (),
 ) -> CpSatOutcome | None:
-    n, internal = len(ops), {v for op in ops for v in op.outputs}
+    carry_e = resolve_carry_edges(ops, carry_pairs)
+    ci_skip = {p.in_vid for p in carry_pairs} if carry_e else set()
+    co_skip = {p.out_vid for p in carry_pairs} if carry_e else set()
+    n, internal = len(ops), {v for op in ops for v in op.outputs} | ci_skip
     eff_i = [i for i, op in enumerate(ops) if op.effectful]
     dep_e = [(e.src_idx, e.dst_idx) for e in dag.edges]
     dep_e.extend((eff_i[k], eff_i[k + 1]) for k in range(len(eff_i) - 1))
@@ -83,7 +88,7 @@ def solve_schedule(
     )
     blk_of, hor = (
         {i: bi for bi, blk in enumerate(blks) for i in blk},
-        cf.schedule_horizon(pools, dag, m),
+        cf.schedule_horizon(pools, dag, m, carry_e),
     )
 
     mdl = cp_model.CpModel()
@@ -195,7 +200,7 @@ def solve_schedule(
                     mdl.add(pv >= xv[i][k])
                     mdl.add(in_r[(i, p)] >= bev).only_enforce_if(xv[i][k])
             for oi, ov in enumerate(op.outputs):
-                if ov in prog.outputs and oi < len(c.out_cuts):
+                if ov in prog.outputs and ov not in co_skip and oi < len(c.out_cuts):
                     opt = br.price_bridge(
                         c.out_cuts[oi], br.external_template(prog.tensors.get(ov)), m
                     )
@@ -211,27 +216,14 @@ def solve_schedule(
     e_ch: dict[str, list[tuple[cp_model.IntVar, str]]] = {}
     for ei, e in enumerate(dag.edges):
         u, po, v, pi = e.src_idx, e.src_port, e.dst_idx, e.dst_port
-        uc, vc = cf.quotient_edge(pools[u], po, pools[v], pi, m)
-        pairs = cf.build_edge_polytope(mdl, ei, uc, vc, xv[u], xv[v], m)
-        e_ch[f"{e.dst_op}:{pi}"] = [(bv, opt.mode) for bv, opt in pairs]
-        by_e: dict[Engine | None, list[tuple[cp_model.IntVar, float]]] = {}
-        for bv, opt in pairs:
-            by_e.setdefault(opt.steps[0].engine if opt.steps else None, []).append(
-                (bv, opt.total_us)
-            )
-        for eng, epairs in by_e.items():
-            mv = mdl.new_bool_var(f"em_{ei}_{eng.value if eng else 'n'}")
-            mdl.add(mv == sum(bv for bv, _ in epairs))
-            if eng is None:
-                mdl.add(in_r[(v, pi)] >= out_r[(u, po)]).only_enforce_if(mv)
-                continue
-            bd = mdl.new_int_var(0, max(round(uv * 10) for _, uv in epairs), f"ed_{ei}_{eng.value}")
-            mdl.add(bd == sum(round(uv * 10) * bv for bv, uv in epairs))
-            sw_e = any(s.switch_active for _, opt in pairs for s in opt.steps if s.engine == eng)
-            bsv, bev, _ = add_span(v, eng, bd, mv, sw_e)
-            mdl.add(bsv >= out_r[(u, po)]).only_enforce_if(mv)
-            mdl.add(in_r[(v, pi)] >= bev).only_enforce_if(mv)
+        pairs = cy.edge_pairs(mdl, ei, pools[u], po, pools[v], pi, xv[u], xv[v], m)
+        e_ch[f"{e.dst_op}:{pi}"] = [(ev.var, ev.opt.mode) for ev in pairs]
+        cy.bind_edge_spans(
+            mdl, ei, "e", v, out_r[(u, po)], in_r[(v, pi)], pairs, add_span, link_noop=True
+        )
 
+    if carry_e:
+        cy.add_sched_carry_edges(mdl, pools, xv, in_r, add_span, len(dag.edges), carry_e, m)
     op_pos = encode_order(mdl, n, blks, dep_e, op_es, op_se)
     for ivs in e_ivs.values():
         if len(ivs) > 1:
