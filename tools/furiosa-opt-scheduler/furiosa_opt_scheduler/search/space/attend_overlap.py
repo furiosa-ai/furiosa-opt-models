@@ -17,6 +17,18 @@ PAGE_TOPK_DEFER_TAX_US: Final[float] = 20.0
 SUB_TO_TRF_GBPS: Final[float] = 5.3
 SUB_DM_CONTEND_MULT: Final[float] = 1.25
 SUB_ATTEND_FIXED_US: Final[float] = 4.30
+FUSED_FOLD_GAIN_US: Final[float] = 9.79
+FUSED_FOLD_ZC_GAIN_US: Final[float] = 36.9
+FUSED_FOLD_PRESSURE_US: Final[float] = 4.60
+FUSED_FOLD_DM_CAP: Final[int] = 131_072
+
+
+def shared_fold_delta(tile_rows: int, dm_bytes: int, zerocopy: bool) -> float:
+    """Price shared-KV fused fold gain (-36.9 us/win for zerocopy TileRows<=2, disabled >=4)."""
+    if zerocopy:
+        return -FUSED_FOLD_ZC_GAIN_US if tile_rows <= 2 else FUSED_FOLD_PRESSURE_US
+    fits = tile_rows < 4 and dm_bytes <= FUSED_FOLD_DM_CAP
+    return -FUSED_FOLD_GAIN_US if fits else FUSED_FOLD_PRESSURE_US
 
 
 def emit_fold_overlap(

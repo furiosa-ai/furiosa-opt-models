@@ -9,7 +9,7 @@ from typing import Final
 from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec, dtype_bytes
 from ...machine import laws
 from ...machine.spec import Machine
-from .attend_overlap import emit_fold_overlap, emit_page_topk, emit_sub_attend
+from .attend_overlap import emit_fold_overlap, emit_page_topk, emit_sub_attend, shared_fold_delta
 from .burst_modes import float_attr, int_attr
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .stos_modes import wave_pad_gather as wave_pad_gather
@@ -21,9 +21,6 @@ LEAF_BRANCH_MAX_ROWS: Final[int] = 32
 DIRECT_MCAST_TBPS: Final[float] = 1.63
 MCAST_ROUNDTRIP_MULT: Final[float] = 2.25
 DM_CONTEND_TBPS: Final[float] = 1.60
-FUSED_FOLD_GAIN_US: Final[float] = 9.79
-FUSED_FOLD_PRESSURE_US: Final[float] = 4.60
-FUSED_FOLD_DM_CAP: Final[int] = 131_072
 SHARED_PAGE_WAVE_US: Final[float] = 137.57
 
 
@@ -31,6 +28,7 @@ SF_ATTRS = frozenset(
     {
         "direct_multicast_gather",
         "shared_fold_tile_rows",
+        "shared_zerocopy_fold",
         "shared_page_waves",
         "shared_page_table",
         "attend_fold_windows",
@@ -135,7 +133,9 @@ def shared_fold_modes(
     ip, ic_k = tuple(range(len(op.inputs))), tuple(ic_t)
     bw_sc, clk = m.stream_tbps / 1.40, 2.0 / m.clock_ghz
     want_dm = bool(op.attrs.get("direct_multicast_gather", False))
-    want_ff = "shared_fold_tile_rows" in op.attrs
+    want_ff = "shared_fold_tile_rows" in op.attrs or bool(
+        op.attrs.get("shared_zerocopy_fold", False)
+    )
     if want_dm or want_ff:
         wins = attr_int(op, "prefix_windows", 32)
         mcast = max(2, attr_int(op, "prefix_multicast", 32))
@@ -163,13 +163,13 @@ def shared_fold_modes(
                     res.append(make_candidate(f"attend_{nm}_{sfx}", op, ic_k, oc, st, 6))
             if want_ff:
                 tr = attr_int(op, "shared_fold_tile_rows", 1)
-                fits = (
-                    tr < 4
-                    and (tr * attr_int(op, "kv_groups", 4) * attr_int(op, "head_dim", 256) * 24)
-                    <= FUSED_FOLD_DM_CAP
+                zc = bool(
+                    op.attrs.get("zerocopy_early_valt", False)
+                    or op.attrs.get("shared_zerocopy_fold", False)
                 )
+                dm_b_ff = tr * attr_int(op, "kv_groups", 4) * attr_int(op, "head_dim", 256) * 24
                 unf_u = wins * max(comp_u + cont_u, dir_u)
-                delta = (-FUSED_FOLD_GAIN_US if fits else FUSED_FOLD_PRESSURE_US) * clk
+                delta = shared_fold_delta(tr, dm_b_ff, zc) * clk
                 fus_u = wins * max(comp_u + cont_u + delta, dir_u)
                 for nm, u, pg in (
                     ("shared_fused_fold", fus_u, 6),

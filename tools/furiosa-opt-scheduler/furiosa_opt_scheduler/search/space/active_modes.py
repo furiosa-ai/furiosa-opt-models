@@ -189,7 +189,7 @@ def unaligned_store_candidates(
     fb_b = (
         attr_int(op, "burst_bytes", 256 if "unique_dummy_addrs" in op.attrs else 0)
         if scatter_layout
-        else attr_int(op, "slice_write_bytes", 0)
+        else attr_int(op, "slice_write_bytes", attr_int(op, "kept_bytes", 0))
     )
     run_b = attr_int(op, "run_bytes", attr_int(op, "slice_run_bytes", atom_b or fb_b))
     if run_b <= 0 or store_b <= 0:

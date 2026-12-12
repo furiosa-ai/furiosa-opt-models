@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 from typing import Final
 
-from ...cost.contention import sub_bcast_us
+from ...cost.contention import MCAST_SMALL_MAX_BYTES, small_mcast_us, sub_bcast_us
 from ...ir.program import Engine, Op, ShapeTemplate
 from ...machine import laws
 from ...machine.spec import Machine
@@ -109,6 +109,21 @@ def weight_mcast_modes(
         )
         out.append(make_candidate("scale_tiny_to_dm_hol", op, ic_t, oc_t, st_hol, 2))
         out.append(make_candidate("scale_zero_dma_reshape", op, ic_t, oc_t, st_zdm, 2))
+    if 0 < src_b <= MCAST_SMALL_MAX_BYTES and any(
+        k in op.attrs for k in ("exact_slices", "target_slices", "exact_slice_mcast")
+    ):
+        full_sl = max(1, int_attr(op, "full_slices", m.slices_per_chip))
+        act_sl = max(
+            1, min(full_sl, int_attr(op, "exact_slices", int_attr(op, "target_slices", 64)))
+        )
+        base_u = src_b / (TDMA_HBM_BCAST_GBPS * (m.stream_tbps / 1.40) * 1_000.0)
+        u_full = max(base_u, small_mcast_us(src_b, full_sl, m.clock_ghz))
+        st_full = (Step(f"mcast_all{full_sl}", Engine.DMA, u_full, (), ip_k, 0, src_b),)
+        out.append(make_candidate(f"multicast_small_all{full_sl}", op, ic_t, oc_t, st_full, 1))
+        if act_sl < full_sl:
+            u_act = max(base_u, small_mcast_us(src_b, act_sl, m.clock_ghz))
+            st_act = (Step(f"mcast_exact{act_sl}", Engine.DMA, u_act, (), ip_k, 0, src_b),)
+            out.append(make_candidate(f"multicast_small_exact{act_sl}", op, ic_t, oc_t, st_act, 1))
     return out
 
 

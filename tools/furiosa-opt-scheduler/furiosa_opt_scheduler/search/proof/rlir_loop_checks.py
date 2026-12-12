@@ -50,12 +50,16 @@ def detect_loop_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
                 )
             )
 
-        # Statically unreached dead arm in rolled loop or non-DCE if-const fallthrough.
+        # Statically unreached dead arm in rolled loop or non-DCE if-const branches.
         dead_ln = parse_tag(hay, "dead_arm_lines") or 0
         dead_b = parse_tag(hay, "dead_code_bytes") or 0
+        if_arms = parse_tag(hay, "if_const_arms") or 0
+        unchained_if = if_arms >= 2 and parse_tag(hay, "else_if_chain") != 1
         if (
             "rolled_dead_arm" in hay
             or "if_const_fallthrough" in hay
+            or "if_const_early_return" in hay
+            or unchained_if
             or (in_loop and dead_ln >= DEAD_ARM_MIN_LINES)
             or dead_b > 0
         ):

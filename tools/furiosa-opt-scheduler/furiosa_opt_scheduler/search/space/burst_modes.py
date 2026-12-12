@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 from typing import Final
 
-from ...cost.contention import scatter_bank_us
+from ...cost.contention import inter_hop_us, prune_inter_repack, scatter_bank_us, write_64b_us
 from ...ir.program import Engine, Op, ShapeTemplate, Space, TensorSpec
 from ...machine import broadcast_rmw_laws as brl, laws
 from ...machine.spec import Machine
@@ -68,28 +68,9 @@ def aligned_store_modes(
         slots = max(16, int_attr(op, "dummy_dump_slots", 384))
         act_sl = max(1, int_attr(op, "active_slices", m.slices_per_chip))
         base_u = laws.store(m, store_b, max(256, run_b), active_slices=act_sl)
-        st_bad = (
-            Step(
-                f"{prefix}_dummy_fixed",
-                Engine.DMA,
-                scatter_bank_us(base_u, uniq, act_sl),
-                (),
-                ip_k,
-                0,
-                store_b,
-            ),
-        )
-        st_rr = (
-            Step(
-                f"{prefix}_dummy_rr",
-                Engine.DMA,
-                scatter_bank_us(base_u, slots, act_sl),
-                (),
-                ip_k,
-                0,
-                store_b,
-            ),
-        )
+        u_bad, u_rr = scatter_bank_us(base_u, uniq, act_sl), scatter_bank_us(base_u, slots, act_sl)
+        st_bad = (Step(f"{prefix}_dummy_fixed", Engine.DMA, u_bad, (), ip_k, 0, store_b),)
+        st_rr = (Step(f"{prefix}_dummy_rr", Engine.DMA, u_rr, (), ip_k, 0, store_b),)
         out.append(make_candidate(f"{prefix}_dummy_fixed_slot", op, ic_t, oc_t, st_bad, 1))
         out.append(make_candidate(f"{prefix}_dummy_round_robin", op, ic_t, oc_t, st_rr, 1))
         return out
@@ -132,6 +113,52 @@ def aligned_store_modes(
         )
         out.append(make_candidate(f"{prefix}_strided_tile_{run_b}b", op, ic_t, oc_t, st_dir, 1))
         out.append(make_candidate(f"{prefix}_staged_coalesced_hbm", op, ic_t, oc_t, st_stg, 2))
+        return out
+    if not scatter_layout and ("inter_slice0" in op.attrs or "inter_flits" in op.attrs):
+        clk = 2.0 / m.clock_ghz
+        def_fl = math.ceil(store_b / max(1, m.slices_per_chip * m.flit_bytes))
+        flits, s0 = (
+            max(1, int_attr(op, "inter_flits", def_fl)),
+            max(1, int_attr(op, "inter_slice0", 16)),
+        )
+        kept_b = max(1, int_attr(op, "kept_bytes", run_b))
+        dir_u = (
+            max(0.78 * clk, laws.store(m, store_b, 256, active_slices=256))
+            if kept_b >= 256
+            else 6.5 * clk
+        )
+        st_dir = (Step("direct_strided_hbm", Engine.DMA, dir_u, (), ip_k, 0, store_b),)
+        out.append(make_candidate(f"{prefix}_direct_strided_256b", op, ic_t, oc_t, st_dir, 1))
+        if not prune_inter_repack(kept_b, flits, s0):
+            xp_u = inter_hop_us(flits * s0, m.clock_ghz)
+            wide_u = laws.store(m, store_b, 256, active_slices=m.slices_per_chip)
+            st_xp = (
+                Step("sub_inter_xp", Engine.SUB, xp_u, (), ip_k),
+                Step("inter_hbm_store", Engine.DMA, wide_u, (0,), (), 0, store_b),
+            )
+            out.append(make_candidate(f"{prefix}_sub_inter_repack", op, ic_t, oc_t, st_xp, 2))
+        return out
+    if (
+        not scatter_layout
+        and run_b < brl.HBM_WRITE_UNIT_BYTES
+        and ("write_slices" in op.attrs or bool(op.attrs.get("pack_dm_store", False)))
+    ):
+        clk = 2.0 / m.clock_ghz
+        w_sl = max(1, int_attr(op, "write_slices", int_attr(op, "active_slices", 512)))
+        raw_u = max(
+            4.80 * clk,
+            store_b / (WRITE_64B_GBPS * bw_sc * 1_000.0),
+            write_64b_us(run_b, w_sl, m.stream_tbps),
+        )
+        pk_dm = (3.50 + 2.10 * min(1.0, w_sl / 512.0)) * clk
+        pk_hbm = max(1.15 * clk, store_b / (COALESCED_HBM_WRITE_GBPS * bw_sc * 1_000.0))
+        st_raw = (Step(f"{prefix}_direct_{run_b}b", Engine.DMA, raw_u, (), ip_k, 0, store_b),)
+        st_pk = (
+            Step("pack_dm_view", Engine.DMA, pk_dm, (), ip_k),
+            Step("pack_hbm_256b", Engine.DMA, pk_hbm, (0,), (), 0, store_b),
+        )
+        out.append(make_candidate(f"{prefix}_direct_{run_b}b_sl{w_sl}", op, ic_t, oc_t, st_raw, 1))
+        out.append(make_candidate(f"{prefix}_packed_256b_sl{w_sl}", op, ic_t, oc_t, st_pk, 2))
         return out
     if (
         not scatter_layout

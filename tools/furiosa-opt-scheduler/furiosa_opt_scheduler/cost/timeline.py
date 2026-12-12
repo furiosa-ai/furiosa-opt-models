@@ -12,9 +12,11 @@ from ..machine.redistribute_laws import sram_to_sram_main_contention_us
 from ..machine.spec import Machine
 from .clock import ZERO_CLOCK, SpanBuffers, StreamInterval as StreamInterval
 from .contention import (
+    BurstFloor as BurstFloor,
+    dma_burst_us,
     pair_overlap_penalty as pair_overlap_penalty,
     scatter_bank_us,
-    sub_bcast_us,
+    sub_step_us,
     total_contention,
 )
 
@@ -73,6 +75,7 @@ class TimelineStep:
     pcie_floor: PcieFloorMode = PcieFloorMode.NONE
     sram_write_bytes: int = 0
     ring_hops: int = 0
+    burst: BurstFloor | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,15 +150,17 @@ def simulate_timeline(
             if 0 <= dep < i and ends[dep] > ready:
                 ready = ends[dep]
         dur = max(0.0, st.us) + sync_tax
-        if st.engine == Engine.DMA and st.sram_write_bytes > 0:
-            sw_tbps = SRAM_WRITE_TBPS * (machine.stream_tbps / 1.40)
-            dur = max(dur, st.sram_write_bytes / (sw_tbps * 1e6))
-        if st.engine == Engine.DMA and st.dm_port == DmPortMode.SCATTER_BANK_COLLIDE:
-            dur = scatter_bank_us(dur, 1, machine.slices_per_chip)
-        if st.engine == Engine.SUB and st.ring_hops > 0:
-            dur = max(
-                dur, sub_bcast_us(st.ring_hops, machine.broadcast1_start_us, machine.clock_ghz)
+        if st.engine == Engine.DMA:
+            sw_u = (
+                st.sram_write_bytes / (SRAM_WRITE_TBPS * (machine.stream_tbps / 1.40) * 1e6)
+                if st.sram_write_bytes > 0
+                else 0.0
             )
+            dur = max(dur, sw_u, dma_burst_us(st.burst, st.hbm_bytes, machine))
+            if st.dm_port == DmPortMode.SCATTER_BANK_COLLIDE:
+                dur = scatter_bank_us(dur, 1, machine.slices_per_chip)
+        elif st.engine == Engine.SUB:
+            dur = max(dur, sub_step_us(st.ring_hops, st.burst, machine))
         if st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
             match st.pcie_floor:
                 case PcieFloorMode.NONE:

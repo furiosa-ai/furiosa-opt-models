@@ -3875,3 +3875,306 @@ def test_verify_rlir_flags_loop_and_view_compiler_defects_cleanly() -> None:
     )
     clean_kinds = {d.kind for d in verify_rlir(sol.certificate, clean_rlir, m).defects}
     assert expected.isdisjoint(clean_kinds)
+
+
+def test_small_mcast_slice_scaling_and_intertranspose_ring_hop() -> None:
+    """Small TDMA multicast scales ~19 ns/slice and InterTranspose scales with flits * slice0."""
+    from furiosa_opt_scheduler.cost.timeline import BurstFloor
+
+    m2 = Machine(chips=2)
+    tl_512 = simulate_timeline(
+        (
+            TimelineStep(
+                "mc512", Engine.DMA, 0.2, hbm_bytes=1024, burst=BurstFloor(mcast_slices=512)
+            ),
+        ),
+        m2,
+    )
+    tl_64 = simulate_timeline(
+        (TimelineStep("mc64", Engine.DMA, 0.2, hbm_bytes=1024, burst=BurstFloor(mcast_slices=64)),),
+        m2,
+    )
+    assert tl_512.makespan_us == pytest.approx(9.728, abs=0.05)
+    assert tl_64.makespan_us == pytest.approx(1.216, abs=0.05)
+
+    ts_mc = {
+        0: TensorSpec(0, "x", Space.HBM, "i32", FrozenMapping({"B": 256}), 1024),
+        1: TensorSpec(1, "y", Space.DM, "i32", FrozenMapping({"B": 256}), 1024),
+    }
+    op_mc = Op(
+        "mc",
+        "multicast",
+        OpRole.MULTICAST,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"exact_slices": 64, "full_slices": 512}),
+    )
+    p_mc = Program("mc_small", (0,), (1,), (op_mc,), FrozenMapping(ts_mc), chips_hint=2)
+    pk_mc = populate_all(p_mc, m2, chips=2)
+    sol_mc = fos.solve(p_mc, SearchSpec(machine=m2, chips=2))
+    assert sol_mc.verdict.verified and sol_mc.chosen["mc"] == "multicast_small_exact64"
+    u_all = next(c for c in pk_mc.raw["mc"] if c.name == "multicast_small_all512").cp_us()
+    u_ex = next(c for c in pk_mc.raw["mc"] if c.name == "multicast_small_exact64").cp_us()
+    assert u_all >= 9.5 and u_ex <= 1.5
+
+    tl_hi = simulate_timeline(
+        (TimelineStep("it_hi", Engine.SUB, 0.5, burst=BurstFloor(inter_hops=64 * 16)),), m2
+    )
+    tl_lo = simulate_timeline(
+        (TimelineStep("it_lo", Engine.SUB, 0.2, burst=BurstFloor(inter_hops=8 * 8)),), m2
+    )
+    assert tl_hi.makespan_us == pytest.approx(8.704, abs=0.05)
+    assert tl_lo.makespan_us == pytest.approx(0.544, abs=0.05)
+
+    ts_dm = {
+        0: TensorSpec(0, "x", Space.DM, "bf16", FrozenMapping({"B": 16_384}), 32_768),
+        1: TensorSpec(1, "y", Space.HBM, "bf16", FrozenMapping({"B": 16_384}), 32_768),
+    }
+    op_prune = Op(
+        "st",
+        "dma",
+        OpRole.GATHER,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"kept_bytes": 256, "inter_flits": 64, "inter_slice0": 16}),
+    )
+    p_pr = Program("it_prune", (0,), (1,), (op_prune,), FrozenMapping(ts_dm), chips_hint=2)
+    pk_pr = populate_all(p_pr, m2, chips=2)
+    sol_pr = fos.solve(p_pr, SearchSpec(machine=m2, chips=2))
+    assert not any(c.name == "dma_sub_inter_repack" for c in pk_pr.raw["st"])
+    assert sol_pr.verdict.verified and sol_pr.chosen["st"] == "dma_direct_strided_256b"
+
+    op_keep = Op(
+        "st",
+        "dma",
+        OpRole.GATHER,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"kept_bytes": 64, "inter_flits": 8, "inter_slice0": 8}),
+    )
+    p_kp = Program("it_keep", (0,), (1,), (op_keep,), FrozenMapping(ts_dm), chips_hint=2)
+    sol_kp = fos.solve(p_kp, SearchSpec(machine=m2, chips=2))
+    assert sol_kp.verdict.verified and sol_kp.chosen["st"] == "dma_sub_inter_repack"
+
+
+def test_hbm3_64b_write_crossover_and_32b_strided_read_cliff() -> None:
+    """64-B/slice writes lose at >=128 slices (tie at 64), and 32-B strided reads stall ~10.2 us."""
+    from furiosa_opt_scheduler.cost.timeline import BurstFloor
+
+    m2 = Machine(chips=2)
+    tl_w512 = simulate_timeline(
+        (
+            TimelineStep(
+                "w512",
+                Engine.DMA,
+                0.5,
+                hbm_bytes=32_768,
+                burst=BurstFloor(write_run=64, write_slices=512),
+            ),
+        ),
+        m2,
+    )
+    tl_w64 = simulate_timeline(
+        (
+            TimelineStep(
+                "w64",
+                Engine.DMA,
+                0.5,
+                hbm_bytes=4_096,
+                burst=BurstFloor(write_run=64, write_slices=64),
+            ),
+        ),
+        m2,
+    )
+    assert tl_w512.makespan_us == pytest.approx(11.264, abs=0.05)
+    assert tl_w64.makespan_us == pytest.approx(0.5, abs=0.01)
+
+    for w_sl, nb, want in (
+        (512, 32_768, "dma_packed_256b_sl512"),
+        (64, 4_096, "dma_direct_64b_sl64"),
+    ):
+        ts = {
+            0: TensorSpec(0, "x", Space.DM, "bf16", FrozenMapping({"B": nb // 2}), nb),
+            1: TensorSpec(1, "y", Space.HBM, "bf16", FrozenMapping({"B": nb // 2}), nb),
+        }
+        op = Op(
+            "st",
+            "dma",
+            OpRole.GATHER,
+            (0,),
+            (1,),
+            attrs=FrozenMapping({"run_bytes": 64, "write_slices": w_sl}),
+        )
+        pr_w = Program(f"w64_{w_sl}", (0,), (1,), (op,), FrozenMapping(ts), chips_hint=2)
+        sol_w = fos.solve(pr_w, SearchSpec(machine=m2, chips=2))
+        assert sol_w.verdict.verified and sol_w.chosen["st"] == want
+
+    tl_r32 = simulate_timeline(
+        (
+            TimelineStep(
+                "r32",
+                Engine.DMA,
+                0.5,
+                hbm_bytes=32_768,
+                burst=BurstFloor(read_run=32, read_rows=64),
+            ),
+        ),
+        m2,
+    )
+    assert tl_r32.makespan_us == pytest.approx(10.24, abs=0.05)
+
+    p_r32 = dma_prog(
+        "read32_cliff",
+        32_768,
+        attrs={"strided_burst_bytes": 32, "rows": 64, "replicas": 16},
+    )
+    pk_r32 = populate_all(p_r32, m2, chips=2)
+    sol_r32 = fos.solve(p_r32, SearchSpec(machine=m2, chips=2))
+    assert sol_r32.verdict.verified and sol_r32.chosen["x"] == "dma_wide256_transpose"
+    assert next(c for c in pk_r32.raw["x"] if c.name == "dma_strided_32b").cp_us() >= 10.0
+
+
+def test_conv1d_block128_vrf_cap_gqa_zerocopy_fold_tp_vocab_and_if_const() -> None:
+    """ConvBlock128 VRF cap, GQA zerocopy fused-fold at TileRows=2, TP vocab pad, and if-const."""
+    from furiosa_opt_scheduler.search.space.head_modes import (
+        VocabPadSpec,
+        padded_local_vocab,
+        vocab_divisible,
+    )
+
+    m2 = Machine(chips=2)
+    ts_cv = {
+        0: TensorSpec(
+            0, "x", Space.HBM, "bf16", FrozenMapping({"Rows": 512, "C": 6144}), 6_291_456
+        ),
+        1: TensorSpec(
+            1, "y", Space.HBM, "bf16", FrozenMapping({"Rows": 512, "C": 6144}), 6_291_456
+        ),
+    }
+    op_cv = Op(
+        "conv",
+        "causal_conv1d",
+        OpRole.OTHER,
+        (0,),
+        (1,),
+        attrs=FrozenMapping(
+            {"conv_block128": True, "channels": 6144, "conv_taps": 4, "weight_vrf_bytes": 1536}
+        ),
+    )
+    p_cv = Program("conv_b128", (0,), (1,), (op_cv,), FrozenMapping(ts_cv), chips_hint=2)
+    pk_cv = populate_all(p_cv, m2, chips=2)
+    sol_cv = fos.solve(p_cv, SearchSpec(machine=m2, chips=2))
+    assert sol_cv.verdict.verified and sol_cv.chosen["conv"] == "conv1d_block128_seq_vrf"
+    assert not any(c.name == "conv1d_block128_colive_vrf" for c in pk_cv.raw["conv"])
+    u_32 = next(c for c in pk_cv.raw["conv"] if c.name == "conv1d_block32").cp_us()
+    u_128 = next(c for c in pk_cv.raw["conv"] if c.name == "conv1d_block128_seq_vrf").cp_us()
+    assert u_32 - u_128 == pytest.approx(55.1, abs=0.5)
+
+    op_cv_hi = Op(
+        "conv",
+        "causal_conv1d",
+        OpRole.OTHER,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"conv_block128": True, "channels": 8192, "weight_vrf_bytes": 1536}),
+    )
+    p_cv_hi = Program("conv_b128_hi", (0,), (1,), (op_cv_hi,), FrozenMapping(ts_cv), chips_hint=2)
+    assert fos.solve(p_cv_hi, SearchSpec(machine=m2, chips=2)).chosen["conv"] == "conv1d_block32"
+
+    p_tr2 = attend_prog(
+        "gqa_zc_tr2",
+        512,
+        4096,
+        256,
+        512,
+        attrs={
+            "shared_fold_tile_rows": 2,
+            "kv_groups": 16,
+            "head_dim": 256,
+            "prefix_windows": 8,
+            "compute_window_us": 128.8,
+            "zerocopy_early_valt": True,
+        },
+    )
+    pk_tr2 = populate_all(p_tr2, m2, chips=2)
+    sol_tr2 = fos.solve(p_tr2, SearchSpec(machine=m2, chips=2))
+    assert sol_tr2.verdict.verified and sol_tr2.chosen["attn"].startswith(
+        "attend_shared_fused_fold_"
+    )
+    u_fus = next(c for c in pk_tr2.raw["attn"] if c.name == "attend_shared_fused_fold_dm").cp_us()
+    u_unf = next(c for c in pk_tr2.raw["attn"] if c.name == "attend_shared_unfused_fold_dm").cp_us()
+    assert u_unf - u_fus == pytest.approx(8 * 36.9, abs=0.1)
+
+    p_tr4 = attend_prog(
+        "gqa_zc_tr4",
+        512,
+        4096,
+        256,
+        512,
+        attrs={
+            "shared_fold_tile_rows": 4,
+            "kv_groups": 16,
+            "head_dim": 256,
+            "prefix_windows": 8,
+            "compute_window_us": 128.8,
+            "zerocopy_early_valt": True,
+        },
+    )
+    assert (
+        fos.solve(p_tr4, SearchSpec(machine=m2, chips=2))
+        .chosen["attn"]
+        .startswith("attend_shared_unfused_fold_")
+    )
+
+    vspec = VocabPadSpec(248_320, tp=2, parts=16, passes=16, packet_block=32)
+    assert padded_local_vocab(vspec) == 131_072
+    assert not vocab_divisible(124_928, vspec)
+    assert vocab_divisible(131_072, vspec)
+    p_hd = proj_prog(
+        "tp2_head",
+        32,
+        2048,
+        124_928,
+        attrs={"vocab_shards": 2, "vocab_total": 248_320, "packet_block": 32},
+    )
+    pk_hd = populate_all(p_hd, m2, chips=2)
+    sol_hd = fos.solve(p_hd, SearchSpec(machine=m2, chips=2))
+    assert sol_hd.verdict.verified and sol_hd.chosen["proj"].startswith("dp_head_tp_pad131072_")
+    assert not any(c.name.startswith("dp_head_even_") for c in pk_hd.raw["proj"])
+
+    bad_if = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(
+                0,
+                "root/prefix",
+                "Branch",
+                "Main",
+                "prefix_step",
+                0,
+                2_000,
+                detail="if_const_early_return if_const_arms=20 else_if_chain=0",
+            ),
+        ),
+    )
+    clean_if = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(
+                0,
+                "root/prefix",
+                "Branch",
+                "Main",
+                "prefix_step",
+                0,
+                2_000,
+                detail="if_const_arms=20 else_if_chain=1",
+            ),
+        ),
+    )
+    assert DefectKind.ROLLED_DEAD_ARM in {
+        d.kind for d in verify_rlir(sol_hd.certificate, bad_if, m2).defects
+    }
+    assert DefectKind.ROLLED_DEAD_ARM not in {
+        d.kind for d in verify_rlir(sol_hd.certificate, clean_if, m2).defects
+    }

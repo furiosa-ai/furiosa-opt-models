@@ -1,8 +1,9 @@
-"""Multi-engine contention, Sub Broadcast1 ring-hop, and HBM3 scatter bank collision laws."""
+"""Multi-engine contention, Sub switch ring-hop, and HBM3 burst/multicast floor laws."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from typing import Final
 
 from ..machine.spec import Machine
@@ -15,6 +16,25 @@ SUB_MAIN_DM_STRETCH: Final[float] = 0.25
 STOS_STOVRF_STRETCH: Final[float] = 9.73
 MCAST_DM_CONTEND_TBPS: Final[float] = 1.60
 MCAST_DM_MIN_BYTES: Final[int] = 16_777_216
+MCAST_SMALL_MAX_BYTES: Final[int] = 1_024
+MCAST_SLICE_SETUP_US: Final[float] = 0.019
+INTER_HOP_US: Final[float] = 0.0085
+INTER_PRUNE_HOPS: Final[int] = 256
+WRITE_64B_SLICE_US: Final[float] = 0.022
+WRITE_64B_MIN_SLICES: Final[int] = 128
+READ_SUB64B_ROW_US: Final[float] = 0.16
+
+
+@dataclass(frozen=True, slots=True)
+class BurstFloor:
+    """Per-step hardware transfer floors: small multicast, InterTranspose, 64B write, 32B read."""
+
+    mcast_slices: int = 0
+    inter_hops: int = 0
+    write_run: int = 0
+    write_slices: int = 0
+    read_run: int = 0
+    read_rows: int = 0
 
 
 def pcie_dma_contention(
@@ -165,6 +185,57 @@ def scatter_bank_us(dur_us: float, unique_addrs: int, active_slices: int) -> flo
         return dur_us
     eff = min(active_slices, HBM3_BANK_GROUPS)
     return dur_us if unique_addrs >= eff else dur_us * (eff / unique_addrs)
+
+
+def small_mcast_us(nbytes: int, target_slices: int, clock_ghz: float) -> float:
+    """Price small-payload (<=1 KB) HBM->DM TDMA multicast setup (~19 ns per target slice)."""
+    if nbytes <= 0 or nbytes > MCAST_SMALL_MAX_BYTES or target_slices <= 0:
+        return 0.0
+    return target_slices * MCAST_SLICE_SETUP_US * (2.0 / clock_ghz)
+
+
+def inter_hop_us(hops: int, clock_ghz: float) -> float:
+    """Price Sub InterTranspose switch duration linearly in flits * slice0 (~8.5 ns/hop)."""
+    if hops <= 0:
+        return 0.0
+    return hops * INTER_HOP_US * (2.0 / clock_ghz)
+
+
+def prune_inter_repack(kept_bytes: int, flits: int, slice0: int) -> bool:
+    """Prune InterTranspose output repacking when >=256-B direct HBM beats high ring hops."""
+    return kept_bytes >= 256 and flits * slice0 >= INTER_PRUNE_HOPS
+
+
+def write_64b_us(run_bytes: int, slices: int, stream_tbps: float) -> float:
+    """Price sub-256B direct HBM3 write burst penalty (~0.022 us/slice at 64B, >=128 slices)."""
+    if run_bytes <= 0 or run_bytes >= 256 or slices < WRITE_64B_MIN_SLICES:
+        return 0.0
+    return slices * WRITE_64B_SLICE_US * (64.0 / run_bytes) * (1.40 / stream_tbps)
+
+
+def strided_read_us(run_bytes: int, rows: int, stream_tbps: float) -> float:
+    """Price sub-64B strided HBM->DM read cliff (~0.16 us/row at 32B contiguous run)."""
+    if run_bytes <= 0 or run_bytes >= 64 or rows <= 0:
+        return 0.0
+    return rows * READ_SUB64B_ROW_US * (32.0 / run_bytes) * (1.40 / stream_tbps)
+
+
+def dma_burst_us(burst: BurstFloor | None, hbm_bytes: int, m: Machine) -> float:
+    """Return active DMA transfer floor from small multicast, 64B write, and 32B read cliffs."""
+    if burst is None:
+        return 0.0
+    return max(
+        small_mcast_us(hbm_bytes, burst.mcast_slices, m.clock_ghz),
+        write_64b_us(burst.write_run, burst.write_slices, m.stream_tbps),
+        strided_read_us(burst.read_run, burst.read_rows, m.stream_tbps),
+    )
+
+
+def sub_step_us(ring_hops: int, burst: BurstFloor | None, m: Machine) -> float:
+    """Return active Sub switch duration floor from Broadcast1 and InterTranspose ring hops."""
+    bc_u = sub_bcast_us(ring_hops, m.broadcast1_start_us, m.clock_ghz) if ring_hops > 0 else 0.0
+    it_u = inter_hop_us(burst.inter_hops, m.clock_ghz) if burst is not None else 0.0
+    return max(bc_u, it_u)
 
 
 def total_contention(

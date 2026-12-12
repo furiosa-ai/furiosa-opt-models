@@ -14,6 +14,7 @@ from .attend import attend_candidates
 from .attend_shared import wave_pad_attend, wave_pad_gather
 from .collective import pcie_candidates
 from .contraction import contraction_candidates
+from .conv_modes import conv1d_modes
 from .cuts import CutCandidate, DominanceWitness, Step, make_candidate, make_tpl, prune_dominated
 from .dma_modes import dma_hw_modes, gather_hw_modes
 from .fusion import (
@@ -26,7 +27,7 @@ from .fusion import (
 from .loop_fusion import add_loop_fused_candidates
 from .loop_mapping import add_loop_mapping_candidates
 from .loop_steps import select_weight_spec
-from .recurrent import conv1d_modes, gdn_candidates as gdn_candidates
+from .recurrent import gdn_candidates as gdn_candidates
 from .topology import detect_moe_topologies
 from .transfer_modes import other_candidates
 

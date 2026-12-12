@@ -1,4 +1,4 @@
-"""Active StoS shatter, burst fanout, HBM->HBM staircase, strided DMA, and conv1d VRF modes."""
+"""Active StoS shatter, burst fanout, HBM->HBM staircase, and strided DMA modes."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import math
 from collections.abc import Sequence
 from typing import Final
 
+from ...cost.contention import strided_read_us
 from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec
 from ...machine import laws
 from ...machine.spec import Machine
@@ -14,9 +15,6 @@ from .fusion import build_io_cuts
 from .sram_modes import iter_wave_modes
 from .transfer_modes import attr_int, indirect_gather_us, multicast_sram_us
 
-VRF_SUB_SYNC_TAX_US: Final[float] = 2.25
-VRF_SLICE_BYTES: Final[int] = 8_192
-CONV_ZIP_EXTRA_US: Final[float] = 9.8
 HBM2HBM_COPY_US: Final[float] = 1.06
 DM_SHIFT_PACKED_US: Final[float] = 1.5
 STOS_SHATTER_GBPS: Final[float] = 14.0
@@ -29,52 +27,6 @@ STRIDED_64B_TBPS: Final[float] = 0.287
 WIDE_256B_TBPS: Final[float] = 1.30
 DM_VIEW_SHATTER_GBPS: Final[float] = 0.17
 TU_COMMIT_VIEW_US: Final[float] = 1.5
-
-
-def conv1d_vrf_modes(
-    op: Op,
-    ic: Sequence[ShapeTemplate],
-    oc: Sequence[ShapeTemplate],
-    ip_t: Sequence[int],
-    nb: int,
-    m: Machine,
-) -> list[CutCandidate]:
-    """Price 1-pass intra-slice reduce vs interleaved-zip vs sub to_vrf sync boundaries."""
-    if "to_vrf_syncs" not in op.attrs and "conv_taps" not in op.attrs:
-        return []
-    ic_t, oc_t, ip_k = tuple(ic), tuple(oc), tuple(ip_t)
-    clk = 2.0 / m.clock_ghz
-    taps = max(2, attr_int(op, "conv_taps", 4))
-    syncs = max(1, attr_int(op, "to_vrf_syncs", max(1, math.ceil(nb / VRF_SLICE_BYTES))))
-    base_u = laws.ve(m, max(1, math.ceil(nb / max(1, m.slices_per_chip)))) * taps
-    zip_u = base_u + CONV_ZIP_EXTRA_US * clk
-    vrf_u = base_u + syncs * VRF_SUB_SYNC_TAX_US * clk
-    return [
-        make_candidate(
-            "conv1d_intra_slice_reduce",
-            op,
-            ic_t,
-            oc_t,
-            (Step("conv_intra_red", Engine.MAIN, base_u, (), ip_k),),
-            2,
-        ),
-        make_candidate(
-            "conv1d_interleaved_zip",
-            op,
-            ic_t,
-            oc_t,
-            (Step("conv_zip_pass", Engine.MAIN, zip_u, (), ip_k),),
-            2,
-        ),
-        make_candidate(
-            "conv1d_sub_vrf_tiled",
-            op,
-            ic_t,
-            oc_t,
-            (Step("conv_sub_vrf", Engine.SUB, vrf_u, (), ip_k),),
-            2,
-        ),
-    ]
 
 
 def stos_shatter_modes(
@@ -195,7 +147,14 @@ def strided_dma_modes(
         )
     )
     eff_b = tb * fan if bb < 256 else tb
-    narrow_u = max(m.gather_start_us + eff_b / (narrow_tbps * 1e6), sram_u)
+    s_rows = attr_int(op, "strided_rows", attr_int(op, "rows", 0))
+    if bb < 64 and s_rows <= 0:
+        s_rows = max(1, tb // max(1, bb * max(1, attr_int(op, "replicas", 16))))
+    narrow_u = max(
+        m.gather_start_us + eff_b / (narrow_tbps * 1e6),
+        sram_u,
+        strided_read_us(bb, s_rows, m.stream_tbps),
+    )
     wide_u = max(m.gather_start_us + tb / (WIDE_256B_TBPS * scale * 1e6), sram_u)
     flits = max(1, math.ceil(tb / max(1, m.slices_per_chip * m.flit_bytes)))
     xp_u = laws.inter_transpose(m, flits, slice1=4, slice0=1)
