@@ -2691,7 +2691,7 @@ where
             (P == 32 || P == 64)
                 && KChunk::<Width, P>::SIZE.is_multiple_of(16)
                 && R::SIZE.is_multiple_of(256)
-        } && raw_live <= 128
+        } && raw_live <= 64
         {
             if raw_live <= 8 {
                 quantize_residual_prefix_c0::<Width, R, EPSILON, P, Chips, 8>(
@@ -2713,18 +2713,8 @@ where
                     &mut codes,
                     &mut scales,
                 );
-            } else if raw_live <= 64 {
-                quantize_residual_prefix_c0::<Width, R, EPSILON, P, Chips, 64>(
-                    device,
-                    self.0.weight.tensor(),
-                    residual,
-                    branch,
-                    &mut updated,
-                    &mut codes,
-                    &mut scales,
-                );
             } else {
-                quantize_residual_prefix_c0::<Width, R, EPSILON, P, Chips, 128>(
+                quantize_residual_prefix_c0::<Width, R, EPSILON, P, Chips, 64>(
                     device,
                     self.0.weight.tensor(),
                     residual,
@@ -2736,7 +2726,7 @@ where
             }
         } else if const {
             (P == 32 || P == 64)
-                && KChunk::<Width, P>::SIZE.is_multiple_of(16)
+                && KChunk::<Width, P>::SIZE.is_multiple_of(128)
                 && R::SIZE.is_multiple_of(256)
         } {
             let live_tiles256 = if raw_live == 0 {
@@ -2789,8 +2779,6 @@ where
                                      lhs: &Tile<bf16, R, Width, VECTORS, Chips>,
                                      rhs: &Tile<bf16, R, Width, VECTORS, Chips>,
                                      sum: &mut Tile<bf16, R, Width, VECTORS, Chips>,
-                                     staged: &mut QuantStagedDm<R, Width, P, Chips>,
-                                     packed_scales: &mut QuantScaleDm<R, Width, Chips>,
                                      at: usize| {
                 axes![Summand = 2];
                 crate::ops::pointwise::add::Add::stream::<
@@ -2820,13 +2808,7 @@ where
                     sum,
                     &weight,
                 );
-                staged_out
-                    .view()
-                    .to_dm_view(&mut device.tdma, staged.view_mut());
-                scales_out
-                    .view()
-                    .to_dm_view(&mut device.tdma, packed_scales.view_mut());
-                staged.view().to_hbm_view(
+                staged_out.view().to_hbm_view(
                     &mut device.tdma,
                     codes.view_mut().tile::<m![R / 128], 1, m![
                         R / 128 = 1 #{!} (R / 128),
@@ -2835,7 +2817,7 @@ where
                         Width % ({ Kc<Width, P> })
                     ]>(at),
                 );
-                packed_scales
+                scales_out
                     .view()
                     .slice_tile::<m![Width / (Width / ({ Symbol<TileParts<Width, VECTORS>> }))], 1, m![
                         R % ({ Symbol<Lines<Width, VECTORS>> }) / 8
@@ -2858,75 +2840,36 @@ where
                     Tile<bf16, R, Width, VECTORS, Chips>,
                     Tile<bf16, R, Width, VECTORS, Chips>,
                 ) = (DmTensor::new(), DmTensor::new(), DmTensor::new());
-                let (mut staged_a, mut scales_a): (
-                    QuantStagedDm<R, Width, P, Chips>,
-                    QuantScaleDm<R, Width, Chips>,
-                ) = (DmTensor::new(), DmTensor::new());
                 load_pair(device, 0, &mut lhs_a, &mut rhs_a);
-                add_and_quant(
-                    device,
-                    &lhs_a,
-                    &rhs_a,
-                    &mut sum_a,
-                    &mut staged_a,
-                    &mut scales_a,
-                    0,
-                );
-            } else if live_tiles == tiles {
+                add_and_quant(device, &lhs_a, &rhs_a, &mut sum_a, 0);
+            } else if const { R::SIZE >= 256 } && live_tiles == tiles {
                 let (mut lhs_a, mut rhs_a, mut sum_a): (
                     Tile<bf16, R, Width, VECTORS, Chips>,
                     Tile<bf16, R, Width, VECTORS, Chips>,
                     Tile<bf16, R, Width, VECTORS, Chips>,
                 ) = (DmTensor::new(), DmTensor::new(), DmTensor::new());
-                let (mut staged_a, mut scales_a): (
-                    QuantStagedDm<R, Width, P, Chips>,
-                    QuantScaleDm<R, Width, Chips>,
-                ) = (DmTensor::new(), DmTensor::new());
                 let (mut lhs_b, mut rhs_b, mut sum_b): (
                     Tile<bf16, R, Width, VECTORS, Chips>,
                     Tile<bf16, R, Width, VECTORS, Chips>,
                     Tile<bf16, R, Width, VECTORS, Chips>,
                 ) = (DmTensor::new(), DmTensor::new(), DmTensor::new());
-                let (mut staged_b, mut scales_b): (
-                    QuantStagedDm<R, Width, P, Chips>,
-                    QuantScaleDm<R, Width, Chips>,
-                ) = (DmTensor::new(), DmTensor::new());
                 load_pair(device, 0, &mut lhs_a, &mut rhs_a);
                 load_pair(device, 1, &mut lhs_b, &mut rhs_b);
-                #[unroll]
-                for pair in 0..tiles / 2 {
+                for pair in 0..tiles / 2 - 1 {
                     let at = 2 * pair;
-                    add_and_quant(
-                        device,
-                        &lhs_a,
-                        &rhs_a,
-                        &mut sum_a,
-                        &mut staged_a,
-                        &mut scales_a,
-                        at,
-                    );
-                    load_pair(device, (at + 2).min(tiles - 1), &mut lhs_a, &mut rhs_a);
-                    add_and_quant(
-                        device,
-                        &lhs_b,
-                        &rhs_b,
-                        &mut sum_b,
-                        &mut staged_b,
-                        &mut scales_b,
-                        at + 1,
-                    );
-                    load_pair(device, (at + 3).min(tiles - 1), &mut lhs_b, &mut rhs_b);
+                    add_and_quant(device, &lhs_a, &rhs_a, &mut sum_a, at);
+                    load_pair(device, at + 2, &mut lhs_a, &mut rhs_a);
+                    add_and_quant(device, &lhs_b, &rhs_b, &mut sum_b, at + 1);
+                    load_pair(device, at + 3, &mut lhs_b, &mut rhs_b);
                 }
+                let tail = 2 * (tiles / 2 - 1);
+                add_and_quant(device, &lhs_a, &rhs_a, &mut sum_a, tail);
                 if const { (R::SIZE / 128) % 2 == 1 } {
-                    add_and_quant(
-                        device,
-                        &lhs_a,
-                        &rhs_a,
-                        &mut sum_a,
-                        &mut staged_a,
-                        &mut scales_a,
-                        tiles - 1,
-                    );
+                    load_pair(device, tiles - 1, &mut lhs_a, &mut rhs_a);
+                }
+                add_and_quant(device, &lhs_b, &rhs_b, &mut sum_b, tail + 1);
+                if const { (R::SIZE / 128) % 2 == 1 } {
+                    add_and_quant(device, &lhs_a, &rhs_a, &mut sum_a, tiles - 1);
                 }
             } else {
                 for at in 0..live_tiles {
@@ -2935,20 +2878,8 @@ where
                         Tile<bf16, R, Width, VECTORS, Chips>,
                         Tile<bf16, R, Width, VECTORS, Chips>,
                     ) = (DmTensor::new(), DmTensor::new(), DmTensor::new());
-                    let (mut staged_a, mut scales_a): (
-                        QuantStagedDm<R, Width, P, Chips>,
-                        QuantScaleDm<R, Width, Chips>,
-                    ) = (DmTensor::new(), DmTensor::new());
                     load_pair(device, at, &mut lhs_a, &mut rhs_a);
-                    add_and_quant(
-                        device,
-                        &lhs_a,
-                        &rhs_a,
-                        &mut sum_a,
-                        &mut staged_a,
-                        &mut scales_a,
-                        at,
-                    );
+                    add_and_quant(device, &lhs_a, &rhs_a, &mut sum_a, at);
                 }
             }
         }
