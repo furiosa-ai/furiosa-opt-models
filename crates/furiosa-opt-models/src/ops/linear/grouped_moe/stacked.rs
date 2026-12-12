@@ -33,7 +33,8 @@ axes![
     FeatureParts = 16,
     ClusterHalf = 2,
     SuperGroup = 8,
-    PairGroup = 16
+    PairGroup = 16,
+    Live1Lane = 8
 ];
 
 #[derive(Clone, Debug)]
@@ -280,13 +281,11 @@ type DownOutGrpSlices<E, H, I, W> = m![
     1 # ({ Dgi<I, W> })
 ];
 
-/// Stacked FP8 E4M3 `gate_up` layout: `8x8` W8A8 fetch packets grouped by pair-group, expert cluster, and slice.
+/// Stacked FP8 E4M3 `gate_up` layout: expert-outermost contiguous slice tiles (`8x8` W8A8 packets).
 pub type GuPackets<E, H, I> = m![
-    E / PairGroup,
-    E % PairGroup / SuperGroup,
+    E,
     I / ({ Gb<H, I> }),
     H / 32,
-    E % SuperGroup,
     I % ({ Gb<H, I> }) / 16,
     Term,
     I % 16 / 8,
@@ -295,35 +294,24 @@ pub type GuPackets<E, H, I> = m![
     H % 8
 ];
 
-/// Stacked FP32 per-row scales for `gate_up`, grouped by expert cluster and slice for one-shot DM preload.
-pub type GuScaleLayout<E, I> = m![
-    E % PairGroup / SuperGroup,
-    I / 16,
-    E / PairGroup,
-    E % SuperGroup,
-    Term,
-    I % 16
-];
+/// Stacked FP32 per-row scales for `gate_up`, expert-outermost for direct per-expert gather or preload.
+pub type GuScaleLayout<E, I> = m![E, I / 16, Term, I % 16];
 
-/// Stacked FP8 E4M3 `down` layout: `8x4` fetch packets grouped by pair-group, expert cluster, and 256 slices.
+/// Stacked FP8 E4M3 `down` layout: expert-outermost contiguous slice tiles (`8x4` fetch packets).
 pub type DownPackets<E, H, I> = m![
-    E / PairGroup,
-    E % PairGroup / SuperGroup,
+    E,
     H / ({ Dhb<H, I> }),
     I / 16,
-    E % SuperGroup,
     H % ({ Dhb<H, I> }) / 8,
     I % 16 / 4,
     H % 8,
     I % 4
 ];
 
-/// Stacked FP32 per-row scales for `down`, grouped by expert cluster and output slice for one-shot DM preload.
+/// Stacked FP32 per-row scales for `down`, expert-outermost for direct per-expert gather or preload.
 pub type DownScaleLayout<E, H, I> = m![
-    E % PairGroup / SuperGroup,
+    E,
     H / ({ Dhb<H, I> }),
-    E % SuperGroup,
-    E / PairGroup,
     H % ({ Dhb<H, I> })
 ];
 
@@ -409,45 +397,30 @@ pub fn pack_gate_up_fp8<E: AxisName, H: AxisName, I: AxisName, Chips: M>(
 ) -> HostTensor<f8e4m3, m![{ Chips }, { GuPackets<E, H, I> }]> {
     let total = Chips::SIZE * E::SIZE * 2 * I::SIZE * H::SIZE;
     assert_eq!(src.len(), total);
-    let pair_sz = PairGroup::SIZE;
-    let grp_sz = SuperGroup::SIZE;
-    assert!(E::SIZE.is_multiple_of(pair_sz));
     let gu_block = GuBlock::<H, I>::SIZE;
     let gu_blocks = I::SIZE / gu_block;
     let h32s = H::SIZE / 32;
     let sub_i16s = gu_block / 16;
     let exp_elems = 2 * I::SIZE * H::SIZE;
-    let pair_elems = pair_sz * exp_elems;
-    let total_pairs = Chips::SIZE * (E::SIZE / pair_sz);
+    let total_exps = Chips::SIZE * E::SIZE;
     let mut dst = vec![f8e4m3::from_f32(0.0); total];
 
-    let pack_range = |dst_slice: &mut [f8e4m3], start_pair: usize| {
-        for (local, pair_dst) in dst_slice.chunks_exact_mut(pair_elems).enumerate() {
-            let g_pair = start_pair + local;
-            let pair_base_exp = g_pair * pair_sz;
+    let pack_range = |dst_slice: &mut [f8e4m3], start_exp: usize| {
+        for (local, exp_dst) in dst_slice.chunks_exact_mut(exp_elems).enumerate() {
+            let src_base = (start_exp + local) * exp_elems;
             let mut out = 0usize;
-            for cl_e in 0..2 {
-                for blk_i in 0..gu_blocks {
-                    for h32 in 0..h32s {
-                        for ge in 0..grp_sz {
-                            let src_base = (pair_base_exp + cl_e * grp_sz + ge) * exp_elems;
-                            for sub_i16 in 0..sub_i16s {
-                                for term in 0..2 {
-                                    for i16_8 in 0..2 {
-                                        for h8_blk in 0..4 {
-                                            for i8 in 0..8 {
-                                                let i = blk_i * gu_block
-                                                    + sub_i16 * 16
-                                                    + i16_8 * 8
-                                                    + i8;
-                                                let h = h32 * 32 + h8_blk * 8;
-                                                let s =
-                                                    src_base + (term * I::SIZE + i) * H::SIZE + h;
-                                                pair_dst[out..out + 8]
-                                                    .copy_from_slice(&src[s..s + 8]);
-                                                out += 8;
-                                            }
-                                        }
+            for blk_i in 0..gu_blocks {
+                for h32 in 0..h32s {
+                    for sub_i16 in 0..sub_i16s {
+                        for term in 0..2 {
+                            for i16_8 in 0..2 {
+                                for h8_blk in 0..4 {
+                                    for i8 in 0..8 {
+                                        let i = blk_i * gu_block + sub_i16 * 16 + i16_8 * 8 + i8;
+                                        let h = h32 * 32 + h8_blk * 8;
+                                        let s = src_base + (term * I::SIZE + i) * H::SIZE + h;
+                                        exp_dst[out..out + 8].copy_from_slice(&src[s..s + 8]);
+                                        out += 8;
                                     }
                                 }
                             }
@@ -458,11 +431,11 @@ pub fn pack_gate_up_fp8<E: AxisName, H: AxisName, I: AxisName, Chips: M>(
         }
     };
 
-    if total >= (2 << 20) && total_pairs >= 8 {
+    if total >= (2 << 20) && total_exps >= 8 {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
-        let per = total_pairs.div_ceil(threads);
+        let per = total_exps.div_ceil(threads);
         std::thread::scope(|scope| {
-            for (t, slice) in dst.chunks_mut(per * pair_elems).enumerate() {
+            for (t, slice) in dst.chunks_mut(per * exp_elems).enumerate() {
                 let start = t * per;
                 scope.spawn(move || pack_range(slice, start));
             }
@@ -479,24 +452,16 @@ pub fn pack_gate_up_scales<E: AxisName, I: AxisName, Chips: M>(
 ) -> HostTensor<f32, m![{ Chips }, { GuScaleLayout<E, I> }]> {
     let total = Chips::SIZE * E::SIZE * 2 * I::SIZE;
     assert_eq!(src.len(), total);
-    let pair_sz = PairGroup::SIZE;
-    let grp_sz = SuperGroup::SIZE;
-    let num_pairs = E::SIZE / pair_sz;
     let i16s = I::SIZE / 16;
     let mut dst = Vec::with_capacity(total);
     for chip in 0..Chips::SIZE {
-        for cl_e in 0..2 {
+        for e in 0..E::SIZE {
+            let base = (chip * E::SIZE + e) * 2 * I::SIZE;
             for i16 in 0..i16s {
                 let i_base = i16 * 16;
-                for pgrp in 0..num_pairs {
-                    for ge in 0..grp_sz {
-                        let e = pgrp * pair_sz + cl_e * grp_sz + ge;
-                        let base = (chip * E::SIZE + e) * 2 * I::SIZE;
-                        for term in 0..2 {
-                            let s = base + term * I::SIZE + i_base;
-                            dst.extend_from_slice(&src[s..s + 16]);
-                        }
-                    }
+                for term in 0..2 {
+                    let s = base + term * I::SIZE + i_base;
+                    dst.extend_from_slice(&src[s..s + 16]);
                 }
             }
         }
@@ -510,38 +475,28 @@ pub fn pack_down_fp8<E: AxisName, H: AxisName, I: AxisName, Chips: M>(
 ) -> HostTensor<f8e4m3, m![{ Chips }, { DownPackets<E, H, I> }]> {
     let total = Chips::SIZE * E::SIZE * H::SIZE * I::SIZE;
     assert_eq!(src.len(), total);
-    let pair_sz = PairGroup::SIZE;
-    let grp_sz = SuperGroup::SIZE;
-    assert!(E::SIZE.is_multiple_of(pair_sz));
     let i16s = DownI16::<I>::SIZE;
     let h_parts = DownHParts::<I>::SIZE;
     let h_block = DownHBlock::<H, I>::SIZE;
     let h8_blks = h_block / 8;
     let exp_elems = H::SIZE * I::SIZE;
-    let pair_elems = pair_sz * exp_elems;
-    let total_pairs = Chips::SIZE * (E::SIZE / pair_sz);
+    let total_exps = Chips::SIZE * E::SIZE;
     let mut dst = vec![f8e4m3::from_f32(0.0); total];
 
-    let pack_range = |dst_slice: &mut [f8e4m3], start_pair: usize| {
-        for (local, pair_dst) in dst_slice.chunks_exact_mut(pair_elems).enumerate() {
-            let g_pair = start_pair + local;
-            let pair_base_exp = g_pair * pair_sz;
+    let pack_range = |dst_slice: &mut [f8e4m3], start_exp: usize| {
+        for (local, exp_dst) in dst_slice.chunks_exact_mut(exp_elems).enumerate() {
+            let src_base = (start_exp + local) * exp_elems;
             let mut out = 0usize;
-            for cl_e in 0..2 {
-                for h_blk in 0..h_parts {
-                    for i16 in 0..i16s {
-                        for ge in 0..grp_sz {
-                            let src_base = (pair_base_exp + cl_e * grp_sz + ge) * exp_elems;
-                            for h8_blk in 0..h8_blks {
-                                for i4 in 0..4 {
-                                    for h8 in 0..8 {
-                                        let h = h_blk * h_block + h8_blk * 8 + h8;
-                                        let i = i16 * 16 + i4 * 4;
-                                        let s = src_base + h * I::SIZE + i;
-                                        pair_dst[out..out + 4].copy_from_slice(&src[s..s + 4]);
-                                        out += 4;
-                                    }
-                                }
+            for h_blk in 0..h_parts {
+                for i16 in 0..i16s {
+                    for h8_blk in 0..h8_blks {
+                        for i4 in 0..4 {
+                            for h8 in 0..8 {
+                                let h = h_blk * h_block + h8_blk * 8 + h8;
+                                let i = i16 * 16 + i4 * 4;
+                                let s = src_base + h * I::SIZE + i;
+                                exp_dst[out..out + 4].copy_from_slice(&src[s..s + 4]);
+                                out += 4;
                             }
                         }
                     }
@@ -550,11 +505,11 @@ pub fn pack_down_fp8<E: AxisName, H: AxisName, I: AxisName, Chips: M>(
         }
     };
 
-    if total >= (2 << 20) && total_pairs >= 8 {
+    if total >= (2 << 20) && total_exps >= 8 {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
-        let per = total_pairs.div_ceil(threads);
+        let per = total_exps.div_ceil(threads);
         std::thread::scope(|scope| {
-            for (t, slice) in dst.chunks_mut(per * pair_elems).enumerate() {
+            for (t, slice) in dst.chunks_mut(per * exp_elems).enumerate() {
                 let start = t * per;
                 scope.spawn(move || pack_range(slice, start));
             }
@@ -571,27 +526,7 @@ pub fn pack_down_scales<E: AxisName, H: AxisName, I: AxisName, Chips: M>(
 ) -> HostTensor<f32, m![{ Chips }, { DownScaleLayout<E, H, I> }]> {
     let total = Chips::SIZE * E::SIZE * H::SIZE;
     assert_eq!(src.len(), total);
-    let pair_sz = PairGroup::SIZE;
-    let grp_sz = SuperGroup::SIZE;
-    let num_pairs = E::SIZE / pair_sz;
-    let h_parts = DownHParts::<I>::SIZE;
-    let h_block = DownHBlock::<H, I>::SIZE;
-    let mut dst = Vec::with_capacity(total);
-    for chip in 0..Chips::SIZE {
-        for cl_e in 0..2 {
-            for h_blk in 0..h_parts {
-                let h_base = h_blk * h_block;
-                for ge in 0..grp_sz {
-                    for pgrp in 0..num_pairs {
-                        let e = pgrp * pair_sz + cl_e * grp_sz + ge;
-                        let s = (chip * E::SIZE + e) * H::SIZE + h_base;
-                        dst.extend_from_slice(&src[s..s + h_block]);
-                    }
-                }
-            }
-        }
-    }
-    HostTensor::from_vec(dst)
+    HostTensor::from_vec(src.to_vec())
 }
 
 #[derive(DeviceSend, Load, Residency)]
@@ -1349,19 +1284,18 @@ where
             assert!(Rows::SIZE >= ExecRows::SIZE && Rows::SIZE.is_multiple_of(ExecRows::SIZE));
         }
         let ranks_src = self.row_ranks.borrow();
-        let mut ranks_slice: HbmTensor<i32, Chips, m![ExecRows, 1 # 2]> = HbmTensor::new();
         // SAFETY: `Rows` splits into `Rows / ExecRows` blocks; the last block holds `[(ExecRows-1-r)<<8]`.
-        unsafe {
+        let ranks_slice: HbmTensor<i32, Chips, m![ExecRows, 1 # 2]> = unsafe {
             ranks_src
                 .view()
                 .reshape::<Chips, m![Rows / ExecRows, ExecRows, 1 # 2]>()
-        }
-        .tile::<m![Rows / ExecRows], 1, m![
-            Rows / ExecRows = 1 # (Rows / ExecRows),
-            ExecRows,
-            1 # 2
-        ]>(Rows::SIZE / ExecRows::SIZE - 1)
-        .to_hbm_view(&mut device.tdma, ranks_slice.view_mut());
+                .tile::<m![Rows / ExecRows], 1, m![
+                    Rows / ExecRows = 1 # (Rows / ExecRows),
+                    ExecRows,
+                    1 # 2
+                ]>(Rows::SIZE / ExecRows::SIZE - 1)
+                .alias()
+        };
         let slot_out =
             run_slot_out_with::<ExecRows, Hidden, Intermediate, Experts, TopK, Wave, Chips>(
                 device,
@@ -2129,333 +2063,869 @@ fn run_slot_out_with<
 
     let mut slot_out = HbmTensor::<bf16, Chips, m![{ Sc<Rows, TopK> }, Hidden]>::new();
 
+    let live_rows_val: Option<usize> =
+        live_rows.map(|live| live.view().to_spm(&mut device.tdma) as usize);
     let mut run_general = true;
     if const { Rows::SIZE <= 128 } {
-        if let Some(live) = live_rows {
-            if (live.view().to_spm(&mut device.tdma) as usize) == 1 {
+        if let Some(live_val) = live_rows_val {
+            if live_val == 1 {
                 run_general = false;
                 type PairCl = m![ClusterHalf];
-                type GuQuantOne<H, I, W> = Quantization<
-                    m![W, H % 32 / 8],
-                    m![W, H % 32 / 4],
-                    H,
-                    m![W],
-                    GuScaleCopySlices<H, I>,
-                    m![1],
-                    m![W],
-                >;
+                if const {
+                    TopK::SIZE >= 2
+                        && TopK::SIZE <= 8
+                        && TopK::SIZE.is_multiple_of(2)
+                        && DownI16::<Intermediate>::SIZE.is_multiple_of(TopK::SIZE / 2)
+                        && (Experts::SIZE - 1) * (2 * Intermediate::SIZE * Hidden::SIZE)
+                            <= i32::MAX as usize
+                } {
+                    let gu_exp_bytes = const { (2 * Intermediate::SIZE * Hidden::SIZE) as i32 };
+                    let down_exp_bytes = const { (Hidden::SIZE * Intermediate::SIZE) as i32 };
+                    let gs_exp_bytes = const { (2 * Intermediate::SIZE * size_of::<f32>()) as i32 };
+                    let ds_exp_bytes = const { (Hidden::SIZE * size_of::<f32>()) as i32 };
+                    // SAFETY: Dense `2` enables contiguous HBM reads; odd lanes are padding.
+                    let idx0_raw: DmTensor<i32, Chips, Cluster, m![1 # 256], m![TopK, 2]> =
+                        unsafe { routes.indices.view().reshape::<Chips, m![Rows, TopK, 2]>() }
+                            .tile::<m![Rows], 1, m![Rows = 1 # Rows, TopK, 2]>(0)
+                            .to_dm(&mut device.tdma);
+                    // SAFETY: Odd lanes are unused padding (`1 # 2`).
+                    let idx0_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![TopK, 1 # 2]> =
+                        unsafe { idx0_raw.reshape() };
+                    let idx0_p2: DmTensor<
+                        i32,
+                        Chips,
+                        Cluster,
+                        m![1 # 256],
+                        m![TopK / 2, TopK % 2],
+                    > = device
+                        .main
+                        .begin(idx0_dm.view())
+                        .fetch::<m![TopK], m![1 # 2]>()
+                        .collect::<m![TopK], m![1 # 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_final()
+                        .transpose::<m![TopK / 2], m![TopK % 2 # 8]>()
+                        .commit_trim::<m![TopK % 2]>()
+                        .commit();
+                    // SAFETY: `(TopK / 2, TopK % 2) == TopK`.
+                    let idx0_vec: DmTensor<i32, Chips, Cluster, m![1 # 256], m![TopK]> =
+                        unsafe { idx0_p2.reshape() };
+                    let scale_idx0 = |device: &mut Device,
+                                      stride: i32|
+                     -> HbmTensor<i32, Chips, m![ClusterHalf, TopK / 2]> {
+                        let offs: HbmTensor<i32, Chips, m![TopK]> = device
+                            .main
+                            .begin(idx0_vec.view())
+                            .fetch::<m![1], m![TopK]>()
+                            .collect::<m![1], m![TopK # 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Zero)
+                            .vector_fxp(FxpBinaryOp::MulInt, stride)
+                            .vector_final()
+                            .commit_trim::<m![TopK]>()
+                            .commit::<m![TopK]>()
+                            .to_hbm(&mut device.tdma);
+                        // SAFETY: `ClusterHalf * (TopK / 2) == TopK`.
+                        unsafe { offs.reshape() }
+                    };
+                    let gu_offs = scale_idx0(device, gu_exp_bytes);
+                    let down_offs = scale_idx0(device, down_exp_bytes);
+                    let gs_offs = scale_idx0(device, gs_exp_bytes);
+                    let ds_offs = scale_idx0(device, ds_exp_bytes);
 
-                let row0_dm: DmTensor<
-                    bf16,
-                    Chips,
-                    PairCl,
-                    m![256 / (Hidden / 32), Hidden / 32],
-                    m![1, Hidden % 32],
-                > = x
-                    .view()
-                    .tile::<m![Rows], 1, m![Rows = 1 # Rows, Hidden]>(0)
-                    .to_dm(&mut device.tdma);
-                let mut x_p: BatchXDm<Hidden, Wave, Chips, PairCl> = DmTensor::new();
-                #[unroll]
-                for w in 0..Wave::SIZE {
-                    row0_dm.view().to_dm_view(
+                    let gu_k: DmTensor<
+                        f8e4m3,
+                        Chips,
+                        PairCl,
+                        GuSlices<Hidden, Intermediate>,
+                        m![
+                            TopK / 2,
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Hidden % 32 / 8,
+                            Intermediate % 8,
+                            Hidden % 8
+                        ],
+                    > = gu_codes_all
+                        .view()
+                        .gather::<m![Experts], m![
+                            Intermediate / ({ Gb<Hidden, Intermediate> }),
+                            Hidden / 32,
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Hidden % 32 / 8,
+                            Intermediate % 8,
+                            Hidden % 8
+                        ]>()
+                        .by_byte_offsets::<m![ClusterHalf, TopK / 2]>(&gu_offs)
+                        .to_dm(&mut device.tdma);
+
+                    let row0_raw: DmTensor<
+                        bf16,
+                        Chips,
+                        PairCl,
+                        m![256 / (Hidden / 32), Hidden / 32],
+                        m![1, Hidden % 32],
+                    > = x
+                        .view()
+                        .tile::<m![Rows], 1, m![Rows = 1 # Rows, Hidden]>(0)
+                        .to_dm(&mut device.tdma);
+                    // SAFETY: `256 / (H / 32) == I / Gb` holds identical row-0 copies.
+                    let row0_dm: DmTensorView<
+                        '_,
+                        bf16,
+                        Chips,
+                        PairCl,
+                        GuSlices<Hidden, Intermediate>,
+                        m![1, Hidden % 32],
+                    > = unsafe { row0_raw.view().reshape() };
+                    let xs0_rep: DmTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuScaleCopySlices<Hidden, Intermediate>,
+                        m![1 # 8],
+                    > = device
+                        .main
+                        .begin(row0_dm.clone())
+                        .fetch::<m![Hidden % 32 / 8], m![Hidden % 8]>()
+                        .fetch_cast::<f32>()
+                        .collect::<m![Hidden % 32 / 8], m![Hidden % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_logic(LogicBinaryOpF32::BitAnd, f32::from_bits(0x7fff_ffff))
+                        .vector_narrow_split::<m![Hidden % 32 / 4], m![Hidden % 4]>()
+                        .vector_intra_slice_reduce::<Hidden, m![1], m![1 # 4]>(
+                            IntraSliceReduceOpF32::Max,
+                        )
+                        .vector_fp_div(448.0_f32)
+                        .vector_widen_pad::<m![1 # 8]>()
+                        .vector_clip(ClipBinaryOpF32::Max, 1.0_f32 / (448.0 * 512.0))
+                        .vector_inter_slice_reduce::<GuScaleCopySlices<Hidden, Intermediate>, m![1]>(
+                            InterSliceReduceOpF32::Max,
+                        )
+                        .vector_final()
+                        .commit_trim::<m![1 # 8]>()
+                        .commit();
+                    // SAFETY: Every `GuCopyParts` slice holds the identical row-0 scale.
+                    let xs0_s: DmTensorView<
+                        '_,
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuSlices<Hidden, Intermediate>,
+                        m![1 # 8],
+                    > = unsafe { xs0_rep.view().reshape() };
+                    let x0_fac: VrfTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuSlices<Hidden, Intermediate>,
+                        m![1 # 8],
+                    > = device
+                        .sub
+                        .begin(xs0_s)
+                        .fetch::<m![1], m![1 # 8]>()
+                        .collect::<m![1], m![1 # 8]>()
+                        .to_vrf();
+                    let x0_f8: DmTensor<
+                        f8e4m3,
+                        Chips,
+                        PairCl,
+                        GuSlices<Hidden, Intermediate>,
+                        m![1, Hidden % 32],
+                    > = device
+                        .main
+                        .begin(row0_dm)
+                        .fetch::<m![Hidden % 32 / 8], m![Hidden % 8]>()
+                        .fetch_cast::<f32>()
+                        .collect::<m![Hidden % 32 / 8], m![Hidden % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![Hidden % 32 / 4], m![Hidden % 4]>()
+                        .vector_fp_div(&x0_fac)
+                        .vector_widen_concat::<m![Hidden % 32 / 8], m![Hidden % 8]>()
+                        .vector_final()
+                        .cast::<f8e4m3, m![Hidden % 8 # 32]>()
+                        .commit_trim::<m![Hidden % 8]>()
+                        .commit();
+                    let mut xs0_kept: DmTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuKept<Hidden, Intermediate>,
+                        m![1 # 8],
+                    > = DmTensor::new();
+                    xs0_rep
+                        .view()
+                        .slice_tile::<m![{ Gcp<Hidden> }], 1, m![
+                            Intermediate / ({ Gb<Hidden, Intermediate> }),
+                            { Gcp<Hidden> } = 1 # ({ Gcp<Hidden> })
+                        ]>(0)
+                        .to_dm_view(&mut device.tdma, xs0_kept.view_mut());
+                    let gs_k_raw: DmTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
+                        m![TopK / 2, Term, Intermediate % 16],
+                    > = gu_scales_all
+                        .view()
+                        .gather::<m![Experts], m![Intermediate / 16, Term, Intermediate % 16]>()
+                        .by_byte_offsets::<m![ClusterHalf, TopK / 2]>(&gs_offs)
+                        .to_dm(&mut device.tdma);
+                    // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)` matches `GuKept`.
+                    let gs_k_dm: DmTensorView<
+                        '_,
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuKept<Hidden, Intermediate>,
+                        m![TopK / 2, Term, Intermediate % 16],
+                    > = unsafe { gs_k_raw.view().reshape() };
+                    let down_k: DmTensor<
+                        f8e4m3,
+                        Chips,
+                        PairCl,
+                        DownSlices<Hidden, Intermediate>,
+                        m![
+                            TopK / 2,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Intermediate % 16 / 4,
+                            Hidden % 8,
+                            Intermediate % 4
+                        ],
+                    > = down_codes_all
+                        .view()
+                        .gather::<m![Experts], m![
+                            Hidden / ({ Dhb<Hidden, Intermediate> }),
+                            Intermediate / 16,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Intermediate % 16 / 4,
+                            Hidden % 8,
+                            Intermediate % 4
+                        ]>()
+                        .by_byte_offsets::<m![ClusterHalf, TopK / 2]>(&down_offs)
+                        .to_dm(&mut device.tdma);
+                    let ds_k: DmTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        m![
+                            Hidden / ({ Dhb<Hidden, Intermediate> }),
+                            TopK / 2,
+                            1 # ({ Di16<Intermediate> } / (TopK / 2))
+                        ],
+                        m![Hidden % ({ Dhb<Hidden, Intermediate> })],
+                    > = down_scales_all
+                        .view()
+                        .gather::<m![Experts], m![
+                            Hidden / ({ Dhb<Hidden, Intermediate> }),
+                            Hidden % ({ Dhb<Hidden, Intermediate> })
+                        ]>()
+                        .by_byte_offsets::<m![ClusterHalf, TopK / 2]>(&ds_offs)
+                        .to_dm(&mut device.tdma);
+
+                    let mut x0_f8_pad: DmTensor<
+                        f8e4m3,
+                        Chips,
+                        PairCl,
+                        GuSlices<Hidden, Intermediate>,
+                        m![Live1Lane, Hidden % 32],
+                    > = DmTensor::new();
+                    x0_f8.view().to_dm_view(
                         &mut device.tdma,
-                        x_p.view_mut()
-                            .tile::<m![Wave], 1, m![Wave = 1 #{!} Wave, Hidden % 32]>(w),
+                        x0_f8_pad
+                            .view_mut()
+                            .tile::<m![Live1Lane], 1, m![Live1Lane = 1 #{!} 8, Hidden % 32]>(0),
                     );
-                }
-                // SAFETY: Each `I / Gb` block replica holds identical row-0 activations.
-                let bx_p: DmTensorView<
-                    '_,
-                    bf16,
-                    Chips,
-                    PairCl,
-                    GuSlices<Hidden, Intermediate>,
-                    m![Wave, Hidden % 32],
-                > = unsafe { x_p.view().reshape() };
-                let mut xs_rep: DmTensor<
-                    f32,
-                    Chips,
-                    PairCl,
-                    GuScaleCopySlices<Hidden, Intermediate>,
-                    m![1, Wave / 2, Wave % 2],
-                > = DmTensor::new();
-                GuQuantOne::<Hidden, Intermediate, Wave>::scales_f32(
-                    &mut device.main,
-                    bx_p.clone(),
-                )
-                .commit_view(xs_rep.view_mut());
-                // SAFETY: Every `GuCopyParts` slice holds the identical reduced per-row scale.
-                let xs_s: DmTensorView<
-                    '_,
-                    f32,
-                    Chips,
-                    PairCl,
-                    GuSlices<Hidden, Intermediate>,
-                    m![Wave],
-                > = unsafe { xs_rep.view().reshape() };
-                let x_fac: VrfTensor<
-                    f32,
-                    Chips,
-                    PairCl,
-                    GuSlices<Hidden, Intermediate>,
-                    m![Wave / 8, Wave % 8],
-                > = device
-                    .sub
-                    .begin(xs_s)
-                    .fetch::<m![Wave / 8], m![Wave % 8]>()
-                    .collect::<m![Wave / 8], m![Wave % 8]>()
-                    .to_vrf();
-                let mut x_f8: BatchXF8Dm<Hidden, Intermediate, Wave, Chips, PairCl> =
-                    DmTensor::new();
-                GuQuantOne::<Hidden, Intermediate, Wave>::rows(&mut device.main, bx_p, &x_fac)
-                    .commit_view(x_f8.view_mut());
-                // SAFETY: `(1, Wave / 2, Wave % 2) == Wave`.
-                let xs_flat: DmTensorView<
-                    '_,
-                    f32,
-                    Chips,
-                    PairCl,
-                    GuScaleCopySlices<Hidden, Intermediate>,
-                    m![Wave],
-                > = unsafe { xs_rep.view().reshape() };
-                let mut xs_kept: XScaleKeptDm<Hidden, Intermediate, Wave, Chips, PairCl> =
-                    DmTensor::new();
-                xs_flat
-                    .slice_tile::<m![{ Gcp<Hidden> }], 1, m![
-                        Intermediate / ({ Gb<Hidden, Intermediate> }),
-                        { Gcp<Hidden> } = 1 # ({ Gcp<Hidden> })
-                    ]>(0)
-                    .to_dm_view(&mut device.tdma, xs_kept.view_mut());
+                    let x0_trf: TrfTensor<
+                        f8e4m3,
+                        Chips,
+                        PairCl,
+                        GuSlices<Hidden, Intermediate>,
+                        m![Live1Lane],
+                        m![Hidden % 32],
+                    > = device
+                        .sub
+                        .begin(x0_f8_pad.view())
+                        .fetch::<m![Live1Lane], m![Hidden % 32]>()
+                        .collect::<m![Live1Lane], m![Hidden % 32]>()
+                        .to_trf();
+                    let gs_k_vrf: VrfTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuKept<Hidden, Intermediate>,
+                        m![TopK / 2, Term, Intermediate % 16 / 8, Intermediate % 8],
+                    > = device
+                        .sub
+                        .begin(gs_k_dm)
+                        .fetch::<m![TopK / 2, Term, Intermediate % 16 / 8], m![Intermediate % 8]>()
+                        .collect::<m![TopK / 2, Term, Intermediate % 16 / 8], m![Intermediate % 8]>(
+                        )
+                        .to_vrf();
+                    let xs0_vrf: VrfTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuKept<Hidden, Intermediate>,
+                        m![1 # 8],
+                    > = device
+                        .sub
+                        .begin(xs0_kept.view())
+                        .fetch::<m![1], m![1 # 8]>()
+                        .collect::<m![1], m![1 # 8]>()
+                        .to_vrf();
+                    let gu_k_out: DmTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuKept<Hidden, Intermediate>,
+                        m![TopK / 2, Term, Intermediate % 16 / 8, Intermediate % 8, Live1Lane],
+                    > = device
+                        .main
+                        .begin(gu_k.view())
+                        .fetch::<m![
+                            TopK / 2,
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Hidden % 32 / 8,
+                            Intermediate % 8 / 4
+                        ], m![Intermediate % 4, Hidden % 8]>()
+                        .collect::<m![
+                            (
+                                TopK / 2,
+                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                                Term,
+                                Intermediate % 16 / 8,
+                                Hidden % 32 / 8
+                            ),
+                            Intermediate % 8 / 4
+                        ], m![Intermediate % 4, Hidden % 8]>()
+                        .contract_outer::<m![
+                            TopK / 2,
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Hidden % 32 / 8
+                        ], m![Intermediate % 8, Hidden % 8], _, _, _>(&x0_trf)
+                        .contract_packet::<m![Intermediate % 8]>()
+                        .contract_time::<m![
+                            TopK / 2,
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            Term,
+                            Intermediate % 16 / 8
+                        ]>()
+                        .contract_lane::<m![
+                            TopK / 2,
+                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Intermediate % 8
+                        ], m![Live1Lane]>(LaneMode::Interleaved)
+                        .vector_init()
+                        .vector_inter_slice_reduce::<
+                            GuKept<Hidden, Intermediate>,
+                            m![TopK / 2, Term, Intermediate % 16 / 8, Intermediate % 8],
+                        >(InterSliceReduceOpF32::Add)
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![
+                            TopK / 2,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Intermediate % 8,
+                            Live1Lane / 4
+                        ], m![Live1Lane % 4]>()
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &gs_k_vrf)
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &xs0_vrf)
+                        .vector_widen_concat::<m![
+                            TopK / 2,
+                            Term,
+                            Intermediate % 16 / 8,
+                            Intermediate % 8
+                        ], m![Live1Lane]>()
+                        .vector_final()
+                        .commit_trim::<m![Live1Lane]>()
+                        .commit();
+                    let up_k_vrf: VrfTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuKept<Hidden, Intermediate>,
+                        m![TopK / 2, Intermediate % 16 / 8, Intermediate % 8, Live1Lane],
+                    > = device
+                        .sub
+                        .begin(gu_k_out.view().tile::<m![Term], 1, m![
+                            TopK / 2,
+                            Term = 1 # 2,
+                            Intermediate % 16 / 8,
+                            Intermediate % 8,
+                            Live1Lane
+                        ]>(1))
+                        .fetch::<m![TopK / 2, Intermediate % 16 / 8, Intermediate % 8], m![Live1Lane]>(
+                        )
+                        .collect::<m![TopK / 2, Intermediate % 16 / 8, Intermediate % 8], m![
+                            Live1Lane
+                        ]>()
+                        .to_vrf();
+                    let mid_k_sums = device
+                        .main
+                        .begin(gu_k_out.view().tile::<m![Term], 1, m![
+                            TopK / 2,
+                            Term = 1 # 2,
+                            Intermediate % 16 / 8,
+                            Intermediate % 8,
+                            Live1Lane
+                        ]>(0))
+                        .fetch::<m![TopK / 2, Intermediate % 16 / 8, Intermediate % 8], m![Live1Lane]>(
+                        )
+                        .collect::<m![TopK / 2, Intermediate % 16 / 8, Intermediate % 8], m![
+                            Live1Lane
+                        ]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![
+                            TopK / 2,
+                            Intermediate % 16 / 8,
+                            Intermediate % 8,
+                            Live1Lane / 4
+                        ], m![Live1Lane % 4]>()
+                        .vector_silu()
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_k_vrf)
+                        .vector_widen_concat::<m![
+                            TopK / 2,
+                            Intermediate % 16 / 8,
+                            Intermediate % 8
+                        ], m![Live1Lane]>()
+                        .vector_final();
+                    let mut mid_k: DmTensor<
+                        bf16,
+                        Chips,
+                        PairCl,
+                        GuKept<Hidden, Intermediate>,
+                        m![TopK / 2, Live1Lane, Intermediate % 16],
+                    > = DmTensor::new();
+                    Rounded::tail::<
+                        _,
+                        _,
+                        _,
+                        _,
+                        m![Live1Lane],
+                        m![
+                            TopK / 2,
+                            Intermediate % 16 / 8,
+                            Intermediate % 8 / 4,
+                            Live1Lane
+                        ],
+                        m![Intermediate % 4],
+                        _,
+                        _,
+                    >(mid_k_sums, mid_k.view_mut());
+                    let mid_k_trf: TrfTensor<
+                        bf16,
+                        Chips,
+                        PairCl,
+                        DownSlices<Hidden, Intermediate>,
+                        m![Live1Lane],
+                        m![TopK / 2, Intermediate % 16],
+                    > = {
+                        // SAFETY: `GuKept` and `m![I / 16, 1 # Gp]` name the exact same slices.
+                        let mid_cl: DmTensorView<
+                            '_,
+                            bf16,
+                            Chips,
+                            PairCl,
+                            m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
+                            m![TopK / 2, Live1Lane, Intermediate % 16],
+                        > = unsafe { mid_k.view().reshape() };
+                        let mut raw: DmTensor<
+                            bf16,
+                            Chips,
+                            PairCl,
+                            m![256 / ({ Di16<Intermediate> }), Intermediate / 16],
+                            m![TopK / 2, Live1Lane, Intermediate % 16],
+                        > = DmTensor::new();
+                        mid_cl.to_dm_view(&mut device.tdma, raw.view_mut());
+                        // SAFETY: `256 / Di16 == DownHParts == H / Dhb`, matching `DownSlices`.
+                        let mid_local: DmTensor<
+                            bf16,
+                            Chips,
+                            PairCl,
+                            DownSlices<Hidden, Intermediate>,
+                            m![TopK / 2, Live1Lane, Intermediate % 16],
+                        > = unsafe { raw.reshape() };
+                        device
+                            .sub
+                            .begin(mid_local.view())
+                            .fetch::<m![Live1Lane, TopK / 2], m![Intermediate % 16]>()
+                            .collect::<m![Live1Lane, TopK / 2], m![Intermediate % 16]>()
+                            .to_trf()
+                    };
+                    let ds_k_vrf: VrfTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        m![
+                            Hidden / ({ Dhb<Hidden, Intermediate> }),
+                            TopK / 2,
+                            1 # ({ Di16<Intermediate> } / (TopK / 2))
+                        ],
+                        m![Hidden % ({ Dhb<Hidden, Intermediate> }) / 8, Hidden % 8],
+                    > = device
+                        .sub
+                        .begin(ds_k.view())
+                        .fetch::<m![Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![Hidden % 8]>()
+                        .collect::<m![Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![Hidden % 8]>()
+                        .to_vrf();
+                    let down_k_sums = device
+                        .main
+                        .begin(down_k.view())
+                        .fetch::<m![
+                            TopK / 2,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Intermediate % 16 / 4,
+                            Hidden % 8 / 4
+                        ], m![Hidden % 4, Intermediate % 4]>()
+                        .fetch_table_lookup::<bf16>()
+                        .collect::<m![
+                            (
+                                TopK / 2,
+                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                                Intermediate % 16 / 4
+                            ),
+                            Hidden % 8 / 4
+                        ], m![Hidden % 4, Intermediate % 4]>()
+                        .contract_outer::<m![
+                            TopK / 2,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Intermediate % 16 / 4
+                        ], m![Hidden % 8, Intermediate % 4], _, _, _>(
+                            &mid_k_trf
+                        )
+                        .contract_packet::<m![Hidden % 8]>()
+                        .contract_time::<m![
+                            TopK / 2,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8
+                        ]>()
+                        .contract_lane::<m![
+                            TopK / 2,
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Hidden % 8
+                        ], m![Live1Lane]>(LaneMode::Interleaved)
+                        .vector_init()
+                        .vector_inter_slice_reduce::<m![
+                            Hidden / ({ Dhb<Hidden, Intermediate> }),
+                            TopK / 2,
+                            1 # ({ Di16<Intermediate> } / (TopK / 2))
+                        ], m![Hidden % ({ Dhb<Hidden, Intermediate> }) / 8, Hidden % 8]>(
+                            InterSliceReduceOpF32::Add,
+                        )
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<m![
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Hidden % 8,
+                            Live1Lane / 4
+                        ], m![Live1Lane % 4]>()
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &ds_k_vrf)
+                        .vector_widen_concat::<m![
+                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                            Hidden % 8
+                        ], m![Live1Lane]>()
+                        .vector_final();
+                    let mut down_k_out: DmTensor<
+                        bf16,
+                        Chips,
+                        PairCl,
+                        m![
+                            Hidden / ({ Dhb<Hidden, Intermediate> }),
+                            TopK / 2,
+                            1 # ({ Di16<Intermediate> } / (TopK / 2))
+                        ],
+                        m![Live1Lane, Hidden % ({ Dhb<Hidden, Intermediate> })],
+                    > = DmTensor::new();
+                    Rounded::tail::<
+                        _,
+                        _,
+                        _,
+                        _,
+                        m![Live1Lane],
+                        m![Hidden % ({ Dhb<Hidden, Intermediate> }) / 4, Live1Lane],
+                        m![Hidden % 4],
+                        _,
+                        _,
+                    >(down_k_sums, down_k_out.view_mut());
+                    // SAFETY: Slot rows `0..TopK` are contiguous at the start of `slot_out`.
+                    let slots_row0 = unsafe {
+                        slot_out
+                            .view_mut()
+                            .reshape::<Chips, m![{ Pb<Rows> }, { Cb<Rows> }, ClusterHalf, TopK / 2, Hidden]>()
+                    };
+                    down_k_out
+                        .view()
+                        .tile::<m![Live1Lane], 1, m![Live1Lane = 1 # 8, Hidden % ({ Dhb<Hidden, Intermediate> })]>(
+                            0,
+                        )
+                        .to_hbm_view(
+                            &mut device.tdma,
+                            slots_row0
+                                .tile::<m![{ Pb<Rows> }], 1, m![
+                                    { Pb<Rows> } = 1 #{!} ({ Pb<Rows> }),
+                                    { Cb<Rows> },
+                                    ClusterHalf,
+                                    TopK / 2,
+                                    Hidden
+                                ]>(0)
+                                .tile::<m![{ Cb<Rows> }], 1, m![
+                                    { Pb<Rows> } = 1 #{!} ({ Pb<Rows> }),
+                                    { Cb<Rows> } = 1 #{!} ({ Cb<Rows> }),
+                                    ClusterHalf,
+                                    TopK / 2,
+                                    Hidden
+                                ]>(0),
+                        );
+                } else {
+                    type GuQuantOne<H, I, W> = Quantization<
+                        m![W, H % 32 / 8],
+                        m![W, H % 32 / 4],
+                        H,
+                        m![W],
+                        GuScaleCopySlices<H, I>,
+                        m![1],
+                        m![W],
+                    >;
 
-                let load_weights =
-                    |device: &mut Device,
-                     e: usize,
-                     cl: usize,
-                     gu_dst: &mut GuCodesDm<Hidden, Intermediate, Chips, PairCl>,
-                     down_dst: &mut DownCodesDm<Hidden, Intermediate, Chips, PairCl>,
-                     gs_dst: &mut DmTensor<
+                    let row0_dm: DmTensor<
+                        bf16,
+                        Chips,
+                        PairCl,
+                        m![256 / (Hidden / 32), Hidden / 32],
+                        m![1, Hidden % 32],
+                    > = x
+                        .view()
+                        .tile::<m![Rows], 1, m![Rows = 1 # Rows, Hidden]>(0)
+                        .to_dm(&mut device.tdma);
+                    let mut x_p: BatchXDm<Hidden, Wave, Chips, PairCl> = DmTensor::new();
+                    #[unroll]
+                    for w in 0..Wave::SIZE {
+                        row0_dm.view().to_dm_view(
+                            &mut device.tdma,
+                            x_p.view_mut()
+                                .tile::<m![Wave], 1, m![Wave = 1 #{!} Wave, Hidden % 32]>(w),
+                        );
+                    }
+                    // SAFETY: Each `I / Gb` block replica holds identical row-0 activations.
+                    let bx_p: DmTensorView<
+                        '_,
+                        bf16,
+                        Chips,
+                        PairCl,
+                        GuSlices<Hidden, Intermediate>,
+                        m![Wave, Hidden % 32],
+                    > = unsafe { x_p.view().reshape() };
+                    let mut xs_rep: DmTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuScaleCopySlices<Hidden, Intermediate>,
+                        m![1, Wave / 2, Wave % 2],
+                    > = DmTensor::new();
+                    GuQuantOne::<Hidden, Intermediate, Wave>::scales_f32(
+                        &mut device.main,
+                        bx_p.clone(),
+                    )
+                    .commit_view(xs_rep.view_mut());
+                    // SAFETY: Every `GuCopyParts` slice holds the identical reduced per-row scale.
+                    let xs_s: DmTensorView<
+                        '_,
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuSlices<Hidden, Intermediate>,
+                        m![Wave],
+                    > = unsafe { xs_rep.view().reshape() };
+                    let x_fac: VrfTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuSlices<Hidden, Intermediate>,
+                        m![Wave / 8, Wave % 8],
+                    > = device
+                        .sub
+                        .begin(xs_s)
+                        .fetch::<m![Wave / 8], m![Wave % 8]>()
+                        .collect::<m![Wave / 8], m![Wave % 8]>()
+                        .to_vrf();
+                    let mut x_f8: BatchXF8Dm<Hidden, Intermediate, Wave, Chips, PairCl> =
+                        DmTensor::new();
+                    GuQuantOne::<Hidden, Intermediate, Wave>::rows(&mut device.main, bx_p, &x_fac)
+                        .commit_view(x_f8.view_mut());
+                    // SAFETY: `(1, Wave / 2, Wave % 2) == Wave`.
+                    let xs_flat: DmTensorView<
+                        '_,
+                        f32,
+                        Chips,
+                        PairCl,
+                        GuScaleCopySlices<Hidden, Intermediate>,
+                        m![Wave],
+                    > = unsafe { xs_rep.view().reshape() };
+                    let mut xs_kept: XScaleKeptDm<Hidden, Intermediate, Wave, Chips, PairCl> =
+                        DmTensor::new();
+                    xs_flat
+                        .slice_tile::<m![{ Gcp<Hidden> }], 1, m![
+                            Intermediate / ({ Gb<Hidden, Intermediate> }),
+                            { Gcp<Hidden> } = 1 # ({ Gcp<Hidden> })
+                        ]>(0)
+                        .to_dm_view(&mut device.tdma, xs_kept.view_mut());
+
+                    let load_weights =
+                        |device: &mut Device,
+                         e: usize,
+                         cl: usize,
+                         gu_dst: &mut GuCodesDm<Hidden, Intermediate, Chips, PairCl>,
+                         down_dst: &mut DownCodesDm<Hidden, Intermediate, Chips, PairCl>,
+                         gs_dst: &mut DmTensor<
+                            f32,
+                            Chips,
+                            PairCl,
+                            m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
+                            m![Term, Intermediate % 16],
+                        >,
+                         ds_dst: &mut DmTensor<
+                            f32,
+                            Chips,
+                            PairCl,
+                            DownOutSlices<Hidden, Intermediate, Wave>,
+                            m![Hidden % ({ Dhb<Hidden, Intermediate> })],
+                        >| {
+                            gu_codes_all
+                                .view()
+                                .tile::<m![Experts], 1, m![
+                                    Experts = 1 # Experts,
+                                    Intermediate / ({ Gb<Hidden, Intermediate> }),
+                                    Hidden / 32,
+                                    Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                                    Term,
+                                    Intermediate % 16 / 8,
+                                    Hidden % 32 / 8,
+                                    Intermediate % 8,
+                                    Hidden % 8
+                                ]>(e)
+                                .to_dm_view(
+                                    &mut device.tdma,
+                                    gu_dst
+                                        .view_mut()
+                                        .cluster_tile::<PairCl, 1, m![ClusterHalf = 1 #{!} 2]>(cl),
+                                );
+                            down_codes_all
+                                .view()
+                                .tile::<m![Experts], 1, m![
+                                    Experts = 1 # Experts,
+                                    Hidden / ({ Dhb<Hidden, Intermediate> }),
+                                    Intermediate / 16,
+                                    Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                                    Intermediate % 16 / 4,
+                                    Hidden % 8,
+                                    Intermediate % 4
+                                ]>(e)
+                                .to_dm_view(
+                                    &mut device.tdma,
+                                    down_dst
+                                        .view_mut()
+                                        .cluster_tile::<PairCl, 1, m![ClusterHalf = 1 #{!} 2]>(cl),
+                                );
+                            gu_scales_all
+                                .view()
+                                .tile::<m![Experts], 1, m![
+                                    Experts = 1 # Experts,
+                                    Intermediate / 16,
+                                    Term,
+                                    Intermediate % 16
+                                ]>(e)
+                                .to_dm_view(
+                                    &mut device.tdma,
+                                    gs_dst
+                                        .view_mut()
+                                        .cluster_tile::<PairCl, 1, m![ClusterHalf = 1 #{!} 2]>(cl),
+                                );
+                            down_scales_all
+                                .view()
+                                .tile::<m![Experts], 1, m![
+                                    Experts = 1 # Experts,
+                                    Hidden / ({ Dhb<Hidden, Intermediate> }),
+                                    Hidden % ({ Dhb<Hidden, Intermediate> })
+                                ]>(e)
+                                .to_dm_view(
+                                    &mut device.tdma,
+                                    ds_dst
+                                        .view_mut()
+                                        .cluster_tile::<PairCl, 1, m![ClusterHalf = 1 #{!} 2]>(cl),
+                                );
+                        };
+
+                    let run_row0_pair = |device: &mut Device,
+                                         k0: usize,
+                                         k1: Option<usize>,
+                                         gu_p: &GuCodesDm<Hidden, Intermediate, Chips, PairCl>,
+                                         down_p: &DownCodesDm<
+                        Hidden,
+                        Intermediate,
+                        Chips,
+                        PairCl,
+                    >,
+                                         gs_raw: &DmTensor<
                         f32,
                         Chips,
                         PairCl,
                         m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
                         m![Term, Intermediate % 16],
                     >,
-                     ds_dst: &mut DmTensor<
+                                         ds_p: &DmTensor<
                         f32,
                         Chips,
                         PairCl,
                         DownOutSlices<Hidden, Intermediate, Wave>,
                         m![Hidden % ({ Dhb<Hidden, Intermediate> })],
-                    >| {
-                        let e_pair = e / PairGroup::SIZE;
-                        let e_cl = (e % PairGroup::SIZE) / SuperGroup::SIZE;
-                        let e_sub = e % SuperGroup::SIZE;
-                        gu_codes_all
-                            .view()
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup,
-                                Intermediate / ({ Gb<Hidden, Intermediate> }),
-                                Hidden / 32,
-                                Experts % SuperGroup,
-                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                                Term,
-                                Intermediate % 16 / 8,
-                                Hidden % 32 / 8,
-                                Intermediate % 8,
-                                Hidden % 8
-                            ]>(e_pair)
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / ({ Gb<Hidden, Intermediate> }),
-                                Hidden / 32,
-                                Experts % SuperGroup,
-                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                                Term,
-                                Intermediate % 16 / 8,
-                                Hidden % 32 / 8,
-                                Intermediate % 8,
-                                Hidden % 8
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / ({ Gb<Hidden, Intermediate> }),
-                                Hidden / 32,
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                                Term,
-                                Intermediate % 16 / 8,
-                                Hidden % 32 / 8,
-                                Intermediate % 8,
-                                Hidden % 8
-                            ]>(e_sub)
-                            .to_dm_view(
-                                &mut device.tdma,
-                                gu_dst
-                                    .view_mut()
-                                    .cluster_tile::<PairCl, 1, m![ClusterHalf = 1 #{!} 2]>(cl),
-                            );
-                        down_codes_all
-                            .view()
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Intermediate / 16,
-                                Experts % SuperGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>(e_pair)
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Intermediate / 16,
-                                Experts % SuperGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Intermediate / 16,
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>(e_sub)
-                            .to_dm_view(
-                                &mut device.tdma,
-                                down_dst
-                                    .view_mut()
-                                    .cluster_tile::<PairCl, 1, m![ClusterHalf = 1 #{!} 2]>(cl),
-                            );
-                        gu_scales_all
-                            .view()
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / 16,
-                                Experts / PairGroup,
-                                Experts % SuperGroup,
-                                Term,
-                                Intermediate % 16
-                            ]>(e_cl)
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / 16,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % SuperGroup,
-                                Term,
-                                Intermediate % 16
-                            ]>(e_pair)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / 16,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Term,
-                                Intermediate % 16
-                            ]>(e_sub)
-                            .to_dm_view(
-                                &mut device.tdma,
-                                gs_dst
-                                    .view_mut()
-                                    .cluster_tile::<PairCl, 1, m![ClusterHalf = 1 #{!} 2]>(cl),
-                            );
-                        down_scales_all
-                            .view()
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup,
-                                Experts / PairGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Experts / PairGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_sub)
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_pair)
-                            .to_dm_view(
-                                &mut device.tdma,
-                                ds_dst
-                                    .view_mut()
-                                    .cluster_tile::<PairCl, 1, m![ClusterHalf = 1 #{!} 2]>(cl),
-                            );
-                    };
-
-                let run_row0_pair = |device: &mut Device,
-                                     k0: usize,
-                                     k1: Option<usize>,
-                                     gu_p: &GuCodesDm<Hidden, Intermediate, Chips, PairCl>,
-                                     down_p: &DownCodesDm<Hidden, Intermediate, Chips, PairCl>,
-                                     gs_raw: &DmTensor<
-                    f32,
-                    Chips,
-                    PairCl,
-                    m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
-                    m![Term, Intermediate % 16],
-                >,
-                                     ds_p: &DmTensor<
-                    f32,
-                    Chips,
-                    PairCl,
-                    DownOutSlices<Hidden, Intermediate, Wave>,
-                    m![Hidden % ({ Dhb<Hidden, Intermediate> })],
-                >,
-                                     gu_out_p: &mut GuOutDm<
-                    Hidden,
-                    Intermediate,
-                    Wave,
-                    Chips,
-                    PairCl,
-                >,
-                                     down_out_p: &mut DownOutDm<
-                    Hidden,
-                    Intermediate,
-                    Wave,
-                    Chips,
-                    PairCl,
-                >,
-                                     slot_out: &mut HbmTensor<
-                    bf16,
-                    Chips,
-                    m![{ Sc<Rows, TopK> }, Hidden],
-                >| {
-                    // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)`.
-                    let gs_dm: DmTensorView<
-                        '_,
-                        f32,
+                    >,
+                                         gu_out_p: &mut GuOutDm<
+                        Hidden,
+                        Intermediate,
+                        Wave,
                         Chips,
                         PairCl,
-                        GuKept<Hidden, Intermediate>,
-                        m![Term, Intermediate % 16],
-                    > = unsafe { gs_raw.view().reshape() };
-                    let s_vrf: GuScaleVrf<Hidden, Intermediate, Chips, PairCl> = device
-                        .sub
-                        .begin(gs_dm)
-                        .fetch::<m![Term, Intermediate % 16 / 8], m![Intermediate % 8]>()
-                        .collect::<m![Term, Intermediate % 16 / 8], m![Intermediate % 8]>()
-                        .to_vrf();
-                    let ds_vrf: DownScaleVrf<Hidden, Intermediate, Wave, Chips, PairCl> =
+                    >,
+                                         down_out_p: &mut DownOutDm<
+                        Hidden,
+                        Intermediate,
+                        Wave,
+                        Chips,
+                        PairCl,
+                    >,
+                                         slot_out: &mut HbmTensor<
+                        bf16,
+                        Chips,
+                        m![{ Sc<Rows, TopK> }, Hidden],
+                    >| {
+                        // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)`.
+                        let gs_dm: DmTensorView<
+                            '_,
+                            f32,
+                            Chips,
+                            PairCl,
+                            GuKept<Hidden, Intermediate>,
+                            m![Term, Intermediate % 16],
+                        > = unsafe { gs_raw.view().reshape() };
+                        let s_vrf: GuScaleVrf<Hidden, Intermediate, Chips, PairCl> = device
+                            .sub
+                            .begin(gs_dm)
+                            .fetch::<m![Term, Intermediate % 16 / 8], m![Intermediate % 8]>()
+                            .collect::<m![Term, Intermediate % 16 / 8], m![Intermediate % 8]>()
+                            .to_vrf();
+                        let ds_vrf: DownScaleVrf<Hidden, Intermediate, Wave, Chips, PairCl> =
                             device
                                 .sub
                                 .begin(ds_p.view())
@@ -2466,40 +2936,41 @@ fn run_slot_out_with<
                                     Hidden % 8
                                 ]>()
                                 .to_vrf();
-                    let x_trf = load_x_f8_trf::<Hidden, Intermediate, Wave, Chips, PairCl>(
-                        device,
-                        x_f8.view(),
-                    );
-                    let a_vrf = load_gu_act_scale_vrf::<Hidden, Intermediate, Wave, Chips, PairCl>(
-                        device,
-                        xs_kept.view(),
-                    );
-                    contract_gu_main::<Hidden, Intermediate, Wave, Chips, PairCl, _>(
-                        device,
-                        gu_p.view(),
-                        &x_trf,
-                        &s_vrf,
-                        &a_vrf,
-                        gu_out_p.view_mut(),
-                    );
-                    let up_vrf: VrfTensor<
-                        f32,
-                        Chips,
-                        PairCl,
-                        GuKept<Hidden, Intermediate>,
-                        m![Wave, Intermediate % 16 / 8, Intermediate % 8],
-                    > = device
-                        .sub
-                        .begin(gu_out_p.view().tile::<m![Term], 1, m![
-                            Term = 1 # 2,
-                            Wave,
-                            Intermediate % 16
-                        ]>(1))
-                        .fetch::<m![Wave], m![Intermediate % 16]>()
-                        .fetch_cast::<f32>()
-                        .collect::<m![Wave, Intermediate % 16 / 8], m![Intermediate % 8]>()
-                        .to_vrf();
-                    let mid_kept: MidDm<Hidden, Intermediate, Wave, Chips, PairCl> = device
+                        let x_trf = load_x_f8_trf::<Hidden, Intermediate, Wave, Chips, PairCl>(
+                            device,
+                            x_f8.view(),
+                        );
+                        let a_vrf =
+                            load_gu_act_scale_vrf::<Hidden, Intermediate, Wave, Chips, PairCl>(
+                                device,
+                                xs_kept.view(),
+                            );
+                        contract_gu_main::<Hidden, Intermediate, Wave, Chips, PairCl, _>(
+                            device,
+                            gu_p.view(),
+                            &x_trf,
+                            &s_vrf,
+                            &a_vrf,
+                            gu_out_p.view_mut(),
+                        );
+                        let up_vrf: VrfTensor<
+                            f32,
+                            Chips,
+                            PairCl,
+                            GuKept<Hidden, Intermediate>,
+                            m![Wave, Intermediate % 16 / 8, Intermediate % 8],
+                        > = device
+                            .sub
+                            .begin(gu_out_p.view().tile::<m![Term], 1, m![
+                                Term = 1 # 2,
+                                Wave,
+                                Intermediate % 16
+                            ]>(1))
+                            .fetch::<m![Wave], m![Intermediate % 16]>()
+                            .fetch_cast::<f32>()
+                            .collect::<m![Wave, Intermediate % 16 / 8], m![Intermediate % 8]>()
+                            .to_vrf();
+                        let mid_kept: MidDm<Hidden, Intermediate, Wave, Chips, PairCl> = device
                             .main
                             .begin(gu_out_p.view().tile::<m![Term], 1, m![
                                 Term = 1 # 2,
@@ -2523,154 +2994,228 @@ fn run_slot_out_with<
                             .cast::<bf16, m![Intermediate % 8 # 16]>()
                             .commit_trim::<m![Intermediate % 8]>()
                             .commit();
-                    // SAFETY: `GuKept` and `m![I / 16, 1 # Gp]` name the exact same slices.
-                    let mid_cl: DmTensorView<
-                        '_,
-                        bf16,
+                        // SAFETY: `GuKept` and `m![I / 16, 1 # Gp]` name the exact same slices.
+                        let mid_cl: DmTensorView<
+                            '_,
+                            bf16,
+                            Chips,
+                            PairCl,
+                            m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
+                            m![Wave, Intermediate % 16],
+                        > = unsafe { mid_kept.view().reshape() };
+                        let mut mid_local_raw: DmTensor<
+                            bf16,
+                            Chips,
+                            PairCl,
+                            m![256 / ({ Di16<Intermediate> }), Intermediate / 16],
+                            m![Wave, Intermediate % 16],
+                        > = DmTensor::new();
+                        mid_cl.to_dm_view(&mut device.tdma, mid_local_raw.view_mut());
+                        // SAFETY: `256 / Di16 == DownHParts`, matching `DownSlices`.
+                        let mid_local: MidLocalDm<Hidden, Intermediate, Wave, Chips, PairCl> =
+                            unsafe { mid_local_raw.reshape() };
+                        let mid_trf = load_mid_trf::<Hidden, Intermediate, Wave, Chips, PairCl>(
+                            device,
+                            mid_local.view(),
+                        );
+                        contract_down_scaled_main::<Hidden, Intermediate, Wave, Chips, PairCl, _>(
+                            device,
+                            down_p.view(),
+                            &mid_trf,
+                            &ds_vrf,
+                            down_out_p.view_mut(),
+                        );
+                        let store_lane0 = |device: &mut Device,
+                                           cl: usize,
+                                           k: usize,
+                                           slot_out: &mut HbmTensor<
+                            bf16,
+                            Chips,
+                            m![{ Sc<Rows, TopK> }, Hidden],
+                        >| {
+                            down_out_p
+                                .view()
+                                .cluster_tile::<PairCl, 1, m![ClusterHalf = 1 # 2]>(cl)
+                                .slice_tile::<m![Wave / 8], 1, m![
+                                    Hidden / ({ Dhb<Hidden, Intermediate> }),
+                                    Wave / 8 = 1 # (Wave / 8),
+                                    1 # ({ Di<Intermediate, Wave> })
+                                ]>(0)
+                                .tile::<m![Wave % 8], 1, m![
+                                    Wave % 8 = 1 # 8,
+                                    Hidden % ({ Dhb<Hidden, Intermediate> })
+                                ]>(0)
+                                .to_hbm_view(
+                                    &mut device.tdma,
+                                    slot_out.view_mut().tile::<m![{ Sc<Rows, TopK> }], 1, m![
+                                        { Sc<Rows, TopK> } = 1 #{!} ({ Sc<Rows, TopK> }),
+                                        Hidden
+                                    ]>(k),
+                                );
+                        };
+                        store_lane0(device, 0, k0, slot_out);
+                        if let Some(k_hi) = k1 {
+                            store_lane0(device, 1, k_hi, slot_out);
+                        }
+                    };
+
+                    let mut gu_a: GuCodesDm<Hidden, Intermediate, Chips, PairCl> = DmTensor::new();
+                    let mut down_a: DownCodesDm<Hidden, Intermediate, Chips, PairCl> =
+                        DmTensor::new();
+                    let mut gs_a: DmTensor<
+                        f32,
                         Chips,
                         PairCl,
                         m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
-                        m![Wave, Intermediate % 16],
-                    > = unsafe { mid_kept.view().reshape() };
-                    let mut mid_local_raw: DmTensor<
-                        bf16,
+                        m![Term, Intermediate % 16],
+                    > = DmTensor::new();
+                    let mut ds_a: DmTensor<
+                        f32,
                         Chips,
                         PairCl,
-                        m![256 / ({ Di16<Intermediate> }), Intermediate / 16],
-                        m![Wave, Intermediate % 16],
+                        DownOutSlices<Hidden, Intermediate, Wave>,
+                        m![Hidden % ({ Dhb<Hidden, Intermediate> })],
                     > = DmTensor::new();
-                    mid_cl.to_dm_view(&mut device.tdma, mid_local_raw.view_mut());
-                    // SAFETY: `256 / Di16 == DownHParts`, matching `DownSlices`.
-                    let mid_local: MidLocalDm<Hidden, Intermediate, Wave, Chips, PairCl> =
-                        unsafe { mid_local_raw.reshape() };
-                    let mid_trf = load_mid_trf::<Hidden, Intermediate, Wave, Chips, PairCl>(
-                        device,
-                        mid_local.view(),
-                    );
-                    contract_down_scaled_main::<Hidden, Intermediate, Wave, Chips, PairCl, _>(
-                        device,
-                        down_p.view(),
-                        &mid_trf,
-                        &ds_vrf,
-                        down_out_p.view_mut(),
-                    );
-                    let store_lane0 = |device: &mut Device,
-                                       cl: usize,
-                                       k: usize,
-                                       slot_out: &mut HbmTensor<
-                        bf16,
+                    let mut gu_b: GuCodesDm<Hidden, Intermediate, Chips, PairCl> = DmTensor::new();
+                    let mut down_b: DownCodesDm<Hidden, Intermediate, Chips, PairCl> =
+                        DmTensor::new();
+                    let mut gs_b: DmTensor<
+                        f32,
                         Chips,
-                        m![{ Sc<Rows, TopK> }, Hidden],
-                    >| {
-                        down_out_p
-                            .view()
-                            .cluster_tile::<PairCl, 1, m![ClusterHalf = 1 # 2]>(cl)
-                            .slice_tile::<m![Wave / 8], 1, m![
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Wave / 8 = 1 # (Wave / 8),
-                                1 # ({ Di<Intermediate, Wave> })
-                            ]>(0)
-                            .tile::<m![Wave % 8], 1, m![
-                                Wave % 8 = 1 # 8,
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(0)
-                            .to_hbm_view(
-                                &mut device.tdma,
-                                slot_out.view_mut().tile::<m![{ Sc<Rows, TopK> }], 1, m![
-                                    { Sc<Rows, TopK> } = 1 #{!} ({ Sc<Rows, TopK> }),
-                                    Hidden
-                                ]>(k),
-                            );
+                        PairCl,
+                        m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
+                        m![Term, Intermediate % 16],
+                    > = DmTensor::new();
+                    let mut ds_b: DmTensor<
+                        f32,
+                        Chips,
+                        PairCl,
+                        DownOutSlices<Hidden, Intermediate, Wave>,
+                        m![Hidden % ({ Dhb<Hidden, Intermediate> })],
+                    > = DmTensor::new();
+                    let mut gu_out_p: GuOutDm<Hidden, Intermediate, Wave, Chips, PairCl> =
+                        DmTensor::new();
+                    let mut down_out_p: DownOutDm<Hidden, Intermediate, Wave, Chips, PairCl> =
+                        DmTensor::new();
+
+                    let idx_row0 = routes
+                        .indices
+                        .view()
+                        .tile::<m![Rows], 1, m![Rows = 1 # Rows, TopK, 1 # 2]>(0);
+                    let read_e = |device: &mut Device, k: usize| -> usize {
+                        idx_row0
+                            .tile::<m![TopK], 1, m![Rows = 1 # Rows, TopK = 1 # TopK, 1 # 2]>(k)
+                            .to_spm(&mut device.tdma) as usize
                     };
-                    store_lane0(device, 0, k0, slot_out);
-                    if let Some(k_hi) = k1 {
-                        store_lane0(device, 1, k_hi, slot_out);
-                    }
-                };
 
-                let mut gu_a: GuCodesDm<Hidden, Intermediate, Chips, PairCl> = DmTensor::new();
-                let mut down_a: DownCodesDm<Hidden, Intermediate, Chips, PairCl> = DmTensor::new();
-                let mut gs_a: DmTensor<
-                    f32,
-                    Chips,
-                    PairCl,
-                    m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
-                    m![Term, Intermediate % 16],
-                > = DmTensor::new();
-                let mut ds_a: DmTensor<
-                    f32,
-                    Chips,
-                    PairCl,
-                    DownOutSlices<Hidden, Intermediate, Wave>,
-                    m![Hidden % ({ Dhb<Hidden, Intermediate> })],
-                > = DmTensor::new();
-                let mut gu_b: GuCodesDm<Hidden, Intermediate, Chips, PairCl> = DmTensor::new();
-                let mut down_b: DownCodesDm<Hidden, Intermediate, Chips, PairCl> = DmTensor::new();
-                let mut gs_b: DmTensor<
-                    f32,
-                    Chips,
-                    PairCl,
-                    m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
-                    m![Term, Intermediate % 16],
-                > = DmTensor::new();
-                let mut ds_b: DmTensor<
-                    f32,
-                    Chips,
-                    PairCl,
-                    DownOutSlices<Hidden, Intermediate, Wave>,
-                    m![Hidden % ({ Dhb<Hidden, Intermediate> })],
-                > = DmTensor::new();
-                let mut gu_out_p: GuOutDm<Hidden, Intermediate, Wave, Chips, PairCl> =
-                    DmTensor::new();
-                let mut down_out_p: DownOutDm<Hidden, Intermediate, Wave, Chips, PairCl> =
-                    DmTensor::new();
-
-                let idx_row0 = routes
-                    .indices
-                    .view()
-                    .tile::<m![Rows], 1, m![Rows = 1 # Rows, TopK, 1 # 2]>(0);
-                let read_e = |device: &mut Device, k: usize| -> usize {
-                    idx_row0
-                        .tile::<m![TopK], 1, m![Rows = 1 # Rows, TopK = 1 # TopK, 1 # 2]>(k)
-                        .to_spm(&mut device.tdma) as usize
-                };
-
-                let pairs = TopK::SIZE / 2;
-                if pairs > 0 {
-                    let e0 = read_e(device, 0);
-                    let e1 = read_e(device, 1);
-                    load_weights(device, e0, 0, &mut gu_a, &mut down_a, &mut gs_a, &mut ds_a);
-                    load_weights(device, e1, 1, &mut gu_a, &mut down_a, &mut gs_a, &mut ds_a);
-                    let half_iters = pairs.div_ceil(2);
-                    for half in 0..half_iters {
-                        let p_a = 2 * half;
-                        let p_b = p_a + 1;
-                        if p_b < pairs {
-                            let nb0 = read_e(device, 2 * p_b);
-                            let nb1 = read_e(device, 2 * p_b + 1);
-                            load_weights(
+                    let pairs = TopK::SIZE / 2;
+                    if pairs > 0 {
+                        let e0 = read_e(device, 0);
+                        let e1 = read_e(device, 1);
+                        load_weights(device, e0, 0, &mut gu_a, &mut down_a, &mut gs_a, &mut ds_a);
+                        load_weights(device, e1, 1, &mut gu_a, &mut down_a, &mut gs_a, &mut ds_a);
+                        let half_iters = pairs.div_ceil(2);
+                        for half in 0..half_iters {
+                            let p_a = 2 * half;
+                            let p_b = p_a + 1;
+                            if p_b < pairs {
+                                let nb0 = read_e(device, 2 * p_b);
+                                let nb1 = read_e(device, 2 * p_b + 1);
+                                load_weights(
+                                    device,
+                                    nb0,
+                                    0,
+                                    &mut gu_b,
+                                    &mut down_b,
+                                    &mut gs_b,
+                                    &mut ds_b,
+                                );
+                                load_weights(
+                                    device,
+                                    nb1,
+                                    1,
+                                    &mut gu_b,
+                                    &mut down_b,
+                                    &mut gs_b,
+                                    &mut ds_b,
+                                );
+                            }
+                            run_row0_pair(
                                 device,
-                                nb0,
-                                0,
-                                &mut gu_b,
-                                &mut down_b,
-                                &mut gs_b,
-                                &mut ds_b,
+                                2 * p_a,
+                                Some(2 * p_a + 1),
+                                &gu_a,
+                                &down_a,
+                                &gs_a,
+                                &ds_a,
+                                &mut gu_out_p,
+                                &mut down_out_p,
+                                &mut slot_out,
                             );
-                            load_weights(
-                                device,
-                                nb1,
-                                1,
-                                &mut gu_b,
-                                &mut down_b,
-                                &mut gs_b,
-                                &mut ds_b,
-                            );
+                            let p_a_next = p_a + 2;
+                            if p_a_next < pairs {
+                                let na0 = read_e(device, 2 * p_a_next);
+                                let na1 = read_e(device, 2 * p_a_next + 1);
+                                load_weights(
+                                    device,
+                                    na0,
+                                    0,
+                                    &mut gu_a,
+                                    &mut down_a,
+                                    &mut gs_a,
+                                    &mut ds_a,
+                                );
+                                load_weights(
+                                    device,
+                                    na1,
+                                    1,
+                                    &mut gu_a,
+                                    &mut down_a,
+                                    &mut gs_a,
+                                    &mut ds_a,
+                                );
+                            }
+                            if p_b < pairs {
+                                run_row0_pair(
+                                    device,
+                                    2 * p_b,
+                                    Some(2 * p_b + 1),
+                                    &gu_b,
+                                    &down_b,
+                                    &gs_b,
+                                    &ds_b,
+                                    &mut gu_out_p,
+                                    &mut down_out_p,
+                                    &mut slot_out,
+                                );
+                            }
                         }
+                    }
+                    if const { TopK::SIZE % 2 == 1 } {
+                        let k_last = TopK::SIZE - 1;
+                        let e_last = read_e(device, k_last);
+                        load_weights(
+                            device,
+                            e_last,
+                            0,
+                            &mut gu_a,
+                            &mut down_a,
+                            &mut gs_a,
+                            &mut ds_a,
+                        );
+                        load_weights(
+                            device,
+                            e_last,
+                            1,
+                            &mut gu_a,
+                            &mut down_a,
+                            &mut gs_a,
+                            &mut ds_a,
+                        );
                         run_row0_pair(
                             device,
-                            2 * p_a,
-                            Some(2 * p_a + 1),
+                            k_last,
+                            None,
                             &gu_a,
                             &down_a,
                             &gs_a,
@@ -2679,116 +3224,238 @@ fn run_slot_out_with<
                             &mut down_out_p,
                             &mut slot_out,
                         );
-                        let p_a_next = p_a + 2;
-                        if p_a_next < pairs {
-                            let na0 = read_e(device, 2 * p_a_next);
-                            let na1 = read_e(device, 2 * p_a_next + 1);
-                            load_weights(
-                                device,
-                                na0,
-                                0,
-                                &mut gu_a,
-                                &mut down_a,
-                                &mut gs_a,
-                                &mut ds_a,
-                            );
-                            load_weights(
-                                device,
-                                na1,
-                                1,
-                                &mut gu_a,
-                                &mut down_a,
-                                &mut gs_a,
-                                &mut ds_a,
-                            );
-                        }
-                        if p_b < pairs {
-                            run_row0_pair(
-                                device,
-                                2 * p_b,
-                                Some(2 * p_b + 1),
-                                &gu_b,
-                                &down_b,
-                                &gs_b,
-                                &ds_b,
-                                &mut gu_out_p,
-                                &mut down_out_p,
-                                &mut slot_out,
-                            );
-                        }
                     }
-                }
-                if const { TopK::SIZE % 2 == 1 } {
-                    let k_last = TopK::SIZE - 1;
-                    let e_last = read_e(device, k_last);
-                    load_weights(
-                        device,
-                        e_last,
-                        0,
-                        &mut gu_a,
-                        &mut down_a,
-                        &mut gs_a,
-                        &mut ds_a,
-                    );
-                    load_weights(
-                        device,
-                        e_last,
-                        1,
-                        &mut gu_a,
-                        &mut down_a,
-                        &mut gs_a,
-                        &mut ds_a,
-                    );
-                    run_row0_pair(
-                        device,
-                        k_last,
-                        None,
-                        &gu_a,
-                        &down_a,
-                        &gs_a,
-                        &ds_a,
-                        &mut gu_out_p,
-                        &mut down_out_p,
-                        &mut slot_out,
-                    );
                 }
             }
         }
     }
     if run_general {
-        let (keys, ranks_dm) = build_keys_packed::<Rows, Experts, TopK, Chips>(
-            device,
-            &routes.indices,
-            local_ids,
-            row_ranks,
-            live_rows,
-        );
-        let (src_row_dm, scatter_dm, waves_pair) =
-            compact_keys_to_waves::<Rows, Hidden, Experts, TopK, Wave, Chips>(
-                device, &keys, &ranks_dm,
+        let mut src_row_dm: ExpertPacked<i32, Experts, Rows, Chips> = DmTensor::new();
+        let mut scatter_dm: ExpertPacked<i32, Experts, Rows, Chips> = DmTensor::new();
+        let mut waves_pair: ExpertPair<i32, Experts, Chips> = DmTensor::new();
+
+        fn compact_prefix_into<
+            CompRows: AxisName,
+            Rows: AxisName,
+            Hidden: AxisName,
+            Experts: AxisName,
+            TopK: AxisName,
+            Wave: AxisName,
+            Chips: M,
+        >(
+            device: &mut Device,
+            indices: &HbmTensor<i32, Chips, m![Rows, TopK, 1 # 2]>,
+            local_ids: &HbmTensor<i32, Chips, m![Experts, 1 # 2]>,
+            row_ranks: &HbmTensor<i32, Chips, m![Rows, 1 # 2]>,
+            live_rows: Option<&Value<Chips>>,
+            src_dst: &mut ExpertPacked<i32, Experts, Rows, Chips>,
+            scat_dst: &mut ExpertPacked<i32, Experts, Rows, Chips>,
+            waves_dst: &mut ExpertPair<i32, Experts, Chips>,
+        ) {
+            if const { CompRows::SIZE == Rows::SIZE } {
+                let (keys, ranks_dm) = build_keys_packed::<Rows, Experts, TopK, Chips>(
+                    device, indices, local_ids, row_ranks, live_rows,
+                );
+                let (s, c, w) =
+                    compact_keys_to_waves::<Rows, Rows, Hidden, Experts, TopK, Wave, Chips>(
+                        device, &keys, &ranks_dm,
+                    );
+                s.view().to_dm_view(&mut device.tdma, src_dst.view_mut());
+                c.view().to_dm_view(&mut device.tdma, scat_dst.view_mut());
+                w.view().to_dm_view(&mut device.tdma, waves_dst.view_mut());
+            } else {
+                // SAFETY: First `CompRows` rows hold all live rows; last `CompRows` block of `row_ranks` holds `[(CompRows-1-r)<<8]`.
+                let idx_sub: HbmTensor<i32, Chips, m![CompRows, TopK, 1 # 2]> = unsafe {
+                    indices
+                        .view()
+                        .reshape::<Chips, m![Rows / CompRows, CompRows, TopK, 1 # 2]>()
+                        .tile::<m![Rows / CompRows], 1, m![
+                            Rows / CompRows = 1 # (Rows / CompRows),
+                            CompRows,
+                            TopK,
+                            1 # 2
+                        ]>(0)
+                        .alias()
+                };
+                // SAFETY: Trailing `CompRows` slice carries `[(CompRows-1-r)<<8]` ranks.
+                let ranks_sub: HbmTensor<i32, Chips, m![CompRows, 1 # 2]> = unsafe {
+                    row_ranks
+                        .view()
+                        .reshape::<Chips, m![Rows / CompRows, CompRows, 1 # 2]>()
+                        .tile::<m![Rows / CompRows], 1, m![
+                            Rows / CompRows = 1 # (Rows / CompRows),
+                            CompRows,
+                            1 # 2
+                        ]>(Rows::SIZE / CompRows::SIZE - 1)
+                        .alias()
+                };
+                let (keys, ranks_dm) = build_keys_packed::<CompRows, Experts, TopK, Chips>(
+                    device, &idx_sub, local_ids, &ranks_sub, live_rows,
+                );
+                let (s, c, w) =
+                    compact_keys_to_waves::<CompRows, Rows, Hidden, Experts, TopK, Wave, Chips>(
+                        device, &keys, &ranks_dm,
+                    );
+                // SAFETY: `Rows / CompRows` prefix tile matches `CompRows` packed vectors.
+                unsafe {
+                    s.view().to_dm_view(
+                        &mut device.tdma,
+                        src_dst
+                            .view_mut()
+                            .reshape::<Chips, CompactCl, CompactSl<Experts>, m![
+                                Rows / CompRows,
+                                CompRows / 8,
+                                CompRows % 8
+                            ]>()
+                            .tile::<m![Rows / CompRows], 1, m![
+                                Rows / CompRows = 1 #{!} (Rows / CompRows),
+                                CompRows / 8,
+                                CompRows % 8
+                            ]>(0),
+                    );
+                    c.view().to_dm_view(
+                        &mut device.tdma,
+                        scat_dst
+                            .view_mut()
+                            .reshape::<Chips, CompactCl, CompactSl<Experts>, m![
+                                Rows / CompRows,
+                                CompRows / 8,
+                                CompRows % 8
+                            ]>()
+                            .tile::<m![Rows / CompRows], 1, m![
+                                Rows / CompRows = 1 #{!} (Rows / CompRows),
+                                CompRows / 8,
+                                CompRows % 8
+                            ]>(0),
+                    );
+                }
+                w.view().to_dm_view(&mut device.tdma, waves_dst.view_mut());
+            }
+        }
+
+        if const { Rows::SIZE == 64 && Wave::SIZE <= 16 } {
+            if let Some(lv) = live_rows_val {
+                if lv <= 16 {
+                    compact_prefix_into::<ConstLen<16>, Rows, Hidden, Experts, TopK, Wave, Chips>(
+                        device,
+                        &routes.indices,
+                        local_ids,
+                        row_ranks,
+                        live_rows,
+                        &mut src_row_dm,
+                        &mut scatter_dm,
+                        &mut waves_pair,
+                    );
+                } else {
+                    compact_prefix_into::<Rows, Rows, Hidden, Experts, TopK, Wave, Chips>(
+                        device,
+                        &routes.indices,
+                        local_ids,
+                        row_ranks,
+                        live_rows,
+                        &mut src_row_dm,
+                        &mut scatter_dm,
+                        &mut waves_pair,
+                    );
+                }
+            } else {
+                compact_prefix_into::<Rows, Rows, Hidden, Experts, TopK, Wave, Chips>(
+                    device,
+                    &routes.indices,
+                    local_ids,
+                    row_ranks,
+                    live_rows,
+                    &mut src_row_dm,
+                    &mut scatter_dm,
+                    &mut waves_pair,
+                );
+            }
+        } else if const { Rows::SIZE == 256 && Wave::SIZE <= 16 } {
+            if let Some(lv) = live_rows_val {
+                if lv <= 128 {
+                    compact_prefix_into::<Half<Rows>, Rows, Hidden, Experts, TopK, Wave, Chips>(
+                        device,
+                        &routes.indices,
+                        local_ids,
+                        row_ranks,
+                        live_rows,
+                        &mut src_row_dm,
+                        &mut scatter_dm,
+                        &mut waves_pair,
+                    );
+                } else {
+                    compact_prefix_into::<Rows, Rows, Hidden, Experts, TopK, Wave, Chips>(
+                        device,
+                        &routes.indices,
+                        local_ids,
+                        row_ranks,
+                        live_rows,
+                        &mut src_row_dm,
+                        &mut scatter_dm,
+                        &mut waves_pair,
+                    );
+                }
+            } else {
+                compact_prefix_into::<Rows, Rows, Hidden, Experts, TopK, Wave, Chips>(
+                    device,
+                    &routes.indices,
+                    local_ids,
+                    row_ranks,
+                    live_rows,
+                    &mut src_row_dm,
+                    &mut scatter_dm,
+                    &mut waves_pair,
+                );
+            }
+        } else {
+            compact_prefix_into::<Rows, Rows, Hidden, Experts, TopK, Wave, Chips>(
+                device,
+                &routes.indices,
+                local_ids,
+                row_ranks,
+                live_rows,
+                &mut src_row_dm,
+                &mut scatter_dm,
+                &mut waves_pair,
             );
+        }
         let waves_all = gather_waves_all::<Experts, Chips>(device, &waves_pair);
         let (max_waves_hbm, num_active_hbm) = wave_stats::<Experts, Chips>(device, &waves_all);
 
         let max_waves_val = max_waves_hbm.view().to_spm(&mut device.tdma) as usize;
         let num_active_val = num_active_hbm.view().to_spm(&mut device.tdma) as usize;
         let active_supergroup_threshold: usize = const { if Rows::SIZE <= 64 { 54 } else { 48 } };
-        let mut group_mask: DmTensor<
-            i32,
-            Chips,
-            Cluster,
-            m![1 # 256],
-            m![{ Symbol<GroupCount<Experts>> }, 1 # 2],
-        > = DmTensor::new();
+        let mut group_mask: Option<
+            DmTensor<i32, Chips, Cluster, m![1 # 256], m![{ Symbol<GroupCount<Experts>> }, 1 # 2]>,
+        > = if const {
+            !((Experts::SIZE - 1) * (2 * Intermediate::SIZE * Hidden::SIZE) <= i32::MAX as usize
+                && Experts::SIZE > PairGroup::SIZE)
+                && Experts::SIZE / PairGroup::SIZE > 1
+        } {
+            Some(DmTensor::new())
+        } else {
+            None
+        };
         let mut active_groups: usize = 0;
         let mut has_group_mask = false;
-        let run_supergroup = if const { Experts::SIZE / PairGroup::SIZE > 1 } {
+        let run_supergroup = if const {
+            (Experts::SIZE - 1) * (2 * Intermediate::SIZE * Hidden::SIZE) <= i32::MAX as usize
+                && Experts::SIZE > PairGroup::SIZE
+        } {
+            if max_waves_val > 1 {
+                num_active_val >= active_supergroup_threshold
+            } else {
+                num_active_val > 0
+            }
+        } else if const { Experts::SIZE / PairGroup::SIZE > 1 } {
             if num_active_val >= active_supergroup_threshold {
                 true
             } else if num_active_val > 0 {
-                active_groups =
-                    active_group_mask_into::<Experts, Chips>(device, &waves_all, &mut group_mask);
-                has_group_mask = true;
+                if let Some(ref mut mask) = group_mask {
+                    active_groups =
+                        active_group_mask_into::<Experts, Chips>(device, &waves_all, mask);
+                    has_group_mask = true;
+                }
                 let min_active = if const { Rows::SIZE <= 64 } {
                     2 * active_groups + 2
                 } else {
@@ -2803,53 +3470,6 @@ fn run_slot_out_with<
         };
 
         if run_supergroup {
-            let gu_scales_raw: DmTensor<
-                f32,
-                Chips,
-                ExpCluster<Experts>,
-                m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
-                m![
-                    Experts / PairGroup,
-                    Experts % SuperGroup,
-                    Term,
-                    Intermediate % 16
-                ],
-            > = gu_scales_all.to_dm(&mut device.tdma);
-            // SAFETY: `I / 16 == (I / GuBlock, I % GuBlock / 16)` preserves slice order.
-            let gu_scales_grp: DmTensor<
-                f32,
-                Chips,
-                ExpCluster<Experts>,
-                GuKept<Hidden, Intermediate>,
-                m![
-                    Experts / PairGroup,
-                    Experts % SuperGroup,
-                    Term,
-                    Intermediate % 16
-                ],
-            > = unsafe { gu_scales_raw.reshape() };
-
-            let down_scales_raw: DmTensor<
-                f32,
-                Chips,
-                ExpCluster<Experts>,
-                m![
-                    Hidden / ({ Dhb<Hidden, Intermediate> }),
-                    Experts % SuperGroup,
-                    256 / ({ Dhp<Intermediate> }) / SuperGroup / ({ Dgi<Intermediate, Wave> }),
-                    1 # ({ Dgi<Intermediate, Wave> })
-                ],
-                m![Experts / PairGroup, Hidden % ({ Dhb<Hidden, Intermediate> })],
-            > = down_scales_all.to_dm(&mut device.tdma);
-            // SAFETY: Every `Wave / 8` slice replica holds identical output-block scales.
-            let down_scales_grp: DmTensor<
-                f32,
-                Chips,
-                ExpCluster<Experts>,
-                DownOutGrpSlices<Experts, Hidden, Intermediate, Wave>,
-                m![Experts / PairGroup, Hidden % ({ Dhb<Hidden, Intermediate> })],
-            > = unsafe { down_scales_raw.reshape() };
-
             // SAFETY: `(Rows / 8, Rows % 8) == (MaxWaves, Wave)`.
             let src_row_w0_view = unsafe {
                 src_row_dm
@@ -2915,6 +3535,37 @@ fn run_slot_out_with<
                 ]>()
             };
 
+            // SAFETY: `Experts == (Experts / PairGroup, Experts % PairGroup / SuperGroup, Experts % SuperGroup)`.
+            let gu_codes_grp = unsafe {
+                gu_codes_all.view().reshape::<Chips, m![
+                    Experts / PairGroup,
+                    Experts % PairGroup / SuperGroup,
+                    Experts % SuperGroup,
+                    Intermediate / ({ Gb<Hidden, Intermediate> }),
+                    Hidden / 32,
+                    Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                    Term,
+                    Intermediate % 16 / 8,
+                    Hidden % 32 / 8,
+                    Intermediate % 8,
+                    Hidden % 8
+                ]>()
+            };
+            // SAFETY: `Experts == (Experts / PairGroup, Experts % PairGroup / SuperGroup, Experts % SuperGroup)`.
+            let down_codes_grp = unsafe {
+                down_codes_all.view().reshape::<Chips, m![
+                    Experts / PairGroup,
+                    Experts % PairGroup / SuperGroup,
+                    Experts % SuperGroup,
+                    Hidden / ({ Dhb<Hidden, Intermediate> }),
+                    Intermediate / 16,
+                    Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                    Intermediate % 16 / 4,
+                    Hidden % 8,
+                    Intermediate % 4
+                ]>()
+            };
+
             let load_gu_grp = |device: &mut Device,
                                grp: usize,
                                dst: &mut GuCodesGrpDm<
@@ -2924,14 +3575,13 @@ fn run_slot_out_with<
                 Chips,
                 ExpCluster<Experts>,
             >| {
-                gu_codes_all
-                    .view()
+                gu_codes_grp
                     .tile::<m![Experts / PairGroup], 1, m![
                         Experts / PairGroup = 1 # (Experts / PairGroup),
                         Experts % PairGroup / SuperGroup,
+                        Experts % SuperGroup,
                         Intermediate / ({ Gb<Hidden, Intermediate> }),
                         Hidden / 32,
-                        Experts % SuperGroup,
                         Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
                         Term,
                         Intermediate % 16 / 8,
@@ -2951,14 +3601,13 @@ fn run_slot_out_with<
                 Chips,
                 ExpCluster<Experts>,
             >| {
-                down_codes_all
-                    .view()
+                down_codes_grp
                     .tile::<m![Experts / PairGroup], 1, m![
                         Experts / PairGroup = 1 # (Experts / PairGroup),
                         Experts % PairGroup / SuperGroup,
+                        Experts % SuperGroup,
                         Hidden / ({ Dhb<Hidden, Intermediate> }),
                         Intermediate / 16,
-                        Experts % SuperGroup,
                         Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
                         Intermediate % 16 / 4,
                         Hidden % 8,
@@ -2967,38 +3616,33 @@ fn run_slot_out_with<
                     .to_dm_view(&mut device.tdma, dst.view_mut());
             };
 
-            let stage_g_grp = |device: &mut Device,
-                               grp: usize,
-                               dst: &mut HbmTensor<
+            let alias_grp_offs = |tbl: &HbmTensorView<
+                '_,
+                i32,
+                Chips,
+                m![
+                    Experts / PairGroup,
+                    Experts % PairGroup / SuperGroup,
+                    Experts % SuperGroup,
+                    Wave
+                ],
+            >,
+                                  grp: usize|
+             -> HbmTensor<
                 i32,
                 Chips,
                 m![Experts % PairGroup / SuperGroup, Experts % SuperGroup, Wave],
-            >| {
-                g_waves_grp
-                    .tile::<m![Experts / PairGroup], 1, m![
+            > {
+                // SAFETY: `Experts / PairGroup` is outermost, so each group tile is contiguous and read-only.
+                unsafe {
+                    tbl.tile::<m![Experts / PairGroup], 1, m![
                         Experts / PairGroup = 1 # (Experts / PairGroup),
                         Experts % PairGroup / SuperGroup,
                         Experts % SuperGroup,
                         Wave
                     ]>(grp)
-                    .to_hbm_view(&mut device.tdma, dst.view_mut());
-            };
-
-            let stage_s_grp = |device: &mut Device,
-                               grp: usize,
-                               dst: &mut HbmTensor<
-                i32,
-                Chips,
-                m![Experts % PairGroup / SuperGroup, Experts % SuperGroup, Wave],
-            >| {
-                s_waves_grp
-                    .tile::<m![Experts / PairGroup], 1, m![
-                        Experts / PairGroup = 1 # (Experts / PairGroup),
-                        Experts % PairGroup / SuperGroup,
-                        Experts % SuperGroup,
-                        Wave
-                    ]>(grp)
-                    .to_hbm_view(&mut device.tdma, dst.view_mut());
+                        .alias()
+                }
             };
 
             let gather_grp = |device: &mut Device,
@@ -3163,7 +3807,14 @@ fn run_slot_out_with<
                 GuKept<Hidden, Intermediate>,
                 m![Experts % SuperGroup, Wave],
             >,
-                                         grp: usize|
+                                         s_grp: DmTensorView<
+                '_,
+                f32,
+                Chips,
+                ExpCluster<Experts>,
+                GuKept<Hidden, Intermediate>,
+                m![Experts % SuperGroup, Term, Intermediate % 16],
+            >|
              -> MidGrpDm<
                 Experts,
                 Hidden,
@@ -3172,12 +3823,6 @@ fn run_slot_out_with<
                 Chips,
                 ExpCluster<Experts>,
             > {
-                let s_grp = gu_scales_grp.view().tile::<m![Experts / PairGroup], 1, m![
-                    Experts / PairGroup = 1 # (Experts / PairGroup),
-                    Experts % SuperGroup,
-                    Term,
-                    Intermediate % 16
-                ]>(grp);
                 let act_vrf: VrfTensor<
                     f32,
                     Chips,
@@ -3544,7 +4189,14 @@ fn run_slot_out_with<
                 Chips,
                 ExpCluster<Experts>,
             >,
-                                grp: usize|
+                                ds_grp: DmTensorView<
+                '_,
+                f32,
+                Chips,
+                ExpCluster<Experts>,
+                DownOutGrpSlices<Experts, Hidden, Intermediate, Wave>,
+                m![Hidden % ({ Dhb<Hidden, Intermediate> })],
+            >|
              -> DownOutGrpDm<
                 Experts,
                 Hidden,
@@ -3575,14 +4227,7 @@ fn run_slot_out_with<
                     m![Hidden % ({ Dhb<Hidden, Intermediate> }) / 8, Hidden % 8],
                 > = device
                     .sub
-                    .begin(
-                        down_scales_grp
-                            .view()
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(grp),
-                    )
+                    .begin(ds_grp)
                     .fetch::<m![Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![Hidden % 8]>()
                     .collect::<m![Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![Hidden % 8]>()
                     .to_vrf();
@@ -3675,16 +4320,6 @@ fn run_slot_out_with<
                 Chips,
                 ExpCluster<Experts>,
             > = DmTensor::new();
-            let mut g_a = HbmTensor::<
-                i32,
-                Chips,
-                m![Experts % PairGroup / SuperGroup, Experts % SuperGroup, Wave],
-            >::new();
-            let mut s_a = HbmTensor::<
-                i32,
-                Chips,
-                m![Experts % PairGroup / SuperGroup, Experts % SuperGroup, Wave],
-            >::new();
             let mut xf8_a: BatchXF8GrpDm<
                 Experts,
                 Hidden,
@@ -3702,12 +4337,84 @@ fn run_slot_out_with<
                 ExpCluster<Experts>,
             > = DmTensor::new();
 
+            let preload_all_scales = |device: &mut Device| {
+                // SAFETY: `Experts` splits into `(E / PairGroup, ExpCluster, E % SuperGroup)`.
+                let gu_scales_raw: DmTensor<
+                    f32,
+                    Chips,
+                    ExpCluster<Experts>,
+                    m![Intermediate / 16, 1 # ({ Gp<Intermediate> })],
+                    m![
+                        Experts / PairGroup,
+                        Experts % SuperGroup,
+                        Term,
+                        Intermediate % 16
+                    ],
+                > = unsafe {
+                    gu_scales_all.view().reshape::<Chips, m![
+                        Experts / PairGroup,
+                        Experts % PairGroup / SuperGroup,
+                        Experts % SuperGroup,
+                        Intermediate / 16,
+                        Term,
+                        Intermediate % 16
+                    ]>()
+                }
+                .to_dm(&mut device.tdma);
+                // SAFETY: `I / 16 == (I / GuBlock, I % GuBlock / 16)` preserves slice order.
+                let gu_scales_grp: DmTensor<
+                    f32,
+                    Chips,
+                    ExpCluster<Experts>,
+                    GuKept<Hidden, Intermediate>,
+                    m![
+                        Experts / PairGroup,
+                        Experts % SuperGroup,
+                        Term,
+                        Intermediate % 16
+                    ],
+                > = unsafe { gu_scales_raw.reshape() };
+
+                // SAFETY: `Experts` splits into `(E / PairGroup, ExpCluster, E % SuperGroup)`.
+                let down_scales_raw: DmTensor<
+                    f32,
+                    Chips,
+                    ExpCluster<Experts>,
+                    m![
+                        Hidden / ({ Dhb<Hidden, Intermediate> }),
+                        Experts % SuperGroup,
+                        256 / ({ Dhp<Intermediate> }) / SuperGroup / ({ Dgi<Intermediate, Wave> }),
+                        1 # ({ Dgi<Intermediate, Wave> })
+                    ],
+                    m![Experts / PairGroup, Hidden % ({ Dhb<Hidden, Intermediate> })],
+                > = unsafe {
+                    down_scales_all.view().reshape::<Chips, m![
+                        Experts / PairGroup,
+                        Experts % PairGroup / SuperGroup,
+                        Experts % SuperGroup,
+                        Hidden / ({ Dhb<Hidden, Intermediate> }),
+                        Hidden % ({ Dhb<Hidden, Intermediate> })
+                    ]>()
+                }
+                .to_dm(&mut device.tdma);
+                // SAFETY: Every `Wave / 8` slice replica holds identical output-block scales.
+                let down_scales_grp: DmTensor<
+                    f32,
+                    Chips,
+                    ExpCluster<Experts>,
+                    DownOutGrpSlices<Experts, Hidden, Intermediate, Wave>,
+                    m![Experts / PairGroup, Hidden % ({ Dhb<Hidden, Intermediate> })],
+                > = unsafe { down_scales_raw.reshape() };
+                (gu_scales_grp, down_scales_grp)
+            };
+
             if const { Experts::SIZE / PairGroup::SIZE == 1 } {
+                let (gu_scales_grp, down_scales_grp) = preload_all_scales(device);
+                let g_0 = alias_grp_offs(&g_waves_grp, 0);
+                let s_0 = alias_grp_offs(&s_waves_grp, 0);
                 load_gu_grp(device, 0, &mut gu_a);
-                stage_g_grp(device, 0, &mut g_a);
-                gather_grp(device, &g_a, &mut x_a);
+                gather_grp(device, &g_0, &mut x_a);
                 load_down_grp(device, 0, &mut down_a);
-                stage_s_grp(device, 0, &mut s_a);
                 quantize_x_grp_into::<
                     Experts,
                     Hidden,
@@ -3717,7 +4424,16 @@ fn run_slot_out_with<
                     ExpCluster<Experts>,
                 >(device, &x_a, &mut xf8_a, &mut xs_a);
                 let gu_out_0 = run_gu_grp(device, &gu_a, &xf8_a);
-                let mid_0 = run_swiglu_scaled_grp(device, &gu_out_0, xs_a.view(), 0);
+                let gs_0 = gu_scales_grp
+                    .view()
+                    .tile::<m![Experts / PairGroup], 1, m![
+                        Experts / PairGroup = 1 # (Experts / PairGroup),
+                        Experts % SuperGroup,
+                        Term,
+                        Intermediate % 16
+                    ]>(0)
+                    .unpad::<m![Experts % SuperGroup, Term, Intermediate % 16]>();
+                let mid_0 = run_swiglu_scaled_grp(device, &gu_out_0, xs_a.view(), gs_0);
                 let mid_r_0 = spread_mid_grp_cl::<
                     Experts,
                     Hidden,
@@ -3726,307 +4442,1220 @@ fn run_slot_out_with<
                     Chips,
                     ExpCluster<Experts>,
                 >(device, &mid_0);
-                let dm_0 = run_down_grp(device, &down_a, &mid_r_0, 0);
-                scatter_grp(device, &mut slot_out, &s_a, dm_0);
+                let ds_0 = down_scales_grp
+                    .view()
+                    .tile::<m![Experts / PairGroup], 1, m![
+                        Experts / PairGroup = 1 # (Experts / PairGroup),
+                        Hidden % ({ Dhb<Hidden, Intermediate> })
+                    ]>(0)
+                    .unpad::<m![Hidden % ({ Dhb<Hidden, Intermediate> })]>();
+                let dm_0 = run_down_grp(device, &down_a, &mid_r_0, ds_0);
+                scatter_grp(device, &mut slot_out, &s_0, dm_0);
             } else {
                 let static_threshold = const {
                     let num_pairs = Experts::SIZE / PairGroup::SIZE;
                     if num_pairs >= 16 { 13 } else { num_pairs }
                 };
-                let mut use_all = num_active_val > (static_threshold - 1) * PairGroup::SIZE;
-                if !use_all {
+                let mut use_all = if const {
+                    (Experts::SIZE - 1) * (2 * Intermediate::SIZE * Hidden::SIZE)
+                        <= i32::MAX as usize
+                        && Experts::SIZE > PairGroup::SIZE
+                } {
+                    num_active_val > Experts::SIZE - PairGroup::SIZE
+                } else {
+                    num_active_val > (static_threshold - 1) * PairGroup::SIZE
+                };
+                if const {
+                    (Experts::SIZE - 1) * (2 * Intermediate::SIZE * Hidden::SIZE)
+                        <= i32::MAX as usize
+                        && Experts::SIZE > PairGroup::SIZE
+                } {
+                    if !use_all {
+                        let n_active_grps = num_active_val.div_ceil(PairGroup::SIZE);
+                        let waves_hbm: HbmTensor<i32, Chips, m![Experts, 1 # 2]> =
+                            waves_pair.to_hbm(&mut device.tdma);
+                        let active_experts = compact_active_experts::<Experts, Chips, 0>(
+                            device, &waves_hbm, local_ids,
+                        );
+                        // SAFETY: `(Experts / 8, Experts % 8) == Experts`.
+                        let act_dm: ExpertPacked<i32, ConstLen<1>, Experts, Chips> = unsafe {
+                            active_experts
+                                .view()
+                                .reshape::<Chips, m![Experts / 8, Experts % 8]>()
+                        }
+                        .to_dm(&mut device.tdma);
+                        let clamped_dm: ExpertPacked<i32, ConstLen<1>, Experts, Chips> = device
+                            .main
+                            .begin(act_dm.view())
+                            .fetch::<m![Experts / 8], m![Experts % 8]>()
+                            .collect::<m![Experts / 8], m![Experts % 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Zero)
+                            .vector_clip(ClipBinaryOpI32::Max, 0)
+                            .vector_final()
+                            .commit_trim::<m![Experts % 8]>()
+                            .commit();
+                        let scale_clamped = |device: &mut Device,
+                                             stride: i32|
+                         -> HbmTensor<
+                            i32,
+                            Chips,
+                            m![
+                                Experts / PairGroup,
+                                Experts % PairGroup / SuperGroup,
+                                Experts % SuperGroup
+                            ],
+                        > {
+                            let h: HbmTensor<i32, Chips, m![Experts / 8, Experts % 8]> = device
+                                .main
+                                .begin(clamped_dm.view())
+                                .fetch::<m![Experts / 8], m![Experts % 8]>()
+                                .collect::<m![Experts / 8], m![Experts % 8]>()
+                                .vector_init()
+                                .vector_intra_slice_tag(TagMode::Zero)
+                                .vector_fxp(FxpBinaryOp::MulInt, stride)
+                                .vector_final()
+                                .commit_trim::<m![Experts % 8]>()
+                                .commit::<m![Experts / 8, Experts % 8]>()
+                                .to_hbm(&mut device.tdma);
+                            // SAFETY: `(E / 8, E % 8) == (E / PairGroup, ExpCluster, E % SuperGroup)`.
+                            unsafe { h.reshape() }
+                        };
+                        let gu_exp_bytes = const { (2 * Intermediate::SIZE * Hidden::SIZE) as i32 };
+                        let down_exp_bytes = const { (Hidden::SIZE * Intermediate::SIZE) as i32 };
+                        let gs_exp_bytes =
+                            const { (2 * Intermediate::SIZE * size_of::<f32>()) as i32 };
+                        let ds_exp_bytes = const { (Hidden::SIZE * size_of::<f32>()) as i32 };
+                        let wave_row_bytes = const { (Wave::SIZE * size_of::<i32>()) as i32 };
+                        let trash_base = const {
+                            ((Rows::SIZE * TopK::SIZE) * (Hidden::SIZE * size_of::<bf16>())) as i32
+                        };
+
+                        let gu_offs_all = scale_clamped(device, gu_exp_bytes);
+                        let down_offs_all = scale_clamped(device, down_exp_bytes);
+                        let gs_offs_all = scale_clamped(device, gs_exp_bytes);
+                        let ds_offs_all = scale_clamped(device, ds_exp_bytes);
+                        // SAFETY: Flat `Experts` byte offsets for `gather_w0` and `scatter_w0`.
+                        let w_offs: HbmTensor<i32, Chips, m![Experts]> =
+                            unsafe { scale_clamped(device, wave_row_bytes).reshape() };
+
+                        let g_act_dm: DmTensor<
+                            i32,
+                            Chips,
+                            CompactCl,
+                            CompactSl<Experts>,
+                            m![Wave],
+                        > = gather_w0
+                            .view()
+                            .gather::<m![Experts], m![Wave]>()
+                            .by_byte_offsets::<m![Experts]>(&w_offs)
+                            .to_dm(&mut device.tdma);
+                        let g_act_hbm: HbmTensor<i32, Chips, m![Experts, Wave]> =
+                            g_act_dm.to_hbm(&mut device.tdma);
+                        // SAFETY: `Experts` splits into `(E / PairGroup, ExpCluster, E % SuperGroup)`.
+                        let g_waves_act = unsafe {
+                            g_act_hbm.view().reshape::<Chips, m![
+                                Experts / PairGroup,
+                                Experts % PairGroup / SuperGroup,
+                                Experts % SuperGroup,
+                                Wave
+                            ]>()
+                        };
+
+                        let s_act_raw: DmTensor<
+                            i32,
+                            Chips,
+                            CompactCl,
+                            CompactSl<Experts>,
+                            m![Wave],
+                        > = scatter_w0
+                            .view()
+                            .gather::<m![Experts], m![Wave]>()
+                            .by_byte_offsets::<m![Experts]>(&w_offs)
+                            .to_dm(&mut device.tdma);
+                        let local_dm: ExpertPair<i32, Experts, Chips> =
+                            local_ids.to_dm(&mut device.tdma);
+                        let n_act_dm: DmTensor<i32, Chips, CompactCl, m![256], m![1 # 8]> =
+                            num_active_hbm.to_dm(&mut device.tdma);
+                        // SAFETY: Every slice holds the identical `num_active` scalar.
+                        let n_act_sl: ExpertRow<i32, Experts, Chips> =
+                            unsafe { n_act_dm.reshape() };
+                        let n_act_vrf: ExpertRowOp<i32, Experts, Chips> = device
+                            .sub
+                            .begin(n_act_sl.view())
+                            .fetch::<m![1], m![1 # 8]>()
+                            .collect::<m![1], m![1 # 8]>()
+                            .to_vrf();
+                        let slot_diff: ExpertRow<i32, Experts, Chips> = device
+                            .main
+                            .begin(local_dm.view())
+                            .fetch::<m![1], m![1 # 2]>()
+                            .collect::<m![1], m![1 # 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Zero)
+                            .vector_fxp(FxpBinaryOp::SubFxpSat, &n_act_vrf)
+                            .vector_final()
+                            .commit_trim::<m![1 # 8]>()
+                            .commit();
+                        let keep_mask_dm: ExpertRow<i32, Experts, Chips> = device
+                            .main
+                            .begin(slot_diff.view())
+                            .fetch::<m![1], m![1 # 8]>()
+                            .collect::<m![1], m![1 # 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Comparison([
+                                Cmp::Less(0),
+                                Cmp::False,
+                                Cmp::False,
+                                Cmp::False,
+                            ]))
+                            .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                            .vector_logic(
+                                LogicBinaryOpI32::BitOr,
+                                Branched::imm(MATCHED, -1).imm(NOT_MATCHED, 0),
+                            )
+                            .vector_final()
+                            .commit_trim::<m![1 # 8]>()
+                            .commit();
+                        let keep_mask_vrf: ExpertRowOp<i32, Experts, Chips> = device
+                            .sub
+                            .begin(keep_mask_dm.view())
+                            .fetch::<m![1], m![1 # 8]>()
+                            .collect::<m![1], m![1 # 8]>()
+                            .to_vrf();
+                        let trash_mask_dm: ExpertRow<i32, Experts, Chips> = device
+                            .main
+                            .begin(slot_diff.view())
+                            .fetch::<m![1], m![1 # 8]>()
+                            .collect::<m![1], m![1 # 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Comparison([
+                                Cmp::Less(0),
+                                Cmp::False,
+                                Cmp::False,
+                                Cmp::False,
+                            ]))
+                            .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                            .vector_logic(
+                                LogicBinaryOpI32::BitOr,
+                                Branched::imm(MATCHED, 0).imm(NOT_MATCHED, trash_base),
+                            )
+                            .vector_final()
+                            .commit_trim::<m![1 # 8]>()
+                            .commit();
+                        let trash_mask_vrf: ExpertRowOp<i32, Experts, Chips> = device
+                            .sub
+                            .begin(trash_mask_dm.view())
+                            .fetch::<m![1], m![1 # 8]>()
+                            .collect::<m![1], m![1 # 8]>()
+                            .to_vrf();
+                        let s_act_masked: DmTensor<
+                            i32,
+                            Chips,
+                            CompactCl,
+                            CompactSl<Experts>,
+                            m![Wave],
+                        > = device
+                            .main
+                            .begin(s_act_raw.view())
+                            .fetch::<m![Wave / 8], m![Wave % 8]>()
+                            .collect::<m![Wave / 8], m![Wave % 8]>()
+                            .vector_init()
+                            .vector_intra_slice_tag(TagMode::Zero)
+                            .vector_logic(LogicBinaryOpI32::BitAnd, &keep_mask_vrf)
+                            .vector_logic(LogicBinaryOpI32::BitOr, &trash_mask_vrf)
+                            .vector_final()
+                            .commit_trim::<m![Wave % 8]>()
+                            .commit();
+                        let s_act_hbm: HbmTensor<i32, Chips, m![Experts, Wave]> =
+                            s_act_masked.to_hbm(&mut device.tdma);
+                        // SAFETY: `Experts` splits into `(E / PairGroup, ExpCluster, E % SuperGroup)`.
+                        let s_waves_act = unsafe {
+                            s_act_hbm.view().reshape::<Chips, m![
+                                Experts / PairGroup,
+                                Experts % PairGroup / SuperGroup,
+                                Experts % SuperGroup,
+                                Wave
+                            ]>()
+                        };
+
+                        let alias_exp_offs = |tbl: &HbmTensor<
+                            i32,
+                            Chips,
+                            m![
+                                Experts / PairGroup,
+                                Experts % PairGroup / SuperGroup,
+                                Experts % SuperGroup
+                            ],
+                        >,
+                                              g: usize|
+                         -> HbmTensor<
+                            i32,
+                            Chips,
+                            m![Experts % PairGroup / SuperGroup, Experts % SuperGroup],
+                        > {
+                            // SAFETY: `Experts / PairGroup` is outermost, so each group tile is contiguous.
+                            unsafe {
+                                tbl.view()
+                                    .tile::<m![Experts / PairGroup], 1, m![
+                                        Experts / PairGroup = 1 # (Experts / PairGroup),
+                                        Experts % PairGroup / SuperGroup,
+                                        Experts % SuperGroup
+                                    ]>(g)
+                                    .alias()
+                            }
+                        };
+
+                        type GuScaleOneDm<E, I, C, Cl> = DmTensor<
+                            f32,
+                            C,
+                            Cl,
+                            m![I / 16, 1 # ({ Gp<I> })],
+                            m![E % SuperGroup, Term, I % 16],
+                        >;
+                        type DownScaleOneDm<E, H, I, W, C, Cl> = DmTensor<
+                            f32,
+                            C,
+                            Cl,
+                            m![
+                                H / ({ Dhb<H, I> }),
+                                E % SuperGroup,
+                                256 / ({ Dhp<I> }) / SuperGroup / ({ Dgi<I, W> }),
+                                1 # ({ Dgi<I, W> })
+                            ],
+                            m![H % ({ Dhb<H, I> })],
+                        >;
+                        fn ds_one_view<
+                            'a,
+                            E: AxisName,
+                            H: AxisName,
+                            I: AxisName,
+                            W: AxisName,
+                            C: M,
+                            Cl: M,
+                        >(
+                            ds: &'a DmTensor<
+                                f32,
+                                C,
+                                Cl,
+                                m![
+                                    H / ({ Dhb<H, I> }),
+                                    E % SuperGroup,
+                                    256 / ({ Dhp<I> }) / SuperGroup / ({ Dgi<I, W> }),
+                                    1 # ({ Dgi<I, W> })
+                                ],
+                                m![H % ({ Dhb<H, I> })],
+                            >,
+                        ) -> DmTensorView<
+                            'a,
+                            f32,
+                            C,
+                            Cl,
+                            DownOutGrpSlices<E, H, I, W>,
+                            m![H % ({ Dhb<H, I> })],
+                        > {
+                            // SAFETY: Every `W / 8` slice replica holds identical output-block scales.
+                            unsafe { ds.view().reshape() }
+                        }
+
+                        let load_gu_act = |device: &mut Device,
+                                           g: usize,
+                                           dst: &mut GuCodesGrpDm<
+                            Experts,
+                            Hidden,
+                            Intermediate,
+                            Chips,
+                            ExpCluster<Experts>,
+                        >,
+                                           gs_dst: &mut GuScaleOneDm<
+                            Experts,
+                            Intermediate,
+                            Chips,
+                            ExpCluster<Experts>,
+                        >| {
+                            let gu_o = alias_exp_offs(&gu_offs_all, g);
+                            gu_codes_all
+                            .view()
+                            .gather::<m![Experts], m![
+                                Intermediate / ({ Gb<Hidden, Intermediate> }),
+                                Hidden / 32,
+                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
+                                Term,
+                                Intermediate % 16 / 8,
+                                Hidden % 32 / 8,
+                                Intermediate % 8,
+                                Hidden % 8
+                            ]>()
+                            .by_byte_offsets::<m![
+                                Experts % PairGroup / SuperGroup,
+                                Experts % SuperGroup
+                            ]>(&gu_o)
+                            .to_dm_view(&mut device.tdma, dst.view_mut());
+                            let gs_o = alias_exp_offs(&gs_offs_all, g);
+                            gu_scales_all
+                            .view()
+                            .gather::<m![Experts], m![
+                                Intermediate / 16,
+                                Term,
+                                Intermediate % 16
+                            ]>()
+                            .by_byte_offsets::<m![
+                                Experts % PairGroup / SuperGroup,
+                                Experts % SuperGroup
+                            ]>(&gs_o)
+                            .to_dm_view(&mut device.tdma, gs_dst.view_mut());
+                        };
+                        let load_down_act = |device: &mut Device,
+                                             g: usize,
+                                             dst: &mut DownCodesGrpDm<
+                            Experts,
+                            Hidden,
+                            Intermediate,
+                            Chips,
+                            ExpCluster<Experts>,
+                        >,
+                                             ds_dst: &mut DownScaleOneDm<
+                            Experts,
+                            Hidden,
+                            Intermediate,
+                            Wave,
+                            Chips,
+                            ExpCluster<Experts>,
+                        >| {
+                            let d_o = alias_exp_offs(&down_offs_all, g);
+                            down_codes_all
+                            .view()
+                            .gather::<m![Experts], m![
+                                Hidden / ({ Dhb<Hidden, Intermediate> }),
+                                Intermediate / 16,
+                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
+                                Intermediate % 16 / 4,
+                                Hidden % 8,
+                                Intermediate % 4
+                            ]>()
+                            .by_byte_offsets::<m![
+                                Experts % PairGroup / SuperGroup,
+                                Experts % SuperGroup
+                            ]>(&d_o)
+                            .to_dm_view(&mut device.tdma, dst.view_mut());
+                            let ds_o = alias_exp_offs(&ds_offs_all, g);
+                            down_scales_all
+                            .view()
+                            .gather::<m![Experts], m![
+                                Hidden / ({ Dhb<Hidden, Intermediate> }),
+                                Hidden % ({ Dhb<Hidden, Intermediate> })
+                            ]>()
+                            .by_byte_offsets::<m![
+                                Experts % PairGroup / SuperGroup,
+                                Experts % SuperGroup
+                            ]>(&ds_o)
+                            .to_dm_view(&mut device.tdma, ds_dst.view_mut());
+                        };
+
+                        let mut gs_a: GuScaleOneDm<
+                            Experts,
+                            Intermediate,
+                            Chips,
+                            ExpCluster<Experts>,
+                        > = DmTensor::new();
+                        let mut ds_a: DownScaleOneDm<
+                            Experts,
+                            Hidden,
+                            Intermediate,
+                            Wave,
+                            Chips,
+                            ExpCluster<Experts>,
+                        > = DmTensor::new();
+
+                        if n_active_grps == 1 {
+                            let g_0 = alias_grp_offs(&g_waves_act, 0);
+                            let s_0 = alias_grp_offs(&s_waves_act, 0);
+                            load_gu_act(device, 0, &mut gu_a, &mut gs_a);
+                            gather_grp(device, &g_0, &mut x_a);
+                            load_down_act(device, 0, &mut down_a, &mut ds_a);
+                            quantize_x_grp_into::<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            >(device, &x_a, &mut xf8_a, &mut xs_a);
+                            let gu_out = run_gu_grp(device, &gu_a, &xf8_a);
+                            // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)` matches `GuKept`.
+                            let gs_v = unsafe {
+                                gs_a.view().reshape::<
+                                Chips,
+                                ExpCluster<Experts>,
+                                GuKept<Hidden, Intermediate>,
+                                m![Experts % SuperGroup, Term, Intermediate % 16],
+                            >()
+                            };
+                            let mid = run_swiglu_scaled_grp(device, &gu_out, xs_a.view(), gs_v);
+                            let mid_r = spread_mid_grp_cl::<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            >(device, &mid);
+                            let dm = run_down_grp(
+                                device,
+                                &down_a,
+                                &mid_r,
+                                ds_one_view::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(&ds_a),
+                            );
+                            scatter_grp(device, &mut slot_out, &s_0, dm);
+                        } else if n_active_grps >= 2 {
+                            let mut gu_b: GuCodesGrpDm<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+                            let mut x_b: GatherXGrpDm<
+                                Experts,
+                                Hidden,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+                            let mut down_b: DownCodesGrpDm<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+                            let mut xf8_b: BatchXF8GrpDm<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+                            let mut xs_b: XScaleKeptGrpDm<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+                            let mut gs_b: GuScaleOneDm<
+                                Experts,
+                                Intermediate,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+                            let mut ds_b: DownScaleOneDm<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+
+                            let g_0 = alias_grp_offs(&g_waves_act, 0);
+                            let s_0 = alias_grp_offs(&s_waves_act, 0);
+                            let g_1 = alias_grp_offs(&g_waves_act, 1);
+                            load_gu_act(device, 0, &mut gu_a, &mut gs_a);
+                            gather_grp(device, &g_0, &mut x_a);
+                            load_down_act(device, 0, &mut down_a, &mut ds_a);
+                            quantize_x_grp_into::<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            >(device, &x_a, &mut xf8_a, &mut xs_a);
+                            gather_grp(device, &g_1, &mut x_b);
+                            let gu_out_0 = run_gu_grp(device, &gu_a, &xf8_a);
+                            // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)` matches `GuKept`.
+                            let gs_0_v = unsafe {
+                                gs_a.view().reshape::<
+                                Chips,
+                                ExpCluster<Experts>,
+                                GuKept<Hidden, Intermediate>,
+                                m![Experts % SuperGroup, Term, Intermediate % 16],
+                            >()
+                            };
+                            let mid_0 =
+                                run_swiglu_scaled_grp(device, &gu_out_0, xs_a.view(), gs_0_v);
+                            let mid_r_0 = spread_mid_grp_cl::<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            >(device, &mid_0);
+                            load_gu_act(device, 1, &mut gu_b, &mut gs_b);
+                            quantize_x_grp_into::<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            >(device, &x_b, &mut xf8_b, &mut xs_b);
+                            let dm_0 = run_down_grp(
+                                device,
+                                &down_a,
+                                &mid_r_0,
+                                ds_one_view::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(&ds_a),
+                            );
+                            scatter_grp(device, &mut slot_out, &s_0, dm_0);
+
+                            let pairs =
+                                ((n_active_grps - 2) / 2).min(GroupCount::<Experts>::SIZE / 2);
+                            for half in 0..pairs {
+                                let grp_b = 2 * half + 1;
+                                let grp_a_next = 2 * half + 2;
+                                let grp_b_next = 2 * half + 3;
+
+                                let g_an = alias_grp_offs(&g_waves_act, grp_a_next);
+                                let s_b = alias_grp_offs(&s_waves_act, grp_b);
+                                gather_grp(device, &g_an, &mut x_a);
+                                load_down_act(device, grp_b, &mut down_b, &mut ds_b);
+                                let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
+                                // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)` matches `GuKept`.
+                                let gs_b_v = unsafe {
+                                    gs_b.view().reshape::<
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                    GuKept<Hidden, Intermediate>,
+                                    m![Experts % SuperGroup, Term, Intermediate % 16],
+                                >()
+                                };
+                                let mid_b =
+                                    run_swiglu_scaled_grp(device, &gu_out_b, xs_b.view(), gs_b_v);
+                                let mid_r_b = spread_mid_grp_cl::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &mid_b);
+                                load_gu_act(device, grp_a_next, &mut gu_a, &mut gs_a);
+                                let u_a = unpack_x_grp::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &x_a);
+                                quantize_unpacked_into::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(
+                                    device, &u_a, &mut xf8_a, &mut xs_a
+                                );
+                                let dm_b = run_down_grp(
+                                    device,
+                                    &down_b,
+                                    &mid_r_b,
+                                    ds_one_view::<
+                                        Experts,
+                                        Hidden,
+                                        Intermediate,
+                                        Wave,
+                                        Chips,
+                                        ExpCluster<Experts>,
+                                    >(&ds_b),
+                                );
+                                scatter_grp(device, &mut slot_out, &s_b, dm_b);
+
+                                let g_bn = alias_grp_offs(&g_waves_act, grp_b_next);
+                                let s_an = alias_grp_offs(&s_waves_act, grp_a_next);
+                                gather_grp(device, &g_bn, &mut x_b);
+                                load_down_act(device, grp_a_next, &mut down_a, &mut ds_a);
+                                let gu_out_a = run_gu_grp(device, &gu_a, &xf8_a);
+                                // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)` matches `GuKept`.
+                                let gs_a_v = unsafe {
+                                    gs_a.view().reshape::<
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                    GuKept<Hidden, Intermediate>,
+                                    m![Experts % SuperGroup, Term, Intermediate % 16],
+                                >()
+                                };
+                                let mid_a =
+                                    run_swiglu_scaled_grp(device, &gu_out_a, xs_a.view(), gs_a_v);
+                                let mid_r_a = spread_mid_grp_cl::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &mid_a);
+                                load_gu_act(device, grp_b_next, &mut gu_b, &mut gs_b);
+                                let u_b = unpack_x_grp::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &x_b);
+                                quantize_unpacked_into::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(
+                                    device, &u_b, &mut xf8_b, &mut xs_b
+                                );
+                                let dm_a = run_down_grp(
+                                    device,
+                                    &down_a,
+                                    &mid_r_a,
+                                    ds_one_view::<
+                                        Experts,
+                                        Hidden,
+                                        Intermediate,
+                                        Wave,
+                                        Chips,
+                                        ExpCluster<Experts>,
+                                    >(&ds_a),
+                                );
+                                scatter_grp(device, &mut slot_out, &s_an, dm_a);
+                            }
+
+                            let cur_b = 2 * pairs + 1;
+                            if n_active_grps % 2 == 0 {
+                                let s_l = alias_grp_offs(&s_waves_act, cur_b);
+                                load_down_act(device, cur_b, &mut down_b, &mut ds_b);
+                                let gu_out_l = run_gu_grp(device, &gu_b, &xf8_b);
+                                // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)` matches `GuKept`.
+                                let gs_l_v = unsafe {
+                                    gs_b.view().reshape::<
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                    GuKept<Hidden, Intermediate>,
+                                    m![Experts % SuperGroup, Term, Intermediate % 16],
+                                >()
+                                };
+                                let mid_l =
+                                    run_swiglu_scaled_grp(device, &gu_out_l, xs_b.view(), gs_l_v);
+                                let mid_r_l = spread_mid_grp_cl::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &mid_l);
+                                let dm_l = run_down_grp(
+                                    device,
+                                    &down_b,
+                                    &mid_r_l,
+                                    ds_one_view::<
+                                        Experts,
+                                        Hidden,
+                                        Intermediate,
+                                        Wave,
+                                        Chips,
+                                        ExpCluster<Experts>,
+                                    >(&ds_b),
+                                );
+                                scatter_grp(device, &mut slot_out, &s_l, dm_l);
+                            } else {
+                                let g_last = n_active_grps - 1;
+                                let g_ln = alias_grp_offs(&g_waves_act, g_last);
+                                let s_cb = alias_grp_offs(&s_waves_act, cur_b);
+                                gather_grp(device, &g_ln, &mut x_a);
+                                load_down_act(device, cur_b, &mut down_b, &mut ds_b);
+                                let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
+                                // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)` matches `GuKept`.
+                                let gs_b_v = unsafe {
+                                    gs_b.view().reshape::<
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                    GuKept<Hidden, Intermediate>,
+                                    m![Experts % SuperGroup, Term, Intermediate % 16],
+                                >()
+                                };
+                                let mid_b =
+                                    run_swiglu_scaled_grp(device, &gu_out_b, xs_b.view(), gs_b_v);
+                                let mid_r_b = spread_mid_grp_cl::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &mid_b);
+                                load_gu_act(device, g_last, &mut gu_a, &mut gs_a);
+                                let u_a = unpack_x_grp::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &x_a);
+                                quantize_unpacked_into::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(
+                                    device, &u_a, &mut xf8_a, &mut xs_a
+                                );
+                                let dm_b = run_down_grp(
+                                    device,
+                                    &down_b,
+                                    &mid_r_b,
+                                    ds_one_view::<
+                                        Experts,
+                                        Hidden,
+                                        Intermediate,
+                                        Wave,
+                                        Chips,
+                                        ExpCluster<Experts>,
+                                    >(&ds_b),
+                                );
+                                scatter_grp(device, &mut slot_out, &s_cb, dm_b);
+
+                                let s_ln = alias_grp_offs(&s_waves_act, g_last);
+                                load_down_act(device, g_last, &mut down_a, &mut ds_a);
+                                let gu_out_l = run_gu_grp(device, &gu_a, &xf8_a);
+                                // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)` matches `GuKept`.
+                                let gs_l_v = unsafe {
+                                    gs_a.view().reshape::<
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                    GuKept<Hidden, Intermediate>,
+                                    m![Experts % SuperGroup, Term, Intermediate % 16],
+                                >()
+                                };
+                                let mid_l =
+                                    run_swiglu_scaled_grp(device, &gu_out_l, xs_a.view(), gs_l_v);
+                                let mid_r_l = spread_mid_grp_cl::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &mid_l);
+                                let dm_l = run_down_grp(
+                                    device,
+                                    &down_a,
+                                    &mid_r_l,
+                                    ds_one_view::<
+                                        Experts,
+                                        Hidden,
+                                        Intermediate,
+                                        Wave,
+                                        Chips,
+                                        ExpCluster<Experts>,
+                                    >(&ds_a),
+                                );
+                                scatter_grp(device, &mut slot_out, &s_ln, dm_l);
+                            }
+                        }
+                    }
+                } else if !use_all {
                     let n_active = if has_group_mask {
                         active_groups
+                    } else if let Some(ref mut mask) = group_mask {
+                        active_group_mask_into::<Experts, Chips>(device, &waves_all, mask)
                     } else {
-                        active_group_mask_into::<Experts, Chips>(
-                            device,
-                            &waves_all,
-                            &mut group_mask,
-                        )
-                    };
-                    let active_grps = compact_active_pair_groups::<Experts, Chips>(
-                        device,
-                        &group_mask,
-                        n_active,
-                        local_ids,
-                    );
-                    let read_grp = |device: &mut Device, idx: usize| -> usize {
-                        active_grps
-                            .view()
-                            .tile::<m![{ Symbol<GroupCount<Experts>> }], 1, m![
-                                { Symbol<GroupCount<Experts>> } = 1 # ({ Symbol<GroupCount<Experts>> }),
-                                1 # 2
-                            ]>(idx)
-                            .to_spm(&mut device.tdma) as usize
+                        0
                     };
                     if n_active >= static_threshold {
                         use_all = true;
-                    } else if n_active == 1 {
-                        let g0 = read_grp(device, 0);
-                        load_gu_grp(device, g0, &mut gu_a);
-                        stage_g_grp(device, g0, &mut g_a);
-                        gather_grp(device, &g_a, &mut x_a);
-                        load_down_grp(device, g0, &mut down_a);
-                        stage_s_grp(device, g0, &mut s_a);
-                        quantize_x_grp_into::<
-                            Experts,
-                            Hidden,
-                            Intermediate,
-                            Wave,
-                            Chips,
-                            ExpCluster<Experts>,
-                        >(device, &x_a, &mut xf8_a, &mut xs_a);
-                        let gu_out = run_gu_grp(device, &gu_a, &xf8_a);
-                        let mid = run_swiglu_scaled_grp(device, &gu_out, xs_a.view(), g0);
-                        let mid_r = spread_mid_grp_cl::<
-                            Experts,
-                            Hidden,
-                            Intermediate,
-                            Wave,
-                            Chips,
-                            ExpCluster<Experts>,
-                        >(device, &mid);
-                        let dm = run_down_grp(device, &down_a, &mid_r, g0);
-                        scatter_grp(device, &mut slot_out, &s_a, dm);
-                    } else if n_active >= 2 {
-                        let mut gu_b: GuCodesGrpDm<
-                            Experts,
-                            Hidden,
-                            Intermediate,
-                            Chips,
-                            ExpCluster<Experts>,
-                        > = DmTensor::new();
-                        let mut x_b: GatherXGrpDm<
-                            Experts,
-                            Hidden,
-                            Wave,
-                            Chips,
-                            ExpCluster<Experts>,
-                        > = DmTensor::new();
-                        let mut down_b: DownCodesGrpDm<
-                            Experts,
-                            Hidden,
-                            Intermediate,
-                            Chips,
-                            ExpCluster<Experts>,
-                        > = DmTensor::new();
-                        let mut g_b = HbmTensor::<
-                            i32,
-                            Chips,
-                            m![Experts % PairGroup / SuperGroup, Experts % SuperGroup, Wave],
-                        >::new();
-                        let mut s_b = HbmTensor::<
-                            i32,
-                            Chips,
-                            m![Experts % PairGroup / SuperGroup, Experts % SuperGroup, Wave],
-                        >::new();
-                        let mut xf8_b: BatchXF8GrpDm<
-                            Experts,
-                            Hidden,
-                            Intermediate,
-                            Wave,
-                            Chips,
-                            ExpCluster<Experts>,
-                        > = DmTensor::new();
-                        let mut xs_b: XScaleKeptGrpDm<
-                            Experts,
-                            Hidden,
-                            Intermediate,
-                            Wave,
-                            Chips,
-                            ExpCluster<Experts>,
-                        > = DmTensor::new();
+                    } else if let Some(ref mask) = group_mask {
+                        let active_grps = compact_active_pair_groups::<Experts, Chips>(
+                            device, mask, n_active, local_ids,
+                        );
+                        let read_grp = |device: &mut Device, idx: usize| -> usize {
+                            active_grps
+                                .view()
+                                .tile::<m![{ Symbol<GroupCount<Experts>> }], 1, m![
+                                    { Symbol<GroupCount<Experts>> } =
+                                        1 # ({ Symbol<GroupCount<Experts>> }),
+                                    1 # 2
+                                ]>(idx)
+                                .to_spm(&mut device.tdma) as usize
+                        };
+                        let (gu_scales_grp, down_scales_grp) = preload_all_scales(device);
+                        let gu_scale_for = |grp: usize| {
+                            gu_scales_grp
+                                .view()
+                                .tile::<m![Experts / PairGroup], 1, m![
+                                    Experts / PairGroup = 1 # (Experts / PairGroup),
+                                    Experts % SuperGroup,
+                                    Term,
+                                    Intermediate % 16
+                                ]>(grp)
+                                .unpad::<m![Experts % SuperGroup, Term, Intermediate % 16]>()
+                        };
+                        let down_scale_for = |grp: usize| {
+                            down_scales_grp
+                                .view()
+                                .tile::<m![Experts / PairGroup], 1, m![
+                                    Experts / PairGroup = 1 # (Experts / PairGroup),
+                                    Hidden % ({ Dhb<Hidden, Intermediate> })
+                                ]>(grp)
+                                .unpad::<m![Hidden % ({ Dhb<Hidden, Intermediate> })]>()
+                        };
+                        if n_active == 1 {
+                            let g0 = read_grp(device, 0);
+                            let g_0 = alias_grp_offs(&g_waves_grp, g0);
+                            let s_0 = alias_grp_offs(&s_waves_grp, g0);
+                            load_gu_grp(device, g0, &mut gu_a);
+                            gather_grp(device, &g_0, &mut x_a);
+                            load_down_grp(device, g0, &mut down_a);
+                            quantize_x_grp_into::<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            >(device, &x_a, &mut xf8_a, &mut xs_a);
+                            let gu_out = run_gu_grp(device, &gu_a, &xf8_a);
+                            let mid = run_swiglu_scaled_grp(
+                                device,
+                                &gu_out,
+                                xs_a.view(),
+                                gu_scale_for(g0),
+                            );
+                            let mid_r = spread_mid_grp_cl::<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            >(device, &mid);
+                            let dm = run_down_grp(device, &down_a, &mid_r, down_scale_for(g0));
+                            scatter_grp(device, &mut slot_out, &s_0, dm);
+                        } else if n_active >= 2 {
+                            let mut gu_b: GuCodesGrpDm<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+                            let mut x_b: GatherXGrpDm<
+                                Experts,
+                                Hidden,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+                            let mut down_b: DownCodesGrpDm<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+                            let mut xf8_b: BatchXF8GrpDm<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
+                            let mut xs_b: XScaleKeptGrpDm<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            > = DmTensor::new();
 
-                        let g0 = read_grp(device, 0);
-                        let g1 = read_grp(device, 1);
-                        load_gu_grp(device, g0, &mut gu_a);
-                        stage_g_grp(device, g0, &mut g_a);
-                        gather_grp(device, &g_a, &mut x_a);
-                        load_down_grp(device, g0, &mut down_a);
-                        stage_s_grp(device, g0, &mut s_a);
-                        stage_g_grp(device, g1, &mut g_b);
+                            let g0 = read_grp(device, 0);
+                            let g1 = read_grp(device, 1);
+                            let g_0 = alias_grp_offs(&g_waves_grp, g0);
+                            let s_0 = alias_grp_offs(&s_waves_grp, g0);
+                            let g_1 = alias_grp_offs(&g_waves_grp, g1);
+                            load_gu_grp(device, g0, &mut gu_a);
+                            gather_grp(device, &g_0, &mut x_a);
+                            load_down_grp(device, g0, &mut down_a);
 
-                        quantize_x_grp_into::<
-                            Experts,
-                            Hidden,
-                            Intermediate,
-                            Wave,
-                            Chips,
-                            ExpCluster<Experts>,
-                        >(device, &x_a, &mut xf8_a, &mut xs_a);
-                        gather_grp(device, &g_b, &mut x_b);
-                        let gu_out_0 = run_gu_grp(device, &gu_a, &xf8_a);
-                        let mid_0 = run_swiglu_scaled_grp(device, &gu_out_0, xs_a.view(), g0);
-                        let mid_r_0 = spread_mid_grp_cl::<
-                            Experts,
-                            Hidden,
-                            Intermediate,
-                            Wave,
-                            Chips,
-                            ExpCluster<Experts>,
-                        >(device, &mid_0);
-                        load_gu_grp(device, g1, &mut gu_b);
-                        quantize_x_grp_into::<
-                            Experts,
-                            Hidden,
-                            Intermediate,
-                            Wave,
-                            Chips,
-                            ExpCluster<Experts>,
-                        >(device, &x_b, &mut xf8_b, &mut xs_b);
-                        let dm_0 = run_down_grp(device, &down_a, &mid_r_0, g0);
-                        scatter_grp(device, &mut slot_out, &s_a, dm_0);
+                            quantize_x_grp_into::<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            >(device, &x_a, &mut xf8_a, &mut xs_a);
+                            gather_grp(device, &g_1, &mut x_b);
+                            let gu_out_0 = run_gu_grp(device, &gu_a, &xf8_a);
+                            let mid_0 = run_swiglu_scaled_grp(
+                                device,
+                                &gu_out_0,
+                                xs_a.view(),
+                                gu_scale_for(g0),
+                            );
+                            let mid_r_0 = spread_mid_grp_cl::<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            >(device, &mid_0);
+                            load_gu_grp(device, g1, &mut gu_b);
+                            quantize_x_grp_into::<
+                                Experts,
+                                Hidden,
+                                Intermediate,
+                                Wave,
+                                Chips,
+                                ExpCluster<Experts>,
+                            >(device, &x_b, &mut xf8_b, &mut xs_b);
+                            let dm_0 = run_down_grp(device, &down_a, &mid_r_0, down_scale_for(g0));
+                            scatter_grp(device, &mut slot_out, &s_0, dm_0);
 
-                        let pairs = ((n_active - 2) / 2).min(GroupCount::<Experts>::SIZE / 2);
-                        for half in 0..pairs {
-                            let grp_b = read_grp(device, 2 * half + 1);
-                            let grp_a_next = read_grp(device, 2 * half + 2);
+                            let pairs = ((n_active - 2) / 2).min(GroupCount::<Experts>::SIZE / 2);
+                            for half in 0..pairs {
+                                let grp_b = read_grp(device, 2 * half + 1);
+                                let grp_a_next = read_grp(device, 2 * half + 2);
+                                let g_an = alias_grp_offs(&g_waves_grp, grp_a_next);
+                                let s_b = alias_grp_offs(&s_waves_grp, grp_b);
 
-                            stage_g_grp(device, grp_a_next, &mut g_a);
-                            gather_grp(device, &g_a, &mut x_a);
-                            load_down_grp(device, grp_b, &mut down_b);
-                            stage_s_grp(device, grp_b, &mut s_b);
-                            let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
-                            let mid_b =
-                                run_swiglu_scaled_grp(device, &gu_out_b, xs_b.view(), grp_b);
-                            let mid_r_b = spread_mid_grp_cl::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &mid_b);
-                            load_gu_grp(device, grp_a_next, &mut gu_a);
-                            let u_a = unpack_x_grp::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &x_a);
-                            quantize_unpacked_into::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &u_a, &mut xf8_a, &mut xs_a);
-                            let dm_b = run_down_grp(device, &down_b, &mid_r_b, grp_b);
-                            scatter_grp(device, &mut slot_out, &s_b, dm_b);
+                                gather_grp(device, &g_an, &mut x_a);
+                                load_down_grp(device, grp_b, &mut down_b);
+                                let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
+                                let mid_b = run_swiglu_scaled_grp(
+                                    device,
+                                    &gu_out_b,
+                                    xs_b.view(),
+                                    gu_scale_for(grp_b),
+                                );
+                                let mid_r_b = spread_mid_grp_cl::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &mid_b);
+                                load_gu_grp(device, grp_a_next, &mut gu_a);
+                                let u_a = unpack_x_grp::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &x_a);
+                                quantize_unpacked_into::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(
+                                    device, &u_a, &mut xf8_a, &mut xs_a
+                                );
+                                let dm_b =
+                                    run_down_grp(device, &down_b, &mid_r_b, down_scale_for(grp_b));
+                                scatter_grp(device, &mut slot_out, &s_b, dm_b);
 
-                            let grp_b_next = read_grp(device, 2 * half + 3);
-                            stage_g_grp(device, grp_b_next, &mut g_b);
-                            gather_grp(device, &g_b, &mut x_b);
-                            load_down_grp(device, grp_a_next, &mut down_a);
-                            stage_s_grp(device, grp_a_next, &mut s_a);
-                            let gu_out_a = run_gu_grp(device, &gu_a, &xf8_a);
-                            let mid_a =
-                                run_swiglu_scaled_grp(device, &gu_out_a, xs_a.view(), grp_a_next);
-                            let mid_r_a = spread_mid_grp_cl::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &mid_a);
-                            load_gu_grp(device, grp_b_next, &mut gu_b);
-                            let u_b = unpack_x_grp::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &x_b);
-                            quantize_unpacked_into::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &u_b, &mut xf8_b, &mut xs_b);
-                            let dm_a = run_down_grp(device, &down_a, &mid_r_a, grp_a_next);
-                            scatter_grp(device, &mut slot_out, &s_a, dm_a);
-                        }
+                                let grp_b_next = read_grp(device, 2 * half + 3);
+                                let g_bn = alias_grp_offs(&g_waves_grp, grp_b_next);
+                                let s_an = alias_grp_offs(&s_waves_grp, grp_a_next);
+                                gather_grp(device, &g_bn, &mut x_b);
+                                load_down_grp(device, grp_a_next, &mut down_a);
+                                let gu_out_a = run_gu_grp(device, &gu_a, &xf8_a);
+                                let mid_a = run_swiglu_scaled_grp(
+                                    device,
+                                    &gu_out_a,
+                                    xs_a.view(),
+                                    gu_scale_for(grp_a_next),
+                                );
+                                let mid_r_a = spread_mid_grp_cl::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &mid_a);
+                                load_gu_grp(device, grp_b_next, &mut gu_b);
+                                let u_b = unpack_x_grp::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &x_b);
+                                quantize_unpacked_into::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(
+                                    device, &u_b, &mut xf8_b, &mut xs_b
+                                );
+                                let dm_a = run_down_grp(
+                                    device,
+                                    &down_a,
+                                    &mid_r_a,
+                                    down_scale_for(grp_a_next),
+                                );
+                                scatter_grp(device, &mut slot_out, &s_an, dm_a);
+                            }
 
-                        let cur_b = read_grp(device, 2 * pairs + 1);
-                        if n_active % 2 == 0 {
-                            load_down_grp(device, cur_b, &mut down_b);
-                            stage_s_grp(device, cur_b, &mut s_b);
-                            let gu_out_l = run_gu_grp(device, &gu_b, &xf8_b);
-                            let mid_l =
-                                run_swiglu_scaled_grp(device, &gu_out_l, xs_b.view(), cur_b);
-                            let mid_r_l = spread_mid_grp_cl::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &mid_l);
-                            let dm_l = run_down_grp(device, &down_b, &mid_r_l, cur_b);
-                            scatter_grp(device, &mut slot_out, &s_b, dm_l);
-                        } else {
-                            let g_last = read_grp(device, n_active - 1);
-                            stage_g_grp(device, g_last, &mut g_a);
-                            gather_grp(device, &g_a, &mut x_a);
-                            load_down_grp(device, cur_b, &mut down_b);
-                            stage_s_grp(device, cur_b, &mut s_b);
-                            let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
-                            let mid_b =
-                                run_swiglu_scaled_grp(device, &gu_out_b, xs_b.view(), cur_b);
-                            let mid_r_b = spread_mid_grp_cl::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &mid_b);
-                            load_gu_grp(device, g_last, &mut gu_a);
-                            let u_a = unpack_x_grp::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &x_a);
-                            quantize_unpacked_into::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &u_a, &mut xf8_a, &mut xs_a);
-                            let dm_b = run_down_grp(device, &down_b, &mid_r_b, cur_b);
-                            scatter_grp(device, &mut slot_out, &s_b, dm_b);
+                            let cur_b = read_grp(device, 2 * pairs + 1);
+                            if n_active % 2 == 0 {
+                                let s_l = alias_grp_offs(&s_waves_grp, cur_b);
+                                load_down_grp(device, cur_b, &mut down_b);
+                                let gu_out_l = run_gu_grp(device, &gu_b, &xf8_b);
+                                let mid_l = run_swiglu_scaled_grp(
+                                    device,
+                                    &gu_out_l,
+                                    xs_b.view(),
+                                    gu_scale_for(cur_b),
+                                );
+                                let mid_r_l = spread_mid_grp_cl::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &mid_l);
+                                let dm_l =
+                                    run_down_grp(device, &down_b, &mid_r_l, down_scale_for(cur_b));
+                                scatter_grp(device, &mut slot_out, &s_l, dm_l);
+                            } else {
+                                let g_last = read_grp(device, n_active - 1);
+                                let g_ln = alias_grp_offs(&g_waves_grp, g_last);
+                                let s_cb = alias_grp_offs(&s_waves_grp, cur_b);
+                                gather_grp(device, &g_ln, &mut x_a);
+                                load_down_grp(device, cur_b, &mut down_b);
+                                let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
+                                let mid_b = run_swiglu_scaled_grp(
+                                    device,
+                                    &gu_out_b,
+                                    xs_b.view(),
+                                    gu_scale_for(cur_b),
+                                );
+                                let mid_r_b = spread_mid_grp_cl::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &mid_b);
+                                load_gu_grp(device, g_last, &mut gu_a);
+                                let u_a = unpack_x_grp::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &x_a);
+                                quantize_unpacked_into::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(
+                                    device, &u_a, &mut xf8_a, &mut xs_a
+                                );
+                                let dm_b =
+                                    run_down_grp(device, &down_b, &mid_r_b, down_scale_for(cur_b));
+                                scatter_grp(device, &mut slot_out, &s_cb, dm_b);
 
-                            load_down_grp(device, g_last, &mut down_a);
-                            stage_s_grp(device, g_last, &mut s_a);
-                            let gu_out_l = run_gu_grp(device, &gu_a, &xf8_a);
-                            let mid_l =
-                                run_swiglu_scaled_grp(device, &gu_out_l, xs_a.view(), g_last);
-                            let mid_r_l = spread_mid_grp_cl::<
-                                Experts,
-                                Hidden,
-                                Intermediate,
-                                Wave,
-                                Chips,
-                                ExpCluster<Experts>,
-                            >(device, &mid_l);
-                            let dm_l = run_down_grp(device, &down_a, &mid_r_l, g_last);
-                            scatter_grp(device, &mut slot_out, &s_a, dm_l);
+                                let s_ln = alias_grp_offs(&s_waves_grp, g_last);
+                                load_down_grp(device, g_last, &mut down_a);
+                                let gu_out_l = run_gu_grp(device, &gu_a, &xf8_a);
+                                let mid_l = run_swiglu_scaled_grp(
+                                    device,
+                                    &gu_out_l,
+                                    xs_a.view(),
+                                    gu_scale_for(g_last),
+                                );
+                                let mid_r_l = spread_mid_grp_cl::<
+                                    Experts,
+                                    Hidden,
+                                    Intermediate,
+                                    Wave,
+                                    Chips,
+                                    ExpCluster<Experts>,
+                                >(device, &mid_l);
+                                let dm_l =
+                                    run_down_grp(device, &down_a, &mid_r_l, down_scale_for(g_last));
+                                scatter_grp(device, &mut slot_out, &s_ln, dm_l);
+                            }
                         }
                     }
                 }
                 if use_all {
+                    let (gu_scales_grp, down_scales_grp) = preload_all_scales(device);
+                    let gu_scale_for = |grp: usize| {
+                        gu_scales_grp
+                            .view()
+                            .tile::<m![Experts / PairGroup], 1, m![
+                                Experts / PairGroup = 1 # (Experts / PairGroup),
+                                Experts % SuperGroup,
+                                Term,
+                                Intermediate % 16
+                            ]>(grp)
+                            .unpad::<m![Experts % SuperGroup, Term, Intermediate % 16]>()
+                    };
+                    let down_scale_for = |grp: usize| {
+                        down_scales_grp
+                            .view()
+                            .tile::<m![Experts / PairGroup], 1, m![
+                                Experts / PairGroup = 1 # (Experts / PairGroup),
+                                Hidden % ({ Dhb<Hidden, Intermediate> })
+                            ]>(grp)
+                            .unpad::<m![Hidden % ({ Dhb<Hidden, Intermediate> })]>()
+                    };
+
                     let mut gu_b: GuCodesGrpDm<
                         Experts,
                         Hidden,
@@ -4043,16 +5672,6 @@ fn run_slot_out_with<
                         Chips,
                         ExpCluster<Experts>,
                     > = DmTensor::new();
-                    let mut g_b = HbmTensor::<
-                        i32,
-                        Chips,
-                        m![Experts % PairGroup / SuperGroup, Experts % SuperGroup, Wave],
-                    >::new();
-                    let mut s_b = HbmTensor::<
-                        i32,
-                        Chips,
-                        m![Experts % PairGroup / SuperGroup, Experts % SuperGroup, Wave],
-                    >::new();
                     let mut xf8_b: BatchXF8GrpDm<
                         Experts,
                         Hidden,
@@ -4070,12 +5689,12 @@ fn run_slot_out_with<
                         ExpCluster<Experts>,
                     > = DmTensor::new();
 
+                    let g_0 = alias_grp_offs(&g_waves_grp, 0);
+                    let s_0 = alias_grp_offs(&s_waves_grp, 0);
+                    let g_1 = alias_grp_offs(&g_waves_grp, 1);
                     load_gu_grp(device, 0, &mut gu_a);
-                    stage_g_grp(device, 0, &mut g_a);
-                    gather_grp(device, &g_a, &mut x_a);
+                    gather_grp(device, &g_0, &mut x_a);
                     load_down_grp(device, 0, &mut down_a);
-                    stage_s_grp(device, 0, &mut s_a);
-                    stage_g_grp(device, 1, &mut g_b);
 
                     quantize_x_grp_into::<
                         Experts,
@@ -4085,9 +5704,10 @@ fn run_slot_out_with<
                         Chips,
                         ExpCluster<Experts>,
                     >(device, &x_a, &mut xf8_a, &mut xs_a);
-                    gather_grp(device, &g_b, &mut x_b);
+                    gather_grp(device, &g_1, &mut x_b);
                     let gu_out_0 = run_gu_grp(device, &gu_a, &xf8_a);
-                    let mid_0 = run_swiglu_scaled_grp(device, &gu_out_0, xs_a.view(), 0);
+                    let mid_0 =
+                        run_swiglu_scaled_grp(device, &gu_out_0, xs_a.view(), gu_scale_for(0));
                     let mid_r_0 = spread_mid_grp_cl::<
                         Experts,
                         Hidden,
@@ -4097,8 +5717,6 @@ fn run_slot_out_with<
                         ExpCluster<Experts>,
                     >(device, &mid_0);
                     load_gu_grp(device, 1, &mut gu_b);
-                    load_down_grp(device, 1, &mut down_b);
-                    stage_s_grp(device, 1, &mut s_b);
                     quantize_x_grp_into::<
                         Experts,
                         Hidden,
@@ -4107,8 +5725,8 @@ fn run_slot_out_with<
                         Chips,
                         ExpCluster<Experts>,
                     >(device, &x_b, &mut xf8_b, &mut xs_b);
-                    let dm_0 = run_down_grp(device, &down_a, &mid_r_0, 0);
-                    scatter_grp(device, &mut slot_out, &s_a, dm_0);
+                    let dm_0 = run_down_grp(device, &down_a, &mid_r_0, down_scale_for(0));
+                    scatter_grp(device, &mut slot_out, &s_0, dm_0);
 
                     let num_pairs = Experts::SIZE / PairGroup::SIZE;
                     for half in 0..(num_pairs / 2 - 1) {
@@ -4116,10 +5734,17 @@ fn run_slot_out_with<
                         let grp_a_next = 2 * half + 2;
                         let grp_b_next = 2 * half + 3;
 
-                        stage_g_grp(device, grp_a_next, &mut g_a);
-                        gather_grp(device, &g_a, &mut x_a);
+                        let g_an = alias_grp_offs(&g_waves_grp, grp_a_next);
+                        let s_b = alias_grp_offs(&s_waves_grp, grp_b);
+                        gather_grp(device, &g_an, &mut x_a);
+                        load_down_grp(device, grp_b, &mut down_b);
                         let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
-                        let mid_b = run_swiglu_scaled_grp(device, &gu_out_b, xs_b.view(), grp_b);
+                        let mid_b = run_swiglu_scaled_grp(
+                            device,
+                            &gu_out_b,
+                            xs_b.view(),
+                            gu_scale_for(grp_b),
+                        );
                         let mid_r_b = spread_mid_grp_cl::<
                             Experts,
                             Hidden,
@@ -4129,8 +5754,6 @@ fn run_slot_out_with<
                             ExpCluster<Experts>,
                         >(device, &mid_b);
                         load_gu_grp(device, grp_a_next, &mut gu_a);
-                        load_down_grp(device, grp_a_next, &mut down_a);
-                        stage_s_grp(device, grp_a_next, &mut s_a);
                         let u_a = unpack_x_grp::<
                             Experts,
                             Hidden,
@@ -4147,14 +5770,20 @@ fn run_slot_out_with<
                             Chips,
                             ExpCluster<Experts>,
                         >(device, &u_a, &mut xf8_a, &mut xs_a);
-                        let dm_b = run_down_grp(device, &down_b, &mid_r_b, grp_b);
+                        let dm_b = run_down_grp(device, &down_b, &mid_r_b, down_scale_for(grp_b));
                         scatter_grp(device, &mut slot_out, &s_b, dm_b);
 
-                        stage_g_grp(device, grp_b_next, &mut g_b);
-                        gather_grp(device, &g_b, &mut x_b);
+                        let g_bn = alias_grp_offs(&g_waves_grp, grp_b_next);
+                        let s_an = alias_grp_offs(&s_waves_grp, grp_a_next);
+                        gather_grp(device, &g_bn, &mut x_b);
+                        load_down_grp(device, grp_a_next, &mut down_a);
                         let gu_out_a = run_gu_grp(device, &gu_a, &xf8_a);
-                        let mid_a =
-                            run_swiglu_scaled_grp(device, &gu_out_a, xs_a.view(), grp_a_next);
+                        let mid_a = run_swiglu_scaled_grp(
+                            device,
+                            &gu_out_a,
+                            xs_a.view(),
+                            gu_scale_for(grp_a_next),
+                        );
                         let mid_r_a = spread_mid_grp_cl::<
                             Experts,
                             Hidden,
@@ -4164,8 +5793,6 @@ fn run_slot_out_with<
                             ExpCluster<Experts>,
                         >(device, &mid_a);
                         load_gu_grp(device, grp_b_next, &mut gu_b);
-                        load_down_grp(device, grp_b_next, &mut down_b);
-                        stage_s_grp(device, grp_b_next, &mut s_b);
                         let u_b = unpack_x_grp::<
                             Experts,
                             Hidden,
@@ -4182,13 +5809,21 @@ fn run_slot_out_with<
                             Chips,
                             ExpCluster<Experts>,
                         >(device, &u_b, &mut xf8_b, &mut xs_b);
-                        let dm_a = run_down_grp(device, &down_a, &mid_r_a, grp_a_next);
-                        scatter_grp(device, &mut slot_out, &s_a, dm_a);
+                        let dm_a =
+                            run_down_grp(device, &down_a, &mid_r_a, down_scale_for(grp_a_next));
+                        scatter_grp(device, &mut slot_out, &s_an, dm_a);
                     }
 
                     let last_grp = num_pairs - 1;
+                    let s_l = alias_grp_offs(&s_waves_grp, last_grp);
+                    load_down_grp(device, last_grp, &mut down_b);
                     let gu_out_l = run_gu_grp(device, &gu_b, &xf8_b);
-                    let mid_l = run_swiglu_scaled_grp(device, &gu_out_l, xs_b.view(), last_grp);
+                    let mid_l = run_swiglu_scaled_grp(
+                        device,
+                        &gu_out_l,
+                        xs_b.view(),
+                        gu_scale_for(last_grp),
+                    );
                     let mid_r_l = spread_mid_grp_cl::<
                         Experts,
                         Hidden,
@@ -4197,11 +5832,16 @@ fn run_slot_out_with<
                         Chips,
                         ExpCluster<Experts>,
                     >(device, &mid_l);
-                    let dm_l = run_down_grp(device, &down_b, &mid_r_l, last_grp);
-                    scatter_grp(device, &mut slot_out, &s_b, dm_l);
+                    let dm_l = run_down_grp(device, &down_b, &mid_r_l, down_scale_for(last_grp));
+                    scatter_grp(device, &mut slot_out, &s_l, dm_l);
                 }
             }
-        } else if const { Rows::SIZE <= 64 } {
+        } else if const {
+            Rows::SIZE <= 64
+                && !((Experts::SIZE - 1) * (2 * Intermediate::SIZE * Hidden::SIZE)
+                    <= i32::MAX as usize
+                    && Experts::SIZE > PairGroup::SIZE)
+        } {
             if max_waves_val == 1 && num_active_val > 0 {
                 // SAFETY: `(Rows / 8, Rows % 8) == (MaxWaves, Wave)`.
                 let src_row_w0_view = unsafe {
@@ -4287,50 +5927,19 @@ fn run_slot_out_with<
                     >,
                      g_dst: &mut HbmTensor<i32, Chips, m![ClusterHalf, Wave]>,
                      s_dst: &mut HbmTensor<i32, Chips, m![ClusterHalf, Wave]>| {
-                        let e_pair = e / PairGroup::SIZE;
-                        let e_cl = (e % PairGroup::SIZE) / SuperGroup::SIZE;
-                        let e_sub = e % SuperGroup::SIZE;
                         gu_codes_all
                             .view()
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Intermediate / ({ Gb<Hidden, Intermediate> }),
                                 Hidden / 32,
-                                Experts % SuperGroup,
                                 Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
                                 Term,
                                 Intermediate % 16 / 8,
                                 Hidden % 32 / 8,
                                 Intermediate % 8,
                                 Hidden % 8
-                            ]>(e_pair)
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / ({ Gb<Hidden, Intermediate> }),
-                                Hidden / 32,
-                                Experts % SuperGroup,
-                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                                Term,
-                                Intermediate % 16 / 8,
-                                Hidden % 32 / 8,
-                                Intermediate % 8,
-                                Hidden % 8
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / ({ Gb<Hidden, Intermediate> }),
-                                Hidden / 32,
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                                Term,
-                                Intermediate % 16 / 8,
-                                Hidden % 32 / 8,
-                                Intermediate % 8,
-                                Hidden % 8
-                            ]>(e_sub)
+                            ]>(e)
                             .to_dm_view(
                                 &mut device.tdma,
                                 gu_dst
@@ -4339,39 +5948,15 @@ fn run_slot_out_with<
                             );
                         down_codes_all
                             .view()
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Hidden / ({ Dhb<Hidden, Intermediate> }),
                                 Intermediate / 16,
-                                Experts % SuperGroup,
                                 Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
                                 Intermediate % 16 / 4,
                                 Hidden % 8,
                                 Intermediate % 4
-                            ]>(e_pair)
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Intermediate / 16,
-                                Experts % SuperGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Intermediate / 16,
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>(e_sub)
+                            ]>(e)
                             .to_dm_view(
                                 &mut device.tdma,
                                 down_dst
@@ -4380,30 +5965,12 @@ fn run_slot_out_with<
                             );
                         gu_scales_all
                             .view()
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Intermediate / 16,
-                                Experts / PairGroup,
-                                Experts % SuperGroup,
                                 Term,
                                 Intermediate % 16
-                            ]>(e_cl)
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / 16,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % SuperGroup,
-                                Term,
-                                Intermediate % 16
-                            ]>(e_pair)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / 16,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Term,
-                                Intermediate % 16
-                            ]>(e_sub)
+                            ]>(e)
                             .to_dm_view(
                                 &mut device.tdma,
                                 gs_dst
@@ -4412,27 +5979,11 @@ fn run_slot_out_with<
                             );
                         down_scales_all
                             .view()
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup,
-                                Experts / PairGroup,
                                 Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Experts / PairGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_sub)
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_pair)
+                            ]>(e)
                             .to_dm_view(
                                 &mut device.tdma,
                                 ds_dst
@@ -5566,9 +7117,6 @@ fn run_slot_out_with<
                     .view()
                     .tile::<m![Experts], 1, m![Experts = 1 # Experts, 1 # 2]>(e)
                     .to_spm(&mut device.tdma) as usize;
-                let e_pair = e / PairGroup::SIZE;
-                let e_cl = (e % PairGroup::SIZE) / SuperGroup::SIZE;
-                let e_sub = e % SuperGroup::SIZE;
 
                 let rem_waves = waves_e_val - wave_start;
                 let wg_waves = const {
@@ -5603,82 +7151,30 @@ fn run_slot_out_with<
                     if full_grps > 0 {
                         gu_codes_all
                             .view()
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Intermediate / ({ Gb<Hidden, Intermediate> }),
                                 Hidden / 32,
-                                Experts % SuperGroup,
                                 Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
                                 Term,
                                 Intermediate % 16 / 8,
                                 Hidden % 32 / 8,
                                 Intermediate % 8,
                                 Hidden % 8
-                            ]>(e_pair)
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / ({ Gb<Hidden, Intermediate> }),
-                                Hidden / 32,
-                                Experts % SuperGroup,
-                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                                Term,
-                                Intermediate % 16 / 8,
-                                Hidden % 32 / 8,
-                                Intermediate % 8,
-                                Hidden % 8
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / ({ Gb<Hidden, Intermediate> }),
-                                Hidden / 32,
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                                Term,
-                                Intermediate % 16 / 8,
-                                Hidden % 32 / 8,
-                                Intermediate % 8,
-                                Hidden % 8
-                            ]>(e_sub)
+                            ]>(e)
                             .to_dm_view(&mut device.tdma, gu_buf.view_mut());
 
                         down_codes_all
                             .view()
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Hidden / ({ Dhb<Hidden, Intermediate> }),
                                 Intermediate / 16,
-                                Experts % SuperGroup,
                                 Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
                                 Intermediate % 16 / 4,
                                 Hidden % 8,
                                 Intermediate % 4
-                            ]>(e_pair)
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Intermediate / 16,
-                                Experts % SuperGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Intermediate / 16,
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>(e_sub)
+                            ]>(e)
                             .to_dm_view(&mut device.tdma, down_buf.view_mut());
 
                         let gu_scale_e_raw: DmTensor<
@@ -5689,30 +7185,12 @@ fn run_slot_out_with<
                             m![Term, Intermediate % 16],
                         > = gu_scales_all
                             .view()
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Intermediate / 16,
-                                Experts / PairGroup,
-                                Experts % SuperGroup,
                                 Term,
                                 Intermediate % 16
-                            ]>(e_cl)
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / 16,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % SuperGroup,
-                                Term,
-                                Intermediate % 16
-                            ]>(e_pair)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / 16,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Term,
-                                Intermediate % 16
-                            ]>(e_sub)
+                            ]>(e)
                             .to_dm(&mut device.tdma);
                         // SAFETY: Both clusters hold identical expert scales and `I / 16 == GuKept`.
                         let gu_scale_e_dm: DmTensor<
@@ -5742,27 +7220,11 @@ fn run_slot_out_with<
                             m![Hidden % ({ Dhb<Hidden, Intermediate> })],
                         > = down_scales_all
                             .view()
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup,
-                                Experts / PairGroup,
                                 Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Experts / PairGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_sub)
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_pair)
+                            ]>(e)
                             .to_dm(&mut device.tdma);
                         // SAFETY: Both clusters hold identical expert scales.
                         let down_scale_e_dm: DmTensor<
@@ -6037,82 +7499,30 @@ fn run_slot_out_with<
 
                         gu_codes_all
                             .view()
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Intermediate / ({ Gb<Hidden, Intermediate> }),
                                 Hidden / 32,
-                                Experts % SuperGroup,
                                 Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
                                 Term,
                                 Intermediate % 16 / 8,
                                 Hidden % 32 / 8,
                                 Intermediate % 8,
                                 Hidden % 8
-                            ]>(e_pair)
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / ({ Gb<Hidden, Intermediate> }),
-                                Hidden / 32,
-                                Experts % SuperGroup,
-                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                                Term,
-                                Intermediate % 16 / 8,
-                                Hidden % 32 / 8,
-                                Intermediate % 8,
-                                Hidden % 8
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / ({ Gb<Hidden, Intermediate> }),
-                                Hidden / 32,
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                                Term,
-                                Intermediate % 16 / 8,
-                                Hidden % 32 / 8,
-                                Intermediate % 8,
-                                Hidden % 8
-                            ]>(e_sub)
+                            ]>(e)
                             .to_dm_view(&mut device.tdma, gu_buf.view_mut());
 
                         down_codes_all
                             .view()
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Hidden / ({ Dhb<Hidden, Intermediate> }),
                                 Intermediate / 16,
-                                Experts % SuperGroup,
                                 Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
                                 Intermediate % 16 / 4,
                                 Hidden % 8,
                                 Intermediate % 4
-                            ]>(e_pair)
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Intermediate / 16,
-                                Experts % SuperGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Intermediate / 16,
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                                Intermediate % 16 / 4,
-                                Hidden % 8,
-                                Intermediate % 4
-                            ]>(e_sub)
+                            ]>(e)
                             .to_dm_view(&mut device.tdma, down_buf.view_mut());
 
                         let gu_scale_e_raw: DmTensor<
@@ -6123,30 +7533,12 @@ fn run_slot_out_with<
                             m![Term, Intermediate % 16],
                         > = gu_scales_all
                             .view()
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Intermediate / 16,
-                                Experts / PairGroup,
-                                Experts % SuperGroup,
                                 Term,
                                 Intermediate % 16
-                            ]>(e_cl)
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / 16,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % SuperGroup,
-                                Term,
-                                Intermediate % 16
-                            ]>(e_pair)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Intermediate / 16,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Term,
-                                Intermediate % 16
-                            ]>(e_sub)
+                            ]>(e)
                             .to_dm(&mut device.tdma);
                         // SAFETY: Both clusters hold identical expert scales and `I / 16 == GuKept`.
                         let gu_scale_e_dm: DmTensor<
@@ -6176,27 +7568,11 @@ fn run_slot_out_with<
                             m![Hidden % ({ Dhb<Hidden, Intermediate> })],
                         > = down_scales_all
                             .view()
-                            .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
+                            .tile::<m![Experts], 1, m![
+                                Experts = 1 # Experts,
                                 Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup,
-                                Experts / PairGroup,
                                 Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_cl)
-                            .tile::<m![Experts % SuperGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Experts / PairGroup,
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_sub)
-                            .tile::<m![Experts / PairGroup], 1, m![
-                                Experts % PairGroup / SuperGroup = 1 # 2,
-                                Hidden / ({ Dhb<Hidden, Intermediate> }),
-                                Experts % SuperGroup = 1 # SuperGroup,
-                                Experts / PairGroup = 1 # (Experts / PairGroup),
-                                Hidden % ({ Dhb<Hidden, Intermediate> })
-                            ]>(e_pair)
+                            ]>(e)
                             .to_dm(&mut device.tdma);
                         // SAFETY: Both clusters hold identical expert scales.
                         let down_scale_e_dm: DmTensor<
@@ -6555,81 +7931,29 @@ fn run_slot_out_with<
                         DmTensor::new();
                     gu_codes_all
                         .view()
-                        .tile::<m![Experts / PairGroup], 1, m![
-                            Experts / PairGroup = 1 # (Experts / PairGroup),
-                            Experts % PairGroup / SuperGroup,
+                        .tile::<m![Experts], 1, m![
+                            Experts = 1 # Experts,
                             Intermediate / ({ Gb<Hidden, Intermediate> }),
                             Hidden / 32,
-                            Experts % SuperGroup,
                             Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
                             Term,
                             Intermediate % 16 / 8,
                             Hidden % 32 / 8,
                             Intermediate % 8,
                             Hidden % 8
-                        ]>(e_pair)
-                        .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                            Experts / PairGroup = 1 # (Experts / PairGroup),
-                            Experts % PairGroup / SuperGroup = 1 # 2,
-                            Intermediate / ({ Gb<Hidden, Intermediate> }),
-                            Hidden / 32,
-                            Experts % SuperGroup,
-                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                            Term,
-                            Intermediate % 16 / 8,
-                            Hidden % 32 / 8,
-                            Intermediate % 8,
-                            Hidden % 8
-                        ]>(e_cl)
-                        .tile::<m![Experts % SuperGroup], 1, m![
-                            Experts / PairGroup = 1 # (Experts / PairGroup),
-                            Experts % PairGroup / SuperGroup = 1 # 2,
-                            Intermediate / ({ Gb<Hidden, Intermediate> }),
-                            Hidden / 32,
-                            Experts % SuperGroup = 1 # SuperGroup,
-                            Intermediate % ({ Gb<Hidden, Intermediate> }) / 16,
-                            Term,
-                            Intermediate % 16 / 8,
-                            Hidden % 32 / 8,
-                            Intermediate % 8,
-                            Hidden % 8
-                        ]>(e_sub)
+                        ]>(e)
                         .to_dm_view(&mut device.tdma, gu_tail.view_mut());
                     down_codes_all
                         .view()
-                        .tile::<m![Experts / PairGroup], 1, m![
-                            Experts / PairGroup = 1 # (Experts / PairGroup),
-                            Experts % PairGroup / SuperGroup,
+                        .tile::<m![Experts], 1, m![
+                            Experts = 1 # Experts,
                             Hidden / ({ Dhb<Hidden, Intermediate> }),
                             Intermediate / 16,
-                            Experts % SuperGroup,
                             Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
                             Intermediate % 16 / 4,
                             Hidden % 8,
                             Intermediate % 4
-                        ]>(e_pair)
-                        .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                            Experts / PairGroup = 1 # (Experts / PairGroup),
-                            Experts % PairGroup / SuperGroup = 1 # 2,
-                            Hidden / ({ Dhb<Hidden, Intermediate> }),
-                            Intermediate / 16,
-                            Experts % SuperGroup,
-                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                            Intermediate % 16 / 4,
-                            Hidden % 8,
-                            Intermediate % 4
-                        ]>(e_cl)
-                        .tile::<m![Experts % SuperGroup], 1, m![
-                            Experts / PairGroup = 1 # (Experts / PairGroup),
-                            Experts % PairGroup / SuperGroup = 1 # 2,
-                            Hidden / ({ Dhb<Hidden, Intermediate> }),
-                            Intermediate / 16,
-                            Experts % SuperGroup = 1 # SuperGroup,
-                            Hidden % ({ Dhb<Hidden, Intermediate> }) / 8,
-                            Intermediate % 16 / 4,
-                            Hidden % 8,
-                            Intermediate % 4
-                        ]>(e_sub)
+                        ]>(e)
                         .to_dm_view(&mut device.tdma, down_tail.view_mut());
                     let gu_scale_tail_raw: DmTensor<
                         f32,
@@ -6639,30 +7963,12 @@ fn run_slot_out_with<
                         m![Term, Intermediate % 16],
                     > = gu_scales_all
                         .view()
-                        .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                            Experts % PairGroup / SuperGroup = 1 # 2,
+                        .tile::<m![Experts], 1, m![
+                            Experts = 1 # Experts,
                             Intermediate / 16,
-                            Experts / PairGroup,
-                            Experts % SuperGroup,
                             Term,
                             Intermediate % 16
-                        ]>(e_cl)
-                        .tile::<m![Experts / PairGroup], 1, m![
-                            Experts % PairGroup / SuperGroup = 1 # 2,
-                            Intermediate / 16,
-                            Experts / PairGroup = 1 # (Experts / PairGroup),
-                            Experts % SuperGroup,
-                            Term,
-                            Intermediate % 16
-                        ]>(e_pair)
-                        .tile::<m![Experts % SuperGroup], 1, m![
-                            Experts % PairGroup / SuperGroup = 1 # 2,
-                            Intermediate / 16,
-                            Experts / PairGroup = 1 # (Experts / PairGroup),
-                            Experts % SuperGroup = 1 # SuperGroup,
-                            Term,
-                            Intermediate % 16
-                        ]>(e_sub)
+                        ]>(e)
                         .to_dm(&mut device.tdma);
                     // SAFETY: `I / 16 == (I / Gb, I % Gb / 16)`.
                     let gu_scale_tail_dm: DmTensor<
@@ -6686,27 +7992,11 @@ fn run_slot_out_with<
                         m![Hidden % ({ Dhb<Hidden, Intermediate> })],
                     > = down_scales_all
                         .view()
-                        .tile::<m![Experts % PairGroup / SuperGroup], 1, m![
-                            Experts % PairGroup / SuperGroup = 1 # 2,
+                        .tile::<m![Experts], 1, m![
+                            Experts = 1 # Experts,
                             Hidden / ({ Dhb<Hidden, Intermediate> }),
-                            Experts % SuperGroup,
-                            Experts / PairGroup,
                             Hidden % ({ Dhb<Hidden, Intermediate> })
-                        ]>(e_cl)
-                        .tile::<m![Experts % SuperGroup], 1, m![
-                            Experts % PairGroup / SuperGroup = 1 # 2,
-                            Hidden / ({ Dhb<Hidden, Intermediate> }),
-                            Experts % SuperGroup = 1 # SuperGroup,
-                            Experts / PairGroup,
-                            Hidden % ({ Dhb<Hidden, Intermediate> })
-                        ]>(e_sub)
-                        .tile::<m![Experts / PairGroup], 1, m![
-                            Experts % PairGroup / SuperGroup = 1 # 2,
-                            Hidden / ({ Dhb<Hidden, Intermediate> }),
-                            Experts % SuperGroup = 1 # SuperGroup,
-                            Experts / PairGroup = 1 # (Experts / PairGroup),
-                            Hidden % ({ Dhb<Hidden, Intermediate> })
-                        ]>(e_pair)
+                        ]>(e)
                         .to_dm(&mut device.tdma);
                     let down_scale_tail_vrf: DownScaleVrf<
                         Hidden,
@@ -8887,6 +10177,7 @@ fn butterfly_step<Rows: AxisName, Experts: AxisName, Chips: M, const STEP: usize
 
 fn compact_keys_to_waves<
     Rows: AxisName,
+    SlotRows: AxisName,
     Hidden: AxisName,
     Experts: AxisName,
     TopK: AxisName,
@@ -9094,7 +10385,7 @@ fn compact_keys_to_waves<
 
     let row_bytes = const { (Hidden::SIZE * size_of::<bf16>()) as i32 };
     let trash_base =
-        const { ((Rows::SIZE * TopK::SIZE) * (Hidden::SIZE * size_of::<bf16>())) as i32 };
+        const { ((SlotRows::SIZE * TopK::SIZE) * (Hidden::SIZE * size_of::<bf16>())) as i32 };
 
     let raw_row: ExpertPacked<i32, Experts, Rows, Chips> = device
         .main
