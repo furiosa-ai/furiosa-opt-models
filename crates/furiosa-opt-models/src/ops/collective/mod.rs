@@ -16,9 +16,7 @@ use crate::{
 };
 pub use alltoall::AllToAll;
 pub use ep4::{
-    Ep4AllToAllReduce, Ep4TokenDispatch, ExchangedFp4, ExchangedFp8, FastAllReduceFp8,
-    FastEpSlotCombine, O4, alltoall_4bit_and_add_shared, alltoall_4bit_raw, decode_exchanged_add,
-    dispatch_4bit_overlapped, dispatch_4bit_raw,
+    Ep4AllToAllReduce, Ep4TokenDispatch, ExchangedFp8, FastAllReduceFp8, FastEpSlotCombine, O4,
 };
 use furiosa_opt_std::prelude::*;
 pub use gather::{

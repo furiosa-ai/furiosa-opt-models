@@ -22,8 +22,8 @@ pub use batched::{
     LowMulticastWeight, WideDownWeight, WideFp8Linear, WideFp8Weight, WideOutDm, WideOutSl,
     WideProjWeightDm, forward_wide_gate_bf16, forward_wide_qkv_pair, forward_wide_wob_bf16,
     forward_wide_wqb_fp8, load_proj_weight, quantize_rows_fp8, run_shared_down_and_alltoall,
-    run_shared_down_wide_and_alltoall, run_wide_shared_gate_up, run_wide_shared_gate_up_raw4,
-    shared_down_a2a, wide_pair_preload, wide_wob_loaded, wide_wob_loaded_dm, wide_wqb_loaded,
+    run_shared_down_wide_and_alltoall, run_wide_shared_gate_up, shared_down_a2a, wide_pair_preload,
+    wide_shared_gate_up, wide_wob_loaded, wide_wob_loaded_dm, wide_wqb_loaded,
 };
 pub use vocab_head::{VocabShardHead, run_vocab_shard_tail};
 

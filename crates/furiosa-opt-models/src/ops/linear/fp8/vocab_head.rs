@@ -26,7 +26,7 @@ axes![
     TailPref16 = 16,
     TailPref64 = 64,
     TailPref128 = 128,
-    TailPref448 = 448
+    TailPref512 = 512
 ];
 
 const MAX_PADDED_VOCAB_ID: i32 = 131_071;
@@ -271,14 +271,14 @@ pub fn run_vocab_shard_tail<
                 .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, TailPref128 # MaxTailLocal, Hidden]>()
         };
         c.view().to_hbm_view(&mut device.tdma, dst);
-    } else if n_local <= TailPref448::SIZE {
-        let p: HbmTensor<f8e4m3, Chips, m![TailPref448 # MaxTailLocal, Hidden]> =
+    } else if n_local <= TailPref512::SIZE {
+        let p: HbmTensor<f8e4m3, Chips, m![TailPref512 # MaxTailLocal, Hidden]> =
             unsafe { tail_local_fp8.view().alias() };
-        let c: HbmTensor<f8e4m3, Chips, m![TailPref448, Hidden]> = unsafe { p.view().alias() };
+        let c: HbmTensor<f8e4m3, Chips, m![TailPref512, Hidden]> = unsafe { p.view().alias() };
         let dst = unsafe {
             tail_global_fp8
                 .view_mut()
-                .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, TailPref448 # MaxTailLocal, Hidden]>()
+                .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, TailPref512 # MaxTailLocal, Hidden]>()
         };
         c.view().to_hbm_view(&mut device.tdma, dst);
     } else {

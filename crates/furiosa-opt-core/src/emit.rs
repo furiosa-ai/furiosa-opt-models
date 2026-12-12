@@ -2,6 +2,7 @@
 
 use crate::{Context, Quantization, Transfer};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fmt;
 
 mod render;
@@ -148,8 +149,92 @@ impl ScheduleSpec {
                 require_nonempty(field, val)?;
             }
         }
-        validate_stmts(&self.stmts)
+        let mut defined: HashSet<String> = ["device", "model", "state"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut mutable: HashSet<String> =
+            ["device", "state"].into_iter().map(str::to_owned).collect();
+        for param in &self.params {
+            if let Some(name) = param.name.strip_prefix("mut ") {
+                defined.insert(name.to_owned());
+                mutable.insert(name.to_owned());
+            } else {
+                defined.insert(param.name.clone());
+            }
+        }
+        validate_stmts(&self.stmts, &mut defined, &mut mutable)?;
+        if !self.result.trim().is_empty() {
+            require_defined("result", &self.result, &defined)?;
+        }
+        Ok(())
     }
+}
+
+fn strip_mut(value: &str) -> (&str, bool) {
+    match value.strip_prefix("mut ") {
+        Some(rest) => (rest, true),
+        None => (value, false),
+    }
+}
+
+fn require_defined(
+    field: &'static str,
+    expr: &str,
+    defined: &HashSet<String>,
+) -> Result<(), EmitError> {
+    let bytes = expr.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let tok = &expr[start..i];
+            let preceded_dot = start > 0 && bytes[start - 1] == b'.';
+            let preceded_path = start >= 2 && &bytes[start - 2..start] == b"::";
+            let followed_path = i + 1 < bytes.len() && &bytes[i..i + 2] == b"::";
+            let followed_bang = i < bytes.len() && bytes[i] == b'!';
+            let skip = matches!(
+                tok,
+                "true"
+                    | "false"
+                    | "mut"
+                    | "ref"
+                    | "as"
+                    | "crate"
+                    | "super"
+                    | "core"
+                    | "std"
+                    | "self"
+                    | "Self"
+                    | "bf16"
+                    | "f32"
+                    | "f16"
+                    | "i32"
+                    | "u32"
+                    | "usize"
+                    | "isize"
+                    | "bool"
+                    | "m"
+            ) || tok.starts_with(|c: char| c.is_ascii_uppercase())
+                || preceded_dot
+                || preceded_path
+                || followed_path
+                || followed_bang;
+            if !skip && !defined.contains(tok) {
+                return Err(EmitError::InvalidField {
+                    field,
+                    value: format!("undefined variable `{tok}` in `{expr}`"),
+                });
+            }
+        } else {
+            i += 1;
+        }
+    }
+    Ok(())
 }
 
 fn require_ident(field: &'static str, value: &str) -> Result<(), EmitError> {
@@ -176,7 +261,11 @@ fn require_nonempty(field: &'static str, value: &str) -> Result<(), EmitError> {
     })
 }
 
-fn validate_stmts(stmts: &[Stmt]) -> Result<(), EmitError> {
+fn validate_stmts(
+    stmts: &[Stmt],
+    defined: &mut HashSet<String>,
+    mutable: &mut HashSet<String>,
+) -> Result<(), EmitError> {
     for stmt in stmts {
         match stmt {
             Stmt::Run {
@@ -184,6 +273,7 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), EmitError> {
                 assign,
                 path,
                 state_expr,
+                args,
                 ..
             } => {
                 if *assign {
@@ -193,6 +283,24 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), EmitError> {
                 }
                 require_nonempty("Run.path", path)?;
                 require_nonempty("Run.state_expr", state_expr)?;
+                require_defined("Run.state_expr", state_expr, defined)?;
+                for arg in args {
+                    require_defined("Run.args", arg, defined)?;
+                }
+                let (name, is_mut) = strip_mut(bind);
+                if *assign {
+                    if !defined.contains(name) || !mutable.contains(name) {
+                        return Err(EmitError::InvalidField {
+                            field: "Run.bind",
+                            value: format!("assign target `{name}` must be a mutable var in scope"),
+                        });
+                    }
+                } else {
+                    defined.insert(name.to_owned());
+                    if is_mut {
+                        mutable.insert(name.to_owned());
+                    }
+                }
             }
             Stmt::Convert {
                 bind,
@@ -210,21 +318,53 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), EmitError> {
                 require_nonempty("Convert.from_map", from_map)?;
                 require_nonempty("Convert.to_map", to_map)?;
                 require_nonempty("Convert.arg", arg)?;
+                require_defined("Convert.arg", arg, defined)?;
+                let (name, is_mut) = strip_mut(bind);
+                if *assign {
+                    if !defined.contains(name) || !mutable.contains(name) {
+                        return Err(EmitError::InvalidField {
+                            field: "Convert.bind",
+                            value: format!("assign target `{name}` must be a mutable var in scope"),
+                        });
+                    }
+                } else {
+                    defined.insert(name.to_owned());
+                    if is_mut {
+                        mutable.insert(name.to_owned());
+                    }
+                }
             }
             Stmt::Begin {
                 bind,
                 state_bind,
                 path,
+                args,
                 ..
             } => {
                 require_binding("Begin.bind", bind)?;
                 require_binding("Begin.state_bind", state_bind)?;
                 require_nonempty("Begin.path", path)?;
+                for arg in args {
+                    require_defined("Begin.args", arg, defined)?;
+                }
+                for raw in [bind, state_bind] {
+                    let (name, is_mut) = strip_mut(raw);
+                    defined.insert(name.to_owned());
+                    if is_mut {
+                        mutable.insert(name.to_owned());
+                    }
+                }
             }
             Stmt::For { var, bound, body } => {
                 require_ident("For.var", var)?;
                 require_nonempty("For.bound", bound)?;
-                validate_stmts(body)?;
+                if !bound.trim().chars().all(|c| c.is_ascii_digit()) {
+                    require_defined("For.bound", bound, defined)?;
+                }
+                let mut child_def = defined.clone();
+                let mut child_mut = mutable.clone();
+                child_def.insert(var.clone());
+                validate_stmts(body, &mut child_def, &mut child_mut)?;
             }
             Stmt::Branch {
                 cond,
@@ -232,8 +372,15 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), EmitError> {
                 else_body,
             } => {
                 require_nonempty("Branch.cond", cond)?;
-                validate_stmts(then_body)?;
-                validate_stmts(else_body)?;
+                if matches!(cond.trim(), "true" | "false") {
+                    return Err(EmitError::InvalidField {
+                        field: "Branch.cond",
+                        value: cond.clone(),
+                    });
+                }
+                require_defined("Branch.cond", cond, defined)?;
+                validate_stmts(then_body, &mut defined.clone(), &mut mutable.clone())?;
+                validate_stmts(else_body, &mut defined.clone(), &mut mutable.clone())?;
             }
         }
     }
@@ -244,12 +391,25 @@ fn validate_stmts(stmts: &[Stmt]) -> Result<(), EmitError> {
 mod tests {
     use super::*;
 
-    const BASE: &str = r#"{"fn_name":"s","model_type":"M","state_type":"S","stmts":[{"kind":"Run","bind":"y","path":"p","context":"Main","transfer":"Switch","state_expr":"state","args":["x"]}],"result":"y"}"#;
+    const BASE: &str = r#"{"fn_name":"s","model_type":"M","state_type":"S","params":[{"name":"x","ty":"usize"}],"stmts":[{"kind":"Run","bind":"y","path":"p","context":"Main","transfer":"Switch","state_expr":"state","args":["x"]}],"result":"y"}"#;
 
     /// Unknown Context or Transfer variants fail serde deserialization loudly.
     #[test]
     fn invalid_context_or_transfer_fails_deserialization() {
         assert!(ScheduleSpec::from_json(&BASE.replace("\"Main\"", "\"Warp\"")).is_err());
         assert!(ScheduleSpec::from_json(&BASE.replace("\"Switch\"", "\"Teleport\"")).is_err());
+    }
+
+    /// Undefined variables, inner-block leaks, and literal `if true` fail boundary validation.
+    #[test]
+    fn rejects_undefined_vars_scope_leaks_and_trivial_branches() {
+        let undef = BASE.replace(r#""args":["x"]"#, r#""args":["v_999"]"#);
+        assert!(ScheduleSpec::from_json(&undef).is_err());
+
+        let trivial_branch = r#"{"fn_name":"s","model_type":"M","state_type":"S","params":[{"name":"x","ty":"usize"}],"stmts":[{"kind":"Branch","cond":"true","then_body":[{"kind":"Run","bind":"_y","path":"p","context":"Main","transfer":"Noop","state_expr":"&mut ()","args":["x"]}]}],"result":"x"}"#;
+        assert!(ScheduleSpec::from_json(trivial_branch).is_err());
+
+        let leaked = r#"{"fn_name":"s","model_type":"M","state_type":"S","params":[{"name":"x","ty":"usize"}],"stmts":[{"kind":"For","var":"_i","bound":"2","body":[{"kind":"Run","bind":"inner","path":"p","context":"Main","transfer":"Noop","state_expr":"&mut ()","args":["x"]}]}],"result":"inner"}"#;
+        assert!(ScheduleSpec::from_json(leaked).is_err());
     }
 }

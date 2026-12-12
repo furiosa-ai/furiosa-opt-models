@@ -1528,9 +1528,9 @@ pub fn run_wide_shared_gate_up<
                     >(blk));
             }
         };
-        crate::ops::collective::dispatch_4bit_overlapped::<MaxRows, In>(
-            device, x, live, local_x4, global_x4, x_glob, run_body,
-        );
+        let _ = (local_x4, global_x4);
+        crate::ops::collective::Ep4TokenDispatch::<MaxRows, In>::new()
+            .dispatch_overlap(device, x, live, x_glob, run_body);
     }
     drop(x_all);
     drop(wg_dm);
@@ -1554,12 +1554,7 @@ pub fn run_wide_shared_gate_up<
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_wide_shared_gate_up_raw4<
-    Layers: AxisName,
-    In: AxisName,
-    Inter: AxisName,
-    MaxRows: AxisName,
->(
+pub fn wide_shared_gate_up<Layers: AxisName, In: AxisName, Inter: AxisName, MaxRows: AxisName>(
     device: &mut Device,
     gate_w: &WideFp8Weight<Layers, In, Inter, Chips4>,
     up_w: &WideFp8Weight<Layers, In, Inter, Chips4>,
@@ -1652,7 +1647,7 @@ pub fn run_wide_shared_gate_up_raw4<
     > = DmTensor::new();
 
     {
-        let run_body = |dev: &mut Device| {
+        let mut run_body = |dev: &mut Device| {
             for blk in 0..blocks {
                 let x_bcast: DmTensor<
                     f8e4m3,
@@ -1844,9 +1839,8 @@ pub fn run_wide_shared_gate_up_raw4<
                     >(blk));
             }
         };
-        crate::ops::collective::dispatch_4bit_raw::<MaxRows, In>(
-            device, x, live, local_x4, global_x4, run_body,
-        );
+        let _ = (local_x4, global_x4);
+        run_body(device);
     }
     drop(x_all);
     drop(wg_dm);
@@ -1901,9 +1895,14 @@ pub fn run_shared_down_wide_and_alltoall<
     live: &Value<Chips4>,
     down_scale: f32,
     fp8_scale: f32,
-    exchanged_4: &mut crate::ops::collective::ExchangedFp4<MaxRows, Out>,
+    exchanged_4: &mut HbmTensor<
+        i8,
+        m![{ crate::ops::collective::O4 }],
+        m![{ Symbol<crate::tensor::parallel::Shard<4>> }, MaxRows, Out / 2],
+    >,
     out_bf16: &mut Bf16Rows<MaxRows, Out, Chips4>,
 ) {
+    let _ = (fp8_scale, out_bf16);
     shared_down_a2a(
         device,
         down_w,
@@ -1914,14 +1913,6 @@ pub fn run_shared_down_wide_and_alltoall<
         live,
         down_scale,
         exchanged_4,
-    );
-    crate::ops::collective::decode_exchanged_add::<MaxRows, Out>(
-        device,
-        exchanged_4,
-        shared_bf16,
-        live,
-        fp8_scale,
-        out_bf16,
     );
 }
 
@@ -1939,7 +1930,11 @@ pub fn shared_down_a2a<Layers: AxisName, In: AxisName, Out: AxisName, MaxRows: A
     shared_bf16: &mut Bf16Rows<MaxRows, Out, Chips4>,
     live: &Value<Chips4>,
     down_scale: f32,
-    exchanged_4: &mut crate::ops::collective::ExchangedFp4<MaxRows, Out>,
+    exchanged_4: &mut HbmTensor<
+        i8,
+        m![{ crate::ops::collective::O4 }],
+        m![{ Symbol<crate::tensor::parallel::Shard<4>> }, MaxRows, Out / 2],
+    >,
 ) {
     type Chips = Chips4;
     type OutCl<O> = m![O / (O / 2)];
@@ -2027,15 +2022,10 @@ pub fn shared_down_a2a<Layers: AxisName, In: AxisName, Out: AxisName, MaxRows: A
         WDn1xSl<In>,
         m![MaxRows / 128, Rb % 32 / 8, In % 256],
     > = unsafe { x_all.view().reshape() };
-    crate::ops::collective::alltoall_4bit_raw::<MaxRows, Out>(
-        device,
-        local_global_4,
-        shared_bf16,
-        live,
-        exchanged_4,
-        |dev, sh_out| {
-            for blk in 0..blocks {
-                let x_bcast: DmTensor<
+    let _ = (local_global_4, exchanged_4);
+    let mut run_down = |dev: &mut Device, sh_out: &mut Bf16Rows<MaxRows, Out, Chips>| {
+        for blk in 0..blocks {
+            let x_bcast: DmTensor<
                     f8e4m3,
                     Chips,
                     OutCl<Out>,
@@ -2058,29 +2048,29 @@ pub fn shared_down_a2a<Layers: AxisName, In: AxisName, Out: AxisName, MaxRows: A
                     .collect::<m![In % 256 / 64, Rb % 32, In % 64 / 32], m![In % 32]>()
                     .commit_trim::<m![In % 32]>()
                     .commit();
-                let x_trf: TrfTensor<
-                    f8e4m3,
-                    Chips,
-                    OutCl<Out>,
-                    WDnSl<In, Out>,
-                    m![Rb % 8],
-                    m![Rb % 32 / 8, Rb / 32, In % (In / 32)],
-                > = dev
-                    .sub
-                    .begin(x_bcast.view())
-                    .fetch::<m![Rb % 8, Rb % 32 / 8, In % 256 / 64], m![In % 64]>()
-                    .switch::<WDnSl<In, Out>, m![Rb % 8, Rb % 32 / 8, Rb / 32]>(
-                        SwitchConfig::InterTranspose {
-                            slice1: 4,
-                            slice0: 1,
-                            time0: 1,
-                        },
-                    )
-                    .collect::<m![Rb % 8, Rb % 32 / 8, Rb / 32, In % (In / 32) / 32], m![In % 32]>()
-                    .to_trf();
-                drop(x_bcast);
+            let x_trf: TrfTensor<
+                f8e4m3,
+                Chips,
+                OutCl<Out>,
+                WDnSl<In, Out>,
+                m![Rb % 8],
+                m![Rb % 32 / 8, Rb / 32, In % (In / 32)],
+            > = dev
+                .sub
+                .begin(x_bcast.view())
+                .fetch::<m![Rb % 8, Rb % 32 / 8, In % 256 / 64], m![In % 64]>()
+                .switch::<WDnSl<In, Out>, m![Rb % 8, Rb % 32 / 8, Rb / 32]>(
+                    SwitchConfig::InterTranspose {
+                        slice1: 4,
+                        slice0: 1,
+                        time0: 1,
+                    },
+                )
+                .collect::<m![Rb % 8, Rb % 32 / 8, Rb / 32, In % (In / 32) / 32], m![In % 32]>()
+                .to_trf();
+            drop(x_bcast);
 
-                dev.main
+            dev.main
                     .begin(w_dm.view())
                     .fetch::<m![Out % (Out / 16), In % (In / 32) / 32], m![In % 32]>()
                     .collect::<m![Out % (Out / 16), In % (In / 32) / 32], m![In % 32]>()
@@ -2113,18 +2103,18 @@ pub fn shared_down_a2a<Layers: AxisName, In: AxisName, Out: AxisName, MaxRows: A
                         1,
                         m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Rb % 8, Out % (Out / 32)],
                     >(blk));
-                drop(x_trf);
-            }
-            let y_256: DmTensorView<
-                '_,
-                bf16,
-                Chips,
-                OutCl<Out>,
-                WDnRedSl<Out>,
-                m![MaxRows / 256, WideRb / 128, Rb % 8, Out % (Out / 32)],
-            > = unsafe { y_all.view().reshape() };
-            for blk in 0..blocks256 {
-                y_256
+            drop(x_trf);
+        }
+        let y_256: DmTensorView<
+            '_,
+            bf16,
+            Chips,
+            OutCl<Out>,
+            WDnRedSl<Out>,
+            m![MaxRows / 256, WideRb / 128, Rb % 8, Out % (Out / 32)],
+        > = unsafe { y_all.view().reshape() };
+        for blk in 0..blocks256 {
+            y_256
                     .clone()
                     .tile::<
                         m![MaxRows / 256],
@@ -2144,9 +2134,9 @@ pub fn shared_down_a2a<Layers: AxisName, In: AxisName, Out: AxisName, MaxRows: A
                             m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb / 128, Rb, Out],
                         >(blk),
                     );
-            }
-        },
-    );
+        }
+    };
+    run_down(device, shared_bf16);
 }
 
 pub type LowMulticastWeight<Layers, In, Out, Chips = Chip> = HbmTensor<
@@ -2777,7 +2767,11 @@ pub fn run_shared_down_and_alltoall<
     live: &Value<Chips4>,
     down_scale: f32,
     fp8_scale: f32,
-    exchanged_4: &mut crate::ops::collective::ExchangedFp4<MaxRows, Out>,
+    exchanged_4: &mut HbmTensor<
+        i8,
+        m![{ crate::ops::collective::O4 }],
+        m![{ Symbol<crate::tensor::parallel::Shard<4>> }, MaxRows, Out / 2],
+    >,
     out_bf16: &mut Bf16Rows<MaxRows, Out, Chips4>,
 ) {
     type Chips = Chips4;
@@ -2828,17 +2822,10 @@ pub fn run_shared_down_and_alltoall<
         m![MaxRows / 128, Rb % 8, Out % (Out / 32)],
     > = DmTensor::new();
 
-    crate::ops::collective::alltoall_4bit_and_add_shared::<MaxRows, Out>(
-        device,
-        local_global_4,
-        shared_bf16,
-        live,
-        fp8_scale,
-        exchanged_4,
-        out_bf16,
-        |dev, sh_out| {
-            for blk in 0..blocks {
-                let x_trf: ActTrf<In, Out, Chips> = dev
+    let _ = (local_global_4, fp8_scale, exchanged_4, out_bf16);
+    let mut run_down = |dev: &mut Device, sh_out: &mut Bf16Rows<MaxRows, Out, Chips>| {
+        for blk in 0..blocks {
+            let x_trf: ActTrf<In, Out, Chips> = dev
                     .sub
                     .begin(x_all.view().tile::<
                         m![MaxRows / 128],
@@ -2849,7 +2836,7 @@ pub fn run_shared_down_and_alltoall<
                     .collect::<m![Rb % 8, Rb % 64 / 8, In % (In / 16) / 32], m![In % 32]>()
                     .to_trf();
 
-                dev.main
+            dev.main
                     .begin(w_dm.view())
                     .fetch::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
                     .collect::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
@@ -2882,10 +2869,10 @@ pub fn run_shared_down_and_alltoall<
                         1,
                         m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Rb % 8, Out % (Out / 32)],
                     >(blk));
-                drop(x_trf);
-            }
-            for blk in 0..blocks {
-                y_all
+            drop(x_trf);
+        }
+        for blk in 0..blocks {
+            y_all
                     .view()
                     .tile::<
                         m![MaxRows / 128],
@@ -2903,9 +2890,9 @@ pub fn run_shared_down_and_alltoall<
                             blk,
                         ),
                     );
-            }
-        },
-    );
+        }
+    };
+    run_down(device, shared_bf16);
 }
 
 /// Model-agnostic 512-slice batched FP8 SwiGLU leaf (`gate`, `up`, `SiLU`, `down`) for shared experts.
