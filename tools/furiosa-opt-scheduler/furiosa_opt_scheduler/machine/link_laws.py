@@ -88,14 +88,14 @@ def tdma_chip_shuffle(
 ) -> float:
     """Price intra-node in-DM TDMA chip_shuffle (per-tile <= tdma_shuffle_max_bytes)."""
     require_nonneg(size)
-    if per_slice_bytes is not None and per_slice_bytes <= 0:
-        raise ValueError("per_slice_bytes must be positive")
-    if tile_bytes is not None and tile_bytes <= 0:
-        raise ValueError("tile_bytes must be positive")
+    if (per_slice_bytes is not None and per_slice_bytes <= 0) or (
+        tile_bytes is not None and tile_bytes <= 0
+    ):
+        raise ValueError("slice and tile bytes must be positive")
     if size == 0:
         return 0.0
-    eff_tile = size if tile_bytes is None else min(size, tile_bytes)
-    sl = eff_tile // m.slices_per_chip if per_slice_bytes is None else per_slice_bytes
+    eff = size if tile_bytes is None else min(size, tile_bytes)
+    sl = eff // m.slices_per_chip if per_slice_bytes is None else per_slice_bytes
     base = m.tdma_shuffle_start_us + m.tdma_shuffle_us_per_mib * size / 1_048_576.0
     return base * m.tdma_shuffle_unaligned_factor if sl < m.tdma_shuffle_min_slice_bytes else base
 
@@ -114,16 +114,12 @@ def pdma_hbm_shuffle(
         return 0.0
     if not concurrent_hbm_traffic and include_bounce and not three_tensor_bounce:
         return pcie_pair(m, size) + m.pdma_hbm_bounce_us
-    mib = size / 1_048_576.0
-    extra_rate = m.pdma_hbm_staging_us_per_mib + (
+    extra = m.pdma_hbm_staging_us_per_mib + (
         m.pdma_hbm_contention_us_per_mib if concurrent_hbm_traffic else 0.0
     )
-    xfer = pcie_pair(m, size) + extra_rate * mib
-    if not include_bounce:
-        return xfer
-    return xfer + (
-        m.pdma_hbm_three_tensor_bounce_us if three_tensor_bounce else m.pdma_hbm_bounce_us
-    )
+    xfer = pcie_pair(m, size) + extra * (size / 1_048_576.0)
+    bnc = m.pdma_hbm_three_tensor_bounce_us if three_tensor_bounce else m.pdma_hbm_bounce_us
+    return xfer + bnc if include_bounce else xfer
 
 
 def prefer_tdma_chip_shuffle(
@@ -181,23 +177,31 @@ def sram_tdma_copy(
     cross_cluster: bool = False,
     repl_factor: int = 1,
     waves: int = 1,
+    source_pes: int | None = None,
 ) -> float:
-    require_nonneg(nbytes, repl_factor - 1, waves - 1)
+    require_nonneg(nbytes, repl_factor - 1, waves - 1, (source_pes - 1) if source_pes else 0)
     if nbytes == 0:
         return 0.0
+    cap = (
+        source_pes * 0.100 * (m.clock_ghz / 2.0)
+        if source_pes is not None and source_pes < m.engines
+        else float("inf")
+    )
     if cross_cluster and repl_factor >= 4:
-        # Full-chip cross-cluster/PE broadcast serializes on the narrow inter-PE DM NoC.
         bw = (
             1.5 * m.dm_crosscluster_tbps
             if repl_factor >= m.engines
             else m.clusters * m.cross_cluster_dm_repl_tbps
         )
-        return m.broadcast_load_start_us + nbytes * repl_factor / (bw * 1e6) + 4 * waves * m.sync_us
+        return (
+            m.broadcast_load_start_us
+            + nbytes * repl_factor / (min(bw, cap) * 1e6)
+            + 4 * waves * m.sync_us
+        )
     if cross_cluster and repl_factor >= 2:
-        # Cross-cluster DM-to-DM AllGather traverses the narrow inter-cluster crossbar (~45 GB/s).
-        bw = 0.045 * (m.dm_crosscluster_tbps / 0.160)
+        bw = min(0.045 * (m.dm_crosscluster_tbps / 0.160), cap)
         return m.broadcast_load_start_us + nbytes / (bw * 1e6) + 3.5 * waves * m.sync_us
-    tbps = m.dm_crosscluster_tbps if cross_cluster else m.sram_tdma_tbps
+    tbps = min(m.dm_crosscluster_tbps if cross_cluster else m.sram_tdma_tbps, cap)
     return m.broadcast_load_start_us + nbytes / (tbps * 1e6) + (m.sync_us if cross_cluster else 0.0)
 
 
@@ -277,16 +281,11 @@ class SpTransfer:
         """Price 5-barrier FP8 sequence parallelism plus HBM staging bounce across layers."""
         if self.rows == 0:
             return 0.0
-        pad_r = max(self.rows, self.min_sp_rows)
-        sp_bytes = (self.rows * 5 + pad_r) * self.hidden // 2
-        wire_u = 5.0 * 5.0 + m.pcie_bidir_us_per_mib * sp_bytes / 1_048_576.0
-        bounce_u = (
-            max(sp_bytes / 1_048_576.0 * 1.35, m.store_launch_us)
-            + m.gather_start_us
-            + sp_bytes / (m.gather_tbps * 1e6)
-            + 2.0 * m.sync_us
-        )
-        return self.layers * (wire_u + bounce_u)
+        sp_b = (self.rows * 5 + max(self.rows, self.min_sp_rows)) * self.hidden // 2
+        wire_u = 25.0 + m.pcie_bidir_us_per_mib * sp_b / 1_048_576.0
+        st_u = max(sp_b / 1_048_576.0 * 1.35, m.store_launch_us)
+        gd_u = m.gather_start_us + sp_b / (m.gather_tbps * 1e6) + 2.0 * m.sync_us
+        return self.layers * (wire_u + st_u + gd_u)
 
     def prefer_sp(self, m: Machine) -> bool:
         """True when SP bandwidth savings amortize the 3 extra PCIe barriers and HBM bounce."""

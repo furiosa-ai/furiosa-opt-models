@@ -54,7 +54,7 @@ def replay_program_primal(
         return ReplayOutcome(None, 0, errs)
     by_name = {op: {c.name: c for c in cs} for op, cs in domains.items()}
     check_nested_carry(program.nodes, chosen, by_name, machine, None, errs)
-    choices = lb_branch_assignments(program, for_lb=False)
+    choices = lb_branch_assignments(program, for_lb=False, chosen=chosen, by_name=by_name)
     if choices is None:
         return ReplayOutcome(None, 0, [*errs, "unbounded unknown branch replay"])
     nodes = reorder_nodes(program.nodes, op_order) if op_order is not None else program.nodes

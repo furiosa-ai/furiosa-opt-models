@@ -38,26 +38,10 @@ def switch_ring_cands(
         hi_s0 = max(32, attr_int(op, "slice0", 64))
         c1 = drl.switch_slice0_ring_hop_us(m, max(1, src_b), slice0=1)
         c64 = drl.switch_slice0_ring_hop_us(m, max(1, src_b), slice0=hi_s0)
-        out.append(
-            make_candidate(
-                "switch_slice0_1",
-                op,
-                ic,
-                oc,
-                (Step("sw_s0_1", Engine.MAIN, c1.switch_us, (), ip_k),),
-                1,
-            )
-        )
-        out.append(
-            make_candidate(
-                f"switch_slice0_{hi_s0}",
-                op,
-                ic,
-                oc,
-                (Step(f"sw_s0_{hi_s0}", Engine.MAIN, c64.switch_us, (), ip_k),),
-                1,
-            )
-        )
+        s1 = (Step("sw_s0_1", Engine.MAIN, c1.switch_us, (), ip_k),)
+        s64 = (Step(f"sw_s0_{hi_s0}", Engine.MAIN, c64.switch_us, (), ip_k),)
+        out.append(make_candidate("switch_slice0_1", op, ic, oc, s1, 1))
+        out.append(make_candidate(f"switch_slice0_{hi_s0}", op, ic, oc, s64, 1))
     if ("ring_size" in op.attrs and not bool(op.attrs.get("sharded_bcast01", False))) or bool(
         op.attrs.get("custom_broadcast", False)
     ):
@@ -70,9 +54,23 @@ def switch_ring_cands(
         if not bcast_ring_reject(m, pkts, rsz, tdma_b):
             st_c = (Step("custom_bcast", Engine.MAIN, rc.custom_broadcast_us, (), ip_k),)
             out.append(make_candidate(f"custom_bcast_ring{rsz}", op, ic, oc, st_c, 1))
-        st_s = (Step("tdma_stos", Engine.DMA, rc.tdma_stos_us, (), ip_k),)
-        if tdma_b == 0:
-            out.append(make_candidate("tdma_stos_copy", op, ic, oc, st_s, 1))
+        src_pes = attr_int(op, "source_pes", 0)
+        stos_u = (
+            laws.sram_tdma_copy(m, max(1, src_b), source_pes=src_pes)
+            if src_pes > 0
+            else rc.tdma_stos_us
+        )
+        if tdma_b == 0 or src_pes > 0:
+            out.append(
+                make_candidate(
+                    "tdma_stos_copy",
+                    op,
+                    ic,
+                    oc,
+                    (Step("tdma_stos", Engine.DMA, stos_u, (), ip_k),),
+                    1,
+                )
+            )
     out.extend(weight_mcast_modes(op, ic, oc, ip_k, src_b, m))
     out.extend(multicast_hw_modes(op, ic, oc, ip_k, src_b, m))
     return out

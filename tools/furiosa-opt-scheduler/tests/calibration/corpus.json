@@ -20411,6 +20411,54 @@
         }
       },
       "noise": 25.0
+    },
+    {
+      "id": "coalesced_768b_store_beats_48b_rmw_cliff",
+      "law": "strided_sram_to_dram_store",
+      "win": {
+        "tag": "coalesced_768b_256sl",
+        "silicon": 1.80,
+        "params": {
+          "total_bytes": 24576,
+          "burst_bytes": 768,
+          "active_slices": 256,
+          "aligned_256b": true
+        }
+      },
+      "lose": {
+        "tag": "uncoalesced_48b_256sl",
+        "silicon": 67.20,
+        "params": {
+          "total_bytes": 24576,
+          "burst_bytes": 48,
+          "active_slices": 256,
+          "aligned_256b": false
+        }
+      },
+      "noise": 1.0
+    },
+    {
+      "id": "custom_bcast_ring4_beats_ring16_32kib",
+      "law": "custom_broadcast_ring",
+      "win": {
+        "tag": "custom_bcast_ring4",
+        "silicon": 4.66,
+        "params": {
+          "ring_size": 4,
+          "rows": 256,
+          "source_slices": 4
+        }
+      },
+      "lose": {
+        "tag": "custom_bcast_ring16",
+        "silicon": 16.98,
+        "params": {
+          "ring_size": 16,
+          "rows": 256,
+          "source_slices": 1
+        }
+      },
+      "noise": 0.5
     }
   ]
 }

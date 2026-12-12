@@ -70,7 +70,8 @@ def build_lifted_items(
             rk = max(prod_rank.values(), default=-1) + 1
             for iv, cov, ov in zip(nd.init, nd.carry_out, nd.outputs, strict=True):
                 prod_rank[ov] = rk
-                prod_path[ov] = in_p.get(cov, in_p.get(iv, nd.name))
+                if p := in_p.get(cov) or in_p.get(iv):
+                    prod_path[ov] = p
             if body_items:
                 items.append(FoldItem(nd, body_items))
         elif isinstance(nd, ir.Branch) and nd.active_arm is not None:
@@ -80,7 +81,9 @@ def build_lifted_items(
             rk = max(prod_rank.values(), default=-1) + 1
             for i, ov in enumerate(nd.outputs):
                 av = arm.outputs[i] if i < len(arm.outputs) else ov
-                prod_rank[ov], prod_path[ov] = prod_rank.get(av, rk), prod_path.get(av, nd.name)
+                prod_rank[ov] = prod_rank.get(av, rk)
+                if p := prod_path.get(av):
+                    prod_path[ov] = p
             if a_items or nd.outputs:
                 items.append(
                     BranchItem(
@@ -100,7 +103,9 @@ def build_lifted_items(
                         first_p = ap
             rk = max(prod_rank.values(), default=-1) + 1
             for ov in nd.outputs:
-                prod_rank[ov], prod_path[ov] = rk, first_p.get(ov, nd.name)
+                prod_rank[ov] = rk
+                if p := first_p.get(ov):
+                    prod_path[ov] = p
             if any(arm_items) or nd.outputs:
                 ti = arm_items[0] if arm_items else ()
                 ei = arm_items[1] if len(arm_items) > 1 else ()

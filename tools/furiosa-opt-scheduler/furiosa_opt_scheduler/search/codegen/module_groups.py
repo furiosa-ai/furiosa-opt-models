@@ -12,6 +12,7 @@ from .module_spans import (
     partition_spans,
     summarize_node,
 )
+from .schedule_verify import RAW_VISA_PATH_RE
 
 STORAGE_LEAVES = frozenset(
     "tensor weight bias scale scales codes packed quant affine epsilon gamma beta alpha".split()
@@ -66,7 +67,16 @@ def extract_weight_fields(program: ir.Program) -> dict[int, str]:
         return {}
     roots = {ps[0] for ps in raw_paths.values()}
     strip = len(roots) == 1 and all(len(ps) >= 2 for ps in raw_paths.values())
-    return {vid: ".".join(ps[1:] if strip else ps) for vid, ps in raw_paths.items()}
+    trimmed = {vid: (ps[1:] if strip else ps) for vid, ps in raw_paths.items()}
+    leaf_owners = {
+        tuple(ps[:-1])
+        for ps in trimmed.values()
+        if len(ps) >= 3 and (ps[-1].endswith("_sc") or ps[-1].endswith("_scale"))
+    }
+    return {
+        vid: ".".join(ps[:-1] if len(ps) >= 3 and tuple(ps[:-1]) in leaf_owners else ps)
+        for vid, ps in trimmed.items()
+    }
 
 
 def pick_primary_op(ops: Sequence[ir.Op], stateful: bool) -> ir.Op:
@@ -94,9 +104,21 @@ def derive_call_path(
     if "atomic" in kinds and span[0].ops:
         return span[0].ops[0].name
     if "attend" in kinds or "act" in kinds:
-        leaf = "attend" if "attend" in kinds else "act"
-        parents = [p.rsplit(".", 1)[0] for v in in_vids if "." in (p := prod_path.get(v, ""))]
-        return f"{parents[0]}.{leaf}" if parents else leaf
+        parents = [
+            p.rsplit(".", 1)[0]
+            for v in in_vids
+            if "." in (p := prod_path.get(v, ""))
+            and "::" not in p
+            and not RAW_VISA_PATH_RE.search(p)
+        ]
+        if "attend" in kinds:
+            direct = [
+                p
+                for v in in_vids
+                if (p := prod_path.get(v, "")) and "::" not in p and not RAW_VISA_PATH_RE.search(p)
+            ]
+            return parents[0] if parents else (direct[0] if direct else "attend")
+        return f"{parents[0]}.act" if parents else "act"
     if "add" in kinds:
         branch_p = prod_path.get(in_vids[-1], "") if in_vids else ""
         if "." in branch_p:

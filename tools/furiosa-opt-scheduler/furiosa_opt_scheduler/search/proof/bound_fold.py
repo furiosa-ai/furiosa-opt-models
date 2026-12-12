@@ -7,10 +7,11 @@ from dataclasses import dataclass
 
 from ...cost.clock import EngineClock, EngineJob
 from ...ir.dag import DagPoset
-from ...ir.program import Branch, Fold, Node, Program, Space, Window
+from ...ir.program import Space
 from ...ir.unroll import UnrollTrace
 from ...machine.spec import Machine
 from . import bound_state as bs
+from .replay_checks import lb_branch_assignments as lb_branch_assignments
 
 FoldEntry = tuple[int, tuple[int, ...], tuple[int, ...], int]
 
@@ -172,52 +173,6 @@ def try_fold_jump(
         return nxt, {vm[v] for v in live if v in vm}, jbi + 1
     prev[jbi] = fp
     return None
-
-
-def lb_branch_assignments(
-    program: Program, *, max_combos: int = 8, for_lb: bool = True
-) -> list[dict[str, int]] | None:
-    """Enumerate feasible arm choices for unknown branches; None if alternating or >max_combos."""
-    combos: list[dict[str, int]] = [{}]
-
-    def walk(nodes: Sequence[Node], multi_fold: bool) -> bool:
-        nonlocal combos
-        for nd in nodes:
-            if isinstance(nd, Fold):
-                trips = 0 if (for_lb and nd.dynamic_bound) else nd.count
-                if trips > 0 and not walk(nd.body, multi_fold or trips >= 2):
-                    return False
-            elif isinstance(nd, Branch):
-                if nd.active_arm is not None:
-                    if not walk(nd.arms[nd.active_arm].body, multi_fold):
-                        return False
-                    continue
-                act = [i for i, a in enumerate(nd.arms) if a.active] or list(range(len(nd.arms)))
-                if len(act) == 1:
-                    for c in combos:
-                        c[nd.name] = act[0]
-                    if not walk(nd.arms[act[0]].body, multi_fold):
-                        return False
-                    continue
-                if multi_fold or len(combos) * len(act) > max_combos:
-                    return False
-                nxt: list[dict[str, int]] = []
-                for base in combos:
-                    for ai in act:
-                        combos = [{**base, nd.name: ai}]
-                        if not walk(nd.arms[ai].body, multi_fold):
-                            return False
-                        nxt.extend(combos)
-                        if len(nxt) > max_combos:
-                            return False
-                combos = nxt
-            elif isinstance(nd, Window):
-                for blk in (nd.prologue, nd.body, nd.epilogue):
-                    if not walk(blk, multi_fold):
-                        return False
-        return True
-
-    return combos if walk(program.nodes, False) else None
 
 
 def build_lb_blocks(tr: UnrollTrace, order_mode: str) -> list[Sequence[int]]:

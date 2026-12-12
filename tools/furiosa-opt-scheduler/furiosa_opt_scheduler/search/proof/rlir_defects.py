@@ -64,6 +64,11 @@ class DefectKind(StrEnum):
     SRAM_TAIL_8B_ALIGN = "sram_tail_8b_align"
     SUB_BARRIER_PIN = "sub_barrier_pin"
     SLICE_REDUCE_PAD1 = "slice_reduce_pad1"
+    RUNTIME_TILE_ACC_STALL = "runtime_tile_acc_stall"
+    STRIDED_HBM_READ_CLIFF = "strided_hbm_read_cliff"
+    SEQ_ACCUM_1024 = "seq_accum_1024"
+    INTRA_REDUCE_VOL_8 = "intra_reduce_vol_8"
+    MAX_2_LIVE_TRF = "max_2_live_trf"
 
 
 class RlirDefect(NamedTuple):
@@ -93,8 +98,13 @@ def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
             | DefectKind.BRANCH_DEAD_SYNC
             | DefectKind.SRAM_TAIL_8B_ALIGN
             | DefectKind.SUB_BARRIER_PIN
+            | DefectKind.SEQ_ACCUM_1024
+            | DefectKind.INTRA_REDUCE_VOL_8
+            | DefectKind.MAX_2_LIVE_TRF
         ):
             return machine.sync_us
+        case DefectKind.RUNTIME_TILE_ACC_STALL | DefectKind.STRIDED_HBM_READ_CLIFF:
+            return machine.loop_barrier_drain_us
         case DefectKind.SLICE_REDUCE_PAD1:
             return 2.0 * machine.sync_us
         case DefectKind.TASK_SPLIT | DefectKind.SPM_FRAGMENTATION | DefectKind.WAR_CORESYNC_MISSING:
@@ -175,3 +185,64 @@ def check_dm_liveness(
     us = max(price_rlir_command_us(machine, cmd), machine.branch_exit_drain_us)
     msg = cmd.name or "cluster DM tensor live across conditional branch allocating DM"
     return RlirDefect(DefectKind.DM_LIVE_ACROSS_IF, cmd.path, us, msg)
+
+
+def check_hw_constraints(cmd: RlirCommand, machine: Machine) -> list[RlirDefect]:
+    """Flag runtime-tiled DM accum stalls, strided HBM reads, seq-accum/reduce/TRF limits."""
+    hay, out = cmd_hay(cmd), []
+    cmd_us = price_rlir_command_us(machine, cmd)
+    in_loop = "/loop" in cmd.path.lower() or (parse_tag(hay, "loop_limit") or 1) > 1
+    if "runtime_tile_acc" in hay or (in_loop and parse_tag(hay, "runtime_tile_acc") == 1):
+        out.append(
+            RlirDefect(
+                DefectKind.RUNTIME_TILE_ACC_STALL,
+                cmd.path,
+                max(cmd_us, defect_floor_us(DefectKind.RUNTIME_TILE_ACC_STALL, machine)),
+                cmd.name or "runtime-indexed .tile() write to loop-carried DM accumulator stalls",
+            )
+        )
+    run_b = parse_tag(hay, "inner_run_bytes")
+    rep_g = parse_tag(hay, "repl_groups") or 0
+    is_rd = "dram -> sram" in hay or "dram_to_sram" in hay or "gather" in hay
+    if "strided_hbm_read_cliff" in hay or (
+        is_rd and run_b is not None and 0 < run_b < 128 and rep_g >= 4
+    ):
+        out.append(
+            RlirDefect(
+                DefectKind.STRIDED_HBM_READ_CLIFF,
+                cmd.path,
+                max(cmd_us, defect_floor_us(DefectKind.STRIDED_HBM_READ_CLIFF, machine)),
+                cmd.name or "strided <128 B DRAM->DM read replicated >=4x hits HBM cliff",
+            )
+        )
+    pl, it = parse_tag(hay, "padded_lane") or 0, parse_tag(hay, "inner_time") or 0
+    if "seq_accum_1024" in hay or (pl > 0 and it > 0 and pl * it * 32 > 1024):
+        out.append(
+            RlirDefect(
+                DefectKind.SEQ_ACCUM_1024,
+                cmd.path,
+                max(cmd_us, defect_floor_us(DefectKind.SEQ_ACCUM_1024, machine)),
+                cmd.name or "sequential contraction accumulator exceeds 1024 cells",
+            )
+        )
+    nrv = parse_tag(hay, "non_reduce_vol") or 0
+    if "intra_reduce_vol_8" in hay or nrv > 8:
+        out.append(
+            RlirDefect(
+                DefectKind.INTRA_REDUCE_VOL_8,
+                cmd.path,
+                max(cmd_us, defect_floor_us(DefectKind.INTRA_REDUCE_VOL_8, machine)),
+                cmd.name or "intra-slice reduce non_reduce_volume_before_pop exceeds 8",
+            )
+        )
+    trf_n = parse_tag(hay, "live_trf_banks") or 0
+    if "max_2_live_trf" in hay or trf_n > 2:
+        out.append(
+            RlirDefect(
+                DefectKind.MAX_2_LIVE_TRF,
+                cmd.path,
+                max(cmd_us, defect_floor_us(DefectKind.MAX_2_LIVE_TRF, machine)),
+                cmd.name or "more than 2 simultaneous live TRF banks",
+            )
+        )
+    return out

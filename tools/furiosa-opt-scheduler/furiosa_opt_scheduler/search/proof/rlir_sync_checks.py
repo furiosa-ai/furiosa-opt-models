@@ -9,6 +9,7 @@ from .rlir_defects import (
     DefectKind,
     RlirDefect,
     check_dm_liveness,
+    check_hw_constraints,
     cmd_hay,
     cmd_scope,
     defect_floor_us,
@@ -164,6 +165,7 @@ def detect_sync_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
             out.append(dml)
         if (xpe := check_cross_pe(cmd, machine)) is not None:
             out.append(xpe)
+        out.extend(check_hw_constraints(cmd, machine))
         if cmd.kind.lower() in ("branch", "if"):
             scope_ifs.setdefault(cmd_scope(cmd.path), []).append(cmd)
             if (n_if := parse_tag(hay, "if_blocks")) is not None and n_if >= 2:

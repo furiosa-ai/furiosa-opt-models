@@ -5850,7 +5850,7 @@ def test_calibration_corpus() -> None:
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 454
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 456
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 
