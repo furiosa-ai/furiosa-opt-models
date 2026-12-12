@@ -4615,15 +4615,11 @@ fn attend_gqa_blocks_shared<
     type Tkb<const K: usize, Bk> = Symbol<TopKBlocks<K, Bk>>;
     type TkbBc<const K: usize, Bk> = Symbol<ShTkbBcast<K, Bk>>;
     type Wh<W> = Symbol<GqaWaveHalf<W>>;
-    type Rg<W, Kv, Bk, const K: usize> = Symbol<ShRowGroups<W, Kv, Bk, K>>;
     type Lr<W, Kv, Bk, const K: usize> = Symbol<ShLocalRows<W, Kv, Bk, K>>;
     type SharedSl<W, Kv, Bk, const K: usize> =
         m![W % ({ Wh<W> }) / ({ Lr<W, Kv, Bk, K> }), Kv, { Tkb<K, Bk> }];
-    type SharedOnceSl<W, Kv, Bk, const K: usize> =
-        m![1 # ({ Rg<W, Kv, Bk, K> }), Kv, { Tkb<K, Bk> }];
     type SharedBcastSl<W, Kv, Bk, const K: usize> =
         m![W % ({ Wh<W> }) / ({ Lr<W, Kv, Bk, K> }), Kv, { TkbBc<K, Bk> }];
-    type SharedRgBcastSl<W, Kv, Bk, const K: usize> = m![{ Rg<W, Kv, Bk, K> }, Kv, { Tkb<K, Bk> }];
 
     let page_bytes = const { (Block::SIZE * KvHeads::SIZE * Head::SIZE * bf16::BITS / 8) as i32 };
     let row0_idx_dm: DmTensor<
@@ -4655,30 +4651,30 @@ fn attend_gqa_blocks_shared<
     let row0_offsets: HbmTensor<i32, Chips, m![{ Tkb<TOP_K, Block> }]> =
         row0_off_dm.to_hbm(&mut device.tdma);
 
-    let k_once: DmTensor<
-        bf16,
-        Chips,
-        Cluster,
-        SharedOnceSl<W, KvHeads, Block, TOP_K>,
-        m![Block, Head],
-    > = cache
-        .k
-        .view()
-        .gather::<m![Pages], m![Block, KvHeads, Head]>()
-        .by_byte_offsets(&row0_offsets)
-        .to_dm(&mut device.tdma);
-    let k_hbm: HbmTensor<bf16, Chips, m![KvHeads, { Tkb<TOP_K, Block> }, Block, Head]> =
-        k_once.to_hbm(&mut device.tdma);
-    let k_bc: DmTensor<
+    let gather_shared = |dev: &mut Device,
+                         src: HbmTensorView<'_, bf16, Chips, m![Pages, Block, KvHeads, Head]>|
+     -> DmTensor<
         bf16,
         Chips,
         GqaCl<W>,
-        SharedRgBcastSl<W, KvHeads, Block, TOP_K>,
+        SharedSl<W, KvHeads, Block, TOP_K>,
         m![Block, Head],
-    > = k_hbm.to_dm(&mut device.tdma);
-    // SAFETY: replicated `K` pages across `ShRowGroups` match `SharedSl` slice-for-slice.
-    let k_dm: DmTensor<bf16, Chips, GqaCl<W>, SharedSl<W, KvHeads, Block, TOP_K>, m![Block, Head]> =
-        unsafe { k_bc.reshape() };
+    > {
+        let bc: DmTensor<
+            bf16,
+            Chips,
+            m![2],
+            m![256 / KvHeads / ({ Tkb<TOP_K, Block> }), KvHeads, { Tkb<TOP_K, Block> }],
+            m![Block, Head],
+        > = src
+            .gather::<m![Pages], m![Block, KvHeads, Head]>()
+            .by_byte_offsets(&row0_offsets)
+            .to_dm(&mut dev.tdma);
+        // SAFETY: multicast cluster factor `2` and slice broadcast `Rg` match `GqaCl` and `SharedSl`.
+        unsafe { bc.reshape() }
+    };
+
+    let k_dm = gather_shared(device, cache.k.view());
 
     // SAFETY: `Heads == KvHeads * GqaGroups` in contiguous head order.
     let q_grouped =
@@ -4946,30 +4942,7 @@ fn attend_gqa_blocks_shared<
         .commit_trim::<m![Block % 8]>()
         .commit();
 
-    let v_once: DmTensor<
-        bf16,
-        Chips,
-        Cluster,
-        SharedOnceSl<W, KvHeads, Block, TOP_K>,
-        m![Block, Head],
-    > = cache
-        .v
-        .view()
-        .gather::<m![Pages], m![Block, KvHeads, Head]>()
-        .by_byte_offsets(&row0_offsets)
-        .to_dm(&mut device.tdma);
-    let v_hbm: HbmTensor<bf16, Chips, m![KvHeads, { Tkb<TOP_K, Block> }, Block, Head]> =
-        v_once.to_hbm(&mut device.tdma);
-    let v_bc: DmTensor<
-        bf16,
-        Chips,
-        GqaCl<W>,
-        SharedRgBcastSl<W, KvHeads, Block, TOP_K>,
-        m![Block, Head],
-    > = v_hbm.to_dm(&mut device.tdma);
-    // SAFETY: replicated `V` pages across `ShRowGroups` match `SharedSl` slice-for-slice.
-    let v_dm: DmTensor<bf16, Chips, GqaCl<W>, SharedSl<W, KvHeads, Block, TOP_K>, m![Block, Head]> =
-        unsafe { v_bc.reshape() };
+    let v_dm = gather_shared(device, cache.v.view());
 
     let probs_trf: TrfTensor<
         bf16,

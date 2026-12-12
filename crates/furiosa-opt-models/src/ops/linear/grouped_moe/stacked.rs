@@ -2094,7 +2094,7 @@ fn run_slot_out_with<
     let mut slot_out = HbmTensor::<bf16, Chips, m![{ Sc<Rows, TopK> }, Hidden]>::new();
 
     let mut run_general = true;
-    if const { Rows::SIZE <= 64 } {
+    if const { Rows::SIZE <= 128 } {
         if let Some(live) = live_rows {
             if (live.view().to_spm(&mut device.tdma) as usize) == 1 {
                 run_general = false;
@@ -8258,12 +8258,79 @@ fn shift_packed<Rows: AxisName, Experts: AxisName, Chips: M, const STEP: usize>(
     }
 }
 
+fn fast_prefix_step<
+    Rows: AxisName,
+    Experts: AxisName,
+    Chips: M,
+    const K: usize,
+    const REM: usize,
+>(
+    device: &mut Device,
+    ps: &ExpertPacked<i32, Experts, Rows, Chips>,
+) -> ExpertPacked<i32, Experts, Rows, Chips> {
+    let lo_vrf: VrfTensor<
+        i32,
+        Chips,
+        CompactCl,
+        CompactSl<Experts>,
+        m![Rows / 8 = ({ Cl<REM> }), Rows % 8],
+    > = device
+        .sub
+        .begin(
+            ps.view()
+                .tile::<m![Rows / 8], REM, m![Rows / 8 = ({ Cl<REM> }) # (Rows / 8), Rows % 8]>(0)
+                .unpad::<m![Rows / 8 = ({ Cl<REM> }), Rows % 8]>(),
+        )
+        .fetch::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .collect::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .to_vrf();
+    let mut out: ExpertPacked<i32, Experts, Rows, Chips> = DmTensor::new();
+    device
+        .main
+        .begin(
+            ps.view()
+                .tile::<m![Rows / 8], K, m![Rows / 8 = ({ Cl<K> }) # (Rows / 8), Rows % 8]>(0)
+                .unpad::<m![Rows / 8 = ({ Cl<K> }), Rows % 8]>(),
+        )
+        .fetch::<m![Rows / 8 = ({ Cl<K> })], m![Rows % 8]>()
+        .collect::<m![Rows / 8 = ({ Cl<K> })], m![Rows % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_final()
+        .commit_trim::<m![Rows % 8]>()
+        .commit_view(
+            out.view_mut()
+                .tile::<m![Rows / 8], K, m![Rows / 8 = ({ Cl<K> }) #{!} (Rows / 8), Rows % 8]>(0),
+        );
+    device
+        .main
+        .begin(
+            ps.view()
+                .tile::<m![Rows / 8], REM, m![Rows / 8 = ({ Cl<REM> }) # (Rows / 8), Rows % 8]>(K)
+                .unpad::<m![Rows / 8 = ({ Cl<REM> }), Rows % 8]>(),
+        )
+        .fetch::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .collect::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::AddFxp, &lo_vrf)
+        .vector_final()
+        .commit_trim::<m![Rows % 8]>()
+        .commit_view(
+            out.view_mut()
+                .tile::<m![Rows / 8], REM, m![Rows / 8 = ({ Cl<REM> }) #{!} (Rows / 8), Rows % 8]>(
+                    K,
+                ),
+        );
+    out
+}
+
 fn prefix_step<Rows: AxisName, Experts: AxisName, Chips: M, const STEP: usize>(
     device: &mut Device,
     ps: &ExpertPacked<i32, Experts, Rows, Chips>,
 ) -> ExpertPacked<i32, Experts, Rows, Chips> {
     if const { STEP >= Rows::SIZE } {
-        return device
+        device
             .main
             .begin(ps.view())
             .fetch::<m![Rows / 8], m![Rows % 8]>()
@@ -8272,117 +8339,219 @@ fn prefix_step<Rows: AxisName, Experts: AxisName, Chips: M, const STEP: usize>(
             .vector_intra_slice_tag(TagMode::Zero)
             .vector_final()
             .commit_trim::<m![Rows % 8]>()
-            .commit();
+            .commit()
+    } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 1 } {
+        fast_prefix_step::<Rows, Experts, Chips, 1, 63>(device, ps)
+    } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 2 } {
+        fast_prefix_step::<Rows, Experts, Chips, 2, 62>(device, ps)
+    } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 4 } {
+        fast_prefix_step::<Rows, Experts, Chips, 4, 60>(device, ps)
+    } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 8 } {
+        fast_prefix_step::<Rows, Experts, Chips, 8, 56>(device, ps)
+    } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 16 } {
+        fast_prefix_step::<Rows, Experts, Chips, 16, 48>(device, ps)
+    } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 32 } {
+        fast_prefix_step::<Rows, Experts, Chips, 32, 32>(device, ps)
+    } else if const { Rows::SIZE / 8 == 32 && STEP >= 8 && STEP / 8 == 1 } {
+        fast_prefix_step::<Rows, Experts, Chips, 1, 31>(device, ps)
+    } else if const { Rows::SIZE / 8 == 32 && STEP >= 8 && STEP / 8 == 2 } {
+        fast_prefix_step::<Rows, Experts, Chips, 2, 30>(device, ps)
+    } else if const { Rows::SIZE / 8 == 32 && STEP >= 8 && STEP / 8 == 4 } {
+        fast_prefix_step::<Rows, Experts, Chips, 4, 28>(device, ps)
+    } else if const { Rows::SIZE / 8 == 32 && STEP >= 8 && STEP / 8 == 8 } {
+        fast_prefix_step::<Rows, Experts, Chips, 8, 24>(device, ps)
+    } else if const { Rows::SIZE / 8 == 32 && STEP >= 8 && STEP / 8 == 16 } {
+        fast_prefix_step::<Rows, Experts, Chips, 16, 16>(device, ps)
+    } else if const { Rows::SIZE / 8 == 16 && STEP >= 8 && STEP / 8 == 1 } {
+        fast_prefix_step::<Rows, Experts, Chips, 1, 15>(device, ps)
+    } else if const { Rows::SIZE / 8 == 16 && STEP >= 8 && STEP / 8 == 2 } {
+        fast_prefix_step::<Rows, Experts, Chips, 2, 14>(device, ps)
+    } else if const { Rows::SIZE / 8 == 16 && STEP >= 8 && STEP / 8 == 4 } {
+        fast_prefix_step::<Rows, Experts, Chips, 4, 12>(device, ps)
+    } else if const { Rows::SIZE / 8 == 16 && STEP >= 8 && STEP / 8 == 8 } {
+        fast_prefix_step::<Rows, Experts, Chips, 8, 8>(device, ps)
+    } else if const { Rows::SIZE / 8 == 8 && STEP >= 8 && STEP / 8 == 1 } {
+        fast_prefix_step::<Rows, Experts, Chips, 1, 7>(device, ps)
+    } else if const { Rows::SIZE / 8 == 8 && STEP >= 8 && STEP / 8 == 2 } {
+        fast_prefix_step::<Rows, Experts, Chips, 2, 6>(device, ps)
+    } else if const { Rows::SIZE / 8 == 8 && STEP >= 8 && STEP / 8 == 4 } {
+        fast_prefix_step::<Rows, Experts, Chips, 4, 4>(device, ps)
+    } else if const { Rows::SIZE / 8 == 4 && STEP >= 8 && STEP / 8 == 1 } {
+        fast_prefix_step::<Rows, Experts, Chips, 1, 3>(device, ps)
+    } else if const { Rows::SIZE / 8 == 4 && STEP >= 8 && STEP / 8 == 2 } {
+        fast_prefix_step::<Rows, Experts, Chips, 2, 2>(device, ps)
+    } else {
+        let shifted = shift_packed::<Rows, Experts, Chips, STEP>(device, ps, 0, false);
+        let sh_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
+            .sub
+            .begin(shifted.view())
+            .fetch::<m![Rows / 8], m![Rows % 8]>()
+            .collect::<m![Rows / 8], m![Rows % 8]>()
+            .to_vrf();
+        device
+            .main
+            .begin(ps.view())
+            .fetch::<m![Rows / 8], m![Rows % 8]>()
+            .collect::<m![Rows / 8], m![Rows % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::AddFxp, &sh_vrf)
+            .vector_final()
+            .commit_trim::<m![Rows % 8]>()
+            .commit()
     }
-    macro_rules! fast_prefix {
-        ($n:literal, $k:literal, $rem:literal) => {
-            if const { Rows::SIZE / 8 == $n && STEP >= 8 && STEP / 8 == $k } {
-                let lo_vrf: VrfTensor<
-                    i32,
-                    Chips,
-                    CompactCl,
-                    CompactSl<Experts>,
-                    m![Rows / 8 = ({ Cl<$rem> }), Rows % 8],
-                > = device
-                    .sub
-                    .begin(
-                        ps.view()
-                            .tile::<m![Rows / 8], $rem, m![
-                                Rows / 8 = ({ Cl<$rem> }) # (Rows / 8),
-                                Rows % 8
-                            ]>(0)
-                            .unpad::<m![Rows / 8 = ({ Cl<$rem> }), Rows % 8]>(),
-                    )
-                    .fetch::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .collect::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .to_vrf();
-                let mut out: ExpertPacked<i32, Experts, Rows, Chips> = DmTensor::new();
-                device
-                    .main
-                    .begin(
-                        ps.view()
-                            .tile::<m![Rows / 8], $k, m![
-                                Rows / 8 = ({ Cl<$k> }) # (Rows / 8),
-                                Rows % 8
-                            ]>(0)
-                            .unpad::<m![Rows / 8 = ({ Cl<$k> }), Rows % 8]>(),
-                    )
-                    .fetch::<m![Rows / 8 = ({ Cl<$k> })], m![Rows % 8]>()
-                    .collect::<m![Rows / 8 = ({ Cl<$k> })], m![Rows % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_final()
-                    .commit_trim::<m![Rows % 8]>()
-                    .commit_view(out.view_mut().tile::<m![Rows / 8], $k, m![
-                        Rows / 8 = ({ Cl<$k> }) #{!} (Rows / 8),
-                        Rows % 8
-                    ]>(0));
-                device
-                    .main
-                    .begin(
-                        ps.view()
-                            .tile::<m![Rows / 8], $rem, m![
-                                Rows / 8 = ({ Cl<$rem> }) # (Rows / 8),
-                                Rows % 8
-                            ]>($k)
-                            .unpad::<m![Rows / 8 = ({ Cl<$rem> }), Rows % 8]>(),
-                    )
-                    .fetch::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .collect::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_fxp(FxpBinaryOp::AddFxp, &lo_vrf)
-                    .vector_final()
-                    .commit_trim::<m![Rows % 8]>()
-                    .commit_view(out.view_mut().tile::<m![Rows / 8], $rem, m![
-                        Rows / 8 = ({ Cl<$rem> }) #{!} (Rows / 8),
-                        Rows % 8
-                    ]>($k));
-                return out;
-            }
-        };
-    }
-    fast_prefix!(64, 1, 63);
-    fast_prefix!(64, 2, 62);
-    fast_prefix!(64, 4, 60);
-    fast_prefix!(64, 8, 56);
-    fast_prefix!(64, 16, 48);
-    fast_prefix!(64, 32, 32);
-    fast_prefix!(32, 1, 31);
-    fast_prefix!(32, 2, 30);
-    fast_prefix!(32, 4, 28);
-    fast_prefix!(32, 8, 24);
-    fast_prefix!(32, 16, 16);
-    fast_prefix!(8, 1, 7);
-    fast_prefix!(8, 2, 6);
-    fast_prefix!(8, 4, 4);
-    fast_prefix!(4, 1, 3);
-    fast_prefix!(4, 2, 2);
-    fast_prefix!(16, 1, 15);
-    fast_prefix!(16, 2, 14);
-    fast_prefix!(16, 4, 12);
-    fast_prefix!(16, 8, 8);
-    fast_prefix!(8, 1, 7);
-    fast_prefix!(8, 2, 6);
-    fast_prefix!(8, 4, 4);
-    let shifted = shift_packed::<Rows, Experts, Chips, STEP>(device, ps, 0, false);
-    let sh_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
+}
+
+fn fast_butterfly_step<
+    Rows: AxisName,
+    Experts: AxisName,
+    Chips: M,
+    const K: usize,
+    const REM: usize,
+>(
+    device: &mut Device,
+    state: &ExpertPacked<i32, Experts, Rows, Chips>,
+    bit: &ExpertPacked<i32, Experts, Rows, Chips>,
+) -> ExpertPacked<i32, Experts, Rows, Chips> {
+    let state_hi_vrf: VrfTensor<
+        i32,
+        Chips,
+        CompactCl,
+        CompactSl<Experts>,
+        m![Rows / 8 = ({ Cl<REM> }), Rows % 8],
+    > = device
         .sub
-        .begin(shifted.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
+        .begin(
+            state
+                .view()
+                .tile::<m![Rows / 8], REM, m![Rows / 8 = ({ Cl<REM> }) # (Rows / 8), Rows % 8]>(K)
+                .unpad::<m![Rows / 8 = ({ Cl<REM> }), Rows % 8]>(),
+        )
+        .fetch::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .collect::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .to_vrf();
+    let mv_vrf: VrfTensor<
+        i32,
+        Chips,
+        CompactCl,
+        CompactSl<Experts>,
+        m![Rows / 8 = ({ Cl<REM> }), Rows % 8],
+    > = device
+        .main
+        .begin(
+            bit.view()
+                .tile::<m![Rows / 8], REM, m![Rows / 8 = ({ Cl<REM> }) # (Rows / 8), Rows % 8]>(K)
+                .unpad::<m![Rows / 8 = ({ Cl<REM> }), Rows % 8]>(),
+        )
+        .fetch::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .collect::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Equal(0),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_logic(
+            LogicBinaryOpI32::BitOr,
+            Branched::imm(MATCHED, -1).rf(NOT_MATCHED, &state_hi_vrf),
+        )
+        .vector_final()
+        .to_vrf(&mut device.sub);
+    let state_lo_vrf: VrfTensor<
+        i32,
+        Chips,
+        CompactCl,
+        CompactSl<Experts>,
+        m![Rows / 8 = ({ Cl<REM> }), Rows % 8],
+    > = device
+        .sub
+        .begin(
+            state
+                .view()
+                .tile::<m![Rows / 8], REM, m![Rows / 8 = ({ Cl<REM> }) # (Rows / 8), Rows % 8]>(0)
+                .unpad::<m![Rows / 8 = ({ Cl<REM> }), Rows % 8]>(),
+        )
+        .fetch::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .collect::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .to_vrf();
+    let mut out: ExpertPacked<i32, Experts, Rows, Chips> = DmTensor::new();
+    device
+        .main
+        .begin(
+            bit.view()
+                .tile::<m![Rows / 8], REM, m![Rows / 8 = ({ Cl<REM> }) # (Rows / 8), Rows % 8]>(0)
+                .unpad::<m![Rows / 8 = ({ Cl<REM> }), Rows % 8]>(),
+        )
+        .fetch::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .collect::<m![Rows / 8 = ({ Cl<REM> })], m![Rows % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Equal(0),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_logic(
+            LogicBinaryOpI32::BitOr,
+            Branched::imm(NOT_MATCHED, -1).rf(MATCHED, &state_lo_vrf),
+        )
+        .vector_clip(ClipBinaryOpI32::Max, &mv_vrf)
+        .vector_final()
+        .commit_trim::<m![Rows % 8]>()
+        .commit_view(
+            out.view_mut()
+                .tile::<m![Rows / 8], REM, m![Rows / 8 = ({ Cl<REM> }) #{!} (Rows / 8), Rows % 8]>(
+                    0,
+                ),
+        );
+    let state_tail_vrf: VrfTensor<
+        i32,
+        Chips,
+        CompactCl,
+        CompactSl<Experts>,
+        m![Rows / 8 = ({ Cl<K> }), Rows % 8],
+    > = device
+        .sub
+        .begin(
+            state
+                .view()
+                .tile::<m![Rows / 8], K, m![Rows / 8 = ({ Cl<K> }) # (Rows / 8), Rows % 8]>(REM)
+                .unpad::<m![Rows / 8 = ({ Cl<K> }), Rows % 8]>(),
+        )
+        .fetch::<m![Rows / 8 = ({ Cl<K> })], m![Rows % 8]>()
+        .collect::<m![Rows / 8 = ({ Cl<K> })], m![Rows % 8]>()
         .to_vrf();
     device
         .main
-        .begin(ps.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
+        .begin(
+            bit.view()
+                .tile::<m![Rows / 8], K, m![Rows / 8 = ({ Cl<K> }) # (Rows / 8), Rows % 8]>(REM)
+                .unpad::<m![Rows / 8 = ({ Cl<K> }), Rows % 8]>(),
+        )
+        .fetch::<m![Rows / 8 = ({ Cl<K> })], m![Rows % 8]>()
+        .collect::<m![Rows / 8 = ({ Cl<K> })], m![Rows % 8]>()
         .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_fxp(FxpBinaryOp::AddFxp, &sh_vrf)
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Equal(0),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_logic(
+            LogicBinaryOpI32::BitOr,
+            Branched::imm(NOT_MATCHED, -1).rf(MATCHED, &state_tail_vrf),
+        )
         .vector_final()
         .commit_trim::<m![Rows % 8]>()
-        .commit()
+        .commit_view(
+            out.view_mut()
+                .tile::<m![Rows / 8], K, m![Rows / 8 = ({ Cl<K> }) #{!} (Rows / 8), Rows % 8]>(REM),
+        );
+    out
 }
 
 fn butterfly_step<Rows: AxisName, Experts: AxisName, Chips: M, const STEP: usize>(
@@ -8390,275 +8559,135 @@ fn butterfly_step<Rows: AxisName, Experts: AxisName, Chips: M, const STEP: usize
     state: ExpertPacked<i32, Experts, Rows, Chips>,
 ) -> ExpertPacked<i32, Experts, Rows, Chips> {
     if const { STEP >= Rows::SIZE } {
-        return state;
+        state
+    } else {
+        let bit: ExpertPacked<i32, Experts, Rows, Chips> = device
+            .main
+            .begin(state.view())
+            .fetch::<m![Rows / 8], m![Rows % 8]>()
+            .collect::<m![Rows / 8], m![Rows % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([
+                Cmp::Less(0),
+                Cmp::False,
+                Cmp::False,
+                Cmp::False,
+            ]))
+            .vector_logic(
+                LogicBinaryOpI32::BitAnd,
+                Branched::imm(MATCHED, 0).imm(NOT_MATCHED, STEP as i32),
+            )
+            .vector_final()
+            .commit_trim::<m![Rows % 8]>()
+            .commit();
+        if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 1 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 1, 63>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 2 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 2, 62>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 4 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 4, 60>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 8 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 8, 56>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 16 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 16, 48>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 64 && STEP >= 8 && STEP / 8 == 32 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 32, 32>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 32 && STEP >= 8 && STEP / 8 == 1 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 1, 31>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 32 && STEP >= 8 && STEP / 8 == 2 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 2, 30>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 32 && STEP >= 8 && STEP / 8 == 4 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 4, 28>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 32 && STEP >= 8 && STEP / 8 == 8 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 8, 24>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 32 && STEP >= 8 && STEP / 8 == 16 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 16, 16>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 16 && STEP >= 8 && STEP / 8 == 1 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 1, 15>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 16 && STEP >= 8 && STEP / 8 == 2 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 2, 14>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 16 && STEP >= 8 && STEP / 8 == 4 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 4, 12>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 16 && STEP >= 8 && STEP / 8 == 8 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 8, 8>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 8 && STEP >= 8 && STEP / 8 == 1 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 1, 7>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 8 && STEP >= 8 && STEP / 8 == 2 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 2, 6>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 8 && STEP >= 8 && STEP / 8 == 4 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 4, 4>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 4 && STEP >= 8 && STEP / 8 == 1 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 1, 3>(device, &state, &bit)
+        } else if const { Rows::SIZE / 8 == 4 && STEP >= 8 && STEP / 8 == 2 } {
+            fast_butterfly_step::<Rows, Experts, Chips, 2, 2>(device, &state, &bit)
+        } else {
+            let state_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
+                .sub
+                .begin(state.view())
+                .fetch::<m![Rows / 8], m![Rows % 8]>()
+                .collect::<m![Rows / 8], m![Rows % 8]>()
+                .to_vrf();
+            let move_state: ExpertPacked<i32, Experts, Rows, Chips> = device
+                .main
+                .begin(bit.view())
+                .fetch::<m![Rows / 8], m![Rows % 8]>()
+                .collect::<m![Rows / 8], m![Rows % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Equal(0),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                .vector_logic(
+                    LogicBinaryOpI32::BitOr,
+                    Branched::imm(MATCHED, -1).rf(NOT_MATCHED, &state_vrf),
+                )
+                .vector_final()
+                .commit_trim::<m![Rows % 8]>()
+                .commit();
+            let stay_state: ExpertPacked<i32, Experts, Rows, Chips> = device
+                .main
+                .begin(bit.view())
+                .fetch::<m![Rows / 8], m![Rows % 8]>()
+                .collect::<m![Rows / 8], m![Rows % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([
+                    Cmp::Equal(0),
+                    Cmp::False,
+                    Cmp::False,
+                    Cmp::False,
+                ]))
+                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+                .vector_logic(
+                    LogicBinaryOpI32::BitOr,
+                    Branched::imm(NOT_MATCHED, -1).rf(MATCHED, &state_vrf),
+                )
+                .vector_final()
+                .commit_trim::<m![Rows % 8]>()
+                .commit();
+            let moved_state =
+                shift_packed::<Rows, Experts, Chips, STEP>(device, &move_state, -1, true);
+            let mv_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
+                .sub
+                .begin(moved_state.view())
+                .fetch::<m![Rows / 8], m![Rows % 8]>()
+                .collect::<m![Rows / 8], m![Rows % 8]>()
+                .to_vrf();
+            device
+                .main
+                .begin(stay_state.view())
+                .fetch::<m![Rows / 8], m![Rows % 8]>()
+                .collect::<m![Rows / 8], m![Rows % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpI32::Max, &mv_vrf)
+                .vector_final()
+                .commit_trim::<m![Rows % 8]>()
+                .commit()
+        }
     }
-    let bit: ExpertPacked<i32, Experts, Rows, Chips> = device
-        .main
-        .begin(state.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([
-            Cmp::Less(0),
-            Cmp::False,
-            Cmp::False,
-            Cmp::False,
-        ]))
-        .vector_logic(
-            LogicBinaryOpI32::BitAnd,
-            Branched::imm(MATCHED, 0).imm(NOT_MATCHED, STEP as i32),
-        )
-        .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit();
-    macro_rules! fast_butterfly {
-        ($n:literal, $k:literal, $rem:literal) => {
-            if const { Rows::SIZE / 8 == $n && STEP >= 8 && STEP / 8 == $k } {
-                let state_hi_vrf: VrfTensor<
-                    i32,
-                    Chips,
-                    CompactCl,
-                    CompactSl<Experts>,
-                    m![Rows / 8 = ({ Cl<$rem> }), Rows % 8],
-                > = device
-                    .sub
-                    .begin(
-                        state
-                            .view()
-                            .tile::<m![Rows / 8], $rem, m![
-                                Rows / 8 = ({ Cl<$rem> }) # (Rows / 8),
-                                Rows % 8
-                            ]>($k)
-                            .unpad::<m![Rows / 8 = ({ Cl<$rem> }), Rows % 8]>(),
-                    )
-                    .fetch::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .collect::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .to_vrf();
-                let mv_vrf: VrfTensor<
-                    i32,
-                    Chips,
-                    CompactCl,
-                    CompactSl<Experts>,
-                    m![Rows / 8 = ({ Cl<$rem> }), Rows % 8],
-                > = device
-                    .main
-                    .begin(
-                        bit.view()
-                            .tile::<m![Rows / 8], $rem, m![
-                                Rows / 8 = ({ Cl<$rem> }) # (Rows / 8),
-                                Rows % 8
-                            ]>($k)
-                            .unpad::<m![Rows / 8 = ({ Cl<$rem> }), Rows % 8]>(),
-                    )
-                    .fetch::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .collect::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Comparison([
-                        Cmp::Equal(0),
-                        Cmp::False,
-                        Cmp::False,
-                        Cmp::False,
-                    ]))
-                    .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-                    .vector_logic(
-                        LogicBinaryOpI32::BitOr,
-                        Branched::imm(MATCHED, -1).rf(NOT_MATCHED, &state_hi_vrf),
-                    )
-                    .vector_final()
-                    .to_vrf(&mut device.sub);
-                let state_lo_vrf: VrfTensor<
-                    i32,
-                    Chips,
-                    CompactCl,
-                    CompactSl<Experts>,
-                    m![Rows / 8 = ({ Cl<$rem> }), Rows % 8],
-                > = device
-                    .sub
-                    .begin(
-                        state
-                            .view()
-                            .tile::<m![Rows / 8], $rem, m![
-                                Rows / 8 = ({ Cl<$rem> }) # (Rows / 8),
-                                Rows % 8
-                            ]>(0)
-                            .unpad::<m![Rows / 8 = ({ Cl<$rem> }), Rows % 8]>(),
-                    )
-                    .fetch::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .collect::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .to_vrf();
-                let mut out: ExpertPacked<i32, Experts, Rows, Chips> = DmTensor::new();
-                device
-                    .main
-                    .begin(
-                        bit.view()
-                            .tile::<m![Rows / 8], $rem, m![
-                                Rows / 8 = ({ Cl<$rem> }) # (Rows / 8),
-                                Rows % 8
-                            ]>(0)
-                            .unpad::<m![Rows / 8 = ({ Cl<$rem> }), Rows % 8]>(),
-                    )
-                    .fetch::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .collect::<m![Rows / 8 = ({ Cl<$rem> })], m![Rows % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Comparison([
-                        Cmp::Equal(0),
-                        Cmp::False,
-                        Cmp::False,
-                        Cmp::False,
-                    ]))
-                    .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-                    .vector_logic(
-                        LogicBinaryOpI32::BitOr,
-                        Branched::imm(NOT_MATCHED, -1).rf(MATCHED, &state_lo_vrf),
-                    )
-                    .vector_clip(ClipBinaryOpI32::Max, &mv_vrf)
-                    .vector_final()
-                    .commit_trim::<m![Rows % 8]>()
-                    .commit_view(out.view_mut().tile::<m![Rows / 8], $rem, m![
-                        Rows / 8 = ({ Cl<$rem> }) #{!} (Rows / 8),
-                        Rows % 8
-                    ]>(0));
-                let state_tail_vrf: VrfTensor<
-                    i32,
-                    Chips,
-                    CompactCl,
-                    CompactSl<Experts>,
-                    m![Rows / 8 = ({ Cl<$k> }), Rows % 8],
-                > = device
-                    .sub
-                    .begin(
-                        state
-                            .view()
-                            .tile::<m![Rows / 8], $k, m![
-                                Rows / 8 = ({ Cl<$k> }) # (Rows / 8),
-                                Rows % 8
-                            ]>($rem)
-                            .unpad::<m![Rows / 8 = ({ Cl<$k> }), Rows % 8]>(),
-                    )
-                    .fetch::<m![Rows / 8 = ({ Cl<$k> })], m![Rows % 8]>()
-                    .collect::<m![Rows / 8 = ({ Cl<$k> })], m![Rows % 8]>()
-                    .to_vrf();
-                device
-                    .main
-                    .begin(
-                        bit.view()
-                            .tile::<m![Rows / 8], $k, m![
-                                Rows / 8 = ({ Cl<$k> }) # (Rows / 8),
-                                Rows % 8
-                            ]>($rem)
-                            .unpad::<m![Rows / 8 = ({ Cl<$k> }), Rows % 8]>(),
-                    )
-                    .fetch::<m![Rows / 8 = ({ Cl<$k> })], m![Rows % 8]>()
-                    .collect::<m![Rows / 8 = ({ Cl<$k> })], m![Rows % 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Comparison([
-                        Cmp::Equal(0),
-                        Cmp::False,
-                        Cmp::False,
-                        Cmp::False,
-                    ]))
-                    .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-                    .vector_logic(
-                        LogicBinaryOpI32::BitOr,
-                        Branched::imm(NOT_MATCHED, -1).rf(MATCHED, &state_tail_vrf),
-                    )
-                    .vector_final()
-                    .commit_trim::<m![Rows % 8]>()
-                    .commit_view(out.view_mut().tile::<m![Rows / 8], $k, m![
-                        Rows / 8 = ({ Cl<$k> }) #{!} (Rows / 8),
-                        Rows % 8
-                    ]>($rem));
-                return out;
-            }
-        };
-    }
-    fast_butterfly!(64, 1, 63);
-    fast_butterfly!(64, 2, 62);
-    fast_butterfly!(64, 4, 60);
-    fast_butterfly!(64, 8, 56);
-    fast_butterfly!(64, 16, 48);
-    fast_butterfly!(64, 32, 32);
-    fast_butterfly!(32, 1, 31);
-    fast_butterfly!(32, 2, 30);
-    fast_butterfly!(32, 4, 28);
-    fast_butterfly!(32, 8, 24);
-    fast_butterfly!(32, 16, 16);
-    fast_butterfly!(16, 1, 15);
-    fast_butterfly!(16, 2, 14);
-    fast_butterfly!(16, 4, 12);
-    fast_butterfly!(16, 8, 8);
-    fast_butterfly!(8, 1, 7);
-    fast_butterfly!(8, 2, 6);
-    fast_butterfly!(8, 4, 4);
-    fast_butterfly!(8, 1, 7);
-    fast_butterfly!(8, 2, 6);
-    fast_butterfly!(8, 4, 4);
-    fast_butterfly!(4, 1, 3);
-    fast_butterfly!(4, 2, 2);
-    let state_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
-        .sub
-        .begin(state.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .to_vrf();
-    let move_state: ExpertPacked<i32, Experts, Rows, Chips> = device
-        .main
-        .begin(bit.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([
-            Cmp::Equal(0),
-            Cmp::False,
-            Cmp::False,
-            Cmp::False,
-        ]))
-        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-        .vector_logic(
-            LogicBinaryOpI32::BitOr,
-            Branched::imm(MATCHED, -1).rf(NOT_MATCHED, &state_vrf),
-        )
-        .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit();
-    let stay_state: ExpertPacked<i32, Experts, Rows, Chips> = device
-        .main
-        .begin(bit.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([
-            Cmp::Equal(0),
-            Cmp::False,
-            Cmp::False,
-            Cmp::False,
-        ]))
-        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-        .vector_logic(
-            LogicBinaryOpI32::BitOr,
-            Branched::imm(NOT_MATCHED, -1).rf(MATCHED, &state_vrf),
-        )
-        .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit();
-    let moved_state = shift_packed::<Rows, Experts, Chips, STEP>(device, &move_state, -1, true);
-    let mv_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
-        .sub
-        .begin(moved_state.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .to_vrf();
-    device
-        .main
-        .begin(stay_state.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_clip(ClipBinaryOpI32::Max, &mv_vrf)
-        .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit()
 }
 
 fn compact_keys_to_waves<

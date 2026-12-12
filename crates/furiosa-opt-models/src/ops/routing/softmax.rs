@@ -581,10 +581,22 @@ impl<
         type DualSel<T, R, K, C> = DmTensor<T, C, DualCl<R>, DualSl<R>, m![K, 1 # 2]>;
 
         let logits_dm: DualExpert<D, Rows, Experts, Chips> = logits.to_dm(&mut device.tdma);
-        let ranks_raw: DmTensor<i32, Chips, m![2], m![256], m![Experts]> =
-            self.ranks.borrow().to_dm(&mut device.tdma);
-        // SAFETY: Every cluster and slice holds the same reversed-rank vector.
-        let ranks_dm: DualExpert<i32, Rows, Experts, Chips> = unsafe { ranks_raw.reshape() };
+        let ranks_dm: DualExpert<i32, Rows, Experts, Chips> = if const { Rows::SIZE == 64 } {
+            let r: DmTensor<i32, Chips, m![2], m![32 # 256], m![Experts]> =
+                self.ranks.borrow().to_dm(&mut device.tdma);
+            // SAFETY: Every active slice across both clusters holds the same reversed-rank vector.
+            unsafe { r.reshape() }
+        } else if const { Rows::SIZE == 256 } {
+            let r: DmTensor<i32, Chips, m![2], m![128 # 256], m![Experts]> =
+                self.ranks.borrow().to_dm(&mut device.tdma);
+            // SAFETY: Every active slice across both clusters holds the same reversed-rank vector.
+            unsafe { r.reshape() }
+        } else {
+            let r: DmTensor<i32, Chips, m![2], m![256], m![Experts]> =
+                self.ranks.borrow().to_dm(&mut device.tdma);
+            // SAFETY: Every cluster and slice holds the same reversed-rank vector.
+            unsafe { r.reshape() }
+        };
 
         let (chosen_ids, weights): (
             DualSel<i32, Rows, TopK, Chips>,

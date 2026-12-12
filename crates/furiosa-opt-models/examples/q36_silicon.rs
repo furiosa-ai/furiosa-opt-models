@@ -14,10 +14,10 @@ use furiosa_opt_models::models::decoder::hybrid::qwen3_6_moe::layers::{
     FullStep40L512, Gather, GdnConv, GdnConvState, GdnFullState, GdnLayerGates, GdnLayerGates512,
     GdnLayerState, GdnMoeFused, GdnMoeFused512, GdnMoeLayer, GdnMoeLayer512, LayerRowAxis,
     LayerRowAxis512, LocalKvHeads, LocalKvWidth, LocalQkvzWidth, LocalQueries, LocalValWidth,
-    MlpPrep, Q36LogitRouter, Q36Routed512, SelectedOffsets, SelectedRows, ShardLayerRows512,
-    ShardRows512, Step40L, Step40L512, q36_attn_moe_layer, q36_attn_moe_layer_r512,
-    q36_full_step_40l, q36_full_step_40l_r512, q36_gdn_moe_layer, q36_gdn_moe_layer_r512,
-    q36_step_40l, q36_step_40l_r512,
+    LocalVocabulary, MlpPrep, Q36LogitRouter, Q36Routed512, SelectedOffsets, SelectedRows,
+    ShardLayerRows512, ShardRows512, Step40L, Step40L512, q36_attn_moe_layer,
+    q36_attn_moe_layer_r512, q36_full_step_40l, q36_full_step_40l_r512, q36_gdn_moe_layer,
+    q36_gdn_moe_layer_r512, q36_step_40l, q36_step_40l_r512,
 };
 use furiosa_opt_models::models::decoder::hybrid::qwen3_6_moe::{
     Chips, Experts, Fp8Linear, Head, Hidden, LocalIntermediate, LocalKeyHeads, NpuLayer,
@@ -2267,12 +2267,9 @@ async fn run_iter11_full_step(
 ) {
     let base = build_step_40l_model(device, true).await;
     let final_norm_w = upload_bf16::<m![Hidden]>(device, 1.0).await;
-    let lm_proj = upload_fp8::<Hidden, Vocabulary>(device, 0.25, 1.0 / 2048.0).await;
-    let ranks: Vec<i32> = (0..Vocabulary::SIZE)
-        .map(|i| (Vocabulary::SIZE - 1 - i) as i32)
-        .collect::<Vec<_>>()
-        .repeat(2);
-    let indices = HostTensor::<i32, m![{ Chips }, Vocabulary]>::from_vec(ranks.clone())
+    let lm_proj = upload_fp8::<Hidden, LocalVocabulary>(device, 0.25, 1.0 / 2048.0).await;
+    let ranks = ArgmaxSampler::<LocalVocabulary, Chips>::sharded_ranks_padded(2, Vocabulary::SIZE);
+    let indices = HostTensor::<i32, m![{ Chips }, LocalVocabulary]>::from_vec(ranks.clone())
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
@@ -2419,8 +2416,8 @@ async fn run_iter11_full_step(
     drop(model);
     let base512 = build_step_40l_r512_model(device, true).await;
     let final_norm_w512 = upload_bf16::<m![Hidden]>(device, 1.0).await;
-    let lm_proj512 = upload_fp8::<Hidden, Vocabulary>(device, 0.25, 1.0 / 2048.0).await;
-    let indices512 = HostTensor::<i32, m![{ Chips }, Vocabulary]>::from_vec(ranks)
+    let lm_proj512 = upload_fp8::<Hidden, LocalVocabulary>(device, 0.25, 1.0 / 2048.0).await;
+    let indices512 = HostTensor::<i32, m![{ Chips }, LocalVocabulary]>::from_vec(ranks)
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();

@@ -5916,22 +5916,36 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                running: &mut shard::Local<
             Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
         >| {
-            let (folded, stat) =
-                <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_fold(
-                    device,
-                    proj.view(),
-                    chunk
-                        .view()
-                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
-                    chunk
-                        .view()
-                        .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
-                    admitted.view(),
-                    carry,
-                    running,
-                );
-            *carry = folded;
-            *running = stat;
+            if const { <PackedTiles<Rows, KvHeads, N> as M>::SIZE <= 4 } {
+                let (folded, stat) =
+                    <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_fold(
+                        device,
+                        proj.view(),
+                        chunk
+                            .view()
+                            .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
+                        chunk
+                            .view()
+                            .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
+                        admitted.view(),
+                        carry,
+                        running,
+                    );
+                *carry = folded;
+                *running = stat;
+            } else {
+                let mut part =
+                    shard::Partial::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+                let mut lse =
+                    shard::Local::<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>::new();
+                attend_tile(device, proj, chunk, admitted, &mut part, &mut lse);
+                let (folded, stat) =
+                    <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::fold(
+                        device, carry, running, &part, &lse,
+                    );
+                *carry = folded;
+                *running = stat;
+            }
         };
 
         let active_tiles = if const { Windows::SIZE > 4 } {
@@ -5986,30 +6000,11 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         shard::Local<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>,
                         shard::Local<Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>,
                     ) {
-                        let mut wt: TileWeight<Rows, KvHeads, Groups, N, Chips> = DmTensor::new();
-                        let max_t = <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::qk_exp_shared::<
+                        <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::qk_softmax_shared_owned::<
                             TileRows<Rows, N>,
                             _,
                             _,
-                            _,
-                        >(device, proj.view(), key_trf, admitted.view(), wt.view_mut());
-                        let mut sum = shard::Local::<
-                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-                        >::new();
-                        <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::sum_shared::<
-                            TileRows<Rows, N>,
-                            _,
-                            _,
-                        >(device, wt.view(), sum.view_mut());
-                        let mut lse = shard::Local::<
-                            Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
-                        >::new();
-                        <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::lse_shared::<
-                            TileRows<Rows, N>,
-                            _,
-                            _,
-                        >(device, sum.view(), &max_t, lse.view_mut());
-                        (wt, sum, lse)
+                        >(device, proj.view(), key_trf, admitted.view())
                     };
                     let phase_b_init = |device: &mut Device,
                                         wt: &TileWeight<Rows, KvHeads, Groups, N, Chips>,
@@ -7526,6 +7521,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             *run = stat;
         };
 
+        let total_wins = rest + 1;
+        let quads = total_wins / 4;
         let idx0 = prepare_quad(device, 0);
         let (ch0, ad0) = load_quad(device, &idx0, 0);
         let mut carry4 = shard::Partial::<
@@ -7534,40 +7531,61 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         let mut run4 = shard::Local::<
             SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
         >::new();
-        <SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips> as shard::Partition>::attend::<
-            m![WinOne],
-            _,
-            _,
-            _,
-            _,
-            _,
-        >(
-            device,
-            proj4.view(),
-            ch0.view().tile::<m![KeyValue], 1, SplitHalf<Head>>(0),
-            ch0.view().tile::<m![KeyValue], 1, SplitHalf<Head>>(1),
-            ad0.view(),
-            carry4.view_mut(),
-            run4.view_mut(),
-        );
-
-        let total_wins = rest + 1;
-        let quads = total_wins / 4;
+        let attend_init_quad = |device: &mut Device,
+                                ch: &SplitChunk<PageRows, KvHeads, Head, WinQuad, Chips>,
+                                ad: &SplitBias<PageRows, KvHeads, Groups, WinQuad, Chips>,
+                                carry: &mut shard::Partial<
+            SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
+        >,
+                                run: &mut shard::Local<
+            SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
+        >| {
+            <SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips> as shard::Partition>::attend::<
+                m![WinOne],
+                _,
+                _,
+                _,
+                _,
+                _,
+            >(
+                device,
+                proj4.view(),
+                ch.view().tile::<m![KeyValue], 1, SplitHalf<Head>>(0),
+                ch.view().tile::<m![KeyValue], 1, SplitHalf<Head>>(1),
+                ad.view(),
+                carry.view_mut(),
+                run.view_mut(),
+            );
+        };
+        attend_init_quad(device, &ch0, &ad0, &mut carry4, &mut run4);
+        drop((ch0, ad0));
         let rest_quads = quads - 1;
-        let pairs_q = rest_quads / 2;
-        for p in 0..pairs_q {
-            let q0 = 2 * p + 1;
-            let q1 = 2 * p + 2;
+        let groups5 = rest_quads / 5;
+        for g in 0..groups5 {
+            let q0 = 5 * g + 1;
             let i0 = prepare_quad(device, q0);
-            let i1 = prepare_quad(device, q1);
             let (c0, a0) = load_quad(device, &i0, q0);
-            let (c1, a1) = load_quad(device, &i1, q1);
+            let i1 = prepare_quad(device, q0 + 1);
+            let (c1, a1) = load_quad(device, &i1, q0 + 1);
             attend_fold_quad(device, &c0, &a0, &mut carry4, &mut run4);
+            drop((c0, a0));
+            let i2 = prepare_quad(device, q0 + 2);
+            let (c2, a2) = load_quad(device, &i2, q0 + 2);
             attend_fold_quad(device, &c1, &a1, &mut carry4, &mut run4);
+            drop((c1, a1));
+            let i3 = prepare_quad(device, q0 + 3);
+            let (c3, a3) = load_quad(device, &i3, q0 + 3);
+            attend_fold_quad(device, &c2, &a2, &mut carry4, &mut run4);
+            drop((c2, a2));
+            let i4 = prepare_quad(device, q0 + 4);
+            let (c4, a4) = load_quad(device, &i4, q0 + 4);
+            attend_fold_quad(device, &c3, &a3, &mut carry4, &mut run4);
+            drop((c3, a3));
+            attend_fold_quad(device, &c4, &a4, &mut carry4, &mut run4);
         }
-        let rem_q = rest_quads % 2;
-        for r in 0..rem_q {
-            let q_idx = 2 * pairs_q + 1 + r;
+        let tail = rest_quads % 5;
+        for r in 0..tail {
+            let q_idx = 5 * groups5 + 1 + r;
             let idx = prepare_quad(device, q_idx);
             let (c, a) = load_quad(device, &idx, q_idx);
             attend_fold_quad(device, &c, &a, &mut carry4, &mut run4);

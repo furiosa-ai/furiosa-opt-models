@@ -13,9 +13,9 @@ use furiosa_opt_models::models::decoder::hybrid::qwen3_6_moe::layers::{
     DeltaKeyHead, DeltaValHead, FullStep40L, FullStep40L512, Gather, GdnConv, GdnConvState,
     GdnFullState, GdnLayerGates, GdnLayerGates512, GdnLayerState, GdnMoeFused, GdnMoeFused512,
     LayerRowAxis, LayerRowAxis512, LocalKvHeads, LocalKvWidth, LocalQkvzWidth, LocalQueries,
-    LocalValWidth, MlpPrep, Q36LogitRouter, SelectedOffsets, SelectedRows, ShardLayerRows512,
-    ShardRows512, Step40L, Step40L512, q36_full_step_40l, q36_full_step_40l_r512, q36_step_40l,
-    q36_step_40l_r512,
+    LocalValWidth, LocalVocabulary, MlpPrep, Q36LogitRouter, SelectedOffsets, SelectedRows,
+    ShardLayerRows512, ShardRows512, Step40L, Step40L512, q36_full_step_40l,
+    q36_full_step_40l_r512, q36_step_40l, q36_step_40l_r512,
 };
 use furiosa_opt_models::models::decoder::hybrid::qwen3_6_moe::{
     Chips, Experts, Fp8Linear, Head, Hidden, LocalIntermediate, LocalKeyHeads, Q36Router,
@@ -1550,15 +1550,52 @@ async fn run_iter11_full_step(
 ) {
     let base = build_step_40l_model(device, true).await;
     let final_norm_w = upload_bf16::<m![Hidden]>(device, 1.0).await;
-    let lm_proj = upload_fp8::<Hidden, Vocabulary>(device, 0.25, 1.0 / 2048.0).await;
-    let ranks: Vec<i32> = (0..Vocabulary::SIZE)
-        .map(|i| (Vocabulary::SIZE - 1 - i) as i32)
-        .collect::<Vec<_>>()
-        .repeat(2);
-    let indices = HostTensor::<i32, m![{ Chips }, Vocabulary]>::from_vec(ranks.clone())
+    let target_tok: usize = std::env::var("Q36_TARGET_TOK")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(42);
+    assert!(target_tok < Vocabulary::SIZE);
+    async fn upload_sharded_head(
+        device: &mut Device,
+        target_tok: usize,
+    ) -> (
+        RowSelectedLmHead<Fp8Linear<Hidden, LocalVocabulary>>,
+        ArgmaxSampler<LocalVocabulary, Chips>,
+    ) {
+        let valid_per_chip = Vocabulary::SIZE / 2;
+        let mut lm_scales = vec![0.0_f32; 2 * LocalVocabulary::SIZE];
+        for chip in 0..2 {
+            let base = chip * LocalVocabulary::SIZE;
+            for col in 0..valid_per_chip {
+                lm_scales[base + col] = 1.0 / 2048.0;
+            }
+        }
+        let target_chip = target_tok / valid_per_chip;
+        let target_local = target_tok % valid_per_chip;
+        lm_scales[target_chip * LocalVocabulary::SIZE + target_local] = 2.0 / 2048.0;
+        let n = <m![{ Chips }, { grouped::Packets<Hidden, LocalVocabulary> }] as M>::SIZE;
+        let codes = HostTensor::<
+            f8e4m3,
+            m![{ Chips }, { grouped::Packets<Hidden, LocalVocabulary> }],
+        >::from_vec(vec![f8e4m3::from_f32(0.25); n])
         .to_hbm(&mut device.pdma)
         .await
         .unwrap();
+        let scales = HostTensor::<f32, m![{ Chips }, LocalVocabulary]>::from_vec(lm_scales)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let lm_proj: Fp8Linear<Hidden, LocalVocabulary> =
+            Linear::new(Weight::new(fp8::Rows::new(codes, scales)));
+        let ranks =
+            ArgmaxSampler::<LocalVocabulary, Chips>::sharded_ranks_padded(2, Vocabulary::SIZE);
+        let indices = HostTensor::<i32, m![{ Chips }, LocalVocabulary]>::from_vec(ranks)
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        (RowSelectedLmHead::new(lm_proj), ArgmaxSampler::new(indices))
+    }
+    let (lm_head, sampler) = upload_sharded_head(device, target_tok).await;
     let model = FullStep40L {
         entry_norm: base.entry_norm,
         gdn: base.gdn,
@@ -1566,8 +1603,8 @@ async fn run_iter11_full_step(
         dequant: base.dequant,
         final_norm: RmsNorm::new(Weight::new(final_norm_w)),
         final_gather: Gather::default(),
-        lm_head: RowSelectedLmHead::new(lm_proj),
-        sampler: ArgmaxSampler::new(indices),
+        lm_head,
+        sampler,
     };
     let input: ShardLayerRows = upload_shard_input::<ShardRows>(device, true).await;
     let gates: GdnLayerGates = upload_gdn_gates::<DeltaChunks>(device, 0.5, 0.005).await;
@@ -1702,11 +1739,7 @@ async fn run_iter11_full_step(
     drop(model);
     let base512 = build_step_40l_r512_model(device, true).await;
     let final_norm_w512 = upload_bf16::<m![Hidden]>(device, 1.0).await;
-    let lm_proj512 = upload_fp8::<Hidden, Vocabulary>(device, 0.25, 1.0 / 2048.0).await;
-    let indices512 = HostTensor::<i32, m![{ Chips }, Vocabulary]>::from_vec(ranks)
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
+    let (lm_head512, sampler512) = upload_sharded_head(device, target_tok).await;
     let model512 = FullStep40L512 {
         entry_norm: base512.entry_norm,
         gdn: base512.gdn,
@@ -1714,8 +1747,8 @@ async fn run_iter11_full_step(
         dequant: base512.dequant,
         final_norm: RmsNorm::new(Weight::new(final_norm_w512)),
         final_gather: Gather::default(),
-        lm_head: RowSelectedLmHead::new(lm_proj512),
-        sampler: ArgmaxSampler::new(indices512),
+        lm_head: lm_head512,
+        sampler: sampler512,
     };
     let input512: ShardLayerRows512 = upload_shard_input::<ShardRows512>(device, true).await;
     let gates512: GdnLayerGates512 = upload_gdn_gates::<DeltaChunks512>(device, 0.5, 0.005).await;
