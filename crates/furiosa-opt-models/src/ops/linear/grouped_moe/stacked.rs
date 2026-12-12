@@ -982,48 +982,60 @@ where
         const {
             assert!(P::SIZE <= SmallMoeRows::SIZE && SmallMoeRows::SIZE <= Rows::SIZE);
         }
-        let x_pad: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = HbmTensor::new();
-        let mut x_dst: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> =
-            unsafe { x_pad.reshape() };
-        x.view().to_hbm_view(&mut device.tdma, x_dst.view_mut());
-        let x_64: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = unsafe { x_dst.reshape() };
+        if const { P::SIZE == SmallMoeRows::SIZE } {
+            crate::tensor::live::Small(self.run_for::<P>(
+                device,
+                x,
+                routes,
+                Some(residual),
+                Some(live),
+            ))
+        } else {
+            let x_pad: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = HbmTensor::new();
+            let mut x_dst: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> =
+                unsafe { x_pad.reshape() };
+            x.view().to_hbm_view(&mut device.tdma, x_dst.view_mut());
+            let x_64: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = unsafe { x_dst.reshape() };
 
-        let res_pad: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = HbmTensor::new();
-        let mut res_dst: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> =
-            unsafe { res_pad.reshape() };
-        residual
-            .view()
-            .to_hbm_view(&mut device.tdma, res_dst.view_mut());
-        let res_64: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = unsafe { res_dst.reshape() };
+            let res_pad: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> = HbmTensor::new();
+            let mut res_dst: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> =
+                unsafe { res_pad.reshape() };
+            residual
+                .view()
+                .to_hbm_view(&mut device.tdma, res_dst.view_mut());
+            let res_64: HbmTensor<bf16, Chips, m![SmallMoeRows, Hidden]> =
+                unsafe { res_dst.reshape() };
 
-        let idx_pad: HbmTensor<i32, Chips, m![SmallMoeRows, TopK, 1 # 2]> = HbmTensor::new();
-        let mut idx_dst: HbmTensor<i32, Chips, m![P # SmallMoeRows, TopK, 1 # 2]> =
-            unsafe { idx_pad.reshape() };
-        routes
-            .indices
-            .view()
-            .to_hbm_view(&mut device.tdma, idx_dst.view_mut());
-        let w_pad: HbmTensor<f32, Chips, m![SmallMoeRows, TopK, 1 # 2]> = HbmTensor::new();
-        let mut w_dst: HbmTensor<f32, Chips, m![P # SmallMoeRows, TopK, 1 # 2]> =
-            unsafe { w_pad.reshape() };
-        routes
-            .weights
-            .view()
-            .to_hbm_view(&mut device.tdma, w_dst.view_mut());
-        let routes_64: Routes<SmallMoeRows, TopK, Chips> = Routes {
-            indices: unsafe { idx_dst.reshape() },
-            weights: unsafe { w_dst.reshape() },
-        };
+            let idx_pad: HbmTensor<i32, Chips, m![SmallMoeRows, TopK, 1 # 2]> = HbmTensor::new();
+            let mut idx_dst: HbmTensor<i32, Chips, m![P # SmallMoeRows, TopK, 1 # 2]> =
+                unsafe { idx_pad.reshape() };
+            routes
+                .indices
+                .view()
+                .to_hbm_view(&mut device.tdma, idx_dst.view_mut());
+            let w_pad: HbmTensor<f32, Chips, m![SmallMoeRows, TopK, 1 # 2]> = HbmTensor::new();
+            let mut w_dst: HbmTensor<f32, Chips, m![P # SmallMoeRows, TopK, 1 # 2]> =
+                unsafe { w_pad.reshape() };
+            routes
+                .weights
+                .view()
+                .to_hbm_view(&mut device.tdma, w_dst.view_mut());
+            let routes_64: Routes<SmallMoeRows, TopK, Chips> = Routes {
+                indices: unsafe { idx_dst.reshape() },
+                weights: unsafe { w_dst.reshape() },
+            };
 
-        let out_64 =
-            self.run_for::<SmallMoeRows>(device, &x_64, &routes_64, Some(&res_64), Some(live));
-        let out_p: HbmTensor<bf16, Chips, m![P, Hidden]> = unsafe {
-            let pad: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> = out_64.view().alias();
-            pad.view().alias()
-        };
-        let mut owned: HbmTensor<bf16, Chips, m![P, Hidden]> = HbmTensor::new();
-        out_p.view().to_hbm_view(&mut device.tdma, owned.view_mut());
-        crate::tensor::live::Small(owned)
+            let out_64 =
+                self.run_for::<SmallMoeRows>(device, &x_64, &routes_64, Some(&res_64), Some(live));
+            let out_p: HbmTensor<bf16, Chips, m![P, Hidden]> = unsafe {
+                let pad: HbmTensor<bf16, Chips, m![P # SmallMoeRows, Hidden]> =
+                    out_64.view().alias();
+                pad.view().alias()
+            };
+            let mut owned: HbmTensor<bf16, Chips, m![P, Hidden]> = HbmTensor::new();
+            out_p.view().to_hbm_view(&mut device.tdma, owned.view_mut());
+            crate::tensor::live::Small(owned)
+        }
     }
 }
 
@@ -2755,14 +2767,30 @@ fn run_slot_out_with<
             compact_keys_to_waves::<Rows, Hidden, Experts, TopK, Wave, Chips>(
                 device, &keys, &ranks_dm,
             );
-        let (max_waves_hbm, min_waves_hbm, num_active_hbm, num_overflow_hbm) =
+        let (max_waves_hbm, num_active_hbm, num_overflow_hbm) =
             wave_stats::<Experts, Chips>(device, &waves_pair);
 
         let max_waves_val = max_waves_hbm.view().to_spm(&mut device.tdma) as usize;
         let num_active_val = num_active_hbm.view().to_spm(&mut device.tdma) as usize;
-        // Hardware crossover: 54 on Small (with 2-cluster PairCl), 48 on Large (1-cluster tail fallback).
+        // Hardware crossover: burst PairGroups beat serialized per-expert loads once active experts cluster.
         let active_supergroup_threshold: usize = const { if Rows::SIZE <= 64 { 54 } else { 48 } };
-        let run_supergroup = num_active_val >= active_supergroup_threshold;
+        let run_supergroup = if const { Experts::SIZE / PairGroup::SIZE > 1 } {
+            if num_active_val >= active_supergroup_threshold {
+                true
+            } else if num_active_val > 0 {
+                let (_, active_groups) = active_group_mask::<Experts, Chips>(device, &waves_pair);
+                let min_active = if const { Rows::SIZE <= 64 } {
+                    2 * active_groups + 2
+                } else {
+                    active_groups + 2
+                };
+                active_groups > 0 && num_active_val >= min_active
+            } else {
+                false
+            }
+        } else {
+            num_active_val >= active_supergroup_threshold
+        };
 
         if run_supergroup {
             let gu_scales_raw: DmTensor<
@@ -3691,18 +3719,17 @@ fn run_slot_out_with<
                 let dm_0 = run_down_grp(device, &down_a, &mid_r_0, 0);
                 scatter_grp(device, &mut slot_out, &s_a, dm_0);
             } else {
-                let min_waves_val = min_waves_hbm.view().to_spm(&mut device.tdma) as usize;
-                let mut use_all = min_waves_val != 0;
+                let static_threshold = const {
+                    let num_pairs = Experts::SIZE / PairGroup::SIZE;
+                    if num_pairs >= 16 { 13 } else { num_pairs }
+                };
+                let mut use_all = num_active_val > (static_threshold - 1) * PairGroup::SIZE;
                 if !use_all {
                     let (active_grps, n_active) = compact_active_pair_groups::<Experts, Chips>(
                         device,
                         &waves_pair,
                         local_ids,
                     );
-                    let static_threshold = const {
-                        let num_pairs = Experts::SIZE / PairGroup::SIZE;
-                        if num_pairs >= 16 { 13 } else { num_pairs }
-                    };
                     let read_grp = |device: &mut Device, idx: usize| -> usize {
                         active_grps
                             .view()
@@ -4050,6 +4077,8 @@ fn run_slot_out_with<
                         ExpCluster<Experts>,
                     >(device, &mid_0);
                     load_gu_grp(device, 1, &mut gu_b);
+                    load_down_grp(device, 1, &mut down_b);
+                    stage_s_grp(device, 1, &mut s_b);
                     quantize_x_grp_into::<
                         Experts,
                         Hidden,
@@ -4069,8 +4098,6 @@ fn run_slot_out_with<
 
                         stage_g_grp(device, grp_a_next, &mut g_a);
                         gather_grp(device, &g_a, &mut x_a);
-                        load_down_grp(device, grp_b, &mut down_b);
-                        stage_s_grp(device, grp_b, &mut s_b);
                         let gu_out_b = run_gu_grp(device, &gu_b, &xf8_b);
                         let mid_b = run_swiglu_scaled_grp(device, &gu_out_b, xs_b.view(), grp_b);
                         let mid_r_b = spread_mid_grp_cl::<
@@ -4082,6 +4109,8 @@ fn run_slot_out_with<
                             ExpCluster<Experts>,
                         >(device, &mid_b);
                         load_gu_grp(device, grp_a_next, &mut gu_a);
+                        load_down_grp(device, grp_a_next, &mut down_a);
+                        stage_s_grp(device, grp_a_next, &mut s_a);
                         let u_a = unpack_x_grp::<
                             Experts,
                             Hidden,
@@ -4103,8 +4132,6 @@ fn run_slot_out_with<
 
                         stage_g_grp(device, grp_b_next, &mut g_b);
                         gather_grp(device, &g_b, &mut x_b);
-                        load_down_grp(device, grp_a_next, &mut down_a);
-                        stage_s_grp(device, grp_a_next, &mut s_a);
                         let gu_out_a = run_gu_grp(device, &gu_a, &xf8_a);
                         let mid_a =
                             run_swiglu_scaled_grp(device, &gu_out_a, xs_a.view(), grp_a_next);
@@ -4117,6 +4144,8 @@ fn run_slot_out_with<
                             ExpCluster<Experts>,
                         >(device, &mid_a);
                         load_gu_grp(device, grp_b_next, &mut gu_b);
+                        load_down_grp(device, grp_b_next, &mut down_b);
+                        stage_s_grp(device, grp_b_next, &mut s_b);
                         let u_b = unpack_x_grp::<
                             Experts,
                             Hidden,
@@ -4138,8 +4167,6 @@ fn run_slot_out_with<
                     }
 
                     let last_grp = num_pairs - 1;
-                    load_down_grp(device, last_grp, &mut down_b);
-                    stage_s_grp(device, last_grp, &mut s_b);
                     let gu_out_l = run_gu_grp(device, &gu_b, &xf8_b);
                     let mid_l = run_swiglu_scaled_grp(device, &gu_out_l, xs_b.view(), last_grp);
                     let mid_r_l = spread_mid_grp_cl::<
@@ -7587,30 +7614,28 @@ fn wave_stats<Experts: AxisName, Chips: M>(
     HbmTensor<i32, Chips, m![1]>,
     HbmTensor<i32, Chips, m![1]>,
     HbmTensor<i32, Chips, m![1]>,
-    HbmTensor<i32, Chips, m![1]>,
 ) {
     let mut all: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> = DmTensor::new();
     waves_pair
         .view()
         .to_dm_view(&mut device.tdma, all.view_mut());
-    let reduce = |device: &mut Device, op: IntraSliceReduceOpI32| -> HbmTensor<i32, Chips, m![1]> {
-        let reduced: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 2]> = device
-            .main
-            .begin(all.view())
-            .fetch::<m![Experts], m![1 # 2]>()
-            .collect::<m![Experts], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(op)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 2]>()
-            .commit();
-        let mut out = HbmTensor::<i32, Chips, m![1]>::new();
-        reduced.view().to_hbm_view(&mut device.tdma, out.view_mut());
-        out
-    };
+    let max_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 2]> = device
+        .main
+        .begin(all.view())
+        .fetch::<m![Experts], m![1 # 2]>()
+        .collect::<m![Experts], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_intra_slice_reduce::<Experts, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
+        .vector_widen_pad::<m![1 # 8]>()
+        .vector_final()
+        .commit_trim::<m![1 # 2]>()
+        .commit();
+    let mut max_hbm = HbmTensor::<i32, Chips, m![1]>::new();
+    max_dm
+        .view()
+        .to_hbm_view(&mut device.tdma, max_hbm.view_mut());
     let count_gt = |device: &mut Device, thresh: i32| -> HbmTensor<i32, Chips, m![1]> {
         let cnt_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 2]> = device
             .main
@@ -7636,11 +7661,9 @@ fn wave_stats<Experts: AxisName, Chips: M>(
         cnt_dm.view().to_hbm_view(&mut device.tdma, out.view_mut());
         out
     };
-    let max_hbm = reduce(device, IntraSliceReduceOpI32::Max);
-    let min_hbm = reduce(device, IntraSliceReduceOpI32::Min);
     let active_hbm = count_gt(device, 0);
     let overflow_hbm = count_gt(device, 1);
-    (max_hbm, min_hbm, active_hbm, overflow_hbm)
+    (max_hbm, active_hbm, overflow_hbm)
 }
 
 #[derive(Clone, Debug)]
@@ -7651,12 +7674,11 @@ impl<E: AxisName> AxisName for GroupCount<E> {
     const SIZE: usize = E::SIZE / PairGroup::SIZE;
 }
 
-fn compact_active_pair_groups<Experts: AxisName, Chips: M>(
+fn active_group_mask<Experts: AxisName, Chips: M>(
     device: &mut Device,
     waves_pair: &ExpertPair<i32, Experts, Chips>,
-    local_ids: &HbmTensor<i32, Chips, m![Experts, 1 # 2]>,
 ) -> (
-    HbmTensor<i32, Chips, m![{ Symbol<GroupCount<Experts>> }, 1 # 2]>,
+    DmTensor<i32, Chips, Cluster, m![1 # 256], m![{ Symbol<GroupCount<Experts>> }, 1 # 2]>,
     usize,
 ) {
     type Gc<E> = Symbol<GroupCount<E>>;
@@ -7715,6 +7737,19 @@ fn compact_active_pair_groups<Experts: AxisName, Chips: M>(
         .view()
         .to_hbm_view(&mut device.tdma, count_hbm.view_mut());
     let n_active = count_hbm.extent::<m![{ Gc<Experts> }]>();
+    (reduced, n_active)
+}
+
+fn compact_active_pair_groups<Experts: AxisName, Chips: M>(
+    device: &mut Device,
+    waves_pair: &ExpertPair<i32, Experts, Chips>,
+    local_ids: &HbmTensor<i32, Chips, m![Experts, 1 # 2]>,
+) -> (
+    HbmTensor<i32, Chips, m![{ Symbol<GroupCount<Experts>> }, 1 # 2]>,
+    usize,
+) {
+    type Gc<E> = Symbol<GroupCount<E>>;
+    let (reduced, n_active) = active_group_mask::<Experts, Chips>(device, waves_pair);
 
     let ids_all: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> =
         local_ids.to_dm(&mut device.tdma);

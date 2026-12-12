@@ -16,7 +16,37 @@ use crate::tensor::parallel::Chip;
 /// Ring buffer holding the most recent `Taps` input rows (`Taps - 1` active history taps).
 pub type ConvState<Taps, Channels, Chips = Chip> = HbmTensor<bf16, Chips, m![Taps, Channels]>;
 
-axes![ConvHist = 3];
+axes![ConvHist = 3, ZeroSlab = 8];
+
+#[derive(Clone, Debug)]
+struct SlabCount<R, const TILE: usize>(PhantomData<R>);
+
+impl<R: AxisName, const TILE: usize> AxisName for SlabCount<R, TILE> {
+    const NAME: Ident = Ident::new("ConvSlabCount");
+    const SIZE: usize = if TILE >= ZeroSlab::SIZE
+        && R::SIZE >= ZeroSlab::SIZE
+        && R::SIZE.is_multiple_of(ZeroSlab::SIZE)
+    {
+        R::SIZE / ZeroSlab::SIZE
+    } else {
+        1
+    };
+}
+
+#[derive(Clone, Debug)]
+struct SafeSlab<R, const TILE: usize>(PhantomData<R>);
+
+impl<R: AxisName, const TILE: usize> AxisName for SafeSlab<R, TILE> {
+    const NAME: Ident = Ident::new("ConvSlab");
+    const SIZE: usize = if TILE >= ZeroSlab::SIZE
+        && R::SIZE >= ZeroSlab::SIZE
+        && R::SIZE.is_multiple_of(ZeroSlab::SIZE)
+    {
+        ZeroSlab::SIZE
+    } else {
+        R::SIZE
+    };
+}
 
 #[derive(Clone, Debug)]
 struct ConvLane<C>(PhantomData<C>);
@@ -591,24 +621,90 @@ where
             );
 
                 if const { LIVE } && rem < TILE {
-                    let mut zero_row: DmTensor<
-                        bf16,
-                        Chips,
-                        Cl<Channels>,
-                        SingleSl<Channels>,
-                        m![Channels % ({ Cln<Channels> })],
-                    > = DmTensor::new();
-                    zero_row
-                        .view_mut()
-                        .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
-                    let tail = (TILE - rem).min(TILE);
-                    for off in 0..tail {
-                        zero_row.view().to_hbm_view(
-                            &mut device.tdma,
-                            output
+                    if const {
+                        TILE >= ZeroSlab::SIZE
+                            && R::SIZE >= ZeroSlab::SIZE
+                            && R::SIZE.is_multiple_of(ZeroSlab::SIZE)
+                    } {
+                        let aligned = (rem.div_ceil(ZeroSlab::SIZE) * ZeroSlab::SIZE).min(TILE);
+                        let lead = (aligned - rem).min(ZeroSlab::SIZE);
+                        if lead > 0 {
+                            let mut zero_row: DmTensor<
+                                bf16,
+                                Chips,
+                                Cl<Channels>,
+                                SingleSl<Channels>,
+                                m![Channels % ({ Cln<Channels> })],
+                            > = DmTensor::new();
+                            zero_row
                                 .view_mut()
-                                .tile::<m![R], 1, m![R = 1 #{!} R, Channels]>(done + rem + off),
-                        );
+                                .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+                            for off in 0..lead {
+                                zero_row.view().to_hbm_view(
+                                    &mut device.tdma,
+                                    output
+                                        .view_mut()
+                                        .tile::<m![R], 1, m![R = 1 #{!} R, Channels]>(
+                                            done + rem + off,
+                                        ),
+                                );
+                            }
+                        }
+                        let slabs = ((TILE - aligned) / ZeroSlab::SIZE).min(TILE / ZeroSlab::SIZE);
+                        if slabs > 0 {
+                            type Sc<R, const T: usize> = Symbol<SlabCount<R, T>>;
+                            type Ss<R, const T: usize> = Symbol<SafeSlab<R, T>>;
+                            let mut zero_slab: DmTensor<
+                                bf16,
+                                Chips,
+                                Cl<Channels>,
+                                SingleSl<Channels>,
+                                m![{ Ss<R, TILE> }, Channels % ({ Cln<Channels> })],
+                            > = DmTensor::new();
+                            zero_slab
+                                .view_mut()
+                                .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+                            let base_slab = (done + aligned) / ZeroSlab::SIZE;
+                            for off in 0..slabs {
+                                zero_slab.view().to_hbm_view(
+                                    &mut device.tdma,
+                                    // SAFETY: `R == SlabCount * SafeSlab`; zeros aligned trailing slabs.
+                                    unsafe {
+                                        output.view_mut().reshape::<Chips, m![
+                                            { Sc<R, TILE> },
+                                            { Ss<R, TILE> },
+                                            Channels
+                                        ]>(
+                                        )
+                                    }
+                                    .tile::<m![{ Sc<R, TILE> }], 1, m![
+                                        { Sc<R, TILE> } = 1 #{!} ({ Sc<R, TILE> }),
+                                        { Ss<R, TILE> },
+                                        Channels
+                                    ]>(base_slab + off),
+                                );
+                            }
+                        }
+                    } else {
+                        let mut zero_row: DmTensor<
+                            bf16,
+                            Chips,
+                            Cl<Channels>,
+                            SingleSl<Channels>,
+                            m![Channels % ({ Cln<Channels> })],
+                        > = DmTensor::new();
+                        zero_row
+                            .view_mut()
+                            .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+                        let tail = (TILE - rem).min(TILE);
+                        for off in 0..tail {
+                            zero_row.view().to_hbm_view(
+                                &mut device.tdma,
+                                output
+                                    .view_mut()
+                                    .tile::<m![R], 1, m![R = 1 #{!} R, Channels]>(done + rem + off),
+                            );
+                        }
                     }
                 }
             };

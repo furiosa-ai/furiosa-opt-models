@@ -524,6 +524,12 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
             let mut staged: BurstDm<bf16, R, I, I, Chips> = DmTensor::new();
             product
                 .view()
+                .tile::<m![{ Symbol<RowBlocks<R>> }], 1, m![
+                    { Symbol<RowBlocks<R>> } = 1 # ({ Symbol<RowBlocks<R>> }),
+                    { Symbol<Passes<In, GateUp<I>, R>> },
+                    { B<R> } % 8,
+                    { Symbol<GateUp<I>> } % ({ Symbol<KeptOutputs<In, GateUp<I>, R>> })
+                ]>(0)
                 .to_dm_view(&mut device.tdma, staged.view_mut());
             let mut output = HbmTensor::new();
             // SAFETY: `R == RowBlock<R>` for a single row block; axis rename preserves every cell.
@@ -2468,32 +2474,24 @@ fn kept_product<In: AxisName, I: AxisName, R: AxisName, Chips: M>(
 }
 
 #[derive(Clone, Debug)]
-struct SinglePassSliceOut<In, I, R>(PhantomData<(In, I, R)>);
+struct SinglePassTerm<In, I, R>(PhantomData<(In, I, R)>);
 
-impl<In: AxisName, I: AxisName, R: AxisName> AxisName for SinglePassSliceOut<In, I, R> {
-    const NAME: Ident = Ident::new("SwiGluSinglePassSliceOut");
-    const SIZE: usize = if Passes::<In, GateUp<I>, R>::SIZE == 1
-        && PassOutputs::<In, GateUp<I>, R>::SIZE == 2 * I::SIZE
-        && I::SIZE.is_multiple_of(SliceOutputs::<In, GateUp<I>, R>::SIZE)
-    {
-        SliceOutputs::<In, GateUp<I>, R>::SIZE
-    } else {
-        I::SIZE
+impl<In: AxisName, I: AxisName, R: AxisName> AxisName for SinglePassTerm<In, I, R> {
+    const NAME: Ident = Ident::new("SwiGluSinglePassTerm");
+    const SIZE: usize = {
+        let groups = PassOutputs::<In, GateUp<I>, R>::SIZE / SliceOutputs::<In, GateUp<I>, R>::SIZE;
+        if groups.is_multiple_of(2) { 2 } else { 1 }
     };
 }
 
 #[derive(Clone, Debug)]
-struct SinglePassKeptOut<In, I, R>(PhantomData<(In, I, R)>);
+struct SinglePassHalf<In, I, R>(PhantomData<(In, I, R)>);
 
-impl<In: AxisName, I: AxisName, R: AxisName> AxisName for SinglePassKeptOut<In, I, R> {
-    const NAME: Ident = Ident::new("SwiGluSinglePassKeptOut");
-    const SIZE: usize = if Passes::<In, GateUp<I>, R>::SIZE == 1
-        && PassOutputs::<In, GateUp<I>, R>::SIZE == 2 * I::SIZE
-        && I::SIZE.is_multiple_of(SliceOutputs::<In, GateUp<I>, R>::SIZE)
-    {
-        KeptOutputs::<In, GateUp<I>, R>::SIZE
-    } else {
-        I::SIZE
+impl<In: AxisName, I: AxisName, R: AxisName> AxisName for SinglePassHalf<In, I, R> {
+    const NAME: Ident = Ident::new("SwiGluSinglePassHalf");
+    const SIZE: usize = {
+        let groups = PassOutputs::<In, GateUp<I>, R>::SIZE / SliceOutputs::<In, GateUp<I>, R>::SIZE;
+        groups / SinglePassTerm::<In, I, R>::SIZE
     };
 }
 
@@ -2505,30 +2503,40 @@ fn single_pass_product<In: AxisName, I: AxisName, R: AxisName, Chips: M>(
     Chips,
     m![{ Symbol<RowBlock<R>> } / ({ Symbol<Half<R>> })],
     m![
-        Term = 1 # 2,
-        I / ({ Symbol<SinglePassSliceOut<In, I, R>> }),
-        I % ({ Symbol<SinglePassSliceOut<In, I, R>> }) / ({ Symbol<SinglePassKeptOut<In, I, R>> }),
+        { Symbol<SinglePassTerm<In, I, R>> } = 1 # ({ Symbol<SinglePassTerm<In, I, R>> }),
+        { Symbol<SinglePassHalf<In, I, R>> },
+        { Symbol<GateUp<I>> } % ({ Symbol<SliceOutputs<In, GateUp<I>, R>> }) / ({ Symbol<KeptOutputs<In, GateUp<I>, R>> }),
         { Symbol<RowBlock<R>> } % ({ Symbol<Half<R>> }) / 8
     ],
-    m![{ Symbol<RowBlock<R>> } % 8, I % ({ Symbol<SinglePassKeptOut<In, I, R>> })],
+    m![
+        { Symbol<RowBlocks<R>> },
+        { Symbol<Passes<In, GateUp<I>, R>> },
+        { Symbol<RowBlock<R>> } % 8,
+        { Symbol<GateUp<I>> } % ({ Symbol<KeptOutputs<In, GateUp<I>, R>> })
+    ],
 > {
-    type Sns<In, I, R> = Symbol<SinglePassSliceOut<In, I, R>>;
-    type Snr<In, I, R> = Symbol<SinglePassKeptOut<In, I, R>>;
+    type Spt<In, I, R> = Symbol<SinglePassTerm<In, I, R>>;
+    type Sph<In, I, R> = Symbol<SinglePassHalf<In, I, R>>;
+    type Ns<In, I, R> = Symbol<SliceOutputs<In, GateUp<I>, R>>;
+    type Nr<In, I, R> = Symbol<KeptOutputs<In, GateUp<I>, R>>;
+    type Ps<In, I, R> = Symbol<Passes<In, GateUp<I>, R>>;
+    type Rbs<R> = Symbol<RowBlocks<R>>;
     type B<R> = Symbol<RowBlock<R>>;
     type Hr<R> = Symbol<Half<R>>;
     type HalfSlice<In, I, R> = m![
-        Term = 1 # 2,
-        I / ({ Sns<In, I, R> }),
-        I % ({ Sns<In, I, R> }) / ({ Snr<In, I, R> }),
+        { Spt<In, I, R> } = 1 # ({ Spt<In, I, R> }),
+        { Sph<In, I, R> },
+        { Symbol<GateUp<I>> } % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
         { B<R> } % ({ Hr<R> }) / 8
     ];
-    type HalfDm<In, I, R, Chips> = DmTensor<
-        bf16,
-        Chips,
-        m![{ B<R> } / ({ Hr<R> })],
-        HalfSlice<In, I, R>,
-        m![{ B<R> } % 8, I % ({ Snr<In, I, R> })],
-    >;
+    type HalfElem<In, I, R> = m![
+        { Rbs<R> },
+        { Ps<In, I, R> },
+        { B<R> } % 8,
+        { Symbol<GateUp<I>> } % ({ Nr<In, I, R> })
+    ];
+    type HalfDm<In, I, R, Chips> =
+        DmTensor<bf16, Chips, m![{ B<R> } / ({ Hr<R> })], HalfSlice<In, I, R>, HalfElem<In, I, R>>;
 
     assert!(
         R::SIZE == RowBlock::<R>::SIZE,
@@ -2545,47 +2553,65 @@ fn single_pass_product<In: AxisName, I: AxisName, R: AxisName, Chips: M>(
         input
             .view()
             .reshape::<Chips, m![{ B<R> } / ({ Hr<R> })], m![
-                Term,
-                I / ({ Sns<In, I, R> }),
-                I % ({ Sns<In, I, R> }) / ({ Snr<In, I, R> }),
+                { Spt<In, I, R> },
+                { Sph<In, I, R> },
+                { Symbol<GateUp<I>> } % ({ Ns<In, I, R> }) / ({ Nr<In, I, R> }),
                 { B<R> } % ({ Hr<R> }) / 8
-            ], m![{ B<R> } % 8, I % ({ Snr<In, I, R> })]>()
+            ], HalfElem<In, I, R>>()
     };
-    let gate = paired.slice_tile::<m![Term], 1, HalfSlice<In, I, R>>(0);
-    let up = paired.slice_tile::<m![Term], 1, HalfSlice<In, I, R>>(1);
+    let gate = paired.slice_tile::<m![{ Spt<In, I, R> }], 1, HalfSlice<In, I, R>>(0);
+    let up = paired.slice_tile::<m![{ Spt<In, I, R> }], 1, HalfSlice<In, I, R>>(1);
     let mut up_buf: HalfDm<In, I, R, Chips> = DmTensor::new();
     up.to_dm_view(&mut device.tdma, up_buf.view_mut());
     let activated: HalfDm<In, I, R, Chips> = device
         .main
         .begin(gate)
-        .fetch::<m![{ B<R> } % 8, I % ({ Snr<In, I, R> }) / 8], m![I % 8]>()
+        .fetch::<
+            m![{ Rbs<R> }, { Ps<In, I, R> }, { B<R> } % 8, { Symbol<GateUp<I>> } % ({ Nr<In, I, R> }) / 8],
+            m![{ Symbol<GateUp<I>> } % 8],
+        >()
         .fetch_cast::<f32>()
-        .collect::<m![{ B<R> } % 8, I % ({ Snr<In, I, R> }) / 8], m![I % 8]>()
+        .collect::<
+            m![{ Rbs<R> }, { Ps<In, I, R> }, { B<R> } % 8, { Symbol<GateUp<I>> } % ({ Nr<In, I, R> }) / 8],
+            m![{ Symbol<GateUp<I>> } % 8],
+        >()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![{ B<R> } % 8, I % ({ Snr<In, I, R> }) / 4], m![I % 4]>()
+        .vector_narrow_split::<
+            m![{ Rbs<R> }, { Ps<In, I, R> }, { B<R> } % 8, { Symbol<GateUp<I>> } % ({ Nr<In, I, R> }) / 4],
+            m![{ Symbol<GateUp<I>> } % 4],
+        >()
         .vector_silu()
-        .vector_widen_concat::<m![{ B<R> } % 8, I % ({ Snr<In, I, R> }) / 8], m![I % 8]>()
+        .vector_widen_concat::<
+            m![{ Rbs<R> }, { Ps<In, I, R> }, { B<R> } % 8, { Symbol<GateUp<I>> } % ({ Nr<In, I, R> }) / 8],
+            m![{ Symbol<GateUp<I>> } % 8],
+        >()
         .vector_final()
-        .cast::<bf16, m![I % 8 # 16]>()
-        .commit_trim::<m![I % 8]>()
+        .cast::<bf16, m![{ Symbol<GateUp<I>> } % 8 # 16]>()
+        .commit_trim::<m![{ Symbol<GateUp<I>> } % 8]>()
         .commit();
     device
         .main
         .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up_buf.view())
-        .fetch::<m![{ B<R> } % 8, Term, I % ({ Snr<In, I, R> }) / 8], m![I % 8]>()
+        .fetch::<
+            m![{ Rbs<R> }, { Ps<In, I, R> }, { B<R> } % 8, Term, { Symbol<GateUp<I>> } % ({ Nr<In, I, R> }) / 8],
+            m![{ Symbol<GateUp<I>> } % 8],
+        >()
         .fetch_cast::<f32>()
-        .collect::<m![{ B<R> } % 8, Term, I % ({ Snr<In, I, R> }) / 8], m![I % 8]>()
+        .collect::<
+            m![{ Rbs<R> }, { Ps<In, I, R> }, { B<R> } % 8, Term, { Symbol<GateUp<I>> } % ({ Nr<In, I, R> }) / 8],
+            m![{ Symbol<GateUp<I>> } % 8],
+        >()
         .vector_init()
         .vector_zip::<
             Term,
-            m![{ B<R> } % 8, I % ({ Snr<In, I, R> }) / 8],
-            m![{ B<R> } % 8, I % ({ Snr<In, I, R> }) / 4],
-            m![I % 4],
+            m![{ Rbs<R> }, { Ps<In, I, R> }, { B<R> } % 8, { Symbol<GateUp<I>> } % ({ Nr<In, I, R> }) / 8],
+            m![{ Rbs<R> }, { Ps<In, I, R> }, { B<R> } % 8, { Symbol<GateUp<I>> } % ({ Nr<In, I, R> }) / 4],
+            m![{ Symbol<GateUp<I>> } % 4],
         >(FpBinaryOp::MulF(FpMulAlu::Mul0))
         .vector_final()
-        .cast::<bf16, m![I % 8 # 16]>()
-        .commit_trim::<m![I % 8]>()
+        .cast::<bf16, m![{ Symbol<GateUp<I>> } % 8 # 16]>()
+        .commit_trim::<m![{ Symbol<GateUp<I>> } % 8]>()
         .commit()
 }
 
