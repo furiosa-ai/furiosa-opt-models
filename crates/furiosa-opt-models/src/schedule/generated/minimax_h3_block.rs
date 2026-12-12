@@ -7,25 +7,25 @@ pub fn minimax_h3_joint_step(
     device: &mut Device,
     model: &crate::schedule::diffusion::minimax_h3::JointBlock<'_, '_>,
     state: &mut crate::schedule::diffusion::minimax_h3::JointState<'_, '_>,
-    input: impl std::borrow::Borrow<crate::schedule::diffusion::minimax_h3::JointHidden>,
+    input: &crate::schedule::diffusion::minimax_h3::JointHidden,
 ) -> crate::schedule::diffusion::minimax_h3::JointHidden {
     let modulation = model.modulation.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &input,
+        input,
     );
     let norm1 = model.norm1.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        (&input, &modulation),
+        (input, &modulation),
     );
     let qkv_proj = model.qkv_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &norm1,
+        norm1,
     );
     let rotary_pack = model.rotary_pack.forward(
         device,
@@ -37,19 +37,19 @@ pub fn minimax_h3_joint_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &rotary_pack,
+        rotary_pack,
     );
     let out_proj = model.out_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &attend,
+        attend,
     );
     let gated_add1 = model.gated_add1.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        (&input, &out_proj, &modulation),
+        (input, &out_proj, &modulation),
     );
     let norm2 = model.norm2.forward(
         device,
@@ -61,19 +61,19 @@ pub fn minimax_h3_joint_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &norm2,
+        norm2,
     );
     let act = model.act.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &fc1,
+        fc1,
     );
     let fc2 = model.fc2.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &act,
+        act,
     );
     let gated_add2 = model.gated_add2.forward(
         device,

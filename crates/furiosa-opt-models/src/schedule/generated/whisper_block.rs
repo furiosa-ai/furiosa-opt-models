@@ -21,7 +21,7 @@ pub fn whisper_block_step(
         &mut (),
         &stage_in,
     );
-    let self_attn_k_proj = model.self_attn.k_proj.forward(
+    let self_attn_v_proj = model.self_attn.v_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
@@ -33,7 +33,7 @@ pub fn whisper_block_step(
         &mut (),
         &norm1,
     );
-    let self_attn_v_proj = model.self_attn.v_proj.forward(
+    let self_attn_k_proj = model.self_attn.k_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
@@ -43,13 +43,13 @@ pub fn whisper_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        (&self_attn_q_proj, &self_attn_k_proj, &self_attn_v_proj),
+        (self_attn_q_proj, self_attn_k_proj, self_attn_v_proj),
     );
     let self_attn_o_proj = model.self_attn.o_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &self_attn_attend,
+        self_attn_attend,
     );
     let self_add = model.self_add.forward(
         device,
@@ -67,19 +67,19 @@ pub fn whisper_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &norm2,
+        norm2,
     );
     let cross_attn_attend = model.cross_attn.attend.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &cross_attn_q_proj,
+        cross_attn_q_proj,
     );
     let cross_attn_o_proj = model.cross_attn.o_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &cross_attn_attend,
+        cross_attn_attend,
     );
     let cross_add = model.cross_add.forward(
         device,
@@ -97,19 +97,19 @@ pub fn whisper_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &norm3,
+        norm3,
     );
     let mlp_act = model.mlp.act.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_up_proj,
+        mlp_up_proj,
     );
     let mlp_down_proj = model.mlp.down_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_act,
+        mlp_act,
     );
     let mlp_add = model.mlp_add.forward(
         device,
@@ -121,7 +121,7 @@ pub fn whisper_block_step(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_add,
+        mlp_add,
     );
     stage_out
 }

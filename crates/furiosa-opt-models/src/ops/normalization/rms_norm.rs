@@ -368,6 +368,39 @@ where
     }
 }
 
+impl<Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter>
+    !Op<Live<Spread<Width, Rows, Chips>, Rows>> for RmsNorm<Width, EPSILON, Chips, Parameter>
+{
+}
+
+impl<
+    Width: AxisName,
+    Rows: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+    Parameter,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<Live<Spread<Width, Rows, Chips>, Rows>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for RmsNorm<Width, EPSILON, Chips, Parameter>
+where
+    Parameter: Learned<Width, Chips>,
+{
+    type Output = Live<Spread<Width, Rows, Chips>, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        input: Live<Spread<Width, Rows, Chips>, Rows>,
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, &input)
+    }
+}
+
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
     Op<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Parameter>
 where

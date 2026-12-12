@@ -1139,6 +1139,31 @@ impl<
     }
 }
 
+impl<
+    Width: AxisName,
+    Rows: AxisName,
+    const EPSILON: usize,
+    Chips: M,
+    const CONTEXT: ExecContext,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+> Module<Live<Spread<Width, Rows, Chips>, Rows>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()>
+    for LayerNorm<HbmTensor<bf16, Chips, m![Width]>, HbmTensor<f32, Chips, m![1]>, EPSILON>
+{
+    type Output = Live<Spread<Width, Rows, Chips>, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut (),
+        input: Live<Spread<Width, Rows, Chips>, Rows>,
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, &input)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use furiosa_opt_std::prelude::*;

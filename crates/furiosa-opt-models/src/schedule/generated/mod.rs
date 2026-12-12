@@ -318,7 +318,7 @@ mod tests {
     /// MoE, and recurrent/hybrid families satisfy mapping legality and typecheck over real leaves.
     #[test]
     fn all_generated_family_blocks_typecheck_and_satisfy_mappings() {
-        assert!(is_legal_mapping::<t5_block::HbmS1C1K1P1I262144>());
+        assert!(is_legal_mapping::<qwen3_fp8_layer::DmHiddenRows>());
 
         let _steps = (
             bert_block::bert_block_step as fn(_, _, _, _) -> _,

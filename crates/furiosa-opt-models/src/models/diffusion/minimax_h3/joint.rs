@@ -188,6 +188,9 @@ pub fn forward_joint_block(
         condition,
     };
     crate::schedule::generated::minimax_h3_block::minimax_h3_joint_step(
-        device, &view, &mut state, hidden,
+        device,
+        &view,
+        &mut state,
+        hidden.borrow(),
     )
 }

@@ -17,11 +17,11 @@ pub fn moe_decoder_block_step(
     );
     let input_layernorm = model.input_layernorm.forward(
         device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
         &stage_in,
     );
-    let self_attn_v_proj = model.self_attn.v_proj.forward(
+    let self_attn_k_proj = model.self_attn.k_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
@@ -33,7 +33,7 @@ pub fn moe_decoder_block_step(
         &mut (),
         &input_layernorm,
     );
-    let self_attn_k_proj = model.self_attn.k_proj.forward(
+    let self_attn_v_proj = model.self_attn.v_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
@@ -43,13 +43,13 @@ pub fn moe_decoder_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        (&self_attn_q_proj, &self_attn_k_proj, &self_attn_v_proj),
+        (self_attn_q_proj, self_attn_k_proj, self_attn_v_proj),
     );
     let self_attn_o_proj = model.self_attn.o_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &self_attn_attend,
+        self_attn_attend,
     );
     let attn_add = model.attn_add.forward(
         device,
@@ -67,7 +67,7 @@ pub fn moe_decoder_block_step(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        (&post_attention_layernorm, input),
+        (post_attention_layernorm, input),
     );
     let router = model.router.forward(
         device,
@@ -85,7 +85,7 @@ pub fn moe_decoder_block_step(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        (&moe, input),
+        (moe, input),
     );
     let mlp_add = model.mlp_add.forward(
         device,
@@ -97,7 +97,7 @@ pub fn moe_decoder_block_step(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_add,
+        mlp_add,
     );
     stage_out
 }

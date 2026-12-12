@@ -25,7 +25,13 @@ pub fn dit_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &norm1,
+        norm1,
+    );
+    let self_attn_v_proj = model.self_attn.v_proj.forward(
+        device,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
+        &mut (),
+        &attend,
     );
     let self_attn_q_proj = model.self_attn.q_proj.forward(
         device,
@@ -39,23 +45,17 @@ pub fn dit_block_step(
         &mut (),
         &attend,
     );
-    let self_attn_v_proj = model.self_attn.v_proj.forward(
-        device,
-        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
-        &mut (),
-        &attend,
-    );
     let self_attn_attend = model.self_attn.attend.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        (&self_attn_q_proj, &self_attn_k_proj, &self_attn_v_proj),
+        (self_attn_q_proj, self_attn_k_proj, self_attn_v_proj),
     );
     let self_attn_o_proj = model.self_attn.o_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &self_attn_attend,
+        self_attn_attend,
     );
     let self_attn_attend_2 = model.self_attn.attend.forward(
         device,
@@ -73,25 +73,25 @@ pub fn dit_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &mlp_norm,
+        mlp_norm,
     );
     let mlp_up_proj = model.mlp.up_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_attend,
+        mlp_attend,
     );
     let mlp_act = model.mlp.act.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_up_proj,
+        mlp_up_proj,
     );
     let mlp_down_proj = model.mlp.down_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_act,
+        mlp_act,
     );
     let self_attn_attend_3 = model.self_attn.attend.forward(
         device,
@@ -103,7 +103,7 @@ pub fn dit_block_step(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &self_attn_attend_3,
+        self_attn_attend_3,
     );
     stage_out
 }

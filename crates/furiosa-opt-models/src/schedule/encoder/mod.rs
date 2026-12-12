@@ -156,3 +156,17 @@ where
         input.with(out.to_dm(&mut device.tdma))
     }
 }
+
+impl<I: AxisName, Act> Op<SpreadRows<I>> for SpreadActivation<Act>
+where
+    Act: for<'a> Op<
+            &'a HbmTensor<bf16, Chip, m![Rows, I]>,
+            Output = HbmTensor<bf16, Chip, m![Rows, I]>,
+        >,
+{
+    type Output = SpreadRows<I>;
+
+    fn forward(&self, device: &mut Device, input: SpreadRows<I>) -> Self::Output {
+        Op::forward(self, device, &input)
+    }
+}

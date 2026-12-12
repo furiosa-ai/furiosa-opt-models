@@ -889,6 +889,22 @@ where
     }
 }
 
+impl<In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, W>
+    Op<Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>> for Affine<W, ()>
+where
+    W: Matrix<In = In, Out = Out>,
+{
+    type Output = Live<Spread<Out, Rows>, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>,
+    ) -> Self::Output {
+        Op::forward(self, device, &input)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use furiosa_opt_std::prelude::*;

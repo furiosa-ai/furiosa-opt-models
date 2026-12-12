@@ -162,6 +162,18 @@ impl<'x, Intermediate: AxisName> Op<&'x SpreadRows<swiglu::GateUp<Intermediate>>
     }
 }
 
+impl<Intermediate: AxisName> Op<SpreadRows<swiglu::GateUp<Intermediate>>> for GateUpAct {
+    type Output = SpreadRows<Intermediate>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: SpreadRows<swiglu::GateUp<Intermediate>>,
+    ) -> Self::Output {
+        Op::forward(self, device, &input)
+    }
+}
+
 impl<'x, Intermediate: AxisName> Op<&'x SpreadRows<swiglu::GateUp<Intermediate>>>
     for GeluGateUpAct
 {
@@ -185,6 +197,18 @@ impl<'x, Intermediate: AxisName> Op<&'x SpreadRows<swiglu::GateUp<Intermediate>>
             .tile::<m![Term], 1, m![Rows, Term = 1 # 2, Intermediate]>(1)
             .to_dm(&mut device.tdma);
         Op::forward(&Multiply, device, (&input.with(activated), &input.with(up)))
+    }
+}
+
+impl<Intermediate: AxisName> Op<SpreadRows<swiglu::GateUp<Intermediate>>> for GeluGateUpAct {
+    type Output = SpreadRows<Intermediate>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: SpreadRows<swiglu::GateUp<Intermediate>>,
+    ) -> Self::Output {
+        Op::forward(self, device, &input)
     }
 }
 
@@ -370,6 +394,50 @@ where
     }
 }
 
+impl<
+    's,
+    'a,
+    Q,
+    KW,
+    KH,
+    G,
+    HD,
+    const SCORE_SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (SpreadRows<Q>, SpreadRows<KW>, SpreadRows<KW>),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &'s mut BlockState<'a, KH, HD, KW>,
+    > for GqaAttend<G, SCORE_SCALE>
+where
+    Q: AxisName,
+    KW: AxisName,
+    KH: AxisName,
+    G: AxisName,
+    HD: AxisName,
+    Self: for<'q, 'k, 'v> Module<
+            (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+            Method<CONTEXT, TRANSFER, QUANT>,
+            &'s mut BlockState<'a, KH, HD, KW>,
+            Output = SpreadRows<Q>,
+        >,
+{
+    type Output = SpreadRows<Q>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &'s mut BlockState<'a, KH, HD, KW>,
+        (q, k, v): (SpreadRows<Q>, SpreadRows<KW>, SpreadRows<KW>),
+    ) -> Self::Output {
+        Module::forward(self, device, method, state, (&q, &k, &v))
+    }
+}
+
 impl<'x, H: AxisName> Op<&'x BlockRows<H>> for StageIn {
     type Output = SpreadRows<H>;
 
@@ -410,11 +478,31 @@ impl<'x, 'a, H: AxisName> Op<(&'x BlockRows<H>, &'x LiveRows<'a, H>)> for StageI
     }
 }
 
+impl<'x, 'a, H: AxisName> Op<(BlockRows<H>, &'x LiveRows<'a, H>)> for StageIn {
+    type Output = SpreadRows<H>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (rows, live): (BlockRows<H>, &'x LiveRows<'a, H>),
+    ) -> Self::Output {
+        Op::forward(self, device, (&rows, live))
+    }
+}
+
 impl<'x, H: AxisName> Op<&'x SpreadRows<H>> for StageOut {
     type Output = BlockRows<H>;
 
     fn forward(&self, device: &mut Device, input: &'x SpreadRows<H>) -> Self::Output {
         Op::forward(&Store, device, input)
+    }
+}
+
+impl<H: AxisName> Op<SpreadRows<H>> for StageOut {
+    type Output = BlockRows<H>;
+
+    fn forward(&self, device: &mut Device, input: SpreadRows<H>) -> Self::Output {
+        Op::forward(self, device, &input)
     }
 }
 
@@ -427,5 +515,17 @@ impl<'x, 'a, H: AxisName> Op<(&'x SpreadRows<H>, &'x LiveRows<'a, H>)> for Stage
         (input, live): (&'x SpreadRows<H>, &'x LiveRows<'a, H>),
     ) -> Self::Output {
         (Op::forward(&Store, device, input), live.live)
+    }
+}
+
+impl<'x, 'a, H: AxisName> Op<(SpreadRows<H>, &'x LiveRows<'a, H>)> for StageOut {
+    type Output = (BlockRows<H>, &'a Value);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, live): (SpreadRows<H>, &'x LiveRows<'a, H>),
+    ) -> Self::Output {
+        Op::forward(self, device, (&input, live))
     }
 }

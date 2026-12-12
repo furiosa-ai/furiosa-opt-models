@@ -28,7 +28,7 @@ pub fn flux_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &img_norm1,
+        img_norm1,
     );
     let img_self_attn_q_proj = model.img.self_attn.q_proj.forward(
         device,
@@ -53,16 +53,16 @@ pub fn flux_block_step(
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
         (
-            &img_self_attn_q_proj,
-            &img_self_attn_k_proj,
-            &img_self_attn_v_proj,
+            img_self_attn_q_proj,
+            img_self_attn_k_proj,
+            img_self_attn_v_proj,
         ),
     );
     let img_self_attn_o_proj = model.img.self_attn.o_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &img_self_attn_attend,
+        img_self_attn_attend,
     );
     let img_gate_attn = model.img.gate_attn.forward(
         device,
@@ -80,25 +80,25 @@ pub fn flux_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &img_norm2,
+        img_norm2,
     );
     let img_mlp_up_proj = model.img.mlp.up_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &img_mod_mlp,
+        img_mod_mlp,
     );
     let img_mlp_act = model.img.mlp.act.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &img_mlp_up_proj,
+        img_mlp_up_proj,
     );
     let img_mlp_down_proj = model.img.mlp.down_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &img_mlp_act,
+        img_mlp_act,
     );
     let img_gate_mlp = model.img.gate_mlp.forward(
         device,
@@ -110,7 +110,7 @@ pub fn flux_block_step(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &img_gate_mlp,
+        img_gate_mlp,
     );
     let txt_stage_in = model.txt.stage_in.forward(
         device,
@@ -128,7 +128,7 @@ pub fn flux_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &txt_norm1,
+        txt_norm1,
     );
     let txt_self_attn_q_proj = model.txt.self_attn.q_proj.forward(
         device,
@@ -153,16 +153,16 @@ pub fn flux_block_step(
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
         (
-            &txt_self_attn_q_proj,
-            &txt_self_attn_k_proj,
-            &txt_self_attn_v_proj,
+            txt_self_attn_q_proj,
+            txt_self_attn_k_proj,
+            txt_self_attn_v_proj,
         ),
     );
     let txt_self_attn_o_proj = model.txt.self_attn.o_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &txt_self_attn_attend,
+        txt_self_attn_attend,
     );
     let txt_gate_attn = model.txt.gate_attn.forward(
         device,
@@ -180,25 +180,25 @@ pub fn flux_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        &txt_norm2,
+        txt_norm2,
     );
     let txt_mlp_up_proj = model.txt.mlp.up_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &txt_mod_mlp,
+        txt_mod_mlp,
     );
     let txt_mlp_act = model.txt.mlp.act.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &txt_mlp_up_proj,
+        txt_mlp_up_proj,
     );
     let txt_mlp_down_proj = model.txt.mlp.down_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &txt_mlp_act,
+        txt_mlp_act,
     );
     let txt_gate_mlp = model.txt.gate_mlp.forward(
         device,
@@ -210,7 +210,7 @@ pub fn flux_block_step(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &txt_gate_mlp,
+        txt_gate_mlp,
     );
     (img_stage_out, txt_stage_out)
 }

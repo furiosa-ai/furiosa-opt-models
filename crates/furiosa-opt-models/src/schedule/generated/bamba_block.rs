@@ -25,19 +25,19 @@ pub fn bamba_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &input_layernorm,
+        input_layernorm,
     );
     let mixer_act = model.mixer_act.forward(
         device,
         Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &mixer_in,
+        mixer_in,
     );
     let mixer_out = model.mixer_out.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &mixer_act,
+        mixer_act,
     );
     let mixer_add = model.mixer_add.forward(
         device,
@@ -55,19 +55,19 @@ pub fn bamba_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &post_mixer_layernorm,
+        post_mixer_layernorm,
     );
     let mlp_act = model.mlp.act.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_gate_up,
+        mlp_gate_up,
     );
     let mlp_down_proj = model.mlp.down_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_act,
+        mlp_act,
     );
     let mlp_add = model.mlp_add.forward(
         device,
@@ -79,7 +79,7 @@ pub fn bamba_block_step(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_add,
+        mlp_add,
     );
     stage_out
 }

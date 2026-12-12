@@ -20,7 +20,7 @@ pub fn mamba_block_step(
     );
     let norm = model.norm.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
         &stage_in,
     );
@@ -28,19 +28,19 @@ pub fn mamba_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &norm,
+        norm,
     );
     let act = model.act.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &in_proj,
+        in_proj,
     );
     let out_proj = model.out_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &act,
+        act,
     );
     let add = model.add.forward(
         device,
@@ -52,7 +52,7 @@ pub fn mamba_block_step(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &add,
+        add,
     );
     stage_out
 }

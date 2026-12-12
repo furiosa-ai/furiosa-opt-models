@@ -254,6 +254,22 @@ impl<'x, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
     }
 }
 
+impl<'s, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
+    Module<SpreadRows<H>, E, &'s mut AdaptiveState<'a, H, KH, HD, KW>> for AdaptiveMlpOp
+{
+    type Output = SpreadRows<H>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
+        x: SpreadRows<H>,
+    ) -> Self::Output {
+        ModulateMlp.forward(device, env, state, &x)
+    }
+}
+
 impl<'x, 'd, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
     Module<(&'x SpreadRows<H>, &'d SpreadRows<H>), E, &'s mut AdaptiveState<'a, H, KH, HD, KW>>
     for AdaptiveMlpOp
@@ -301,6 +317,39 @@ where
         qkv: (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
     ) -> Self::Output {
         Module::forward(self, device, env, &mut state.attn, qkv)
+    }
+}
+
+impl<'s, 'a, E, H, Q, KW, KH, G, HD, const SCORE_SCALE: usize>
+    Module<
+        (SpreadRows<Q>, SpreadRows<KW>, SpreadRows<KW>),
+        E,
+        &'s mut AdaptiveState<'a, H, KH, HD, KW>,
+    > for GqaAttend<G, SCORE_SCALE>
+where
+    H: AxisName,
+    Q: AxisName,
+    KW: AxisName,
+    KH: AxisName,
+    G: AxisName,
+    HD: AxisName,
+    Self: for<'q, 'k, 'v> Module<
+            (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+            E,
+            &'s mut BlockState<'a, KH, HD, KW>,
+            Output = SpreadRows<Q>,
+        >,
+{
+    type Output = SpreadRows<Q>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
+        (q, k, v): (SpreadRows<Q>, SpreadRows<KW>, SpreadRows<KW>),
+    ) -> Self::Output {
+        Module::forward(self, device, env, &mut state.attn, (&q, &k, &v))
     }
 }
 
@@ -381,6 +430,22 @@ impl<'x, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
     }
 }
 
+impl<'s, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
+    Module<SpreadRows<H>, E, &'s mut AdaptiveState<'a, H, KH, HD, KW>> for ModulateMlp
+{
+    type Output = SpreadRows<H>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
+        x: SpreadRows<H>,
+    ) -> Self::Output {
+        Module::forward(self, device, env, state, &x)
+    }
+}
+
 impl<'x, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
     Module<&'x SpreadRows<H>, E, &'s mut AdaptiveState<'a, H, KH, HD, KW>> for ModulateMsa
 {
@@ -394,6 +459,22 @@ impl<'x, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
         x: &'x SpreadRows<H>,
     ) -> Self::Output {
         affine_spread(device, x, state.scale_msa, Err(state.shift_msa))
+    }
+}
+
+impl<'s, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
+    Module<SpreadRows<H>, E, &'s mut AdaptiveState<'a, H, KH, HD, KW>> for ModulateMsa
+{
+    type Output = SpreadRows<H>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut AdaptiveState<'a, H, KH, HD, KW>,
+        x: SpreadRows<H>,
+    ) -> Self::Output {
+        Module::forward(self, device, env, state, &x)
     }
 }
 

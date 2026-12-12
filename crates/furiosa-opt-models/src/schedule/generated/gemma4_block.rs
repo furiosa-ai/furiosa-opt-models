@@ -20,7 +20,7 @@ pub fn gemma4_block_step(
     );
     let input_layernorm = model.input_layernorm.forward(
         device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
         &stage_in,
     );
@@ -46,19 +46,19 @@ pub fn gemma4_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
-        (&self_attn_q_proj, &self_attn_k_proj, &self_attn_v_proj),
+        (self_attn_q_proj, self_attn_k_proj, self_attn_v_proj),
     );
     let self_attn_o_proj = model.self_attn.o_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &self_attn_attend,
+        self_attn_attend,
     );
     let post_attention_layernorm = model.post_attention_layernorm.forward(
         device,
         Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &self_attn_o_proj,
+        self_attn_o_proj,
     );
     let add = model.add.forward(
         device,
@@ -76,25 +76,25 @@ pub fn gemma4_block_step(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &pre_feedforward_layernorm,
+        pre_feedforward_layernorm,
     );
     let mlp_act = model.mlp.act.forward(
         device,
         Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_gate_up,
+        mlp_gate_up,
     );
     let mlp_down_proj = model.mlp.down_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_act,
+        mlp_act,
     );
     let post_feedforward_layernorm = model.post_feedforward_layernorm.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        &mlp_down_proj,
+        mlp_down_proj,
     );
     let add_2 = model.add.forward(
         device,
@@ -106,7 +106,7 @@ pub fn gemma4_block_step(
         device,
         Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
-        &add_2,
+        add_2,
     );
     stage_out
 }

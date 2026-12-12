@@ -307,7 +307,7 @@ impl<'x, 'm, 's, 'c, 'a, E, X: Borrow<JointHidden>, const SLOT: usize>
     }
 }
 
-impl<'x, 's, 'c, 'a, E> Module<&'x JointHidden, E, &'s mut JointState<'c, 'a>>
+impl<'s, 'c, 'a, E, X: Borrow<JointHidden>> Module<X, E, &'s mut JointState<'c, 'a>>
     for QkvStage<'_, '_>
 {
     type Output = RawQkv<LocalRows, Spans, Attended>;
@@ -317,12 +317,12 @@ impl<'x, 's, 'c, 'a, E> Module<&'x JointHidden, E, &'s mut JointState<'c, 'a>>
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        input: &'x JointHidden,
+        input: X,
     ) -> Self::Output {
         let gathered = Op::forward(
             &AllGather::<Parallel<PARTS>, transformer::GatherTiles>::default(),
             &mut *device,
-            &state.call.prefix().with(input.value()),
+            &state.call.prefix().with(input.borrow().value()),
         );
         self.0
             .0
@@ -370,9 +370,8 @@ impl<'s, 'c, 'a, E> Module<RawQkv<LocalRows, Spans, Attended>, E, &'s mut JointS
     }
 }
 
-impl<'q, 's, 'c, 'a, E>
-    Module<&'q PackedQkv<LocalRows, Spans, Attended>, E, &'s mut JointState<'c, 'a>>
-    for FlashStage<'_, '_>
+impl<'s, 'c, 'a, E, X: Borrow<PackedQkv<LocalRows, Spans, Attended>>>
+    Module<X, E, &'s mut JointState<'c, 'a>> for FlashStage<'_, '_>
 {
     type Output = Split<LocalRows, Attended>;
 
@@ -381,8 +380,9 @@ impl<'q, 's, 'c, 'a, E>
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        (query, keys, values): &'q PackedQkv<LocalRows, Spans, Attended>,
+        packed: X,
     ) -> Self::Output {
+        let (query, keys, values) = packed.borrow();
         let attended = Op::forward(
             &self.0.0.attention.0.attend,
             device,
@@ -398,7 +398,7 @@ impl<'q, 's, 'c, 'a, E>
     }
 }
 
-impl<'x, 's, 'c, 'a, E> Module<&'x Split<LocalRows, Attended>, E, &'s mut JointState<'c, 'a>>
+impl<'s, 'c, 'a, E, X: Borrow<Split<LocalRows, Attended>>> Module<X, E, &'s mut JointState<'c, 'a>>
     for OutStage<'_, '_>
 {
     type Output = JointHidden;
@@ -408,9 +408,9 @@ impl<'x, 's, 'c, 'a, E> Module<&'x Split<LocalRows, Attended>, E, &'s mut JointS
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        attended: &'x Split<LocalRows, Attended>,
+        attended: X,
     ) -> Self::Output {
-        let input = state.call.prefix_plan().with(attended);
+        let input = state.call.prefix_plan().with(attended.borrow());
         ExchangedPrefix::<_, Transfers, PARTS>::new(&self.0.0.attention.0.output.0).forward(
             device,
             (),
@@ -453,7 +453,7 @@ impl<'x, 'b, 'g, 's, 'c, 'a, E, X: Borrow<JointHidden>, const SLOT: usize>
     }
 }
 
-impl<'x, 's, 'c, 'a, E> Module<&'x JointHidden, E, &'s mut JointState<'c, 'a>>
+impl<'s, 'c, 'a, E, X: Borrow<JointHidden>> Module<X, E, &'s mut JointState<'c, 'a>>
     for Fc1Stage<'_, '_>
 {
     type Output = GateUpLive;
@@ -463,17 +463,19 @@ impl<'x, 's, 'c, 'a, E> Module<&'x JointHidden, E, &'s mut JointState<'c, 'a>>
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        input: &'x JointHidden,
+        input: X,
     ) -> Self::Output {
         Op::forward(
             &self.0.0.feedforward.0.0.0.0,
             device,
-            &state.call.prefix().with(input.value()),
+            &state.call.prefix().with(input.borrow().value()),
         )
     }
 }
 
-impl<'x, 's, 'c, 'a, E> Module<&'x GateUpLive, E, &'s mut JointState<'c, 'a>> for ActStage<'_, '_> {
+impl<'s, 'c, 'a, E, X: Borrow<GateUpLive>> Module<X, E, &'s mut JointState<'c, 'a>>
+    for ActStage<'_, '_>
+{
     type Output = ExpandedLive;
 
     fn forward(
@@ -481,17 +483,17 @@ impl<'x, 's, 'c, 'a, E> Module<&'x GateUpLive, E, &'s mut JointState<'c, 'a>> fo
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        input: &'x GateUpLive,
+        input: X,
     ) -> Self::Output {
         Op::forward(
             &self.0.0.feedforward.0.0.1.0,
             device,
-            &state.call.prefix().with(input.value()),
+            &state.call.prefix().with(input.borrow().value()),
         )
     }
 }
 
-impl<'x, 's, 'c, 'a, E> Module<&'x ExpandedLive, E, &'s mut JointState<'c, 'a>>
+impl<'s, 'c, 'a, E, X: Borrow<ExpandedLive>> Module<X, E, &'s mut JointState<'c, 'a>>
     for Fc2Stage<'_, '_>
 {
     type Output = JointHidden;
@@ -501,12 +503,12 @@ impl<'x, 's, 'c, 'a, E> Module<&'x ExpandedLive, E, &'s mut JointState<'c, 'a>>
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        input: &'x ExpandedLive,
+        input: X,
     ) -> Self::Output {
         Op::forward(
             &self.0.0.feedforward.0.0.1.1.0,
             device,
-            &state.call.prefix().with(input.value()),
+            &state.call.prefix().with(input.borrow().value()),
         )
     }
 }

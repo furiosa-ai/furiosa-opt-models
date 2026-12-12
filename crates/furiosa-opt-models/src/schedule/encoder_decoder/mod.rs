@@ -191,6 +191,35 @@ where
     }
 }
 
+impl<'s, 'a, E, Q, KW, KH, G, HD, const SCORE_SCALE: usize>
+    Module<SpreadRows<Q>, E, &'s mut CrossDecoderState<'a, KH, HD, KW>>
+    for CrossAttend<G, SCORE_SCALE>
+where
+    Q: AxisName,
+    KW: AxisName,
+    KH: AxisName,
+    G: AxisName,
+    HD: AxisName,
+    Self: for<'q> Module<
+            &'q SpreadRows<Q>,
+            E,
+            &'s mut BlockState<'a, KH, HD, KW>,
+            Output = SpreadRows<Q>,
+        >,
+{
+    type Output = SpreadRows<Q>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut CrossDecoderState<'a, KH, HD, KW>,
+        q: SpreadRows<Q>,
+    ) -> Self::Output {
+        Module::forward(self, device, env, &mut state.cross_state, &q)
+    }
+}
+
 impl<'q, 'k, 'v, 's, 'a, E, Q, KW, KH, G, HD, const SCORE_SCALE: usize>
     Module<
         (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
@@ -220,6 +249,38 @@ where
         qkv: (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
     ) -> Self::Output {
         Module::forward(self, device, env, &mut state.self_state, qkv)
+    }
+}
+
+impl<'s, 'a, E, Q, KW, KH, G, HD, const SCORE_SCALE: usize>
+    Module<
+        (SpreadRows<Q>, SpreadRows<KW>, SpreadRows<KW>),
+        E,
+        &'s mut CrossDecoderState<'a, KH, HD, KW>,
+    > for GqaAttend<G, SCORE_SCALE>
+where
+    Q: AxisName,
+    KW: AxisName,
+    KH: AxisName,
+    G: AxisName,
+    HD: AxisName,
+    Self: for<'q, 'k, 'v> Module<
+            (&'q SpreadRows<Q>, &'k SpreadRows<KW>, &'v SpreadRows<KW>),
+            E,
+            &'s mut BlockState<'a, KH, HD, KW>,
+            Output = SpreadRows<Q>,
+        >,
+{
+    type Output = SpreadRows<Q>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut CrossDecoderState<'a, KH, HD, KW>,
+        (q, k, v): (SpreadRows<Q>, SpreadRows<KW>, SpreadRows<KW>),
+    ) -> Self::Output {
+        Module::forward(self, device, env, &mut state.self_state, (&q, &k, &v))
     }
 }
 
