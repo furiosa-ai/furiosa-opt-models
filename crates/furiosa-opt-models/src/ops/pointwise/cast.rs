@@ -1,9 +1,7 @@
 //! Convert tensor elements while preserving their logical row and feature axes.
 
 use crate::load::Load;
-use crate::schedule::algebra::{
-    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
-};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, is_legal_mapping};
 use crate::tensor::mapping;
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
@@ -68,13 +66,33 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [In: Scalar, Out: Scalar, Width: AxisName, Rows: AxisName]
-    for Convert<Out>,
-    input = &HbmTensor<In, m![1], m![Rows, Width]>,
-    output = HbmTensor<Out, m![1], m![Rows, Width]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    In: Scalar,
+    Out: Scalar,
+    Width: AxisName,
+    Rows: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<&HbmTensor<In, m![1], m![Rows, Width]>, PlainEnvArg, &mut ()> for Convert<Out>
+{
+    type Output = HbmTensor<Out, m![1], m![Rows, Width]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &HbmTensor<In, m![1], m![Rows, Width]>,
+    ) -> HbmTensor<Out, m![1], m![Rows, Width]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     D: Scalar,
@@ -110,13 +128,28 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: Scalar, Chips: M, K: M, S: M, E: M]
-    for Convert<D>,
-    input = DmTensor<D, Chips, K, S, E>,
-    output = DmTensor<D, Chips, K, S, E>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: Scalar, Chips: M, K: M, S: M, E: M, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<DmTensor<D, Chips, K, S, E>, PlainEnvArg, &mut ()> for Convert<D>
+{
+    type Output = DmTensor<D, Chips, K, S, E>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: DmTensor<D, Chips, K, S, E>,
+    ) -> DmTensor<D, Chips, K, S, E> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     Chips: M,
@@ -160,13 +193,28 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, K: M, S: M, E: M + 'static]
-    for Convert<bf16>,
-    input = DmTensor<f8e4m3, Chips, K, S, E>,
-    output = DmTensor<bf16, Chips, K, S, E>,
-    default_method = Method<{ Context::Main }>
-);
+impl<Chips: M, K: M, S: M, E: M + 'static, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<DmTensor<f8e4m3, Chips, K, S, E>, PlainEnvArg, &mut ()> for Convert<bf16>
+{
+    type Output = DmTensor<bf16, Chips, K, S, E>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: DmTensor<f8e4m3, Chips, K, S, E>,
+    ) -> DmTensor<bf16, Chips, K, S, E> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     Chips: M,
@@ -210,13 +258,28 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, K: M, S: M, E: M + 'static]
-    for Convert<f8e4m3>,
-    input = DmTensor<bf16, Chips, K, S, E>,
-    output = DmTensor<f8e4m3, Chips, K, S, E>,
-    default_method = Method<{ Context::Main }>
-);
+impl<Chips: M, K: M, S: M, E: M + 'static, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<DmTensor<bf16, Chips, K, S, E>, PlainEnvArg, &mut ()> for Convert<f8e4m3>
+{
+    type Output = DmTensor<f8e4m3, Chips, K, S, E>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: DmTensor<bf16, Chips, K, S, E>,
+    ) -> DmTensor<f8e4m3, Chips, K, S, E> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 pub(crate) fn convert_on<const U: Tu, In, Out, Chips: M, K: M, S: M, E: M + 'static>(
     tu: &mut TuContext<U>,

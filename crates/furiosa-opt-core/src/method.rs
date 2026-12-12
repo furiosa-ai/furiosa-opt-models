@@ -95,6 +95,15 @@ pub struct Method<
     const QUANT: Quant = { Quant::Inherit },
 >;
 
+/// Non-[`Method`] caller environment delegating to an op's default [`Method`].
+pub trait PlainEnv {}
+
+impl PlainEnv for () {}
+impl<T: ?Sized> PlainEnv for &T {}
+impl<A, B> PlainEnv for (A, B) {}
+impl<A, B, C> PlainEnv for (A, B, C) {}
+impl<const C: Context, const T: Transfer, const Q: Quant> !PlainEnv for Method<C, T, Q> {}
+
 impl<const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     Method<CONTEXT, TRANSFER, QUANT>
 {

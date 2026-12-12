@@ -2,7 +2,7 @@
 //! vector, or the rows of each chip stacked into the rows of all chips.
 
 use super::{ChipMap, Rows, Shard, resolve_transfer};
-use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer};
 use crate::{
     Module, Op,
     ops::linear::{KChunk, KeptDm, Linear, QuantizedRows},
@@ -92,13 +92,28 @@ impl<D: Scalar, W: AxisName, const CONTEXT: Context, const TRANSFER: Transfer, c
     }
 }
 
-impl_plain_env!(
-    [D: Scalar, W: AxisName]
-    for AllGather<Parallel<1>>,
-    input = HbmTensor<D, m![1], m![W]>,
-    output = HbmTensor<D, m![1], m![W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: Scalar, W: AxisName, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<HbmTensor<D, m![1], m![W]>, PlainEnvArg, &mut ()> for AllGather<Parallel<1>>
+{
+    type Output = HbmTensor<D, m![1], m![W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, m![1], m![W]>,
+    ) -> HbmTensor<D, m![1], m![W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// One chip's rows of a launch already hold every column.
 impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
@@ -120,13 +135,28 @@ impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     }
 }
 
-impl_plain_env!(
-    [X, R]
-    for AllGather<Parallel<1>>,
-    input = Live<X, R>,
-    output = Live<X, R>,
-    default_method = Method<{ Context::Main }>
-);
+impl<X, R, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<Live<X, R>, PlainEnvArg, &mut ()> for AllGather<Parallel<1>>
+{
+    type Output = Live<X, R>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Live<X, R>,
+    ) -> Live<X, R> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Each chip's part of the vector `V`, joined into `V` on every chip.
 impl<
@@ -190,13 +220,33 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: MaterializableScalar, V: AxisName, const N: usize]
-    for AllGather<Parallel<N>>,
-    input = HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
-    output = HbmTensor<D, ChipMap<N>, m![V]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    D: MaterializableScalar,
+    V: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const N: usize,
+> crate::Module<HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>, PlainEnvArg, &mut ()>
+    for AllGather<Parallel<N>>
+{
+    type Output = HbmTensor<D, ChipMap<N>, m![V]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
+    ) -> HbmTensor<D, ChipMap<N>, m![V]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Each chip's `S` rows, stacked into the rows of all chips on every chip.
 impl<
@@ -246,13 +296,34 @@ impl<
     }
 }
 
-impl_plain_env!(
-    ['x ; D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize]
-    for AllGather<Parallel<N>>,
-    input = &'x Rows<D, N, S, W>,
-    output = Rows<D, N, Pieces<S, N>, W>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    'x,
+    D: MaterializableScalar,
+    S: AxisName,
+    W: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const N: usize,
+> crate::Module<&'x Rows<D, N, S, W>, PlainEnvArg, &mut ()> for AllGather<Parallel<N>>
+{
+    type Output = Rows<D, N, Pieces<S, N>, W>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &'x Rows<D, N, S, W>,
+    ) -> Rows<D, N, Pieces<S, N>, W> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     'x,
@@ -325,13 +396,35 @@ impl<
     }
 }
 
-impl_plain_env!(
-    ['x ; S: AxisName, W: AxisName, const P: usize, const N: usize]
-    for AllGather<Parallel<N>>,
-    input = &'x QuantizedRows<S, W, P, ChipMap<N>>,
-    output = QuantizedRows<Pieces<S, N>, W, P, ChipMap<N>>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    'x,
+    S: AxisName,
+    W: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const P: usize,
+    const N: usize,
+> crate::Module<&'x QuantizedRows<S, W, P, ChipMap<N>>, PlainEnvArg, &mut ()>
+    for AllGather<Parallel<N>>
+{
+    type Output = QuantizedRows<Pieces<S, N>, W, P, ChipMap<N>>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &'x QuantizedRows<S, W, P, ChipMap<N>>,
+    ) -> QuantizedRows<Pieces<S, N>, W, P, ChipMap<N>> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<'x, D, S, W, const N: usize, const T: usize, const K: usize, const HEAD: usize>
     Op<&'x Rows<D, N, S, W>> for AllGather<Parallel<N>, InTiles<T, K, HEAD>>

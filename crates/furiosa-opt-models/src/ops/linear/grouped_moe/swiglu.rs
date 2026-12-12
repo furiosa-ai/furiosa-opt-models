@@ -29,7 +29,7 @@ use crate::ops::pointwise::SwiGlu;
 use crate::ops::routing::{Compaction, Routes};
 use crate::ops::swiglu::{GateUp, rows::swiglu_c0_to_down_dm};
 use crate::ops::vector::Silu as _;
-use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer};
 use crate::tensor::form::{fp8, grouped::Packets};
 use crate::tensor::mapping::BroadcastClusters as Cluster;
 use crate::tensor::memory::residency::Residency;
@@ -747,31 +747,54 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        WeightForm,
-        Rows: AxisName,
-        Hidden: AxisName,
-        Intermediate: AxisName,
-        const LOCAL_EXPERTS: usize,
-        TopK: AxisName,
-        Chips: M,
-        First
-    ]
-    for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>,
-    input = (
-        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-        &Routes<Rows, TopK, Chips>,
-    ),
-    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>
-    where
-        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-        WeightForm: for<'a> Op<
-                &'a HbmTensor<bf16, Chips, m![Hidden]>,
-                Output = HbmTensor<bf16, Chips, m![Hidden]>,
-            >
-);
+impl<
+    WeightForm,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const LOCAL_EXPERTS: usize,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Routes<Rows, TopK, Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    WeightForm: for<'a> Op<
+            &'a HbmTensor<bf16, Chips, m![Hidden]>,
+            Output = HbmTensor<bf16, Chips, m![Hidden]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Routes<Rows, TopK, Chips>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     WeightForm,
@@ -858,32 +881,56 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        WeightForm,
-        Rows: AxisName,
-        Hidden: AxisName,
-        Intermediate: AxisName,
-        const LOCAL_EXPERTS: usize,
-        TopK: AxisName,
-        Chips: M,
-        First
-    ]
-    for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>,
-    input = (
-        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-        &Routes<Rows, TopK, Chips>,
-        &Value<Chips>,
-    ),
-    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>
-    where
-        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-        WeightForm: for<'a> Op<
-                &'a HbmTensor<bf16, Chips, m![Hidden]>,
-                Output = HbmTensor<bf16, Chips, m![Hidden]>,
-            >
-);
+impl<
+    WeightForm,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const LOCAL_EXPERTS: usize,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Routes<Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    WeightForm: for<'a> Op<
+            &'a HbmTensor<bf16, Chips, m![Hidden]>,
+            Output = HbmTensor<bf16, Chips, m![Hidden]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Routes<Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     WeightForm,
@@ -969,32 +1016,55 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        WeightForm,
-        Aux,
-        Rows: AxisName,
-        Hidden: AxisName,
-        Intermediate: AxisName,
-        const LOCAL_EXPERTS: usize,
-        TopK: AxisName,
-        Chips: M,
-        First
-    ]
-    for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>,
-    input = (
-        &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
-        &Routes<Rows, TopK, Chips>,
-    ),
-    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>
-    where
-        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-        WeightForm: for<'a> Op<
-                &'a HbmTensor<bf16, Chips, m![Hidden]>,
-                Output = HbmTensor<bf16, Chips, m![Hidden]>,
-            >
-);
+impl<
+    WeightForm,
+    Aux,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const LOCAL_EXPERTS: usize,
+>
+    crate::Module<
+        (
+            &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
+            &Routes<Rows, TopK, Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    WeightForm: for<'a> Op<
+            &'a HbmTensor<bf16, Chips, m![Hidden]>,
+            Output = HbmTensor<bf16, Chips, m![Hidden]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
+            &Routes<Rows, TopK, Chips>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     Gate,
@@ -1099,20 +1169,29 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        Gate,
-        Up,
-        Down,
-        LocalExperts: AxisName,
-        Rows: AxisName,
-        Hidden: AxisName,
-        Intermediate: AxisName,
-        const LOCAL_EXPERTS: usize,
-        TopK: AxisName,
-        Chips: M,
-        First
-    ]
+impl<
+    Gate,
+    Up,
+    Down,
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const LOCAL_EXPERTS: usize,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    >
     for GroupedSwiGlu<
         ExpertProj<Gate, Up, Down, Hidden, Intermediate, Chips>,
         Hidden,
@@ -1121,21 +1200,37 @@ impl_plain_env!(
         TopK,
         Chips,
         First,
-    >,
-    input = (
-        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-        &Compaction<LocalExperts, Rows, TopK, Chips>,
-        &Value<Chips>,
-    ),
-    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>
-    where
-        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-        ExpertProj<Gate, Up, Down, Hidden, Intermediate, Chips>: for<'a> Op<
-                &'a HbmTensor<bf16, Chips, m![Hidden]>,
-                Output = HbmTensor<bf16, Chips, m![Hidden]>,
-            >
-);
+    >
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    ExpertProj<Gate, Up, Down, Hidden, Intermediate, Chips>: for<'a> Op<
+            &'a HbmTensor<bf16, Chips, m![Hidden]>,
+            Output = HbmTensor<bf16, Chips, m![Hidden]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     W,
@@ -1369,22 +1464,31 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        W,
-        S,
-        WD,
-        SD,
-        Tile: AxisName,
-        LocalExperts: AxisName,
-        Rows: AxisName,
-        Hidden: AxisName,
-        Intermediate: AxisName,
-        const LOCAL_EXPERTS: usize,
-        TopK: AxisName,
-        Chips: M,
-        First
-    ]
+impl<
+    W,
+    S,
+    WD,
+    SD,
+    Tile: AxisName,
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const LOCAL_EXPERTS: usize,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    >
     for GroupedSwiGlu<
         ExpertBatched<
             Linear<
@@ -1409,20 +1513,36 @@ impl_plain_env!(
         TopK,
         Chips,
         First,
-    >,
-    input = (
-        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-        &Compaction<LocalExperts, Rows, TopK, Chips>,
-        &Value<Chips>,
-    ),
-    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>
-    where
-        W: Borrow<HbmTensor<f8e4m3, Chips, Packets<Hidden, GateUp<Intermediate>, Tile>>>,
-        S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<Intermediate>> }]>>,
-        WD: Borrow<HbmTensor<f8e4m3, Chips, Packets<Intermediate, Hidden, Tile>>>,
-        SD: Borrow<HbmTensor<f32, Chips, m![Hidden]>>
-);
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<Hidden, GateUp<Intermediate>, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<Intermediate>> }]>>,
+    WD: Borrow<HbmTensor<f8e4m3, Chips, Packets<Intermediate, Hidden, Tile>>>,
+    SD: Borrow<HbmTensor<f32, Chips, m![Hidden]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     WeightForm,
@@ -1504,33 +1624,56 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        WeightForm,
-        Aux,
-        LocalExperts: AxisName,
-        Rows: AxisName,
-        Hidden: AxisName,
-        Intermediate: AxisName,
-        const LOCAL_EXPERTS: usize,
-        TopK: AxisName,
-        Chips: M,
-        First
-    ]
-    for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>,
-    input = (
-        &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
-        &Compaction<LocalExperts, Rows, TopK, Chips>,
-    ),
-    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>
-    where
-        First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
-        WeightForm: for<'a> Op<
-                &'a HbmTensor<bf16, Chips, m![Hidden]>,
-                Output = HbmTensor<bf16, Chips, m![Hidden]>,
-            >
-);
+impl<
+    WeightForm,
+    Aux,
+    LocalExperts: AxisName,
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    TopK: AxisName,
+    Chips: M,
+    First,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const LOCAL_EXPERTS: usize,
+>
+    crate::Module<
+        (
+            &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for GroupedSwiGlu<WeightForm, Hidden, Intermediate, LOCAL_EXPERTS, TopK, Chips, First>
+where
+    First: Borrow<HbmTensor<i32, Chips, m![1 # 8]>>,
+    WeightForm: for<'a> Op<
+            &'a HbmTensor<bf16, Chips, m![Hidden]>,
+            Output = HbmTensor<bf16, Chips, m![Hidden]>,
+        >,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &(HbmTensor<bf16, Chips, m![Rows, Hidden]>, Aux, Value<Chips>),
+            &Compaction<LocalExperts, Rows, TopK, Chips>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Inherit }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 #[derive(Clone, Debug)]
 struct MoePrefixRows<const P: usize>;

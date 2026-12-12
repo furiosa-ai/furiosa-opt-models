@@ -372,6 +372,10 @@ impl<W: AxisName, Chips: M + 'static> CausalChunkPages<W, Chips> {
             slots: alias(&masks.slots, ..)?,
         })
     }
+
+    pub async fn empty(device: &mut Device, masks: &CausalChunkMasks<W>) -> io::Result<Self> {
+        Self::upload(device, masks, 0, 0, &[]).await
+    }
 }
 
 /// Multi-chip causal paged chunk attention over `QAxis` query rows (`1024` or `2048`).

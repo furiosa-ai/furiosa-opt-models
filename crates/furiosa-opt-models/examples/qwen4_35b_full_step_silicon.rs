@@ -624,43 +624,44 @@ async fn build_qsa_r512(
     }
 }
 
-macro_rules! run_timed {
-    ($tag:expr, $warmup:expr, $iters:expr, $spans:expr, $trace_out:expr, $call:expr) => {{
-        let mut last = None;
-        for _ in 0..$warmup {
-            $spans.lock().unwrap().clear();
-            last = Some($call.await.unwrap());
+async fn run_timed<T, E: std::fmt::Debug>(
+    (tag, warmup, iters, trace_out): (&str, usize, usize, Option<&str>),
+    spans: &Arc<Mutex<Vec<NpuSpan>>>,
+    mut call: impl AsyncFnMut() -> Result<T, E>,
+) -> (T, Vec<f64>, Vec<f64>) {
+    let mut last = None;
+    for _ in 0..warmup {
+        spans.lock().unwrap().clear();
+        last = Some(call().await.unwrap());
+    }
+    let mut host_us = Vec::with_capacity(iters);
+    let mut task_us = Vec::with_capacity(iters);
+    let mut last_spans = Vec::new();
+    for iter in 0..iters {
+        spans.lock().unwrap().clear();
+        let t0 = Instant::now();
+        let out = call().await.unwrap();
+        let dt = t0.elapsed().as_secs_f64() * 1e6;
+        let iter_spans: Vec<NpuSpan> = spans.lock().unwrap().drain(..).collect();
+        let t_us = task_us_from_spans(&iter_spans);
+        println!(
+            "ITER tag={tag} idx={iter} host_us={dt:.2} task_2ghz_us={} spans={}",
+            t_us.map_or_else(|| "none".to_owned(), |v| format!("{v:.2}")),
+            iter_spans.len()
+        );
+        host_us.push(dt);
+        if let Some(v) = t_us {
+            task_us.push(v);
         }
-        let mut host_us = Vec::with_capacity($iters);
-        let mut task_us = Vec::with_capacity($iters);
-        let mut last_spans = Vec::new();
-        for iter in 0..$iters {
-            $spans.lock().unwrap().clear();
-            let t0 = Instant::now();
-            let out = $call.await.unwrap();
-            let dt = t0.elapsed().as_secs_f64() * 1e6;
-            let iter_spans: Vec<NpuSpan> = $spans.lock().unwrap().drain(..).collect();
-            let t_us = task_us_from_spans(&iter_spans);
-            println!(
-                "ITER tag={} idx={iter} host_us={dt:.2} task_2ghz_us={} spans={}",
-                $tag,
-                t_us.map_or_else(|| "none".to_owned(), |v| format!("{v:.2}")),
-                iter_spans.len()
-            );
-            host_us.push(dt);
-            if let Some(v) = t_us {
-                task_us.push(v);
-            }
-            if iter + 1 == $iters {
-                last_spans = iter_spans;
-            }
-            last = Some(out);
+        if iter + 1 == iters {
+            last_spans = iter_spans;
         }
-        if let Some(path) = $trace_out {
-            write_trace(path, &last_spans);
-        }
-        (last.unwrap(), host_us, task_us)
-    }};
+        last = Some(out);
+    }
+    if let Some(path) = trace_out {
+        write_trace(path, &last_spans);
+    }
+    (last.unwrap(), host_us, task_us)
 }
 
 fn main() {
@@ -748,30 +749,31 @@ fn main() {
                 } else {
                     format!("full_step_40l_r256_b{live_rows}_{pattern}")
                 };
-                let (out, host_us, task_us) = run_timed!(
-                    &tag,
-                    warmup,
-                    iters,
-                    spans,
-                    trace_out.as_deref(),
-                    launch(
-                        qwen4_35b_full_step_40l,
-                        (
-                            &mut device,
-                            &model,
-                            &mut state,
-                            &input,
-                            &gates,
-                            &iq,
-                            &ik,
-                            &it,
-                            &kv,
-                            &host_ple,
-                            &live,
-                            &select_offsets
+                let (out, host_us, task_us) = run_timed(
+                    (&tag, warmup, iters, trace_out.as_deref()),
+                    &spans,
+                    async || {
+                        launch(
+                            qwen4_35b_full_step_40l,
+                            (
+                                &mut device,
+                                &model,
+                                &mut state,
+                                &input,
+                                &gates,
+                                &iq,
+                                &ik,
+                                &it,
+                                &kv,
+                                &host_ple,
+                                &live,
+                                &select_offsets,
+                            ),
                         )
-                    )
-                );
+                        .await
+                    },
+                )
+                .await;
                 let host_tokens = out
                     .to_host::<m![{ Chips }, SelectedRows, 1 # 4]>(&mut device.pdma)
                     .await
@@ -848,30 +850,31 @@ fn main() {
                 )
                 .await;
                 let tag = format!("full_step_40l_r512_{pattern}");
-                let (out, host_us, task_us) = run_timed!(
-                    &tag,
-                    warmup,
-                    iters,
-                    spans,
-                    trace_out.as_deref(),
-                    launch(
-                        qwen4_35b_full_step_40l_r512,
-                        (
-                            &mut device,
-                            &model,
-                            &mut state,
-                            &input,
-                            &gates,
-                            &iq,
-                            &ik,
-                            &it,
-                            &kv,
-                            &host_ple,
-                            &live,
-                            &select_offsets
+                let (out, host_us, task_us) = run_timed(
+                    (&tag, warmup, iters, trace_out.as_deref()),
+                    &spans,
+                    async || {
+                        launch(
+                            qwen4_35b_full_step_40l_r512,
+                            (
+                                &mut device,
+                                &model,
+                                &mut state,
+                                &input,
+                                &gates,
+                                &iq,
+                                &ik,
+                                &it,
+                                &kv,
+                                &host_ple,
+                                &live,
+                                &select_offsets,
+                            ),
                         )
-                    )
-                );
+                        .await
+                    },
+                )
+                .await;
                 let host_tokens = out
                     .to_host::<m![{ Chips }, SelectedRows, 1 # 4]>(&mut device.pdma)
                     .await

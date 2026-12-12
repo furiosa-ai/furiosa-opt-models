@@ -5,9 +5,7 @@ use super::{
 };
 use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::ops::linear::rows::{Half, KChunk, Quantized, QuantizedRows, RowDm};
-use crate::schedule::algebra::{
-    Context as ExecContext, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
-};
+use crate::schedule::algebra::{Context as ExecContext, Method, Quant, Transfer, is_legal_mapping};
 use crate::tensor::form::Weight;
 use crate::tensor::memory::{Dm, residency::Residency};
 use crate::tensor::{axis::Single, live::Live, scalar, scalar::Value};
@@ -235,14 +233,38 @@ where
     }
 }
 
-impl_plain_env!(
-    ['x ; Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter]
-    for RmsNorm<Width, EPSILON, Chips, Parameter>,
-    input = &'x Spread<Width, Rows, Chips>,
-    output = Spread<Width, Rows, Chips>,
-    default_method = Method<{ ExecContext::Main }>
-    where Parameter: Learned<Width, Chips>
-);
+impl<
+    'x,
+    Width: AxisName,
+    Rows: AxisName,
+    Chips: M,
+    Parameter,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const EPSILON: usize,
+> crate::Module<&'x Spread<Width, Rows, Chips>, PlainEnvArg, &mut ()>
+    for RmsNorm<Width, EPSILON, Chips, Parameter>
+where
+    Parameter: Learned<Width, Chips>,
+{
+    type Output = Spread<Width, Rows, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &'x Spread<Width, Rows, Chips>,
+    ) -> Spread<Width, Rows, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Every row of the envelope is normalized alone, so the live rows give what they give in a
 /// launch of their own.
@@ -313,14 +335,38 @@ where
     }
 }
 
-impl_plain_env!(
-    ['x ; Width: AxisName, Rows: AxisName, const EPSILON: usize, Chips: M, Parameter]
-    for RmsNorm<Width, EPSILON, Chips, Parameter>,
-    input = &'x Live<Spread<Width, Rows, Chips>, Rows>,
-    output = Live<Spread<Width, Rows, Chips>, Rows>,
-    default_method = Method<{ ExecContext::Main }>
-    where Parameter: Learned<Width, Chips>
-);
+impl<
+    'x,
+    Width: AxisName,
+    Rows: AxisName,
+    Chips: M,
+    Parameter,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const EPSILON: usize,
+> crate::Module<&'x Live<Spread<Width, Rows, Chips>, Rows>, PlainEnvArg, &mut ()>
+    for RmsNorm<Width, EPSILON, Chips, Parameter>
+where
+    Parameter: Learned<Width, Chips>,
+{
+    type Output = Live<Spread<Width, Rows, Chips>, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &'x Live<Spread<Width, Rows, Chips>, Rows>,
+    ) -> Live<Spread<Width, Rows, Chips>, Rows> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Width: AxisName, const EPSILON: usize, Chips: M, Parameter>
     Op<&HbmTensor<bf16, Chips, m![Width]>> for RmsNorm<Width, EPSILON, Chips, Parameter>
@@ -471,23 +517,78 @@ where
     }
 }
 
-impl_plain_env!(
-    ['x ; D, Cl: M, Sl: M, P: M, Width: AxisName, const EPSILON: usize, T, Chips: M]
-    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>,
-    input = &'x DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>,
-    output = DmTensor<bf16, Chips, Cl, Sl, m![{ P }, Width]>,
-    default_method = Method<{ ExecContext::Main }>
-    where D: MaterializableScalar + FetchCast<f32>, T: Borrow<HbmTensor<bf16, Chips, m![Width]>>
-);
+impl<
+    'x,
+    D,
+    Cl: M,
+    Sl: M,
+    P: M,
+    Width: AxisName,
+    T,
+    Chips: M,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const EPSILON: usize,
+> crate::Module<&'x DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>, PlainEnvArg, &mut ()>
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = DmTensor<bf16, Chips, Cl, Sl, m![{ P }, Width]>;
 
-impl_plain_env!(
-    [D, Cl: M, Sl: M, P: M, Width: AxisName, const EPSILON: usize, T, Chips: M]
-    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>,
-    input = DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>,
-    output = DmTensor<bf16, Chips, Cl, Sl, m![{ P }, Width]>,
-    default_method = Method<{ ExecContext::Main }>
-    where D: MaterializableScalar + FetchCast<f32>, T: Borrow<HbmTensor<bf16, Chips, m![Width]>>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &'x DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>,
+    ) -> DmTensor<bf16, Chips, Cl, Sl, m![{ P }, Width]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    D,
+    Cl: M,
+    Sl: M,
+    P: M,
+    Width: AxisName,
+    T,
+    Chips: M,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const EPSILON: usize,
+> crate::Module<DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>, PlainEnvArg, &mut ()>
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = DmTensor<bf16, Chips, Cl, Sl, m![{ P }, Width]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: DmTensor<D, Chips, Cl, Sl, m![{ P }, Width]>,
+    ) -> DmTensor<bf16, Chips, Cl, Sl, m![{ P }, Width]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// `input * weight / sqrt(mean(input^2) + epsilon)` over each of the `P` head rows of every slice,
 /// the squares summed in one pass and scaled in another; `EPSILON` holds epsilon's FP32 bits.
@@ -1110,14 +1211,39 @@ where
     }
 }
 
-impl_plain_env!(
-    [D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T]
-    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>,
-    input = &HbmTensor<D, Chips, m![R, Width]>,
-    output = HbmTensor<bf16, Chips, m![R, Width]>,
-    default_method = Method<{ ExecContext::Main }>
-    where D: MaterializableScalar + FetchCast<f32>, T: Borrow<HbmTensor<bf16, Chips, m![Width]>>
-);
+impl<
+    D,
+    Width: AxisName,
+    R: AxisName,
+    Chips: M,
+    T,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const EPSILON: usize,
+> crate::Module<&HbmTensor<D, Chips, m![R, Width]>, PlainEnvArg, &mut ()>
+    for RmsNorm<Width, EPSILON, Chips, Weight<m![Width], Chips, T>>
+where
+    D: MaterializableScalar + FetchCast<f32>,
+    T: Borrow<HbmTensor<bf16, Chips, m![Width]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![R, Width]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &HbmTensor<D, Chips, m![R, Width]>,
+    ) -> HbmTensor<bf16, Chips, m![R, Width]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ ExecContext::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<D, Width: AxisName, R: AxisName, const EPSILON: usize, Chips: M, T>
     Op<&crate::tensor::live::Small<HbmTensor<D, Chips, m![R, Width]>>>

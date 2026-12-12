@@ -6,7 +6,7 @@ use core::marker::PhantomData;
 use crate::load::Load;
 use crate::ops::pointwise::cast::convert;
 use crate::schedule::algebra::{
-    Context, Method, Quant, Transfer, impl_plain_env, is_legal_convert, is_legal_mapping,
+    Context, Method, Quant, Transfer, is_legal_convert, is_legal_mapping,
 };
 use crate::tensor::form::BlockScaled;
 use crate::{
@@ -348,29 +348,81 @@ where
     }
 }
 
-impl_plain_env!(
-    [I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S, Cl: M, Sl: M, E: M]
-    for TensorScaled<I, Out, D, Chips, W, S>,
-    input = &DmTensor<bf16, Chips, Cl, Sl, E>,
-    output = OutputDm<Out, D, Chips>,
-    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>
-    where
-        f32: CastEngineCast<D>,
-        W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
-        S: Borrow<Scale<Chips>>
-);
+impl<
+    I: AxisName,
+    Out: AxisName,
+    D: MaterializableScalar,
+    Chips: M,
+    W,
+    S,
+    Cl: M,
+    Sl: M,
+    E: M,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<&DmTensor<bf16, Chips, Cl, Sl, E>, PlainEnvArg, &mut ()>
+    for TensorScaled<I, Out, D, Chips, W, S>
+where
+    f32: CastEngineCast<D>,
+    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
+    S: Borrow<Scale<Chips>>,
+{
+    type Output = OutputDm<Out, D, Chips>;
 
-impl_plain_env!(
-    [I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S, Cl: M, Sl: M, E: M]
-    for TensorScaled<I, Out, D, Chips, W, S>,
-    input = DmTensor<bf16, Chips, Cl, Sl, E>,
-    output = OutputDm<Out, D, Chips>,
-    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>
-    where
-        f32: CastEngineCast<D>,
-        W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
-        S: Borrow<Scale<Chips>>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &DmTensor<bf16, Chips, Cl, Sl, E>,
+    ) -> OutputDm<Out, D, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    I: AxisName,
+    Out: AxisName,
+    D: MaterializableScalar,
+    Chips: M,
+    W,
+    S,
+    Cl: M,
+    Sl: M,
+    E: M,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<DmTensor<bf16, Chips, Cl, Sl, E>, PlainEnvArg, &mut ()>
+    for TensorScaled<I, Out, D, Chips, W, S>
+where
+    f32: CastEngineCast<D>,
+    W: Borrow<HbmTensor<f8e4m3, Chips, m![Out, I]>>,
+    S: Borrow<Scale<Chips>>,
+{
+    type Output = OutputDm<Out, D, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: DmTensor<bf16, Chips, Cl, Sl, E>,
+    ) -> OutputDm<Out, D, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<I: AxisName, Out: AxisName, D: MaterializableScalar, Chips: M, W, S>
     Op<&Vector<I, bf16, Chips>> for TensorScaled<I, Out, D, Chips, W, S>

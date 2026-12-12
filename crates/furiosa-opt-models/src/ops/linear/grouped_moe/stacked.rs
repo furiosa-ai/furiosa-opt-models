@@ -15,7 +15,7 @@ use crate::ops::linear::kernel::Rounded;
 use crate::ops::routing::Routes;
 use crate::ops::swiglu::Term;
 use crate::ops::vector::{Quantization, Silu as _};
-use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
@@ -759,22 +759,30 @@ where
     }
 }
 
-impl_plain_env!(
-    [
-        Rows: AxisName,
-        Hidden: AxisName,
-        Intermediate: AxisName,
-        Experts: AxisName,
-        TopK: AxisName,
-        Wave: AxisName,
-        Chips: M + 'static,
-        GuCodes,
-        GuScales,
-        DownCodes,
-        DownScales,
-        LocalIds,
-        RowRanks
-    ]
+impl<
+    Rows: AxisName,
+    Hidden: AxisName,
+    Intermediate: AxisName,
+    Experts: AxisName,
+    TopK: AxisName,
+    Wave: AxisName,
+    Chips: M + 'static,
+    GuCodes,
+    GuScales,
+    DownCodes,
+    DownScales,
+    LocalIds,
+    RowRanks,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Routes<Rows, TopK, Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    >
     for StackedSwiGlu<
         Rows,
         Hidden,
@@ -786,21 +794,37 @@ impl_plain_env!(
         StackedFp8<Experts, Hidden, Intermediate, Chips, GuCodes, GuScales, DownCodes, DownScales>,
         LocalIds,
         RowRanks,
-    >,
-    input = (
-        &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-        &Routes<Rows, TopK, Chips>,
-    ),
-    output = HbmTensor<bf16, Chips, m![Rows, Hidden]>,
-    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>
-    where
-        GuCodes: Borrow<HbmTensor<f8e4m3, Chips, GuPackets<Experts, Hidden, Intermediate>>>,
-        GuScales: Borrow<HbmTensor<f32, Chips, GuScaleLayout<Experts, Intermediate>>>,
-        DownCodes: Borrow<HbmTensor<f8e4m3, Chips, DownPackets<Experts, Hidden, Intermediate>>>,
-        DownScales: Borrow<HbmTensor<f32, Chips, DownScaleLayout<Experts, Hidden, Intermediate>>>,
-        LocalIds: Borrow<HbmTensor<i32, Chips, m![Experts, 1 # 2]>>,
-        RowRanks: Borrow<HbmTensor<i32, Chips, m![Rows, 1 # 2]>>
-);
+    >
+where
+    GuCodes: Borrow<HbmTensor<f8e4m3, Chips, GuPackets<Experts, Hidden, Intermediate>>>,
+    GuScales: Borrow<HbmTensor<f32, Chips, GuScaleLayout<Experts, Intermediate>>>,
+    DownCodes: Borrow<HbmTensor<f8e4m3, Chips, DownPackets<Experts, Hidden, Intermediate>>>,
+    DownScales: Borrow<HbmTensor<f32, Chips, DownScaleLayout<Experts, Hidden, Intermediate>>>,
+    LocalIds: Borrow<HbmTensor<i32, Chips, m![Experts, 1 # 2]>>,
+    RowRanks: Borrow<HbmTensor<i32, Chips, m![Rows, 1 # 2]>>,
+{
+    type Output = HbmTensor<bf16, Chips, m![Rows, Hidden]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![Rows, Hidden]>,
+            &Routes<Rows, TopK, Chips>,
+        ),
+    ) -> HbmTensor<bf16, Chips, m![Rows, Hidden]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     Rows: AxisName,
@@ -8070,6 +8094,53 @@ fn copy_dm_pow2<
         );
 }
 
+fn try_copy_dm_exact<
+    D: MaterializableScalar,
+    Chips: M,
+    Experts: AxisName,
+    Axis: M + Count,
+    Inner: M,
+    const AXIS: usize,
+    const K: usize,
+>(
+    device: &mut Device,
+    (src, dst): (
+        &DmTensorView<'_, D, Chips, CompactCl, CompactSl<Experts>, m![{ Axis }, { Inner }]>,
+        &mut DmTensor<D, Chips, CompactCl, CompactSl<Experts>, m![{ Axis }, { Inner }]>,
+    ),
+    (src_off, dst_off, rem): (usize, usize, usize),
+) -> bool {
+    if const { Axis::SIZE == AXIS } && rem == K {
+        copy_dm_pow2::<D, Chips, Experts, Axis, Inner, K>(device, src, dst, src_off, dst_off);
+        true
+    } else {
+        false
+    }
+}
+
+fn step_copy_dm<
+    D: MaterializableScalar,
+    Chips: M,
+    Experts: AxisName,
+    Axis: M + Count,
+    Inner: M,
+    const K: usize,
+>(
+    device: &mut Device,
+    (src, dst): (
+        &DmTensorView<'_, D, Chips, CompactCl, CompactSl<Experts>, m![{ Axis }, { Inner }]>,
+        &mut DmTensor<D, Chips, CompactCl, CompactSl<Experts>, m![{ Axis }, { Inner }]>,
+    ),
+    (src_off, dst_off, rem): (&mut usize, &mut usize, &mut usize),
+) {
+    if const { Axis::SIZE >= K } && *rem >= K {
+        copy_dm_pow2::<D, Chips, Experts, Axis, Inner, K>(device, src, dst, *src_off, *dst_off);
+        *src_off += K;
+        *dst_off += K;
+        *rem -= K;
+    }
+}
+
 fn copy_dm_span<D: MaterializableScalar, Chips: M, Experts: AxisName, Axis: M + Count, Inner: M>(
     device: &mut Device,
     src: &DmTensorView<'_, D, Chips, CompactCl, CompactSl<Experts>, m![{ Axis }, { Inner }]>,
@@ -8078,50 +8149,106 @@ fn copy_dm_span<D: MaterializableScalar, Chips: M, Experts: AxisName, Axis: M + 
     mut dst_off: usize,
     mut rem: usize,
 ) {
-    macro_rules! exact {
-        ($axis:literal, $k:literal) => {
-            if const { Axis::SIZE == $axis } && rem == $k {
-                copy_dm_pow2::<D, Chips, Experts, Axis, Inner, $k>(
-                    device, src, dst, src_off, dst_off,
-                );
-                return;
-            }
-        };
+    let exact = try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 512, 511>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 256, 255>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 256, 254>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 128, 127>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 128, 126>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 64, 63>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 64, 62>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 64, 60>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 64, 56>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 64, 48>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 32, 31>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 32, 30>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 32, 28>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    ) || try_copy_dm_exact::<D, Chips, Experts, Axis, Inner, 32, 24>(
+        device,
+        (src, dst),
+        (src_off, dst_off, rem),
+    );
+    if exact {
+        return;
     }
-    exact!(512, 511);
-    exact!(256, 255);
-    exact!(256, 254);
-    exact!(128, 127);
-    exact!(128, 126);
-    exact!(64, 63);
-    exact!(64, 62);
-    exact!(64, 60);
-    exact!(64, 56);
-    exact!(64, 48);
-    exact!(32, 31);
-    exact!(32, 30);
-    exact!(32, 28);
-    exact!(32, 24);
-    macro_rules! step {
-        ($k:literal) => {
-            if const { Axis::SIZE >= $k } && rem >= $k {
-                copy_dm_pow2::<D, Chips, Experts, Axis, Inner, $k>(
-                    device, src, dst, src_off, dst_off,
-                );
-                src_off += $k;
-                dst_off += $k;
-                rem -= $k;
-            }
-        };
-    }
-    step!(256);
-    step!(128);
-    step!(64);
-    step!(32);
-    step!(16);
-    step!(8);
-    step!(4);
-    step!(2);
+    step_copy_dm::<D, Chips, Experts, Axis, Inner, 256>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, Experts, Axis, Inner, 128>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, Experts, Axis, Inner, 64>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, Experts, Axis, Inner, 32>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, Experts, Axis, Inner, 16>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, Experts, Axis, Inner, 8>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, Experts, Axis, Inner, 4>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
+    step_copy_dm::<D, Chips, Experts, Axis, Inner, 2>(
+        device,
+        (src, dst),
+        (&mut src_off, &mut dst_off, &mut rem),
+    );
     if rem == 1 {
         copy_dm_pow2::<D, Chips, Experts, Axis, Inner, 1>(device, src, dst, src_off, dst_off);
         rem = 0;

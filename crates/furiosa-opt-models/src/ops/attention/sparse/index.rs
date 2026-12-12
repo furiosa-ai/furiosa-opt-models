@@ -7,7 +7,7 @@
 //!   entry indices and visibility masks.
 
 use crate::load::Load;
-use crate::schedule::algebra::{Method, Quant, Transfer, impl_plain_env};
+use crate::schedule::algebra::{Method, Quant, Transfer};
 use crate::tensor::mapping::{BroadcastClusters as Cluster, BroadcastSlices as Slices};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
@@ -564,24 +564,48 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        const TOP_K: usize,
-        IndexHeads: AxisName,
-        IndexDim: AxisName,
-        Rows: AxisName,
-        Entries: AxisName,
-        Chips: M + 'static
-    ]
-    for IndexSelect<TOP_K, IndexHeads, IndexDim>,
-    input = (
-        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
-        &PagedKeys<IndexDim, Chips>,
-        &IndexTable<Rows, Entries, Chips>,
-    ),
-    output = Selection<Rows, TOP_K, Chips>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    Entries: AxisName,
+    Chips: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const TOP_K: usize,
+>
+    crate::Module<
+        (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeys<IndexDim, Chips>,
+            &IndexTable<Rows, Entries, Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for IndexSelect<TOP_K, IndexHeads, IndexDim>
+{
+    type Output = Selection<Rows, TOP_K, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeys<IndexDim, Chips>,
+            &IndexTable<Rows, Entries, Chips>,
+        ),
+    ) -> Selection<Rows, TOP_K, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     const TOP_K: usize,
@@ -655,25 +679,50 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        const TOP_K: usize,
-        IndexHeads: AxisName,
-        IndexDim: AxisName,
-        Rows: AxisName,
-        Entries: AxisName,
-        Chips: M + 'static
-    ]
-    for IndexSelect<TOP_K, IndexHeads, IndexDim>,
-    input = (
-        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
-        &PagedKeys<IndexDim, Chips>,
-        &IndexTable<Rows, Entries, Chips>,
-        &Value<Chips>,
-    ),
-    output = Selection<Rows, TOP_K, Chips>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    Entries: AxisName,
+    Chips: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const TOP_K: usize,
+>
+    crate::Module<
+        (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeys<IndexDim, Chips>,
+            &IndexTable<Rows, Entries, Chips>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for IndexSelect<TOP_K, IndexHeads, IndexDim>
+{
+    type Output = Selection<Rows, TOP_K, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeys<IndexDim, Chips>,
+            &IndexTable<Rows, Entries, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> Selection<Rows, TOP_K, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Number of low bits reserved to distinguish `entries` positions (`1..=14`).
 #[derive(Clone, Debug)]
@@ -1111,27 +1160,52 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [
-        const TOP_K: usize,
-        IndexHeads: AxisName,
-        IndexDim: AxisName,
-        Rows: AxisName,
-        Pages: AxisName,
-        RowBlocks: AxisName,
-        Block: AxisName,
-        Chips: M + 'static
-    ]
-    for IndexSelect<TOP_K, IndexHeads, IndexDim>,
-    input = (
-        &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
-        &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
-        &BlockIndexTable<Rows, RowBlocks, Chips>,
-        &Value<Chips>,
-    ),
-    output = BlockSelection<Rows, TOP_K, Block, Chips>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    IndexHeads: AxisName,
+    IndexDim: AxisName,
+    Rows: AxisName,
+    Pages: AxisName,
+    RowBlocks: AxisName,
+    Block: AxisName,
+    Chips: M + 'static,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const TOP_K: usize,
+>
+    crate::Module<
+        (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+            &BlockIndexTable<Rows, RowBlocks, Chips>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for IndexSelect<TOP_K, IndexHeads, IndexDim>
+{
+    type Output = BlockSelection<Rows, TOP_K, Block, Chips>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &IndexQuery<Rows, IndexHeads, IndexDim, Chips>,
+            &PagedKeyBlocks<Pages, Block, IndexDim, Chips>,
+            &BlockIndexTable<Rows, RowBlocks, Chips>,
+            &Value<Chips>,
+        ),
+    ) -> BlockSelection<Rows, TOP_K, Block, Chips> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     const TOP_K: usize,

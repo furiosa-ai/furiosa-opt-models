@@ -47,6 +47,7 @@ pub type TotalQueries = QueryWidth<4096>;
 pub type HalfHidden = Part<Hidden, 2>;
 pub type HalvesOut = HalfRows<MaxRows, Hidden>;
 pub type HalvesSpillQkv = CodedHalf<MaxRows, Hidden, LocalQkvWidth>;
+pub type LayerCarry = (HalvesOut, HalvesSpillQkv);
 pub type KvRows = HbmTensor<bf16, Chips, m![MaxRows, LocalKvWidth]>;
 pub type AttnRotation = Rotation<Head, Chips, MaxRows>;
 pub type AttnBlocks = Blocks<LocalKvHeads, Head, f8e4m3, Chips>;
@@ -87,6 +88,7 @@ pub struct Layer {
 impl<'a, Env: Copy>
     Module<
         (
+            &'a HalvesOut,
             &'a HalvesSpillQkv,
             &'a AttnRotation,
             &'a AttnBlocks,
@@ -99,14 +101,15 @@ impl<'a, Env: Copy>
         &mut (),
     > for Layer
 {
-    type Output = HalvesSpillQkv;
+    type Output = (LayerCarry, KvRows);
 
     fn forward(
         &self,
         device: &mut Device,
         _env: Env,
         _state: &mut (),
-        (x, rotation, cache, items, shape, pages, live_n): (
+        (res, x, rotation, cache, items, shape, pages, live_n): (
+            &'a HalvesOut,
             &'a HalvesSpillQkv,
             &'a AttnRotation,
             &'a AttnBlocks,
@@ -115,11 +118,12 @@ impl<'a, Env: Copy>
             &'a AttnPages,
             usize,
         ),
-    ) -> HalvesSpillQkv {
+    ) -> Self::Output {
         layer_schedule::nemo_layer_step(
             device,
             self,
             &mut (),
+            res,
             x,
             rotation,
             cache,
@@ -128,7 +132,6 @@ impl<'a, Env: Copy>
             pages,
             live_n,
         )
-        .0
     }
 }
 
@@ -147,6 +150,7 @@ pub struct TailLayer {
 impl<'a, Env: Copy>
     Module<
         (
+            &'a HalvesOut,
             &'a HalvesSpillQkv,
             &'a AttnRotation,
             &'a AttnBlocks,
@@ -159,14 +163,15 @@ impl<'a, Env: Copy>
         &mut (),
     > for TailLayer
 {
-    type Output = HalvesOut;
+    type Output = (HalvesOut, KvRows);
 
     fn forward(
         &self,
         device: &mut Device,
         _env: Env,
         _state: &mut (),
-        (x, rotation, cache, items, shape, pages, live_n): (
+        (res, x, rotation, cache, items, shape, pages, live_n): (
+            &'a HalvesOut,
             &'a HalvesSpillQkv,
             &'a AttnRotation,
             &'a AttnBlocks,
@@ -175,11 +180,12 @@ impl<'a, Env: Copy>
             &'a AttnPages,
             usize,
         ),
-    ) -> HalvesOut {
+    ) -> Self::Output {
         tail_schedule::nemo_tail_step(
             device,
             self,
             &mut (),
+            res,
             x,
             rotation,
             cache,
@@ -188,7 +194,6 @@ impl<'a, Env: Copy>
             pages,
             live_n,
         )
-        .0
     }
 }
 
@@ -197,6 +202,6 @@ pub struct Step40L {
     pub read_live: ReadLive<MaxRows>,
     pub read_items: ReadItemsShape,
     pub entry_norm: HalvesRmsNorm<Hidden, LocalQkvWidth, NORM_EPSILON, STATIC_INV_SCALE>,
-    pub layer: Layer,
+    pub layers: [Layer; 39],
     pub tail: TailLayer,
 }

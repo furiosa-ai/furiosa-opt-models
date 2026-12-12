@@ -6,9 +6,7 @@ use super::{
     WAVE_MAX_ROWS, WaveCluster, WaveRows,
 };
 use crate::load::Load;
-use crate::schedule::algebra::{
-    Context, Method, Quant, Transfer, impl_plain_env, is_legal_mapping,
-};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer, is_legal_mapping};
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::scalar::Value;
@@ -526,27 +524,87 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Cl: M, Sl: M, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName]
-    for StreamCollapse<Streams>,
-    input = (
-        &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
-        &RowVecDm<Chips, Cl, Sl, WeightPad>,
-    ),
-    output = RowsDm<Chips, Cl, Sl, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            &RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for StreamCollapse<Streams>
+{
+    type Output = RowsDm<Chips, Cl, Sl, Hidden>;
 
-impl_plain_env!(
-    [Chips: M, Cl: M, Sl: M, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName]
-    for StreamCollapse<Streams>,
-    input = (
-        StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
-        RowVecDm<Chips, Cl, Sl, WeightPad>,
-    ),
-    output = RowsDm<Chips, Cl, Sl, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            &RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+    ) -> RowsDm<Chips, Cl, Sl, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    Chips: M,
+    Cl: M,
+    Sl: M,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for StreamCollapse<Streams>
+{
+    type Output = RowsDm<Chips, Cl, Sl, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            StreamsDm<Chips, Cl, Sl, Streams, Hidden>,
+            RowVecDm<Chips, Cl, Sl, WeightPad>,
+        ),
+    ) -> RowsDm<Chips, Cl, Sl, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName>
     !Op<(
@@ -606,16 +664,45 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName]
-    for StreamCollapse<Streams>,
-    input = (
-        &StreamsHbm<Chips, Rows, Streams, Hidden>,
-        &RowVecHbm<Chips, Rows, WeightPad>,
-    ),
-    output = RowsHbm<Chips, Rows, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowVecHbm<Chips, Rows, WeightPad>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for StreamCollapse<Streams>
+{
+    type Output = RowsHbm<Chips, Rows, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowVecHbm<Chips, Rows, WeightPad>,
+        ),
+    ) -> RowsHbm<Chips, Rows, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName>
     !Op<(
@@ -680,16 +767,45 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName]
-    for StreamCollapse<Streams>,
-    input = (
-        &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
-        &RowVecHbm<Chips, Rows, WeightPad>,
-    ),
-    output = Live<RowsHbm<Chips, Rows, Hidden>, Rows>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            &RowVecHbm<Chips, Rows, WeightPad>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for StreamCollapse<Streams>
+{
+    type Output = Live<RowsHbm<Chips, Rows, Hidden>, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &Live<StreamsHbm<Chips, Rows, Streams, Hidden>, Rows>,
+            &RowVecHbm<Chips, Rows, WeightPad>,
+        ),
+    ) -> Live<RowsHbm<Chips, Rows, Hidden>, Rows> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName>
     !Op<(
@@ -775,14 +891,44 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [Chips: M, Rows: AxisName, Streams: AxisName, Hidden: AxisName, WeightPad: AxisName]
-    for StreamCollapse<Streams>,
-    input = (
-        &StreamsHbm<Chips, Rows, Streams, Hidden>,
-        &RowVecHbm<Chips, Rows, WeightPad>,
-        &Value<Chips>,
-    ),
-    output = RowsHbm<Chips, Rows, Hidden>,
-    default_method = Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>
-);
+impl<
+    Chips: M,
+    Rows: AxisName,
+    Streams: AxisName,
+    Hidden: AxisName,
+    WeightPad: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowVecHbm<Chips, Rows, WeightPad>,
+            &Value<Chips>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for StreamCollapse<Streams>
+{
+    type Output = RowsHbm<Chips, Rows, Hidden>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &StreamsHbm<Chips, Rows, Streams, Hidden>,
+            &RowVecHbm<Chips, Rows, WeightPad>,
+            &Value<Chips>,
+        ),
+    ) -> RowsHbm<Chips, Rows, Hidden> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}

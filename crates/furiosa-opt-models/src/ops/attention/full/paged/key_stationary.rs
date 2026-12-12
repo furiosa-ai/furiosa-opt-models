@@ -9,7 +9,7 @@ use crate::Op;
 use crate::ops::attention::full::paged::causal_chunk::{CausalChunkPages, ChunkTiles};
 use crate::ops::attention::full::paged::gqa::items::{Items, ItemsShape, PagedItems, Records};
 use crate::ops::linear::stationary::halves::LocalHeadSpill;
-use crate::ops::linear::stationary::{NARROW_LIMIT, NARROW16_LIMIT, Narrow16, PartInputs, Wide};
+use crate::ops::linear::stationary::{NARROW16_LIMIT, Narrow16, PartInputs, Wide};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
 
 axes![Keys = 2048, Queries = 1024, Term = 2];
@@ -369,7 +369,8 @@ impl<
         }
         let inv_scale = const { f32::from_bits(INV_SCALE as u32) };
         let mut out: LocalHeadSpill<Q, QueriesW, Out, All, Chips> = HbmTensor::new();
-        if live > NARROW_LIMIT {
+        let causal_rows = pages.rows.extent::<m![All]>();
+        if causal_rows > 0 {
             attend_key_stationary_into::<
                 Chips,
                 All,
@@ -391,7 +392,7 @@ impl<
                     .reshape::<Chips, m![Wide # All, QueriesW]>()
                     .alias()
             };
-            // SAFETY: drops only rows beyond `Wide` (`live <= Wide`).
+            // SAFETY: drops only rows beyond `Wide` (`live <= Wide` for paged decode items).
             let q_narrow: HbmTensor<bf16, Chips, m![Wide, QueriesW]> =
                 unsafe { q_pad.view().alias() };
             let attended = self.items.forward(context, (&q_narrow, pool, items, shape));

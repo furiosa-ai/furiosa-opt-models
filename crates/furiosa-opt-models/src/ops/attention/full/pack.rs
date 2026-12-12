@@ -544,25 +544,28 @@ impl<S: AxisName> PackKeys<S> {
                 }
             }
         } else {
-            macro_rules! tail {
-                ($length:literal) => {
-                    if const { R::SIZE >= $length && KeyRows::<S>::SIZE >= $length } {
-                        let first = rows / (2 * $length) * (2 * $length);
-                        for _ in 0..rows % (2 * $length) / $length {
-                            CopyRows::<S, $length>(PhantomData).forward(
-                                device,
-                                ((input, from + first), (&mut *output, to + first)),
-                            );
-                        }
-                    }
-                };
+            self.copy_tail::<R, W, C, 32>(device, input, output, (from, to, rows));
+            self.copy_tail::<R, W, C, 16>(device, input, output, (from, to, rows));
+            self.copy_tail::<R, W, C, 8>(device, input, output, (from, to, rows));
+            self.copy_tail::<R, W, C, 4>(device, input, output, (from, to, rows));
+            self.copy_tail::<R, W, C, 2>(device, input, output, (from, to, rows));
+            self.copy_tail::<R, W, C, 1>(device, input, output, (from, to, rows));
+        }
+    }
+
+    fn copy_tail<R: AxisName, W: AxisName, C: M, const LEN: usize>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, C, m![R, W]>,
+        output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
+        (from, to, rows): (usize, usize, usize),
+    ) {
+        if const { R::SIZE >= LEN && KeyRows::<S>::SIZE >= LEN } {
+            let first = rows / (2 * LEN) * (2 * LEN);
+            for _ in 0..rows % (2 * LEN) / LEN {
+                CopyRows::<S, LEN>(PhantomData)
+                    .forward(device, ((input, from + first), (&mut *output, to + first)));
             }
-            tail!(32);
-            tail!(16);
-            tail!(8);
-            tail!(4);
-            tail!(2);
-            tail!(1);
         }
     }
 
@@ -646,28 +649,17 @@ impl<S: AxisName> PackKeys<S> {
         // Higher bits give the offset, and this bit says whether its exact piece exists.
         // Derive each directly from `rows`; accumulating cursors recursively duplicates the
         // runtime address expressions in every subsequent fixed-length view.
-        macro_rules! tail {
-            ($length:literal) => {
-                if const { R::SIZE >= $length && KeyRows::<S>::SIZE >= $length } {
-                    let first = rows / (2 * $length) * (2 * $length);
-                    for _ in 0..rows % (2 * $length) / $length {
-                        CopyRows::<S, $length>(PhantomData)
-                            .forward(device, ((input, from + first), (&mut *output, to + first)));
-                    }
-                }
-            };
-        }
-        tail!(1024);
-        tail!(512);
-        tail!(256);
-        tail!(128);
-        tail!(64);
-        tail!(32);
-        tail!(16);
-        tail!(8);
-        tail!(4);
-        tail!(2);
-        tail!(1);
+        self.copy_tail::<R, W, C, 1024>(device, input, output, (from, to, rows));
+        self.copy_tail::<R, W, C, 512>(device, input, output, (from, to, rows));
+        self.copy_tail::<R, W, C, 256>(device, input, output, (from, to, rows));
+        self.copy_tail::<R, W, C, 128>(device, input, output, (from, to, rows));
+        self.copy_tail::<R, W, C, 64>(device, input, output, (from, to, rows));
+        self.copy_tail::<R, W, C, 32>(device, input, output, (from, to, rows));
+        self.copy_tail::<R, W, C, 16>(device, input, output, (from, to, rows));
+        self.copy_tail::<R, W, C, 8>(device, input, output, (from, to, rows));
+        self.copy_tail::<R, W, C, 4>(device, input, output, (from, to, rows));
+        self.copy_tail::<R, W, C, 2>(device, input, output, (from, to, rows));
+        self.copy_tail::<R, W, C, 1>(device, input, output, (from, to, rows));
     }
 
     fn clear<W: AxisName, C: M>(

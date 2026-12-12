@@ -23,7 +23,7 @@ use crate::Op;
 use crate::load::{self, Load, LoadError};
 use crate::ops::normalization::Spread;
 use crate::schedule::algebra::{
-    Context, Method, Quant, Transfer, impl_plain_env, is_legal_convert, is_legal_mapping,
+    Context, Method, Quant, Transfer, is_legal_convert, is_legal_mapping,
 };
 use crate::tensor::form::Weight;
 use crate::tensor::form::{BlockScaled, Part, Projections};
@@ -432,25 +432,74 @@ where
     }
 }
 
-impl_plain_env!(
-    ['x ; In: AxisName, Out: AxisName, Rows: AxisName, Cl: M, S: M, F: M, T]
-    for Linear<In, Out, m![1], T>,
-    input = &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
-    output = Projected<In, Out, Rows>,
-    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>
-    where
-        T: Matrix<In = In, Out = Out>
-);
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    Rows: AxisName,
+    Cl: M,
+    S: M,
+    F: M,
+    T,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<&'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>, PlainEnvArg, &mut ()>
+    for Linear<In, Out, m![1], T>
+where
+    T: Matrix<In = In, Out = Out>,
+{
+    type Output = Projected<In, Out, Rows>;
 
-impl_plain_env!(
-    [In: AxisName, Out: AxisName, Rows: AxisName, Cl: M, S: M, F: M, T]
-    for Linear<In, Out, m![1], T>,
-    input = DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
-    output = Projected<In, Out, Rows>,
-    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>
-    where
-        T: Matrix<In = In, Out = Out>
-);
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+    ) -> Projected<In, Out, Rows> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    In: AxisName,
+    Out: AxisName,
+    Rows: AxisName,
+    Cl: M,
+    S: M,
+    F: M,
+    T,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+> crate::Module<DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>, PlainEnvArg, &mut ()>
+    for Linear<In, Out, m![1], T>
+where
+    T: Matrix<In = In, Out = Out>,
+{
+    type Output = Projected<In, Out, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+    ) -> Projected<In, Out, Rows> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<'x, In: AxisName, Out: AxisName, Rows: AxisName, Cl: M, S: M, F: M, T>
     !Op<(
@@ -524,18 +573,50 @@ where
     }
 }
 
-impl_plain_env!(
-    ['x ; In: AxisName, Out: AxisName, Rows: AxisName, Cl: M, S: M, F: M, T]
-    for Linear<In, Out, m![1], T>,
-    input = (
-        Live<(), Rows>,
-        &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
-    ),
-    output = Projected<In, Out, Rows>,
-    default_method = Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>
-    where
-        T: Matrix<In = In, Out = Out>
-);
+impl<
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    Rows: AxisName,
+    Cl: M,
+    S: M,
+    F: M,
+    T,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+>
+    crate::Module<
+        (
+            Live<(), Rows>,
+            &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Linear<In, Out, m![1], T>
+where
+    T: Matrix<In = In, Out = Out>,
+{
+    type Output = Projected<In, Out, Rows>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            Live<(), Rows>,
+            &'x DmTensor<bf16, m![1], Cl, S, m![Rows, { F }]>,
+        ),
+    ) -> Projected<In, Out, Rows> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Rows in HBM, too many for data memory, project block by block into the caller's rows.
 impl<'x, 'o, In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, T>

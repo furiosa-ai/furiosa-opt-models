@@ -19,7 +19,7 @@ use crate::ops::normalization::{
 };
 use crate::ops::routing::Routes;
 use crate::ops::vector::Zip;
-use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer};
 use crate::tensor::form::{Weight, fp8, grouped::Packets};
 use crate::tensor::{
     live::{Live, Small},
@@ -752,13 +752,28 @@ impl<D: Scalar, W: AxisName, const CONTEXT: Context, const TRANSFER: Transfer, c
     }
 }
 
-impl_plain_env!(
-    [D: Scalar, W: AxisName]
-    for ReduceScatter<Parallel<1>>,
-    input = HbmTensor<D, m![1], m![W]>,
-    output = HbmTensor<D, m![1], m![W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: Scalar, W: AxisName, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<HbmTensor<D, m![1], m![W]>, PlainEnvArg, &mut ()> for ReduceScatter<Parallel<1>>
+{
+    type Output = HbmTensor<D, m![1], m![W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, m![1], m![W]>,
+    ) -> HbmTensor<D, m![1], m![W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     D: Scalar,
@@ -786,13 +801,29 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: Scalar, R: AxisName, W: AxisName]
-    for ReduceScatter<Parallel<1>>,
-    input = HbmTensor<D, m![1], m![R, W]>,
-    output = HbmTensor<D, m![1], m![R, W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: Scalar, R: AxisName, W: AxisName, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<HbmTensor<D, m![1], m![R, W]>, PlainEnvArg, &mut ()>
+    for ReduceScatter<Parallel<1>>
+{
+    type Output = HbmTensor<D, m![1], m![R, W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, m![1], m![R, W]>,
+    ) -> HbmTensor<D, m![1], m![R, W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     Module<Live<X, R>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()> for ReduceScatter<Parallel<1>>
@@ -813,13 +844,28 @@ impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     }
 }
 
-impl_plain_env!(
-    [X, R]
-    for ReduceScatter<Parallel<1>>,
-    input = Live<X, R>,
-    output = Live<X, R>,
-    default_method = Method<{ Context::Main }>
-);
+impl<X, R, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<Live<X, R>, PlainEnvArg, &mut ()> for ReduceScatter<Parallel<1>>
+{
+    type Output = Live<X, R>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Live<X, R>,
+    ) -> Live<X, R> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Sum each chip's vector `V` in FP32 and leave chip `c` holding shard `Part<V, N>`.
 impl<
@@ -873,13 +919,29 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: OutputScalar, V: AxisName, const N: usize]
-    for ReduceScatter<Parallel<N>>,
-    input = HbmTensor<D, ChipMap<N>, m![V]>,
-    output = HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: OutputScalar, V: AxisName, PlainEnvArg: crate::schedule::algebra::PlainEnv, const N: usize>
+    crate::Module<HbmTensor<D, ChipMap<N>, m![V]>, PlainEnvArg, &mut ()>
+    for ReduceScatter<Parallel<N>>
+{
+    type Output = HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, ChipMap<N>, m![V]>,
+    ) -> HbmTensor<D, ChipMap<N>, m![{ Symbol<Part<V, N>> }]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Sum every row of `Pieces<S, N>` across chips in FP32 and leave chip `c` holding its `S` rows.
 impl<
@@ -946,13 +1008,33 @@ impl<F: AxisName, const N: usize> AxisName for ShardPasses<F, N> {
 /// Per-shard element limit where fused `Shard<N>` DM reduction beats contiguous per-shard loads.
 const FUSED_SHARD_MAX_ELEMS: usize = 65_536;
 
-impl_plain_env!(
-    [D: OutputScalar, S: AxisName, W: AxisName, const N: usize]
-    for ReduceScatter<Parallel<N>>,
-    input = Rows<D, N, Pieces<S, N>, W>,
-    output = Rows<D, N, S, W>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    D: OutputScalar,
+    S: AxisName,
+    W: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const N: usize,
+> crate::Module<Rows<D, N, Pieces<S, N>, W>, PlainEnvArg, &mut ()> for ReduceScatter<Parallel<N>>
+{
+    type Output = Rows<D, N, S, W>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Rows<D, N, Pieces<S, N>, W>,
+    ) -> Rows<D, N, S, W> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     D: OutputScalar,
@@ -989,13 +1071,34 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: OutputScalar, S: AxisName, W: AxisName, const N: usize]
-    for ReduceScatter<Parallel<N>>,
-    input = (Rows<D, N, Pieces<S, N>, W>, &Value<ChipMap<N>>),
-    output = Rows<D, N, S, W>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    D: OutputScalar,
+    S: AxisName,
+    W: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const N: usize,
+> crate::Module<(Rows<D, N, Pieces<S, N>, W>, &Value<ChipMap<N>>), PlainEnvArg, &mut ()>
+    for ReduceScatter<Parallel<N>>
+{
+    type Output = Rows<D, N, S, W>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (Rows<D, N, Pieces<S, N>, W>, &Value<ChipMap<N>>),
+    ) -> Rows<D, N, S, W> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 axes![ShardPair = 2];
 

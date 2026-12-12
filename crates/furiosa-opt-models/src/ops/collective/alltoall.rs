@@ -4,7 +4,7 @@
 use std::marker::PhantomData;
 
 use super::{ChipMap, O, PCIE_THRESHOLD, Pieces, Rows, resolve_transfer};
-use crate::schedule::algebra::{Context, Method, Quant, Transfer, impl_plain_env};
+use crate::schedule::algebra::{Context, Method, Quant, Transfer};
 use crate::tensor::{
     live::Live,
     parallel::{Parallel, Part, Shard},
@@ -75,13 +75,28 @@ impl<D: Scalar, W: AxisName, const CONTEXT: Context, const TRANSFER: Transfer, c
     }
 }
 
-impl_plain_env!(
-    [D: Scalar, W: AxisName]
-    for AllToAll<Parallel<1>>,
-    input = HbmTensor<D, m![1], m![W]>,
-    output = HbmTensor<D, m![1], m![W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: Scalar, W: AxisName, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<HbmTensor<D, m![1], m![W]>, PlainEnvArg, &mut ()> for AllToAll<Parallel<1>>
+{
+    type Output = HbmTensor<D, m![1], m![W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, m![1], m![W]>,
+    ) -> HbmTensor<D, m![1], m![W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<
     D: Scalar,
@@ -109,13 +124,28 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: Scalar, R: AxisName, W: AxisName]
-    for AllToAll<Parallel<1>>,
-    input = HbmTensor<D, m![1], m![R, W]>,
-    output = HbmTensor<D, m![1], m![R, W]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<D: Scalar, R: AxisName, W: AxisName, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<HbmTensor<D, m![1], m![R, W]>, PlainEnvArg, &mut ()> for AllToAll<Parallel<1>>
+{
+    type Output = HbmTensor<D, m![1], m![R, W]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, m![1], m![R, W]>,
+    ) -> HbmTensor<D, m![1], m![R, W]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     Module<Live<X, R>, Method<CONTEXT, TRANSFER, QUANT>, &mut ()> for AllToAll<Parallel<1>>
@@ -136,13 +166,28 @@ impl<X, R, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     }
 }
 
-impl_plain_env!(
-    [X, R]
-    for AllToAll<Parallel<1>>,
-    input = Live<X, R>,
-    output = Live<X, R>,
-    default_method = Method<{ Context::Main }>
-);
+impl<X, R, PlainEnvArg: crate::schedule::algebra::PlainEnv>
+    crate::Module<Live<X, R>, PlainEnvArg, &mut ()> for AllToAll<Parallel<1>>
+{
+    type Output = Live<X, R>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Live<X, R>,
+    ) -> Live<X, R> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Exchange `N` equal segments of `V` across chips so chip `dst` receives segment `dst` from every
 /// source chip in chip order.
@@ -193,13 +238,32 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: MaterializableScalar, V: AxisName, const N: usize]
-    for AllToAll<Parallel<N>>,
-    input = HbmTensor<D, ChipMap<N>, m![V]>,
-    output = HbmTensor<D, ChipMap<N>, m![V]>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    D: MaterializableScalar,
+    V: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const N: usize,
+> crate::Module<HbmTensor<D, ChipMap<N>, m![V]>, PlainEnvArg, &mut ()> for AllToAll<Parallel<N>>
+{
+    type Output = HbmTensor<D, ChipMap<N>, m![V]>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: HbmTensor<D, ChipMap<N>, m![V]>,
+    ) -> HbmTensor<D, ChipMap<N>, m![V]> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 /// Exchange `N` contiguous `S`-row blocks across chips so chip `dst` receives block `dst` from
 /// every source chip in chip order.
@@ -249,13 +313,33 @@ impl<
     }
 }
 
-impl_plain_env!(
-    [D: MaterializableScalar, S: AxisName, W: AxisName, const N: usize]
-    for AllToAll<Parallel<N>>,
-    input = Rows<D, N, Pieces<S, N>, W>,
-    output = Rows<D, N, Pieces<S, N>, W>,
-    default_method = Method<{ Context::Main }>
-);
+impl<
+    D: MaterializableScalar,
+    S: AxisName,
+    W: AxisName,
+    PlainEnvArg: crate::schedule::algebra::PlainEnv,
+    const N: usize,
+> crate::Module<Rows<D, N, Pieces<S, N>, W>, PlainEnvArg, &mut ()> for AllToAll<Parallel<N>>
+{
+    type Output = Rows<D, N, Pieces<S, N>, W>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut furiosa_opt_std::prelude::Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Rows<D, N, Pieces<S, N>, W>,
+    ) -> Rows<D, N, Pieces<S, N>, W> {
+        crate::Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }>>::default(),
+            state,
+            input,
+        )
+    }
+}
 
 #[cfg(test)]
 mod tests {
