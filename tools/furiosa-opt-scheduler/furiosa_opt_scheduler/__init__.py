@@ -4,6 +4,7 @@ from . import api, cost, ir, machine, search
 from .api import (
     DefectKind,
     EmitOptions,
+    OpBinding,
     OpSearchBinding,
     RlirDefect,
     RlirVerdict,
@@ -94,6 +95,7 @@ __all__ = [
     "Machine",
     "MachineInterval",
     "ObservabilityEnvelope",
+    "OpBinding",
     "OpSearchBinding",
     "Program",
     "Refinement",

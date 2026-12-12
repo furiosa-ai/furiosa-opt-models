@@ -20197,6 +20197,52 @@
         }
       },
       "noise": 1.0
+    },
+    {
+      "id": "384B_hbm_store",
+      "law": "strided_store_128b",
+      "win": {
+        "tag": "staged_768b_hbm_store",
+        "silicon": 9.3,
+        "params": {
+          "nbytes": 786432,
+          "run_bytes": 768
+        }
+      },
+      "lose": {
+        "tag": "direct_384b_hbm_store",
+        "silicon": 22.2,
+        "params": {
+          "nbytes": 786432,
+          "run_bytes": 384
+        }
+      },
+      "noise": 1.0
+    },
+    {
+      "id": "192_to_256_cross_cluster_stos",
+      "law": "cross_cluster_stos",
+      "win": {
+        "tag": "hbm_repack_192_to_256",
+        "silicon": 6.0,
+        "params": {
+          "nbytes": 1572864,
+          "src_run": 192,
+          "dst_run": 256,
+          "mode": "hbm_repack"
+        }
+      },
+      "lose": {
+        "tag": "sram_tdma_192_to_256",
+        "silicon": 40.6,
+        "params": {
+          "nbytes": 1572864,
+          "src_run": 192,
+          "dst_run": 256,
+          "mode": "sram_tdma"
+        }
+      },
+      "noise": 1.0
     }
   ]
 }

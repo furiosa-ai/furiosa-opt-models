@@ -127,7 +127,7 @@ class PhaseTracker:
             handle = fresh(f"{pair}_peer", "handle")
             bind = fresh(f"{pair}_begin", "begin", unused=True)
             self.handles[key] = handle
-            self.handles.setdefault(pair, handle)
+            self.handles[pair] = handle
             self.scopes[key] = self.scope_id
             self.handle_vars.add(handle)
             stmt: si.ScheduleStmt = si.BeginStmt(
@@ -142,8 +142,12 @@ class PhaseTracker:
         if phase == "finish":
             if key in self.scopes and self.scopes[key] != self.scope_id:
                 raise ir.SsaError(f"Begin/Finish pair {pair!r} cannot cross a BranchStmt boundary")
-            h = self.handles.get(key) or self.handles.get(pair)
-            eff_args = [a.lstrip("&") if a.lstrip("&") == h else a for a in args]
+            in_handles = {a.lstrip("&") for a in args if self.is_handle_var(a.lstrip("&"))}
+            h = None if in_handles else (self.handles.get(key) or self.handles.get(pair))
+            eff_args = [
+                a.lstrip("&") if (a.lstrip("&") in in_handles or a.lstrip("&") == h) else a
+                for a in args
+            ]
             if h is not None and h not in eff_args:
                 eff_args.append(h)
             bind = fresh(path, "op", unused=unused)

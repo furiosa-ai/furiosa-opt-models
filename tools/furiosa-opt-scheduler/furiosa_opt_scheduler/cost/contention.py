@@ -203,8 +203,8 @@ def inter_hop_us(hops: int, clock_ghz: float) -> float:
 
 
 def prune_inter_repack(kept_bytes: int, flits: int, slice0: int) -> bool:
-    """Prune InterTranspose output repacking when >=256-B direct HBM beats high ring hops."""
-    return kept_bytes >= 256 and flits * slice0 >= INTER_PRUNE_HOPS
+    """Prune InterTranspose output repacking when 256-B-multiple HBM beats high ring hops."""
+    return kept_bytes >= 256 and kept_bytes % 256 == 0 and flits * slice0 >= INTER_PRUNE_HOPS
 
 
 def write_64b_us(run_bytes: int, slices: int, stream_tbps: float) -> float:

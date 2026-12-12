@@ -139,6 +139,7 @@ class SpecLowerer:
                 a if (is_r or self.phases.is_handle_var(a)) else f"&{a}"
                 for a, is_r in zip(args, arg_refs, strict=True)
             ]
+        args = ml.append_op_extra_args(op, args)
         op_xfer = op_transfer(op, cand, ctx)
         live = self.used_vids if self.scoped else (self.used_vids | self.top_outs)
         st_expr = ml.resolve_state_expr(op, self.carry_targets)

@@ -5516,6 +5516,31 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
         return (
             max(u, translayout.strided_shatter_us(m, nb, rb, m.store_launch_us)) if rb < 256 else u
         )
+    if law == "cross_cluster_stos":
+        nb, sr, dr = int(params["nbytes"]), int(params["src_run"]), int(params["dst_run"])
+        src = ShapeTemplate(
+            Space.DM,
+            "bf16",
+            (("Rows", 128), ("Width", 6144)),
+            (AxisCut("Width", 2, "cluster"), AxisCut("Width", 16, "slice")),
+            512,
+            sr,
+            False,
+            nb,
+        )
+        dst = ShapeTemplate(
+            Space.DM,
+            "bf16",
+            (("Rows", 128), ("Width", 6144)),
+            (AxisCut("Rows", 2, "cluster"), AxisCut("Width", 16, "slice")),
+            512,
+            dr,
+            False,
+            nb,
+        )
+        opt = translayout.resolve(src, dst, m, mode=str(params["mode"]))
+        assert opt is not None
+        return opt.total_us
     if law == "mcast_ov_dm":
         wb, mc = int(params["window_bytes"]), int(params["mcast"])
         dm_b = wb * mc
@@ -5710,7 +5735,7 @@ def test_calibration_corpus() -> None:
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 446
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 448
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from ...ir import program as ir
 from . import schedule_ir as si
 from .mapping_expr import LogicalTensorSig, has_axis_expr, logical_tensor_sig, same_logical_tensor
+from .op_bindings import OpBinding as OpBinding, apply_op_bindings, merge_args
+from .prefetch_shift import shift_fold_prefetches
 
 
 @dataclass(frozen=True, slots=True)
@@ -19,6 +21,10 @@ class EmitOptions:
     input_type: str | None = None
     result_type: str | None = None
     module_lift: bool = True
+    param_types: Mapping[str, str] = field(default_factory=dict)
+    extra_params: Sequence[si.ScheduleParam] = ()
+    op_bindings: Mapping[str, OpBinding] = field(default_factory=dict)
+    shift_fold_prefetch: bool = False
 
 
 DEFAULT_EMIT_OPTIONS = EmitOptions()
@@ -31,10 +37,29 @@ def apply_emit_options(spec: si.ScheduleIr, opts: EmitOptions) -> si.ScheduleIr:
     for key in ("model_type", "state_type", "result_type"):
         if (val := getattr(opts, key)) is not None:
             upd[key] = val
-    if opts.input_type is not None and spec.params:
-        p0 = spec.params[0].model_copy(update={"ty": opts.input_type})
-        upd["params"] = [p0, *spec.params[1:]]
-    return spec.model_copy(update=upd) if upd else spec
+    params = list(spec.params)
+    changed_p = False
+    if opts.input_type is not None and params:
+        params[0] = params[0].model_copy(update={"ty": opts.input_type})
+        changed_p = True
+    if opts.param_types:
+        for idx, p in enumerate(params):
+            if (nty := opts.param_types.get(p.name)) is not None and nty != p.ty:
+                params[idx] = p.model_copy(update={"ty": nty})
+                changed_p = True
+    if opts.extra_params:
+        seen_p = {p.name for p in params}
+        for ep in opts.extra_params:
+            if ep.name not in seen_p:
+                seen_p.add(ep.name)
+                params.append(ep)
+                changed_p = True
+    if changed_p:
+        upd["params"] = params
+    if opts.op_bindings:
+        upd["stmts"] = apply_op_bindings(spec.stmts, opts.op_bindings)
+    out = spec.model_copy(update=upd) if upd else spec
+    return shift_fold_prefetches(out) if opts.shift_fold_prefetch else out
 
 
 def param_rust_type(tpl: ir.ShapeTemplate, pm: si.ScheduleMapping, ts: ir.TensorSpec | None) -> str:
@@ -74,10 +99,19 @@ def fresh_ident(used: set[str], raw: str, fallback: str, *, unused: bool = False
 
 
 def resolve_state_expr(op: ir.Op, carry_targets: Mapping[int, str]) -> str:
-    if op.role in (ir.OpRole.ATTEND, ir.OpRole.WY):
+    if isinstance(explicit := op.attrs.get("state_expr"), str) and explicit.strip():
+        return explicit.strip()
+    if op.attrs.get("stateful") is True or op.role in (ir.OpRole.ATTEND, ir.OpRole.WY):
         return "&mut *state"
     acc = next((carry_targets[v] for v in op.outputs if v in carry_targets), None)
     return f"&mut {acc}" if acc is not None else "&mut ()"
+
+
+def append_op_extra_args(op: ir.Op, args: list[str]) -> list[str]:
+    raw = op.attrs.get("extra_args")
+    if isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        return merge_args(args, [str(x) for x in raw])
+    return args
 
 
 def finalize_schedule_ir(

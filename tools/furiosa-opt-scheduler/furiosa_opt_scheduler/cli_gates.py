@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +25,17 @@ CLI_CFG = ConfigDict(frozen=True, extra="ignore", allow_inf_nan=False)
 
 @Parameter(name="*")
 @dataclass(frozen=True, slots=True)
-class EmitOpts(EmitOptions):
-    pass
+class EmitOpts:
+    fn_name: str | None = None
+    model_type: str | None = None
+    state_type: str | None = None
+    input_type: str | None = None
+    result_type: str | None = None
+    module_lift: bool = True
+    shift_fold_prefetch: bool = False
+
+    def to_emit_options(self) -> EmitOptions:
+        return EmitOptions(**asdict(self))
 
 
 DEFAULT_EMIT_OPTS = EmitOpts()
@@ -146,7 +155,8 @@ def write_solve_artifacts(
     if emit_rust:
         Path(emit_rust).write_text(sol.generated_rust, encoding="utf-8")
     if emit_schedule:
-        if not emit_opts.module_lift and spec is not None:
+        eo = emit_opts.to_emit_options()
+        if not eo.module_lift and spec is not None:
             m, prog = spec.effective_machine(), spec.prepare(loaded)
             pack, c = populate_all(prog, m, chips=m.chips), sol.certificate
             ch = spec.chips or max(m.chips, prog.chips_hint)
@@ -157,10 +167,10 @@ def write_solve_artifacts(
                 op_order=c.op_order,
                 edge_bridges=c.edge_bridges,
                 chips=ch,
-                opts=emit_opts,
+                opts=eo,
             )
         else:
-            ir_s = apply_emit_options(api.parse_schedule_json(sol.schedule_json), emit_opts)
+            ir_s = apply_emit_options(api.parse_schedule_json(sol.schedule_json), eo)
         txt = (
             api.emit_rust_via_core_cli(ir_s)
             if emit_schedule.endswith(".rs")

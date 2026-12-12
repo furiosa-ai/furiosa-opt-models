@@ -155,7 +155,8 @@ def dm_strided_transpose_us(
     if nbytes == 0:
         return 0.0
     if cross_cluster:
-        return m.broadcast_load_start_us + nbytes / (m.dm_crosscluster_tbps * 1e6) + m.sync_us
+        tbps = m.dm_crosscluster_tbps * (math.gcd(chunk_bytes, 256) / 256.0)
+        return m.broadcast_load_start_us + nbytes / (tbps * 1e6) + m.sync_us
     tbps = m.dm_strided_256b_tbps * min(1.0, chunk_bytes / 256.0)
     return m.broadcast_load_start_us + nbytes / (tbps * 1e6)
 

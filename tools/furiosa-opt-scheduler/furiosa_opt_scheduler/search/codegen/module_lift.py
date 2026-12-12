@@ -11,6 +11,8 @@ from .emit_types import (
     DEFAULT_EMIT_OPTIONS as DEFAULT_EMIT_OPTIONS,
     EdgeConvert as EdgeConvert,
     EmitOptions as EmitOptions,
+    OpBinding as OpBinding,
+    append_op_extra_args as append_op_extra_args,
     apply_emit_options as apply_emit_options,
     build_edge_convert as build_edge_convert,
     default_type_stem as default_type_stem,
@@ -141,8 +143,13 @@ def lift_module_schedule(
             if arg_tok not in seen_args:
                 seen_args.add(arg_tok)
                 args.append(arg_tok)
+        args = append_op_extra_args(op, args)
         op_xfer = op_transfer(op, cand, ctx)
-        st_expr = "&mut *state" if call.stateful else "&mut ()"
+        st_expr = (
+            resolve_state_expr(op, {})
+            if ("state_expr" in op.attrs or "stateful" in op.attrs)
+            else ("&mut *state" if call.stateful else "&mut ()")
+        )
         stmt, out_name = phases.emit_op(
             op,
             call.path,
@@ -160,25 +167,26 @@ def lift_module_schedule(
         return out_s
 
     d_map = next(iter(mappings), None) or map_spec(ir.ShapeTemplate(ir.Space.HBM), 1, None).name
-    stmts = me.emit_lifted_items(items, env, emit_call, fresh, params, frozenset(used_vids), d_map)
+    stmts = me.emit_lifted_items(
+        items, env, emit_call, fresh, params, frozenset(used_vids), d_map, phases.handle_vars
+    )
     if missing := [v for v in program.outputs if v not in env.names]:
         raise ir.SsaError(
             f"lifted ScheduleIr for {program.name!r} missing output vid(s): {missing[:4]}"
         )
     fn = si.sanitize_ident(opts.fn_name or program.name, "schedule")
     pascal, has_state = default_type_stem(fn), mb.any_stateful(items)
-    spec = si.prune_unused_mappings(
-        si.ScheduleIr(
-            fn_name=fn,
-            model_type=opts.model_type or f"{pascal}Model",
-            state_type=opts.state_type or (f"{pascal}State" if has_state else "()"),
-            result_type=opts.result_type,
-            params=params,
-            mappings=list(mappings.values()),
-            stmts=stmts,
-            result=format_schedule_result(program, env.names),
-        )
+    base = si.ScheduleIr(
+        fn_name=fn,
+        model_type=opts.model_type or f"{pascal}Model",
+        state_type=opts.state_type or (f"{pascal}State" if has_state else "()"),
+        result_type=opts.result_type,
+        params=params,
+        mappings=list(mappings.values()),
+        stmts=stmts,
+        result=format_schedule_result(program, env.names),
     )
+    spec = si.prune_unused_mappings(apply_emit_options(base, opts))
     if errs := verify_schedule_ir(spec, forbid_raw_visa_paths=True):
         raise ir.SsaError(f"invalid lifted ScheduleIr for {program.name!r}: {'; '.join(errs[:4])}")
     return spec

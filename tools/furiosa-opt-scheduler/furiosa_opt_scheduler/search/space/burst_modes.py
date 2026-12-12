@@ -67,7 +67,7 @@ def aligned_store_modes(
         uniq = max(1, int_attr(op, "unique_dummy_addrs", 1))
         slots = max(16, int_attr(op, "dummy_dump_slots", 384))
         act_sl = max(1, int_attr(op, "active_slices", m.slices_per_chip))
-        base_u = laws.store(m, store_b, max(256, run_b), active_slices=act_sl)
+        base_u = laws.store(m, store_b, 256, active_slices=act_sl)
         u_bad, u_rr = scatter_bank_us(base_u, uniq, act_sl), scatter_bank_us(base_u, slots, act_sl)
         st_bad = (Step(f"{prefix}_dummy_fixed", Engine.DMA, u_bad, (), ip_k, 0, store_b),)
         st_rr = (Step(f"{prefix}_dummy_rr", Engine.DMA, u_rr, (), ip_k, 0, store_b),)
@@ -124,7 +124,7 @@ def aligned_store_modes(
         kept_b = max(1, int_attr(op, "kept_bytes", run_b))
         dir_u = (
             max(0.78 * clk, laws.store(m, store_b, 256, active_slices=256))
-            if kept_b >= 256
+            if kept_b >= 256 and kept_b % 256 == 0
             else 6.5 * clk
         )
         st_dir = (Step("direct_strided_hbm", Engine.DMA, dir_u, (), ip_k, 0, store_b),)

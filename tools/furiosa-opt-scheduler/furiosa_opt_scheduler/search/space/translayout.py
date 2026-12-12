@@ -55,9 +55,7 @@ def cuts_by_level(cuts: tuple[AxisCut, ...], lvl: str) -> tuple[AxisCut, ...]:
 
 def dm_repl_factor(tpl: ShapeTemplate) -> int:
     spatial = [c.factor for c in tpl.cuts if c.level in ("cluster", "pe", "slice")]
-    if not spatial:
-        return 1
-    return max(1, tpl.active_slices // max(1, math.prod(spatial)))
+    return 1 if not spatial else max(1, tpl.active_slices // max(1, math.prod(spatial)))
 
 
 def dm_fanout(src: ShapeTemplate, dst: ShapeTemplate) -> int:
@@ -77,20 +75,15 @@ def topo_tag(cuts: tuple[AxisCut, ...]) -> tuple[AxisCut, ...]:
 
 
 def classify_fetch_topology(src: ShapeTemplate, dst: ShapeTemplate) -> FetchTopology:
-    if (
-        src.space == Space.UNKNOWN
-        or dst.space == Space.UNKNOWN
-        or src.active_slices < 1
-        or dst.active_slices < 1
-    ):
+    if Space.UNKNOWN in (src.space, dst.space) or min(src.active_slices, dst.active_slices) < 1:
         return FetchTopology.INVALID
     if src.space in (Space.TRF, Space.VRF) or dst.space in (Space.TRF, Space.VRF):
         return FetchTopology.NOOP if src.space == dst.space else FetchTopology.INVALID
     if topo_tag(src.cuts) != topo_tag(dst.cuts):
         return FetchTopology.INVALID
-    if tuple(c for c in src.cuts if c.level == "time" and c.axis in PIPE_TIME_AXES) != tuple(
-        c for c in dst.cuts if c.level == "time" and c.axis in PIPE_TIME_AXES
-    ):
+    s_p = tuple(c for c in src.cuts if c.level == "time" and c.axis in PIPE_TIME_AXES)
+    d_p = tuple(c for c in dst.cuts if c.level == "time" and c.axis in PIPE_TIME_AXES)
+    if s_p != d_p:
         return FetchTopology.INVALID
     if src.space == dst.space and src.cuts == dst.cuts and src.active_slices == dst.active_slices:
         return FetchTopology.NOOP
@@ -174,6 +167,11 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
             opts.append(one("packed_p2", Engine.MAIN, p2, sw=True))
         if nb > 0:
             st_u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices)
+            if math.gcd(src.run_bytes, 256) < 256:
+                al_st = laws.sram_tdma_copy(m, nb) + laws.store(
+                    m, nb, 256, active_slices=src.active_slices
+                )
+                st_u = min(st_u, al_st)
             ga_b = nb * repl if (cross and not dst_cl and repl >= 4) else nb
             ga_u = laws.gather(m, ga_b, trusted=True)
             s_st, s_ga = (
@@ -182,8 +180,13 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
             )
             opts.append(TranslayoutOption("hbm_repack", topo, (s_st, s_ga)))
             chunk_b = min(src.run_bytes, dst.run_bytes)
+            xc_atom = math.gcd(src.run_bytes, dst.run_bytes, 256)
             if src.active_slices <= 8 and dst.active_slices >= 64:
                 tdma_u = sram_pe_bcast_us(m, nb, src_pes=1, cross_cluster=cross)
+            elif cross and xc_atom < 256:
+                tdma_u = laws.dm_strided_transpose_us(
+                    m, nb, chunk_bytes=xc_atom, cross_cluster=True
+                )
             elif not cross and ssl != dsl and chunk_b <= 256:
                 tdma_u = laws.dm_strided_transpose_us(
                     m, nb, chunk_bytes=chunk_b, cross_cluster=False
@@ -195,19 +198,10 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
             opts.append(one("sram_tdma", Engine.DMA, tdma_u))
         if cross and ssl != dsl:
             sf = max(1, math.ceil(m.flit_bytes / fb))
-            s1 = TimelineStep(
-                "switch_intra",
-                Engine.MAIN,
-                laws.custom_broadcast(m, ps * sf, ring_size=64),
-                switch_active=True,
-            )
-            s2 = TimelineStep(
-                "switch_cross",
-                Engine.MAIN,
-                laws.custom_broadcast(m, ps, ring_size=64) + m.sync_us,
-                (0,),
-                switch_active=True,
-            )
+            u1 = laws.custom_broadcast(m, ps * sf, ring_size=64)
+            u2 = laws.custom_broadcast(m, ps, ring_size=64) + m.sync_us
+            s1 = TimelineStep("switch_intra", Engine.MAIN, u1, (), 0, 0, 0, -1, True)
+            s2 = TimelineStep("switch_cross", Engine.MAIN, u2, (0,), 0, 0, 0, -1, True)
             opts.append(TranslayoutOption("two_step_switch", topo, (s1, s2)))
         return tuple(opts)
 
@@ -236,10 +230,11 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
             return (one("dma_store", Engine.DMA, u, nb),)
         u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices) if nb > 0 else 0.0
         has_stride = any(c.level in ("cluster", "pe", "slice") for c in src.cuts)
-        if nb > 0 and src.run_bytes < 256 and has_stride:
-            shatter_u = strided_shatter_us(m, nb, src.run_bytes, m.store_launch_us)
-            u = max(u, shatter_u)
-            sw_u = laws.inter_transpose(m, max(1, math.ceil(ps / m.flit_bytes) // 8), 8, 8)
+        if nb > 0 and math.gcd(src.run_bytes, 256) < 256 and has_stride:
+            if src.run_bytes < 256:
+                u = max(u, strided_shatter_us(m, nb, src.run_bytes, m.store_launch_us))
+            src_ps = max(m.flit_bytes, math.ceil(nb / max(1, src.active_slices)))
+            sw_u = laws.inter_transpose(m, max(1, math.ceil(src_ps / m.flit_bytes) // 8), 8, 8)
             al_u = laws.store(m, nb, 256, active_slices=src.active_slices)
             s_sw = TimelineStep("regroup_switch", Engine.MAIN, sw_u, (), 0, 0, 0, -1, True)
             s_st = TimelineStep("aligned_store", Engine.DMA, al_u, (0,), 0, nb)

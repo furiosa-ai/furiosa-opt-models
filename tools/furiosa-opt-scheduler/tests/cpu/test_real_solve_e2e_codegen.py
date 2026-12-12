@@ -24,6 +24,7 @@ from furiosa_opt_scheduler.search.codegen.schedule_ir import (
     ConvertStmt,
     ForStmt,
     RunStmt,
+    ScheduleParam,
     ScheduleStmt,
 )
 from furiosa_opt_scheduler.search.codegen.schedule_verify import verify_schedule_ir
@@ -539,3 +540,257 @@ def test_supergroup_prices_moe_compaction_and_fold_without_bypass() -> None:
         if c.name.startswith("supergroup_")
     ]
     assert sg_gu and all(any(s.name == "moe_compact" for s in c.steps) for c in sg_gu)
+
+
+@pytest.mark.parametrize(
+    ("layers", "hidden", "inter", "q_dim", "kv_dim", "chips", "fold_mode", "fn_name"),
+    [
+        (36, 4096, 12288, 4096, 1024, 1, fos.FoldMode.CANONICAL, "rolled_fp8_step_36l_canon"),
+        (40, 5120, 14336, 4096, 1024, 2, fos.FoldMode.SINGLE, "rolled_fp8_step_40l_single"),
+    ],
+)
+def test_rolled_decoder_multi_arg_mut_state_and_shifted_prefetch_e2e(
+    layers: int,
+    hidden: int,
+    inter: int,
+    q_dim: int,
+    kv_dim: int,
+    chips: int,
+    fold_mode: fos.FoldMode,
+    fn_name: str,
+) -> None:
+    """Zero-hand-ScheduleIr E2E: multi-arg, &mut state refs, and cross-iter Begin/Finish shift."""
+    prog = build_dense_decoder_step(layers, 64, hidden, inter, q_dim, kv_dim, chips=chips)
+    spec = fos.SearchSpec(chips=chips, fold_mode=fold_mode, time_limit_s=1.0)
+    sol = fos.solve(prog, spec)
+    assert sol.verdict.verified
+
+    opts = fos.EmitOptions(
+        fn_name=fn_name,
+        model_type="StepModel",
+        state_type="KvRows",
+        result_type="BlockRows",
+        param_types={"x_in": "&BlockRows"},
+        extra_params=(
+            ScheduleParam(name="rotation", ty="&AttnRotation"),
+            ScheduleParam(name="cache", ty="&AttnBlocks"),
+            ScheduleParam(name="pages", ty="&AttnPages"),
+            ScheduleParam(name="kv_state", ty="&mut KvRows"),
+            ScheduleParam(name="live_n", ty="usize"),
+        ),
+        op_bindings={
+            "*": fos.OpBinding(extra_args=("live_n",), begin_args=("live_n",)),
+            "layer.attend": fos.OpBinding(
+                extra_args=("rotation", "cache", "pages"), state_expr="&mut *kv_state"
+            ),
+            "layer.o_proj": fos.OpBinding(state_expr="&mut *state"),
+        },
+        shift_fold_prefetch=True,
+    )
+    ir_spec = fos.build_schedule_ir(prog, sol, opts=opts)
+    assert not verify_schedule_ir(ir_spec)
+    assert ir_spec.fn_name == fn_name
+    assert ir_spec.model_type == "StepModel"
+    assert ir_spec.state_type == "KvRows"
+    assert ir_spec.result_type == "BlockRows"
+    p_by_name = {p.name: p.ty for p in ir_spec.params}
+    assert p_by_name["x_in"] == "&BlockRows"
+    assert p_by_name["rotation"] == "&AttnRotation"
+    assert p_by_name["cache"] == "&AttnBlocks"
+    assert p_by_name["pages"] == "&AttnPages"
+    assert p_by_name["kv_state"] == "&mut KvRows"
+    assert p_by_name["live_n"] == "usize"
+
+    for_stmts = [s for s in ir_spec.stmts if isinstance(s, ForStmt)]
+    assert len(for_stmts) == 1
+    expected_trips = (layers - 5) if fold_mode == fos.FoldMode.CANONICAL else (layers - 1)
+    assert for_stmts[0].bound == str(expected_trips)
+
+    for_idx = ir_spec.stmts.index(for_stmts[0])
+    pre_begins = [s for s in ir_spec.stmts[:for_idx] if isinstance(s, BeginStmt)]
+    assert any(b.state_bind.startswith("mut ") and b.path == "layer.qkv_proj" for b in pre_begins)
+    carry_handle = next(
+        b.state_bind.removeprefix("mut ")
+        for b in pre_begins
+        if b.state_bind.startswith("mut ") and b.path == "layer.qkv_proj"
+    )
+    body = for_stmts[0].body
+    fin_idx = next(
+        i for i, s in enumerate(body) if isinstance(s, RunStmt) and s.path == "layer.qkv_proj"
+    )
+    bg_idx = next(
+        i for i, s in enumerate(body) if isinstance(s, BeginStmt) and s.path == "layer.qkv_proj"
+    )
+    assert fin_idx < bg_idx, "shifted loop must finish iter i before prefetching iter i+1"
+    fin_stmt = body[fin_idx]
+    assert isinstance(fin_stmt, RunStmt) and carry_handle in fin_stmt.args
+    assert "live_n" in fin_stmt.args
+    next_bg = body[bg_idx]
+    assert isinstance(next_bg, BeginStmt) and "live_n" in next_bg.args
+    assert any(
+        isinstance(s, ConvertStmt)
+        and s.assign
+        and s.bind == carry_handle
+        and s.arg == next_bg.state_bind
+        for s in body[bg_idx + 1 :]
+    )
+
+    attend_runs = [
+        s
+        for s in collect_all_stmts(ir_spec.stmts)
+        if isinstance(s, RunStmt) and s.path == "layer.attend"
+    ]
+    assert attend_runs
+    for ar in attend_runs:
+        assert ar.state_expr == "&mut *kv_state"
+        assert ["rotation", "cache", "pages", "live_n"] == ar.args[-4:]
+
+    o_runs = [
+        s
+        for s in collect_all_stmts(ir_spec.stmts)
+        if isinstance(s, RunStmt) and s.path == "layer.o_proj"
+    ]
+    assert o_runs and all(r.state_expr == "&mut *state" and "live_n" in r.args for r in o_runs)
+
+    core_cli = find_core_cli()
+    assert core_cli is not None, "furiosa-opt-core CLI binary must be available for E2E check"
+    rust = fos.emit_rust_via_core_cli(ir_spec, core_cli=core_cli)
+    assert rust.startswith("// @generated by furiosa-opt-core")
+    assert f"pub fn {fn_name}(" in rust
+    assert "rotation: &AttnRotation" in rust
+    assert "kv_state: &mut KvRows" in rust
+    assert "&mut *kv_state" in rust
+    assert "for _layers" in rust and f"0..{expected_trips}" in rust
+    assert "let (_" in rust and f"mut {carry_handle}" in rust
+    assert f"{carry_handle} = {next_bg.state_bind};" in rust
+
+
+def test_explicit_fold_carry_handle_lowering_and_core_cli() -> None:
+    """Explicit Fold carry-handle Begin/Finish across iterations lowers cleanly to core CLI."""
+    ax_h = FrozenMapping({"Rows": 64, "Hidden": 4096})
+    ax_w = FrozenMapping({"K": 4096, "N": 4096})
+    ts = {
+        0: TensorSpec(0, "x_in", Space.DM, "bf16", ax_h, 64 * 4096 * 2),
+        1: TensorSpec(
+            1, "w_proj", Space.HBM, "f8e4m3", ax_w, 4096 * 4096, weight_bytes=4096 * 4096, fp8=True
+        ),
+        2: TensorSpec(2, "slab0", Space.DM, "f8e4m3", ax_w, 4096 * 4096, fp8=True),
+        3: TensorSpec(3, "x_c", Space.DM, "bf16", ax_h, 64 * 4096 * 2),
+        4: TensorSpec(4, "slab_c", Space.DM, "f8e4m3", ax_w, 4096 * 4096, fp8=True),
+        5: TensorSpec(5, "x_next", Space.DM, "bf16", ax_h, 64 * 4096 * 2),
+        6: TensorSpec(6, "slab_next", Space.DM, "f8e4m3", ax_w, 4096 * 4096, fp8=True),
+        7: TensorSpec(7, "x_end", Space.DM, "bf16", ax_h, 64 * 4096 * 2),
+        8: TensorSpec(8, "slab_end", Space.DM, "f8e4m3", ax_w, 4096 * 4096, fp8=True),
+        9: TensorSpec(9, "y_out", Space.DM, "bf16", ax_h, 64 * 4096 * 2),
+    }
+    body = (
+        Op(
+            "layer.proj",
+            "mm",
+            OpRole.PROJ,
+            (3, 4),
+            (5,),
+            shape=ContractionShape(64, 4096, 4096, 1, fp8=True, sharded=True),
+            attrs=FrozenMapping(
+                {"phase": "finish", "pair_with": "layer.proj", "state_expr": "&mut *state"}
+            ),
+        ),
+        Op(
+            "layer.proj_next",
+            "dma",
+            OpRole.GATHER,
+            (1,),
+            (6,),
+            attrs=FrozenMapping({"phase": "begin", "pair_with": "layer.proj", "context": "Tdma"}),
+        ),
+    )
+    prog = Program(
+        "explicit_carry_slab",
+        (0, 1),
+        (9,),
+        (
+            Op(
+                "prologue.proj_begin",
+                "dma",
+                OpRole.GATHER,
+                (1,),
+                (2,),
+                attrs=FrozenMapping(
+                    {"phase": "begin", "pair_with": "layer.proj", "context": "Tdma"}
+                ),
+            ),
+            Fold("layers", "L", 8, (0, 2), (3, 4), (5, 6), (7, 8), body, max_back_edge_pages=16),
+            Op(
+                "epilogue.proj",
+                "mm",
+                OpRole.PROJ,
+                (7, 8),
+                (9,),
+                shape=ContractionShape(64, 4096, 4096, 1, fp8=True, sharded=True),
+                attrs=FrozenMapping({"phase": "finish", "pair_with": "layer.proj"}),
+            ),
+        ),
+        FrozenMapping(ts),
+        chips_hint=1,
+    )
+    sol = fos.solve(prog, fos.SearchSpec(chips=1, time_limit_s=1.0))
+    assert sol.verdict.verified
+    ir_spec = fos.build_schedule_ir(prog, sol, opts=fos.EmitOptions(fn_name="explicit_carry_slab"))
+    assert not verify_schedule_ir(ir_spec)
+    core_cli = find_core_cli()
+    assert core_cli is not None
+    rust = fos.emit_rust_via_core_cli(ir_spec, core_cli=core_cli)
+    assert "pub fn explicit_carry_slab(" in rust and "for _layers in 0..8" in rust
+
+
+def test_non_256_multiple_hbm_store_and_cross_cluster_stos_gcd_laws() -> None:
+    """Strict gcd(bytes, 256) governs HBM burst writes and cross-cluster StoS re-tiling."""
+    from furiosa_opt_scheduler.ir.program import AxisCut, ShapeTemplate
+    from furiosa_opt_scheduler.machine import laws
+    from furiosa_opt_scheduler.search.space import translayout
+
+    m = fos.Machine(chips=1)
+    assert laws.store(m, 786_432, 384) > laws.store(m, 786_432, 768) * 10.0
+    assert laws.store(m, 786_432, 384) == pytest.approx(laws.store(m, 786_432, 128))
+    assert laws.store(m, 786_432, 768) == pytest.approx(laws.store(m, 786_432, 256))
+
+    dm_384 = ShapeTemplate(
+        Space.DM,
+        "bf16",
+        (("Rows", 1024), ("Width", 6144)),
+        (AxisCut("Width", 2, "cluster"), AxisCut("Width", 16, "slice")),
+        512,
+        384,
+        False,
+        786_432,
+    )
+    hbm_out = ShapeTemplate(
+        Space.HBM, "bf16", (("Rows", 1024), ("Width", 6144)), (), 1, 256, False, 786_432
+    )
+    store_opts = {o.mode: o for o in translayout.options(dm_384, hbm_out, m)}
+    assert "switch_regroup_store" in store_opts
+    assert store_opts["switch_regroup_store"].total_us < store_opts["dma_store"].total_us
+
+    src_192 = ShapeTemplate(
+        Space.DM,
+        "bf16",
+        (("Rows", 128), ("Width", 6144)),
+        (AxisCut("Width", 2, "cluster"), AxisCut("Width", 16, "slice")),
+        512,
+        192,
+        False,
+        1_572_864,
+    )
+    dst_256 = ShapeTemplate(
+        Space.DM,
+        "bf16",
+        (("Rows", 128), ("Width", 6144)),
+        (AxisCut("Rows", 2, "cluster"), AxisCut("Width", 16, "slice")),
+        512,
+        256,
+        False,
+        1_572_864,
+    )
+    xc_opts = {o.mode: o for o in translayout.options(src_192, dst_256, m)}
+    assert xc_opts["sram_tdma"].total_us == pytest.approx(40.57, abs=0.2)
+    assert xc_opts["hbm_repack"].total_us < xc_opts["sram_tdma"].total_us * 0.5

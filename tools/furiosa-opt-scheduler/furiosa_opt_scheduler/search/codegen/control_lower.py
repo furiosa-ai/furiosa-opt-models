@@ -9,7 +9,7 @@ from ...ir import program as ir
 from ..space.cuts import CutCandidate, infer_rows
 from . import emit_types as et, schedule_ir as si
 from .mapping_expr import LogicalTensorSig, logical_tensor_sig
-from .schedule_verify import resolve_fold_bound
+from .schedule_verify import make_carry_convert, resolve_fold_bound
 
 if TYPE_CHECKING:
     from .schedule_lower import SpecLowerer
@@ -96,10 +96,12 @@ def lower_fold_node(
     in_n, in_m, pre = dict(env_name), dict(env_map), []
     prev_targets = dict(low.carry_targets)
     acc_by_out: dict[int, str] = {}
+    handle_outs: set[int] = set()
     for iv, cv, cov, ov in zip(node.init, node.carry_in, node.carry_out, node.outputs, strict=True):
         if (im := env_map.get(iv)) is None:
             ts = low.program.tensors.get(iv) or low.program.tensors.get(cv)
             im = low.map_spec(ir.ShapeTemplate(ts.space if ts else ir.Space.DM), infer_rows(ts), ts)
+        is_h = low.phases.is_handle_var(env_name.get(iv, ""))
         if iv in env_name and env_name[iv] in low.carry_accs:
             acc = env_name[iv]
         else:
@@ -107,7 +109,12 @@ def lower_fold_node(
             src_a = env_name[iv] if iv in env_name else "()"
             pre.append(et.make_convert(f"mut {acc}", im.name, im.name, "Noop", src_a))
             low.carry_accs.add(acc)
-        in_n[cv], in_m[cv], acc_by_out[ov], low.carry_targets[cov] = acc, im, acc, acc
+        in_n[cv], in_m[cv], acc_by_out[ov] = acc, im, acc
+        if is_h:
+            low.phases.handle_vars.add(acc)
+            handle_outs.add(ov)
+        else:
+            low.carry_targets[cov] = acc
         if iv in low.env_sig:
             low.env_sig[cv] = low.env_sig[iv]
     try:
@@ -116,19 +123,13 @@ def lower_fold_node(
         low.carry_targets = prev_targets
     for iv, cov, ov in zip(node.init, node.carry_out, node.outputs, strict=True):
         cm, im, acc = in_m.get(cov), env_map.get(iv), acc_by_out[ov]
+        cov_nm = in_n.get(cov, acc)
         if cm is not None and im is not None and cm.name != im.name:
-            xfer = si.resolve_transfer(None, cm, im)
-            body.append(
-                si.ConvertStmt(
-                    bind=acc,
-                    assign=True,
-                    from_map=cm.name,
-                    to_map=im.name,
-                    transfer=xfer,
-                    arg=in_n.get(cov, acc),
-                )
-            )
+            body.append(make_carry_convert(acc, cm, im, im.name, cov_nm))
             env_map[ov] = im
+        elif ov in handle_outs and cov_nm != acc and (hm := cm or im) is not None:
+            body.append(make_carry_convert(acc, hm, hm, hm.name, cov_nm))
+            env_map[ov] = hm
         elif (fm := cm or im) is not None:
             env_map[ov] = fm
         if (sg := low.env_sig.get(cov) or low.env_sig.get(iv)) is not None:

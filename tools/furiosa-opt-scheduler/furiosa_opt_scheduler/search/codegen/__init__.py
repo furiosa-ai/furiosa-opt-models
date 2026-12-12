@@ -23,6 +23,7 @@ from .emit import (
     emit_schedule,
     parse_rust_config,
 )
+from .emit_types import EmitOptions, OpBinding
 from .leaf_branch import build_multicell_schedule
 from .parse import ParsedSchedule, parse_generated_rust
 from .refine import Refinement, RefinementVerdict, classify_counterexample
@@ -49,7 +50,9 @@ __all__ = [
     "ContractionRow",
     "ContractionSpec",
     "ConvertStmt",
+    "EmitOptions",
     "ForStmt",
+    "OpBinding",
     "ParsedContractionTables",
     "ParsedEdit",
     "ParsedSchedule",

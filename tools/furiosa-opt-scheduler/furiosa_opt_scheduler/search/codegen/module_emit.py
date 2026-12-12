@@ -19,12 +19,15 @@ def emit_lifted_items(
     params: list[si.ScheduleParam],
     used_vids: frozenset[int] = frozenset(),
     default_map: str = "HbmIo",
+    handle_vars: set[str] | None = None,
 ) -> list[si.ScheduleStmt]:
     """Recursively emit RunStmt, ForStmt, and BranchStmt for lifted module blocks."""
     out_s: list[si.ScheduleStmt] = []
 
     def emit_sub(s: Sequence[mb.LiftedItem], e: mb.LiftEnv) -> list[si.ScheduleStmt]:
-        return emit_lifted_items(s, e, emit_call, fresh, params, used_vids, default_map)
+        return emit_lifted_items(
+            s, e, emit_call, fresh, params, used_vids, default_map, handle_vars
+        )
 
     for it in seq:
         match it:
@@ -38,6 +41,8 @@ def emit_lifted_items(
                         im_map = env.maps.get(iv)
                         im = im_map.name if im_map is not None else default_map
                         out_s.append(make_noop_convert(f"mut {acc}", im, env.names[iv]))
+                        if handle_vars is not None and env.names[iv] in handle_vars:
+                            handle_vars.add(acc)
                         sub.names[cv], sub.refs[cv] = acc, False
                         mb.copy_vid_meta(sub, cv, env, iv)
                         acc_by_ov[ov] = (acc, im, im_map)

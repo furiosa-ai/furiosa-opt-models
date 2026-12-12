@@ -57,14 +57,15 @@ def store(m: Machine, size: int, width: int, *, active_slices: int | None = None
         raise ValueError("invalid store arguments")
     if size == 0:
         return 0.0
-    if width <= 8:
+    atom = math.gcd(width, 256)
+    if width <= 8 or atom <= 8:
         base = m.burst_8b_write_us + size / 16384.0 * 3.83
-    elif width == 128:
+    elif atom == 128:
         base = size / 524288.0 * m.rmw128_us
-    elif width == 256:
+    elif atom == 256:
         base = max(size / 1_048_576.0 * 1.35, m.store_launch_us)
     else:
-        base = size / 16384.0 * (3.83 if width <= 64 else 0.51)
+        base = size / 16384.0 * 3.83
     if active_slices is None or active_slices >= m.slices_per_chip:
         return base
     pe_frac = max(1, math.ceil(active_slices / 64)) / m.engines
@@ -72,7 +73,7 @@ def store(m: Machine, size: int, width: int, *, active_slices: int | None = None
     narrow = (
         m.store_launch_us + (size / 1_048_576.0 * 1.35) * m.slices_per_chip / active_slices + cliff
     )
-    return max(base, narrow) if width == 256 else max(base / pe_frac + cliff, narrow)
+    return max(base, narrow) if atom == 256 else max(base / pe_frac + cliff, narrow)
 
 
 def broadcast(

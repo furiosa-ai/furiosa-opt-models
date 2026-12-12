@@ -18,7 +18,7 @@ from .ir.visa import load_program
 from .ir.visa_transform import transform_visa_program
 from .machine.spec import Machine
 from .search.codegen.emit import emit_contraction_table, emit_generated_rust, emit_schedule
-from .search.codegen.emit_types import EmitOptions as EmitOptions
+from .search.codegen.emit_types import EmitOptions as EmitOptions, OpBinding as OpBinding
 from .search.codegen.refine import Refinement, classify_counterexample
 from .search.codegen.schedule_ir import (
     ScheduleIr as ScheduleIr,
