@@ -103,7 +103,6 @@ def test_single_row_wide_weight_contraction_pipelines_stationary_tiles() -> None
     assert sol.verdict.verified and ib.verified
     assert sol.upper_bound_us < 60.0
 
-    # Larger batches (M > tu_min_m_rows) retain overflow pricing on weight-stationary layouts.
     sh_lg = ContractionShape(64, k, n, fp8=True)
     ts_lg = {
         0: TensorSpec(0, "a", Space.DM, "fp8", FrozenMapping({"Rows": 64, "K": k}), 64 * k),
@@ -128,9 +127,11 @@ def test_single_row_wide_weight_contraction_pipelines_stationary_tiles() -> None
         FrozenMapping(ts_lg),
     )
     pack_lg = populate_all(prog_lg, m)
-    wei_lg = [c for c in pack_lg.raw["proj"] if c.name.startswith("wei_")]
-    assert wei_lg
-    assert min(c.cp_us() for c in wei_lg) > 60.0
+    wei_b1 = [c for c in pack_lg.raw["proj"] if c.name.startswith("wei_") and c.buffering == 1]
+    wei_b2_lg = [c for c in pack_lg.raw["proj"] if c.name.startswith("wei_") and c.buffering == 2]
+    assert wei_b1 and wei_b2_lg
+    assert min(c.cp_us() for c in wei_b1) > 60.0
+    assert min(c.cp_us() for c in wei_b2_lg) < 60.0
 
 
 def test_single_row_long_context_decode_attention_uses_split_k_monotonically() -> None:

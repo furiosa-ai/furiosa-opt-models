@@ -98,8 +98,11 @@ def enumerate_slice_factors(
 def tr_lock_opts(ml: int, gl: int, grouped: bool) -> tuple[TileOption, ...]:
     opts = [
         TileOption(tr, 1)
-        for tr in (16, 32, 48, 64, 128, 256, 512, 1024)
-        if tr <= ml or (tr in (64, 128) and tr <= max(128, ml)) or (ml < 16 and tr == 16)
+        for tr in (8, 16, 32, 48, 64, 128, 256, 512, 1024)
+        if tr <= ml
+        or (tr in (64, 128) and tr <= max(128, ml))
+        or (ml < 8 and tr == 8)
+        or (ml < 16 and tr == 16)
     ]
     if grouped and gl >= 2:
         opts.extend(

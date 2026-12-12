@@ -81,13 +81,18 @@ class SliceWork:
     qus: float
     ptag: str
     rskew: float = 1.0
+    live_rows: int = 0
 
 
 def build_io(w: SliceWork, cuts: fac.ContractionCuts, asl: int, oact: int, orun: int) -> IoMap:
     _, mc, kc, nc = w.dims
     ab, wb, ob = w.nbs
     adt, wdt, odt = w.dts
-    wc = () if w.whbm else tuple(c for c in cuts.weight if c.level != "chip")
+    wc = (
+        tuple(c for c in cuts.weight if c.level == "time")
+        if w.whbm
+        else tuple(c for c in cuts.weight if c.level != "chip")
+    )
     wsp, wsl = (Space.HBM, 512) if w.whbm else (Space.DM, asl)
     wt = ShapeTemplate(wsp, wdt, (("K", kc), ("N", nc)), wc, wsl, 256, not w.whbm, wb)
     pad = (ShapeTemplate(Space.DM, "bf16", (), (), asl, 256),) * max(0, w.n_io[0] - 2)

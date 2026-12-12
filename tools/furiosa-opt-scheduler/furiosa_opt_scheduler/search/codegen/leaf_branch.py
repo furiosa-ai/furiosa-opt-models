@@ -42,6 +42,9 @@ class LeafBranchLowerer(SpecLowerer):
         branch: LeafBranchSpec,
         *,
         low_domains: Mapping[str, Sequence[CutCandidate]] | None = None,
+        regime_branches: Sequence[LeafBranchSpec] = (),
+        regime_chosens: Sequence[Mapping[str, str]] = (),
+        regime_domains: Sequence[Mapping[str, Sequence[CutCandidate]]] = (),
         op_order: Sequence[str] | None = None,
         edge_bridges: Mapping[str, str] | None = None,
         chips: int | None = None,
@@ -56,8 +59,7 @@ class LeafBranchLowerer(SpecLowerer):
             chips=chips,
             opts=replace(opts, module_lift=False),
         )
-        self.low_chosen = low_chosen
-        self.high_chosen = high_chosen
+        self.low_chosen, self.high_chosen = low_chosen, high_chosen
         self.high_by_op = self.by_op
         self.low_by_op = (
             {nm: {c.name: c for c in cs} for nm, cs in low_domains.items()}
@@ -65,7 +67,14 @@ class LeafBranchLowerer(SpecLowerer):
             else self.by_op
         )
         self.branch = branch
-        self.diff_set = frozenset(branch.diff_ops)
+        self.branches = tuple(regime_branches) if regime_branches else (branch,)
+        self.arm_chosens = tuple(regime_chosens) if regime_chosens else (low_chosen, high_chosen)
+        self.arm_by_ops = (
+            tuple({nm: {c.name: c for c in cs} for nm, cs in d.items()} for d in regime_domains)
+            if regime_domains
+            else (self.low_by_op, self.high_by_op)
+        )
+        self.diff_set = frozenset(op for br in self.branches for op in br.diff_ops)
         self.has_rows_param = False
 
     def ensure_rows(self) -> None:
@@ -144,23 +153,30 @@ class LeafBranchLowerer(SpecLowerer):
             om = out_maps[ov]
             pre.append(ml.make_convert(f"mut {slot}", om.name, om.name, "Noop", seed))
             carry[ov] = slot
-        then_body = self.lower_arm(
-            span, self.low_chosen, self.low_by_op, dict(env_name), dict(env_map), carry, out_maps
-        )
-        else_body = self.lower_arm(
-            span, self.high_chosen, self.high_by_op, dict(env_name), dict(env_map), carry, out_maps
-        )
+        arm_bodies: list[list[si.ScheduleStmt]] = []
+        for idx, (ach, aby) in enumerate(zip(self.arm_chosens, self.arm_by_ops, strict=True)):
+            body: list[si.ScheduleStmt] = self.lower_arm(
+                span, ach, aby, dict(env_name), dict(env_map), carry, out_maps
+            )
+            if idx == len(self.arm_chosens) - 1 and len(self.branches) >= 2:
+                trs = [
+                    aby[op.name][ach[op.name]].tile_rows
+                    for op in span
+                    if op.shape is not None
+                    and aby[op.name][ach[op.name]].tile_rows < op.shape.m
+                ]
+                if trs:
+                    v_t = self.fresh("tile", "tile")
+                    body = [si.ForStmt(var=v_t, bound=f"live_rows.div_ceil({min(trs)})", body=body)]
+            arm_bodies.append(body)
         for ov in span_outs:
             env_map[ov] = out_maps[ov]
-            if ov in carry:
-                env_name[ov] = carry[ov]
-            else:
-                env_name.setdefault(ov, seed)
+            env_name[ov] = carry[ov] if ov in carry else env_name.get(ov, seed)
             self.env_sig[ov] = out_sigs[ov]
-        return [
-            *pre,
-            si.BranchStmt(cond=self.branch.cond, then_body=then_body, else_body=else_body),
-        ]
+        tail: list[si.ScheduleStmt] = arm_bodies[-1]
+        for br, then_b in reversed(list(zip(self.branches, arm_bodies[:-1], strict=True))):
+            tail = [si.BranchStmt(cond=br.cond, then_body=then_b, else_body=tail)]
+        return [*pre, *tail]
 
     def lower_nodes(
         self,
@@ -220,33 +236,29 @@ def build_multicell_schedule(
     opts: ml.EmitOptions = ml.DEFAULT_EMIT_OPTIONS,
 ) -> si.ScheduleIr:
     fb = result.per_cell_chosen.get(program.name)
-    if result.branch is None:
+    rbs = result.regime_branches or ((result.branch,) if result.branch is not None else ())
+    if not rbs:
         chosen = (
             dict(fb.to_dict()) if fb is not None else resolve_policy(result.policy_chosen, domains)
         )
         return si.build_schedule_ir(
-            program,
-            chosen,
-            domains,
-            op_order=op_order,
-            edge_bridges=edge_bridges,
-            chips=chips,
-            opts=opts,
+            program, chosen, domains,
+            op_order=op_order, edge_bridges=edge_bridges, chips=chips, opts=opts,
         )
-    lo_fb = result.per_cell_chosen.get(result.branch.evidence.low_regime_cells[-1])
-    hi_fb = result.per_cell_chosen.get(result.branch.evidence.high_regime_cells[0])
+    hi_fb = result.per_cell_chosen.get(rbs[-1].evidence.high_regime_cells[0])
     lo_dom = low_domains if low_domains is not None else domains
-    low_ch = resolve_policy(result.branch.low_policy, lo_dom, lo_fb)
-    high_ch = resolve_policy(result.branch.high_policy, domains, hi_fb or fb)
+    arm_pols = [*(br.low_policy for br in rbs), rbs[-1].high_policy]
+    arm_doms = [lo_dom, *(domains for _ in range(len(arm_pols) - 1))]
+    arm_fbs = [
+        *(result.per_cell_chosen.get(br.evidence.low_regime_cells[-1]) for br in rbs),
+        hi_fb or fb,
+    ]
+    arm_ch = [
+        resolve_policy(p, d, f) for p, d, f in zip(arm_pols, arm_doms, arm_fbs, strict=True)
+    ]
     return LeafBranchLowerer(
-        program,
-        low_ch,
-        high_ch,
-        domains,
-        result.branch,
-        low_domains=low_domains,
-        op_order=op_order,
-        edge_bridges=edge_bridges,
-        chips=chips,
-        opts=opts,
+        program, arm_ch[0], arm_ch[-1], domains, rbs[0],
+        low_domains=low_domains, regime_branches=rbs, regime_chosens=arm_ch,
+        regime_domains=arm_doms, op_order=op_order, edge_bridges=edge_bridges,
+        chips=chips, opts=opts,
     ).build()

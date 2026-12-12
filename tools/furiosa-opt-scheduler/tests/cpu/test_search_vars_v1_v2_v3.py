@@ -17,17 +17,26 @@ from furiosa_opt_scheduler.ir.program import (
     TensorSpec,
 )
 from furiosa_opt_scheduler.machine.spec import Machine
+from furiosa_opt_scheduler.search.codegen.leaf_branch import build_multicell_schedule
 from furiosa_opt_scheduler.search.codegen.mapping_expr import has_axis_expr
 from furiosa_opt_scheduler.search.codegen.module_lift import EmitOptions
 from furiosa_opt_scheduler.search.codegen.schedule_ir import (
+    BranchStmt,
     ConvertStmt,
+    ForStmt,
+    ScheduleStmt,
     build_schedule_ir,
     mapping_spec,
 )
 from furiosa_opt_scheduler.search.proof.verify import verify_certificate
+from furiosa_opt_scheduler.search.solver.multicell import (
+    HardwareConstraint,
+    prove_multicell_optimal,
+)
 from furiosa_opt_scheduler.search.solver.solve import solve_flat_exact
 from furiosa_opt_scheduler.search.space import translayout
 from furiosa_opt_scheduler.search.space.cuts import CutCandidate, Step, make_candidate
+from furiosa_opt_scheduler.search.space.ops import populate_all, populate_candidates
 
 
 def test_v2_cross_slice_tdma_floor_and_strided_hbm_burst_shatter() -> None:
@@ -252,3 +261,189 @@ def test_v2_cpsat_dm_switch_chain_emits_named_edge_bridges_without_hbm_noop() ->
     )
     assert has_axis_expr(fully_cut.in_slice)
     assert pytest.approx(0.0) == 0.0
+
+
+def wide_proj_prog(
+    name: str, rows: int, k: int, n: int, *, live_rows: int = 0
+) -> Program:
+    sh = ContractionShape(rows, k, n, fp8=True)
+    ts = {
+        0: TensorSpec(
+            0, "x", Space.HBM, "bf16", FrozenMapping({"Rows": rows, "Hidden": k}), rows * k * 2
+        ),
+        1: TensorSpec(
+            1,
+            "proj.weight",
+            Space.HBM,
+            "fp8",
+            FrozenMapping({"Hidden": k, "Inter": n}),
+            k * n,
+            weight_bytes=k * n,
+            fp8=True,
+        ),
+        2: TensorSpec(
+            2,
+            "y",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": rows, "Inter": n}),
+            rows * n * 2,
+            contraction=sh,
+        ),
+    }
+    attrs = FrozenMapping({"live_rows": live_rows}) if live_rows > 0 else FrozenMapping({})
+    op = Op("proj", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh, attrs=attrs)
+    return Program(name, (0, 1), (2,), (op,), FrozenMapping(ts), chips_hint=1)
+
+
+def test_v1_stationarity_w1_panel2_distinct_mappings_and_idle_row_skip() -> None:
+    """Solver picks act w1 (tr=8) at B1/B8, wei panel2 at C256/C1024, and skips idle rows."""
+    m = Machine(chips=1)
+    for rows in (1, 8):
+        p = wide_proj_prog(f"proj_b{rows}", rows, 2048, 4096)
+        raw_doms = populate_candidates(p, m)
+        stat_doms = {
+            "proj": tuple(c for c in raw_doms["proj"] if c.name.startswith(("act_", "wei_")))
+        }
+        cert = solve_flat_exact(p, stat_doms, m)
+        assert verify_certificate(p, cert, stat_doms, m).verified
+        win = next(c for c in stat_doms["proj"] if c.name == cert.chosen["proj"])
+        assert win.name.startswith("act_") and win.tile_rows == rows and "_t8_" in win.name
+        act_m = mapping_spec(win.in_cuts[0], win.tile_rows, p.tensors[0])
+        wei_alt = next(c for c in stat_doms["proj"] if c.name.startswith("wei_"))
+        wei_m = mapping_spec(wei_alt.out_cuts[0], wei_alt.tile_rows, p.tensors[2])
+        act_out_m = mapping_spec(win.out_cuts[0], win.tile_rows, p.tensors[2])
+        assert (act_m.name, act_out_m.name) != (
+            mapping_spec(wei_alt.in_cuts[0], wei_alt.tile_rows, p.tensors[0]).name,
+            wei_m.name,
+        )
+
+    for rows in (256, 1024):
+        p_wide = wide_proj_prog(f"wide_c{rows}", rows, 5120, 34816)
+        raw_w = populate_candidates(p_wide, m)
+        stat_w = {"proj": tuple(c for c in raw_w["proj"] if c.name.startswith(("act_", "wei_")))}
+        cert_w = solve_flat_exact(p_wide, stat_w, m)
+        assert verify_certificate(p_wide, cert_w, stat_w, m).verified
+        win_w = next(c for c in stat_w["proj"] if c.name == cert_w.chosen["proj"])
+        assert win_w.name.startswith("wei_") and win_w.buffering == 2
+        opts_no_lift = EmitOptions(module_lift=False)
+        dm_w = mapping_spec(win_w.out_cuts[0], win_w.tile_rows, p_wide.tensors[2])
+        act_alt = next(
+            c
+            for c in stat_w["proj"]
+            if c.name.startswith("act_") and c.out_cuts[0].space == Space.DM
+        )
+        dm_a = mapping_spec(act_alt.out_cuts[0], act_alt.tile_rows, p_wide.tensors[2])
+        assert dm_w.name != dm_a.name
+        assert dm_w.sequence != dm_a.sequence or dm_w.slice != dm_a.slice
+        p_chain = Program(
+            f"wide_chain_{rows}",
+            (0, 1),
+            (3,),
+            (
+                p_wide.all_ops()[0],
+                Op("post", "act", OpRole.ACT, (2,), (3,)),
+            ),
+            FrozenMapping(
+                {
+                    **p_wide.tensors.to_dict(),
+                    3: TensorSpec(
+                        3, "z", Space.DM, "bf16", FrozenMapping({"Rows": rows, "Inter": 34816}),
+                        rows * 34816 * 2,
+                    ),
+                }
+            ),
+            chips_hint=1,
+        )
+        post_c = make_candidate(
+            "post_dm",
+            p_chain.all_ops()[1],
+            (ShapeTemplate(Space.DM, "bf16", (("Rows", rows), ("Inter", 34816)), (), 512, 256),),
+            (ShapeTemplate(Space.DM, "bf16", (("Rows", rows), ("Inter", 34816)), (), 512, 256),),
+            (Step("ve_sub", Engine.SUB, 1.0, (), (0,)),),
+            2,
+            0.0,
+            0.0,
+            rows,
+        )
+        c_doms = {"proj": stat_w["proj"], "post": (post_c,)}
+        spec_w = build_schedule_ir(
+            p_chain, {"proj": win_w.name, "post": "post_dm"}, c_doms, chips=1, opts=opts_no_lift
+        )
+        spec_a = build_schedule_ir(
+            p_chain, {"proj": act_alt.name, "post": "post_dm"}, c_doms, chips=1, opts=opts_no_lift
+        )
+        assert {mp.name for mp in spec_w.mappings} != {mp.name for mp in spec_a.mappings}
+
+    p_full = wide_proj_prog("env512_full", 512, 2048, 4096)
+    p_live = wide_proj_prog("env512_live64", 512, 2048, 4096, live_rows=64)
+    c_full = solve_flat_exact(p_full, populate_candidates(p_full, m), m)
+    c_live = solve_flat_exact(p_live, populate_candidates(p_live, m), m)
+    assert c_live.upper_bound_us < c_full.upper_bound_us * 0.75
+
+
+def test_v1_multicell_1d_dp_multi_regime_and_runtime_loop_lowering() -> None:
+    """Exact 1D DP emits multi-regime §2a branches (w1/w4/w8/w16) lowered with runtime ForStmt."""
+    m = Machine(chips=1)
+    cells = [wide_proj_prog(f"r{r}", r, 2048, 2048) for r in (8, 32, 64, 512)]
+    dm_w = ShapeTemplate(
+        Space.HBM, "fp8", (("K", 2048), ("N", 2048)), (), 512, 256, True, 4_194_304
+    )
+
+    def regime_cands(cell: Program, rows: int) -> tuple[CutCandidate, ...]:
+        op = cell.all_ops()[0]
+        hbm_x = ShapeTemplate(Space.HBM, "bf16", (("Rows", rows), ("K", 2048)), (), 512, 256)
+        dm_y = ShapeTemplate(Space.DM, "bf16", (("Rows", rows), ("N", 2048)), (), 512, 256)
+        specs = (
+            ("act_w1", 8, 4.0 if rows <= 8 else (60.0 if rows <= 32 else 220.0), 4.0),
+            ("act_w4", 32, 40.0 if rows <= 8 else (10.0 if rows <= 32 else 180.0), 16.0),
+            ("act_w8", 64, 90.0 if rows <= 32 else (16.0 if rows <= 64 else 160.0), 32.0),
+            ("act_w16", 128, 140.0 if rows <= 64 else 38.0, 48.0),
+        )
+        return tuple(
+            make_candidate(
+                f"{pk}_r{rows}",
+                op,
+                (hbm_x, dm_w),
+                (dm_y,),
+                (Step("mm", Engine.MAIN, us, (), (0, 1)),),
+                2,
+                trf,
+                2.0,
+                tr,
+                1,
+                pk,
+            )
+            for pk, tr, us, trf in specs
+        )
+
+    doms = [{"proj": regime_cands(c, r)} for c, r in zip(cells, (8, 32, 64, 512), strict=True)]
+    res = prove_multicell_optimal(cells, doms, m, max_regimes=4, branch_drain_us=2.0)
+    assert res.verified
+    assert len(res.regimes) == 4
+    assert len(res.regime_branches) == 3
+    assert [b.threshold_rows for b in res.regime_branches] == [8, 32, 64]
+    for br in res.regime_branches:
+        assert br.evidence.constraint == HardwareConstraint.TRF
+        assert br.evidence.net_gain_us > 0.0
+        assert br.cond == f"live_rows <= {br.threshold_rows}"
+
+    spec = build_multicell_schedule(cells[-1], res, doms[-1], low_domains=doms[0], chips=1)
+    conds: list[str] = []
+    loops: list[ForStmt] = []
+
+    def walk(stmts: list[ScheduleStmt]) -> None:
+        for st in stmts:
+            if isinstance(st, BranchStmt):
+                conds.append(st.cond)
+                walk(st.then_body)
+                walk(st.else_body)
+            elif isinstance(st, ForStmt):
+                loops.append(st)
+                walk(st.body)
+
+    walk(spec.stmts)
+    assert conds == ["live_rows <= 8", "live_rows <= 32", "live_rows <= 64"]
+    assert "true" not in conds
+    assert any("live_rows.div_ceil(128)" == lp.bound for lp in loops)
+    assert populate_all(cells[0], m).pruned["proj"]

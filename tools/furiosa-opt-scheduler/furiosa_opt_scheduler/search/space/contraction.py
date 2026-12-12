@@ -84,6 +84,7 @@ def build_contractions(
     wp_mode: str = "",
     opts: ContractionOptions = DEFAULT_OPTS,
     target_names: frozenset[str] | None = None,
+    live_rows: int = 0,
 ) -> tuple[CutCandidate, ...]:
     attrs: dict[str, object] = {
         k: v
@@ -173,6 +174,7 @@ def build_contractions(
             qu,
             pm.tag,
             rskew,
+            live_rows,
         )
         if kc == 1 and nc == 1 and gc > 1:
             emit_scale_restore(w, seen, cands, sp_meta)
@@ -247,8 +249,10 @@ def contraction_candidates(
     )
     rskew = max(1.0, float(raw_sk)) if isinstance(raw_sk, (int, float)) else 1.0
     wp_mode, opts = str(op.attrs.get("weight_packing", "")).lower(), parse_contraction_opts(op)
+    raw_lr = op.attrs.get("live_rows", 0)
+    lr = raw_lr if type(raw_lr) is int and raw_lr > 0 else 0
     n_io = (len(op.inputs), len(op.outputs))
     h = (shape, machine, ak, wk, ok, n_io, chips, has_explicit_collectives)
     t = (topo_modes, tio, mixed, rprec, rskew, allow_wp, wp_mode, opts)
-    base = cached_contractions(*h, *t, target_names=target_names)
+    base = cached_contractions(*h, *t, target_names=target_names, live_rows=lr)
     return tuple(align_resident_candidate(c, op.name, eff_specs) for c in base)

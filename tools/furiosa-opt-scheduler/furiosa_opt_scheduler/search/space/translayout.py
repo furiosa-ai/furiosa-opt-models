@@ -12,6 +12,7 @@ from ...machine import laws
 from ...machine.spec import Machine
 
 TOPO_AXES = frozenset({"TP4", "TP2Pair", "EP4"})
+PIPE_TIME_AXES = frozenset({"TilePipe", "CrossStage", "CrossHoist", "WavePreland"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,7 +87,9 @@ def classify_fetch_topology(src: ShapeTemplate, dst: ShapeTemplate) -> FetchTopo
         return FetchTopology.NOOP if src.space == dst.space else FetchTopology.INVALID
     if topo_tag(src.cuts) != topo_tag(dst.cuts):
         return FetchTopology.INVALID
-    if cuts_by_level(src.cuts, "time") != cuts_by_level(dst.cuts, "time"):
+    if tuple(c for c in src.cuts if c.level == "time" and c.axis in PIPE_TIME_AXES) != tuple(
+        c for c in dst.cuts if c.level == "time" and c.axis in PIPE_TIME_AXES
+    ):
         return FetchTopology.INVALID
     if src.space == dst.space and src.cuts == dst.cuts and src.active_slices == dst.active_slices:
         return FetchTopology.NOOP

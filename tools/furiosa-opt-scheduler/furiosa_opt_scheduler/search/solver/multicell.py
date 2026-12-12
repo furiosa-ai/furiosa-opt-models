@@ -14,9 +14,8 @@ from .multicell_branch import (
     BranchEvidence as BranchEvidence,
     HardwareConstraint as HardwareConstraint,
     LeafBranchSpec as LeafBranchSpec,
-    branch_constraint,
-    branch_spans,
     cell_rows,
+    run_regime_dp,
 )
 from .solve import solve_flat_exact
 
@@ -32,6 +31,7 @@ class MulticellResult:
     verified: bool
     regimes: tuple[tuple[str, ...], ...] = ()
     branch: LeafBranchSpec | None = None
+    regime_branches: tuple[LeafBranchSpec, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +143,7 @@ def prove_multicell_optimal(
     weights: Sequence[float] | None = None,
     max_plans: int = 500,
     max_expansions: int = 1500,
-    max_regimes: int = 1,
+    max_regimes: int = 4,
     branch_drain_us: float | None = None,
     raw_domains_per_cell: Sequence[Mapping[str, Sequence[CutCandidate]]] | None = None,
 ) -> MulticellResult:
@@ -183,71 +183,41 @@ def prove_multicell_optimal(
     all_ix = list(range(len(cells)))
     if max_regimes == 1 or len(cells) < 2:
         return run(all_ix)
-    try:
-        single: MulticellResult | None = run(all_ix)
-    except SsaError:
-        single = None
-    best, w_total = single, sum(w_vec)
-    order = sorted(all_ix, key=lambda i: cell_rows(cells[i]))
-    for k in range(1, len(order)):
-        lo_ix, hi_ix = order[:k], order[k:]
-        lo_rows = max(cell_rows(cells[i]) for i in lo_ix)
-        hi_rows = min(cell_rows(cells[i]) for i in hi_ix)
-        if lo_rows >= hi_rows:
-            continue
+
+    def safe_run(ix: Sequence[int]) -> MulticellResult | None:
         try:
-            lr, rr = run(lo_ix), run(hi_ix)
+            return run(ix)
         except SsaError:
-            continue
-        diff_ops = tuple(op for op in op_names if lr.policy_chosen[op] != rr.policy_chosen[op])
-        if not diff_ops:
-            continue
-        pen = w_total * drain_pen * branch_spans(op_names, frozenset(diff_ops))
-        raw_ub = lr.weighted_ub_us + rr.weighted_ub_us
-        eff_ub = raw_ub + pen
-        if single is not None and single.weighted_ub_us - eff_ub <= 1e-6:
-            continue
-        if best is None or eff_ub < best.weighted_ub_us - 1e-6:
-            lo_c, hi_c = cells[lo_ix[-1]].name, cells[hi_ix[0]].name
-            cstr = branch_constraint(
-                diff_ops,
-                domains_per_cell[lo_ix[-1]],
-                domains_per_cell[hi_ix[0]],
-                lr.per_cell_chosen[lo_c],
-                rr.per_cell_chosen[hi_c],
-                machine,
-                single_infeasible=single is None,
-            )
-            s_ub = single.weighted_ub_us if single is not None else float("inf")
-            ev = BranchEvidence(
-                cstr,
-                s_ub,
-                raw_ub,
-                pen,
-                s_ub - eff_ub,
-                lr.weighted_ub_us,
-                rr.weighted_ub_us,
-                lr.regimes[0],
-                rr.regimes[0],
-            )
-            spec = LeafBranchSpec(
-                lo_rows, f"live_rows <= {lo_rows}", diff_ops, lr.policy_chosen, rr.policy_chosen, ev
-            )
-            clb = min(eff_ub, lr.weighted_lb_us + rr.weighted_lb_us)
-            mc = FrozenMapping({**lr.per_cell_chosen.to_dict(), **rr.per_cell_chosen.to_dict()})
-            mu = FrozenMapping({**lr.per_cell_ub_us.to_dict(), **rr.per_cell_ub_us.to_dict()})
-            ml = FrozenMapping({**lr.per_cell_lb_us.to_dict(), **rr.per_cell_lb_us.to_dict()})
-            best = MulticellResult(
-                rr.policy_chosen,
-                mc,
-                mu,
-                ml,
-                eff_ub,
-                clb,
-                True,
-                (lr.regimes[0], rr.regimes[0]),
-                spec,
-            )
-    if best is None:
-        raise SsaError("no single- or two-regime policy satisfies per-cell legality")
-    return best
+            return None
+
+    order = sorted(all_ix, key=lambda i: cell_rows(cells[i]))
+    plan = run_regime_dp(
+        order, cells, domains_per_cell, op_names, machine, sum(w_vec), drain_pen, max_regimes,
+        safe_run,
+    )
+    if plan is None:
+        raise SsaError("no single- or multi-regime policy satisfies per-cell legality")
+    segs = [s for s in plan.segs if isinstance(s, MulticellResult)]
+    if len(segs) == 1:
+        return segs[0]
+    mc: dict[str, FrozenMapping[str, str]] = {}
+    mu: dict[str, float] = {}
+    ml: dict[str, float] = {}
+    for s in segs:
+        mc.update(s.per_cell_chosen.to_dict())
+        mu.update(s.per_cell_ub_us.to_dict())
+        ml.update(s.per_cell_lb_us.to_dict())
+    rbs = tuple(plan.branches)
+    clb = min(plan.eff_ub, plan.total_lb)
+    return MulticellResult(
+        segs[-1].policy_chosen,
+        FrozenMapping(mc),
+        FrozenMapping(mu),
+        FrozenMapping(ml),
+        plan.eff_ub,
+        clb,
+        True,
+        tuple(s.regimes[0] for s in segs),
+        rbs[0] if rbs else None,
+        rbs,
+    )
