@@ -44,7 +44,7 @@ impl<const N: usize> AxisName for Fp8C0Span<N> {
 }
 
 pub struct Fp8Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName = DefaultTile> {
-    codes: DmTensor<
+    pub(crate) codes: DmTensor<
         f8e4m3,
         Chips,
         m![2],
@@ -56,6 +56,16 @@ pub struct Fp8Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisNa
             I % ({ Pk<I, O, Tile> })
         ],
     >,
+}
+
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName> Default
+    for Fp8Slab<I, O, R, Chips, Tile>
+{
+    fn default() -> Self {
+        Self {
+            codes: DmTensor::new(),
+        }
+    }
 }
 
 impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chips, Tile> {
@@ -1003,6 +1013,139 @@ pub(crate) fn prefetch_slab0_for<
         prefetch_slab0_always::<I, O, R, Chips, Tile>(device, weight)
     } else {
         prefetch_slab0::<I, O, R, Chips, Tile>(device, weight, live)
+    }
+}
+
+impl<'a, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>
+    !Op<Begin<(&'a mut Fp8Slab<In, Out, R, Chips, Tile>, usize)>>
+    for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+{
+}
+
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        Begin<(&'a mut Fp8Slab<In, Out, R, Chips, Tile>, usize)>,
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        Begin((dst, live)): Begin<(&'a mut Fp8Slab<In, Out, R, Chips, Tile>, usize)>,
+    ) {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Tdma | Context::Main),
+                "Fp8Slab prefetch executes on Tdma or Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Fp8Slab prefetch requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Fp8),
+                "Fp8Slab prefetch requires Quant::Inherit or Quant::Fp8"
+            );
+        }
+        let weight = PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.affine.weight.0.borrow(),
+            scales: self.0.affine.weight.1.borrow(),
+        };
+        if const { Passes::<In, Out, R>::SIZE.is_multiple_of(2) } {
+            if const { PairedHalfPasses::<In, Out, R>::SIZE == 1 } || live <= 128 {
+                // SAFETY: `Out` splits evenly into `2` cluster halves, each holding `HalfPasses` passes.
+                let c_src = unsafe {
+                    weight.codes.view().reshape::<Chips, m![
+                        Out / ({ Pho<Out> }),
+                        { Php<In, Out, R> },
+                        Out % ({ Pnp<In, Out, R> }) / ({ Pb<In, Out, Tile> }),
+                        In / ({ Ks<In, Out, Tile> }),
+                        Out % ({ Pb<In, Out, Tile> }) / ({ Po<In, Out, Tile> }),
+                        In % ({ Ks<In, Out, Tile> }) / ({ Pk<In, Out, Tile> }),
+                        Out % ({ Po<In, Out, Tile> }),
+                        In % ({ Pk<In, Out, Tile> })
+                    ]>()
+                }
+                .tile::<m![{ Php<In, Out, R> }], 1, m![
+                    Out / ({ Pho<Out> }),
+                    { Php<In, Out, R> } = 1 # ({ Php<In, Out, R> }),
+                    Out % ({ Pnp<In, Out, R> }) / ({ Pb<In, Out, Tile> }),
+                    In / ({ Ks<In, Out, Tile> }),
+                    Out % ({ Pb<In, Out, Tile> }) / ({ Po<In, Out, Tile> }),
+                    In % ({ Ks<In, Out, Tile> }) / ({ Pk<In, Out, Tile> }),
+                    Out % ({ Po<In, Out, Tile> }),
+                    In % ({ Pk<In, Out, Tile> })
+                ]>(0);
+                // SAFETY: `PairedCluster<Out>` matches `m![2]` clusters for pass 0.
+                let c_dst = unsafe {
+                    dst.codes
+                        .view_mut()
+                        .reshape::<Chips, PairedCluster<Out>, Slices<In, Out, R>, m![
+                            Out % ({ Ns<In, Out, R> }) / ({ Po<In, Out, Tile> }),
+                            In % ({ Ks<In, Out, R> }) / ({ Pk<In, Out, Tile> }),
+                            Out % ({ Po<In, Out, Tile> }),
+                            In % ({ Pk<In, Out, Tile> })
+                        ]>()
+                };
+                c_src.to_dm_view(&mut device.tdma, c_dst);
+            }
+        }
+    }
+}
+
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    PlainEnvArg: PlainEnv,
+> Module<Begin<(&'a mut Fp8Slab<In, Out, R, Chips, Tile>, usize)>, PlainEnvArg, &mut ()>
+    for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: Begin<(&'a mut Fp8Slab<In, Out, R, Chips, Tile>, usize)>,
+    ) {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Fp8 }>>::default(),
+            state,
+            input,
+        )
     }
 }
 

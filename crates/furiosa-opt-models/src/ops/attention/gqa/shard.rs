@@ -1248,7 +1248,8 @@ pub(crate) trait Partition: Sized {
                 .commit_trim::<m![{ Self::Keys } % 8]>()
                 .commit()
         };
-        let m_win: Local<Self, Count> = device
+        let m_old_vrf = operand::<Self, Count>(device, &m_acc);
+        let m_new: Local<Self, Count> = device
             .main
             .begin(logits.view())
             .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
@@ -1263,25 +1264,11 @@ pub(crate) trait Partition: Sized {
                 IntraSliceReduceOpF32::Max,
             )
             .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let m_old_vrf = operand::<Self, Count>(device, &m_acc);
-        let m_new: Local<Self, Count> = device
-            .main
-            .begin(m_win.view())
-            .fetch::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
-            .collect::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_widen_pad::<m![1 # 8]>()
             .vector_clip(ClipBinaryOpF32::Max, &m_old_vrf)
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
         drop(m_old_vrf);
-        drop(m_win);
         let m_new_vrf = operand::<Self, Count>(device, &m_new);
         let alpha_vrf: Statistics<Self, Count> = device
             .main
@@ -1316,7 +1303,7 @@ pub(crate) trait Partition: Sized {
             .commit_trim::<m![{ Self::Head } % 8]>()
             .commit();
         drop(o_acc);
-        let l_scaled: Local<Self, Count> = device
+        let l_scaled_vrf: Statistics<Self, Count> = device
             .main
             .begin(l_acc.view())
             .fetch::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
@@ -1327,8 +1314,7 @@ pub(crate) trait Partition: Sized {
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha_vrf)
             .vector_widen_pad::<m![1 # 8]>()
             .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
+            .to_vrf(&mut device.sub);
         drop(l_acc);
         drop(alpha_vrf);
         let weight: Slots<Self, Count> = device
@@ -1353,7 +1339,7 @@ pub(crate) trait Partition: Sized {
             .commit();
         drop(logits);
         drop(m_new_vrf);
-        let l_win_vrf: Statistics<Self, Count> = device
+        let l_next: Local<Self, Count> = device
             .main
             .begin(weight.view())
             .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 16], m![{ Self::Keys } % 16]>()
@@ -1368,29 +1354,17 @@ pub(crate) trait Partition: Sized {
                 IntraSliceReduceOpF32::Add,
             )
             .vector_widen_pad::<m![1 # 8]>()
+            .vector_clip(ClipBinaryOpF32::Add, &l_scaled_vrf)
             .vector_final()
-            .to_vrf(&mut device.sub);
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        drop(l_scaled_vrf);
         let pv = if const { matches!(<Self::Groups as M>::SIZE, 1 | 2 | 4 | 8) } {
             pv_unnorm::<Self, Count, _>(device, &weight, value)
         } else {
             pv_unnorm_val_trf::<Self, Count, _>(device, &weight, value)
         };
         drop(weight);
-        let l_next: Local<Self, Count> = device
-            .main
-            .begin(l_scaled.view())
-            .fetch::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
-            .collect::<m![{ Count }, { Self::Groups }], m![1 # 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_trim::<m![1 # 4]>()
-            .vector_fp_binary(FpBinaryOp::AddF, &l_win_vrf)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        drop(l_scaled);
-        drop(l_win_vrf);
         let o_next: Partial<Self, Count> = device
             .main
             .begin_interleaved::<Summand, _, _, _, _, _>(o_scaled.view(), pv.view())

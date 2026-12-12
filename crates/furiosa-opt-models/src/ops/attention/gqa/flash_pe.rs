@@ -1163,6 +1163,7 @@ pub(super) fn attend_flash_pe_dm128<
     history: &Paged<'_, Rows, KvHeads, Head, Windows, Chips>,
     bias: &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
     rest: usize,
+    mut on_tail: impl FnMut(&mut Device),
 ) -> PeAcc<Tiles, KvHeads, Groups, Head, bf16, Chips> {
     const {
         assert!(Rows::SIZE == Chunks::SIZE * Tiles::SIZE * PeQRows::SIZE);
@@ -1244,6 +1245,7 @@ pub(super) fn attend_flash_pe_dm128<
             let bias_dm = load_panel_bias::<Rows, Chunks, Tiles, KvHeads, Groups, Windows, Chips>(
                 device, bias, 0, 0, 0,
             );
+            on_tail(device);
             let k_trf = fill_keys::<KvHeads, Groups, Head, Chips, _>(device, k0.view());
             drop(k0);
             let scores = score_masked(device, &q_dm, &k_trf, bias_dm, scale);
@@ -1260,6 +1262,7 @@ pub(super) fn attend_flash_pe_dm128<
                     device, &q_dm, keys0, vals0, bias, 0, 0, scale,
                 );
             drop(q_dm);
+            on_tail(device);
             finalize_pe_dm(device, state)
         }
     } else {
@@ -1283,6 +1286,7 @@ pub(super) fn attend_flash_pe_dm128<
             );
         }
         drop(q_dm);
+        on_tail(device);
         finalize_pe_dm(device, state)
     }
 }

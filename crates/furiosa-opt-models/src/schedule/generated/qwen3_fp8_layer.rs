@@ -73,29 +73,23 @@ pub fn qwen3_fp8_layer_step(
         &mut *state,
         (&qkv, rotation, live_n),
     );
-    let attn = model.attend.forward(
+    let attn_o = model.attend.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        (&q_rot, cache, pages, live_n),
-    );
-    let (o_slab, _s_o) = model.o_proj.forward(
-        device,
-        Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
-        &mut (),
-        Begin((res, live_n)),
+        (&q_rot, cache, pages, res, &model.o_proj, live_n),
     );
     let attn_q = model.quant_o.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
-        (&attn, live_n),
+        (&attn_o.0, live_n),
     );
     let o = model.o_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut (),
-        (&attn_q, &o_slab, live_n),
+        (&attn_q, &attn_o.1, live_n),
     );
     let (post_w, _s_pn) = model.post_norm.forward(
         device,

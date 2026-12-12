@@ -999,7 +999,13 @@ fn softmax_fold_views<
 ) {
     // SAFETY: `Panels4 * PanelKeys == Cache (512)`.
     let flat: PeWinFlat<Tiles, KvHeads, Groups, Chips> = unsafe { win_scores.reshape() };
-    let m_win: PeStat<Tiles, KvHeads, Groups, Chips> = device
+    let m_old_vrf: PeStatVrf<Tiles, KvHeads, Groups, Chips> = device
+        .sub
+        .begin(m_acc.clone())
+        .fetch::<m![Tiles, PeQRows % 8], m![1 # 8]>()
+        .collect::<m![Tiles, PeQRows % 8], m![1 # 8]>()
+        .to_vrf();
+    let m_new: PeStat<Tiles, KvHeads, Groups, Chips> = device
         .main
         .begin(flat.view())
         .fetch::<m![Tiles, PeQRows % 8, Cache / 16], m![Cache % 16]>()
@@ -1012,30 +1018,11 @@ fn softmax_fold_views<
             IntraSliceReduceOpF32::Max,
         )
         .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
-    let m_old_vrf: PeStatVrf<Tiles, KvHeads, Groups, Chips> = device
-        .sub
-        .begin(m_acc.clone())
-        .fetch::<m![Tiles, PeQRows % 8], m![1 # 8]>()
-        .collect::<m![Tiles, PeQRows % 8], m![1 # 8]>()
-        .to_vrf();
-    let m_new: PeStat<Tiles, KvHeads, Groups, Chips> = device
-        .main
-        .begin(m_win.view())
-        .fetch::<m![Tiles, PeQRows % 8], m![1 # 8]>()
-        .collect::<m![Tiles, PeQRows % 8], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_widen_pad::<m![1 # 8]>()
         .vector_clip(ClipBinaryOpF32::Max, &m_old_vrf)
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
     drop(m_old_vrf);
-    drop(m_win);
     let m_new_vrf: PeStatVrf<Tiles, KvHeads, Groups, Chips> = device
         .sub
         .begin(m_new.view())
@@ -1093,7 +1080,7 @@ fn softmax_fold_views<
         .vector_final()
         .commit_trim::<m![Head % 8]>()
         .commit();
-    let l_scaled: PeStat<Tiles, KvHeads, Groups, Chips> = device
+    let l_scaled_vrf: PeStatVrf<Tiles, KvHeads, Groups, Chips> = device
         .main
         .begin(l_acc)
         .fetch::<m![Tiles, PeQRows % 8], m![1 # 8]>()
@@ -1104,8 +1091,7 @@ fn softmax_fold_views<
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha_vrf)
         .vector_widen_pad::<m![1 # 8]>()
         .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
+        .to_vrf(&mut device.sub);
     drop(alpha_vrf);
     let flat_w: PeWinFlat<Tiles, KvHeads, Groups, Chips> = device
         .main
@@ -1125,7 +1111,7 @@ fn softmax_fold_views<
         .commit();
     drop(flat);
     drop(m_new_vrf);
-    let l_win_vrf: PeStatVrf<Tiles, KvHeads, Groups, Chips> = device
+    let l_next: PeStat<Tiles, KvHeads, Groups, Chips> = device
         .main
         .begin(flat_w.view())
         .fetch::<m![Tiles, PeQRows % 8, Cache / 16], m![Cache % 16]>()
@@ -1138,23 +1124,11 @@ fn softmax_fold_views<
             IntraSliceReduceOpF32::Add,
         )
         .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .to_vrf(&mut device.sub);
-    let l_next: PeStat<Tiles, KvHeads, Groups, Chips> = device
-        .main
-        .begin(l_scaled.view())
-        .fetch::<m![Tiles, PeQRows % 8], m![1 # 8]>()
-        .collect::<m![Tiles, PeQRows % 8], m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_fp_binary(FpBinaryOp::AddF, &l_win_vrf)
-        .vector_widen_pad::<m![1 # 8]>()
+        .vector_clip(ClipBinaryOpF32::Add, &l_scaled_vrf)
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
-    drop(l_scaled);
-    drop(l_win_vrf);
+    drop(l_scaled_vrf);
     // SAFETY: `Cache == Panels4 * PanelKeys`.
     let weights: PeWinScores<Tiles, KvHeads, Groups, Chips> = unsafe { flat_w.reshape() };
     (weights, o_scaled, m_new, l_next)
@@ -1250,6 +1224,34 @@ pub(super) fn attend_flash_pe_1024<
     rest: usize,
     out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
 ) {
+    attend_flash_pe_1024_with::<Rows, KvHeads, Groups, Head, Windows, Chips, SCALE>(
+        device,
+        query,
+        history,
+        bias,
+        rest,
+        out,
+        |_| {},
+    );
+}
+
+pub(super) fn attend_flash_pe_1024_with<
+    Rows: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Chips: M,
+    const SCALE: usize,
+>(
+    device: &mut Device,
+    query: HbmTensorView<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+    history: &Paged<'_, Rows, KvHeads, Head, Windows, Chips>,
+    bias: &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
+    rest: usize,
+    out: &mut HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
+    mut on_tail: impl FnMut(&mut Device),
+) {
     const {
         assert!(Rows::SIZE == 1024);
         assert!(KvHeads::SIZE == 8);
@@ -1269,6 +1271,7 @@ pub(super) fn attend_flash_pe_1024<
         let diag_dm = load_diag_bias::<Rows, KvHeads, Groups, Windows, Chips>(device, bias, 0);
         let s0 = score_causal_pingpong_8(device, &q_all8, k0, &diag_dm, scale);
         let (k1, v1) = gather_window(device, history, 1);
+        on_tail(device);
         let (w0, m0, l0) = softmax_seed(device, s0);
         let vt0 = prepare_vals_dims(device, v0);
         let o0 = weigh_window_dims(device, w0, &vt0);
@@ -1379,6 +1382,7 @@ pub(super) fn attend_flash_pe_1024<
         let diag_dm = load_diag_bias::<Rows, KvHeads, Groups, Windows, Chips>(device, bias, 2);
         let s2 = score_causal_pingpong_8(device, &q_all8, k2, &diag_dm, scale);
         let (k3, v3) = gather_window(device, history, 3);
+        on_tail(device);
         let (w2, o2_sc, m2, l2) = softmax_fold_views(device, s2, o1.view(), m1.view(), l1.view());
         drop(o1);
         drop(m1);

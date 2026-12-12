@@ -35,8 +35,6 @@ use furiosa_opt_std::prelude::*;
 use furiosa_opt_std::runtime::{HbmBuffer, launch};
 use tracing::field::{Field, Visit};
 
-const KV_BLOCKS: usize = ContextWindows::SIZE * Cache::SIZE / KvBlock::SIZE;
-
 type DitRows = BlockRows<EncoderHidden>;
 type Hidden = EncoderHidden;
 type Intermediate = EncoderIntermediate;
@@ -273,10 +271,21 @@ async fn dit_large_generated_adaptive_block_m64_ctx1k() {
     .to_hbm::<Chip, m![Rows, Hidden]>(&mut device.pdma)
     .await
     .expect("upload input");
+    let env_u = |k: &str, default: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default)
+    };
+    let live_rows = env_u("DIT_LIVE", 64).min(Rows::SIZE);
+    let windows = env_u("DIT_WINDOWS", 2).clamp(1, ContextWindows::SIZE);
+    let active_blocks = windows * Cache::SIZE / KvBlock::SIZE;
+    let (warmup, iters) = (env_u("DIT_WARMUP", 1), env_u("DIT_ITERS", 1));
+
     let stride = Blocks::<KvHeads, Head>::BLOCK_STRIDE as usize;
-    let kv_buf = HbmBuffer::alloc(&device, KV_BLOCKS * stride).expect("alloc KV HBM");
+    let kv_buf = HbmBuffer::alloc(&device, active_blocks * stride).expect("alloc KV HBM");
     let mut kv_blocks = Blocks::<KvHeads, Head>::from_buffers([kv_buf]).expect("wrap KV blocks");
-    for b in 0..KV_BLOCKS {
+    for b in 0..active_blocks {
         let vals = fill_bf16(stride / size_of::<bf16>(), 0x610 + b as u64, 0.125);
         HostTensor::<bf16, m![KvBlock, KeyValue, KvHeads, Head]>::from_vec(vals)
             .to_hbm(&mut device.pdma)
@@ -284,34 +293,37 @@ async fn dit_large_generated_adaptive_block_m64_ctx1k() {
             .await
             .expect("upload KV");
     }
-    let table_vals: Vec<i32> = (0..Rows::SIZE)
-        .flat_map(|r| {
-            (0..ContextWindows::SIZE * BlockIndex::SIZE)
-                .map(move |i| ((i + r) % KV_BLOCKS) as i32 * Blocks::<KvHeads, Head>::BLOCK_STRIDE)
-        })
-        .collect();
+    let mut table_vals = vec![0i32; Rows::SIZE * ContextWindows::SIZE * BlockIndex::SIZE];
+    let mut length_vals = vec![0i32; ContextWindows::SIZE * Rows::SIZE];
+    let mut bias_vals = vec![f32::NEG_INFINITY; Rows::SIZE * ContextWindows::SIZE * Cache::SIZE];
+    for r in 0..live_rows {
+        for w in 0..windows {
+            length_vals[w * Rows::SIZE + r] = BlockIndex::SIZE as i32;
+            let t_base = (r * ContextWindows::SIZE + w) * BlockIndex::SIZE;
+            for b in 0..BlockIndex::SIZE {
+                let i = w * BlockIndex::SIZE + b;
+                table_vals[t_base + b] =
+                    ((i + r) % active_blocks) as i32 * Blocks::<KvHeads, Head>::BLOCK_STRIDE;
+            }
+            let b_base = (r * ContextWindows::SIZE + w) * Cache::SIZE;
+            for t in 0..Cache::SIZE {
+                bias_vals[b_base + t] = 0.0;
+            }
+        }
+    }
     let table = HostTensor::<i32, m![Rows, ContextWindows, BlockIndex]>::from_vec(table_vals)
         .to_hbm::<Chip, m![Rows, ContextWindows, BlockIndex]>(&mut device.pdma)
         .await
         .expect("upload table");
-    let lengths = HostTensor::<i32, m![ContextWindows, Rows]>::from_vec(vec![
-        BlockIndex::SIZE
-            as i32;
-        ContextWindows::SIZE
-            * Rows::SIZE
-    ])
-    .to_hbm::<Chip, m![ContextWindows, Rows]>(&mut device.pdma)
-    .await
-    .expect("upload lengths");
-    let bias = HostTensor::<f32, m![Rows, ContextWindows, Cache]>::from_vec(vec![
-        0.0f32;
-        Rows::SIZE * ContextWindows::SIZE
-            * Cache::SIZE
-    ])
-    .to_hbm::<Chip, m![Rows, ContextWindows, Cache]>(&mut device.pdma)
-    .await
-    .expect("upload bias");
-    let rest = HostTensor::<i32, m![1]>::from_vec(vec![(ContextWindows::SIZE - 1) as i32])
+    let lengths = HostTensor::<i32, m![ContextWindows, Rows]>::from_vec(length_vals)
+        .to_hbm::<Chip, m![ContextWindows, Rows]>(&mut device.pdma)
+        .await
+        .expect("upload lengths");
+    let bias = HostTensor::<f32, m![Rows, ContextWindows, Cache]>::from_vec(bias_vals)
+        .to_hbm::<Chip, m![Rows, ContextWindows, Cache]>(&mut device.pdma)
+        .await
+        .expect("upload bias");
+    let rest = HostTensor::<i32, m![1]>::from_vec(vec![(windows - 1) as i32])
         .to_hbm::<Chip, m![1]>(&mut device.pdma)
         .await
         .expect("upload rest");
@@ -324,20 +336,13 @@ async fn dit_large_generated_adaptive_block_m64_ctx1k() {
         .await
         .expect("alloc v");
 
-    let env_u = |k: &str| {
-        std::env::var(k)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1)
-    };
-    let (warmup, iters) = (env_u("DIT_WARMUP"), env_u("DIT_ITERS"));
     let (mut host_ms, mut task_ms, mut last_spans, mut last_out) = (
         Vec::with_capacity(iters),
         Vec::with_capacity(iters),
         Vec::new(),
         None,
     );
-    let live = HostTensor::<i32, m![1]>::from_vec(vec![Rows::SIZE as i32])
+    let live = HostTensor::<i32, m![1]>::from_vec(vec![live_rows as i32])
         .to_hbm::<Chip, m![1]>(&mut device.pdma)
         .await
         .expect("upload live");
@@ -395,29 +400,33 @@ async fn dit_large_generated_adaptive_block_m64_ctx1k() {
         .await
         .expect("v")
         .into_vec();
+    let out_live = &out_h[..live_rows * Hidden::SIZE];
+    let k_live = &k_h[..live_rows * KvWidth::SIZE];
+    let v_live = &v_h[..live_rows * KvWidth::SIZE];
     assert!(
-        out_h
+        out_live
             .iter()
-            .chain(&k_h)
-            .chain(&v_h)
+            .chain(k_live)
+            .chain(v_live)
             .all(|v| v.to_f32().is_finite())
     );
-    let l2: f64 = out_h
+    let l2: f64 = out_live
         .iter()
         .map(|v| f64::from(v.to_f32()).powi(2))
         .sum::<f64>()
         .sqrt();
     assert!(l2 > 1.0, "non-trivial output norm expected, got {l2}");
     eprintln!(
-        "DIT_ABBA_SUMMARY host_ms={host_ms:?} task_ms={task_ms:?} spans={} out_l2={l2:.6}",
+        "DIT_ABBA_SUMMARY live={live_rows} ctx={} host_ms={host_ms:?} task_ms={task_ms:?} spans={} out_l2={l2:.6}",
+        windows * Cache::SIZE,
         last_spans.len()
     );
     if let Ok(dump) = std::env::var("DIT_DUMP_DIR") {
         let dir = Path::new(&dump);
         fs::create_dir_all(dir).expect("mkdir");
-        write_bf16_bin(&dir.join("out_hidden.bin"), &out_h);
-        write_bf16_bin(&dir.join("out_k.bin"), &k_h);
-        write_bf16_bin(&dir.join("out_v.bin"), &v_h);
+        write_bf16_bin(&dir.join("out_hidden.bin"), out_live);
+        write_bf16_bin(&dir.join("out_k.bin"), k_live);
+        write_bf16_bin(&dir.join("out_v.bin"), v_live);
         let mut f = File::create(dir.join("spans.tsv")).expect("spans");
         writeln!(f, "name\tkind\tpid\ttid\tbegin\tend\tdur_us").expect("hdr");
         for s in &last_spans {

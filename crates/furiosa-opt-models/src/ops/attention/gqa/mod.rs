@@ -9933,6 +9933,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             &mut Device,
             shard::Attended<TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>,
         ),
+        mut on_tail: impl FnMut(&mut Device),
     ) where
         Source: Op<(usize, Pass<N>), Output = Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chips>>,
     {
@@ -9968,6 +9969,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
 
         if const { MODE == 0 } {
             let (chunk_a, bias_a) = load_win(device, 0);
+            on_tail(device);
             let (o, m, l) =
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_first::<
                     TileRows<Rows, N>,
@@ -9991,8 +9993,45 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 );
             store_merged(device, merged);
         } else if const { MODE == 1 } {
-            let (chunk_a, bias_a) = load_win(device, 0);
-            let (chunk_b, bias_b) = load_win(device, 1);
+            axes![Win2 = 2];
+            let mut all_bias: DmTensor<
+                f32,
+                Chips,
+                Cluster<Rows>,
+                CacheSlices<Rows, KvHeads>,
+                m![{ TileRows<Rows, N> }, Win2, Groups, Cache % 64],
+            > = DmTensor::new();
+            // SAFETY: `Windows` is even; preload both windows' bias once before the two gathers.
+            unsafe {
+                bias.view().reshape::<Chips, m![
+                    { Tiles<Rows, N> },
+                    { TileRows<Rows, N> },
+                    { Layout<Rows>::Lanes },
+                    Windows / 2,
+                    Win2,
+                    Cache
+                ]>()
+            }
+            .tile::<Tiles<Rows, N>, 1, m![
+                { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+                { TileRows<Rows, N> },
+                { Layout<Rows>::Lanes },
+                Windows / 2,
+                Win2,
+                Cache
+            ]>(tile)
+            .tile::<m![Windows / 2], 1, m![
+                { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+                { TileRows<Rows, N> },
+                { Layout<Rows>::Lanes },
+                Windows / 2 = 1 # (Windows / 2),
+                Win2,
+                Cache
+            ]>(0)
+            .to_dm_view(&mut device.tdma, all_bias.view_mut());
+            let chunk_a = history.forward(&mut *device, (0, Pass::<N>(tile)));
+            let chunk_b = history.forward(&mut *device, (1, Pass::<N>(tile)));
+            on_tail(device);
             let (o, m, l) =
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_first::<
                     TileRows<Rows, N>,
@@ -10008,10 +10047,14 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     chunk_a
                         .view()
                         .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
-                    bias_a.view(),
+                    all_bias.view().tile::<m![Win2], 1, m![
+                        { TileRows<Rows, N> },
+                        Win2 = 1 # Win2,
+                        Groups,
+                        Cache % 64
+                    ]>(0),
                 );
             drop(chunk_a);
-            drop(bias_a);
             let (o, m, l) =
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_next::<
                     TileRows<Rows, N>,
@@ -10027,13 +10070,18 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     chunk_b
                         .view()
                         .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
-                    bias_b.view(),
+                    all_bias.view().tile::<m![Win2], 1, m![
+                        { TileRows<Rows, N> },
+                        Win2 = 1 # Win2,
+                        Groups,
+                        Cache % 64
+                    ]>(1),
                     o,
                     m,
                     l,
                 );
             drop(chunk_b);
-            drop(bias_b);
+            drop(all_bias);
             let merged =
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_online(
                     device, o, m, l,
@@ -10091,6 +10139,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 chunk_cur = chunk_next;
                 bias_cur = bias_next;
             }
+            on_tail(device);
             (o, m, l) =
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_next::<
                     TileRows<Rows, N>,
@@ -10164,6 +10213,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 drop(chunk_w);
                 drop(bias_w);
             }
+            on_tail(device);
             let merged =
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_online(
                     device, o, m, l,
@@ -10249,6 +10299,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     ]>(tile),
                 );
             },
+            |_| {},
         );
     }
 
@@ -10276,6 +10327,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             &mut Device,
             shard::Attended<TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>,
         ),
+        mut on_tail: impl FnMut(&mut Device),
     ) {
         axes![Win8 = 8];
         type Shards<Rows, KvHeads, Groups, Head, const SCALE: usize, const N: usize, Chips> =
@@ -10416,6 +10468,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             chunk_cur = chunk_next;
             bias_cur = bias_next;
         }
+        on_tail(device);
         (o, m, l) =
             <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_next::<
                 TileRows<Rows, N>,
@@ -10472,6 +10525,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             usize,
             shard::Attended<TileShards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>>,
         ),
+        mut on_tail: impl FnMut(&mut Device),
     ) {
         axes![Tiles4 = 4, Win2 = 2];
         type Shards<Rows, KvHeads, Groups, Head, const SCALE: usize, const N: usize, Chips> =
@@ -10534,6 +10588,45 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 .commit()
         };
 
+        let mut all_bias: DmTensor<
+            f32,
+            Chips,
+            Cluster<Rows>,
+            CacheSlices<Rows, KvHeads>,
+            m![Tiles4, { TileRows<Rows, N> }, Win2, Groups, Cache % 64],
+        > = DmTensor::new();
+        // SAFETY: load all 4 tiles x 2 windows bias once so all 8 KV gathers run back-to-back.
+        unsafe {
+            bias.view().reshape::<Chips, m![
+                { Tiles<Rows, N> } / 4,
+                Tiles4,
+                { TileRows<Rows, N> },
+                { Layout<Rows>::Lanes },
+                Windows / 2,
+                Win2,
+                Cache
+            ]>()
+        }
+        .tile::<m![{ Tiles<Rows, N> } / 4], 1, m![
+            { Tiles<Rows, N> } / 4 = 1 # ({ Tiles<Rows, N> } / 4),
+            Tiles4,
+            { TileRows<Rows, N> },
+            { Layout<Rows>::Lanes },
+            Windows / 2,
+            Win2,
+            Cache
+        ]>(0)
+        .tile::<m![Windows / 2], 1, m![
+            { Tiles<Rows, N> } / 4 = 1 # ({ Tiles<Rows, N> } / 4),
+            Tiles4,
+            { TileRows<Rows, N> },
+            { Layout<Rows>::Lanes },
+            Windows / 2 = 1 # (Windows / 2),
+            Win2,
+            Cache
+        ]>(0)
+        .to_dm_view(&mut device.tdma, all_bias.view_mut());
+
         let load_win = |device: &mut Device, tile: usize, at: usize| {
             // SAFETY: `(tile, at)` is contiguous inside `entries4x2`.
             let entries: TileEntries<Rows, N, Chips> = unsafe {
@@ -10564,25 +10657,38 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             // SAFETY: four 16-token blocks fill 64 shard slots in identical order.
             let chunk: Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chips> =
                 unsafe { in_dm.reshape() };
-            let mut admitted = Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>, Chips>::new();
-            bias.view()
-                .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
-                .tile::<Tiles<Rows, N>, 1, m![
-                    { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
-                    { TileRows<Rows, N> },
-                    { Layout<Rows>::Lanes },
-                    Windows = 1 # Windows,
-                    Cache
-                ]>(tile)
-                .to_dm_view(&mut device.tdma, admitted.view_mut());
-            (chunk, admitted)
+            chunk
         };
 
-        let mut q_cur = load_q(device, 0);
-        let (mut ch0, mut b0) = load_win(device, 0, 0);
+        let bias_at = |tile: usize, at: usize| {
+            all_bias
+                .view()
+                .tile::<m![Tiles4], 1, m![
+                    Tiles4 = 1 # Tiles4,
+                    { TileRows<Rows, N> },
+                    Win2,
+                    Groups,
+                    Cache % 64
+                ]>(tile)
+                .tile::<m![Win2], 1, m![
+                    Tiles4 = 1 # Tiles4,
+                    { TileRows<Rows, N> },
+                    Win2 = 1 # Win2,
+                    Groups,
+                    Cache % 64
+                ]>(at)
+        };
+
+        let qs = [
+            load_q(device, 0),
+            load_q(device, 1),
+            load_q(device, 2),
+            load_q(device, 3),
+        ];
+        let mut ch0 = load_win(device, 0, 0);
         #[unroll]
         for t in 0..3 {
-            let (ch1, b1) = load_win(device, t, 1);
+            let ch1 = load_win(device, t, 1);
             let (o, m_s, l_s) =
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_first::<
                     TileRows<Rows, N>,
@@ -10591,17 +10697,15 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     _,
                 >(
                     device,
-                    q_cur.view(),
+                    qs[t].view(),
                     ch0.view()
                         .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
                     ch0.view()
                         .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
-                    b0.view(),
+                    bias_at(t, 0),
                 );
             drop(ch0);
-            drop(b0);
-            let q_next = load_q(device, t + 1);
-            let (ch_next0, b_next0) = load_win(device, t + 1, 0);
+            let ch_next0 = load_win(device, t + 1, 0);
             let (o, m_s, l_s) =
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_next::<
                     TileRows<Rows, N>,
@@ -10610,29 +10714,26 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     _,
                 >(
                     device,
-                    q_cur.view(),
+                    qs[t].view(),
                     ch1.view()
                         .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
                     ch1.view()
                         .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
-                    b1.view(),
+                    bias_at(t, 1),
                     o,
                     m_s,
                     l_s,
                 );
             drop(ch1);
-            drop(b1);
-            drop(q_cur);
             let merged =
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_online(
                     device, o, m_s, l_s,
                 );
             store_tile(device, t, merged);
-            q_cur = q_next;
             ch0 = ch_next0;
-            b0 = b_next0;
         }
-        let (ch1, b1) = load_win(device, 3, 1);
+        let ch1 = load_win(device, 3, 1);
+        on_tail(device);
         let (o, m_s, l_s) =
             <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_first::<
                 TileRows<Rows, N>,
@@ -10641,15 +10742,14 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 _,
             >(
                 device,
-                q_cur.view(),
+                qs[3].view(),
                 ch0.view()
                     .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
                 ch0.view()
                     .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
-                b0.view(),
+                bias_at(3, 0),
             );
         drop(ch0);
-        drop(b0);
         let (o, m_s, l_s) =
             <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_next::<
                 TileRows<Rows, N>,
@@ -10658,19 +10758,19 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 _,
             >(
                 device,
-                q_cur.view(),
+                qs[3].view(),
                 ch1.view()
                     .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(0),
                 ch1.view()
                     .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
-                b1.view(),
+                bias_at(3, 1),
                 o,
                 m_s,
                 l_s,
             );
         drop(ch1);
-        drop(b1);
-        drop(q_cur);
+        drop(qs);
+        drop(all_bias);
         let merged =
             <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_online(
                 device, o, m_s, l_s,

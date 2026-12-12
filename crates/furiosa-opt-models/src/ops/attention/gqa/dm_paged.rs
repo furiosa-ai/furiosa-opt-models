@@ -18,7 +18,7 @@ use crate::ops::linear::{DmHalf2, DmLane8, DmRowGrp8, DmRows, KChunk};
 use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::cache::{Block, Blocks};
 use crate::tensor::memory::Dm;
-use crate::{Module, Op};
+use crate::{Begin, Module, Op};
 
 axes![
     PeChunks2 = 2,
@@ -361,6 +361,7 @@ fn attend_live1_hbm_to_dm<
     read: &Pages<Rows, Windows, Chips>,
     rest: usize,
     output: &mut DmRows<Rows, Queries, 32, Chips>,
+    mut on_tail: impl FnMut(&mut Device),
 ) {
     if const { Heads::SIZE == 8 && Windows::SIZE.is_multiple_of(16) } && rest >= 15 {
         let q0: DmTensor<bf16, Chips, m![2], m![Heads, 32], m![1, Groups, Head]> = q_heads
@@ -562,6 +563,7 @@ fn attend_live1_hbm_to_dm<
         if wide_rest == 1 {
             let (kv0, bias0) = load_8k(device, 0);
             let (kv1, bias1) = load_8k(device, 1);
+            on_tail(device);
             let (o, m, l) = attend_8k_first(device, kv0, bias0);
             let (o, m, l) = attend_8k_next(device, kv1, bias1, o, m, l);
             finish_8k(device, o, m, l);
@@ -572,6 +574,7 @@ fn attend_live1_hbm_to_dm<
                 let (kv_w, bias_w) = load_8k(device, at + 1);
                 (o, m, l) = attend_8k_next(device, kv_w, bias_w, o, m, l);
             }
+            on_tail(device);
             finish_8k(device, o, m, l);
         }
     } else if const { Heads::SIZE == 8 && Windows::SIZE.is_multiple_of(8) } && rest == 7 {
@@ -635,6 +638,7 @@ fn attend_live1_hbm_to_dm<
             WideCache2k
         ]>(0)
         .to_dm_view(&mut device.tdma, bias.view_mut());
+        on_tail(device);
         let (o, m, l) =
             <DualPart4k<Heads, Groups, Head, SCALE, Chips> as shard::Partition>::attend_online_first::<
                 m![1],
@@ -815,6 +819,7 @@ fn attend_live1_hbm_to_dm<
             drop(kv_w);
             drop(bias_w);
         }
+        on_tail(device);
         let merged =
             <SinglePart4k<Heads, Groups, Head, SCALE, Chips> as shard::Partition>::merge_online(
                 device, o, m, l,
@@ -879,6 +884,7 @@ fn attend_live1_hbm_to_dm<
             WideCache1k
         ]>(0)
         .to_dm_view(&mut device.tdma, bias.view_mut());
+        on_tail(device);
         let (o, m, l) =
             <WidePart1k<Heads, Groups, Head, SCALE, Chips> as shard::Partition>::attend_online_first::<
                 m![1],
@@ -1133,6 +1139,515 @@ fn store_pe_out128<
     out_dm.view().to_dm_view(&mut device.tdma, dst);
 }
 
+impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
+    Dm<Windowed<Heads, Groups, Head, SCALE>>
+{
+    fn attend_with_guest<Windows: AxisName, Rows: AxisName, Queries: AxisName, Chips: M>(
+        &self,
+        device: &mut Device,
+        (query, blocks, read, raw_live): (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+            usize,
+        ),
+        mut on_tail: impl FnMut(&mut Device),
+    ) -> DmRows<Rows, Queries, 32, Chips> {
+        const {
+            assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
+            assert!(Heads::SIZE * Groups::SIZE == 32);
+            assert!(Head::SIZE == 128);
+            assert!(Heads::SIZE == 8 && Groups::SIZE == 4);
+            assert!(Rows::SIZE == 1024);
+        }
+        let live = if raw_live > 0 { raw_live } else { 1 };
+        let rest = read.rest.extent::<m![{ Symbol<super::Rest<Windows>> }]>();
+        // SAFETY: `Queries == Heads * Groups * Head`, preserving row-major cell order.
+        let q_heads = unsafe {
+            query
+                .view()
+                .reshape::<Chips, m![Rows, Heads, Groups, Head]>()
+        };
+        let history = Paged {
+            blocks,
+            table: &read.table,
+            lengths: &read.lengths,
+        };
+        let mut output = DmRows::<Rows, Queries, 32, Chips> {
+            dm: DmTensor::new(),
+            hbm: HbmTensor::new(),
+        };
+        if live > 128 {
+            let mut out_h: HbmTensor<bf16, Chips, m![Rows, Heads, Groups, Head]> = HbmTensor::new();
+            let shared_hit = if live == Rows::SIZE {
+                is_shared_windows::<Rows, Windows, Rows, SharedSl256, SharedR4, Chips>(
+                    device,
+                    &read.table,
+                    &read.lengths,
+                    rest,
+                )
+            } else {
+                false
+            };
+            if shared_hit && live == Rows::SIZE && (rest == 1 || rest == 3) {
+                flash_pe_wide::attend_flash_pe_1024_with::<
+                    Rows,
+                    Heads,
+                    Groups,
+                    Head,
+                    Windows,
+                    Chips,
+                    SCALE,
+                >(
+                    device, q_heads, &history, &read.bias, rest, &mut out_h, on_tail,
+                );
+            } else if shared_hit && live == Rows::SIZE {
+                flash_pe::attend_flash_pe::<
+                    Rows,
+                    PeChunks2,
+                    PeTiles4,
+                    Heads,
+                    Groups,
+                    Head,
+                    Windows,
+                    Chips,
+                    2,
+                    64,
+                    64,
+                    SCALE,
+                >(device, q_heads, &history, &read.bias, rest, &mut out_h);
+                on_tail(device);
+            } else {
+                let wide = live.div_ceil(32);
+                for tile in 0..wide {
+                    self.0.pass_hbm_pipelined::<Rows, Windows, _, Chips, 32, 2>(
+                        device,
+                        (q_heads.clone(), &history, &read.bias, rest),
+                        tile,
+                        &mut out_h,
+                    );
+                }
+                on_tail(device);
+            }
+            // SAFETY: inverse of row-major head reshaping above.
+            let hbm: HbmTensor<bf16, Chips, m![Rows, Queries]> = unsafe { out_h.reshape() };
+            output.hbm = hbm;
+        } else if live == 1 {
+            attend_live1_hbm_to_dm::<Heads, Groups, Head, Windows, Rows, Queries, Chips, SCALE>(
+                device,
+                q_heads,
+                blocks,
+                read,
+                rest,
+                &mut output,
+                on_tail,
+            );
+        } else {
+            let shared_hit = if live == 128 {
+                is_shared_windows::<Rows, Windows, Active128, SharedSl64, SharedR2, Chips>(
+                    device,
+                    &read.table,
+                    &read.lengths,
+                    rest,
+                )
+            } else {
+                false
+            };
+            if shared_hit && live == 128 {
+                // SAFETY: `Rows == PeChunks8 * PeTiles1 * PeQRows`.
+                let q_dm: flash_pe::PeAcc<PeTiles1, Heads, Groups, Head, bf16, Chips> = unsafe {
+                    q_heads.reshape::<Chips, m![
+                        PeChunks8,
+                        PeTiles1,
+                        PeQRows / 8,
+                        PeQRows % 8,
+                        Heads,
+                        Groups,
+                        Head
+                    ]>()
+                }
+                .tile::<m![PeChunks8], 1, m![
+                    PeChunks8 = 1 # PeChunks8,
+                    PeTiles1,
+                    PeQRows / 8,
+                    PeQRows % 8,
+                    Heads,
+                    Groups,
+                    Head
+                ]>(0)
+                .to_dm(&mut device.tdma);
+                let out_dm = flash_pe::attend_flash_pe_dm128::<
+                    Rows,
+                    PeChunks8,
+                    PeTiles1,
+                    Heads,
+                    Groups,
+                    Head,
+                    Windows,
+                    Chips,
+                    SCALE,
+                >(device, q_dm, &history, &read.bias, rest, on_tail);
+                store_pe_out128::<Rows, Queries, Heads, Groups, Head, Chips>(
+                    device,
+                    &out_dm,
+                    &mut output,
+                );
+            } else {
+                let mut handled_short = false;
+                if !shared_hit && rest == 0 && (live == 64 || live == 128) {
+                    if live == 64 {
+                        let max_b = flash_shared::max_win0_blocks::<Rows, Windows, Active64, Chips>(
+                            device,
+                            &read.lengths,
+                        );
+                        if max_b <= 4 {
+                            // SAFETY: `Rows == Groups16 * Cl2 * Sl32 * Seqs1`.
+                            let q_dm: DmTensor<
+                                bf16,
+                                Chips,
+                                m![Cl2],
+                                m![Heads, Sl32],
+                                m![Seqs1, Groups, Head],
+                            > = unsafe {
+                                q_heads.clone().reshape::<Chips, m![
+                                    Groups16,
+                                    Cl2,
+                                    Sl32,
+                                    Seqs1,
+                                    Heads,
+                                    Groups,
+                                    Head
+                                ]>()
+                            }
+                            .tile::<m![Groups16], 1, m![
+                                Groups16 = 1 # Groups16,
+                                Cl2,
+                                Sl32,
+                                Seqs1,
+                                Heads,
+                                Groups,
+                                Head
+                            ]>(0)
+                            .to_dm(&mut device.tdma);
+                            let out_dm = if max_b <= 2 {
+                                flash_shared::attend_short_decode_dm_with::<
+                                    Rows,
+                                    Groups16,
+                                    Seqs1,
+                                    Blks2,
+                                    Keys32,
+                                    Heads,
+                                    Groups,
+                                    Head,
+                                    Windows,
+                                    Chips,
+                                    SCALE,
+                                >(
+                                    device, q_dm, &history, &read.bias, &mut on_tail
+                                )
+                            } else {
+                                flash_shared::attend_short_decode_dm_with::<
+                                    Rows,
+                                    Groups16,
+                                    Seqs1,
+                                    Blks4,
+                                    Keys64,
+                                    Heads,
+                                    Groups,
+                                    Head,
+                                    Windows,
+                                    Chips,
+                                    SCALE,
+                                >(
+                                    device, q_dm, &history, &read.bias, &mut on_tail
+                                )
+                            };
+                            store_short_out64::<Rows, Queries, Heads, Groups, Head, Chips>(
+                                device,
+                                &out_dm,
+                                &mut output,
+                            );
+                            handled_short = true;
+                        }
+                    } else {
+                        let max_b = flash_shared::max_win0_blocks::<Rows, Windows, Active128, Chips>(
+                            device,
+                            &read.lengths,
+                        );
+                        if max_b <= 4 {
+                            // SAFETY: `Rows == Groups8 * Cl2 * Sl32 * Seqs2`.
+                            let q_dm: DmTensor<
+                                bf16,
+                                Chips,
+                                m![Cl2],
+                                m![Heads, Sl32],
+                                m![Seqs2, Groups, Head],
+                            > = unsafe {
+                                q_heads.clone().reshape::<Chips, m![
+                                    Groups8,
+                                    Cl2,
+                                    Sl32,
+                                    Seqs2,
+                                    Heads,
+                                    Groups,
+                                    Head
+                                ]>()
+                            }
+                            .tile::<m![Groups8], 1, m![
+                                Groups8 = 1 # Groups8,
+                                Cl2,
+                                Sl32,
+                                Seqs2,
+                                Heads,
+                                Groups,
+                                Head
+                            ]>(0)
+                            .to_dm(&mut device.tdma);
+                            let out_dm = if max_b <= 2 {
+                                flash_shared::attend_short_decode_dm_with::<
+                                    Rows,
+                                    Groups8,
+                                    Seqs2,
+                                    Blks2,
+                                    Keys32,
+                                    Heads,
+                                    Groups,
+                                    Head,
+                                    Windows,
+                                    Chips,
+                                    SCALE,
+                                >(
+                                    device, q_dm, &history, &read.bias, &mut on_tail
+                                )
+                            } else {
+                                flash_shared::attend_short_decode_dm_with::<
+                                    Rows,
+                                    Groups8,
+                                    Seqs2,
+                                    Blks4,
+                                    Keys64,
+                                    Heads,
+                                    Groups,
+                                    Head,
+                                    Windows,
+                                    Chips,
+                                    SCALE,
+                                >(
+                                    device, q_dm, &history, &read.bias, &mut on_tail
+                                )
+                            };
+                            store_short_out128::<Rows, Queries, Heads, Groups, Head, Chips>(
+                                device,
+                                &out_dm,
+                                &mut output,
+                            );
+                            handled_short = true;
+                        }
+                    }
+                }
+                if !handled_short {
+                    if live <= 8 {
+                        let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 8>(
+                            device, q_heads, 0,
+                        );
+                        if rest == 1 {
+                            self.0.pass_pipelined_with::<Rows, Windows, _, Chips, 8, 1>(
+                                device,
+                                (&history, &read.bias, 1),
+                                0,
+                                staged,
+                                |d, m| {
+                                    store_merged_c0_8::<Rows, Queries, Heads, Groups, Head, Chips>(
+                                        d,
+                                        &m,
+                                        &mut output,
+                                    );
+                                },
+                                on_tail,
+                            );
+                        } else {
+                            self.0.pass_pipelined_with::<Rows, Windows, _, Chips, 8, 2>(
+                                device,
+                                (&history, &read.bias, rest),
+                                0,
+                                staged,
+                                |d, m| {
+                                    store_merged_c0_8::<Rows, Queries, Heads, Groups, Head, Chips>(
+                                        d,
+                                        &m,
+                                        &mut output,
+                                    );
+                                },
+                                on_tail,
+                            );
+                        }
+                    } else {
+                        let wide = live.div_ceil(32);
+                        if rest == 1 && wide == 4 {
+                            self.0
+                                .pass_4tiles_2win_paged_with::<Rows, Windows, Chips, 32>(
+                                    device,
+                                    (&history, &read.bias),
+                                    |d, t| {
+                                        load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
+                                            d,
+                                            q_heads.clone(),
+                                            t,
+                                        )
+                                    },
+                                    |d, t, m| {
+                                        store_merged_tile32::<
+                                            Rows,
+                                            Queries,
+                                            Heads,
+                                            Groups,
+                                            Head,
+                                            Chips,
+                                        >(
+                                            d, &m, t, &mut output
+                                        );
+                                    },
+                                    on_tail,
+                                );
+                        } else if wide == 1 && rest == 7 {
+                            let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
+                                device, q_heads, 0,
+                            );
+                            self.0.pass_8win_paged_with::<Rows, Windows, Chips, 32>(
+                                device,
+                                (&history, &read.bias),
+                                0,
+                                staged,
+                                |d, m| {
+                                    store_merged_tile32::<Rows, Queries, Heads, Groups, Head, Chips>(
+                                        d,
+                                        &m,
+                                        0,
+                                        &mut output,
+                                    );
+                                },
+                                on_tail,
+                            );
+                        } else if wide == 1 && rest == 1 {
+                            let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
+                                device, q_heads, 0,
+                            );
+                            self.0
+                                .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 1>(
+                                    device,
+                                    (&history, &read.bias, 1),
+                                    0,
+                                    staged,
+                                    |d, m| {
+                                        store_merged_tile32::<
+                                            Rows,
+                                            Queries,
+                                            Heads,
+                                            Groups,
+                                            Head,
+                                            Chips,
+                                        >(
+                                            d, &m, 0, &mut output
+                                        );
+                                    },
+                                    on_tail,
+                                );
+                        } else if rest == 0 {
+                            for tile in 0..wide {
+                                let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
+                                    device,
+                                    q_heads.clone(),
+                                    tile,
+                                );
+                                self.0
+                                    .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 0>(
+                                        device,
+                                        (&history, &read.bias, 0),
+                                        tile,
+                                        staged,
+                                        |d, m| {
+                                            store_merged_tile32::<
+                                                Rows,
+                                                Queries,
+                                                Heads,
+                                                Groups,
+                                                Head,
+                                                Chips,
+                                            >(
+                                                d, &m, tile, &mut output
+                                            );
+                                        },
+                                        |_| {},
+                                    );
+                            }
+                            on_tail(device);
+                        } else if rest == 1 {
+                            for tile in 0..wide {
+                                let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
+                                    device,
+                                    q_heads.clone(),
+                                    tile,
+                                );
+                                self.0
+                                    .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 1>(
+                                        device,
+                                        (&history, &read.bias, 1),
+                                        tile,
+                                        staged,
+                                        |d, m| {
+                                            store_merged_tile32::<
+                                                Rows,
+                                                Queries,
+                                                Heads,
+                                                Groups,
+                                                Head,
+                                                Chips,
+                                            >(
+                                                d, &m, tile, &mut output
+                                            );
+                                        },
+                                        |_| {},
+                                    );
+                            }
+                            on_tail(device);
+                        } else {
+                            for tile in 0..wide {
+                                let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
+                                    device,
+                                    q_heads.clone(),
+                                    tile,
+                                );
+                                self.0
+                                    .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 2>(
+                                        device,
+                                        (&history, &read.bias, rest),
+                                        tile,
+                                        staged,
+                                        |d, m| {
+                                            store_merged_tile32::<
+                                                Rows,
+                                                Queries,
+                                                Heads,
+                                                Groups,
+                                                Head,
+                                                Chips,
+                                            >(
+                                                d, &m, tile, &mut output
+                                            );
+                                        },
+                                        |_| {},
+                                    );
+                            }
+                            on_tail(device);
+                        }
+                    }
+                }
+            }
+        }
+        output
+    }
+}
+
 impl<
     Heads: AxisName,
     Groups: AxisName,
@@ -1183,7 +1698,7 @@ impl<
         device: &mut Device,
         _: Method<CONTEXT, TRANSFER, QUANT>,
         _: &mut (),
-        (query, blocks, read, raw_live): (
+        input: (
             &HbmTensor<bf16, Chips, m![Rows, Queries]>,
             &Blocks<Heads, Head, bf16, Chips>,
             &Pages<Rows, Windows, Chips>,
@@ -1203,506 +1718,8 @@ impl<
                 matches!(QUANT, Quant::Inherit | Quant::Bf16),
                 "Dm<gqa::Windowed> requires Quant::Inherit or Quant::Bf16"
             );
-            assert!(Queries::SIZE == Heads::SIZE * Groups::SIZE * Head::SIZE);
-            assert!(Heads::SIZE * Groups::SIZE == 32);
-            assert!(Head::SIZE == 128);
-            assert!(Heads::SIZE == 8 && Groups::SIZE == 4);
-            assert!(Rows::SIZE == 1024);
         }
-        let live = if raw_live > 0 { raw_live } else { 1 };
-        let rest = read.rest.extent::<m![{ Symbol<super::Rest<Windows>> }]>();
-        // SAFETY: `Queries == Heads * Groups * Head`, preserving row-major cell order.
-        let q_heads = unsafe {
-            query
-                .view()
-                .reshape::<Chips, m![Rows, Heads, Groups, Head]>()
-        };
-        let history = Paged {
-            blocks,
-            table: &read.table,
-            lengths: &read.lengths,
-        };
-        if live > 128 {
-            let mut out_h: HbmTensor<bf16, Chips, m![Rows, Heads, Groups, Head]> = HbmTensor::new();
-            let shared_hit = if live == Rows::SIZE {
-                is_shared_windows::<Rows, Windows, Rows, SharedSl256, SharedR4, Chips>(
-                    device,
-                    &read.table,
-                    &read.lengths,
-                    rest,
-                )
-            } else {
-                false
-            };
-            if shared_hit && live == Rows::SIZE && (rest == 1 || rest == 3) {
-                flash_pe_wide::attend_flash_pe_1024::<
-                    Rows,
-                    Heads,
-                    Groups,
-                    Head,
-                    Windows,
-                    Chips,
-                    SCALE,
-                >(device, q_heads, &history, &read.bias, rest, &mut out_h);
-            } else if shared_hit && live == Rows::SIZE {
-                flash_pe::attend_flash_pe::<
-                    Rows,
-                    PeChunks2,
-                    PeTiles4,
-                    Heads,
-                    Groups,
-                    Head,
-                    Windows,
-                    Chips,
-                    2,
-                    64,
-                    64,
-                    SCALE,
-                >(device, q_heads, &history, &read.bias, rest, &mut out_h);
-            } else {
-                let wide = live.div_ceil(32);
-                for tile in 0..wide {
-                    self.0.pass_hbm_pipelined::<Rows, Windows, _, Chips, 32, 2>(
-                        device,
-                        (q_heads.clone(), &history, &read.bias, rest),
-                        tile,
-                        &mut out_h,
-                    );
-                }
-            }
-            // SAFETY: inverse of row-major head reshaping above.
-            let hbm: HbmTensor<bf16, Chips, m![Rows, Queries]> = unsafe { out_h.reshape() };
-            DmRows {
-                dm: DmTensor::new(),
-                hbm,
-            }
-        } else {
-            let mut output = DmRows::<Rows, Queries, 32, Chips> {
-                dm: DmTensor::new(),
-                hbm: HbmTensor::new(),
-            };
-            if live == 1 {
-                attend_live1_hbm_to_dm::<Heads, Groups, Head, Windows, Rows, Queries, Chips, SCALE>(
-                    device,
-                    q_heads,
-                    blocks,
-                    read,
-                    rest,
-                    &mut output,
-                );
-            } else {
-                let shared_hit = if live == 128 {
-                    is_shared_windows::<Rows, Windows, Active128, SharedSl64, SharedR2, Chips>(
-                        device,
-                        &read.table,
-                        &read.lengths,
-                        rest,
-                    )
-                } else {
-                    false
-                };
-                if shared_hit && live == 128 {
-                    // SAFETY: `Rows == PeChunks8 * PeTiles1 * PeQRows`.
-                    let q_dm: flash_pe::PeAcc<PeTiles1, Heads, Groups, Head, bf16, Chips> =
-                        unsafe {
-                            q_heads.reshape::<Chips, m![
-                                PeChunks8,
-                                PeTiles1,
-                                PeQRows / 8,
-                                PeQRows % 8,
-                                Heads,
-                                Groups,
-                                Head
-                            ]>()
-                        }
-                        .tile::<m![PeChunks8], 1, m![
-                            PeChunks8 = 1 # PeChunks8,
-                            PeTiles1,
-                            PeQRows / 8,
-                            PeQRows % 8,
-                            Heads,
-                            Groups,
-                            Head
-                        ]>(0)
-                        .to_dm(&mut device.tdma);
-                    let out_dm = flash_pe::attend_flash_pe_dm128::<
-                        Rows,
-                        PeChunks8,
-                        PeTiles1,
-                        Heads,
-                        Groups,
-                        Head,
-                        Windows,
-                        Chips,
-                        SCALE,
-                    >(device, q_dm, &history, &read.bias, rest);
-                    store_pe_out128::<Rows, Queries, Heads, Groups, Head, Chips>(
-                        device,
-                        &out_dm,
-                        &mut output,
-                    );
-                } else {
-                    let mut handled_short = false;
-                    if !shared_hit && rest == 0 && (live == 64 || live == 128) {
-                        if live == 64 {
-                            let max_b =
-                                flash_shared::max_win0_blocks::<Rows, Windows, Active64, Chips>(
-                                    device,
-                                    &read.lengths,
-                                );
-                            if max_b <= 4 {
-                                // SAFETY: `Rows == Groups16 * Cl2 * Sl32 * Seqs1`.
-                                let q_dm: DmTensor<
-                                    bf16,
-                                    Chips,
-                                    m![Cl2],
-                                    m![Heads, Sl32],
-                                    m![Seqs1, Groups, Head],
-                                > = unsafe {
-                                    q_heads.clone().reshape::<Chips, m![
-                                        Groups16,
-                                        Cl2,
-                                        Sl32,
-                                        Seqs1,
-                                        Heads,
-                                        Groups,
-                                        Head
-                                    ]>()
-                                }
-                                .tile::<m![Groups16], 1, m![
-                                    Groups16 = 1 # Groups16,
-                                    Cl2,
-                                    Sl32,
-                                    Seqs1,
-                                    Heads,
-                                    Groups,
-                                    Head
-                                ]>(0)
-                                .to_dm(&mut device.tdma);
-                                let out_dm = if max_b <= 2 {
-                                    flash_shared::attend_short_decode_dm::<
-                                        Rows,
-                                        Groups16,
-                                        Seqs1,
-                                        Blks2,
-                                        Keys32,
-                                        Heads,
-                                        Groups,
-                                        Head,
-                                        Windows,
-                                        Chips,
-                                        SCALE,
-                                    >(
-                                        device, q_dm, &history, &read.bias
-                                    )
-                                } else {
-                                    flash_shared::attend_short_decode_dm::<
-                                        Rows,
-                                        Groups16,
-                                        Seqs1,
-                                        Blks4,
-                                        Keys64,
-                                        Heads,
-                                        Groups,
-                                        Head,
-                                        Windows,
-                                        Chips,
-                                        SCALE,
-                                    >(
-                                        device, q_dm, &history, &read.bias
-                                    )
-                                };
-                                store_short_out64::<Rows, Queries, Heads, Groups, Head, Chips>(
-                                    device,
-                                    &out_dm,
-                                    &mut output,
-                                );
-                                handled_short = true;
-                            }
-                        } else {
-                            let max_b =
-                                flash_shared::max_win0_blocks::<Rows, Windows, Active128, Chips>(
-                                    device,
-                                    &read.lengths,
-                                );
-                            if max_b <= 4 {
-                                // SAFETY: `Rows == Groups8 * Cl2 * Sl32 * Seqs2`.
-                                let q_dm: DmTensor<
-                                    bf16,
-                                    Chips,
-                                    m![Cl2],
-                                    m![Heads, Sl32],
-                                    m![Seqs2, Groups, Head],
-                                > = unsafe {
-                                    q_heads.clone().reshape::<Chips, m![
-                                        Groups8,
-                                        Cl2,
-                                        Sl32,
-                                        Seqs2,
-                                        Heads,
-                                        Groups,
-                                        Head
-                                    ]>()
-                                }
-                                .tile::<m![Groups8], 1, m![
-                                    Groups8 = 1 # Groups8,
-                                    Cl2,
-                                    Sl32,
-                                    Seqs2,
-                                    Heads,
-                                    Groups,
-                                    Head
-                                ]>(0)
-                                .to_dm(&mut device.tdma);
-                                let out_dm = if max_b <= 2 {
-                                    flash_shared::attend_short_decode_dm::<
-                                        Rows,
-                                        Groups8,
-                                        Seqs2,
-                                        Blks2,
-                                        Keys32,
-                                        Heads,
-                                        Groups,
-                                        Head,
-                                        Windows,
-                                        Chips,
-                                        SCALE,
-                                    >(
-                                        device, q_dm, &history, &read.bias
-                                    )
-                                } else {
-                                    flash_shared::attend_short_decode_dm::<
-                                        Rows,
-                                        Groups8,
-                                        Seqs2,
-                                        Blks4,
-                                        Keys64,
-                                        Heads,
-                                        Groups,
-                                        Head,
-                                        Windows,
-                                        Chips,
-                                        SCALE,
-                                    >(
-                                        device, q_dm, &history, &read.bias
-                                    )
-                                };
-                                store_short_out128::<Rows, Queries, Heads, Groups, Head, Chips>(
-                                    device,
-                                    &out_dm,
-                                    &mut output,
-                                );
-                                handled_short = true;
-                            }
-                        }
-                    }
-                    if !handled_short {
-                        if live <= 8 {
-                            let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 8>(
-                                device, q_heads, 0,
-                            );
-                            if rest == 1 {
-                                self.0.pass_pipelined_with::<Rows, Windows, _, Chips, 8, 1>(
-                                    device,
-                                    (&history, &read.bias, 1),
-                                    0,
-                                    staged,
-                                    |d, m| {
-                                        store_merged_c0_8::<
-                                            Rows,
-                                            Queries,
-                                            Heads,
-                                            Groups,
-                                            Head,
-                                            Chips,
-                                        >(
-                                            d, &m, &mut output
-                                        );
-                                    },
-                                );
-                            } else {
-                                self.0.pass_pipelined_with::<Rows, Windows, _, Chips, 8, 2>(
-                                    device,
-                                    (&history, &read.bias, rest),
-                                    0,
-                                    staged,
-                                    |d, m| {
-                                        store_merged_c0_8::<
-                                            Rows,
-                                            Queries,
-                                            Heads,
-                                            Groups,
-                                            Head,
-                                            Chips,
-                                        >(
-                                            d, &m, &mut output
-                                        );
-                                    },
-                                );
-                            }
-                        } else {
-                            let wide = live.div_ceil(32);
-                            if rest == 1 && wide == 4 {
-                                self.0
-                                    .pass_4tiles_2win_paged_with::<Rows, Windows, Chips, 32>(
-                                        device,
-                                        (&history, &read.bias),
-                                        |d, t| {
-                                            load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
-                                                d,
-                                                q_heads.clone(),
-                                                t,
-                                            )
-                                        },
-                                        |d, t, m| {
-                                            store_merged_tile32::<
-                                                Rows,
-                                                Queries,
-                                                Heads,
-                                                Groups,
-                                                Head,
-                                                Chips,
-                                            >(
-                                                d, &m, t, &mut output
-                                            );
-                                        },
-                                    );
-                            } else if wide == 1 && rest == 7 {
-                                let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
-                                    device, q_heads, 0,
-                                );
-                                self.0.pass_8win_paged_with::<Rows, Windows, Chips, 32>(
-                                    device,
-                                    (&history, &read.bias),
-                                    0,
-                                    staged,
-                                    |d, m| {
-                                        store_merged_tile32::<
-                                            Rows,
-                                            Queries,
-                                            Heads,
-                                            Groups,
-                                            Head,
-                                            Chips,
-                                        >(
-                                            d, &m, 0, &mut output
-                                        );
-                                    },
-                                );
-                            } else if wide == 1 && rest == 1 {
-                                let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
-                                    device, q_heads, 0,
-                                );
-                                self.0
-                                    .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 1>(
-                                        device,
-                                        (&history, &read.bias, 1),
-                                        0,
-                                        staged,
-                                        |d, m| {
-                                            store_merged_tile32::<
-                                                Rows,
-                                                Queries,
-                                                Heads,
-                                                Groups,
-                                                Head,
-                                                Chips,
-                                            >(
-                                                d, &m, 0, &mut output
-                                            );
-                                        },
-                                    );
-                            } else if rest == 0 {
-                                for tile in 0..wide {
-                                    let staged =
-                                        load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
-                                            device,
-                                            q_heads.clone(),
-                                            tile,
-                                        );
-                                    self.0
-                                        .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 0>(
-                                            device,
-                                            (&history, &read.bias, 0),
-                                            tile,
-                                            staged,
-                                            |d, m| {
-                                                store_merged_tile32::<
-                                                    Rows,
-                                                    Queries,
-                                                    Heads,
-                                                    Groups,
-                                                    Head,
-                                                    Chips,
-                                                >(
-                                                    d, &m, tile, &mut output
-                                                );
-                                            },
-                                        );
-                                }
-                            } else if rest == 1 {
-                                for tile in 0..wide {
-                                    let staged =
-                                        load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
-                                            device,
-                                            q_heads.clone(),
-                                            tile,
-                                        );
-                                    self.0
-                                        .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 1>(
-                                            device,
-                                            (&history, &read.bias, 1),
-                                            tile,
-                                            staged,
-                                            |d, m| {
-                                                store_merged_tile32::<
-                                                    Rows,
-                                                    Queries,
-                                                    Heads,
-                                                    Groups,
-                                                    Head,
-                                                    Chips,
-                                                >(
-                                                    d, &m, tile, &mut output
-                                                );
-                                            },
-                                        );
-                                }
-                            } else {
-                                for tile in 0..wide {
-                                    let staged =
-                                        load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
-                                            device,
-                                            q_heads.clone(),
-                                            tile,
-                                        );
-                                    self.0
-                                        .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 2>(
-                                            device,
-                                            (&history, &read.bias, rest),
-                                            tile,
-                                            staged,
-                                            |d, m| {
-                                                store_merged_tile32::<
-                                                    Rows,
-                                                    Queries,
-                                                    Heads,
-                                                    Groups,
-                                                    Head,
-                                                    Chips,
-                                                >(
-                                                    d, &m, tile, &mut output
-                                                );
-                                            },
-                                        );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            output
-        }
+        self.attend_with_guest(device, input, |_| {})
     }
 }
 
@@ -1740,6 +1757,187 @@ impl<
             &HbmTensor<bf16, Chips, m![Rows, Queries]>,
             &Blocks<Heads, Head, bf16, Chips>,
             &Pages<Rows, Windows, Chips>,
+            usize,
+        ),
+    ) -> Self::Output {
+        Module::forward(
+            self,
+            device,
+            <Method<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>>::default(),
+            state,
+            input,
+        )
+    }
+}
+
+impl<
+    'a,
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    Guest,
+    const SCALE: usize,
+>
+    !Op<(
+        &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+        &Blocks<Heads, Head, bf16, Chips>,
+        &Pages<Rows, Windows, Chips>,
+        &'a DmRows<Rows, W0, P0, Chips>,
+        &Guest,
+        usize,
+    )> for Dm<Windowed<Heads, Groups, Head, SCALE>>
+{
+}
+
+impl<
+    'a,
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    Guest,
+    Slab,
+    const SCALE: usize,
+    const CONTEXT: Context,
+    const TRANSFER: Transfer,
+    const QUANT: Quant,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+            &'a DmRows<Rows, W0, P0, Chips>,
+            &Guest,
+            usize,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut (),
+    > for Dm<Windowed<Heads, Groups, Head, SCALE>>
+where
+    Slab: Default,
+    Guest: for<'s> Module<
+            Begin<(&'a DmRows<Rows, W0, P0, Chips>, usize)>,
+            Method<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
+            &'s mut (),
+            Output = (Slab, ()),
+        > + for<'b, 's> Module<
+            Begin<(&'b mut Slab, usize)>,
+            Method<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
+            &'s mut (),
+            Output = (),
+        >,
+{
+    type Output = (DmRows<Rows, Queries, 32, Chips>, Slab);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: Method<CONTEXT, TRANSFER, QUANT>,
+        _: &mut (),
+        (query, blocks, read, _res, guest, raw_live): (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+            &'a DmRows<Rows, W0, P0, Chips>,
+            &Guest,
+            usize,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "Dm<gqa::Windowed> executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "Dm<gqa::Windowed> requires Transfer::Noop or Transfer::Tdma"
+            );
+            assert!(
+                matches!(QUANT, Quant::Inherit | Quant::Bf16),
+                "Dm<gqa::Windowed> requires Quant::Inherit or Quant::Bf16"
+            );
+        }
+        let mut slab = Slab::default();
+        let attn = self.attend_with_guest(device, (query, blocks, read, raw_live), |d| {
+            guest.forward(
+                d,
+                <Method<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>>::default(),
+                &mut (),
+                Begin((&mut slab, raw_live)),
+            );
+        });
+        (attn, slab)
+    }
+}
+
+impl<
+    'a,
+    Heads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Rows: AxisName,
+    Queries: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    Guest,
+    Slab,
+    const SCALE: usize,
+    PlainEnvArg: PlainEnv,
+>
+    Module<
+        (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+            &'a DmRows<Rows, W0, P0, Chips>,
+            &Guest,
+            usize,
+        ),
+        PlainEnvArg,
+        &mut (),
+    > for Dm<Windowed<Heads, Groups, Head, SCALE>>
+where
+    Slab: Default,
+    Guest: for<'s> Module<
+            Begin<(&'a DmRows<Rows, W0, P0, Chips>, usize)>,
+            Method<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
+            &'s mut (),
+            Output = (Slab, ()),
+        > + for<'b, 's> Module<
+            Begin<(&'b mut Slab, usize)>,
+            Method<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
+            &'s mut (),
+            Output = (),
+        >,
+{
+    type Output = (DmRows<Rows, Queries, 32, Chips>, Slab);
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: PlainEnvArg,
+        state: &mut (),
+        input: (
+            &HbmTensor<bf16, Chips, m![Rows, Queries]>,
+            &Blocks<Heads, Head, bf16, Chips>,
+            &Pages<Rows, Windows, Chips>,
+            &'a DmRows<Rows, W0, P0, Chips>,
+            &Guest,
             usize,
         ),
     ) -> Self::Output {

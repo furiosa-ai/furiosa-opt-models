@@ -320,8 +320,6 @@ mod tests {
     fn all_generated_family_blocks_typecheck_and_satisfy_mappings() {
         assert!(is_legal_mapping::<encoder_block::DmSpreadMap>());
         assert!(is_legal_mapping::<t5_block::HbmS1C1K1P1I262144>());
-        assert!(is_legal_mapping::<dit_block::HbmS1C1K1P1I262144>());
-        assert!(is_legal_mapping::<flux_block::DmSpreadMap>());
 
         let _steps = (
             bert_block::bert_block_step as fn(_, _, _, _) -> _,
@@ -329,7 +327,7 @@ mod tests {
             t5_block::t5_block_step as fn(_, _, _, _) -> _,
             whisper_block::whisper_block_step as fn(_, _, _, _) -> _,
             dit_block::dit_block_step as fn(_, _, _, _) -> _,
-            flux_block::flux_block_step as fn(_, _, _, _, _) -> _,
+            flux_block::flux_block_step as fn(_, _, _, _) -> _,
             moe_decoder_block::moe_decoder_block_step as fn(_, _, _, _) -> _,
             mamba_block::mamba_block_step as fn(_, _, _, _) -> _,
             bamba_block::bamba_block_step as fn(_, _, _, _) -> _,

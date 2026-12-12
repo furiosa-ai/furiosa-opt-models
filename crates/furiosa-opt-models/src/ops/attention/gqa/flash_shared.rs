@@ -1829,6 +1829,40 @@ pub(super) fn attend_short_decode_dm<
     history: &Paged<'_, Rows, KvHeads, Head, Windows, Chips>,
     bias: &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
 ) -> DmTensor<bf16, Chips, m![Cl2], m![KvHeads, Sl32], m![SeqsPerSlice, Groups, Head]> {
+    attend_short_decode_dm_with::<
+        Rows,
+        RowGroups,
+        SeqsPerSlice,
+        ShortBlocks,
+        ShortKeys,
+        KvHeads,
+        Groups,
+        Head,
+        Windows,
+        Chips,
+        SCALE,
+    >(device, q_dm, history, bias, |_| {})
+}
+
+pub(super) fn attend_short_decode_dm_with<
+    Rows: AxisName,
+    RowGroups: AxisName,
+    SeqsPerSlice: AxisName,
+    ShortBlocks: AxisName,
+    ShortKeys: AxisName,
+    KvHeads: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    Chips: M,
+    const SCALE: usize,
+>(
+    device: &mut Device,
+    q_dm: DmTensor<bf16, Chips, m![Cl2], m![KvHeads, Sl32], m![SeqsPerSlice, Groups, Head]>,
+    history: &Paged<'_, Rows, KvHeads, Head, Windows, Chips>,
+    bias: &HbmTensor<f32, Chips, m![Rows, Windows, Cache]>,
+    mut on_tail: impl FnMut(&mut Device),
+) -> DmTensor<bf16, Chips, m![Cl2], m![KvHeads, Sl32], m![SeqsPerSlice, Groups, Head]> {
     const {
         assert!(Rows::SIZE == RowGroups::SIZE * Cl2::SIZE * Sl32::SIZE * SeqsPerSlice::SIZE);
         assert!(KvHeads::SIZE == 8);
@@ -1950,6 +1984,7 @@ pub(super) fn attend_short_decode_dm<
     // SAFETY: broadcast `8` copies match `KvHeads`.
     let bias_dm: DmTensor<f32, Chips, m![Cl2], m![KvHeads, Sl32], m![SeqsPerSlice, ShortKeys]> =
         unsafe { bias_raw.reshape() };
+    on_tail(device);
 
     let mut out_dm: DmTensor<
         bf16,

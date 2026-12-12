@@ -79,19 +79,20 @@ pub struct AdaptiveState<'a, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisNa
 pub struct DitBlock<
     H: AxisName,
     I: AxisName,
+    S = ImgStream,
     Q: AxisName = EncoderQueries,
     KW: AxisName = EncoderKvWidth,
     const SCORE_SCALE: usize = SCALE,
 > {
-    pub stage_in: StageIn,
+    pub stage_in: Stream<StageIn, S>,
     pub norm1: EncoderLayerNorm<H>,
-    pub mod_attn: ModulateMsa,
-    pub self_attn: SelfAttention<H, Q, KW, EncoderGroups, SCORE_SCALE>,
-    pub gate_attn: GateAddMsa,
+    pub mod_attn: Stream<ModulateMsa, S>,
+    pub self_attn: StreamAttention<S, H, Q, KW, EncoderGroups, SCORE_SCALE>,
+    pub gate_attn: Stream<GateAddMsa, S>,
     pub norm2: EncoderLayerNorm<H>,
-    pub mod_mlp: ModulateMlp,
+    pub mod_mlp: Stream<ModulateMlp, S>,
     pub mlp: EncoderMlp<H, I, NewGelu>,
-    pub gate_mlp: GateAddMlp,
+    pub gate_mlp: Stream<GateAddMlp, S>,
     pub stage_out: StageOut,
 }
 
@@ -104,8 +105,14 @@ pub struct FluxBlock<
     KW: AxisName = EncoderKvWidth,
     const SCORE_SCALE: usize = SCALE,
 > {
-    pub img: DitBlock<H, I, Q, KW, SCORE_SCALE>,
-    pub txt: DitBlock<H, I, Q, KW, SCORE_SCALE>,
+    pub img: DitBlock<H, I, ImgStream, Q, KW, SCORE_SCALE>,
+    pub txt: DitBlock<H, I, TxtStream, Q, KW, SCORE_SCALE>,
+}
+
+/// Dual-stream HBM hidden rows paired with the launch's runtime live-row count.
+pub struct FluxLiveRows<'a, H: AxisName = EncoderHidden> {
+    pub img: LiveRows<'a, H>,
+    pub txt: LiveRows<'a, H>,
 }
 
 /// Dual-stream attention and adaLN-Zero modulation state for one FLUX layer call.
@@ -122,6 +129,10 @@ pub struct GateAddMlp;
 #[derive(Clone, Copy, Default, DeviceSend, Load)]
 pub struct GateAddMsa;
 
+/// Marker selecting the image stream of a [`FluxState`].
+#[derive(Clone, Copy, Default, DeviceSend, Load)]
+pub struct ImgStream;
+
 /// Adaptive modulation (`x * scale_mlp + shift_mlp`) over DM feature slices.
 #[derive(Clone, Copy, Default, DeviceSend, Load)]
 pub struct ModulateMlp;
@@ -129,6 +140,69 @@ pub struct ModulateMlp;
 /// Adaptive modulation (`x * scale_msa + shift_msa`) over DM feature slices.
 #[derive(Clone, Copy, Default, DeviceSend, Load)]
 pub struct ModulateMsa;
+
+/// Routes a leaf operation to stream `S` of a [`FluxState`].
+#[derive(Clone, Copy, Default, DeviceSend, Load)]
+pub struct Stream<T, S>(pub T, core::marker::PhantomData<fn() -> S>);
+
+impl<T, S> Stream<T, S> {
+    pub const fn new(inner: T) -> Self {
+        Self(inner, core::marker::PhantomData)
+    }
+}
+
+/// Self-attention projections paired with a stream-tagged paged GQA leaf.
+#[derive(DeviceSend, Load)]
+pub struct StreamAttention<
+    S,
+    H: AxisName,
+    Q: AxisName = EncoderQueries,
+    KW: AxisName = EncoderKvWidth,
+    G: AxisName = EncoderGroups,
+    const SCORE_SCALE: usize = SCALE,
+> {
+    pub q_proj: Projection<H, Q>,
+    pub k_proj: Projection<H, KW>,
+    pub v_proj: Projection<H, KW>,
+    pub attend: Stream<GqaAttend<G, SCORE_SCALE>, S>,
+    pub o_proj: Projection<Q, H>,
+}
+
+/// Selects either the image or text stream without runtime branching.
+pub trait StreamTag {
+    fn rows<'a, 'b, H: AxisName>(input: &'a FluxLiveRows<'b, H>) -> &'a LiveRows<'b, H>;
+    fn state<'a, 'b, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>(
+        state: &'a mut FluxState<'b, H, KH, HD, KW>,
+    ) -> &'a mut AdaptiveState<'b, H, KH, HD, KW>;
+}
+
+/// Marker selecting the text stream of a [`FluxState`].
+#[derive(Clone, Copy, Default, DeviceSend, Load)]
+pub struct TxtStream;
+
+impl StreamTag for ImgStream {
+    fn rows<'a, 'b, H: AxisName>(input: &'a FluxLiveRows<'b, H>) -> &'a LiveRows<'b, H> {
+        &input.img
+    }
+
+    fn state<'a, 'b, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>(
+        state: &'a mut FluxState<'b, H, KH, HD, KW>,
+    ) -> &'a mut AdaptiveState<'b, H, KH, HD, KW> {
+        &mut state.img
+    }
+}
+
+impl StreamTag for TxtStream {
+    fn rows<'a, 'b, H: AxisName>(input: &'a FluxLiveRows<'b, H>) -> &'a LiveRows<'b, H> {
+        &input.txt
+    }
+
+    fn state<'a, 'b, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>(
+        state: &'a mut FluxState<'b, H, KH, HD, KW>,
+    ) -> &'a mut AdaptiveState<'b, H, KH, HD, KW> {
+        &mut state.txt
+    }
+}
 
 impl DitLargeBlock {
     pub fn forward_scheduled(
@@ -154,8 +228,13 @@ impl FluxDualBlock {
         state: &mut FluxLayerState<'_>,
         img_x: &BlockRows<EncoderHidden>,
         txt_x: &BlockRows<EncoderHidden>,
+        live: &Value,
     ) -> (BlockRows<EncoderHidden>, BlockRows<EncoderHidden>) {
-        crate::schedule::generated::flux_block::flux_block_step(device, self, state, img_x, txt_x)
+        let input = FluxLiveRows {
+            img: LiveRows { rows: img_x, live },
+            txt: LiveRows { rows: txt_x, live },
+        };
+        crate::schedule::generated::flux_block::flux_block_step(device, self, state, &input)
     }
 }
 
@@ -245,7 +324,9 @@ where
         pair: (&'x SpreadRows<H>, &'d SpreadRows<H>),
     ) -> Self::Output {
         let out = GateAddMsa.forward(device, env, state, pair);
-        core::mem::swap(&mut state.gate_msa, &mut state.gate_mlp);
+        let prev = state.gate_msa;
+        state.gate_msa = state.gate_mlp;
+        state.gate_mlp = prev;
         out
     }
 }
@@ -313,6 +394,32 @@ impl<'x, 's, 'a, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName>
         x: &'x SpreadRows<H>,
     ) -> Self::Output {
         affine_spread(device, x, state.scale_msa, Err(state.shift_msa))
+    }
+}
+
+impl<'x, 'a, H: AxisName, S: StreamTag> Op<&'x FluxLiveRows<'a, H>> for Stream<StageIn, S> {
+    type Output = SpreadRows<H>;
+
+    fn forward(&self, device: &mut Device, input: &'x FluxLiveRows<'a, H>) -> Self::Output {
+        Op::forward(&self.0, device, S::rows(input))
+    }
+}
+
+impl<'s, 'a, T, I, E, H: AxisName, KH: AxisName, HD: AxisName, KW: AxisName, S: StreamTag>
+    Module<I, E, &'s mut FluxState<'a, H, KH, HD, KW>> for Stream<T, S>
+where
+    T: Module<I, E, &'s mut AdaptiveState<'a, H, KH, HD, KW>>,
+{
+    type Output = T::Output;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: E,
+        state: &'s mut FluxState<'a, H, KH, HD, KW>,
+        input: I,
+    ) -> Self::Output {
+        self.0.forward(device, env, S::state(state), input)
     }
 }
 
