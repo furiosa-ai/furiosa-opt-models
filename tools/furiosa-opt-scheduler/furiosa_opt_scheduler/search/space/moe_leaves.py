@@ -10,6 +10,7 @@ from ...ir.program import Engine, Op, OpRole, Program, Space
 from ...machine import laws, moe_laws as ml
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, make_tpl
+from .dm_layout import dm_data_slices, width_256b_cuts, width_partition_cuts
 from .moe_combine import expert_combine_cands
 from .moe_regimes import (
     MoeRegime as MoeRegime,
@@ -37,41 +38,43 @@ def router_cands(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
     nb = max((t.nbytes for t in (*ins, *outs) if t), default=max(256, live * experts * 2))
     psl = max(1, math.ceil((live * experts) / m.slices_per_chip))
     ip = tuple(range(len(op.inputs)))
-    sub_u = laws.ve(m, psl, sub=True, sfu=True) + m.sync_us
     main_u = laws.ve(m, psl, sub=False, sfu=True) + m.sync_us
-    dm_ic = [make_tpl(t, Space.DM) for t in ins]
+    w_cuts = tuple(width_partition_cuts(ins[0])) if ins else ()
+    w256 = tuple(width_256b_cuts(ins[0])) if (ins and live > 8) else ()
+    dm_vars = [("", w_cuts)]
+    if w256 and w256 != w_cuts:
+        dm_vars.append(("_w256", w256))
     dm_oc = [make_tpl(t, Space.DM) for t in outs] or [make_tpl(None, Space.DM)]
     hbm_ic = [make_tpl(t, Space.HBM) for t in ins]
     hbm_oc = [make_tpl(t, Space.HBM) for t in outs] or [make_tpl(None, Space.HBM)]
     sw = live > 8
     ld_u, st_u = laws.gather(m, nb), laws.store(m, nb, 256, active_slices=512)
-    return (
-        build_moe_cand(
-            "router_sub_dm",
-            op,
-            dm_ic,
-            dm_oc,
-            (Step("router_sub", Engine.SUB, sub_u, (), ip, switch_active=sw),),
-            sram=2,
-            trf=0.0,
-            tile_rows=live,
-            buf=1,
-            pkey="router_sub_dm",
-            code_bytes=24_576,
-        ),
-        build_moe_cand(
-            "router_main_dm",
-            op,
-            dm_ic,
-            dm_oc,
-            (Step("router_ve_main", Engine.MAIN, main_u, (), ip),),
-            sram=2,
-            trf=0.0,
-            tile_rows=live,
-            buf=1,
-            pkey="router_main_dm",
-            code_bytes=24_576,
-        ),
+    out: list[CutCandidate] = []
+    for sfx, vcuts in dm_vars:
+        vic = [make_tpl(t, Space.DM, vcuts if i == 0 else ()) for i, t in enumerate(ins)]
+        v_sl = dm_data_slices(vic[0], m.slices_per_chip) if (vic and vcuts) else m.slices_per_chip
+        v_psl = max(1, math.ceil((live * experts) / v_sl))
+        v_sub = laws.ve(m, v_psl, sub=True, sfu=True) + m.sync_us
+        v_main = laws.ve(m, v_psl, sub=False, sfu=True) + m.sync_us
+        sub_st = (Step("router_sub", Engine.SUB, v_sub, (), ip, switch_active=sw),)
+        main_st = (Step("router_ve_main", Engine.MAIN, v_main, (), ip),)
+        for tag, st in ((f"router_sub_dm{sfx}", sub_st), (f"router_main_dm{sfx}", main_st)):
+            out.append(
+                build_moe_cand(
+                    tag,
+                    op,
+                    vic,
+                    dm_oc,
+                    st,
+                    sram=2,
+                    trf=0.0,
+                    tile_rows=live,
+                    buf=1,
+                    pkey=tag,
+                    code_bytes=24_576,
+                )
+            )
+    out.append(
         build_moe_cand(
             "router_main_hbm",
             op,
@@ -88,8 +91,9 @@ def router_cands(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
             buf=1,
             pkey="router_main_hbm",
             code_bytes=32_768,
-        ),
+        )
     )
+    return tuple(out)
 
 
 def route_plan_cands(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
@@ -225,7 +229,12 @@ def route_plan_cands(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate
 
 
 def is_moe_leaf(op: Op) -> bool:
-    return op.op_type.lower() in MOE_LEAF_TYPES or "moe_leaf" in op.attrs
+    ot = op.op_type.lower()
+    if "moe_leaf" in op.attrs:
+        return True
+    if ot == "moe_combine" and op.role == OpRole.ADD:
+        return False
+    return ot in MOE_LEAF_TYPES
 
 
 def moe_leaf_cands(op: Op, prog: Program, m: Machine, eff_c: int) -> Sequence[CutCandidate]:
@@ -247,6 +256,6 @@ def moe_leaf_cands(op: Op, prog: Program, m: Machine, eff_c: int) -> Sequence[Cu
         )
     ):
         return expert_ffn_cands(op, prog, m, eff_c)
-    if leaf == "combine" or ot in COMBINE_TYPES:
+    if is_moe_leaf(op) and (leaf == "combine" or ot in COMBINE_TYPES):
         return expert_combine_cands(op, prog, m, eff_c)
     return ()

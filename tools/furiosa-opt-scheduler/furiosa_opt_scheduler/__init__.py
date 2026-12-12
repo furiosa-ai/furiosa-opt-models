@@ -62,6 +62,13 @@ from .machine.spec import Machine, MachineInterval
 from .search.codegen.refine import Refinement, RefinementVerdict
 from .search.proof import liveness
 from .search.proof.cert import Verdict, VerdictStatus, WaitStatus, WaitVerdict
+from .search.space.fold_decompose import (
+    FoldMode,
+    FoldStage,
+    FoldStageSpec,
+    decompose_canonical_fold,
+    plan_fold_stages,
+)
 
 __all__ = [
     "Attribution",
@@ -73,6 +80,9 @@ __all__ = [
     "DefectKind",
     "DeltaInterval",
     "DifferentialCheck",
+    "FoldMode",
+    "FoldStage",
+    "FoldStageSpec",
     "GapSplit",
     "Interval",
     "IntervalBound",
@@ -116,6 +126,7 @@ __all__ = [
     "bound",
     "cost",
     "coverage",
+    "decompose_canonical_fold",
     "describe_search_space",
     "diagnose",
     "emit_rust_via_core_cli",
@@ -126,6 +137,7 @@ __all__ = [
     "machine",
     "microbatch_program",
     "parse_schedule_json",
+    "plan_fold_stages",
     "prove_interval_bounds",
     "ratchet",
     "refine",

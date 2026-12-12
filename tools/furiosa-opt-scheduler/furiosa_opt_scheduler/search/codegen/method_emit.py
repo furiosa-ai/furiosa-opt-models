@@ -70,7 +70,7 @@ def op_transfer(op: ir.Op, cand: CutCandidate, ctx: si.ScheduleContext) -> si.Sc
         return "Pdma"
     if ctx == "Tdma" or any(s.engine == ir.Engine.DMA or s.hbm_bytes > 0 for s in cand.steps):
         return "Tdma"
-    if any(s.switch_active for s in cand.steps):
+    if op.role != ir.OpRole.NORM and any(s.switch_active for s in cand.steps):
         return "Switch"
     return "Noop"
 
@@ -79,6 +79,7 @@ def op_transfer(op: ir.Op, cand: CutCandidate, ctx: si.ScheduleContext) -> si.Sc
 class PhaseTracker:
     handles: dict[str, str] = field(default_factory=dict)
     scopes: dict[str, int] = field(default_factory=dict)
+    pair_convs: dict[str, str] = field(default_factory=dict)
     scope_id: int = 0
     next_scope: int = 1
 

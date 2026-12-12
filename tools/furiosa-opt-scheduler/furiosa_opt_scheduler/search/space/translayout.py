@@ -114,6 +114,12 @@ def switch_main_us(m: Machine, ps: int, cross: bool, s0: int, fb: int) -> float:
     return base + (m.sync_us if cross else 0.0)
 
 
+def strided_shatter_us(m: Machine, nb: int, run_bytes: int, launch_us: float) -> float:
+    """Price sub-256B strided HBM<->DM burst shatter (~3.5 GB/s at 32 B inner run)."""
+    eff_tbps = 0.0035 * (max(1, min(256, run_bytes)) / 32.0) * (m.stream_tbps / 1.40)
+    return launch_us + nb / (eff_tbps * 1e6)
+
+
 @lru_cache(maxsize=65536)
 def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[TranslayoutOption, ...]:
     topo = classify_fetch_topology(src, dst)
@@ -215,6 +221,9 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
                     one("tdma_broadcast", Engine.DMA, ch.tdma_us, nb, 0, pg),
                 )
             u = laws.gather(m, nb, trusted=True) if nb > 0 else 0.0
+            has_dst_stride = any(c.level in ("cluster", "pe", "slice") for c in dst.cuts)
+            if nb > 0 and dst.run_bytes < 256 and has_dst_stride:
+                u = max(u, strided_shatter_us(m, nb, dst.run_bytes, m.gather_start_us))
             return (one("dma_gather", Engine.DMA, u, nb, 0, pg),)
         if nb > 0 and src.run_bytes == 128 and nb <= 131_072 and not src.cuts:
             u = laws.strided_view_transfer_us(
@@ -224,7 +233,7 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
         u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices) if nb > 0 else 0.0
         has_stride = any(c.level in ("cluster", "pe", "slice") for c in src.cuts)
         if nb > 0 and src.run_bytes < 256 and has_stride:
-            shatter_u = m.store_launch_us + nb / (0.037 * (m.stream_tbps / 1.40) * 1e6)
+            shatter_u = strided_shatter_us(m, nb, src.run_bytes, m.store_launch_us)
             u = max(u, shatter_u)
             sw_u = laws.inter_transpose(m, max(1, math.ceil(ps / m.flit_bytes) // 8), 8, 8)
             al_u = laws.store(m, nb, 256, active_slices=src.active_slices)

@@ -30,10 +30,10 @@ from .search.proof.interval import prove_certificate_interval
 from .search.proof.verify import verify_certificate
 from .search.proof.waits import verify_wait_elision
 from .search.solver.solve import solve_flat_exact, solve_hierarchical_exact
+from .search.space.fold_decompose import FoldMode, prepare_program
 from .search.space.ops import populate_all
 from .search.space.overlap import (
     microbatch_program as microbatch_program,
-    prepare_program,
     sequence_parallel_program as sequence_parallel_program,
 )
 from .search.space.search_vars import (
@@ -69,6 +69,7 @@ class SearchSpec:
     microbatch_factor: int = 1
     share_moe_weights: bool = True
     sequence_parallel: bool = False
+    fold_mode: FoldMode = FoldMode.SINGLE
 
     def __post_init__(self) -> None:
         if self.microbatch_factor not in (1, 2):
@@ -86,6 +87,7 @@ class SearchSpec:
             sequence_parallel=self.sequence_parallel,
             microbatch_factor=self.microbatch_factor,
             share_moe_weights=self.share_moe_weights,
+            fold_mode=self.fold_mode,
         )
 
 

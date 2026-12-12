@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from ...ir.program import AxisCut, Engine, Op, ShapeKey, ShapeTemplate, Space, TensorSpec
+from .dm_layout import dm_run_bytes
 from .pareto import ParetoFrontier as ParetoFrontier
 
 
@@ -140,9 +141,9 @@ def make_candidate(
 def make_tpl(ts: TensorSpec | None, sp: Space, cuts: tuple[AxisCut, ...] = ()) -> ShapeTemplate:
     if ts is None:
         return ShapeTemplate(sp, "bf16", (), cuts, 512, 256)
-    return ShapeTemplate(
-        sp, ts.dtype, tuple(ts.axes.items()), cuts, 512, 256, False, ts.nbytes or None
-    )
+    dims = tuple(ts.axes.items())
+    rb = dm_run_bytes(dims, cuts, ts.dtype, sp)
+    return ShapeTemplate(sp, ts.dtype, dims, cuts, 512, rb, False, ts.nbytes or None)
 
 
 def infer_rows(ts: TensorSpec | None) -> int:

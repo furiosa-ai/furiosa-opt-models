@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from typing import NamedTuple
 
 from ...ir.program import (
@@ -19,6 +20,7 @@ from ...ir.program import (
 from ...machine import kernel_laws as kl, laws
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
+from .dm_layout import expand_ve_dm_ios, norm_dm_vrf_fits, uses_partitioned_dm, ve_dm_variants
 from .topology import TopoMap
 
 
@@ -158,33 +160,47 @@ def ve_norm_candidates(
     specs = [(tm.name, f"_{tm.tag}", tm.cut) for tm in tms] if tms else [("", "", None)]
     res: list[CutCandidate] = []
 
-    def add(nm: str, io: IoCuts, st: tuple[Step, ...], sr: int, tp: str) -> None:
-        res.append(make_candidate(nm, op, io.in_cuts, io.out_cuts, st, sr, 0.0, 2.0, tr, 1, nm, tp))
+    part_dm = uses_partitioned_dm(prog)
+    dm_vars = ve_dm_variants(
+        op.role == OpRole.NORM, op.role == OpRole.QUANT, ot, tr, has_topo=bool(tms), part_dm=part_dm
+    )
 
-    for sp in (Space.DM, Space.HBM):
-        st = (
-            [Step("ve_load", Engine.DMA, laws.gather(m, nb), (), ip, 0, nb)]
-            if (sp == Space.HBM and nb > 0)
-            else []
+    def add(nm: str, io: IoCuts, st: Sequence[Step], sr: int, tp: str) -> None:
+        if op.role == OpRole.NORM and io.in_cuts and io.in_cuts[0].space == Space.DM:
+            if not norm_dm_vrf_fits(io.in_cuts[0], tr):
+                return
+        res.append(
+            make_candidate(nm, op, io.in_cuts, io.out_cuts, tuple(st), sr, 0.0, 2.0, tr, 1, nm, tp)
         )
-        st.append(Step("ve_main", Engine.MAIN, mu, (0,) if st else (), ip))
-        if sp == Space.HBM and nb > 0:
-            st.append(
-                Step(
-                    "ve_store",
-                    Engine.DMA,
-                    laws.store(m, nb, 256, active_slices=512),
-                    (len(st) - 1,),
-                    (),
-                    0,
-                    nb,
-                )
-            )
+
+    def add_dm(stem: str, st: Sequence[Step], sr: int, out_sp: Space = Space.DM) -> None:
         for tp, sfx, cut in specs:
-            io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)
-            add(
-                f"{op.role.value}_{sp.lower()}{sfx}", io, tuple(st), 1 if sp == Space.HBM else 2, tp
-            )
+            fb_i = build_io_cuts(op, ins, outs, Space.DM, cut, tmap.tagged_vids).in_cuts
+            fb_o = build_io_cuts(op, ins, outs, out_sp, cut, tmap.tagged_vids).out_cuts
+            for ti in expand_ve_dm_ios(dm_vars, ins, outs, fb_i, fb_o, out_sp=out_sp):
+                io = IoCuts(tuple(ti.in_cuts), tuple(ti.out_cuts))
+                add(f"{stem}{sfx}{ti.suffix}", io, st, sr, tp)
+
+    add_dm(f"{op.role.value}_dm", (Step("ve_main", Engine.MAIN, mu, (), ip),), 2)
+    hbm_st = (
+        (
+            Step("ve_load", Engine.DMA, laws.gather(m, nb), (), ip, 0, nb),
+            Step("ve_main", Engine.MAIN, mu, (0,), ip),
+            Step(
+                "ve_store", Engine.DMA, laws.store(m, nb, 256, active_slices=512), (1,), (), 0, nb
+            ),
+        )
+        if nb > 0
+        else (Step("ve_main", Engine.MAIN, mu, (), ip),)
+    )
+    for tp, sfx, cut in specs:
+        add(
+            f"{op.role.value}_hbm{sfx}",
+            build_io_cuts(op, ins, outs, Space.HBM, cut, tmap.tagged_vids),
+            hbm_st,
+            1,
+            tp,
+        )
     if nb > 0 and op.role in (OpRole.ADD, OpRole.VE, OpRole.NORM):
         st_dh = (
             Step("ve_main", Engine.MAIN, mu, (), ip),
@@ -192,10 +208,7 @@ def ve_norm_candidates(
                 "ve_store", Engine.DMA, laws.store(m, nb, 256, active_slices=512), (0,), (), 0, nb
             ),
         )
-        for tp, sfx, cut in specs:
-            ic = build_io_cuts(op, ins, outs, Space.DM, cut, tmap.tagged_vids).in_cuts
-            oc = build_io_cuts(op, ins, outs, Space.HBM, cut, tmap.tagged_vids).out_cuts
-            add(f"{op.role.value}_dm_hbm{sfx}", IoCuts(ic, oc), st_dh, 2, tp)
+        add_dm(f"{op.role.value}_dm_hbm", st_dh, 2, Space.HBM)
 
     sfu = op.role in (OpRole.NORM, OpRole.ACT)
     sub_u = laws.ve(m, psl if sfu else math.ceil(psl * eb), sub=True, sfu=sfu)
@@ -206,26 +219,21 @@ def ve_norm_candidates(
             laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 * m.sub_switch_parity
             + m.sync_us
         )
-    sw_sub = op.role == OpRole.NORM
-    for tp, sfx, cut in specs:
-        io = build_io_cuts(op, ins, outs, Space.DM, cut, tmap.tagged_vids)
-        sub_st = (Step("ve_sub", Engine.SUB, sub_u, (), ip, switch_active=sw_sub),)
-        add(f"{op.role.value}_sub_dm{sfx}", io, sub_st, 2, tp)
+    add_dm(
+        f"{op.role.value}_sub_dm",
+        (Step("ve_sub", Engine.SUB, sub_u, (), ip, switch_active=op.role == OpRole.NORM),),
+        2,
+    )
 
     if bool(op.attrs.get("in_dm_fold", False)):
-        fold_c = laws.in_dm_substep_fold_choice(
-            m, nb, mu, working_bytes_per_slice=max(1, math.ceil(nb / m.slices_per_chip))
-        )
-        if fold_c.fold_in_dm:
-            for tp, sfx, cut in specs:
-                io = build_io_cuts(op, ins, outs, Space.DM, cut, tmap.tagged_vids)
-                add(
-                    f"{op.role.value}_in_dm_fold{sfx}",
-                    io,
-                    (Step("ve_fold", Engine.MAIN, fold_c.folded_us, (), ip),),
-                    1,
-                    tp,
-                )
+        wb_sl = max(1, math.ceil(nb / m.slices_per_chip))
+        fc = laws.in_dm_substep_fold_choice(m, nb, mu, working_bytes_per_slice=wb_sl)
+        if fc.fold_in_dm:
+            add_dm(
+                f"{op.role.value}_in_dm_fold",
+                (Step("ve_fold", Engine.MAIN, fc.folded_us, (), ip),),
+                1,
+            )
 
     if fusable:
         fmu = (
@@ -233,15 +241,7 @@ def ve_norm_candidates(
             if op.role == OpRole.QUANT
             else max(0.1, mu - m.tu_start_us)
         )
-        for tp, sfx, cut in specs:
-            io = build_io_cuts(op, ins, outs, Space.DM, cut, tmap.tagged_vids)
-            add(
-                f"{op.role.value}_fused_dm{sfx}",
-                io,
-                (Step("ve_fused", Engine.MAIN, fmu, (), ip),),
-                1,
-                tp,
-            )
+        add_dm(f"{op.role.value}_fused_dm", (Step("ve_fused", Engine.MAIN, fmu, (), ip),), 1)
 
     if eff_c >= 2 and not tms and not has_coll:
         sc = (AxisCut("Rows", eff_c, "chip"),)
@@ -251,7 +251,7 @@ def ve_norm_candidates(
         )
         psp = max(1, math.ceil(psl / eff_c))
         ns = (
-            laws.custom_broadcast(m, max(64, psp * 2), ring_size=64) * 0.25 + m.sync_us
+            (laws.custom_broadcast(m, max(64, psp * 2), ring_size=64) * 0.25 + m.sync_us)
             if op.role == OpRole.NORM
             else 0.0
         )

@@ -102,6 +102,28 @@ def has_axis_expr(expr: str) -> bool:
     return any(ch.isalpha() for ch in expr)
 
 
+def level_size(expr: str, name: str, tag: str) -> int | None:
+    s = expr.strip()
+    if s.isdigit():
+        return int(s)
+    if "#" in s and (tail := s.rsplit("#", 1)[1].strip()).isdigit():
+        return int(tail)
+    hit = re.search(rf"{tag}(\d+)", name)
+    return int(hit.group(1)) if hit else None
+
+
+def same_grid(sc: str, ss: str, sn: str, dc: str, ds: str, dn: str) -> bool:
+    if sc == dc and ss == ds:
+        return True
+    vals = (
+        level_size(sc, sn, "Cl"),
+        level_size(dc, dn, "Cl"),
+        level_size(ss, sn, "Sl"),
+        level_size(ds, dn, "Sl"),
+    )
+    return None not in vals and vals[0] == vals[1] and vals[2] == vals[3]
+
+
 def resolve_domain_axes(tpl: ir.ShapeTemplate, ts: ir.TensorSpec | None) -> ResolvedAxes:
     tpl_dims = [AxisExtent(ax, max(1, sz)) for ax, sz in tpl.dims if VALID_AXIS_RE.match(ax)]
     ts_dims = (

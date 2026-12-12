@@ -11,6 +11,7 @@ from ...machine import laws
 from ...machine.spec import Machine
 from .collective_modes import TP4_ONLY_COLLECTIVES, four_chip_alts, tp2_small_alts
 from .cuts import CutCandidate, Step, make_candidate
+from .dm_layout import resolve_pcie_dm_io
 from .fusion import build_io_cuts
 from .sp_transform import tensor_rows
 from .topology import TopoMap
@@ -213,13 +214,11 @@ def pcie_candidates(
                         ds = f"_{pdt}" if pdt else ""
                         cn = f"pcie_{tag}{qs}{ds}_{sp.lower()}"
                         io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)
+                        s0 = Step(cn, Engine.COLLECTIVE, us, (), ip, eff_pay)
                         st = (
-                            (
-                                Step(cn, Engine.COLLECTIVE, us, (), ip, eff_pay),
-                                Step(f"{cn}_drain", Engine.SYNC, drain_us, (0,), ip),
-                            )
+                            (s0, Step(f"{cn}_drain", Engine.SYNC, drain_us, (0,), ip))
                             if guarded
-                            else (Step(cn, Engine.COLLECTIVE, us, (), ip, eff_pay),)
+                            else (s0,)
                         )
                         res.append(
                             make_candidate(
@@ -245,30 +244,31 @@ def pcie_candidates(
                     us += m.pdma_hbm_bounce_us
             cn = f"pcie_{tag}_{sp.lower()}"
             io = build_io_cuts(op, ins, outs, sp, cut, tmap.tagged_vids)
+            p = resolve_pcie_dm_io(
+                ins, outs, io.in_cuts, io.out_cuts, pay, hbm=hbm, has_topo=bool(tms)
+            )
             alts = [(cn, us, pay)]
             if comm == 2 and pay > 0:
                 if hbm:
                     sp2_pay = math.ceil(pay * 0.75) if in_eb > 1.0 else pay
                     alts.append((f"pcie_{tag}_sp2_hbm", laws.pcie_pair(m, sp2_pay), sp2_pay))
-                elif laws.prefer_tdma_chip_shuffle(m, pay):
-                    alts.append((f"pcie_{tag}_tdma_dm", laws.tdma_chip_shuffle(m, pay), pay))
-                for pa in tp2_small_alts(op, m, pay, full_rows, hbm=hbm, tag=tag):
-                    alts.append((pa.name, pa.us, pa.wire_bytes or pay))
+                elif laws.prefer_tdma_chip_shuffle(m, p.eff_pay):
+                    alts.append(
+                        (f"pcie_{tag}_tdma_dm", laws.tdma_chip_shuffle(m, p.eff_pay), p.eff_pay)
+                    )
+                for a in tp2_small_alts(op, m, pay, full_rows, hbm=hbm, tag=tag):
+                    alts.append((a.name, a.us, a.wire_bytes or pay))
             elif comm >= 4 and pay > 0:
                 if f4 := four_chip_alts(op, m, pay, hbm=hbm, tag=tag, in_eb=in_eb):
                     alts = [(pa.name, pa.us, pa.wire_bytes or pay) for pa in f4]
             for an, aus, awb in alts:
+                s0 = Step(an, Engine.COLLECTIVE, aus, (), ip, awb)
                 st = (
-                    (
-                        Step(an, Engine.COLLECTIVE, aus, (), ip, awb),
-                        Step(f"{an}_drain", Engine.SYNC, drain_us, (0,), ip),
-                    )
-                    if guarded
-                    else (Step(an, Engine.COLLECTIVE, aus, (), ip, awb),)
+                    (s0, Step(f"{an}_drain", Engine.SYNC, drain_us, (0,), ip)) if guarded else (s0,)
                 )
-                res.append(
-                    make_candidate(
-                        an, op, io.in_cuts, io.out_cuts, st, 1, 0.0, 0.0, 64, 1, an, topo
-                    )
+                tdma = an.endswith("_tdma_dm")
+                ic, oc = (
+                    (tuple(p.in_cuts), tuple(p.out_cuts)) if tdma else (io.in_cuts, io.out_cuts)
                 )
+                res.append(make_candidate(an, op, ic, oc, st, 1, 0.0, 0.0, 64, 1, an, topo))
     return tuple(res)

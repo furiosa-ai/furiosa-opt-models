@@ -91,7 +91,9 @@ def lift_module_schedule(
         out_ts = program.tensors.get(call.out_vid)
         out_m, out_sig = map_spec(out_tpl, tr, out_ts), logical_tensor_sig(out_tpl, out_ts)
         ctx, quant = op_context_and_quant(op, cand)
-        pdma = op.role == ir.OpRole.PCIE or ctx == "Pdma"
+        pdma = ctx == "Pdma"
+        phase = str(op.attrs.get("phase", "")).lower()
+        pair = str(op.attrs.get("pair_with") or call.path)
         out_s: list[si.ScheduleStmt] = []
         args: list[str] = []
         seen_args: set[str] = set()
@@ -117,10 +119,18 @@ def lift_module_schedule(
                 mappings=mappings,
             )
             if conv is not None:
-                cvar = fresh(f"{call.path}_in{port}", "conv")
-                dm, xf = conv.dst_map.name, conv.transfer
-                out_s.append(make_convert(cvar, cur.maps[vid].name, dm, xf, ref_expr))
-                arg_tok = cvar
+                conv_key = f"{phases.scope_id}:{pair}:{vid}:{conv.dst_map.name}"
+                if phase == "finish" and conv_key in phases.pair_convs:
+                    arg_tok = phases.pair_convs[conv_key]
+                else:
+                    cvar = fresh(f"{call.path}_in{port}", "conv")
+                    dm, xf = conv.dst_map.name, conv.transfer
+                    out_s.append(make_convert(cvar, cur.maps[vid].name, dm, xf, ref_expr))
+                    if phase == "begin":
+                        phases.pair_convs[conv_key] = cvar
+                        arg_tok = f"&{cvar}"
+                    else:
+                        arg_tok = cvar
             else:
                 arg_tok = ref_expr
             if arg_tok not in seen_args:

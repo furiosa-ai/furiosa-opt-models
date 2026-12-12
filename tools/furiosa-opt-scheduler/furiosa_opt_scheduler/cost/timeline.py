@@ -174,7 +174,15 @@ def simulate_timeline(
         if st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
             dur = max(dur, pcie_burst_us(st.burst, st.pcie_bytes, machine))
             sc_p = machine.pcie_upstream_gbps / 45.90
-            match st.pcie_floor:
+            eff_floor = st.pcie_floor
+            low_nm = st.name.lower()
+            if (
+                eff_floor == PcieFloorMode.NONE
+                and "hbm_chip_shuffle" not in low_nm
+                and any(tok in low_nm for tok in ("tdma_chip_shuffle", "chip_shuffle", "tdma_dm"))
+            ):
+                eff_floor = PcieFloorMode.PEER_TDMA
+            match eff_floor:
                 case PcieFloorMode.NONE:
                     pass
                 case PcieFloorMode.UNIDIR_4CHIP:

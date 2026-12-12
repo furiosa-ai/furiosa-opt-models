@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from ...ir.program import AxisCut, ContractionShape
+from ...ir.program import AxisCut, ContractionShape, dtype_bytes
 from ...machine import laws, moe_laws as ml
 from ...machine.spec import Machine
 
@@ -67,6 +67,26 @@ def regime_cuts(hidden: int, time_f: int, pe_cap: int, sl_cap: int) -> Sequence[
     if sf > 1:
         out.append(AxisCut("Hidden", sf, "slice"))
     return tuple(out)
+
+
+def w256_regime_cuts(
+    hidden: int, cuts: Sequence[AxisCut], dtype: str = "bf16", axis: str = "Hidden"
+) -> Sequence[AxisCut]:
+    """Build 256-B-contiguous width cuts preserving any time cut and 1x physical DM."""
+    min_w = max(16, math.ceil(256.0 / max(0.5, dtype_bytes(dtype))))
+    tf = math.prod((c.factor for c in cuts if c.level == "time"), start=1)
+    rem = hidden // tf if (tf > 1 and hidden % tf == 0) else hidden
+    if rem < 2 * min_w or rem % min_w != 0:
+        return ()
+    out = [AxisCut(axis, tf, "time")] if tf > 1 else []
+    for lvl, cap in (("cluster", 2), ("pe", 4), ("slice", 16)):
+        f = pow2_div(rem // min_w, cap) if rem >= 2 * min_w else 1
+        if f > 1 and rem % f == 0:
+            out.append(AxisCut(axis, f, lvl))
+            rem //= f
+    has_cl = any(c.level == "cluster" for c in out)
+    has_sl = any(c.level in ("pe", "slice") for c in out)
+    return tuple(out) if (has_cl and has_sl and rem >= min_w and rem % 8 == 0) else ()
 
 
 def regime_profiles(

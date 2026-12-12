@@ -18,6 +18,7 @@ from .mapping_expr import (
     SPACE_PREFIX as SPACE_PREFIX,
     collect_level_cuts as collect_level_cuts,
     format_mapping_fields,
+    same_grid,
 )
 
 STRICT_CFG = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
@@ -153,15 +154,7 @@ def mapping_spec(
     *,
     chips: int = 1,
 ) -> ScheduleMapping:
-    fm = format_mapping_fields(tpl, tile_rows, ts, chips=chips)
-    return ScheduleMapping(
-        name=fm.name,
-        sequence=fm.sequence,
-        chip=fm.chip,
-        cluster=fm.cluster,
-        slice=fm.slice,
-        in_slice=fm.in_slice,
-    )
+    return ScheduleMapping(**format_mapping_fields(tpl, tile_rows, ts, chips=chips)._asdict())
 
 
 def resolve_transfer(
@@ -169,15 +162,21 @@ def resolve_transfer(
 ) -> ScheduleTransfer:
     if pdma or src.chip != dst.chip:
         return "Pdma"
+    s_h, d_h = src.cluster == "1" == src.slice, dst.cluster == "1" == dst.slice
+    sw = (
+        not s_h
+        and not d_h
+        and same_grid(src.cluster, src.slice, src.name, dst.cluster, dst.slice, dst.name)
+    )
     if raw is not None:
         key = raw.strip().lower().replace("_", "").replace("-", "")
-        if key in BRIDGE_TO_TRANSFER and BRIDGE_TO_TRANSFER[key] != "Noop":
-            return BRIDGE_TO_TRANSFER[key]
+        if key in BRIDGE_TO_TRANSFER and (x := BRIDGE_TO_TRANSFER[key]) != "Noop":
+            if (x == "Switch" and not sw) or (x == "Hbm" and not (s_h and d_h)):
+                return "Hbm" if (s_h and d_h) else "Tdma"
+            return x
     if src == dst:
         return "Noop"
-    src_hbm = src.cluster == "1" and src.slice == "1"
-    dst_hbm = dst.cluster == "1" and dst.slice == "1"
-    return "Tdma" if src_hbm != dst_hbm else ("Hbm" if src_hbm else "Switch")
+    return "Tdma" if s_h != d_h else ("Hbm" if s_h else ("Switch" if sw else "Tdma"))
 
 
 def collect_referenced_mappings(

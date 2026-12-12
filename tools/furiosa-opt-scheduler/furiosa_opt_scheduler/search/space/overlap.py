@@ -246,27 +246,3 @@ def microbatch_program(
         for n in program.nodes
     ]
     return replace(program, nodes=tuple(nodes), tensors=FrozenMapping(tensors))
-
-
-def prepare_program(
-    program: Program,
-    *,
-    chips: int,
-    sequence_parallel: bool = False,
-    microbatch_factor: int = 1,
-    share_moe_weights: bool = True,
-    runtime_branch_guarded: bool = False,
-) -> Program:
-    out = (
-        sequence_parallel_program(program, chips) if (sequence_parallel and chips >= 2) else program
-    )
-    return (
-        microbatch_program(
-            out,
-            microbatch_factor,
-            share_moe_weights=share_moe_weights,
-            runtime_branch_guarded=runtime_branch_guarded,
-        )
-        if microbatch_factor > 1
-        else out
-    )

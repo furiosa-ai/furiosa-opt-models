@@ -84,7 +84,9 @@ class SpecLowerer:
         out_ts = self.program.tensors.get(op.outputs[0]) if op.outputs else None
         out_m = self.map_spec(out_tpl, tr, out_ts)
         ctx, quant = op_context_and_quant(op, cand)
-        pdma = op.role == ir.OpRole.PCIE or ctx == "Pdma"
+        pdma = ctx == "Pdma"
+        phase = str(op.attrs.get("phase", "")).lower()
+        pair = str(op.attrs.get("pair_with") or op.name)
         stmts: list[si.ScheduleStmt] = []
         args, arg_refs = [], []
         for port, vid in enumerate(op.inputs):
@@ -108,11 +110,21 @@ class SpecLowerer:
                 args.append(arg_e)
                 arg_refs.append(borrowed or vid in self.is_ref)
                 continue
+            conv_key = f"{self.phases.scope_id}:{pair}:{vid}:{conv.dst_map.name}"
+            if phase == "finish" and conv_key in self.phases.pair_convs:
+                args.append(self.phases.pair_convs[conv_key])
+                arg_refs.append(False)
+                continue
             cvar = self.fresh(f"{op.name}_in{port}", "conv")
             dm, xf = conv.dst_map.name, conv.transfer
             stmts.append(ml.make_convert(cvar, env_map[vid].name, dm, xf, arg_e))
-            args.append(cvar)
-            arg_refs.append(False)
+            if phase == "begin":
+                self.phases.pair_convs[conv_key] = cvar
+                args.append(f"&{cvar}" if borrowed else cvar)
+                arg_refs.append(borrowed)
+            else:
+                args.append(cvar)
+                arg_refs.append(False)
         if len(args) > 1 and any(arg_refs):
             args = [a if is_r else f"&{a}" for a, is_r in zip(args, arg_refs, strict=True)]
         op_xfer = op_transfer(op, cand, ctx)
