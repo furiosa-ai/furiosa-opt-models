@@ -309,14 +309,20 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
         let off256_w = off_256.view();
         let off32_w = off_32.view();
 
-        let load_q =
-            |dev: &mut Device,
-             wave_idx: usize,
-             dst: &mut DmTensor<f8e4m3, Chips, Cl, IdxSl, m![IndexHeads, IndexDim]>| {
-                q_w.clone()
+        type Idx1xSl<H> = m![Rw % 64, H / (H / 4)];
+        let load_q = |dev: &mut Device,
+                      wave_idx: usize,
+                      dst: &mut DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            Idx1xSl<IndexHeads>,
+            m![IndexHeads % 16, IndexDim],
+        >| {
+            q_w.clone()
                     .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, IndexHeads, IndexDim]>(wave_idx)
                     .to_dm_view(&mut dev.tdma, dst.view_mut());
-            };
+        };
         let gather_256 = |dev: &mut Device,
                           wave_idx: usize,
                           it_idx: usize,
@@ -369,36 +375,47 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
                 Cl,
                 IdxSl,
                 m![IndexHeads % 8],
-                m![IndexHeads / 8, IndexDim],
+                m![
+                    IndexDim / 64,
+                    IndexHeads % 16 / 8,
+                    IndexHeads / 16,
+                    IndexDim % 64
+                ],
             >,
-             scores_256: &mut IndexScores256Bf16<MaxRows, FullIters, Chips>| {
+             scores_256_dm: &mut DmTensor<
+                bf16,
+                Chips,
+                Cl,
+                IdxSl,
+                m![MaxRows / 128, FullIters, Key4Super256],
+            >| {
                 let k_f4_view = unsafe {
                     k4_buf
                         .view()
                         .reinterpret::<f4e2m1, m![Key4Super256, IndexDim]>()
                 };
-                let s_dm: DmTensor<bf16, Chips, Cl, IdxSl, m![Key4Super256]> = dev
-                    .main
+                dev.main
                     .begin(k_f4_view)
                     .fetch::<m![Key4Super256, IndexDim / 32], m![IndexDim % 32]>()
                     .fetch_table_lookup::<f8e4m3>()
                     .collect::<m![Key4Super256, IndexDim / 32], m![IndexDim % 32]>()
                     .contract_outer::<
-                        m![Key4Super256, IndexDim / 64, IndexHeads / 8],
+                        m![Key4Super256, IndexDim / 64, IndexHeads % 16 / 8, IndexHeads / 16],
                         m![IndexDim % 64],
                         _,
                         _,
                         _,
                     >(q_trf)
                     .contract_packet::<m![1]>()
-                    .contract_time::<m![Key4Super256, IndexHeads / 8]>()
-                    .contract_lane::<m![Key4Super256, IndexHeads / 8], m![IndexHeads % 8]>(
-                        LaneMode::Interleaved,
-                    )
+                    .contract_time::<m![Key4Super256, IndexHeads % 16 / 8, IndexHeads / 16]>()
+                    .contract_lane::<
+                        m![Key4Super256, IndexHeads % 16 / 8, IndexHeads / 16],
+                        m![IndexHeads % 8],
+                    >(LaneMode::Interleaved)
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Comparison([Cmp::Greater(0.0f32); 4]))
                     .vector_narrow_split::<
-                        m![Key4Super256, IndexHeads / 8, IndexHeads % 8 / 4],
+                        m![Key4Super256, IndexHeads % 16 / 8, IndexHeads / 16, IndexHeads % 8 / 4],
                         m![IndexHeads % 4],
                     >()
                     .vector_fp_binary(
@@ -413,22 +430,24 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
                     .cast::<bf16, m![1 # 16]>()
                     .transpose::<m![Key4Super256 / 4], m![Key4Super256 % 4 # 16]>()
                     .commit_trim::<m![Key4Super256 % 4]>()
-                    .commit();
-                s_dm.view().to_hbm_view(
-                    &mut dev.tdma,
-                    scores_256
-                        .view_mut()
-                        .tile::<
-                            m![MaxRows / 128],
-                            1,
-                            m![MaxRows / 128 = 1 #{!} (MaxRows / 128), FullIters, Rw, IdxGrp, Key4Super256],
-                        >(w)
-                        .tile::<
-                            m![FullIters],
-                            1,
-                            m![MaxRows / 128 = 1 #{!} (MaxRows / 128), FullIters = 1 #{!} FullIters, Rw, IdxGrp, Key4Super256],
-                        >(it),
-                );
+                    .commit_view(
+                        scores_256_dm
+                            .view_mut()
+                            .tile::<
+                                m![MaxRows / 128],
+                                1,
+                                m![MaxRows / 128 = 1 #{!} (MaxRows / 128), FullIters, Key4Super256],
+                            >(w)
+                            .tile::<
+                                m![FullIters],
+                                1,
+                                m![
+                                    MaxRows / 128 = 1 #{!} (MaxRows / 128),
+                                    FullIters = 1 #{!} FullIters,
+                                    Key4Super256
+                                ],
+                            >(it),
+                    );
             };
         let score_32 = |dev: &mut Device,
                         w: usize,
@@ -439,139 +458,673 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
             Cl,
             IdxSl,
             m![IndexHeads % 8],
-            m![IndexHeads / 8, IndexDim],
+            m![
+                IndexDim / 64,
+                IndexHeads % 16 / 8,
+                IndexHeads / 16,
+                IndexDim % 64
+            ],
         >,
-                        scores_32: &mut IndexScores32Bf16<MaxRows, Chips>| {
+                        scores_32_dm: &mut DmTensor<
+            bf16,
+            Chips,
+            Cl,
+            IdxSl,
+            m![MaxRows / 128, Key4Page],
+        >| {
             let k_f4_view = unsafe {
                 k4_buf
                     .view()
                     .reinterpret::<f4e2m1, m![Key4Page, IndexDim]>()
             };
-            let s_dm: DmTensor<bf16, Chips, Cl, IdxSl, m![Key4Page]> = dev
-                    .main
+            dev.main
+                .begin(k_f4_view)
+                .fetch::<m![Key4Page, IndexDim / 32], m![IndexDim % 32]>()
+                .fetch_table_lookup::<f8e4m3>()
+                .collect::<m![Key4Page, IndexDim / 32], m![IndexDim % 32]>()
+                .contract_outer::<
+                    m![Key4Page, IndexDim / 64, IndexHeads % 16 / 8, IndexHeads / 16],
+                    m![IndexDim % 64],
+                    _,
+                    _,
+                    _,
+                >(q_trf)
+                .contract_packet::<m![1]>()
+                .contract_time::<m![Key4Page, IndexHeads % 16 / 8, IndexHeads / 16]>()
+                .contract_lane::<
+                    m![Key4Page, IndexHeads % 16 / 8, IndexHeads / 16],
+                    m![IndexHeads % 8],
+                >(LaneMode::Interleaved)
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Comparison([Cmp::Greater(0.0f32); 4]))
+                .vector_narrow_split::<
+                    m![Key4Page, IndexHeads % 16 / 8, IndexHeads / 16, IndexHeads % 8 / 4],
+                    m![IndexHeads % 4],
+                >()
+                .vector_fp_binary(
+                    FpBinaryOp::MulF(FpMulAlu::Mul0),
+                    Branched::imm(pos, scale).imm(TagGuard::all(), 0.0f32),
+                )
+                .vector_intra_slice_reduce::<IndexHeads, m![Key4Page], m![1 # 4]>(
+                    IntraSliceReduceOpF32::Add,
+                )
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .cast::<bf16, m![1 # 16]>()
+                .transpose::<m![Key4Page / 4], m![Key4Page % 4 # 16]>()
+                .commit_trim::<m![Key4Page % 4]>()
+                .commit_view(scores_32_dm.view_mut().tile::<
+                    m![MaxRows / 128],
+                    1,
+                    m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Key4Page],
+                >(w));
+        };
+        let run_wave = |dev: &mut Device,
+                        w: usize,
+                        has_next: bool,
+                        q_cur: &DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            Idx1xSl<IndexHeads>,
+            m![IndexHeads % 16, IndexDim],
+        >,
+                        q_next: &mut DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            Idx1xSl<IndexHeads>,
+            m![IndexHeads % 16, IndexDim],
+        >,
+                        k4_a: &mut DmTensor<
+            i8,
+            Chips,
+            Cl,
+            IdxSl,
+            m![Key4Super256, IndexDim / 2],
+        >,
+                        k4_b: &mut DmTensor<
+            i8,
+            Chips,
+            Cl,
+            IdxSl,
+            m![Key4Super256, IndexDim / 2],
+        >,
+                        k4_t: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Key4Page, IndexDim / 2]>,
+                        scores_256_dm: &mut DmTensor<
+            bf16,
+            Chips,
+            Cl,
+            IdxSl,
+            m![MaxRows / 128, FullIters, Key4Super256],
+        >,
+                        scores_32_dm: &mut DmTensor<
+            bf16,
+            Chips,
+            Cl,
+            IdxSl,
+            m![MaxRows / 128, Key4Page],
+        >| {
+            gather_256(dev, w, 1, k4_b);
+            gather_32(dev, w, k4_t);
+            if has_next {
+                load_q(dev, w + 1, q_next);
+            }
+            let q_trf: TrfTensor<
+                f8e4m3,
+                Chips,
+                Cl,
+                IdxSl,
+                m![IndexHeads % 8],
+                m![
+                    IndexDim / 64,
+                    IndexHeads % 16 / 8,
+                    IndexHeads / 16,
+                    IndexDim % 64
+                ],
+            > = dev
+                .sub
+                .begin(q_cur.view())
+                .fetch::<m![IndexHeads % 8, IndexDim / 64, IndexHeads % 16 / 8], m![IndexDim % 64]>(
+                )
+                .switch::<IdxSl, m![
+                    IndexHeads % 8,
+                    IndexDim / 64,
+                    IndexHeads % 16 / 8,
+                    IndexHeads / 16
+                ]>(SwitchConfig::Broadcast1 {
+                    slice1: 4,
+                    slice0: 1,
+                })
+                .collect::<m![
+                    IndexHeads % 8,
+                    IndexDim / 64,
+                    IndexHeads % 16 / 8,
+                    IndexHeads / 16,
+                    IndexDim % 64 / 32
+                ], m![IndexDim % 32]>()
+                .to_trf();
+            score_256(dev, w, 0, k4_a, &q_trf, scores_256_dm);
+            if has_next {
+                gather_256(dev, w + 1, 0, k4_a);
+            }
+            score_256(dev, w, 1, k4_b, &q_trf, scores_256_dm);
+            score_32(dev, w, k4_t, &q_trf, scores_32_dm);
+        };
+
+        let mut q_a: DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            Idx1xSl<IndexHeads>,
+            m![IndexHeads % 16, IndexDim],
+        > = DmTensor::new();
+        let mut q_b: DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            Idx1xSl<IndexHeads>,
+            m![IndexHeads % 16, IndexDim],
+        > = DmTensor::new();
+        let mut k4_a: DmTensor<i8, Chips, Cl, IdxSl, m![Key4Super256, IndexDim / 2]> =
+            DmTensor::new();
+        let mut k4_b: DmTensor<i8, Chips, Cl, IdxSl, m![Key4Super256, IndexDim / 2]> =
+            DmTensor::new();
+        let mut k4_t: DmTensor<i8, Chips, Cl, IdxSl, m![Key4Page, IndexDim / 2]> = DmTensor::new();
+        let mut scores_256_dm: DmTensor<
+            bf16,
+            Chips,
+            Cl,
+            IdxSl,
+            m![MaxRows / 128, FullIters, Key4Super256],
+        > = DmTensor::new();
+        let mut scores_32_dm: DmTensor<bf16, Chips, Cl, IdxSl, m![MaxRows / 128, Key4Page]> =
+            DmTensor::new();
+        let make_q_trf = |dev: &mut Device,
+                          q_cur: &DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            Idx1xSl<IndexHeads>,
+            m![IndexHeads % 16, IndexDim],
+        >|
+         -> TrfTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            IdxSl,
+            m![IndexHeads % 8],
+            m![
+                IndexDim / 64,
+                IndexHeads % 16 / 8,
+                IndexHeads / 16,
+                IndexDim % 64
+            ],
+        > {
+            dev.sub
+                .begin(q_cur.view())
+                .fetch::<m![IndexHeads % 8, IndexDim / 64, IndexHeads % 16 / 8], m![IndexDim % 64]>(
+                )
+                .switch::<IdxSl, m![
+                    IndexHeads % 8,
+                    IndexDim / 64,
+                    IndexHeads % 16 / 8,
+                    IndexHeads / 16
+                ]>(SwitchConfig::Broadcast1 {
+                    slice1: 4,
+                    slice0: 1,
+                })
+                .collect::<m![
+                    IndexHeads % 8,
+                    IndexDim / 64,
+                    IndexHeads % 16 / 8,
+                    IndexHeads / 16,
+                    IndexDim % 64 / 32
+                ], m![IndexDim % 32]>()
+                .to_trf()
+        };
+        let score_256_dm_out =
+            |dev: &mut Device,
+             k4_buf: &DmTensor<i8, Chips, Cl, IdxSl, m![Key4Super256, IndexDim / 2]>,
+             q_trf: &TrfTensor<
+                f8e4m3,
+                Chips,
+                Cl,
+                IdxSl,
+                m![IndexHeads % 8],
+                m![
+                    IndexDim / 64,
+                    IndexHeads % 16 / 8,
+                    IndexHeads / 16,
+                    IndexDim % 64
+                ],
+            >|
+             -> DmTensor<bf16, Chips, Cl, IdxSl, m![Key4Super256]> {
+                let k_f4_view = unsafe {
+                    k4_buf
+                        .view()
+                        .reinterpret::<f4e2m1, m![Key4Super256, IndexDim]>()
+                };
+                dev.main
                     .begin(k_f4_view)
-                    .fetch::<m![Key4Page, IndexDim / 32], m![IndexDim % 32]>()
+                    .fetch::<m![Key4Super256, IndexDim / 32], m![IndexDim % 32]>()
                     .fetch_table_lookup::<f8e4m3>()
-                    .collect::<m![Key4Page, IndexDim / 32], m![IndexDim % 32]>()
+                    .collect::<m![Key4Super256, IndexDim / 32], m![IndexDim % 32]>()
                     .contract_outer::<
-                        m![Key4Page, IndexDim / 64, IndexHeads / 8],
+                        m![Key4Super256, IndexDim / 64, IndexHeads % 16 / 8, IndexHeads / 16],
                         m![IndexDim % 64],
                         _,
                         _,
                         _,
                     >(q_trf)
                     .contract_packet::<m![1]>()
-                    .contract_time::<m![Key4Page, IndexHeads / 8]>()
-                    .contract_lane::<m![Key4Page, IndexHeads / 8], m![IndexHeads % 8]>(
-                        LaneMode::Interleaved,
-                    )
+                    .contract_time::<m![Key4Super256, IndexHeads % 16 / 8, IndexHeads / 16]>()
+                    .contract_lane::<
+                        m![Key4Super256, IndexHeads % 16 / 8, IndexHeads / 16],
+                        m![IndexHeads % 8],
+                    >(LaneMode::Interleaved)
                     .vector_init()
                     .vector_intra_slice_tag(TagMode::Comparison([Cmp::Greater(0.0f32); 4]))
                     .vector_narrow_split::<
-                        m![Key4Page, IndexHeads / 8, IndexHeads % 8 / 4],
+                        m![Key4Super256, IndexHeads % 16 / 8, IndexHeads / 16, IndexHeads % 8 / 4],
                         m![IndexHeads % 4],
                     >()
                     .vector_fp_binary(
                         FpBinaryOp::MulF(FpMulAlu::Mul0),
                         Branched::imm(pos, scale).imm(TagGuard::all(), 0.0f32),
                     )
-                    .vector_intra_slice_reduce::<IndexHeads, m![Key4Page], m![1 # 4]>(
+                    .vector_intra_slice_reduce::<IndexHeads, m![Key4Super256], m![1 # 4]>(
                         IntraSliceReduceOpF32::Add,
                     )
                     .vector_widen_pad::<m![1 # 8]>()
                     .vector_final()
                     .cast::<bf16, m![1 # 16]>()
-                    .transpose::<m![Key4Page / 4], m![Key4Page % 4 # 16]>()
-                    .commit_trim::<m![Key4Page % 4]>()
-                    .commit();
-            s_dm.view().to_hbm_view(
-                    &mut dev.tdma,
-                    scores_32.view_mut().tile::<
+                    .transpose::<m![Key4Super256 / 4], m![Key4Super256 % 4 # 16]>()
+                    .commit_trim::<m![Key4Super256 % 4]>()
+                    .commit()
+            };
+        let store_s256 =
+            |dev: &mut Device,
+             w: usize,
+             it: usize,
+             s_dm: DmTensor<bf16, Chips, Cl, IdxSl, m![Key4Super256]>,
+             scores_256: &mut IndexScores256Bf16<MaxRows, FullIters, Chips>| {
+                s_dm.view().to_hbm_view(
+                &mut dev.tdma,
+                scores_256
+                    .view_mut()
+                    .tile::<
                         m![MaxRows / 128],
                         1,
-                        m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Rw, IdxGrp, Key4Page],
-                    >(w),
-                );
-        };
-        let run_wave =
+                        m![MaxRows / 128 = 1 #{!} (MaxRows / 128), FullIters, Rw, IdxGrp, Key4Super256],
+                    >(w)
+                    .tile::<
+                        m![FullIters],
+                        1,
+                        m![
+                            MaxRows / 128 = 1 #{!} (MaxRows / 128),
+                            FullIters = 1 #{!} FullIters,
+                            Rw,
+                            IdxGrp,
+                            Key4Super256
+                        ],
+                    >(it),
+            );
+            };
+        let run_wave_stream =
             |dev: &mut Device,
              w: usize,
              has_next: bool,
-             q_cur: &DmTensor<f8e4m3, Chips, Cl, IdxSl, m![IndexHeads, IndexDim]>,
-             q_next: &mut DmTensor<f8e4m3, Chips, Cl, IdxSl, m![IndexHeads, IndexDim]>,
-             k4_a: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Key4Super256, IndexDim / 2]>,
-             k4_b: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Key4Super256, IndexDim / 2]>,
-             k4_t: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Key4Page, IndexDim / 2]>,
-             scores_256: &mut IndexScores256Bf16<MaxRows, FullIters, Chips>,
-             scores_32: &mut IndexScores32Bf16<MaxRows, Chips>| {
-                gather_256(dev, w, 1, k4_b);
-                let q_trf: TrfTensor<
+             q_cur: &DmTensor<
                 f8e4m3,
                 Chips,
                 Cl,
-                IdxSl,
-                m![IndexHeads % 8],
-                m![IndexHeads / 8, IndexDim],
-            > = dev
-                .sub
-                .begin(q_cur.view())
-                .fetch::<m![IndexHeads % 8, IndexHeads / 8, IndexDim / 32], m![IndexDim % 32]>()
-                .collect::<m![IndexHeads % 8, IndexHeads / 8, IndexDim / 32], m![IndexDim % 32]>()
-                .to_trf();
-                score_256(dev, w, 0, k4_a, &q_trf, scores_256);
+                Idx1xSl<IndexHeads>,
+                m![IndexHeads % 16, IndexDim],
+            >,
+             q_next: &mut DmTensor<
+                f8e4m3,
+                Chips,
+                Cl,
+                Idx1xSl<IndexHeads>,
+                m![IndexHeads % 16, IndexDim],
+            >,
+             k4_a: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Key4Super256, IndexDim / 2]>,
+             k4_b: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Key4Super256, IndexDim / 2]>,
+             k4_t: &mut DmTensor<i8, Chips, Cl, IdxSl, m![Key4Page, IndexDim / 2]>,
+             scores_32_dm: &mut DmTensor<bf16, Chips, Cl, IdxSl, m![MaxRows / 128, Key4Page]>,
+             scores_256: &mut IndexScores256Bf16<MaxRows, FullIters, Chips>| {
+                gather_256(dev, w, 1, k4_b);
                 gather_32(dev, w, k4_t);
                 if has_next {
                     load_q(dev, w + 1, q_next);
+                }
+                let q_trf = make_q_trf(dev, q_cur);
+                let s0 = score_256_dm_out(dev, k4_a, &q_trf);
+                if has_next {
                     gather_256(dev, w + 1, 0, k4_a);
                 }
-                score_256(dev, w, 1, k4_b, &q_trf, scores_256);
-                score_32(dev, w, k4_t, &q_trf, scores_32);
+                let s1 = score_256_dm_out(dev, k4_b, &q_trf);
+                store_s256(dev, w, 0, s0, scores_256);
+                score_32(dev, w, k4_t, &q_trf, scores_32_dm);
+                store_s256(dev, w, 1, s1, scores_256);
             };
-
-        let mut q_a: DmTensor<f8e4m3, Chips, Cl, IdxSl, m![IndexHeads, IndexDim]> = DmTensor::new();
-        let mut q_b: DmTensor<f8e4m3, Chips, Cl, IdxSl, m![IndexHeads, IndexDim]> = DmTensor::new();
-        let mut k4_a: DmTensor<i8, Chips, Cl, IdxSl, m![Key4Super256, IndexDim / 2]> =
-            DmTensor::new();
-        let mut k4_b: DmTensor<i8, Chips, Cl, IdxSl, m![Key4Super256, IndexDim / 2]> =
-            DmTensor::new();
-        let mut k4_t: DmTensor<i8, Chips, Cl, IdxSl, m![Key4Page, IndexDim / 2]> = DmTensor::new();
+        type Scores32BurstSl<R> = m![Rw % 64, R / 128 % 4];
+        let store_s32_burst = |dev: &mut Device,
+                               scores_32_dm: &DmTensor<
+            bf16,
+            Chips,
+            Cl,
+            IdxSl,
+            m![MaxRows / 128, Key4Page],
+        >,
+                               scores_32: &mut IndexScores32Bf16<MaxRows, Chips>,
+                               half: bool| {
+            let s32_burst: DmTensor<
+                bf16,
+                Chips,
+                Cl,
+                Scores32BurstSl<MaxRows>,
+                m![MaxRows / 128 / 4, IdxGrp, Key4Page],
+            > = dev
+                .sub
+                .begin(scores_32_dm.view())
+                .fetch::<m![MaxRows / 128 / 4, MaxRows / 128 % 4, Key4Page / 16], m![Key4Page % 16]>()
+                .switch::<Scores32BurstSl<MaxRows>, m![MaxRows / 128 / 4, Key4Page / 16, IdxGrp]>(
+                    SwitchConfig::InterTranspose {
+                        slice1: 4,
+                        slice0: 1,
+                        time0: 2,
+                    },
+                )
+                .collect::<m![MaxRows / 128 / 4, Key4Page / 16, IdxGrp], m![Key4Page % 16]>()
+                .commit_trim::<m![Key4Page % 16]>()
+                .commit();
+            if half {
+                s32_burst
+                    .view()
+                    .tile::<
+                        m![MaxRows / 128 / 4],
+                        1,
+                        m![MaxRows / 128 / 4 = 1 # (MaxRows / 128 / 4), IdxGrp, Key4Page],
+                    >(0)
+                    .to_hbm_view(
+                        &mut dev.tdma,
+                        unsafe {
+                            scores_32.view_mut().reshape::<
+                                Chips,
+                                m![MaxRows / 128 / 4, MaxRows / 128 % 4, Rw, IdxGrp, Key4Page],
+                            >()
+                        }
+                        .tile::<
+                            m![MaxRows / 128 / 4],
+                            1,
+                            m![
+                                MaxRows / 128 / 4 = 1 #{!} (MaxRows / 128 / 4),
+                                MaxRows / 128 % 4,
+                                Rw,
+                                IdxGrp,
+                                Key4Page
+                            ],
+                        >(0),
+                    );
+            } else {
+                s32_burst.view().to_hbm_view(&mut dev.tdma, unsafe {
+                    scores_32.view_mut().reshape::<Chips, m![
+                        MaxRows / 128 / 4,
+                        MaxRows / 128 % 4,
+                        Rw,
+                        IdxGrp,
+                        Key4Page
+                    ]>()
+                });
+            }
+        };
         load_q(device, 0, &mut q_a);
         gather_256(device, 0, 0, &mut k4_a);
 
-        let pairs = waves / 2;
-        for pair in 0..pairs {
-            let w0 = pair * 2;
-            let w1 = w0 + 1;
-            run_wave(
-                device, w0, true, &q_a, &mut q_b, &mut k4_a, &mut k4_b, &mut k4_t, scores_256,
-                scores_32,
-            );
-            run_wave(
+        if waves == 4 {
+            run_wave_stream(
                 device,
-                w1,
-                w1 + 1 < waves,
-                &q_b,
-                &mut q_a,
-                &mut k4_a,
-                &mut k4_b,
-                &mut k4_t,
-                scores_256,
-                scores_32,
-            );
-        }
-        if waves % 2 == 1 {
-            run_wave(
-                device,
-                waves - 1,
-                false,
+                0,
+                true,
                 &q_a,
                 &mut q_b,
                 &mut k4_a,
                 &mut k4_b,
                 &mut k4_t,
+                &mut scores_32_dm,
                 scores_256,
-                scores_32,
             );
+            run_wave_stream(
+                device,
+                1,
+                true,
+                &q_b,
+                &mut q_a,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            run_wave_stream(
+                device,
+                2,
+                true,
+                &q_a,
+                &mut q_b,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            run_wave_stream(
+                device,
+                3,
+                false,
+                &q_b,
+                &mut q_a,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            drop(q_a);
+            drop(q_b);
+            drop(k4_a);
+            drop(k4_b);
+            drop(k4_t);
+            store_s32_burst(device, &scores_32_dm, scores_32, true);
+        } else if waves == 8 {
+            run_wave_stream(
+                device,
+                0,
+                true,
+                &q_a,
+                &mut q_b,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            run_wave_stream(
+                device,
+                1,
+                true,
+                &q_b,
+                &mut q_a,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            run_wave_stream(
+                device,
+                2,
+                true,
+                &q_a,
+                &mut q_b,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            run_wave_stream(
+                device,
+                3,
+                true,
+                &q_b,
+                &mut q_a,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            run_wave_stream(
+                device,
+                4,
+                true,
+                &q_a,
+                &mut q_b,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            run_wave_stream(
+                device,
+                5,
+                true,
+                &q_b,
+                &mut q_a,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            run_wave_stream(
+                device,
+                6,
+                true,
+                &q_a,
+                &mut q_b,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            run_wave_stream(
+                device,
+                7,
+                false,
+                &q_b,
+                &mut q_a,
+                &mut k4_a,
+                &mut k4_b,
+                &mut k4_t,
+                &mut scores_32_dm,
+                scores_256,
+            );
+            drop(q_a);
+            drop(q_b);
+            drop(k4_a);
+            drop(k4_b);
+            drop(k4_t);
+            store_s32_burst(device, &scores_32_dm, scores_32, false);
+        } else {
+            let pairs = waves / 2;
+            for pair in 0..pairs {
+                let w0 = pair * 2;
+                let w1 = w0 + 1;
+                run_wave(
+                    device,
+                    w0,
+                    true,
+                    &q_a,
+                    &mut q_b,
+                    &mut k4_a,
+                    &mut k4_b,
+                    &mut k4_t,
+                    &mut scores_256_dm,
+                    &mut scores_32_dm,
+                );
+                run_wave(
+                    device,
+                    w1,
+                    w1 + 1 < waves,
+                    &q_b,
+                    &mut q_a,
+                    &mut k4_a,
+                    &mut k4_b,
+                    &mut k4_t,
+                    &mut scores_256_dm,
+                    &mut scores_32_dm,
+                );
+            }
+            if waves % 2 == 1 {
+                run_wave(
+                    device,
+                    waves - 1,
+                    false,
+                    &q_a,
+                    &mut q_b,
+                    &mut k4_a,
+                    &mut k4_b,
+                    &mut k4_t,
+                    &mut scores_256_dm,
+                    &mut scores_32_dm,
+                );
+            }
+            drop(q_a);
+            drop(q_b);
+            drop(k4_a);
+            drop(k4_b);
+            drop(k4_t);
+            if waves <= 4 {
+                scores_256_dm
+                    .view()
+                    .tile::<
+                        m![MaxRows / 128],
+                        4,
+                        m![MaxRows / 128 = 4 # (MaxRows / 128), FullIters, Key4Super256],
+                    >(0)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        scores_256.view_mut().tile::<
+                            m![MaxRows / 128],
+                            4,
+                            m![MaxRows / 128 = 4 #{!} (MaxRows / 128), FullIters, Rw, IdxGrp, Key4Super256],
+                        >(0),
+                    );
+                scores_32_dm
+                    .view()
+                    .tile::<m![MaxRows / 128], 4, m![MaxRows / 128 = 4 # (MaxRows / 128), Key4Page]>(0)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        scores_32.view_mut().tile::<
+                            m![MaxRows / 128],
+                            4,
+                            m![MaxRows / 128 = 4 #{!} (MaxRows / 128), Rw, IdxGrp, Key4Page],
+                        >(0),
+                    );
+            } else {
+                scores_256_dm
+                    .view()
+                    .to_hbm_view(&mut device.tdma, scores_256.view_mut());
+                scores_32_dm
+                    .view()
+                    .to_hbm_view(&mut device.tdma, scores_32.view_mut());
+            }
         }
     }
 
@@ -3172,6 +3725,75 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                 .to_dm_view(&mut dev.tdma, dst.view_mut());
         };
 
+        let prep_kv_into = |dev: &mut Device,
+                            kv_land: &DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            KvLandSl<HeadDim>,
+            m![Kblk % 64, HeadDim % 256],
+        >,
+                            dst: &mut DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            AttnSl<HeadDim>,
+            m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
+        >| {
+            let kv_land_split = unsafe {
+                kv_land.view().reshape::<
+                    Chips,
+                    Cl,
+                    KvLandSl<HeadDim>,
+                    m![Kblk % 64, HeadDim % 256 / 128, HeadDim % 128],
+                >()
+            };
+            dev.sub
+                .begin(kv_land_split)
+                .fetch::<m![HeadDim % 128 / 64, Kblk % 64, HeadDim % 256 / 128], m![HeadDim % 64]>()
+                .switch::<AttnSl<HeadDim>, m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64]>(
+                    SwitchConfig::InterTranspose {
+                        slice1: 2,
+                        slice0: 1,
+                        time0: 1,
+                    },
+                )
+                .collect::<m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64 / 32], m![HeadDim % 32]>()
+                .commit_trim::<m![HeadDim % 32]>()
+                .commit_view(dst.view_mut());
+        };
+
+        let make_k_trf = |dev: &mut Device,
+                          kv_cur_raw: &DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            AttnSl<HeadDim>,
+            m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
+        >|
+         -> TrfTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            AttnSl<HeadDim>,
+            m![Kblk % 8],
+            m![Kblk / 8, HeadDim % 128],
+        > {
+            let kv_cur = unsafe {
+                kv_cur_raw.view().reshape::<
+                    Chips,
+                    Cl,
+                    AttnSl<HeadDim>,
+                    m![HeadDim % 128 / 64, Kblk, HeadDim % 64],
+                >()
+            };
+            dev.sub
+                .begin(kv_cur)
+                .fetch::<m![Kblk % 8, Kblk / 8, HeadDim % 128 / 64, HeadDim % 64 / 32], m![HeadDim % 32]>()
+                .collect::<m![Kblk % 8, Kblk / 8, HeadDim % 128 / 32], m![HeadDim % 32]>()
+                .to_trf()
+        };
+
         let run_step = |dev: &mut Device,
                         q_cur: &DmTensor<
             f8e4m3,
@@ -3180,14 +3802,28 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
             AttnSl<HeadDim>,
             m![Heads, HeadDim % 128],
         >,
-                        kv_land: &DmTensor<
+                        kv_cur_raw: &DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            AttnSl<HeadDim>,
+            m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
+        >,
+                        kv_cur_next: &mut DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            AttnSl<HeadDim>,
+            m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
+        >,
+                        kv_a_buf: &mut DmTensor<
             f8e4m3,
             Chips,
             Cl,
             KvLandSl<HeadDim>,
             m![Kblk % 64, HeadDim % 256],
         >,
-                        kv_prefetch: &mut DmTensor<
+                        kv_b_buf: &mut DmTensor<
             f8e4m3,
             Chips,
             Cl,
@@ -3202,79 +3838,53 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
             m![Heads, HeadDim % 128],
         >,
                         do_kv: bool,
+                        do_prep: bool,
+                        gather_a: bool,
+                        prep_a: bool,
                         do_q: bool,
                         nw: usize,
                         nb: usize|
          -> (
             DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, HeadDim % 128]>,
             DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, 1 # 8]>,
-        ) {
-            let kv_land_split = unsafe {
-                kv_land.view().reshape::<
-                    Chips,
-                    Cl,
-                    KvLandSl<HeadDim>,
-                    m![Kblk % 64, HeadDim % 256 / 128, HeadDim % 128],
-                >()
-            };
-            let kv_attn_raw: DmTensor<
-                f8e4m3,
-                Chips,
-                Cl,
-                AttnSl<HeadDim>,
-                m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
-            > = dev
-                .sub
-                .begin(kv_land_split)
-                .fetch::<m![HeadDim % 128 / 64, Kblk % 64, HeadDim % 256 / 128], m![HeadDim % 64]>()
-                .switch::<AttnSl<HeadDim>, m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64]>(
-                    SwitchConfig::InterTranspose {
-                        slice1: 2,
-                        slice0: 1,
-                        time0: 1,
-                    },
-                )
-                .collect::<m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64 / 32], m![HeadDim % 32]>()
-                .commit_trim::<m![HeadDim % 32]>()
-                .commit();
-            let kv_cur: DmTensor<
-                f8e4m3,
-                Chips,
-                Cl,
-                AttnSl<HeadDim>,
-                m![HeadDim % 128 / 64, Kblk, HeadDim % 64],
-            > = unsafe { kv_attn_raw.reshape() };
-
-            if do_kv {
-                gather_into(dev, nw, nb, kv_prefetch);
-            }
-            if do_q {
-                load_q(dev, nw, q_prefetch);
-            }
-
-            let k_trf: TrfTensor<
+            TrfTensor<
                 f8e4m3,
                 Chips,
                 Cl,
                 AttnSl<HeadDim>,
                 m![Kblk % 8],
                 m![Kblk / 8, HeadDim % 128],
-            > = dev
-                .sub
-                .begin(kv_cur.view())
-                .fetch::<m![Kblk % 8, Kblk / 8, HeadDim % 128 / 64, HeadDim % 64 / 32], m![HeadDim % 32]>()
-                .collect::<m![Kblk % 8, Kblk / 8, HeadDim % 128 / 32], m![HeadDim % 32]>()
-                .to_trf();
+            >,
+        ) {
+            if do_kv {
+                if gather_a {
+                    gather_into(dev, nw, nb, kv_a_buf);
+                } else {
+                    gather_into(dev, nw, nb, kv_b_buf);
+                }
+            }
+            if do_q {
+                load_q(dev, nw, q_prefetch);
+            }
+            let kv_cur = unsafe {
+                kv_cur_raw.view().reshape::<
+                    Chips,
+                    Cl,
+                    AttnSl<HeadDim>,
+                    m![HeadDim % 128 / 64, Kblk, HeadDim % 64],
+                >()
+            };
+
+            let k_trf = make_k_trf(dev, kv_cur_raw);
 
             let v_t: DmTensor<f8e4m3, Chips, Cl, AttnSl<HeadDim>, m![HeadDim % 128, Kblk]> = dev
                 .main
-                .begin(kv_cur.view())
-                .fetch::<m![HeadDim % 128 / 64, HeadDim % 64 / 8, Kblk], m![HeadDim % 8 # 32]>()
-                .collect::<m![HeadDim % 128 / 8, Kblk], m![HeadDim % 8 # 32]>()
-                .transpose::<m![HeadDim % 128 / 8, Kblk / 8, HeadDim % 8], m![Kblk % 8 # 32]>()
+                .begin(kv_cur)
+                .fetch::<m![HeadDim % 128 / 64, HeadDim % 64 / 16, Kblk], m![HeadDim % 16 # 32]>()
+                .collect::<m![HeadDim % 128 / 16, Kblk], m![HeadDim % 16 # 32]>()
+                .transpose::<m![HeadDim % 128 / 16, Kblk / 8, HeadDim % 16], m![Kblk % 8 # 32]>()
                 .commit_trim::<m![Kblk % 8]>()
                 .commit();
-            drop(kv_cur);
 
             let p_red: DmTensor<f8e4m3, Chips, Cl, ScoreRedSl, m![Heads, Kblk % 32]> = dev
                 .main
@@ -3300,20 +3910,6 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                 .cast::<f8e4m3, m![Kblk % 8 # 32]>()
                 .commit_trim::<m![Kblk % 8]>()
                 .commit();
-            drop(k_trf);
-
-            let p_full: DmTensor<f8e4m3, Chips, Cl, AttnSl<HeadDim>, m![Heads, Kblk]> = dev
-                .sub
-                .begin(p_red.view())
-                .fetch::<m![Heads], m![Kblk % 32]>()
-                .switch::<AttnSl<HeadDim>, m![Heads, Kblk / 32]>(SwitchConfig::Broadcast1 {
-                    slice1: 4,
-                    slice0: 1,
-                })
-                .collect::<m![Heads, Kblk / 32], m![Kblk % 32]>()
-                .commit_trim::<m![Kblk % 32]>()
-                .commit();
-            drop(p_red);
 
             let v_trf: TrfTensor<
                 f8e4m3,
@@ -3329,21 +3925,20 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                 .collect::<m![HeadDim % 8, HeadDim % 128 / 8, Kblk / 32], m![Kblk % 32]>()
                 .to_trf();
             drop(v_t);
+            drop(k_trf);
 
-            let blk_sum: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, 1 # 8]> = dev
-                .main
-                .begin(p_full.view())
-                .fetch::<m![Heads, Kblk / 32], m![Kblk % 32]>()
-                .fetch_cast::<f32>()
-                .collect::<m![Heads, Kblk / 8], m![Kblk % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Heads, Kblk / 4], m![Kblk % 4]>()
-                .vector_intra_slice_reduce::<Kblk, m![Heads], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
+            let p_full: DmTensor<f8e4m3, Chips, Cl, AttnSl<HeadDim>, m![Heads, Kblk]> = dev
+                .sub
+                .begin(p_red.view())
+                .fetch::<m![Heads], m![Kblk % 32]>()
+                .switch::<AttnSl<HeadDim>, m![Heads, Kblk / 32]>(SwitchConfig::Broadcast1 {
+                    slice1: 4,
+                    slice0: 1,
+                })
+                .collect::<m![Heads, Kblk / 32], m![Kblk % 32]>()
+                .commit_trim::<m![Kblk % 32]>()
                 .commit();
+            drop(p_red);
 
             let pv_dm: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, HeadDim % 128]> = dev
                 .main
@@ -3360,128 +3955,138 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                 )
                 .commit_trim::<m![HeadDim % 8]>()
                 .commit();
+            if do_prep {
+                if prep_a {
+                    prep_kv_into(dev, kv_a_buf, kv_cur_next);
+                } else {
+                    prep_kv_into(dev, kv_b_buf, kv_cur_next);
+                }
+            }
             drop(v_trf);
+
+            let blk_sum: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, 1 # 8]> = dev
+                .main
+                .begin(p_full.view())
+                .fetch::<m![Heads, Kblk / 32], m![Kblk % 32]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Heads, Kblk / 8], m![Kblk % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Heads, Kblk / 4], m![Kblk % 4]>()
+                .vector_intra_slice_reduce::<Kblk, m![Heads], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            let next_k_trf = make_k_trf(dev, kv_cur_next);
             drop(p_full);
-            (pv_dm, blk_sum)
+            (pv_dm, blk_sum, next_k_trf)
         };
 
-        let run_step_acc = |dev: &mut Device,
-                            q_cur: &DmTensor<
+        let run_step_acc_core = |dev: &mut Device,
+                                 q_cur: &DmTensor<
             f8e4m3,
             Chips,
             Cl,
             AttnSl<HeadDim>,
             m![Heads, HeadDim % 128],
         >,
-                            kv_land: &DmTensor<
+                                 kv_cur_raw: &DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            AttnSl<HeadDim>,
+            m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
+        >,
+                                 k_trf: TrfTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            AttnSl<HeadDim>,
+            m![Kblk % 8],
+            m![Kblk / 8, HeadDim % 128],
+        >,
+                                 kv_cur_next: &mut DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            AttnSl<HeadDim>,
+            m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
+        >,
+                                 kv_a_buf: &mut DmTensor<
             f8e4m3,
             Chips,
             Cl,
             KvLandSl<HeadDim>,
             m![Kblk % 64, HeadDim % 256],
         >,
-                            kv_prefetch: &mut DmTensor<
+                                 kv_b_buf: &mut DmTensor<
             f8e4m3,
             Chips,
             Cl,
             KvLandSl<HeadDim>,
             m![Kblk % 64, HeadDim % 256],
         >,
-                            q_prefetch: &mut DmTensor<
+                                 q_prefetch: &mut DmTensor<
             f8e4m3,
             Chips,
             Cl,
             AttnSl<HeadDim>,
             m![Heads, HeadDim % 128],
         >,
-                            acc_num: DmTensor<
+                                 acc_num: DmTensor<
             f32,
             Chips,
             Cl,
             AttnSl<HeadDim>,
             m![Heads, HeadDim % 128],
         >,
-                            acc_sum: DmTensor<
+                                 acc_sum: DmTensor<
             f32,
             Chips,
             Cl,
             AttnSl<HeadDim>,
             m![Heads, 1 # 8],
         >,
-                            do_kv: bool,
-                            do_q: bool,
-                            nw: usize,
-                            nb: usize|
+                                 do_kv: bool,
+                                 do_prep: bool,
+                                 gather_a: bool,
+                                 prep_a: bool,
+                                 do_q: bool,
+                                 nw: usize,
+                                 nb: usize,
+                                 nqw: usize|
          -> (
             DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, HeadDim % 128]>,
             DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, 1 # 8]>,
         ) {
-            let kv_land_split = unsafe {
-                kv_land.view().reshape::<
-                    Chips,
-                    Cl,
-                    KvLandSl<HeadDim>,
-                    m![Kblk % 64, HeadDim % 256 / 128, HeadDim % 128],
-                >()
-            };
-            let kv_attn_raw: DmTensor<
-                f8e4m3,
-                Chips,
-                Cl,
-                AttnSl<HeadDim>,
-                m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
-            > = dev
-                .sub
-                .begin(kv_land_split)
-                .fetch::<m![HeadDim % 128 / 64, Kblk % 64, HeadDim % 256 / 128], m![HeadDim % 64]>()
-                .switch::<AttnSl<HeadDim>, m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64]>(
-                    SwitchConfig::InterTranspose {
-                        slice1: 2,
-                        slice0: 1,
-                        time0: 1,
-                    },
-                )
-                .collect::<m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64 / 32], m![HeadDim % 32]>()
-                .commit_trim::<m![HeadDim % 32]>()
-                .commit();
-            let kv_cur: DmTensor<
-                f8e4m3,
-                Chips,
-                Cl,
-                AttnSl<HeadDim>,
-                m![HeadDim % 128 / 64, Kblk, HeadDim % 64],
-            > = unsafe { kv_attn_raw.reshape() };
-
             if do_kv {
-                gather_into(dev, nw, nb, kv_prefetch);
+                if gather_a {
+                    gather_into(dev, nw, nb, kv_a_buf);
+                } else {
+                    gather_into(dev, nw, nb, kv_b_buf);
+                }
             }
             if do_q {
-                load_q(dev, nw, q_prefetch);
+                load_q(dev, nqw, q_prefetch);
             }
-
-            let k_trf: TrfTensor<
-                f8e4m3,
-                Chips,
-                Cl,
-                AttnSl<HeadDim>,
-                m![Kblk % 8],
-                m![Kblk / 8, HeadDim % 128],
-            > = dev
-                .sub
-                .begin(kv_cur.view())
-                .fetch::<m![Kblk % 8, Kblk / 8, HeadDim % 128 / 64, HeadDim % 64 / 32], m![HeadDim % 32]>()
-                .collect::<m![Kblk % 8, Kblk / 8, HeadDim % 128 / 32], m![HeadDim % 32]>()
-                .to_trf();
+            let kv_cur = unsafe {
+                kv_cur_raw.view().reshape::<
+                    Chips,
+                    Cl,
+                    AttnSl<HeadDim>,
+                    m![HeadDim % 128 / 64, Kblk, HeadDim % 64],
+                >()
+            };
 
             let v_t: DmTensor<f8e4m3, Chips, Cl, AttnSl<HeadDim>, m![HeadDim % 128, Kblk]> = dev
                 .main
-                .begin(kv_cur.view())
-                .fetch::<m![HeadDim % 128 / 64, HeadDim % 64 / 8, Kblk], m![HeadDim % 8 # 32]>()
-                .collect::<m![HeadDim % 128 / 8, Kblk], m![HeadDim % 8 # 32]>()
-                .transpose::<m![HeadDim % 128 / 8, Kblk / 8, HeadDim % 8], m![Kblk % 8 # 32]>()
+                .begin(kv_cur)
+                .fetch::<m![HeadDim % 128 / 64, HeadDim % 64 / 16, Kblk], m![HeadDim % 16 # 32]>()
+                .collect::<m![HeadDim % 128 / 16, Kblk], m![HeadDim % 16 # 32]>()
+                .transpose::<m![HeadDim % 128 / 16, Kblk / 8, HeadDim % 16], m![Kblk % 8 # 32]>()
                 .commit_trim::<m![Kblk % 8]>()
                 .commit();
-            drop(kv_cur);
 
             let p_red: DmTensor<f8e4m3, Chips, Cl, ScoreRedSl, m![Heads, Kblk % 32]> = dev
                 .main
@@ -3507,28 +4112,6 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                 .cast::<f8e4m3, m![Kblk % 8 # 32]>()
                 .commit_trim::<m![Kblk % 8]>()
                 .commit();
-            drop(k_trf);
-
-            let p_full: DmTensor<f8e4m3, Chips, Cl, AttnSl<HeadDim>, m![Heads, Kblk]> = dev
-                .sub
-                .begin(p_red.view())
-                .fetch::<m![Heads], m![Kblk % 32]>()
-                .switch::<AttnSl<HeadDim>, m![Heads, Kblk / 32]>(SwitchConfig::Broadcast1 {
-                    slice1: 4,
-                    slice0: 1,
-                })
-                .collect::<m![Heads, Kblk / 32], m![Kblk % 32]>()
-                .commit_trim::<m![Kblk % 32]>()
-                .commit();
-            drop(p_red);
-
-            let acc_sum_vrf: VrfTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, 1 # 8]> = dev
-                .sub
-                .begin(acc_sum.view())
-                .fetch::<m![Heads], m![1 # 8]>()
-                .collect::<m![Heads], m![1 # 8]>()
-                .to_vrf();
-            drop(acc_sum);
 
             let v_trf: TrfTensor<
                 f8e4m3,
@@ -3544,23 +4127,7 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                 .collect::<m![HeadDim % 8, HeadDim % 128 / 8, Kblk / 32], m![Kblk % 32]>()
                 .to_trf();
             drop(v_t);
-
-            let next_sum: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, 1 # 8]> = dev
-                .main
-                .begin(p_full.view())
-                .fetch::<m![Heads, Kblk / 32], m![Kblk % 32]>()
-                .fetch_cast::<f32>()
-                .collect::<m![Heads, Kblk / 8], m![Kblk % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Heads, Kblk / 4], m![Kblk % 4]>()
-                .vector_intra_slice_reduce::<Kblk, m![Heads], m![1 # 4]>(IntraSliceReduceOpF32::Add)
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_clip(ClipBinaryOpF32::Add, &acc_sum_vrf)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
-            drop(acc_sum_vrf);
+            drop(k_trf);
 
             let acc_num_vrf: VrfTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, HeadDim % 128]> =
                 dev.sub
@@ -3569,6 +4136,19 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                     .collect::<m![Heads, HeadDim % 128 / 8], m![HeadDim % 8]>()
                     .to_vrf();
             drop(acc_num);
+
+            let p_full: DmTensor<f8e4m3, Chips, Cl, AttnSl<HeadDim>, m![Heads, Kblk]> = dev
+                .sub
+                .begin(p_red.view())
+                .fetch::<m![Heads], m![Kblk % 32]>()
+                .switch::<AttnSl<HeadDim>, m![Heads, Kblk / 32]>(SwitchConfig::Broadcast1 {
+                    slice1: 4,
+                    slice0: 1,
+                })
+                .collect::<m![Heads, Kblk / 32], m![Kblk % 32]>()
+                .commit_trim::<m![Kblk % 32]>()
+                .commit();
+            drop(p_red);
 
             let next_num: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, HeadDim % 128]> = dev
                 .main
@@ -3589,8 +4169,40 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                 .vector_final()
                 .commit_trim::<m![HeadDim % 8]>()
                 .commit();
+            if do_prep {
+                if prep_a {
+                    prep_kv_into(dev, kv_a_buf, kv_cur_next);
+                } else {
+                    prep_kv_into(dev, kv_b_buf, kv_cur_next);
+                }
+            }
             drop(acc_num_vrf);
             drop(v_trf);
+
+            let acc_sum_vrf: VrfTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, 1 # 8]> = dev
+                .sub
+                .begin(acc_sum.view())
+                .fetch::<m![Heads], m![1 # 8]>()
+                .collect::<m![Heads], m![1 # 8]>()
+                .to_vrf();
+            drop(acc_sum);
+
+            let next_sum: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, 1 # 8]> = dev
+                .main
+                .begin(p_full.view())
+                .fetch::<m![Heads, Kblk / 32], m![Kblk % 32]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Heads, Kblk / 8], m![Kblk % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![Heads, Kblk / 4], m![Kblk % 4]>()
+                .vector_intra_slice_reduce::<Kblk, m![Heads], m![1 # 4]>(IntraSliceReduceOpF32::Add)
+                .vector_widen_pad::<m![1 # 8]>()
+                .vector_clip(ClipBinaryOpF32::Add, &acc_sum_vrf)
+                .vector_final()
+                .commit_trim::<m![1 # 8]>()
+                .commit();
+            drop(acc_sum_vrf);
             drop(p_full);
             (next_num, next_sum)
         };
@@ -3621,44 +4233,163 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                 KvLandSl<HeadDim>,
                 m![Kblk % 64, HeadDim % 256],
             >,
+             cur_a: &mut DmTensor<
+                f8e4m3,
+                Chips,
+                Cl,
+                AttnSl<HeadDim>,
+                m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
+            >,
+             cur_b: &mut DmTensor<
+                f8e4m3,
+                Chips,
+                Cl,
+                AttnSl<HeadDim>,
+                m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
+            >,
              out_fp8: &mut AttnOutFp8<MaxRows, Heads, HeadDim, Chips>| {
-                let (acc_num, acc_sum) = if BLOCKS == 1 {
-                    run_step(
+                let (acc_num, acc_sum) = if BLOCKS == 4 {
+                    let (mut an, mut asum, mut kt) = run_step(
+                        dev, q_cur, cur_a, cur_b, kv_cur, kv_other, q_next, true, true, true,
+                        false, false, w, 2,
+                    );
+                    (an, asum) = run_step_acc_core(
                         dev,
                         q_cur,
+                        cur_b,
+                        kt,
+                        cur_a,
+                        kv_cur,
+                        kv_other,
+                        q_next,
+                        an,
+                        asum,
+                        true,
+                        true,
+                        false,
+                        true,
+                        false,
+                        w,
+                        3,
+                        w + 1,
+                    );
+                    kt = make_k_trf(dev, cur_a);
+                    (an, asum) = run_step_acc_core(
+                        dev,
+                        q_cur,
+                        cur_a,
+                        kt,
+                        cur_b,
+                        kv_cur,
+                        kv_other,
+                        q_next,
+                        an,
+                        asum,
+                        has_next_wave,
+                        true,
+                        true,
+                        false,
+                        has_next_wave,
+                        w + 1,
+                        0,
+                        w + 1,
+                    );
+                    kt = make_k_trf(dev, cur_b);
+                    (an, asum) = run_step_acc_core(
+                        dev,
+                        q_cur,
+                        cur_b,
+                        kt,
+                        cur_a,
+                        kv_cur,
+                        kv_other,
+                        q_next,
+                        an,
+                        asum,
+                        has_next_wave,
+                        has_next_wave,
+                        false,
+                        true,
+                        false,
+                        w + 1,
+                        1,
+                        w + 1,
+                    );
+                    (an, asum)
+                } else if BLOCKS == 1 {
+                    let (an, asum, kt) = run_step(
+                        dev,
+                        q_cur,
+                        cur_a,
+                        cur_b,
                         kv_cur,
                         kv_other,
                         q_next,
                         has_next_wave,
                         has_next_wave,
+                        false,
+                        false,
+                        has_next_wave,
                         w + 1,
                         0,
-                    )
+                    );
+                    drop(kt);
+                    (an, asum)
                 } else {
-                    let (mut an, mut asum) =
-                        run_step(dev, q_cur, kv_cur, kv_other, q_next, true, false, w, 1);
+                    let (mut an, mut asum, mut kt) = run_step(
+                        dev, q_cur, cur_a, cur_b, kv_cur, kv_other, q_next, true, true, false,
+                        false, false, w, 1,
+                    );
                     if BLOCKS == 2 {
-                        (an, asum) = run_step_acc(
+                        (an, asum) = run_step_acc_core(
                             dev,
                             q_cur,
-                            kv_other,
+                            cur_b,
+                            kt,
+                            cur_a,
                             kv_cur,
+                            kv_other,
                             q_next,
                             an,
                             asum,
                             has_next_wave,
                             has_next_wave,
+                            true,
+                            true,
+                            has_next_wave,
                             w + 1,
                             0,
+                            w + 1,
                         );
                     } else {
-                        (an, asum) = run_step_acc(
-                            dev, q_cur, kv_other, kv_cur, q_next, an, asum, true, false, w, 2,
+                        (an, asum) = run_step_acc_core(
+                            dev,
+                            q_cur,
+                            cur_b,
+                            kt,
+                            cur_a,
+                            kv_cur,
+                            kv_other,
+                            q_next,
+                            an,
+                            asum,
+                            true,
+                            true,
+                            true,
+                            true,
+                            false,
+                            w,
+                            2,
+                            w + 1,
                         );
+                        kt = make_k_trf(dev, cur_a);
                         if BLOCKS == 3 {
-                            (an, asum) = run_step_acc(
+                            (an, asum) = run_step_acc_core(
                                 dev,
                                 q_cur,
+                                cur_a,
+                                kt,
+                                cur_b,
                                 kv_cur,
                                 kv_other,
                                 q_next,
@@ -3666,46 +4397,76 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                                 asum,
                                 has_next_wave,
                                 has_next_wave,
+                                false,
+                                false,
+                                has_next_wave,
                                 w + 1,
                                 0,
+                                w + 1,
                             );
                         } else {
-                            (an, asum) = run_step_acc(
-                                dev, q_cur, kv_cur, kv_other, q_next, an, asum, true, false, w, 3,
+                            (an, asum) = run_step_acc_core(
+                                dev,
+                                q_cur,
+                                cur_a,
+                                kt,
+                                cur_b,
+                                kv_cur,
+                                kv_other,
+                                q_next,
+                                an,
+                                asum,
+                                true,
+                                true,
+                                false,
+                                false,
+                                false,
+                                w,
+                                3,
+                                w + 1,
                             );
-                            if BLOCKS == 4 {
-                                (an, asum) = run_step_acc(
-                                    dev,
-                                    q_cur,
-                                    kv_other,
-                                    kv_cur,
-                                    q_next,
-                                    an,
-                                    asum,
-                                    has_next_wave,
-                                    has_next_wave,
-                                    w + 1,
-                                    0,
-                                );
-                            } else {
-                                (an, asum) = run_step_acc(
-                                    dev, q_cur, kv_other, kv_cur, q_next, an, asum, true, false, w,
-                                    4,
-                                );
-                                (an, asum) = run_step_acc(
-                                    dev,
-                                    q_cur,
-                                    kv_cur,
-                                    kv_other,
-                                    q_next,
-                                    an,
-                                    asum,
-                                    has_next_wave,
-                                    has_next_wave,
-                                    w + 1,
-                                    0,
-                                );
-                            }
+                            kt = make_k_trf(dev, cur_b);
+                            (an, asum) = run_step_acc_core(
+                                dev,
+                                q_cur,
+                                cur_b,
+                                kt,
+                                cur_a,
+                                kv_cur,
+                                kv_other,
+                                q_next,
+                                an,
+                                asum,
+                                true,
+                                true,
+                                true,
+                                true,
+                                has_next_wave,
+                                w,
+                                4,
+                                w + 1,
+                            );
+                            kt = make_k_trf(dev, cur_a);
+                            (an, asum) = run_step_acc_core(
+                                dev,
+                                q_cur,
+                                cur_a,
+                                kt,
+                                cur_b,
+                                kv_cur,
+                                kv_other,
+                                q_next,
+                                an,
+                                asum,
+                                has_next_wave,
+                                has_next_wave,
+                                false,
+                                false,
+                                false,
+                                w + 1,
+                                0,
+                                w + 1,
+                            );
                         }
                     }
                     (an, asum)
@@ -3749,19 +4510,19 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
                         .commit();
 
                 out_dm.view().to_hbm_view(
-                &mut dev.tdma,
-                unsafe {
-                    out_fp8.view_mut().reshape::<
-                        Chips,
-                        m![MaxRows / 128, Rw, HeadDim / 128, Heads, HeadDim % 128],
-                    >()
-                }
-                .tile::<
-                    m![MaxRows / 128],
-                    1,
-                    m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Rw, HeadDim / 128, Heads, HeadDim % 128],
-                >(w),
-            );
+                    &mut dev.tdma,
+                    unsafe {
+                        out_fp8.view_mut().reshape::<
+                            Chips,
+                            m![MaxRows / 128, Rw, HeadDim / 128, Heads, HeadDim % 128],
+                        >()
+                    }
+                    .tile::<
+                        m![MaxRows / 128],
+                        1,
+                        m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Rw, HeadDim / 128, Heads, HeadDim % 128],
+                    >(w),
+                );
             };
 
         let mut q_a: DmTensor<f8e4m3, Chips, Cl, AttnSl<HeadDim>, m![Heads, HeadDim % 128]> =
@@ -3772,70 +4533,150 @@ impl<Heads: AxisName, HeadDim: AxisName, MaxRows: AxisName, Chips: M + 'static>
             DmTensor::new();
         let mut kv_b: DmTensor<f8e4m3, Chips, Cl, KvLandSl<HeadDim>, m![Kblk % 64, HeadDim % 256]> =
             DmTensor::new();
+        let mut cur_a: DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            AttnSl<HeadDim>,
+            m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
+        > = DmTensor::new();
+        let mut cur_b: DmTensor<
+            f8e4m3,
+            Chips,
+            Cl,
+            AttnSl<HeadDim>,
+            m![HeadDim % 128 / 64, Kblk % 64, Kblk / 64, HeadDim % 64],
+        > = DmTensor::new();
 
         load_q(device, 0, &mut q_a);
         gather_into(device, 0, 0, &mut kv_a);
+        prep_kv_into(device, &kv_a, &mut cur_a);
+        if BLOCKS == 4 {
+            gather_into(device, 0, 1, &mut kv_b);
+        }
 
-        let pairs = waves / 2;
-        if BLOCKS % 2 == 1 {
-            for pair in 0..pairs {
-                let w0 = pair * 2;
-                let w1 = w0 + 1;
-                run_wave(
-                    device, w0, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, out_fp8,
-                );
-                run_wave(
-                    device,
-                    w1,
-                    w1 + 1 < waves,
-                    &q_b,
-                    &mut q_a,
-                    &mut kv_b,
-                    &mut kv_a,
-                    out_fp8,
-                );
-            }
-            if waves % 2 == 1 {
-                run_wave(
-                    device,
-                    waves - 1,
-                    false,
-                    &q_a,
-                    &mut q_b,
-                    &mut kv_a,
-                    &mut kv_b,
-                    out_fp8,
-                );
-            }
+        if BLOCKS % 2 == 0 && waves == 4 {
+            run_wave(
+                device, 0, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+            run_wave(
+                device, 1, true, &q_b, &mut q_a, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+            run_wave(
+                device, 2, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+            run_wave(
+                device, 3, false, &q_b, &mut q_a, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+        } else if BLOCKS % 2 == 0 && waves == 8 {
+            run_wave(
+                device, 0, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+            run_wave(
+                device, 1, true, &q_b, &mut q_a, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+            run_wave(
+                device, 2, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+            run_wave(
+                device, 3, true, &q_b, &mut q_a, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+            run_wave(
+                device, 4, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+            run_wave(
+                device, 5, true, &q_b, &mut q_a, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+            run_wave(
+                device, 6, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
+            run_wave(
+                device, 7, false, &q_b, &mut q_a, &mut kv_a, &mut kv_b, &mut cur_a, &mut cur_b,
+                out_fp8,
+            );
         } else {
-            for pair in 0..pairs {
-                let w0 = pair * 2;
-                let w1 = w0 + 1;
-                run_wave(
-                    device, w0, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, out_fp8,
-                );
-                run_wave(
-                    device,
-                    w1,
-                    w1 + 1 < waves,
-                    &q_b,
-                    &mut q_a,
-                    &mut kv_a,
-                    &mut kv_b,
-                    out_fp8,
-                );
-            }
-            if waves % 2 == 1 {
-                run_wave(
-                    device,
-                    waves - 1,
-                    false,
-                    &q_a,
-                    &mut q_b,
-                    &mut kv_a,
-                    &mut kv_b,
-                    out_fp8,
-                );
+            let pairs = waves / 2;
+            if BLOCKS % 2 == 1 {
+                for pair in 0..pairs {
+                    let w0 = pair * 2;
+                    let w1 = w0 + 1;
+                    run_wave(
+                        device, w0, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, &mut cur_a,
+                        &mut cur_b, out_fp8,
+                    );
+                    run_wave(
+                        device,
+                        w1,
+                        w1 + 1 < waves,
+                        &q_b,
+                        &mut q_a,
+                        &mut kv_b,
+                        &mut kv_a,
+                        &mut cur_b,
+                        &mut cur_a,
+                        out_fp8,
+                    );
+                }
+                if waves % 2 == 1 {
+                    run_wave(
+                        device,
+                        waves - 1,
+                        false,
+                        &q_a,
+                        &mut q_b,
+                        &mut kv_a,
+                        &mut kv_b,
+                        &mut cur_a,
+                        &mut cur_b,
+                        out_fp8,
+                    );
+                }
+            } else {
+                for pair in 0..pairs {
+                    let w0 = pair * 2;
+                    let w1 = w0 + 1;
+                    run_wave(
+                        device, w0, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, &mut cur_a,
+                        &mut cur_b, out_fp8,
+                    );
+                    run_wave(
+                        device,
+                        w1,
+                        w1 + 1 < waves,
+                        &q_b,
+                        &mut q_a,
+                        &mut kv_a,
+                        &mut kv_b,
+                        &mut cur_a,
+                        &mut cur_b,
+                        out_fp8,
+                    );
+                }
+                if waves % 2 == 1 {
+                    run_wave(
+                        device,
+                        waves - 1,
+                        false,
+                        &q_a,
+                        &mut q_b,
+                        &mut kv_a,
+                        &mut kv_b,
+                        &mut cur_a,
+                        &mut cur_b,
+                        out_fp8,
+                    );
+                }
             }
         }
     }

@@ -451,7 +451,7 @@ pub type WideFp8Weight<Layers, In, Out, Chips = Chip> = HbmTensor<
 >;
 
 axes![WideRb = 256];
-type WideCl = m![WideRb / 128];
+pub type WideCl = m![WideRb / 128];
 type WideSl<In, Out> = m![Out / (Out / 4), In / (In / 64)];
 type WideXLoadSl<In, Out> = m![Out / (Out / 4), In / 256, WideRb % 128 / 32];
 type WideRedSl<Out> = m![
@@ -698,28 +698,60 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
                 );
             }
         };
-        let pairs = blocks / 2;
-        for pair in 0..pairs {
-            let b0 = pair * 2;
-            let b1 = b0 + 1;
-            load_x(device, b1, &mut x_b);
+        if blocks == 2 {
+            load_x(device, 1, &mut x_b);
             let t0 = make_trf(device, &x_a);
             let y0 = run_main(device, &t0);
             let t1 = make_trf(device, &x_b);
             drop(t0);
-            if b1 + 1 < blocks {
-                load_x(device, b1 + 1, &mut x_a);
-            }
+            store_y(device, 0, y0, out);
             let y1 = run_main(device, &t1);
-            store_y(device, b0, y0, out);
             drop(t1);
-            store_y(device, b1, y1, out);
-        }
-        if blocks % 2 == 1 {
-            let tl = make_trf(device, &x_a);
-            let yl = run_main(device, &tl);
-            drop(tl);
-            store_y(device, blocks - 1, yl, out);
+            store_y(device, 1, y1, out);
+        } else if blocks == 4 {
+            load_x(device, 1, &mut x_b);
+            let t0 = make_trf(device, &x_a);
+            let y0 = run_main(device, &t0);
+            let t1 = make_trf(device, &x_b);
+            drop(t0);
+            load_x(device, 2, &mut x_a);
+            let y1 = run_main(device, &t1);
+            store_y(device, 0, y0, out);
+            drop(t1);
+            store_y(device, 1, y1, out);
+            load_x(device, 3, &mut x_b);
+            let t2 = make_trf(device, &x_a);
+            let y2 = run_main(device, &t2);
+            let t3 = make_trf(device, &x_b);
+            drop(t2);
+            store_y(device, 2, y2, out);
+            let y3 = run_main(device, &t3);
+            drop(t3);
+            store_y(device, 3, y3, out);
+        } else {
+            let pairs = blocks / 2;
+            for pair in 0..pairs {
+                let b0 = pair * 2;
+                let b1 = b0 + 1;
+                load_x(device, b1, &mut x_b);
+                let t0 = make_trf(device, &x_a);
+                let y0 = run_main(device, &t0);
+                let t1 = make_trf(device, &x_b);
+                drop(t0);
+                if b1 + 1 < blocks {
+                    load_x(device, b1 + 1, &mut x_a);
+                }
+                let y1 = run_main(device, &t1);
+                store_y(device, b0, y0, out);
+                drop(t1);
+                store_y(device, b1, y1, out);
+            }
+            if blocks % 2 == 1 {
+                let tl = make_trf(device, &x_a);
+                let yl = run_main(device, &tl);
+                drop(tl);
+                store_y(device, blocks - 1, yl, out);
+            }
         }
     }
 }
@@ -1028,12 +1060,7 @@ pub fn wide_pair_preload<
         WideRb % 32 / 8,
         WideRb % 128 / 32
     ];
-    type PairBurstSl<O> = m![
-        O / (O / 4),
-        WideRb % 8 / 2,
-        WideRb % 32 / 8,
-        WideRb % 128 / 32
-    ];
+    type PairBurstSl<O> = m![O / (O / 2), WideRb % 8, WideRb % 32 / 8, WideRb % 128 / 32];
     let make_trf_a = |dev: &mut Device,
                       src: &DmTensor<
         f8e4m3,
@@ -1173,24 +1200,18 @@ pub fn wide_pair_preload<
                 .commit();
         drop(x_trf_b);
 
-        let ya_b: DmTensor<
-            f8e4m3,
-            Chips,
-            WideCl,
-            PairBurstSl<OutA>,
-            m![WideRb % 2, OutA % (OutA / 4)],
-        > = dev
+        let ya_b: DmTensor<f8e4m3, Chips, WideCl, PairBurstSl<OutA>, m![OutA % (OutA / 2)]> = dev
             .sub
             .begin(ya_dm.view())
-            .fetch::<m![WideRb % 2, WideRb % 8 / 2], m![OutA % (OutA / 16)]>()
-            .switch::<PairBurstSl<OutA>, m![WideRb % 2, OutA % (OutA / 4) / (OutA / 16)]>(
+            .fetch::<m![WideRb % 8], m![OutA % (OutA / 16)]>()
+            .switch::<PairBurstSl<OutA>, m![OutA % (OutA / 2) / (OutA / 16)]>(
                 SwitchConfig::InterTranspose {
-                    slice1: 4,
+                    slice1: 8,
                     slice0: 16,
                     time0: 1,
                 },
             )
-            .collect::<m![WideRb % 2, OutA % (OutA / 4) / 32], m![OutA % 32]>()
+            .collect::<m![OutA % (OutA / 2) / 32], m![OutA % 32]>()
             .commit_trim::<m![OutA % 32]>()
             .commit();
         ya_b.view().to_hbm_view(
@@ -1216,24 +1237,18 @@ pub fn wide_pair_preload<
         m![WideRb % 8, OutB % (OutB / 16)],
     >,
                    out_b: &mut Fp8Rows<MaxRows, OutB, Chips>| {
-        let yb_b: DmTensor<
-            f8e4m3,
-            Chips,
-            WideCl,
-            PairBurstSl<OutB>,
-            m![WideRb % 2, OutB % (OutB / 4)],
-        > = dev
+        let yb_b: DmTensor<f8e4m3, Chips, WideCl, PairBurstSl<OutB>, m![OutB % (OutB / 2)]> = dev
             .sub
             .begin(yb_dm.view())
-            .fetch::<m![WideRb % 2, WideRb % 8 / 2], m![OutB % (OutB / 16)]>()
-            .switch::<PairBurstSl<OutB>, m![WideRb % 2, OutB % (OutB / 4) / (OutB / 16)]>(
+            .fetch::<m![WideRb % 8], m![OutB % (OutB / 16)]>()
+            .switch::<PairBurstSl<OutB>, m![OutB % (OutB / 2) / (OutB / 16)]>(
                 SwitchConfig::InterTranspose {
-                    slice1: 4,
+                    slice1: 8,
                     slice0: 16,
                     time0: 1,
                 },
             )
-            .collect::<m![WideRb % 2, OutB % (OutB / 4) / 32], m![OutB % 32]>()
+            .collect::<m![OutB % (OutB / 2) / 32], m![OutB % 32]>()
             .commit_trim::<m![OutB % 32]>()
             .commit();
         yb_b.view().to_hbm_view(
@@ -1248,29 +1263,57 @@ pub fn wide_pair_preload<
             ),
         );
     };
-    let pairs = blocks / 2;
-    for pair in 0..pairs {
-        let b0 = pair * 2;
-        let b1 = b0 + 1;
-        load_x(device, b1, &mut x_b);
-        if pair + 1 == pairs && blocks % 2 == 0 {
-            preload(device);
-        }
+    if blocks == 2 {
+        load_x(device, 1, &mut x_b);
         let ta0 = make_trf_a(device, &x_a);
-        let yb0 = run_pair_main(device, b0, &x_a, ta0, out_a);
-        let ta1 = make_trf_a(device, &x_b);
-        if b1 + 1 < blocks {
-            load_x(device, b1 + 1, &mut x_a);
-        }
-        let yb1 = run_pair_main(device, b1, &x_b, ta1, out_a);
-        store_b(device, b0, yb0, out_b);
-        store_b(device, b1, yb1, out_b);
-    }
-    if blocks % 2 == 1 {
+        let yb0 = run_pair_main(device, 0, &x_a, ta0, out_a);
         preload(device);
-        let tal = make_trf_a(device, &x_a);
-        let ybl = run_pair_main(device, blocks - 1, &x_a, tal, out_a);
-        store_b(device, blocks - 1, ybl, out_b);
+        let ta1 = make_trf_a(device, &x_b);
+        let yb1 = run_pair_main(device, 1, &x_b, ta1, out_a);
+        store_b(device, 0, yb0, out_b);
+        store_b(device, 1, yb1, out_b);
+    } else if blocks == 4 {
+        load_x(device, 1, &mut x_b);
+        let ta0 = make_trf_a(device, &x_a);
+        let yb0 = run_pair_main(device, 0, &x_a, ta0, out_a);
+        let ta1 = make_trf_a(device, &x_b);
+        load_x(device, 2, &mut x_a);
+        let yb1 = run_pair_main(device, 1, &x_b, ta1, out_a);
+        store_b(device, 0, yb0, out_b);
+        store_b(device, 1, yb1, out_b);
+        load_x(device, 3, &mut x_b);
+        preload(device);
+        let ta2 = make_trf_a(device, &x_a);
+        let yb2 = run_pair_main(device, 2, &x_a, ta2, out_a);
+        let ta3 = make_trf_a(device, &x_b);
+        let yb3 = run_pair_main(device, 3, &x_b, ta3, out_a);
+        store_b(device, 2, yb2, out_b);
+        store_b(device, 3, yb3, out_b);
+    } else {
+        let pairs = blocks / 2;
+        for pair in 0..pairs {
+            let b0 = pair * 2;
+            let b1 = b0 + 1;
+            load_x(device, b1, &mut x_b);
+            if pair + 1 == pairs && blocks % 2 == 0 {
+                preload(device);
+            }
+            let ta0 = make_trf_a(device, &x_a);
+            let yb0 = run_pair_main(device, b0, &x_a, ta0, out_a);
+            let ta1 = make_trf_a(device, &x_b);
+            if b1 + 1 < blocks {
+                load_x(device, b1 + 1, &mut x_a);
+            }
+            let yb1 = run_pair_main(device, b1, &x_b, ta1, out_a);
+            store_b(device, b0, yb0, out_b);
+            store_b(device, b1, yb1, out_b);
+        }
+        if blocks % 2 == 1 {
+            preload(device);
+            let tal = make_trf_a(device, &x_a);
+            let ybl = run_pair_main(device, blocks - 1, &x_a, tal, out_a);
+            store_b(device, blocks - 1, ybl, out_b);
+        }
     }
 }
 
@@ -2275,28 +2318,60 @@ pub fn wide_wqb_loaded<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
         );
         };
     load_x(device, 0, &mut x_a);
-    let pairs = blocks / 2;
-    for pair in 0..pairs {
-        let b0 = pair * 2;
-        let b1 = b0 + 1;
-        load_x(device, b1, &mut x_b);
+    if blocks == 2 {
+        load_x(device, 1, &mut x_b);
         let t0 = make_trf(device, &x_a);
         let y0 = run_main(device, &t0);
         let t1 = make_trf(device, &x_b);
         drop(t0);
-        if b1 + 1 < blocks {
-            load_x(device, b1 + 1, &mut x_a);
-        }
+        store_y(device, 0, y0, out);
         let y1 = run_main(device, &t1);
-        store_y(device, b0, y0, out);
         drop(t1);
-        store_y(device, b1, y1, out);
-    }
-    if blocks % 2 == 1 {
-        let tl = make_trf(device, &x_a);
-        let yl = run_main(device, &tl);
-        drop(tl);
-        store_y(device, blocks - 1, yl, out);
+        store_y(device, 1, y1, out);
+    } else if blocks == 4 {
+        load_x(device, 1, &mut x_b);
+        let t0 = make_trf(device, &x_a);
+        let y0 = run_main(device, &t0);
+        let t1 = make_trf(device, &x_b);
+        drop(t0);
+        load_x(device, 2, &mut x_a);
+        let y1 = run_main(device, &t1);
+        store_y(device, 0, y0, out);
+        drop(t1);
+        store_y(device, 1, y1, out);
+        load_x(device, 3, &mut x_b);
+        let t2 = make_trf(device, &x_a);
+        let y2 = run_main(device, &t2);
+        let t3 = make_trf(device, &x_b);
+        drop(t2);
+        store_y(device, 2, y2, out);
+        let y3 = run_main(device, &t3);
+        drop(t3);
+        store_y(device, 3, y3, out);
+    } else {
+        let pairs = blocks / 2;
+        for pair in 0..pairs {
+            let b0 = pair * 2;
+            let b1 = b0 + 1;
+            load_x(device, b1, &mut x_b);
+            let t0 = make_trf(device, &x_a);
+            let y0 = run_main(device, &t0);
+            let t1 = make_trf(device, &x_b);
+            drop(t0);
+            if b1 + 1 < blocks {
+                load_x(device, b1 + 1, &mut x_a);
+            }
+            let y1 = run_main(device, &t1);
+            store_y(device, b0, y0, out);
+            drop(t1);
+            store_y(device, b1, y1, out);
+        }
+        if blocks % 2 == 1 {
+            let tl = make_trf(device, &x_a);
+            let yl = run_main(device, &tl);
+            drop(tl);
+            store_y(device, blocks - 1, yl, out);
+        }
     }
 }
 
@@ -2319,6 +2394,176 @@ pub fn forward_wide_wob_bf16<
     let mut w_dm: WideProjWeightDm<In, Out, Chips> = DmTensor::new();
     load_proj_weight(device, weights, layer, &mut w_dm);
     wide_wob_loaded(device, &w_dm, x, live, scale, out);
+}
+
+/// Output DM tensor of a `256`-row wide BF16 projection (`16 KiB/slice` for `1024` rows).
+pub type WideOutSl<Out> = m![Out / (Out / 16), WideRb % 32 / 8, WideRb % 128 / 32];
+pub type WideOutDm<Out, MaxRows, Chips = Chip> =
+    DmTensor<bf16, Chips, WideCl, WideOutSl<Out>, m![MaxRows / 256, WideRb % 8, Out % (Out / 16)]>;
+
+#[allow(clippy::too_many_arguments)]
+pub fn wide_wob_loaded_dm<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>(
+    device: &mut Device,
+    w_dm: &WideProjWeightDm<In, Out, Chips>,
+    x: &Fp8Rows<MaxRows, In, Chips>,
+    live: &Value<Chips>,
+    scale: f32,
+) -> WideOutDm<Out, MaxRows, Chips> {
+    type OSl<I, O> = m![O / (O / 16), I / (I / 16)];
+    type OXLoadSl<I, O> = m![O / (O / 16), I / 256, WideRb % 128 / 32];
+    const {
+        assert!(In::SIZE == 1024);
+        assert!(Out::SIZE == 4096);
+        assert!(MaxRows::SIZE == 1024);
+    }
+    let mut y_all: WideOutDm<Out, MaxRows, Chips> = DmTensor::new();
+    let n_rows = live.extent::<m![MaxRows]>();
+    let blocks = (n_rows + WideRb::SIZE - 1) / WideRb::SIZE;
+    if blocks == 0 {
+        return y_all;
+    }
+
+    let x_blk = unsafe { x.view().reshape::<Chips, m![MaxRows / 256, WideRb, In]>() };
+    let mut x_a: DmTensor<f8e4m3, Chips, WideCl, OXLoadSl<In, Out>, m![WideRb % 32, In % 256]> =
+        DmTensor::new();
+    let mut x_b: DmTensor<f8e4m3, Chips, WideCl, OXLoadSl<In, Out>, m![WideRb % 32, In % 256]> =
+        DmTensor::new();
+    let load_x = |dev: &mut Device,
+                  blk: usize,
+                  dst: &mut DmTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        OXLoadSl<In, Out>,
+        m![WideRb % 32, In % 256],
+    >| {
+        x_blk
+            .clone()
+            .tile::<m![MaxRows / 256], 1, m![MaxRows / 256 = 1 # (MaxRows / 256), WideRb, In]>(blk)
+            .to_dm_view(&mut dev.tdma, dst.view_mut());
+    };
+    let make_trf =
+        |dev: &mut Device,
+         src: &DmTensor<f8e4m3, Chips, WideCl, OXLoadSl<In, Out>, m![WideRb % 32, In % 256]>|
+         -> TrfTensor<
+            f8e4m3,
+            Chips,
+            WideCl,
+            OSl<In, Out>,
+            m![WideRb % 8],
+            m![WideRb % 32 / 8, WideRb % 128 / 32, In % (In / 16)],
+        > {
+            dev.sub
+                .begin(src.view())
+                .fetch::<m![WideRb % 8, WideRb % 32 / 8, In % 256 / 64], m![In % 64]>()
+                .switch::<OSl<In, Out>, m![WideRb % 8, WideRb % 32 / 8, WideRb % 128 / 32]>(
+                    SwitchConfig::InterTranspose {
+                        slice1: 4,
+                        slice0: 1,
+                        time0: 1,
+                    },
+                )
+                .collect::<m![
+                    WideRb % 8,
+                    WideRb % 32 / 8,
+                    WideRb % 128 / 32,
+                    In % (In / 16) / 32
+                ], m![In % 32]>()
+                .to_trf()
+        };
+    let run_main = |dev: &mut Device,
+                    blk: usize,
+                    x_trf: &TrfTensor<
+        f8e4m3,
+        Chips,
+        WideCl,
+        OSl<In, Out>,
+        m![WideRb % 8],
+        m![WideRb % 32 / 8, WideRb % 128 / 32, In % (In / 16)],
+    >,
+                    y_all: &mut WideOutDm<Out, MaxRows, Chips>| {
+        dev.main
+            .begin(w_dm.view())
+            .fetch::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
+            .collect::<m![Out % (Out / 16), In % (In / 16) / 32], m![In % 32]>()
+            .contract_outer::<
+                m![Out % (Out / 16), In % (In / 16) / 64, WideRb % 32 / 8, WideRb % 128 / 32],
+                m![In % 64],
+                _,
+                _,
+                _,
+            >(x_trf)
+            .contract_packet::<m![1]>()
+            .contract_time::<m![Out % (Out / 16), WideRb % 32 / 8, WideRb % 128 / 32]>()
+            .contract_lane::<m![Out % (Out / 16), WideRb % 32 / 8, WideRb % 128 / 32], m![WideRb % 8]>(
+                LaneMode::Interleaved,
+            )
+            .vector_init()
+            .vector_inter_slice_reduce::<WideOutSl<Out>, m![Out % (Out / 16)]>(
+                InterSliceReduceOpF32::Add,
+            )
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Out % (Out / 16), WideRb % 8 / 4], m![WideRb % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+            .vector_widen_concat::<m![Out % (Out / 16)], m![WideRb % 8]>()
+            .vector_final()
+            .cast::<bf16, m![WideRb % 8 # 16]>()
+            .transpose::<m![Out % (Out / 16) / 4, WideRb % 8], m![Out % 4 # 16]>()
+            .commit_trim::<m![Out % 4]>()
+            .commit_view(y_all.view_mut().tile::<
+                m![MaxRows / 256],
+                1,
+                m![MaxRows / 256 = 1 #{!} (MaxRows / 256), WideRb % 8, Out % (Out / 16)],
+            >(blk));
+    };
+    load_x(device, 0, &mut x_a);
+    if blocks == 2 {
+        load_x(device, 1, &mut x_b);
+        let t0 = make_trf(device, &x_a);
+        run_main(device, 0, &t0, &mut y_all);
+        let t1 = make_trf(device, &x_b);
+        drop(t0);
+        run_main(device, 1, &t1, &mut y_all);
+        drop(t1);
+    } else if blocks == 4 {
+        load_x(device, 1, &mut x_b);
+        let t0 = make_trf(device, &x_a);
+        run_main(device, 0, &t0, &mut y_all);
+        let t1 = make_trf(device, &x_b);
+        drop(t0);
+        load_x(device, 2, &mut x_a);
+        run_main(device, 1, &t1, &mut y_all);
+        drop(t1);
+        load_x(device, 3, &mut x_b);
+        let t2 = make_trf(device, &x_a);
+        run_main(device, 2, &t2, &mut y_all);
+        let t3 = make_trf(device, &x_b);
+        drop(t2);
+        run_main(device, 3, &t3, &mut y_all);
+        drop(t3);
+    } else {
+        let pairs = blocks / 2;
+        for pair in 0..pairs {
+            let b0 = pair * 2;
+            let b1 = b0 + 1;
+            load_x(device, b1, &mut x_b);
+            let t0 = make_trf(device, &x_a);
+            run_main(device, b0, &t0, &mut y_all);
+            let t1 = make_trf(device, &x_b);
+            drop(t0);
+            if b1 + 1 < blocks {
+                load_x(device, b1 + 1, &mut x_a);
+            }
+            run_main(device, b1, &t1, &mut y_all);
+            drop(t1);
+        }
+        if blocks % 2 == 1 {
+            let tl = make_trf(device, &x_a);
+            run_main(device, blocks - 1, &tl, &mut y_all);
+            drop(tl);
+        }
+    }
+    y_all
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2455,28 +2700,60 @@ pub fn wide_wob_loaded<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
         );
         };
     load_x(device, 0, &mut x_a);
-    let pairs = blocks / 2;
-    for pair in 0..pairs {
-        let b0 = pair * 2;
-        let b1 = b0 + 1;
-        load_x(device, b1, &mut x_b);
+    if blocks == 2 {
+        load_x(device, 1, &mut x_b);
         let t0 = make_trf(device, &x_a);
         let y0 = run_main(device, &t0);
         let t1 = make_trf(device, &x_b);
         drop(t0);
-        if b1 + 1 < blocks {
-            load_x(device, b1 + 1, &mut x_a);
-        }
+        store_y(device, 0, y0, out);
         let y1 = run_main(device, &t1);
-        store_y(device, b0, y0, out);
         drop(t1);
-        store_y(device, b1, y1, out);
-    }
-    if blocks % 2 == 1 {
-        let tl = make_trf(device, &x_a);
-        let yl = run_main(device, &tl);
-        drop(tl);
-        store_y(device, blocks - 1, yl, out);
+        store_y(device, 1, y1, out);
+    } else if blocks == 4 {
+        load_x(device, 1, &mut x_b);
+        let t0 = make_trf(device, &x_a);
+        let y0 = run_main(device, &t0);
+        let t1 = make_trf(device, &x_b);
+        drop(t0);
+        load_x(device, 2, &mut x_a);
+        let y1 = run_main(device, &t1);
+        store_y(device, 0, y0, out);
+        drop(t1);
+        store_y(device, 1, y1, out);
+        load_x(device, 3, &mut x_b);
+        let t2 = make_trf(device, &x_a);
+        let y2 = run_main(device, &t2);
+        let t3 = make_trf(device, &x_b);
+        drop(t2);
+        store_y(device, 2, y2, out);
+        let y3 = run_main(device, &t3);
+        drop(t3);
+        store_y(device, 3, y3, out);
+    } else {
+        let pairs = blocks / 2;
+        for pair in 0..pairs {
+            let b0 = pair * 2;
+            let b1 = b0 + 1;
+            load_x(device, b1, &mut x_b);
+            let t0 = make_trf(device, &x_a);
+            let y0 = run_main(device, &t0);
+            let t1 = make_trf(device, &x_b);
+            drop(t0);
+            if b1 + 1 < blocks {
+                load_x(device, b1 + 1, &mut x_a);
+            }
+            let y1 = run_main(device, &t1);
+            store_y(device, b0, y0, out);
+            drop(t1);
+            store_y(device, b1, y1, out);
+        }
+        if blocks % 2 == 1 {
+            let tl = make_trf(device, &x_a);
+            let yl = run_main(device, &tl);
+            drop(tl);
+            store_y(device, blocks - 1, yl, out);
+        }
     }
 }
 
