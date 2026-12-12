@@ -29,8 +29,8 @@ use crate::ops::{
     linear::{
         fp8::{
             Bf16Rows, Fp8Rows, LayeredFp8Weight, WideDownWeight, WideFp8Linear, WideFp8Weight,
-            WideProjWeightDm, load_proj_weight, run_wide_shared_gate_up_raw4, shared_down_a2a,
-            wide_pair_preload, wide_wob_loaded, wide_wqb_loaded,
+            WideOutDm, WideProjWeightDm, load_proj_weight, run_wide_shared_gate_up_raw4,
+            shared_down_a2a, wide_pair_preload, wide_wob_loaded_dm, wide_wqb_loaded,
         },
         grouped_moe::{
             ActRows4, DispatchPlanE8, LayeredDnE8, LayeredGuE8, SlotTableFp8,
@@ -454,18 +454,102 @@ impl<
     }
 }
 
-impl<
-    const L: usize,
-    const TO_MID: bool,
-    const CONTEXT: Context,
-    const TRANSFER: Transfer,
-    const QUANT: Quant,
->
+impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
+    Module<
+        (
+            usize,
+            usize,
+            &StrictC4Input<'_, L>,
+            &WideOutDm<C4Hidden, C4LocalRows, Chips>,
+        ),
+        Method<CONTEXT, TRANSFER, QUANT>,
+        &mut StrictC4State,
+    > for StrictGrBridge<L, true>
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        method: Method<CONTEXT, TRANSFER, QUANT>,
+        state: &mut StrictC4State,
+        (write_layer, read_layer, input, branch_dm): (
+            usize,
+            usize,
+            &StrictC4Input<'_, L>,
+            &WideOutDm<C4Hidden, C4LocalRows, Chips>,
+        ),
+    ) {
+        let _ = method;
+        const {
+            assert!(
+                matches!(CONTEXT, Context::Main),
+                "StrictGrBridge executes on Main"
+            );
+            assert!(
+                matches!(TRANSFER, Transfer::Noop | Transfer::Hbm | Transfer::Tdma),
+                "StrictGrBridge requires local Hbm/Tdma/Noop transfer"
+            );
+            assert!(
+                matches!(QUANT, Quant::Fp8 | Quant::Inherit),
+                "StrictGrBridge updates BF16 streams and outputs FP8 activations"
+            );
+            assert!(is_legal_mapping::<StrictStreamsHbmMap>());
+            assert!(fits_sram::<f8e4m3, StrictFp8DmMap>());
+        }
+        let norm: HbmTensor<bf16, Chips, m![C4Streams, C4Hidden]> = unsafe {
+            self.norm
+                .view()
+                .tile::<m![{ LA<L> }], 1, m![{ LA<L> } = 1 # ({ LA<L> }), C4Streams, C4Hidden]>(
+                    write_layer,
+                )
+                .alias()
+        };
+        let inject: HbmTensor<
+            bf16,
+            Chips,
+            m![{ Symbol<Dest<C4Streams>> }, { Symbol<Joined<C4Streams, C4Hidden>> }],
+        > = unsafe {
+            self.inject
+                .view()
+                .tile::<m![{ LA<L> }], 1, m![
+                    { LA<L> } = 1 # ({ LA<L> }),
+                    { Symbol<Dest<C4Streams>> },
+                    { Symbol<Joined<C4Streams, C4Hidden>> }
+                ]>(write_layer)
+                .alias()
+        };
+        let read_norm: HbmTensor<bf16, Chips, m![C4Streams, C4Hidden]> = unsafe {
+            self.read_norm
+                .view()
+                .tile::<m![{ LA<L> }], 1, m![{ LA<L> } = 1 # ({ LA<L> }), C4Streams, C4Hidden]>(
+                    read_layer,
+                )
+                .alias()
+        };
+        let writer =
+            GatedResidualWrite::<C4Streams, C4Hidden, { super::EPSILON }, Chips, _, _>::new(
+                &norm, &inject,
+            );
+        writer.forward_write_and_read_fp8_dm(
+            device,
+            &state.streams,
+            branch_dm,
+            &read_norm,
+            input.live_local,
+            QUANT_INV_SCALE,
+            &mut state.streams_mid,
+            &mut state.act_fp8,
+        );
+    }
+}
+
+impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUANT: Quant>
     Module<
         (usize, usize, &StrictC4Input<'_, L>),
         Method<CONTEXT, TRANSFER, QUANT>,
         &mut StrictC4State,
-    > for StrictGrBridge<L, TO_MID>
+    > for StrictGrBridge<L, false>
 {
     type Output = ();
 
@@ -527,31 +611,18 @@ impl<
             GatedResidualWrite::<C4Streams, C4Hidden, { super::EPSILON }, Chips, _, _>::new(
                 &norm, &inject,
             );
-        if const { TO_MID } {
-            writer.forward_write_and_read_fp8(
-                device,
-                &state.streams,
-                &state.branch_bf16,
-                &read_norm,
-                input.live_local,
-                QUANT_INV_SCALE,
-                &mut state.streams_mid,
-                &mut state.act_fp8,
-            );
-        } else {
-            writer.forward_exchanged_bridge(
-                device,
-                &state.streams_mid,
-                &state.exchanged_4,
-                &state.shared_out_bf16,
-                &read_norm,
-                input.live_local,
-                1.0f32,
-                QUANT_INV_SCALE,
-                &mut state.streams,
-                &mut state.act_fp8,
-            );
-        }
+        writer.forward_exchanged_bridge(
+            device,
+            &state.streams_mid,
+            &state.exchanged_4,
+            &state.shared_out_bf16,
+            &read_norm,
+            input.live_local,
+            1.0f32,
+            QUANT_INV_SCALE,
+            &mut state.streams,
+            &mut state.act_fp8,
+        );
     }
 }
 
@@ -759,7 +830,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
     Module<(usize, &StrictC4Input<'_, L>), Method<CONTEXT, TRANSFER, QUANT>, &mut StrictC4State>
     for StrictMlaOut<L>
 {
-    type Output = ();
+    type Output = WideOutDm<C4Hidden, C4LocalRows, Chips>;
 
     fn forward(
         &self,
@@ -767,7 +838,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
         method: Method<CONTEXT, TRANSFER, QUANT>,
         state: &mut StrictC4State,
         (layer, input): (usize, &StrictC4Input<'_, L>),
-    ) {
+    ) -> Self::Output {
         let _ = method;
         const {
             assert!(
@@ -813,14 +884,13 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             &mut state.oa_reduced_fp8,
             |dev| load_proj_weight(dev, &self.wo_b, layer, &mut wob_dm),
         );
-        wide_wob_loaded::<C4OLora, C4Hidden, C4LocalRows, Chips>(
+        wide_wob_loaded_dm::<C4OLora, C4Hidden, C4LocalRows, Chips>(
             device,
             &wob_dm,
             &state.oa_reduced_fp8,
             input.live_local,
             OB_SCALE,
-            &mut state.branch_bf16,
-        );
+        )
     }
 }
 
@@ -1030,7 +1100,7 @@ fn run_strict_c4_body<const L: usize>(
         state,
         (layer, input),
     );
-    model.mla_out.forward(
+    let branch_dm = model.mla_out.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Pdma }, { Quant::Fp8 }>,
         state,
@@ -1038,10 +1108,11 @@ fn run_strict_c4_body<const L: usize>(
     );
     model.gr_attn_bridge.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         state,
-        (layer, layer, input),
+        (layer, layer, input, &branch_dm),
     );
+    drop(branch_dm);
     model.moe_shared.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Pdma }, { Quant::Fp8 }>,

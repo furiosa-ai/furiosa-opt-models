@@ -1136,6 +1136,14 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
             m![ActGlobal / 256, Comb256 % 2, 16],
         > = w_flat.to_dm(&mut device.tdma);
 
+        let mut out_all_dm: DmTensor<
+            i8,
+            Chips,
+            Cl256,
+            Sl256<Hidden>,
+            m![ActGlobal / 256, Comb256 % 2, HalfH % 512],
+        > = DmTensor::new();
+
         let load_flat = |dev: &mut Device,
                          gblk: usize,
                          xd: &mut DmTensor<
@@ -1154,18 +1162,23 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
                 >(gblk)
                 .to_dm_view(&mut dev.tdma, xd.view_mut());
         };
-        let run_flat =
-            |dev: &mut Device,
-             gblk: usize,
-             xs: &DmTensor<
-                f8e4m3,
-                Chips,
-                Cl256,
-                Sl256<Hidden>,
-                m![Comb256 % 2, SlotsPerRow, Hidden % (Hidden / 4)],
-            >,
-             out_4bit: &mut HbmTensor<i8, Chips, m![OutRows, Hidden / 2]>| {
-                let w_vrf: VrfTensor<
+        let run_flat = |dev: &mut Device,
+                        gblk: usize,
+                        xs: &DmTensor<
+            f8e4m3,
+            Chips,
+            Cl256,
+            Sl256<Hidden>,
+            m![Comb256 % 2, SlotsPerRow, Hidden % (Hidden / 4)],
+        >,
+                        out_all_dm: &mut DmTensor<
+            i8,
+            Chips,
+            Cl256,
+            Sl256<Hidden>,
+            m![ActGlobal / 256, Comb256 % 2, HalfH % 512],
+        >| {
+            let w_vrf: VrfTensor<
                     f32,
                     Chips,
                     Cl256,
@@ -1191,7 +1204,7 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
                     .fetch::<m![Comb256 % 2, SlotsPerRow], m![1 # 8]>()
                     .collect::<m![Comb256 % 2, SlotsPerRow], m![1 # 8]>()
                     .to_vrf();
-                let y_dm: DmTensor<
+            let y_dm: DmTensor<
                 f8e4m3,
                 Chips,
                 Cl256,
@@ -1224,18 +1237,12 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
                 .cast::<f8e4m3, m![Hidden % 8 # 32]>()
                 .commit_trim::<m![Hidden % 8]>()
                 .commit();
-                let y_i8 = unsafe {
-                    y_dm.view()
-                        .reinterpret::<i8, m![Comb256 % 2, 2, HalfH % 512]>()
-                };
-                let lo_vrf: VrfTensor<
-                    i32,
-                    Chips,
-                    Cl256,
-                    Sl256<Hidden>,
-                    m![Comb256 % 2, HalfH % 512],
-                > = dev
-                    .sub
+            let y_i8 = unsafe {
+                y_dm.view()
+                    .reinterpret::<i8, m![Comb256 % 2, 2, HalfH % 512]>()
+            };
+            let lo_vrf: VrfTensor<i32, Chips, Cl256, Sl256<Hidden>, m![Comb256 % 2, HalfH % 512]> =
+                dev.sub
                     .begin(
                         y_i8.clone()
                             .tile::<m![2], 1, m![Comb256 % 2, 2 = 1 # 2, HalfH % 512]>(0),
@@ -1244,14 +1251,7 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
                     .fetch_cast::<i32>()
                     .collect::<m![Comb256 % 2, HalfH % 512 / 8], m![HalfH % 8]>()
                     .to_vrf();
-                let packed_dm: DmTensor<
-                    i8,
-                    Chips,
-                    Cl256,
-                    Sl256<Hidden>,
-                    m![Comb256 % 2, HalfH % 512],
-                > = dev
-                    .main
+            dev.main
                     .begin(y_i8.tile::<m![2], 1, m![Comb256 % 2, 2 = 1 # 2, HalfH % 512]>(1))
                     .fetch::<m![Comb256 % 2, HalfH % 512 / 32], m![HalfH % 32]>()
                     .fetch_cast::<i32>()
@@ -1264,26 +1264,12 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
                     .vector_final()
                     .cast::<i8, m![HalfH % 8 # 32]>()
                     .commit_trim::<m![HalfH % 8]>()
-                    .commit();
-                let packed_view = unsafe {
-                    packed_dm
-                    .view()
-                    .reshape::<Chips, Cl256, Sl256<Hidden>, m![Comb256 % 2, Hidden % (Hidden / 4) / 2]>()
-                };
-                packed_view.to_hbm_view(
-                &mut dev.tdma,
-                unsafe {
-                    out_4bit
-                        .view_mut()
-                        .reshape::<Chips, m![ActGlobal / 256, Comb256, Hidden / 2]>()
-                }
-                .tile::<
-                    m![ActGlobal / 256],
-                    1,
-                    m![ActGlobal / 256 = 1 #{!} (ActGlobal / 256), Comb256, Hidden / 2],
-                >(gblk),
-            );
-            };
+                    .commit_view(out_all_dm.view_mut().tile::<
+                        m![ActGlobal / 256],
+                        1,
+                        m![ActGlobal / 256 = 1 #{!} (ActGlobal / 256), Comb256 % 2, HalfH % 512],
+                    >(gblk));
+        };
 
         if local_blocks == 4 {
             load_flat(device, 0, &mut x_a);
@@ -1291,11 +1277,11 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
                 let b0 = pair * 2;
                 let b1 = b0 + 1;
                 load_flat(device, b1, &mut x_b);
-                run_flat(device, b0, &x_a, out_4bit);
+                run_flat(device, b0, &x_a, &mut out_all_dm);
                 if b1 + 1 < 16 {
                     load_flat(device, b1 + 1, &mut x_a);
                 }
-                run_flat(device, b1, &x_b, out_4bit);
+                run_flat(device, b1, &x_b, &mut out_all_dm);
             }
         } else {
             let pairs = local_blocks / 2;
@@ -1309,16 +1295,96 @@ impl<SlotRows: AxisName, SlotsPerRow: AxisName, Hidden: AxisName, Chips: M>
                     let b0 = base + pair * 2;
                     let b1 = b0 + 1;
                     load_flat(device, b1, &mut x_b);
-                    run_flat(device, b0, &x_a, out_4bit);
+                    run_flat(device, b0, &x_a, &mut out_all_dm);
                     if pair * 2 + 2 < local_blocks {
                         load_flat(device, b1 + 1, &mut x_a);
                     } else if local_blocks % 2 == 0 && p + 1 < 4 {
                         load_flat(device, (p + 1) * 4, &mut x_a);
                     }
-                    run_flat(device, b1, &x_b, out_4bit);
+                    run_flat(device, b1, &x_b, &mut out_all_dm);
                 }
                 if local_blocks % 2 == 1 {
-                    run_flat(device, base + local_blocks - 1, &x_a, out_4bit);
+                    run_flat(device, base + local_blocks - 1, &x_a, &mut out_all_dm);
+                }
+            }
+        }
+        drop(x_a);
+        drop(x_b);
+        drop(w_all);
+
+        let out_all_view = unsafe {
+            out_all_dm.view().reshape::<
+                Chips,
+                Cl256,
+                Sl256<Hidden>,
+                m![ActGlobal / 256, Comb256 % 2, Hidden % (Hidden / 4) / 2],
+            >()
+        };
+        if local_blocks == 4 {
+            out_all_view.to_hbm_view(&mut device.tdma, unsafe {
+                out_4bit
+                    .view_mut()
+                    .reshape::<Chips, m![ActGlobal / 256, Comb256, Hidden / 2]>()
+            });
+        } else if local_blocks == 2 {
+            let mut store_peer = |p: usize| {
+                out_all_view
+                    .clone()
+                    .tile::<
+                        m![ActGlobal / 256],
+                        2,
+                        m![
+                            ActGlobal / 256 = 2 # (ActGlobal / 256),
+                            Comb256 % 2,
+                            Hidden % (Hidden / 4) / 2
+                        ],
+                    >(p * 4)
+                    .to_hbm_view(
+                        &mut device.tdma,
+                        unsafe {
+                            out_4bit
+                                .view_mut()
+                                .reshape::<Chips, m![ActGlobal / 256, Comb256, Hidden / 2]>()
+                        }
+                        .tile::<
+                            m![ActGlobal / 256],
+                            2,
+                            m![ActGlobal / 256 = 2 #{!} (ActGlobal / 256), Comb256, Hidden / 2],
+                        >(p * 4),
+                    );
+            };
+            store_peer(0);
+            store_peer(1);
+            store_peer(2);
+            store_peer(3);
+        } else {
+            for p in 0..4usize {
+                for b in 0..local_blocks {
+                    let gblk = p * 4 + b;
+                    out_all_view
+                        .clone()
+                        .tile::<
+                            m![ActGlobal / 256],
+                            1,
+                            m![
+                                ActGlobal / 256 = 1 # (ActGlobal / 256),
+                                Comb256 % 2,
+                                Hidden % (Hidden / 4) / 2
+                            ],
+                        >(gblk)
+                        .to_hbm_view(
+                            &mut device.tdma,
+                            unsafe {
+                                out_4bit
+                                    .view_mut()
+                                    .reshape::<Chips, m![ActGlobal / 256, Comb256, Hidden / 2]>()
+                            }
+                            .tile::<
+                                m![ActGlobal / 256],
+                                1,
+                                m![ActGlobal / 256 = 1 #{!} (ActGlobal / 256), Comb256, Hidden / 2],
+                            >(gblk),
+                        );
                 }
             }
         }
