@@ -19,9 +19,10 @@ from .rlir_defects import (
     cmd_hay,
     cmd_scope,
     defect_floor_us,
-    detect_extra_defects,
     parse_tag,
 )
+from .rlir_extra_checks import detect_extra_defects
+from .rlir_loop_checks import detect_loop_defects
 
 
 class RlirVerdict(NamedTuple):
@@ -150,6 +151,7 @@ def detect_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
     defects.extend(detect_extra_defects(graph, machine))
     defects.extend(detect_compiler_defects(graph, machine))
     defects.extend(detect_transfer_defects(graph, machine))
+    defects.extend(detect_loop_defects(graph, machine))
     return defects
 
 

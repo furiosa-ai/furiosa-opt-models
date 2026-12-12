@@ -1,4 +1,4 @@
-"""Active 256-B store cliff, 2x multicast, TDMA FIFO HoL, and CustomBroadcast rejection."""
+"""Active 2x/OutCl weight multicast, TDMA FIFO HoL, CustomBroadcast, and iterative wave modes."""
 
 from __future__ import annotations
 
@@ -6,29 +6,19 @@ import math
 from collections.abc import Sequence
 from typing import Final
 
+from ...cost.contention import sub_bcast_us
 from ...ir.program import Engine, Op, ShapeTemplate
-from ...machine import broadcast_rmw_laws as brl, laws
+from ...machine import laws
 from ...machine.spec import Machine
+from .burst_modes import aligned_store_modes as aligned_store_modes, float_attr, int_attr
 from .cuts import CutCandidate, Step, make_candidate
 
-SCATTER_160B_GBPS: Final[float] = 13.35
-SCATTER_PACK_GBPS: Final[float] = 474.0
-ZERO_UNALIGNED_GBPS: Final[float] = 76.0
-ZERO_PAIR_GBPS: Final[float] = 985.0
 TDMA_HBM_BCAST_GBPS: Final[float] = 902.0
 RING_BCAST_NS_PER_PKT_HOP: Final[float] = 0.5
 WAVE_STOS_SERIAL_US: Final[float] = 8.5
 DM_ROUNDTRIP_US: Final[float] = 0.52
-
-
-def int_attr(op: Op, key: str, default: int = 0) -> int:
-    raw = op.attrs.get(key)
-    return int(raw) if isinstance(raw, (int, float)) else default
-
-
-def float_attr(op: Op, key: str, default: float = 0.0) -> float:
-    raw = op.attrs.get(key)
-    return float(raw) if isinstance(raw, (int, float)) else default
+ROUTER_PACKED_US: Final[float] = 13.0
+ROUTER_UNPACKED_US: Final[float] = 36.0
 
 
 def bcast_ring_reject(m: Machine, packets: int, ring_size: int, tdma_bytes: int) -> bool:
@@ -57,47 +47,6 @@ def hbm_bcast_cand(
     return make_candidate("tdma_hbm_bcast", op, tuple(ic), tuple(oc), st, 2)
 
 
-def aligned_store_modes(
-    op: Op,
-    ic_dm: Sequence[ShapeTemplate],
-    oc: Sequence[ShapeTemplate],
-    ip_t: Sequence[int],
-    store_b: int,
-    run_b: int,
-    m: Machine,
-    *,
-    prefix: str,
-    scatter_layout: bool,
-) -> list[CutCandidate]:
-    """Emit InterTranspose scatter-pack (<256B 35x cliff) and ZeroPair=2 (128B-odd 12x cliff)."""
-    ic_t, oc_t, ip_k = tuple(ic_dm), tuple(oc), tuple(ip_t)
-    bw_sc = m.stream_tbps / 1.40
-    out: list[CutCandidate] = []
-    pack_n = int_attr(op, "scatter_pack", 0)
-    if scatter_layout and run_b < brl.HBM_WRITE_UNIT_BYTES and pack_n >= 2:
-        raw_u = store_b / (SCATTER_160B_GBPS * (run_b / 160.0) * bw_sc * 1_000.0)
-        flits = max(1, math.ceil(store_b / max(1, m.slices_per_chip * m.flit_bytes)))
-        xp_u = laws.inter_transpose(m, flits, slice1=min(8, pack_n), slice0=1)
-        dma_u = store_b / (SCATTER_PACK_GBPS * bw_sc * 1_000.0)
-        st_bad = (Step(f"{prefix}_unaligned_rmw", Engine.DMA, raw_u, (), ip_k, 0, store_b),)
-        st_pk = (
-            Step("scatter_inter_xp", Engine.SUB, xp_u, (), ip_k),
-            Step("scatter_pack_256b", Engine.DMA, dma_u, (0,), (), 0, store_b),
-        )
-        out.append(make_candidate(f"{prefix}_unaligned_rmw_dm", op, ic_t, oc_t, st_bad, 1))
-        out.append(make_candidate(f"{prefix}_inter_pack_256b_dm", op, ic_t, oc_t, st_pk, 2))
-        return out
-    is_zero = bool(op.attrs.get("zero_init", False)) or int_attr(op, "zero_pair", 0) >= 2
-    if not scatter_layout and is_zero and run_b % brl.HBM_WRITE_UNIT_BYTES != 0:
-        un_u = store_b / (ZERO_UNALIGNED_GBPS * bw_sc * 1_000.0)
-        pr_u = store_b / (ZERO_PAIR_GBPS * bw_sc * 1_000.0)
-        st_un = (Step(f"{prefix}_unaligned_rmw", Engine.DMA, un_u, (), ip_k, 0, store_b),)
-        st_pr = (Step(f"{prefix}_zero_pair_256b", Engine.DMA, pr_u, (), ip_k, 0, store_b),)
-        out.append(make_candidate(f"{prefix}_unaligned_rmw_dm", op, ic_t, oc_t, st_un, 1))
-        out.append(make_candidate(f"{prefix}_zero_pair_256b_dm", op, ic_t, oc_t, st_pr, 1))
-    return out
-
-
 def weight_mcast_modes(
     op: Op,
     ic: Sequence[ShapeTemplate],
@@ -118,6 +67,32 @@ def weight_mcast_modes(
         st_2x = (Step("mcast_w2x", Engine.DMA, u_2x, (), ip_k, 0, src_b),)
         out.append(make_candidate(f"multicast_weight_{fan_hi}x", op, ic_t, oc_t, st_hi, 2))
         out.append(make_candidate("multicast_weight_2x", op, ic_t, oc_t, st_2x, 2))
+    elif bool(op.attrs.get("allow_out_cluster", False)):
+        fan_hi = max(2, int_attr(op, "multicast_factor", 2))
+        sw_tbps = 1.22 * (m.stream_tbps / 1.40)
+        st_hi = (
+            Step(
+                f"mcast_w{fan_hi}x",
+                Engine.DMA,
+                (src_b * fan_hi) / (sw_tbps * 1e6),
+                (),
+                ip_k,
+                0,
+                src_b,
+            ),
+        )
+        st_1x = (Step("mcast_outcl", Engine.DMA, src_b / (sw_tbps * 1e6), (), ip_k, 0, src_b),)
+        out.append(make_candidate(f"multicast_weight_{fan_hi}x", op, ic_t, oc_t, st_hi, 2))
+        out.append(make_candidate("multicast_weight_outcl", op, ic_t, oc_t, st_1x, 2))
+    if bool(op.attrs.get("sub_bcast1", False)) or "bcast1_slice1" in op.attrs:
+        s0 = max(2, int_attr(op, "bcast1_slice0", int_attr(op, "slice0", 64)))
+        s1 = max(1, int_attr(op, "bcast1_slice1", int_attr(op, "slice1", 4)))
+        u_lo = sub_bcast_us(s1, m.broadcast1_start_us, m.clock_ghz)
+        u_hi = sub_bcast_us(s0 * s1, m.broadcast1_start_us, m.clock_ghz)
+        st_lo = (Step("sub_bc1_lo", Engine.SUB, u_lo, (), ip_k),)
+        st_hi = (Step(f"sub_bc1_s0_{s0}", Engine.SUB, u_hi, (), ip_k),)
+        out.append(make_candidate("sub_bcast1_s0_1", op, ic_t, oc_t, st_lo, 1))
+        out.append(make_candidate(f"sub_bcast1_s0_{s0}", op, ic_t, oc_t, st_hi, 1))
     if "prefetch_window_us" in op.attrs:
         pre_u = max(1.0, float_attr(op, "prefetch_window_us", 42.0)) * (1.40 / m.stream_tbps)
         tu_u = max(1.0, float_attr(op, "tu_consumer_us", 31.0)) * (2.0 / m.clock_ghz)
@@ -224,4 +199,29 @@ def iter_wave_modes(
                 2,
             )
         )
+    if bool(op.attrs.get("packed_bf16_router", False)) or "router_topk" in op.attrs:
+        exps = max(1, int_attr(op, "router_experts", 256))
+        topk = max(1, int_attr(op, "router_topk", 8))
+        if exps <= 256:
+            scale = (topk / 8.0) * clk
+            out.append(
+                make_candidate(
+                    "router_packed_bf16_topk",
+                    op,
+                    ic_t,
+                    oc_t,
+                    (Step("router_pk_bf16", Engine.MAIN, ROUTER_PACKED_US * scale, (), ip_k),),
+                    2,
+                )
+            )
+            out.append(
+                make_candidate(
+                    "router_unpacked_topk",
+                    op,
+                    ic_t,
+                    oc_t,
+                    (Step("router_unpk", Engine.MAIN, ROUTER_UNPACKED_US * scale, (), ip_k),),
+                    2,
+                )
+            )
     return out

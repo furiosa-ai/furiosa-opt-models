@@ -94,7 +94,7 @@ def emit_moe_dispatch(
 ) -> None:
     """Emit cluster-parallel SuperGroup vs single-expert to_spm MoE candidates for groups > 1."""
     m, (gc, mc, kc, nc), (ab, wb, ob) = w.m, w.dims, w.nbs
-    if gc <= 1 or not w.whbm or wb <= 0 or w.sh.fp4:
+    if gc <= 1 or not w.whbm or wb <= 0 or (w.sh.fp4 and not opts.moe.nvfp4_inter_local):
         return
     if target_names is not None and not any(
         ("supergroup" in nm or "single_expert" in nm or "pair_group" in nm) for nm in target_names

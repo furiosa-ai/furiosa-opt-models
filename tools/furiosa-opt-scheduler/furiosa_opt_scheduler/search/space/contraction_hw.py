@@ -20,50 +20,13 @@ from . import factorize as fac
 from .collective import SpCollectiveSpec, StepChain, monolithic_allreduce_steps, reduce_us
 from .collective_modes import pcie_floor_us
 from .cuts import CutCandidate, Step
+from .head_modes import (
+    DEFAULT_HW as DEFAULT_HW,
+    HwOptions as HwOptions,
+    head_pair_specs,
+    parse_hw_opts as parse_hw_opts,
+)
 from .loop_steps import SP_PAIRS, IoMap, SliceWork, build_contraction_steps, build_io
-
-
-@dataclass(frozen=True, slots=True)
-class HwOptions:
-    trf_db_passes: int = 0
-    trf_db_blocks: int = 4
-    tu_calls: int = 0
-    reduce_slices: int = 0
-    packet_k: int = 0
-    expanded_projs: int = 0
-    vau_fmas: int = 0
-    bcast1_row_split: bool = False
-    slice_feature_bytes: int = 0
-    commute_allreduce: bool = False
-    dp_head_proj: bool = False
-    vocab_shards: int = 1
-    allow_out_pad: bool = False
-
-
-DEFAULT_HW = HwOptions()
-
-
-def parse_hw_opts(op: pr.Op) -> HwOptions:
-    a = op.attrs
-
-    def ai(k: str, d: int = 0) -> int:
-        return int(v) if isinstance(v := a.get(k), (int, float)) else d
-
-    return HwOptions(
-        ai("trf_db_passes"),
-        max(1, ai("trf_db_blocks", 4)),
-        ai("tu_calls"),
-        ai("reduce_slices"),
-        ai("packet_k"),
-        ai("expanded_projs"),
-        ai("vau_fmas"),
-        bool(a.get("bcast1_row_split") or a.get("c0_dp_bcast1")),
-        ai("slice_feature_bytes"),
-        bool(a.get("commute_allreduce")),
-        bool(a.get("dp_head_proj") or a.get("allow_out_pad_2048")),
-        max(1, ai("vocab_shards", 1)),
-        bool(a.get("allow_out_pad_2048")),
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +88,7 @@ def emit_hw_modes(
             hw.bcast1_row_split,
             hw.commute_allreduce,
             hw.dp_head_proj,
+            hw.bf16_pair_parts,
         )
     )
     if not wants or wb <= 0:
@@ -233,15 +197,8 @@ def emit_hw_modes(
                 wdu,
             )
 
-    if hw.dp_head_proj:
-        odd_pen = 1.28 if (fp8 and nc % 512 == 256) else 1.0
-        head_m = laws.mac(m, max(1, mc * kc * nc), fp8=fp8, tu_cmds=2) + m.core_sync_us
-        emit_pair("dp_head_odd256" if odd_pen > 1.0 else "dp_head_even", head_m, wdu * odd_pen)
-        o_pad = math.ceil(nc / 2048) * 2048
-        if hw.allow_out_pad and o_pad > nc and (o_pad - nc) / nc < 0.02:
-            emit_pair("dp_head_pad2048", head_m * (o_pad / nc), wdu * (o_pad / nc))
-        if hw.vocab_shards >= 2 and wb * hw.vocab_shards > 536_870_912:
-            emit_pair("dp_head_replicated", head_m * hw.vocab_shards, wdu * hw.vocab_shards)
+    for hp in head_pair_specs(m, mc, kc, nc, wb, wdu, fp8=fp8, hw=hw):
+        emit_pair(hp.tag, hp.mac_us, hp.dma_us)
 
     full_ab = max(ab, math.ceil(gc * mc * w.sh.k * pr.dtype_bytes(w.dts[0])))
     if hw.commute_allreduce and need_ar and full_ab > 0 and ob > full_ab:

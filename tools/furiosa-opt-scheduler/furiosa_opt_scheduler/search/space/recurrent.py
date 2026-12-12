@@ -18,6 +18,7 @@ from .transfer_modes import attr_int
 CONV1D_VRF_ELEMS_PER_US: Final[float] = 640.0
 CONV1D_PER_ROW_HBM_US: Final[float] = 11.4
 CONV1D_ROW_SLICE_TARGET: Final[int] = 192
+CONV1D_HALO_CHUNK_US: Final[float] = 23.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +43,8 @@ def conv1d_tile_us(m: Machine, spec: ConvTileSpec) -> float:
     dma_tile = max(1, spec.state_dmas) * m.store_launch_us + (
         spec.tile_rows * spec.channels * 2.0
     ) / (m.stream_tbps * 1e6)
+    if act_sl >= sl_cl and spec.tile_rows >= 128:
+        dma_tile = max(dma_tile, CONV1D_HALO_CHUNK_US * (1.40 / m.stream_tbps))
     return tiles * (tu_tile + dma_tile)
 
 

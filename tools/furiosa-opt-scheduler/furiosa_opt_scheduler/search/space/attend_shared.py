@@ -9,6 +9,8 @@ from typing import Final
 from ...ir.program import Engine, Op, Program, ShapeTemplate, Space, TensorSpec, dtype_bytes
 from ...machine import laws
 from ...machine.spec import Machine
+from .attend_overlap import emit_fold_overlap, emit_page_topk, emit_sub_attend
+from .burst_modes import float_attr, int_attr
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .stos_modes import wave_pad_gather as wave_pad_gather
 from .transfer_modes import indirect_gather_us
@@ -25,6 +27,20 @@ FUSED_FOLD_DM_CAP: Final[int] = 131_072
 SHARED_PAGE_WAVE_US: Final[float] = 137.57
 
 
+SF_ATTRS = frozenset(
+    {
+        "direct_multicast_gather",
+        "shared_fold_tile_rows",
+        "shared_page_waves",
+        "shared_page_table",
+        "attend_fold_windows",
+        "fused_page_topk",
+        "idx_scores_bytes",
+        "sub_attend_blocks",
+    }
+)
+
+
 def padded_wave_rows(live_rows: int, wave_rows: int) -> int:
     """Round live local rows up to minimum-wave height ceil(live / Rw) * Rw."""
     rw = max(1, wave_rows)
@@ -33,15 +49,7 @@ def padded_wave_rows(live_rows: int, wave_rows: int) -> int:
 
 def wave_pad_attend(op: Op, prog: Program, m: Machine) -> list[CutCandidate]:
     """Price minimum-wave padding, direct multicast gather, fused-fold, and shared-page KV."""
-    wants_sf = any(
-        k in op.attrs
-        for k in (
-            "direct_multicast_gather",
-            "shared_fold_tile_rows",
-            "shared_page_waves",
-            "shared_page_table",
-        )
-    )
+    wants_sf = any(k in op.attrs for k in SF_ATTRS)
     if "min_wave_rows" not in op.attrs and not wants_sf:
         return []
     from .attend_paged import PipeMode, emit_pipe_cands
@@ -69,6 +77,10 @@ def wave_pad_attend(op: Op, prog: Program, m: Machine) -> list[CutCandidate]:
     if wants_sf and "min_wave_rows" not in op.attrs:
         res_sf: list[CutCandidate] = []
         qk, pv = base_macs // 2, base_macs - base_macs // 2
+        if "attend_fold_windows" in op.attrs:
+            emit_fold_overlap(op, ic, outs, m, kv_b, res_sf)
+        emit_page_topk(op, ic, outs, m, kv_b, res_sf)
+        emit_sub_attend(op, ic, outs, m, kv_b, res_sf)
         shared_fold_modes(
             op, ic, outs, m, rows=rows, kv_b=kv_b, qk=qk, pv=pv, fp8_o=fp8_o, res=res_sf
         )
@@ -99,13 +111,11 @@ def wave_pad_attend(op: Op, prog: Program, m: Machine) -> list[CutCandidate]:
 
 
 def attr_int(op: Op, key: str, default: int) -> int:
-    raw = op.attrs.get(key, default)
-    return max(1, int(raw) if isinstance(raw, (int, float)) else default)
+    return max(1, int_attr(op, key, default))
 
 
 def attr_float(op: Op, key: str, default: float) -> float:
-    raw = op.attrs.get(key, default)
-    return max(0.0, float(raw) if isinstance(raw, (int, float)) else default)
+    return max(0.0, float_attr(op, key, default))
 
 
 def shared_fold_modes(
@@ -165,16 +175,8 @@ def shared_fold_modes(
                     ("shared_fused_fold", fus_u, 6),
                     ("shared_unfused_fold", unf_u, 5),
                 ):
-                    res.append(
-                        make_candidate(
-                            f"attend_{nm}_{sfx}",
-                            op,
-                            ic_k,
-                            oc,
-                            (Step(nm, Engine.MAIN, u, (), ip),),
-                            pg,
-                        )
-                    )
+                    st_ff = (Step(nm, Engine.MAIN, u, (), ip),)
+                    res.append(make_candidate(f"attend_{nm}_{sfx}", op, ic_k, oc, st_ff, pg))
     if "shared_page_waves" in op.attrs or bool(op.attrs.get("shared_page_table", False)):
         w_cnt = attr_int(op, "shared_page_waves", max(1, math.ceil(rows / 64)))
         g_sh = indirect_gather_us(m, max(1, kv_b), attr_int(op, "page_atom_bytes", 16_384))
@@ -231,6 +233,7 @@ def emit_shared_prefix(
     )
     pa_u = max(1.0, attr_float(op, "phase_a_us", 55.0))
     tl_u = attr_float(op, "tail_us", 15.6)
+    carry_u = 28.0 * (2.0 / m.clock_ghz) if attr_int(op, "packed_tiles", 0) >= 4 else 0.0
     het_u = wins * HETERO_GATHER_WIN_US * (win_b / 2_097_152.0) / bw_sc
     ip, ic_t = tuple(range(len(op.inputs))), tuple(ic)
     for sp in (Space.DM, Space.HBM):
@@ -251,7 +254,7 @@ def emit_shared_prefix(
         )
         st_sr = (
             Step("pfx_ser_g", Engine.DMA, wins * g_win, (), ip, 0, wins * win_b),
-            Step("pfx_ser_m", Engine.MAIN, wins * (pa_u + tl_u), (0,), ip),
+            Step("pfx_ser_m", Engine.MAIN, wins * (pa_u + tl_u + carry_u), (0,), ip),
         )
         st_ht = (
             Step("pfx_het_g", Engine.DMA, het_u, (), ip, 0, wins * win_b),

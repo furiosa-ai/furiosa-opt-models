@@ -18,6 +18,8 @@ AR_STRIDED_DEC_EXTRA_US: Final[float] = 6.1
 PCIE_BCAST2_CONTIG_GBPS: Final[float] = 41.0
 PCIE_BCAST2_STRIDED_GBPS: Final[float] = 21.0
 PCIE_BCAST2_MIN_BURST: Final[int] = 1_280
+PCIE_OUT_AR_GBPS: Final[float] = 16.3
+AR_ROUND_SYNC_US: Final[float] = 12.0
 TP4_ONLY_COLLECTIVES = frozenset(
     {"reduce_scatter", "all_gather", "broadcast", "all_to_all", "fast_allreduce"}
 )
@@ -79,12 +81,26 @@ def four_chip_alts(
     co = int(raw_co) if isinstance(raw_co, (int, float)) else 0
     can_commute = 0 < ci < co
     wants_ov = bool(op.attrs.get("allow_mc_overlap", False)) or "tdma_ops_in_closure" in op.attrs
-    if not use_floor and not can_commute and not wants_ov:
+    wants_rnd = bool(op.attrs.get("allreduce_rounds", False)) or "allreduce_chips" in op.attrs
+    if not use_floor and not can_commute and not wants_ov and not wants_rnd:
         return ()
     sp = "hbm" if hbm else "dm"
     bounce = m.pdma_hbm_bounce_us if hbm else 0.0
     eb = max(0.5, in_eb)
     out: list[PairAlt] = []
+    if wants_rnd:
+        raw_nc = op.attrs.get("allreduce_chips", m.chips)
+        nc = max(2, int(raw_nc) if isinstance(raw_nc, (int, float)) else max(2, m.chips))
+        bw_out = PCIE_OUT_AR_GBPS * (m.pcie_upstream_gbps / 45.90)
+        sync_u = AR_ROUND_SYNC_US * (2.0 / m.clock_ghz)
+        b_1rnd = (nc - 1) * pay
+        b_2rnd = round((2.0 * (nc - 1) / nc) * pay)
+        u_1rnd = sync_u + b_1rnd / (bw_out * 1_000.0) + bounce
+        u_2rnd = 2.0 * sync_u + b_2rnd / (bw_out * 1_000.0) + bounce
+        out.append(PairAlt(f"pcie_{tag}_1rnd_bcast_{sp}", u_1rnd, b_1rnd))
+        out.append(PairAlt(f"pcie_{tag}_2rnd_rs_ag_{sp}", u_2rnd, b_2rnd))
+        if not use_floor and not can_commute and not wants_ov:
+            return out
 
     def packed_4bit_us(nbytes: int) -> PairAlt:
         pay4 = max(1, math.ceil(nbytes * (0.5 / eb)))

@@ -22,10 +22,13 @@ DM_SHIFT_PACKED_US: Final[float] = 1.5
 STOS_SHATTER_GBPS: Final[float] = 14.0
 STOS_ALIGNED_GBPS: Final[float] = 200.0
 DM_REPACK_XSLICE_GBPS: Final[float] = 155.0
+DM_REPACK_FLOOR_US: Final[float] = 6.5
 HBM_DIRECT_NORM_GBPS: Final[float] = 250.0
 HBM_BCAST_256B_GBPS: Final[float] = 1_100.0
 STRIDED_64B_TBPS: Final[float] = 0.287
 WIDE_256B_TBPS: Final[float] = 1.30
+DM_VIEW_SHATTER_GBPS: Final[float] = 0.17
+TU_COMMIT_VIEW_US: Final[float] = 1.5
 
 
 def conv1d_vrf_modes(
@@ -115,27 +118,19 @@ def stos_shatter_modes(
         fan_hi = max(16, dst_sl // src_lo)
         u_f8 = tb / (STOS_ALIGNED_GBPS * bw_sc * 1_000.0)
         u_fhi = u_f8 * (fan_hi / 8.0)
-        out.append(
-            make_candidate(
-                "burst_dm_fan8", op, ic_t, oc_t, (Step("burst_f8", Engine.DMA, u_f8, (), ip_k),), 2
-            )
-        )
-        out.append(
-            make_candidate(
-                f"burst_dm_fan{fan_hi}",
-                op,
-                ic_t,
-                oc_t,
-                (Step(f"burst_f{fan_hi}", Engine.DMA, u_fhi, (), ip_k),),
-                2,
-            )
-        )
+        st_f8 = (Step("burst_f8", Engine.DMA, u_f8, (), ip_k),)
+        st_fhi = (Step(f"burst_f{fan_hi}", Engine.DMA, u_fhi, (), ip_k),)
+        out.append(make_candidate("burst_dm_fan8", op, ic_t, oc_t, st_f8, 2))
+        out.append(make_candidate(f"burst_dm_fan{fan_hi}", op, ic_t, oc_t, st_fhi, 2))
     if (
         bool(op.attrs.get("dm_cross_slice_repack", False)) or "repack_src_slices" in op.attrs
     ) and tb > 0:
         direct_u = tb / (HBM_DIRECT_NORM_GBPS * bw_sc * 1_000.0)
         stage_u = tb / (WIDE_256B_TBPS * bw_sc * 1e6)
-        repack_u = tb / (DM_REPACK_XSLICE_GBPS * bw_sc * 1_000.0)
+        n_ten = max(1, attr_int(op, "repack_tensors", 1))
+        repack_u = max(
+            tb / (DM_REPACK_XSLICE_GBPS * bw_sc * 1_000.0), n_ten * DM_REPACK_FLOOR_US * clk
+        )
         st_dir = (Step("direct_hbm_norm", Engine.DMA, direct_u, (), ip_k, 0, tb),)
         st_rep = (
             Step("stage_hbm_read", Engine.DMA, stage_u, (), ip_k, 0, tb),
@@ -143,6 +138,31 @@ def stos_shatter_modes(
         )
         out.append(make_candidate("dma_direct_hbm_norm", op, ic_t, oc_t, st_dir, 2))
         out.append(make_candidate("dma_staged_dm_repack", op, ic_t, oc_t, st_rep, 3))
+        if bool(op.attrs.get("allow_inter_transpose", False)):
+            flits = max(1, math.ceil(tb / max(1, m.slices_per_chip * m.flit_bytes)))
+            xp_u = laws.inter_transpose(m, flits, slice1=4, slice0=1)
+            out.append(
+                make_candidate(
+                    "dma_inter_transpose_repack",
+                    op,
+                    ic_t,
+                    oc_t,
+                    (Step("inter_xp_repack", Engine.SUB, xp_u, (), ip_k),),
+                    2,
+                )
+            )
+    if (
+        "dm_view_inner_bytes" in op.attrs or bool(op.attrs.get("strided_dm_view", False))
+    ) and tb > 0:
+        inner_b = max(1, attr_int(op, "dm_view_inner_bytes", 16))
+        views = max(1, attr_int(op, "dm_view_copies", 4))
+        if inner_b < 256:
+            shat_u = tb / (DM_VIEW_SHATTER_GBPS * (inner_b / 16.0) * bw_sc * 1_000.0)
+            tu_u = views * TU_COMMIT_VIEW_US * clk
+            st_shat = (Step("dm_view_shat", Engine.DMA, shat_u, (), ip_k),)
+            st_tu = (Step("tu_xp_commit", Engine.MAIN, tu_u, (), ip_k),)
+            out.append(make_candidate("dm_view_strided_shatter", op, ic_t, oc_t, st_shat, 2))
+            out.append(make_candidate("tu_transpose_commit_view", op, ic_t, oc_t, st_tu, 2))
     out.extend(iter_wave_modes(op, ic_t, oc_t, ip_k, tb, m))
     return out
 

@@ -177,7 +177,7 @@ def build_contractions(
         if kc == 1 and nc == 1 and gc > 1:
             emit_scale_restore(w, seen, cands, sp_meta)
             continue
-        if (gc > 1 and opts.moe.active) or opts.hw.dp_head_proj:
+        if (gc > 1 and opts.moe.active) or opts.hw.dp_head_proj or opts.hw.bf16_pair_parts > 0:
             emit_active_contraction_modes(
                 w, seen, cands, sp_meta, opts=opts, target_names=target_names
             )

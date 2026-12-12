@@ -15,22 +15,12 @@ from ...machine import (
     pdma_fifo_laws as pfl,
 )
 from ...machine.spec import Machine
+from .burst_modes import aligned_store_modes, int_attr as attr_int
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .dma_modes import multicast_hw_modes
 from .fusion import build_io_cuts
-from .sram_modes import (
-    aligned_store_modes,
-    bcast_ring_reject,
-    hbm_bcast_cand,
-    iter_wave_modes,
-    weight_mcast_modes,
-)
+from .sram_modes import bcast_ring_reject, hbm_bcast_cand, iter_wave_modes, weight_mcast_modes
 from .transfer_modes import multicast_sram_us
-
-
-def attr_int(op: Op, key: str, default: int = 0) -> int:
-    raw = op.attrs.get(key)
-    return int(raw) if isinstance(raw, (int, float)) else default
 
 
 def switch_ring_cands(
@@ -196,25 +186,28 @@ def unaligned_store_candidates(
 ) -> Sequence[CutCandidate] | None:
     """Price sub-256B HBM store/DestinationIndirect RMW cliff vs 256-B aligned BurstDm staging."""
     atom_b = attr_int(op, "atom_bytes", attr_int(op, "dest_atom_bytes", 0))
-    fallback_b = atom_b or (attr_int(op, "burst_bytes", 0) if scatter_layout else 0)
-    run_b = attr_int(op, "run_bytes", attr_int(op, "slice_run_bytes", fallback_b))
+    fb_b = (
+        attr_int(op, "burst_bytes", 256 if "unique_dummy_addrs" in op.attrs else 0)
+        if scatter_layout
+        else attr_int(op, "slice_write_bytes", 0)
+    )
+    run_b = attr_int(op, "run_bytes", attr_int(op, "slice_run_bytes", atom_b or fb_b))
     if run_b <= 0 or store_b <= 0:
         return None
-    ip_t = tuple(ip)
-    oc = build_io_cuts(op, ins, outs, Space.HBM).out_cuts
+    ip_t, oc = tuple(ip), build_io_cuts(op, ins, outs, Space.HBM).out_cuts
     raw_u = brl.unaligned_hbm_store_rmw_us(m, store_b, run_b).store_us
     ic_dm = (
         (make_tpl(ins[0], Space.DM), *(make_tpl(t, Space.HBM) for t in ins[1:]))
         if (scatter_layout and ins)
         else build_io_cuts(op, ins, outs, Space.DM).in_cuts
     )
-    if run_b % brl.HBM_WRITE_UNIT_BYTES == 0:
-        st_a = (Step(f"{prefix}_aligned_256b", Engine.DMA, raw_u, (), ip_t, 0, store_b),)
-        return (make_candidate(f"{prefix}_aligned_256b_dm", op, ic_dm, oc, st_a, 1),)
     if l27 := aligned_store_modes(
         op, ic_dm, oc, ip_t, store_b, run_b, m, prefix=prefix, scatter_layout=scatter_layout
     ):
         return tuple(l27)
+    if run_b % brl.HBM_WRITE_UNIT_BYTES == 0:
+        st_a = (Step(f"{prefix}_aligned_256b", Engine.DMA, raw_u, (), ip_t, 0, store_b),)
+        return (make_candidate(f"{prefix}_aligned_256b_dm", op, ic_dm, oc, st_a, 1),)
     aligned_run = math.ceil(run_b / brl.HBM_WRITE_UNIT_BYTES) * brl.HBM_WRITE_UNIT_BYTES
     stage_u = laws.tdma(m, max(64, math.ceil(store_b / m.slices_per_chip)), run_bytes=256)
     burst_u = brl.unaligned_hbm_store_rmw_us(m, store_b, aligned_run).store_us
