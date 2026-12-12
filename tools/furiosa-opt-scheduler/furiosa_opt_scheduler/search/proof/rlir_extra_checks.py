@@ -1,0 +1,152 @@
+"""TCB-pure RLIR extra detectors: DM bank NoC-timeout, CF-entry drain, merge-sync, Sub/TDMA."""
+
+from __future__ import annotations
+
+from ...ir.program import Engine
+from ...ir.rlir import RlirGraph, command_engine, price_rlir_command_us
+from ...machine.spec import Machine
+from .rlir_defects import (
+    DM_BANK_CYCLE_BYTES,
+    DM_NOC_UTIL_CAP_PCT,
+    DefectKind,
+    RlirDefect,
+    cmd_hay,
+    overlaps,
+    parse_tag,
+)
+
+
+def detect_extra_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
+    """Detect DM bank NoC-timeout, CF-entry drain, merge-sync, Sub/TDMA, and source barriers."""
+    defects: list[RlirDefect] = []
+    by_path = {cmd.path: cmd for cmd in graph.commands}
+    mains = [c for c in graph.commands if command_engine(c) == Engine.MAIN]
+    sram_dmas = [
+        c
+        for c in graph.commands
+        if command_engine(c) == Engine.DMA
+        and any(k in cmd_hay(c) for k in ("sram -> sram", "sram_to_sram", "tdma"))
+    ]
+    has_scatter = any("scatter" in cmd_hay(c) for c in graph.commands)
+
+    for cmd in graph.commands:
+        eng, hay = command_engine(cmd), cmd_hay(cmd)
+        cmd_us, low_kind = price_rlir_command_us(machine, cmd), cmd.kind.lower()
+
+        m_util, s_util = parse_tag(hay, "main_dmn_util"), parse_tag(hay, "sub_dmn_util")
+        stride = parse_tag(hay, "inner_stride")
+        triple_ov = (
+            eng == Engine.SUB
+            and any(overlaps(cmd, m_c) for m_c in mains)
+            and any(overlaps(cmd, d_c) for d_c in sram_dmas)
+        )
+        if (
+            "dm_noc_timeout" in hay
+            or "bank_conflict" in hay
+            or (
+                m_util is not None
+                and s_util is not None
+                and (m_util + s_util) >= DM_NOC_UTIL_CAP_PCT
+            )
+            or (stride is not None and stride > 0 and stride % DM_BANK_CYCLE_BYTES == 0)
+            or triple_ov
+        ):
+            why = (
+                f"inner_stride={stride}B hits {DM_BANK_CYCLE_BYTES}B bank cycle"
+                if (stride is not None and stride > 0 and stride % DM_BANK_CYCLE_BYTES == 0)
+                else (cmd.name or cmd.kind)
+            )
+            defects.append(RlirDefect(DefectKind.DM_BANK_TIMEOUT, cmd.path, max(cmd_us, 0.70), why))
+
+        inflight_cf = low_kind in ("branch", "if") and any(
+            (dep_c := by_path.get(dep)) is not None
+            and command_engine(dep_c) == Engine.DMA
+            and dep_c.end > cmd.begin
+            for dep in cmd.deps
+        )
+        if "cf_entry_drain" in hay or "main_before_if" in hay or inflight_cf:
+            defects.append(
+                RlirDefect(
+                    DefectKind.BRANCH_DRAIN,
+                    cmd.path,
+                    max(cmd_us, machine.branch_exit_drain_us),
+                    cmd.name or "in-flight DMA drain at branch entry",
+                )
+            )
+
+        loop_lim = parse_tag(hay, "loop_limit") or 1
+        in_loop = "/loop" in cmd.path.lower() or loop_lim > 1
+        if "merge_pending_sync" in hay or ("dram_reuse" in hay and (in_loop or has_scatter)):
+            defects.append(
+                RlirDefect(
+                    DefectKind.MERGE_SYNC,
+                    cmd.path,
+                    max(cmd_us, machine.loop_barrier_drain_us),
+                    cmd.name or "merge-pending DramReuse ClusterSync",
+                )
+            )
+
+        sub_tdma_dep = eng == Engine.SUB and any(
+            (dep_c := by_path.get(dep)) is not None
+            and command_engine(dep_c) == Engine.DMA
+            and (cmd.begin - dep_c.begin) / 1000.0 > machine.sync_us
+            for dep in cmd.deps
+        )
+        sub_bcast_vru = (
+            eng == Engine.SUB
+            and "custombroadcast" in hay.replace("_", "")
+            and any(
+                overlaps(cmd, m_c)
+                and any(k in cmd_hay(m_c) for k in ("reduce", "vru", "interslice"))
+                for m_c in mains
+            )
+        )
+        if "sub_across_tdma" in hay or "sub_bcast_vru" in hay or sub_tdma_dep or sub_bcast_vru:
+            defects.append(
+                RlirDefect(
+                    DefectKind.SUB_TDMA_STALL,
+                    cmd.path,
+                    max(cmd_us, machine.sync_us),
+                    cmd.name or "Sub serialized behind TDMA or ring-contended with Main VRU",
+                )
+            )
+
+        dma_deps = [
+            by_path[dep]
+            for dep in cmd.deps
+            if dep in by_path and command_engine(by_path[dep]) == Engine.DMA
+        ]
+        main_deps = [
+            by_path[dep]
+            for dep in cmd.deps
+            if dep in by_path and command_engine(by_path[dep]) == Engine.MAIN
+        ]
+        sync_dma_stall = (
+            eng == Engine.SYNC
+            and bool(dma_deps)
+            and bool(main_deps)
+            and max(d.end for d in dma_deps) > max(m_c.end for m_c in main_deps)
+            and (max(d.end for d in dma_deps) - max(m_c.end for m_c in main_deps)) / 1000.0
+            > machine.sync_us
+        )
+        if (
+            "source_order_barrier" in hay
+            or "sub_after_dma" in hay
+            or "ve_sink_before_fill" in hay
+            or "pdma_tdma_waw" in hay
+            or sync_dma_stall
+        ):
+            stall_us = (
+                (max(d.end for d in dma_deps) - max(m_c.end for m_c in main_deps)) / 1000.0
+                if sync_dma_stall
+                else max(cmd_us, machine.sync_us)
+            )
+            defects.append(
+                RlirDefect(
+                    DefectKind.SOURCE_BARRIER,
+                    cmd.path,
+                    stall_us,
+                    cmd.name or "source-order barrier exposes DMA/VE stall",
+                )
+            )
+    return defects

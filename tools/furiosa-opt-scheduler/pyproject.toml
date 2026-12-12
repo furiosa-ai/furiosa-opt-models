@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=77", "wheel>=0.43"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "furiosa-opt-scheduler"
+version = "0.1.0"
+description = "Certifying pre-compile scheduler and cost model for FuriosaAI RNGD"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = [
+    "cyclopts>=3.0",
+    "networkx>=3.2",
+    "numpy>=1.24",
+    "ortools>=9.11",
+    "pydantic>=2.10",
+    "zstandard>=0.21",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "z3-solver>=4.12",
+]
+
+[project.scripts]
+furiosa-opt-scheduler = "furiosa_opt_scheduler.cli:main"
+furiosa-opt-schedule = "furiosa_opt_scheduler.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["furiosa_opt_scheduler*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+combine-as-imports = true
+split-on-trailing-comma = false
+
+[tool.ruff.format]
+docstring-code-format = true
+
+[tool.basedpyright]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+include = ["furiosa_opt_scheduler", "tests"]
+extraPaths = ["."]
+exclude = ["**/__pycache__", "**/.venv", "**/build", "**/dist"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
