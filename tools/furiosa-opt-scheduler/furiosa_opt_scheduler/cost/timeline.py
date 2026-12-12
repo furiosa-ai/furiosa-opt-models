@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, assert_never
@@ -10,7 +10,12 @@ from typing import Final, assert_never
 from ..ir.program import Engine, FrozenMapping
 from ..machine.redistribute_laws import sram_to_sram_main_contention_us
 from ..machine.spec import Machine
-from .clock import ZERO_CLOCK, SpanBuffers, StreamInterval as StreamInterval
+from .clock import (
+    ZERO_CLOCK,
+    SpanBuffers,
+    StreamInterval as StreamInterval,
+    peak_sram_liveness as peak_sram_liveness,
+)
 from .contention import (
     BurstFloor as BurstFloor,
     dma_burst_us,
@@ -22,6 +27,8 @@ from .contention import (
 
 PCIE_UNIDIR_4CHIP_GBPS: Final[float] = 34.0
 PCIE_UNIDIR_SETUP_US: Final[float] = 5.0
+PCIE_PEER_TDMA_GBPS: Final[float] = 35.0
+PCIE_PEER_PDMA_GBPS: Final[float] = 19.3
 SRAM_WRITE_TBPS: Final[float] = 1.22
 SUB_VRF_SYNC_US: Final[float] = 2.25
 IF_DRAINED_BARRIER_US: Final[float] = 11.0
@@ -55,6 +62,8 @@ class DmPortMode(StrEnum):
 class PcieFloorMode(StrEnum):
     NONE = "none"
     UNIDIR_4CHIP = "unidir_4chip"
+    PEER_TDMA = "peer_tdma"
+    PEER_PDMA = "peer_pdma"
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,12 +171,17 @@ def simulate_timeline(
         elif st.engine == Engine.SUB:
             dur = max(dur, sub_step_us(st.ring_hops, st.burst, machine))
         if st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
+            sc_p = machine.pcie_upstream_gbps / 45.90
             match st.pcie_floor:
                 case PcieFloorMode.NONE:
                     pass
                 case PcieFloorMode.UNIDIR_4CHIP:
-                    bw_gbps = PCIE_UNIDIR_4CHIP_GBPS * (machine.pcie_upstream_gbps / 45.90)
+                    bw_gbps = PCIE_UNIDIR_4CHIP_GBPS * sc_p
                     dur = max(dur, PCIE_UNIDIR_SETUP_US + st.pcie_bytes / (bw_gbps * 1_000.0))
+                case PcieFloorMode.PEER_TDMA:
+                    dur = max(dur, st.pcie_bytes / (PCIE_PEER_TDMA_GBPS * sc_p * 1_000.0))
+                case PcieFloorMode.PEER_PDMA:
+                    dur = max(dur, st.pcie_bytes / (PCIE_PEER_PDMA_GBPS * sc_p * 1_000.0))
                 case unreachable:
                     assert_never(unreachable)
         end = ready + dur
@@ -228,47 +242,3 @@ def simulate_timeline(
     return TimelineResult(
         max(ends) + cont, busy.to_mapping(), cont, peak_sram, tuple(starts), tuple(ends)
     )
-
-
-def peak_sram_liveness(
-    op_working_pages: Sequence[int],
-    op_inputs: Sequence[tuple[int, ...]],
-    op_outputs: Sequence[tuple[int, ...]],
-    tensor_pages: Mapping[int, int],
-    *,
-    external_outputs: Iterable[int] = (),
-    cross_stage_pairs: Sequence[tuple[int, int]] = (),
-    external_inputs: Iterable[int] | None = None,
-) -> int:
-    n = len(op_working_pages)
-    if n == 0:
-        return 0
-    ext_out = set(external_outputs)
-    ext_in = set(external_inputs) if external_inputs is not None else None
-    last_use = {v: i for i, ins in enumerate(op_inputs) for v in ins}
-    for v in ext_out:
-        last_use[v] = n
-    produced = {v for outs in op_outputs for v in outs}
-    live = {
-        v
-        for ins in op_inputs
-        for v in ins
-        if v not in produced and tensor_pages.get(v, 0) > 0 and (ext_in is None or v in ext_in)
-    }
-    snaps: list[set[int]] = []
-    peak = sum(tensor_pages.get(v, 0) for v in live)
-    for i in range(n):
-        if ext_in is not None:
-            live.update(v for v in op_inputs[i] if v not in produced and tensor_pages.get(v, 0) > 0)
-        live.update(v for v in op_outputs[i] if tensor_pages.get(v, 0) > 0)
-        snaps.append(set(live))
-        peak = max(peak, op_working_pages[i] + sum(tensor_pages.get(v, 0) for v in live))
-        live = {v for v in live if last_use.get(v, -1) > i or v in ext_out}
-    for a, b in cross_stage_pairs:
-        if 0 <= a < n and 0 <= b < n:
-            u = snaps[a] | snaps[b]
-            peak = max(
-                peak,
-                op_working_pages[a] + op_working_pages[b] + sum(tensor_pages.get(v, 0) for v in u),
-            )
-    return peak

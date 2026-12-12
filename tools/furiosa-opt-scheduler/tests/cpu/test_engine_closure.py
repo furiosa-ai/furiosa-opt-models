@@ -4178,3 +4178,326 @@ def test_conv1d_block128_vrf_cap_gqa_zerocopy_fold_tp_vocab_and_if_const() -> No
     assert DefectKind.ROLLED_DEAD_ARM not in {
         d.kind for d in verify_rlir(sol_hd.certificate, clean_if, m2).defects
     }
+
+
+def test_inplace_fold_carry_liveness_avoids_double_count_and_preserves_overlap_soundness() -> None:
+    """In-place Fold loop-carried DM buffers alias one physical slot; overlapping carries do not."""
+    from furiosa_opt_scheduler.cost.timeline import peak_sram_liveness
+    from furiosa_opt_scheduler.ir.program import Fold
+    from furiosa_opt_scheduler.ir.unroll import unroll_program
+
+    m = Machine()
+    page_b = m.slices_per_chip * m.sram_page_bytes
+    sizes = (2, 2, 3, 3, 1, 1)
+    tensors: dict[int, TensorSpec] = {}
+    for idx, pgs in enumerate(sizes, start=1):
+        nb = pgs * page_b
+        for base in (0, 10, 20, 30):
+            tensors[base + idx] = TensorSpec(
+                base + idx,
+                f"c{idx}_{base}",
+                Space.DM,
+                "bf16",
+                FrozenMapping({"R": pgs * 32, "H": 4096}),
+                nb,
+            )
+    in_v = (1, 2, 3, 4, 5, 6)
+    ci_v = (11, 12, 13, 14, 15, 16)
+    co_v = (21, 22, 23, 24, 25, 26)
+    out_v = (31, 32, 33, 34, 35, 36)
+    body_op = Op("step", "ve", OpRole.VE, ci_v, co_v)
+    fld = Fold("loop_12p", "g", 4, in_v, ci_v, co_v, out_v, (body_op,), max_back_edge_pages=16)
+    prog = Program("fold_12p_inplace", in_v, out_v, (fld,), FrozenMapping(tensors))
+    tr = unroll_program(prog)
+    t_pg = {
+        v: max(1, tr.tensors[v].nbytes // page_b)
+        for uo in tr.ops
+        for v in (*uo.op.inputs, *uo.op.outputs)
+    }
+    aliases = {e.next_vid: e.prev_vid for e in tr.carry_edges}
+    peak_aliased = peak_sram_liveness(
+        [1] * len(tr.ops),
+        [u.op.inputs for u in tr.ops],
+        [u.op.outputs for u in tr.ops],
+        t_pg,
+        external_outputs=tr.ext_outputs,
+        external_inputs=prog.inputs,
+        carry_aliases=aliases,
+    )
+    assert peak_aliased == 13 <= m.sram_pages
+    sol = fos.solve(prog, SearchSpec(machine=m))
+    assert sol.verdict.verified
+
+    t_ov = {
+        1: TensorSpec(1, "s0", Space.DM, "bf16", FrozenMapping({"R": 128, "H": 4096}), 4 * page_b),
+        2: TensorSpec(
+            2, "s_ci", Space.DM, "bf16", FrozenMapping({"R": 128, "H": 4096}), 4 * page_b
+        ),
+        3: TensorSpec(
+            3, "s_co", Space.DM, "bf16", FrozenMapping({"R": 128, "H": 4096}), 4 * page_b
+        ),
+        4: TensorSpec(4, "tmp", Space.DM, "bf16", FrozenMapping({"R": 32, "H": 4096}), 1 * page_b),
+        5: TensorSpec(5, "s_o", Space.DM, "bf16", FrozenMapping({"R": 128, "H": 4096}), 4 * page_b),
+    }
+    op_a = Op("write_new", "ve", OpRole.VE, (), (3,))
+    op_b = Op("read_old", "ve", OpRole.VE, (2, 3), (4,))
+    fld_ov = Fold("loop_ov", "g", 2, (1,), (2,), (3,), (5,), (op_a, op_b), max_back_edge_pages=16)
+    p_ov = Program("fold_overlap", (1,), (5,), (fld_ov,), FrozenMapping(t_ov))
+    tr_ov = unroll_program(p_ov)
+    t_pg_ov = {
+        v: max(1, tr_ov.tensors[v].nbytes // page_b)
+        for uo in tr_ov.ops
+        for v in (*uo.op.inputs, *uo.op.outputs)
+    }
+    peak_ov = peak_sram_liveness(
+        [1] * len(tr_ov.ops),
+        [u.op.inputs for u in tr_ov.ops],
+        [u.op.outputs for u in tr_ov.ops],
+        t_pg_ov,
+        external_outputs=tr_ov.ext_outputs,
+        external_inputs=p_ov.inputs,
+        carry_aliases={e.next_vid: e.prev_vid for e in tr_ov.carry_edges},
+    )
+    assert peak_ov >= 9
+
+
+def test_peer_pcie_jensen_allw_slottable_vfilter_manifold_and_sync_hoist_laws() -> None:
+    """Verify peer PCIe, Jensen floor, 2-AllW, SlotTable, vfilter, manifold, and sync laws."""
+    from furiosa_opt_scheduler.cost.contention import grouped_jensen_us, sync_hoist_gain
+
+    m, m2 = Machine(), Machine(chips=2)
+
+    tl_td = simulate_timeline(
+        (
+            TimelineStep(
+                "a2a_tdma",
+                Engine.COLLECTIVE,
+                1.0,
+                (),
+                4_260_000,
+                pcie_floor=PcieFloorMode.PEER_TDMA,
+            ),
+        ),
+        m2,
+    )
+    tl_pd = simulate_timeline(
+        (
+            TimelineStep(
+                "a2a_pdma",
+                Engine.COLLECTIVE,
+                1.0,
+                (),
+                4_260_000,
+                pcie_floor=PcieFloorMode.PEER_PDMA,
+            ),
+        ),
+        m2,
+    )
+    assert 115.0 < tl_td.makespan_us < 126.0
+    assert tl_pd.makespan_us > tl_td.makespan_us * 1.6
+
+    ts_p = {
+        0: TensorSpec(0, "x", Space.DM, "fp8", FrozenMapping({"R": 1024, "H": 4096}), 4_194_304),
+        1: TensorSpec(1, "y", Space.DM, "fp8", FrozenMapping({"R": 1024, "H": 4096}), 4_194_304),
+    }
+    op_p = Op(
+        "peer_a2a",
+        "all_to_all",
+        OpRole.PCIE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping(
+            {
+                "collective": "all_to_all",
+                "peer_tdma_vs_pdma": True,
+                "overlap_main_us": 36.0,
+                "concurrent_tdma_pcie": True,
+            }
+        ),
+    )
+    p_peer = Program("peer_a2a_prog", (0,), (1,), (op_p,), FrozenMapping(ts_p), chips_hint=2)
+    pk_peer = populate_all(p_peer, m2, chips=2)
+    c_td = next(c for c in pk_peer.raw["peer_a2a"] if "peer_tdma_ov_" in c.name)
+    c_pd = next(c for c in pk_peer.raw["peer_a2a"] if "peer_pdma_" in c.name)
+    assert c_pd.cp_us() > c_td.cp_us() * 2.5
+
+    g_main = [122.0, 99.8, 66.3, 53.5, 25.0, 21.0, 22.0, 21.0]
+    g_hbm = [32.0, 32.0, 32.0, 32.0, 42.0, 40.0, 38.0, 36.0]
+    j_fl = grouped_jensen_us(g_main, g_hbm)
+    agg_fl = max(sum(g_main), sum(g_hbm))
+    assert j_fl - agg_fl == pytest.approx(67.0, abs=0.1)
+
+    ts_m = {
+        0: TensorSpec(
+            0, "x", Space.DM, "bf16", FrozenMapping({"Rows": 512, "Hidden": 4096}), 4_194_304
+        ),
+        1: TensorSpec(
+            1,
+            "w",
+            Space.HBM,
+            "fp4",
+            FrozenMapping({"E": 64, "H": 4096}),
+            100_000_000,
+            weight_bytes=100_000_000,
+        ),
+        2: TensorSpec(
+            2, "y", Space.DM, "bf16", FrozenMapping({"Rows": 512, "Hidden": 4096}), 4_194_304
+        ),
+    }
+    op_ffn = Op(
+        "moe_ffn",
+        "grouped_expert_ffn",
+        OpRole.PROJ,
+        (0, 1),
+        (2,),
+        attrs=FrozenMapping(
+            {
+                "live_rows": 512,
+                "experts": 64,
+                "active_groups": 18,
+                "down_hold_quarters": 110,
+                "allw_double_buf": True,
+                "group_main_us": g_main,
+                "group_hbm_us": g_hbm,
+            }
+        ),
+    )
+    p_ffn = Program("moe_allw", (0, 1), (2,), (op_ffn,), FrozenMapping(ts_m), chips_hint=2)
+    pk_ffn = populate_all(p_ffn, m2, chips=2)
+    c_j = next(c for c in pk_ffn.raw["moe_ffn"] if c.name.startswith("moe_grouped_jensen_"))
+    c_2w = next(c for c in pk_ffn.raw["moe_ffn"] if c.name.startswith("moe_2allw_overlap_"))
+    c_1w = next(c for c in pk_ffn.raw["moe_ffn"] if c.name.startswith("moe_1allw_serial_"))
+    assert c_j.cp_us() == pytest.approx(j_fl, abs=0.1)
+    assert c_2w.cp_us() < c_1w.cp_us() - 100.0
+    assert c_2w.sram_pages == 6 and c_1w.sram_pages == 3
+
+    ts_cb = {
+        0: TensorSpec(
+            0, "st", Space.HBM, "bf16", FrozenMapping({"R": 2048, "H": 4096}), 16_777_216
+        ),
+        1: TensorSpec(
+            1, "co", Space.HBM, "bf16", FrozenMapping({"R": 2048, "H": 4096}), 16_777_216
+        ),
+    }
+    op_cb = Op(
+        "combine",
+        "expert_combine",
+        OpRole.VE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"live_rows": 2048, "hidden": 4096, "slot_table_bytes": 100_663_296}),
+    )
+    p_cb = Program("cb_slottable", (0,), (1,), (op_cb,), FrozenMapping(ts_cb), chips_hint=2)
+    pk_cb = populate_all(p_cb, m2, chips=2)
+    c_w256 = next(c for c in pk_cb.raw["combine"] if c.name == "combine_slottable_wide256")
+    c_n128 = next(c for c in pk_cb.raw["combine"] if c.name == "combine_slottable_narrow128")
+    assert 94.0 < c_w256.cp_us() < 98.0
+    assert c_n128.cp_us() > c_w256.cp_us() + 25.0
+
+    ts_rp = {
+        0: TensorSpec(0, "idx", Space.DM, "i32", FrozenMapping({"R": 2048, "K": 8}), 65_536),
+        1: TensorSpec(1, "plan", Space.DM, "i32", FrozenMapping({"R": 2048, "K": 8}), 65_536),
+    }
+    op_rp = Op(
+        "plan",
+        "route_plan",
+        OpRole.VE,
+        (0,),
+        (1,),
+        attrs=FrozenMapping(
+            {"live_rows": 2048, "vector_filter_flits": 2048, "overlap_pdma_bcast_us": 196.2}
+        ),
+    )
+    p_rp = Program("rp_vfilter", (0,), (1,), (op_rp,), FrozenMapping(ts_rp))
+    pk_rp = populate_all(p_rp, m)
+    c_vf = next(c for c in pk_rp.raw["plan"] if c.name == "route_plan_vfilter_pdma")
+    c_vf_s = next(c for c in pk_rp.raw["plan"] if c.name == "route_plan_vfilter_pdma_serial")
+    assert 2.0 < c_vf.steps[0].us < 2.4
+    assert c_vf_s.cp_us() - c_vf.cp_us() == pytest.approx(6.26, abs=0.05)
+
+    ts_mf = {
+        0: TensorSpec(
+            0, "s_in", Space.HBM, "fp32", FrozenMapping({"R": 2048, "H": 4096}), 33_554_432
+        ),
+        1: TensorSpec(
+            1, "s_out", Space.HBM, "fp32", FrozenMapping({"R": 2048, "H": 4096}), 33_554_432
+        ),
+    }
+    op_mf = Op(
+        "mf",
+        "manifold_site",
+        OpRole.OTHER,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"manifold_rows": 2048}),
+    )
+    p_mf = Program("mf_4d", (0,), (1,), (op_mf,), FrozenMapping(ts_mf))
+    assert fos.solve(p_mf, SearchSpec(machine=m)).chosen["mf"] == "manifold_bridged_2pass"
+
+    assert sync_hoist_gain(0.93, 15.0, 2.0) > 0.0
+    assert sync_hoist_gain(0.05, 1.0, 10.0) < 0.0
+    ts_sy = {
+        0: TensorSpec(0, "a", Space.DM, "bf16", FrozenMapping({"R": 32, "H": 256}), 16_384),
+        1: TensorSpec(1, "b", Space.DM, "bf16", FrozenMapping({"R": 32, "H": 256}), 16_384),
+    }
+    op_sy_hot = Op(
+        "cs_hot",
+        "sync",
+        OpRole.SYNC,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"p_taken": 0.93, "overlap_saved_us": 15.0, "sync_cost_us": 2.0}),
+    )
+    op_sy_cold = Op(
+        "cs_cold",
+        "sync",
+        OpRole.SYNC,
+        (0,),
+        (1,),
+        attrs=FrozenMapping({"p_taken": 0.05, "overlap_saved_us": 1.0, "sync_cost_us": 10.0}),
+    )
+    assert (
+        fos.solve(
+            Program("sy_hot", (0,), (1,), (op_sy_hot,), FrozenMapping(ts_sy)), SearchSpec(machine=m)
+        ).chosen["cs_hot"]
+        == "cond_sync_hoisted"
+    )
+    assert (
+        fos.solve(
+            Program("sy_cold", (0,), (1,), (op_sy_cold,), FrozenMapping(ts_sy)),
+            SearchSpec(machine=m),
+        ).chosen["cs_cold"]
+        == "cond_sync_sunk"
+    )
+
+    bad_sync = RlirGraph(
+        "rlir-structure/v3",
+        (
+            make_cmd(
+                0,
+                "root/mc",
+                "MultiChipSync",
+                "Sync",
+                "mc_dram",
+                0,
+                4_000,
+                detail="dram missing_war_cluster_sync=1",
+            ),
+            make_cmd(
+                1,
+                "root/loop/cs",
+                "CoreSync",
+                "Sync",
+                "tbl_spm",
+                4_000,
+                6_000,
+                detail="spm same_branch_table=1 loop_limit=4",
+            ),
+        ),
+    )
+    sol_sy = fos.solve(
+        Program("sy_ref", (0,), (1,), (op_sy_hot,), FrozenMapping(ts_sy)), SearchSpec(machine=m)
+    )
+    kinds = {d.kind for d in verify_rlir(sol_sy.certificate, bad_sync, m).defects}
+    assert DefectKind.WAR_MULTICHIP_SYNC in kinds
+    assert DefectKind.BRANCH_DEAD_SYNC in kinds

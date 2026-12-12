@@ -238,6 +238,20 @@ def sub_step_us(ring_hops: int, burst: BurstFloor | None, m: Machine) -> float:
     return max(bc_u, it_u)
 
 
+def grouped_jensen_us(main_groups: Sequence[float], hbm_groups: Sequence[float]) -> float:
+    """Exact per-group floor sum_g max(Main_g, HBM_g) >= max(sum Main, sum HBM) on skewed loads."""
+    return sum(
+        max(max(0.0, float(mg)), max(0.0, float(hg)))
+        for mg, hg in zip(main_groups, hbm_groups, strict=True)
+    )
+
+
+def sync_hoist_gain(p_taken: float, overlap_saved_us: float, sync_cost_us: float) -> float:
+    """Net gain of hoisting a live cross-branch sync vs sinking it into the taken arm."""
+    p = min(1.0, max(0.0, float(p_taken)))
+    return p * max(0.0, float(overlap_saved_us)) - (1.0 - p) * max(0.0, float(sync_cost_us))
+
+
 def total_contention(
     sb: SpanBuffers, m: Machine, stretch: Callable[[float, float], float]
 ) -> float:

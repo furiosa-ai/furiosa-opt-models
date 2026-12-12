@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from ..ir.program import Engine, FrozenMapping
@@ -135,3 +135,95 @@ def jackson_clock(
         mx_e = max((ends[a][e] for a in ix), default=tin[e])
         out.append(max(tin[e], mx_e, jackson_engine_lb(tin[e], jbs)))
     return tuple(out)
+
+
+def resolve_carry_slots(
+    op_outputs: Sequence[Sequence[int]],
+    last_use: Mapping[int, int],
+    ext_out: set[int],
+    carry_aliases: Mapping[int, int] | None,
+) -> dict[int, int]:
+    """Map sound in-place Fold carry outputs onto their predecessor physical DM slot."""
+    if not carry_aliases:
+        return {}
+    def_at = {v: i for i, outs in enumerate(op_outputs) for v in outs}
+    slots: dict[int, int] = {}
+
+    def root(vid: int) -> int:
+        seen: set[int] = set()
+        cur = vid
+        while cur in carry_aliases and cur not in seen:
+            seen.add(cur)
+            pv = carry_aliases[cur]
+            if pv in ext_out or last_use.get(pv, -1) > def_at.get(cur, -1):
+                break
+            cur = pv
+        return cur
+
+    for nv in carry_aliases:
+        r = root(nv)
+        if r != nv:
+            slots[nv] = r
+    return slots
+
+
+def live_slot_pages(
+    live: Iterable[int], tensor_pages: Mapping[int, int], slots: Mapping[int, int]
+) -> int:
+    if not slots:
+        return sum(tensor_pages.get(v, 0) for v in live)
+    by_slot: dict[int, int] = {}
+    for v in live:
+        pg = tensor_pages.get(v, 0)
+        if pg > 0:
+            s = slots.get(v, v)
+            if pg > by_slot.get(s, 0):
+                by_slot[s] = pg
+    return sum(by_slot.values())
+
+
+def peak_sram_liveness(
+    op_working_pages: Sequence[int],
+    op_inputs: Sequence[Sequence[int]],
+    op_outputs: Sequence[Sequence[int]],
+    tensor_pages: Mapping[int, int],
+    *,
+    external_outputs: Iterable[int] = (),
+    cross_stage_pairs: Sequence[Sequence[int]] = (),
+    external_inputs: Iterable[int] | None = None,
+    carry_aliases: Mapping[int, int] | None = None,
+) -> int:
+    n = len(op_working_pages)
+    if n == 0:
+        return 0
+    ext_out = set(external_outputs)
+    ext_in = set(external_inputs) if external_inputs is not None else None
+    last_use = {v: i for i, ins in enumerate(op_inputs) for v in ins}
+    for v in ext_out:
+        last_use[v] = n
+    slots = resolve_carry_slots(op_outputs, last_use, ext_out, carry_aliases)
+    produced = {v for outs in op_outputs for v in outs}
+    live = {
+        v
+        for ins in op_inputs
+        for v in ins
+        if v not in produced and tensor_pages.get(v, 0) > 0 and (ext_in is None or v in ext_in)
+    }
+    snaps: list[set[int]] = []
+    peak = live_slot_pages(live, tensor_pages, slots)
+    for i in range(n):
+        if ext_in is not None:
+            live.update(v for v in op_inputs[i] if v not in produced and tensor_pages.get(v, 0) > 0)
+        live.update(v for v in op_outputs[i] if tensor_pages.get(v, 0) > 0)
+        snaps.append(set(live))
+        peak = max(peak, op_working_pages[i] + live_slot_pages(live, tensor_pages, slots))
+        live = {v for v in live if last_use.get(v, -1) > i or v in ext_out}
+    for pair in cross_stage_pairs:
+        a, b = pair[0], pair[1]
+        if 0 <= a < n and 0 <= b < n:
+            u = snaps[a] | snaps[b]
+            peak = max(
+                peak,
+                op_working_pages[a] + op_working_pages[b] + live_slot_pages(u, tensor_pages, slots),
+            )
+    return peak

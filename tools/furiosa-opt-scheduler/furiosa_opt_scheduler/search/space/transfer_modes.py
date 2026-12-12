@@ -17,6 +17,7 @@ from .contraction_hw import CandSink
 from .cuts import CutCandidate, Step, make_candidate, make_tpl
 from .fusion import build_io_cuts
 from .loop_steps import SP_PAIRS, SliceWork, build_contraction_steps, build_io
+from .peer_modes import special_other_cands
 
 INDIRECT_CURVE = ((256, 0.30), (512, 0.51), (2_048, 0.635), (16_384, 1.20))
 INDIRECT_DESC_RATE: Final[float] = 1200.0
@@ -76,6 +77,8 @@ def other_candidates(
     """Emit zero-cost HBM view/reshape candidates alongside DM and Sub fallbacks."""
     ip_t = tuple(ip)
     eng, us = (Engine.SYNC, m.sync_us) if op.role == OpRole.SYNC else (Engine.MAIN, m.tu_start_us)
+    if (sp_cands := special_other_cands(op, ins, outs, ip_t, nb, m)) is not None:
+        return sp_cands
     if op.role == OpRole.OTHER and any(
         t is not None and t.space == Space.HBM for t in (*ins, *outs)
     ):

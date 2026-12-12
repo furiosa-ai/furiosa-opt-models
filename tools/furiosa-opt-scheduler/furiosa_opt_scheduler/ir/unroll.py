@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from typing import NamedTuple
 
 from .dag import DagPoset
 from .program import (
@@ -33,6 +34,11 @@ class CarryConstraint:
     fold_name: str
 
 
+class CarryEdge(NamedTuple):
+    prev_vid: int
+    next_vid: int
+
+
 @dataclass(frozen=True, slots=True)
 class UnrollTrace:
     ops: tuple[UnrolledOp, ...]
@@ -42,6 +48,7 @@ class UnrollTrace:
     carries: tuple[CarryConstraint, ...]
     run_spans: tuple[tuple[int, int], ...]
     fold_iters: tuple[tuple[tuple[int, ...], ...], ...] = ()
+    carry_edges: Sequence[CarryEdge] = ()
 
 
 def reorder_nodes(nodes: Sequence[Node], op_order: Sequence[str]) -> tuple[Node, ...]:
@@ -115,6 +122,7 @@ def unroll_program(
     nvid = [max(program.tensors, default=0) + 1000]
     vmap, orig_of = {v: v for v in program.inputs}, {}
     out_ops, cross, carries, spans, f_iters = [], [], [], [], []
+    c_edges: list[CarryEdge] = []
 
     def walk(seq: Sequence[Node], vm: dict[int, int], depth: int = 0) -> None:
         rs: int | None = None
@@ -148,9 +156,13 @@ def unroll_program(
                 it_meta: list[tuple[int, ...]] = []
                 for it in range(trips):
                     op0 = len(out_ops)
+                    prev_cur = list(cur)
                     inner = {**vm, **dict(zip(node.carry_in, cur, strict=True))}
                     walk(node.body, inner, depth + 1)
                     cur = [inner.get(co, co) for co in node.carry_out]
+                    for pv, nv in zip(prev_cur, cur, strict=True):
+                        if pv != nv:
+                            c_edges.append(CarryEdge(pv, nv))
                     if depth == 0 and trips >= 4 and len(out_ops) > op0:
                         it_meta.append((op0, len(out_ops), *cur))
                     if trips >= 2 and it + 1 < trips:
@@ -192,5 +204,12 @@ def unroll_program(
             u_ts[nv] = program.tensors[ov]
     ext_o = tuple(vmap.get(v, v) for v in program.outputs)
     return UnrollTrace(
-        tuple(out_ops), ext_o, u_ts, tuple(cross), tuple(carries), tuple(spans), tuple(f_iters)
+        tuple(out_ops),
+        ext_o,
+        u_ts,
+        tuple(cross),
+        tuple(carries),
+        tuple(spans),
+        tuple(f_iters),
+        tuple(c_edges),
     )

@@ -248,6 +248,7 @@ def replay_program_primal(
         external_outputs=tr.ext_outputs,
         cross_stage_pairs=tr.cross_pairs,
         external_inputs=program.inputs,
+        carry_aliases={e.next_vid: e.prev_vid for e in tr.carry_edges},
     )
     if peak > machine.sram_pages:
         errs.append(f"peak SRAM liveness {peak} exceeds {machine.sram_pages} pages")

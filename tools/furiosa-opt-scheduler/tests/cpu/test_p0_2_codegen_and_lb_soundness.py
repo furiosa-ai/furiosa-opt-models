@@ -169,6 +169,7 @@ def test_visa_dynamic_for_and_empty_else_branch_preserve_runtime_control_and_sou
     s_dram = dram_shape(128, 256)
     s_dm = dm_shape(128, 256)
     s_idx = dram_shape(1, 1)
+
     def dma_s(src: int, dst: int, shape: dict[str, Any], loc: str) -> dict[str, Any]:
         return stmt(
             {

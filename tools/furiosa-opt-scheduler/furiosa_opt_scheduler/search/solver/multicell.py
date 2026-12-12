@@ -192,7 +192,14 @@ def prove_multicell_optimal(
 
     order = sorted(all_ix, key=lambda i: cell_rows(cells[i]))
     plan = run_regime_dp(
-        order, cells, domains_per_cell, op_names, machine, sum(w_vec), drain_pen, max_regimes,
+        order,
+        cells,
+        domains_per_cell,
+        op_names,
+        machine,
+        sum(w_vec),
+        drain_pen,
+        max_regimes,
         safe_run,
     )
     if plan is None:

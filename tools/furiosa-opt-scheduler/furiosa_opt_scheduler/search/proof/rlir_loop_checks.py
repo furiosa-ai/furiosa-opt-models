@@ -132,10 +132,14 @@ def detect_loop_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
             )
 
         # Loop-carried disjoint to_hbm_view per-iteration ClusterSync.
-        if "loop_store_clustersync" in hay or (
-            in_loop
-            and ("clustersync" in hay or "cluster_sync" in hay)
-            and parse_tag(hay, "disjoint_store_tiles") == 1
+        if (
+            "loop_store_clustersync" in hay
+            or "write_only_disjoint_loop" in hay
+            or (
+                in_loop
+                and ("clustersync" in hay or "cluster_sync" in hay)
+                and parse_tag(hay, "disjoint_store_tiles") == 1
+            )
         ):
             us = max(cmd_us, defect_floor_us(DefectKind.LOOP_STORE_CLUSTERSYNC, machine))
             out.append(
@@ -213,6 +217,42 @@ def detect_loop_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]:
                     us,
                     cmd.name
                     or "index prepare inside double-buffered gather/attend loop serializes",
+                )
+            )
+
+        if "war_multichip_sync" in hay or (
+            ("multichipsync" in hay or "chipsync" in hay)
+            and "dram" in hay
+            and parse_tag(hay, "missing_war_cluster_sync") == 1
+        ):
+            us = max(cmd_us, defect_floor_us(DefectKind.WAR_MULTICHIP_SYNC, machine))
+            out.append(
+                RlirDefect(
+                    DefectKind.WAR_MULTICHIP_SYNC,
+                    cmd.path,
+                    us,
+                    cmd.name or "missing WAR ClusterSync before non-returning DRAM MultiChipSync",
+                )
+            )
+
+        if (
+            "branch_dead_sync" in hay
+            or (in_branch and parse_tag(hay, "dead_branch_sync") == 1)
+            or (
+                in_loop
+                and "coresync" in hay
+                and "spm" in hay
+                and parse_tag(hay, "same_branch_table") == 1
+            )
+        ):
+            us = max(cmd_us, defect_floor_us(DefectKind.BRANCH_DEAD_SYNC, machine))
+            out.append(
+                RlirDefect(
+                    DefectKind.BRANCH_DEAD_SYNC,
+                    cmd.path,
+                    us,
+                    cmd.name
+                    or "dead branch-exit ClusterSync or unpromoted inner-loop CoreSync(Spm)",
                 )
             )
 

@@ -212,8 +212,15 @@ def run_regime_dp(
                     single_infeasible=merged is None,
                 )
                 ev = BranchEvidence(
-                    cstr, m_ub, local_raw, pen, net_gain, l_ub, r_ub,
-                    left.regimes[0], right.regimes[0],
+                    cstr,
+                    m_ub,
+                    local_raw,
+                    pen,
+                    net_gain,
+                    l_ub,
+                    r_ub,
+                    left.regimes[0],
+                    right.regimes[0],
                 )
                 spec = LeafBranchSpec(lo_rows, f"live_rows <= {lo_rows}", diff_ops, lp, rp, ev)
                 dp[r][b] = RegimePlan(

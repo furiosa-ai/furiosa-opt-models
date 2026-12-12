@@ -46,9 +46,13 @@ def has_structural_fold(nodes: Sequence[ir.Node], wfields: Mapping[int, str]) ->
 
 
 def build_lifted_items(
-    nodes: Sequence[ir.Node], wfields: Mapping[int, str], act_in: frozenset[int],
-    state_vids: frozenset[int], prog_outs: frozenset[int],
-    prod_rank: dict[int, int], prod_path: dict[int, str],
+    nodes: Sequence[ir.Node],
+    wfields: Mapping[int, str],
+    act_in: frozenset[int],
+    state_vids: frozenset[int],
+    prog_outs: frozenset[int],
+    prod_rank: dict[int, int],
+    prod_path: dict[int, str],
 ) -> list[LiftedItem]:
     """Lift a node sequence while preserving structural Fold and Branch hierarchy."""
     items: list[LiftedItem] = []
@@ -121,8 +125,13 @@ def lift_program_items(program: ir.Program, wfields: Mapping[int, str]) -> list[
     act_in = frozenset(v for v in non_w if v in entry_ins) or frozenset(non_w)
     state_vids = frozenset(v for v in non_w if v not in act_in)
     return build_lifted_items(
-        program.nodes, wfields, act_in, state_vids, frozenset(program.outputs),
-        {v: -1 for v in act_in}, {},
+        program.nodes,
+        wfields,
+        act_in,
+        state_vids,
+        frozenset(program.outputs),
+        {v: -1 for v in act_in},
+        {},
     )
 
 
@@ -212,8 +221,12 @@ def emit_lifted_items(
                         if (cv_nm := sub.names[cov]) != acc:
                             cm = sub.maps[cov].name if cov in sub.maps else im
                             st = si.ConvertStmt(
-                                bind=acc, assign=True, from_map=cm, to_map=im,
-                                transfer="Noop", arg=cv_nm,
+                                bind=acc,
+                                assign=True,
+                                from_map=cm,
+                                to_map=im,
+                                transfer="Noop",
+                                arg=cv_nm,
                             )
                             bstmts.append(st)
                         env.names[ov], env.refs[ov] = acc, False

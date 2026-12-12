@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 
+from ...cost.clock import live_slot_pages, resolve_carry_slots
 from ...ir import program as pr
 from ...ir.unroll import reorder_nodes, unroll_program
 from ...machine.spec import Machine
@@ -43,16 +44,22 @@ def peak_liveness_culprits(
     last_use = {v: i for i, o in enumerate(uops) for v in o.inputs}
     for v in ext_out:
         last_use[v] = len(uops)
+    slots = resolve_carry_slots(
+        [o.outputs for o in uops],
+        last_use,
+        ext_out,
+        {e.next_vid: e.prev_vid for e in tr.carry_edges},
+    )
     produced = {v for o in uops for v in o.outputs}
     live = {v for o in uops for v in o.inputs if v not in produced and t_pg.get(v, 0) > 0}
     snaps: list[set[int]] = []
-    peak = sum(t_pg.get(v, 0) for v in live)
+    peak = live_slot_pages(live, t_pg, slots)
     peak_ops: set[str] = set()
     peak_live: set[int] = set(live)
     for i, (uo, c) in enumerate(zip(tr.ops, cands, strict=True)):
         live.update(v for v in uo.op.outputs if t_pg.get(v, 0) > 0)
         snaps.append(set(live))
-        tot = c.sram_pages + sum(t_pg.get(v, 0) for v in live)
+        tot = c.sram_pages + live_slot_pages(live, t_pg, slots)
         if tot > peak:
             peak, peak_ops, peak_live = tot, {uo.op_name}, set(live)
         elif tot == peak:
@@ -62,7 +69,7 @@ def peak_liveness_culprits(
     for a, b in tr.cross_pairs:
         if 0 <= a < len(uops) and 0 <= b < len(uops):
             u = snaps[a] | snaps[b]
-            tot = cands[a].sram_pages + cands[b].sram_pages + sum(t_pg.get(v, 0) for v in u)
+            tot = cands[a].sram_pages + cands[b].sram_pages + live_slot_pages(u, t_pg, slots)
             if tot > peak:
                 peak, peak_ops, peak_live = tot, {tr.ops[a].op_name, tr.ops[b].op_name}, set(u)
             elif tot == peak:

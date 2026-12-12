@@ -269,9 +269,7 @@ def test_v2_cpsat_dm_switch_chain_emits_named_edge_bridges_without_hbm_noop() ->
     assert pytest.approx(0.0) == 0.0
 
 
-def wide_proj_prog(
-    name: str, rows: int, k: int, n: int, *, live_rows: int = 0
-) -> Program:
+def wide_proj_prog(name: str, rows: int, k: int, n: int, *, live_rows: int = 0) -> Program:
     sh = ContractionShape(rows, k, n, fp8=True)
     ts = {
         0: TensorSpec(
@@ -354,7 +352,11 @@ def test_v1_stationarity_w1_panel2_distinct_mappings_and_idle_row_skip() -> None
                 {
                     **p_wide.tensors.to_dict(),
                     3: TensorSpec(
-                        3, "z", Space.DM, "bf16", FrozenMapping({"Rows": rows, "Inter": 34816}),
+                        3,
+                        "z",
+                        Space.DM,
+                        "bf16",
+                        FrozenMapping({"Rows": rows, "Inter": 34816}),
                         rows * 34816 * 2,
                     ),
                 }
@@ -480,7 +482,12 @@ def test_v3_main_tdma_sub_offload_hoisted_begin_and_chiponce_branch_guard() -> N
         5: TensorSpec(5, "sum_out", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb),
         6: TensorSpec(6, "y", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb),
         7: TensorSpec(
-            7, "side_mm", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb,
+            7,
+            "side_mm",
+            Space.DM,
+            "bf16",
+            FrozenMapping({"Rows": 16, "Out": 2048}),
+            nb,
             contraction=sh,
         ),
         8: TensorSpec(8, "z", Space.DM, "bf16", FrozenMapping({"Rows": 16, "Out": 2048}), nb),

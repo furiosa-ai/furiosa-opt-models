@@ -168,9 +168,7 @@ def populate_raw(
             in_ts = [t.get(v) for v in op.inputs]
             a_t, w_t = (in_ts[0] if in_ts else None), select_weight_spec(in_ts)
             o_t = t.get(op.outputs[0]) if op.outputs else None
-            if op.op_type == "tu" and not (
-                op.shape.k == 1 == op.shape.n and op.shape.groups > 1
-            ):
+            if op.op_type == "tu" and not (op.shape.k == 1 == op.shape.n and op.shape.groups > 1):
                 g, m_r, k_d, n_d = op.shape.groups, op.shape.m, op.shape.k, op.shape.n
                 if a_t and a_t.nbytes > (ab := max(1, int(g * m_r * k_d * dtype_bytes(a_t.dtype)))):
                     a_t = replace(a_t, nbytes=ab)
@@ -228,8 +226,14 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
         rt = tuple(raw_l[op.name])
         sig = tuple(
             (
-                c.name, c.boundary_key(), c.steps, c.output_steps,
-                c.sram_pages, c.trf_kib, c.vrf_kib, c.code_bytes,
+                c.name,
+                c.boundary_key(),
+                c.steps,
+                c.output_steps,
+                c.sram_pages,
+                c.trf_kib,
+                c.vrf_kib,
+                c.code_bytes,
             )
             for c in rt
         )

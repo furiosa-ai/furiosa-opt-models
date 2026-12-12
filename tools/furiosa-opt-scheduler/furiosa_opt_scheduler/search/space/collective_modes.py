@@ -10,6 +10,7 @@ from ...cost.timeline import PCIE_UNIDIR_4CHIP_GBPS, PCIE_UNIDIR_SETUP_US
 from ...ir.program import Op
 from ...machine import decode_skew_laws as dsl, laws, window_sweep_laws as wsl
 from ...machine.spec import Machine
+from .peer_modes import PairAlt as PairAlt, peer_link_alts
 
 CHIP_ONCE_DM_US: Final[float] = 2.25
 AR_STRIDED_128B_GBPS: Final[float] = 25.0
@@ -23,12 +24,6 @@ AR_ROUND_SYNC_US: Final[float] = 12.0
 TP4_ONLY_COLLECTIVES = frozenset(
     {"reduce_scatter", "all_gather", "broadcast", "all_to_all", "fast_allreduce"}
 )
-
-
-class PairAlt(NamedTuple):
-    name: str
-    us: float
-    wire_bytes: int = 0
 
 
 class ClusterImbalance(NamedTuple):
@@ -214,6 +209,7 @@ def tp2_small_alts(
     out: list[PairAlt] = list(shard_reduce_alts(op, m, pay, hbm=hbm, tag=tag))
     out.extend(dm_shuffle_alts(op, m, pay, hbm=hbm, tag=tag))
     out.extend(bcast2_burst_alts(op, m, pay, hbm=hbm, tag=tag))
+    out.extend(peer_link_alts(op, m, pay, hbm=hbm, tag=tag))
     if pay <= 0 or not (0 < full_rows <= 64):
         return out
     sp = "hbm" if hbm else "dm"

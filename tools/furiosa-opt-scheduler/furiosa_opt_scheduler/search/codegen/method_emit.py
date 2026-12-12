@@ -57,9 +57,7 @@ def op_context_and_quant(op: ir.Op, cand: CutCandidate) -> si.OpMethod:
     return si.OpMethod(ctx, quant)
 
 
-def op_transfer(
-    op: ir.Op, cand: CutCandidate, ctx: si.ScheduleContext
-) -> si.ScheduleTransfer:
+def op_transfer(op: ir.Op, cand: CutCandidate, ctx: si.ScheduleContext) -> si.ScheduleTransfer:
     """Derive Method Transfer from candidate steps, allowing (Main, Tdma) and Switch."""
     if op.role == ir.OpRole.PCIE:
         return "Tdma" if ctx == "Tdma" else "Pdma"
@@ -123,9 +121,7 @@ class PhaseTracker:
             return (stmt, handle)
         if phase == "finish":
             if pair in self.scopes and self.scopes[pair] != self.scope_id:
-                raise ir.SsaError(
-                    f"Begin/Finish pair {pair!r} cannot cross a BranchStmt boundary"
-                )
+                raise ir.SsaError(f"Begin/Finish pair {pair!r} cannot cross a BranchStmt boundary")
             h = self.handles.get(pair)
             eff_args = [a.lstrip("&") if a.lstrip("&") == h else a for a in args]
             if h is not None and h not in eff_args:

@@ -138,9 +138,7 @@ def verify_stmts(
             )
 
 
-def make_noop_convert(
-    bind: str, mp: str, arg: str, *, assign: bool = False
-) -> si.ConvertStmt:
+def make_noop_convert(bind: str, mp: str, arg: str, *, assign: bool = False) -> si.ConvertStmt:
     return si.ConvertStmt(
         bind=bind, assign=True if assign else None, from_map=mp, to_map=mp, transfer="Noop", arg=arg
     )
@@ -168,9 +166,7 @@ def verify_schedule_ir(
         if is_mut:
             mutable.add(name)
     errors: list[str] = []
-    verify_stmts(
-        spec.stmts, defined, mutable, errors, forbid_raw_visa_paths=forbid_raw_visa_paths
-    )
+    verify_stmts(spec.stmts, defined, mutable, errors, forbid_raw_visa_paths=forbid_raw_visa_paths)
     if spec.result.strip():
         for ident in extract_root_idents(spec.result):
             if ident not in defined:
