@@ -91,6 +91,7 @@ class VisaCtx:
         self.roots: dict[int, int] = {}
         self.aliases: dict[int, int] = {}
         self.consts: dict[int, Any] = {}
+        self.bounds: dict[int, Any] = {}
         self.rets: list[int] | None = None
 
     def resolve(self, vid: int) -> int:
@@ -128,11 +129,27 @@ class VisaCtx:
                         nb = in_nb
             if isinstance(ext := pay.get("extent"), Mapping) and "axis" in ext and "count" in ext:
                 ax_sz = vm.mapping_size(vm.parse_mapping(ext.get("axis")))
-                ev = parse_extent_attr(ext.get("count"), self.consts)
+                ev = parse_extent_attr(ext.get("count"), self.bounds)
                 if type(ev) is int and 0 < ev < ax_sz:
                     nb = max(1, math.ceil(nb * ev / ax_sz))
+        elif tag == "DmaScatter":
+            if src_o.get("updates_shape") is not None:
+                in_sh = vm.parse_mapping_shape(src_o.get("updates_shape"))
+                nb = vm.make_tensor_spec(0, "", in_sh, dt).nbytes
+            elif ins and (rv := self.resolve(ins[0])) in self.ts:
+                nb = self.ts[rv].nbytes
+            if (vl := pay.get("valid_length")) is not None:
+                vl_v = vs.eval_scalar_expr(vl, self.bounds)
+                if type(vl_v) is int and vl_v > 0:
+                    attrs["valid_length"] = vl_v
+                    if src_o.get("indices_shape") is not None:
+                        ish = vm.parse_mapping_shape(src_o.get("indices_shape"))
+                        iax = vm.non_chip_axes(ish)
+                        iel = math.prod(iax.values()) if iax else ish.class_sizes.get("InSlice", 0)
+                        if 0 < vl_v < iel:
+                            nb = max(1, math.ceil(nb * vl_v / iel))
         elif tag == "DmaGather" and (vl := pay.get("valid_length")) is not None:
-            vl_v = vs.eval_scalar_expr(vl, self.consts)
+            vl_v = vs.eval_scalar_expr(vl, self.bounds)
             if type(vl_v) is int and vl_v > 0:
                 attrs["valid_length"] = vl_v
                 if src_o.get("indices_shape") is not None:
@@ -222,7 +239,7 @@ def parse_tensor_op(raw: Any, meta: str, rnm: str | None, ctx: VisaCtx, src_loc:
         attrs["source"] = src_loc
     if tag == "Dma" and role == R.GATHER:
         attrs["contiguous_dma"] = True
-    if tag in ("Dma", "DmaGather") and out_sh is not None:
+    if tag in ("Dma", "DmaGather", "DmaScatter") and out_sh is not None:
         d_dt = out_dt or (ctx.ts[ins[0]].dtype if ins and ins[0] in ctx.ts else "bf16")
         attrs["transfer_nbytes"] = ctx.transfer_nbytes(tag, pay, out_sh, d_dt, ins, wt, attrs)
     if tag in ("Dma", "StoTrf") and (ext := pay.get("extent")) is not None:

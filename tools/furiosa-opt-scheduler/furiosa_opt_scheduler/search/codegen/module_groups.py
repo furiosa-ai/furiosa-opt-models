@@ -7,14 +7,22 @@ from dataclasses import dataclass
 
 from ...ir import program as ir
 from ..space.moe_leaves import is_moe_leaf
+from .schedule_verify import RAW_VISA_PATH_RE
 
-STORAGE_LEAVES = frozenset("tensor weight bias scale epsilon gamma beta alpha".split())
+STORAGE_LEAVES = frozenset(
+    "tensor weight bias scale scales codes packed quant affine epsilon gamma beta alpha".split()
+)
 WEIGHT_LEAVES = STORAGE_LEAVES | frozenset(
     "norm down up gate inject q_a kv_a wq_b wo_a wo_b gu dn shared_down "
     "q_proj k_proj v_proj o_proj in_proj out_proj proj linear router embed lm_head experts".split()
 )
 ATOMIC_ROLES = frozenset((ir.OpRole.NORM, ir.OpRole.ADD, ir.OpRole.ACT, ir.OpRole.PCIE))
 WEIGHT_ROOTS = frozenset(("model", "weights", "params"))
+ROLE_LEAF_NAMES = {
+    ir.OpRole.PCIE: "collective", ir.OpRole.GATHER: "gather", ir.OpRole.MULTICAST: "multicast",
+    ir.OpRole.NORM: "norm", ir.OpRole.QUANT: "quant", ir.OpRole.ACT: "act", ir.OpRole.ADD: "add",
+    ir.OpRole.ATTEND: "attend", ir.OpRole.WY: "recurrence", ir.OpRole.PROJ: "proj",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,12 +54,13 @@ def extract_weight_fields(program: ir.Program) -> dict[int, str]:
         if ts is None or "." not in ts.name:
             continue
         parts = [p for p in ts.name.split(".") if p]
-        is_weight = len(parts) >= 2 and (
+        while len(parts) > 1 and parts[-1].isdigit():
+            parts.pop()
+        if len(parts) < 2 or not (
             parts[-1] in WEIGHT_LEAVES or (len(parts) >= 3 and parts[0] in WEIGHT_ROOTS)
-        )
-        if not is_weight:
+        ):
             continue
-        while len(parts) > 1 and parts[-1] in STORAGE_LEAVES:
+        while len(parts) > 1 and (parts[-1] in STORAGE_LEAVES or parts[-1].isdigit()):
             parts.pop()
         raw_paths[vid] = parts
     if not raw_paths:
@@ -64,25 +73,28 @@ def extract_weight_fields(program: ir.Program) -> dict[int, str]:
 def summarize_node(
     idx: int, node: ir.Node, wfields: Mapping[int, str], state_vids: frozenset[int]
 ) -> NodeSummary:
-    ops = list(ir.collect_ops((node,)))
-    produced: set[int] = set()
+    ops, produced = list(ir.collect_ops((node,))), set()
     if isinstance(node, ir.Fold):
-        produced.update(node.carry_in)
-        produced.update(node.outputs)
+        produced.update((*node.carry_in, *node.outputs))
     elif isinstance(node, ir.Branch):
         produced.update(node.outputs)
     for op in ops:
         produced.update(op.outputs)
-    raw_ins: list[int] = list(node.init) if isinstance(node, ir.Fold) else []
-    for op in ops:
-        raw_ins.extend(op.inputs)
+    init = node.init if isinstance(node, ir.Fold) else ()
+    raw_ins = [*init, *(v for o in ops for v in o.inputs)]
     skip_in = produced | set(wfields) | state_vids
     ext_ins = list(dict.fromkeys(v for v in raw_ins if v not in skip_in))
     wfs = list(dict.fromkeys(wfields[v] for o in ops for v in o.inputs if v in wfields))
     srcs = {str(o.attrs.get("source", "")).split(":")[0] for o in ops if o.attrs.get("source")}
-    has_st = any(v in state_vids for o in ops for v in o.inputs)
-    stateful = has_st or any("ops/attention/" in s for s in srcs)
-    is_atom = not srcs and len(ops) == 1 and (ops[0].role in ATOMIC_ROLES or is_moe_leaf(ops[0]))
+    stateful = any(v in state_vids for o in ops for v in o.inputs) or any(
+        "ops/attention/" in s for s in srcs
+    )
+    is_atom = (
+        not srcs
+        and len(ops) == 1
+        and not RAW_VISA_PATH_RE.search(ops[0].name)
+        and (ops[0].role in ATOMIC_ROLES or is_moe_leaf(ops[0]))
+    )
     is_lin = any("ops/linear/" in s for s in srcs) or any(o.role == ir.OpRole.PROJ for o in ops)
     if any(str(o.attrs.get("phase", "")).lower() in ("begin", "finish") for o in ops):
         kind = "phase"
@@ -100,10 +112,8 @@ def summarize_node(
         kind = "attend"
     elif any("ops/pointwise/activation" in s or "ops/pointwise/multiply" in s for s in srcs):
         kind = "act"
-    elif is_atom:
-        kind = "atomic"
     else:
-        kind = "stage"
+        kind = "atomic" if is_atom else "stage"
     return NodeSummary(idx, kind, ops, wfs, ext_ins, frozenset(produced), stateful)
 
 
@@ -133,19 +143,19 @@ def partition_spans(
             claim(span)
     i = 0
     while i < n:
-        if owner[i] < 0 and sums[i].kind in ("norm", "add"):
-            k, cur_w, span, j = sums[i].kind, set(sums[i].wfields), [i], i + 1
-            while j < n and owner[j] < 0 and sums[j].kind == k:
-                nw = set(sums[j].wfields)
-                if cur_w and nw and not (cur_w & nw):
-                    break
-                cur_w |= nw
-                span.append(j)
-                j += 1
-            claim(span)
-            i = j
-        else:
+        if owner[i] >= 0 or sums[i].kind not in ("norm", "add"):
             i += 1
+            continue
+        k, cur_w, span, j = sums[i].kind, set(sums[i].wfields), [i], i + 1
+        while j < n and owner[j] < 0 and sums[j].kind == k:
+            nw = set(sums[j].wfields)
+            if cur_w and nw and not (cur_w & nw):
+                break
+            cur_w |= nw
+            span.append(j)
+            j += 1
+        claim(span)
+        i = j
     if n > 0 and owner[0] < 0 and sums[0].kind == "stage" and (set(sums[0].ext_ins) & act_in):
         claim([0])
     i, tail = n - 1, []
@@ -156,42 +166,34 @@ def partition_spans(
         claim(list(reversed(tail)))
     i = 0
     while i < n:
-        if owner[i] < 0:
-            span, j = [i], i + 1
-            while j < n and owner[j] < 0:
-                span.append(j)
-                j += 1
-            claim(span)
-            i = j
-        else:
+        if owner[i] >= 0:
             i += 1
+            continue
+        span, j = [i], i + 1
+        while j < n and owner[j] < 0:
+            span.append(j)
+            j += 1
+        claim(span)
+        i = j
     groups.sort(key=lambda g: g[0])
     return groups
 
 
 def pick_primary_op(ops: Sequence[ir.Op], stateful: bool) -> ir.Op:
-    for op in ops:
-        if op.role == ir.OpRole.PROJ:
-            return op
+    if (p := next((o for o in ops if o.role == ir.OpRole.PROJ), None)) is not None:
+        return p
     if stateful:
-        for op in ops:
-            if op.role in (ir.OpRole.ATTEND, ir.OpRole.WY):
-                return op
-    for op in reversed(ops):
-        if op.role in (ir.OpRole.NORM, ir.OpRole.ACT, ir.OpRole.ADD, ir.OpRole.VE):
-            return op
-    return ops[-1]
+        if (s := next((o for o in ops if o.role in (ir.OpRole.ATTEND, ir.OpRole.WY)), None)):
+            return s
+    ve = (ir.OpRole.NORM, ir.OpRole.ACT, ir.OpRole.ADD, ir.OpRole.VE)
+    return next((o for o in reversed(ops) if o.role in ve), ops[-1])
 
 
 def derive_call_path(
-    span: Sequence[NodeSummary],
-    in_vids: Sequence[int],
-    prod_path: Mapping[int, str],
-    act_in: frozenset[int],
-    prog_outs: frozenset[int],
+    span: Sequence[NodeSummary], in_vids: Sequence[int], prod_path: Mapping[int, str],
+    act_in: frozenset[int], prog_outs: frozenset[int],
 ) -> str:
-    wfs = list(dict.fromkeys(w for s in span for w in s.wfields))
-    if wfs:
+    if wfs := list(dict.fromkeys(w for s in span for w in s.wfields)):
         return wfs[0]
     kinds, outs = {s.kind for s in span}, frozenset().union(*(s.outs for s in span))
     if "phase" in kinds and span[0].ops:
@@ -213,35 +215,30 @@ def derive_call_path(
         return "stage_in"
     if outs & prog_outs:
         return "stage_out"
-    return span[0].ops[0].name if span[0].ops else "op"
+    ops = [o for s in span for o in s.ops]
+    prim = pick_primary_op(ops, any(s.stateful for s in span)) if ops else None
+    return ROLE_LEAF_NAMES.get(prim.role, "stage") if prim is not None else "stage"
 
 
 def is_structural_fold(node: ir.Node, wfields: Mapping[int, str]) -> bool:
     if not isinstance(node, ir.Fold) or node.count < 2:
         return False
-    if any(not isinstance(b, ir.Op) for b in node.body):
+    if node.dynamic_bound or any(not isinstance(b, ir.Op) for b in node.body):
         return True
     ops = ir.collect_ops(node.body)
-    wfs = {wfields[v] for o in ops for v in o.inputs if v in wfields}
-    return len(wfs) >= 2 or len(ops) > 8
+    return len({wfields[v] for o in ops for v in o.inputs if v in wfields}) >= 2 or len(ops) > 8
 
 
 def build_node_calls(
-    nodes: Sequence[ir.Node],
-    wfields: Mapping[int, str],
-    act_in: frozenset[int],
-    state_vids: frozenset[int],
-    prog_outs: frozenset[int],
-    prod_rank: dict[int, int],
-    prod_path: dict[int, str],
+    nodes: Sequence[ir.Node], wfields: Mapping[int, str], act_in: frozenset[int],
+    state_vids: frozenset[int], prog_outs: frozenset[int],
+    prod_rank: dict[int, int], prod_path: dict[int, str],
 ) -> list[LiftedCall]:
     if not nodes:
         return []
     sums = [summarize_node(i, nd, wfields, state_vids) for i, nd in enumerate(nodes)]
-    raw_groups = partition_spans(sums, act_in, prog_outs)
-    calls: list[LiftedCall] = []
-    rank_base = max(prod_rank.values(), default=-1) + 1
-    for gi, idxs in enumerate(raw_groups):
+    calls, rank_base = [], max(prod_rank.values(), default=-1) + 1
+    for gi, idxs in enumerate(partition_spans(sums, act_in, prog_outs)):
         span = [sums[i] for i in idxs]
         ops = [o for s in span for o in s.ops]
         if not ops:

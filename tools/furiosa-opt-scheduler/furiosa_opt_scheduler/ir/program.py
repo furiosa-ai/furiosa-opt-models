@@ -193,6 +193,7 @@ class Fold:
     outputs: tuple[int, ...]
     body: tuple[Node, ...]
     max_back_edge_pages: int = 0
+    dynamic_bound: bool = False
 
     def __post_init__(self) -> None:
         if self.count < 1 or not (

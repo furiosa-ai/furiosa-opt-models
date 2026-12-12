@@ -43,15 +43,17 @@ def parse_statements(raw_stmts: Any, ctx: VisaCtx) -> list[pr.Node]:
             if src not in ctx.sh:
                 raise pr.SsaError(f"{tag} references unknown source tensor {src}")
             ctx.roots[vid], ctx.aliases[vid] = ctx.roots.get(src, src), ctx.resolve(src)
-            sh = vm.apply_tiles(ctx.sh[src], pay.get("tiles"), ctx.consts)
+            sh = vm.apply_tiles(ctx.sh[src], pay.get("tiles"), ctx.bounds)
             ctx.reg(vid, rnm or f"v{vid}", sh, ctx.ts[src].dtype)
         elif tag == "ScalarOp":
             sv = ri(pay.get("result"), "result")
             if (val := vs.eval_scalar_value(pay.get("value"), ctx.consts)) is not None:
                 ctx.consts[sv] = val
+            if (bval := vs.eval_scalar_value(pay.get("value"), ctx.bounds)) is not None:
+                ctx.bounds[sv] = bval
         elif tag == "ScalarFromTensor":
             sv, _ = ri(pay.get("var"), "var"), ri(pay.get("tensor"), "tensor")
-            ctx.consts[sv] = ri(pay.get("limit"), "limit")
+            ctx.bounds[sv] = ri(pay.get("limit"), "limit")
         elif tag in ("ScalarLoad", "SpmLoad"):
             ks = ("var", "src", "index") if tag == "SpmLoad" else ("var", "src")
             _ = [ri(pay.get(k), k) for k in ks]
@@ -60,7 +62,7 @@ def parse_statements(raw_stmts: Any, ctx: VisaCtx) -> list[pr.Node]:
         elif tag == "TensorOp":
             nodes.append(parse_tensor_op(pay, f"{desc} {rnm or ''}", rnm, ctx, sloc))
         elif tag == "For":
-            v_id, span = ri(pay.get("variable"), "variable"), vs.compute_fold_span(pay, ctx.consts)
+            v_id, span = ri(pay.get("variable"), "variable"), vs.compute_fold_span(pay, ctx.bounds)
             if pay.get("variable_type") not in vs.SCALAR_TYPES:
                 raise pr.SsaError(f"invalid For.variable_type: {pay.get('variable_type')!r}")
             rows = vs.parse_for_phis(pay)
@@ -73,8 +75,15 @@ def parse_statements(raw_stmts: Any, ctx: VisaCtx) -> list[pr.Node]:
             ]
             c0, c1 = tuple(ctx.resolve(r[0]) for r in rows), tuple(r[1] for r in rows)
             c2, c3 = tuple(ctx.resolve(r[2]) for r in rows), tuple(r[3] for r in rows)
+            on_chip = any(
+                ctx.ts[v].space != pr.Space.HBM for v in (*c0, *c1, *c2, *c3) if v in ctx.ts
+            )
+            back_pages = 256 if on_chip else 0
+            dyn = vs.is_dynamic_fold(pay, ctx.consts)
             nm, ctx.seq = f"{ctx.fn}.for_{ctx.seq}", ctx.seq + 1
-            nodes.append(pr.Fold(nm, f"for_{v_id}", span, c0, c1, c2, c3, tuple(body)))
+            nodes.append(
+                pr.Fold(nm, f"for_{v_id}", span, c0, c1, c2, c3, tuple(body), back_pages, dyn)
+            )
         elif tag == "Branch":
             cv = vs.eval_scalar_value(pay.get("condition"), ctx.consts)
             rows = vs.parse_branch_phis(pay)
@@ -111,7 +120,8 @@ def load_visa_json(data: Mapping[str, Any]) -> pr.Program:
         chips = dev.chip
     fn, ctx = doc.functions[fn_name], VisaCtx(fn_name)
     for k, cv in vs.require_mapping(fn.get("constants", {}), "constants").items():
-        ctx.consts[vs.parse_scalar_key(k)] = vs.parse_const(cv)
+        sk, val = vs.parse_scalar_key(k), vs.parse_const(cv)
+        ctx.consts[sk] = ctx.bounds[sk] = val
     ins, pm, pe = [], vm.parse_mapping_shape, vm.parse_element_type
     for p in vs.require_list(fn.get("params"), "params"):
         pt, pp = vs.single_variant(p, "Param")

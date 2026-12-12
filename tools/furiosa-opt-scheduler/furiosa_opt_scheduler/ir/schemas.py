@@ -179,6 +179,10 @@ def serialize_node(n: pr.Node) -> dict[str, Any]:
     if isinstance(n, pr.Fold):
         d = dict(kind="each", name=n.name, axis=n.axis, count=n.count, outputs=list(n.outputs))
         d |= dict(init=list(n.init), carry_in=list(n.carry_in), carry_out=list(n.carry_out))
+        if n.max_back_edge_pages:
+            d["max_back_edge_pages"] = n.max_back_edge_pages
+        if n.dynamic_bound:
+            d["dynamic_bound"] = True
         return d | {"body": [sn(x) for x in n.body]}
     if isinstance(n, pr.Branch):
         arms = [dict(name=a.name, active=a.active, outputs=list(a.outputs)) for a in n.arms]

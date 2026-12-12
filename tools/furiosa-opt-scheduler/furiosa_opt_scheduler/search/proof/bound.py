@@ -239,7 +239,7 @@ def compute_timeline_lb(
     ckey = (id(program), id(domains), machine, order_mode, state_cap)
     if (cached := bf.tlb_cache_get(ckey, program, domains)) is not None:
         return cached
-    tr = unroll_program(program)
+    tr = unroll_program(program, for_lb=True)
     if not tr.ops:
         return 0.0
     run = BoundRunner(tr, domains, machine, state_cap)

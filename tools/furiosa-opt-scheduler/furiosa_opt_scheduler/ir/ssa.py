@@ -166,7 +166,17 @@ def parse_ssa_nodes(
                 ints_of(n.get("carry_out")),
                 ints_of(n.get("outputs")),
             )
-            out.append(pr.Fold(nm, ax, cnt, *vs, body, int(n.get("max_back_edge_pages", 0))))
+            out.append(
+                pr.Fold(
+                    nm,
+                    ax,
+                    cnt,
+                    *vs,
+                    body,
+                    int(n.get("max_back_edge_pages", 0)),
+                    bool(n.get("dynamic_bound", False)),
+                )
+            )
         elif kind == "branch":
             arms = tuple(
                 pr.BranchArm(

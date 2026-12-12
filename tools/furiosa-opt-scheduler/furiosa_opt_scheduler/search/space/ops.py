@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import NamedTuple
 
-from ...ir.program import Engine, Op, OpRole, Program, Space, SsaError
+from ...ir.program import Engine, Op, OpRole, Program, Space, SsaError, dtype_bytes
 from ...machine import laws
 from ...machine.routing_laws import contiguous_dma_us
 from ...machine.spec import Machine
@@ -54,7 +55,11 @@ def misc_candidates(op: Op, prog: Program, m: Machine) -> tuple[CutCandidate, ..
         return tuple(multicast_candidates(op, ins, outs, ip, nb, m))
     if op.role == OpRole.GATHER:
         if op.op_type == "dmascatter":
-            upd_b = ins[0].nbytes if (ins and ins[0]) else 0
+            upd_b = (
+                int(op.attrs["transfer_nbytes"])
+                if "transfer_nbytes" in op.attrs
+                else (ins[0].nbytes if (ins and ins[0]) else 0)
+            )
             if (
                 rmw := unaligned_store_candidates(
                     op, ins, outs, ip, upd_b, m, prefix="scatter", scatter_layout=True
@@ -163,7 +168,16 @@ def populate_raw(
             in_ts = [t.get(v) for v in op.inputs]
             a_t, w_t = (in_ts[0] if in_ts else None), select_weight_spec(in_ts)
             o_t = t.get(op.outputs[0]) if op.outputs else None
+            if op.op_type == "tu" and not (
+                op.shape.k == 1 == op.shape.n and op.shape.groups > 1
+            ):
+                g, m_r, k_d, n_d = op.shape.groups, op.shape.m, op.shape.k, op.shape.n
+                if a_t and a_t.nbytes > (ab := max(1, int(g * m_r * k_d * dtype_bytes(a_t.dtype)))):
+                    a_t = replace(a_t, nbytes=ab)
+                if o_t and o_t.nbytes > (ob := max(1, int(g * m_r * n_d * dtype_bytes(o_t.dtype)))):
+                    o_t = replace(o_t, nbytes=ob)
             tnames = target_by_op.get(op.name, frozenset()) if target_by_op is not None else None
+            exp_c = has_c or (program.source_kind == "visa" and op.shape.sharded)
             raw = contraction_candidates(
                 op,
                 op.shape,
@@ -172,7 +186,7 @@ def populate_raw(
                 w_ts=w_t,
                 o_ts=o_t,
                 chips=eff_c,
-                has_explicit_collectives=has_c,
+                has_explicit_collectives=exp_c,
                 topo_modes=tmap.op_modes.get(op.name, ()),
                 tagged_vids=tmap.tagged_vids,
                 in_specs=in_ts,
@@ -214,14 +228,8 @@ def populate_all(program: Program, machine: Machine, *, chips: int | None = None
         rt = tuple(raw_l[op.name])
         sig = tuple(
             (
-                c.name,
-                c.boundary_key(),
-                c.steps,
-                c.output_steps,
-                c.sram_pages,
-                c.trf_kib,
-                c.vrf_kib,
-                c.code_bytes,
+                c.name, c.boundary_key(), c.steps, c.output_steps,
+                c.sram_pages, c.trf_kib, c.vrf_kib, c.code_bytes,
             )
             for c in rt
         )

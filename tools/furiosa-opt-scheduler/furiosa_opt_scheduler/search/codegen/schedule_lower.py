@@ -9,24 +9,21 @@ from ..space.cuts import CutCandidate, infer_rows
 from . import module_lift as ml, schedule_ir as si
 from .mapping_expr import LogicalTensorSig, count_vid_uses, logical_tensor_sig
 from .method_emit import PhaseTracker, op_context_and_quant as op_context_and_quant, op_transfer
+from .schedule_verify import resolve_fold_bound
 
 
 class SpecLowerer:
     def __init__(
-        self,
-        program: ir.Program,
-        chosen: Mapping[str, str],
-        domains: Mapping[str, Sequence[CutCandidate]],
-        *,
-        op_order: Sequence[str] | None = None,
-        edge_bridges: Mapping[str, str] | None = None,
-        chips: int | None = None,
-        opts: ml.EmitOptions = ml.DEFAULT_EMIT_OPTIONS,
+        self, program: ir.Program, chosen: Mapping[str, str],
+        domains: Mapping[str, Sequence[CutCandidate]], *,
+        op_order: Sequence[str] | None = None, edge_bridges: Mapping[str, str] | None = None,
+        chips: int | None = None, opts: ml.EmitOptions = ml.DEFAULT_EMIT_OPTIONS,
     ) -> None:
         self.program, self.chosen, self.opts = program, chosen, opts
         self.chips = max(1, chips if chips is not None else program.chips_hint)
         self.by_op = {nm: {c.name: c for c in cs} for nm, cs in domains.items()}
-        self.rank, self.bridges = {nm: i for i, nm in enumerate(op_order or ())}, edge_bridges or {}
+        self.rank = {nm: i for i, nm in enumerate(op_order or ())}
+        self.bridges = edge_bridges or {}
         self.mappings: dict[str, si.ScheduleMapping] = {}
         self.params: list[si.ScheduleParam] = []
         self.used_names: set[str] = set()
@@ -35,8 +32,7 @@ class SpecLowerer:
         self.carry_targets: dict[int, str] = {}
         self.env_sig: dict[int, LogicalTensorSig] = {}
         self.is_ref: set[int] = set()
-        self.use_counts, self.scoped = count_vid_uses(program), False
-        self.phases = PhaseTracker()
+        self.use_counts, self.scoped, self.phases = count_vid_uses(program), False, PhaseTracker()
 
     def map_spec(
         self, tpl: ir.ShapeTemplate, tile_rows: int, ts: ir.TensorSpec | None = None
@@ -47,6 +43,21 @@ class SpecLowerer:
     def fresh(self, raw: str, fallback: str, *, unused: bool = False) -> str:
         return ml.fresh_ident(self.used_names, raw, fallback, unused=unused)
 
+    def bind_input(
+        self, vid: int, env_name: dict[int, str],
+        env_map: dict[int, si.ScheduleMapping], *, unused: bool = False,
+    ) -> str:
+        ts = self.program.tensors.get(vid)
+        tpl = ml.input_shape_template(ts)
+        pm = self.map_spec(tpl, infer_rows(ts), ts)
+        p_nm = self.fresh(ts.name if ts is not None else f"in_{vid}", f"in_{vid}", unused=unused)
+        ty = ml.param_rust_type(tpl, pm, ts)
+        self.params.append(si.ScheduleParam(name=p_nm, ty=ty))
+        if ty.lstrip().startswith("&"):
+            self.is_ref.add(vid)
+        self.env_sig[vid], env_name[vid], env_map[vid] = logical_tensor_sig(tpl, ts), p_nm, pm
+        return p_nm
+
     def lower_op(
         self, op: ir.Op, env_name: dict[int, str], env_map: dict[int, si.ScheduleMapping]
     ) -> list[si.ScheduleStmt]:
@@ -54,7 +65,7 @@ class SpecLowerer:
             raise ir.SsaError(f"missing chosen candidate for op {op.name!r}")
         if cand.loop_mode == "elided" and op.inputs and op.outputs:
             iv, ov = op.inputs[0], op.outputs[0]
-            env_name[ov] = env_name.get(iv, f"v_{iv}")
+            env_name[ov] = env_name.get(iv) or self.bind_input(iv, env_name, env_map)
             if iv in env_map:
                 env_map[ov] = env_map[iv]
             if iv in self.env_sig:
@@ -67,10 +78,9 @@ class SpecLowerer:
         ctx, quant = op_context_and_quant(op, cand)
         pdma = op.role == ir.OpRole.PCIE or ctx == "Pdma"
         stmts: list[si.ScheduleStmt] = []
-        args: list[str] = []
-        arg_refs: list[bool] = []
+        args, arg_refs = [], []
         for port, vid in enumerate(op.inputs):
-            src_var = env_name.get(vid, f"v_{vid}")
+            src_var = env_name[vid] if vid in env_name else self.bind_input(vid, env_name, env_map)
             in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
             br = self.bridges.get(f"{op.name}:{port}")
             conv = ml.build_edge_convert(
@@ -84,9 +94,8 @@ class SpecLowerer:
                 arg_refs.append(borrowed or vid in self.is_ref)
                 continue
             cvar = self.fresh(f"{op.name}_in{port}", "conv")
-            stmts.append(
-                ml.make_convert(cvar, env_map[vid].name, conv.dst_map.name, conv.transfer, arg_e)
-            )
+            dm, xf = conv.dst_map.name, conv.transfer
+            stmts.append(ml.make_convert(cvar, env_map[vid].name, dm, xf, arg_e))
             args.append(cvar)
             arg_refs.append(False)
         if len(args) > 1 and any(arg_refs):
@@ -108,10 +117,8 @@ class SpecLowerer:
         return stmts
 
     def lower_scoped(
-        self,
-        nodes: Sequence[ir.Node],
-        env_name: dict[int, str],
-        env_map: dict[int, si.ScheduleMapping],
+        self, nodes: Sequence[ir.Node],
+        env_name: dict[int, str], env_map: dict[int, si.ScheduleMapping],
     ) -> list[si.ScheduleStmt]:
         prev, self.scoped = self.scoped, True
         try:
@@ -159,16 +166,26 @@ class SpecLowerer:
             if (sg := self.env_sig.get(cov) or self.env_sig.get(iv)) is not None:
                 self.env_sig[ov] = sg
             env_name[ov] = acc
-        return [
-            *pre,
-            si.ForStmt(
-                var=self.fresh(node.name, "layer", unused=True), bound=str(node.count), body=body
-            ),
-        ]
+        bound = resolve_fold_bound(node, self.fresh, self.params)
+        var = self.fresh(node.name, "layer", unused=True)
+        return [*pre, si.ForStmt(var=var, bound=bound, body=body)]
 
     def lower_branch(
         self, node: ir.Branch, env_name: dict[int, str], env_map: dict[int, si.ScheduleMapping]
     ) -> list[si.ScheduleStmt]:
+        act_arms = [a for a in node.arms if a.active]
+        if node.active_arm is not None and len(act_arms) == 1:
+            arm = act_arms[0]
+            dn, dm = dict(env_name), dict(env_map)
+            stmts = self.lower_scoped(arm.body, dn, dm)
+            for i, ov in enumerate(node.outputs):
+                if i < len(arm.outputs) and (av := arm.outputs[i]) in dn:
+                    env_name[ov] = dn[av]
+                    if av in dm:
+                        env_map[ov] = dm[av]
+                    if av in self.env_sig:
+                        self.env_sig[ov] = self.env_sig[av]
+            return stmts
         arms: list[list[si.ScheduleStmt]] = []
         first_arm: ir.BranchArm | None = None
         first_map: dict[int, si.ScheduleMapping] = {}
@@ -183,11 +200,10 @@ class SpecLowerer:
                 if first_arm is None:
                     first_arm, first_map = arm, dm
         out: list[si.ScheduleStmt] = []
-        if arms:
+        if arms and any(arms):
             else_b = arms[1] if len(arms) > 1 else []
-            cond = self.fresh(f"{node.name}_cond", "cond") if else_b else "true"
-            if else_b:
-                self.params.append(si.ScheduleParam(name=cond, ty="bool"))
+            cond = self.fresh(f"{node.name}_cond", "cond")
+            self.params.append(si.ScheduleParam(name=cond, ty="bool"))
             out.append(si.BranchStmt(cond=cond, then_body=arms[0], else_body=else_b))
         fb = next(iter(env_name.values()), "()")
         for i, ov in enumerate(node.outputs):
@@ -201,13 +217,10 @@ class SpecLowerer:
         return out
 
     def lower_nodes(
-        self,
-        nodes: Sequence[ir.Node],
-        env_name: dict[int, str],
-        env_map: dict[int, si.ScheduleMapping],
+        self, nodes: Sequence[ir.Node],
+        env_name: dict[int, str], env_map: dict[int, si.ScheduleMapping],
     ) -> list[si.ScheduleStmt]:
-        out: list[si.ScheduleStmt] = []
-        run: list[ir.Op] = []
+        out, run = [], []
 
         def flush() -> None:
             key = (lambda o: self.rank[o.name]) if all(o.name in self.rank for o in run) else None
@@ -237,27 +250,16 @@ class SpecLowerer:
 
     def build(self) -> si.ScheduleIr:
         doms = {nm: list(cs.values()) for nm, cs in self.by_op.items()}
-        br, ch = self.bridges, self.chips
-        if (lifted := ml.lift_module_schedule(
-            self.program, self.chosen, doms, edge_bridges=br, chips=ch, opts=self.opts
-        )) is not None:
+        lifted = ml.lift_module_schedule(
+            self.program, self.chosen, doms,
+            edge_bridges=self.bridges, chips=self.chips, opts=self.opts,
+        )
+        if lifted is not None:
             return lifted
         env_name: dict[int, str] = {}
         env_map: dict[int, si.ScheduleMapping] = {}
         for vid in self.program.inputs:
-            ts = self.program.tensors.get(vid)
-            tpl = ml.input_shape_template(ts)
-            pm = self.map_spec(tpl, infer_rows(ts), ts)
-            p_name = self.fresh(
-                ts.name if ts is not None else f"in_{vid}",
-                f"in_{vid}",
-                unused=vid not in self.used_vids,
-            )
-            ty = ml.param_rust_type(tpl, pm, ts)
-            self.params.append(si.ScheduleParam(name=p_name, ty=ty))
-            if ty.lstrip().startswith("&"):
-                self.is_ref.add(vid)
-            self.env_sig[vid], env_name[vid], env_map[vid] = logical_tensor_sig(tpl, ts), p_name, pm
+            self.bind_input(vid, env_name, env_map, unused=vid not in self.used_vids)
         stmts = self.lower_nodes(self.program.nodes, env_name, env_map)
         return ml.finalize_schedule_ir(
             self.program, self.params, list(self.mappings.values()), stmts, env_name, self.opts

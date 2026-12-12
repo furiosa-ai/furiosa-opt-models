@@ -69,15 +69,16 @@ def build_regions(
             cl = (
                 dict.fromkeys(node.carry_out, node.max_back_edge_pages) if node.count >= 2 else None
             )
+            lb_cnt = 0 if node.dynamic_bound else node.count
             if any(not isinstance(b, pr.Op) for b in node.body):
                 if fops := pr.collect_ops(node.body):
                     sub = pr.Program(node.name, node.carry_in, node.carry_out, node.body, *meta)
-                    specs.append(RegionPlan(node.name, "fold", node.count, None, fops, sub, cl))
+                    specs.append(RegionPlan(node.name, "fold", lb_cnt, None, fops, sub, cl))
             else:
                 add(
                     node.name,
                     "fold",
-                    node.count,
+                    lb_cnt,
                     None,
                     node.body,
                     node.carry_in,
@@ -85,9 +86,15 @@ def build_regions(
                     cl,
                 )
         elif isinstance(node, pr.Branch):
-            ai = node.active_arm if node.active_arm is not None else 0
-            arm_n = node.arms[ai]
-            add(f"{node.name}.{arm_n.name}", "branch", 1, ai, arm_n.body, (), arm_n.outputs)
+            arms = node.arms
+            if node.active_arm is not None:
+                ai = node.active_arm
+            else:
+                act_i = [i for i, a in enumerate(arms) if a.active] or [0]
+                ai = max(act_i, key=lambda i: len(pr.collect_ops(arms[i].body)))
+            arm_n = arms[ai]
+            br_cnt = 0 if node.active_arm is None else 1
+            add(f"{node.name}.{arm_n.name}", "branch", br_cnt, ai, arm_n.body, (), arm_n.outputs)
             for oi, other in enumerate(node.arms):
                 if oi != ai:
                     for op in pr.collect_ops(other.body):

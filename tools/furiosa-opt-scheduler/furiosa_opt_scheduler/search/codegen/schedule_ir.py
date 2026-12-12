@@ -68,6 +68,7 @@ class RunStmt(BaseModel):
     model_config = STRICT_CFG
     kind: Literal["Run"] = "Run"
     bind: RustBinding
+    assign: Literal[True] | None = None
     path: NonEmptyStr
     context: ScheduleContext
     transfer: ScheduleTransfer
@@ -80,6 +81,7 @@ class ConvertStmt(BaseModel):
     model_config = STRICT_CFG
     kind: Literal["Convert"] = "Convert"
     bind: RustBinding
+    assign: Literal[True] | None = None
     from_map: NonEmptyStr
     to_map: NonEmptyStr
     transfer: ScheduleTransfer
@@ -264,11 +266,16 @@ def build_schedule_ir(
 ) -> ScheduleIr:
     from .module_lift import EmitOptions
     from .schedule_lower import SpecLowerer
+    from .schedule_verify import verify_schedule_ir
 
     eo = opts if isinstance(opts, EmitOptions) else EmitOptions()
-    return SpecLowerer(
+    spec = SpecLowerer(
         program, chosen, domains, op_order=op_order, edge_bridges=edge_bridges, chips=chips, opts=eo
     ).build()
+    if errs := verify_schedule_ir(spec, forbid_raw_visa_paths=False):
+        msg = "; ".join(errs[:4])
+        raise ir.SsaError(f"invalid generated ScheduleIr for {program.name!r}: {msg}")
+    return spec
 
 
 def emit_schedule_json(

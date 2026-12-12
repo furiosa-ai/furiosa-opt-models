@@ -139,29 +139,21 @@ def loop_hint_bound(raw: Any) -> int | None:
 
 
 def apply_binop(op: str, lv: int, rv: int) -> int | bool | None:
-    if op == "Add":
-        return lv + rv
-    if op == "Sub":
-        return lv - rv
-    if op == "Mul":
-        return lv * rv
-    if op == "Div":
-        return int(lv / rv) if rv != 0 else None
-    if op == "Rem":
-        return lv - int(lv / rv) * rv if rv != 0 else None
-    if op == "Shl":
-        return (lv << rv) if 0 <= rv < 64 else None
-    if op == "Eq":
-        return lv == rv
-    if op == "Ne":
-        return lv != rv
-    if op == "Lt":
-        return lv < rv
-    if op == "Le":
-        return lv <= rv
-    if op == "Gt":
-        return lv > rv
-    return lv >= rv
+    ops: dict[str, int | bool | None] = {
+        "Add": lv + rv,
+        "Sub": lv - rv,
+        "Mul": lv * rv,
+        "Div": int(lv / rv) if rv != 0 else None,
+        "Rem": lv - int(lv / rv) * rv if rv != 0 else None,
+        "Shl": (lv << rv) if 0 <= rv < 64 else None,
+        "Eq": lv == rv,
+        "Ne": lv != rv,
+        "Lt": lv < rv,
+        "Le": lv <= rv,
+        "Gt": lv > rv,
+        "Ge": lv >= rv,
+    }
+    return ops[op]
 
 
 def eval_scalar_value(expr: Any, consts: Mapping[int, Any] | None = None) -> int | bool | None:
@@ -246,6 +238,16 @@ def compute_fold_span(pay: Mapping[str, Any], consts: Mapping[int, Any]) -> int:
     else:
         span = (ei - bi) if (bi is not None and ei is not None) else ((b_max or 1) - (bi or 0))
     return max(1, span)
+
+
+def is_dynamic_fold(pay: Mapping[str, Any], consts: Mapping[int, Any]) -> bool:
+    bi = eval_scalar_expr(pay.get("begin"), consts)
+    ei = eval_scalar_expr(pay.get("end"), consts)
+    if bi is None or ei is None:
+        return True
+    if (ext := pay.get("extent")) is not None:
+        return eval_scalar_expr(ext, consts) is None
+    return False
 
 
 def resolve_dma_role(pay: Mapping[str, Any], default_role: pr.OpRole) -> pr.OpRole:

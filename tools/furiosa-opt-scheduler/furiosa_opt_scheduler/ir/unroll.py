@@ -6,7 +6,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 
 from .dag import DagPoset
-from .program import Branch, BranchArm, Fold, Node, Op, Program, TensorSpec, Window, child_blocks
+from .program import (
+    Branch,
+    BranchArm,
+    Fold,
+    Node,
+    Op,
+    Program,
+    TensorSpec,
+    Window,
+    child_blocks,
+    collect_ops,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,7 +109,9 @@ def validate_op_order(
     return errs
 
 
-def unroll_program(program: Program, nodes: Sequence[Node] | None = None) -> UnrollTrace:
+def unroll_program(
+    program: Program, nodes: Sequence[Node] | None = None, *, for_lb: bool = False
+) -> UnrollTrace:
     nvid = [max(program.tensors, default=0) + 1000]
     vmap, orig_of = {v: v for v in program.inputs}, {}
     out_ops, cross, carries, spans, f_iters = [], [], [], [], []
@@ -131,24 +144,30 @@ def unroll_program(program: Program, nodes: Sequence[Node] | None = None) -> Unr
             rs = None
             if isinstance(node, Fold):
                 cur = [vm.get(v, v) for v in node.init]
+                trips = 0 if (for_lb and node.dynamic_bound) else node.count
                 it_meta: list[tuple[int, ...]] = []
-                for it in range(node.count):
+                for it in range(trips):
                     op0 = len(out_ops)
                     inner = {**vm, **dict(zip(node.carry_in, cur, strict=True))}
                     walk(node.body, inner, depth + 1)
                     cur = [inner.get(co, co) for co in node.carry_out]
-                    if depth == 0 and node.count >= 4 and len(out_ops) > op0:
+                    if depth == 0 and trips >= 4 and len(out_ops) > op0:
                         it_meta.append((op0, len(out_ops), *cur))
-                    if node.count >= 2 and it + 1 < node.count:
+                    if trips >= 2 and it + 1 < trips:
                         carries.extend(
                             CarryConstraint(v, node.max_back_edge_pages, node.name) for v in cur
                         )
-                if len(it_meta) == node.count:
+                if trips > 0 and len(it_meta) == trips:
                     f_iters.append(tuple(it_meta))
                 for ov, val in zip(node.outputs, cur, strict=True):
                     vm[ov], orig_of[val] = val, ov
             elif isinstance(node, Branch):
-                arm = node.arms[node.active_arm if node.active_arm is not None else 0]
+                if node.active_arm is not None:
+                    arm = node.arms[node.active_arm]
+                else:
+                    act_arms = [a for a in node.arms if a.active] or list(node.arms)
+                    pick = min if for_lb else max
+                    arm = pick(act_arms, key=lambda a: len(collect_ops(a.body)))
                 inner = dict(vm)
                 walk(arm.body, inner, depth + 1)
                 for ov, av in zip(node.outputs, arm.outputs, strict=True):

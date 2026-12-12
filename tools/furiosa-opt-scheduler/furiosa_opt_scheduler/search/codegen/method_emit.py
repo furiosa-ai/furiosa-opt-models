@@ -70,7 +70,7 @@ def op_transfer(
         if any(is_tdma_collective(s.name) for s in coll_steps):
             return "Tdma"
         return "Pdma"
-    if ctx == "Tdma" or any(s.engine == ir.Engine.DMA for s in cand.steps):
+    if ctx == "Tdma" or any(s.engine == ir.Engine.DMA or s.hbm_bytes > 0 for s in cand.steps):
         return "Tdma"
     if any(s.switch_active for s in cand.steps):
         return "Switch"

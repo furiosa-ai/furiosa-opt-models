@@ -16,6 +16,7 @@ from .method_emit import (
     op_transfer as op_transfer,
 )
 from .module_groups import LiftedCall, extract_weight_fields
+from .schedule_verify import verify_schedule_ir
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,13 +204,10 @@ def lift_module_schedule(
             raise ir.SsaError(f"missing chosen candidate for op {op.name!r}")
         if cand.loop_mode == "elided" and call.in_vids:
             iv = call.in_vids[0]
-            for v in call.out_vids:
-                cur.names[v] = cur.names.get(iv, f"v_{iv}")
-                if iv in cur.maps:
-                    cur.maps[v] = cur.maps[iv]
-                if iv in cur.sigs:
-                    cur.sigs[v] = cur.sigs[iv]
-                cur.refs[v] = cur.refs.get(iv, False)
+            if iv in cur.names:
+                for v in call.out_vids:
+                    cur.names[v], cur.refs[v] = cur.names[iv], cur.refs.get(iv, False)
+                    mb.copy_vid_meta(cur, v, cur, iv)
             return []
         tr = max(1, cand.tile_rows)
         out_tpl = cand.out_cuts[0] if cand.out_cuts else ir.ShapeTemplate(ir.Space.DM)
@@ -219,10 +217,17 @@ def lift_module_schedule(
         pdma = op.role == ir.OpRole.PCIE or ctx == "Pdma"
         out_s: list[si.ScheduleStmt] = []
         args: list[str] = []
+        seen_args: set[str] = set()
         for port, vid in enumerate(call.in_vids):
-            src_var = cur.names.get(vid, f"v_{vid}")
+            if vid not in cur.names:
+                continue
+            src_var = cur.names[vid]
             ref_expr = src_var if cur.refs.get(vid, False) else f"&{src_var}"
             in_tpl = cand.in_cuts[port] if port < len(cand.in_cuts) else out_tpl
+            raw_br = bridges.get(
+                f"{op.name}:{op.inputs.index(vid) if vid in op.inputs else port}",
+                bridges.get(f"{op.name}:{port}"),
+            )
             conv = build_edge_convert(
                 cur.maps.get(vid),
                 cur.sigs.get(vid),
@@ -230,10 +235,7 @@ def lift_module_schedule(
                 program.tensors.get(vid),
                 tr=tr,
                 chips=chips,
-                raw_bridge=bridges.get(
-                    f"{op.name}:{op.inputs.index(vid) if vid in op.inputs else port}",
-                    bridges.get(f"{op.name}:{port}"),
-                ),
+                raw_bridge=raw_br,
                 pdma=pdma,
                 mappings=mappings,
             )
@@ -241,20 +243,16 @@ def lift_module_schedule(
                 cvar = fresh(f"{call.path}_in{port}", "conv")
                 dm, xf = conv.dst_map.name, conv.transfer
                 out_s.append(make_convert(cvar, cur.maps[vid].name, dm, xf, ref_expr))
-                args.append(cvar)
+                arg_tok = cvar
             else:
-                args.append(ref_expr)
+                arg_tok = ref_expr
+            if arg_tok not in seen_args:
+                seen_args.add(arg_tok)
+                args.append(arg_tok)
         op_xfer = op_transfer(op, cand, ctx)
         st_expr = "&mut *state" if call.stateful else "&mut ()"
         stmt, out_name = phases.emit_op(
-            op,
-            call.path,
-            ctx,
-            op_xfer,
-            quant,
-            st_expr,
-            args,
-            fresh,
+            op, call.path, ctx, op_xfer, quant, st_expr, args, fresh,
             unused=not (call.out_vids & used_vids),
         )
         out_s.append(stmt)
@@ -262,12 +260,13 @@ def lift_module_schedule(
             cur.names[v], cur.maps[v], cur.sigs[v], cur.refs[v] = out_name, out_m, out_sig, False
         return out_s
 
-    stmts = mb.emit_lifted_items(items, env, emit_call, fresh, params)
+    d_map = next(iter(mappings), None) or map_spec(ir.ShapeTemplate(ir.Space.HBM), 1, None).name
+    stmts = mb.emit_lifted_items(
+        items, env, emit_call, fresh, params, frozenset(used_vids), d_map
+    )
     fn = si.sanitize_ident(opts.fn_name or program.name, "schedule")
-    pascal = default_type_stem(fn)
-    has_state = mb.any_stateful(items)
-    res = format_schedule_result(program, env.names)
-    return si.prune_unused_mappings(
+    pascal, has_state = default_type_stem(fn), mb.any_stateful(items)
+    spec = si.prune_unused_mappings(
         si.ScheduleIr(
             fn_name=fn,
             model_type=opts.model_type or f"{pascal}Model",
@@ -276,6 +275,9 @@ def lift_module_schedule(
             params=params,
             mappings=list(mappings.values()),
             stmts=stmts,
-            result=res,
+            result=format_schedule_result(program, env.names),
         )
     )
+    if errs := verify_schedule_ir(spec, forbid_raw_visa_paths=True):
+        raise ir.SsaError(f"invalid lifted ScheduleIr for {program.name!r}: {'; '.join(errs[:4])}")
+    return spec
