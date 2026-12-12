@@ -318,6 +318,72 @@ impl<'a, R: AxisName, W: AxisName, const P: usize, Chips: M>
     }
 }
 
+impl<'a, R: AxisName, W: AxisName, const P: usize, Chips: M> Op<(&'a DmRows<R, W, P, Chips>, usize)>
+    for Dm<QuantizeRows<P>>
+{
+    type Output = DmQuantized<R, W, P, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, live): (&'a DmRows<R, W, P, Chips>, usize),
+    ) -> Self::Output {
+        type Kc<W0, const P0: usize> = Symbol<KChunk<W0, P0>>;
+        const {
+            assert!(P == 32);
+            assert!(R::SIZE.is_multiple_of(256));
+            assert!(W::SIZE.is_multiple_of(P));
+            assert!(KChunk::<W, P>::SIZE.is_multiple_of(16));
+        }
+        let mut codes: DmTensor<
+            f8e4m3,
+            Chips,
+            m![2],
+            m![DmRowGrp8, W / ({ Kc<W, P> })],
+            m![DmHalf2, DmLane8, W % ({ Kc<W, P> })],
+        > = DmTensor::new();
+        let mut scales: DmTensor<
+            f32,
+            Chips,
+            m![2],
+            m![DmRowGrp8, { Symbol<DmParts<P>> }],
+            m![DmHalf2, DmLane8],
+        > = DmTensor::new();
+        let mut hbm_codes: HbmTensor<
+            f8e4m3,
+            Chips,
+            m![R / 128, W / ({ Kc<W, P> }), R % 128, W % ({ Kc<W, P> })],
+        > = HbmTensor::new();
+        let mut hbm_scales: HbmTensor<f32, Chips, m![R]> = HbmTensor::new();
+        if live <= 8 {
+            quant_dm_c0_8::<R, W, P, Chips>(device, &input.dm, &mut codes, &mut scales);
+        } else if live <= 32 {
+            quant_dm_c0::<R, W, P, Chips, 32>(device, &input.dm, &mut codes, &mut scales);
+        } else if live <= 64 {
+            quant_dm_c0::<R, W, P, Chips, 64>(device, &input.dm, &mut codes, &mut scales);
+        } else if live <= 128 {
+            quant_dm_c0::<R, W, P, Chips, 128>(device, &input.dm, &mut codes, &mut scales);
+        } else {
+            let live_tiles256 = (live + 255) / 256;
+            quantize_rows_2cl_kchunk::<R, W, P, Chips>(
+                device,
+                &input.hbm,
+                live_tiles256,
+                &mut hbm_codes,
+                &mut hbm_scales,
+            );
+        }
+        DmQuantized {
+            codes,
+            scales,
+            hbm: QuantizedRows {
+                codes: hbm_codes,
+                scales: hbm_scales,
+            },
+        }
+    }
+}
+
 /// Phase 1 (`Begin`) of `quant_o` on `DmRows`: zero-DMA pass-through on `live <= 128` (data is
 /// already DM-resident in `input.dm`!) and double-buffered 2-cluster quantization on `live > 128`.
 impl<'a, R: AxisName, W: AxisName, const P: usize, Chips: M>

@@ -38,6 +38,20 @@ type PeLanding<KvHeads> = m![KvHeads % 4, KvBlks8 # 64];
 
 type PeAcc<Tiles, KvHeads, Groups, Head, D, Chips> =
     DmTensor<D, Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Tiles, PeQRows % 8, Head]>;
+type PeAccF32<Tiles, KvHeads, Groups, Head, Chips> = DmTensor<
+    f32,
+    Chips,
+    PeCluster<KvHeads>,
+    PeSlice<KvHeads, Groups>,
+    m![
+        Tiles,
+        PeQRows % 8 / 2,
+        Head / 32,
+        Head % 32 / 8,
+        PeQRows % 2,
+        Head % 8
+    ],
+>;
 type PeStat<Tiles, KvHeads, Groups, Chips> = DmTensor<
     f32,
     Chips,
@@ -289,7 +303,7 @@ fn weigh_dims_tile<
     device: &mut Device,
     weights: &PeWinScores<Tiles, KvHeads, Groups, Chips>,
     v_trf: &PeDimsTrf<KvHeads, Groups, Head, Chips>,
-    out: &mut PeAcc<Tiles, KvHeads, Groups, Head, f32, Chips>,
+    out: &mut PeAccF32<Tiles, KvHeads, Groups, Head, Chips>,
     d: usize,
 ) {
     device
@@ -312,19 +326,20 @@ fn weigh_dims_tile<
         .contract_packet::<m![PeQRows % 2]>()
         .contract_time::<m![Tiles, PeQRows % 8 / 2, Head % 32 / 16, Head % 16 / 8]>()
         .contract_lane::<
-            m![Tiles, PeQRows % 8 / 2, Head % 32 / 16, Head % 16 / 8, Head % 8],
-            m![PeQRows % 2 # 8],
-        >(LaneMode::Sequential)
+            m![Tiles, PeQRows % 8 / 2, Head % 32 / 16, Head % 16 / 8, PeQRows % 2],
+            m![Head % 8],
+        >(LaneMode::Interleaved)
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_final()
-        .transpose::<m![Tiles, PeQRows % 8 / 2, Head % 32 / 2, PeQRows % 2], m![Head % 2 # 8]>()
-        .commit_trim::<m![Head % 2]>()
+        .commit_trim::<m![Head % 8]>()
         .commit_view(out.view_mut().tile::<m![Head / 32], 1, m![
             Tiles,
-            PeQRows % 8,
+            PeQRows % 8 / 2,
             Head / 32 = 1 #{!} 4,
-            Head % 32
+            Head % 32 / 8,
+            PeQRows % 2,
+            Head % 8
         ]>(d));
 }
 
@@ -338,8 +353,8 @@ fn weigh_window_dims<
     device: &mut Device,
     weights: PeWinScores<Tiles, KvHeads, Groups, Chips>,
     val_t: &TransposedValsDims<KvHeads, Head, Chips>,
-) -> PeAcc<Tiles, KvHeads, Groups, Head, f32, Chips> {
-    let mut out = PeAcc::<Tiles, KvHeads, Groups, Head, f32, Chips>::new();
+) -> PeAccF32<Tiles, KvHeads, Groups, Head, Chips> {
+    let mut out = PeAccF32::<Tiles, KvHeads, Groups, Head, Chips>::new();
     let v0 = broadcast_val_dims::<KvHeads, Groups, Head, Chips>(device, val_t, 0);
     let v1 = broadcast_val_dims::<KvHeads, Groups, Head, Chips>(device, val_t, 1);
     weigh_dims_tile(device, &weights, &v0, &mut out, 0);
@@ -845,21 +860,43 @@ fn score_causal_pingpong_4<KvHeads: AxisName, Groups: AxisName, Head: AxisName, 
 
 fn add_acc<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName, Chips: M>(
     device: &mut Device,
-    a: PeAcc<Tiles, KvHeads, Groups, Head, f32, Chips>,
-    b: PeAcc<Tiles, KvHeads, Groups, Head, f32, Chips>,
-) -> PeAcc<Tiles, KvHeads, Groups, Head, f32, Chips> {
+    a: PeAccF32<Tiles, KvHeads, Groups, Head, Chips>,
+    b: PeAccF32<Tiles, KvHeads, Groups, Head, Chips>,
+) -> PeAccF32<Tiles, KvHeads, Groups, Head, Chips> {
     let out = device
         .main
         .begin_interleaved::<Summand, _, _, _, _, _>(a.view(), b.view())
-        .fetch::<m![Tiles, PeQRows % 8, Head / 8, Summand], m![Head % 8]>()
-        .collect::<m![Tiles, PeQRows % 8, Head / 8, Summand], m![Head % 8]>()
+        .fetch::<m![
+            Tiles,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2,
+            Summand
+        ], m![Head % 8]>()
+        .collect::<m![
+            Tiles,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2,
+            Summand
+        ], m![Head % 8]>()
         .vector_init()
-        .vector_zip::<
-            Summand,
-            m![Tiles, PeQRows % 8, Head / 8],
-            m![Tiles, PeQRows % 8, Head / 4],
-            m![Head % 4],
-        >(FpBinaryOp::AddF)
+        .vector_zip::<Summand, m![
+            Tiles,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2
+        ], m![
+            Tiles,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2,
+            Head % 8 / 4
+        ], m![Head % 4]>(FpBinaryOp::AddF)
         .vector_final()
         .commit_trim::<m![Head % 8]>()
         .commit();
@@ -956,7 +993,7 @@ fn softmax_fold_views<
     l_acc: DmTensorView<'_, f32, Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, Le>,
 ) -> (
     PeWinScores<Tiles, KvHeads, Groups, Chips>,
-    PeAcc<Tiles, KvHeads, Groups, Head, f32, Chips>,
+    PeAccF32<Tiles, KvHeads, Groups, Head, Chips>,
     PeStat<Tiles, KvHeads, Groups, Chips>,
     PeStat<Tiles, KvHeads, Groups, Chips>,
 ) {
@@ -1018,16 +1055,41 @@ fn softmax_fold_views<
         .vector_widen_pad::<m![1 # 8]>()
         .vector_final()
         .to_vrf(&mut device.sub);
-    let o_scaled: PeAcc<Tiles, KvHeads, Groups, Head, f32, Chips> = device
+    let o_scaled: PeAccF32<Tiles, KvHeads, Groups, Head, Chips> = device
         .main
         .begin(o_acc)
-        .fetch::<m![Tiles, PeQRows % 8, Head / 8], m![Head % 8]>()
-        .collect::<m![Tiles, PeQRows % 8, Head / 8], m![Head % 8]>()
+        .fetch::<m![
+            Tiles,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2
+        ], m![Head % 8]>()
+        .collect::<m![
+            Tiles,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2
+        ], m![Head % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Tiles, PeQRows % 8, Head / 8, Head % 8 / 4], m![Head % 4]>()
+        .vector_narrow_split::<m![
+            Tiles,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2,
+            Head % 8 / 4
+        ], m![Head % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &alpha_vrf)
-        .vector_widen_concat::<m![Tiles, PeQRows % 8, Head / 8], m![Head % 8]>()
+        .vector_widen_concat::<m![
+            Tiles,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2
+        ], m![Head % 8]>()
         .vector_final()
         .commit_trim::<m![Head % 8]>()
         .commit();
@@ -1129,7 +1191,13 @@ fn finish_half_views<
     let out_dm: PeAcc<Tiles4, KvHeads, Groups, Head, bf16, Chips> = device
         .main
         .begin(o_view)
-        .fetch::<m![Tiles4, PeQRows % 8, Head / 8], m![Head % 8]>()
+        .fetch::<m![
+            Tiles4,
+            PeQRows % 8 / 2,
+            PeQRows % 2,
+            Head / 32,
+            Head % 32 / 8
+        ], m![Head % 8]>()
         .collect::<m![Tiles4, PeQRows % 8, Head / 8], m![Head % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
@@ -1208,9 +1276,25 @@ pub(super) fn attend_flash_pe_1024<
         // SAFETY: `Tiles8 == Halves2 * Tiles4`.
         let o0_h0 = unsafe {
             o0.view()
-                .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Halves2, Tiles4, PeQRows % 8, Head]>()
+                .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![
+                    Halves2,
+                    Tiles4,
+                    PeQRows % 8 / 2,
+                    Head / 32,
+                    Head % 32 / 8,
+                    PeQRows % 2,
+                    Head % 8
+                ]>()
         }
-        .tile::<m![Halves2], 1, m![Halves2 = 1 # Halves2, Tiles4, PeQRows % 8, Head]>(0);
+        .tile::<m![Halves2], 1, m![
+            Halves2 = 1 # Halves2,
+            Tiles4,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2,
+            Head % 8
+        ]>(0);
         let l0_h0 = unsafe {
             l0.view()
                 .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Halves2, Tiles4, PeQRows % 8, 1 # 8]>()
@@ -1223,9 +1307,25 @@ pub(super) fn attend_flash_pe_1024<
         drop(diag_dm);
         let o0_h1 = unsafe {
             o0.view()
-                .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Halves2, Tiles4, PeQRows % 8, Head]>()
+                .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![
+                    Halves2,
+                    Tiles4,
+                    PeQRows % 8 / 2,
+                    Head / 32,
+                    Head % 32 / 8,
+                    PeQRows % 2,
+                    Head % 8
+                ]>()
         }
-        .tile::<m![Halves2], 1, m![Halves2 = 1 # Halves2, Tiles4, PeQRows % 8, Head]>(1);
+        .tile::<m![Halves2], 1, m![
+            Halves2 = 1 # Halves2,
+            Tiles4,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2,
+            Head % 8
+        ]>(1);
         let m0_h1 = unsafe {
             m0.view()
                 .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Halves2, Tiles4, PeQRows % 8, 1 # 8]>()
@@ -1289,9 +1389,25 @@ pub(super) fn attend_flash_pe_1024<
         let o2 = add_acc(device, o2_sc, pv2);
         let o2_h0 = unsafe {
             o2.view()
-                .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Halves2, Tiles4, PeQRows % 8, Head]>()
+                .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![
+                    Halves2,
+                    Tiles4,
+                    PeQRows % 8 / 2,
+                    Head / 32,
+                    Head % 32 / 8,
+                    PeQRows % 2,
+                    Head % 8
+                ]>()
         }
-        .tile::<m![Halves2], 1, m![Halves2 = 1 # Halves2, Tiles4, PeQRows % 8, Head]>(0);
+        .tile::<m![Halves2], 1, m![
+            Halves2 = 1 # Halves2,
+            Tiles4,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2,
+            Head % 8
+        ]>(0);
         let l2_h0 = unsafe {
             l2.view()
                 .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Halves2, Tiles4, PeQRows % 8, 1 # 8]>()
@@ -1304,9 +1420,25 @@ pub(super) fn attend_flash_pe_1024<
         drop(diag_dm);
         let o2_h1 = unsafe {
             o2.view()
-                .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Halves2, Tiles4, PeQRows % 8, Head]>()
+                .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![
+                    Halves2,
+                    Tiles4,
+                    PeQRows % 8 / 2,
+                    Head / 32,
+                    Head % 32 / 8,
+                    PeQRows % 2,
+                    Head % 8
+                ]>()
         }
-        .tile::<m![Halves2], 1, m![Halves2 = 1 # Halves2, Tiles4, PeQRows % 8, Head]>(1);
+        .tile::<m![Halves2], 1, m![
+            Halves2 = 1 # Halves2,
+            Tiles4,
+            PeQRows % 8 / 2,
+            Head / 32,
+            Head % 32 / 8,
+            PeQRows % 2,
+            Head % 8
+        ]>(1);
         let m2_h1 = unsafe {
             m2.view()
                 .reshape::<Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Halves2, Tiles4, PeQRows % 8, 1 # 8]>()

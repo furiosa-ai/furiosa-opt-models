@@ -12,7 +12,7 @@ use crate::ops::vector::{Silu as _, Zip};
 use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::{Module, Op};
 
-axes![ClPair2 = 2, Blk2 = 2];
+axes![ClPair2 = 2, Blk2 = 2, Blk4 = 4];
 
 fn swiglu_phase1_block<In: AxisName, I: AxisName, R: AxisName, Chips: M, const C0: usize>(
     device: &mut Device,
@@ -218,22 +218,44 @@ fn swiglu_quant_block_with_sc<
         const NAME: Ident = Ident::new("ShardedActSpan");
         const SIZE: usize = if N >= 64 { 64 } else { N };
     }
-    // SAFETY: store `C0` global row scales into `output.scales[block]`.
-    let sc_out = unsafe {
-        output
-            .scales
-            .view_mut()
-            .tile::<m![R / 128], 1, m![R / 128 = 1 #{!} (R / 128), DmHalf2, DmRowGrp8, DmLane8]>(
-                block,
-            )
-            .reshape::<
-                Chips,
-                m![2],
-                m![1 # 256],
-                m![1 # (R / 128), { Symbol<ShardedC0Rows<C0>> } # 128],
-            >()
-    };
-    global_sc.clone().to_dm_view(&mut device.tdma, sc_out);
+    if const { C0 <= 8 } {
+        let sc_out = unsafe {
+            output
+                .scales
+                .view_mut()
+                .tile::<m![R / 128], 1, m![R / 128 = 1 #{!} (R / 128), DmHalf2, DmRowGrp8, DmLane8]>(
+                    block,
+                )
+                .reshape::<
+                    Chips,
+                    m![2],
+                    m![1 # 256],
+                    m![1 # (R / 128), { Symbol<ShardedC0Rows<C0>> } # 128],
+                >()
+        };
+        global_sc.clone().to_dm_view(&mut device.tdma, sc_out);
+    } else if const { C0 <= 128 } {
+        if block == 0 {
+            let sc_out = unsafe {
+                output
+                    .scales
+                    .view_mut()
+                    .tile::<m![R / 128], 1, m![
+                        R / 128 = 1 #{!} (R / 128),
+                        DmHalf2,
+                        DmRowGrp8,
+                        DmLane8
+                    ]>(0)
+                    .reshape::<
+                        Chips,
+                        m![2],
+                        m![1 # 256],
+                        m![1 # (R / 128), { Symbol<ShardedC0Rows<C0>> } # 128],
+                    >()
+            };
+            global_sc.clone().to_dm_view(&mut device.tdma, sc_out);
+        }
+    }
 
     let mut scales_bcast: DmTensor<
         f32,
@@ -609,6 +631,235 @@ fn swiglu_phase2_quant2<In: AxisName, I: AxisName, O: AxisName, R: AxisName, Chi
     quant_one(device, &p1, 1, output);
 }
 
+fn swiglu_phase2_quant4<In: AxisName, I: AxisName, O: AxisName, R: AxisName, Chips: M>(
+    device: &mut Device,
+    prods: [DmTensor<
+        f32,
+        Chips,
+        ClusterI<I>,
+        GuKept<In, I, R, 128>,
+        m![{ Symbol<ShardedC0Rows<128>> } % 8, I % ({ GuNr<In, I, R> })],
+    >; 4],
+    scales: [DmTensor<
+        f32,
+        Chips,
+        ClusterI<I>,
+        m![16, { Symbol<ShardedC0Rows<128>> } / 8 # DmRowGrp16],
+        m![{ Symbol<ShardedC0Rows<128>> } % 8],
+    >; 4],
+    base_block: usize,
+    output: &mut DmShardedActQ<I, O, R, Chips>,
+) {
+    let mut pair_sc4: DmTensor<
+        f32,
+        Chips,
+        m![2],
+        m![1 # 256],
+        m![Blk4, { Symbol<ShardedC0Rows<128>> } / 8, ClPair2, { Symbol<ShardedC0Rows<128>> } % 8],
+    > = DmTensor::new();
+    #[unroll]
+    for k in 0..4 {
+        let sc_k = unsafe {
+            scales[k]
+                .view()
+                .slice_tile::<m![16], 1, m![
+                    1 # 16,
+                    { Symbol<ShardedC0Rows<128>> } / 8 # DmRowGrp16
+                ]>(0)
+                .reshape::<
+                    Chips,
+                    m![ClPair2],
+                    m![1 # 16, { Symbol<ShardedC0Rows<128>> } / 8 # DmRowGrp16],
+                    m![{ Symbol<ShardedC0Rows<128>> } % 8],
+                >()
+        };
+        let dst_k = pair_sc4.view_mut().tile::<m![Blk4], 1, m![
+            Blk4 = 1 #{!} Blk4,
+            { Symbol<ShardedC0Rows<128>> } / 8,
+            ClPair2,
+            { Symbol<ShardedC0Rows<128>> } % 8
+        ]>(k);
+        sc_k.to_dm_view(&mut device.tdma, dst_k);
+    }
+    drop(scales);
+    let global_sc4: DmTensor<
+        f32,
+        Chips,
+        m![2],
+        m![1 # 256],
+        m![Blk4, { Symbol<ShardedC0Rows<128>> }],
+    > = device
+        .main
+        .begin(pair_sc4.view())
+        .fetch::<
+            m![Blk4, { Symbol<ShardedC0Rows<128>> } / 8, ClPair2],
+            m![{ Symbol<ShardedC0Rows<128>> } % 8],
+        >()
+        .collect::<
+            m![Blk4, { Symbol<ShardedC0Rows<128>> } / 8, ClPair2],
+            m![{ Symbol<ShardedC0Rows<128>> } % 8],
+        >()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<
+            m![Blk4, { Symbol<ShardedC0Rows<128>> } / 8, ClPair2, { Symbol<ShardedC0Rows<128>> } % 8 / 4],
+            m![{ Symbol<ShardedC0Rows<128>> } % 4],
+        >()
+        .vector_intra_slice_reduce::<
+            ClPair2,
+            m![Blk4, { Symbol<ShardedC0Rows<128>> } / 8, { Symbol<ShardedC0Rows<128>> } % 8 / 4],
+            m![{ Symbol<ShardedC0Rows<128>> } % 4],
+        >(IntraSliceReduceOpF32::Max)
+        .vector_widen_concat::<
+            m![Blk4, { Symbol<ShardedC0Rows<128>> } / 8],
+            m![{ Symbol<ShardedC0Rows<128>> } % 8],
+        >()
+        .vector_final()
+        .commit_trim::<m![{ Symbol<ShardedC0Rows<128>> } % 8]>()
+        .commit();
+    let hbm_sc_dst = unsafe {
+        output
+            .hbm
+            .scales
+            .view_mut()
+            .reshape::<Chips, m![R / 512, Blk4, { Symbol<ShardedC0Rows<128>> }]>()
+    }
+    .tile::<m![R / 512], 1, m![
+        R / 512 = 1 #{!} (R / 512),
+        Blk4,
+        { Symbol<ShardedC0Rows<128>> }
+    ]>(base_block / 4);
+    global_sc4
+        .view()
+        .cluster_tile::<m![2], 1, m![1 # 2]>(0)
+        .to_hbm_view(&mut device.tdma, hbm_sc_dst);
+
+    let [p0, p1, p2, p3] = prods;
+    let quant_one = |d: &mut Device,
+                     p: &DmTensor<
+        f32,
+        Chips,
+        ClusterI<I>,
+        GuKept<In, I, R, 128>,
+        m![{ Symbol<ShardedC0Rows<128>> } % 8, I % ({ GuNr<In, I, R> })],
+    >,
+                     k: usize,
+                     out: &mut DmShardedActQ<I, O, R, Chips>| {
+        let sc_k = unsafe {
+            global_sc4
+                .view()
+                .tile::<m![Blk4], 1, m![Blk4 = 1 # Blk4, { Symbol<ShardedC0Rows<128>> }]>(k)
+                .reshape::<Chips, m![2], m![1 # 256], m![1 # Blk4, { Symbol<ShardedC0Rows<128>> }]>(
+                )
+        };
+        let mut scales_bcast: DmTensor<
+            f32,
+            Chips,
+            m![2],
+            GuKept<In, I, R, 128>,
+            m![{ Symbol<ShardedC0Rows<128>> } % 8],
+        > = DmTensor::new();
+        sc_k.to_dm_view(&mut d.tdma, scales_bcast.view_mut());
+        let scales_src: DmTensor<
+            f32,
+            Chips,
+            ClusterI<I>,
+            GuKept<In, I, R, 128>,
+            m![{ Symbol<ShardedC0Rows<128>> } % 8],
+        > = unsafe { scales_bcast.reshape() };
+        let inv_scales_vrf: VrfTensor<
+            f32,
+            Chips,
+            ClusterI<I>,
+            GuKept<In, I, R, 128>,
+            m![{ Symbol<ShardedC0Rows<128>> } % 8],
+        > = d
+            .sub
+            .begin(scales_src.view())
+            .fetch::<m![1], m![{ Symbol<ShardedC0Rows<128>> } % 8]>()
+            .collect::<m![1], m![{ Symbol<ShardedC0Rows<128>> } % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![{ Symbol<ShardedC0Rows<128>> } % 8 / 4],
+                m![{ Symbol<ShardedC0Rows<128>> } % 4],
+            >()
+            .vector_fp_div_with_mode(BinaryArgMode::Mode10, 1.0_f32)
+            .vector_widen_concat::<m![1], m![{ Symbol<ShardedC0Rows<128>> } % 8]>()
+            .vector_final()
+            .to_vrf();
+        type Kc<I0> = Symbol<KChunk<I0, 64>>;
+        let prod_f8: DmTensor<
+            f8e4m3,
+            Chips,
+            ClusterI<I>,
+            GuKept<In, I, R, 128>,
+            m![
+                I % ({ GuNr<In, I, R> }) / ({ DnKs<I, O, R> }),
+                { Symbol<ShardedC0Rows<128>> } % 8,
+                I % ({ DnKs<I, O, R> })
+            ],
+        > = d
+            .main
+            .begin(p.view())
+            .fetch::<m![
+                I % ({ GuNr<In, I, R> }) / ({ DnKs<I, O, R> }),
+                { Symbol<ShardedC0Rows<128>> } % 8,
+                I % ({ DnKs<I, O, R> }) / 8
+            ], m![I % 8]>()
+            .collect::<m![
+                I % ({ GuNr<In, I, R> }) / ({ DnKs<I, O, R> }),
+                { Symbol<ShardedC0Rows<128>> } % 8,
+                I % ({ DnKs<I, O, R> }) / 8
+            ], m![I % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![
+                I % ({ GuNr<In, I, R> }) / ({ DnKs<I, O, R> }),
+                { Symbol<ShardedC0Rows<128>> } % 8,
+                I % ({ DnKs<I, O, R> }) / 4
+            ], m![I % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inv_scales_vrf)
+            .vector_widen_concat::<m![
+                I % ({ GuNr<In, I, R> }) / ({ DnKs<I, O, R> }),
+                { Symbol<ShardedC0Rows<128>> } % 8,
+                I % ({ DnKs<I, O, R> }) / 8
+            ], m![I % 8]>()
+            .vector_final()
+            .cast::<f8e4m3, m![I % 8 # 32]>()
+            .commit_trim::<m![I % 8]>()
+            .commit();
+        let dst = unsafe {
+            out.hbm
+                .codes
+                .view_mut()
+                .tile::<m![R / 128], 1, m![
+                    R / 128 = 1 #{!} (R / 128),
+                    I / ({ Kc<I> }),
+                    R % 128,
+                    I % ({ Kc<I> })
+                ]>(base_block + k)
+                .reshape::<Chips, m![
+                    1 # (R / 128),
+                    I / ({ Hi<I> }),
+                    I % ({ Hi<I> }) / ({ GuNs<In, I, R> }),
+                    I % ({ GuNs<In, I, R> }) / ({ GuNr<In, I, R> }),
+                    I % ({ GuNr<In, I, R> }) / ({ DnKs<I, O, R> }),
+                    { Symbol<ShardedC0Rows<128>> } # 128,
+                    I % ({ DnKs<I, O, R> })
+                ]>()
+        };
+        prod_f8.view().to_hbm_view(&mut d.tdma, dst);
+    };
+    quant_one(device, &p0, 0, output);
+    drop(p0);
+    quant_one(device, &p1, 1, output);
+    drop(p1);
+    quant_one(device, &p2, 2, output);
+    drop(p2);
+    quant_one(device, &p3, 3, output);
+}
+
 impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
     !Op<(&'x DmShardedGateUp<In, I, R, Chips>, usize)> for Sharded<SwiGlu>
 {
@@ -680,18 +931,11 @@ impl<
                 let (p1, sc1) = swiglu_phase1_block::<In, I, R, Chips, 128>(device, input, b + 1);
                 let (p2, sc2) = swiglu_phase1_block::<In, I, R, Chips, 128>(device, input, b + 2);
                 let (p3, sc3) = swiglu_phase1_block::<In, I, R, Chips, 128>(device, input, b + 3);
-                swiglu_phase2_quant2::<In, I, In, R, Chips>(
+                swiglu_phase2_quant4::<In, I, In, R, Chips>(
                     device,
-                    [p0, p1],
-                    [sc0, sc1],
+                    [p0, p1, p2, p3],
+                    [sc0, sc1, sc2, sc3],
                     b,
-                    &mut output,
-                );
-                swiglu_phase2_quant2::<In, I, In, R, Chips>(
-                    device,
-                    [p2, p3],
-                    [sc2, sc3],
-                    b + 2,
                     &mut output,
                 );
             }

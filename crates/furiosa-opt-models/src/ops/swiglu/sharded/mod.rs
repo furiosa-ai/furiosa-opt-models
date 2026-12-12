@@ -63,7 +63,7 @@ pub(super) type GuBlockSlices<In, I, R> = m![
     DmRowGrp16
 ];
 
-/// Prefetched pass-0 (`Gate`) weight slab sharded across `ClusterI<I>` (`live <= 128`).
+/// Prefetched pass-0 (`Gate`) weight slab and per-channel scales sharded across `ClusterI<I>`.
 pub struct ShardedGateSlab<
     In: AxisName,
     I: AxisName,
@@ -83,6 +83,8 @@ pub struct ShardedGateSlab<
             In % ({ Pk<In, super::GateUp<I>, Tile> })
         ],
     >,
+    pub(super) scales:
+        DmTensor<f32, Chips, ClusterI<I>, GuBlockSlices<In, I, R>, m![I % ({ GuNr<In, I, R> })]>,
 }
 
 pub(super) type GuBlockDm<In, I, R, Chips> = DmTensor<

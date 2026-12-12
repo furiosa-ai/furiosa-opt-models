@@ -8,7 +8,10 @@ use furiosa_opt_std::prelude::*;
 use crate::ops::attention::full::paged::causal_chunk::{CausalChunkPages, ChunkTiles};
 use crate::ops::attention::full::paged::gqa::items::{Items, ItemsShape, PagedItems, Records};
 use crate::ops::linear::stationary::halves::LocalHeadSpill;
-use crate::ops::linear::stationary::{NARROW16_LIMIT, Narrow16, PartInputs, Wide};
+use crate::ops::linear::stationary::{
+    NARROW16_LIMIT, NARROW32_LIMIT, NARROW64_LIMIT, NARROW128_LIMIT, Narrow16, Narrow32, Narrow64,
+    Narrow128, PartInputs, Wide,
+};
 use crate::schedule::algebra::{Context, Method, PlainEnv, Quant, Transfer};
 use crate::tensor::cache::{Block, Blocks, KeyValue};
 use crate::{Module, Op};
@@ -537,7 +540,21 @@ impl<
                 unsafe { q_pad.view().alias() };
             let attended = Op::forward(&self.items, context, (&q_narrow, pool, items, shape));
             if live <= NARROW16_LIMIT {
-                quantize_16_to_head_spill::<Chips, All, QueriesW, Q, Out>(
+                quantize_narrow_to_head_spill::<Chips, All, QueriesW, Q, Out, Narrow16>(
+                    context, &attended, inv_scale, &mut out,
+                );
+            } else if live <= NARROW64_LIMIT {
+                if live <= NARROW32_LIMIT {
+                    quantize_narrow_to_head_spill::<Chips, All, QueriesW, Q, Out, Narrow32>(
+                        context, &attended, inv_scale, &mut out,
+                    );
+                } else {
+                    quantize_tile_to_head_spill::<Chips, All, QueriesW, Q, Out, Narrow64>(
+                        context, &attended, inv_scale, &mut out,
+                    );
+                }
+            } else if live <= NARROW128_LIMIT {
+                quantize_tile_to_head_spill::<Chips, All, QueriesW, Q, Out, Narrow128>(
                     context, &attended, inv_scale, &mut out,
                 );
             } else {
@@ -606,12 +623,13 @@ impl<
     }
 }
 
-fn quantize_16_to_head_spill<
+fn quantize_narrow_to_head_spill<
     Chips: M + 'static,
     All: AxisName,
     QueriesW: AxisName,
     Q: AxisName,
     Out: AxisName,
+    Tile: AxisName,
 >(
     context: &mut Device,
     attended: &HbmTensor<bf16, Chips, m![Wide, QueriesW]>,
@@ -620,65 +638,63 @@ fn quantize_16_to_head_spill<
 ) {
     type Ch<Q, Out> = Symbol<PartInputs<Q, Out>>;
     type QParts<QueriesW, Q, Out> = m![QueriesW / ({ Ch<Q, Out> })];
-    // SAFETY: `Wide == (Wide / Narrow16) * Narrow16`, preserving row-major order.
+    // SAFETY: `Wide == (Wide / Tile) * Tile`, preserving row-major order.
     let src = unsafe {
         attended
             .view()
-            .reshape::<Chips, m![Wide / Narrow16, Narrow16, QueriesW]>()
+            .reshape::<Chips, m![Wide / Tile, Tile, QueriesW]>()
     }
-    .tile::<m![Wide / Narrow16], 1, m![Wide / Narrow16 = 1 # (Wide / Narrow16), Narrow16, QueriesW]>(
-        0,
-    );
+    .tile::<m![Wide / Tile], 1, m![Wide / Tile = 1 # (Wide / Tile), Tile, QueriesW]>(0);
     let dm_in: DmTensor<
         bf16,
         Chips,
-        m![Narrow16 / 8],
-        m![Narrow16 % 8, { QParts<QueriesW, Q, Out> }],
-        m![QueriesW % ({ Ch<Q, Out> })],
+        m![Tile / (Tile / 2)],
+        m![Tile % (Tile / 2) / 4 # 8, { QParts<QueriesW, Q, Out> }],
+        m![Tile % 4, QueriesW % ({ Ch<Q, Out> })],
     > = src.to_dm(&mut context.tdma);
     let dm_out: DmTensor<
         f8e4m3,
         Chips,
-        m![Narrow16 / 8],
-        m![Narrow16 % 8, { QParts<QueriesW, Q, Out> }],
-        m![QueriesW % ({ Ch<Q, Out> })],
+        m![Tile / (Tile / 2)],
+        m![Tile % (Tile / 2) / 4 # 8, { QParts<QueriesW, Q, Out> }],
+        m![Tile % 4, QueriesW % ({ Ch<Q, Out> })],
     > = context
         .main
         .begin(dm_in.view())
-        .fetch::<m![QueriesW % ({ Ch<Q, Out> }) / 8], m![QueriesW % 8]>()
+        .fetch::<m![Tile % 4, QueriesW % ({ Ch<Q, Out> }) / 8], m![QueriesW % 8]>()
         .fetch_cast::<f32>()
-        .collect::<m![QueriesW % ({ Ch<Q, Out> }) / 8], m![QueriesW % 8]>()
+        .collect::<m![Tile % 4, QueriesW % ({ Ch<Q, Out> }) / 8], m![QueriesW % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![QueriesW % ({ Ch<Q, Out> }) / 4], m![QueriesW % 4]>()
+        .vector_narrow_split::<m![Tile % 4, QueriesW % ({ Ch<Q, Out> }) / 4], m![QueriesW % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inv_scale)
-        .vector_widen_concat::<m![QueriesW % ({ Ch<Q, Out> }) / 8], m![QueriesW % 8]>()
+        .vector_widen_concat::<m![Tile % 4, QueriesW % ({ Ch<Q, Out> }) / 8], m![QueriesW % 8]>()
         .vector_final()
         .cast::<f8e4m3, m![QueriesW % 8 # 32]>()
         .commit_trim::<m![QueriesW % 8]>()
         .commit();
-    // SAFETY: leading `Narrow16` rows of fill 0 match `[All/Wide, QParts, Wide/Narrow16, Narrow16, Ch]`.
+    // SAFETY: leading `Tile` rows of fill 0 match `[All/Wide, QParts, Wide/Tile, Tile, Ch]`.
     let dst = unsafe {
         out.view_mut().reshape::<Chips, m![
             All / Wide,
             { QParts<QueriesW, Q, Out> },
-            Wide / Narrow16,
-            Narrow16,
+            Wide / Tile,
+            Tile,
             QueriesW % ({ Ch<Q, Out> })
         ]>()
     }
     .tile::<m![All / Wide], 1, m![
         All / Wide = 1 #{!} (All / Wide),
         { QParts<QueriesW, Q, Out> },
-        Wide / Narrow16,
-        Narrow16,
+        Wide / Tile,
+        Tile,
         QueriesW % ({ Ch<Q, Out> })
     ]>(0)
-    .tile::<m![Wide / Narrow16], 1, m![
+    .tile::<m![Wide / Tile], 1, m![
         All / Wide = 1 #{!} (All / Wide),
         { QParts<QueriesW, Q, Out> },
-        Wide / Narrow16 = 1 #{!} (Wide / Narrow16),
-        Narrow16,
+        Wide / Tile = 1 #{!} (Wide / Tile),
+        Tile,
         QueriesW % ({ Ch<Q, Out> })
     ]>(0);
     dm_out.view().to_hbm_view(&mut context.tdma, dst);

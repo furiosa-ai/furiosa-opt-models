@@ -82,7 +82,8 @@ impl<In: AxisName, I: AxisName, DownOut: AxisName, const DOWN_INV_SCALE: usize>
         let mut spill: SpillTile<In, I, TwoChips, Tile> = HbmTensor::new();
         broadcast(device, &mut spill);
         let gate_s = self.gate.load_scale_tile::<Tile>(device);
-        let up_s = self.up.load_scale_tile::<Tile>(device);
+        let up_s_dm: DmTensor<f32, TwoChips, Cluster<I>, Reduced<In, I, Tile>, m![1 # 8]> =
+            self.up.scale.to_dm(&mut device.tdma);
         let mut gate_w: Weights<In, I, TwoChips> = DmTensor::new();
         let mut up_w: Weights<In, I, TwoChips> = DmTensor::new();
         let mut g: Sums32<In, I, TwoChips, Tile> = DmTensor::new();
@@ -98,16 +99,34 @@ impl<In: AxisName, I: AxisName, DownOut: AxisName, const DOWN_INV_SCALE: usize>
         contract_panel_f32(device, &gate_w, &l0, &gate_s, 1, &mut g);
         drop(gate_w);
         self.up.land_panel(device, &mut up_w, 0);
+        let up_s: ScaleVrf<In, I, TwoChips, Tile> = device
+            .sub
+            .begin(up_s_dm.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .to_vrf();
         contract_panel_f32(device, &up_w, &l0, &up_s, 0, &mut u);
         self.up.land_panel(device, &mut up_w, 1);
         let mut down_w: Weights<I, DownOut, TwoChips> = DmTensor::new();
-        let down_s = down.load_scale_tile::<Tile>(device);
         down.land_panel(device, &mut down_w, 0);
+        let down_s_dm: DmTensor<
+            f32,
+            TwoChips,
+            Cluster<DownOut>,
+            Reduced<I, DownOut, Tile>,
+            m![1 # 8],
+        > = down.scale.to_dm(&mut device.tdma);
         contract_panel_f32(device, &up_w, &l0, &up_s, 1, &mut u);
         drop(up_w);
         swiglu_to_tile_spill(device, &g, &u, inv_scale, &mut out_spill);
         let mut down_r0: Replicas<I, DownOut, TwoChips, Tile> = DmTensor::new();
         load_tile_into(device, &out_spill, &mut down_r0);
+        let down_s: ScaleVrf<I, DownOut, TwoChips, Tile> = device
+            .sub
+            .begin(down_s_dm.view())
+            .fetch::<m![1], m![1 # 8]>()
+            .collect::<m![1], m![1 # 8]>()
+            .to_vrf();
         let down_l0 = fill_trf(device, &down_r0);
         let mut down_proj: Projected<I, DownOut, TwoChips, Tile> = DmTensor::new();
         contract_panel_bf16(device, &down_w, &down_l0, &down_s, 0, &mut down_proj);

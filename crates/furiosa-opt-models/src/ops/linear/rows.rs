@@ -1264,6 +1264,48 @@ impl<
             }
             .tile::<m![R / 16], 1, m![R / 16 = 1 #{!} (R / 16), R % 16, { C<COUNT> }, Unit]>(0);
             src.to_hbm_view(&mut device.tdma, dst);
+        } else if live <= 64 {
+            // SAFETY: `R == (R / 64) * 64` and `Total == SplitUnits * Unit`.
+            let src = unsafe {
+                joint
+                    .view()
+                    .reshape::<Chips, m![R / 64, R % 64, { U<Total, Unit> }, Unit]>()
+                    .tile::<m![R / 64], 1, m![R / 64 = 1 # (R / 64), R % 64, { U<Total, Unit> }, Unit]>(0)
+                    .tile::<m![{ U<Total, Unit> }], COUNT, m![
+                        R / 64 = 1 # (R / 64),
+                        R % 64,
+                        { U<Total, Unit> } = { COUNT } # ({ U<Total, Unit> }),
+                        Unit
+                    ]>(OFFSET)
+                    .reshape::<Chips, m![
+                        R / 64 = 1 # (R / 64),
+                        R % 64,
+                        { C<COUNT> } # ({ U<Total, Unit> }),
+                        Unit
+                    ]>()
+            };
+            // SAFETY: `Out == COUNT * Unit`, preserving row-major order.
+            let dst = unsafe {
+                out.view_mut()
+                    .reshape::<Chips, m![R / 64, R % 64, { C<COUNT> }, Unit]>()
+            }
+            .tile::<m![R / 64], 1, m![R / 64 = 1 #{!} (R / 64), R % 64, { C<COUNT> }, Unit]>(0);
+            if const {
+                COUNT == 1
+                    && Unit::SIZE.is_multiple_of(32)
+                    && (Unit::SIZE / 32) * 8 == crate::specialize::SLICES
+            } {
+                let stage: DmTensor<
+                    bf16,
+                    Chips,
+                    m![R % 64 / 32],
+                    m![R % 32 / 4, Unit / 32],
+                    m![R % 4, Unit % 32],
+                > = src.to_dm(&mut device.tdma);
+                stage.view().to_hbm_view(&mut device.tdma, dst);
+            } else {
+                src.to_hbm_view(&mut device.tdma, dst);
+            }
         } else {
             let fills = live.div_ceil(256).min(R::SIZE / 256);
             // SAFETY: `R == (R / 256) * 256` and `Total == SplitUnits * Unit`.

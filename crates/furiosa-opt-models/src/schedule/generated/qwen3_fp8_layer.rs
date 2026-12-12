@@ -13,16 +13,6 @@ impl Mapping for DmHiddenRows {
     type InSlice = m![4, 16, 128];
 }
 
-pub struct DmQuantHidden;
-
-impl Mapping for DmQuantHidden {
-    type Sequence = m![1];
-    type Chip = m![1];
-    type Cluster = m![2];
-    type Slice = m![8, 32];
-    type InSlice = m![4, 16, 128];
-}
-
 pub struct DmKeptGateUp;
 
 impl Mapping for DmKeptGateUp {
@@ -31,6 +21,16 @@ impl Mapping for DmKeptGateUp {
     type Cluster = m![2];
     type Slice = m![256];
     type InSlice = m![4, 6, 8, 256];
+}
+
+pub struct DmQuantHidden;
+
+impl Mapping for DmQuantHidden {
+    type Sequence = m![1];
+    type Chip = m![1];
+    type Cluster = m![2];
+    type Slice = m![8, 32];
+    type InSlice = m![4, 16, 128];
 }
 
 pub struct DmQuantInter;
@@ -79,12 +79,6 @@ pub fn qwen3_fp8_layer_step(
         &mut (),
         (&q_rot, cache, pages, live_n),
     );
-    let (attn_s, _s_qo) = model.quant_o.forward(
-        device,
-        Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
-        &mut (),
-        Begin((&attn, live_n)),
-    );
     let (o_slab, _s_o) = model.o_proj.forward(
         device,
         Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
@@ -95,7 +89,7 @@ pub fn qwen3_fp8_layer_step(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
-        (&attn, attn_s, live_n),
+        (&attn, live_n),
     );
     let o = model.o_proj.forward(
         device,

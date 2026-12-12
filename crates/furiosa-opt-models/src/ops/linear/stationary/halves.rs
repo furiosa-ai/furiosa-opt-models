@@ -1113,7 +1113,33 @@ impl<
             );
         }
         let mut out: CodedHalf<R, H, Out> = DmTensor::new();
-        if live > NARROW_LIMIT {
+        if live <= NARROW16_LIMIT {
+            let rows = load_half_rows_tile::<H, Out, R, Narrow16>(device, input);
+            norm_tile_to_coded_into::<H, Out, R, Narrow16, EPSILON, INV_SCALE>(
+                device,
+                &rows,
+                &self.weight,
+                &mut out,
+            );
+        } else if live <= NARROW64_LIMIT {
+            if live <= NARROW32_LIMIT {
+                let rows = load_half_rows_tile::<H, Out, R, Narrow32>(device, input);
+                norm_tile_to_coded_into::<H, Out, R, Narrow32, EPSILON, INV_SCALE>(
+                    device,
+                    &rows,
+                    &self.weight,
+                    &mut out,
+                );
+            } else {
+                let rows = load_half_rows_tile::<H, Out, R, Narrow64>(device, input);
+                norm_tile_to_coded_into::<H, Out, R, Narrow64, EPSILON, INV_SCALE>(
+                    device,
+                    &rows,
+                    &self.weight,
+                    &mut out,
+                );
+            }
+        } else if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
             let mut rows: NormDm<bf16, R, H, Out> = DmTensor::new();
             load_wide_half_rows::<H, Out, R>(device, input, &mut rows, fills);
@@ -1122,30 +1148,6 @@ impl<
                 &rows,
                 &self.weight,
                 fills,
-                &mut out,
-            );
-        } else if live <= NARROW16_LIMIT {
-            let rows = load_half_rows_tile::<H, Out, R, Narrow16>(device, input);
-            norm_tile_to_coded_into::<H, Out, R, Narrow16, EPSILON, INV_SCALE>(
-                device,
-                &rows,
-                &self.weight,
-                &mut out,
-            );
-        } else if live <= NARROW32_LIMIT {
-            let rows = load_half_rows_tile::<H, Out, R, Narrow32>(device, input);
-            norm_tile_to_coded_into::<H, Out, R, Narrow32, EPSILON, INV_SCALE>(
-                device,
-                &rows,
-                &self.weight,
-                &mut out,
-            );
-        } else if live <= NARROW64_LIMIT {
-            let rows = load_half_rows_tile::<H, Out, R, Narrow64>(device, input);
-            norm_tile_to_coded_into::<H, Out, R, Narrow64, EPSILON, INV_SCALE>(
-                device,
-                &rows,
-                &self.weight,
                 &mut out,
             );
         } else if live <= NARROW128_LIMIT {
@@ -1252,16 +1254,7 @@ impl<
             );
         }
         let mut out: CodedHalf<R, H, Out> = DmTensor::new();
-        if live > NARROW_LIMIT {
-            let fills = wide_fills::<R>(live);
-            norm_grouped_wide_to_coded_into::<In, H, Out, R, EPSILON, INV_SCALE>(
-                device,
-                input,
-                &self.weight,
-                fills,
-                &mut out,
-            );
-        } else if live <= NARROW16_LIMIT {
+        if live <= NARROW16_LIMIT {
             let rows = load_grouped_out_tile::<In, H, Out, R, Narrow16>(device, input);
             norm_tile_to_coded_into::<H, Out, R, Narrow16, EPSILON, INV_SCALE>(
                 device,
@@ -1269,20 +1262,31 @@ impl<
                 &self.weight,
                 &mut out,
             );
-        } else if live <= NARROW32_LIMIT {
-            let rows = load_grouped_out_tile::<In, H, Out, R, Narrow32>(device, input);
-            norm_tile_to_coded_into::<H, Out, R, Narrow32, EPSILON, INV_SCALE>(
-                device,
-                &rows,
-                &self.weight,
-                &mut out,
-            );
         } else if live <= NARROW64_LIMIT {
-            let rows = load_grouped_out_tile::<In, H, Out, R, Narrow64>(device, input);
-            norm_tile_to_coded_into::<H, Out, R, Narrow64, EPSILON, INV_SCALE>(
+            if live <= NARROW32_LIMIT {
+                let rows = load_grouped_out_tile::<In, H, Out, R, Narrow32>(device, input);
+                norm_tile_to_coded_into::<H, Out, R, Narrow32, EPSILON, INV_SCALE>(
+                    device,
+                    &rows,
+                    &self.weight,
+                    &mut out,
+                );
+            } else {
+                let rows = load_grouped_out_tile::<In, H, Out, R, Narrow64>(device, input);
+                norm_tile_to_coded_into::<H, Out, R, Narrow64, EPSILON, INV_SCALE>(
+                    device,
+                    &rows,
+                    &self.weight,
+                    &mut out,
+                );
+            }
+        } else if live > NARROW_LIMIT {
+            let fills = wide_fills::<R>(live);
+            norm_grouped_wide_to_coded_into::<In, H, Out, R, EPSILON, INV_SCALE>(
                 device,
-                &rows,
+                input,
                 &self.weight,
+                fills,
                 &mut out,
             );
         } else if live <= NARROW128_LIMIT {
@@ -1403,7 +1407,27 @@ impl<
         }
         let mut res_out: HalfRows<R, H> = HbmTensor::new();
         let mut out: CodedHalf<R, H, Out> = DmTensor::new();
-        if live > NARROW_LIMIT {
+        if live <= NARROW16_LIMIT {
+            residual_norm_tile::<In, H, Out, R, Narrow16, EPSILON, INV_SCALE>(
+                device,
+                (input, residual, &self.weight),
+                (&mut res_out, &mut out),
+            );
+        } else if live <= NARROW64_LIMIT {
+            if live <= NARROW32_LIMIT {
+                residual_norm_tile::<In, H, Out, R, Narrow32, EPSILON, INV_SCALE>(
+                    device,
+                    (input, residual, &self.weight),
+                    (&mut res_out, &mut out),
+                );
+            } else {
+                residual_norm_tile::<In, H, Out, R, Narrow64, EPSILON, INV_SCALE>(
+                    device,
+                    (input, residual, &self.weight),
+                    (&mut res_out, &mut out),
+                );
+            }
+        } else if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
             let branch = load_grouped_wide::<In, H, Out, R>(device, input, fills);
             let mut prev: NormDm<bf16, R, H, Out> = DmTensor::new();
@@ -1416,24 +1440,6 @@ impl<
                 &self.weight,
                 fills,
                 &mut out,
-            );
-        } else if live <= NARROW16_LIMIT {
-            residual_norm_tile::<In, H, Out, R, Narrow16, EPSILON, INV_SCALE>(
-                device,
-                (input, residual, &self.weight),
-                (&mut res_out, &mut out),
-            );
-        } else if live <= NARROW32_LIMIT {
-            residual_norm_tile::<In, H, Out, R, Narrow32, EPSILON, INV_SCALE>(
-                device,
-                (input, residual, &self.weight),
-                (&mut res_out, &mut out),
-            );
-        } else if live <= NARROW64_LIMIT {
-            residual_norm_tile::<In, H, Out, R, Narrow64, EPSILON, INV_SCALE>(
-                device,
-                (input, residual, &self.weight),
-                (&mut res_out, &mut out),
             );
         } else if live <= NARROW128_LIMIT {
             residual_norm_tile::<In, H, Out, R, Narrow128, EPSILON, INV_SCALE>(
@@ -1546,7 +1552,15 @@ impl<
             );
         }
         let mut out: CodedHalf<R, Q, Out> = DmTensor::new();
-        if live > NARROW_LIMIT {
+        if live <= NARROW16_LIMIT {
+            head_gather_tile::<Q, LocalQ, Out, R, Narrow16>(device, input, &mut out);
+        } else if live <= NARROW64_LIMIT {
+            if live <= NARROW32_LIMIT {
+                head_gather_tile::<Q, LocalQ, Out, R, Narrow32>(device, input, &mut out);
+            } else {
+                head_gather_tile::<Q, LocalQ, Out, R, Narrow64>(device, input, &mut out);
+            }
+        } else if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
             // SAFETY: `LocalQ` has the same size and contiguous chunk layout as `Part<Q, 2>`.
             let view = unsafe {
@@ -1571,12 +1585,6 @@ impl<
                 ]>(f);
                 src.to_dm_view(&mut device.tdma, dst);
             }
-        } else if live <= NARROW16_LIMIT {
-            head_gather_tile::<Q, LocalQ, Out, R, Narrow16>(device, input, &mut out);
-        } else if live <= NARROW32_LIMIT {
-            head_gather_tile::<Q, LocalQ, Out, R, Narrow32>(device, input, &mut out);
-        } else if live <= NARROW64_LIMIT {
-            head_gather_tile::<Q, LocalQ, Out, R, Narrow64>(device, input, &mut out);
         } else if live <= NARROW128_LIMIT {
             head_gather_tile::<Q, LocalQ, Out, R, Narrow128>(device, input, &mut out);
         } else {
@@ -1648,8 +1656,17 @@ impl<
                 "StationaryLinear requires Quant::Inherit or Quant::Fp8"
             );
         }
+        let mut spill: Spill<In, Out, R, TwoChips> = HbmTensor::new();
         let mut output: HbmTensor<bf16, TwoChips, m![R, Out]> = HbmTensor::new();
-        if live > NARROW_LIMIT {
+        if live <= NARROW16_LIMIT {
+            linear_tile::<In, Out, R, Narrow16>(&self.weight, device, coded, &mut output);
+        } else if live <= NARROW64_LIMIT {
+            if live <= NARROW32_LIMIT {
+                linear_tile::<In, Out, R, Narrow32>(&self.weight, device, coded, &mut output);
+            } else {
+                linear_tile::<In, Out, R, Narrow64>(&self.weight, device, coded, &mut output);
+            }
+        } else if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
             let write_fill = |device: &mut Device,
                               src: &Projected<In, Out, TwoChips, Wide>,
@@ -1676,7 +1693,6 @@ impl<
                 ]>(at);
                 src.view().to_hbm_view(&mut device.tdma, tile);
             };
-            let mut spill: Spill<In, Out, R, TwoChips> = HbmTensor::new();
             broadcast_half_fill(device, coded, &mut spill, 0);
             let scale = self.weight.load_scale(device);
             let mut weights: Weights<In, Out, TwoChips> = DmTensor::new();
@@ -1741,12 +1757,6 @@ impl<
                 write_fill(device, &proj_a, &mut output, f_c - 1);
                 write_fill(device, &proj_b, &mut output, f_c);
             }
-        } else if live <= NARROW16_LIMIT {
-            linear_tile::<In, Out, R, Narrow16>(&self.weight, device, coded, &mut output);
-        } else if live <= NARROW32_LIMIT {
-            linear_tile::<In, Out, R, Narrow32>(&self.weight, device, coded, &mut output);
-        } else if live <= NARROW64_LIMIT {
-            linear_tile::<In, Out, R, Narrow64>(&self.weight, device, coded, &mut output);
         } else if live <= NARROW128_LIMIT {
             linear_tile::<In, Out, R, Narrow128>(&self.weight, device, coded, &mut output);
         } else {
@@ -1818,8 +1828,17 @@ impl<
                 "StationaryGrouped requires Quant::Inherit or Quant::Fp8"
             );
         }
+        let mut spill: Spill<In, Out, R, TwoChips> = HbmTensor::new();
         let mut output: GroupedOut<In, Out, R, TwoChips> = HbmTensor::new();
-        if live > NARROW_LIMIT {
+        if live <= NARROW16_LIMIT {
+            grouped_tile::<In, Out, R, Narrow16>(&self.weight, device, coded, &mut output);
+        } else if live <= NARROW64_LIMIT {
+            if live <= NARROW32_LIMIT {
+                grouped_tile::<In, Out, R, Narrow32>(&self.weight, device, coded, &mut output);
+            } else {
+                grouped_tile::<In, Out, R, Narrow64>(&self.weight, device, coded, &mut output);
+            }
+        } else if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
             let write_fill = |device: &mut Device,
                               src: &Projected<In, Out, TwoChips, Wide>,
@@ -1835,7 +1854,6 @@ impl<
                 ]>(at);
                 src.view().to_hbm_view(&mut device.tdma, tile);
             };
-            let mut spill: Spill<In, Out, R, TwoChips> = HbmTensor::new();
             broadcast_half_fill(device, coded, &mut spill, 0);
             let scale = self.weight.load_scale(device);
             let mut weights: Weights<In, Out, TwoChips> = DmTensor::new();
@@ -1859,9 +1877,9 @@ impl<
                 contract_bf16(device, &weights, &l0, &scale, &mut proj_a);
             }
             load_fill_into(device, &spill, 1, &mut r_b);
+            let mut l_b = fill_trf(device, &r_b);
             if fills == 2 {
-                let l1 = fill_trf(device, &r_b);
-                contract_bf16(device, &weights, &l1, &scale, &mut proj_b);
+                contract_bf16(device, &weights, &l_b, &scale, &mut proj_b);
                 write_fill(device, &proj_a, &mut output, 0);
                 write_fill(device, &proj_b, &mut output, 1);
             } else {
@@ -1869,43 +1887,36 @@ impl<
                 let mid_pairs = (fills - 4) / 2;
                 for p in 0..mid_pairs {
                     let f1 = 2 * p + 1;
-                    let l1 = fill_trf(device, &r_b);
-                    contract_bf16(device, &weights, &l1, &scale, &mut proj_b);
+                    contract_bf16(device, &weights, &l_b, &scale, &mut proj_b);
                     write_fill(device, &proj_a, &mut output, f1 - 1);
                     load_fill_into(device, &spill, f1 + 1, &mut r_a);
+                    let l_a = fill_trf(device, &r_a);
                     broadcast_half_fill(device, coded, &mut spill, f1 + 2);
                     let f2 = f1 + 1;
-                    let l2 = fill_trf(device, &r_a);
-                    contract_bf16(device, &weights, &l2, &scale, &mut proj_a);
+                    contract_bf16(device, &weights, &l_a, &scale, &mut proj_a);
                     write_fill(device, &proj_b, &mut output, f2 - 1);
                     load_fill_into(device, &spill, f2 + 1, &mut r_b);
+                    l_b = fill_trf(device, &r_b);
                     broadcast_half_fill(device, coded, &mut spill, f2 + 2);
                 }
                 let f_a = fills - 3;
-                let la = fill_trf(device, &r_b);
-                contract_bf16(device, &weights, &la, &scale, &mut proj_b);
+                contract_bf16(device, &weights, &l_b, &scale, &mut proj_b);
                 write_fill(device, &proj_a, &mut output, f_a - 1);
                 load_fill_into(device, &spill, f_a + 1, &mut r_a);
+                let l_a = fill_trf(device, &r_a);
                 broadcast_half_fill(device, coded, &mut spill, f_a + 2);
 
                 let f_b = fills - 2;
-                let lb = fill_trf(device, &r_a);
-                contract_bf16(device, &weights, &lb, &scale, &mut proj_a);
+                contract_bf16(device, &weights, &l_a, &scale, &mut proj_a);
                 write_fill(device, &proj_b, &mut output, f_b - 1);
                 load_fill_into(device, &spill, f_b + 1, &mut r_b);
+                let l_c = fill_trf(device, &r_b);
 
                 let f_c = fills - 1;
-                let lc = fill_trf(device, &r_b);
-                contract_bf16(device, &weights, &lc, &scale, &mut proj_b);
+                contract_bf16(device, &weights, &l_c, &scale, &mut proj_b);
                 write_fill(device, &proj_a, &mut output, f_c - 1);
                 write_fill(device, &proj_b, &mut output, f_c);
             }
-        } else if live <= NARROW16_LIMIT {
-            grouped_tile::<In, Out, R, Narrow16>(&self.weight, device, coded, &mut output);
-        } else if live <= NARROW32_LIMIT {
-            grouped_tile::<In, Out, R, Narrow32>(&self.weight, device, coded, &mut output);
-        } else if live <= NARROW64_LIMIT {
-            grouped_tile::<In, Out, R, Narrow64>(&self.weight, device, coded, &mut output);
         } else if live <= NARROW128_LIMIT {
             grouped_tile::<In, Out, R, Narrow128>(&self.weight, device, coded, &mut output);
         } else {
@@ -1980,7 +1991,33 @@ impl<
             );
         }
         let mut out: HalfRows<R, H> = HbmTensor::new();
-        if live > NARROW_LIMIT {
+        if live <= NARROW16_LIMIT {
+            let proj = self.gated.forward_down_tile::<Narrow16>(
+                device,
+                |d, s| broadcast_half_tile::<H, I, R, Narrow16>(d, coded, s),
+                &self.down,
+            );
+            let sum = down_reduce_tile_to_dm::<I, H, NextOut, Narrow16>(device, &proj);
+            store_half_rows_tile::<H, NextOut, R, Narrow16>(device, &sum, &mut out);
+        } else if live <= NARROW64_LIMIT {
+            if live <= NARROW32_LIMIT {
+                let proj = self.gated.forward_down_tile::<Narrow32>(
+                    device,
+                    |d, s| broadcast_half_tile::<H, I, R, Narrow32>(d, coded, s),
+                    &self.down,
+                );
+                let sum = down_reduce_tile_to_dm::<I, H, NextOut, Narrow32>(device, &proj);
+                store_half_rows_tile::<H, NextOut, R, Narrow32>(device, &sum, &mut out);
+            } else {
+                let proj = self.gated.forward_down_tile::<Narrow64>(
+                    device,
+                    |d, s| broadcast_half_tile::<H, I, R, Narrow64>(d, coded, s),
+                    &self.down,
+                );
+                let sum = down_reduce_tile_to_dm::<I, H, NextOut, Narrow64>(device, &proj);
+                store_half_rows_tile::<H, NextOut, R, Narrow64>(device, &sum, &mut out);
+            }
+        } else if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
             let (spill, down_w, down_s, down_r0) = self
                 .gated
@@ -1989,30 +2026,6 @@ impl<
                 device, down_w, down_s, down_r0, &spill, fills,
             );
             store_wide_half_rows::<H, NextOut, R>(device, &summed, &mut out, fills);
-        } else if live <= NARROW16_LIMIT {
-            let proj = self.gated.forward_down_tile::<Narrow16>(
-                device,
-                |d, s| broadcast_half_tile::<H, I, R, Narrow16>(d, coded, s),
-                &self.down,
-            );
-            let sum = down_reduce_tile_to_dm::<I, H, NextOut, Narrow16>(device, &proj);
-            store_half_rows_tile::<H, NextOut, R, Narrow16>(device, &sum, &mut out);
-        } else if live <= NARROW32_LIMIT {
-            let proj = self.gated.forward_down_tile::<Narrow32>(
-                device,
-                |d, s| broadcast_half_tile::<H, I, R, Narrow32>(d, coded, s),
-                &self.down,
-            );
-            let sum = down_reduce_tile_to_dm::<I, H, NextOut, Narrow32>(device, &proj);
-            store_half_rows_tile::<H, NextOut, R, Narrow32>(device, &sum, &mut out);
-        } else if live <= NARROW64_LIMIT {
-            let proj = self.gated.forward_down_tile::<Narrow64>(
-                device,
-                |d, s| broadcast_half_tile::<H, I, R, Narrow64>(d, coded, s),
-                &self.down,
-            );
-            let sum = down_reduce_tile_to_dm::<I, H, NextOut, Narrow64>(device, &proj);
-            store_half_rows_tile::<H, NextOut, R, Narrow64>(device, &sum, &mut out);
         } else if live <= NARROW128_LIMIT {
             let proj = self.gated.forward_down_tile::<Narrow128>(
                 device,
@@ -2115,15 +2128,7 @@ impl<
             );
         }
         let mut out: CodedHalf<R, H, NextOut> = DmTensor::new();
-        if live > NARROW_LIMIT {
-            let fills = wide_fills::<R>(live);
-            let (spill, down_w, down_s, down_r0) = self
-                .gated
-                .forward_land_down_wide(device, coded, &self.down, fills);
-            down_reduce_wide_preloaded_to_coded_into::<I, H, NextOut, R, EPSILON, NEXT_INV_SCALE>(
-                device, down_w, down_s, down_r0, &spill, &self.norm, fills, &mut out,
-            );
-        } else if live <= NARROW16_LIMIT {
+        if live <= NARROW16_LIMIT {
             let proj = self.gated.forward_down_tile::<Narrow16>(
                 device,
                 |d, s| broadcast_half_tile::<H, I, R, Narrow16>(d, coded, s),
@@ -2133,25 +2138,35 @@ impl<
             norm_tile_to_coded_into::<H, NextOut, R, Narrow16, EPSILON, NEXT_INV_SCALE>(
                 device, &sum, &self.norm, &mut out,
             );
-        } else if live <= NARROW32_LIMIT {
-            let proj = self.gated.forward_down_tile::<Narrow32>(
-                device,
-                |d, s| broadcast_half_tile::<H, I, R, Narrow32>(d, coded, s),
-                &self.down,
-            );
-            let sum = down_reduce_tile_to_dm::<I, H, NextOut, Narrow32>(device, &proj);
-            norm_tile_to_coded_into::<H, NextOut, R, Narrow32, EPSILON, NEXT_INV_SCALE>(
-                device, &sum, &self.norm, &mut out,
-            );
         } else if live <= NARROW64_LIMIT {
-            let proj = self.gated.forward_down_tile::<Narrow64>(
-                device,
-                |d, s| broadcast_half_tile::<H, I, R, Narrow64>(d, coded, s),
-                &self.down,
-            );
-            let sum = down_reduce_tile_to_dm::<I, H, NextOut, Narrow64>(device, &proj);
-            norm_tile_to_coded_into::<H, NextOut, R, Narrow64, EPSILON, NEXT_INV_SCALE>(
-                device, &sum, &self.norm, &mut out,
+            if live <= NARROW32_LIMIT {
+                let proj = self.gated.forward_down_tile::<Narrow32>(
+                    device,
+                    |d, s| broadcast_half_tile::<H, I, R, Narrow32>(d, coded, s),
+                    &self.down,
+                );
+                let sum = down_reduce_tile_to_dm::<I, H, NextOut, Narrow32>(device, &proj);
+                norm_tile_to_coded_into::<H, NextOut, R, Narrow32, EPSILON, NEXT_INV_SCALE>(
+                    device, &sum, &self.norm, &mut out,
+                );
+            } else {
+                let proj = self.gated.forward_down_tile::<Narrow64>(
+                    device,
+                    |d, s| broadcast_half_tile::<H, I, R, Narrow64>(d, coded, s),
+                    &self.down,
+                );
+                let sum = down_reduce_tile_to_dm::<I, H, NextOut, Narrow64>(device, &proj);
+                norm_tile_to_coded_into::<H, NextOut, R, Narrow64, EPSILON, NEXT_INV_SCALE>(
+                    device, &sum, &self.norm, &mut out,
+                );
+            }
+        } else if live > NARROW_LIMIT {
+            let fills = wide_fills::<R>(live);
+            let (spill, down_w, down_s, down_r0) = self
+                .gated
+                .forward_land_down_wide(device, coded, &self.down, fills);
+            down_reduce_wide_preloaded_to_coded_into::<I, H, NextOut, R, EPSILON, NEXT_INV_SCALE>(
+                device, down_w, down_s, down_r0, &spill, &self.norm, fills, &mut out,
             );
         } else if live <= NARROW128_LIMIT {
             let proj = self.gated.forward_down_tile::<Narrow128>(
@@ -2252,7 +2267,27 @@ impl<
             );
         }
         let mut out: HalfRows<R, H> = HbmTensor::new();
-        if live > NARROW_LIMIT {
+        if live <= NARROW16_LIMIT {
+            let _ = mlp_residual_tile::<H, I, NextOut, R, Narrow16, DOWN_INV_SCALE>(
+                device,
+                (&self.gated, &self.down),
+                (coded, residual, &mut out),
+            );
+        } else if live <= NARROW64_LIMIT {
+            if live <= NARROW32_LIMIT {
+                let _ = mlp_residual_tile::<H, I, NextOut, R, Narrow32, DOWN_INV_SCALE>(
+                    device,
+                    (&self.gated, &self.down),
+                    (coded, residual, &mut out),
+                );
+            } else {
+                let _ = mlp_residual_tile::<H, I, NextOut, R, Narrow64, DOWN_INV_SCALE>(
+                    device,
+                    (&self.gated, &self.down),
+                    (coded, residual, &mut out),
+                );
+            }
+        } else if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
             let (spill, down_w, down_s, down_r0) = self
                 .gated
@@ -2264,24 +2299,6 @@ impl<
             load_wide_half_rows::<H, NextOut, R>(device, residual, &mut prev, fills);
             let sum = add_wide_dm::<H, NextOut, R>(device, &branch, &prev, fills);
             store_wide_half_rows::<H, NextOut, R>(device, &sum, &mut out, fills);
-        } else if live <= NARROW16_LIMIT {
-            let _ = mlp_residual_tile::<H, I, NextOut, R, Narrow16, DOWN_INV_SCALE>(
-                device,
-                (&self.gated, &self.down),
-                (coded, residual, &mut out),
-            );
-        } else if live <= NARROW32_LIMIT {
-            let _ = mlp_residual_tile::<H, I, NextOut, R, Narrow32, DOWN_INV_SCALE>(
-                device,
-                (&self.gated, &self.down),
-                (coded, residual, &mut out),
-            );
-        } else if live <= NARROW64_LIMIT {
-            let _ = mlp_residual_tile::<H, I, NextOut, R, Narrow64, DOWN_INV_SCALE>(
-                device,
-                (&self.gated, &self.down),
-                (coded, residual, &mut out),
-            );
         } else if live <= NARROW128_LIMIT {
             let _ = mlp_residual_tile::<H, I, NextOut, R, Narrow128, DOWN_INV_SCALE>(
                 device,
@@ -2381,7 +2398,36 @@ impl<
         }
         let mut res_out: HalfRows<R, H> = HbmTensor::new();
         let mut out: CodedHalf<R, H, NextOut> = DmTensor::new();
-        if live > NARROW_LIMIT {
+        if live <= NARROW16_LIMIT {
+            let sum = mlp_residual_tile::<H, I, NextOut, R, Narrow16, DOWN_INV_SCALE>(
+                device,
+                (&self.gated, &self.down),
+                (coded, residual, &mut res_out),
+            );
+            norm_tile_to_coded_into::<H, NextOut, R, Narrow16, EPSILON, NEXT_INV_SCALE>(
+                device, &sum, &self.norm, &mut out,
+            );
+        } else if live <= NARROW64_LIMIT {
+            if live <= NARROW32_LIMIT {
+                let sum = mlp_residual_tile::<H, I, NextOut, R, Narrow32, DOWN_INV_SCALE>(
+                    device,
+                    (&self.gated, &self.down),
+                    (coded, residual, &mut res_out),
+                );
+                norm_tile_to_coded_into::<H, NextOut, R, Narrow32, EPSILON, NEXT_INV_SCALE>(
+                    device, &sum, &self.norm, &mut out,
+                );
+            } else {
+                let sum = mlp_residual_tile::<H, I, NextOut, R, Narrow64, DOWN_INV_SCALE>(
+                    device,
+                    (&self.gated, &self.down),
+                    (coded, residual, &mut res_out),
+                );
+                norm_tile_to_coded_into::<H, NextOut, R, Narrow64, EPSILON, NEXT_INV_SCALE>(
+                    device, &sum, &self.norm, &mut out,
+                );
+            }
+        } else if live > NARROW_LIMIT {
             let fills = wide_fills::<R>(live);
             let (spill, down_w, down_s, down_r0) = self
                 .gated
@@ -2395,33 +2441,6 @@ impl<
             store_wide_half_rows::<H, NextOut, R>(device, &sum, &mut res_out, fills);
             norm_dm_live_to_coded_into::<H, NextOut, R, EPSILON, NEXT_INV_SCALE>(
                 device, &sum, &self.norm, fills, &mut out,
-            );
-        } else if live <= NARROW16_LIMIT {
-            let sum = mlp_residual_tile::<H, I, NextOut, R, Narrow16, DOWN_INV_SCALE>(
-                device,
-                (&self.gated, &self.down),
-                (coded, residual, &mut res_out),
-            );
-            norm_tile_to_coded_into::<H, NextOut, R, Narrow16, EPSILON, NEXT_INV_SCALE>(
-                device, &sum, &self.norm, &mut out,
-            );
-        } else if live <= NARROW32_LIMIT {
-            let sum = mlp_residual_tile::<H, I, NextOut, R, Narrow32, DOWN_INV_SCALE>(
-                device,
-                (&self.gated, &self.down),
-                (coded, residual, &mut res_out),
-            );
-            norm_tile_to_coded_into::<H, NextOut, R, Narrow32, EPSILON, NEXT_INV_SCALE>(
-                device, &sum, &self.norm, &mut out,
-            );
-        } else if live <= NARROW64_LIMIT {
-            let sum = mlp_residual_tile::<H, I, NextOut, R, Narrow64, DOWN_INV_SCALE>(
-                device,
-                (&self.gated, &self.down),
-                (coded, residual, &mut res_out),
-            );
-            norm_tile_to_coded_into::<H, NextOut, R, Narrow64, EPSILON, NEXT_INV_SCALE>(
-                device, &sum, &self.norm, &mut out,
             );
         } else if live <= NARROW128_LIMIT {
             let sum = mlp_residual_tile::<H, I, NextOut, R, Narrow128, DOWN_INV_SCALE>(
@@ -2977,17 +2996,24 @@ fn down_reduce_tail<I: AxisName, H: AxisName, NextOut: AxisName, R: AxisName>(
         .commit()
 }
 
+#[derive(Clone, Debug)]
+struct CodedSlots<R, T>(PhantomData<(R, T)>);
+impl<R: AxisName, T: NormTile> AxisName for CodedSlots<R, T> {
+    const NAME: Ident = Ident::new("CodedSlots");
+    const SIZE: usize = ((R::SIZE / Wide::SIZE) * 16) / <T::RowElem as M>::SIZE;
+}
+
 type TileSlices<T, H, Out> = m![{ <T as NormTile>::RowSlices }, { HalfParts<H, Out> }];
 type TileReducedSlices<T, H, Out> = m![{ <T as NormTile>::RowSlices }, { HalfBcast<H, Out> }];
 type TileElem<T, H, Out> = m![{ <T as NormTile>::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })];
 type TileElemCoded<R, T, H, Out> = m![
-    R / Wide = 1 # (R / Wide),
-    { <T as NormTile>::RowElemCoded },
+    { Symbol<CodedSlots<R, T>> } = 1 # ({ Symbol<CodedSlots<R, T>> }),
+    { <T as NormTile>::RowElem },
     { HalfH<H> } % ({ Chunk<H, Out> })
 ];
 type TileElemCodedMut<R, T, H, Out> = m![
-    R / Wide = 1 #{!} (R / Wide),
-    { <T as NormTile>::RowElemCodedMut },
+    { Symbol<CodedSlots<R, T>> } = 1 #{!} ({ Symbol<CodedSlots<R, T>> }),
+    { <T as NormTile>::RowElem },
     { HalfH<H> } % ({ Chunk<H, Out> })
 ];
 type TileDm<D, T, H, Out> =
@@ -3013,8 +3039,6 @@ trait NormTile: AxisName {
     type Cluster: M;
     type RowSlices: M;
     type RowElem: M;
-    type RowElemCoded: M;
-    type RowElemCodedMut: M;
 
     fn slice_coded<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a CodedHalf<R, H, Out>,
@@ -3029,63 +3053,47 @@ impl NormTile for Narrow16 {
     type Cluster = m![Narrow16 / 8];
     type RowSlices = m![Narrow16 % 8 / 4 # 8];
     type RowElem = m![Narrow16 % 4];
-    type RowElemCoded = m![Narrow16 % 4 # 16];
-    type RowElemCodedMut = m![Narrow16 % 4 #{!} 16];
 
     fn slice_coded<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a CodedHalf<R, H, Out>,
     ) -> TileDmView<'a, f8e4m3, R, Self, H, Out> {
-        let v = coded
-            .view()
-            .slice_tile::<m![R % 128 / 16], 2, m![R % 128 / 16 = 2 # 8, { HalfParts<H, Out> }]>(0)
-            .tile::<m![R / Wide], 1, m![
-                R / Wide = 1 # (R / Wide),
-                R % 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0)
-            .tile::<m![R % 16], 4, m![
-                R / Wide = 1 # (R / Wide),
-                R % 16 = 4 # 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0);
-        // SAFETY: distributes 16 rows across 2 clusters x 2 row-slices x 4 rows/slice in fill 0.
+        // SAFETY: distributes 16 rows across 2 clusters x 2 row-slices x contiguous 4 rows/slice.
         unsafe {
-            v.reshape::<
-                TwoChips,
-                Self::Cluster,
-                TileSlices<Self, H, Out>,
-                TileElemCoded<R, Self, H, Out>,
-            >()
+            coded
+                .view()
+                .slice_tile::<m![R % 128 / 16], 2, m![R % 128 / 16 = 2 # 8, { HalfParts<H, Out> }]>(
+                    0,
+                )
+                .reshape::<
+                    TwoChips,
+                    Self::Cluster,
+                    TileSlices<Self, H, Out>,
+                    m![{ Symbol<CodedSlots<R, Self>> }, { Self::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })],
+                >()
         }
+        .tile::<m![{ Symbol<CodedSlots<R, Self>> }], 1, TileElemCoded<R, Self, H, Out>>(0)
     }
 
     fn slice_coded_mut<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a mut CodedHalf<R, H, Out>,
     ) -> TileDmViewMut<'a, f8e4m3, R, Self, H, Out> {
-        let v = coded
-            .view_mut()
-            .slice_tile::<m![R % 128 / 16], 2, m![R % 128 / 16 = 2 #{!} 8, { HalfParts<H, Out> }]>(
-                0,
-            )
-            .tile::<m![R / Wide], 1, m![
-                R / Wide = 1 #{!} (R / Wide),
-                R % 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0)
-            .tile::<m![R % 16], 4, m![
-                R / Wide = 1 #{!} (R / Wide),
-                R % 16 = 4 #{!} 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0);
-        // SAFETY: distributes 16 rows across 2 clusters x 2 row-slices x 4 rows/slice in fill 0.
+        // SAFETY: distributes 16 rows across 2 clusters x 2 row-slices x contiguous 4 rows/slice.
         unsafe {
-            v.reshape::<
-                TwoChips,
-                Self::Cluster,
-                TileSlices<Self, H, Out>,
-                TileElemCodedMut<R, Self, H, Out>,
-            >()
+            coded
+                .view_mut()
+                .slice_tile::<
+                    m![R % 128 / 16],
+                    2,
+                    m![R % 128 / 16 = 2 #{!} 8, { HalfParts<H, Out> }],
+                >(0)
+                .reshape::<
+                    TwoChips,
+                    Self::Cluster,
+                    TileSlices<Self, H, Out>,
+                    m![{ Symbol<CodedSlots<R, Self>> }, { Self::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })],
+                >()
         }
+        .tile::<m![{ Symbol<CodedSlots<R, Self>> }], 1, TileElemCodedMut<R, Self, H, Out>>(0)
     }
 }
 
@@ -3093,63 +3101,47 @@ impl NormTile for Narrow32 {
     type Cluster = m![Narrow32 / 16];
     type RowSlices = m![Narrow32 % 16 / 8 # 8];
     type RowElem = m![Narrow32 % 8];
-    type RowElemCoded = m![Narrow32 % 8 # 16];
-    type RowElemCodedMut = m![Narrow32 % 8 #{!} 16];
 
     fn slice_coded<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a CodedHalf<R, H, Out>,
     ) -> TileDmView<'a, f8e4m3, R, Self, H, Out> {
-        let v = coded
-            .view()
-            .slice_tile::<m![R % 128 / 16], 2, m![R % 128 / 16 = 2 # 8, { HalfParts<H, Out> }]>(0)
-            .tile::<m![R / Wide], 1, m![
-                R / Wide = 1 # (R / Wide),
-                R % 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0)
-            .tile::<m![R % 16], 8, m![
-                R / Wide = 1 # (R / Wide),
-                R % 16 = 8 # 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0);
-        // SAFETY: distributes 32 rows across 2 clusters x 2 row-slices x 8 rows/slice in fill 0.
+        // SAFETY: distributes 32 rows across 2 clusters x 2 row-slices x contiguous 8 rows/slice.
         unsafe {
-            v.reshape::<
-                TwoChips,
-                Self::Cluster,
-                TileSlices<Self, H, Out>,
-                TileElemCoded<R, Self, H, Out>,
-            >()
+            coded
+                .view()
+                .slice_tile::<m![R % 128 / 16], 2, m![R % 128 / 16 = 2 # 8, { HalfParts<H, Out> }]>(
+                    0,
+                )
+                .reshape::<
+                    TwoChips,
+                    Self::Cluster,
+                    TileSlices<Self, H, Out>,
+                    m![{ Symbol<CodedSlots<R, Self>> }, { Self::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })],
+                >()
         }
+        .tile::<m![{ Symbol<CodedSlots<R, Self>> }], 1, TileElemCoded<R, Self, H, Out>>(0)
     }
 
     fn slice_coded_mut<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a mut CodedHalf<R, H, Out>,
     ) -> TileDmViewMut<'a, f8e4m3, R, Self, H, Out> {
-        let v = coded
-            .view_mut()
-            .slice_tile::<m![R % 128 / 16], 2, m![R % 128 / 16 = 2 #{!} 8, { HalfParts<H, Out> }]>(
-                0,
-            )
-            .tile::<m![R / Wide], 1, m![
-                R / Wide = 1 #{!} (R / Wide),
-                R % 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0)
-            .tile::<m![R % 16], 8, m![
-                R / Wide = 1 #{!} (R / Wide),
-                R % 16 = 8 #{!} 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0);
-        // SAFETY: distributes 32 rows across 2 clusters x 2 row-slices x 8 rows/slice in fill 0.
+        // SAFETY: distributes 32 rows across 2 clusters x 2 row-slices x contiguous 8 rows/slice.
         unsafe {
-            v.reshape::<
-                TwoChips,
-                Self::Cluster,
-                TileSlices<Self, H, Out>,
-                TileElemCodedMut<R, Self, H, Out>,
-            >()
+            coded
+                .view_mut()
+                .slice_tile::<
+                    m![R % 128 / 16],
+                    2,
+                    m![R % 128 / 16 = 2 #{!} 8, { HalfParts<H, Out> }],
+                >(0)
+                .reshape::<
+                    TwoChips,
+                    Self::Cluster,
+                    TileSlices<Self, H, Out>,
+                    m![{ Symbol<CodedSlots<R, Self>> }, { Self::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })],
+                >()
         }
+        .tile::<m![{ Symbol<CodedSlots<R, Self>> }], 1, TileElemCodedMut<R, Self, H, Out>>(0)
     }
 }
 
@@ -3157,63 +3149,47 @@ impl NormTile for Narrow64 {
     type Cluster = m![Narrow64 / 32];
     type RowSlices = m![Narrow64 % 32 / 8 # 8];
     type RowElem = m![Narrow64 % 8];
-    type RowElemCoded = m![Narrow64 % 8 # 16];
-    type RowElemCodedMut = m![Narrow64 % 8 #{!} 16];
 
     fn slice_coded<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a CodedHalf<R, H, Out>,
     ) -> TileDmView<'a, f8e4m3, R, Self, H, Out> {
-        let v = coded
-            .view()
-            .slice_tile::<m![R % 128 / 16], 4, m![R % 128 / 16 = 4 # 8, { HalfParts<H, Out> }]>(0)
-            .tile::<m![R / Wide], 1, m![
-                R / Wide = 1 # (R / Wide),
-                R % 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0)
-            .tile::<m![R % 16], 8, m![
-                R / Wide = 1 # (R / Wide),
-                R % 16 = 8 # 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0);
-        // SAFETY: distributes 64 rows across 2 clusters x 4 row-slices x 8 rows/slice in fill 0.
+        // SAFETY: distributes 64 rows across 2 clusters x 4 row-slices x contiguous 8 rows/slice.
         unsafe {
-            v.reshape::<
-                TwoChips,
-                Self::Cluster,
-                TileSlices<Self, H, Out>,
-                TileElemCoded<R, Self, H, Out>,
-            >()
+            coded
+                .view()
+                .slice_tile::<m![R % 128 / 16], 4, m![R % 128 / 16 = 4 # 8, { HalfParts<H, Out> }]>(
+                    0,
+                )
+                .reshape::<
+                    TwoChips,
+                    Self::Cluster,
+                    TileSlices<Self, H, Out>,
+                    m![{ Symbol<CodedSlots<R, Self>> }, { Self::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })],
+                >()
         }
+        .tile::<m![{ Symbol<CodedSlots<R, Self>> }], 1, TileElemCoded<R, Self, H, Out>>(0)
     }
 
     fn slice_coded_mut<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a mut CodedHalf<R, H, Out>,
     ) -> TileDmViewMut<'a, f8e4m3, R, Self, H, Out> {
-        let v = coded
-            .view_mut()
-            .slice_tile::<m![R % 128 / 16], 4, m![R % 128 / 16 = 4 #{!} 8, { HalfParts<H, Out> }]>(
-                0,
-            )
-            .tile::<m![R / Wide], 1, m![
-                R / Wide = 1 #{!} (R / Wide),
-                R % 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0)
-            .tile::<m![R % 16], 8, m![
-                R / Wide = 1 #{!} (R / Wide),
-                R % 16 = 8 #{!} 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0);
-        // SAFETY: distributes 64 rows across 2 clusters x 4 row-slices x 8 rows/slice in fill 0.
+        // SAFETY: distributes 64 rows across 2 clusters x 4 row-slices x contiguous 8 rows/slice.
         unsafe {
-            v.reshape::<
-                TwoChips,
-                Self::Cluster,
-                TileSlices<Self, H, Out>,
-                TileElemCodedMut<R, Self, H, Out>,
-            >()
+            coded
+                .view_mut()
+                .slice_tile::<
+                    m![R % 128 / 16],
+                    4,
+                    m![R % 128 / 16 = 4 #{!} 8, { HalfParts<H, Out> }],
+                >(0)
+                .reshape::<
+                    TwoChips,
+                    Self::Cluster,
+                    TileSlices<Self, H, Out>,
+                    m![{ Symbol<CodedSlots<R, Self>> }, { Self::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })],
+                >()
         }
+        .tile::<m![{ Symbol<CodedSlots<R, Self>> }], 1, TileElemCodedMut<R, Self, H, Out>>(0)
     }
 }
 
@@ -3221,59 +3197,35 @@ impl NormTile for Narrow128 {
     type Cluster = m![Narrow128 / 64];
     type RowSlices = m![Narrow128 % 64 / 8];
     type RowElem = m![Narrow128 % 8];
-    type RowElemCoded = m![Narrow128 % 8 # 16];
-    type RowElemCodedMut = m![Narrow128 % 8 #{!} 16];
 
     fn slice_coded<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a CodedHalf<R, H, Out>,
     ) -> TileDmView<'a, f8e4m3, R, Self, H, Out> {
-        let v = coded
-            .view()
-            .tile::<m![R / Wide], 1, m![
-                R / Wide = 1 # (R / Wide),
-                R % 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0)
-            .tile::<m![R % 16], 8, m![
-                R / Wide = 1 # (R / Wide),
-                R % 16 = 8 # 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0);
-        // SAFETY: distributes 128 rows across 2 clusters x 8 row-slices x 8 rows/slice in fill 0.
+        // SAFETY: distributes 128 rows across all 2 clusters x 8 row-slices x contiguous 8 rows/slice.
         unsafe {
-            v.reshape::<
+            coded.view().reshape::<
                 TwoChips,
                 Self::Cluster,
                 TileSlices<Self, H, Out>,
-                TileElemCoded<R, Self, H, Out>,
+                m![{ Symbol<CodedSlots<R, Self>> }, { Self::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })],
             >()
         }
+        .tile::<m![{ Symbol<CodedSlots<R, Self>> }], 1, TileElemCoded<R, Self, H, Out>>(0)
     }
 
     fn slice_coded_mut<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a mut CodedHalf<R, H, Out>,
     ) -> TileDmViewMut<'a, f8e4m3, R, Self, H, Out> {
-        let v = coded
-            .view_mut()
-            .tile::<m![R / Wide], 1, m![
-                R / Wide = 1 #{!} (R / Wide),
-                R % 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0)
-            .tile::<m![R % 16], 8, m![
-                R / Wide = 1 #{!} (R / Wide),
-                R % 16 = 8 #{!} 16,
-                { HalfH<H> } % ({ Chunk<H, Out> })
-            ]>(0);
-        // SAFETY: distributes 128 rows across 2 clusters x 8 row-slices x 8 rows/slice in fill 0.
+        // SAFETY: distributes 128 rows across all 2 clusters x 8 row-slices x contiguous 8 rows/slice.
         unsafe {
-            v.reshape::<
+            coded.view_mut().reshape::<
                 TwoChips,
                 Self::Cluster,
                 TileSlices<Self, H, Out>,
-                TileElemCodedMut<R, Self, H, Out>,
+                m![{ Symbol<CodedSlots<R, Self>> }, { Self::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })],
             >()
         }
+        .tile::<m![{ Symbol<CodedSlots<R, Self>> }], 1, TileElemCodedMut<R, Self, H, Out>>(0)
     }
 }
 
@@ -3281,45 +3233,35 @@ impl NormTile for Wide {
     type Cluster = m![Wide / 128];
     type RowSlices = m![Wide % 128 / 16];
     type RowElem = m![Wide % 16];
-    type RowElemCoded = m![Wide % 16];
-    type RowElemCodedMut = m![Wide % 16];
 
     fn slice_coded<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a CodedHalf<R, H, Out>,
     ) -> TileDmView<'a, f8e4m3, R, Self, H, Out> {
-        let v = coded.view().tile::<m![R / Wide], 1, m![
-            R / Wide = 1 # (R / Wide),
-            R % 16,
-            { HalfH<H> } % ({ Chunk<H, Out> })
-        ]>(0);
         // SAFETY: leading 256 rows occupy both clusters, all 8 row-slices, fill 0.
         unsafe {
-            v.reshape::<
+            coded.view().reshape::<
                 TwoChips,
                 Self::Cluster,
                 TileSlices<Self, H, Out>,
-                TileElemCoded<R, Self, H, Out>,
+                m![{ Symbol<CodedSlots<R, Self>> }, { Self::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })],
             >()
         }
+        .tile::<m![{ Symbol<CodedSlots<R, Self>> }], 1, TileElemCoded<R, Self, H, Out>>(0)
     }
 
     fn slice_coded_mut<'a, R: AxisName, H: AxisName, Out: AxisName>(
         coded: &'a mut CodedHalf<R, H, Out>,
     ) -> TileDmViewMut<'a, f8e4m3, R, Self, H, Out> {
-        let v = coded.view_mut().tile::<m![R / Wide], 1, m![
-            R / Wide = 1 #{!} (R / Wide),
-            R % 16,
-            { HalfH<H> } % ({ Chunk<H, Out> })
-        ]>(0);
         // SAFETY: leading 256 rows occupy both clusters, all 8 row-slices, fill 0.
         unsafe {
-            v.reshape::<
+            coded.view_mut().reshape::<
                 TwoChips,
                 Self::Cluster,
                 TileSlices<Self, H, Out>,
-                TileElemCodedMut<R, Self, H, Out>,
+                m![{ Symbol<CodedSlots<R, Self>> }, { Self::RowElem }, { HalfH<H> } % ({ Chunk<H, Out> })],
             >()
         }
+        .tile::<m![{ Symbol<CodedSlots<R, Self>> }], 1, TileElemCodedMut<R, Self, H, Out>>(0)
     }
 }
 
@@ -3582,24 +3524,6 @@ fn down_reduce_tile_to_dm<I: AxisName, H: AxisName, NextOut: AxisName, Tile: Nor
     let mut peer: TileDm<bf16, Tile, H, NextOut> = DmTensor::new();
     let mut own_hbm: OwnTileHbm<I, H, Tile> = HbmTensor::new();
     let mut peer_all_hbm: PeerTileHbm<I, H, Tile> = HbmTensor::new();
-    src_view
-        .chip_tile::<TwoChips, 1, m![{ Sh } = 1 # 2]>(0)
-        .cluster_tile::<m![Owner], 1, m![Owner = 1 # 2]>(0)
-        .to_hbm_view(
-            &mut device.tdma,
-            own_hbm
-                .view_mut()
-                .chip_tile::<TwoChips, 1, m![{ Sh } = 1 #{!} 2]>(0),
-        );
-    src_view
-        .chip_tile::<TwoChips, 1, m![{ Sh } = 1 # 2]>(1)
-        .cluster_tile::<m![Owner], 1, m![Owner = 1 # 2]>(1)
-        .to_hbm_view(
-            &mut device.tdma,
-            own_hbm
-                .view_mut()
-                .chip_tile::<TwoChips, 1, m![{ Sh } = 1 #{!} 2]>(1),
-        );
     let mut send_dm: SendDm<I, H, Tile> = DmTensor::new();
     src_view
         .chip_tile::<TwoChips, 1, m![{ Sh } = 1 # 2]>(0)
@@ -3630,6 +3554,24 @@ fn down_reduce_tile_to_dm<I: AxisName, H: AxisName, NextOut: AxisName, Tile: Nor
         ]>()
     };
     send_dm.view().to_hbm_view(&mut device.tdma, every);
+    src_view
+        .chip_tile::<TwoChips, 1, m![{ Sh } = 1 # 2]>(0)
+        .cluster_tile::<m![Owner], 1, m![Owner = 1 # 2]>(0)
+        .to_hbm_view(
+            &mut device.tdma,
+            own_hbm
+                .view_mut()
+                .chip_tile::<TwoChips, 1, m![{ Sh } = 1 #{!} 2]>(0),
+        );
+    src_view
+        .chip_tile::<TwoChips, 1, m![{ Sh } = 1 # 2]>(1)
+        .cluster_tile::<m![Owner], 1, m![Owner = 1 # 2]>(1)
+        .to_hbm_view(
+            &mut device.tdma,
+            own_hbm
+                .view_mut()
+                .chip_tile::<TwoChips, 1, m![{ Sh } = 1 #{!} 2]>(1),
+        );
     own_hbm.view().to_dm_view(&mut device.tdma, own.view_mut());
     type PeerRead<I, H, Tile> = m![
         Owner = 1 # 2,
@@ -3705,27 +3647,6 @@ fn norm_tile_to_coded_into<
     let inv_scale = const { f32::from_bits(INV_SCALE as u32) };
     let inv_h = const { 1.0_f32 / (H::SIZE as f32) };
 
-    let gain_dm: DmTensor<
-        bf16,
-        TwoChips,
-        Tile::Cluster,
-        TileSlices<Tile, H, Out>,
-        m![{ HalfH<H> } % ({ Ch<H, Out> })],
-    > = weight.to_dm(&mut device.tdma);
-    let gain: VrfTensor<
-        f32,
-        TwoChips,
-        Tile::Cluster,
-        TileSlices<Tile, H, Out>,
-        m![{ HalfH<H> } % ({ Ch<H, Out> }) / 8, { HalfH<H> } % 8],
-    > = device
-        .sub
-        .begin(gain_dm.view())
-        .fetch::<m![{ HalfH<H> } % ({ Ch<H, Out> }) / 8], m![{ HalfH<H> } % 8]>()
-        .fetch_cast::<f32>()
-        .collect::<m![{ HalfH<H> } % ({ Ch<H, Out> }) / 8], m![{ HalfH<H> } % 8]>()
-        .to_vrf();
-
     let local_sq: DmTensor<
         f32,
         TwoChips,
@@ -3765,6 +3686,14 @@ fn norm_tile_to_coded_into<
         .commit_trim::<m![1 # 8]>()
         .commit();
 
+    let gain_dm: DmTensor<
+        bf16,
+        TwoChips,
+        Tile::Cluster,
+        TileSlices<Tile, H, Out>,
+        m![{ HalfH<H> } % ({ Ch<H, Out> })],
+    > = weight.to_dm(&mut device.tdma);
+
     let mut terms: DmTensor<
         f32,
         TwoChips,
@@ -3795,7 +3724,7 @@ fn norm_tile_to_coded_into<
         ]>(1),
     );
 
-    let total_sq: DmTensor<
+    let inv_rms_dm: DmTensor<
         f32,
         TwoChips,
         Tile::Cluster,
@@ -3810,19 +3739,38 @@ fn norm_tile_to_coded_into<
         .vector_inter_slice_reduce::<TileReducedSlices<Tile, H, Out>, Tile::RowElem>(
             InterSliceReduceOpF32::Add,
         )
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_trim::<m![1 # 4]>()
+        .vector_fp_unary(FpUnaryOp::Sqrt)
+        .vector_fp_div_with_mode(BinaryArgMode::Mode10, inv_scale)
+        .vector_widen_pad::<m![1 # 8]>()
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit();
 
-    // SAFETY: every `HalfBcast` slice holds the identical row total, matching `HalfParts`.
-    let total_view: DmTensorView<
+    let gain: VrfTensor<
+        f32,
+        TwoChips,
+        Tile::Cluster,
+        TileSlices<Tile, H, Out>,
+        m![{ HalfH<H> } % ({ Ch<H, Out> }) / 8, { HalfH<H> } % 8],
+    > = device
+        .sub
+        .begin(gain_dm.view())
+        .fetch::<m![{ HalfH<H> } % ({ Ch<H, Out> }) / 8], m![{ HalfH<H> } % 8]>()
+        .fetch_cast::<f32>()
+        .collect::<m![{ HalfH<H> } % ({ Ch<H, Out> }) / 8], m![{ HalfH<H> } % 8]>()
+        .to_vrf();
+
+    // SAFETY: every `HalfBcast` slice holds the identical row inverse RMS, matching `HalfParts`.
+    let inv_view: DmTensorView<
         '_,
         f32,
         TwoChips,
         Tile::Cluster,
         TileSlices<Tile, H, Out>,
         m![{ Tile::RowElem }, 1 # 8],
-    > = unsafe { total_sq.view().reshape() };
+    > = unsafe { inv_rms_dm.view().reshape() };
     let inv_rms: VrfTensor<
         f32,
         TwoChips,
@@ -3830,18 +3778,11 @@ fn norm_tile_to_coded_into<
         TileSlices<Tile, H, Out>,
         m![{ Tile::RowElem }, 1 # 8],
     > = device
-        .main
-        .begin(total_view)
+        .sub
+        .begin(inv_view)
         .fetch::<Tile::RowElem, m![1 # 8]>()
         .collect::<Tile::RowElem, m![1 # 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_trim::<m![1 # 4]>()
-        .vector_fp_unary(FpUnaryOp::Sqrt)
-        .vector_fp_div_with_mode(BinaryArgMode::Mode10, inv_scale)
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .to_vrf(&mut device.sub);
+        .to_vrf();
 
     device
         .main
@@ -4579,23 +4520,23 @@ fn down_contract_wide_to_hbm<I: AxisName, H: AxisName, R: AxisName>(
     let mut proj_b: Projected<I, H, TwoChips, Wide> = DmTensor::new();
     let mut r_b: Replicas<I, H, TwoChips, Wide> = DmTensor::new();
     load_fill_into(device, spill, 1, &mut r_b);
+    let mut l_b = fill_trf(device, &r_b);
 
     let mid_pairs = (fills - 2) / 2;
     for p in 0..mid_pairs {
         let f1 = 2 * p + 1;
-        let l1 = fill_trf(device, &r_b);
-        contract_bf16(device, &weights, &l1, &scale, &mut proj_b);
-        emit_fill(device, &proj_a, &mut own_hbm, &mut peer_all_hbm, f1 - 1);
+        contract_bf16(device, &weights, &l_b, &scale, &mut proj_b);
         load_fill_into(device, spill, f1 + 1, &mut r_a);
+        let l_a = fill_trf(device, &r_a);
+        emit_fill(device, &proj_a, &mut own_hbm, &mut peer_all_hbm, f1 - 1);
         let f2 = f1 + 1;
-        let l2 = fill_trf(device, &r_a);
-        contract_bf16(device, &weights, &l2, &scale, &mut proj_a);
-        emit_fill(device, &proj_b, &mut own_hbm, &mut peer_all_hbm, f2 - 1);
+        contract_bf16(device, &weights, &l_a, &scale, &mut proj_a);
         load_fill_into(device, spill, f2 + 1, &mut r_b);
+        l_b = fill_trf(device, &r_b);
+        emit_fill(device, &proj_b, &mut own_hbm, &mut peer_all_hbm, f2 - 1);
     }
     let last = fills - 1;
-    let lt = fill_trf(device, &r_b);
-    contract_bf16(device, &weights, &lt, &scale, &mut proj_b);
+    contract_bf16(device, &weights, &l_b, &scale, &mut proj_b);
     emit_fill(device, &proj_a, &mut own_hbm, &mut peer_all_hbm, last - 1);
     emit_fill(device, &proj_b, &mut own_hbm, &mut peer_all_hbm, last);
     (own_hbm, peer_all_hbm)

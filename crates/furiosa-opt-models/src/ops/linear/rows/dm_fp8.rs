@@ -476,11 +476,11 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
                     I % ({ Pk<I, O, Tile> })
                 ]>()
         };
-        let (mut cb, mut sb) =
-            load_quantized_paired_block::<I, O, R, P, Chips, Tile>(device, rows, 1);
         let ws = load_paired_weight_scale_vrf::<I, O, R, Chips>(device, &sc0);
         let mut ra = fill_p(device, &ca);
         let mut aa = scale_p(device, &sa);
+        let (mut cb, mut sb) =
+            load_quantized_paired_block::<I, O, R, P, Chips, Tile>(device, rows, 1);
         #[unroll]
         for pair in 0..3 {
             let b = 2 * pair;

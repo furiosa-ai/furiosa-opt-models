@@ -2213,7 +2213,52 @@ impl<
             usize,
         ),
     ) -> Self::Output {
+        use crate::ops::linear::stationary::{
+            NARROW16_LIMIT, NARROW32_LIMIT, NARROW64_LIMIT, Narrow16, Narrow32, Narrow64,
+        };
         let mut output: HbmTensor<bf16, Chips, m![R, Width]> = HbmTensor::new();
+        if const {
+            R::SIZE.is_multiple_of(Narrow64::SIZE)
+                && Width::SIZE.is_multiple_of(COUNT * Head::SIZE)
+                && Total::SIZE.is_multiple_of(Width::SIZE / COUNT)
+                && (Width::SIZE / Head::SIZE) * 16 == crate::specialize::SLICES
+                && Head::SIZE <= 128
+        } {
+            if live <= NARROW16_LIMIT {
+                rotate_narrow_column_slice::<R, Total, Width, Head, Chips, Narrow16, OFFSET, COUNT>(
+                    device,
+                    input,
+                    rotation,
+                    &mut output,
+                );
+                return output;
+            } else if live <= NARROW64_LIMIT {
+                if live <= NARROW32_LIMIT {
+                    rotate_narrow_column_slice::<
+                        R,
+                        Total,
+                        Width,
+                        Head,
+                        Chips,
+                        Narrow32,
+                        OFFSET,
+                        COUNT,
+                    >(device, input, rotation, &mut output);
+                } else {
+                    rotate_narrow_column_slice::<
+                        R,
+                        Total,
+                        Width,
+                        Head,
+                        Chips,
+                        Narrow64,
+                        OFFSET,
+                        COUNT,
+                    >(device, input, rotation, &mut output);
+                }
+                return output;
+            }
+        }
         tiles::Strips::<R, Width, Head, _, Chips, tiles::Rows<Width, Head>>(
             PhantomData,
             Rotate { rotation },
@@ -2484,6 +2529,180 @@ impl<
         let live = count.extent::<m![R]>();
         self.forward(device, (input, rotation, live))
     }
+}
+
+#[derive(Clone, Debug)]
+struct NarrowUnitCount<Total, Width, const C: usize>(PhantomData<(Total, Width)>);
+impl<Total: AxisName, Width: AxisName, const C: usize> AxisName
+    for NarrowUnitCount<Total, Width, C>
+{
+    const NAME: Ident = Ident::new("NarrowUnitCount");
+    const SIZE: usize = Total::SIZE / (Width::SIZE / C);
+}
+
+#[derive(Clone, Debug)]
+struct NarrowSliceUnit<Width, const C: usize>(PhantomData<Width>);
+impl<Width: AxisName, const C: usize> AxisName for NarrowSliceUnit<Width, C> {
+    const NAME: Ident = Ident::new("NarrowSliceUnit");
+    const SIZE: usize = Width::SIZE / C;
+}
+
+#[derive(Clone, Debug)]
+struct NarrowPicked<const C: usize>;
+impl<const C: usize> AxisName for NarrowPicked<C> {
+    const NAME: Ident = Ident::new("NarrowPicked");
+    const SIZE: usize = C;
+}
+
+fn rotate_narrow_column_slice<
+    R: AxisName,
+    Total: AxisName,
+    Width: AxisName,
+    Head: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const OFFSET: usize,
+    const COUNT: usize,
+>(
+    device: &mut Device,
+    input: &HbmTensor<bf16, Chips, m![R, Total]>,
+    rotation: &Rotation<Head, Chips, R>,
+    output: &mut HbmTensor<bf16, Chips, m![R, Width]>,
+) {
+    type Units<Total, Width, const C: usize> = Symbol<NarrowUnitCount<Total, Width, C>>;
+    type Unit<Width, const C: usize> = Symbol<NarrowSliceUnit<Width, C>>;
+    type Picked<const C: usize> = Symbol<NarrowPicked<C>>;
+    type Cl<Tile> = m![Tile / (Tile / 2)];
+    type Sl<Tile, Width, Head, const C: usize> =
+        m![Tile % (Tile / 2) / (Tile / 16) # 16, { Picked<C> }, { Unit<Width, C> } / Head];
+    let unit_width = Width::SIZE / COUNT;
+    let unit_offset = OFFSET / unit_width;
+    // SAFETY: `R == (R / Tile) * Tile`, `Total == Units * Unit`, and `Unit` is a multiple of `Head`.
+    let q_in = unsafe {
+        input
+            .view()
+            .reshape::<Chips, m![R / Tile, Tile, { Units<Total, Width, COUNT> }, { Unit<Width, COUNT> } / Head, Head]>()
+            .tile::<m![R / Tile], 1, m![
+                R / Tile = 1 # (R / Tile),
+                Tile,
+                { Units<Total, Width, COUNT> },
+                { Unit<Width, COUNT> } / Head,
+                Head
+            ]>(0)
+            .tile::<m![{ Units<Total, Width, COUNT> }], COUNT, m![
+                R / Tile = 1 # (R / Tile),
+                Tile,
+                { Units<Total, Width, COUNT> } = { COUNT } # ({ Units<Total, Width, COUNT> }),
+                { Unit<Width, COUNT> } / Head,
+                Head
+            ]>(unit_offset)
+            .reshape::<Chips, m![
+                R / Tile = 1 # (R / Tile),
+                Tile,
+                { Picked<COUNT> } # ({ Units<Total, Width, COUNT> }),
+                { Unit<Width, COUNT> } / Head,
+                Head
+            ]>()
+    };
+    let load_coeff = |device: &mut Device,
+                      table: &CoefficientRows<R, Head, Chips>|
+     -> VrfTensor<
+        f32,
+        Chips,
+        Cl<Tile>,
+        Sl<Tile, Width, Head, COUNT>,
+        m![Tile % (Tile / 16), OutputHalf, { Symbol<Row<Head>> } / 8, { Symbol<Row<Head>> } % 8],
+    > {
+        // SAFETY: leading `Tile` rows split into two output halves of `Head / 2` lanes.
+        let src = unsafe {
+            table
+                .view()
+                .reshape::<Chips, m![R / Tile, Tile, OutputHalf, { Symbol<Row<Head>> }]>()
+        }
+        .tile::<m![R / Tile], 1, m![
+            R / Tile = 1 # (R / Tile),
+            Tile,
+            OutputHalf,
+            { Symbol<Row<Head>> }
+        ]>(0);
+        let dm: DmTensor<
+            bf16,
+            Chips,
+            Cl<Tile>,
+            Sl<Tile, Width, Head, COUNT>,
+            m![Tile % (Tile / 16), OutputHalf, { Symbol<Row<Head>> }],
+        > = src.to_dm(&mut device.tdma);
+        device
+            .sub
+            .begin(dm.view())
+            .fetch::<m![Tile % (Tile / 16), OutputHalf, { Symbol<Row<Head>> } / 16], m![{ Symbol<Row<Head>> } % 16]>()
+            .fetch_cast::<f32>()
+            .collect::<m![Tile % (Tile / 16), OutputHalf, { Symbol<Row<Head>> } / 8], m![{ Symbol<Row<Head>> } % 8]>()
+            .to_vrf()
+    };
+    let low = load_coeff(device, &rotation.low);
+    let high = load_coeff(device, &rotation.high);
+    let rows_dm: DmTensor<
+        bf16,
+        Chips,
+        Cl<Tile>,
+        Sl<Tile, Width, Head, COUNT>,
+        m![Tile % (Tile / 16), Head],
+    > = q_in.to_dm(&mut device.tdma);
+
+    // SAFETY: each head is its two consecutive halves.
+    let halves = unsafe {
+        rows_dm.view().reshape::<
+            Chips,
+            Cl<Tile>,
+            Sl<Tile, Width, Head, COUNT>,
+            m![Tile % (Tile / 16), Half, { Symbol<Row<Head>> }],
+        >()
+    };
+    let rotated_dm: DmTensor<
+        bf16,
+        Chips,
+        Cl<Tile>,
+        Sl<Tile, Width, Head, COUNT>,
+        m![Tile % (Tile / 16), OutputHalf, { Symbol<Row<Head>> }],
+    > = device
+        .main
+        .begin_interleaved::<OutputHalf, _, _, _, _, _>(halves.clone(), halves)
+        .fetch::<m![Tile % (Tile / 16), OutputHalf, Half, { Symbol<Row<Head>> } / 16], m![{ Symbol<Row<Head>> } % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Tile % (Tile / 16), OutputHalf, Half, { Symbol<Row<Head>> } / 8], m![{ Symbol<Row<Head>> } % 8]>()
+        .vector_init()
+        .vector_intra_slice_unzip::<Half, m![Tile % (Tile / 16), OutputHalf, { Symbol<Row<Head>> } / 8]>()
+        .vector_narrow_split::<m![Tile % (Tile / 16), OutputHalf, { Symbol<Row<Head>> } / 4], m![{ Symbol<Row<Head>> } % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &low, ())
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), &high)
+        .vector_fp_zip(FpBinaryOp::AddF)
+        .vector_widen_concat::<m![Tile % (Tile / 16), OutputHalf, { Symbol<Row<Head>> } / 8], m![{ Symbol<Row<Head>> } % 8]>()
+        .vector_final()
+        .cast::<bf16, m![{ Symbol<Row<Head>> } % 8 # 16]>()
+        .commit_trim::<m![{ Symbol<Row<Head>> } % 8]>()
+        .commit();
+
+    // SAFETY: `OutputHalf * Row<Head> == Head` and `Width == Picked * Unit`.
+    let dst = unsafe {
+        output.view_mut().reshape::<Chips, m![
+            R / Tile,
+            Tile,
+            { Picked<COUNT> },
+            { Unit<Width, COUNT> } / Head,
+            OutputHalf,
+            { Symbol<Row<Head>> }
+        ]>()
+    }
+    .tile::<m![R / Tile], 1, m![
+        R / Tile = 1 #{!} (R / Tile),
+        Tile,
+        { Picked<COUNT> },
+        { Unit<Width, COUNT> } / Head,
+        OutputHalf,
+        { Symbol<Row<Head>> }
+    ]>(0);
+    rotated_dm.view().to_hbm_view(&mut device.tdma, dst);
 }
 
 impl<'q, Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
