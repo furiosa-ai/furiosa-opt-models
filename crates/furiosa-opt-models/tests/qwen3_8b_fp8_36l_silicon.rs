@@ -231,14 +231,30 @@ fn cpu_quant(x: &[f64]) -> Vec<f64> {
 
 fn cpu_linear(x: &[f64], out_dim: usize, seed: usize) -> Vec<f64> {
     let in_dim = x.len();
-    (0..out_dim)
-        .map(|o| {
-            let dot: f64 = (0..in_dim)
-                .map(|i| x[i] * f64::from(weight_code(o, i, seed).to_f32()))
-                .sum();
-            f64::from(bf16::from_f32((dot * f64::from(weight_scale(o, seed))) as f32).to_f32())
-        })
-        .collect()
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(32)
+        .min(out_dim.max(1));
+    let chunk = out_dim.div_ceil(workers);
+    let mut out = vec![0.0_f64; out_dim];
+    std::thread::scope(|s| {
+        for (idx, dst) in out.chunks_mut(chunk).enumerate() {
+            let base = idx * chunk;
+            s.spawn(move || {
+                for (offset, slot) in dst.iter_mut().enumerate() {
+                    let o = base + offset;
+                    let dot: f64 = (0..in_dim)
+                        .map(|i| x[i] * f64::from(weight_code(o, i, seed).to_f32()))
+                        .sum();
+                    *slot = f64::from(
+                        bf16::from_f32((dot * f64::from(weight_scale(o, seed))) as f32).to_f32(),
+                    );
+                }
+            });
+        }
+    });
+    out
 }
 
 fn cpu_head_norm_rotary(v: &[f64], heads: usize, seed: usize, cos_v: f64, sin_v: f64) -> Vec<f64> {

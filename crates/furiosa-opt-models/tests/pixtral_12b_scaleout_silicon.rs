@@ -603,25 +603,49 @@ async fn pixtral_12b_fp8_1l_scaleout_silicon() {
         assert_eq!(nans, 0, "{}: {nans} NaNs in output", cell.name);
         assert_eq!(infs, 0, "{}: {infs} Infs in output", cell.name);
 
-        let mut err_sq = 0.0_f64;
-        let mut ref_sq = 0.0_f64;
-        let mut max_row_rel_l2 = 0.0_f64;
-        for (r, row_blocks) in all_row_blocks.iter().enumerate() {
-            let expected = cpu_ref_row(r, cell, row_blocks);
-            let mut row_err_sq = 0.0_f64;
-            let mut row_ref_sq = 0.0_f64;
-            let row_base = r * Hidden::SIZE;
-            for c in 0..Hidden::SIZE {
-                let got = f64::from(out_host[row_base + c].to_f32());
-                let want = expected[c];
-                row_err_sq += (got - want) * (got - want);
-                row_ref_sq += want * want;
-            }
-            let row_rel = (row_err_sq / row_ref_sq.max(1e-12)).sqrt();
-            max_row_rel_l2 = max_row_rel_l2.max(row_rel);
-            err_sq += row_err_sq;
-            ref_sq += row_ref_sq;
-        }
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(32)
+            .min(all_row_blocks.len().max(1));
+        let chunk_len = all_row_blocks.len().div_ceil(workers);
+        let (err_sq, ref_sq, max_row_rel_l2) = std::thread::scope(|s| {
+            let handles: Vec<_> = all_row_blocks
+                .chunks(chunk_len)
+                .enumerate()
+                .map(|(chunk_idx, chunk)| {
+                    let out_host = &out_host;
+                    s.spawn(move || {
+                        let mut c_err_sq = 0.0_f64;
+                        let mut c_ref_sq = 0.0_f64;
+                        let mut c_max_rel = 0.0_f64;
+                        for (offset, row_blocks) in chunk.iter().enumerate() {
+                            let r = chunk_idx * chunk_len + offset;
+                            let expected = cpu_ref_row(r, cell, row_blocks);
+                            let mut row_err_sq = 0.0_f64;
+                            let mut row_ref_sq = 0.0_f64;
+                            let row_base = r * Hidden::SIZE;
+                            for c in 0..Hidden::SIZE {
+                                let got = f64::from(out_host[row_base + c].to_f32());
+                                let want = expected[c];
+                                row_err_sq += (got - want) * (got - want);
+                                row_ref_sq += want * want;
+                            }
+                            c_max_rel = c_max_rel.max((row_err_sq / row_ref_sq.max(1e-12)).sqrt());
+                            c_err_sq += row_err_sq;
+                            c_ref_sq += row_ref_sq;
+                        }
+                        (c_err_sq, c_ref_sq, c_max_rel)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .fold((0.0_f64, 0.0_f64, 0.0_f64), |acc, h| {
+                    let (e, r, m) = h.join().unwrap();
+                    (acc.0 + e, acc.1 + r, acc.2.max(m))
+                })
+        });
         let rel_l2 = (err_sq / ref_sq.max(1e-12)).sqrt();
         let (hbm_us, compute_us, sol_us) = theoretical_sol_us(cell);
         let sol_pct = 100.0 * sol_us / med_us;
