@@ -9,7 +9,12 @@ from typing import NamedTuple
 from ...ir import program as ir
 from . import schedule_ir as si
 from .mapping_expr import LogicalTensorSig, has_axis_expr, logical_tensor_sig, same_logical_tensor
-from .op_bindings import OpBinding as OpBinding, apply_op_bindings, merge_args
+from .op_bindings import (
+    OpBinding as OpBinding,
+    apply_op_bindings,
+    fold_opaque_dm_converts,
+    merge_args,
+)
 from .prefetch_shift import shift_fold_prefetches
 
 
@@ -25,6 +30,7 @@ class EmitOptions:
     extra_params: Sequence[si.ScheduleParam] = ()
     op_bindings: Mapping[str, OpBinding] = field(default_factory=dict)
     shift_fold_prefetch: bool = False
+    opaque_dm_leaves: bool = False
 
 
 DEFAULT_EMIT_OPTIONS = EmitOptions()
@@ -59,7 +65,9 @@ def apply_emit_options(spec: si.ScheduleIr, opts: EmitOptions) -> si.ScheduleIr:
     if opts.op_bindings:
         upd["stmts"] = apply_op_bindings(spec.stmts, opts.op_bindings)
     out = spec.model_copy(update=upd) if upd else spec
-    return shift_fold_prefetches(out) if opts.shift_fold_prefetch else out
+    if opts.shift_fold_prefetch:
+        out = shift_fold_prefetches(out)
+    return fold_opaque_dm_converts(out) if opts.opaque_dm_leaves else out
 
 
 def param_rust_type(tpl: ir.ShapeTemplate, pm: si.ScheduleMapping, ts: ir.TensorSpec | None) -> str:

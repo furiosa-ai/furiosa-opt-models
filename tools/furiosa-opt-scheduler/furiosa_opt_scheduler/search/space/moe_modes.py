@@ -4,45 +4,31 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Final
 
 from ...ir.program import Engine, Op, Space
-from ...machine.dpe_rate_laws import RESTORE_DN_GROUP_US, RESTORE_GU_GROUP_US
 from ...machine.spec import Machine
 from .burst_modes import int_attr
 from .collective import StepChain
 from .contraction_hw import CandSink
 from .cuts import Step
 from .loop_steps import SP_PAIRS, SliceWork
+from .moe_specs import (
+    ACTIVE_PAIR_GROUP_US as ACTIVE_PAIR_GROUP_US,
+    BLOCKWISE_ACTIVE_GATHER_TBPS as BLOCKWISE_ACTIVE_GATHER_TBPS,
+    PAIRCL_CROSS_EXPERTS as PAIRCL_CROSS_EXPERTS,
+    PAIRCL_PAIR_US as PAIRCL_PAIR_US,
+    STATIC_PAIR_GROUP_US as STATIC_PAIR_GROUP_US,
+    SUPERGROUP_FIXED_US as SUPERGROUP_FIXED_US,
+    MoeModeSpec,
+    grouped_overlap_specs,
+    nvfp4_moe_specs,
+    paircl_moe_specs as paircl_moe_specs,
+    wavegroup_cliff_specs,
+)
 
-ACTIVE_PAIR_GROUP_US = 36.8
-STATIC_PAIR_GROUP_US = 29.5
-PAIRCL_PAIR_US = 18.6
-PAIRCL_CROSS_EXPERTS = 53
-SUPERGROUP_FIXED_US = 490.0
-TAIL_1CL_US = 1_100.0
-WAVEGROUP_2CL_US = 640.0
-LIVE1_PAIR_US = 15.0
-LIVE1_BASE_US = 156.9
-COMPACT64_EXTRA_US = 130.1
 SG_WT_DMA_GRP_US = 63.2
 SG_ACT_DMA_W16_US = 45.7
 SG_TU_W16_US = 75.0
-NVFP4_REF_INTER: Final[int] = 1024
-MOE_PG_HOIST_US: Final[float] = 106.5
-MOE_STOVRF_HOL_US: Final[float] = 37.5
-MOE_POST_QUANT_STOS_US: Final[float] = 42.0
-MOE_LOOPED_W8_EXTRA_US: Final[float] = 60.0
-SLICE_DM_CAP_BYTES: Final[int] = 524_288
-
-
-@dataclass(frozen=True, slots=True)
-class MoeModeSpec:
-    name: str
-    dur_us: float
-    weight_bytes: int
-    sram_pages: int = 4
-    buf: int = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +44,7 @@ class MoeDispatchOpts:
     expert_waves: int = 0
     grouped_overlap: bool = False
     gather_sram_bytes: int = 0
+    blockwise_active_gather: bool = False
 
     @property
     def active(self) -> bool:
@@ -71,6 +58,7 @@ class MoeDispatchOpts:
                 self.nvfp4_inter_local > 0,
                 self.small_wg_waves > 0,
                 self.grouped_overlap,
+                self.blockwise_active_gather,
             )
         )
 
@@ -92,6 +80,7 @@ def parse_moe_opts(op: Op) -> MoeDispatchOpts:
         int_attr(op, "expert_waves"),
         bool(a.get("moe_grouped_overlap", False)) or "gather_sram_bytes" in a,
         int_attr(op, "gather_sram_bytes"),
+        bool(a.get("blockwise_active_gather", False)),
     )
 
 
@@ -139,87 +128,6 @@ def pair_wave_steps(
     return StepChain(full, len(full) - 1)
 
 
-def paircl_moe_specs(
-    m: Machine, act_e: int, gc: int, mc: int, wb: int, act_grps: int = 0
-) -> list[MoeModeSpec]:
-    """Price PairCl (9.3 us/expert) vs SuperGroup (490 us) and live_rows==1 direct pairs."""
-    d_sc = 1.005 / m.gather_tbps
-    act_wb = max(1, round(wb * act_e / max(1, gc)))
-    pairs = max(1, math.ceil(act_e / 2))
-    if mc == 1:
-        dir_u = (pairs * LIVE1_PAIR_US + LIVE1_BASE_US) * d_sc
-        extra = (63.8 + max(0, act_grps - 1) * 37.74) if act_grps > 0 else COMPACT64_EXTRA_US
-        cmp_u = dir_u + extra * d_sc
-        return [
-            MoeModeSpec("moe_live1_direct", dir_u, act_wb, 4, 2),
-            MoeModeSpec("moe_compact64", cmp_u, act_wb, 3, 1),
-        ]
-    return [
-        MoeModeSpec("paircl_active_moe", pairs * PAIRCL_PAIR_US * d_sc, act_wb),
-        MoeModeSpec("supergroup_fixed_moe", SUPERGROUP_FIXED_US * d_sc, wb),
-    ]
-
-
-def wavegroup_cliff_specs(
-    m: Machine,
-    max_waves: int,
-    pair_group_waves: int,
-    wb: int,
-    small_wg: int = 0,
-    exp_waves: int = 0,
-) -> list[MoeModeSpec]:
-    """Price 2-cluster scaled WaveGroup min(PairGroup, MaxWaves) vs 1-cluster tail fallback."""
-    d_sc = 1.005 / m.gather_tbps
-    if small_wg > 0:
-        rw = max(1, exp_waves or max_waves or 8)
-        wg_u = (282.0 + 28.26 * rw) * d_sc
-        tl_u = (324.0 + 94.75 * rw) * d_sc
-        return [
-            MoeModeSpec(f"moe_small_wg{small_wg}_2cl", wg_u, wb, 4, 2),
-            MoeModeSpec("moe_tail_1cl", tl_u, wb, 3, 1),
-        ]
-    wg = max(1, min(pair_group_waves, max_waves))
-    return [
-        MoeModeSpec(f"moe_wavegroup_2cl_w{wg}", WAVEGROUP_2CL_US * d_sc, wb, 4, 2),
-        MoeModeSpec("moe_tail_1cl", TAIL_1CL_US * d_sc, wb, 3, 1),
-    ]
-
-
-def grouped_overlap_specs(
-    m: Machine, groups: int, wave: int, wb: int, gather_sram_b: int
-) -> list[MoeModeSpec]:
-    """Price hoisted load_mid + unified Wave/8 TRF vs StoVrf HoL, post-quant StoS, and DM cap."""
-    d_sc, clk = 1.005 / m.gather_tbps, 2.0 / m.clock_ghz
-    base_u = groups * MOE_PG_HOIST_US * d_sc
-    hol_u = base_u + max(1, groups // 2) * MOE_STOVRF_HOL_US * clk
-    stos_u = base_u + groups * MOE_POST_QUANT_STOS_US * d_sc
-    specs = [
-        MoeModeSpec("moe_hoist_mid_unified", base_u, wb, 4, 2),
-        MoeModeSpec("moe_odd_stovrf_stall", hol_u, wb, 4, 2),
-        MoeModeSpec("moe_post_quant_stos_serial", stos_u, wb, 4, 2),
-    ]
-    if wave >= 32:
-        specs.append(
-            MoeModeSpec("moe_looped_w8_down", base_u + groups * MOE_LOOPED_W8_EXTRA_US * d_sc, wb)
-        )
-    if gather_sram_b > 0 and (gather_sram_b // max(1, m.slices_per_chip // m.clusters)) > (
-        SLICE_DM_CAP_BYTES // 2
-    ):
-        specs.append(MoeModeSpec("moe_coresident_sram_overflow", base_u * 4.0, wb, 999, 2))
-    return specs
-
-
-def nvfp4_moe_specs(m: Machine, groups: int, inter_local: int, wb: int) -> list[MoeModeSpec]:
-    """Price grouped NVFP4 restore floor scaled by local intermediate width (~12.84 us at 512)."""
-    m_sc = (16_000_000.0 / 0.97) / m.macs_per_pe_us
-    full_grp = (RESTORE_GU_GROUP_US + RESTORE_DN_GROUP_US) * m_sc
-    loc_grp = full_grp * (inter_local / float(NVFP4_REF_INTER))
-    return [
-        MoeModeSpec(f"nvfp4_restore_il{inter_local}", groups * loc_grp, wb, 4, 2),
-        MoeModeSpec("nvfp4_restore_il1024", groups * full_grp, wb, 4, 2),
-    ]
-
-
 def emit_paircl_moe(w: SliceWork, seen: set[str], sink: CandSink, req: PairMoeArgs) -> None:
     """Emit pair-group dbuf, PairCl 9.3 us/expert crossover, live1 direct, and W=32 SuperGroup."""
     m, (gc, mc, _, _), (_, wb, _) = w.m, w.dims, w.nbs
@@ -249,8 +157,16 @@ def emit_paircl_moe(w: SliceWork, seen: set[str], sink: CandSink, req: PairMoeAr
         specs = wavegroup_cliff_specs(
             m, cfg.max_waves, cfg.pair_group_waves, wb, cfg.small_wg_waves, cfg.expert_waves
         )
-    elif cfg.paircl_dispatch:
-        specs = paircl_moe_specs(m, req.act_e, gc, mc, wb, req.active_groups)
+    elif cfg.paircl_dispatch or cfg.blockwise_active_gather:
+        specs = paircl_moe_specs(
+            m,
+            req.act_e,
+            gc,
+            mc,
+            wb,
+            req.active_groups or cfg.active_pair_groups,
+            blockwise_active=cfg.blockwise_active_gather,
+        )
     else:
         tot_pg = cfg.pair_groups or max(16, cfg.active_pair_groups)
         n_act = min(tot_pg, max(1, cfg.active_pair_groups or req.active_groups or tot_pg))

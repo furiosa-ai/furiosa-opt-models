@@ -62,6 +62,8 @@ class DefectKind(StrEnum):
     PDMA_LOOP_BARRIER = "pdma_loop_barrier"
     PDMA_STOTAB_SERIAL = "pdma_stotab_serial"
     SRAM_TAIL_8B_ALIGN = "sram_tail_8b_align"
+    SUB_BARRIER_PIN = "sub_barrier_pin"
+    SLICE_REDUCE_PAD1 = "slice_reduce_pad1"
 
 
 class RlirDefect(NamedTuple):
@@ -90,8 +92,11 @@ def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
             | DefectKind.SPLIT_K_PREPARE_SERIAL
             | DefectKind.BRANCH_DEAD_SYNC
             | DefectKind.SRAM_TAIL_8B_ALIGN
+            | DefectKind.SUB_BARRIER_PIN
         ):
             return machine.sync_us
+        case DefectKind.SLICE_REDUCE_PAD1:
+            return 2.0 * machine.sync_us
         case DefectKind.TASK_SPLIT | DefectKind.SPM_FRAGMENTATION | DefectKind.WAR_CORESYNC_MISSING:
             return machine.core_sync_us
         case DefectKind.DMA_AMPLIFY:

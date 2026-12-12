@@ -55,7 +55,7 @@ from furiosa_opt_scheduler.machine import (
     switch_laws as swlaws,
     window_sweep_laws as wslaws,
 )
-from furiosa_opt_scheduler.search.space import attend_shared, translayout
+from furiosa_opt_scheduler.search.space import attend_shared, moe_modes, peer_modes, translayout
 from tests.calibration import (
     arbitration_laws as alaws,
     branch_seam_laws as bslaws,
@@ -5551,6 +5551,62 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
             else dm_b / (attend_shared.DIRECT_MCAST_TBPS * bw_sc * 1e6)
         )
         return max(float(params.get("comp_us", 0.0)), ov)
+    if law == "hbm_mcast_allgather":
+        rows, nb = int(params["rows"]), int(params["nbytes"])
+        src = ShapeTemplate(
+            Space.DM,
+            "bf16",
+            (("Rows", rows), ("Width", 2560)),
+            (
+                AxisCut("Rows", 2, "cluster"),
+                AxisCut("Rows", 4, "pe"),
+                AxisCut("Width", 64, "slice"),
+            ),
+            512,
+            256,
+            False,
+            nb,
+        )
+        dst = ShapeTemplate(
+            Space.DM,
+            "bf16",
+            (("Rows", rows), ("Width", 2560)),
+            (
+                AxisCut("Width", 2, "cluster"),
+                AxisCut("Rows", 4, "pe"),
+                AxisCut("Width", 64, "slice"),
+            ),
+            512,
+            256,
+            False,
+            nb,
+        )
+        opt = translayout.resolve(src, dst, m, mode=str(params["mode"]))
+        assert opt is not None
+        return opt.total_us
+    if law == "bcast2_burst_frontier":
+        sc = m.pcie_upstream_gbps / 45.90
+        bw = (
+            peer_modes.bcast2_burst_gbps(
+                int(params["burst_bytes"]),
+                int(params["live_slices"]),
+                int(params.get("bursts_per_slice", 1)),
+            )
+            * sc
+        )
+        return int(params["payload_bytes"]) / (bw * 1_000.0)
+    if law == "moe_paircl_crossover":
+        specs = moe_modes.paircl_moe_specs(
+            m,
+            int(params["active_experts"]),
+            int(params["groups"]),
+            int(params["rows"]),
+            int(params["weight_bytes"]),
+            int(params.get("active_groups", 0)),
+            blockwise_active=bool(params.get("blockwise_active", False)),
+        )
+        hit = next(s for s in specs if s.name == str(params["mode"]))
+        return hit.dur_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -5735,7 +5791,7 @@ def test_calibration_corpus() -> None:
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 448
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 453
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

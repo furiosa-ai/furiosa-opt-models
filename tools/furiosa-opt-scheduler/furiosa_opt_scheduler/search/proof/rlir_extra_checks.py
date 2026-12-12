@@ -30,6 +30,21 @@ def detect_extra_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]
     ]
     has_scatter = any("scatter" in cmd_hay(c) for c in graph.commands)
     pdmas = [c for c in graph.commands if "pciedmadramtodram" in cmd_hay(c) or "pdma" in cmd_hay(c)]
+    barriers = [
+        c
+        for c in graph.commands
+        if any(
+            k in cmd_hay(c)
+            for k in (
+                "chiponce",
+                "multichiponce",
+                "chip_once",
+                "multi_chip_once",
+                "land_panel",
+                "clustersync",
+            )
+        )
+    ]
 
     for cmd in graph.commands:
         eng, hay = command_engine(cmd), cmd_hay(cmd)
@@ -197,6 +212,44 @@ def detect_extra_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]
                     cmd.path,
                     us,
                     cmd.name or "TDMA HBM<->DM inner contiguous run < 8 B violates alignment",
+                )
+            )
+
+        is_sub_vrf = eng == Engine.SUB and ("stovrf" in hay or "to_vrf" in hay)
+        pinned_sub = is_sub_vrf and any(
+            overlaps(cmd, b)
+            or (
+                cmd.begin <= b.begin
+                and any(u.begin >= b.end and cmd.path in u.deps for u in graph.commands)
+            )
+            for b in barriers
+        )
+        if "sub_barrier_pin" in hay or pinned_sub:
+            us = max(cmd_us, defect_floor_us(DefectKind.SUB_BARRIER_PIN, machine))
+            defects.append(
+                RlirDefect(
+                    DefectKind.SUB_BARRIER_PIN,
+                    cmd.path,
+                    us,
+                    cmd.name or "Sub .to_vrf() pinned across ChipOnce/MultiChipOnce barrier",
+                )
+            )
+
+        is_red = any(k in hay for k in ("reduce", "interslice", "inter_slice", "vru"))
+        pad1 = (
+            "1 # 8" in hay
+            or "1#8" in hay
+            or parse_tag(hay, "row_slices") == 1
+            or (parse_tag(hay, "slice_pad") is not None and parse_tag(hay, "slice_axis_len") == 1)
+        )
+        if "slice_reduce_pad1" in hay or (is_red and pad1):
+            us = max(cmd_us, defect_floor_us(DefectKind.SLICE_REDUCE_PAD1, machine))
+            defects.append(
+                RlirDefect(
+                    DefectKind.SLICE_REDUCE_PAD1,
+                    cmd.path,
+                    us,
+                    cmd.name or "size-1 padded slice axis (1 # 8) breaks inter-slice reduce fusion",
                 )
             )
     return defects

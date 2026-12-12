@@ -67,6 +67,8 @@ def dm_fanout(src: ShapeTemplate, dst: ShapeTemplate) -> int:
     src_pe, dst_pe = cuts_by_level(src.cuts, "pe"), cuts_by_level(dst.cuts, "pe")
     if src_pe != dst_pe:
         return max(repl, math.prod(c.factor for c in (*src_cl, *src_pe)))
+    if src_cl and dst_cl:
+        return max(repl, math.prod(c.factor for c in src_cl))
     return repl
 
 

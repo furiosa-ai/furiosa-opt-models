@@ -20243,6 +20243,133 @@
         }
       },
       "noise": 1.0
+    },
+    {
+      "id": "hbm_mcast_beats_cross_cluster_dmdm_80k",
+      "law": "hbm_mcast_allgather",
+      "win": {
+        "tag": "hbm_repack_80k",
+        "silicon": 0.76,
+        "params": {
+          "rows": 16,
+          "nbytes": 81920,
+          "mode": "hbm_repack"
+        }
+      },
+      "lose": {
+        "tag": "sram_tdma_80k",
+        "silicon": 4.93,
+        "params": {
+          "rows": 16,
+          "nbytes": 81920,
+          "mode": "sram_tdma"
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "hbm_mcast_beats_cross_cluster_dmdm_320k",
+      "law": "hbm_mcast_allgather",
+      "win": {
+        "tag": "hbm_repack_320k",
+        "silicon": 2.26,
+        "params": {
+          "rows": 64,
+          "nbytes": 327680,
+          "mode": "hbm_repack"
+        }
+      },
+      "lose": {
+        "tag": "sram_tdma_320k",
+        "silicon": 10.4,
+        "params": {
+          "rows": 64,
+          "nbytes": 327680,
+          "mode": "sram_tdma"
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "bcast2_640b_256sl_beats_320b_narrow64",
+      "law": "bcast2_burst_frontier",
+      "win": {
+        "tag": "bcast2_640b_256sl",
+        "silicon": 5.0,
+        "params": {
+          "payload_bytes": 163840,
+          "burst_bytes": 640,
+          "live_slices": 256,
+          "bursts_per_slice": 1
+        }
+      },
+      "lose": {
+        "tag": "bcast2_320b_512sl",
+        "silicon": 7.74,
+        "params": {
+          "payload_bytes": 163840,
+          "burst_bytes": 320,
+          "live_slices": 512,
+          "bursts_per_slice": 1
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "supergroup_beats_paircl_at_60_active_experts",
+      "law": "moe_paircl_crossover",
+      "win": {
+        "tag": "supergroup_60e",
+        "silicon": 516.0,
+        "params": {
+          "active_experts": 60,
+          "groups": 256,
+          "rows": 64,
+          "weight_bytes": 402653184,
+          "mode": "supergroup_fixed_moe"
+        }
+      },
+      "lose": {
+        "tag": "paircl_60e",
+        "silicon": 576.0,
+        "params": {
+          "active_experts": 60,
+          "groups": 256,
+          "rows": 64,
+          "weight_bytes": 402653184,
+          "mode": "paircl_active_moe"
+        }
+      },
+      "noise": 5.0
+    },
+    {
+      "id": "active_pairgroup_burst_beats_paircl_at_23e_2g",
+      "law": "moe_paircl_crossover",
+      "win": {
+        "tag": "active_pg_23e_2g",
+        "silicon": 650.5,
+        "params": {
+          "active_experts": 23,
+          "active_groups": 2,
+          "groups": 256,
+          "rows": 64,
+          "weight_bytes": 402653184,
+          "mode": "active_pairgroup_burst"
+        }
+      },
+      "lose": {
+        "tag": "paircl_23e_2g",
+        "silicon": 1085.9,
+        "params": {
+          "active_experts": 23,
+          "active_groups": 2,
+          "groups": 256,
+          "rows": 64,
+          "weight_bytes": 402653184,
+          "mode": "paircl_active_moe"
+        }
+      },
+      "noise": 5.0
     }
   ]
 }

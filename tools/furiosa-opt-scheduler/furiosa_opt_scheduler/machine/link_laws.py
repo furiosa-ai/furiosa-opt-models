@@ -73,13 +73,8 @@ def collective_topology_us(
     if topology == "2xTP2":
         return pcie_pair(machine, payload_bytes)
     if topology == "EP4":
-        if dedup_dispatch:
-            c_b, l_b = math.ceil(payload_bytes * 0.75), math.ceil(payload_bytes * 0.375)
-        else:
-            c_b, l_b = (
-                math.ceil(payload_bytes * top_k * 0.5),
-                math.ceil(payload_bytes * top_k * 0.25),
-            )
+        cf, lf = (0.75, 0.375) if dedup_dispatch else (top_k * 0.5, top_k * 0.25)
+        c_b, l_b = math.ceil(payload_bytes * cf), math.ceil(payload_bytes * lf)
         return pcie_cross_pair(machine, c_b, machine.pair_chips) + pcie_pair(machine, l_b)
     assert_never(topology)
 
@@ -198,6 +193,10 @@ def sram_tdma_copy(
             else m.clusters * m.cross_cluster_dm_repl_tbps
         )
         return m.broadcast_load_start_us + nbytes * repl_factor / (bw * 1e6) + 4 * waves * m.sync_us
+    if cross_cluster and repl_factor >= 2:
+        # Cross-cluster DM-to-DM AllGather traverses the narrow inter-cluster crossbar (~45 GB/s).
+        bw = 0.045 * (m.dm_crosscluster_tbps / 0.160)
+        return m.broadcast_load_start_us + nbytes / (bw * 1e6) + 3.5 * waves * m.sync_us
     tbps = m.dm_crosscluster_tbps if cross_cluster else m.sram_tdma_tbps
     return m.broadcast_load_start_us + nbytes / (tbps * 1e6) + (m.sync_us if cross_cluster else 0.0)
 

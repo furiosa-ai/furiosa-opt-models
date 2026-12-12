@@ -33,6 +33,7 @@ class EmitOpts:
     result_type: str | None = None
     module_lift: bool = True
     shift_fold_prefetch: bool = False
+    opaque_dm_leaves: bool = False
 
     def to_emit_options(self) -> EmitOptions:
         return EmitOptions(**asdict(self))
@@ -57,16 +58,8 @@ class PhaseIn(BaseModel):
     trusted: bool = True
 
     def to_phase(self) -> diag_mod.Phase:
-        return diag_mod.Phase(
-            self.name,
-            self.floor,
-            self.opt,
-            self.cur,
-            self.rlir,
-            self.silicon,
-            self.noise,
-            self.trusted,
-        )
+        s = self
+        return diag_mod.Phase(s.name, s.floor, s.opt, s.cur, s.rlir, s.silicon, s.noise, s.trusted)
 
 
 class DiagnoseInput(BaseModel):
