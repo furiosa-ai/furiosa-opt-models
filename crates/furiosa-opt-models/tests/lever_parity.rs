@@ -11,9 +11,14 @@ use furiosa_opt_models::ops::linear::grouped_moe::{
     StackedFp8, StackedSwiGlu, pack_down_fp8, pack_down_scales, pack_gate_up_fp8,
     pack_gate_up_scales,
 };
+use furiosa_opt_models::ops::linear::{GroupedFp8, Linear};
+use furiosa_opt_models::ops::pointwise::SwiGlu;
 use furiosa_opt_models::ops::routing::softmax::route_softmax_topk;
 use furiosa_opt_models::ops::routing::{Routes, SoftmaxTopKRouter, UNIT_SCALE};
+use furiosa_opt_models::ops::swiglu::GateUp;
 use furiosa_opt_models::tensor::cache::{Block, Blocks, KeyValue};
+use furiosa_opt_models::tensor::form::{Weight, fp8, grouped};
+use furiosa_opt_models::tensor::live::Small;
 use furiosa_opt_models::tensor::memory;
 use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_models::tensor::scalar::Value;
@@ -23,6 +28,7 @@ axes![
     ConvTaps = 4,
     ConvCh = 6144,
     ConvRows64 = 64,
+    ConvRows256 = 256,
     SharedRows = 256,
     SharedKv = 1,
     SharedGroups = 8,
@@ -48,6 +54,16 @@ fn conv_block_r64(
     state: &mut ConvState<ConvTaps, ConvCh, Chip>,
     input: &HbmTensor<bf16, Chip, m![ConvRows64, ConvCh]>,
 ) -> HbmTensor<bf16, Chip, m![ConvRows64, ConvCh]> {
+    Module::forward(conv, device, (), state, input)
+}
+
+#[device(chip = 1)]
+fn conv_block_r256(
+    device: &mut Device,
+    conv: &CausalConv1d<ConvTaps, ConvCh, Chip>,
+    state: &mut ConvState<ConvTaps, ConvCh, Chip>,
+    input: &HbmTensor<bf16, Chip, m![ConvRows256, ConvCh]>,
+) -> HbmTensor<bf16, Chip, m![ConvRows256, ConvCh]> {
     Module::forward(conv, device, (), state, input)
 }
 
@@ -147,7 +163,75 @@ async fn causal_conv1d_block_parity() {
             hist[1] = hist[2].clone();
             hist[2] = cur;
         }
-        println!("CONV1D_PARITY step={step} max_err={max_err:.6}");
+        println!("CONV1D_PARITY rows=64 step={step} max_err={max_err:.6}");
+    }
+
+    let mut state256 = HostTensor::<bf16, m![ConvTaps, ConvCh]>::from_vec(vec![
+        bf16::from_f32(0.0);
+        ConvTaps::SIZE
+            * ConvCh::SIZE
+    ])
+    .to_hbm(&mut device.pdma)
+    .await
+    .unwrap();
+    let mut hist256 = vec![vec![0.0f32; ConvCh::SIZE]; 3];
+    for step in 0..2 {
+        let x_vals: Vec<f32> = (0..ConvRows256::SIZE * ConvCh::SIZE)
+            .map(|i| {
+                let r = i / ConvCh::SIZE;
+                let c = i % ConvCh::SIZE;
+                bf16::from_f32(
+                    (((step * 256 + r) % 31 + 1) as f32) * 0.0625 + (c % 8) as f32 * 0.03125,
+                )
+                .to_f32()
+            })
+            .collect();
+        let input = HostTensor::<bf16, m![ConvRows256, ConvCh]>::from_vec(
+            x_vals.iter().map(|&v| bf16::from_f32(v)),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let out = launch(conv_block_r256, (&mut device, &conv, &mut state256, &input))
+            .await
+            .unwrap()
+            .to_host::<m![ConvRows256, ConvCh]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let mut max_err = 0.0f32;
+        for r in 0..ConvRows256::SIZE {
+            let cur: Vec<f32> = (0..ConvCh::SIZE)
+                .map(|c| x_vals[r * ConvCh::SIZE + c])
+                .collect();
+            for c in 0..ConvCh::SIZE {
+                let w0 = bf16::from_f32(w_vals[c]).to_f32();
+                let w1 = bf16::from_f32(w_vals[ConvCh::SIZE + c]).to_f32();
+                let w2 = bf16::from_f32(w_vals[2 * ConvCh::SIZE + c]).to_f32();
+                let w3 = bf16::from_f32(w_vals[3 * ConvCh::SIZE + c]).to_f32();
+                let expected = bf16::from_f32(
+                    hist256[0][c] * w0 + hist256[1][c] * w1 + hist256[2][c] * w2 + cur[c] * w3,
+                )
+                .to_f32();
+                let got = out[r * ConvCh::SIZE + c].to_f32();
+                assert!(
+                    got.is_finite(),
+                    "r256 step={step} r={r} c={c} non-finite {got}"
+                );
+                let err = (got - expected).abs();
+                if err > max_err {
+                    max_err = err;
+                }
+                assert!(
+                    err <= 1e-2,
+                    "r256 step={step} r={r} c={c} got={got} expected={expected}"
+                );
+            }
+            hist256[0] = hist256[1].clone();
+            hist256[1] = hist256[2].clone();
+            hist256[2] = cur;
+        }
+        println!("CONV1D_PARITY rows=256 step={step} max_err={max_err:.6}");
     }
 }
 
@@ -805,4 +889,105 @@ async fn softmax_router_r64_parity() {
         }
     }
     println!("ROUTER_PARITY rows={rows} max_w_err={max_w_err:.6}");
+}
+
+#[device(chip = 1)]
+fn small_swiglu_down_r64(
+    device: &mut Device,
+    down: &Linear<MoeInter, MoeHidden, Chip, GroupedFp8<MoeInter, MoeHidden, Chip>>,
+    gate_up: &HbmTensor<bf16, Chip, m![MoeRowsSmall, { Symbol<GateUp<MoeInter>> }]>,
+) -> HbmTensor<bf16, Chip, m![MoeRowsSmall, MoeHidden]> {
+    let mut gu_copy: HbmTensor<bf16, Chip, m![MoeRowsSmall, { Symbol<GateUp<MoeInter>> }]> =
+        HbmTensor::new();
+    gate_up
+        .view()
+        .to_hbm_view(&mut device.tdma, gu_copy.view_mut());
+    let mid = Op::forward(&SwiGlu, device, &Small(gu_copy));
+    Op::forward(down, device, &mid).0
+}
+
+/// Small<64> SwiGlu (256-B bursts) + FP8 down (InterTranspose store) matches CPU reference across all 64 rows.
+#[tokio::test(flavor = "current_thread")]
+async fn small_swiglu_down_r64_parity() {
+    let mut device = Device::new(small_swiglu_down_r64.topology()).unwrap();
+    let rows = MoeRowsSmall::SIZE;
+    let inter = MoeInter::SIZE;
+    let hidden = MoeHidden::SIZE;
+    let mut gu = vec![bf16::from_f32(0.0); rows * 2 * inter];
+    for r in 0..rows {
+        for c in 0..inter {
+            let g = (((r * 7 + c * 3) % 17) as f32 - 8.0) * 0.125;
+            let u = (((r * 5 + c * 11) % 13) as f32 - 6.0) * 0.125;
+            gu[r * 2 * inter + c] = bf16::from_f32(g);
+            gu[r * 2 * inter + inter + c] = bf16::from_f32(u);
+        }
+    }
+    let mut w_raw = vec![f8e4m3::from_f32(0.0); hidden * inter];
+    for o in 0..hidden {
+        for k in 0..inter {
+            let v = if ((o + k) % 3) == 0 {
+                0.25
+            } else if ((o + k) % 3) == 1 {
+                -0.125
+            } else {
+                0.0625
+            };
+            w_raw[o * inter + k] = f8e4m3::from_f32(v);
+        }
+    }
+    let scales_vec: Vec<f32> = (0..hidden)
+        .map(|o| (1.0 + (o % 5) as f32 * 0.25) / 64.0)
+        .collect();
+    let codes =
+        grouped::pack_packets::<MoeInter, MoeHidden, Chip, grouped::DefaultTile>(HostTensor::<
+            f8e4m3,
+            m![{ Chip }, MoeHidden, MoeInter],
+        >::from_vec(
+            w_raw.clone()
+        ))
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    let scales = HostTensor::<f32, m![{ Chip }, MoeHidden]>::from_vec(scales_vec.clone())
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+    let down: Linear<MoeInter, MoeHidden, Chip, GroupedFp8<MoeInter, MoeHidden, Chip>> =
+        Linear::new(Weight::new(fp8::Rows::new(codes, scales)));
+    let gu_hbm =
+        HostTensor::<bf16, m![MoeRowsSmall, { Symbol<GateUp<MoeInter>> }]>::from_vec(gu.clone())
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+    let got = launch(small_swiglu_down_r64, (&mut device, &down, &gu_hbm))
+        .await
+        .unwrap()
+        .to_host::<m![MoeRowsSmall, MoeHidden]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+
+    let mut max_err = 0.0f32;
+    for r in 0..rows {
+        let mut mid = vec![0.0f32; inter];
+        for c in 0..inter {
+            let g = gu[r * 2 * inter + c].to_f32();
+            let u = gu[r * 2 * inter + inter + c].to_f32();
+            let s = bf16::from_f32(g / (1.0 + (-g).exp())).to_f32();
+            mid[c] = bf16::from_f32(s * u).to_f32();
+        }
+        for o in 0..hidden {
+            let mut acc = 0.0f32;
+            for k in 0..inter {
+                acc += mid[k] * w_raw[o * inter + k].to_f32();
+            }
+            let want = bf16::from_f32(acc * scales_vec[o]).to_f32();
+            let g = got[r * hidden + o].to_f32();
+            assert!(g.is_finite(), "r={r} o={o} non-finite {g}");
+            let err = (g - want).abs();
+            max_err = max_err.max(err);
+            assert!(err <= 0.08, "r={r} o={o} got={g} want={want} err={err}");
+        }
+    }
+    println!("SMALL_SWIGLU_DOWN_PARITY rows={rows} max_err={max_err:.6}");
 }

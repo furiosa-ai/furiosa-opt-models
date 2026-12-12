@@ -7,7 +7,7 @@ use furiosa_opt_std::prelude::*;
 use super::{
     Chips, EPSILON, Experts, Fp8Linear, Head, Hidden, LayerRows, LocalIntermediate, LocalKeyHeads,
     MoeWave, Placement, Q36Routed, Q36Router, Reduce, RoutedExperts, Scatter, Selected,
-    ShardLayerRows, ShardRows, Vocabulary, attn_moe_fused_r512_schedule, attn_moe_fused_schedule,
+    ShardLayerRows, ShardRows, attn_moe_fused_r512_schedule, attn_moe_fused_schedule,
     attn_moe_r512_schedule, attn_moe_schedule, attn_moe_small_schedule,
     full_step_40l_r512_schedule, full_step_40l_schedule, gdn_moe_fused_r512_schedule,
     gdn_moe_fused_schedule, gdn_moe_r512_schedule, gdn_moe_schedule, gdn_moe_small_schedule,
@@ -53,7 +53,8 @@ axes![
     MoeWave512 = 16,
     SmallRows = 64,
     ConvTaps = 4,
-    SelectedRows = 32
+    SelectedRows = 32,
+    LocalVocabulary = 131072
 ];
 
 pub type Gather = AllGather<Placement>;
@@ -495,8 +496,8 @@ pub struct FullStep40L {
     pub dequant: DequantizeRows,
     pub final_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub final_gather: Gather,
-    pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, Vocabulary>>,
-    pub sampler: ArgmaxSampler<Vocabulary, Chips>,
+    pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, LocalVocabulary>>,
+    pub sampler: ArgmaxSampler<LocalVocabulary, Chips>,
 }
 
 #[device(chip = 2)]
@@ -666,8 +667,8 @@ pub struct FullStep40L512 {
     pub dequant: DequantizeRows,
     pub final_norm: RmsNorm<Hidden, EPSILON, Chips>,
     pub final_gather: Gather,
-    pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, Vocabulary>>,
-    pub sampler: ArgmaxSampler<Vocabulary, Chips>,
+    pub lm_head: RowSelectedLmHead<Fp8Linear<Hidden, LocalVocabulary>>,
+    pub sampler: ArgmaxSampler<LocalVocabulary, Chips>,
 }
 
 #[device(chip = 2)]

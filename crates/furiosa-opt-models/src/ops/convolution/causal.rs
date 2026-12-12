@@ -18,11 +18,41 @@ pub type ConvState<Taps, Channels, Chips = Chip> = HbmTensor<bf16, Chips, m![Tap
 axes![ConvHist = 3];
 
 #[derive(Clone, Debug)]
-struct GroupAxis<const GROUPS: usize>;
+struct ConvLane<C>(PhantomData<C>);
 
-impl<const GROUPS: usize> AxisName for GroupAxis<GROUPS> {
+impl<C: AxisName> AxisName for ConvLane<C> {
+    const NAME: Ident = Ident::new("ConvLane");
+    const SIZE: usize = {
+        let half = C::SIZE / 2;
+        let mut slices = 32;
+        while slices > 1 && !(half.is_multiple_of(slices * 128)) {
+            slices /= 2;
+        }
+        half / slices
+    };
+}
+
+#[derive(Clone, Debug)]
+struct SliceGroups<C>(PhantomData<C>);
+
+impl<C: AxisName> AxisName for SliceGroups<C> {
+    const NAME: Ident = Ident::new("ConvSliceGroups");
+    const SIZE: usize = {
+        let ch_slices = (C::SIZE / 2) / ConvLane::<C>::SIZE;
+        256 / ch_slices
+    };
+}
+
+#[derive(Clone, Debug)]
+struct GroupAxis<C, const GROUPS: usize>(PhantomData<C>);
+
+impl<C: AxisName, const GROUPS: usize> AxisName for GroupAxis<C, GROUPS> {
     const NAME: Ident = Ident::new("ConvGroup");
-    const SIZE: usize = GROUPS;
+    const SIZE: usize = if GROUPS <= SliceGroups::<C>::SIZE {
+        GROUPS
+    } else {
+        1
+    };
 }
 
 #[derive(Clone, Debug)]
@@ -42,58 +72,71 @@ impl<const ROWS: usize> AxisName for ExtAxis<ROWS> {
 }
 
 #[derive(Clone, Debug)]
-struct ChunkCount<R, const TILE: usize>(PhantomData<R>);
+struct ChunkCount<R, C, const TILE: usize, const GROUPS: usize>(PhantomData<(R, C)>);
 
-impl<R: AxisName, const TILE: usize> AxisName for ChunkCount<R, TILE> {
+impl<R: AxisName, C: AxisName, const TILE: usize, const GROUPS: usize> AxisName
+    for ChunkCount<R, C, TILE, GROUPS>
+{
     const NAME: Ident = Ident::new("ConvChunkCount");
-    const SIZE: usize = if R::SIZE >= TILE && R::SIZE.is_multiple_of(TILE) {
-        R::SIZE / TILE
-    } else {
-        1
-    };
+    const SIZE: usize =
+        if R::SIZE >= TILE && R::SIZE.is_multiple_of(TILE) && GROUPS <= SliceGroups::<C>::SIZE {
+            R::SIZE / TILE
+        } else {
+            1
+        };
 }
 
 #[derive(Clone, Debug)]
-struct SafeGroup<R, const TILE: usize, const GROUPS: usize>(PhantomData<R>);
+struct SafeGroup<R, C, const TILE: usize, const GROUPS: usize>(PhantomData<(R, C)>);
 
-impl<R: AxisName, const TILE: usize, const GROUPS: usize> AxisName for SafeGroup<R, TILE, GROUPS> {
+impl<R: AxisName, C: AxisName, const TILE: usize, const GROUPS: usize> AxisName
+    for SafeGroup<R, C, TILE, GROUPS>
+{
     const NAME: Ident = Ident::new("ConvSafeGroup");
-    const SIZE: usize = if R::SIZE >= TILE && R::SIZE.is_multiple_of(TILE) {
-        GROUPS
-    } else {
-        1
-    };
+    const SIZE: usize =
+        if R::SIZE >= TILE && R::SIZE.is_multiple_of(TILE) && GROUPS <= SliceGroups::<C>::SIZE {
+            GROUPS
+        } else {
+            1
+        };
 }
 
 #[derive(Clone, Debug)]
-struct SafeRow<R, const TILE: usize, const ROWS: usize>(PhantomData<R>);
+struct SafeRow<R, C, const TILE: usize, const GROUPS: usize, const ROWS: usize>(
+    PhantomData<(R, C)>,
+);
 
-impl<R: AxisName, const TILE: usize, const ROWS: usize> AxisName for SafeRow<R, TILE, ROWS> {
+impl<R: AxisName, C: AxisName, const TILE: usize, const GROUPS: usize, const ROWS: usize> AxisName
+    for SafeRow<R, C, TILE, GROUPS, ROWS>
+{
     const NAME: Ident = Ident::new("ConvSafeRow");
-    const SIZE: usize = if R::SIZE >= TILE && R::SIZE.is_multiple_of(TILE) {
-        ROWS
-    } else {
-        R::SIZE
-    };
+    const SIZE: usize =
+        if R::SIZE >= TILE && R::SIZE.is_multiple_of(TILE) && GROUPS <= SliceGroups::<C>::SIZE {
+            ROWS
+        } else {
+            R::SIZE
+        };
 }
 
-type SGrp<R, const TILE: usize, const GROUPS: usize> = Symbol<SafeGroup<R, TILE, GROUPS>>;
-type SRow<R, const TILE: usize, const ROWS: usize> = Symbol<SafeRow<R, TILE, ROWS>>;
+type Cln<C> = Symbol<ConvLane<C>>;
+type Slg<C> = Symbol<SliceGroups<C>>;
+type SGrp<R, C, const TILE: usize, const GROUPS: usize> = Symbol<SafeGroup<R, C, TILE, GROUPS>>;
+type SRow<R, C, const TILE: usize, const GROUPS: usize, const ROWS: usize> =
+    Symbol<SafeRow<R, C, TILE, GROUPS, ROWS>>;
 
 type Cl<C> = m![C / (C / 2)];
-type Grp<const GROUPS: usize> = Symbol<GroupAxis<GROUPS>>;
+type Grp<C, const GROUPS: usize> = Symbol<GroupAxis<C, GROUPS>>;
 type Row<const ROWS: usize> = Symbol<RowAxis<ROWS>>;
 type Ext<const ROWS: usize> = Symbol<ExtAxis<ROWS>>;
-type Sl<C, const GROUPS: usize, const SLICE_GROUPS: usize> =
-    m![{ Grp<GROUPS> } # { SLICE_GROUPS }, C % (C / 2) / 128 # 32];
-type SingleSl<C, const SLICE_GROUPS: usize> = m![1 # { SLICE_GROUPS }, C % (C / 2) / 128 # 32];
-type Chunks<R, const TILE: usize> = Symbol<ChunkCount<R, TILE>>;
-type RowVrf<C, const GROUPS: usize, const SLICE_GROUPS: usize, Chips> =
-    VrfTensor<f32, Chips, Cl<C>, Sl<C, GROUPS, SLICE_GROUPS>, m![C % 128]>;
-type BlockDm<D, const GROUPS: usize, const SLICE_GROUPS: usize, const ROWS: usize, C, Chips> =
-    DmTensor<D, Chips, Cl<C>, Sl<C, GROUPS, SLICE_GROUPS>, m![{ Row<ROWS> }, C % 128]>;
-type TapsDm<Taps, const GROUPS: usize, const SLICE_GROUPS: usize, const ROWS: usize, C, Chips> =
-    DmTensor<f32, Chips, Cl<C>, Sl<C, GROUPS, SLICE_GROUPS>, m![Taps, { Row<ROWS> }, C % 128]>;
+type Sl<C, const GROUPS: usize> = m![{ Grp<C, GROUPS> } # ({ Slg<C> }), C % (C / 2) / ({ Cln<C> })];
+type SingleSl<C> = m![1 # ({ Slg<C> }), C % (C / 2) / ({ Cln<C> })];
+type Chunks<R, C, const TILE: usize, const GROUPS: usize> = Symbol<ChunkCount<R, C, TILE, GROUPS>>;
+type RowVrf<C, const GROUPS: usize, Chips> =
+    VrfTensor<f32, Chips, Cl<C>, Sl<C, GROUPS>, m![C % ({ Cln<C> })]>;
+type BlockDm<D, const GROUPS: usize, const ROWS: usize, C, Chips> =
+    DmTensor<D, Chips, Cl<C>, Sl<C, GROUPS>, m![{ Row<ROWS> }, C % ({ Cln<C> })]>;
+type TapsDm<Taps, const GROUPS: usize, const ROWS: usize, C, Chips> =
+    DmTensor<f32, Chips, Cl<C>, Sl<C, GROUPS>, m![Taps, { Row<ROWS> }, C % ({ Cln<C> })]>;
 
 /// Depthwise causal 1D convolution (`k = Taps`, default `4`) with mutable ring state.
 #[derive(DeviceSend, Load, Residency)]
@@ -128,45 +171,45 @@ impl<Taps: AxisName, Channels: AxisName, Chips: M, W> CausalConv1d<Taps, Channel
 where
     W: Borrow<HbmTensor<bf16, Chips, m![Taps, Channels]>>,
 {
-    fn tap_vrf<const GROUPS: usize, const SLICE_GROUPS: usize>(
+    fn tap_vrf<const GROUPS: usize>(
         device: &mut Device,
         all_taps: &DmTensor<
             bf16,
             Chips,
             Cl<Channels>,
-            Sl<Channels, GROUPS, SLICE_GROUPS>,
-            m![Taps, Channels % 128],
+            Sl<Channels, GROUPS>,
+            m![Taps, Channels % ({ Cln<Channels> })],
         >,
         tap: usize,
-    ) -> RowVrf<Channels, GROUPS, SLICE_GROUPS, Chips> {
+    ) -> RowVrf<Channels, GROUPS, Chips> {
         let row = all_taps
             .view()
-            .tile::<m![Taps], 1, m![Taps = 1 # Taps, Channels % 128]>(tap);
+            .tile::<m![Taps], 1, m![Taps = 1 # Taps, Channels % ({ Cln<Channels> })]>(tap);
         device
             .sub
             .begin(row)
-            .fetch::<m![Channels % 128 / 8], m![Channels % 8]>()
+            .fetch::<m![Channels % ({ Cln<Channels> }) / 8], m![Channels % 8]>()
             .fetch_cast::<f32>()
-            .collect::<m![Channels % 128 / 8], m![Channels % 8]>()
+            .collect::<m![Channels % ({ Cln<Channels> }) / 8], m![Channels % 8]>()
             .to_vrf()
     }
 
-    fn mul_tap_into<const GROUPS: usize, const SLICE_GROUPS: usize, const ROWS: usize>(
+    fn mul_tap_into<const GROUPS: usize, const ROWS: usize>(
         device: &mut Device,
         ext: &DmTensor<
             bf16,
             Chips,
             Cl<Channels>,
-            Sl<Channels, GROUPS, SLICE_GROUPS>,
-            m![{ Ext<ROWS> }, Channels % 128],
+            Sl<Channels, GROUPS>,
+            m![{ Ext<ROWS> }, Channels % ({ Cln<Channels> })],
         >,
         tap: usize,
-        weight: &RowVrf<Channels, GROUPS, SLICE_GROUPS, Chips>,
-        taps: &mut TapsDm<Taps, GROUPS, SLICE_GROUPS, ROWS, Channels, Chips>,
+        weight: &RowVrf<Channels, GROUPS, Chips>,
+        taps: &mut TapsDm<Taps, GROUPS, ROWS, Channels, Chips>,
     ) {
         let window = ext.view().tile::<m![{ Ext<ROWS> }], ROWS, m![
             { Ext<ROWS> } = { ROWS } # ({ Ext<ROWS> }),
-            Channels % 128
+            Channels % ({ Cln<Channels> })
         ]>(tap);
         // SAFETY: `Ext = ROWS + 3`; renaming preserves padded row count and 256B row stride.
         let window: DmTensorView<
@@ -174,47 +217,60 @@ where
             bf16,
             Chips,
             Cl<Channels>,
-            Sl<Channels, GROUPS, SLICE_GROUPS>,
-            m![{ Row<ROWS> } # ({ Ext<ROWS> }), Channels % 128],
+            Sl<Channels, GROUPS>,
+            m![{ Row<ROWS> } # ({ Ext<ROWS> }), Channels % ({ Cln<Channels> })],
         > = unsafe { window.reshape() };
         device
             .main
             .begin(window)
-            .fetch::<m![{ Row<ROWS> }, Channels % 128 / 8], m![Channels % 8]>()
+            .fetch::<m![{ Row<ROWS> }, Channels % ({ Cln<Channels> }) / 8], m![Channels % 8]>()
             .fetch_cast::<f32>()
-            .collect::<m![{ Row<ROWS> }, Channels % 128 / 8], m![Channels % 8]>()
+            .collect::<m![{ Row<ROWS> }, Channels % ({ Cln<Channels> }) / 8], m![Channels % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Row<ROWS> }, Channels % 128 / 4], m![Channels % 4]>()
+            .vector_narrow_split::<
+                m![{ Row<ROWS> }, Channels % ({ Cln<Channels> }) / 4],
+                m![Channels % 4],
+            >()
             .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), weight)
-            .vector_widen_concat::<m![{ Row<ROWS> }, Channels % 128 / 8], m![Channels % 8]>()
+            .vector_widen_concat::<
+                m![{ Row<ROWS> }, Channels % ({ Cln<Channels> }) / 8],
+                m![Channels % 8],
+            >()
             .vector_final()
             .commit_trim::<m![Channels % 8]>()
             .commit_view(taps.view_mut().tile::<m![Taps], 1, m![
                 Taps = 1 #{!} Taps,
                 { Row<ROWS> },
-                Channels % 128
+                Channels % ({ Cln<Channels> })
             ]>(tap));
     }
 
-    fn sum_taps_bf16<const GROUPS: usize, const SLICE_GROUPS: usize, const ROWS: usize>(
+    fn sum_taps_bf16<const GROUPS: usize, const ROWS: usize>(
         device: &mut Device,
-        taps: &TapsDm<Taps, GROUPS, SLICE_GROUPS, ROWS, Channels, Chips>,
-    ) -> BlockDm<bf16, GROUPS, SLICE_GROUPS, ROWS, Channels, Chips> {
+        taps: &TapsDm<Taps, GROUPS, ROWS, Channels, Chips>,
+    ) -> BlockDm<bf16, GROUPS, ROWS, Channels, Chips> {
         device
             .main
             .begin(taps.view())
-            .fetch::<m![{ Row<ROWS> }, Channels % 128 / 8, Taps], m![Channels % 8]>()
-            .collect::<m![{ Row<ROWS> }, Channels % 128 / 8, Taps], m![Channels % 8]>()
+            .fetch::<m![{ Row<ROWS> }, Channels % ({ Cln<Channels> }) / 8, Taps], m![Channels % 8]>()
+            .collect::<m![{ Row<ROWS> }, Channels % ({ Cln<Channels> }) / 8, Taps], m![Channels % 8]>(
+            )
             .vector_init()
             .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![{ Row<ROWS> }, Channels % 128 / 4, Taps], m![Channels % 4]>()
+            .vector_narrow_split::<
+                m![{ Row<ROWS> }, Channels % ({ Cln<Channels> }) / 4, Taps],
+                m![Channels % 4],
+            >()
             .vector_intra_slice_reduce::<
                 Taps,
-                m![{ Row<ROWS> }, Channels % 128 / 4],
+                m![{ Row<ROWS> }, Channels % ({ Cln<Channels> }) / 4],
                 m![Channels % 4],
             >(IntraSliceReduceOpF32::Add)
-            .vector_widen_concat::<m![{ Row<ROWS> }, Channels % 128 / 8], m![Channels % 8]>()
+            .vector_widen_concat::<
+                m![{ Row<ROWS> }, Channels % ({ Cln<Channels> }) / 8],
+                m![Channels % 8],
+            >()
             .vector_final()
             .cast::<bf16, m![Channels % 8 # 16]>()
             .commit_trim::<m![Channels % 8]>()
@@ -225,7 +281,6 @@ where
         R: AxisName,
         const TILE: usize,
         const GROUPS: usize,
-        const SLICE_GROUPS: usize,
         const PREV: usize,
         const ROWS: usize,
         const LIVE: bool,
@@ -242,49 +297,54 @@ where
             assert!(
                 Channels::SIZE >= 256
                     && Channels::SIZE.is_multiple_of(256)
-                    && Channels::SIZE <= 8192
+                    && Channels::SIZE <= 65536
             );
             assert!(
                 GROUPS >= 1
-                    && GROUPS <= SLICE_GROUPS
-                    && SLICE_GROUPS <= 8
                     && ((GROUPS == 1 && PREV == 1) || (GROUPS > 1 && PREV == GROUPS - 1))
                     && ROWS >= 4
                     && TILE == GROUPS * ROWS
             );
         }
-        assert!(R::SIZE >= TILE && R::SIZE.is_multiple_of(TILE));
+        assert!(
+            GROUPS <= SliceGroups::<Channels>::SIZE
+                && R::SIZE >= TILE
+                && R::SIZE.is_multiple_of(TILE)
+        );
         let weight = self.weight.borrow();
         let mut w_bcast: DmTensor<
             bf16,
             Chips,
             Cl<Channels>,
-            m![({ Grp<GROUPS> }) # { SLICE_GROUPS }, Channels % (Channels / 2) / 128 # 32],
-            m![Taps, Channels % 128],
+            m![
+                ({ Grp<Channels, GROUPS> }) # ({ Slg<Channels> }),
+                Channels % (Channels / 2) / ({ Cln<Channels> })
+            ],
+            m![Taps, Channels % ({ Cln<Channels> })],
         > = DmTensor::new();
         weight
             .view()
             .to_dm_view(&mut device.tdma, w_bcast.view_mut());
-        // SAFETY: `GROUPS` broadcast slices match `Grp<GROUPS>` identically.
+        // SAFETY: `GROUPS` broadcast slices match `Grp<Channels, GROUPS>` identically.
         let w_all: DmTensor<
             bf16,
             Chips,
             Cl<Channels>,
-            Sl<Channels, GROUPS, SLICE_GROUPS>,
-            m![Taps, Channels % 128],
+            Sl<Channels, GROUPS>,
+            m![Taps, Channels % ({ Cln<Channels> })],
         > = unsafe { w_bcast.reshape() };
-        let w0 = Self::tap_vrf::<GROUPS, SLICE_GROUPS>(device, &w_all, 0);
-        let w1 = Self::tap_vrf::<GROUPS, SLICE_GROUPS>(device, &w_all, 1);
-        let w2 = Self::tap_vrf::<GROUPS, SLICE_GROUPS>(device, &w_all, 2);
-        let w3 = Self::tap_vrf::<GROUPS, SLICE_GROUPS>(device, &w_all, 3);
+        let w0 = Self::tap_vrf::<GROUPS>(device, &w_all, 0);
+        let w1 = Self::tap_vrf::<GROUPS>(device, &w_all, 1);
+        let w2 = Self::tap_vrf::<GROUPS>(device, &w_all, 2);
+        let w3 = Self::tap_vrf::<GROUPS>(device, &w_all, 3);
 
         let mut output: HbmTensor<bf16, Chips, m![R, Channels]> = HbmTensor::new();
         let mut ext: DmTensor<
             bf16,
             Chips,
             Cl<Channels>,
-            Sl<Channels, GROUPS, SLICE_GROUPS>,
-            m![{ Ext<ROWS> }, Channels % 128],
+            Sl<Channels, GROUPS>,
+            m![{ Ext<ROWS> }, Channels % ({ Cln<Channels> })],
         > = DmTensor::new();
 
         let run_chunk =
@@ -296,53 +356,56 @@ where
                 bf16,
                 Chips,
                 Cl<Channels>,
-                Sl<Channels, GROUPS, SLICE_GROUPS>,
-                m![{ Ext<ROWS> }, Channels % 128],
+                Sl<Channels, GROUPS>,
+                m![{ Ext<ROWS> }, Channels % ({ Cln<Channels> })],
             >,
              output: &mut HbmTensor<bf16, Chips, m![R, Channels]>| {
                 let done = chunk * TILE;
                 let chunk_in = || {
                     // SAFETY: `R == Chunks * GROUPS * ROWS` on live paths; `SGrp * SRow` matches `R` otherwise.
                     unsafe {
-                        input.view().reshape::<Chips, m![
-                            { Chunks<R, TILE> },
-                            { SGrp<R, TILE, GROUPS> },
-                            { SRow<R, TILE, ROWS> },
-                            Channels
-                        ]>()
-                    }
-                    .tile::<m![{ Chunks<R, TILE> }], 1, m![
-                        { Chunks<R, TILE> } = 1 # ({ Chunks<R, TILE> }),
-                        { SGrp<R, TILE, GROUPS> },
-                        { SRow<R, TILE, ROWS> },
+                    input.view().reshape::<Chips, m![
+                        { Chunks<R, Channels, TILE, GROUPS> },
+                        { SGrp<R, Channels, TILE, GROUPS> },
+                        { SRow<R, Channels, TILE, GROUPS, ROWS> },
                         Channels
-                    ]>(chunk)
+                    ]>()
+                }
+                .tile::<m![{ Chunks<R, Channels, TILE, GROUPS> }], 1, m![
+                    { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                    { SGrp<R, Channels, TILE, GROUPS> },
+                    { SRow<R, Channels, TILE, GROUPS, ROWS> },
+                    Channels
+                ]>(chunk)
                 };
 
                 if const { GROUPS == 1 } {
                     // SAFETY: `GROUPS == 1`; `state[0..3]` fills `ext[0..3]` on slice group 0.
                     unsafe {
-                        state
-                            .view()
-                            .tile::<m![Taps], 3, m![Taps = 3 # Taps, Channels]>(0)
-                            .reshape::<Chips, m![ConvHist # Taps, Channels]>()
-                    }
-                    .to_dm_view(&mut device.tdma, unsafe {
-                        ext.view_mut()
-                            .tile::<m![{ Ext<ROWS> }], 3, m![
-                                { Ext<ROWS> } = 3 #{!} ({ Ext<ROWS> }),
-                                Channels % 128
-                            ]>(0)
-                            .reshape::<
-                                Chips,
-                                Cl<Channels>,
-                                m![1 #{!} { SLICE_GROUPS }, Channels % (Channels / 2) / 128 # 32],
-                                m![ConvHist #{!} ({ Ext<ROWS> }), Channels % 128],
-                            >()
-                    });
+                    state
+                        .view()
+                        .tile::<m![Taps], 3, m![Taps = 3 # Taps, Channels]>(0)
+                        .reshape::<Chips, m![ConvHist # Taps, Channels]>()
+                }
+                .to_dm_view(&mut device.tdma, unsafe {
+                    ext.view_mut()
+                        .tile::<m![{ Ext<ROWS> }], 3, m![
+                            { Ext<ROWS> } = 3 #{!} ({ Ext<ROWS> }),
+                            Channels % ({ Cln<Channels> })
+                        ]>(0)
+                        .reshape::<
+                            Chips,
+                            Cl<Channels>,
+                            m![1 #{!} ({ Slg<Channels> }), Channels % (Channels / 2) / ({ Cln<Channels> })],
+                            m![ConvHist #{!} ({ Ext<ROWS> }), Channels % ({ Cln<Channels> })],
+                        >()
+                });
                 } else {
-                    let mut halo: HbmTensor<bf16, Chips, m![{ Grp<GROUPS> }, ConvHist, Channels]> =
-                        HbmTensor::new();
+                    let mut halo: HbmTensor<
+                        bf16,
+                        Chips,
+                        m![{ Grp<Channels, GROUPS> }, ConvHist, Channels],
+                    > = HbmTensor::new();
                     // SAFETY: group 0 halo comes from `state[0..3]`.
                     unsafe {
                         state
@@ -352,52 +415,52 @@ where
                     }
                     .to_hbm_view(
                         &mut device.tdma,
-                        halo.view_mut().tile::<m![{ Grp<GROUPS> }], 1, m![
-                            { Grp<GROUPS> } = 1 #{!} ({ Grp<GROUPS> }),
+                        halo.view_mut().tile::<m![{ Grp<Channels, GROUPS> }], 1, m![
+                            { Grp<Channels, GROUPS> } = 1 #{!} ({ Grp<Channels, GROUPS> }),
                             ConvHist,
                             Channels
                         ]>(0),
                     );
                     let prev_tail = chunk_in()
-                        .tile::<m![{ SGrp<R, TILE, GROUPS> }], PREV, m![
-                            { Chunks<R, TILE> } = 1 # ({ Chunks<R, TILE> }),
-                            { SGrp<R, TILE, GROUPS> } = { PREV } # ({ SGrp<R, TILE, GROUPS> }),
-                            { SRow<R, TILE, ROWS> },
-                            Channels
-                        ]>(0)
-                        .tile::<m![{ SRow<R, TILE, ROWS> }], 3, m![
-                            { Chunks<R, TILE> } = 1 # ({ Chunks<R, TILE> }),
-                            { SGrp<R, TILE, GROUPS> } = { PREV } # ({ SGrp<R, TILE, GROUPS> }),
-                            { SRow<R, TILE, ROWS> } = 3 # ({ SRow<R, TILE, ROWS> }),
-                            Channels
-                        ]>(ROWS - 3);
+                    .tile::<m![{ SGrp<R, Channels, TILE, GROUPS> }], PREV, m![
+                        { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                        { SGrp<R, Channels, TILE, GROUPS> } = { PREV } # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                        { SRow<R, Channels, TILE, GROUPS, ROWS> },
+                        Channels
+                    ]>(0)
+                    .tile::<m![{ SRow<R, Channels, TILE, GROUPS, ROWS> }], 3, m![
+                        { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                        { SGrp<R, Channels, TILE, GROUPS> } = { PREV } # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                        { SRow<R, Channels, TILE, GROUPS, ROWS> } = 3 # ({ SRow<R, Channels, TILE, GROUPS, ROWS> }),
+                        Channels
+                    ]>(ROWS - 3);
                     // SAFETY: groups `1..GROUPS` receive the trailing 3 rows of groups `0..GROUPS-1`.
                     unsafe {
-                        prev_tail.reshape::<Chips, m![
-                            { Chunks<R, TILE> } = 1 # ({ Chunks<R, TILE> }),
-                            { SGrp<R, TILE, GROUPS> } = { PREV } # ({ SGrp<R, TILE, GROUPS> }),
-                            ConvHist # ({ SRow<R, TILE, ROWS> }),
-                            Channels
-                        ]>()
-                    }
-                    .to_hbm_view(
-                        &mut device.tdma,
-                        halo.view_mut().tile::<m![{ Grp<GROUPS> }], PREV, m![
-                            { Grp<GROUPS> } = { PREV } #{!} ({ Grp<GROUPS> }),
-                            ConvHist,
-                            Channels
-                        ]>(1),
-                    );
+                    prev_tail.reshape::<Chips, m![
+                        { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                        { SGrp<R, Channels, TILE, GROUPS> } = { PREV } # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                        ConvHist # ({ SRow<R, Channels, TILE, GROUPS, ROWS> }),
+                        Channels
+                    ]>()
+                }
+                .to_hbm_view(
+                    &mut device.tdma,
+                    halo.view_mut().tile::<m![{ Grp<Channels, GROUPS> }], PREV, m![
+                        { Grp<Channels, GROUPS> } = { PREV } #{!} ({ Grp<Channels, GROUPS> }),
+                        ConvHist,
+                        Channels
+                    ]>(1),
+                );
                     // SAFETY: `ext[0..3]` holds the 3 halo rows for each slice group.
                     halo.view().to_dm_view(&mut device.tdma, unsafe {
                         ext.view_mut()
                             .tile::<m![{ Ext<ROWS> }], 3, m![
                                 { Ext<ROWS> } = 3 #{!} ({ Ext<ROWS> }),
-                                Channels % 128
+                                Channels % ({ Cln<Channels> })
                             ]>(0)
-                            .reshape::<Chips, Cl<Channels>, Sl<Channels, GROUPS, SLICE_GROUPS>, m![
+                            .reshape::<Chips, Cl<Channels>, Sl<Channels, GROUPS>, m![
                                 ConvHist #{!} ({ Ext<ROWS> }),
-                                Channels % 128
+                                Channels % ({ Cln<Channels> })
                             ]>()
                     });
                 }
@@ -407,17 +470,16 @@ where
                     ext.view_mut()
                         .tile::<m![{ Ext<ROWS> }], ROWS, m![
                             { Ext<ROWS> } = { ROWS } #{!} ({ Ext<ROWS> }),
-                            Channels % 128
+                            Channels % ({ Cln<Channels> })
                         ]>(3)
-                        .reshape::<Chips, Cl<Channels>, Sl<Channels, GROUPS, SLICE_GROUPS>, m![
+                        .reshape::<Chips, Cl<Channels>, Sl<Channels, GROUPS>, m![
                             { Row<ROWS> } #{!} ({ Ext<ROWS> }),
-                            Channels % 128
+                            Channels % ({ Cln<Channels> })
                         ]>()
                 });
 
-                let mut taps: TapsDm<Taps, GROUPS, SLICE_GROUPS, ROWS, Channels, Chips> =
-                    DmTensor::new();
-                Self::mul_tap_into::<GROUPS, SLICE_GROUPS, ROWS>(device, ext, 0, &w0, &mut taps);
+                let mut taps: TapsDm<Taps, GROUPS, ROWS, Channels, Chips> = DmTensor::new();
+                Self::mul_tap_into::<GROUPS, ROWS>(device, ext, 0, &w0, &mut taps);
 
                 // SAFETY: `state[0..3]` stores the trailing 3 live rows for the next call.
                 let state_dst = unsafe {
@@ -429,51 +491,51 @@ where
                 if const { !LIVE } {
                     // SAFETY: last group `GROUPS - 1`, rows `ROWS - 3..ROWS` are the chunk's final 3 rows.
                     unsafe {
-                        chunk_in()
-                            .tile::<m![{ SGrp<R, TILE, GROUPS> }], 1, m![
-                                { Chunks<R, TILE> } = 1 # ({ Chunks<R, TILE> }),
-                                { SGrp<R, TILE, GROUPS> } = 1 # ({ SGrp<R, TILE, GROUPS> }),
-                                { SRow<R, TILE, ROWS> },
-                                Channels
-                            ]>(GROUPS - 1)
-                            .tile::<m![{ SRow<R, TILE, ROWS> }], 3, m![
-                                { Chunks<R, TILE> } = 1 # ({ Chunks<R, TILE> }),
-                                { SGrp<R, TILE, GROUPS> } = 1 # ({ SGrp<R, TILE, GROUPS> }),
-                                { SRow<R, TILE, ROWS> } = 3 # ({ SRow<R, TILE, ROWS> }),
-                                Channels
-                            ]>(ROWS - 3)
-                            .reshape::<Chips, m![
-                                { Chunks<R, TILE> } = 1 # ({ Chunks<R, TILE> }),
-                                { SGrp<R, TILE, GROUPS> } = 1 # ({ SGrp<R, TILE, GROUPS> }),
-                                ConvHist # ({ SRow<R, TILE, ROWS> }),
-                                Channels
-                            ]>()
-                    }
-                    .to_hbm_view(&mut device.tdma, state_dst);
+                    chunk_in()
+                        .tile::<m![{ SGrp<R, Channels, TILE, GROUPS> }], 1, m![
+                            { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                            { SGrp<R, Channels, TILE, GROUPS> } = 1 # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                            { SRow<R, Channels, TILE, GROUPS, ROWS> },
+                            Channels
+                        ]>(GROUPS - 1)
+                        .tile::<m![{ SRow<R, Channels, TILE, GROUPS, ROWS> }], 3, m![
+                            { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                            { SGrp<R, Channels, TILE, GROUPS> } = 1 # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                            { SRow<R, Channels, TILE, GROUPS, ROWS> } = 3 # ({ SRow<R, Channels, TILE, GROUPS, ROWS> }),
+                            Channels
+                        ]>(ROWS - 3)
+                        .reshape::<Chips, m![
+                            { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                            { SGrp<R, Channels, TILE, GROUPS> } = 1 # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                            ConvHist # ({ SRow<R, Channels, TILE, GROUPS, ROWS> }),
+                            Channels
+                        ]>()
+                }
+                .to_hbm_view(&mut device.tdma, state_dst);
                 } else if rem == TILE {
                     // SAFETY: full chunk's final 3 rows live in group `GROUPS - 1`, rows `ROWS - 3..ROWS`.
                     unsafe {
-                        chunk_in()
-                            .tile::<m![{ SGrp<R, TILE, GROUPS> }], 1, m![
-                                { Chunks<R, TILE> } = 1 # ({ Chunks<R, TILE> }),
-                                { SGrp<R, TILE, GROUPS> } = 1 # ({ SGrp<R, TILE, GROUPS> }),
-                                { SRow<R, TILE, ROWS> },
-                                Channels
-                            ]>(GROUPS - 1)
-                            .tile::<m![{ SRow<R, TILE, ROWS> }], 3, m![
-                                { Chunks<R, TILE> } = 1 # ({ Chunks<R, TILE> }),
-                                { SGrp<R, TILE, GROUPS> } = 1 # ({ SGrp<R, TILE, GROUPS> }),
-                                { SRow<R, TILE, ROWS> } = 3 # ({ SRow<R, TILE, ROWS> }),
-                                Channels
-                            ]>(ROWS - 3)
-                            .reshape::<Chips, m![
-                                { Chunks<R, TILE> } = 1 # ({ Chunks<R, TILE> }),
-                                { SGrp<R, TILE, GROUPS> } = 1 # ({ SGrp<R, TILE, GROUPS> }),
-                                ConvHist # ({ SRow<R, TILE, ROWS> }),
-                                Channels
-                            ]>()
-                    }
-                    .to_hbm_view(&mut device.tdma, state_dst);
+                    chunk_in()
+                        .tile::<m![{ SGrp<R, Channels, TILE, GROUPS> }], 1, m![
+                            { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                            { SGrp<R, Channels, TILE, GROUPS> } = 1 # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                            { SRow<R, Channels, TILE, GROUPS, ROWS> },
+                            Channels
+                        ]>(GROUPS - 1)
+                        .tile::<m![{ SRow<R, Channels, TILE, GROUPS, ROWS> }], 3, m![
+                            { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                            { SGrp<R, Channels, TILE, GROUPS> } = 1 # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                            { SRow<R, Channels, TILE, GROUPS, ROWS> } = 3 # ({ SRow<R, Channels, TILE, GROUPS, ROWS> }),
+                            Channels
+                        ]>(ROWS - 3)
+                        .reshape::<Chips, m![
+                            { Chunks<R, Channels, TILE, GROUPS> } = 1 # ({ Chunks<R, Channels, TILE, GROUPS> }),
+                            { SGrp<R, Channels, TILE, GROUPS> } = 1 # ({ SGrp<R, Channels, TILE, GROUPS> }),
+                            ConvHist # ({ SRow<R, Channels, TILE, GROUPS, ROWS> }),
+                            Channels
+                        ]>()
+                }
+                .to_hbm_view(&mut device.tdma, state_dst);
                 } else if rem >= 3 {
                     // SAFETY: `done + rem - 3..done + rem` stays inside `0..R`.
                     unsafe {
@@ -487,53 +549,53 @@ where
                     // SAFETY: `rem` is 1 or 2; group 0 `ext[rem..rem+3]` holds shifted history + live rows.
                     unsafe {
                         ext.view()
-                            .slice_tile::<m![{ Grp<GROUPS> } # { SLICE_GROUPS }], 1, m![
-                                1 # { SLICE_GROUPS },
-                                Channels % (Channels / 2) / 128 # 32
-                            ]>(0)
-                            .tile::<m![{ Ext<ROWS> }], 3, m![
-                                { Ext<ROWS> } = 3 # ({ Ext<ROWS> }),
-                                Channels % 128
-                            ]>(rem)
-                            .reshape::<Chips, Cl<Channels>, SingleSl<Channels, SLICE_GROUPS>, m![
-                                ConvHist # ({ Ext<ROWS> }),
-                                Channels % 128
-                            ]>()
+                        .slice_tile::<m![{ Grp<Channels, GROUPS> } # ({ Slg<Channels> })], 1, m![
+                            1 # ({ Slg<Channels> }),
+                            Channels % (Channels / 2) / ({ Cln<Channels> })
+                        ]>(0)
+                        .tile::<m![{ Ext<ROWS> }], 3, m![
+                            { Ext<ROWS> } = 3 # ({ Ext<ROWS> }),
+                            Channels % ({ Cln<Channels> })
+                        ]>(rem)
+                        .reshape::<Chips, Cl<Channels>, SingleSl<Channels>, m![
+                            ConvHist # ({ Ext<ROWS> }),
+                            Channels % ({ Cln<Channels> })
+                        ]>()
                     }
                     .to_hbm_view(&mut device.tdma, state_dst);
                 }
 
-                Self::mul_tap_into::<GROUPS, SLICE_GROUPS, ROWS>(device, ext, 1, &w1, &mut taps);
-                Self::mul_tap_into::<GROUPS, SLICE_GROUPS, ROWS>(device, ext, 2, &w2, &mut taps);
-                Self::mul_tap_into::<GROUPS, SLICE_GROUPS, ROWS>(device, ext, 3, &w3, &mut taps);
-                let y = Self::sum_taps_bf16::<GROUPS, SLICE_GROUPS, ROWS>(device, &taps);
+                Self::mul_tap_into::<GROUPS, ROWS>(device, ext, 1, &w1, &mut taps);
+                Self::mul_tap_into::<GROUPS, ROWS>(device, ext, 2, &w2, &mut taps);
+                Self::mul_tap_into::<GROUPS, ROWS>(device, ext, 3, &w3, &mut taps);
+                let y = Self::sum_taps_bf16::<GROUPS, ROWS>(device, &taps);
 
                 y.view().to_hbm_view(
-                    &mut device.tdma,
-                    // SAFETY: `R == Chunks * GROUPS * ROWS`; chunk writes `TILE` unpadded rows.
-                    unsafe {
-                        output.view_mut().reshape::<Chips, m![
-                            { Chunks<R, TILE> },
-                            { SGrp<R, TILE, GROUPS> },
-                            { SRow<R, TILE, ROWS> },
-                            Channels
-                        ]>()
-                    }
-                    .tile::<m![{ Chunks<R, TILE> }], 1, m![
-                        { Chunks<R, TILE> } = 1 #{!} ({ Chunks<R, TILE> }),
-                        { SGrp<R, TILE, GROUPS> },
-                        { SRow<R, TILE, ROWS> },
+                &mut device.tdma,
+                // SAFETY: `R == Chunks * GROUPS * ROWS`; chunk writes `TILE` unpadded rows.
+                unsafe {
+                    output.view_mut().reshape::<Chips, m![
+                        { Chunks<R, Channels, TILE, GROUPS> },
+                        { SGrp<R, Channels, TILE, GROUPS> },
+                        { SRow<R, Channels, TILE, GROUPS, ROWS> },
                         Channels
-                    ]>(chunk),
-                );
+                    ]>()
+                }
+                .tile::<m![{ Chunks<R, Channels, TILE, GROUPS> }], 1, m![
+                    { Chunks<R, Channels, TILE, GROUPS> } = 1 #{!} ({ Chunks<R, Channels, TILE, GROUPS> }),
+                    { SGrp<R, Channels, TILE, GROUPS> },
+                    { SRow<R, Channels, TILE, GROUPS, ROWS> },
+                    Channels
+                ]>(chunk),
+            );
 
                 if const { LIVE } && rem < TILE {
                     let mut zero_row: DmTensor<
                         bf16,
                         Chips,
                         Cl<Channels>,
-                        SingleSl<Channels, SLICE_GROUPS>,
-                        m![Channels % 128],
+                        SingleSl<Channels>,
+                        m![Channels % ({ Cln<Channels> })],
                     > = DmTensor::new();
                     zero_row
                         .view_mut()
@@ -566,8 +628,7 @@ where
                 run_chunk(device, chunk, rem, state, &mut ext, &mut output);
             }
             if active_chunks < total_chunks {
-                let mut zero_tile: BlockDm<bf16, GROUPS, SLICE_GROUPS, ROWS, Channels, Chips> =
-                    DmTensor::new();
+                let mut zero_tile: BlockDm<bf16, GROUPS, ROWS, Channels, Chips> = DmTensor::new();
                 zero_tile
                     .view_mut()
                     .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
@@ -578,16 +639,16 @@ where
                         // SAFETY: `R == Chunks * GROUPS * ROWS`; zero inactive trailing chunks.
                         unsafe {
                             output.view_mut().reshape::<Chips, m![
-                                { Chunks<R, TILE> },
-                                { SGrp<R, TILE, GROUPS> },
-                                { SRow<R, TILE, ROWS> },
+                                { Chunks<R, Channels, TILE, GROUPS> },
+                                { SGrp<R, Channels, TILE, GROUPS> },
+                                { SRow<R, Channels, TILE, GROUPS, ROWS> },
                                 Channels
                             ]>()
                         }
-                        .tile::<m![{ Chunks<R, TILE> }], 1, m![
-                            { Chunks<R, TILE> } = 1 #{!} ({ Chunks<R, TILE> }),
-                            { SGrp<R, TILE, GROUPS> },
-                            { SRow<R, TILE, ROWS> },
+                        .tile::<m![{ Chunks<R, Channels, TILE, GROUPS> }], 1, m![
+                            { Chunks<R, Channels, TILE, GROUPS> } = 1 #{!} ({ Chunks<R, Channels, TILE, GROUPS> }),
+                            { SGrp<R, Channels, TILE, GROUPS> },
+                            { SRow<R, Channels, TILE, GROUPS, ROWS> },
                             Channels
                         ]>(active_chunks + off),
                     );
@@ -617,12 +678,15 @@ where
         state: &mut ConvState<Taps, Channels, Chips>,
         input: &'x HbmTensor<bf16, Chips, m![R, Channels]>,
     ) -> Self::Output {
-        if const { R::SIZE >= 256 && R::SIZE.is_multiple_of(256) } {
-            self.convolve_tiled::<R, 256, 8, 8, 7, 32, false>(device, state, input, R::SIZE)
+        if const { R::SIZE >= 128 && R::SIZE.is_multiple_of(128) && SliceGroups::<Channels>::SIZE >= 32 }
+        {
+            self.convolve_tiled::<R, 128, 32, 31, 4, false>(device, state, input, R::SIZE)
+        } else if const { R::SIZE >= 256 && R::SIZE.is_multiple_of(256) } {
+            self.convolve_tiled::<R, 256, 8, 7, 32, false>(device, state, input, R::SIZE)
         } else if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
-            self.convolve_tiled::<R, 32, 8, 8, 7, 4, false>(device, state, input, R::SIZE)
+            self.convolve_tiled::<R, 32, 8, 7, 4, false>(device, state, input, R::SIZE)
         } else {
-            self.convolve_tiled::<R, 8, 1, 8, 1, 8, false>(device, state, input, R::SIZE)
+            self.convolve_tiled::<R, 8, 1, 1, 8, false>(device, state, input, R::SIZE)
         }
     }
 }
@@ -656,10 +720,13 @@ where
         ),
     ) -> Self::Output {
         let count = live.extent::<m![R]>().clamp(1, R::SIZE);
-        if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
-            self.convolve_tiled::<R, 32, 8, 8, 7, 4, true>(device, state, input, count)
+        if const { R::SIZE >= 128 && R::SIZE.is_multiple_of(128) && SliceGroups::<Channels>::SIZE >= 32 }
+        {
+            self.convolve_tiled::<R, 128, 32, 31, 4, true>(device, state, input, count)
+        } else if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
+            self.convolve_tiled::<R, 32, 8, 7, 4, true>(device, state, input, count)
         } else {
-            self.convolve_tiled::<R, 8, 1, 8, 1, 8, true>(device, state, input, count)
+            self.convolve_tiled::<R, 8, 1, 1, 8, true>(device, state, input, count)
         }
     }
 }
@@ -687,9 +754,9 @@ where
         input: &'x Small<HbmTensor<bf16, Chips, m![R, Channels]>>,
     ) -> Self::Output {
         let out = if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
-            self.convolve_tiled::<R, 32, 8, 8, 7, 4, false>(device, state, &input.0, R::SIZE)
+            self.convolve_tiled::<R, 32, 8, 7, 4, false>(device, state, &input.0, R::SIZE)
         } else {
-            self.convolve_tiled::<R, 8, 1, 8, 1, 8, false>(device, state, &input.0, R::SIZE)
+            self.convolve_tiled::<R, 8, 1, 1, 8, false>(device, state, &input.0, R::SIZE)
         };
         Small(out)
     }
@@ -725,9 +792,9 @@ where
     ) -> Self::Output {
         let count = live.extent::<m![R]>().clamp(1, R::SIZE);
         let out = if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
-            self.convolve_tiled::<R, 32, 8, 8, 7, 4, true>(device, state, &input.0, count)
+            self.convolve_tiled::<R, 32, 8, 7, 4, true>(device, state, &input.0, count)
         } else {
-            self.convolve_tiled::<R, 8, 1, 8, 1, 8, true>(device, state, &input.0, count)
+            self.convolve_tiled::<R, 8, 1, 1, 8, true>(device, state, &input.0, count)
         };
         Small(out)
     }

@@ -487,6 +487,23 @@ pub(crate) trait Partition: Sized {
         Self::load_shared_val_trf(device, &transposed)
     }
 
+    fn qk_softmax_shared_owned<Count: M, Q: M, B: M>(
+        device: &mut Device,
+        query: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, Q>,
+        key_trf: &SharedKeyTrf<Self>,
+        bias: DmTensorView<'_, f32, Chip<Self>, Self::Cluster, Self::Slices, B>,
+    ) -> (Slots<Self, Count>, Local<Self, Count>, Local<Self, Count>) {
+        let logits: Slots<Self, Count> =
+            qk_logits_with_trf::<Self, Count, _, _>(device, query, key_trf, bias)
+                .cast::<bf16, m![{ Self::Keys } % 8 # 16]>()
+                .commit_trim::<m![{ Self::Keys } % 8]>()
+                .commit();
+        let mut lse = Local::<Self, Count>::new();
+        let (weight, sum) =
+            softmax_slots_dm::<Self, Count, bf16, _, 16>(device, &logits, lse.view_mut());
+        (weight, sum, lse)
+    }
+
     fn qk_exp_shared<Count: M, Q: M, B: M, W: M>(
         device: &mut Device,
         query: DmTensorView<'_, bf16, Chip<Self>, Self::Cluster, Self::Slices, Q>,
@@ -2619,11 +2636,11 @@ fn weighted_sum_direct<G: Partition, Count: M, K: M, P: M>(
         .commit_view(output);
 }
 
-fn softmax_weights_and_lse<G: Partition, Count: M, D: SlotScalar, L: M, const PACK: usize>(
+fn softmax_slots_dm<G: Partition, Count: M, D: SlotScalar, L: M, const PACK: usize>(
     device: &mut Device,
     logits: &Slots<G, Count, D>,
     lse: DmTensorViewMut<'_, f32, Chip<G>, G::Cluster, G::Slices, L>,
-) -> Slots<G, Count, D> {
+) -> (Slots<G, Count, D>, Local<G, Count>) {
     let max: Statistics<G, Count> = device
         .main
         .begin(logits.view())
@@ -2694,7 +2711,15 @@ fn softmax_weights_and_lse<G: Partition, Count: M, D: SlotScalar, L: M, const PA
         .vector_final()
         .commit_trim::<m![1 # 8]>()
         .commit_view(lse);
-    weight
+    (weight, sum)
+}
+
+fn softmax_weights_and_lse<G: Partition, Count: M, D: SlotScalar, L: M, const PACK: usize>(
+    device: &mut Device,
+    logits: &Slots<G, Count, D>,
+    lse: DmTensorViewMut<'_, f32, Chip<G>, G::Cluster, G::Slices, L>,
+) -> Slots<G, Count, D> {
+    softmax_slots_dm::<G, Count, D, L, PACK>(device, logits, lse).0
 }
 
 fn qk_logits_fast<G: Partition, Count: M, Q: M, K: M, B: M>(

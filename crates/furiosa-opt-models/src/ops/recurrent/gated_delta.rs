@@ -1630,11 +1630,10 @@ impl<
             .collect::<m![Dv % 8, Dk / 16], m![Dk % 16]>()
             .to_trf();
 
-        let load_vz =
-            |device: &mut Device, slot_base: usize| -> SmallValDm<bf16, K, Dv, R, Chips> {
-                let mut burst: SmallBurstDm<K, Dv, R, Chips> = DmTensor::new();
-                unsafe {
-                    vz_half
+        let load_vz = |device: &mut Device, slot_base: usize| -> SmallBurstDm<K, Dv, R, Chips> {
+            let mut burst: SmallBurstDm<K, Dv, R, Chips> = DmTensor::new();
+            unsafe {
+                vz_half
                     .tile::<m![{ Slots<G> }], { GROUPS }, m![
                         R,
                         { Slots<G> } = { GROUPS } # ({ Slots<G> }),
@@ -1649,9 +1648,9 @@ impl<
                         K,
                         Dv
                     ]>(0)
-                }
-                .to_dm_view(&mut device.tdma, unsafe {
-                    burst
+            }
+            .to_dm_view(&mut device.tdma, unsafe {
+                burst
                     .view_mut()
                     .slice_tile::<m![{ Gp<K> }], { GROUPS }, m![
                         K % ({ Hk<K> }),
@@ -1664,22 +1663,12 @@ impl<
                         m![K % ({ Hk<K> }), G #{!} ({ Gp<K> }), { Sbt<R> } # 16],
                         m![Dv],
                     >()
-                });
-                let mut val: SmallValDm<bf16, K, Dv, R, Chips> = DmTensor::new();
-                burst.view().to_dm_view(&mut device.tdma, unsafe {
-                    val.view_mut()
-                    .reshape::<Chips, Cl<K>, Sl<K, Dv>, m![R / ({ Sbt<R> }), { Sbt<R> }, Dv % 8]>()
-                    .tile::<m![R / ({ Sbt<R> })], 1, m![
-                        R / ({ Sbt<R> }) = 1 #{!} (R / ({ Sbt<R> })),
-                        { Sbt<R> },
-                        Dv % 8
-                    ]>(0)
-                });
-                val
-            };
+            });
+            burst
+        };
 
-        let v_c = load_vz(device, 2);
-        let z_c = load_vz(device, 2 + G::SIZE);
+        let v_burst = load_vz(device, 2);
+        let z_burst = load_vz(device, 2 + G::SIZE);
 
         let silu_key = |device: &mut Device,
                         raw: &SmallKeyDm<K, Dk, Dv, R, Chips>|
@@ -1729,20 +1718,50 @@ impl<
             .commit_trim::<m![Dv % 8]>()
             .commit();
 
-        let v_f32: SmallValDm<f32, K, Dv, R, Chips> = device
-            .main
-            .begin(v_c.view())
-            .fetch::<m![R], m![Dv % 8]>()
-            .fetch_cast::<f32>()
-            .collect::<m![R], m![Dv % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, Dv % 8 / 4], m![Dv % 4]>()
-            .vector_silu()
-            .vector_widen_concat::<m![R], m![Dv % 8]>()
-            .vector_final()
-            .commit_trim::<m![Dv % 8]>()
-            .commit();
+        let silu_burst = |device: &mut Device,
+                          burst: &SmallBurstDm<K, Dv, R, Chips>|
+         -> SmallValDm<f32, K, Dv, R, Chips> {
+            let padded: DmTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![{ Sbt<R> } # 16, Dv % 8]> =
+                device
+                    .main
+                    .begin(burst.view())
+                    .fetch::<m![Dv / 8], m![Dv % 8]>()
+                    .fetch_cast::<f32>()
+                    .switch::<Sl<K, Dv>, m![{ Sbt<R> } # 16]>(SwitchConfig::InterTranspose {
+                        slice1: 16,
+                        slice0: 1,
+                        time0: 1,
+                    })
+                    .collect::<m![{ Sbt<R> } # 16], m![Dv % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![{ Sbt<R> } # 16, Dv % 8 / 4], m![Dv % 4]>()
+                    .vector_silu()
+                    .vector_widen_concat::<m![{ Sbt<R> } # 16], m![Dv % 8]>()
+                    .vector_final()
+                    .commit_trim::<m![Dv % 8]>()
+                    .commit();
+            let mut val: SmallValDm<f32, K, Dv, R, Chips> = DmTensor::new();
+            padded
+                .view()
+                .tile::<m![{ Sbt<R> } # 16], 8, m![{ Sbt<R> } # 16 = 8 # 16, Dv % 8]>(0)
+                .to_dm_view(&mut device.tdma, unsafe {
+                    val.view_mut()
+                        .reshape::<Chips, Cl<K>, Sl<K, Dv>, m![
+                            R / ({ Sbt<R> }),
+                            { Sbt<R> },
+                            Dv % 8
+                        ]>()
+                        .tile::<m![R / ({ Sbt<R> })], 1, m![
+                            R / ({ Sbt<R> }) = 1 #{!} (R / ({ Sbt<R> })),
+                            { Sbt<R> },
+                            Dv % 8
+                        ]>(0)
+                });
+            val
+        };
+
+        let v_f32 = silu_burst(device, &v_burst);
 
         let u_c: SmallValDm<bf16, K, Dv, R, Chips> = device
             .main
@@ -1800,6 +1819,25 @@ impl<
             .transpose::<m![{ Sp<R> } / 4, Dv % 8], m![{ Sp<R> } % 4 # 16]>()
             .commit_trim::<m![{ Sp<R> } % 4]>()
             .commit();
+        let u_trf: TrfTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8], m![{ Sp<R> }]> = device
+            .sub
+            .begin(u_pad32.view())
+            .fetch::<m![Dv % 8, { Sp<R> } / 16], m![{ Sp<R> } % 16]>()
+            .collect::<m![Dv % 8, { Sp<R> } / 16], m![{ Sp<R> } % 16]>()
+            .to_trf();
+        let decayed: StateDm<K, Dk, Dv, Chips> = device
+            .main
+            .begin(s_dm.view())
+            .fetch::<m![Dk], m![Dv % 8]>()
+            .collect::<m![Dk], m![Dv % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![Dk, Dv % 8 / 4], m![Dv % 4]>()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &decay_vrf)
+            .vector_widen_concat::<m![Dk], m![Dv % 8]>()
+            .vector_final()
+            .commit_trim::<m![Dv % 8]>()
+            .commit();
         let mut k_pad32: DmTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dk, { Sp<R> }]> =
             DmTensor::new();
         for slot in 0..4 {
@@ -1818,13 +1856,6 @@ impl<
                 });
         }
 
-        let u_trf: TrfTensor<bf16, Chips, Cl<K>, Sl<K, Dv>, m![Dv % 8], m![{ Sp<R> }]> = device
-            .sub
-            .begin(u_pad32.view())
-            .fetch::<m![Dv % 8, { Sp<R> } / 16], m![{ Sp<R> } % 16]>()
-            .collect::<m![Dv % 8, { Sp<R> } / 16], m![{ Sp<R> } % 16]>()
-            .to_trf();
-
         let delta_s: StateDm<K, Dk, Dv, Chips> = device
             .main
             .begin(k_pad32.view())
@@ -1837,19 +1868,6 @@ impl<
             .commit_trim::<m![Dv % 8]>()
             .commit();
 
-        let decayed: StateDm<K, Dk, Dv, Chips> = device
-            .main
-            .begin(s_dm.view())
-            .fetch::<m![Dk], m![Dv % 8]>()
-            .collect::<m![Dk], m![Dv % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Dk, Dv % 8 / 4], m![Dv % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &decay_vrf)
-            .vector_widen_concat::<m![Dk], m![Dv % 8]>()
-            .vector_final()
-            .commit_trim::<m![Dv % 8]>()
-            .commit();
         device
             .main
             .begin_interleaved::<GdnPair, _, _, _, _, _>(decayed.view(), delta_s.view())
@@ -1881,19 +1899,13 @@ impl<
             .collect::<m![Dv % 8, Dk / 16], m![Dk % 16]>()
             .to_trf();
 
+        let z_silu_dm = silu_burst(device, &z_burst);
         let z_silu_vrf: VrfTensor<f32, Chips, Cl<K>, Sl<K, Dv>, m![R, Dv % 8]> = device
-            .main
-            .begin(z_c.view())
+            .sub
+            .begin(z_silu_dm.view())
             .fetch::<m![R], m![Dv % 8]>()
-            .fetch_cast::<f32>()
             .collect::<m![R], m![Dv % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R, Dv % 8 / 4], m![Dv % 4]>()
-            .vector_silu()
-            .vector_widen_concat::<m![R], m![Dv % 8]>()
-            .vector_final()
-            .to_vrf(&mut device.sub);
+            .to_vrf();
 
         let o_dm: SmallValDm<bf16, K, Dv, R, Chips> = device
             .main
