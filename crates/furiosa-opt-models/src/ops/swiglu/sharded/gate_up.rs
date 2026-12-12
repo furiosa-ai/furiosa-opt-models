@@ -8,7 +8,7 @@ use super::{
 };
 use crate::ops::linear::rows::dm::{DmHalf2, DmLane8, DmParts, DmQuantized, DmRowGrp8, DmRows};
 use crate::ops::linear::rows::grouped::{
-    C0FillBlock, PackedFp8, PairedActScaleDm, PairedCodedDm, load_quantized_paired_block,
+    PackedFp8, PairedActScaleDm, PairedCodedDm, PairedFillBlock, load_quantized_paired_block,
 };
 use crate::ops::linear::rows::{
     Fp8CollectOut, Fp8WeightFetchOut, Half, KChunk, Passes, QuantizedRows,
@@ -256,8 +256,8 @@ fn fill_dm_gu_c0_8<
     m![{ Symbol<ShardedC0Rows<8>> } % 8],
     m![
         In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
-        { Symbol<ShardedC0Rows<8>> } / ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 8>> }),
-        { Symbol<ShardedC0Rows<8>> } % ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 8>> }) / 8,
+        { Symbol<ShardedC0Rows<8>> } / ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 8>> }),
+        { Symbol<ShardedC0Rows<8>> } % ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 8>> }) / 8,
         In % ({ Pk<In, GateUp<I>, Tile> })
     ],
 > {
@@ -297,17 +297,17 @@ fn fill_dm_gu_c0_8<
         .fetch::<m![
             { Symbol<ShardedC0Rows<8>> } % 8,
             In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
-            { Symbol<ShardedC0Rows<8>> } / ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 8>> })
+            { Symbol<ShardedC0Rows<8>> } / ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 8>> })
         ], m![
-            { Symbol<ShardedC0Rows<8>> } % ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 8>> }) / 8,
+            { Symbol<ShardedC0Rows<8>> } % ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 8>> }) / 8,
             In % ({ Pk<In, GateUp<I>, Tile> })
         ]>()
         .collect::<m![
             { Symbol<ShardedC0Rows<8>> } % 8,
             In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
-            { Symbol<ShardedC0Rows<8>> } / ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 8>> })
+            { Symbol<ShardedC0Rows<8>> } / ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 8>> })
         ], m![
-            { Symbol<ShardedC0Rows<8>> } % ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 8>> }) / 8,
+            { Symbol<ShardedC0Rows<8>> } % ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 8>> }) / 8,
             In % ({ Pk<In, GateUp<I>, Tile> })
         ]>()
         .to_trf()
@@ -331,8 +331,8 @@ fn fill_dm_gu_c0_32<
     m![{ Symbol<ShardedC0Rows<32>> } % 8],
     m![
         In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
-        { Symbol<ShardedC0Rows<32>> } / ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 32>> }),
-        { Symbol<ShardedC0Rows<32>> } % ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 32>> }) / 8,
+        { Symbol<ShardedC0Rows<32>> } / ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 32>> }),
+        { Symbol<ShardedC0Rows<32>> } % ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 32>> }) / 8,
         In % ({ Pk<In, GateUp<I>, Tile> })
     ],
 > {
@@ -367,17 +367,17 @@ fn fill_dm_gu_c0_32<
         .fetch::<m![
             { Symbol<ShardedC0Rows<32>> } % 8,
             In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
-            { Symbol<ShardedC0Rows<32>> } / ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 32>> })
+            { Symbol<ShardedC0Rows<32>> } / ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 32>> })
         ], m![
-            { Symbol<ShardedC0Rows<32>> } % ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 32>> }) / 8,
+            { Symbol<ShardedC0Rows<32>> } % ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 32>> }) / 8,
             In % ({ Pk<In, GateUp<I>, Tile> })
         ]>()
         .collect::<m![
             { Symbol<ShardedC0Rows<32>> } % 8,
             In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
-            { Symbol<ShardedC0Rows<32>> } / ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 32>> })
+            { Symbol<ShardedC0Rows<32>> } / ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 32>> })
         ], m![
-            { Symbol<ShardedC0Rows<32>> } % ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 32>> }) / 8,
+            { Symbol<ShardedC0Rows<32>> } % ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 32>> }) / 8,
             In % ({ Pk<In, GateUp<I>, Tile> })
         ]>()
         .to_trf()
@@ -655,8 +655,8 @@ fn run_sharded_gu_hbm<
         m![{ Symbol<ShardedC0Rows<128>> } % 8],
         m![
             In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
-            { Symbol<ShardedC0Rows<128>> } / ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 128>> }),
-            { Symbol<ShardedC0Rows<128>> } % ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 128>> }) / 8,
+            { Symbol<ShardedC0Rows<128>> } / ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 128>> }),
+            { Symbol<ShardedC0Rows<128>> } % ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 128>> }) / 8,
             In % ({ Pk<In, GateUp<I>, Tile> })
         ],
     > {
@@ -674,17 +674,17 @@ fn run_sharded_gu_hbm<
             .fetch::<m![
                 { Symbol<ShardedC0Rows<128>> } % 8,
                 In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
-                { Symbol<ShardedC0Rows<128>> } / ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 128>> })
+                { Symbol<ShardedC0Rows<128>> } / ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 128>> })
             ], m![
-                { Symbol<ShardedC0Rows<128>> } % ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 128>> }) / 8,
+                { Symbol<ShardedC0Rows<128>> } % ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 128>> }) / 8,
                 In % ({ Pk<In, GateUp<I>, Tile> })
             ]>()
             .collect::<m![
                 { Symbol<ShardedC0Rows<128>> } % 8,
                 In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
-                { Symbol<ShardedC0Rows<128>> } / ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 128>> })
+                { Symbol<ShardedC0Rows<128>> } / ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 128>> })
             ], m![
-                { Symbol<ShardedC0Rows<128>> } % ({ Symbol<C0FillBlock<In, GateUp<I>, Tile, 128>> }) / 8,
+                { Symbol<ShardedC0Rows<128>> } % ({ Symbol<PairedFillBlock<In, GateUp<I>, R, Tile, 128>> }) / 8,
                 In % ({ Pk<In, GateUp<I>, Tile> })
             ]>()
             .to_trf()

@@ -8243,7 +8243,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, const P: usize, const C0: usize> Axi
     for PairRowTile<I, O, R, P, C0>
 {
     const NAME: Ident = Ident::new("RowPairTile");
-    const SIZE: usize = C0 / PairFactor::<I, O, R, P>::SIZE;
+    const SIZE: usize = C0Rows::<I, O, R, C0>::SIZE / PairFactor::<I, O, R, P>::SIZE;
 }
 
 pub(crate) fn load_quantized_paired_block<
