@@ -30,12 +30,14 @@ pub use gqa::items::{
     ItemKvScalar, Items, ItemsShape, PagedItems, Plan, ReachRows, ReadItemsShape, Records, Tiling,
     Waves, WideTime64, WideTime128,
 };
+pub use key_stationary::{HybridPagedAttend, KeyStationaryCausalSpill};
 
 pub(crate) use {Physical as OPhysical, Slot as OSlot};
 
 mod append;
 pub mod causal_chunk;
 pub mod chunks;
+pub mod key_stationary;
 mod gqa {
     use super::*;
     use crate::ops::index::gather::{Gather, Prefix, Read};
