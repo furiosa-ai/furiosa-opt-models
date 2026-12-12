@@ -37,7 +37,7 @@ BRIDGE_TO_TRANSFER: dict[str, ScheduleTransfer] = {
     **dict.fromkeys(
         ("switch", "switchmain", "switchsub", "directtu", "packedp2", "twostepswitch"), "Switch"
     ),
-    **dict.fromkeys(("tdma", "sramtdma", "dmagather", "dmastore"), "Tdma"),
+    **dict.fromkeys(("tdma", "sramtdma", "dmagather", "dmastore", "switchregroupstore"), "Tdma"),
     **dict.fromkeys(("pdma", "collective"), "Pdma"),
     **dict.fromkeys(("hbm", "hbmrepack"), "Hbm"),
 }

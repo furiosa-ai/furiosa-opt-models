@@ -8,15 +8,8 @@ from typing import NamedTuple
 
 from ...ir import program as ir
 from ..space.cuts import CutCandidate, infer_rows
-from . import schedule_ir as si
-from .mapping_expr import LogicalTensorSig, logical_tensor_sig, same_logical_tensor
-from .module_blocks import (
-    LiftEnv,
-    any_stateful,
-    collect_item_vids,
-    emit_lifted_items,
-    lift_program_items,
-)
+from . import module_blocks as mb, schedule_ir as si
+from .mapping_expr import LogicalTensorSig, has_axis_expr, logical_tensor_sig, same_logical_tensor
 from .module_groups import LiftedCall, extract_weight_fields
 
 
@@ -59,12 +52,9 @@ def apply_emit_options(spec: si.ScheduleIr, opts: EmitOptions) -> si.ScheduleIr:
     upd: dict[str, object] = {}
     if opts.fn_name is not None:
         upd["fn_name"] = si.sanitize_ident(opts.fn_name, "schedule")
-    if opts.model_type is not None:
-        upd["model_type"] = opts.model_type
-    if opts.state_type is not None:
-        upd["state_type"] = opts.state_type
-    if opts.result_type is not None:
-        upd["result_type"] = opts.result_type
+    for key in ("model_type", "state_type", "result_type"):
+        if (val := getattr(opts, key)) is not None:
+            upd[key] = val
     if opts.input_type is not None and spec.params:
         p0 = spec.params[0].model_copy(update={"ty": opts.input_type})
         upd["params"] = [p0, *spec.params[1:]]
@@ -164,12 +154,21 @@ def build_edge_convert(
         and not same_logical_tensor(src_sig, logical_tensor_sig(dst_tpl, src_ts))
     ):
         return None
-    spec = si.mapping_spec(dst_tpl, tr, src_ts, chips=chips)
-    dst_m = mappings.setdefault(spec.name, spec)
-    xfer = si.resolve_transfer(raw_bridge, src_m, dst_m, pdma=pdma)
-    return (
-        EdgeConvert(dst_m, xfer) if (src_m.name != dst_m.name or pdma or xfer != "Noop") else None
+    sp = si.mapping_spec(dst_tpl, tr, src_ts, chips=chips)
+    dst_m = mappings.setdefault(sp.name, sp)
+    hbm_same = (
+        src_m.cluster == "1" == dst_m.cluster
+        and src_m.slice == "1" == dst_m.slice
+        and src_m.chip == dst_m.chip
+        and raw_bridge in (None, "noop")
     )
+    if not pdma and (src_m == dst_m or hbm_same):
+        return None
+    if src_m != dst_m and src_ts and src_ts.axes:
+        if not (has_axis_expr(src_m.in_slice) and has_axis_expr(dst_m.in_slice)):
+            raise ir.SsaError(f"convert between {src_m.name} and {dst_m.name} lacks axis symbols")
+    xfer = si.resolve_transfer(raw_bridge, src_m, dst_m, pdma=pdma)
+    return EdgeConvert(dst_m, xfer) if (src_m != dst_m or pdma or xfer != "Noop") else None
 
 
 def lift_module_schedule(
@@ -177,19 +176,21 @@ def lift_module_schedule(
     chosen: Mapping[str, str],
     domains: Mapping[str, Sequence[CutCandidate]],
     *,
+    edge_bridges: Mapping[str, str] | None = None,
     chips: int = 1,
     opts: EmitOptions = DEFAULT_EMIT_OPTIONS,
 ) -> si.ScheduleIr | None:
     if not opts.module_lift or not program.nodes:
         return None
     wfields = extract_weight_fields(program)
-    if not wfields or not (items := lift_program_items(program, wfields)):
+    if not wfields or not (items := mb.lift_program_items(program, wfields)):
         return None
     by_op = {nm: {c.name: c for c in cs} for nm, cs in domains.items()}
+    bridges = edge_bridges or {}
     mappings: dict[str, si.ScheduleMapping] = {}
     params: list[si.ScheduleParam] = []
     used: set[str] = set()
-    env = LiftEnv({}, {}, {}, {})
+    env = mb.LiftEnv({}, {}, {}, {})
 
     def map_spec(
         tpl: ir.ShapeTemplate, tr: int, ts: ir.TensorSpec | None = None
@@ -201,7 +202,7 @@ def lift_module_schedule(
         return fresh_ident(used, raw, fb, unused=unused)
 
     used_vids: set[int] = set(program.outputs)
-    collect_item_vids(items, used_vids)
+    mb.collect_item_vids(items, used_vids)
     for vid in (v for v in program.inputs if v not in wfields and v in used_vids):
         ts = program.tensors.get(vid)
         tpl = input_shape_template(ts)
@@ -212,7 +213,7 @@ def lift_module_schedule(
         env.names[vid], env.maps[vid] = p_name, pm
         env.sigs[vid], env.refs[vid] = logical_tensor_sig(tpl, ts), ty.lstrip().startswith("&")
 
-    def emit_call(call: LiftedCall, cur: LiftEnv) -> list[si.ScheduleStmt]:
+    def emit_call(call: LiftedCall, cur: mb.LiftEnv) -> list[si.ScheduleStmt]:
         op = call.primary
         if (cand := by_op.get(op.name, {}).get(chosen.get(op.name, ""))) is None:
             raise ir.SsaError(f"missing chosen candidate for op {op.name!r}")
@@ -235,17 +236,17 @@ def lift_module_schedule(
                 program.tensors.get(vid),
                 tr=tr,
                 chips=chips,
-                raw_bridge=None,
+                raw_bridge=bridges.get(
+                    f"{op.name}:{op.inputs.index(vid) if vid in op.inputs else port}",
+                    bridges.get(f"{op.name}:{port}"),
+                ),
                 pdma=pdma,
                 mappings=mappings,
             )
             if conv is not None:
                 cvar = fresh(f"{call.path}_in{port}", "conv")
-                out_s.append(
-                    make_convert(
-                        cvar, cur.maps[vid].name, conv.dst_map.name, conv.transfer, ref_expr
-                    )
-                )
+                dm, xf = conv.dst_map.name, conv.transfer
+                out_s.append(make_convert(cvar, cur.maps[vid].name, dm, xf, ref_expr))
                 args.append(cvar)
             else:
                 args.append(ref_expr)
@@ -266,10 +267,10 @@ def lift_module_schedule(
             cur.names[v], cur.maps[v], cur.sigs[v], cur.refs[v] = bind, out_m, out_sig, False
         return out_s
 
-    stmts = emit_lifted_items(items, env, emit_call, fresh, params)
+    stmts = mb.emit_lifted_items(items, env, emit_call, fresh, params)
     fn = si.sanitize_ident(opts.fn_name or program.name, "schedule")
     pascal = default_type_stem(fn)
-    has_state = any_stateful(items)
+    has_state = mb.any_stateful(items)
     res = format_schedule_result(program, env.names)
     return si.prune_unused_mappings(
         si.ScheduleIr(

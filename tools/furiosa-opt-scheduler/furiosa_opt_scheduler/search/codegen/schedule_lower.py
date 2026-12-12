@@ -238,10 +238,10 @@ class SpecLowerer:
 
     def build(self) -> si.ScheduleIr:
         doms = {nm: list(cs.values()) for nm, cs in self.by_op.items()}
-        lifted = ml.lift_module_schedule(
-            self.program, self.chosen, doms, chips=self.chips, opts=self.opts
-        )
-        if lifted is not None:
+        br, ch = self.bridges, self.chips
+        if (lifted := ml.lift_module_schedule(
+            self.program, self.chosen, doms, edge_bridges=br, chips=ch, opts=self.opts
+        )) is not None:
             return lifted
         env_name: dict[int, str] = {}
         env_map: dict[int, si.ScheduleMapping] = {}

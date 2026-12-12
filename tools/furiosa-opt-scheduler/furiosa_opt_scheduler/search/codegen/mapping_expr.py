@@ -98,6 +98,10 @@ def same_logical_tensor(src: LogicalTensorSig, dst: LogicalTensorSig) -> bool:
     return True
 
 
+def has_axis_expr(expr: str) -> bool:
+    return any(ch.isalpha() for ch in expr)
+
+
 def resolve_domain_axes(tpl: ir.ShapeTemplate, ts: ir.TensorSpec | None) -> ResolvedAxes:
     tpl_dims = [AxisExtent(ax, max(1, sz)) for ax, sz in tpl.dims if VALID_AXIS_RE.match(ax)]
     ts_dims = (
@@ -107,17 +111,29 @@ def resolve_domain_axes(tpl: ir.ShapeTemplate, ts: ir.TensorSpec | None) -> Reso
     )
     if not tpl_dims:
         return ResolvedAxes(ts_dims, tpl.cuts)
-    if (
-        not ts_dims
-        or len(ts_dims) != len(tpl_dims)
-        or sorted(d.size for d in ts_dims) != sorted(d.size for d in tpl_dims)
-        or not any(d.axis not in GENERIC_AXES for d in ts_dims)
-    ):
+    if not ts_dims or not any(d.axis not in GENERIC_AXES for d in ts_dims):
+        return ResolvedAxes(tpl_dims, tpl.cuts)
+    cand_ts = ts_dims
+    if len(cand_ts) != len(tpl_dims):
+        cand_ts = [d for d in ts_dims if d.size > 1]
+    exact_sizes = len(cand_ts) == len(tpl_dims) and sorted(d.size for d in cand_ts) == sorted(
+        d.size for d in tpl_dims
+    )
+    div_sizes = (
+        not exact_sizes
+        and len(cand_ts) == len(tpl_dims)
+        and all(td.axis in GENERIC_AXES for td in tpl_dims)
+        and all(
+            sd.size >= td.size and sd.size % td.size == 0
+            for td, sd in zip(tpl_dims, cand_ts, strict=True)
+        )
+    )
+    if not (exact_sizes or div_sizes):
         return ResolvedAxes(tpl_dims, tpl.cuts)
     used_idx: set[int] = set()
     rename: dict[str, str] = {}
     for td in tpl_dims:
-        for i, sd in enumerate(ts_dims):
+        for i, sd in enumerate(cand_ts):
             if i not in used_idx and sd.axis == td.axis and sd.size == td.size:
                 used_idx.add(i)
                 break
@@ -126,14 +142,14 @@ def resolve_domain_axes(tpl: ir.ShapeTemplate, ts: ir.TensorSpec | None) -> Reso
             td.axis in GENERIC_AXES
             and td.axis not in rename
             and i not in used_idx
-            and ts_dims[i].size == td.size
-            and ts_dims[i].axis not in GENERIC_AXES
+            and (cand_ts[i].size == td.size or (div_sizes and cand_ts[i].size % td.size == 0))
+            and cand_ts[i].axis not in GENERIC_AXES
         ):
-            rename[td.axis] = ts_dims[i].axis
+            rename[td.axis] = cand_ts[i].axis
             used_idx.add(i)
     for td in tpl_dims:
         if td.axis in GENERIC_AXES and td.axis not in rename:
-            for i, sd in enumerate(ts_dims):
+            for i, sd in enumerate(cand_ts):
                 if i not in used_idx and sd.size == td.size and sd.axis not in GENERIC_AXES:
                     rename[td.axis] = sd.axis
                     used_idx.add(i)
@@ -230,7 +246,7 @@ def format_mapping_fields(
                 sl_s = ", ".join(sl_parts)
         else:
             sl_s = str(sl)
-        in_s = ", ".join(in_parts) if in_parts else "1"
+        in_s = ", ".join(in_parts) if in_parts else f"{dims[-1].axis} % 1"
     stem = (
         "".join(
             "".join(p[:1].upper() + p[1:] for p in NON_ALNUM_RE.split(d.axis) if p)

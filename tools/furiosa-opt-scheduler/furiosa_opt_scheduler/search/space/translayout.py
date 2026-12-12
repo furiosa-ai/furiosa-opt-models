@@ -177,6 +177,8 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
                 if (not cross and ssl != dsl and chunk_b <= 256)
                 else laws.sram_tdma_copy(m, nb, cross_cluster=cross, repl_factor=repl)
             )
+            if ssl != dsl:
+                tdma_u = max(tdma_u, 6.5 * (2.0 / m.clock_ghz))
             opts.append(one("sram_tdma", Engine.DMA, tdma_u))
         if cross and ssl != dsl:
             sf = max(1, math.ceil(m.flit_bytes / fb))
@@ -211,12 +213,24 @@ def options(src: ShapeTemplate, dst: ShapeTemplate, m: Machine) -> tuple[Transla
                 )
             u = laws.gather(m, nb, trusted=True) if nb > 0 else 0.0
             return (one("dma_gather", Engine.DMA, u, nb, 0, pg),)
-        if nb > 0 and src.run_bytes == 128 and nb <= 131_072:
+        if nb > 0 and src.run_bytes == 128 and nb <= 131_072 and not src.cuts:
             u = laws.strided_view_transfer_us(
                 m, nb, slice_stride_bytes=128, is_store=True
             ).latency_us
-        else:
-            u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices) if nb > 0 else 0.0
+            return (one("dma_store", Engine.DMA, u, nb),)
+        u = laws.store(m, nb, src.run_bytes, active_slices=src.active_slices) if nb > 0 else 0.0
+        has_stride = any(c.level in ("cluster", "pe", "slice") for c in src.cuts)
+        if nb > 0 and src.run_bytes < 256 and has_stride:
+            shatter_u = m.store_launch_us + nb / (0.037 * (m.stream_tbps / 1.40) * 1e6)
+            u = max(u, shatter_u)
+            sw_u = laws.inter_transpose(m, max(1, math.ceil(ps / m.flit_bytes) // 8), 8, 8)
+            al_u = laws.store(m, nb, 256, active_slices=src.active_slices)
+            s_sw = TimelineStep("regroup_switch", Engine.MAIN, sw_u, (), 0, 0, 0, -1, True)
+            s_st = TimelineStep("aligned_store", Engine.DMA, al_u, (0,), 0, nb)
+            return (
+                one("dma_store", Engine.DMA, u, nb),
+                TranslayoutOption("switch_regroup_store", topo, (s_sw, s_st)),
+            )
         return (one("dma_store", Engine.DMA, u, nb),)
 
     u = (
