@@ -89,6 +89,28 @@ impl tracing::Subscriber for NpuSubscriber {
 }
 
 #[device(chip = 1)]
+fn run_h3_flash_single_pass(
+    device: &mut Device,
+    query: &Queries<Rows, Seven>,
+    key: &Tokens<Twenty, Seven>,
+    value: &Tokens<Twenty, Seven>,
+    visible: &Visible<Twenty>,
+    keys: &KeyCount<Twenty>,
+    output: &mut Queries<Rows, Seven>,
+) {
+    let result = Attention::<
+        PhantomData<Fourteen>,
+        F32<INVERSE_ROOT>,
+        { Strategy::Items },
+        { Flash::SinglePass },
+    >::default()
+    .forward(device, (query, key, value, (visible, keys)));
+    result
+        .view()
+        .to_hbm_view(&mut device.tdma, output.view_mut());
+}
+
+#[device(chip = 1)]
 fn run_h3_flash_fixed_base(
     device: &mut Device,
     query: &Queries<Rows, Seven>,
@@ -202,79 +224,159 @@ async fn h3_flash_fixed_base_1chip_screen() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(d)
     };
-    let (warmup, iters) = (env_u("H3_FLASH_WARMUP", 2), env_u("H3_FLASH_ITERS", 5));
-    let (mut host_us, mut task_us) = (Vec::with_capacity(iters), Vec::with_capacity(iters));
-    for step in 0..warmup + iters {
-        spans.lock().expect("lock").clear();
-        let t0 = Instant::now();
-        launch(
-            run_h3_flash_fixed_base,
-            (
-                &mut device,
-                &query,
-                &key,
-                &value,
-                &visible,
-                &count,
-                &mut output,
-            ),
-        )
-        .await
-        .expect("launch flash");
-        if step >= warmup {
-            host_us.push(t0.elapsed().as_secs_f64() * 1e6);
-            let cap = spans.lock().expect("lock").clone();
-            let cyc = cap
-                .iter()
-                .filter(|s| s.name == "Task")
-                .map(|s| s.end.saturating_sub(s.begin))
-                .max()
-                .unwrap_or(0);
-            task_us.push(cyc as f64 / 2e3);
-        }
-    }
-    let got = output
-        .to_host::<m![Rows, Seven, Duo, Head]>(&mut device.pdma)
-        .await
-        .expect("read out")
-        .into_vec();
-
-    let scale = f32::from_bits(INVERSE_ROOT as u32) as f64;
-    let (mut error, mut norm, mut worst) = (0.0f64, 0.0f64, 0.0f64);
-    for row in (0..Rows::SIZE).step_by(ROW_STRIDE) {
-        for head in 0..heads {
-            let at = |t: &[bf16], r: usize, d: usize| {
-                t[(r * heads + head) * Head::SIZE + d].to_f32() as f64
-            };
-            let scores: Vec<f64> = (0..LIVE_KEYS)
-                .map(|key| {
-                    let dot: f64 = (0..Head::SIZE)
-                        .map(|d| at(&q, row, d) * at(&k, key, d))
-                        .sum();
-                    scale * bf16::from_f32(dot as f32).to_f32() as f64
-                })
-                .collect();
-            let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
-            let mass: f64 = weights.iter().sum();
-            for d in 0..Head::SIZE {
-                let want = weights
+    let (warmup, iters) = (env_u("H3_FLASH_WARMUP", 3), env_u("H3_FLASH_ITERS", 10));
+    let (mut before_us, mut ours_us) = (Vec::new(), Vec::new());
+    let (mut before_got, mut ours_got) = (Vec::new(), Vec::new());
+    for &is_ours in &[false, true, true, false] {
+        for step in 0..warmup + iters {
+            spans.lock().expect("lock").clear();
+            let t0 = Instant::now();
+            if is_ours {
+                launch(
+                    run_h3_flash_fixed_base,
+                    (
+                        &mut device,
+                        &query,
+                        &key,
+                        &value,
+                        &visible,
+                        &count,
+                        &mut output,
+                    ),
+                )
+                .await
+                .expect("launch flash fixed_base");
+            } else {
+                launch(
+                    run_h3_flash_single_pass,
+                    (
+                        &mut device,
+                        &query,
+                        &key,
+                        &value,
+                        &visible,
+                        &count,
+                        &mut output,
+                    ),
+                )
+                .await
+                .expect("launch flash single_pass");
+            }
+            if step >= warmup {
+                let _ = t0.elapsed();
+                let cyc = spans
+                    .lock()
+                    .expect("lock")
                     .iter()
-                    .enumerate()
-                    .map(|(key, w)| w * at(&v, key, d))
-                    .sum::<f64>()
-                    / mass;
-                let found = at(&got, row, d);
-                assert!(found.is_finite(), "row {row} head {head} d {d}: {found}");
-                error += (found - want).powi(2);
-                norm += want.powi(2);
-                worst = worst.max((found - want).abs());
+                    .filter(|s| s.name == "Task")
+                    .map(|s| s.end.saturating_sub(s.begin))
+                    .max()
+                    .unwrap_or(0);
+                if is_ours {
+                    ours_us.push(cyc as f64 / 2e3);
+                } else {
+                    before_us.push(cyc as f64 / 2e3);
+                }
             }
         }
+        let readback = output
+            .to_host::<m![Rows, Seven, Duo, Head]>(&mut device.pdma)
+            .await
+            .expect("read out")
+            .into_vec();
+        if is_ours {
+            ours_got = readback;
+        } else {
+            before_got = readback;
+        }
     }
-    let rel_l2 = (error / norm).sqrt();
-    eprintln!(
-        "H3_FLASH_SCREEN rel_l2={rel_l2:.3e} worst={worst:.3e} host_us={host_us:?} task_us={task_us:?}"
+
+    assert!(
+        ours_got.iter().all(|v| v.to_f32().is_finite()),
+        "ours non-finite"
     );
-    assert!(rel_l2 <= 1e-2, "relative L2 {rel_l2} > 1e-2");
+    assert!(
+        before_got.iter().all(|v| v.to_f32().is_finite()),
+        "before non-finite"
+    );
+
+    let median = |vals: &[f64]| {
+        let mut s = vals.to_vec();
+        s.sort_by(|a, b| a.total_cmp(b));
+        0.5 * (s[(s.len() - 1) / 2] + s[s.len() / 2])
+    };
+    let (b_med, o_med) = (median(&before_us), median(&ours_us));
+    let ab_rel_l2 = {
+        let (mut e, mut n) = (0.0f64, 0.0f64);
+        for (a, b) in ours_got.iter().zip(&before_got) {
+            let (af, bf) = (f64::from(a.to_f32()), f64::from(b.to_f32()));
+            e += (af - bf).powi(2);
+            n += bf.powi(2);
+        }
+        (e / n.max(1e-30)).sqrt()
+    };
+
+    let scale = f32::from_bits(INVERSE_ROOT as u32) as f64;
+    let sample_rows: Vec<usize> = (0..Rows::SIZE).step_by(ROW_STRIDE).collect();
+    let partials: Vec<(f64, f64, f64, f64)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = sample_rows
+            .iter()
+            .flat_map(|&row| {
+                let (q, k, v, ours, before) = (&q, &k, &v, &ours_got, &before_got);
+                (0..heads).map(move |head| {
+                    scope.spawn(move || {
+                        let at = |t: &[bf16], r: usize, d: usize| {
+                            t[(r * heads + head) * Head::SIZE + d].to_f32() as f64
+                        };
+                        let scores: Vec<f64> = (0..LIVE_KEYS)
+                            .map(|key| {
+                                let dot: f64 =
+                                    (0..Head::SIZE).map(|d| at(q, row, d) * at(k, key, d)).sum();
+                                scale * bf16::from_f32(dot as f32).to_f32() as f64
+                            })
+                            .collect();
+                        let top = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                        let weights: Vec<f64> = scores.iter().map(|s| (s - top).exp()).collect();
+                        let mass: f64 = weights.iter().sum();
+                        let (mut e_o, mut e_b, mut norm, mut worst) = (0.0, 0.0, 0.0, 0.0f64);
+                        for d in 0..Head::SIZE {
+                            let want = weights
+                                .iter()
+                                .enumerate()
+                                .map(|(key, w)| w * at(v, key, d))
+                                .sum::<f64>()
+                                / mass;
+                            let fo = at(ours, row, d);
+                            let fb = at(before, row, d);
+                            e_o += (fo - want).powi(2);
+                            e_b += (fb - want).powi(2);
+                            norm += want.powi(2);
+                            worst = worst.max((fo - want).abs());
+                        }
+                        (e_o, e_b, norm, worst)
+                    })
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect()
+    });
+    let (e_o, e_b, norm, worst) = partials.into_iter().fold(
+        (0.0f64, 0.0f64, 0.0f64, 0.0f64),
+        |(ao, ab, an, aw), (eo, eb, n, w)| (ao + eo, ab + eb, an + n, aw.max(w)),
+    );
+    let ours_rel_l2 = (e_o / norm).sqrt();
+    let before_rel_l2 = (e_b / norm).sqrt();
+    eprintln!(
+        "H3_FLASH_ABBA before_us={b_med:.2} ours_us={o_med:.2} speedup={:.3}x ours_cpu_rel_l2={ours_rel_l2:.4e} before_cpu_rel_l2={before_rel_l2:.4e} ab_rel_l2={ab_rel_l2:.4e} worst={worst:.3e}",
+        b_med / o_med,
+    );
+    assert!(o_med < b_med, "ours {o_med}us >= before {b_med}us");
+    assert!(ours_rel_l2 <= 5e-3, "ours relative L2 {ours_rel_l2} > 5e-3");
+    assert!(
+        before_rel_l2 <= 5e-3,
+        "before relative L2 {before_rel_l2} > 5e-3"
+    );
 }

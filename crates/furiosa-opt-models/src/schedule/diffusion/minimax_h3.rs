@@ -210,20 +210,20 @@ where
     }
 }
 
-/// Borrowed view of a MiniMax H3 joint block exposing its 11 real pipeline stages.
+/// Borrowed view of a MiniMax H3 joint block exposing its 12 real pipeline stages.
 pub struct JointBlock<'a, 'w: 'a> {
     pub modulation: ModulationStage<'a, 'w>,
-    pub norm1: NormStage<'a, 'w>,
+    pub norm1: NormStage<'a, 'w, 0>,
     pub qkv_proj: QkvStage<'a, 'w>,
     pub rotary_pack: RotaryPackStage<'a, 'w>,
     pub attend: FlashStage<'a, 'w>,
     pub out_proj: OutStage<'a, 'w>,
-    pub gated_add1: GateStage<'a>,
-    pub norm2: NormStage<'a, 'w>,
+    pub gated_add1: GateStage<'a, 0>,
+    pub norm2: NormStage<'a, 'w, 1>,
     pub fc1: Fc1Stage<'a, 'w>,
     pub act: ActStage<'a, 'w>,
     pub fc2: Fc2Stage<'a, 'w>,
-    pub gated_add2: GateStage<'a>,
+    pub gated_add2: GateStage<'a, 1>,
 }
 
 impl<'a, 'w: 'a> JointBlock<'a, 'w> {
@@ -254,17 +254,19 @@ pub struct JointState<'c, 'a> {
 }
 
 pub struct ModulationStage<'a, 'w: 'a>(JointBlockRef<'a, 'w>);
-pub struct NormStage<'a, 'w: 'a>(&'a transformer::AdaptiveNorm<Width, &'w Hbm>);
+pub struct NormStage<'a, 'w: 'a, const SLOT: usize>(&'a transformer::AdaptiveNorm<Width, &'w Hbm>);
 pub struct QkvStage<'a, 'w: 'a>(JointBlockRef<'a, 'w>);
 pub struct RotaryPackStage<'a, 'w: 'a>(JointBlockRef<'a, 'w>);
 pub struct FlashStage<'a, 'w: 'a>(JointBlockRef<'a, 'w>);
 pub struct OutStage<'a, 'w: 'a>(JointBlockRef<'a, 'w>);
-pub struct GateStage<'a>(&'a crate::ops::pointwise::gated::Add);
+pub struct GateStage<'a, const SLOT: usize>(&'a crate::ops::pointwise::gated::Add);
 pub struct Fc1Stage<'a, 'w: 'a>(JointBlockRef<'a, 'w>);
 pub struct ActStage<'a, 'w: 'a>(JointBlockRef<'a, 'w>);
 pub struct Fc2Stage<'a, 'w: 'a>(JointBlockRef<'a, 'w>);
 
-impl<'s, 'c, 'a, E> Module<(), E, &'s mut JointState<'c, 'a>> for ModulationStage<'_, '_> {
+impl<'x, 's, 'c, 'a, E, X: Borrow<JointHidden>> Module<&'x X, E, &'s mut JointState<'c, 'a>>
+    for ModulationStage<'_, '_>
+{
     type Output = ModulationOut;
 
     fn forward(
@@ -272,14 +274,14 @@ impl<'s, 'c, 'a, E> Module<(), E, &'s mut JointState<'c, 'a>> for ModulationStag
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        (): (),
+        _: &'x X,
     ) -> Self::Output {
         Module::forward(&self.0.0.modulation.0, device, (), &mut (), state.condition)
     }
 }
 
-impl<'x, 'm, 's, 'c, 'a, E, X: Borrow<JointHidden>>
-    Module<(&'x X, &'m NormSlot<Width>), E, &'s mut JointState<'c, 'a>> for NormStage<'_, '_>
+impl<'x, 'm, 's, 'c, 'a, E, X: Borrow<JointHidden>, const SLOT: usize>
+    Module<(&'x X, &'m ModulationOut), E, &'s mut JointState<'c, 'a>> for NormStage<'_, '_, SLOT>
 {
     type Output = JointHidden;
 
@@ -288,14 +290,19 @@ impl<'x, 'm, 's, 'c, 'a, E, X: Borrow<JointHidden>>
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        (input, modulation): (&'x X, &'m NormSlot<Width>),
+        (input, modulation): (&'x X, &'m ModulationOut),
     ) -> Self::Output {
+        let slot = if SLOT == 0 {
+            &modulation.0.0
+        } else {
+            &modulation.1.0
+        };
         Module::forward(
             self.0,
             device,
             (),
             &mut (),
-            (input.borrow().value(), modulation, state.call.spans()),
+            (input.borrow().value(), slot, state.call.spans()),
         )
     }
 }
@@ -413,9 +420,9 @@ impl<'x, 's, 'c, 'a, E> Module<&'x Split<LocalRows, Attended>, E, &'s mut JointS
     }
 }
 
-impl<'x, 'b, 'g, 's, 'c, 'a, E, X: Borrow<JointHidden>>
-    Module<(&'x X, &'b JointHidden, &'g GateSlot<Width>), E, &'s mut JointState<'c, 'a>>
-    for GateStage<'_>
+impl<'x, 'b, 'g, 's, 'c, 'a, E, X: Borrow<JointHidden>, const SLOT: usize>
+    Module<(&'x X, &'b JointHidden, &'g ModulationOut), E, &'s mut JointState<'c, 'a>>
+    for GateStage<'_, SLOT>
 {
     type Output = JointHidden;
 
@@ -424,8 +431,13 @@ impl<'x, 'b, 'g, 's, 'c, 'a, E, X: Borrow<JointHidden>>
         device: &mut Device,
         _: E,
         state: &'s mut JointState<'c, 'a>,
-        (hidden, branch, gate): (&'x X, &'b JointHidden, &'g GateSlot<Width>),
+        (hidden, branch, modulation): (&'x X, &'b JointHidden, &'g ModulationOut),
     ) -> Self::Output {
+        let gate = if SLOT == 0 {
+            &modulation.0.1
+        } else {
+            &modulation.1.1
+        };
         Module::forward(
             self.0,
             device,

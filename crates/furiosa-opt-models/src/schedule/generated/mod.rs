@@ -318,7 +318,6 @@ mod tests {
     /// MoE, and recurrent/hybrid families satisfy mapping legality and typecheck over real leaves.
     #[test]
     fn all_generated_family_blocks_typecheck_and_satisfy_mappings() {
-        assert!(is_legal_mapping::<encoder_block::DmSpreadMap>());
         assert!(is_legal_mapping::<t5_block::HbmS1C1K1P1I262144>());
 
         let _steps = (

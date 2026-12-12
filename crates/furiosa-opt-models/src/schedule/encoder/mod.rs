@@ -130,8 +130,14 @@ impl VisionLargeBlock {
         device: &mut Device,
         state: &mut EncoderState<'_>,
         x: &BlockRows<EncoderHidden>,
+        live: &Value,
     ) -> BlockRows<EncoderHidden> {
-        crate::schedule::generated::encoder_block::encoder_block_step(device, self, state, x)
+        crate::schedule::generated::encoder_block::encoder_block_step(
+            device,
+            self,
+            state,
+            &LiveRows { rows: x, live },
+        )
     }
 }
 
