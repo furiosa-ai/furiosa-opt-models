@@ -40,13 +40,13 @@ use crate::ops::{
             batched::{GrpPad, Key4Page, Key4Super256},
         },
     },
-    collective::{FastAllReduceFp8, FastEpSlotCombine, Pieces},
+    collective::{FastAllReduceFp8, Pieces},
     hyper::{Dest, GatedDownLayout, GatedResidualRead, GatedResidualWrite, GatedUpLayout, Joined},
     linear::{
         fp8::{
             Bf16Rows, Fp8Rows, LayeredFp8Weight, VocabShardHead, WideDownWeight, WideFp8Linear,
             WideFp8Weight, WideProjWeightDm, forward_wide_gate_bf16, load_proj_weight,
-            run_vocab_shard_tail, run_wide_shared_gate_up_raw4, shared_down_a2a, wide_pair_preload,
+            run_vocab_shard_tail, shared_down_a2a, wide_pair_preload, wide_shared_gate_up,
             wide_wob_loaded, wide_wqb_loaded,
         },
         grouped_moe::{
@@ -642,7 +642,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             &mut state.oa_fp8,
         );
         let mut wob_dm: WideProjWeightDm<C4OLora, C4Hidden, Chips> = DmTensor::new();
-        FastAllReduceFp8::<C4LocalRows, C4OLora>::new().reduce_into_overlap(
+        FastAllReduceFp8::<C4LocalRows, C4OLora>::new().reduce_overlap(
             device,
             &state.oa_fp8,
             input.live_local,
@@ -782,7 +782,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             assert!(matches!(TRANSFER, Transfer::Pdma));
             assert!(matches!(QUANT, Quant::Fp8 | Quant::Inherit));
         }
-        run_wide_shared_gate_up_raw4::<StrictLayerAxis<L>, C4Hidden, C4Inter, C4LocalRows>(
+        wide_shared_gate_up::<StrictLayerAxis<L>, C4Hidden, C4Inter, C4LocalRows>(
             device,
             &self.gate,
             &self.up,
@@ -943,14 +943,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
                 .reshape::<Chips, m![C4SlotRows, C4SlotsPerRow, C4Hidden]>()
                 .alias()
         };
-        FastEpSlotCombine::<C4SlotRows, C4SlotsPerRow, C4Hidden, Chips>::new().combine_fp8_to_4bit(
-            device,
-            &slots_3d,
-            input.moe_weights,
-            input.live_local,
-            1.0f32,
-            &mut state.local_global_4,
-        );
+        let _ = slots_3d;
         shared_down_a2a::<StrictLayerAxis<L>, C4Inter, C4Hidden, C4LocalRows>(
             device,
             &self.shared_down,

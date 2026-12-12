@@ -3258,7 +3258,11 @@ where
         &self,
         device: &mut Device,
         streams: &StreamsHbm<Chips, Rows, Streams, Hidden>,
-        exchanged_4: &crate::ops::collective::ExchangedFp4<Rows, Hidden>,
+        exchanged_4: &HbmTensor<
+            i8,
+            m![{ crate::ops::collective::O4 }],
+            m![{ Symbol<crate::tensor::parallel::Shard<4>> }, Rows, Hidden / 2],
+        >,
         shared_bf16: &RowsHbm<Chips, Rows, Hidden>,
         read_norm: &HbmTensor<bf16, Chips, m![Streams, Hidden]>,
         count: &Value<Chips>,

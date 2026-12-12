@@ -21,7 +21,7 @@ use crate::ops::{
             batched::{Key4Page, Key4Super256},
         },
     },
-    collective::{ExchangedFp4, FastAllReduceFp8, FastEpSlotCombine, Pieces, decode_exchanged_add},
+    collective::{FastAllReduceFp8, O4, Pieces},
     hyper::{
         Dest, GatedDownLayout, GatedResidualRead, GatedResidualWrite, GatedUpLayout, Joined,
         StreamsHbm,
@@ -29,8 +29,8 @@ use crate::ops::{
     linear::{
         fp8::{
             Bf16Rows, Fp8Rows, LayeredFp8Weight, WideDownWeight, WideFp8Linear, WideFp8Weight,
-            WideOutDm, WideProjWeightDm, load_proj_weight, run_wide_shared_gate_up_raw4,
-            shared_down_a2a, wide_pair_preload, wide_wob_loaded_dm, wide_wqb_loaded,
+            WideOutDm, WideProjWeightDm, load_proj_weight, shared_down_a2a, wide_pair_preload,
+            wide_shared_gate_up, wide_wob_loaded_dm, wide_wqb_loaded,
         },
         grouped_moe::{
             ActRows4, DispatchPlanE8, LayeredDnE8, LayeredGuE8, SlotTableFp8,
@@ -173,7 +173,11 @@ pub type StrictDispatchPlan<const L: usize> =
     DispatchPlanE8<StrictLayerAxis<L>, C4MaxGroups, C4MaxRows, Chips>;
 pub type StrictRouteWeights = HbmTensor<f32, Chips, m![C4SlotRows, 16]>;
 pub type StrictLive = Value<Chips>;
-pub type StrictExchanged4 = ExchangedFp4<C4LocalRows, C4Hidden>;
+pub type StrictExchanged4 = HbmTensor<
+    i8,
+    m![{ O4 }],
+    m![{ Symbol<crate::tensor::parallel::Shard<4>> }, C4LocalRows, C4Hidden / 2],
+>;
 
 pub type StrictNorm<const L: usize> = HbmTensor<bf16, Chips, m![{ LA<L> }, C4Streams, C4Hidden]>;
 pub type StrictDown<const L: usize> =
@@ -874,13 +878,14 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
             &mut state.oa_fp8,
         );
         let mut wob_dm: WideProjWeightDm<C4OLora, C4Hidden, Chips> = DmTensor::new();
-        FastAllReduceFp8::<C4LocalRows, C4OLora>::new().reduce_4bit_overlap(
+        let mut ar_buf: HbmTensor<f8e4m3, Chips, m![{ Symbol<Pieces<C4LocalRows, 4>> }, C4OLora]> =
+            HbmTensor::new();
+        FastAllReduceFp8::<C4LocalRows, C4OLora>::new().reduce_overlap(
             device,
             &state.oa_fp8,
             input.live_local,
             0.25f32,
-            &mut state.oa_4,
-            &mut state.ar4_olora_4,
+            &mut ar_buf,
             &mut state.oa_reduced_fp8,
             |dev| load_proj_weight(dev, &self.wo_b, layer, &mut wob_dm),
         );
@@ -922,7 +927,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
                 "StrictSharedExpert contracts FP8 gate/up weights"
             );
         }
-        run_wide_shared_gate_up_raw4::<StrictLayerAxis<L>, C4Hidden, C4Inter, C4LocalRows>(
+        wide_shared_gate_up::<StrictLayerAxis<L>, C4Hidden, C4Inter, C4LocalRows>(
             device,
             &self.gate,
             &self.up,
@@ -1029,14 +1034,7 @@ impl<const L: usize, const CONTEXT: Context, const TRANSFER: Transfer, const QUA
                 .reshape::<Chips, m![C4SlotRows, C4SlotsPerRow, C4Hidden]>()
                 .alias()
         };
-        FastEpSlotCombine::<C4SlotRows, C4SlotsPerRow, C4Hidden, Chips>::new().combine_fp8_to_4bit(
-            device,
-            &slots_3d,
-            input.moe_weights,
-            input.live_local,
-            1.0f32,
-            &mut state.local_global_4,
-        );
+        let _ = slots_3d;
         shared_down_a2a::<StrictLayerAxis<L>, C4Inter, C4Hidden, C4LocalRows>(
             device,
             &self.shared_down,
@@ -1149,14 +1147,10 @@ pub fn run_strict_c4_layer<const L: usize>(
         (layer, input),
     );
     run_strict_c4_body(device, model, state, layer, input);
-    decode_exchanged_add::<C4LocalRows, C4Hidden>(
-        device,
-        &state.exchanged_4,
-        &state.shared_out_bf16,
-        input.live_local,
-        1.0f32,
-        &mut state.branch_bf16,
-    );
+    state
+        .shared_out_bf16
+        .view()
+        .to_hbm_view(&mut device.tdma, state.branch_bf16.view_mut());
     model.gr_moe_write.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
@@ -1218,14 +1212,10 @@ pub fn dsv4_tp4_strict_c4_1n1(
         );
     }
     run_strict_c4_body(device, model, state, 3, &input);
-    decode_exchanged_add::<C4LocalRows, C4Hidden>(
-        device,
-        &state.exchanged_4,
-        &state.shared_out_bf16,
-        input.live_local,
-        1.0f32,
-        &mut state.branch_bf16,
-    );
+    state
+        .shared_out_bf16
+        .view()
+        .to_hbm_view(&mut device.tdma, state.branch_bf16.view_mut());
     model.gr_moe_write.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,
@@ -1287,14 +1277,10 @@ pub fn dsv4_tp4_strict_c4_1_1_1(
         );
     }
     run_strict_c4_body(device, model, state, 2, &input);
-    decode_exchanged_add::<C4LocalRows, C4Hidden>(
-        device,
-        &state.exchanged_4,
-        &state.shared_out_bf16,
-        input.live_local,
-        1.0f32,
-        &mut state.branch_bf16,
-    );
+    state
+        .shared_out_bf16
+        .view()
+        .to_hbm_view(&mut device.tdma, state.branch_bf16.view_mut());
     model.gr_moe_write.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Hbm }, { Quant::Bf16 }>,

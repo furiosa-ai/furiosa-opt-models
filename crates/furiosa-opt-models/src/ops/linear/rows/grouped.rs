@@ -93,8 +93,8 @@ impl<I: AxisName, O: AxisName, R: AxisName> AxisName for CopyParts<I, O, R> {
 }
 
 type Cp<I, O, R> = Symbol<CopyParts<I, O, R>>;
-type RowQuant<I, O, R, Tile> = Quantization<
-    m![{ B<R> } % ({ Hr<R> }), I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> })],
+type RowQuant<I, O, R> = Quantization<
+    m![{ B<R> } % ({ Hr<R> }), I % ({ Ks<I, O, R> }) / 8],
     m![{ B<R> } % ({ Hr<R> }), I % ({ Ks<I, O, R> }) / 4],
     I,
     m![{ B<R> } % ({ Hr<R> })],
@@ -1928,7 +1928,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
                 .fetch::<m![{ B<R> } % ({ Hr<R> }) / 8], m![{ B<R> } % 8]>()
                 .collect::<m![{ B<R> } % ({ Hr<R> }) / 8], m![{ B<R> } % 8]>()
                 .to_vrf();
-            RowQuant::<I, O, R, Tile>::rows(&mut device.main, landed.view(), &factors).commit_view(
+            RowQuant::<I, O, R>::rows(&mut device.main, landed.view(), &factors).commit_view(
                 all_coded.view_mut().tile::<m![{ Bs<R> }], 1, m![
                     { Bs<R> } = 1 #{!} ({ Bs<R> }),
                     { B<R> } % ({ Hr<R> }),
@@ -2275,7 +2275,7 @@ fn load_shard_half<I: AxisName, O: AxisName, S: AxisName, const P: usize>(
 ) {
     type R<S> = Pieces<S, 2>;
     const {
-        assert!(P == RowConfig::new(I::SIZE, O::SIZE, R::<S>::SIZE).parts);
+        assert!(P == CopyParts::<I, O, R<S>>::SIZE);
         assert!(<Hr<R<S>> as M>::SIZE == 128);
         assert!(S::SIZE.is_multiple_of(128));
     }
@@ -3438,7 +3438,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         type Cf<I, O, Tile> = Symbol<Fp8CollectOut<I, O, Tile>>;
         type Hp<I, O, Tile> = Symbol<HalfPasses<I, O, Tile>>;
         type DpQuant<I, O, P, Tile> = Quantization<
-            m![P, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })],
+            m![P, I % ({ Ks<I, O, Tile> }) / 8],
             m![P, I % ({ Ks<I, O, Tile> }) / 4],
             I,
             m![P],
@@ -3532,7 +3532,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
                     { Cp<I, O, Tile> }
                 ];
                 type SplitQuant<I, O, P, Tile> = Quantization<
-                    m![P % (P / 4), I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })],
+                    m![P % (P / 4), I % ({ Ks<I, O, Tile> }) / 8],
                     m![P % (P / 4), I % ({ Ks<I, O, Tile> }) / 4],
                     I,
                     m![P % (P / 4)],
@@ -3988,7 +3988,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         type Cf<I, O, Tile> = Symbol<Fp8CollectOut<I, O, Tile>>;
         type Hp<I, O, Tile> = Symbol<HalfPasses<I, O, Tile>>;
         type DpQuant8<I, O, Tile> = Quantization<
-            m![P8, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })],
+            m![P8, I % ({ Ks<I, O, Tile> }) / 8],
             m![P8, I % ({ Ks<I, O, Tile> }) / 4],
             I,
             m![P8],
@@ -4361,7 +4361,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         type Cf<I, O, Tile> = Symbol<Fp8CollectOut<I, O, Tile>>;
         type Hp<I, O, Tile> = Symbol<HalfPasses<I, O, Tile>>;
         type DpQuant64<I, O, Tile> = Quantization<
-            m![P64, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })],
+            m![P64, I % ({ Ks<I, O, Tile> }) / 8],
             m![P64, I % ({ Ks<I, O, Tile> }) / 4],
             I,
             m![P64],
@@ -4462,7 +4462,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
                 { Cp<I, O, Tile> }
             ];
             type SplitQuant64<I, O, Tile> = Quantization<
-                m![P64 % 16, I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> })],
+                m![P64 % 16, I % ({ Ks<I, O, Tile> }) / 8],
                 m![P64 % 16, I % ({ Ks<I, O, Tile> }) / 4],
                 I,
                 m![P64 % 16],
@@ -4941,7 +4941,7 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
         type Hp<I, O> = Symbol<SafeDpHalfPasses<I, O>>;
         type Dpp<I, O> = Symbol<SafeDpPair<I, O>>;
         type DpQuant<I, O> = Quantization<
-            m![DpPad32, I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> })],
+            m![DpPad32, I % ({ Ks<I, O, DefaultTile> }) / 8],
             m![DpPad32, I % ({ Ks<I, O, DefaultTile> }) / 4],
             I,
             m![DpPad32],
@@ -5401,7 +5401,7 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
         type Wf<I, O> = Symbol<Fp8WeightFetchOut<I, O, DefaultTile>>;
         type Cf<I, O> = Symbol<Fp8CollectOut<I, O, DefaultTile>>;
         type DpQuant<I, O> = Quantization<
-            m![DpPad32, I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> })],
+            m![DpPad32, I % ({ Ks<I, O, DefaultTile> }) / 8],
             m![DpPad32, I % ({ Ks<I, O, DefaultTile> }) / 4],
             I,
             m![DpPad32],
@@ -5834,7 +5834,7 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
         type Cf<I, O> = Symbol<Fp8CollectOut<I, O, DefaultTile>>;
         type Ps<I, O> = Symbol<Passes<I, O, DefaultTile>>;
         type SqQuant<I, O, P> = Quantization<
-            m![{ Srs<P> }, I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> })],
+            m![{ Srs<P> }, I % ({ Ks<I, O, DefaultTile> }) / 8],
             m![{ Srs<P> }, I % ({ Ks<I, O, DefaultTile> }) / 4],
             I,
             m![{ Srs<P> }],
@@ -6904,8 +6904,8 @@ pub(crate) type C0InDm<I, O, R, Chips, const C0: usize> = DmTensor<
     C0Slices<I, O, R>,
     m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ Ks<I, O, R> })],
 >;
-type C0Quant<I, O, R, Tile, const C0: usize> = Quantization<
-    m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> })],
+type C0Quant<I, O, R, const C0: usize> = Quantization<
+    m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ Ks<I, O, R> }) / 8],
     m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ Ks<I, O, R> }) / 4],
     I,
     m![{ Symbol<C0Rows<I, O, R, C0>> }],
@@ -7042,7 +7042,7 @@ fn load_quantized_block<
     coded: &mut AllCodedDm<I, O, R, Chips>,
     row_scales: &mut AllActScaleDm<I, O, R, Chips>,
 ) {
-    assert!(P == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts || P == 1);
+    assert!(P == CopyParts::<I, O, R>::SIZE || P == 1);
     assert!(<Hr<R> as M>::SIZE == 128);
     const {
         assert!(PacketK::<I, O, Tile>::SIZE >= 8);
@@ -7134,7 +7134,7 @@ fn load_quantized_dm<
     row_scales: &mut ActScaleDm<I, O, R, Chips>,
 ) {
     const {
-        assert!(P == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts || P == 1);
+        assert!(P == CopyParts::<I, O, R>::SIZE || P == 1);
         assert!(<Hr<R> as M>::SIZE == 128);
         assert!(PacketK::<I, O, Tile>::SIZE >= 8);
     }
@@ -7349,7 +7349,7 @@ pub(crate) fn finish_w8a8<
             .to_vrf();
     let mut coded: DmTensor<f8e4m3, Chips, Cluster<R>, Slices<I, O, R>, Lines<I, O, R>> =
         DmTensor::new();
-    RowQuant::<I, O, R, Tile>::rows(&mut device.main, landed.view(), &factors)
+    RowQuant::<I, O, R>::rows(&mut device.main, landed.view(), &factors)
         .commit_view(coded.view_mut());
     let register = fill_fp8_trf::<I, O, R, Chips, Tile>(device, &coded);
     let mut row_scales: ActScaleDm<I, O, R, Chips> = DmTensor::new();
@@ -7375,8 +7375,7 @@ pub(crate) fn row_max_w8a8<
     landed: &InDm<I, O, R, Chips, SourceOrder>,
 ) -> QuantScalesDm<I, O, R, Chips> {
     let mut scales: QuantScalesDm<I, O, R, Chips> = DmTensor::new();
-    RowQuant::<I, O, R, Tile>::scales_f32(&mut device.main, landed.view())
-        .commit_view(scales.view_mut());
+    RowQuant::<I, O, R>::scales_f32(&mut device.main, landed.view()).commit_view(scales.view_mut());
     scales
 }
 
@@ -7385,7 +7384,7 @@ fn c0_row_max<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName, c
     landed: &C0InDm<I, O, R, Chips, C0>,
 ) -> C0QuantScalesDm<I, O, R, Chips, C0> {
     let mut scales: C0QuantScalesDm<I, O, R, Chips, C0> = DmTensor::new();
-    C0Quant::<I, O, R, Tile, C0>::scales_f32(&mut device.main, landed.view())
+    C0Quant::<I, O, R, C0>::scales_f32(&mut device.main, landed.view())
         .commit_view(scales.view_mut());
     scales
 }
@@ -7420,7 +7419,7 @@ fn c0_finish<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName, co
         C0Slices<I, O, R>,
         m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ Ks<I, O, R> })],
     > = DmTensor::new();
-    C0Quant::<I, O, R, Tile, C0>::rows(&mut device.main, landed.view(), &factors)
+    C0Quant::<I, O, R, C0>::rows(&mut device.main, landed.view(), &factors)
         .commit_view(coded.view_mut());
     let register: C0Fp8Register<I, O, R, Chips, C0> = device
         .sub
@@ -7817,7 +7816,7 @@ fn load_quantized_paired_c0<
     >,
 ) {
     const {
-        assert!(P == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts || P == 1);
+        assert!(P == CopyParts::<I, O, R>::SIZE || P == 1);
         assert!(Half::<R>::SIZE == 128);
         assert!(C0 <= 128 && C0.is_multiple_of(8));
         assert!(PacketK::<I, O, Tile>::SIZE >= 8);

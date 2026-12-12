@@ -16,7 +16,7 @@ use crate::ops::{
             batched::Key4Grp,
         },
     },
-    collective::{ExchangedFp4, FastAllReduceFp8, FastEpSlotCombine, Pieces},
+    collective::{FastAllReduceFp8, FastEpSlotCombine, O4, Pieces},
     hyper::{
         Dest, GatedDownLayout, GatedResidualRead, GatedResidualWrite, GatedUpLayout, Joined,
         StreamsHbm,
@@ -77,7 +77,11 @@ impl<const L: usize> AxisName for LayerAxis<L> {
 }
 
 type LA<const L: usize> = Symbol<LayerAxis<L>>;
-type ExchangedRows4 = ExchangedFp4<FullLocalRows, FullHidden>;
+type ExchangedRows4 = HbmTensor<
+    i8,
+    m![{ O4 }],
+    m![{ Symbol<crate::tensor::parallel::Shard<4>> }, FullLocalRows, FullHidden / 2],
+>;
 
 pub const QUANT_INV_SCALE: f32 = 1.0;
 pub const QKV_SCALE: f32 = 1.0 / 64.0;
@@ -514,13 +518,12 @@ impl<const L: usize, Env: Copy> Module<(usize, &FullStepInput<'_>), Env, &mut Fu
             OA_SCALE,
             &mut state.oa_fp8,
         );
-        FastAllReduceFp8::<FullLocalRows, FullOLora>::new().reduce_4bit_into(
+        FastAllReduceFp8::<FullLocalRows, FullOLora>::new().reduce_into(
             device,
             &state.oa_fp8,
             input.live_local,
             0.25f32,
-            &mut state.oa_4,
-            &mut state.ar4_olora_4,
+            &mut state.ar4_olora_buf,
             &mut state.oa_reduced_fp8,
         );
         BatchedFp8Linear::<FullOLora, FullHidden, FullLocalRows, Chips>::new().forward_layer_bf16(
@@ -636,15 +639,14 @@ impl<const L: usize, Env: Copy> Module<(usize, &FullStepInput<'_>), Env, &mut Fu
                 .reshape::<Chips, m![FullSlotRows, FullSlotsPerRow, FullHidden]>()
                 .alias()
         };
-        FastEpSlotCombine::<FullSlotRows, FullSlotsPerRow, FullHidden, Chips>::new()
-            .combine_to_4bit(
-                device,
-                &slots_3d,
-                input.moe_weights,
-                input.live_global,
-                1.0f32,
-                &mut state.local_global_4,
-            );
+        FastEpSlotCombine::<FullSlotRows, FullSlotsPerRow, FullHidden, Chips>::new().combine_fp8(
+            device,
+            &slots_3d,
+            input.moe_weights,
+            input.live_global,
+            1.0f32,
+            &mut state.local_global_fp8,
+        );
         run_shared_down_and_alltoall::<LayerAxis<L>, FullInter, FullHidden, FullLocalRows>(
             device,
             &self.shared_down,
