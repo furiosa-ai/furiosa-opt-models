@@ -589,12 +589,14 @@ mod tests {
         device: &mut Device,
         head: &Biased<H, V>,
         input: &HbmTensor<bf16, Chip, m![R, H]>,
-        output: &mut HbmBuffer,
-    ) {
+        output: HbmTensor<bf16, Chip, m![R, V]>,
+    ) -> HbmTensor<bf16, Chip, m![R, V]> {
         let input: Spread<H, R> = input.to_dm(&mut device.tdma);
         let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
-        let mut scores = ScoreTile::<R, V>::new(output, 0);
+        let mut output = output.into_buffer();
+        let mut scores = ScoreTile::<R, V>::new(&mut output, 0);
         Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
+        HbmTensor::try_from(output).expect("score buffer retains its tensor capacity")
     }
 
     /// Each row's scores are FP32 feature products plus bias, rounded once to BF16.
@@ -638,18 +640,15 @@ mod tests {
             .into_vec();
 
         let sentinel = bf16::from_f32(-1000.0);
-        let mut direct = HostTensor::<bf16, m![R, PaddedVocabulary]>::from_vec(vec![
+        let direct = HostTensor::<bf16, m![R, PaddedVocabulary]>::from_vec(vec![
             sentinel;
             R::SIZE * PaddedVocabulary::SIZE
         ])
         .to_hbm::<Chip, m![R, PaddedVocabulary]>(&mut device.pdma)
         .await
-        .unwrap()
-        .into_buffer();
-        launch(scored_tile, (&mut device, &head, &input, &mut direct))
+        .unwrap();
+        let direct = launch(scored_tile, (&mut device, &head, &input, direct))
             .await
-            .unwrap();
-        let direct = HbmTensor::<bf16, Chip, m![R, PaddedVocabulary]>::try_from(direct)
             .unwrap()
             .to_host::<m![R, PaddedVocabulary]>(&mut device.pdma)
             .await
