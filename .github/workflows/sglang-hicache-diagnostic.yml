@@ -46,6 +46,10 @@ jobs:
         uses: ./.github/actions/cache/paths
         with: {fork: '${{ inputs.fork }}'}
 
+      - name: Set up Python
+        uses: astral-sh/setup-uv@v7
+        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
+
       - name: Configure AWS credentials
         if: inputs.write && env.CACHE_URI != ''
         uses: aws-actions/configure-aws-credentials@v4
@@ -55,15 +59,12 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Restore generated kernels for the exact source tree
+        id: kernels
         uses: ./.github/actions/cache/kernels
         with:
           mode: restore
           uri: ${{ needs.build.outputs.kernels }}
           write: ${{ inputs.write }}
-
-      - name: Set up Python
-        uses: astral-sh/setup-uv@v7
-        with: {python-version: '3.11', activate-environment: true, enable-cache: false}
 
       - name: Fetch checkpoints
         uses: ./.github/actions/setup/checkpoints
@@ -86,7 +87,7 @@ jobs:
 
       - name: Run standard six-worker SGLang NPU suite
         id: parallel
-        if: always()
+        if: always() && steps.kernels.outcome == 'success'
         continue-on-error: true
         uses: ./.github/actions/setup/python-suite
         with:
