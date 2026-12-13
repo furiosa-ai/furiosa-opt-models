@@ -149,7 +149,7 @@ def test_next_token_matches_transformers(
             tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
 
 
-@pytest.mark.parametrize("row", [FP8_KV_ROW], ids=["Qwen3-8B-FP8-KV"])
+@pytest.mark.parametrize("row", [FP8_KV_ROW], ids=["Qwen3-8B-FP8-KV"], scope="module")
 @pytest.mark.feature("FP8 KV cache")
 @pytest.mark.feature("Text generation")
 def test_fp8_kv_cache_generates(llm: "LLM") -> None:
