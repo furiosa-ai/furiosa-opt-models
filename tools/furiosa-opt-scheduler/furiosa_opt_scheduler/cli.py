@@ -150,6 +150,7 @@ def solve(
     out = {
         "program": sol.program_name,
         "lower_bound_us": r4(sol.lower_bound_us),
+        "active_lower_bound_us": r4(sol.active_lower_bound_us),
         "upper_bound_us": r4(sol.upper_bound_us),
         "gap_ratio": r4(sol.verdict.gap_ratio),
         "status": str(sol.verdict.status),

@@ -49,6 +49,10 @@ def verify_certificate(
     ub = out.timeline.makespan_us if out.timeline is not None else float("inf")
     if out.timeline is not None and abs(ub - cert.upper_bound_us) > max(1e-3, 1e-4 * ub):
         reasons.append(f"primal UB mismatch: cert={cert.upper_bound_us:.4f} vs replay={ub:.4f}")
+    if out.timeline is not None and cert.active_lower_bound_us > ub + max(
+        1e-3, 1e-4 * max(1.0, ub)
+    ):
+        reasons.append(f"active LB {cert.active_lower_bound_us:.4f} > primal UB {ub:.4f}")
 
     vlb = 0.0
     if isinstance(cert, ct.ProofCertificate):

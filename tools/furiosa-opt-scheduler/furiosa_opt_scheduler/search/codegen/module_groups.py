@@ -17,11 +17,28 @@ from .schedule_verify import RAW_VISA_PATH_RE
 STORAGE_LEAVES = frozenset(
     "tensor weight bias scale scales codes packed quant affine epsilon gamma beta alpha".split()
 )
+RAW_WEIGHT_LEAVES = frozenset("wgate wkv gu dn w1 w2 w3".split())
+RAW_WEIGHT_PREFIXES = ("w_", "wq_", "wk_", "wv_", "wo_")
+RAW_WEIGHT_SUFFIXES = ("_w", "_sc", "_scale")
 WEIGHT_LEAVES = STORAGE_LEAVES | frozenset(
     "norm down up gate inject q_a kv_a wq_b wo_a wo_b gu dn shared_down "
     "q_proj k_proj v_proj o_proj in_proj out_proj proj linear router embed lm_head experts".split()
 )
 WEIGHT_ROOTS = frozenset(("model", "weights", "params"))
+NON_WEIGHT_ROOTS = frozenset(
+    ("state", "cache", "kv", "kv_cache", "input", "inputs", "output", "outputs")
+)
+
+
+def is_raw_leaf(leaf: str) -> bool:
+    return (
+        leaf in STORAGE_LEAVES
+        or leaf in RAW_WEIGHT_LEAVES
+        or leaf.startswith(RAW_WEIGHT_PREFIXES)
+        or leaf.endswith(RAW_WEIGHT_SUFFIXES)
+    )
+
+
 ROLE_LEAF_NAMES = {
     ir.OpRole.PCIE: "collective",
     ir.OpRole.GATHER: "gather",
@@ -56,8 +73,14 @@ def extract_weight_fields(program: ir.Program) -> dict[int, str]:
         parts = [p for p in ts.name.split(".") if p]
         while len(parts) > 1 and parts[-1].isdigit():
             parts.pop()
-        if len(parts) < 2 or not (
-            parts[-1] in WEIGHT_LEAVES or (len(parts) >= 3 and parts[0] in WEIGHT_ROOTS)
+        if (
+            len(parts) < 2
+            or parts[0] in NON_WEIGHT_ROOTS
+            or not (
+                parts[-1] in WEIGHT_LEAVES
+                or is_raw_leaf(parts[-1])
+                or (len(parts) >= 3 and parts[0] in WEIGHT_ROOTS)
+            )
         ):
             continue
         while len(parts) > 1 and (parts[-1] in STORAGE_LEAVES or parts[-1].isdigit()):
@@ -71,12 +94,15 @@ def extract_weight_fields(program: ir.Program) -> dict[int, str]:
     leaf_owners = {
         tuple(ps[:-1])
         for ps in trimmed.values()
-        if len(ps) >= 3 and (ps[-1].endswith("_sc") or ps[-1].endswith("_scale"))
+        if len(ps) >= 2 and ps[-1].endswith(("_sc", "_scale"))
     }
-    return {
-        vid: ".".join(ps[:-1] if len(ps) >= 3 and tuple(ps[:-1]) in leaf_owners else ps)
-        for vid, ps in trimmed.items()
-    }
+    out: dict[int, str] = {}
+    for vid, ps in trimmed.items():
+        cur = ps[:-1] if len(ps) >= 2 and tuple(ps[:-1]) in leaf_owners else list(ps)
+        while len(cur) >= 2 and is_raw_leaf(cur[-1]):
+            cur.pop()
+        out[vid] = ".".join(cur)
+    return out
 
 
 def pick_primary_op(ops: Sequence[ir.Op], stateful: bool) -> ir.Op:

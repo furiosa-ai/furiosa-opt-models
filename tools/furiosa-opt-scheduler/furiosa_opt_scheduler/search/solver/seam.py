@@ -40,7 +40,7 @@ def wrap_hier_cert(
         order_mode,
         hc.edge_bridges,
     )
-    return ct.ProofCertificate(*head, *tail)
+    return ct.ProofCertificate(*head, *tail, active_lower_bound_us=hc.active_lower_bound_us)
 
 
 class SeamPolishResult(NamedTuple):

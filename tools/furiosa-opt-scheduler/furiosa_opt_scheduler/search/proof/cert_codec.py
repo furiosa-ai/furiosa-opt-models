@@ -56,6 +56,7 @@ class CertBaseSchema(BaseModel):
     op_order: list[str] | None = None
     order_mode: Literal["dag", "fixed"] = "dag"
     edge_bridges: dict[str, str] | None = None
+    active_lower_bound_us: float = 0.0
 
     def tail_fields(
         self,
@@ -98,6 +99,7 @@ def base_kwargs(c: ProofCertificate | HierarchicalCertificate) -> dict[str, obje
         op_order=None if c.op_order is None else list(c.op_order),
         order_mode="fixed" if c.order_mode == "fixed" else "dag",
         edge_bridges=None if c.edge_bridges is None else c.edge_bridges.to_dict(),
+        active_lower_bound_us=c.active_lower_bound_us,
     )
 
 
@@ -128,6 +130,7 @@ class FlatCertSchema(CertBaseSchema):
             duals,
             lvs,
             *self.tail_fields(),
+            active_lower_bound_us=self.active_lower_bound_us,
         )
 
     @classmethod
@@ -181,6 +184,7 @@ class HierCertSchema(CertBaseSchema):
             FrozenMapping(self.outer_engine_lbs),
             regs,
             *self.tail_fields(),
+            active_lower_bound_us=self.active_lower_bound_us,
         )
 
     @classmethod

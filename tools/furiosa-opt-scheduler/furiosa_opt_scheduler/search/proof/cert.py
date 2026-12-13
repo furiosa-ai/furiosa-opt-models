@@ -54,6 +54,7 @@ class ProofCertificate:
     op_order: tuple[str, ...] | None = None
     order_mode: str = "dag"
     edge_bridges: FrozenMapping[str, str] | None = None
+    active_lower_bound_us: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,6 +80,7 @@ class HierarchicalCertificate:
     op_order: tuple[str, ...] | None = None
     order_mode: str = "dag"
     edge_bridges: FrozenMapping[str, str] | None = None
+    active_lower_bound_us: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

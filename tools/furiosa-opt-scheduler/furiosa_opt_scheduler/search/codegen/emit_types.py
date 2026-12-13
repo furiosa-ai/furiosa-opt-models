@@ -26,6 +26,7 @@ class EmitOptions:
     extra_params: Sequence[si.ScheduleParam] = ()
     op_bindings: Mapping[str, OpBinding] = field(default_factory=dict)
     loop_vars: Mapping[str, str] = field(default_factory=dict)
+    prepend_begins: Mapping[str, Sequence[si.BeginStmt]] = field(default_factory=dict)
     shift_fold_prefetch: bool = False
     opaque_dm_leaves: bool = False
 
@@ -60,8 +61,8 @@ def apply_emit_options(spec: si.ScheduleIr, opts: EmitOptions) -> si.ScheduleIr:
     if changed_p:
         upd["params"] = params
     out = spec.model_copy(update=upd) if upd else spec
-    if opts.op_bindings or opts.loop_vars:
-        out = bind_schedule(out, opts.op_bindings, opts.loop_vars)
+    if opts.op_bindings or opts.loop_vars or opts.prepend_begins:
+        out = bind_schedule(out, opts.op_bindings, opts.loop_vars, opts.prepend_begins)
     if opts.result_expr is not None:
         out = out.model_copy(update={"result": opts.result_expr})
     if opts.shift_fold_prefetch:

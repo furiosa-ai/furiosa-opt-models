@@ -120,6 +120,7 @@ class Solution:
     generated_rust: str
     contraction_table: str
     schedule_json: str = ""
+    active_lower_bound_us: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,8 +202,8 @@ def solve(program: Program, spec: SearchSpec | None = None) -> Solution:
     rust = emit_generated_rust(prog, cert.chosen, pack.pruned, op_order=ord_, edge_bridges=br_)
     sched = emit_schedule(prog, cert.chosen, pack.pruned, op_order=ord_, edge_bridges=br_, chips=ch)
     tbl = emit_contraction_table(prog, cert.chosen, pack.pruned)
-    lb, ub = cert.lower_bound_us, cert.upper_bound_us
-    return Solution(prog.name, cert.chosen, lb, ub, cert, verdict, rust, tbl, sched)
+    lb, ub, alb = cert.lower_bound_us, cert.upper_bound_us, cert.active_lower_bound_us
+    return Solution(prog.name, cert.chosen, lb, ub, cert, verdict, rust, tbl, sched, alb)
 
 
 def verify(
@@ -233,10 +234,8 @@ def attribute(
         sol = solve(program, s)
         fl, uv = sol.lower_bound_us, sol.upper_bound_us
     else:
-        fl = max(
-            aud.engine_us.get(e.value, 0.0) for e in (Engine.MAIN, Engine.DMA, Engine.COLLECTIVE)
-        )
-        uv = aud.schedule_us
+        es = (Engine.MAIN, Engine.DMA, Engine.COLLECTIVE)
+        fl, uv = max(aud.engine_us.get(e.value, 0.0) for e in es), aud.schedule_us
     return attribute_boundaries(
         floor_l_us=fl,
         u_visa_us=uv,

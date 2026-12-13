@@ -235,8 +235,9 @@ def compute_timeline_lb(
     *,
     state_cap: int = 16,
     order_mode: str = "dag",
+    active_guards: bool = False,
 ) -> float:
-    if (choices := bf.lb_branch_assignments(program)) is None:
+    if (choices := bf.lb_branch_assignments(program, active_guards=active_guards)) is None:
         return 0.0
     best = INF
     for ch in choices:

@@ -27,6 +27,7 @@ class OpBinding:
 class BindState:
     bindings: Mapping[str, OpBinding]
     loop_vars: Mapping[str, str]
+    prepend_begins: Mapping[str, Sequence[si.BeginStmt]]
     renames: dict[str, str]
     mutable: set[str]
 
@@ -58,6 +59,18 @@ def bind_stmts(stmts: Sequence[si.ScheduleStmt], ctx: BindState) -> list[si.Sche
                     if (spec_b is not None and spec_b.path_override is not None)
                     else st.path
                 )
+                prep = ctx.prepend_begins.get(st.path) or (
+                    ctx.prepend_begins.get(new_path, ()) if new_path != st.path else ()
+                )
+                for bg in prep:
+                    b_args = [rewrite_alias(a, ctx.renames) for a in bg.args]
+                    for raw_b in (bg.bind, bg.state_bind):
+                        bn, bm = strip_mut(raw_b)
+                        ctx.renames.pop(bn, None)
+                        (ctx.mutable.add if bm else ctx.mutable.discard)(bn)
+                    out.append(
+                        bg.model_copy(update={"path": normalize_path(bg.path), "args": b_args})
+                    )
                 base_args = (
                     list(spec_b.arg_overrides)
                     if (spec_b is not None and spec_b.arg_overrides is not None)
@@ -137,7 +150,13 @@ def bind_stmts(stmts: Sequence[si.ScheduleStmt], ctx: BindState) -> list[si.Sche
                 new_bound = rewrite_alias(st.bound, ctx.renames)
                 bare = st.var.lstrip("_")
                 lv = ctx.loop_vars.get(st.var) or ctx.loop_vars.get(bare) or ctx.loop_vars.get("*")
-                child = BindState(ctx.bindings, ctx.loop_vars, dict(ctx.renames), set(ctx.mutable))
+                child = BindState(
+                    ctx.bindings,
+                    ctx.loop_vars,
+                    ctx.prepend_begins,
+                    dict(ctx.renames),
+                    set(ctx.mutable),
+                )
                 if lv is not None:
                     new_var = si.sanitize_ident(lv, "layer")
                     if new_var != st.var:
@@ -157,8 +176,20 @@ def bind_stmts(stmts: Sequence[si.ScheduleStmt], ctx: BindState) -> list[si.Sche
                 )
             case si.BranchStmt():
                 new_cond = rewrite_alias(st.cond, ctx.renames)
-                t_ctx = BindState(ctx.bindings, ctx.loop_vars, dict(ctx.renames), set(ctx.mutable))
-                e_ctx = BindState(ctx.bindings, ctx.loop_vars, dict(ctx.renames), set(ctx.mutable))
+                t_ctx = BindState(
+                    ctx.bindings,
+                    ctx.loop_vars,
+                    ctx.prepend_begins,
+                    dict(ctx.renames),
+                    set(ctx.mutable),
+                )
+                e_ctx = BindState(
+                    ctx.bindings,
+                    ctx.loop_vars,
+                    ctx.prepend_begins,
+                    dict(ctx.renames),
+                    set(ctx.mutable),
+                )
                 out.append(
                     st.model_copy(
                         update={
@@ -179,22 +210,23 @@ def apply_op_bindings(
     """Recursively attach per-op overrides across ScheduleIr statements."""
     if not bindings:
         return list(stmts)
-    return bind_stmts(stmts, BindState(bindings, {}, {}, {"device", "state"}))
+    return bind_stmts(stmts, BindState(bindings, {}, {}, {}, {"device", "state"}))
 
 
 def bind_schedule(
     spec: si.ScheduleIr,
     bindings: Mapping[str, OpBinding],
     loop_vars: Mapping[str, str] | None = None,
+    prepend_begins: Mapping[str, Sequence[si.BeginStmt]] | None = None,
 ) -> si.ScheduleIr:
-    """Apply per-op and loop-var bindings across ScheduleIr statements and result."""
-    lvs = loop_vars or {}
-    if not bindings and not lvs:
+    """Apply per-op, loop-var, and prepend-begin bindings across ScheduleIr statements."""
+    lvs, pbs = loop_vars or {}, prepend_begins or {}
+    if not bindings and not lvs and not pbs:
         return spec
     muts = {"device", "state"} | {
         strip_mut(p.name)[0] for p in spec.params if p.name.startswith("mut ")
     }
-    ctx = BindState(bindings, lvs, {}, muts)
+    ctx = BindState(bindings, lvs, pbs, {}, muts)
     new_stmts = bind_stmts(spec.stmts, ctx)
     new_res = rewrite_alias(spec.result, ctx.renames) if spec.result else spec.result
     return spec.model_copy(update={"stmts": new_stmts, "result": new_res})

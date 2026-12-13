@@ -75,7 +75,9 @@ def extract_ast_regions(program: Program) -> list[AstRegion]:
                 ai, cnt = node.active_arm, 1
             else:
                 act_i = [i for i, a in enumerate(arms) if a.active] or [0]
-                ai, cnt = max(act_i, key=lambda i: len(pr.collect_ops(arms[i].body))), 0
+                non_e = [i for i in act_i if pr.collect_ops(arms[i].body)]
+                ai = max(act_i, key=lambda i: len(pr.collect_ops(arms[i].body)))
+                cnt = 1 if (bool(node.attrs.get("non_empty")) and len(non_e) == 1) else 0
             arm_n = arms[ai]
             push(f"{node.name}.{arm_n.name}", "branch", cnt, ai, arm_n.body, (), arm_n.outputs)
         elif isinstance(node, pr.Window):

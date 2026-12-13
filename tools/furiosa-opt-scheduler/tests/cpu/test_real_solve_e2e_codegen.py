@@ -1139,3 +1139,157 @@ def test_indexed_state_loop_var_rename_and_verifier_soundness() -> None:
     assert isinstance(folded.stmts[1].body[0], RunStmt)
     assert folded.stmts[1].body[0].bind == "init" and folded.stmts[1].body[0].assign is True
     assert folded.result == "(init.0, init.1)"
+
+
+def test_rolled_fp8_layer_with_prepend_begin_prefetch_zero_convert_cli_e2e() -> None:
+    """Full FP8 layer with Begin(()) prefetch + tuple unpack + positional args emits via core."""
+    rows, hidden, q_dim, kv_dim, inter = 64, 4096, 4096, 1024, 12288
+    qkv_dim = q_dim + 2 * kv_dim
+    ax_h = FrozenMapping({"Rows": rows, "Hidden": hidden})
+    ax_qkv = FrozenMapping({"Rows": rows, "Width": qkv_dim})
+    ax_q = FrozenMapping({"Rows": rows, "Width": q_dim})
+    ax_gu = FrozenMapping({"Rows": rows, "Width": 2 * inter})
+    ax_i = FrozenMapping({"Rows": rows, "Width": inter})
+    ts = {
+        0: TensorSpec(0, "norm_q", Space.DM, "f8e4m3", ax_h, rows * hidden, fp8=True),
+        5: TensorSpec(5, "qkv_out", Space.DM, "bf16", ax_qkv, rows * qkv_dim * 2),
+        6: TensorSpec(6, "attn_out", Space.DM, "bf16", ax_q, rows * q_dim * 2),
+        7: TensorSpec(7, "quant_out", Space.DM, "f8e4m3", ax_q, rows * q_dim, fp8=True),
+        8: TensorSpec(8, "o_out", Space.DM, "bf16", ax_h, rows * hidden * 2),
+        9: TensorSpec(9, "post_out", Space.DM, "f8e4m3", ax_h, rows * hidden, fp8=True),
+        10: TensorSpec(10, "gu_out", Space.DM, "bf16", ax_gu, rows * 2 * inter * 2),
+        11: TensorSpec(11, "act_out", Space.DM, "f8e4m3", ax_i, rows * inter, fp8=True),
+        12: TensorSpec(12, "dn_out", Space.DM, "bf16", ax_h, rows * hidden * 2),
+    }
+    ops = (
+        Op(
+            "qkv_proj",
+            "mm",
+            OpRole.PROJ,
+            (0,),
+            (5,),
+            shape=ContractionShape(rows, hidden, qkv_dim, 1, fp8=True, sharded=True),
+        ),
+        Op(
+            "attend",
+            "attend",
+            OpRole.ATTEND,
+            (5,),
+            (6,),
+            attrs=FrozenMapping({"ctx": 1024, "causal": False, "random_512b": False}),
+        ),
+        Op("quant_o", "quant", OpRole.QUANT, (6,), (7,)),
+        Op(
+            "o_proj",
+            "mm",
+            OpRole.PROJ,
+            (7,),
+            (8,),
+            shape=ContractionShape(rows, q_dim, hidden, 1, fp8=True, sharded=True),
+        ),
+        Op("post_norm", "norm", OpRole.NORM, (8,), (9,)),
+        Op(
+            "gate_up",
+            "mm",
+            OpRole.PROJ,
+            (9,),
+            (10,),
+            shape=ContractionShape(rows, hidden, 2 * inter, 1, fp8=True, sharded=True),
+        ),
+        Op("swiglu", "act", OpRole.ACT, (10,), (11,)),
+        Op(
+            "down_proj",
+            "mm",
+            OpRole.PROJ,
+            (11,),
+            (12,),
+            shape=ContractionShape(rows, inter, hidden, 1, fp8=True, sharded=True),
+        ),
+    )
+    prog = Program("fp8_layer", (0,), (12,), ops, FrozenMapping(ts), chips_hint=1)
+    sol = fos.solve(prog, fos.SearchSpec(chips=1, order_mode="fixed", time_limit_s=1.0))
+    assert sol.verdict.verified
+
+    post_begin = BeginStmt(
+        bind="post_w",
+        state_bind="_post_s",
+        path="post_norm",
+        context="Tdma",
+        transfer="Tdma",
+        args=[],
+    )
+    opts = fos.EmitOptions(
+        fn_name="rolled_fp8_layer",
+        model_type="Fp8LayerModel",
+        state_type="AttnState",
+        input_type="&NormQ",
+        result_type="(PostRes, DownOut, NextQkv)",
+        result_expr="(post.0, dn_qkv.0, dn_qkv.1)",
+        extra_params=(
+            ScheduleParam(name="qkv_slab", ty="QkvSlab"),
+            ScheduleParam(name="live_n", ty="usize"),
+        ),
+        op_bindings={
+            "qkv_proj": fos.OpBinding(arg_overrides=("qkv_slab", "norm_q", "live_n")),
+            "attend": fos.OpBinding(bind_result="attend", state_expr="&mut *state"),
+            "quant_o": fos.OpBinding(arg_overrides=("&attend.0", "&attend.1", "live_n")),
+            "o_proj": fos.OpBinding(arg_overrides=("&quant_o", "live_n")),
+            "post_norm": fos.OpBinding(
+                bind_result="post", arg_overrides=("&o_proj", "post_w", "live_n")
+            ),
+            "gate_up": fos.OpBinding(bind_result="mut gu_dn", arg_overrides=("&post.1", "live_n")),
+            "swiglu": fos.OpBinding(arg_overrides=("&gu_dn.0", "live_n")),
+            "down_proj": fos.OpBinding(
+                bind_result="dn_qkv", arg_overrides=("&swiglu", "&mut gu_dn.1", "live_n")
+            ),
+        },
+        prepend_begins={"quant_o": (post_begin,)},
+        opaque_dm_leaves=True,
+    )
+    ir_spec = fos.build_schedule_ir(prog, sol, opts=opts)
+    assert not verify_schedule_ir(ir_spec)
+    all_stmts = collect_all_stmts(ir_spec.stmts)
+    assert not any(isinstance(s, ConvertStmt) for s in all_stmts)
+    assert not ir_spec.mappings
+
+    begin_idx = next(i for i, s in enumerate(ir_spec.stmts) if isinstance(s, BeginStmt))
+    quant_idx = next(
+        i for i, s in enumerate(ir_spec.stmts) if isinstance(s, RunStmt) and s.path == "quant_o"
+    )
+    assert begin_idx == quant_idx - 1
+
+    core_cli = find_core_cli()
+    assert core_cli is not None, "furiosa-opt-core CLI binary must be available for E2E check"
+    rust = fos.emit_rust_via_core_cli(ir_spec, core_cli=core_cli)
+    assert rust.startswith("// @generated by furiosa-opt-core")
+    assert "pub fn rolled_fp8_layer(" in rust
+    assert ") -> (PostRes, DownOut, NextQkv) {" in rust
+    assert "let (post_w, _post_s) = model.post_norm.forward(" in rust
+    assert "Begin(())" in rust
+    assert rust.index("Begin(())") < rust.index("model.quant_o.forward(")
+    assert "(qkv_slab, norm_q, live_n)" in rust
+    assert "(&attend.0, &attend.1, live_n)" in rust
+    assert "let mut gu_dn = model.gate_up.forward(" in rust
+    assert "(&swiglu, &mut gu_dn.1, live_n)" in rust
+    assert "    (post.0, dn_qkv.0, dn_qkv.1)" in rust
+    assert "Convert::" not in rust
+
+    from dataclasses import replace
+
+    bad_opts = replace(
+        opts,
+        prepend_begins={
+            "quant_o": (
+                BeginStmt(
+                    bind="post_w",
+                    state_bind="_post_s",
+                    path="post_norm",
+                    context="Tdma",
+                    transfer="Tdma",
+                    args=["missing_var"],
+                ),
+            )
+        },
+    )
+    with pytest.raises(fos.SsaError, match="undefined variable 'missing_var'"):
+        fos.build_schedule_ir(prog, sol, opts=bad_opts)

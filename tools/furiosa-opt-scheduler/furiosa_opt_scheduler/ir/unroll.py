@@ -186,6 +186,8 @@ def unroll_program(
                     arm = node.arms[branch_choices[node.name]]
                 else:
                     act_arms = [a for a in node.arms if a.active] or list(node.arms)
+                    if for_lb and node.attrs.get("non_empty"):
+                        act_arms = [a for a in act_arms if collect_ops(a.body)] or act_arms
                     pick = min if for_lb else max
                     arm = pick(act_arms, key=lambda a: len(collect_ops(a.body)))
                 inner = dict(vm)

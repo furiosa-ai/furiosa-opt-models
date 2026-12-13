@@ -420,3 +420,100 @@ def test_active_single_pe_stos_48b_store_and_hw_rlir_defects() -> None:
         DefectKind.INTRA_REDUCE_VOL_8,
         DefectKind.MAX_2_LIVE_TRF,
     } <= found
+
+
+def test_raw_weight_leaves_collapse_to_owning_module_and_active_guard_lb_is_sound() -> None:
+    """Raw weight leaves collapse to owning Module; non_empty and active_lower_bound_us hold."""
+    from furiosa_opt_scheduler.search.proof.cert import certificate_from_json, certificate_to_json
+
+    raw_names = [
+        ("model.comp.comp.wgate", "comp.comp"),
+        ("model.comp.comp.wkv", "comp.comp"),
+        ("model.group_router.router.gate_w", "group_router.router"),
+        ("model.moe.gu", "moe"),
+        ("model.moe.dn", "moe"),
+        ("model.combine_a2a.w2", "combine_a2a"),
+        ("model.combine_a2a.w2_sc", "combine_a2a"),
+        ("model.attn.wq_b", "attn"),
+        ("model.attn.wk_b", "attn"),
+        ("model.attn.wv_b", "attn"),
+        ("model.attn.wo_a", "attn"),
+        ("model.mlp.w1", "mlp"),
+        ("model.mlp.w3", "mlp"),
+        ("model.mlp.w_gate", "mlp"),
+        ("model.read.norm", "read.norm"),
+        ("model.proj.q_a", "proj.q_a"),
+        ("model.mlp.down", "mlp.down"),
+        ("model.write.inject", "write.inject"),
+    ]
+    w_ts = {
+        i: TensorSpec(i, nm, Space.HBM, "fp8", FrozenMapping({"N": 64}), 64)
+        for i, (nm, _) in enumerate(raw_names)
+    }
+    x_id, s_id, y_id = 100, 101, 102
+    w_ts[x_id] = TensorSpec(x_id, "x", Space.DM, "bf16", FrozenMapping({"Rows": 16, "N": 64}), 2048)
+    w_ts[s_id] = TensorSpec(
+        s_id, "state.cache.mix_w", Space.HBM, "f32", FrozenMapping({"N": 64}), 256
+    )
+    w_ts[y_id] = TensorSpec(y_id, "y", Space.DM, "bf16", FrozenMapping({"Rows": 16, "N": 64}), 2048)
+    w_prog = Program(
+        "raw_weight_collapse",
+        tuple(range(len(raw_names))) + (x_id, s_id),
+        (y_id,),
+        (Op("use_all", "ve", OpRole.VE, (x_id, s_id, 0), (y_id,)),),
+        FrozenMapping(w_ts),
+    )
+    got_wf = extract_weight_fields(w_prog)
+    assert s_id not in got_wf
+    for i, (_, exp_path) in enumerate(raw_names):
+        assert got_wf[i] == exp_path
+
+    m = Machine(chips=1)
+    sh = ContractionShape(64, 256, 256, 1, fp8=True)
+
+    def make_guarded(*, non_empty: bool) -> Program:
+        ts_g: dict[int, TensorSpec] = {
+            0: TensorSpec(
+                0, "x0", Space.HBM, "e4m3", FrozenMapping({"Rows": 64, "K": 256}), 16_384
+            ),
+            1: TensorSpec(
+                1, "w0", Space.HBM, "e4m3", FrozenMapping({"K": 256, "N": 256}), 65_536, 65_536
+            ),
+            2: TensorSpec(2, "h0", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 256}), 32_768),
+            3: TensorSpec(3, "j0", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 256}), 32_768),
+            4: TensorSpec(4, "h1", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 256}), 32_768),
+            5: TensorSpec(5, "j1", Space.DM, "bf16", FrozenMapping({"Rows": 64, "N": 256}), 32_768),
+        }
+        op0 = Op("g_proj", "mm", OpRole.PROJ, (0, 1), (2,), shape=sh)
+        op1 = Op("g_ve", "ve", OpRole.VE, (3,), (4,))
+        attrs = {"non_empty": True} if non_empty else {}
+        br0 = Branch(
+            "guard_0",
+            (BranchArm("skip", (), (0,), True), BranchArm("live", (op0,), (2,), True)),
+            (3,),
+            active_arm=None,
+            attrs=attrs,
+        )
+        br1 = Branch(
+            "guard_1",
+            (BranchArm("skip", (), (3,), True), BranchArm("live", (op1,), (4,), True)),
+            (5,),
+            active_arm=None,
+            attrs=attrs,
+        )
+        return Program("all_guarded", (0, 1), (5,), (br0, br1), FrozenMapping(ts_g))
+
+    sol_default = fos.solve(make_guarded(non_empty=False), fos.SearchSpec(machine=m, chips=1))
+    assert sol_default.verdict.verified
+    assert sol_default.lower_bound_us == 0.0
+    assert sol_default.active_lower_bound_us > 0.0
+    assert sol_default.active_lower_bound_us <= sol_default.upper_bound_us
+    assert sol_default.certificate.active_lower_bound_us == sol_default.active_lower_bound_us
+    roundtripped = certificate_from_json(certificate_to_json(sol_default.certificate))
+    assert roundtripped == sol_default.certificate
+
+    sol_active = fos.solve(make_guarded(non_empty=True), fos.SearchSpec(machine=m, chips=1))
+    assert sol_active.verdict.verified
+    assert sol_active.lower_bound_us > 0.0
+    assert sol_active.lower_bound_us == pytest.approx(sol_default.active_lower_bound_us, rel=1e-4)
+    assert sol_active.lower_bound_us <= sol_active.upper_bound_us

@@ -97,6 +97,7 @@ def lb_branch_assignments(
     *,
     max_combos: int = 8,
     for_lb: bool = True,
+    active_guards: bool = False,
     chosen: Mapping[str, str] | None = None,
     by_name: Mapping[str, Mapping[str, CutCandidate]] | None = None,
 ) -> list[dict[str, int]] | None:
@@ -137,7 +138,8 @@ def lb_branch_assignments(
                     if not non_empty:
                         act = [act[0]]
                     elif for_lb and empty:
-                        act = [empty[0]]
+                        force = active_guards or bool(nd.attrs.get("non_empty"))
+                        act = non_empty if force else [empty[0]]
                     elif not for_lb and empty:
                         act = non_empty
                 if len(act) == 1:

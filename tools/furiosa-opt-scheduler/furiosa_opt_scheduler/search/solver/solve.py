@@ -129,7 +129,7 @@ def solve_flat_exact(
     co, cb = (None if bo == ir_ord else bo), (pr.FrozenMapping(bb) if bb else None)
     head = (program.name, pr.FrozenMapping(bc), lb0, bu, pr.FrozenMapping(elbs), duals)
     tail = ((ct.LeafRecord((), lb0, "pruned"),), tuple(witnesses), False, chips, co, order_mode, cb)
-    return ct.ProofCertificate(*head, *tail)
+    return ct.ProofCertificate(*head, *tail, active_lower_bound_us=lb0)
 
 
 def solve_hierarchical_exact(
@@ -185,6 +185,7 @@ def solve_hierarchical_exact(
 
     regions, comb_c, comb_b, ord_p, any_ro = [], {}, {}, [], False
     outer_e = {e.value: 0.0 for e in (pr.Engine.MAIN, pr.Engine.DMA, pr.Engine.COLLECTIVE)}
+    active_e = dict(outer_e)
     for sp, c in zip(specs, certs, strict=True):
         regions.append(ct.RegionCertificate(sp.name, sp.kind, sp.trips, sp.arm, c))
         comb_c.update(c.chosen.to_dict())
@@ -194,6 +195,7 @@ def solve_hierarchical_exact(
         ord_p.extend(c.op_order if c.op_order is not None else [o.name for o in sp.fops])
         for k in outer_e:
             outer_e[k] += c.engine_lbs.get(k, 0.0) * sp.trips
+            active_e[k] += c.engine_lbs.get(k, 0.0) * sp.active_trips
     for op_nm, cn in fallbacks.items():
         comb_c.setdefault(op_nm, cn)
 
@@ -235,9 +237,16 @@ def solve_hierarchical_exact(
     assert out.timeline is not None
 
     tl_lb = compute_timeline_lb(program, domains, machine, order_mode=order_mode)
-    olb = tl_lb
-    if olb > out.timeline.makespan_us and olb <= out.timeline.makespan_us + 1e-4:
-        olb = out.timeline.makespan_us
-    head = (program.name, pr.FrozenMapping(comb_c), olb, out.timeline.makespan_us)
+    act_tl = compute_timeline_lb(
+        program, domains, machine, order_mode=order_mode, active_guards=True
+    )
+    ub = out.timeline.makespan_us
+    olb = ub if tl_lb > ub and tl_lb <= ub + 1e-4 else tl_lb
+    act_lb = max(olb, act_tl, max(active_e.values(), default=0.0))
+    if act_lb > ub and act_lb <= ub + 1e-4:
+        act_lb = ub
+    head = (program.name, pr.FrozenMapping(comb_c), olb, ub)
     tail = (pr.FrozenMapping(outer_e), tuple(regions), tuple(witnesses), False, chips)
-    return ct.HierarchicalCertificate(*head, *tail, c_ord, order_mode, c_br)
+    return ct.HierarchicalCertificate(
+        *head, *tail, c_ord, order_mode, c_br, active_lower_bound_us=act_lb
+    )

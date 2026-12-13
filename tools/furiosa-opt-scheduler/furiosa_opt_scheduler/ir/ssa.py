@@ -193,6 +193,9 @@ def parse_ssa_nodes(
                     arms,
                     ints_of(n.get("outputs")),
                     n.get("active_arm"),
+                    pr.FrozenMapping(n.get("attrs"))
+                    if isinstance(n.get("attrs"), dict)
+                    else pr.FrozenMapping(),
                 )
             )
         elif kind == "window":

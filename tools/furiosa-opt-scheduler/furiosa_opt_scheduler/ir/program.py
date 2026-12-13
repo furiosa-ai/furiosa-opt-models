@@ -110,11 +110,10 @@ class ShapeTemplate:
     def nbytes(self) -> int:
         if self.nbytes_override is not None:
             return self.nbytes_override
-        return (
-            max(1, math.ceil(math.prod(max(1, s) for _, s in self.dims) * dtype_bytes(self.dtype)))
-            if self.dims
-            else 0
-        )
+        if not self.dims:
+            return 0
+        prod = math.prod(max(1, s) for _, s in self.dims) * dtype_bytes(self.dtype)
+        return max(1, math.ceil(prod))
 
     @property
     def chip(self) -> tuple[AxisCut, ...]:
@@ -196,9 +195,8 @@ class Fold:
     dynamic_bound: bool = False
 
     def __post_init__(self) -> None:
-        if self.count < 0 or not (
-            len(self.init) == len(self.carry_in) == len(self.carry_out) == len(self.outputs)
-        ):
+        lens = {len(self.init), len(self.carry_in), len(self.carry_out), len(self.outputs)}
+        if self.count < 0 or len(lens) != 1:
             raise ValueError("invalid Fold count or carry arity")
 
 
@@ -216,10 +214,13 @@ class Branch:
     arms: tuple[BranchArm, ...]
     outputs: tuple[int, ...]
     active_arm: int | None = None
+    attrs: Mapping[str, Any] = field(default_factory=lambda: FrozenMapping())
 
     def __post_init__(self) -> None:
         if not self.arms:
             raise ValueError("Branch must have at least one arm")
+        if not isinstance(self.attrs, FrozenMapping):
+            object.__setattr__(self, "attrs", FrozenMapping(self.attrs))
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,11 +244,7 @@ def child_blocks(node: Node, *, active_only: bool = False) -> tuple[tuple[Node, 
     if isinstance(node, Fold):
         return (node.body,)
     if isinstance(node, Branch):
-        arms = (
-            (node.arms[node.active_arm if node.active_arm is not None else 0],)
-            if active_only
-            else node.arms
-        )
+        arms = (node.arms[node.active_arm or 0],) if active_only else node.arms
         return tuple(a.body for a in arms if not active_only or a.active)
     if isinstance(node, Window):
         return (node.prologue, node.body, node.epilogue)
