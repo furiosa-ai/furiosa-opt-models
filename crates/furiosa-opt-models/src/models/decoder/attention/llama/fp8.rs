@@ -1,7 +1,7 @@
 //! Llama 3.1 8B with native E4M3 channel weights, dynamic token activations and BF16 KV.
 //! Checkpoint codes are preserved; the catalog reuses the decoder family's layer composition.
 
-use crate::load::{Checkpoint, Load, LoadError};
+use crate::load::{Checkpoint, Load, LoadError, Named};
 use crate::models::config::{Exclusion, Exclusions, Scheme, compiled, decoder, scaling::Spectrum};
 use crate::models::decoder::attention::{Geometry, Head, KvHeads, qwen3};
 use crate::models::decoder::{form::TokenScaled, launch};
@@ -125,4 +125,5 @@ impl Implements for ForCausalLM {
 
 impl qwen3::Front for Size {
     type HeadNorm<Norm> = ();
+    type Table<Table> = Named<"embed_tokens", Table>;
 }
