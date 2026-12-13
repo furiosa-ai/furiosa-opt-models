@@ -15,7 +15,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
 | Text generation | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | Greedy decoding in both frameworks. [Quickstart](../getting-started/quickstart.md#serve-over-http) |
-| Sampling and logprob reporting | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM uses its sampler for non-greedy requests and requested logprobs; SGLang uses its native sampler. [Generation controls](generation-controls.md) |
+| Sampling, logprobs and logit controls | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM supports logprobs and request controls; SGLang supports shared controls and native penalties, bias and sampling masks. [Generation controls](generation-controls.md) |
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Classification and rewards from a score head | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
