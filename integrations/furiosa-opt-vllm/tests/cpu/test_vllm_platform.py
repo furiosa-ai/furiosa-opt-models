@@ -40,6 +40,7 @@ from furiosa_opt_vllm import offload
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Method, Refused, quantization
 from furiosa_opt_vllm.offload.spec import FuriosaOffloadingSpec
+from furiosa_opt_vllm.offloading import SPEC_MODULE, SPEC_NAME, Offloading
 from furiosa_opt_vllm.platform import FuriosaPlatform
 
 # Every speculative method vLLM names.
@@ -491,16 +492,36 @@ def test_offloading_connector_accepts_its_registered_spec_on_reentry(monkeypatch
         "create_spec",
         staticmethod(lambda _config: spec),
     )
-    transfer = SimpleNamespace(kv_connector_extra_config={})
+    transfer = KVTransferConfig(kv_load_failure_policy="fail")
     config = SimpleNamespace(kv_transfer_config=transfer)
 
     for _ in range(2):
         _ = connector.RNGDOffloadingConnector(config, KVConnectorRole.WORKER, object())
 
     assert transfer.kv_connector_extra_config == {
-        "spec_name": "FuriosaOffloadingSpec",
-        "spec_module_path": "furiosa_opt_vllm.offload.spec",
+        "spec_name": SPEC_NAME,
+        "spec_module_path": SPEC_MODULE,
     }
+    assert Offloading.of(transfer).supported_spec
+
+
+@pytest.mark.parametrize(
+    ("spec_name", "spec_module"),
+    [
+        (SPEC_NAME, "example.offload.spec"),
+        ("ExampleSpec", SPEC_MODULE),
+    ],
+)
+def test_offloading_rejects_unregistered_spec_pair(spec_name: str, spec_module: str) -> None:
+    transfer = KVTransferConfig(
+        kv_connector_extra_config={
+            "spec_name": spec_name,
+            "spec_module_path": spec_module,
+        },
+        kv_load_failure_policy="fail",
+    )
+
+    assert not Offloading.of(transfer).supported_spec
 
 
 @pytest.mark.usefixtures("platform_env")

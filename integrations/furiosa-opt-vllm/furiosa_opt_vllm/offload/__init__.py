@@ -33,6 +33,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
 from vllm.v1.kv_offload.factory import OffloadingSpecFactory
 
 from furiosa_opt_vllm.offload.worker import Host, Worker
+from furiosa_opt_vllm.offloading import SPEC_MODULE, SPEC_NAME
 
 from .spec import FuriosaOffloadingSpec
 
@@ -74,7 +75,7 @@ class RNGDOffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             extra = transfer.kv_connector_extra_config
             requested_spec = extra.get("spec_name")
             requested_module = extra.get("spec_module_path")
-            plugin_spec = requested_spec == FuriosaOffloadingSpec.__name__
+            plugin_spec = requested_spec == SPEC_NAME
             if not plugin_spec and requested_spec not in (
                 None,
                 "CPUOffloadingSpec",
@@ -82,7 +83,7 @@ class RNGDOffloadingConnector(KVConnectorBase_V1, SupportsHMA):
             ):
                 raise ValueError(f"unsupported vLLM offloading spec: {requested_spec}")
             if plugin_spec:
-                if requested_module not in (None, FuriosaOffloadingSpec.__module__):
+                if requested_module not in (None, SPEC_MODULE):
                     raise ValueError("out-of-tree vLLM offloading specs are not supported")
             elif requested_module is not None:
                 raise ValueError("out-of-tree vLLM offloading specs are not supported")
@@ -91,8 +92,8 @@ class RNGDOffloadingConnector(KVConnectorBase_V1, SupportsHMA):
                     extra["spec_name"] = "TieringOffloadingSpec"
                 else:
                     extra.pop("spec_name", None)
-            extra["spec_name"] = "FuriosaOffloadingSpec"
-            extra["spec_module_path"] = "furiosa_opt_vllm.offload.spec"
+            extra["spec_name"] = SPEC_NAME
+            extra["spec_module_path"] = SPEC_MODULE
         offloading_config = build_offloading_config(vllm_config, kv_cache_config)
         spec = OffloadingSpecFactory.create_spec(offloading_config)
         if not isinstance(spec, FuriosaOffloadingSpec):

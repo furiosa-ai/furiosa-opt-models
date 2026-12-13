@@ -18,6 +18,8 @@ if TYPE_CHECKING:
 # The connector selected for vLLM's host offloading and secondary tiers.
 CONNECTOR: Final = "RNGDOffloadingConnector"
 CONNECTOR_MODULE: Final = "furiosa_opt_vllm.offload"
+SPEC_NAME: Final = "FuriosaOffloadingSpec"
+SPEC_MODULE: Final = "furiosa_opt_vllm.offload.spec"
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,12 +37,13 @@ class Offloading:
         if spec_name is None:
             spec_name = "TieringOffloadingSpec" if secondary_tiers else "CPUOffloadingSpec"
         spec_module = extra.get("spec_module_path")
-        supported_spec = spec_module is None and (
+        stock_spec = spec_module is None and (
             (spec_name == "CPUOffloadingSpec" and not secondary_tiers)
             or spec_name == "TieringOffloadingSpec"
         )
+        plugin_spec = spec_name == SPEC_NAME and spec_module == SPEC_MODULE
         return cls(
-            supported_spec=supported_spec,
+            supported_spec=stock_spec or plugin_spec,
             load_failure_policy=transfer.kv_load_failure_policy,
         )
 
