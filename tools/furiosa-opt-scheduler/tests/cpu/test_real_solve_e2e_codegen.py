@@ -21,9 +21,12 @@ from furiosa_opt_scheduler.ir.program import (
 )
 from furiosa_opt_scheduler.search.codegen.schedule_ir import (
     BeginStmt,
+    BranchStmt,
     ConvertStmt,
     ForStmt,
     RunStmt,
+    ScheduleIr,
+    ScheduleMapping,
     ScheduleParam,
     ScheduleStmt,
 )
@@ -52,6 +55,9 @@ def collect_all_stmts(stmts: list[ScheduleStmt]) -> list[ScheduleStmt]:
         out.append(st)
         if isinstance(st, ForStmt):
             out.extend(collect_all_stmts(st.body))
+        elif isinstance(st, BranchStmt):
+            out.extend(collect_all_stmts(st.then_body))
+            out.extend(collect_all_stmts(st.else_body))
     return out
 
 
@@ -1293,3 +1299,300 @@ def test_rolled_fp8_layer_with_prepend_begin_prefetch_zero_convert_cli_e2e() -> 
     )
     with pytest.raises(fos.SsaError, match="undefined variable 'missing_var'"):
         fos.build_schedule_ir(prog, sol, opts=bad_opts)
+
+
+def test_opaque_dm_leaves_folds_nested_for_branch_noop_converts_cli_e2e() -> None:
+    """Nested For/Branch self-identity Noop converts fold to 0 maps; real carries stay."""
+    from furiosa_opt_scheduler.search.codegen.convert_fold import fold_opaque_dm_converts
+
+    m0 = ScheduleMapping(
+        name="MapZero", sequence="1", chip="1", cluster="1", slice="1", in_slice="1"
+    )
+    m1 = ScheduleMapping(
+        name="MapOne", sequence="1", chip="1", cluster="2", slice="16", in_slice="64"
+    )
+    nested = ScheduleIr(
+        fn_name="nested_for_branch_fold",
+        model_type="StepModel",
+        state_type="StepState",
+        result_type="StepOut",
+        params=[
+            ScheduleParam(name="x", ty="&StepIn"),
+            ScheduleParam(name="use_fast", ty="bool"),
+        ],
+        mappings=[m0, m1],
+        stmts=[
+            RunStmt(
+                bind="init_a",
+                path="entry_a",
+                context="Main",
+                transfer="Noop",
+                quantization="Fp8",
+                state_expr="&mut *state",
+                args=["x"],
+            ),
+            RunStmt(
+                bind="init_b",
+                path="entry_b",
+                context="Main",
+                transfer="Noop",
+                quantization="Fp8",
+                state_expr="&mut *state",
+                args=["x"],
+            ),
+            ConvertStmt(
+                bind="mut acc_a",
+                from_map="MapZero",
+                to_map="MapZero",
+                transfer="Noop",
+                arg="init_a",
+            ),
+            ConvertStmt(
+                bind="mut acc_b",
+                from_map="MapZero",
+                to_map="MapZero",
+                transfer="Noop",
+                arg="init_b",
+            ),
+            ConvertStmt(
+                bind="mut inv_slot", from_map="MapZero", to_map="MapZero", transfer="Noop", arg="x"
+            ),
+            ForStmt(
+                var="layer",
+                bound="4",
+                body=[
+                    ConvertStmt(
+                        bind="in_a",
+                        from_map="MapZero",
+                        to_map="MapOne",
+                        transfer="Tdma",
+                        arg="acc_a",
+                    ),
+                    ConvertStmt(
+                        bind="mut br_out",
+                        from_map="MapOne",
+                        to_map="MapOne",
+                        transfer="Noop",
+                        arg="in_a",
+                    ),
+                    BranchStmt(
+                        cond="use_fast",
+                        then_body=[
+                            ConvertStmt(
+                                bind="t_in",
+                                from_map="MapOne",
+                                to_map="MapOne",
+                                transfer="Noop",
+                                arg="br_out",
+                            ),
+                            RunStmt(
+                                bind="fast_a",
+                                path="fast_block",
+                                context="Main",
+                                transfer="Noop",
+                                quantization="Fp8",
+                                state_expr="&mut *state",
+                                args=["&t_in", "&inv_slot"],
+                            ),
+                            ConvertStmt(
+                                bind="br_out",
+                                assign=True,
+                                from_map="MapOne",
+                                to_map="MapOne",
+                                transfer="Noop",
+                                arg="fast_a",
+                            ),
+                            ConvertStmt(
+                                bind="inv_slot",
+                                assign=True,
+                                from_map="MapZero",
+                                to_map="MapZero",
+                                transfer="Noop",
+                                arg="x",
+                            ),
+                        ],
+                        else_body=[
+                            ConvertStmt(
+                                bind="e_in",
+                                from_map="MapOne",
+                                to_map="MapOne",
+                                transfer="Noop",
+                                arg="br_out",
+                            ),
+                            RunStmt(
+                                bind="slow_a",
+                                path="slow_block",
+                                context="Main",
+                                transfer="Noop",
+                                quantization="Fp8",
+                                state_expr="&mut *state",
+                                args=["&e_in", "&inv_slot"],
+                            ),
+                            ConvertStmt(
+                                bind="br_out",
+                                assign=True,
+                                from_map="MapOne",
+                                to_map="MapOne",
+                                transfer="Noop",
+                                arg="slow_a",
+                            ),
+                            ConvertStmt(
+                                bind="inv_slot",
+                                assign=True,
+                                from_map="MapZero",
+                                to_map="MapZero",
+                                transfer="Noop",
+                                arg="inv_slot",
+                            ),
+                        ],
+                    ),
+                    RunStmt(
+                        bind="next_b",
+                        path="tail_b",
+                        context="Main",
+                        transfer="Noop",
+                        quantization="Fp8",
+                        state_expr="&mut *state",
+                        args=["&acc_b", "&br_out"],
+                    ),
+                    ConvertStmt(
+                        bind="acc_a",
+                        assign=True,
+                        from_map="MapOne",
+                        to_map="MapZero",
+                        transfer="Tdma",
+                        arg="br_out",
+                    ),
+                    ConvertStmt(
+                        bind="acc_b",
+                        assign=True,
+                        from_map="MapZero",
+                        to_map="MapZero",
+                        transfer="Noop",
+                        arg="next_b",
+                    ),
+                    ConvertStmt(
+                        bind="inv_slot",
+                        assign=True,
+                        from_map="MapZero",
+                        to_map="MapZero",
+                        transfer="Noop",
+                        arg="inv_slot",
+                    ),
+                ],
+            ),
+        ],
+        result="(acc_a, acc_b)",
+    )
+    folded = fold_opaque_dm_converts(nested)
+    assert not verify_schedule_ir(folded)
+    assert not any(isinstance(s, ConvertStmt) for s in collect_all_stmts(folded.stmts))
+    assert not folded.mappings
+
+    core_cli = find_core_cli()
+    assert core_cli is not None, "furiosa-opt-core CLI binary must be available for E2E check"
+    rust = fos.emit_rust_via_core_cli(folded, core_cli=core_cli)
+    assert rust.startswith("// @generated by furiosa-opt-core")
+    assert "pub fn nested_for_branch_fold(" in rust
+    assert "is_legal_convert" not in rust
+    assert "impl Mapping for" not in rust
+    assert "init_a = model.fast_block.forward(" in rust
+    assert "init_a = model.slow_block.forward(" in rust
+    assert "init_b = model.tail_b.forward(" in rust
+
+    preserved = ScheduleIr(
+        fn_name="preserve_real_carry",
+        model_type="StepModel",
+        state_type="StepState",
+        result_type="StepOut",
+        params=[
+            ScheduleParam(name="x", ty="&StepIn"),
+            ScheduleParam(name="alt", ty="&StepIn"),
+            ScheduleParam(name="cond", ty="bool"),
+        ],
+        mappings=[m0],
+        stmts=[
+            RunStmt(
+                bind="shared",
+                path="entry",
+                context="Main",
+                transfer="Noop",
+                quantization="Fp8",
+                state_expr="&mut *state",
+                args=["x"],
+            ),
+            ConvertStmt(
+                bind="mut j", from_map="MapZero", to_map="MapZero", transfer="Noop", arg="shared"
+            ),
+            BranchStmt(
+                cond="cond",
+                then_body=[
+                    RunStmt(
+                        bind="upd",
+                        path="branch_op",
+                        context="Main",
+                        transfer="Noop",
+                        quantization="Fp8",
+                        state_expr="&mut *state",
+                        args=["&shared"],
+                    ),
+                    ConvertStmt(
+                        bind="j",
+                        assign=True,
+                        from_map="MapZero",
+                        to_map="MapZero",
+                        transfer="Noop",
+                        arg="upd",
+                    ),
+                ],
+                else_body=[
+                    ConvertStmt(
+                        bind="j",
+                        assign=True,
+                        from_map="MapZero",
+                        to_map="MapZero",
+                        transfer="Noop",
+                        arg="shared",
+                    ),
+                ],
+            ),
+            ConvertStmt(
+                bind="mut carry", from_map="MapZero", to_map="MapZero", transfer="Noop", arg="x"
+            ),
+            ForStmt(
+                var="_k",
+                bound="2",
+                body=[
+                    ConvertStmt(
+                        bind="carry",
+                        assign=True,
+                        from_map="MapZero",
+                        to_map="MapZero",
+                        transfer="Noop",
+                        arg="alt",
+                    ),
+                ],
+            ),
+            RunStmt(
+                bind="out",
+                path="combine",
+                context="Main",
+                transfer="Noop",
+                quantization="Fp8",
+                state_expr="&mut *state",
+                args=["&shared", "&j", "&carry"],
+            ),
+        ],
+        result="out",
+    )
+    folded_p = fold_opaque_dm_converts(preserved)
+    assert not verify_schedule_ir(folded_p)
+    for_stmts = [s for s in folded_p.stmts if isinstance(s, ForStmt)]
+    assert len(for_stmts) == 1
+    assert any(
+        isinstance(s, ConvertStmt) and s.assign is True and s.bind == "carry" and s.arg == "alt"
+        for s in for_stmts[0].body
+    )
+    rust_p = fos.emit_rust_via_core_cli(folded_p, core_cli=core_cli)
+    assert "pub fn preserve_real_carry(" in rust_p
+    assert "carry = alt;" in rust_p
