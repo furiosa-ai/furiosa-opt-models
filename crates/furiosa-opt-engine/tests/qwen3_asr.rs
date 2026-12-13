@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 
 use furiosa_opt_engine::decoder::{Cache, HbmTensor, Keep, Request, Rows};
 use furiosa_opt_engine::{Checkpoint, LoadOptions};
-use furiosa_opt_models::load::{Context, Load};
+use furiosa_opt_models::load::{Context, Load, Shapes};
 use furiosa_opt_models::models::Implements;
 use furiosa_opt_models::models::decoder::attention::qwen3;
 use furiosa_opt_models::models::decoder::form;
@@ -37,7 +37,12 @@ const REFERENCE: &str = "references/Qwen--Qwen3-ASR-1.7B-hf@bcd2b5b";
 const AUDIO: i32 = 151676;
 
 /// The BF16 text model over the memory that checks shapes.
-type Text = qwen3_asr::ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine>;
+type Text = qwen3_asr::Conditional<
+    qwen3::Size<"1.7B">,
+    qwen3::CatalogBody<qwen3::Size<"1.7B">, form::Affine, bf16, Shapes>,
+    qwen3::LmHead<qwen3::Size<"1.7B">, Shapes>,
+    form::Affine,
+>;
 
 // # The published checkpoint
 

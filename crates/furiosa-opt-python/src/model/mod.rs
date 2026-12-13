@@ -542,17 +542,20 @@ mod tests {
     use furiosa_opt_engine::registry::{ARCHITECTURES, Implementation};
     use pyo3::types::PyDict;
 
-    /// Every implementation loads as a class: its family's decoder or pipeline, or `Encoder`.
+    /// Every listed decoder has its family's class or pipeline.
     #[test]
-    fn binds_a_class_to_every_listed_implementation() {
+    fn binds_a_class_or_pipeline_to_every_listed_decoder() {
         let unbound: Vec<_> = (ARCHITECTURES.iter())
             .flat_map(|&(_, implementations)| implementations)
-            .map(Implementation::class)
-            .filter(|class| {
-                class.name != "Encoder"
-                    && Decoder::class(*class).is_none()
-                    && !PIPELINES.iter().any(|(bound, _)| bound == class)
+            .filter(|implementation| match implementation.role() {
+                Role::Decoder => {
+                    let class = implementation.class();
+                    Decoder::class(class).is_none()
+                        && !PIPELINES.iter().any(|(bound, _)| *bound == class)
+                }
+                Role::Encoder | Role::Vocoder => false,
             })
+            .map(Implementation::class)
             .collect();
         assert!(unbound.is_empty(), "{unbound:?}");
     }
