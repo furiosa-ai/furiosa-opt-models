@@ -27,6 +27,8 @@ def retire(runner: Runner, req_id: str) -> None:
 def update(runner: Runner, scheduler: SchedulerOutput) -> None:
     if scheduler.kv_cache_block_copies:
         raise RuntimeError("startup refuses every configuration that copies cache blocks")
+    for identifier in scheduler.free_encoder_mm_hashes:
+        runner.encoder_cache.pop(identifier, None)
     cached = scheduler.scheduled_cached_reqs
     # Requests vLLM sends in full; Model Runner V2's scheduler sends a resumed one as new.
     resent = {new.req_id for new in scheduler.scheduled_new_reqs} | cached.resumed_req_ids
@@ -48,7 +50,10 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
     match model:
         case Encoder():
             has_encoder = True
-        case None | Decoder():
+        case Decoder():
+            # Gemma 4's decoder consumes rows delivered by vLLM's encoder connector.
+            has_encoder = runner.vllm_config.model_config.hf_config.model_type == "gemma4_unified"
+        case None:
             has_encoder = False
         case _:
             assert_never(model)

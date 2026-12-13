@@ -91,7 +91,8 @@ def test_image_processor_batches_become_one_rowwise_item_per_image(processor: Pr
     assert items is not None
     assert [tuple(item.feature.shape) for item in items] == [(4, 3), (4, 3)]
     assert [tuple(item.image_position_ids.shape) for item in items] == [(4, 2), (4, 2)]
-    assert result.grid_thw.tolist() == [[1, 1, 4], [1, 1, 4]]
+    assert result.mm_inputs["image_grid_thw"].tolist() == [[1, 1, 4], [1, 1, 4]]
+    assert result.grid_thw.tolist() == [[1, 1, 2], [1, 1, 3]]
     assert result.token_counts == [2, 3]
     rows, positions = _vision_rows(items[0].feature, items[0].image_position_ids, width=3)
     assert rows.tolist() == [[0, 1, 2], [3, 4, 5]]
@@ -133,12 +134,17 @@ def test_video_processor_batch_preserves_each_video_and_frame(processor: Process
     rows, positions = _vision_rows(items[0].feature, items[0].video_position_ids, width=3)
     assert rows.tolist() == [[0, 1, 2], [6, 7, 8], [9, 10, 11]]
     assert positions.tolist() == [[0, 0], [1, 0], [1, 1]]
-    assert result.grid_thw.tolist() == [[2, 1, 2], [2, 1, 2]]
+    assert result.mm_inputs["video_grid_thw"].tolist() == [[2, 1, 2], [2, 1, 2]]
+    assert result.grid_thw.tolist() == [[1, 1, 3], [1, 1, 4]]
     assert result.token_counts == [3, 4]
 
 
-def test_audio_masks_trim_token_counts(processor: Processor) -> None:
+@pytest.mark.parametrize("mask_name", ["feature_attention_mask", "input_features_mask"])
+def test_audio_masks_trim_token_counts(processor: Processor, mask_name: str) -> None:
     """Gemma 4 audio uses batched features, a valid-frame mask, and raw lengths."""
+    audio = processor.outputs[Modality.AUDIO]
+    assert isinstance(audio, dict)
+    audio[mask_name] = audio.pop("feature_attention_mask")
     result = preprocess(processor, Modality.AUDIO)
 
     items = get_encoder_preprocessed_items(result.mm_inputs)

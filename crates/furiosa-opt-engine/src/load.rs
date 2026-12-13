@@ -205,8 +205,7 @@ mod tests {
 
         assert!(matches!(
             Decoder::new(&media, decoder::Options::new()),
-            Err(LoadError::Unsupported { name, reason })
-                if name == "encoder" && reason == "a media encoder loads alone; use Encoder"
+            Err(LoadError::InvalidData { name, .. }) if name == "config.json:text_config"
         ));
 
         let qwen3 = Checkpoint::new(

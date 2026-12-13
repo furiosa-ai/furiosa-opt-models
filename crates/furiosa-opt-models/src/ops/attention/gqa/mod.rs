@@ -19,6 +19,8 @@ pub(crate) mod shard;
 
 axes![
     Cache = 512, // tokens one attention window holds; histories and block tables tile by it
+    VirtualKv = 8,
+    VirtualGroups = 2,
 ];
 
 /// The shards of `Count` row groups, every group of the envelope unless one is named.
@@ -26,7 +28,7 @@ pub(crate) type Partition<
     Rows,
     KvHeads,
     Groups,
-    Head,
+    Head: AxisName,
     const SCALE: usize,
     Count = RowGroups<Rows>,
 > = partition::Geometry<
@@ -38,6 +40,7 @@ pub(crate) type Partition<
     Count,
     m![Groups],
     m![Head],
+    Head,
     m![Cache % 64],
     Cache,
     8,
@@ -93,6 +96,21 @@ type Chunk<Rows, KvHeads, Head, Count = RowGroups<Rows>> = DmTensor<
     Cluster<Rows>,
     CacheSlices<Rows, KvHeads>,
     m![{ Count }, KeyValue, Cache % 64, Head],
+>;
+
+/// All virtual heads read the same physical head; every virtual slot receives a DMA copy.
+type SingleKvSlices<Rows, KvHeads> = m![
+    KvHeads, { Broadcast<{ VirtualKv::SIZE }> },
+    { Layout<Rows>::Lanes } # 8 % 4, BlockIndex / 4
+];
+
+/// A one-head gather with a virtual-KV slice axis keeps the allocation on every chip slice.
+type SingleKvBacking<Rows, KvHeads, Head, Count> = DmTensor<
+    bf16,
+    Chip,
+    Cluster<Rows>,
+    SingleKvSlices<Rows, KvHeads>,
+    m![{ Count }, KeyValue, BlockIndex % 4, Block, Head],
 >;
 
 /// Every window of every row's history, for rows that carry it outright; in DRAM, since a slice's
@@ -285,6 +303,75 @@ pub type History<'a, Rows, KvHeads, Groups, Head, Windows, Source> = (
     Live<(), Rows>,
 );
 
+/// A single physical KV head broadcast over the eight compute slots used by windowed attention.
+/// Gemma 4's full-attention group has sixteen query heads, so each slot owns two groups.
+struct SingleKvPaged<'p, 'b, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> {
+    source: &'p Paged<'b, Rows, KvHeads, Head, Windows>,
+}
+
+impl<'p, 'b, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName> Op<usize>
+    for SingleKvPaged<'p, 'b, Rows, KvHeads, Head, Windows>
+{
+    type Output = Chunk<Rows, VirtualKv, Head>;
+
+    fn forward(&self, device: &mut Device, at: usize) -> Self::Output {
+        let mut entries = Entries::<Rows>::new();
+        self.source
+            .table
+            .view()
+            .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, BlockIndex]>(at)
+            .to_hbm_view(&mut device.tdma, entries.view_mut());
+        let mut lengths: HbmTensor<i32, Chip, m![Rows]> = HbmTensor::new();
+        self.source
+            .lengths
+            .view()
+            .tile::<m![Windows], 1, m![Windows = 1 # Windows, Rows]>(at)
+            .to_hbm_view(&mut device.tdma, lengths.view_mut());
+        gather_single_kv::<Rows, KvHeads, Head, RowGroups<Rows>, _, _>(
+            device,
+            self.source.blocks,
+            &entries,
+            &lengths,
+        )
+    }
+}
+
+impl<'p, 'b, Rows: AxisName, KvHeads: AxisName, Head: AxisName, Windows: AxisName, const N: usize>
+    Op<(usize, Pass<N>)> for SingleKvPaged<'p, 'b, Rows, KvHeads, Head, Windows>
+{
+    type Output = Chunk<Rows, VirtualKv, Head, TileRows<Rows, N>>;
+
+    fn forward(&self, device: &mut Device, input: (usize, Pass<N>)) -> Self::Output {
+        let mut entries = TileEntries::<Rows, N>::new();
+        self.source
+            .table
+            .view()
+            .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, BlockIndex]>(input.0)
+            .tile::<Tiles<Rows, N>, 1, m![
+                { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }), { TileRows<Rows, N> },
+                { Layout<Rows>::Lanes }, Windows = 1 # Windows, BlockIndex
+            ]>(input.1.0)
+            .to_hbm_view(&mut device.tdma, entries.view_mut());
+        let mut lengths: HbmTensor<i32, Chip, m![{ TileRows<Rows, N> }, { Layout<Rows>::Lanes }]> =
+            HbmTensor::new();
+        self.source
+            .lengths
+            .view()
+            .tile::<m![Windows], 1, m![Windows = 1 # Windows, Rows]>(input.0)
+            .tile::<Tiles<Rows, N>, 1, m![
+                Windows = 1 # Windows, { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+                { TileRows<Rows, N> }, { Layout<Rows>::Lanes }
+            ]>(input.1.0)
+            .to_hbm_view(&mut device.tdma, lengths.view_mut());
+        gather_single_kv::<Rows, KvHeads, Head, TileRows<Rows, N>, _, _>(
+            device,
+            self.source.blocks,
+            &entries,
+            &lengths,
+        )
+    }
+}
+
 impl<
     'a,
     Rows: AxisName,
@@ -325,7 +412,25 @@ where
                 "one pass of the partition holds eight KV heads of four lanes and eight shards"
             )
         };
-        if live.count::<Lanes<Rows>>() == <RowGroups<Rows> as M>::SIZE {
+        if const { Head::SIZE > 128 } {
+            // Keep wide-head contractions to one row group so their contraction scratch stays
+            // bounded independently of the row envelope.
+            let rest = rest.extent::<m![{ Symbol<Rest<Windows>> }]>();
+            let mut attended = Attended::<Rows, KvHeads, Groups, Head>::new();
+            for tile in 0..live.count::<Lanes<Rows>>() {
+                self.pass(
+                    device,
+                    (query, history, bias, rest),
+                    Pass::<8>(tile),
+                    &mut attended,
+                );
+            }
+            return attended;
+        }
+        if live.count::<Lanes<Rows>>() == <RowGroups<Rows> as M>::SIZE
+            && <RowGroups<Rows> as M>::SIZE <= <TileGroups<Rows, 32> as AxisName>::SIZE
+        {
+            // The shared fast pass is safe only when all rows fit the 32-row TRF budget.
             // A slice holds the query rows of the head it owns: each head is copied once, then
             // broadcast to the eight shards inside its processing element.
             let projected: Query<Rows, KvHeads, Groups, Head> = device
@@ -437,8 +542,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         _,
                         _,
                         _,
-                        _,
-                        _,
                     >(
                         device,
                         projected.view(),
@@ -449,8 +552,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                             .view()
                             .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
                         admitted.view(),
-                        partial.view_mut(),
-                        lse.view_mut(),
+                        &mut partial,
+                        &mut lse,
                     );
                     (partial, lse)
                 },
@@ -463,6 +566,57 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             ]>(pass.0),
         );
     }
+}
+
+/// Run the established eight-slot GQA kernel for one physical KV head and sixteen query groups.
+/// Gather one physical head, then broadcast its DM chunk to the virtual attention slots.
+pub(crate) fn attend_single_kv<
+    Rows: AxisName,
+    KvHeads: AxisName,
+    Head: AxisName,
+    Windows: AxisName,
+    const SCALE: usize,
+>(
+    device: &mut Device,
+    query: &Heads<Rows, VirtualKv, VirtualGroups, Head>,
+    history: &Paged<'_, Rows, KvHeads, Head, Windows>,
+    bias: &HbmTensor<f32, Chip, m![Rows, Windows, Cache]>,
+    rest: &Value,
+    live: Live<(), Rows>,
+) -> Attended<Rows, VirtualKv, VirtualGroups, Head> {
+    const { assert!(KvHeads::SIZE == 1) };
+    let source = SingleKvPaged { source: history };
+    Windowed::<VirtualKv, VirtualGroups, Head, SCALE>::default()
+        .forward(device, (query, &source, bias, rest, live))
+}
+
+fn gather_single_kv<Rows, PhysicalKv, Head, Count, EntryDomain, Lengths>(
+    device: &mut Device,
+    blocks: &Blocks<PhysicalKv, Head>,
+    entries: &HbmTensor<i32, Chip, EntryDomain>,
+    lengths: &HbmTensor<i32, Chip, Lengths>,
+) -> Chunk<Rows, VirtualKv, Head, Count>
+where
+    Rows: AxisName,
+    PhysicalKv: AxisName,
+    Head: AxisName,
+    Count: M,
+    EntryDomain: M,
+    Lengths: M,
+{
+    const { assert!(PhysicalKv::SIZE == 1) };
+    let mut backing = SingleKvBacking::<Rows, PhysicalKv, Head, Count>::new();
+    blocks
+        .tokens
+        .gather::<m![1], m![Block, KeyValue, PhysicalKv, Head]>()
+        .by_byte_offsets(entries)
+        .prefix::<m![BlockIndex], _>(lengths, 0)
+        .overfetch()
+        .to_dm_view(&mut device.tdma, backing.view_mut());
+    // SAFETY: four consecutive cache blocks and four 128-token block offsets have the same
+    // wire order as eight 64-token cache slices. The explicit broadcast slice map copies the
+    // single physical head into every virtual attention slot before this reshape.
+    unsafe { backing.reshape() }
 }
 
 /// Attention in the partition the chunk was gathered in: each shard scores its own 64 slots and
@@ -486,28 +640,52 @@ fn attend<
     let mut lse = Local::<Rows, KvHeads, Groups, Head, SCALE>::new();
     #[unroll]
     for tile in 0..<Tiles<Rows> as M>::SIZE {
-        <Partition<Rows, KvHeads, Groups, Head, SCALE> as shard::Partition>::attend::<TileRows<Rows>, _, _, _, _, _>(
+        let mut tile_partial = shard::Partial::<
+            TileShards<Rows, KvHeads, Groups, Head, SCALE, 32>,
+            TileRows<Rows>,
+        >::new();
+        let mut tile_lse = shard::Local::<
+            TileShards<Rows, KvHeads, Groups, Head, SCALE, 32>,
+            TileRows<Rows>,
+        >::new();
+        <TileShards<Rows, KvHeads, Groups, Head, SCALE, 32> as shard::Partition>::attend::<
+            TileRows<Rows>,
+            _,
+            _,
+            _,
+        >(
             device,
-            query
-                .view()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head]>(tile),
+            query.view().tile::<Tiles<Rows>, 1, m![
+                { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head
+            ]>(tile),
             chunk
                 .view()
                 .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(0)
                 .tile::<Tiles<Rows>, 1, m![
-                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head
+                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> },
+                    KeyValue = 1 # 2, Cache % 64, Head
                 ]>(tile),
             chunk
                 .view()
                 .tile::<m![KeyValue], 1, Half<RowGroups<Rows>, Head>>(1)
                 .tile::<Tiles<Rows>, 1, m![
-                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head
+                    { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> },
+                    KeyValue = 1 # 2, Cache % 64, Head
                 ]>(tile),
-            bias.view()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Cache % 64]>(tile),
-            partial
-                .view_mut()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head]>(tile),
+            bias.view().tile::<Tiles<Rows>, 1, m![
+                { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Cache % 64
+            ]>(tile),
+            &mut tile_partial,
+            &mut tile_lse,
+        );
+        tile_partial.view().to_dm_view(
+            &mut device.tdma,
+            partial.view_mut().tile::<Tiles<Rows>, 1, m![
+                { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head
+            ]>(tile),
+        );
+        tile_lse.view().to_dm_view(
+            &mut device.tdma,
             lse.view_mut().tile::<Tiles<Rows>, 1, m![
                 { Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, 1 # 8
             ]>(tile),
@@ -532,7 +710,7 @@ mod tests {
     use crate::ops::normalization::tests::random;
     use crate::tensor::axis::Rows;
     use crate::tensor::axis::{Eight, Single, Sixteen};
-    use crate::tensor::cache::Block;
+    use crate::tensor::cache::{Block, Blocks as CacheBlocks};
     use crate::tensor::live::tests::count;
     use crate::tensor::scalar::Value;
     use crate::tests::DEVICE;
@@ -540,11 +718,21 @@ mod tests {
     use std::iter::repeat_n;
 
     axes![Groups = 2];
+    axes![
+        GemmaKv = 1,
+        GemmaGroups = 16,
+        GemmaHead = 512,
+        GemmaRows = 64,
+        GemmaWindows = 1
+    ];
+    type GemmaVirtualKv = super::VirtualKv;
+    type GemmaVirtualGroups = super::VirtualGroups;
 
     type PrefixGroups = QueryGroups<4>;
 
     /// The score multiplier of 128-wide heads, `1 / sqrt(128)`.
     const INVERSE_ROOT: usize = (FRAC_1_SQRT_2 / 8.0).to_bits() as usize;
+    const GEMMA_INVERSE_ROOT: usize = (FRAC_1_SQRT_2 / 16.0).to_bits() as usize;
 
     type Query<Count> = HbmTensor<bf16, Chip, m![Count, KvHeads, Groups, Head]>;
 
@@ -588,6 +776,159 @@ mod tests {
             .forward(&mut *device, (&query, source, bias, rest, Live::all()))
             .view()
             .to_hbm_view(&mut device.tdma, output.view_mut());
+    }
+
+    #[device(chip = 1)]
+    fn attend_gemma4_single_kv(
+        device: &mut Device,
+        query: &HbmTensor<bf16, Chip, m![GemmaRows, GemmaKv, GemmaGroups, GemmaHead]>,
+        blocks: &CacheBlocks<GemmaKv, GemmaHead>,
+        table: &HbmTensor<i32, Chip, m![GemmaRows, GemmaWindows, BlockIndex]>,
+        lengths: &BlockCounts<GemmaRows, GemmaWindows>,
+        bias: &HbmTensor<f32, Chip, m![GemmaRows, GemmaWindows, Cache]>,
+        rest: &Value,
+        output: &mut HbmTensor<
+            bf16,
+            Chip,
+            m![GemmaVirtualKv, GemmaRows, GemmaVirtualGroups, GemmaHead],
+        >,
+    ) {
+        let query = unsafe {
+            query
+                .view()
+                .reshape::<Chip, m![GemmaRows, GemmaVirtualKv, GemmaVirtualGroups, GemmaHead]>()
+        };
+        let query: super::Heads<GemmaRows, GemmaVirtualKv, GemmaVirtualGroups, GemmaHead> =
+            query.to_dm(&mut device.tdma);
+        let history = Paged {
+            blocks,
+            table,
+            lengths,
+        };
+        super::attend_single_kv::<GemmaRows, GemmaKv, GemmaHead, GemmaWindows, GEMMA_INVERSE_ROOT>(
+            device,
+            &query,
+            &history,
+            bias,
+            rest,
+            Live::all(),
+        )
+        .view()
+        .to_hbm_view(&mut device.tdma, output.view_mut());
+    }
+
+    /// Compares the one-KV Gemma 4 gather and tiled attention path with a uniform-weight CPU oracle.
+    #[tokio::test(flavor = "current_thread")]
+    async fn gemma4_single_kv_tiled_attention_matches_cpu_reference() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(attend_gemma4_single_kv.topology());
+        let blocks_count = 4;
+        let pool: Vec<bf16> = (0..blocks_count)
+            .flat_map(|block| {
+                (0..Block::SIZE).flat_map(move |token| {
+                    (0..KeyValue::SIZE).flat_map(move |key_value| {
+                        (0..GemmaHead::SIZE).map(move |channel| {
+                            if key_value == 0 {
+                                bf16::from_f32(0.0)
+                            } else {
+                                bf16::from_f32(
+                                    (block + 1) as f32 * 0.125
+                                        + token as f32 * 0.0078125
+                                        + channel as f32 * 0.0005,
+                                )
+                            }
+                        })
+                    })
+                })
+            })
+            .collect();
+        let blocks = CacheBlocks::<GemmaKv, GemmaHead>::from_rows(&mut device, pool.clone()).await;
+        let visible: Vec<_> = (0..GemmaRows::SIZE)
+            .map(|row| row % Block::SIZE + 1)
+            .collect();
+        let table = HostTensor::<i32, m![GemmaRows, GemmaWindows, BlockIndex]>::from_vec(
+            (0..GemmaRows::SIZE).flat_map(|row| {
+                let offset =
+                    (row % blocks_count) as i32 * CacheBlocks::<GemmaKv, GemmaHead>::BLOCK_STRIDE;
+                std::iter::repeat_n(offset, BlockIndex::SIZE)
+            }),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let lengths =
+            block_counts::<GemmaRows, GemmaWindows>(visible.iter().map(|&tokens| tokens as i32))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let bias = HostTensor::<f32, m![GemmaRows, GemmaWindows, Cache]>::from_vec(
+            visible.iter().flat_map(|&tokens| {
+                (0..Cache::SIZE).map(move |token| if token < tokens { 0.0 } else { PADDING_BIAS })
+            }),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let query = HostTensor::<bf16, m![GemmaRows, GemmaKv, GemmaGroups, GemmaHead]>::zero()
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let rest = count(0).to_hbm(&mut device.pdma).await.unwrap();
+        let mut output =
+            HostTensor::<bf16, m![GemmaVirtualKv, GemmaRows, GemmaVirtualGroups, GemmaHead]>::zero(
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+
+        launch(
+            attend_gemma4_single_kv,
+            (
+                &mut device,
+                &query,
+                &blocks,
+                &table,
+                &lengths,
+                &bias,
+                &rest,
+                &mut output,
+            ),
+        )
+        .await
+        .unwrap();
+        let actual = output
+            .to_host::<m![GemmaVirtualKv, GemmaRows, GemmaVirtualGroups, GemmaHead]>(
+                &mut device.pdma,
+            )
+            .await
+            .unwrap()
+            .into_vec();
+
+        for kv in 0..GemmaVirtualKv::SIZE {
+            for row in 0..GemmaRows::SIZE {
+                for group in 0..GemmaVirtualGroups::SIZE {
+                    for channel in 0..GemmaHead::SIZE {
+                        let block = row % blocks_count;
+                        let want = (0..visible[row])
+                            .map(|token| {
+                                pool[((block * Block::SIZE + token) * 2 + 1) * GemmaHead::SIZE
+                                    + channel]
+                                    .to_f32()
+                            })
+                            .sum::<f32>()
+                            / visible[row] as f32;
+                        let at = ((kv * GemmaRows::SIZE + row) * GemmaVirtualGroups::SIZE + group)
+                            * GemmaHead::SIZE
+                            + channel;
+                        let got = actual[at].to_f32();
+                        assert!(
+                            (got - want).abs() <= 1.0 / 256.0,
+                            "kv {kv}, row {row}, group {group}, channel {channel}: got {got}, want {want}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[device(chip = 1)]
@@ -1663,5 +2004,24 @@ mod tests {
                 .any(|(one, other)| (one - other).abs() > 4.0 / 128.0),
             "the two scales must attend apart by more than the agreement tolerance"
         );
+    }
+
+    /// A single physical head populates every virtual slot, including each row's active lanes.
+    #[test]
+    fn single_kv_gathers_populate_all_virtual_heads() {
+        fn check<R: AxisName>() {
+            type S<R> = super::SingleKvSlices<R, GemmaKv>;
+            for lane in 0..<crate::tensor::mapping::Rows<R>::Lanes as M>::SIZE {
+                for shard in 0..8 {
+                    let reference = S::<R>::map((lane % 4) * 8 + shard);
+                    assert!(matches!(reference, Cell::Index(_)));
+                    for head in 0..GemmaVirtualKv::SIZE {
+                        assert_eq!(S::<R>::map((head * 4 + lane % 4) * 8 + shard), reference);
+                    }
+                }
+            }
+        }
+        check::<Single>();
+        check::<GemmaRows>();
     }
 }

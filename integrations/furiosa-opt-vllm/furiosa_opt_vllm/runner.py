@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeAlias, assert_never
 
 import torch
+from vllm.v1.outputs import ECConnectorOutput
 from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
 
 import furiosa_opt_engine as engine
@@ -99,6 +100,10 @@ class Runner:
         # The LoRA adapters vLLM loads, when it enables LoRA.
         self.adapters: lora.Adapters | None = None
         self.requests: dict[str, CachedRequestState] = {}
+        # Encoder connector rows read by a Gemma 4 decoder from this runner's scheduled calls.
+        self.encoder_cache: dict[str, torch.Tensor] = {}
+        # The EC connector's report for an execution whose sampled tokens are collected later.
+        self.pending_ec_connector_output: ECConnectorOutput | None = None
         # req_id -> the logprobs of fixed token IDs the request asks for at its prompt rows.
         self.prompt_scores: dict[str, TokenScores] = {}
         self.draws: dict[str, dict[int, torch.Tensor]] = {}

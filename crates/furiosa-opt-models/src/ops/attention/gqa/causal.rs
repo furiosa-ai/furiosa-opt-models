@@ -186,6 +186,7 @@ impl<
     type Rows = m![1];
     type Groups = m![Groups];
     type Head = m![Head];
+    type HeadAxis = Head;
     type Keys = ShardKeys;
     type Key = Panel;
 
@@ -234,14 +235,14 @@ impl<
     ) -> Window<Self> {
         let mut partial = Partial::<Self>::new();
         let mut lse = Local::<Self>::new();
-        Self::attend_precise::<m![1], _, _, _, _, _>(
+        Self::attend_precise::<m![1], _, _, _>(
             device,
             query.view(),
             kv.view().tile::<m![KeyValue], 1, Half<Head>>(0),
             kv.view().tile::<m![KeyValue], 1, Half<Head>>(1),
             bias.view(),
-            partial.view_mut(),
-            lse.view_mut(),
+            &mut partial,
+            &mut lse,
         );
         (partial, lse)
     }

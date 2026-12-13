@@ -35,6 +35,86 @@ pub(crate) mod rows;
 pub(crate) mod split;
 pub(crate) mod stream;
 
+/// The output mapping a live projection writes its rows into.
+pub trait OutputMapping<Rows: AxisName, Out: AxisName> {
+    const VALIDATE: ();
+
+    /// Logical axes of the projected features, in their contiguous HBM order. Their product must
+    /// equal `Out`; the wrapper checks this before reshaping.
+    type Features: M;
+    type Clusters: M;
+    type Slices: M;
+    type Elements: M;
+    /// Temporary axes derived from `Out`, so the transfer can match the contraction's source axes.
+    type TransferClusters: M;
+    type TransferSlices: M;
+    type TransferElements: M;
+}
+
+/// A live projection whose output is relaid into a caller-selected device mapping.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(Weight))]
+pub struct MappedOutput<Weight, Mapping>(
+    #[load(rename = "")]
+    #[residency(transparent)]
+    Weight,
+    PhantomData<fn() -> Mapping>,
+);
+
+impl<Weight, Mapping> MappedOutput<Weight, Mapping> {
+    pub(crate) const fn new(weight: Weight) -> Self {
+        Self(weight, PhantomData)
+    }
+}
+
+impl<In: AxisName, Out: AxisName, Rows: AxisName, Chips: M, S: M, F: M, W, Mapping>
+    Op<&Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>> for MappedOutput<W, Mapping>
+where
+    W: Matrix<In = In, Out = Out>,
+    Mapping: OutputMapping<Rows, Out>,
+{
+    type Output =
+        Live<DmTensor<bf16, m![1], Mapping::Clusters, Mapping::Slices, Mapping::Elements>, Rows>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &Live<DmTensor<bf16, m![1], Chips, S, m![Rows, { F }]>, Rows>,
+    ) -> Self::Output {
+        const { Mapping::VALIDATE };
+        const { assert!(Out::SIZE == Mapping::Features::SIZE) };
+        const {
+            assert!(Mapping::TransferClusters::SIZE == Mapping::Clusters::SIZE);
+            assert!(Mapping::TransferSlices::SIZE == Mapping::Slices::SIZE);
+            assert!(Mapping::TransferElements::SIZE == Mapping::Elements::SIZE);
+        }
+        let projected = Affine::new(&self.0, ()).forward(
+            &mut *device,
+            (
+                input.with(PhantomData::<Rows>),
+                input.value().view(),
+                |at| mapping::Rows::<Rows>::group(input.value().view(), at),
+            ),
+        );
+        let mut transferred: DmTensor<
+            bf16,
+            m![1],
+            Mapping::TransferClusters,
+            Mapping::TransferSlices,
+            Mapping::TransferElements,
+        > = DmTensor::new();
+        projected
+            .view()
+            .to_dm_view(&mut device.tdma, transferred.view_mut());
+        // SAFETY: the mapping supplies equal extents and the same flat Out wire order for its
+        // transfer axes and consumer axes; only their names differ.
+        let output = unsafe {
+            transferred.reshape::<m![1], Mapping::Clusters, Mapping::Slices, Mapping::Elements>()
+        };
+        input.with(output)
+    }
+}
+
 /// Multiply BF16 input rows by retained [Out, In] coefficients transposed: its checkpoint's
 /// `weight`, held as `T`, a weight form or the ordinary HBM tensor, owned or borrowed.
 #[derive(DeviceSend, Load, Residency)]

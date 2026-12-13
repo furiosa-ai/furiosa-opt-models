@@ -72,7 +72,7 @@ struct Measured {
 ///
 /// TODO: replace them by a cost-model rule (row replication bytes, slab loads, routing)
 /// calibrated on their times, and delete the entries it matches within 1%.
-const MEASURED: [Measured; 43] = [
+const MEASURED: [Measured; 46] = [
     // Replicated
     Measured {
         input: 512,
@@ -315,6 +315,41 @@ const MEASURED: [Measured; 43] = [
         rows: 8,
         listed: Some(318),
         derived: Some(365),
+    },
+    // Gemma 4's 3840-by-8192 query uses eight 7.5 MiB BF16 output slabs, split between clusters.
+    Measured {
+        input: 3840,
+        output: 8192,
+        parts: 2,
+        blocks: 128,
+        passes: 8,
+        routing: Replicated,
+        rows: 64,
+        listed: None,
+        derived: None,
+    },
+    // Gemma 4's feedforward keeps the same 7.5 MiB BF16 slab as its wide query projection.
+    Measured {
+        input: 3840,
+        output: 15360,
+        parts: 2,
+        blocks: 128,
+        passes: 15,
+        routing: Replicated,
+        rows: 64,
+        listed: None,
+        derived: None,
+    },
+    Measured {
+        input: 15360,
+        output: 3840,
+        parts: 8,
+        blocks: 32,
+        passes: 15,
+        routing: Replicated,
+        rows: 64,
+        listed: None,
+        derived: None,
     },
     Measured {
         input: 6144,
@@ -1026,4 +1061,26 @@ const fn derived(input: usize, output: usize, half: usize) -> (usize, usize, usi
         passes += 1;
     }
     panic!("no row tile fits this projection")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{legal, odd, tiling};
+
+    #[test]
+    fn gemma_feedforward_slabs_fit_the_wide_query_budget() {
+        let query_slab_bytes = 3840 * 8192 * 2 / 8;
+        for (input, output) in [(3840, 15360), (15360, 3840)] {
+            let (chunk, block, passes, _) = tiling(input, output);
+            assert!(legal(input, output, (chunk, block, passes)));
+            assert_eq!(odd(output / (2 * passes * block)), 1);
+            let slices = (input / chunk) * (output / (2 * passes * block));
+            assert_eq!(slices, crate::specialize::SLICES);
+            let slab_bytes = input * output * 2 / passes;
+            assert!(
+                slab_bytes <= query_slab_bytes,
+                "{input} by {output}: {slab_bytes}"
+            );
+        }
+    }
 }

@@ -253,6 +253,21 @@ impl<D: Scalar> AxisName for Step<D> {
     const SIZE: usize = 2 * <mapping::Packet<D> as AxisName>::SIZE;
 }
 
+/// A feature extent rounded up to the next complete two-packet contraction step.
+#[derive(Clone, Debug)]
+struct AlignedInputs<Inputs, D>(PhantomData<(Inputs, D)>);
+
+impl<Inputs: M + 'static, D: Scalar> AxisName for AlignedInputs<Inputs, D> {
+    const NAME: Ident = Ident::new("AlignedInputs");
+    const SIZE: usize =
+        Inputs::SIZE.div_ceil(<Step<D> as AxisName>::SIZE) * <Step<D> as AxisName>::SIZE;
+}
+
+/// The input features with a Top-padded tail so the final contraction step can be partial.
+type PaddedInputs<Inputs, D> = m![{ Inputs } # ({ Symbol<AlignedInputs<Inputs, D>> })];
+/// DMA packets after rounding the feature extent to a complete two-packet step.
+type InputWords<Inputs, D> = m![{ PaddedInputs<Inputs, D> } / ({ Word<D> })];
+
 type Replicated<In, Out, Rows, X = m![1]> =
     DmTensor<bf16, X, Cluster<In, Out>, ProjectionSlices<In, Out>, m![Rows, { Chunked<In, Out> }]>;
 
@@ -907,7 +922,7 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         C: M,
         S: M,
         Rows: M,
-        Inputs: M,
+        Inputs: M + 'static,
         Time: M,
         Lane: M,
         X: M,
@@ -920,11 +935,14 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
         device
             .main
             .begin(weight.view())
-            .fetch::<m![{ Rows }, { Inputs } / ({ Word<D> })], m![In % ({ Word<D> })]>()
-            .collect::<m![{ Rows }, { Inputs } / ({ Word<D> })], m![In % ({ Word<D> })]>()
+            .fetch::<m![{ Rows }, { InputWords<Inputs, D> }], m![{ PaddedInputs<Inputs, D> } % ({ Word<D> })]>()
+            .collect::<
+                m![{ Rows }, { InputWords<Inputs, D> }],
+                m![{ PaddedInputs<Inputs, D> } % ({ Word<D> })],
+            >()
             .contract_outer::<
-                m![{ Rows }, { Inputs } / ({ Symbol<Step<D>> }), { Time }],
-                m![In % ({ Symbol<Step<D>> })],
+                m![{ Rows }, { InputWords<Inputs, D> } / 2, { Time }],
+                m![{ PaddedInputs<Inputs, D> } % ({ Symbol<Step<D>> })],
                 _,
                 _,
                 _,
@@ -1441,11 +1459,47 @@ mod tests {
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
-    axes![Envelope = 256, Hidden = 4096, Narrow = 1024, Wide = 6144];
+    axes![
+        Envelope = 256,
+        Features240 = 240,
+        Hidden = 4096,
+        Narrow = 1024,
+        Wide = 6144
+    ];
 
     type RowMajor<W> = HbmTensor<bf16, m![1], m![Envelope, W]>;
     type Grouped<W> = HbmTensor<bf16, m![1], m![Envelope / 8, W / 16, Envelope % 8, W % 16]>;
     type Weight<In, Out> = Affine<HbmTensor<bf16, m![1], m![Out, In]>, ()>;
+
+    /// The final 32-feature step for 240 BF16 inputs carries 16 live features and 16 top pads.
+    #[test]
+    fn pads_240_features_to_steps_and_trims_the_dead_tail() {
+        type Features = Symbol<Features240>;
+        type Padded = PaddedInputs<Features, bf16>;
+        type Steps =
+            m![{ Padded } / ({ Symbol<Step<bf16>> }), { Padded } % ({ Symbol<Step<bf16>> })];
+
+        assert_eq!(<Padded as M>::SIZE, 256);
+        let padded = <Padded as M>::to_value();
+        let cells = padded.indexes();
+        assert!(
+            cells[..240]
+                .iter()
+                .all(|cell| matches!(cell, Cell::Index(_)))
+        );
+        assert!(
+            cells[240..]
+                .iter()
+                .all(|cell| matches!(cell, Cell::Padding(PaddingKind::Top)))
+        );
+
+        let steps = <Steps as M>::to_value();
+        assert_eq!(steps.size(), 256);
+        assert_eq!(
+            steps.normalize().remove_outermost_padding(),
+            <Features as M>::to_value().normalize()
+        );
+    }
 
     /// The live rows from row `first` of `rows` projected over `before`'s rows.
     #[device(chip = 1)]

@@ -467,3 +467,88 @@ where
         .collect::<io::Result<Vec<_>>>()?;
     embed_rows(&AudioCall(encoder), device, &frames).await
 }
+
+#[cfg(test)]
+mod gemma4_unified_lowering_probes {
+    use crate::{AsyncModule, Function, forward};
+    use furiosa_opt_models::encoder as encoder_model;
+    use furiosa_opt_models::models::vision_language::gemma4_unified;
+    use furiosa_opt_models::tensor::memory::Hbm;
+    use furiosa_opt_std::prelude::Device;
+    use std::io;
+
+    type LoadedModel = gemma4_unified::Encoder<Hbm>;
+    type Model<'a> = <LoadedModel as encoder_model::Encoder>::View<'a>;
+    type VisionSmallRows = <LoadedModel as encoder_model::Vision>::SmallRows;
+    type VisionLargeRows = <LoadedModel as encoder_model::Vision>::LargeRows;
+    type AudioSmallRows = <LoadedModel as encoder_model::Audio>::SmallRows;
+    type AudioLargeRows = <LoadedModel as encoder_model::Audio>::LargeRows;
+    type VisionState = <LoadedModel as encoder_model::Vision>::VisionState;
+    type AudioState = <LoadedModel as encoder_model::Audio>::AudioState;
+
+    type VisionInput<'a, R> = (
+        &'a gemma4_unified::Patches<R>,
+        &'a gemma4_unified::Offsets<R>,
+        &'a gemma4_unified::Offsets<R>,
+        &'a mut gemma4_unified::Rows<R>,
+    );
+    type AudioInput<'a, R> = (
+        &'a gemma4_unified::Frames<R>,
+        &'a mut gemma4_unified::Rows<R>,
+    );
+
+    /// Compile the production `Function::new(..., forward)` launch for each media dispatch shape.
+    /// Referencing these helpers from the test below keeps their concrete launches in the archive
+    /// without opening a device or running an NPU kernel.
+    async fn gemma4_unified_vision_512(
+        device: &mut Device,
+        model: &Model<'_>,
+        state: &mut VisionState,
+        input: VisionInput<'_, VisionSmallRows>,
+    ) -> io::Result<()> {
+        Function::new(model, forward)
+            .forward(device, (), state, input)
+            .await
+    }
+
+    async fn gemma4_unified_vision_2304(
+        device: &mut Device,
+        model: &Model<'_>,
+        state: &mut VisionState,
+        input: VisionInput<'_, VisionLargeRows>,
+    ) -> io::Result<()> {
+        Function::new(model, forward)
+            .forward(device, (), state, input)
+            .await
+    }
+
+    async fn gemma4_unified_audio_512(
+        device: &mut Device,
+        model: &Model<'_>,
+        state: &mut AudioState,
+        input: AudioInput<'_, AudioSmallRows>,
+    ) -> io::Result<()> {
+        Function::new(model, forward)
+            .forward(device, (), state, input)
+            .await
+    }
+
+    async fn gemma4_unified_audio_2304(
+        device: &mut Device,
+        model: &Model<'_>,
+        state: &mut AudioState,
+        input: AudioInput<'_, AudioLargeRows>,
+    ) -> io::Result<()> {
+        Function::new(model, forward)
+            .forward(device, (), state, input)
+            .await
+    }
+
+    #[test]
+    fn media_wrapper_specializations_are_retained_for_archive_compilation() {
+        std::hint::black_box(gemma4_unified_vision_512 as *const ());
+        std::hint::black_box(gemma4_unified_vision_2304 as *const ());
+        std::hint::black_box(gemma4_unified_audio_512 as *const ());
+        std::hint::black_box(gemma4_unified_audio_2304 as *const ());
+    }
+}

@@ -90,7 +90,10 @@ class PositionedEncoderAdapter:
         device: engine.Device,
     ) -> engine.encoder.Audio:
         # EncoderPreprocessOutput preserves feature/mask alignment checked by _audio_result.
-        rows = _audio_rows(item.feature, item.feature_attention_mask, input_width)
+        mask = getattr(item, "feature_attention_mask", None)
+        if mask is None:
+            mask = item.input_features_mask
+        rows = _audio_rows(item.feature, mask, input_width)
         return engine.encoder.Audio(
             engine.HostTensor.from_dlpack(rows.to(dtype=torch.bfloat16)).to_hbm(device)
         )
@@ -195,7 +198,10 @@ def _audio_result(inputs: Mapping[str, object], modality: Modality) -> EncoderRe
     from sglang.srt.managers.schedule_batch import MultimodalDataItem
 
     features = _processor_tensor(inputs, "input_features")
-    masks = _processor_tensor(inputs, "feature_attention_mask")
+    mask_name = (
+        "feature_attention_mask" if "feature_attention_mask" in inputs else "input_features_mask"
+    )
+    masks = _processor_tensor(inputs, mask_name)
     # SGLang 0.5.22 derives audio_feature_lens_raw from feature_attention_mask.sum(-1); use that
     # same mask as the row-count source instead of rechecking the copied length metadata.
     if features.ndim != 3 or masks.ndim != 2 or features.shape[:2] != masks.shape:
@@ -248,7 +254,14 @@ def _preprocess_result(
     output[feature_key] = torch.cat([item.feature for item in items], dim=0)
     grids = torch.cat(item_grids, dim=0)
     output[grid_key] = grids
-    return EncoderResult(mm_inputs=output, grid_thw=grids, token_counts=token_counts)
+    # The encoder keeps physical patch/frame grids. EPD expands one token per valid output row,
+    # so its wire grids describe those rows rather than the processor's padded patch storage.
+    receiver_grids = (
+        grids
+        if grid_key == "audio_feature_lens_raw"
+        else torch.tensor([[1, 1, count] for count in token_counts], dtype=grids.dtype)
+    )
+    return EncoderResult(mm_inputs=output, grid_thw=receiver_grids, token_counts=token_counts)
 
 
 def _processor_tensor(inputs: Mapping[str, object], key: str) -> torch.Tensor:

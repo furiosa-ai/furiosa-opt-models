@@ -143,6 +143,66 @@ def test_refuses_unserved_cache(dtype: str) -> None:
     assert error.value.option == "model_path"
 
 
+def test_language_only_role_is_a_resolved_server_option() -> None:
+    """The plugin parses SGLang's EPD consumer flag before checking the model adapter."""
+    arguments = prepare_server_args(["--model-path", "Qwen/Qwen3-1.7B", "--language-only"])
+    assert Resolved.parse(arguments).language_only
+
+
+@pytest.mark.parametrize(
+    ("flags", "encoder_only", "language_only", "encoder_urls"),
+    [
+        (
+            [
+                "--encoder-only",
+                "--tp-size",
+                "1",
+                "--encoder-transfer-backend",
+                "zmq_to_scheduler",
+                "--port",
+                "30000",
+            ],
+            True,
+            False,
+            [],
+        ),
+        (
+            [
+                "--language-only",
+                "--encoder-transfer-backend",
+                "zmq_to_scheduler",
+                "--encoder-urls",
+                "http://encoder-host:30000",
+            ],
+            False,
+            True,
+            ["http://encoder-host:30000"],
+        ),
+    ],
+)
+def test_gemma_epd_documented_launch_options_parse(
+    flags: list[str],
+    encoder_only: bool,
+    language_only: bool,
+    encoder_urls: list[str],
+) -> None:
+    arguments = prepare_server_args(["--model-path", "unsloth/gemma-4-12b-it-NVFP4", *flags])
+    resolved = Resolved.parse(arguments)
+    assert resolved.encoder_only is encoder_only
+    assert resolved.language_only is language_only
+    assert arguments.encoder_transfer_backend == "zmq_to_scheduler"
+    assert arguments.encoder_urls == encoder_urls
+
+
+def test_refuses_combined_encoder_and_language_roles() -> None:
+    arguments = prepare_server_args(
+        ["--model-path", "Qwen/Qwen3-1.7B", "--encoder-only", "--language-only"]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "language_only"
+
+
 def test_refuses_tensor_parallel_encoder_only() -> None:
     """The encoder-only adapter loads one chip and refuses a requested multi-chip TP layout."""
     arguments = prepare_server_args(

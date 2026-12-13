@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine.media import MediaRows, upload_overrides
 from furiosa_opt_vllm.batch import operand
 from furiosa_opt_vllm.decoder import RELEASED
 
@@ -32,6 +33,15 @@ class Feed:
     fed: Mapping[int, tuple[engine.HbmTensor, int]]
     every: bool
     slots: Mapping[str, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _RequestRows:
+    """One planned request's full row run, host-known prefix and optional device token."""
+
+    rows: list[int]
+    head: list[int]
+    tail: tuple[engine.HbmTensor, int] | None
 
 
 def upload(
@@ -56,24 +66,47 @@ def forward(runner: Runner, decoder: Decoder, call: Call[str], feed: Feed) -> en
         raise RuntimeError(RELEASED)
     # --8<-- [start:execute]
     kept = set(call.kept)
+    planned_rows: list[_RequestRows] = []
+    media_rows: list[list[MediaRows]] = []
+    for planned in call.requests:
+        run = list(planned.rows)
+        tail = feed.fed.get(run[-1])
+        head = run[:-1] if tail is not None else run
+        planned_rows.append(_RequestRows(rows=run, head=head, tail=tail))
+        media_rows.append(
+            media_spans(
+                runner.requests[planned.sequence],
+                runner.encoder_cache,
+                planned.cached,
+                planned.cached + len(head),
+            )
+            if head
+            else []
+        )
+    overrides = upload_overrides(decoder.device, media_rows)
     requests: list[engine.decoder.Request] = []
-    for request in call.requests:
-        run = list(request.rows)
+    for request, plan, media in zip(call.requests, planned_rows, overrides, strict=True):
+        run, head, tail = plan.rows, plan.head, plan.tail
         blocks = runner.requests[request.sequence].block_ids
         last = engine.decoder.Keep.LAST if request.complete else engine.decoder.Keep.NONE
         slot = feed.slots.get(request.sequence)
         # Kept rows end a run, so a run kept from its first row returns every row.
         keep = engine.decoder.Keep.ALL if run[0] in kept else last
         # The last row of a decoding request may take its token from the device.
-        tail = feed.fed.get(run[-1])
-        head = run[:-1] if tail is not None else run
         if head:
             if feed.operand is None:
                 raise RuntimeError("rows with known tokens need the uploaded IDs")
             head_keep = keep if tail is None or feed.every else engine.decoder.Keep.NONE
             tokens = feed.operand[head[0] : head[-1] + 1]
             requests.append(
-                engine.decoder.Request(blocks, request.cached, tokens, head_keep, adapter=slot)
+                engine.decoder.Request(
+                    blocks,
+                    request.cached,
+                    tokens,
+                    head_keep,
+                    adapter=slot,
+                    overrides=media,
+                )
             )
         if tail is not None:
             selector, index = tail

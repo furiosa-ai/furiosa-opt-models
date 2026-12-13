@@ -168,17 +168,23 @@ impl<Hidden: AxisName, Capacity: AxisName, Chips: M + 'static> Fill<Device, Live
     type Rows = Spread<Hidden, Span, Chips>;
 
     fn fill(&self, context: &mut Device, tile: Live<(), Capacity>) -> Self::Rows {
-        const { assert!(Capacity::SIZE.is_multiple_of(Span::SIZE)) };
+        const {
+            assert!(Capacity::SIZE.is_multiple_of(Span::SIZE));
+            assert!(Span::SIZE.is_multiple_of(Tile::SIZE));
+        }
         let mut rows: Self::Rows = DmTensor::new();
         let (_, waves) = tile.groups::<Tile>();
-        for wave in 0..waves {
-            let gathered = self.gather::<Tile>(&mut *context, tile, wave);
-            gathered.view().to_dm_view(
-                &mut context.tdma,
-                rows.view_mut().tile::<m![Span / Tile], 1, m![
-                    Span / Tile = 1 #{!} (Span / Tile), Span % Tile, { Offset<Hidden> }
-                ]>(wave),
-            );
+        #[unroll]
+        for wave in 0..Span::SIZE / Tile::SIZE {
+            if wave < waves {
+                let gathered = self.gather::<Tile>(&mut *context, tile, wave);
+                gathered.view().to_dm_view(
+                    &mut context.tdma,
+                    rows.view_mut().tile::<m![Span / Tile], 1, m![
+                        Span / Tile = 1 #{!} (Span / Tile), Span % Tile, { Offset<Hidden> }
+                    ]>(wave),
+                );
+            }
         }
         rows
     }

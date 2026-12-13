@@ -25,6 +25,51 @@ use furiosa_opt_std::runtime::HostBuffer;
 use std::borrow::{Borrow, Cow};
 use std::marker::PhantomData;
 
+/// Compile-time embedding tile width; nameable because it appears in [`Vectors`] mappings.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct FeatureTile<Hidden>(PhantomData<Hidden>);
+
+impl<Hidden: AxisName> AxisName for FeatureTile<Hidden> {
+    const NAME: Ident = Ident::new("FeatureTile");
+
+    const SIZE: usize = {
+        let mut width = FEATURES;
+        while width > 16 && Hidden::SIZE % width != 0 {
+            width /= 2;
+        }
+        assert!(
+            Hidden::SIZE % width == 0,
+            "embedding width is a multiple of 16"
+        );
+        width
+    };
+}
+
+type FeatureTiles<Hidden> = Symbol<FeatureTile<Hidden>>;
+
+/// The padded slices of one gather, including the full group for 256-feature tiles.
+#[doc(hidden)]
+#[derive(Clone, Debug)]
+pub struct PaddedTileSlices<Hidden>(PhantomData<Hidden>);
+
+impl<Hidden: AxisName> AxisName for PaddedTileSlices<Hidden> {
+    const NAME: Ident = Ident::new("PaddedTileSlices");
+    const SIZE: usize = {
+        let chunks = FeatureTile::<Hidden>::SIZE / 16;
+        let padded = chunks.next_power_of_two();
+        let minimum = if FeatureTile::<Hidden>::SIZE == 256 {
+            32
+        } else {
+            8
+        };
+        if padded < minimum { minimum } else { padded }
+    };
+}
+
+type TileFeatureSlices<Hidden> =
+    m![{ m![Hidden % ({ FeatureTiles<Hidden> }) / 16] } # ({ Symbol<PaddedTileSlices<Hidden>> })];
+
 /// The ids of `Rows` tokens, a packet of eight per row group as the DMA moves them; the lanes past
 /// `Rows` are ignored.
 pub type Ids<Rows, Chips = Chip> = HbmTensor<i32, Chips, Packets<Rows>>;
@@ -170,9 +215,11 @@ pub type Vectors<Hidden, Rows, Chips = Chip> = DmTensor<
     bf16,
     Chips,
     m![Rows / ({ Symbol<Lanes<Rows>> }) % ({ Symbol<Clusters<Rows>> }) # 2],
-    m![Rows % ({ Symbol<Lanes<Rows>> }) # 8, Hidden % { FEATURES } / 16],
+    // Row packets use eight lanes; the padded tile axis contributes 8, 16 or 32 slices, keeping
+    // the physical slice extent at a supported 64, 128 or 256.
+    m![Rows % ({ Symbol<Lanes<Rows>> }) # 8, { TileFeatureSlices<Hidden> }],
     m![
-        Hidden / { FEATURES },
+        Hidden / ({ FeatureTiles<Hidden> }),
         Rows / ({ Symbol<Lanes<Rows>> }) / ({ Symbol<Clusters<Rows>> }),
         Hidden % 16
     ],
@@ -192,28 +239,29 @@ where
     ) -> Vectors<Hidden, Rows, Chips> {
         let weight: &HbmTensor<bf16, Chips, m![Vocabulary, Hidden]> = self.weight.borrow();
         let mut output = DmTensor::new();
-        for tile in 0..(Hidden::SIZE / FEATURES) {
+        for tile in 0..(Hidden::SIZE / FeatureTile::<Hidden>::SIZE) {
             let gathered: DmTensor<
                 bf16,
                 Chips,
                 m![{ Layout<Rows>::Spatial } # 2],
-                m![{ Layout<Rows>::Lanes } # 8, Hidden % { FEATURES } / 16],
+                m![{ Layout<Rows>::Lanes } # 8, { TileFeatureSlices<Hidden> }],
                 m![{ Layout<Rows>::Serial }, Hidden % 16],
             > = weight
                 .view()
-                .tile::<m![Hidden / { FEATURES }], 1, m![
-                    Vocabulary, Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }),
-                    Hidden % { FEATURES }
+                .tile::<m![Hidden / ({ FeatureTiles<Hidden> })], 1, m![
+                    Vocabulary, Hidden / ({ FeatureTiles<Hidden> }) = 1 # (Hidden / ({ FeatureTiles<Hidden> })),
+                    Hidden % ({ FeatureTiles<Hidden> })
                 ]>(tile)
                 .gather::<m![Vocabulary], m![
-                    Hidden / { FEATURES } = 1 # (Hidden / { FEATURES }), Hidden % { FEATURES }
+                    Hidden / ({ FeatureTiles<Hidden> }) = 1 # (Hidden / ({ FeatureTiles<Hidden> })),
+                    Hidden % ({ FeatureTiles<Hidden> })
                 ]>()
                 .by_byte_offsets(offsets)
                 .to_dm(&mut device.tdma);
             gathered.view().to_dm_view(
                 &mut device.tdma,
-                output.view_mut().tile::<m![Hidden / { FEATURES }], 1, m![
-                    1 #{!} (Hidden / { FEATURES }), { Layout<Rows>::Serial }, Hidden % 16
+                output.view_mut().tile::<m![Hidden / ({ FeatureTiles<Hidden> })], 1, m![
+                    1 #{!} (Hidden / ({ FeatureTiles<Hidden> })), { Layout<Rows>::Serial }, Hidden % 16
                 ]>(tile),
             );
         }
@@ -504,26 +552,29 @@ impl<Hidden: AxisName, Rows: AxisName, Env: Copy, Chips: M + 'static>
             return live.with(Module::forward(&self, device, env, &mut (), value));
         }
         // Gathered rows split each step of `Lanes * Clusters` rows over clusters and slices, so a
-        // step is the smallest copy.
+        // step is the smallest copy. `Layout::Serial` is the exact quotient by that step.
         let step = Lanes::<Rows>::SIZE * Clusters::<Rows>::SIZE;
         let mut output: Spread<Hidden, Rows, Chips> = DmTensor::new();
-        for serial in 0..(live.rows() + step - 1) / step {
-            value
-                .view()
-                .tile::<Layout<Rows>::Serial, 1, m![
-                    Hidden / 512,
-                    { Layout<Rows>::Serial } = 1 # ({ Layout<Rows>::Serial }),
-                    Hidden % 16
-                ]>(serial)
-                .to_dm_view(
-                    &mut device.tdma,
-                    output.view_mut().tile::<Layout<Rows>::Serial, 1, m![
-                        { Layout<Rows>::Serial } = 1 #{!} ({ Layout<Rows>::Serial }),
-                        { Layout<Rows>::Spatial },
-                        { Layout<Rows>::Lanes },
-                        Hidden % ({ Symbol<Chunk<Hidden>> })
-                    ]>(serial),
-                );
+        #[unroll]
+        for serial in 0..<Layout<Rows>::Serial as M>::SIZE {
+            if serial * step < live.rows() {
+                value
+                    .view()
+                    .tile::<Layout<Rows>::Serial, 1, m![
+                        Hidden / ({ FeatureTiles<Hidden> }),
+                        { Layout<Rows>::Serial } = 1 # ({ Layout<Rows>::Serial }),
+                        Hidden % 16
+                    ]>(serial)
+                    .to_dm_view(
+                        &mut device.tdma,
+                        output.view_mut().tile::<Layout<Rows>::Serial, 1, m![
+                            { Layout<Rows>::Serial } = 1 #{!} ({ Layout<Rows>::Serial }),
+                            { Layout<Rows>::Spatial },
+                            { Layout<Rows>::Lanes },
+                            Hidden % ({ Symbol<Chunk<Hidden>> })
+                        ]>(serial),
+                    );
+            }
         }
         live.with(output)
     }
@@ -625,28 +676,63 @@ mod tests {
     use furiosa_opt_std::runtime::launch;
 
     use crate::ops::normalization::{Blocked, RowMajor};
-    use crate::tensor::axis::{Eight, Single, Sixteen};
+    use crate::tensor::axis::{Eight, Lanes, Single, Sixteen};
     use crate::tensor::form::Weight;
     use crate::tensor::live::Live;
+    use crate::tensor::mapping::{Clusters, Rows as Layout};
     use crate::tensor::parallel::{Parallelism, Replicated};
     use crate::tensor::{live::tests::count, scalar::Value};
     use crate::{Module, Op};
 
-    use super::{Embedding, Ids};
+    use super::{Embedding, FeatureTile, Ids, PaddedTileSlices, Vectors};
     use crate::tensor::mapping::Packets;
     use std::io;
     use std::marker::PhantomData;
 
-    axes![Table = 64, Served = 1024, Wide = 5120];
+    axes![Table = 64, Served = 1024, Wide = 5120, GemmaHidden = 3840];
 
     type Chip = m![1];
-
     type Two = <Replicated<2> as Parallelism>::Chip;
-
-    axes![Model = 4096];
-
     /// A launch's rows: the span gathers' rows, as every launch names them.
     type Capacity = crate::tensor::axis::Rows<1024>;
+
+    /// Keep catalog tile widths and map Gemma as fifteen tiles with 16 active feature slices.
+    #[test]
+    fn feature_tiles_cover_gemma_hidden_with_sixteen_active_slices() {
+        assert_eq!(FeatureTile::<Served>::SIZE, 512);
+        assert_eq!(FeatureTile::<Wide>::SIZE, 512);
+        let tile = FeatureTile::<GemmaHidden>::SIZE;
+        assert_eq!(tile, 256);
+        assert_eq!(GemmaHidden::SIZE / tile, 15);
+        assert_eq!(tile / 16, 16);
+        assert_eq!(PaddedTileSlices::<GemmaHidden>::SIZE, 32);
+        let _: Option<Vectors<GemmaHidden, Eight>> = None;
+    }
+
+    /// Static live-row iteration keeps the previous ceil-sized copy set at every live count.
+    #[test]
+    fn live_reorder_static_bound_covers_every_copy_containing_live_rows() {
+        fn assert_coverage<Rows: AxisName>() {
+            let step = Lanes::<Rows>::SIZE * Clusters::<Rows>::SIZE;
+            let serials = <Layout<Rows>::Serial as M>::SIZE;
+            assert_eq!(serials * step, Rows::SIZE);
+
+            for live_rows in 0..=Rows::SIZE {
+                let dynamic_copies = (live_rows + step - 1) / step;
+                let static_copies = (0..serials)
+                    .filter(|&serial| serial * step < live_rows)
+                    .count();
+                assert_eq!(static_copies, dynamic_copies, "{live_rows} live rows");
+            }
+        }
+
+        assert_coverage::<Single>();
+        assert_coverage::<Eight>();
+        assert_coverage::<Sixteen>();
+        assert_coverage::<Capacity>();
+    }
+
+    axes![Model = 4096];
 
     #[device(chip = 1)]
     fn forward<Vocabulary: AxisName, Hidden: AxisName, Rows: AxisName>(

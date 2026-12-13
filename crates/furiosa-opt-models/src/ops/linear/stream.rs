@@ -22,15 +22,20 @@ use std::borrow::Borrow;
 /// A slice's vocabulary rows one pass holds: the most rows, at most `vocabulary::ROWS` and whole
 /// multiples of `vocabulary::STEP`, that split the slice's `Block` of rows into passes.
 #[derive(Clone, Debug)]
-pub(crate) struct Pass<Block>(PhantomData<Block>);
+pub(crate) struct Pass<Hidden, V>(PhantomData<(Hidden, V)>);
 
-impl<Block: M + 'static> AxisName for Pass<Block> {
+impl<Hidden: AxisName, V: AxisName> AxisName for Pass<Hidden, V> {
     const NAME: Ident = Ident::new("Pass");
 
-    const SIZE: usize = vocabulary::pass(<Block as M>::SIZE, vocabulary::ROWS, vocabulary::STEP);
+    const SIZE: usize = vocabulary::pass(
+        <Block<Hidden, V> as M>::SIZE,
+        <Chunk<Hidden> as M>::SIZE,
+        vocabulary::ROWS,
+        vocabulary::STEP,
+    );
 }
 
-pub(crate) type PassRows<Hidden, V> = Symbol<Pass<Block<Hidden, V>>>;
+pub(crate) type PassRows<Hidden, V> = Symbol<Pass<Hidden, V>>;
 
 /// The hidden features each slice contracts, its block of every hidden row.
 #[derive(Clone, Debug)]
@@ -66,7 +71,7 @@ pub(crate) type Reduced<Hidden, V> = m![
 
 /// A vocabulary row's row groups, padded by one: a 512-byte step would hit the same four of a
 /// slice's sixteen banks each cycle, which the emitter serializes against the weight stream.
-type PaddedGroups = m![17];
+pub(crate) type PaddedGroups = m![17];
 
 /// One pass's logits of every row, in its vocabulary block's reduced slice.
 pub(crate) type Logits<Hidden, V, Rows, Chips = Chip> = DmTensor<
@@ -123,7 +128,7 @@ pub(crate) type Column<Hidden, V> = m![
     V % ({ PassRows<Hidden, V> })
 ];
 
-/// Every row's logits into `candidates`, pass by pass while each pass is live.
+/// Every row's logits into argmax, pass by pass while each pass is live.
 impl<'c, Hidden, V, Rows, Matrix, Offset, Chips: M + 'static>
     Op<(
         &Spread<Hidden, Rows, Chips>,
@@ -479,6 +484,48 @@ fn stage<
             ], m![Hidden % 16]>()
             .to_trf()
     }
+}
+
+/// Every row's logits transformed before the pass is sent to argmax.
+#[inline(always)]
+pub(crate) fn transformed_candidates<
+    Hidden,
+    V,
+    Rows,
+    Matrix,
+    Offset,
+    Transform,
+    Chips: M + 'static,
+>(
+    device: &mut Device,
+    projection: &Affine<Matrix, Offset>,
+    input: &Spread<Hidden, Rows, Chips>,
+    candidates: &mut Candidates<'_, Hidden, V, Rows, Chips>,
+    transform: &Transform,
+) where
+    Hidden: AxisName,
+    V: AxisName,
+    Rows: AxisName,
+    Matrix: Borrow<HbmTensor<bf16, Chips, m![V, Hidden]>>,
+    Offset: Borrow<Columns<Hidden, V, f32, Chips>>,
+    Transform:
+        for<'a> Op<&'a Logits<Hidden, V, Rows, Chips>, Output = Logits<Hidden, V, Rows, Chips>>,
+{
+    let bias = projection.bias.borrow();
+    let lanes = stage::<Hidden, V, Rows, Groups<Rows>, _, _>(device, input.view());
+    stream(
+        device,
+        projection.weight.borrow(),
+        |device, weight, pass| {
+            let logits: Logits<Hidden, V, Rows, Chips> =
+                biased(device, (weight, &lanes, bias), pass, |sums| {
+                    sums.commit_trim::<m![{ Layout<Rows>::Lanes } # 8]>()
+                        .commit()
+                });
+            let logits = transform.forward(&mut *device, &logits);
+            candidates.push(device, &logits, pass);
+        },
+    );
 }
 
 #[cfg(test)]

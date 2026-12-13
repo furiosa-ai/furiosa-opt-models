@@ -3,8 +3,7 @@
 
 #![deny(clippy::arbitrary_source_item_ordering)]
 
-/// Features one gather moves of a row: 16 divides it and it divides 4096 = 256 * 16, so a tile
-/// fills 32 slices and `Hidden / FEATURES` gathers cover any such width.
+/// Maximum feature width of one embedding gather; a smaller divisor is selected per hidden width.
 pub(crate) const FEATURES: usize = 512;
 
 /// The pieces of a copy between HBM buffers.

@@ -36,6 +36,37 @@ pub struct Interleave<C, const ORDER: &'static [Branch]> {
     pub layers: C,
 }
 
+/// A borrowed layer collection whose interleaved groups have separate call contexts.
+#[derive(DeviceSend)]
+pub struct PerGroup<C>(pub C);
+
+impl<'e, X, E, Shared: Copy, S, C, const GROUPS: usize> Collection<X, (&'e [E; GROUPS], Shared), S>
+    for PerGroup<C>
+where
+    C: Collection<X, (&'e E, Shared), S>,
+{
+    type Output = C::Output;
+    const COUNT: usize = C::COUNT;
+
+    fn apply(
+        &self,
+        device: &mut Device,
+        (groups, shared): (&'e [E; GROUPS], Shared),
+        state: S,
+        hidden: X,
+        index: usize,
+    ) -> Self::Output {
+        const { assert!(GROUPS > 0) };
+        self.0.apply(
+            device,
+            (&groups[index % GROUPS], shared),
+            state,
+            hidden,
+            index,
+        )
+    }
+}
+
 impl<A, B, const FIRST: usize, const SECOND: usize, const ORDER: &'static [Branch]>
     Interleave<([A; FIRST], [B; SECOND]), ORDER>
 {
@@ -193,8 +224,8 @@ impl<
     const ORDER: &'static [Branch],
 > Module<X, (PEnv, QEnv), &'s mut ([PState; FIRST], [QState; SECOND])> for Interleave<(P, Q), ORDER>
 where
-    P: Collection<X, PEnv, &'s mut PState, Output = X>,
-    Q: Collection<X, QEnv, &'s mut QState, Output = X>,
+    for<'slot> P: Collection<X, PEnv, &'slot mut PState, Output = X>,
+    for<'slot> Q: Collection<X, QEnv, &'slot mut QState, Output = X>,
 {
     type Output = X;
 
@@ -207,7 +238,8 @@ where
     ) -> X {
         const {
             assert!(
-                P::COUNT == FIRST && Q::COUNT == SECOND,
+                <P as Collection<X, PEnv, &'s mut PState>>::COUNT == FIRST
+                    && <Q as Collection<X, QEnv, &'s mut QState>>::COUNT == SECOND,
                 "one state slot for each layer"
             )
         };
@@ -220,15 +252,14 @@ where
                 order.counts,
             )
         };
-        let (mut first, mut second) = (first.iter_mut(), second.iter_mut());
         for group in 0..groups {
             let (mut a, mut b) = (0, 0);
             #[unroll]
             for offset in 0..period {
                 match a < counts[0] && positions[a] == offset {
                     true => {
-                        let slot = first.next().expect("one slot for each first layer");
                         let index = group * counts[0] + a;
+                        let slot = &mut first[index];
                         hidden = self
                             .layers
                             .0
@@ -236,8 +267,8 @@ where
                         a += 1;
                     }
                     false => {
-                        let slot = second.next().expect("one slot for each second layer");
                         let index = group * counts[1] + b;
+                        let slot = &mut second[index];
                         hidden = self
                             .layers
                             .1
@@ -270,9 +301,9 @@ impl<
 > Module<X, (PEnv, QEnv, REnv), &'s mut ([PState; FIRST], [QState; SECOND], [RState; THIRD])>
     for Interleave<(P, Q, R), ORDER>
 where
-    P: Collection<X, PEnv, &'s mut PState, Output = X>,
-    Q: Collection<X, QEnv, &'s mut QState, Output = X>,
-    R: Collection<X, REnv, &'s mut RState, Output = X>,
+    for<'slot> P: Collection<X, PEnv, &'slot mut PState, Output = X>,
+    for<'slot> Q: Collection<X, QEnv, &'slot mut QState, Output = X>,
+    for<'slot> R: Collection<X, REnv, &'slot mut RState, Output = X>,
 {
     type Output = X;
 
@@ -285,7 +316,9 @@ where
     ) -> X {
         const {
             assert!(
-                P::COUNT == FIRST && Q::COUNT == SECOND && R::COUNT == THIRD,
+                <P as Collection<X, PEnv, &'s mut PState>>::COUNT == FIRST
+                    && <Q as Collection<X, QEnv, &'s mut QState>>::COUNT == SECOND
+                    && <R as Collection<X, REnv, &'s mut RState>>::COUNT == THIRD,
                 "one state slot for each layer"
             )
         };
@@ -298,30 +331,29 @@ where
                 order.counts,
             )
         };
-        let mut slots = (first.iter_mut(), second.iter_mut(), third.iter_mut());
         for group in 0..groups {
             let (mut a, mut b, mut c) = (0, 0, 0);
             #[unroll]
             for offset in 0..period {
                 if a < counts[0] && positions.0[a] == offset {
-                    let slot = slots.0.next().expect("one slot for each first layer");
                     let index = group * counts[0] + a;
+                    let slot = &mut first[index];
                     hidden = self
                         .layers
                         .0
                         .apply(&mut *device, env.0, slot, hidden, index);
                     a += 1;
                 } else if b < counts[1] && positions.1[b] == offset {
-                    let slot = slots.1.next().expect("one slot for each second layer");
                     let index = group * counts[1] + b;
+                    let slot = &mut second[index];
                     hidden = self
                         .layers
                         .1
                         .apply(&mut *device, env.1, slot, hidden, index);
                     b += 1;
                 } else {
-                    let slot = slots.2.next().expect("one slot for each third layer");
                     let index = group * counts[2] + c;
+                    let slot = &mut third[index];
                     hidden = self
                         .layers
                         .2

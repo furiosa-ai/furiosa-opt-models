@@ -269,6 +269,29 @@ impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select> {
     }
 }
 
+/// A greedy vocabulary head whose live logits are transformed before argmax.
+#[derive(DeviceSend)]
+pub struct CappedGreedy<H: AxisName, V: AxisName, Head, Select, Cap> {
+    /// The projection onto the padded vocabulary.
+    pub head: Head,
+    /// The first maximum of each row's transformed logits.
+    pub argmax: Select,
+    /// The transform applied to every logit pass.
+    pub cap: Cap,
+    shape: PhantomData<(H, V)>,
+}
+
+impl<H: AxisName, V: AxisName, Head, Select, Cap> CappedGreedy<H, V, Head, Select, Cap> {
+    pub const fn new(head: Head, argmax: Select, cap: Cap) -> Self {
+        Self {
+            head,
+            argmax,
+            cap,
+            shape: PhantomData,
+        }
+    }
+}
+
 /// A greedy head with its bias and the argmax's indices in data memory, where each call's passes
 /// read them.
 pub(crate) type InDm<'a, H, V> = Greedy<
@@ -278,9 +301,45 @@ pub(crate) type InDm<'a, H, V> = Greedy<
     Argmax<V, Chip, Columns<H, V, i32>>,
 >;
 
+type Streamed<'a, H, V> = Affine<&'a HbmTensor<bf16, Chip, m![V, H]>, Columns<H, V, f32>>;
+
 /// A greedy head whose projection's weight, bias and argmax ranks are held as `W`, `B` and `I`:
 /// HBM tensors, or borrows of them in a borrowed tree.
 type Tree<H, V, W, B, I> = Greedy<H, V, Affine<W, B>, Argmax<V, Chip, I>>;
+
+type CappedInDm<'a, H, V, Cap> = CappedGreedy<
+    H,
+    V,
+    Affine<&'a HbmTensor<bf16, Chip, m![V, H]>, Columns<H, V, f32>>,
+    Argmax<V, Chip, Columns<H, V, i32>>,
+    Cap,
+>;
+
+type CappedTree<H, V, W, B, I, Cap> = CappedGreedy<H, V, Affine<W, B>, Argmax<V, Chip, I>, Cap>;
+
+/// Sends each vocabulary pass to argmax, optionally transforming the live logits first.
+pub(crate) trait Cap<H: AxisName, V: AxisName> {
+    fn project<R: AxisName, Env: Copy>(
+        &self,
+        device: &mut Device,
+        env: Env,
+        projection: (&Streamed<'_, H, V>, &Spread<H, R>),
+        candidates: &mut reduction::Candidates<'_, H, V, R>,
+    );
+}
+
+impl<H: AxisName, V: AxisName, C: Cap<H, V>> Cap<H, V> for &C {
+    #[inline(always)]
+    fn project<R: AxisName, Env: Copy>(
+        &self,
+        device: &mut Device,
+        env: Env,
+        projection: (&Streamed<'_, H, V>, &Spread<H, R>),
+        candidates: &mut reduction::Candidates<'_, H, V, R>,
+    ) {
+        (**self).project(device, env, projection, candidates);
+    }
+}
 
 impl<H: AxisName, V: AxisName, W, B, I> Tree<H, V, W, B, I>
 where
@@ -297,6 +356,28 @@ where
                 columns.forward(&mut *device, (), &mut (), self.head.bias.borrow()),
             ),
             self.argmax.to_dm(device),
+        )
+    }
+}
+
+impl<H: AxisName, V: AxisName, W, B, I, Capper> CappedTree<H, V, W, B, I, Capper>
+where
+    W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
+    B: Borrow<HbmTensor<f32, Chip, m![V]>>,
+    I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+{
+    pub(crate) fn to_dm<'a>(&'a self, device: &mut Device) -> CappedInDm<'a, H, V, &'a Capper>
+    where
+        Capper: Cap<H, V>,
+    {
+        let columns = ToDm::<H>(PhantomData);
+        CappedGreedy::new(
+            Affine::new(
+                self.head.weight.borrow(),
+                columns.forward(&mut *device, (), &mut (), self.head.bias.borrow()),
+            ),
+            self.argmax.to_dm(device),
+            &self.cap,
         )
     }
 }
@@ -406,6 +487,135 @@ where
     }
 }
 
+impl<'a, H: AxisName, V: AxisName, W, B, I, Capper> Load<&'a Checkpoint>
+    for CappedTree<H, V, W, B, I, Capper>
+where
+    W: for<'t> Load<&'t Table<'t, V, H>>,
+    B: Load<HostTensor<f32, m![{ Chip }, { m![V] }]>>,
+    Argmax<V, Chip, I>: Load<&'a Checkpoint>,
+    Capper: Load<&'a Checkpoint>,
+{
+    fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        context.checkpoint(from, |cx| {
+            let mut children = Children::default();
+            let weight = cx.field("head", "", |cx| {
+                cx.field("weight", "weight", |cx| {
+                    cx.compare(from)?;
+                    let table = Embedding::<V, H, Chip>::table(from, cx)?;
+                    W::load(cx, &*table)
+                })
+            });
+            let weight = children.ask(weight)?;
+            let bias = cx.field("head", "", |cx| {
+                cx.field("bias", "bias", |cx| {
+                    let tokens = Embedding::<V, H, Chip>::tokens(from, cx)?;
+                    let bias = (0..V::SIZE).map(|row| if row < tokens { 0.0 } else { f32::MIN });
+                    B::load(cx, HostTensor::from_vec(bias.collect::<Vec<_>>()))
+                })
+            });
+            let bias = children.ask(bias)?;
+            let argmax = cx.field("argmax", "argmax", |cx| {
+                Argmax::<V, Chip, I>::load(cx, from)
+            });
+            let argmax = children.ask(argmax)?;
+            let cap = cx.field("cap", "", |cx| Capper::load(cx, from));
+            let cap = children.ask(cap)?;
+            let parts = weight.zip(bias).zip(argmax).zip(cap);
+            children.node(parts).map(|(((weight, bias), argmax), cap)| {
+                CappedGreedy::new(Affine::new(weight, bias), argmax, cap)
+            })
+        })
+    }
+}
+
+impl<'t, 's, H: AxisName, V: AxisName, W: 'static, B, I, Capper>
+    Load<(&'t mut CappedTree<H, V, W, B, I, Capper>, &'s Checkpoint)>
+    for &'t mut CappedTree<H, V, W, B, I, Capper>
+where
+    for<'u> &'u mut W: Load<(&'u mut W, HostTensor<bf16, m![V, H]>)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (&'t mut CappedTree<H, V, W, B, I, Capper>, &'s Checkpoint),
+    ) -> Result<Self, LoadError> {
+        let write = |cx: &mut Context<'_>| {
+            let table = Embedding::<V, H, Chip>::table(from, cx)?;
+            <&mut W as Load<_>>::load(cx, (&mut into.head.weight, table()?)).map(drop)
+        };
+        context.checkpoint(from, |cx| {
+            cx.field("head", "", |cx| {
+                cx.field("weight", "weight", |cx| {
+                    cx.rule(|cx| cx.overwrite::<W>(from, write), |_, ()| Ok(()))
+                })
+            })
+        })?;
+        Ok(into)
+    }
+}
+
+impl<
+    'a,
+    H: AxisName,
+    V: AxisName,
+    W,
+    B,
+    I,
+    Capper,
+    SourceWeight,
+    SourceBias,
+    SourceIndex,
+    SourceCap,
+> Load<&'a CappedTree<H, V, SourceWeight, SourceBias, SourceIndex, SourceCap>>
+    for CappedTree<H, V, W, B, I, Capper>
+where
+    Affine<W, B>: Load<&'a Affine<SourceWeight, SourceBias>>,
+    Argmax<V, Chip, I>: Load<&'a Argmax<V, Chip, SourceIndex>>,
+    Capper: Load<&'a SourceCap>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        from: &'a CappedTree<H, V, SourceWeight, SourceBias, SourceIndex, SourceCap>,
+    ) -> Result<Self, LoadError> {
+        let head = context.field("head", "", |cx| Load::load(cx, &from.head))?;
+        let argmax = context.field("argmax", "argmax", |cx| Load::load(cx, &from.argmax))?;
+        let cap = context.field("cap", "", |cx| Load::load(cx, &from.cap))?;
+        Ok(CappedGreedy::new(head, argmax, cap))
+    }
+}
+
+impl<'t, H: AxisName, V: AxisName, W, B, I, Capper>
+    Load<(
+        &'t mut CappedTree<H, V, W, B, I, Capper>,
+        CappedTree<H, V, W, B, I, Capper>,
+    )> for &'t mut CappedTree<H, V, W, B, I, Capper>
+where
+    for<'u> &'u mut Affine<W, B>: Load<(&'u mut Affine<W, B>, Affine<W, B>)>,
+    for<'u> &'u mut Argmax<V, Chip, I>: Load<(&'u mut Argmax<V, Chip, I>, Argmax<V, Chip, I>)>,
+    for<'u> &'u mut Capper: Load<(&'u mut Capper, Capper)>,
+{
+    fn load(
+        context: &mut Context<'_>,
+        (into, from): (
+            &'t mut CappedTree<H, V, W, B, I, Capper>,
+            CappedTree<H, V, W, B, I, Capper>,
+        ),
+    ) -> Result<Self, LoadError> {
+        let CappedGreedy {
+            head, argmax, cap, ..
+        } = from;
+        context.field("head", "", |cx| {
+            <&mut Affine<W, B> as Load<_>>::load(cx, (&mut into.head, head))
+        })?;
+        context.field("argmax", "argmax", |cx| {
+            <&mut Argmax<V, Chip, I> as Load<_>>::load(cx, (&mut into.argmax, argmax))
+        })?;
+        context.field("cap", "", |cx| {
+            <&mut Capper as Load<_>>::load(cx, (&mut into.cap, cap))
+        })?;
+        Ok(into)
+    }
+}
+
 /// Each row's token; every row of the envelope is projected.
 impl<H: AxisName, V: AxisName, R: AxisName, Env: Copy> Module<&Spread<H, R>, Env, &mut ()>
     for InDm<'_, H, V>
@@ -426,6 +636,28 @@ impl<H: AxisName, V: AxisName, R: AxisName, Env: Copy> Module<&Spread<H, R>, Env
     }
 }
 
+impl<H: AxisName, V: AxisName, R: AxisName, Capper, Env: Copy> Module<&Spread<H, R>, Env, &mut ()>
+    for CappedInDm<'_, H, V, Capper>
+where
+    Capper: Cap<H, V>,
+{
+    type Output = reduction::Selected<R>;
+
+    #[inline(always)]
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        input: &Spread<H, R>,
+    ) -> reduction::Selected<R> {
+        let mut candidates = self.argmax.candidates::<R>();
+        self.cap
+            .project(device, env, (&self.head, input), &mut candidates);
+        self.argmax.forward(device, env, &mut (), candidates)
+    }
+}
+
 impl<H: AxisName, V: AxisName, R: AxisName, W, B, I, Env: Copy>
     Module<&mut Rows<'_, bf16, H, R>, Env, &mut ()> for Tree<H, V, W, B, I>
 where
@@ -435,6 +667,32 @@ where
 {
     type Output = HbmTensor<i32, Chip, m![R]>;
 
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        input: &mut Rows<'_, bf16, H, R>,
+    ) -> Self::Output {
+        let hidden = ToDm::<H>(PhantomData).forward(&mut *device, env, &mut (), &*input);
+        let tokens = self
+            .to_dm(&mut *device)
+            .forward(&mut *device, env, &mut (), &hidden);
+        Store.forward(device, env, &mut (), &tokens)
+    }
+}
+
+impl<H: AxisName, V: AxisName, R: AxisName, W, B, I, Capper, Env: Copy>
+    Module<&mut Rows<'_, bf16, H, R>, Env, &mut ()> for CappedTree<H, V, W, B, I, Capper>
+where
+    W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
+    B: Borrow<HbmTensor<f32, Chip, m![V]>>,
+    I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+    Capper: Cap<H, V>,
+{
+    type Output = HbmTensor<i32, Chip, m![R]>;
+
+    #[inline(always)]
     fn forward(
         &self,
         device: &mut Device,
@@ -465,18 +723,25 @@ impl<H: AxisName> Classifier<H> {
         selected: &Selected<Capacity>,
         scores: &mut HbmTensor<f32, Chip, m![Capacity, { Symbol<affine::Columns> }]>,
     ) {
+        const {
+            assert!(Capacity::SIZE.is_multiple_of(Span::SIZE));
+        }
         let chosen = Live::<(), Capacity>::read(&selected.live);
-        for index in 0..chosen.count::<Span>() {
-            let tile = chosen.tile::<Span>(index);
-            let rows = selected.span(&mut *context, hidden, tile);
-            let mut span = HbmTensor::<f32, Chip, m![Span, { Symbol<affine::Columns> }]>::new();
-            crate::Op::forward(&self.0, &mut *context, (&rows, &mut span));
-            span.view().to_hbm_view(
-                &mut context.tdma,
-                scores.view_mut().tile::<m![Capacity], { Span::SIZE }, m![
-                    Capacity = { Span::SIZE } #{!} Capacity, { Symbol<affine::Columns> }
-                ]>(tile.start()),
-            );
+        #[unroll]
+        for index in 0..Capacity::SIZE / Span::SIZE {
+            let start = index * Span::SIZE;
+            let tile = chosen.subrange(start, Span::SIZE);
+            if tile.rows() > 0 {
+                let rows = selected.span(&mut *context, hidden, tile);
+                let mut span = HbmTensor::<f32, Chip, m![Span, { Symbol<affine::Columns> }]>::new();
+                crate::Op::forward(&self.0, &mut *context, (&rows, &mut span));
+                span.view().to_hbm_view(
+                    &mut context.tdma,
+                    scores.view_mut().tile::<m![Capacity], { Span::SIZE }, m![
+                        Capacity = { Span::SIZE } #{!} Capacity, { Symbol<affine::Columns> }
+                    ]>(start),
+                );
+            }
         }
     }
 }

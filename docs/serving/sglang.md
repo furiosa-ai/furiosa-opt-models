@@ -26,6 +26,9 @@ The platform accepts these values:
 | `--enable-deterministic-inference` | Off, or on to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) with the radix cache on |
 | `--enable-hierarchical-cache` | A model without recurrent state, with the host tier sized by `--hicache-ratio` or `--hicache-size` and kept in memory: `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel`, `--hicache-mem-layout page_first`, no `--hicache-storage-backend` and no memory saver |
 | `--encoder-only` | Gemma 4 unified only; serves the media producer for SGLang encoder disaggregation and requires `--tp-size 1` |
+| `--language-only` | Gemma 4 unified only; serves as the EPD receiver for cached encoder rows |
+| `--encoder-urls` | Reachable SGLang encoder producer endpoints for a language-only receiver |
+| `--encoder-transfer-backend` | `zmq_to_scheduler` for the Gemma 4 EPD producer and receiver |
 
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
 
@@ -38,7 +41,6 @@ These features are not supported yet, and the plugin refuses them at startup rat
 - Per-layer embedding offload (`ple_offload_embedding`).
 - Returning hidden states, routed experts or indexer top-k.
 - Diffusion LM algorithms (`dllm_algorithm`) and `prefill_only_disable_kv_cache`.
-- The language-only receiver (`--language-only`); this plugin serves the encoder producer only.
 
 The platform disables CUDA graphs and piecewise CUDA graphs, and sets the scheduling options by model kind:
 
@@ -52,15 +54,25 @@ The platform disables CUDA graphs and piecewise CUDA graphs, and sets the schedu
 A model that keeps recurrent state also requires `mamba_ssm_dtype` unset or `float32` and `mamba_radix_cache_strategy` `auto` or `no_buffer`, and does not support `enable_int8_mamba_checkpoint`, `enable_linear_replayssm` or `enable_linear_replayssm_spec` yet.
 [Integrating frameworks](../engine/frameworks.md#sglang-specifics) explains the overlap schedule and mixed chunks.
 
-## Gemma 4 encoder-only server
+## Gemma 4 encoder and language-only servers
 
-Run SGLang's EPD encoder server with the plugin:
+SGLang EPD can run the Gemma 4 encoder producer and language-only receiver as separate plugin instances. The producer requires `--tp-size 1`.
 
 ```bash
-python -m sglang.launch_server --model-path unsloth/gemma-4-12b-it-NVFP4 --encoder-only
+python -m sglang.launch_server \
+  --model-path unsloth/gemma-4-12b-it-NVFP4 \
+  --encoder-only --encoder-transfer-backend zmq_to_scheduler \
+  --tp-size 1 --port 30000
 ```
 
-The plugin runs Gemma 4 unified's image, video and audio encoder on the NPU. SGLang keeps media preprocessing, request batching, caching and transfer. Pair this producer with a compatible language-only SGLang instance; the plugin itself refuses `--language-only` because it does not serve that consumer.
+Point the language-only receiver at a reachable encoder endpoint:
+
+```bash
+python -m sglang.launch_server \
+  --model-path unsloth/gemma-4-12b-it-NVFP4 \
+  --language-only --encoder-transfer-backend zmq_to_scheduler \
+  --encoder-urls http://encoder-host:30000
+```
 
 ## Speculative decoding
 

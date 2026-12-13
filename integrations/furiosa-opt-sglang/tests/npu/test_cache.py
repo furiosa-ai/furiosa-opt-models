@@ -43,8 +43,9 @@ def copy_blocks(checkpoint: str, revision: str) -> None:
     location = Location(directory, None)
     decoder = Decoder.load(engine.Decoder(location.mapped()), location, device, config.vocab_size)
     heads, head = config.num_key_value_heads, config.head_dim
-    block, layers = decoder.pool.block, len(decoder.layers)
-    cache = Cache(decoder.model.cache, device, Pages.parse(decoder, heads, head), 4 * block)
+    pages = Pages.parse(decoder, heads, head)
+    block, layers = decoder.pool.block, len(pages.layers)
+    cache = Cache(decoder.model.cache, device, pages, 4 * block)
     source = torch.tensor([block + 1, block + 3])
     target = torch.tensor([2 * block + 2, 2 * block + 5])
     expected = [

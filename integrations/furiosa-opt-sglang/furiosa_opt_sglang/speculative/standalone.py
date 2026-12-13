@@ -87,8 +87,7 @@ class Draft:
             checkpoint,
             target.device,
             config.vocab_size,
-            pool,
-            group.layers,
+            draft_model.cache,
         )
         self.model: engine.Decoder = draft_model
         self.weights: engine.Weights = draft_weights
