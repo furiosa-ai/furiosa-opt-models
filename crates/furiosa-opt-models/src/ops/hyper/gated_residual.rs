@@ -3833,12 +3833,26 @@ mod bf16_read {
         Down: Borrow<DownWeightHbm<Chips, Streams, LowRank, Hidden>>,
         Up: Borrow<UpWeightHbm<Chips, Streams, LowRank, Hidden>>,
     {
-        fn run_blocks_bf16<Rows: AxisName, OutE: M>(
+        fn run_blocks_bf16<Rows: AxisName>(
             &self,
             device: &mut Device,
             streams: HbmTensorView<'_, bf16, Chips, m![Rows, Streams, Hidden]>,
-            out: &mut HbmTensor<bf16, Chips, OutE>,
             live_rows: usize,
+            mut store_out: impl FnMut(
+                &mut Device,
+                usize,
+                DmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    Cl<BlockRows<Rows>>,
+                    OutSl<BlockRows<Rows>, Streams, Hidden>,
+                    m![
+                        { Br<Rows> } % ({ Wr<BlockRows<Rows>, Streams, Hidden> }),
+                        Hidden % ({ Sc<Streams, Hidden> })
+                    ],
+                >,
+            ),
         ) {
             type B<R> = BlockRows<R>;
             const {
@@ -3873,32 +3887,6 @@ mod bf16_read {
                 ReadSl<B<Rows>, Streams, LowRank, Hidden>,
                 m![Hidden % ({ Rc<Streams, LowRank, Hidden> })],
             > = self.norm.borrow().to_dm(&mut device.tdma);
-            let gain_vrf: VrfTensor<
-            f32,
-            Chips,
-            Cl<B<Rows>>,
-            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
-            m![Hidden % ({ Rc<Streams, LowRank, Hidden> })],
-        > = device
-            .sub
-            .begin(gain_dm.view())
-            .fetch::<m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16], m![Hidden % 16]>()
-            .fetch_cast::<f32>()
-            .collect::<m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8], m![Hidden % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<
-                m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 4],
-                m![Hidden % 4],
-            >()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inv_s)
-            .vector_widen_concat::<
-                m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8],
-                m![Hidden % 8],
-            >()
-            .vector_final()
-            .to_vrf();
-
             let down_dm: DmTensor<
                 bf16,
                 Chips,
@@ -3906,26 +3894,6 @@ mod bf16_read {
                 ReadSl<B<Rows>, Streams, LowRank, Hidden>,
                 m![LowRank, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
             > = self.down.borrow().to_dm(&mut device.tdma);
-            let down_trf: TrfTensor<
-            bf16,
-            Chips,
-            Cl<B<Rows>>,
-            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
-            m![LowRank % 8],
-            m![LowRank / 8, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
-        > = device
-            .sub
-            .begin(down_dm.view())
-            .fetch::<
-                m![LowRank % 8, LowRank / 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16],
-                m![Hidden % 16],
-            >()
-            .collect::<
-                m![LowRank % 8, LowRank / 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16],
-                m![Hidden % 16],
-            >()
-            .to_trf();
-
             let up_dm: DmTensor<
                 bf16,
                 Chips,
@@ -3933,25 +3901,72 @@ mod bf16_read {
                 ReadSl<B<Rows>, Streams, LowRank, Hidden>,
                 m![Hidden % ({ Rc<Streams, LowRank, Hidden> }), LowRank],
             > = self.up.borrow().to_dm(&mut device.tdma);
+            let gain_vrf: VrfTensor<
+                f32,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+            > = device
+                .sub
+                .begin(gain_dm.view())
+                .fetch::<m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16], m![Hidden % 16]>()
+                .fetch_cast::<f32>()
+                .collect::<m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8], m![Hidden % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 4],
+                    m![Hidden % 4],
+                >()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inv_s)
+                .vector_widen_concat::<
+                    m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8],
+                    m![Hidden % 8],
+                >()
+                .vector_final()
+                .to_vrf();
+            drop(gain_dm);
+            let down_trf: TrfTensor<
+                bf16,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![LowRank % 8],
+                m![LowRank / 8, Hidden % ({ Rc<Streams, LowRank, Hidden> })],
+            > = device
+                .sub
+                .begin(down_dm.view())
+                .fetch::<
+                    m![LowRank % 8, LowRank / 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16],
+                    m![Hidden % 16],
+                >()
+                .collect::<
+                    m![LowRank % 8, LowRank / 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 16],
+                    m![Hidden % 16],
+                >()
+                .to_trf();
+            drop(down_dm);
             let up_trf: TrfTensor<
-            bf16,
-            Chips,
-            Cl<B<Rows>>,
-            ReadSl<B<Rows>, Streams, LowRank, Hidden>,
-            m![Hidden % 8],
-            m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8, LowRank],
-        > = device
-            .sub
-            .begin(up_dm.view())
-            .fetch::<
-                m![Hidden % 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8, LowRank / 16],
-                m![LowRank % 16],
-            >()
-            .collect::<
-                m![Hidden % 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8, LowRank / 16],
-                m![LowRank % 16],
-            >()
-            .to_trf();
+                bf16,
+                Chips,
+                Cl<B<Rows>>,
+                ReadSl<B<Rows>, Streams, LowRank, Hidden>,
+                m![Hidden % 8],
+                m![Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8, LowRank],
+            > = device
+                .sub
+                .begin(up_dm.view())
+                .fetch::<
+                    m![Hidden % 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8, LowRank / 16],
+                    m![LowRank % 16],
+                >()
+                .collect::<
+                    m![Hidden % 8, Hidden % ({ Rc<Streams, LowRank, Hidden> }) / 8, LowRank / 16],
+                    m![LowRank % 16],
+                >()
+                .to_trf();
+            drop(up_dm);
 
             let max_blocks = Rows::SIZE / B::<Rows>::SIZE;
             let blocks = if const { Rows::SIZE > MAX_BLOCK_ROWS } {
@@ -4356,18 +4371,7 @@ mod bf16_read {
                     .commit_trim::<m![Hidden % 8]>()
                     .commit();
 
-                out_dm.view().to_hbm_view(
-                    &mut device.tdma,
-                    unsafe {
-                        out.view_mut()
-                            .reshape::<Chips, m![Rows / ({ Br<Rows> }), { Br<Rows> }, Hidden]>()
-                    }
-                    .tile::<m![Rows / ({ Br<Rows> })], 1, m![
-                        Rows / ({ Br<Rows> }) = 1 #{!} (Rows / ({ Br<Rows> })),
-                        { Br<Rows> },
-                        Hidden
-                    ]>(blk),
-                );
+                store_out(device, blk, out_dm.view());
             }
         }
 
@@ -4383,8 +4387,6 @@ mod bf16_read {
                     streams.view().alias();
                 pad.view().alias()
             };
-            let mut prefix_out: RowsHbm<Chips, PrefixRows<P>, Hidden> = HbmTensor::new();
-            self.run_blocks_bf16::<PrefixRows<P>, _>(device, compact.view(), &mut prefix_out, P);
             let mut out: RowsHbm<Chips, Rows, Hidden> = HbmTensor::new();
             if const { ClusterRows::<Rows>::SIZE <= 256 } {
                 let mut zeros: DmTensor<
@@ -4399,11 +4401,11 @@ mod bf16_read {
                     .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
                 zeros.view().to_hbm_view(&mut device.tdma, out.view_mut());
             }
-            let mut dst: HbmTensor<bf16, Chips, m![{ Pr<P> } # Rows, Hidden]> =
+            let mut dst: HbmTensor<bf16, Chips, m![{ Br<PrefixRows<P>> } # Rows, Hidden]> =
                 unsafe { out.reshape() };
-            prefix_out
-                .view()
-                .to_hbm_view(&mut device.tdma, dst.view_mut());
+            self.run_blocks_bf16::<PrefixRows<P>>(device, compact.view(), P, |device, _blk, dm| {
+                dm.to_hbm_view(&mut device.tdma, dst.view_mut());
+            });
             unsafe { dst.reshape() }
         }
     }
@@ -4452,7 +4454,20 @@ mod bf16_read {
                 self.run_prefix_bf16::<Rows, 64>(device, streams)
             } else {
                 let mut out: RowsHbm<Chips, Rows, Hidden> = HbmTensor::new();
-                self.run_blocks_bf16::<Rows, _>(device, streams.view(), &mut out, live);
+                self.run_blocks_bf16::<Rows>(device, streams.view(), live, |device, blk, dm| {
+                    dm.to_hbm_view(
+                        &mut device.tdma,
+                        unsafe {
+                            out.view_mut()
+                                .reshape::<Chips, m![Rows / ({ Br<Rows> }), { Br<Rows> }, Hidden]>()
+                        }
+                        .tile::<m![Rows / ({ Br<Rows> })], 1, m![
+                            Rows / ({ Br<Rows> }) = 1 #{!} (Rows / ({ Br<Rows> })),
+                            { Br<Rows> },
+                            Hidden
+                        ]>(blk),
+                    );
+                });
                 out
             }
         }
