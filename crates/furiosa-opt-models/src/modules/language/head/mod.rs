@@ -248,12 +248,6 @@ where
     }
 }
 
-/// The lowest score that remains finite when the BF16 logits transport rounds padded vocabulary
-/// entries.
-fn lowest_padded_score() -> f32 {
-    bf16::from_bits(0xff7f).to_f32()
-}
-
 /// Each row's first maximum among a padded vocabulary's tokens: the head's logits reach the argmax
 /// pass by pass, as candidates, so no row's logits are stored whole.
 #[derive(DeviceSend)]
@@ -274,6 +268,12 @@ impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select> {
             shape: PhantomData,
         }
     }
+}
+
+/// The lowest score that remains finite when the BF16 logits transport rounds padded vocabulary
+/// entries.
+fn lowest_padded_score() -> f32 {
+    bf16::from_bits(0xff7f).to_f32()
 }
 
 /// A greedy head with its bias and the argmax's indices in data memory, where each call's passes
