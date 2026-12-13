@@ -4320,6 +4320,113 @@
       "span": 4883.97,
       "noise": 25.0,
       "wait_free": true
+    },
+    {
+      "name": "slot_combine_blk128_256b_d1792",
+      "law": "slot_combine_dispatch",
+      "params": {
+        "hbm_bytes": 58720256,
+        "blocks": 16
+      },
+      "span": 83.5,
+      "noise": 2.0,
+      "wait_free": true
+    },
+    {
+      "name": "slot_combine_blk128_1024b_d1792",
+      "law": "slot_combine_dispatch",
+      "params": {
+        "hbm_bytes": 58720256,
+        "blocks": 16
+      },
+      "span": 85.0,
+      "noise": 2.0,
+      "wait_free": true
+    },
+    {
+      "name": "slot_combine_blk64_512b_d1792",
+      "law": "slot_combine_dispatch",
+      "params": {
+        "hbm_bytes": 51380224,
+        "blocks": 28
+      },
+      "span": 103.0,
+      "noise": 3.0,
+      "wait_free": false
+    },
+    {
+      "name": "plan_onesl_build64_768k_d1792",
+      "law": "plan_onesl_dispatch",
+      "params": {
+        "base_work_us": 10.5,
+        "dispatches": 42,
+        "active_slices": 64,
+        "hbm_bytes": 786432
+      },
+      "span": 125.0,
+      "noise": 3.0,
+      "wait_free": true
+    },
+    {
+      "name": "plan_onesl_build64_nocopy_d1792",
+      "law": "plan_onesl_dispatch",
+      "params": {
+        "base_work_us": 10.5,
+        "dispatches": 42,
+        "active_slices": 64,
+        "hbm_bytes": 0
+      },
+      "span": 123.4,
+      "noise": 3.0,
+      "wait_free": true
+    },
+    {
+      "name": "d1792_lc128_a2a_4w_i1",
+      "law": "index_select_dispatch",
+      "params": {
+        "waves": 4,
+        "iters": 1,
+        "calls": 1
+      },
+      "span": 225.5,
+      "noise": 5.0,
+      "wait_free": false
+    },
+    {
+      "name": "d1792_lc128_a2a_4w_i2",
+      "law": "index_select_dispatch",
+      "params": {
+        "waves": 4,
+        "iters": 2,
+        "calls": 1
+      },
+      "span": 267.3,
+      "noise": 5.0,
+      "wait_free": false
+    },
+    {
+      "name": "d1792_lc128_x8_a2a_4plus0_i1",
+      "law": "index_select_dispatch",
+      "params": {
+        "waves": 4,
+        "iters": 1,
+        "calls": 1
+      },
+      "span": 418.1,
+      "noise": 5.0,
+      "wait_free": false
+    },
+    {
+      "name": "d1792_lc128_x8_a2a_3plus1_i1",
+      "law": "index_select_dispatch",
+      "params": {
+        "waves": 4,
+        "iters": 1,
+        "calls": 2
+      },
+      "span": 451.7,
+      "noise": 5.0,
+      "wait_free": false
     }
   ],
   "windows": [
@@ -20401,7 +20508,7 @@
       },
       "lose": {
         "tag": "single_pass_4096x37787",
-        "silicon": 5448.20,
+        "silicon": 5448.2,
         "params": {
           "rows": 4096,
           "ctx": 37787,
@@ -20417,7 +20524,7 @@
       "law": "strided_sram_to_dram_store",
       "win": {
         "tag": "coalesced_768b_256sl",
-        "silicon": 1.80,
+        "silicon": 1.8,
         "params": {
           "total_bytes": 24576,
           "burst_bytes": 768,
@@ -20427,7 +20534,7 @@
       },
       "lose": {
         "tag": "uncoalesced_48b_256sl",
-        "silicon": 67.20,
+        "silicon": 67.2,
         "params": {
           "total_bytes": 24576,
           "burst_bytes": 48,
@@ -20488,7 +20595,7 @@
       "law": "outcl_wave_crossover",
       "win": {
         "tag": "widecl_d1792_448r",
-        "silicon": 2626.00,
+        "silicon": 2626.0,
         "params": {
           "weight_bytes": 25165824,
           "local_rows": 448,
@@ -20532,7 +20639,7 @@
       "law": "tdma_ring_preload",
       "win": {
         "tag": "preload_deferred_24mib",
-        "silicon": 2442.80,
+        "silicon": 2442.8,
         "params": {
           "hbm_bytes": 25165824,
           "contend": false
@@ -20540,7 +20647,7 @@
       },
       "lose": {
         "tag": "preload_ring_contend_24mib",
-        "silicon": 2462.60,
+        "silicon": 2462.6,
         "params": {
           "hbm_bytes": 25165824,
           "contend": true
@@ -20553,7 +20660,7 @@
       "law": "router_plan_dm_fusion",
       "win": {
         "tag": "router_plan_dm_fused_448r",
-        "silicon": 71.00,
+        "silicon": 71.0,
         "params": {
           "live_rows": 448,
           "fused": true
@@ -20561,7 +20668,7 @@
       },
       "lose": {
         "tag": "router_plan_hbm_staged_448r",
-        "silicon": 202.00,
+        "silicon": 202.0,
         "params": {
           "live_rows": 448,
           "fused": false
@@ -20574,7 +20681,7 @@
       "law": "dm_staged_row_copy",
       "win": {
         "tag": "direct_2048b_128k",
-        "silicon": 0.90,
+        "silicon": 0.9,
         "params": {
           "nbytes": 131072,
           "stage_burst": 2048,
@@ -20597,7 +20704,7 @@
       "law": "xcluster_bcast_stage",
       "win": {
         "tag": "own_hbm_d128_640k",
-        "silicon": 504.00,
+        "silicon": 504.0,
         "params": {
           "tile_bytes": 655360,
           "direct_dm_view": false
@@ -20605,7 +20712,7 @@
       },
       "lose": {
         "tag": "xcluster_dm_view_d128_640k",
-        "silicon": 510.00,
+        "silicon": 510.0,
         "params": {
           "tile_bytes": 655360,
           "direct_dm_view": true
@@ -20618,7 +20725,7 @@
       "law": "residual_dm_carry",
       "win": {
         "tag": "dm_3way_fused_p2048",
-        "silicon": 2262.90,
+        "silicon": 2262.9,
         "params": {
           "nbytes": 10485760,
           "dm_fused": true
@@ -20626,13 +20733,220 @@
       },
       "lose": {
         "tag": "hbm_residual_carry_p2048",
-        "silicon": 3395.50,
+        "silicon": 3395.5,
         "params": {
           "nbytes": 10485760,
           "dm_fused": false
         }
       },
       "noise": 5.0
+    },
+    {
+      "id": "index_select_4plus0_beats_3plus1_i1",
+      "law": "index_select_dispatch",
+      "win": {
+        "tag": "idx_sel_4plus0_i1",
+        "silicon": 418.1,
+        "params": {
+          "waves": 4,
+          "iters": 1,
+          "calls": 1
+        }
+      },
+      "lose": {
+        "tag": "idx_sel_3plus1_i1",
+        "silicon": 451.7,
+        "params": {
+          "waves": 4,
+          "iters": 1,
+          "calls": 2
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "index_select_a2a_i1_beats_i2_d1792",
+      "law": "index_select_dispatch",
+      "win": {
+        "tag": "idx_sel_a2a_4w_i1",
+        "silicon": 225.5,
+        "params": {
+          "waves": 4,
+          "iters": 1,
+          "calls": 1
+        }
+      },
+      "lose": {
+        "tag": "idx_sel_a2a_4w_i2",
+        "silicon": 267.3,
+        "params": {
+          "waves": 4,
+          "iters": 2,
+          "calls": 1
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "slot_combine_blk128_beats_blk64_d1792",
+      "law": "slot_combine_dispatch",
+      "win": {
+        "tag": "slot_combine_blk128_56mib",
+        "silicon": 83.5,
+        "params": {
+          "hbm_bytes": 58720256,
+          "blocks": 16
+        }
+      },
+      "lose": {
+        "tag": "slot_combine_blk64_49mib",
+        "silicon": 103.0,
+        "params": {
+          "hbm_bytes": 51380224,
+          "blocks": 28
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "plan_onesl_nocopy_beats_768k_copy_d1792",
+      "law": "plan_onesl_dispatch",
+      "win": {
+        "tag": "plan_build64_nocopy",
+        "silicon": 123.4,
+        "params": {
+          "base_work_us": 10.5,
+          "dispatches": 42,
+          "active_slices": 64,
+          "hbm_bytes": 0
+        }
+      },
+      "lose": {
+        "tag": "plan_build64_768k_copy",
+        "silicon": 125.0,
+        "params": {
+          "base_work_us": 10.5,
+          "dispatches": 42,
+          "active_slices": 64,
+          "hbm_bytes": 786432
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "whole_step_b16_i1_beats_i2",
+      "law": "index_select_dispatch",
+      "win": {
+        "tag": "b16_i1_4p6k",
+        "silicon": 45663.0,
+        "params": {
+          "waves": 1,
+          "iters": 1,
+          "calls": 1
+        }
+      },
+      "lose": {
+        "tag": "b16_i2_8p7k",
+        "silicon": 45974.0,
+        "params": {
+          "waves": 1,
+          "iters": 2,
+          "calls": 1
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "whole_step_d1664_i1_beats_i2",
+      "law": "index_select_dispatch",
+      "win": {
+        "tag": "d1664_i1_4p6k",
+        "silicon": 102565.0,
+        "params": {
+          "waves": 4,
+          "iters": 1,
+          "calls": 1
+        }
+      },
+      "lose": {
+        "tag": "d1664_i2_8p7k",
+        "silicon": 102833.0,
+        "params": {
+          "waves": 4,
+          "iters": 2,
+          "calls": 1
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "whole_step_d1792_i1_beats_i2",
+      "law": "index_select_dispatch",
+      "win": {
+        "tag": "d1792_i1_4p6k",
+        "silicon": 102761.0,
+        "params": {
+          "waves": 4,
+          "iters": 1,
+          "calls": 1
+        }
+      },
+      "lose": {
+        "tag": "d1792_i2_8p7k",
+        "silicon": 104070.0,
+        "params": {
+          "waves": 4,
+          "iters": 2,
+          "calls": 1
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "whole_step_d1920_i1_beats_i2",
+      "law": "index_select_dispatch",
+      "win": {
+        "tag": "d1920_i1_4p6k",
+        "silicon": 104168.0,
+        "params": {
+          "waves": 4,
+          "iters": 1,
+          "calls": 1
+        }
+      },
+      "lose": {
+        "tag": "d1920_i2_8p7k",
+        "silicon": 105735.0,
+        "params": {
+          "waves": 4,
+          "iters": 2,
+          "calls": 1
+        }
+      },
+      "noise": 50.0
+    },
+    {
+      "id": "whole_step_d2048_i1_beats_i2",
+      "law": "index_select_dispatch",
+      "win": {
+        "tag": "d2048_i1_4p6k",
+        "silicon": 106575.0,
+        "params": {
+          "waves": 4,
+          "iters": 1,
+          "calls": 1
+        }
+      },
+      "lose": {
+        "tag": "d2048_i2_8p7k",
+        "silicon": 107398.0,
+        "params": {
+          "waves": 4,
+          "iters": 2,
+          "calls": 1
+        }
+      },
+      "noise": 50.0
     }
   ]
 }

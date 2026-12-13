@@ -21,6 +21,7 @@ from ...machine import (
 from ...machine.spec import Machine
 from .burst_modes import channel_spread_modes
 from .cuts import CutCandidate, Step, make_candidate
+from .dispatch_modes import index_select_modes
 from .fusion import build_io_cuts
 from .stage_modes import preload_ring_modes, row_copy_modes
 from .stos_modes import stos_shatter_modes, strided_dma_modes
@@ -176,6 +177,7 @@ def gather_hw_modes(
         emit("gather_unblocked", "g_unblk", unblk.total_us)
         emit("gather_listed_backpressure", "g_backp", backp.total_us)
     out.extend(indirect_gather_modes(op, ins, outs, ip, gb, m))
+    out.extend(index_select_modes(op, ic_h, oc_d, ip_t, gb, m))
     return tuple(out) if out else None
 
 

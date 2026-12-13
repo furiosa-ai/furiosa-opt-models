@@ -11,6 +11,7 @@ from ...ir.program import Engine, Op, Program, Space, dtype_bytes
 from ...machine import laws, link_laws as ll, moe_laws as ml
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, make_tpl
+from .dispatch_modes import slot_combine_modes
 from .dm_layout import (
     dm_data_slices,
     dm_physical_bytes,
@@ -54,6 +55,8 @@ def expert_combine_cands(op: Op, prog: Program, m: Machine, eff_c: int) -> Seque
     ]
     hbm_ic = [make_tpl(t, Space.HBM) for t in ins]
     hbm_oc = [make_tpl(t, Space.HBM) for t in outs] or [make_tpl(None, Space.HBM)]
+    if slot_blk := slot_combine_modes(op, hbm_ic, hbm_oc, ip, live, m):
+        return tuple(slot_blk)
     phase = str(op.attrs.get("phase", "")).lower()
     out: list[CutCandidate] = []
     if eff_c == 2:

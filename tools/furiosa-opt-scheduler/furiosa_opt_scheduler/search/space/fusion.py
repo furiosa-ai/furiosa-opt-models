@@ -19,8 +19,8 @@ from ...ir.program import (
 )
 from ...machine import kernel_laws as kl, laws
 from ...machine.spec import Machine
+from . import dm_layout as dml
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
-from .dm_layout import expand_ve_dm_ios, norm_dm_vrf_fits, uses_partitioned_dm, ve_dm_variants
 from .stage_modes import residual_dm_modes
 from .topology import TopoMap
 
@@ -45,9 +45,11 @@ def detect_fusable_ops(program: Program) -> FusableOps:
     norms, quants = set(), set()
     for o in ops:
         p = prod.get(o.inputs[0]) if o.inputs else None
-        if o.role == OpRole.NORM and p and p.role == OpRole.ADD:
+        if p is None or not dml.fused_vrf_legal(p, o, program):
+            continue
+        if o.role == OpRole.NORM and p.role == OpRole.ADD:
             norms.add(o.name)
-        elif o.role == OpRole.QUANT and o.outputs and p and p.role == OpRole.NORM:
+        elif o.role == OpRole.QUANT and o.outputs and p.role == OpRole.NORM:
             if any(c.role in (OpRole.PROJ, OpRole.PCIE) for c in cons.get(o.outputs[0], ())):
                 quants.add(o.name)
     return FusableOps(frozenset(norms), frozenset(quants))
@@ -134,10 +136,11 @@ def ve_norm_candidates(
     ot = outs[0] if outs else (ins[0] if ins else None)
     eb = dtype_bytes(ot.dtype) if ot else 2.0
     nb = max((t.nbytes for t in (*ins, *outs) if t), default=4096)
-    in_b = max((t.nbytes for t in ins if t), default=0)
-    out_b = max((t.nbytes for t in outs if t), default=0)
-    rows = infer_rows(ot)
-    w_ve = max(1, math.ceil(rows / 64))
+    in_b, out_b = (
+        max((t.nbytes for t in ins if t), default=0),
+        max((t.nbytes for t in outs if t), default=0),
+    )
+    rows, w_ve = infer_rows(ot), max(1, math.ceil(infer_rows(ot) / 64))
     psl = max(1, math.ceil(nb / (m.slices_per_chip * max(0.5, eb))))
     n_add = (
         laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 + m.sync_us * w_ve
@@ -156,19 +159,20 @@ def ve_norm_candidates(
         if (op.role == OpRole.VE and is_narrow_int)
         else laws.ve(m, psl)
     )
-    mu, tr = ve_base + n_add, min(rows, 64)
+    vrf_p = dml.ve_vrf_passes(op, prog)
+    mu, tr = ve_base * vrf_p + n_add, min(rows, 64)
     tms = tmap.op_modes.get(op.name)
     specs = [(tm.name, f"_{tm.tag}", tm.cut) for tm in tms] if tms else [("", "", None)]
     res: list[CutCandidate] = []
 
-    part_dm = uses_partitioned_dm(prog)
-    dm_vars = ve_dm_variants(
+    part_dm = dml.uses_partitioned_dm(prog)
+    dm_vars = dml.ve_dm_variants(
         op.role == OpRole.NORM, op.role == OpRole.QUANT, ot, tr, has_topo=bool(tms), part_dm=part_dm
     )
 
     def add(nm: str, io: IoCuts, st: Sequence[Step], sr: int, tp: str) -> None:
         if op.role == OpRole.NORM and io.in_cuts and io.in_cuts[0].space == Space.DM:
-            if not norm_dm_vrf_fits(io.in_cuts[0], tr):
+            if not dml.norm_dm_vrf_fits(io.in_cuts[0], tr):
                 return
         res.append(
             make_candidate(nm, op, io.in_cuts, io.out_cuts, tuple(st), sr, 0.0, 2.0, tr, 1, nm, tp)
@@ -178,7 +182,7 @@ def ve_norm_candidates(
         for tp, sfx, cut in specs:
             fb_i = build_io_cuts(op, ins, outs, Space.DM, cut, tmap.tagged_vids).in_cuts
             fb_o = build_io_cuts(op, ins, outs, out_sp, cut, tmap.tagged_vids).out_cuts
-            for ti in expand_ve_dm_ios(dm_vars, ins, outs, fb_i, fb_o, out_sp=out_sp):
+            for ti in dml.expand_ve_dm_ios(dm_vars, ins, outs, fb_i, fb_o, out_sp=out_sp):
                 io = IoCuts(tuple(ti.in_cuts), tuple(ti.out_cuts))
                 add(f"{stem}{sfx}{ti.suffix}", io, st, sr, tp)
 
@@ -212,9 +216,9 @@ def ve_norm_candidates(
         add_dm(f"{op.role.value}_dm_hbm", st_dh, 2, Space.HBM)
 
     sfu = op.role in (OpRole.NORM, OpRole.ACT)
-    sub_u = laws.ve(m, psl if sfu else math.ceil(psl * eb), sub=True, sfu=sfu)
+    sub_u = laws.ve(m, psl if sfu else math.ceil(psl * eb), sub=True, sfu=sfu) * vrf_p
     if op.role == OpRole.VE and is_narrow_int:
-        sub_u = max(sub_u, ve_base)
+        sub_u = max(sub_u, ve_base * vrf_p)
     if op.role == OpRole.NORM:
         sub_u += (
             laws.custom_broadcast(m, max(64, psl * 2), ring_size=64) * 0.25 * m.sub_switch_parity
@@ -236,13 +240,16 @@ def ve_norm_candidates(
                 1,
             )
 
-    if fusable:
-        fmu = (
-            max(0.05, 0.5 * psl / (1000.0 * m.main_values_ns))
-            if op.role == OpRole.QUANT
-            else max(0.1, mu - m.tu_start_us)
-        )
-        add_dm(f"{op.role.value}_fused_dm", (Step("ve_fused", Engine.MAIN, fmu, (), ip),), 1)
+    can_fuse = fusable and dml.ve_vrf_legal(op, prog)
+
+    def fused_u(el: int, base: float) -> float:
+        if op.role == OpRole.QUANT:
+            return max(0.05, 0.5 * el / (1000.0 * m.main_values_ns))
+        return max(0.1, base - m.tu_start_us)
+
+    if can_fuse:
+        st_f = (Step("ve_fused", Engine.MAIN, fused_u(psl, mu), (), ip),)
+        add_dm(f"{op.role.value}_fused_dm", st_f, 1)
     residual_dm_modes(op, ip, nb, m, add_dm)
 
     if eff_c >= 2 and not tms and not has_coll:
@@ -257,18 +264,13 @@ def ve_norm_candidates(
             if op.role == OpRole.NORM
             else 0.0
         )
-        msp = laws.ve(m, psp) + ns
+        msp = laws.ve(m, psp) * vrf_p + ns
         add(f"{op.role.value}_sp_dm", sp_io, (Step("ve_sp", Engine.MAIN, msp, (), ip),), 2, "sp")
-        if fusable:
-            fsp = (
-                max(0.05, 0.5 * psp / (1000.0 * m.main_values_ns))
-                if op.role == OpRole.QUANT
-                else max(0.1, msp - m.tu_start_us)
-            )
+        if can_fuse:
             add(
                 f"{op.role.value}_sp_fused_dm",
                 sp_io,
-                (Step("ve_sp_fused", Engine.MAIN, fsp, (), ip),),
+                (Step("ve_sp_fused", Engine.MAIN, fused_u(psp, msp), (), ip),),
                 1,
                 "sp",
             )

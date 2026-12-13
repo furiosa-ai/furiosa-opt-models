@@ -23,7 +23,13 @@ from furiosa_opt_scheduler import (
     solve,
 )
 from furiosa_opt_scheduler.cli import main as cli_main
-from furiosa_opt_scheduler.cost.timeline import DmPortMode, TimelineStep, simulate_timeline
+from furiosa_opt_scheduler.cost.timeline import (
+    DispatchKind,
+    DispatchSpec,
+    DmPortMode,
+    TimelineStep,
+    simulate_timeline,
+)
 from furiosa_opt_scheduler.ir.program import (
     AxisCut,
     Engine,
@@ -2047,6 +2053,53 @@ def eval_span(m: Machine, law: str, params: Mapping[str, Any]) -> Interval:
         )
     if law == "flash_fixed_base":
         return eval_interval(m, lambda x: eval_fixed_base(x, params))
+    if law == "slot_combine_dispatch":
+        hb, blks = int(params["hbm_bytes"]), int(params["blocks"])
+        st = (
+            TimelineStep(
+                "slot_combine",
+                Engine.DMA,
+                0.0,
+                (),
+                0,
+                hb,
+                dispatch=DispatchSpec(DispatchKind.SLOT_COMBINE, blocks=blks),
+            ),
+        )
+        return eval_interval(m, lambda x: simulate_timeline(st, x).makespan_us)
+    if law == "plan_onesl_dispatch":
+        bw = float(params["base_work_us"])
+        disp, act = int(params["dispatches"]), int(params["active_slices"])
+        hb = int(params.get("hbm_bytes", 0))
+        st = (
+            TimelineStep(
+                "plan_onesl",
+                Engine.MAIN,
+                0.0,
+                (),
+                0,
+                hb,
+                dispatch=DispatchSpec(
+                    DispatchKind.PLAN_ONESL,
+                    dispatches=disp,
+                    active_slices=act,
+                    base_work_us=bw,
+                ),
+            ),
+        )
+        return eval_interval(m, lambda x: simulate_timeline(st, x).makespan_us)
+    if law == "index_select_dispatch":
+        w, it, calls = int(params["waves"]), int(params["iters"]), int(params.get("calls", 1))
+        st = (
+            TimelineStep(
+                "index_select",
+                Engine.DMA,
+                0.0,
+                (),
+                dispatch=DispatchSpec(DispatchKind.INDEX_SELECT, waves=w, iters=it, calls=calls),
+            ),
+        )
+        return eval_interval(m, lambda x: simulate_timeline(st, x).makespan_us)
     raise AssertionError(f"unknown span law: {law}")
 
 
@@ -5741,6 +5794,53 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
         return stage_modes.residual_carry_us(
             m, int(params["nbytes"]), dm_fused=bool(params["dm_fused"])
         )
+    if law == "index_select_dispatch":
+        w, it, calls = int(params["waves"]), int(params["iters"]), int(params.get("calls", 1))
+        st = (
+            TimelineStep(
+                "index_select",
+                Engine.DMA,
+                0.0,
+                (),
+                dispatch=DispatchSpec(DispatchKind.INDEX_SELECT, waves=w, iters=it, calls=calls),
+            ),
+        )
+        return simulate_timeline(st, m).makespan_us
+    if law == "slot_combine_dispatch":
+        hb, blks = int(params["hbm_bytes"]), int(params["blocks"])
+        st = (
+            TimelineStep(
+                "slot_combine",
+                Engine.DMA,
+                0.0,
+                (),
+                0,
+                hb,
+                dispatch=DispatchSpec(DispatchKind.SLOT_COMBINE, blocks=blks),
+            ),
+        )
+        return simulate_timeline(st, m).makespan_us
+    if law == "plan_onesl_dispatch":
+        bw = float(params["base_work_us"])
+        disp, act = int(params["dispatches"]), int(params["active_slices"])
+        hb = int(params.get("hbm_bytes", 0))
+        st = (
+            TimelineStep(
+                "plan_onesl",
+                Engine.MAIN,
+                0.0,
+                (),
+                0,
+                hb,
+                dispatch=DispatchSpec(
+                    DispatchKind.PLAN_ONESL,
+                    dispatches=disp,
+                    active_slices=act,
+                    base_work_us=bw,
+                ),
+            ),
+        )
+        return simulate_timeline(st, m).makespan_us
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -5920,12 +6020,12 @@ def test_calibration_corpus() -> None:
         f"corpus ratchet failed: spans={verdict.spans}, "
         f"windows={verdict.windows}, ranking={verdict.ranking}"
     )
-    assert len(spans) == 348 and not verdict.spans
+    assert len(spans) == 357 and not verdict.spans
     assert verdict.windows is not None and len(verdict.windows.windows) == 241
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 464
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 473
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

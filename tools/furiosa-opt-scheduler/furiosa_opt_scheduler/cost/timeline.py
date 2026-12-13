@@ -26,6 +26,7 @@ from .contention import (
     sub_step_us,
     total_contention,
 )
+from .dispatch import DispatchKind as DispatchKind, DispatchSpec as DispatchSpec, dispatch_floor_us
 
 PCIE_UNIDIR_4CHIP_GBPS: Final[float] = 34.0
 PCIE_UNIDIR_SETUP_US: Final[float] = 5.0
@@ -88,6 +89,7 @@ class TimelineStep:
     sram_write_bytes: int = 0
     ring_hops: int = 0
     burst: BurstFloor | None = None
+    dispatch: DispatchSpec | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,6 +164,8 @@ def simulate_timeline(
             if 0 <= dep < i and ends[dep] > ready:
                 ready = ends[dep]
         dur = max(0.0, st.us) + sync_tax
+        if st.dispatch is not None:
+            dur = max(dur, dispatch_floor_us(st.dispatch, st.hbm_bytes, machine))
         if st.engine == Engine.DMA:
             sw_u = (
                 st.sram_write_bytes / (SRAM_WRITE_TBPS * (machine.stream_tbps / 1.40) * 1e6)

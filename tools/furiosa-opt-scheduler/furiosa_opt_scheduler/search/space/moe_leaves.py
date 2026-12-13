@@ -10,6 +10,7 @@ from ...ir.program import Engine, Op, OpRole, Program, Space
 from ...machine import laws, moe_laws as ml
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, make_tpl
+from .dispatch_modes import plan_onesl_modes
 from .dm_layout import dm_data_slices, width_256b_cuts, width_partition_cuts
 from .moe_combine import expert_combine_cands
 from .moe_regimes import (
@@ -99,17 +100,15 @@ def router_cands(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
 
 def route_plan_cands(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate]:
     """Emit zero-cost elided RoutePlan for live_rows <= 8 alongside Sub/Main compaction."""
-    ins = [prog.tensors.get(v) for v in op.inputs]
-    outs = [prog.tensors.get(v) for v in op.outputs]
+    ins, outs = [prog.tensors.get(v) for v in op.inputs], [prog.tensors.get(v) for v in op.outputs]
     ref = ins[0] if ins else (outs[0] if outs else None)
-    live = live_rows_of(op, ref)
-    experts = max(16, int_opt(op, "experts", 128))
-    hidden = max(256, int_opt(op, "hidden", 2048))
-    inter = max(128, int_opt(op, "inter", 512))
-    skew = float(op.attrs.get("routing_skew", 1.0))
-    ip = tuple(range(len(op.inputs)))
+    live, ip = live_rows_of(op, ref), tuple(range(len(op.inputs)))
     dm_ic = [make_tpl(t, Space.DM) for t in ins]
     dm_oc = [make_tpl(t, Space.DM) for t in outs] or [make_tpl(None, Space.DM)]
+    if onesl := plan_onesl_modes(op, dm_ic, dm_oc, ip, live, m):
+        return tuple(onesl)
+    experts, hidden = max(16, int_opt(op, "experts", 128)), max(256, int_opt(op, "hidden", 2048))
+    inter, skew = max(128, int_opt(op, "inter", 512)), float(op.attrs.get("routing_skew", 1.0))
     dyn = ml.moe_dynamic_routing_us(
         m,
         max(live, 16),

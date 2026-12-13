@@ -6,7 +6,7 @@ import math
 from collections.abc import Sequence
 from typing import Final, NamedTuple
 
-from ...ir.program import AxisCut, Program, ShapeTemplate, Space, TensorSpec
+from ...ir.program import AxisCut, Op, Program, ShapeTemplate, Space, TensorSpec
 from .dm_cuts import (
     dm_data_slices as dm_data_slices,
     dm_physical_bytes as dm_physical_bytes,
@@ -21,6 +21,7 @@ from .dm_cuts import (
 )
 
 VRF_BANK_BYTES: Final[int] = 8_192
+VE_MAX_VRF_OPERANDS: Final[int] = 2
 
 
 class InSliceDims(NamedTuple):
@@ -88,6 +89,41 @@ def norm_dm_vrf_bytes(tpl: ShapeTemplate, tile_rows: int) -> int:
 
 def norm_dm_vrf_fits(tpl: ShapeTemplate, tile_rows: int) -> bool:
     return norm_dm_vrf_bytes(tpl, tile_rows) <= VRF_BANK_BYTES
+
+
+def ve_vrf_count(op: Op, prog: Program) -> int:
+    """Count distinct VRF operands consumed by one VE pass."""
+    if "distinct_vrf_operands" in op.attrs:
+        raw = op.attrs["distinct_vrf_operands"]
+        return max(0, int(raw)) if isinstance(raw, (int, float)) else 0
+    return len(
+        {v for v in op.inputs if (t := prog.tensors.get(v)) is not None and t.space == Space.VRF}
+    )
+
+
+def ve_vrf_legal(op: Op, prog: Program) -> bool:
+    """Hardware VE pass accepts at most two distinct VRF operand slots."""
+    return ve_vrf_count(op, prog) <= VE_MAX_VRF_OPERANDS
+
+
+def ve_vrf_passes(op: Op, prog: Program) -> int:
+    """Return minimum sequential VE passes needed to satisfy the 2-VRF-slot limit."""
+    return max(1, math.ceil(ve_vrf_count(op, prog) / VE_MAX_VRF_OPERANDS))
+
+
+def fused_vrf_legal(producer: Op, consumer: Op, prog: Program) -> bool:
+    """Reject producer+consumer VE fusion when combined distinct VRF operands exceed 2."""
+    if not (ve_vrf_legal(producer, prog) and ve_vrf_legal(consumer, prog)):
+        return False
+    if "distinct_vrf_operands" in producer.attrs or "distinct_vrf_operands" in consumer.attrs:
+        return (ve_vrf_count(producer, prog) + ve_vrf_count(consumer, prog)) <= VE_MAX_VRF_OPERANDS
+    p_outs = frozenset(producer.outputs)
+    vrf_ids = {
+        v
+        for v in (*producer.inputs, *consumer.inputs)
+        if v not in p_outs and (t := prog.tensors.get(v)) is not None and t.space == Space.VRF
+    }
+    return len(vrf_ids) <= VE_MAX_VRF_OPERANDS
 
 
 def uses_partitioned_dm(prog: Program) -> bool:
