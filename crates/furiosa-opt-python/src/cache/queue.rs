@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::time::{Duration, Instant};
@@ -17,6 +18,7 @@ use crate::{Context, Shared};
 
 const COPY_THREADS: usize = 6;
 const COPY_CHUNK_BLOCKS: usize = 2;
+const TRANSFER_TRACE_ENV: &str = "FURIOSA_SGLANG_TRANSFER_TRACE";
 
 pub(super) struct Core {
     pub(super) context: Shared,
@@ -52,6 +54,119 @@ pub(super) struct TransferPage {
     pub(super) buffer_index: usize,
     pub(super) buffer: PyHostBuffer,
     pub(super) routes: Vec<(usize, u32)>,
+}
+
+struct HostMemoryLock<'a> {
+    copy_id: usize,
+    buffer_index: usize,
+    loading: bool,
+    guard: Option<MutexGuard<'a, HostBuffer>>,
+}
+
+impl Deref for HostMemoryLock<'_> {
+    type Target = HostBuffer;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_deref().expect("host-memory lock is held")
+    }
+}
+
+impl DerefMut for HostMemoryLock<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_deref_mut().expect("host-memory lock is held")
+    }
+}
+
+impl Drop for HostMemoryLock<'_> {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        trace_copy_stage(
+            self.copy_id,
+            "host_memory.lock.released",
+            Some(self.buffer_index),
+            self.loading,
+            None,
+        );
+    }
+}
+
+fn lock_host_memory<'a>(
+    copy_id: usize,
+    page: &'a TransferPage,
+    loading: bool,
+) -> HostMemoryLock<'a> {
+    trace_copy_stage(
+        copy_id,
+        "host_memory.lock.begin",
+        Some(page.buffer_index),
+        loading,
+        None,
+    );
+    let guard = page
+        .buffer
+        .memory
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    trace_copy_stage(
+        copy_id,
+        "host_memory.lock.acquired",
+        Some(page.buffer_index),
+        loading,
+        None,
+    );
+    HostMemoryLock {
+        copy_id,
+        buffer_index: page.buffer_index,
+        loading,
+        guard: Some(guard),
+    }
+}
+
+fn trace_copy_stage(
+    copy_id: usize,
+    event: &str,
+    buffer_index: Option<usize>,
+    loading: bool,
+    ok: Option<bool>,
+) {
+    if !std::env::var(TRANSFER_TRACE_ENV).is_ok_and(|value| value == "1") {
+        return;
+    }
+    let buffer_index = buffer_index.map_or_else(|| "null".to_owned(), |index| index.to_string());
+    let ok = ok.map_or_else(|| "null".to_owned(), |ok| ok.to_string());
+    let direction = if loading {
+        "host_to_device"
+    } else {
+        "device_to_host"
+    };
+    eprintln!(
+        "HICACHE_COPY_STAGE {{\"copy_id\":{copy_id},\"event\":\"{event}\",\"direction\":\"{direction}\",\"buffer_index\":{buffer_index},\"ok\":{ok},\"monotonic_ns\":{}}}",
+        monotonic_ns(),
+    );
+}
+
+fn acquire_dma_traced<T>(
+    copy_id: usize,
+    page: &TransferPage,
+    loading: bool,
+    acquire: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    trace_copy_stage(
+        copy_id,
+        "dma.acquire.begin",
+        Some(page.buffer_index),
+        loading,
+        None,
+    );
+    let result = acquire();
+    trace_copy_stage(
+        copy_id,
+        "dma.acquire.end",
+        Some(page.buffer_index),
+        loading,
+        Some(result.is_ok()),
+    );
+    result
 }
 
 struct Job {
@@ -277,24 +392,25 @@ impl Chunk {
         self.job.finish(result);
     }
 
+    fn copy_id(&self) -> usize {
+        Arc::as_ptr(&self.job.completion) as usize
+    }
+
     fn transfer(&self, executor: &tokio::runtime::Runtime, core: &Core) -> io::Result<()> {
         if self.coalesced {
             return self.transfer_coalesced(executor, core);
         }
-        let _accesses = self
-            .pages
-            .iter()
-            .map(|page| page.buffer.acquire_dma())
-            .collect::<io::Result<Vec<_>>>()?;
+        let copy_id = self.copy_id();
+        let mut accesses = Vec::with_capacity(self.pages.len());
+        for page in &self.pages {
+            accesses.push(acquire_dma_traced(copy_id, page, self.loading, || {
+                page.buffer.acquire_dma()
+            })?);
+        }
         let mut hosts = self
             .pages
             .iter()
-            .map(|page| {
-                page.buffer
-                    .memory
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-            })
+            .map(|page| lock_host_memory(copy_id, page, self.loading))
             .collect::<Vec<_>>();
         let route_count = self
             .pages
@@ -342,11 +458,23 @@ impl Chunk {
                     }
                 }
             }
+            trace_copy_stage(copy_id, "pdma.submit.begin", None, self.loading, None);
             let submitted = {
                 let mut context = core.lock_context();
-                context.device.pdma.to_hbm(pairs).submit()
+                let submitted = context.device.pdma.to_hbm(pairs).submit();
+                trace_copy_stage(copy_id, "pdma.submit.returned", None, self.loading, None);
+                submitted
             };
-            executor.block_on(submitted).map_err(io::Error::other)
+            trace_copy_stage(copy_id, "pdma.future.await.begin", None, self.loading, None);
+            let result = executor.block_on(submitted).map_err(io::Error::other);
+            trace_copy_stage(
+                copy_id,
+                "pdma.future.complete",
+                None,
+                self.loading,
+                Some(result.is_ok()),
+            );
+            result
         } else {
             let mut pairs = Vec::with_capacity(route_count);
             for (page, host) in self.pages.iter().zip(&mut hosts) {
@@ -378,11 +506,23 @@ impl Chunk {
                     }
                 }
             }
+            trace_copy_stage(copy_id, "pdma.submit.begin", None, self.loading, None);
             let submitted = {
                 let mut context = core.lock_context();
-                context.device.pdma.to_host(pairs).submit()
+                let submitted = context.device.pdma.to_host(pairs).submit();
+                trace_copy_stage(copy_id, "pdma.submit.returned", None, self.loading, None);
+                submitted
             };
-            executor.block_on(submitted).map_err(io::Error::other)
+            trace_copy_stage(copy_id, "pdma.future.await.begin", None, self.loading, None);
+            let result = executor.block_on(submitted).map_err(io::Error::other);
+            trace_copy_stage(
+                copy_id,
+                "pdma.future.complete",
+                None,
+                self.loading,
+                Some(result.is_ok()),
+            );
+            result
         }
     }
 
@@ -391,6 +531,7 @@ impl Chunk {
         executor: &tokio::runtime::Runtime,
         core: &Core,
     ) -> io::Result<()> {
+        let copy_id = self.copy_id();
         let pages = &self.pages;
         let layout = staging::Layout::new(
             pages,
@@ -413,12 +554,9 @@ impl Chunk {
 
         if self.loading {
             Self::for_each_buffer_group(pages, &layout.items, |page, items| {
-                let _access = page.buffer.acquire_dma()?;
-                let memory = page
-                    .buffer
-                    .memory
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let _access =
+                    acquire_dma_traced(copy_id, page, self.loading, || page.buffer.acquire_dma())?;
+                let memory = lock_host_memory(copy_id, page, self.loading);
                 let source_view = memory
                     .slice(page.buffer.bytes.clone())
                     .map_err(io::Error::other)?;
@@ -456,11 +594,23 @@ impl Chunk {
                     pairs.push((source, destination));
                 }
             }
+            trace_copy_stage(copy_id, "pdma.submit.begin", None, self.loading, None);
             let submitted = {
                 let mut context = core.lock_context();
-                context.device.pdma.to_hbm(pairs).submit()
+                let submitted = context.device.pdma.to_hbm(pairs).submit();
+                trace_copy_stage(copy_id, "pdma.submit.returned", None, self.loading, None);
+                submitted
             };
-            executor.block_on(submitted).map_err(io::Error::other)?;
+            trace_copy_stage(copy_id, "pdma.future.await.begin", None, self.loading, None);
+            let result = executor.block_on(submitted).map_err(io::Error::other);
+            trace_copy_stage(
+                copy_id,
+                "pdma.future.complete",
+                None,
+                self.loading,
+                Some(result.is_ok()),
+            );
+            result?;
         } else {
             let mut pairs = Vec::with_capacity(layout.segments.len() * core.layout.chips);
             for (chip, stage) in stages.iter_mut().enumerate() {
@@ -487,19 +637,28 @@ impl Chunk {
                     return Err(io::Error::other("cache staging has unrouted bytes"));
                 }
             }
+            trace_copy_stage(copy_id, "pdma.submit.begin", None, self.loading, None);
             let submitted = {
                 let mut context = core.lock_context();
-                context.device.pdma.to_host(pairs).submit()
+                let submitted = context.device.pdma.to_host(pairs).submit();
+                trace_copy_stage(copy_id, "pdma.submit.returned", None, self.loading, None);
+                submitted
             };
-            executor.block_on(submitted).map_err(io::Error::other)?;
+            trace_copy_stage(copy_id, "pdma.future.await.begin", None, self.loading, None);
+            let result = executor.block_on(submitted).map_err(io::Error::other);
+            trace_copy_stage(
+                copy_id,
+                "pdma.future.complete",
+                None,
+                self.loading,
+                Some(result.is_ok()),
+            );
+            result?;
 
             Self::for_each_buffer_group(pages, &layout.items, |page, items| {
-                let _access = page.buffer.acquire_dma()?;
-                let mut memory = page
-                    .buffer
-                    .memory
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let _access =
+                    acquire_dma_traced(copy_id, page, self.loading, || page.buffer.acquire_dma())?;
+                let mut memory = lock_host_memory(copy_id, page, self.loading);
                 let destination = memory
                     .slice_mut(page.buffer.bytes.clone())
                     .map_err(io::Error::other)?;

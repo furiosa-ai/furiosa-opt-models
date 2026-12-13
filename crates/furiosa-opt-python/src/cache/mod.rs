@@ -417,6 +417,11 @@ impl PyCopier {
 #[gen_stub_pymethods]
 #[pymethods]
 impl PyCopy {
+    #[gen_stub(skip)]
+    fn _trace_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+
     /// Return whether the copy finished before `timeout` elapsed.
     #[pyo3(
         signature = (timeout=Some(0.0)),

@@ -40,6 +40,11 @@ class _TransferResult:
             raise RuntimeError("Furiosa cache DMA failed") from error
 
 
+def _copy_trace_id(copy: Any) -> int:
+    trace_id = getattr(copy, "_trace_id", None)
+    return trace_id() if trace_id is not None else id(copy)
+
+
 class _CompletionEvent:
     """SGLang event view with its native event available to device allocators."""
 
@@ -302,7 +307,7 @@ class _TransferOperation:
                         "copy.wait.begin",
                         operation=self.operation_id,
                         request=self.request_label,
-                        copy=id(copy),
+                        copy=_copy_trace_id(copy),
                         index=index,
                         error=repr(error),
                         times=copy.times(),
@@ -312,7 +317,7 @@ class _TransferOperation:
                     "copy.wait.begin",
                     operation=self.operation_id,
                     request=self.request_label,
-                    copy=id(copy),
+                    copy=_copy_trace_id(copy),
                     index=index,
                     done=done,
                     times=copy.times(),
@@ -327,7 +332,7 @@ class _TransferOperation:
                             "copy.wait.error",
                             operation=self.operation_id,
                             request=self.request_label,
-                            copy=id(copy),
+                            copy=_copy_trace_id(copy),
                             index=index,
                             error=repr(error),
                             times=copy.times(),
@@ -337,7 +342,7 @@ class _TransferOperation:
                         "copy.wait.ready" if done else "copy.wait.pending",
                         operation=self.operation_id,
                         request=self.request_label,
-                        copy=id(copy),
+                        copy=_copy_trace_id(copy),
                         index=index,
                         times=copy.times(),
                     )
@@ -347,7 +352,7 @@ class _TransferOperation:
             operation=self.operation_id,
             request=self.request_label,
             failed=copy_error is not None,
-            copies=[{"id": id(copy), "done": copy.done()} for copy in self._copies],
+            copies=[{"id": _copy_trace_id(copy), "done": copy.done()} for copy in self._copies],
         )
         if copy_error is not None:
             self.fail(copy_error)
