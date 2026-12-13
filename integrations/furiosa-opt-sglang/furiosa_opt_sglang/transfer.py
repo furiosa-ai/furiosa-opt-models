@@ -75,7 +75,7 @@ class _CompletionEvent:
             "event.query",
             operation=getattr(self._operation, "operation_id", None),
             request=getattr(self._operation, "request_label", None),
-            event=self._name,
+            event_name=self._name,
             operation_done=operation_done,
             native_ready=native_ready,
             ready=ready,
