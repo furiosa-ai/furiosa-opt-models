@@ -1435,22 +1435,39 @@ impl<
             const {
                 assert!(R::SIZE / 2 <= 64 && QkvzW::SIZE.is_multiple_of(32));
             }
-            let mut decay0: HbmTensor<f32, Chips, m![OneChunk, K, G, 1 # 8]> = HbmTensor::new();
-            let mut beta0: HbmTensor<f32, Chips, m![OneChunk, K, G, 1 # 8]> = HbmTensor::new();
-            gates
-                .decay
-                .view()
-                .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
-                .to_hbm_view(&mut device.tdma, decay0.view_mut());
-            gates
-                .beta
-                .view()
-                .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
-                .to_hbm_view(&mut device.tdma, beta0.view_mut());
+            // SAFETY: Chunk 0 occupies the contiguous prefix of `decay` and `beta`.
             let single_gates = GdnGates::<OneChunk, K, G, Chips> {
-                decay: decay0,
-                beta: beta0,
+                decay: unsafe {
+                    gates
+                        .decay
+                        .view()
+                        .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
+                        .alias()
+                },
+                beta: unsafe {
+                    gates
+                        .beta
+                        .view()
+                        .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, K, G, 1 # 8]>(0)
+                        .alias()
+                },
             };
+            if const { R::SIZE == ChunkLen::SIZE } {
+                // SAFETY: `R::SIZE == ChunkLen::SIZE` preserves exact contiguous row layout.
+                let chunk_in: HbmTensor<bf16, Chips, m![ChunkLen, QkvzW]> =
+                    unsafe { qkvz_in.0.view().alias::<Chips, m![ChunkLen, QkvzW]>() };
+                let chunk_out: HbmTensor<bf16, Chips, m![ChunkLen, ValW]> =
+                    ChunkWy::<K, G, Dk, Dv, OneChunk, ChunkLen, ValW, GROUPS>::new().forward(
+                        device,
+                        (),
+                        state,
+                        (&chunk_in, &single_gates),
+                    );
+                // SAFETY: `ChunkLen::SIZE == R::SIZE` preserves exact contiguous row layout.
+                return crate::tensor::live::Small(unsafe {
+                    chunk_out.view().alias::<Chips, m![R, ValW]>()
+                });
+            }
             let mut padded: HbmTensor<bf16, Chips, m![ChunkLen, QkvzW]> = HbmTensor::new();
             qkvz_in.0.view().to_hbm_view(
                 &mut device.tdma,

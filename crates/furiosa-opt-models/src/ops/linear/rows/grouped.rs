@@ -6409,6 +6409,75 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
             Slices<I, O, DefaultTile>,
             m![{ Srs<P> }, I % ({ Ks<I, O, DefaultTile> })],
         > = unsafe { in_dm_pad.reshape() };
+
+        type SingleCodesDm<I, O, Chips> = DmTensor<
+            f8e4m3,
+            Chips,
+            SingleCl,
+            Slices<I, O, DefaultTile>,
+            m![
+                O % ({ Ns<I, O, DefaultTile> }) / ({ Po<I, O, DefaultTile> }),
+                I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> }),
+                O % ({ Po<I, O, DefaultTile> }),
+                I % ({ Pk<I, O, DefaultTile> })
+            ],
+        >;
+        type SingleScalesDm<I, O, P, Chips> = DmTensor<
+            f32,
+            Chips,
+            SingleCl,
+            DpKept<I, O, Sr<P>>,
+            m![O % ({ Nr<I, O, DefaultTile> })],
+        >;
+        type SingleKeptDm<I, O, P, Chips> = DmTensor<
+            bf16,
+            Chips,
+            SingleCl,
+            DpKept<I, O, Sr<P>>,
+            m![{ Srs<P> } % 8, O % ({ Nr<I, O, DefaultTile> })],
+        >;
+
+        let load_pass = |device: &mut Device,
+                         pass: usize|
+         -> (SingleCodesDm<I, O, Chips>, SingleScalesDm<I, O, P, Chips>) {
+            // SAFETY: `O == Passes * Np`.
+            let scales: SingleScalesDm<I, O, P, Chips> = unsafe {
+                self.scales
+                    .view()
+                    .reshape::<Chips, m![{ Ps<I, O> }, O % ({ Np<I, O, DefaultTile> })]>()
+            }
+            .tile::<m![{ Ps<I, O> }], 1, m![
+                { Ps<I, O> } = 1 # ({ Ps<I, O> }),
+                O % ({ Np<I, O, DefaultTile> })
+            ]>(pass)
+            .to_dm(&mut device.tdma);
+            // SAFETY: `O == Passes * Np`.
+            let codes: SingleCodesDm<I, O, Chips> = unsafe {
+                self.codes.view().reshape::<Chips, m![
+                    { Ps<I, O> },
+                    O % ({ Np<I, O, DefaultTile> }) / ({ Pb<I, O, DefaultTile> }),
+                    I / ({ Ks<I, O, DefaultTile> }),
+                    O % ({ Pb<I, O, DefaultTile> }) / ({ Po<I, O, DefaultTile> }),
+                    I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> }),
+                    O % ({ Po<I, O, DefaultTile> }),
+                    I % ({ Pk<I, O, DefaultTile> })
+                ]>()
+            }
+            .tile::<m![{ Ps<I, O> }], 1, m![
+                { Ps<I, O> } = 1 # ({ Ps<I, O> }),
+                O % ({ Np<I, O, DefaultTile> }) / ({ Pb<I, O, DefaultTile> }),
+                I / ({ Ks<I, O, DefaultTile> }),
+                O % ({ Pb<I, O, DefaultTile> }) / ({ Po<I, O, DefaultTile> }),
+                I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> }),
+                O % ({ Po<I, O, DefaultTile> }),
+                I % ({ Pk<I, O, DefaultTile> })
+            ]>(pass)
+            .to_dm(&mut device.tdma);
+            (codes, scales)
+        };
+
+        let mut slab = load_pass(device, 0);
+
         let mut qscales: DmTensor<
             f32,
             Chips,
@@ -6494,65 +6563,10 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                 .fetch::<m![1], m![{ Srs<P> } % 8]>()
                 .collect::<m![1], m![{ Srs<P> } % 8]>()
                 .to_vrf();
-        let mut kept: DmTensor<
-            bf16,
-            Chips,
-            SingleCl,
-            DpKept<I, O, Sr<P>>,
-            m![{ Srs<P> } % 8, O % ({ Nr<I, O, DefaultTile> })],
-        > = DmTensor::new();
-
-        for pass in 0..Passes::<I, O, DefaultTile>::SIZE {
-            // SAFETY: `O / Np == Passes`.
-            let codes: DmTensor<
-                f8e4m3,
-                Chips,
-                SingleCl,
-                Slices<I, O, DefaultTile>,
-                m![
-                    O % ({ Ns<I, O, DefaultTile> }) / ({ Po<I, O, DefaultTile> }),
-                    I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> }),
-                    O % ({ Po<I, O, DefaultTile> }),
-                    I % ({ Pk<I, O, DefaultTile> })
-                ],
-            > = unsafe {
-                self.codes.view().reshape::<Chips, m![
-                    { Ps<I, O> },
-                    O % ({ Np<I, O, DefaultTile> }) / ({ Pb<I, O, DefaultTile> }),
-                    I / ({ Ks<I, O, DefaultTile> }),
-                    O % ({ Pb<I, O, DefaultTile> }) / ({ Po<I, O, DefaultTile> }),
-                    I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> }),
-                    O % ({ Po<I, O, DefaultTile> }),
-                    I % ({ Pk<I, O, DefaultTile> })
-                ]>()
-            }
-            .tile::<m![{ Ps<I, O> }], 1, m![
-                { Ps<I, O> } = 1 # ({ Ps<I, O> }),
-                O % ({ Np<I, O, DefaultTile> }) / ({ Pb<I, O, DefaultTile> }),
-                I / ({ Ks<I, O, DefaultTile> }),
-                O % ({ Pb<I, O, DefaultTile> }) / ({ Po<I, O, DefaultTile> }),
-                I % ({ Ks<I, O, DefaultTile> }) / ({ Pk<I, O, DefaultTile> }),
-                O % ({ Po<I, O, DefaultTile> }),
-                I % ({ Pk<I, O, DefaultTile> })
-            ]>(pass)
-            .to_dm(&mut device.tdma);
-            // SAFETY: `O == Passes * Np`.
-            let scales: DmTensor<
-                f32,
-                Chips,
-                SingleCl,
-                DpKept<I, O, Sr<P>>,
-                m![O % ({ Nr<I, O, DefaultTile> })],
-            > = unsafe {
-                self.scales
-                    .view()
-                    .reshape::<Chips, m![{ Ps<I, O> }, O % ({ Np<I, O, DefaultTile> })]>()
-            }
-            .tile::<m![{ Ps<I, O> }], 1, m![
-                { Ps<I, O> } = 1 # ({ Ps<I, O> }),
-                O % ({ Np<I, O, DefaultTile> })
-            ]>(pass)
-            .to_dm(&mut device.tdma);
+        let contract_pass = |device: &mut Device,
+                             codes: &SingleCodesDm<I, O, Chips>,
+                             scales: &SingleScalesDm<I, O, P, Chips>,
+                             kept: &mut SingleKeptDm<I, O, P, Chips>| {
             let ws: VrfTensor<
                 f32,
                 Chips,
@@ -6627,6 +6641,12 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                 _,
                 _,
             >(sums, kept.view_mut());
+        };
+
+        let store_pass = |device: &mut Device,
+                          output: &mut HbmTensor<bf16, Chips, m![P, O]>,
+                          kept: &SingleKeptDm<I, O, P, Chips>,
+                          pass: usize| {
             // SAFETY: `O == Passes * Np`.
             let tile = unsafe {
                 output
@@ -6665,6 +6685,43 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                 staged.view().to_hbm_view(&mut device.tdma, tile);
             } else {
                 kept_live.to_hbm_view(&mut device.tdma, tile);
+            }
+        };
+
+        let mut kept_a: SingleKeptDm<I, O, P, Chips> = DmTensor::new();
+        let mut kept_b: SingleKeptDm<I, O, P, Chips> = DmTensor::new();
+        let passes = Passes::<I, O, DefaultTile>::SIZE;
+        if const { Passes::<I, O, DefaultTile>::SIZE == 1 } {
+            contract_pass(device, &slab.0, &slab.1, &mut kept_a);
+            store_pass(device, output, &kept_a, 0);
+        } else {
+            let mut next_slab = load_pass(device, 1);
+            contract_pass(device, &slab.0, &slab.1, &mut kept_a);
+            slab = next_slab;
+            for pair in 0..(passes - 2) / 2 {
+                let odd = 2 * pair + 1;
+                store_pass(device, output, &kept_a, odd - 1);
+                next_slab = load_pass(device, odd + 1);
+                contract_pass(device, &slab.0, &slab.1, &mut kept_b);
+                slab = next_slab;
+                let even = odd + 1;
+                store_pass(device, output, &kept_b, odd);
+                next_slab = load_pass(device, even + 1);
+                contract_pass(device, &slab.0, &slab.1, &mut kept_a);
+                slab = next_slab;
+            }
+            if const { Passes::<I, O, DefaultTile>::SIZE % 2 == 0 } {
+                store_pass(device, output, &kept_a, passes - 2);
+                contract_pass(device, &slab.0, &slab.1, &mut kept_b);
+                store_pass(device, output, &kept_b, passes - 1);
+            } else {
+                store_pass(device, output, &kept_a, passes - 3);
+                next_slab = load_pass(device, passes - 1);
+                contract_pass(device, &slab.0, &slab.1, &mut kept_b);
+                slab = next_slab;
+                store_pass(device, output, &kept_b, passes - 2);
+                contract_pass(device, &slab.0, &slab.1, &mut kept_a);
+                store_pass(device, output, &kept_a, passes - 1);
             }
         }
     }

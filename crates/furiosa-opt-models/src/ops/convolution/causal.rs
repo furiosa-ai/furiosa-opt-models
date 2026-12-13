@@ -811,6 +811,12 @@ where
             self.convolve_tiled::<R, 128, 32, 31, 4, false>(device, state, input, R::SIZE)
         } else if const { R::SIZE >= 256 && R::SIZE.is_multiple_of(256) } {
             self.convolve_tiled::<R, 256, 8, 7, 32, false>(device, state, input, R::SIZE)
+        } else if const {
+            R::SIZE >= 64 && R::SIZE.is_multiple_of(64) && SliceGroups::<Channels>::SIZE >= 16
+        } {
+            self.convolve_tiled::<R, 64, 16, 15, 4, false>(device, state, input, R::SIZE)
+        } else if const { R::SIZE >= 64 && R::SIZE.is_multiple_of(64) } {
+            self.convolve_tiled::<R, 64, 8, 7, 8, false>(device, state, input, R::SIZE)
         } else if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
             self.convolve_tiled::<R, 32, 8, 7, 4, false>(device, state, input, R::SIZE)
         } else {
@@ -1008,7 +1014,13 @@ where
                 "CausalConv1d requires Quant::Inherit or Quant::Bf16"
             );
         }
-        let out = if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
+        let out = if const {
+            R::SIZE >= 64 && R::SIZE.is_multiple_of(64) && SliceGroups::<Channels>::SIZE >= 16
+        } {
+            self.convolve_tiled::<R, 64, 16, 15, 4, false>(device, state, &input.0, R::SIZE)
+        } else if const { R::SIZE >= 64 && R::SIZE.is_multiple_of(64) } {
+            self.convolve_tiled::<R, 64, 8, 7, 8, false>(device, state, &input.0, R::SIZE)
+        } else if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
             self.convolve_tiled::<R, 32, 8, 7, 4, false>(device, state, &input.0, R::SIZE)
         } else {
             self.convolve_tiled::<R, 8, 1, 1, 8, false>(device, state, &input.0, R::SIZE)
@@ -1104,7 +1116,13 @@ where
             );
         }
         let count = live.extent::<m![R]>().clamp(1, R::SIZE);
-        let out = if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
+        let out = if const {
+            R::SIZE >= 64 && R::SIZE.is_multiple_of(64) && SliceGroups::<Channels>::SIZE >= 16
+        } {
+            self.convolve_tiled::<R, 64, 16, 15, 4, true>(device, state, &input.0, count)
+        } else if const { R::SIZE >= 64 && R::SIZE.is_multiple_of(64) } {
+            self.convolve_tiled::<R, 64, 8, 7, 8, true>(device, state, &input.0, count)
+        } else if const { R::SIZE >= 32 && R::SIZE.is_multiple_of(32) } {
             self.convolve_tiled::<R, 32, 8, 7, 4, true>(device, state, &input.0, count)
         } else {
             self.convolve_tiled::<R, 8, 1, 1, 8, true>(device, state, &input.0, count)

@@ -1196,6 +1196,22 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 >(
                     device, q_heads, &history, &read.bias, rest, &mut out_h, on_tail,
                 );
+            } else if shared_hit && live == Rows::SIZE {
+                flash_pe::attend_flash_pe::<
+                    Rows,
+                    PeChunks2,
+                    PeTiles4,
+                    Heads,
+                    Groups,
+                    Head,
+                    Windows,
+                    Chips,
+                    2,
+                    64,
+                    64,
+                    SCALE,
+                >(device, q_heads, &history, &read.bias, rest, &mut out_h);
+                on_tail(device);
             } else {
                 let wide = live.div_ceil(32);
                 for tile in 0..wide {
@@ -1265,13 +1281,12 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     Windows,
                     Chips,
                     SCALE,
-                >(device, q_dm, &history, &read.bias, rest, |_| {});
+                >(device, q_dm, &history, &read.bias, rest, on_tail);
                 store_pe_out128::<Rows, Queries, Heads, Groups, Head, Chips>(
                     device,
                     &out_dm,
                     &mut output,
                 );
-                on_tail(device);
             } else {
                 let mut handled_short = false;
                 if !shared_hit && rest == 0 && (live == 64 || live == 128) {
@@ -1323,7 +1338,7 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     Chips,
                                     SCALE,
                                 >(
-                                    device, q_dm, &history, &read.bias, |_| {}
+                                    device, q_dm, &history, &read.bias, &mut on_tail
                                 )
                             } else {
                                 flash_shared::attend_short_decode_dm_with::<
@@ -1339,7 +1354,7 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     Chips,
                                     SCALE,
                                 >(
-                                    device, q_dm, &history, &read.bias, |_| {}
+                                    device, q_dm, &history, &read.bias, &mut on_tail
                                 )
                             };
                             store_short_out64::<Rows, Queries, Heads, Groups, Head, Chips>(
@@ -1347,7 +1362,6 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                 &out_dm,
                                 &mut output,
                             );
-                            on_tail(device);
                             handled_short = true;
                         }
                     } else {
@@ -1398,7 +1412,7 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     Chips,
                                     SCALE,
                                 >(
-                                    device, q_dm, &history, &read.bias, |_| {}
+                                    device, q_dm, &history, &read.bias, &mut on_tail
                                 )
                             } else {
                                 flash_shared::attend_short_decode_dm_with::<
@@ -1414,7 +1428,7 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     Chips,
                                     SCALE,
                                 >(
-                                    device, q_dm, &history, &read.bias, |_| {}
+                                    device, q_dm, &history, &read.bias, &mut on_tail
                                 )
                             };
                             store_short_out128::<Rows, Queries, Heads, Groups, Head, Chips>(
@@ -1422,7 +1436,6 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                 &out_dm,
                                 &mut output,
                             );
-                            on_tail(device);
                             handled_short = true;
                         }
                     }
@@ -1534,6 +1547,64 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     },
                                     on_tail,
                                 );
+                        } else if rest == 0 {
+                            for tile in 0..wide {
+                                let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
+                                    device,
+                                    q_heads.clone(),
+                                    tile,
+                                );
+                                self.0
+                                    .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 0>(
+                                        device,
+                                        (&history, &read.bias, 0),
+                                        tile,
+                                        staged,
+                                        |d, m| {
+                                            store_merged_tile32::<
+                                                Rows,
+                                                Queries,
+                                                Heads,
+                                                Groups,
+                                                Head,
+                                                Chips,
+                                            >(
+                                                d, &m, tile, &mut output
+                                            );
+                                        },
+                                        |_| {},
+                                    );
+                            }
+                            on_tail(device);
+                        } else if rest == 1 {
+                            for tile in 0..wide {
+                                let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
+                                    device,
+                                    q_heads.clone(),
+                                    tile,
+                                );
+                                self.0
+                                    .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 1>(
+                                        device,
+                                        (&history, &read.bias, 1),
+                                        tile,
+                                        staged,
+                                        |d, m| {
+                                            store_merged_tile32::<
+                                                Rows,
+                                                Queries,
+                                                Heads,
+                                                Groups,
+                                                Head,
+                                                Chips,
+                                            >(
+                                                d, &m, tile, &mut output
+                                            );
+                                        },
+                                        |_| {},
+                                    );
+                            }
+                            on_tail(device);
                         } else {
                             for tile in 0..wide {
                                 let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
