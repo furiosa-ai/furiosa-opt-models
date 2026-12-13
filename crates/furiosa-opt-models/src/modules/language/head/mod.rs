@@ -270,12 +270,6 @@ impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select> {
     }
 }
 
-/// The lowest score that remains finite when the BF16 logits transport rounds padded vocabulary
-/// entries.
-fn lowest_padded_score() -> f32 {
-    bf16::from_bits(0xff7f).to_f32()
-}
-
 /// A greedy head with its bias and the argmax's indices in data memory, where each call's passes
 /// read them.
 pub(crate) type InDm<'a, H, V> = Greedy<
@@ -767,4 +761,10 @@ mod tests {
             assert_eq!(token as usize, case(row).1, "row {row}");
         }
     }
+}
+
+/// The lowest score that remains finite when the BF16 logits transport rounds padded vocabulary
+/// entries.
+fn lowest_padded_score() -> f32 {
+    bf16::from_bits(0xff7f).to_f32()
 }
