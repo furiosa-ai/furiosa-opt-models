@@ -16,7 +16,9 @@ pub use gated_residual::{
 };
 pub use mix::{ManifoldMix, WeightedCollapse};
 pub use sinkhorn::Sinkhorn;
-pub use site::{HcDst, HcMix, ManifoldSite, ManifoldSiteCache, SiteWeightsHiLo};
+pub use site::{
+    ExPeers4, FastW32Dm, HcDst, HcMix, ManifoldSite, ManifoldSiteCache, SiteWeightsFast,
+};
 
 use crate::modules::residual::hyper::{CHUNK_ROWS as HYPER_CHUNK_ROWS, SINGLE_WAVE_MAX_ROWS};
 use core::marker::PhantomData;

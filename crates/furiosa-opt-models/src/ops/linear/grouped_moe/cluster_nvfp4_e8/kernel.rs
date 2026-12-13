@@ -4,7 +4,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{
     ActDm, ActRows8E8, B1, C, CsDn, CsGu, DHeld, DRed, DSl, DownF8, E8, Fh512, GateUpF8, Held, Kh,
-    Kq, L8, Out, Own, P2u, Pr, Q18, Q37, Red, Rows8Dm, S8u, ScalarDRedVrf, ScalarRedVrf,
+    Kq, L8, Out, Own, P2u, Pr, Q18, Q37, Red, Rows8Dm, S8u, ScalarDRedVrf, ScalarPairRedVrf,
     ScaleDnTrf, ScaleGuTrf, Sl, SumsDm, Y1024,
 };
 
@@ -142,24 +142,24 @@ pub(super) fn restore_dn<Chips: M>(
         .commit_view(w.view_mut());
 }
 
-pub(super) fn load_scalar<R: AxisName, Chips: M, const ROW: usize>(
+pub(super) fn load_scalar_pair<R: AxisName, Chips: M>(
     device: &mut Device,
     codes: &CsGu<Chips>,
-) -> ScalarRedVrf<R, Chips> {
-    let v: DmTensorView<'_, f32, Chips, C, Red<R>, m![P2u, Y1024, 1 # 8]> = unsafe {
+) -> ScalarPairRedVrf<R, Chips> {
+    let v: DmTensorView<'_, f32, Chips, C, Red<R>, m![P2u, Y1024 / 2, Pr, 1 # 8]> = unsafe {
         codes
             .view()
-            .reinterpret::<f32, m![P2u, Y1024, L8]>()
+            .reinterpret::<f32, m![P2u, Y1024 / 2, Pr, L8]>()
             .reshape()
     };
     let v = v
-        .tile::<m![P2u], 1, m![P2u = 1 # 2, Y1024, 1 # 8]>(1)
-        .tile::<m![Y1024], 1, m![P2u = 1 # 2, Y1024 = 1 # 1024, 1 # 8]>(ROW);
+        .tile::<m![P2u], 1, m![P2u = 1 # 2, Y1024 / 2, Pr, 1 # 8]>(1)
+        .tile::<m![Y1024 / 2], 1, m![P2u = 1 # 2, Y1024 / 2 = 1 # 512, Pr, 1 # 8]>(64);
     device
         .sub
         .begin(v)
-        .fetch::<m![1], m![1 # 8]>()
-        .collect::<m![1], m![1 # 8]>()
+        .fetch::<m![Pr], m![1 # 8]>()
+        .collect::<m![Pr], m![1 # 8]>()
         .to_vrf()
 }
 
@@ -220,6 +220,8 @@ pub(super) fn gateup<R: AxisName, Chips: M>(
     device: &mut Device,
     w: &GateUpF8<Chips>,
     held: &Held<R, Chips>,
+    gu_scale: &ScalarPairRedVrf<R, Chips>,
+    clamp_limit: f32,
     sums: &mut SumsDm<R, Chips>,
     quarters: usize,
 ) {
@@ -255,6 +257,12 @@ pub(super) fn gateup<R: AxisName, Chips: M>(
         ], m![R % 8]>(LaneMode::Interleaved)
         .vector_init()
         .vector_inter_slice_reduce::<Red<R>, m![R / 32, Pr, Fh512 % 32]>(InterSliceReduceOpF32::Add)
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_narrow_split::<m![R / 32, Pr, Fh512 % 32, R % 8 / 4], m![R % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), gu_scale)
+        .vector_widen_concat::<m![R / 32, Pr, Fh512 % 32], m![R % 8]>()
+        .vector_clip(ClipBinaryOpF32::Max, -clamp_limit)
+        .vector_clip(ClipBinaryOpF32::Min, clamp_limit)
         .vector_final()
         .transpose::<m![R / 32, Pr, Fh512 % 32 / 2, R % 8], m![Fh512 % 2 # 8]>()
         .commit_trim::<m![Fh512 % 2]>()

@@ -1,41 +1,99 @@
-//! Double-buffered 16-channel `FastSl` `(hi, lo)` and single-BF16 `hc_logits` projection.
+//! Fast 32-channel DM-resident `hc_proj` and single-read site-0 entry (`2 -> 1` HBM read).
 
 use furiosa_opt_std::prelude::*;
 
-use super::{FastRedSl, FastSl, HcMix, JoinedSlice, SiteCl, SitePair2, SiteWave, SiteWeightsHiLo};
-use crate::ops::hyper::StreamsHbm;
+use super::balance::{balance_chunk, load_affine};
+use super::sinkhorn::collapse_dual_dm;
+use super::{
+    ChunkBuf, ChunkWaves4, FastRed32Sl, FastSl32, FastW32Dm, FastW32Trf, HcMix, JoinedSlice32,
+    ManifoldSiteCache, SinkWave, SiteCl, SiteWave, SiteWeightsFast, TermsPad8,
+};
+use crate::ops::hyper::{EPSILON, StreamsHbm, decode_eps};
+use crate::ops::linear::fp8::{Bf16Rows, Fp8Rows};
 
-type FastStreamsDm<S, H, C> =
-    DmTensor<bf16, C, SiteCl, FastSl<H>, m![SiteWave % 4, S, H % (H / 16)]>;
-type HcWeightDm<S, H, C> = DmTensor<bf16, C, SiteCl, FastSl<H>, m![HcMix, S, H % (H / 16)]>;
-type LogitsDm<C> = DmTensor<f32, C, SiteCl, FastRedSl, m![SiteWave % 4, HcMix]>;
-
-/// RMS-normalizes joined streams in DM on `FastSl` (`16` channels).
-fn normalize_joined<Streams: AxisName, Hidden: AxisName, Chips: M + 'static>(
+pub(super) fn w32_trf<Streams: AxisName, Hidden: AxisName, Chips: M + 'static>(
     device: &mut Device,
-    x_fast: &FastStreamsDm<Streams, Hidden, Chips>,
-    inv_joined: f32,
-    eps: f32,
-) -> FastStreamsDm<Streams, Hidden, Chips> {
-    type J<S, H> = Symbol<JoinedSlice<S, H>>;
-    let x_join: DmTensorView<
+    w_dm: FastW32Dm<Streams, Hidden, Chips>,
+) -> FastW32Trf<Streams, Hidden, Chips> {
+    let w_trf: FastW32Trf<Streams, Hidden, Chips> = device
+        .sub
+        .begin(w_dm.view())
+        .fetch::<m![HcMix % 8, HcMix / 8, Streams, Hidden % (Hidden / 32) / 16], m![Hidden % 16]>()
+        .collect::<m![HcMix % 8, HcMix / 8, Streams, Hidden % (Hidden / 32) / 16], m![Hidden % 16]>(
+        )
+        .to_trf();
+    drop(w_dm);
+    w_trf
+}
+
+pub(super) fn load_gain_vrf<Layers: AxisName, Hidden: AxisName, Chips: M + 'static>(
+    device: &mut Device,
+    norm: &HbmTensor<bf16, Chips, m![Layers, Hidden]>,
+    layer: usize,
+) -> VrfTensor<f32, Chips, SiteCl, FastSl32<Hidden>, m![Hidden % (Hidden / 32)]> {
+    let norm_dm: DmTensor<bf16, Chips, SiteCl, FastSl32<Hidden>, m![Hidden % (Hidden / 32)]> = norm
+        .view()
+        .tile::<m![Layers], 1, m![Layers = 1 # Layers, Hidden]>(layer)
+        .to_dm(&mut device.tdma);
+    let gain_vrf = device
+        .sub
+        .begin(norm_dm.view())
+        .fetch::<m![Hidden % (Hidden / 32) / 16], m![Hidden % 16]>()
+        .fetch_cast::<f32>()
+        .collect::<m![Hidden % (Hidden / 32) / 8], m![Hidden % 8]>()
+        .to_vrf();
+    drop(norm_dm);
+    gain_vrf
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hc_proj_dm<
+    Streams: AxisName,
+    Hidden: AxisName,
+    MaxRows: AxisName,
+    Chips: M + 'static,
+>(
+    dev: &mut Device,
+    w_abs: usize,
+    x_dm: DmTensorView<
         '_,
         bf16,
         Chips,
         SiteCl,
-        FastSl<Hidden>,
-        m![SiteWave % 4, { J<Streams, Hidden> }],
-    > = unsafe { x_fast.view().reshape() };
-    let part_sq: DmTensor<f32, Chips, SiteCl, FastSl<Hidden>, m![SiteWave % 4, 1 # 8]> = device
+        FastSl32<Hidden>,
+        m![ChunkWaves4 = 1 # 4, SiteWave % 8, Streams, Hidden % (Hidden / 32)],
+    >,
+    w_trf: &FastW32Trf<Streams, Hidden, Chips>,
+    hc_logits: &mut HbmTensor<f32, Chips, m![MaxRows, HcMix]>,
+) {
+    type J<S, H> = Symbol<JoinedSlice32<S, H>>;
+    let eps = const { decode_eps::<EPSILON>() };
+    let inv_joined = const { 1.0_f32 / (Streams::SIZE * Hidden::SIZE) as f32 };
+
+    let x_joined = unsafe {
+        x_dm.clone().reshape::<
+            Chips,
+            SiteCl,
+            FastSl32<Hidden>,
+            m![ChunkWaves4 = 1 # 4, SiteWave % 8, { J<Streams, Hidden> }],
+        >()
+    };
+    let part_sq: DmTensor<f32, Chips, SiteCl, FastSl32<Hidden>, m![SiteWave % 8, 1 # 8]> = dev
         .main
-        .begin(x_join)
-        .fetch::<m![SiteWave % 4, { J<Streams, Hidden> } / 16], m![{ J<Streams, Hidden> } % 16]>()
+        .begin(x_joined)
+        .fetch::<
+            m![SiteWave % 8, { J<Streams, Hidden> } / 16],
+            m![{ J<Streams, Hidden> } % 16],
+        >()
         .fetch_cast::<f32>()
-        .collect::<m![SiteWave % 4, { J<Streams, Hidden> } / 8], m![{ J<Streams, Hidden> } % 8]>()
+        .collect::<
+            m![SiteWave % 8, { J<Streams, Hidden> } / 8],
+            m![{ J<Streams, Hidden> } % 8],
+        >()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_narrow_split::<
-            m![SiteWave % 4, { J<Streams, Hidden> } / 4],
+            m![SiteWave % 8, { J<Streams, Hidden> } / 4],
             m![{ J<Streams, Hidden> } % 4],
         >()
         .vector_fp_binary_with_mode(
@@ -44,7 +102,7 @@ fn normalize_joined<Streams: AxisName, Hidden: AxisName, Chips: M + 'static>(
             0.0_f32,
         )
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), inv_joined)
-        .vector_intra_slice_reduce::<JoinedSlice<Streams, Hidden>, m![SiteWave % 4], m![1 # 4]>(
+        .vector_intra_slice_reduce::<JoinedSlice32<Streams, Hidden>, m![SiteWave % 8], m![1 # 4]>(
             IntraSliceReduceOpF32::Add,
         )
         .vector_widen_pad::<m![1 # 8]>()
@@ -52,13 +110,13 @@ fn normalize_joined<Streams: AxisName, Hidden: AxisName, Chips: M + 'static>(
         .commit_trim::<m![1 # 8]>()
         .commit();
 
-    let inv_rms_red: DmTensor<f32, Chips, SiteCl, FastRedSl, m![SiteWave % 4, 1 # 8]> = device
+    let inv_rms_red: DmTensor<f32, Chips, SiteCl, FastRed32Sl, m![SiteWave % 8, 1 # 8]> = dev
         .main
         .begin(part_sq.view())
-        .fetch::<m![SiteWave % 4], m![1 # 8]>()
-        .collect::<m![SiteWave % 4], m![1 # 8]>()
+        .fetch::<m![SiteWave % 8], m![1 # 8]>()
+        .collect::<m![SiteWave % 8], m![1 # 8]>()
         .vector_init()
-        .vector_inter_slice_reduce::<FastRedSl, m![SiteWave % 4]>(InterSliceReduceOpF32::Add)
+        .vector_inter_slice_reduce::<FastRed32Sl, m![SiteWave % 8]>(InterSliceReduceOpF32::Add)
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_narrow_trim::<m![1 # 4]>()
         .vector_fp_binary(FpBinaryOp::AddF, eps)
@@ -70,120 +128,79 @@ fn normalize_joined<Streams: AxisName, Hidden: AxisName, Chips: M + 'static>(
         .commit();
     drop(part_sq);
 
-    let inv_rms_bc: DmTensor<f32, Chips, SiteCl, FastSl<Hidden>, m![SiteWave % 4, 1 # 8]> =
+    let inv_rms_bc: DmTensor<f32, Chips, SiteCl, FastSl32<Hidden>, m![SiteWave % 8, 1 # 8]> =
         unsafe { inv_rms_red.reshape() };
-    let inv_rms_vrf: VrfTensor<f32, Chips, SiteCl, FastSl<Hidden>, m![SiteWave % 4, 1 # 8]> =
-        device
-            .sub
+    let inv_rms_join: VrfTensor<f32, Chips, SiteCl, FastSl32<Hidden>, m![SiteWave % 8, 1 # 8]> =
+        dev.sub
             .begin(inv_rms_bc.view())
-            .fetch::<m![SiteWave % 4], m![1 # 8]>()
-            .collect::<m![SiteWave % 4], m![1 # 8]>()
+            .fetch::<m![SiteWave % 8], m![1 # 8]>()
+            .collect::<m![SiteWave % 8], m![1 # 8]>()
             .to_vrf();
     drop(inv_rms_bc);
 
-    let x_norm: FastStreamsDm<Streams, Hidden, Chips> = device
+    let x_norm: DmTensor<
+        bf16,
+        Chips,
+        SiteCl,
+        FastSl32<Hidden>,
+        m![SiteWave % 8, Streams, Hidden % (Hidden / 32)],
+    > = dev
         .main
-        .begin(x_fast.view())
-        .fetch::<m![SiteWave % 4, Streams, Hidden % (Hidden / 16) / 16], m![Hidden % 16]>()
+        .begin(x_dm)
+        .fetch::<m![SiteWave % 8, Streams, Hidden % (Hidden / 32) / 16], m![Hidden % 16]>()
         .fetch_cast::<f32>()
-        .collect::<m![SiteWave % 4, Streams, Hidden % (Hidden / 16) / 8], m![Hidden % 8]>()
+        .collect::<m![SiteWave % 8, Streams, Hidden % (Hidden / 32) / 8], m![Hidden % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![SiteWave % 4, Streams, Hidden % (Hidden / 16) / 4],
-            m![Hidden % 4],
-        >()
-        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inv_rms_vrf)
-        .vector_widen_concat::<
-            m![SiteWave % 4, Streams, Hidden % (Hidden / 16) / 8],
-            m![Hidden % 8],
-        >()
+        .vector_narrow_split::<m![SiteWave % 8, Streams, Hidden % (Hidden / 32) / 4], m![Hidden % 4]>()
+        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inv_rms_join)
+        .vector_widen_concat::<m![SiteWave % 8, Streams, Hidden % (Hidden / 32) / 8], m![Hidden % 8]>()
         .vector_final()
         .cast::<bf16, m![Hidden % 8 # 16]>()
         .commit_trim::<m![Hidden % 8]>()
         .commit();
-    drop(inv_rms_vrf);
-    x_norm
-}
+    drop(inv_rms_join);
 
-fn contract_hc<Streams: AxisName, Hidden: AxisName, Chips: M + 'static>(
-    device: &mut Device,
-    x_norm: &FastStreamsDm<Streams, Hidden, Chips>,
-    w_dm: &HcWeightDm<Streams, Hidden, Chips>,
-) -> LogitsDm<Chips> {
-    let w_trf: TrfTensor<
-        bf16,
-        Chips,
-        SiteCl,
-        FastSl<Hidden>,
-        m![HcMix % 8],
-        m![HcMix / 8, Streams, Hidden % (Hidden / 16)],
-    > = device
-        .sub
-        .begin(w_dm.view())
-        .fetch::<m![HcMix % 8, HcMix / 8, Streams, Hidden % (Hidden / 16) / 16], m![Hidden % 16]>()
-        .collect::<m![HcMix % 8, HcMix / 8, Streams, Hidden % (Hidden / 16) / 16], m![Hidden % 16]>(
-        )
-        .to_trf();
-    let out: LogitsDm<Chips> = device
+    let mix_all: DmTensor<f32, Chips, SiteCl, FastRed32Sl, m![SiteWave % 8, HcMix]> = dev
         .main
         .begin(x_norm.view())
-        .fetch::<m![SiteWave % 4, Streams, Hidden % (Hidden / 16) / 16], m![Hidden % 16]>()
-        .collect::<m![SiteWave % 4, Streams, Hidden % (Hidden / 16) / 16], m![Hidden % 16]>()
+        .fetch::<m![SiteWave % 8, Streams, Hidden % (Hidden / 32) / 16], m![Hidden % 16]>()
+        .collect::<m![SiteWave % 8, Streams, Hidden % (Hidden / 32) / 16], m![Hidden % 16]>()
         .contract_outer::<m![
-            SiteWave % 4,
+            SiteWave % 8,
             Streams,
-            Hidden % (Hidden / 16) / 32,
+            Hidden % (Hidden / 32) / 16,
             HcMix / 8
-        ], m![Hidden % 32], _, _, _>(&w_trf)
+        ], m![Hidden % 16], _, _, _>(w_trf)
         .contract_packet::<m![1]>()
-        .contract_time::<m![SiteWave % 4, HcMix / 8]>()
-        .contract_lane::<m![SiteWave % 4, HcMix / 8], m![HcMix % 8]>(LaneMode::Interleaved)
+        .contract_time::<m![SiteWave % 8, HcMix / 8]>()
+        .contract_lane::<m![SiteWave % 8, HcMix / 8], m![HcMix % 8]>(LaneMode::Interleaved)
         .vector_init()
-        .vector_inter_slice_reduce::<FastRedSl, m![SiteWave % 4, HcMix / 8]>(
+        .vector_inter_slice_reduce::<FastRed32Sl, m![SiteWave % 8, HcMix / 8]>(
             InterSliceReduceOpF32::Add,
         )
         .vector_final()
         .commit_trim::<m![HcMix % 8]>()
         .commit();
-    drop(w_trf);
-    out
-}
-
-/// Projects DM `x_fast` against `(hi, lo)` BF16 weights into FP32 `hc_logits`.
-pub(super) fn project_dm_hilo<Streams: AxisName, Hidden: AxisName, Chips: M + 'static>(
-    device: &mut Device,
-    x_fast: &FastStreamsDm<Streams, Hidden, Chips>,
-    w_hi_dm: &HcWeightDm<Streams, Hidden, Chips>,
-    w_lo_dm: &HcWeightDm<Streams, Hidden, Chips>,
-    inv_joined: f32,
-    eps: f32,
-) -> LogitsDm<Chips> {
-    let x_norm = normalize_joined(device, x_fast, inv_joined, eps);
-    let hi_sum = contract_hc(device, &x_norm, w_hi_dm);
-    let lo_sum = contract_hc(device, &x_norm, w_lo_dm);
     drop(x_norm);
-    let total: LogitsDm<Chips> = device
-        .main
-        .begin_interleaved::<SitePair2, _, _, _, _, _>(hi_sum.view(), lo_sum.view())
-        .fetch::<m![SiteWave % 4, HcMix / 8, SitePair2], m![HcMix % 8]>()
-        .collect::<m![SiteWave % 4, HcMix / 8, SitePair2], m![HcMix % 8]>()
-        .vector_init()
-        .vector_intra_slice_unzip::<SitePair2, m![SiteWave % 4, HcMix / 8]>()
-        .vector_narrow_split::<m![SiteWave % 4, HcMix / 4], m![HcMix % 4]>()
-        .vector_fp_zip(FpBinaryOp::AddF)
-        .vector_widen_concat::<m![SiteWave % 4, HcMix / 8], m![HcMix % 8]>()
-        .vector_final()
-        .commit_trim::<m![HcMix % 8]>()
-        .commit();
-    drop(hi_sum);
-    drop(lo_sum);
-    total
+
+    mix_all.view().to_hbm_view(
+        &mut dev.tdma,
+        unsafe {
+            hc_logits
+                .view_mut()
+                .reshape::<Chips, m![MaxRows / 128, SiteWave, HcMix]>()
+        }
+        .tile::<m![MaxRows / 128], 1, m![
+            MaxRows / 128 = 1 #{!} (MaxRows / 128),
+            SiteWave,
+            HcMix
+        ]>(w_abs),
+    );
 }
 
-/// Double-buffered wave projection for `(hi, lo)` BF16 site read.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn project_waves_hilo<
+pub(super) fn read_fast_waves<
     Layers: AxisName,
     Streams: AxisName,
     Hidden: AxisName,
@@ -191,78 +208,145 @@ pub(super) fn project_waves_hilo<
     Chips: M + 'static,
 >(
     device: &mut Device,
-    weights: &SiteWeightsHiLo<Layers, Streams, Hidden, Chips>,
+    weights: &SiteWeightsFast<Layers, Streams, Hidden, Chips>,
     layer: usize,
     streams: &StreamsHbm<Chips, MaxRows, Streams, Hidden>,
-    waves: usize,
-    inv_joined: f32,
-    eps: f32,
-    hc_logits: &mut HbmTensor<f32, Chips, m![MaxRows, HcMix]>,
+    n_rows: usize,
+    fp8_scale: f32,
+    cache: &mut ManifoldSiteCache<MaxRows, Chips>,
+    act_bf16: &mut Bf16Rows<MaxRows, Hidden, Chips>,
+    act_fp8: &mut Fp8Rows<MaxRows, Hidden, Chips>,
+    mut on_before_sinkhorn: impl FnMut(&mut Device),
 ) {
-    let w_hi_dm: HcWeightDm<Streams, Hidden, Chips> = weights
-        .hc_w_hi
-        .view()
-        .tile::<
-            m![Layers],
-            1,
-            m![Layers = 1 # Layers, Hidden / (Hidden / 16), HcMix, Streams, Hidden % (Hidden / 16)],
-        >(layer)
-        .to_dm(&mut device.tdma);
-    let w_lo_dm: HcWeightDm<Streams, Hidden, Chips> = weights
-        .hc_w_lo
-        .view()
-        .tile::<
-            m![Layers],
-            1,
-            m![Layers = 1 # Layers, Hidden / (Hidden / 16), HcMix, Streams, Hidden % (Hidden / 16)],
-        >(layer)
-        .to_dm(&mut device.tdma);
-
+    let waves = (n_rows + SiteWave::SIZE - 1) / SiteWave::SIZE;
+    let sink_chunks = (n_rows + SinkWave::SIZE - 1) / SinkWave::SIZE;
     let s_waves = unsafe {
         streams
             .view()
             .reshape::<Chips, m![MaxRows / 128, SiteWave, Streams, Hidden]>()
     };
-    let (mut x_a, mut x_b) = (
-        FastStreamsDm::<Streams, Hidden, Chips>::new(),
-        FastStreamsDm::<Streams, Hidden, Chips>::new(),
-    );
-    let load_x = |dev: &mut Device, w: usize, dst: &mut FastStreamsDm<Streams, Hidden, Chips>| {
-        s_waves
-            .clone()
-            .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), SiteWave, Streams, Hidden]>(
-                w,
-            )
-            .to_dm_view(&mut dev.tdma, dst.view_mut());
-    };
-    let run_x = |dev: &mut Device,
-                 w: usize,
-                 src: &FastStreamsDm<Streams, Hidden, Chips>,
-                 out: &mut HbmTensor<f32, Chips, m![MaxRows, HcMix]>| {
-        let logits = project_dm_hilo(dev, src, &w_hi_dm, &w_lo_dm, inv_joined, eps);
-        logits.view().to_hbm_view(
-            &mut dev.tdma,
-            unsafe { out.view_mut().reshape::<Chips, m![MaxRows / 128, SiteWave, HcMix]>() }
-                .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 #{!} (MaxRows / 128), SiteWave, HcMix]>(
-                    w,
-                ),
-        );
-    };
-    load_x(device, 0, &mut x_a);
-    let pairs = waves / 2;
-    for pair in 0..pairs {
-        let w0 = pair * 2;
-        let w1 = w0 + 1;
-        load_x(device, w1, &mut x_b);
-        run_x(device, w0, &x_a, hc_logits);
-        if w1 + 1 < waves {
-            load_x(device, w1 + 1, &mut x_a);
+    let w_dm: FastW32Dm<Streams, Hidden, Chips> = weights
+        .hc_w
+        .view()
+        .tile::<m![Layers], 1, m![
+            Layers = 1 # Layers,
+            Hidden / (Hidden / 32),
+            HcMix,
+            Streams,
+            Hidden % (Hidden / 32)
+        ]>(layer)
+        .to_dm(&mut device.tdma);
+    let (scale_vrf, base_vrf) = load_affine(device, &weights.hc_scale, &weights.hc_base, layer);
+    let gain_vrf = load_gain_vrf(device, &weights.norm, layer);
+    let w_trf = w32_trf(device, w_dm);
+
+    for chunk in 0..sink_chunks {
+        let w_start = chunk * ChunkWaves4::SIZE;
+        let rem = waves - w_start;
+        let chunk_waves = if rem < ChunkWaves4::SIZE {
+            rem
+        } else {
+            ChunkWaves4::SIZE
+        };
+        let mut x_buf: ChunkBuf<Streams, Hidden, Chips> = DmTensor::new();
+        let load_s = |dev: &mut Device,
+                      w_abs: usize,
+                      w_loc: usize,
+                      xb: &mut ChunkBuf<Streams, Hidden, Chips>| {
+            s_waves
+                .clone()
+                .tile::<m![MaxRows / 128], 1, m![
+                    MaxRows / 128 = 1 # (MaxRows / 128),
+                    SiteWave,
+                    Streams,
+                    Hidden
+                ]>(w_abs)
+                .to_dm_view(
+                    &mut dev.tdma,
+                    xb.view_mut().tile::<m![ChunkWaves4], 1, m![
+                        ChunkWaves4 = 1 #{!} 4,
+                        SiteWave % 8,
+                        Streams,
+                        Hidden % (Hidden / 32)
+                    ]>(w_loc),
+                );
+        };
+        load_s(device, w_start, 0, &mut x_buf);
+        for w_loc in 0..chunk_waves {
+            let w_abs = w_start + w_loc;
+            if w_loc + 1 < chunk_waves {
+                load_s(device, w_abs + 1, w_loc + 1, &mut x_buf);
+            }
+            let xv = x_buf.view().tile::<m![ChunkWaves4], 1, m![
+                ChunkWaves4 = 1 # 4,
+                SiteWave % 8,
+                Streams,
+                Hidden % (Hidden / 32)
+            ]>(w_loc);
+            hc_proj_dm::<Streams, Hidden, MaxRows, Chips>(
+                device,
+                w_abs,
+                xv,
+                &w_trf,
+                &mut cache.hc_logits,
+            );
         }
-        run_x(device, w1, &x_b, hc_logits);
+
+        if chunk == 0 {
+            on_before_sinkhorn(device);
+        }
+        balance_chunk::<Streams, MaxRows, Chips>(device, chunk, &scale_vrf, &base_vrf, cache);
+
+        let pre_waves = unsafe {
+            cache
+                .pre
+                .view()
+                .reshape::<Chips, m![MaxRows / 128, SiteWave, TermsPad8]>()
+        };
+        type PreDm<H, C> = DmTensor<f32, C, SiteCl, FastSl32<H>, m![SiteWave % 8, TermsPad8]>;
+        let (mut pr_a, mut pr_b) = (PreDm::<Hidden, Chips>::new(), PreDm::<Hidden, Chips>::new());
+        let load_pr = |dev: &mut Device, w_abs: usize, pd: &mut PreDm<Hidden, Chips>| {
+            pre_waves
+                .clone()
+                .tile::<m![MaxRows / 128], 1, m![
+                    MaxRows / 128 = 1 # (MaxRows / 128),
+                    SiteWave,
+                    TermsPad8
+                ]>(w_abs)
+                .to_dm_view(&mut dev.tdma, pd.view_mut());
+        };
+        load_pr(device, w_start, &mut pr_a);
+        for w_loc in 0..chunk_waves {
+            let w_abs = w_start + w_loc;
+            let xv = x_buf.view().tile::<m![ChunkWaves4], 1, m![
+                ChunkWaves4 = 1 # 4,
+                SiteWave % 8,
+                Streams,
+                Hidden % (Hidden / 32)
+            ]>(w_loc);
+            if w_loc % 2 == 0 {
+                if w_loc + 1 < chunk_waves {
+                    load_pr(device, w_abs + 1, &mut pr_b);
+                }
+                collapse_dual_dm::<Streams, Hidden, MaxRows, Chips>(
+                    device, w_abs, xv, &pr_a, &gain_vrf, fp8_scale, act_bf16, act_fp8,
+                );
+            } else {
+                if w_loc + 1 < chunk_waves {
+                    load_pr(device, w_abs + 1, &mut pr_a);
+                }
+                collapse_dual_dm::<Streams, Hidden, MaxRows, Chips>(
+                    device, w_abs, xv, &pr_b, &gain_vrf, fp8_scale, act_bf16, act_fp8,
+                );
+            }
+        }
+        drop(pr_a);
+        drop(pr_b);
+        drop(x_buf);
     }
-    if waves % 2 == 1 {
-        run_x(device, waves - 1, &x_a, hc_logits);
-    }
-    drop(w_hi_dm);
-    drop(w_lo_dm);
+
+    drop(w_trf);
+    drop(scale_vrf);
+    drop(base_vrf);
+    drop(gain_vrf);
 }

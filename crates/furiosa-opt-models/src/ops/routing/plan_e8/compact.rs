@@ -206,7 +206,7 @@ fn filter_lists<
 fn broadcast_dist<Experts: AxisName, Rows: AxisName>(
     device: &mut Device,
     expert_shift: &HbmTensor<i32, Chips4, m![Experts, PlanL8]>,
-    rowed: DmTensor<i32, Chips4, m![2], m![Rows / (Rows / 256)], m![Rows % (Rows / 256), PlanL8]>,
+    global_keys: &HbmTensor<i32, Chips4, m![Rows, PlanL8]>,
 ) -> DmTensor<i32, Chips4, ExpCl<Experts>, ExpSl<Experts>, m![{ KeyStream<Rows> }]> {
     let shift_dm: DmTensor<i32, Chips4, ExpCl<Experts>, ExpSl<Experts>, m![PlanL8]> =
         expert_shift.to_dm(&mut device.tdma);
@@ -217,9 +217,66 @@ fn broadcast_dist<Experts: AxisName, Rows: AxisName>(
         .collect::<m![1], m![PlanL8]>()
         .to_vrf();
     drop(shift_dm);
+
+    if const { Experts::SIZE == 64 } {
+        let rowed: DmTensor<
+            i32,
+            Chips4,
+            m![2],
+            m![Rows / (Rows / 32) # 256],
+            m![Rows % (Rows / 32), PlanL8],
+        > = global_keys.to_dm(&mut device.tdma);
+        let shift_vrf: VrfTensor<i32, Chips4, m![2], m![1 # 8, 8, 4], m![1 # 8]> =
+            unsafe { shift_exp.reshape() };
+        let dist_64: DmTensor<
+            i32,
+            Chips4,
+            m![2],
+            m![1 # 8, 8, 4],
+            m![
+                Rows % (Rows / 32),
+                Rows / (Rows / 8),
+                Rows / (Rows / 32) % 4,
+                PlanL8
+            ],
+        > = device
+            .main
+            .begin(rowed.view())
+            .fetch::<m![Rows % (Rows / 32)], m![PlanL8]>()
+            .switch::<m![1 # 8, 8, 4], m![
+                Rows % (Rows / 32),
+                Rows / (Rows / 8),
+                Rows / (Rows / 32) % 4
+            ]>(SwitchConfig::Broadcast01 {
+                slice1: 8,
+                slice0: 4,
+                time0: 1,
+            })
+            .collect::<m![
+                Rows % (Rows / 32),
+                Rows / (Rows / 8),
+                Rows / (Rows / 32) % 4
+            ], m![PlanL8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::SubFxp, &shift_vrf)
+            .vector_final()
+            .commit_trim::<m![PlanL8]>()
+            .commit();
+        drop(shift_vrf);
+        drop(rowed);
+        return unsafe { dist_64.reshape() };
+    }
+
+    let rowed: DmTensor<
+        i32,
+        Chips4,
+        m![2],
+        m![Rows / (Rows / 256)],
+        m![Rows % (Rows / 256), PlanL8],
+    > = global_keys.to_dm(&mut device.tdma);
     let shift_vrf: VrfTensor<i32, Chips4, m![2], m![16, 16], m![1 # 8]> =
         unsafe { shift_exp.reshape() };
-
     let dist_every: DmTensor<
         i32,
         Chips4,
@@ -280,20 +337,17 @@ pub(super) fn compact_experts<
     let mut dispatch_list: ListDm<Chips4, Experts, LocalRows> = DmTensor::new();
     let mut scatter_list: ListDm<Chips4, Experts, LocalRows> = DmTensor::new();
 
-    let rowed: DmTensor<
-        i32,
-        Chips4,
-        m![2],
-        m![{ GlobalRows<LocalRows> } / ({ GlobalRows<LocalRows> } / 256)],
-        m![{ GlobalRows<LocalRows> } % ({ GlobalRows<LocalRows> } / 256), PlanL8],
-    > = unsafe {
+    let keys_flat: HbmTensor<i32, Chips4, m![{ GlobalRows<LocalRows> }, PlanL8]> = unsafe {
         ws.global_keys
             .view()
             .reshape::<Chips4, m![{ GlobalRows<LocalRows> }, PlanL8]>()
-    }
-    .to_dm(&mut device.tdma);
-    let dist =
-        broadcast_dist::<Experts, PlanGlobalRows<LocalRows>>(device, &consts.expert_shift, rowed);
+            .alias()
+    };
+    let dist = broadcast_dist::<Experts, PlanGlobalRows<LocalRows>>(
+        device,
+        &consts.expert_shift,
+        &keys_flat,
+    );
     filter_lists::<Experts, PlanGlobalRows<LocalRows>, LocalRows, TopK, GATHER_SHIFT>(
         device,
         dist,

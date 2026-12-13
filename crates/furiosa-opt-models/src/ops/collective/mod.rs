@@ -16,7 +16,8 @@ use crate::{
 };
 pub use alltoall::AllToAll;
 pub use ep4::{
-    ExchangedInt8, ExchangedScale, GlobalRows, O4, PeerExchange, SlotCombine, TokenDispatch,
+    ExchangedFp8, ExchangedInt8, ExchangedScale, GlobalRows, O4, PeerExchange, SlotCombine,
+    TokenDispatch,
 };
 use furiosa_opt_std::prelude::*;
 pub use gather::{

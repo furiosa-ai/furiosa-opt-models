@@ -77,20 +77,21 @@ pub(super) fn lone_reduce<E: AxisName>(
 
 pub(super) fn compact_lane0<X: AxisName>(
     device: &mut Device,
-    padded: HbmTensorView<'_, i32, Chips4, m![X, 1 # 8]>,
+    padded: HbmTensorView<'_, i32, Chips4, m![X % 2, X / 2, 1 # 8]>,
 ) -> Lone<Chips4, m![X]> {
-    let lone: Lone<Chips4, m![X, 1 # 8]> = padded.to_dm(&mut device.tdma);
-    device
+    let lone: Lone<Chips4, m![X % 2, X / 2, 1 # 8]> = padded.to_dm(&mut device.tdma);
+    let out: Lone<Chips4, m![X / 2, X % 2]> = device
         .main
         .begin(lone.view())
-        .fetch::<m![X], m![1 # 8]>()
-        .collect::<m![X], m![1 # 8]>()
+        .fetch::<m![X / 2, X % 2], m![1 # 8]>()
+        .collect::<m![X / 2, X % 2], m![1 # 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_final()
         .transpose::<m![X / 2], m![X % 2 # 8]>()
         .commit_trim::<m![X % 2]>()
-        .commit()
+        .commit();
+    unsafe { out.reshape() }
 }
 
 pub(super) fn ahead_rank<E: AxisName>(

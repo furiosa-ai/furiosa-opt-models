@@ -17,7 +17,7 @@ type PackDm<D, L, E> = DmTensor<D, Chips4, PackCl<L>, PackSl<L>, E>;
 type PackVrf<D, L, E> = VrfTensor<D, Chips4, PackCl<L>, PackSl<L>, E>;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn pack_broadcast<
+pub(super) fn pack_keys<
     Experts: AxisName,
     MaxGroups: AxisName,
     MaxRows: AxisName,
@@ -29,9 +29,7 @@ pub(super) fn pack_broadcast<
     consts: &PlanBuilderE8Constants<Experts, MaxGroups, MaxRows, LocalRows, Chips4>,
     ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
     local_ids: &RouteSlots<i32, LocalRows, TopK, Chips4>,
-    local_weights: &RouteSlots<f32, LocalRows, TopK, Chips4>,
     live_local: &Value<Chips4>,
-    global_weights: &mut HbmTensor<f32, Chips4, m![SlotRows, PlanW16]>,
 ) {
     const {
         assert!(Experts::SIZE >= 16 && Experts::SIZE.is_power_of_two() && Experts::SIZE <= 256);
@@ -211,7 +209,18 @@ pub(super) fn pack_broadcast<
         .view()
         .to_hbm_view(&mut device.tdma, ws.local_keys.view_mut());
     drop(keys_final);
+}
 
+pub(super) fn pack_weights<
+    MaxGroups: AxisName,
+    MaxRows: AxisName,
+    LocalRows: AxisName,
+    TopK: AxisName,
+>(
+    device: &mut Device,
+    ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
+    local_weights: &RouteSlots<f32, LocalRows, TopK, Chips4>,
+) {
     let wts_raw: PackDm<f32, LocalRows, m![{ PackRow<LocalRows> }, TopK, PlanLane2]> = unsafe {
         local_weights
             .view()
@@ -263,7 +272,52 @@ pub(super) fn pack_broadcast<
         .view()
         .to_hbm_view(&mut device.tdma, ws.local_w16.view_mut());
     drop(w16_dm);
+}
 
+pub(super) fn broadcast_keys_pdma<MaxGroups: AxisName, MaxRows: AxisName, LocalRows: AxisName>(
+    device: &mut Device,
+    ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
+) {
+    ws.local_keys.view().to_hbm_view(&mut device.pdma, unsafe {
+        ws.global_keys
+            .view_mut()
+            .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, LocalRows, PlanL8]>()
+    });
+}
+
+pub(super) fn bcast_weights_pdma<MaxGroups: AxisName, MaxRows: AxisName, LocalRows: AxisName>(
+    device: &mut Device,
+    ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
+    dst_global: &mut HbmTensor<f32, Chips4, m![{ GlobalRows<LocalRows> }, PlanW16]>,
+) {
+    ws.local_w16.view().to_hbm_view(&mut device.pdma, unsafe {
+        dst_global
+            .view_mut()
+            .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, LocalRows, PlanW16]>()
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn pack_broadcast<
+    Experts: AxisName,
+    MaxGroups: AxisName,
+    MaxRows: AxisName,
+    LocalRows: AxisName,
+    TopK: AxisName,
+    SlotRows: AxisName,
+>(
+    device: &mut Device,
+    consts: &PlanBuilderE8Constants<Experts, MaxGroups, MaxRows, LocalRows, Chips4>,
+    ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
+    local_ids: &RouteSlots<i32, LocalRows, TopK, Chips4>,
+    local_weights: &RouteSlots<f32, LocalRows, TopK, Chips4>,
+    live_local: &Value<Chips4>,
+    global_weights: &mut HbmTensor<f32, Chips4, m![SlotRows, PlanW16]>,
+) {
+    pack_keys::<Experts, MaxGroups, MaxRows, LocalRows, TopK, SlotRows>(
+        device, consts, ws, local_ids, live_local,
+    );
+    pack_weights::<MaxGroups, MaxRows, LocalRows, TopK>(device, ws, local_weights);
     ws.local_keys.view().to_hbm_view(&mut device.tdma, unsafe {
         ws.global_keys
             .view_mut()

@@ -4,7 +4,6 @@
 use furiosa_opt_std::prelude::BitReq::{Ignore, One, Zero};
 use furiosa_opt_std::prelude::*;
 
-use crate::ops::pointwise::cast::Finite;
 use crate::tensor::parallel::Chip;
 
 mod attend;
@@ -14,13 +13,16 @@ mod compress;
 mod indexer;
 mod rotary;
 mod rotary_kv;
+mod rotary_ops;
 mod score;
 mod select;
 
 pub use attend::SparseAttend;
+pub(crate) use attend::{AttendKvTile, AttendMaskTile, AttendQTile};
 pub use compress::PoolCompress;
 pub use indexer::IndexPrep;
 pub use rotary::RotaryQuant;
+pub(crate) use rotary::{RotaryQTile, RotaryRTile};
 pub use score::BatchedIndexSelect;
 
 pub(super) const MATCHED: TagGuard = TagGuard::matches([One, Ignore, Ignore, Ignore]);
@@ -28,11 +30,7 @@ pub(super) const UNMATCHED: TagGuard = TagGuard::matches([Zero, Ignore, Ignore, 
 pub(super) const NEGATIVE: TagGuard = TagGuard::matches([One, Ignore, Ignore, Ignore]);
 pub(super) const ZERO_TAG: TagGuard = TagGuard::matches([Ignore, One, Ignore, Ignore]);
 
-pub(super) const INV_FP8_MAX: f32 = 1.0 / f8e4m3::LARGEST;
-pub(super) const SCALE_FLOOR: f32 = f32::from_bits((127 - 22) << 23);
-pub(super) const MAG_MASK: f32 = f32::from_bits(0x7fff_ffff);
 pub(super) const ATTN_P_SCALE: f32 = 256.0;
-pub(super) const INV_ATTN_P_SCALE: f32 = 1.0 / 256.0;
 
 axes![
     Rw = 128,
@@ -87,7 +85,7 @@ pub type PageBlockOffsets<MaxRows, MaxBlocks, Chips = Chip> =
 pub type MaskBiasBlocks<MaxRows, MaxBlocks, Chips = Chip> =
     HbmTensor<f32, Chips, m![MaxRows / 128, MaxBlocks, Rw, Kblk]>;
 
-/// Contiguous slice-blocked FP8 queries `[MaxRows, HeadDim / 128, Heads, HeadDim % 128]`.
+/// Contiguous slice-blocked FP8 queries `[MaxRows, HeadDim / 128, Heads, HeadDim % 128]` (`8-KiB` bursts).
 pub type QueryFp8<MaxRows, Heads, HeadDim, Chips = Chip> =
     HbmTensor<f8e4m3, Chips, m![MaxRows, HeadDim / 128, Heads, HeadDim % 128]>;
 

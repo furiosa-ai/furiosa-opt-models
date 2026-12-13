@@ -7,8 +7,8 @@ use furiosa_opt_std::prelude::*;
 use super::batched::{Bf16Rows, Fp8Rows};
 pub(super) use super::block_types::{
     BlkPerSl, BlkRow, BlockFp8Scale, BlockFp8Weight, BlockScales, BurstRows, BurstSl, ChunkCount,
-    ChunkOut, Cl, Cl2, GroupedBlockScales, GroupedFp8Scale, GroupedFp8Weight, HalfTwo, LowMcastSl,
-    OutRed, RedSl, RedSl1k, Row128, Sl, SlBlock, WideCl, WideRow,
+    ChunkOut, Cl, Cl2, GroupedFp8Scale, GroupedFp8Weight, HalfTwo, LowMcastSl, OutRed, RedSl,
+    RedSl1k, Row128, Sl, SlBlock, WideCl, WideRow,
 };
 use crate::load::Load;
 use crate::tensor::memory::residency::Residency;
@@ -28,8 +28,9 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
         Self(PhantomData)
     }
 
-    /// Contracts multi-block weight `w_dm` against `(x_trf, sx_vrf, sw_vrf)` and stores `>= 256-B` bursts.
-    pub(super) fn contract_store<Cluster: M, Dst: M>(
+    /// Contracts multi-block weight `w_dm` against `(x_trf, sw_vrf)` with scalar `inv_x_scale`
+    /// (zero per-block `sx_vrf`) and stores `>= 256-B` bursts.
+    pub(super) fn contract_store_scaled<Cluster: M, Dst: M>(
         device: &mut Device,
         w_dm: &DmTensor<
             f8e4m3,
@@ -53,13 +54,7 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
             m![Row128 % 8],
             m![In % 128 / 64, Row128 / 64, Row128 % 64 / 8, In % 64],
         >,
-        sx_vrf: &VrfTensor<
-            f32,
-            Chips,
-            Cluster,
-            Sl<In, Out>,
-            m![Row128 / 64, Row128 % 64 / 8, Row128 % 8],
-        >,
+        inv_x_scale: f32,
         dst_tile: HbmTensorViewMut<'_, bf16, Chips, Dst>,
     ) {
         type Sb<I, O> = Symbol<SlBlock<I, O>>;
@@ -96,8 +91,8 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
                     m![Row128 / 64, Out % ({ Sb<In, Out> }) / 128, Out % 128, Row128 % 64 / 8, Row128 % 8 / 4],
                     m![Row128 % 4],
                 >()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), sx_vrf)
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), sw_vrf)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), sw_vrf)
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), inv_x_scale)
                 .vector_widen_concat::<
                     m![Row128 / 64, Out % ({ Sb<In, Out> }) / 128, Out % 128, Row128 % 64 / 8],
                     m![Row128 % 8],
@@ -144,8 +139,8 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
                 m![Out % ({ Sb<In, Out> }) / 128, Out % 128, Row128 / 64, Row128 % 64 / 8, Row128 % 8 / 4],
                 m![Row128 % 4],
             >()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), sx_vrf)
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), sw_vrf)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), sw_vrf)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), inv_x_scale)
             .vector_widen_concat::<
                 m![Out % ({ Sb<In, Out> }) / 128, Out % 128, Row128 / 64, Row128 % 64 / 8],
                 m![Row128 % 8],
@@ -194,15 +189,16 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
         }
     }
 
-    /// Runs `out = x @ weight^T` with `Out`-sharded `1x` weights on 2-chunk ops and `WideRow` on 1-chunk ops.
+    /// Runs `forward_scaled` on layer `layer` of stacked `128x128` block-scaled FP8 weights.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_fp8(
+    pub fn forward_layer_scaled<Layers: AxisName>(
         &self,
         device: &mut Device,
-        weight: HbmTensorView<'_, f8e4m3, Chips, m![Out / 128, In / 128, Out % 128, In % 128]>,
-        w_scale: HbmTensorView<'_, f32, Chips, m![Out / 128, In / 128, 1 # 8]>,
+        weight: &BlockFp8Weight<Layers, In, Out, Chips>,
+        w_scale: &BlockFp8Scale<Layers, In, Out, Chips>,
+        layer: usize,
         x: &Fp8Rows<MaxRows, In, Chips>,
-        x_scale: &BlockScales<MaxRows, In, Chips>,
+        inv_x_scale: f32,
         live: &Value<Chips>,
         out: &mut Bf16Rows<MaxRows, Out, Chips>,
     ) {
@@ -211,22 +207,6 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
             assert!(Out::SIZE >= 512 && Out::SIZE.is_multiple_of(128));
             assert!(MaxRows::SIZE >= WideRow::SIZE && MaxRows::SIZE.is_multiple_of(WideRow::SIZE));
         }
-        self.forward_chunks(device, weight, w_scale, x, x_scale, live, out);
-    }
-
-    /// Runs `forward_fp8` on layer `layer` of stacked [`BlockFp8Weight`] / [`BlockFp8Scale`].
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_layer<Layers: AxisName>(
-        &self,
-        device: &mut Device,
-        weight: &BlockFp8Weight<Layers, In, Out, Chips>,
-        w_scale: &BlockFp8Scale<Layers, In, Out, Chips>,
-        layer: usize,
-        x: &Fp8Rows<MaxRows, In, Chips>,
-        x_scale: &BlockScales<MaxRows, In, Chips>,
-        live: &Value<Chips>,
-        out: &mut Bf16Rows<MaxRows, Out, Chips>,
-    ) {
         let w_owned: HbmTensor<f8e4m3, Chips, m![Out / 128, In / 128, Out % 128, In % 128]> = unsafe {
             weight
                 .view()
@@ -241,12 +221,12 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M>
                 .tile::<m![Layers], 1, m![Layers = 1 # Layers, Out / 128, In / 128, 1 # 8]>(layer)
                 .alias()
         };
-        self.forward_fp8(
+        self.forward_chunks_scaled(
             device,
             w_owned.view(),
             ws_owned.view(),
             x,
-            x_scale,
+            inv_x_scale,
             live,
             out,
         );

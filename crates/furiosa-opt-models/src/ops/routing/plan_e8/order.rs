@@ -5,13 +5,13 @@ use furiosa_opt_std::prelude::*;
 
 use super::rank::{ahead_rank, compact_lane0, lone_fxp, lone_keyed, lone_reduce, lone_vrf};
 use super::{
-    Chips4, CountDm, ListBlocks, Lone, LoneOp, OneCl, OneSl, PlanBuilderE8Constants, PlanI2,
+    Chips4, CountDm, Lone, LoneOp, OneCl, OneSl, PlanBlk8, PlanBuilderE8Constants, PlanI2,
 };
 use crate::ops::linear::grouped_moe::cluster_nvfp4_e8::{DispatchPlanE8, E8};
 
-pub(super) struct OrderedSlots<Experts: AxisName, LocalRows: AxisName, MaxRows: AxisName> {
-    pub slot_eb: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]>,
-    pub word_eb: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]>,
+pub(super) struct OrderedSlots<Experts: AxisName> {
+    pub slot_eb: Lone<Chips4, m![Experts, PlanBlk8]>,
+    pub word_eb: Lone<Chips4, m![Experts, PlanBlk8]>,
     pub rounds_hbm: HbmTensor<i32, Chips4, m![1 # 8]>,
 }
 
@@ -27,12 +27,39 @@ pub(super) fn order_groups<
     count: CountDm<Chips4, Experts>,
     layer: usize,
     plan: &mut DispatchPlanE8<Layers, MaxGroups, MaxRows, Chips4>,
-) -> OrderedSlots<Experts, LocalRows, MaxRows> {
+) -> OrderedSlots<Experts> {
     let blk_shift = const { MaxRows::SIZE.trailing_zeros() as i32 };
     let blk_mask = const { (MaxRows::SIZE - 1) as i32 };
 
-    let count_hbm: HbmTensor<i32, Chips4, m![Experts, 1 # 8]> = count.to_hbm(&mut device.tdma);
+    type SlIn<E> = m![E / 32 # 16, E % 32 / 2];
+    type SlOut<E> = m![E / 32 # 16, 1 # 16];
+    let gathered: DmTensor<
+        i32,
+        Chips4,
+        super::ExpCl<Experts>,
+        SlOut<Experts>,
+        m![Experts % 32 / 2, 1 # 8],
+    > = device
+        .sub
+        .begin(unsafe {
+            count
+                .view()
+                .reshape::<Chips4, super::ExpCl<Experts>, SlIn<Experts>, m![1 # 8]>()
+        })
+        .fetch::<m![1], m![1 # 8]>()
+        .switch::<SlOut<Experts>, m![Experts % 32 / 2]>(SwitchConfig::Broadcast1 {
+            slice1: 16,
+            slice0: 1,
+        })
+        .collect::<m![Experts % 32 / 2], m![1 # 8]>()
+        .commit_trim::<m![1 # 8]>()
+        .commit();
     drop(count);
+    let h: HbmTensor<i32, Chips4, m![Experts % 2, Experts / 32, Experts % 32 / 2, 1 # 8]> =
+        gathered.to_hbm(&mut device.tdma);
+    drop(gathered);
+    let count_hbm: HbmTensor<i32, Chips4, m![Experts % 2, Experts / 2, 1 # 8]> =
+        unsafe { h.reshape() };
     let c = compact_lane0::<Experts>(device, count_hbm.view());
     drop(count_hbm);
 
@@ -170,29 +197,28 @@ pub(super) fn order_groups<
     drop(tail);
     drop(dump_slot_e);
 
-    let grid: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]> =
-        consts.expert_grid.to_dm(&mut device.tdma);
+    let grid: Lone<Chips4, m![Experts, PlanBlk8]> = consts.expert_grid.to_dm(&mut device.tdma);
 
-    let less_nf: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]> = device
+    let less_nf: Lone<Chips4, m![Experts, PlanBlk8]> = device
         .main
         .begin(grid.view())
-        .fetch::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
-        .collect::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .fetch::<m![Experts], m![PlanBlk8]>()
+        .collect::<m![Experts], m![PlanBlk8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::SubFxp, &nfo)
         .vector_final()
-        .commit_trim::<m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .commit_trim::<m![PlanBlk8]>()
         .commit();
     drop(nfo);
 
     let full_g = TagGuard::matches([One, Ignore, Ignore, Ignore]);
     let nonfull_g = TagGuard::matches([Zero, Ignore, Ignore, Ignore]);
-    let slot_raw: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]> = device
+    let slot_raw: Lone<Chips4, m![Experts, PlanBlk8]> = device
         .main
         .begin(less_nf.view())
-        .fetch::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
-        .collect::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .fetch::<m![Experts], m![PlanBlk8]>()
+        .collect::<m![Experts], m![PlanBlk8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([
             Cmp::Less(0),
@@ -204,30 +230,30 @@ pub(super) fn order_groups<
         .vector_fxp(FxpBinaryOp::AddFxp, Branched::rf(full_g, &base_op))
         .vector_clip(ClipBinaryOpI32::AddFxp, Branched::rf(nonfull_g, &tail_op))
         .vector_final()
-        .commit_trim::<m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .commit_trim::<m![PlanBlk8]>()
         .commit();
     drop(less_nf);
     drop(base_op);
     drop(tail_op);
 
-    let less_nb: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]> = device
+    let less_nb: Lone<Chips4, m![Experts, PlanBlk8]> = device
         .main
         .begin(grid.view())
-        .fetch::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
-        .collect::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .fetch::<m![Experts], m![PlanBlk8]>()
+        .collect::<m![Experts], m![PlanBlk8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::SubFxp, &nbo)
         .vector_final()
-        .commit_trim::<m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .commit_trim::<m![PlanBlk8]>()
         .commit();
     drop(nbo);
 
-    let dead_bump: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]> = device
+    let dead_bump: Lone<Chips4, m![Experts, PlanBlk8]> = device
         .main
         .begin(less_nb.view())
-        .fetch::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
-        .collect::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .fetch::<m![Experts], m![PlanBlk8]>()
+        .collect::<m![Experts], m![PlanBlk8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([
             Cmp::Less(0),
@@ -241,30 +267,30 @@ pub(super) fn order_groups<
             Branched::imm(nonfull_g, max_live_slots),
         )
         .vector_final()
-        .commit_trim::<m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .commit_trim::<m![PlanBlk8]>()
         .commit();
     drop(less_nb);
 
-    let slot_tagged: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]> = device
+    let slot_tagged: Lone<Chips4, m![Experts, PlanBlk8]> = device
         .main
         .begin_interleaved::<PlanI2, _, _, _, _, _>(slot_raw.view(), dead_bump.view())
-        .fetch::<m![Experts, PlanI2], m![{ ListBlocks<LocalRows, MaxRows> }]>()
-        .collect::<m![Experts, PlanI2], m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .fetch::<m![Experts, PlanI2], m![PlanBlk8]>()
+        .collect::<m![Experts, PlanI2], m![PlanBlk8]>()
         .vector_init()
         .vector_intra_slice_unzip::<PlanI2, m![Experts]>()
         .vector_fxp_zip(FxpBinaryOp::AddFxp)
         .vector_final()
-        .commit_trim::<m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .commit_trim::<m![PlanBlk8]>()
         .commit();
     drop(slot_raw);
     drop(dead_bump);
 
     let oob_g = TagGuard::matches([Zero, Ignore, Ignore, Ignore]);
-    let slot_eb: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]> = device
+    let slot_eb: Lone<Chips4, m![Experts, PlanBlk8]> = device
         .main
         .begin(slot_tagged.view())
-        .fetch::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
-        .collect::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .fetch::<m![Experts], m![PlanBlk8]>()
+        .collect::<m![Experts], m![PlanBlk8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([
             Cmp::Less(max_live_slots),
@@ -275,18 +301,18 @@ pub(super) fn order_groups<
         .vector_logic(LogicBinaryOpI32::BitAnd, Branched::imm(oob_g, 0))
         .vector_logic(LogicBinaryOpI32::BitOr, Branched::rf(oob_g, &dump_op))
         .vector_final()
-        .commit_trim::<m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .commit_trim::<m![PlanBlk8]>()
         .commit();
     drop(slot_tagged);
     drop(dump_op);
 
     let c_op = lone_vrf::<Experts>(device, &c);
     drop(c);
-    let rows_eb: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]> = device
+    let rows_eb: Lone<Chips4, m![Experts, PlanBlk8]> = device
         .main
         .begin(grid.view())
-        .fetch::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
-        .collect::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .fetch::<m![Experts], m![PlanBlk8]>()
+        .collect::<m![Experts], m![PlanBlk8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_logic(LogicBinaryOpI32::LeftShift, blk_shift)
@@ -294,22 +320,22 @@ pub(super) fn order_groups<
         .vector_clip(ClipBinaryOpI32::Max, 0i32)
         .vector_clip(ClipBinaryOpI32::Min, MaxRows::SIZE as i32)
         .vector_final()
-        .commit_trim::<m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .commit_trim::<m![PlanBlk8]>()
         .commit();
     drop(c_op);
     drop(grid);
 
-    let word_eb: Lone<Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]> = device
+    let word_eb: Lone<Chips4, m![Experts, PlanBlk8]> = device
         .main
         .begin(rows_eb.view())
-        .fetch::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
-        .collect::<m![Experts], m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .fetch::<m![Experts], m![PlanBlk8]>()
+        .collect::<m![Experts], m![PlanBlk8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_logic(LogicBinaryOpI32::LeftShift, 8)
         .vector_logic(LogicBinaryOpI32::BitOr, &iota)
         .vector_final()
-        .commit_trim::<m![{ ListBlocks<LocalRows, MaxRows> }]>()
+        .commit_trim::<m![PlanBlk8]>()
         .commit();
     drop(rows_eb);
     drop(iota);

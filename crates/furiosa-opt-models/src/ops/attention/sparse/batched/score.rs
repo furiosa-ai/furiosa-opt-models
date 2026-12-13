@@ -64,9 +64,55 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
         }
         let n_rows = live.extent::<m![MaxRows]>();
         let waves = (n_rows + Rw::SIZE - 1) / Rw::SIZE;
-        if waves == 0 {
+        self.score_topk_waves::<Pages, FullIters, Rotary, MaxBlocks>(
+            device,
+            queries,
+            keys_256,
+            keys_32,
+            off_256,
+            off_32,
+            cand_kv_pages,
+            ranks,
+            0,
+            waves,
+            scale,
+            out_offsets,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn score_topk_waves<
+        Pages: AxisName,
+        FullIters: AxisName,
+        Rotary: AxisName,
+        MaxBlocks: AxisName,
+    >(
+        &self,
+        device: &mut Device,
+        queries: &IndexQueryFp8<MaxRows, IndexHeads, IndexDim, Chips>,
+        keys_256: &PagedKey4Blocks256<Pages, IndexDim, Chips>,
+        keys_32: &PagedKey4Blocks<Pages, IndexDim, Chips>,
+        off_256: &IndexSuper256Offsets<MaxRows, FullIters, Chips>,
+        off_32: &IndexTail32Offsets<MaxRows, Chips>,
+        cand_kv_pages: &IndexCandKvPages<MaxRows, Chips>,
+        ranks: &HbmTensor<i32, Chips, m![GrpPad]>,
+        w_start: usize,
+        w_end: usize,
+        scale: f32,
+        out_offsets: &mut PageBlockOffsets<MaxRows, MaxBlocks, Chips>,
+    ) {
+        const {
+            assert!(IndexHeads::SIZE == 64);
+            assert!(IndexDim::SIZE == 128);
+            assert!(FullIters::SIZE == 2);
+            assert!(GrpPad::SIZE == 24);
+            assert!(MaxBlocks::SIZE >= 5);
+            assert!(MaxRows::SIZE >= Rw::SIZE && MaxRows::SIZE.is_multiple_of(Rw::SIZE));
+        }
+        if w_end <= w_start {
             return;
         }
+        let waves = w_end - w_start;
         let _ = RecordCodec::<IndexDim, Rotary, Key4<1>, Chips>::new();
 
         let ranks_dm: DmTensor<i32, Chips, Cl, IdxSl, m![GrpPad]> =
@@ -87,7 +133,8 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
         let off32_w = off_32.view();
         let cand_w = cand_kv_pages.view();
 
-        type QTile<Ih, Id, C> = DmTensor<f8e4m3, C, Cl, IdxSl, m![Ih, Id]>;
+        type QLowSl<Id> = m![Rw % 64, Id / 32];
+        type QTile<Ih, Id, C> = DmTensor<f8e4m3, C, Cl, QLowSl<Id>, m![Ih, Id % 32]>;
         type K256Tile<Id, C> = DmTensor<i8, C, Cl, IdxSl, m![Key4Super256, Id / 2]>;
         type K32Tile<Id, C> = DmTensor<i8, C, Cl, IdxSl, m![Key4Page, Id / 2]>;
         type QTrf<Ih, Id, C> = TrfTensor<f8e4m3, C, Cl, IdxSl, m![Ih % 8], m![Ih / 8, Id]>;
@@ -223,17 +270,23 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
              k4_b: &mut K256Tile<IndexDim, Chips>,
              k4_t: &mut K32Tile<IndexDim, Chips>,
              out: &mut PageBlockOffsets<MaxRows, MaxBlocks, Chips>| {
-                gather_256(dev, w, 1, k4_b);
+                let q_trf: QTrf<IndexHeads, IndexDim, Chips> = dev
+                .sub
+                .begin(q_cur.view())
+                .fetch::<m![IndexHeads % 8, IndexHeads / 8], m![IndexDim % 32]>()
+                .switch::<IdxSl, m![IndexHeads % 8, IndexHeads / 8, IndexDim / 32]>(
+                    SwitchConfig::Broadcast1 {
+                        slice1: 4,
+                        slice0: 1,
+                    },
+                )
+                .collect::<m![IndexHeads % 8, IndexHeads / 8, IndexDim / 32], m![IndexDim % 32]>()
+                .to_trf();
                 let cand_off: DmTensor<i32, Chips, Cl, IdxSl, m![GrpPad]> = cand_w
                 .clone()
                 .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, IdxGrp, GrpPad]>(w)
                 .to_dm(&mut dev.tdma);
-                let q_trf: QTrf<IndexHeads, IndexDim, Chips> = dev
-                .sub
-                .begin(q_cur.view())
-                .fetch::<m![IndexHeads % 8, IndexHeads / 8, IndexDim / 32], m![IndexDim % 32]>()
-                .collect::<m![IndexHeads % 8, IndexHeads / 8, IndexDim / 32], m![IndexDim % 32]>()
-                .to_trf();
+                gather_256(dev, w, 1, k4_b);
                 let mut page_scores: DmTensor<f32, Chips, Cl, IdxSl, m![GrpPad]> = DmTensor::new();
                 score_256(dev, 0, k4_a, &q_trf, &mut page_scores);
                 gather_32(dev, w, k4_t);
@@ -256,11 +309,11 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
             K256Tile::<IndexDim, Chips>::new(),
         );
         let mut k4_t = K32Tile::<IndexDim, Chips>::new();
-        load_q(device, 0, &mut q_a);
-        gather_256(device, 0, 0, &mut k4_a);
+        load_q(device, w_start, &mut q_a);
+        gather_256(device, w_start, 0, &mut k4_a);
         let pairs = waves / 2;
         for pair in 0..pairs {
-            let w0 = pair * 2;
+            let w0 = w_start + pair * 2;
             let w1 = w0 + 1;
             run_wave(
                 device,
@@ -276,7 +329,7 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
             run_wave(
                 device,
                 w1,
-                w1 + 1 < waves,
+                w1 + 1 < w_end,
                 &q_b,
                 &mut q_a,
                 &mut k4_a,
@@ -288,7 +341,7 @@ impl<IndexHeads: AxisName, IndexDim: AxisName, MaxRows: AxisName, Chips: M + 'st
         if waves % 2 == 1 {
             run_wave(
                 device,
-                waves - 1,
+                w_end - 1,
                 false,
                 &q_a,
                 &mut q_b,

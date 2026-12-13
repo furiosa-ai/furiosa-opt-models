@@ -11,6 +11,7 @@ pub use compact::{
     Compaction, DispatchMode, HostRoutePlan, RouteDispatch, compact_routes, dispatch_mode,
 };
 pub use group_score::{GroupScoreRouter, NORM_FLOOR, UNIT_SCALE, route_group_score};
+pub use group_weighted::{route_group_plan, route_group_weighted};
 pub use plan::RoutePlan;
 pub use plan_e8::{
     Chips4, PlanBlk8, PlanBuilderE8, PlanBuilderE8Constants, PlanBuilderE8Workspace,
@@ -26,11 +27,16 @@ use crate::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 
 pub mod compact;
+mod group_mask;
 pub mod group_score;
+mod group_select;
+mod group_topk;
+pub mod group_weighted;
 pub mod plan;
 pub mod plan_e8;
 pub mod softmax;
 pub mod table;
+mod table_weighted;
 
 axes![Lane = 2];
 

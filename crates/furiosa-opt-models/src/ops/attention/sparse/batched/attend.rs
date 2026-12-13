@@ -4,17 +4,21 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::attend_out::{init_wave, quantize_out};
-use super::attend_step::{KvTile, MaskTile, QTile, StatTile, attend_block};
+use super::attend_out::{preload_wave0, quantize_out_scaled};
+use super::attend_step::{KvTile, MaskTile, QTile, StatTile, attend_block, attend_first};
+use super::rotary_ops::load_rope_tile;
 use super::{
-    AttnSl, Cl, Kblk, KvLandSl, KvPage32, MaskBiasBlocks, PageBlockOffsets, PagedLatentBlocks,
-    QueryFp8, Rw, ScoreRedSl,
+    AttnRedSl, Cl, Kblk, KvLandSl, KvPage32, MaskBiasBlocks, PageBlockOffsets, PagedLatentBlocks,
+    QueryFp8, Rw,
 };
 use crate::load::Load;
-use crate::ops::linear::fp8::GroupedBlockScales;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 use crate::tensor::scalar::Value;
+
+pub(crate) use super::attend_step::{
+    KvTile as AttendKvTile, MaskTile as AttendMaskTile, QTile as AttendQTile,
+};
 
 /// Double-buffered multi-head DP-attention leaf with `attn_sink` and additive mask bias.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, DeviceSend, Load, Residency)]
@@ -29,28 +33,48 @@ impl<MaxRows: AxisName, Heads: AxisName, HeadDim: AxisName, Chips: M + 'static>
         Self(PhantomData)
     }
 
-    /// Runs online max-stabilized attention, emitting `256-B` grouped FP8 outputs directly from DM.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward_fp8<
+    pub fn preload_wave0_into<Pages: AxisName, MaxBlocks: AxisName>(
+        &self,
+        device: &mut Device,
+        queries: &QueryFp8<MaxRows, Heads, HeadDim, Chips>,
+        cache: &PagedLatentBlocks<Pages, HeadDim, Chips>,
+        offsets: &PageBlockOffsets<MaxRows, MaxBlocks, Chips>,
+        mask_bias: &MaskBiasBlocks<MaxRows, MaxBlocks, Chips>,
+        qd: &mut QTile<Heads, HeadDim, Chips>,
+        kvd: &mut KvTile<HeadDim, Chips>,
+        md: &mut MaskTile<Chips>,
+    ) {
+        preload_wave0(device, queries, cache, offsets, mask_bias, qd, kvd, md);
+    }
+
+    /// Runs online max-stabilized attention starting from preloaded wave-0 `(q_a, kv_a, m_a)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_fp8_preloaded<
         Pages: AxisName,
         MaxBlocks: AxisName,
         Groups: AxisName,
         GroupWidth: AxisName,
         const BLOCKS: usize,
+        OnLast: FnMut(&mut Device),
     >(
         &self,
         device: &mut Device,
+        mut q_a: QTile<Heads, HeadDim, Chips>,
+        mut kv_a: KvTile<HeadDim, Chips>,
+        mut m_a: MaskTile<Chips>,
         queries: &QueryFp8<MaxRows, Heads, HeadDim, Chips>,
-        q_scales: &HbmTensor<f32, Chips, m![MaxRows, Heads]>,
         sinks: &HbmTensor<f32, Chips, m![Heads]>,
         cache: &PagedLatentBlocks<Pages, HeadDim, Chips>,
         offsets: &PageBlockOffsets<MaxRows, MaxBlocks, Chips>,
         mask_bias: &MaskBiasBlocks<MaxRows, MaxBlocks, Chips>,
+        rope_c: &HbmTensor<f32, Chips, m![MaxRows, HeadDim / 2]>,
+        rope_s: &HbmTensor<f32, Chips, m![MaxRows, HeadDim / 2]>,
         live: &Value<Chips>,
-        base_qk_scale: f32,
-        inv_kv_scale: f32,
+        qk_scale: f32,
+        out_scale: f32,
         q_out: &mut HbmTensor<f8e4m3, Chips, m![MaxRows, Groups, GroupWidth]>,
-        s_out: &mut GroupedBlockScales<MaxRows, Groups, GroupWidth, Chips>,
+        mut on_last_wave: OnLast,
     ) {
         const {
             assert!(Heads::SIZE >= 8 && Heads::SIZE.is_multiple_of(8));
@@ -60,16 +84,18 @@ impl<MaxRows: AxisName, Heads: AxisName, HeadDim: AxisName, Chips: M + 'static>
             assert!(MaxRows::SIZE >= Rw::SIZE && MaxRows::SIZE.is_multiple_of(Rw::SIZE));
             assert!(BLOCKS >= 1 && BLOCKS <= MaxBlocks::SIZE && BLOCKS <= 5);
         }
-        type QsTile<H, C> = DmTensor<f32, C, Cl, ScoreRedSl, m![H]>;
 
         let n_rows = live.extent::<m![MaxRows]>();
         let waves = (n_rows + Rw::SIZE - 1) / Rw::SIZE;
         if waves == 0 {
+            drop(q_a);
+            drop(kv_a);
+            drop(m_a);
             return;
         }
-        let sink_flat: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads]> =
+        let sink_flat: DmTensor<f32, Chips, Cl, AttnRedSl, m![Heads]> =
             sinks.to_dm(&mut device.tdma);
-        let sink_init: StatTile<Heads, HeadDim, Chips> = device
+        let sink_init: StatTile<Heads, Chips> = device
             .main
             .begin(sink_flat.view())
             .fetch::<m![Heads / 8], m![Heads % 8]>()
@@ -84,18 +110,10 @@ impl<MaxRows: AxisName, Heads: AxisName, HeadDim: AxisName, Chips: M + 'static>
                 .view()
                 .reshape::<Chips, m![MaxRows / 128, Rw, HeadDim / 128, Heads, HeadDim % 128]>()
         };
-        let qs_w = unsafe {
-            q_scales
-                .view()
-                .reshape::<Chips, m![MaxRows / 128, Rw, Heads]>()
-        };
         let off_w = offsets.view();
         let mask_w = mask_bias.view();
 
-        let load_q = |dev: &mut Device,
-                      w: usize,
-                      qd: &mut QTile<Heads, HeadDim, Chips>,
-                      qsd: &mut QsTile<Heads, Chips>| {
+        let load_q = |dev: &mut Device, w: usize, qd: &mut QTile<Heads, HeadDim, Chips>| {
             q_w.clone()
                 .tile::<
                     m![MaxRows / 128],
@@ -103,9 +121,6 @@ impl<MaxRows: AxisName, Heads: AxisName, HeadDim: AxisName, Chips: M + 'static>
                     m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, HeadDim / 128, Heads, HeadDim % 128],
                 >(w)
                 .to_dm_view(&mut dev.tdma, qd.view_mut());
-            qs_w.clone()
-                .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, Heads]>(w)
-                .to_dm_view(&mut dev.tdma, qsd.view_mut());
         };
         let load_kv_mask = |dev: &mut Device,
                             w: usize,
@@ -152,80 +167,61 @@ impl<MaxRows: AxisName, Heads: AxisName, HeadDim: AxisName, Chips: M + 'static>
                 .to_dm_view(&mut dev.tdma, md.view_mut());
         };
 
-        let (mut q_a, mut q_b) = (
-            QTile::<Heads, HeadDim, Chips>::new(),
-            QTile::<Heads, HeadDim, Chips>::new(),
-        );
-        let (mut qs_a, mut qs_b) = (QsTile::<Heads, Chips>::new(), QsTile::<Heads, Chips>::new());
-        let (mut kv_a, mut kv_b) = (
-            KvTile::<HeadDim, Chips>::new(),
-            KvTile::<HeadDim, Chips>::new(),
-        );
-        let (mut m_a, mut m_b) = (MaskTile::<Chips>::new(), MaskTile::<Chips>::new());
+        let mut q_b = QTile::<Heads, HeadDim, Chips>::new();
+        let mut kv_b = KvTile::<HeadDim, Chips>::new();
+        let mut m_b = MaskTile::<Chips>::new();
 
-        let run_wave =
+        let mut run_wave =
             |dev: &mut Device,
              wave: usize,
              has_next: bool,
              q_cur: &QTile<Heads, HeadDim, Chips>,
-             qs_cur: &QsTile<Heads, Chips>,
              q_nxt: &mut QTile<Heads, HeadDim, Chips>,
-             qs_nxt: &mut QsTile<Heads, Chips>,
              kv_0: &mut KvTile<HeadDim, Chips>,
              kv_1: &mut KvTile<HeadDim, Chips>,
              mk_0: &mut MaskTile<Chips>,
              mk_1: &mut MaskTile<Chips>,
-             qo: &mut HbmTensor<f8e4m3, Chips, m![MaxRows, Groups, GroupWidth]>,
-             so: &mut GroupedBlockScales<MaxRows, Groups, GroupWidth, Chips>| {
-                let (qk_scale_vrf, mut m_acc, mut l_acc, mut acc_num) =
-                    init_wave(dev, q_cur, qs_cur, &sink_init, base_qk_scale);
+             qo: &mut HbmTensor<f8e4m3, Chips, m![MaxRows, Groups, GroupWidth]>| {
+                if 1 < BLOCKS {
+                    load_kv_mask(dev, wave, 1, kv_1, mk_1);
+                } else if has_next {
+                    load_q(dev, wave + 1, q_nxt);
+                    load_kv_mask(dev, wave + 1, 0, kv_1, mk_1);
+                } else {
+                    on_last_wave(dev);
+                }
+                let (rc_b, rs_b) =
+                    load_rope_tile::<MaxRows, HeadDim, Chips>(dev, wave, rope_c, rope_s);
+                let (mut m_acc, mut l_acc, mut acc_num) =
+                    attend_first(dev, q_cur, qk_scale, &*kv_0, &*mk_0, &sink_init);
 
                 #[unroll]
-                for blk in 0..BLOCKS {
+                for blk in 1..BLOCKS {
                     let (kvd, md) = if blk % 2 == 0 {
                         if blk + 1 < BLOCKS {
                             load_kv_mask(dev, wave, blk + 1, kv_1, mk_1);
                         } else if has_next {
-                            load_q(dev, wave + 1, q_nxt, qs_nxt);
+                            load_q(dev, wave + 1, q_nxt);
                             load_kv_mask(dev, wave + 1, 0, kv_1, mk_1);
+                        } else {
+                            on_last_wave(dev);
                         }
                         (&*kv_0, &*mk_0)
                     } else {
                         if blk + 1 < BLOCKS {
                             load_kv_mask(dev, wave, blk + 1, kv_0, mk_0);
                         } else if has_next {
-                            load_q(dev, wave + 1, q_nxt, qs_nxt);
+                            load_q(dev, wave + 1, q_nxt);
                             load_kv_mask(dev, wave + 1, 0, kv_0, mk_0);
+                        } else {
+                            on_last_wave(dev);
                         }
                         (&*kv_1, &*mk_1)
                     };
                     (m_acc, l_acc, acc_num) =
-                        attend_block(dev, q_cur, &qk_scale_vrf, kvd, md, m_acc, l_acc, acc_num);
+                        attend_block(dev, q_cur, qk_scale, kvd, md, m_acc, l_acc, acc_num);
                 }
-                drop(qk_scale_vrf);
                 drop(m_acc);
-
-                let inv_l: StatTile<Heads, HeadDim, Chips> = dev
-                    .main
-                    .begin(l_acc.view())
-                    .fetch::<m![Heads], m![1 # 8]>()
-                    .collect::<m![Heads], m![1 # 8]>()
-                    .vector_init()
-                    .vector_intra_slice_tag(TagMode::Zero)
-                    .vector_narrow_trim::<m![1 # 4]>()
-                    .vector_fp_div_with_mode(BinaryArgMode::Mode10, inv_kv_scale)
-                    .vector_widen_pad::<m![1 # 8]>()
-                    .vector_final()
-                    .commit_trim::<m![1 # 8]>()
-                    .commit();
-                drop(l_acc);
-                let inv_l_vrf: VrfTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, 1 # 8]> = dev
-                    .sub
-                    .begin(inv_l.view())
-                    .fetch::<m![Heads], m![1 # 8]>()
-                    .collect::<m![Heads], m![1 # 8]>()
-                    .to_vrf();
-                drop(inv_l);
                 let q_dst = unsafe {
                     qo.view_mut()
                         .reshape::<Chips, m![MaxRows / 128, Rw, Heads, HeadDim]>()
@@ -235,32 +231,11 @@ impl<MaxRows: AxisName, Heads: AxisName, HeadDim: AxisName, Chips: M + 'static>
                     1,
                     m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Rw, Heads, HeadDim],
                 >(wave);
-                let s_dst = unsafe {
-                    so.view_mut().reshape::<Chips, m![
-                        MaxRows / 128,
-                        Heads / 8,
-                        Rw / 64,
-                        Heads % 8,
-                        HeadDim / 128,
-                        Rw % 64
-                    ]>()
-                }
-                .tile::<m![MaxRows / 128], 1, m![
-                    MaxRows / 128 = 1 #{!} (MaxRows / 128),
-                    Heads / 8,
-                    Rw / 64,
-                    Heads % 8,
-                    HeadDim / 128,
-                    Rw % 64
-                ]>(wave);
-                quantize_out::<Heads, HeadDim, Groups, Chips, _, _>(
-                    dev, acc_num, &inv_l_vrf, q_dst, s_dst,
+                quantize_out_scaled::<Heads, HeadDim, Chips, _>(
+                    dev, l_acc, out_scale, acc_num, rc_b, rs_b, q_dst,
                 );
-                drop(inv_l_vrf);
             };
 
-        load_q(device, 0, &mut q_a, &mut qs_a);
-        load_kv_mask(device, 0, 0, &mut kv_a, &mut m_a);
         let flip = BLOCKS % 2 == 1;
         let pairs = waves / 2;
         for pair in 0..pairs {
@@ -268,43 +243,37 @@ impl<MaxRows: AxisName, Heads: AxisName, HeadDim: AxisName, Chips: M + 'static>
             let w1 = w0 + 1;
             if !flip {
                 run_wave(
-                    device, w0, true, &q_a, &qs_a, &mut q_b, &mut qs_b, &mut kv_a, &mut kv_b,
-                    &mut m_a, &mut m_b, q_out, s_out,
+                    device, w0, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, &mut m_a, &mut m_b,
+                    q_out,
                 );
                 run_wave(
                     device,
                     w1,
                     w1 + 1 < waves,
                     &q_b,
-                    &qs_b,
                     &mut q_a,
-                    &mut qs_a,
                     &mut kv_a,
                     &mut kv_b,
                     &mut m_a,
                     &mut m_b,
                     q_out,
-                    s_out,
                 );
             } else {
                 run_wave(
-                    device, w0, true, &q_a, &qs_a, &mut q_b, &mut qs_b, &mut kv_a, &mut kv_b,
-                    &mut m_a, &mut m_b, q_out, s_out,
+                    device, w0, true, &q_a, &mut q_b, &mut kv_a, &mut kv_b, &mut m_a, &mut m_b,
+                    q_out,
                 );
                 run_wave(
                     device,
                     w1,
                     w1 + 1 < waves,
                     &q_b,
-                    &qs_b,
                     &mut q_a,
-                    &mut qs_a,
                     &mut kv_b,
                     &mut kv_a,
                     &mut m_b,
                     &mut m_a,
                     q_out,
-                    s_out,
                 );
             }
         }
@@ -314,17 +283,64 @@ impl<MaxRows: AxisName, Heads: AxisName, HeadDim: AxisName, Chips: M + 'static>
                 waves - 1,
                 false,
                 &q_a,
-                &qs_a,
                 &mut q_b,
-                &mut qs_b,
                 &mut kv_a,
                 &mut kv_b,
                 &mut m_a,
                 &mut m_b,
                 q_out,
-                s_out,
             );
         }
         drop(sink_init);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_fp8<
+        Pages: AxisName,
+        MaxBlocks: AxisName,
+        Groups: AxisName,
+        GroupWidth: AxisName,
+        const BLOCKS: usize,
+        OnLast: FnMut(&mut Device),
+    >(
+        &self,
+        device: &mut Device,
+        queries: &QueryFp8<MaxRows, Heads, HeadDim, Chips>,
+        sinks: &HbmTensor<f32, Chips, m![Heads]>,
+        cache: &PagedLatentBlocks<Pages, HeadDim, Chips>,
+        offsets: &PageBlockOffsets<MaxRows, MaxBlocks, Chips>,
+        mask_bias: &MaskBiasBlocks<MaxRows, MaxBlocks, Chips>,
+        rope_c: &HbmTensor<f32, Chips, m![MaxRows, HeadDim / 2]>,
+        rope_s: &HbmTensor<f32, Chips, m![MaxRows, HeadDim / 2]>,
+        live: &Value<Chips>,
+        qk_scale: f32,
+        out_scale: f32,
+        q_out: &mut HbmTensor<f8e4m3, Chips, m![MaxRows, Groups, GroupWidth]>,
+        on_last_wave: OnLast,
+    ) {
+        let mut q_a = QTile::<Heads, HeadDim, Chips>::new();
+        let mut kv_a = KvTile::<HeadDim, Chips>::new();
+        let mut m_a = MaskTile::<Chips>::new();
+        self.preload_wave0_into(
+            device, queries, cache, offsets, mask_bias, &mut q_a, &mut kv_a, &mut m_a,
+        );
+        self.forward_fp8_preloaded::<Pages, MaxBlocks, Groups, GroupWidth, BLOCKS, OnLast>(
+            device,
+            q_a,
+            kv_a,
+            m_a,
+            queries,
+            sinks,
+            cache,
+            offsets,
+            mask_bias,
+            rope_c,
+            rope_s,
+            live,
+            qk_scale,
+            out_scale,
+            q_out,
+            on_last_wave,
+        );
     }
 }

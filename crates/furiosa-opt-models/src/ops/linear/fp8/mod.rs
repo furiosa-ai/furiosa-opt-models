@@ -18,10 +18,11 @@ use furiosa_opt_std::prelude::*;
 pub mod batched;
 pub mod bf16_linear;
 pub mod block_fused;
-pub mod block_fused_out;
 pub mod block_linear;
 pub mod block_low;
+pub mod block_outcl;
 pub mod block_pair;
+pub mod block_pair_asym;
 pub mod block_types;
 pub mod fused_quant;
 pub mod quant;
@@ -32,7 +33,7 @@ pub use block_types::{
     BlockFp8Scale, BlockFp8Weight, BlockScales, GroupedBlockScales, GroupedFp8Scale,
     GroupedFp8Weight,
 };
-pub use fused_quant::{RmsQuant, SwiGluQuant};
+pub use fused_quant::RmsQuant;
 pub use quant::BlockQuant;
 
 use super::kernel::Contraction;

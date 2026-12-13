@@ -22,8 +22,8 @@ impl<MaxLocal: AxisName, Hidden: AxisName> TokenDispatch<MaxLocal, Hidden> {
         Self(PhantomData)
     }
 
-    /// Quantizes BF16 `x_bf16` (scaled by `scale`) into `local_x8`, then broadcasts active `256`-row
-    /// chunks on `pdma` with split overlap (`work0` behind chunk 0, `work1` behind remaining chunks).
+    /// Quantizes BF16 `x_bf16` (scaled by `scale`) into `local_x8`, then broadcasts active rows
+    /// via a single runtime-length `pdma` prefix transfer overlapped with `work0` and `work1`.
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch_split(
         &self,
@@ -37,47 +37,49 @@ impl<MaxLocal: AxisName, Hidden: AxisName> TokenDispatch<MaxLocal, Hidden> {
         mut work1: impl FnMut(&mut Device),
     ) {
         self.scale_quant(device, x_bf16, live_local, scale, local_x8);
-        let n_local = live_local.extent::<m![MaxLocal]>();
+        self.dispatch_prefix(device, local_x8, live_local, global_x8, |dev| {
+            work0(dev);
+            work1(dev);
+        });
+    }
+
+    pub fn dispatch_prefix_n(
+        &self,
+        device: &mut Device,
+        local_x8: &HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>,
+        n_local: usize,
+        global_x8: &mut GlobalRows<f8e4m3, MaxLocal, Hidden>,
+        mut work: impl FnMut(&mut Device),
+    ) {
+        const {
+            assert!(Hidden::SIZE >= 256 && Hidden::SIZE.is_multiple_of(256));
+        }
         if n_local == 0 {
             return;
         }
-        axes![Chunk256 = 256];
-        const {
-            assert!(
-                MaxLocal::SIZE >= Chunk256::SIZE && MaxLocal::SIZE.is_multiple_of(Chunk256::SIZE)
-            );
-        }
-        let chunks = (n_local + Chunk256::SIZE - 1) / Chunk256::SIZE;
-        let src_c = unsafe {
-            local_x8
-                .view()
-                .reshape::<ChipMap<4>, m![MaxLocal / 256, Chunk256, Hidden]>()
+        let dst = unsafe {
+            global_x8
+                .view_mut()
+                .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, MaxLocal, Hidden]>()
         };
-        let mut send_c = |dev: &mut Device, c: usize| {
-            let src = src_c.clone().tile::<
-                m![MaxLocal / 256],
-                1,
-                m![MaxLocal / 256 = 1 # (MaxLocal / 256), Chunk256, Hidden],
-            >(c);
-            let dst = unsafe {
-                global_x8.view_mut().reshape::<
-                    Broadcast<4>,
-                    m![{ Symbol<Shard<4>> }, MaxLocal / 256, Chunk256, Hidden],
-                >()
-            }
-            .tile::<
-                m![MaxLocal / 256],
-                1,
-                m![{ Symbol<Shard<4>> }, MaxLocal / 256 = 1 #{!} (MaxLocal / 256), Chunk256, Hidden],
-            >(c);
-            src.to_hbm_view(&mut dev.pdma, dst);
-        };
-        send_c(device, 0);
-        work0(device);
-        for c in 1..chunks {
-            send_c(device, c);
-        }
-        work1(device);
+        local_x8
+            .view()
+            .to_hbm_prefix::<m![MaxLocal], _, _, _, _>(&mut device.pdma, dst, n_local);
+        work(device);
+    }
+
+    /// Broadcasts `n_local` active FP8 rows from `local_x8` into `global_x8` via a single
+    /// runtime-length `pdma` `to_hbm_prefix` transfer, overlapping `work` on `tdma`/`main`/`sub`.
+    pub fn dispatch_prefix(
+        &self,
+        device: &mut Device,
+        local_x8: &HbmTensor<f8e4m3, ChipMap<4>, m![MaxLocal, Hidden]>,
+        live_local: &Value<ChipMap<4>>,
+        global_x8: &mut GlobalRows<f8e4m3, MaxLocal, Hidden>,
+        work: impl FnMut(&mut Device),
+    ) {
+        let n_local = live_local.extent::<m![MaxLocal]>();
+        self.dispatch_prefix_n(device, local_x8, n_local, global_x8, work);
     }
 
     fn scale_quant(

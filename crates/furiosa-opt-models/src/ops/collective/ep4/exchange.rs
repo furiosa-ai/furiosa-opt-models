@@ -23,8 +23,8 @@ impl<MaxLocal: AxisName, Hidden: AxisName> PeerExchange<MaxLocal, Hidden> {
         Self(PhantomData)
     }
 
-    /// Exchanges lossless `(i8, f32 scale)` `256`-row chunks on `pdma` with split overlap
-    /// (`work0` behind chunk 0, `work1` behind remaining chunks), then adds peers + `shared_out`.
+    /// Exchanges lossless `(i8, f32 scale)` active prefixes on `pdma` via single-command
+    /// `to_hbm_prefix` transfers overlapped with `work0`/`work1`, then adds peers + `shared_out`.
     #[allow(clippy::too_many_arguments)]
     pub fn exchange_split(
         &self,
@@ -39,10 +39,9 @@ impl<MaxLocal: AxisName, Hidden: AxisName> PeerExchange<MaxLocal, Hidden> {
         mut work0: impl FnMut(&mut Device, &mut HbmTensor<bf16, ChipMap<4>, m![MaxLocal, Hidden]>),
         mut work1: impl FnMut(&mut Device),
     ) {
-        axes![Chunk256 = 256];
         const {
             assert!(
-                MaxLocal::SIZE >= Chunk256::SIZE && MaxLocal::SIZE.is_multiple_of(Chunk256::SIZE)
+                MaxLocal::SIZE >= CombBlk::SIZE && MaxLocal::SIZE.is_multiple_of(CombBlk::SIZE)
             );
             assert!(Hidden::SIZE >= 512 && Hidden::SIZE.is_multiple_of(512));
         }
@@ -50,59 +49,31 @@ impl<MaxLocal: AxisName, Hidden: AxisName> PeerExchange<MaxLocal, Hidden> {
         if n_local == 0 {
             return;
         }
-        let chunks = (n_local + Chunk256::SIZE - 1) / Chunk256::SIZE;
         let src_i8 = unsafe {
             local_i8
                 .view()
-                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal / 256, Chunk256, Hidden]>()
+                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal, Hidden]>()
         };
+        let dst_i8 = unsafe {
+            ex_i8
+                .view_mut()
+                .reshape::<m![{ O4 }], m![{ Symbol<Shard<4>> }, MaxLocal, Hidden]>()
+        };
+        src_i8.to_hbm_prefix::<m![MaxLocal], _, _, _, _>(&mut device.pdma, dst_i8, n_local);
+
         let src_sc = unsafe {
             local_sc
                 .view()
-                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal / 256, Chunk256, Hidden / 32]>()
+                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal, Hidden / 32]>()
         };
-        let mut send_c = |dev: &mut Device, c: usize| {
-            let si = src_i8.clone().tile::<
-                m![MaxLocal / 256],
-                1,
-                m![{ O4 }, MaxLocal / 256 = 1 # (MaxLocal / 256), Chunk256, Hidden],
-            >(c);
-            let di = unsafe {
-                ex_i8.view_mut().reshape::<
-                    m![{ O4 }],
-                    m![{ Symbol<Shard<4>> }, MaxLocal / 256, Chunk256, Hidden],
-                >()
-            }
-            .tile::<
-                m![MaxLocal / 256],
-                1,
-                m![{ Symbol<Shard<4>> }, MaxLocal / 256 = 1 #{!} (MaxLocal / 256), Chunk256, Hidden],
-            >(c);
-            si.to_hbm_view(&mut dev.pdma, di);
+        let dst_sc = unsafe {
+            ex_sc
+                .view_mut()
+                .reshape::<m![{ O4 }], m![{ Symbol<Shard<4>> }, MaxLocal, Hidden / 32]>()
+        };
+        src_sc.to_hbm_prefix::<m![MaxLocal], _, _, _, _>(&mut device.pdma, dst_sc, n_local);
 
-            let ss = src_sc.clone().tile::<
-                m![MaxLocal / 256],
-                1,
-                m![{ O4 }, MaxLocal / 256 = 1 # (MaxLocal / 256), Chunk256, Hidden / 32],
-            >(c);
-            let ds = unsafe {
-                ex_sc.view_mut().reshape::<
-                    m![{ O4 }],
-                    m![{ Symbol<Shard<4>> }, MaxLocal / 256, Chunk256, Hidden / 32],
-                >()
-            }
-            .tile::<
-                m![MaxLocal / 256],
-                1,
-                m![{ Symbol<Shard<4>> }, MaxLocal / 256 = 1 #{!} (MaxLocal / 256), Chunk256, Hidden / 32],
-            >(c);
-            ss.to_hbm_view(&mut dev.pdma, ds);
-        };
-        send_c(device, 0);
         work0(device, shared_out);
-        for c in 1..chunks {
-            send_c(device, c);
-        }
         work1(device);
         self.reduce_peers(device, ex_i8, ex_sc, shared_out, n_local, out_bf16);
     }

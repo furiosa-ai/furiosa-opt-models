@@ -6,7 +6,8 @@ pub use cluster_nvfp4::{
     run_cluster_nvfp4_layer,
 };
 pub use cluster_nvfp4_e8::{
-    ActRows8E8, ClusterE8, DispatchPlanE8, LayeredDnE8, LayeredGuE8, SlotTableBf16,
+    ActRows8E8, ClusterE8, CsDn, CsGu, DispatchPlanE8, GateUpF8, LayeredDnE8, LayeredGuE8,
+    SlotTableBf16, SlotTableFp8,
 };
 pub use leaves::{ExpertCombine, GroupedExpertFfn, InFlightCombine};
 pub use stacked::{

@@ -6,7 +6,7 @@ use super::meta::emit_meta;
 use super::order::OrderedSlots;
 use super::{
     Chips4, ExpCl, ExpSl, FlatSlots, GPlus1, ListBlocks, ListDm, Lone, PlanBlk8,
-    PlanBuilderE8Constants, PlanBuilderE8Workspace, PlanListBlocks, PlanRow64,
+    PlanBuilderE8Constants, PlanBuilderE8Workspace, PlanRow64,
 };
 use crate::ops::linear::grouped_moe::cluster_nvfp4_e8::{DispatchPlanE8, E8};
 
@@ -38,7 +38,7 @@ pub(super) fn place_plan<
     device: &mut Device,
     consts: &PlanBuilderE8Constants<Experts, MaxGroups, MaxRows, LocalRows, Chips4>,
     ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
-    ordered: OrderedSlots<Experts, LocalRows, MaxRows>,
+    ordered: OrderedSlots<Experts>,
     dispatch_list: ListDm<Chips4, Experts, LocalRows>,
     scatter_list: ListDm<Chips4, Experts, LocalRows>,
     layer: usize,
@@ -50,28 +50,23 @@ pub(super) fn place_plan<
         rounds_hbm,
     } = ordered;
 
-    let word_eb_hbm: HbmTensor<i32, Chips4, m![Experts, { ListBlocks<LocalRows, MaxRows> }]> =
+    let word_eb_hbm: HbmTensor<i32, Chips4, m![Experts, PlanBlk8]> =
         word_eb.to_hbm(&mut device.tdma);
     drop(word_eb);
-    let word_exp_dm: DmTensor<
-        i32,
-        Chips4,
-        ExpCl<Experts>,
-        ExpSl<Experts>,
-        m![{ ListBlocks<LocalRows, MaxRows> }],
-    > = word_eb_hbm.to_dm(&mut device.tdma);
+    let word_exp_dm: DmTensor<i32, Chips4, ExpCl<Experts>, ExpSl<Experts>, m![PlanBlk8]> =
+        word_eb_hbm.to_dm(&mut device.tdma);
     drop(word_eb_hbm);
     let word_exp_pad: DmTensor<
         i32,
         Chips4,
         ExpCl<Experts>,
         ExpSl<Experts>,
-        m![{ ListBlocks<LocalRows, MaxRows> }, PlanBlk8, 1 # 8],
+        m![PlanBlk8, PlanBlk8, 1 # 8],
     > = device
         .main
         .begin(word_exp_dm.view())
-        .fetch::<m![{ ListBlocks<LocalRows, MaxRows> }, PlanBlk8], m![1 # 8]>()
-        .collect::<m![{ ListBlocks<LocalRows, MaxRows> }, PlanBlk8], m![1 # 8]>()
+        .fetch::<m![PlanBlk8, PlanBlk8], m![1 # 8]>()
+        .collect::<m![PlanBlk8, PlanBlk8], m![1 # 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_final()
@@ -83,42 +78,42 @@ pub(super) fn place_plan<
         Chips4,
         ExpCl<Experts>,
         ExpSl<Experts>,
-        m![{ ListBlocks<LocalRows, MaxRows> }, PlanRow64],
+        m![PlanBlk8, PlanRow64],
     > = unsafe { word_exp_pad.reshape() };
 
-    let slot_bm = block_major::<Experts, PlanListBlocks<LocalRows, MaxRows>>(device, &slot_eb);
+    let slot_bm = block_major::<Experts, PlanBlk8>(device, &slot_eb);
     drop(slot_eb);
 
     let word_shift = const { (PlanRow64::SIZE * 4).trailing_zeros() as i32 };
     let gather_shift = const { (MaxRows::SIZE * 4).trailing_zeros() as i32 };
 
-    let at_word_dm: Lone<Chips4, m![{ ListBlocks<LocalRows, MaxRows> }, Experts]> = device
+    let at_word_dm: Lone<Chips4, m![PlanBlk8, Experts]> = device
         .main
         .begin(slot_bm.view())
-        .fetch::<m![{ ListBlocks<LocalRows, MaxRows> }, Experts / 8], m![Experts % 8]>()
-        .collect::<m![{ ListBlocks<LocalRows, MaxRows> }, Experts / 8], m![Experts % 8]>()
+        .fetch::<m![PlanBlk8, Experts / 8], m![Experts % 8]>()
+        .collect::<m![PlanBlk8, Experts / 8], m![Experts % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_logic(LogicBinaryOpI32::LeftShift, word_shift)
         .vector_final()
         .commit_trim::<m![Experts % 8]>()
         .commit();
-    let at_word_hbm: HbmTensor<i32, Chips4, m![{ ListBlocks<LocalRows, MaxRows> }, Experts]> =
+    let at_word_hbm: HbmTensor<i32, Chips4, m![PlanBlk8, Experts]> =
         at_word_dm.to_hbm(&mut device.tdma);
     drop(at_word_dm);
 
-    let at_gather_dm: Lone<Chips4, m![{ ListBlocks<LocalRows, MaxRows> }, Experts]> = device
+    let at_gather_dm: Lone<Chips4, m![PlanBlk8, Experts]> = device
         .main
         .begin(slot_bm.view())
-        .fetch::<m![{ ListBlocks<LocalRows, MaxRows> }, Experts / 8], m![Experts % 8]>()
-        .collect::<m![{ ListBlocks<LocalRows, MaxRows> }, Experts / 8], m![Experts % 8]>()
+        .fetch::<m![PlanBlk8, Experts / 8], m![Experts % 8]>()
+        .collect::<m![PlanBlk8, Experts / 8], m![Experts % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_logic(LogicBinaryOpI32::LeftShift, gather_shift)
         .vector_final()
         .commit_trim::<m![Experts % 8]>()
         .commit();
-    let at_gather_hbm: HbmTensor<i32, Chips4, m![{ ListBlocks<LocalRows, MaxRows> }, Experts]> =
+    let at_gather_hbm: HbmTensor<i32, Chips4, m![PlanBlk8, Experts]> =
         at_gather_dm.to_hbm(&mut device.tdma);
     drop(at_gather_dm);
     drop(slot_bm);
@@ -149,18 +144,12 @@ pub(super) fn place_plan<
         let idx_w: HbmTensor<i32, Chips4, m![Experts]> = unsafe {
             at_word_hbm
                 .view()
-                .tile::<
-                    m![{ ListBlocks<LocalRows, MaxRows> }],
-                    1,
-                    m![{ ListBlocks<LocalRows, MaxRows> } = 1 # ({ ListBlocks<LocalRows, MaxRows> }), Experts],
-                >(b)
+                .tile::<m![PlanBlk8], 1, m![PlanBlk8 = 1 # PlanBlk8, Experts]>(b)
                 .alias()
         };
-        let w_src = word_exp_r64.view().tile::<
-            m![{ ListBlocks<LocalRows, MaxRows> }],
-            1,
-            m![{ ListBlocks<LocalRows, MaxRows> } = 1 # ({ ListBlocks<LocalRows, MaxRows> }), PlanRow64],
-        >(b);
+        let w_src = word_exp_r64
+            .view()
+            .tile::<m![PlanBlk8], 1, m![PlanBlk8 = 1 # PlanBlk8, PlanRow64]>(b);
         unsafe {
             ws.words_ws
                 .view_mut()
@@ -173,11 +162,7 @@ pub(super) fn place_plan<
         let idx_g: HbmTensor<i32, Chips4, m![Experts]> = unsafe {
             at_gather_hbm
                 .view()
-                .tile::<
-                    m![{ ListBlocks<LocalRows, MaxRows> }],
-                    1,
-                    m![{ ListBlocks<LocalRows, MaxRows> } = 1 # ({ ListBlocks<LocalRows, MaxRows> }), Experts],
-                >(b)
+                .tile::<m![PlanBlk8], 1, m![PlanBlk8 = 1 # PlanBlk8, Experts]>(b)
                 .alias()
         };
         let dv = unsafe {

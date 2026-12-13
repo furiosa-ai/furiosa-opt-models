@@ -9,6 +9,7 @@ mod compact;
 mod meta;
 mod order;
 mod pack;
+pub(crate) mod pack_dm;
 mod place;
 mod rank;
 
@@ -124,7 +125,7 @@ impl<LocalRows: AxisName, MaxRows: AxisName> AxisName for PlanListBlocks<LocalRo
 pub(super) type Rivals<E> = Symbol<PlanRival<E>>;
 pub(super) type GPlus1<G> = Symbol<PlanGroupsPlus1<G>>;
 pub(super) type FlatSlots<G> = Symbol<PlanFlatSlots<G>>;
-pub(super) type GlobalRows<L> = Symbol<PlanGlobalRows<L>>;
+pub type GlobalRows<L> = Symbol<PlanGlobalRows<L>>;
 pub(super) type KeyStream<R> = Symbol<PlanKeyStream<R>>;
 pub(super) type ListBlocks<L, M> = Symbol<PlanListBlocks<L, M>>;
 
@@ -154,7 +155,7 @@ pub struct PlanBuilderE8Constants<
     pub expert_dump_base: HbmTensor<i32, Chips, m![Experts, PlanL8]>,
     pub row_dump_off: HbmTensor<i32, Chips, m![PlanRow64]>,
     pub expert_iota: HbmTensor<i32, Chips, m![Experts]>,
-    pub expert_grid: HbmTensor<i32, Chips, m![Experts, { ListBlocks<LocalRows, MaxRows> }]>,
+    pub expert_grid: HbmTensor<i32, Chips, m![Experts, PlanBlk8]>,
     pub blank_gather: HbmTensor<i32, Chips, m![MaxGroups, E8, MaxRows]>,
     pub blank_scatter: HbmTensor<i32, Chips, m![MaxGroups, E8, MaxRows]>,
     pub blank_words: HbmTensor<i32, Chips, m![{ GPlus1<MaxGroups> }, E8, PlanRow64]>,
@@ -200,6 +201,49 @@ impl<
 {
     pub const fn new() -> Self {
         Self(PhantomData)
+    }
+
+    pub fn bcast_keys_pdma(
+        &self,
+        device: &mut Device,
+        ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
+    ) {
+        pack::broadcast_keys_pdma::<MaxGroups, MaxRows, LocalRows>(device, ws);
+    }
+
+    pub fn bcast_weights_pdma(
+        &self,
+        device: &mut Device,
+        ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
+        dst_global: &mut HbmTensor<f32, Chips4, m![{ GlobalRows<LocalRows> }, PlanW16]>,
+    ) {
+        pack::bcast_weights_pdma::<MaxGroups, MaxRows, LocalRows>(device, ws, dst_global);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack_keys_pdma(
+        &self,
+        device: &mut Device,
+        consts: &PlanBuilderE8Constants<Experts, MaxGroups, MaxRows, LocalRows, Chips4>,
+        ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
+        local_ids: &RouteSlots<i32, LocalRows, TopK, Chips4>,
+        live_local: &Value<Chips4>,
+    ) {
+        pack::pack_keys::<Experts, MaxGroups, MaxRows, LocalRows, TopK, SlotRows>(
+            device, consts, ws, local_ids, live_local,
+        );
+        pack::broadcast_keys_pdma::<MaxGroups, MaxRows, LocalRows>(device, ws);
+    }
+
+    pub fn pack_weights_pdma(
+        &self,
+        device: &mut Device,
+        ws: &mut PlanBuilderE8Workspace<MaxGroups, MaxRows, LocalRows, Chips4>,
+        local_weights: &RouteSlots<f32, LocalRows, TopK, Chips4>,
+        dst_global: &mut HbmTensor<f32, Chips4, m![{ GlobalRows<LocalRows> }, PlanW16]>,
+    ) {
+        pack::pack_weights::<MaxGroups, MaxRows, LocalRows, TopK>(device, ws, local_weights);
+        pack::bcast_weights_pdma::<MaxGroups, MaxRows, LocalRows>(device, ws, dst_global);
     }
 
     #[allow(clippy::too_many_arguments)]

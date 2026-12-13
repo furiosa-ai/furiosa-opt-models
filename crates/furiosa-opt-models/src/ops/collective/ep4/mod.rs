@@ -9,6 +9,8 @@ use crate::tensor::parallel::Shard;
 mod combine;
 mod dispatch;
 mod exchange;
+mod exchange_bridge;
+mod exchange_write;
 
 pub use combine::SlotCombine;
 pub use dispatch::TokenDispatch;
@@ -24,10 +26,13 @@ axes![
 
 pub(super) type Cl = m![CombBlk / 64];
 pub(super) type FastSl<H> = m![CombBlk % 64 / 4, H / (H / 16)];
-pub(super) type Sl4<H> = m![CombBlk % 64 / 4, H / (H / 4), CombBlk % 4];
 
 /// Alias for 4-chip owner axis used by `AllToAll<4>` buffers.
 pub type O4 = O<4>;
+
+/// Exchanged 4-chip FP8 rows `[Shard<4>, MaxLocal, Hidden]` owned by `O<4>`.
+pub type ExchangedFp8<MaxLocal, Hidden> =
+    HbmTensor<f8e4m3, m![{ O<4> }], m![{ Symbol<Shard<4>> }, MaxLocal, Hidden]>;
 
 /// Exchanged 4-chip INT8 codes `[Shard<4>, MaxLocal, Hidden]` owned by `O<4>`.
 pub type ExchangedInt8<MaxLocal, Hidden> =

@@ -70,10 +70,11 @@ pub type LayeredDnE8<Layers, Experts, Chips = Chip> =
 pub type ActRows8E8<GlobalRows, Chips = Chip> =
     HbmTensor<f8e4m3, Chips, m![GlobalRows, Kh / 8, Kh % 8, Kq]>;
 pub type SlotTableBf16<Slots, Chips = Chip> = HbmTensor<bf16, Chips, m![Slots, Own, Out]>;
+pub type SlotTableFp8<Slots, Chips = Chip> = HbmTensor<f8e4m3, Chips, m![Slots, Own, Out]>;
 
-pub(super) type CsGu<Chips> = DmTensor<i8, Chips, C, Sl, m![Q37 # 64, B1]>;
-pub(super) type CsDn<Chips> = DmTensor<i8, Chips, C, DSl, m![Q18 # 32, B1]>;
-pub(super) type GateUpF8<Chips> = DmTensor<f8e4m3, Chips, C, Sl, m![Pr, Fh512, Kq]>;
+pub type CsGu<Chips> = DmTensor<i8, Chips, C, Sl, m![Q37 # 64, B1]>;
+pub type CsDn<Chips> = DmTensor<i8, Chips, C, DSl, m![Q18 # 32, B1]>;
+pub type GateUpF8<Chips> = DmTensor<f8e4m3, Chips, C, Sl, m![Pr, Fh512, Kq]>;
 pub(super) type DownF8<Chips> =
     DmTensor<f8e4m3, Chips, C, DSl, m![Out / 2, Fh512 % 64 / 32, Out % 2, Fh512 % 32]>;
 pub(super) type ScaleGuTrf<Chips> = TrfTensor<f8e4m3, Chips, C, Sl, m![1], m![Pr, Fh512, Kq / 16]>;
@@ -87,9 +88,9 @@ pub(super) type SumsDm<R, Chips> =
 pub(super) type ActDm<R, Chips> = DmTensor<f8e4m3, Chips, C, Red<R>, m![R / 32, R % 8, Fh512 % 32]>;
 pub(super) type DHeld<R, Chips> =
     TrfTensor<f8e4m3, Chips, C, DSl, m![R % 8], m![R / 8, Fh512 % 64 / 32, Fh512 % 32]>;
-pub(super) type ContribBf16Dm<R, Chips> =
-    DmTensor<bf16, Chips, C, DRed<R>, m![R / 32, R % 8, Out % 256]>;
-pub(super) type ScalarRedVrf<R, Chips> = VrfTensor<f32, Chips, C, Red<R>, m![1 # 8]>;
+pub(super) type ContribFp8Dm<R, Chips> =
+    DmTensor<f8e4m3, Chips, C, DRed<R>, m![R / 32, R % 8, Out % 256]>;
+pub(super) type ScalarPairRedVrf<R, Chips> = VrfTensor<f32, Chips, C, Red<R>, m![Pr, 1 # 8]>;
 pub(super) type ScalarDRedVrf<R, Chips> = VrfTensor<f32, Chips, C, DRed<R>, m![1 # 8]>;
 
 #[derive(DeviceSend)]

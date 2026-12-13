@@ -84,6 +84,7 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M> Bf16Linear<In, Ou
                 .view()
                 .tile::<m![Layers], 1, m![Layers = 1 # Layers, In / 32, Out, In % 32]>(layer)
                 .reshape::<Chips, m![
+                    Layers = 1 # Layers,
                     In / 32,
                     Out / (Out / 2),
                     Out % (Out / 2) / ({ Wq<Out> }),
@@ -111,7 +112,7 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M> Bf16Linear<In, Ou
         out: &mut HbmTensor<f32, Chips, m![MaxRows, Out]>,
     ) {
         type Wq<O> = Symbol<WideQuarter<O>>;
-        let y_dm: DmTensor<f32, Chips, OCl<Out>, ORedSl<Out>, m![Row128 % 8, Out % 64]> = dev
+        let red = dev
             .main
             .begin(wd.view())
             .fetch::<m![Out % ({ Wq<Out> }), In % 32 / 16], m![In % 16]>()
@@ -129,15 +130,23 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M> Bf16Linear<In, Ou
                 LaneMode::Interleaved,
             )
             .vector_init()
-            .vector_inter_slice_reduce::<ORedSl<Out>, m![Out % 64]>(InterSliceReduceOpF32::Add)
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Out % 64, Row128 % 8 / 4], m![Row128 % 4]>()
-            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
-            .vector_widen_concat::<m![Out % 64], m![Row128 % 8]>()
-            .vector_final()
-            .transpose::<m![Out % 64 / 2, Row128 % 8], m![Out % 2 # 8]>()
-            .commit_trim::<m![Out % 2]>()
-            .commit();
+            .vector_inter_slice_reduce::<ORedSl<Out>, m![Out % 64]>(InterSliceReduceOpF32::Add);
+        let y_dm: DmTensor<f32, Chips, OCl<Out>, ORedSl<Out>, m![Row128 % 8, Out % 64]> =
+            if scale == 1.0 {
+                red.vector_final()
+                    .transpose::<m![Out % 64 / 2, Row128 % 8], m![Out % 2 # 8]>()
+                    .commit_trim::<m![Out % 2]>()
+                    .commit()
+            } else {
+                red.vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![Out % 64, Row128 % 8 / 4], m![Row128 % 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), scale)
+                    .vector_widen_concat::<m![Out % 64], m![Row128 % 8]>()
+                    .vector_final()
+                    .transpose::<m![Out % 64 / 2, Row128 % 8], m![Out % 2 # 8]>()
+                    .commit_trim::<m![Out % 2]>()
+                    .commit()
+            };
         y_dm.view().to_hbm_view(
             &mut dev.tdma,
             unsafe {
@@ -170,22 +179,19 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M> Bf16Linear<In, Ou
                 .to_dm_view(&mut dev.tdma, dst.view_mut());
         };
         load_x(device, 0, &mut x_a);
-        for pair in 0..(waves / 2) {
-            let (w0, w1) = (pair * 2, pair * 2 + 1);
-            load_x(device, w1, &mut x_b);
-            let t0 = Self::load_wide_trf(device, &x_a);
-            body(device, w0, &t0, carry);
-            drop(t0);
-            if w1 + 1 < waves {
-                load_x(device, w1 + 1, &mut x_a);
-            }
-            let t1 = Self::load_wide_trf(device, &x_b);
-            body(device, w1, &t1, carry);
-            drop(t1);
-        }
-        if waves % 2 == 1 {
-            let t = Self::load_wide_trf(device, &x_a);
-            body(device, waves - 1, &t, carry);
+        for w in 0..waves {
+            let t = if w % 2 == 0 {
+                if w + 1 < waves {
+                    load_x(device, w + 1, &mut x_b);
+                }
+                Self::load_wide_trf(device, &x_a)
+            } else {
+                if w + 1 < waves {
+                    load_x(device, w + 1, &mut x_a);
+                }
+                Self::load_wide_trf(device, &x_b)
+            };
+            body(device, w, &t, carry);
             drop(t);
         }
     }
@@ -324,15 +330,44 @@ impl<In: AxisName, Out: AxisName, MaxRows: AxisName, Chips: M> Bf16Linear<In, Ou
         if waves == 0 {
             return;
         }
-        let (w1_dm, w2_dm) = (
-            Self::load_wide_w(device, w1, layer),
-            Self::load_wide_w(device, w2, layer),
+        let x_w = unsafe { x.view().reshape::<Chips, m![MaxRows / 128, Row128, In]>() };
+        let (mut x_a, mut x_b) = (
+            WideXTile::<In, Out, Chips>::new(),
+            WideXTile::<In, Out, Chips>::new(),
         );
-        let mut outs = (out1, out2);
-        Self::run_wide_waves(device, x, waves, &mut outs, |dev, wave, x_trf, (o1, o2)| {
-            Self::contract_wide(dev, wave, &w1_dm, x_trf, scale1, o1);
-            Self::contract_wide(dev, wave, &w2_dm, x_trf, scale2, o2);
-        });
+        let load_x = |dev: &mut Device, wave: usize, dst: &mut WideXTile<In, Out, Chips>| {
+            x_w.clone()
+                .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), Row128, In]>(
+                    wave,
+                )
+                .to_dm_view(&mut dev.tdma, dst.view_mut());
+        };
+        load_x(device, 0, &mut x_a);
+        let t0 = Self::load_wide_trf(device, &x_a);
+        let w1_dm = Self::load_wide_w(device, w1, layer);
+        let w2_dm = Self::load_wide_w(device, w2, layer);
+        Self::contract_wide(device, 0, &w1_dm, &t0, scale1, out1);
+        if waves > 1 {
+            load_x(device, 1, &mut x_b);
+        }
+        Self::contract_wide(device, 0, &w2_dm, &t0, scale2, out2);
+        drop(t0);
+        for w in 1..waves {
+            let cur = if w % 2 == 1 {
+                if w + 1 < waves {
+                    load_x(device, w + 1, &mut x_a);
+                }
+                Self::load_wide_trf(device, &x_b)
+            } else {
+                if w + 1 < waves {
+                    load_x(device, w + 1, &mut x_b);
+                }
+                Self::load_wide_trf(device, &x_a)
+            };
+            Self::contract_wide(device, w, &w1_dm, &cur, scale1, out1);
+            Self::contract_wide(device, w, &w2_dm, &cur, scale2, out2);
+            drop(cur);
+        }
         drop(w1_dm);
         drop(w2_dm);
     }

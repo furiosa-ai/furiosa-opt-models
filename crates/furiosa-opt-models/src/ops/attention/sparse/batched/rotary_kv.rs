@@ -27,6 +27,80 @@ impl<MaxRows: AxisName, HeadDim: AxisName, Chips: M + 'static>
         kv_scale: f32,
         kv_cache: &mut HbmTensor<f8e4m3, Chips, m![PhysSlots, HeadDim]>,
     ) {
+        self.append_kv_view::<PhysSlots>(
+            device,
+            kv_a,
+            kv_norm_w,
+            rope_c,
+            rope_s,
+            win_write_offsets,
+            live,
+            eps,
+            kv_scale,
+            |dev, w_off, kv_fp8| {
+                kv_cache
+                    .view_mut()
+                    .scatter::<m![PhysSlots], m![HeadDim]>()
+                    .by_byte_offsets::<m![Rw]>(w_off)
+                    .from_dm_view(&mut dev.tdma, kv_fp8);
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_kv_layer<Layers: AxisName, PhysSlots: AxisName>(
+        &self,
+        device: &mut Device,
+        kv_a: &Bf16Rows<MaxRows, HeadDim, Chips>,
+        kv_norm_w: &HbmTensor<bf16, Chips, m![HeadDim]>,
+        rope_c: &HbmTensor<f32, Chips, m![MaxRows, HeadDim / 2]>,
+        rope_s: &HbmTensor<f32, Chips, m![MaxRows, HeadDim / 2]>,
+        win_write_offsets: &HbmTensor<i32, Chips, m![MaxRows]>,
+        live: &Value<Chips>,
+        eps: f32,
+        kv_scale: f32,
+        layer: usize,
+        kv_pool: &mut HbmTensor<f8e4m3, Chips, m![Layers, PhysSlots, HeadDim]>,
+    ) {
+        self.append_kv_view::<PhysSlots>(
+            device,
+            kv_a,
+            kv_norm_w,
+            rope_c,
+            rope_s,
+            win_write_offsets,
+            live,
+            eps,
+            kv_scale,
+            |dev, w_off, kv_fp8| {
+                kv_pool
+                    .view_mut()
+                    .tile::<m![Layers], 1, m![Layers = 1 #{!} Layers, PhysSlots, HeadDim]>(layer)
+                    .scatter::<m![Layers = 1 #{!} Layers, PhysSlots], m![HeadDim]>()
+                    .by_byte_offsets::<m![Rw]>(w_off)
+                    .from_dm_view(&mut dev.tdma, kv_fp8);
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_kv_view<PhysSlots: AxisName>(
+        &self,
+        device: &mut Device,
+        kv_a: &Bf16Rows<MaxRows, HeadDim, Chips>,
+        kv_norm_w: &HbmTensor<bf16, Chips, m![HeadDim]>,
+        rope_c: &HbmTensor<f32, Chips, m![MaxRows, HeadDim / 2]>,
+        rope_s: &HbmTensor<f32, Chips, m![MaxRows, HeadDim / 2]>,
+        win_write_offsets: &HbmTensor<i32, Chips, m![MaxRows]>,
+        live: &Value<Chips>,
+        eps: f32,
+        kv_scale: f32,
+        mut scatter_wave: impl FnMut(
+            &mut Device,
+            HbmTensorView<'_, i32, Chips, m![Rw]>,
+            DmTensorView<'_, f8e4m3, Chips, Cl, AttnSl<HeadDim>, m![HeadDim % 128]>,
+        ),
+    ) {
         const {
             assert!(HeadDim::SIZE == 512);
             assert!(MaxRows::SIZE >= Rw::SIZE && MaxRows::SIZE.is_multiple_of(Rw::SIZE));
@@ -238,11 +312,7 @@ impl<MaxRows: AxisName, HeadDim: AxisName, Chips: M + 'static>
                     .tile::<m![MaxRows / 128], 1, m![MaxRows / 128 = 1 # (MaxRows / 128), Rw]>(w)
                     .alias()
             };
-            kv_cache
-                .view_mut()
-                .scatter::<m![PhysSlots], m![HeadDim]>()
-                .by_byte_offsets::<m![Rw]>(w_off.view())
-                .from_dm_view(&mut device.tdma, kv_fp8.view());
+            scatter_wave(device, w_off.view(), kv_fp8.view());
         }
         drop(g_vrf);
     }

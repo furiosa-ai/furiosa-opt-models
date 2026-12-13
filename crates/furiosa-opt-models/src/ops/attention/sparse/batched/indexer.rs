@@ -4,10 +4,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::{
-    Cl, Half2, Half64, INV_FP8_MAX, IdxD128, IdxH64, IdxOut128, MAG_MASK, OutPair, Pair2, R32, Rw,
-    SCALE_FLOOR,
-};
+use super::{Cl, Half2, Half64, IdxD128, IdxH64, IdxOut128, OutPair, Pair2, R32, Rw};
 use crate::load::Load;
 use crate::ops::pointwise::cast::Finite;
 use crate::tensor::memory::residency::Residency;
@@ -33,20 +30,42 @@ impl<MaxRows: AxisName, Chips: M> IndexPrep<MaxRows, Chips> {
         hadamard_128: &HbmTensor<bf16, Chips, m![IdxOut128, IdxD128]>,
         idx_w_f32: &HbmTensor<f32, Chips, m![MaxRows, IdxH64]>,
         live: &Value<Chips>,
+        fp8_scale: f32,
         idx_q_fp8: &mut HbmTensor<f8e4m3, Chips, m![MaxRows, IdxH64, IdxD128]>,
         idx_w_eff: &mut HbmTensor<f32, Chips, m![MaxRows, IdxH64]>,
     ) {
+        let inv_fp8_scale = 1.0_f32 / fp8_scale;
         const {
             assert!(MaxRows::SIZE >= Rw::SIZE && MaxRows::SIZE.is_multiple_of(Rw::SIZE));
         }
         type IdxQSl = m![Rw % 64, IdxH64 / 16];
+        type HLowSl = m![Rw % 64 / 16, IdxOut128 / 8, IdxD128 / 32];
+        type HMidSl = m![Rw % 64, IdxD128 / 32];
         let n_rows = live.extent::<m![MaxRows]>();
         let waves = (n_rows + Rw::SIZE - 1) / Rw::SIZE;
         if waves == 0 {
             return;
         }
-        let h_dm: DmTensor<bf16, Chips, Cl, IdxQSl, m![IdxOut128, IdxD128]> =
+        let h_low: DmTensor<bf16, Chips, Cl, HLowSl, m![IdxOut128 % 8, IdxD128 % 32]> =
             hadamard_128.to_dm(&mut device.tdma);
+        let h_mid: DmTensor<
+            bf16,
+            Chips,
+            Cl,
+            HMidSl,
+            m![IdxOut128 % 8, IdxOut128 / 8, IdxD128 % 32],
+        > = device
+            .sub
+            .begin(h_low.view())
+            .fetch::<m![IdxOut128 % 8], m![IdxD128 % 32]>()
+            .switch::<HMidSl, m![IdxOut128 % 8, IdxOut128 / 8]>(SwitchConfig::Broadcast1 {
+                slice1: 16,
+                slice0: 4,
+            })
+            .collect::<m![IdxOut128 % 8, IdxOut128 / 8, IdxD128 % 32 / 16], m![IdxD128 % 16]>()
+            .commit_trim::<m![IdxD128 % 16]>()
+            .commit();
+        drop(h_low);
         let h_trf: TrfTensor<
             bf16,
             Chips,
@@ -56,11 +75,17 @@ impl<MaxRows: AxisName, Chips: M> IndexPrep<MaxRows, Chips> {
             m![IdxOut128 / 8, IdxD128],
         > = device
             .sub
-            .begin(h_dm.view())
-            .fetch::<m![IdxOut128 % 8, IdxOut128 / 8, IdxD128 / 16], m![IdxD128 % 16]>()
+            .begin(h_mid.view())
+            .fetch::<m![IdxOut128 % 8, IdxOut128 / 8], m![IdxD128 % 32]>()
+            .switch::<IdxQSl, m![IdxOut128 % 8, IdxOut128 / 8, IdxD128 / 32]>(
+                SwitchConfig::Broadcast1 {
+                    slice1: 4,
+                    slice0: 1,
+                },
+            )
             .collect::<m![IdxOut128 % 8, IdxOut128 / 8, IdxD128 / 16], m![IdxD128 % 16]>()
             .to_trf();
-        drop(h_dm);
+        drop(h_mid);
 
         let q_w = unsafe {
             idx_q_bf16
@@ -191,7 +216,7 @@ impl<MaxRows: AxisName, Chips: M> IndexPrep<MaxRows, Chips> {
             let rot_bf16: DmTensor<bf16, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxD128]> =
                 unsafe { rot_h.reshape() };
 
-            let had_out: DmTensor<f32, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxOut128]> = dev
+            let q_out_raw: DmTensor<f8e4m3, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxOut128]> = dev
                 .main
                 .begin(rot_bf16.view())
                 .fetch::<m![IdxH64 % 16, IdxD128 / 16], m![IdxD128 % 16]>()
@@ -208,53 +233,61 @@ impl<MaxRows: AxisName, Chips: M> IndexPrep<MaxRows, Chips> {
                 .contract_lane::<m![IdxH64 % 16, IdxOut128 / 8], m![IdxOut128 % 8]>(
                     LaneMode::Interleaved,
                 )
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![IdxH64 % 16, IdxOut128 / 4], m![IdxOut128 % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), fp8_scale)
+                .vector_widen_concat::<m![IdxH64 % 16, IdxOut128 / 8], m![IdxOut128 % 8]>()
+                .vector_clip(ClipBinaryOpF32::Max, -f8e4m3::LARGEST)
+                .vector_clip(ClipBinaryOpF32::Min, f8e4m3::LARGEST)
+                .vector_final()
+                .cast::<f8e4m3, m![IdxOut128 % 8 # 32]>()
                 .commit_trim::<m![IdxOut128 % 8]>()
                 .commit();
             drop(rot_bf16);
-            let had_f32: DmTensor<f32, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxD128]> =
-                unsafe { had_out.reshape() };
-
-            let sc_dm: DmTensor<f32, Chips, Cl, IdxQSl, m![IdxH64 % 16, 1 # 8]> = dev
-                .main
-                .begin(had_f32.view())
-                .fetch::<m![IdxH64 % 16, IdxD128 / 8], m![IdxD128 % 8]>()
-                .collect::<m![IdxH64 % 16, IdxD128 / 8], m![IdxD128 % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_logic(LogicBinaryOpF32::BitAnd, MAG_MASK)
-                .vector_narrow_split::<m![IdxH64 % 16, IdxD128 / 4], m![IdxD128 % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), INV_FP8_MAX)
-                .vector_intra_slice_reduce::<IdxD128, m![IdxH64 % 16], m![1 # 4]>(
-                    IntraSliceReduceOpF32::Max,
-                )
-                .vector_widen_pad::<m![1 # 8]>()
-                .vector_clip(ClipBinaryOpF32::Max, SCALE_FLOOR)
-                .vector_final()
-                .commit_trim::<m![1 # 8]>()
-                .commit();
-            let sc_flat: DmTensor<f32, Chips, Cl, IdxQSl, m![IdxH64 % 16]> = dev
-                .main
-                .begin(sc_dm.view())
-                .fetch::<m![IdxH64 % 16], m![1 # 8]>()
-                .collect::<m![IdxH64 % 16], m![1 # 8]>()
-                .transpose::<m![IdxH64 % 16 / 2], m![IdxH64 % 2 # 8]>()
-                .commit_trim::<m![IdxH64 % 2]>()
-                .commit();
+            let q_out: DmTensor<f8e4m3, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxD128]> =
+                unsafe { q_out_raw.reshape() };
             let wp_eff: DmTensor<f32, Chips, Cl, IdxQSl, m![IdxH64 % 16]> = dev
                 .main
-                .begin_interleaved::<Pair2, _, _, _, _, _>(wp_dm.view(), sc_flat.view())
-                .fetch::<m![IdxH64 % 16 / 8, Pair2], m![IdxH64 % 8]>()
-                .collect::<m![IdxH64 % 16 / 8, Pair2], m![IdxH64 % 8]>()
+                .begin(wp_dm.view())
+                .fetch::<m![IdxH64 % 16 / 8], m![IdxH64 % 8]>()
+                .collect::<m![IdxH64 % 16 / 8], m![IdxH64 % 8]>()
                 .vector_init()
-                .vector_intra_slice_unzip::<Pair2, m![IdxH64 % 16 / 8]>()
+                .vector_intra_slice_tag(TagMode::Zero)
                 .vector_narrow_split::<m![IdxH64 % 16 / 4], m![IdxH64 % 4]>()
-                .vector_fp_zip(FpBinaryOp::MulF(FpMulAlu::Mul0))
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inv_fp8_scale)
                 .vector_widen_concat::<m![IdxH64 % 16 / 8], m![IdxH64 % 8]>()
                 .vector_final()
                 .commit_trim::<m![IdxH64 % 8]>()
                 .commit();
-            drop(sc_flat);
-            wp_eff.view().to_hbm_view(
+            type WpBurstSl = m![Rw % 64, 1 # 4];
+            let wp_sw: DmTensor<
+                f32,
+                Chips,
+                Cl,
+                WpBurstSl,
+                m![IdxH64 % 16 / 8, IdxH64 / 16, IdxH64 % 8],
+            > = dev
+                .sub
+                .begin(wp_eff.view())
+                .fetch::<m![IdxH64 % 16 / 8], m![IdxH64 % 8]>()
+                .switch::<WpBurstSl, m![IdxH64 % 16 / 8, IdxH64 / 16]>(SwitchConfig::Broadcast1 {
+                    slice1: 4,
+                    slice0: 1,
+                })
+                .collect::<m![IdxH64 % 16 / 8, IdxH64 / 16], m![IdxH64 % 8]>()
+                .commit_trim::<m![IdxH64 % 8]>()
+                .commit();
+            drop(wp_eff);
+            let wp_burst: DmTensor<f32, Chips, Cl, WpBurstSl, m![IdxH64 / 16, IdxH64 % 16]> = dev
+                .main
+                .begin(wp_sw.view())
+                .fetch::<m![IdxH64 / 16, IdxH64 % 16 / 8], m![IdxH64 % 8]>()
+                .collect::<m![IdxH64 / 16, IdxH64 % 16 / 8], m![IdxH64 % 8]>()
+                .commit_trim::<m![IdxH64 % 8]>()
+                .commit();
+            drop(wp_sw);
+            wp_burst.view().to_hbm_view(
                 &mut dev.tdma,
                 unsafe {
                     iw_out
@@ -267,33 +300,7 @@ impl<MaxRows: AxisName, Chips: M> IndexPrep<MaxRows, Chips> {
                     m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Rw, IdxH64 / 16, IdxH64 % 16],
                 >(w),
             );
-            drop(wp_eff);
-
-            let sc_vrf: VrfTensor<f32, Chips, Cl, IdxQSl, m![IdxH64 % 16, 1 # 8]> = dev
-                .sub
-                .begin(sc_dm.view())
-                .fetch::<m![IdxH64 % 16], m![1 # 8]>()
-                .collect::<m![IdxH64 % 16], m![1 # 8]>()
-                .to_vrf();
-            drop(sc_dm);
-            let q_out: DmTensor<f8e4m3, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxD128]> = dev
-                .main
-                .begin(had_f32.view())
-                .fetch::<m![IdxH64 % 16, IdxD128 / 8], m![IdxD128 % 8]>()
-                .collect::<m![IdxH64 % 16, IdxD128 / 8], m![IdxD128 % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![IdxH64 % 16, IdxD128 / 4], m![IdxD128 % 4]>()
-                .vector_fp_div(&sc_vrf)
-                .vector_widen_concat::<m![IdxH64 % 16, IdxD128 / 8], m![IdxD128 % 8]>()
-                .vector_clip(ClipBinaryOpF32::Max, -f8e4m3::LARGEST)
-                .vector_clip(ClipBinaryOpF32::Min, f8e4m3::LARGEST)
-                .vector_final()
-                .cast::<f8e4m3, m![IdxD128 % 8 # 32]>()
-                .commit_trim::<m![IdxD128 % 8]>()
-                .commit();
-            drop(had_f32);
-            drop(sc_vrf);
+            drop(wp_burst);
             q_out.view().to_hbm_view(
                 &mut dev.tdma,
                 unsafe {

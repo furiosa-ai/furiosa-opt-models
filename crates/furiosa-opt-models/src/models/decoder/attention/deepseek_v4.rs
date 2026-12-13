@@ -61,6 +61,7 @@ use crate::{Module, Then};
 pub mod chain_dm;
 #[allow(clippy::let_and_return, clippy::too_many_arguments)]
 pub mod chain_hbm;
+pub mod exact_43l;
 #[allow(clippy::let_and_return, clippy::too_many_arguments)]
 pub mod schedule_dm;
 #[allow(clippy::let_and_return, clippy::too_many_arguments)]
