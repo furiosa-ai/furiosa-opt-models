@@ -28,7 +28,7 @@ use furiosa_opt_models::ops::linear::stationary::halves::{
     HalvesHeadGather, HalvesRmsNorm, StationaryMlpHalves, StationaryMlpHalvesNorm,
 };
 use furiosa_opt_models::ops::linear::stationary::{
-    Slabs, StationaryGrouped, StationaryLinear, Wide, pack_stationary,
+    Slabs, StationaryGrouped, StationaryLinear, Wide,
 };
 use furiosa_opt_models::ops::linear::{ColumnSlice, ExtractUnits, ReadLive};
 use furiosa_opt_models::ops::rotary::Rotary;
@@ -168,13 +168,14 @@ async fn upload_stat_const<In: AxisName, Out: AxisName>(
     device: &mut Device,
     code: f32,
 ) -> HbmTensor<f8e4m3, Chips, Slabs<In, Out>> {
-    let n = <m![{ Chips }, Out, In] as M>::SIZE;
-    let raw =
-        HostTensor::<f8e4m3, m![{ Chips }, Out, In]>::from_vec(vec![f8e4m3::from_f32(code); n]);
-    pack_stationary::<In, Out, Chips>(raw)
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap()
+    let n = <m![{ Chips }, { Slabs<In, Out> }] as M>::SIZE;
+    HostTensor::<f8e4m3, m![{ Chips }, { Slabs<In, Out> }]>::from_vec(vec![
+        f8e4m3::from_f32(code);
+        n
+    ])
+    .to_hbm(&mut device.pdma)
+    .await
+    .unwrap()
 }
 
 async fn build_decode_items(device: &mut Device, batch: usize, kv_len: usize) -> DecodeItems {

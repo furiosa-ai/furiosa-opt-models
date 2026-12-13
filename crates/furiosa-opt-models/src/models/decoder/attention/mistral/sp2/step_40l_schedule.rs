@@ -37,7 +37,7 @@ pub fn nemo_step_40l(
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut *state,
         (
-            x, &entry_q, rotation, &caches[0], items, &shape, pages, live_n,
+            &entry_q.0, &entry_q.1, rotation, &caches[0], items, &shape, pages, live_n,
         ),
     );
     for layer in 0..38 {

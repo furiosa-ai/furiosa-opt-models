@@ -11,7 +11,7 @@ use crate::ops::attention::full::paged::{
 };
 use crate::ops::attention::geometry::{QueryGroups, QueryWidth};
 use crate::ops::linear::stationary::halves::{
-    CodedHalf, HalfRows, HalvesHeadGather, HalvesRmsNorm, StationaryMlpHalves,
+    CodedHalf, HalfRows, HalvesHeadGather, HalvesRmsNorm, ResidualHalf, StationaryMlpHalves,
     StationaryMlpHalvesNorm,
 };
 use crate::ops::linear::stationary::{StationaryGrouped, StationaryLinear};
@@ -46,8 +46,9 @@ pub type LocalQueries = QueryWidth<2048>;
 pub type TotalQueries = QueryWidth<4096>;
 pub type HalfHidden = Part<Hidden, 2>;
 pub type HalvesOut = HalfRows<MaxRows, Hidden>;
+pub type HalvesRes = ResidualHalf<MaxRows, Hidden, LocalQkvWidth>;
 pub type HalvesSpillQkv = CodedHalf<MaxRows, Hidden, LocalQkvWidth>;
-pub type LayerCarry = (HalvesOut, HalvesSpillQkv);
+pub type LayerCarry = (HalvesRes, HalvesSpillQkv);
 pub type KvRows = HbmTensor<bf16, Chips, m![MaxRows, LocalKvWidth]>;
 pub type AttnRotation = Rotation<Head, Chips, MaxRows>;
 pub type AttnBlocks = Blocks<LocalKvHeads, Head, f8e4m3, Chips>;
@@ -88,7 +89,7 @@ pub struct Layer {
 impl<'a, Env: Copy>
     Module<
         (
-            &'a HalvesOut,
+            &'a HalvesRes,
             &'a HalvesSpillQkv,
             &'a AttnRotation,
             &'a AttnBlocks,
@@ -109,7 +110,7 @@ impl<'a, Env: Copy>
         _env: Env,
         _state: &mut (),
         (res, x, rotation, cache, items, shape, pages, live_n): (
-            &'a HalvesOut,
+            &'a HalvesRes,
             &'a HalvesSpillQkv,
             &'a AttnRotation,
             &'a AttnBlocks,
@@ -150,7 +151,7 @@ pub struct TailLayer {
 impl<'a, Env: Copy>
     Module<
         (
-            &'a HalvesOut,
+            &'a HalvesRes,
             &'a HalvesSpillQkv,
             &'a AttnRotation,
             &'a AttnBlocks,
@@ -171,7 +172,7 @@ impl<'a, Env: Copy>
         _env: Env,
         _state: &mut (),
         (res, x, rotation, cache, items, shape, pages, live_n): (
-            &'a HalvesOut,
+            &'a HalvesRes,
             &'a HalvesSpillQkv,
             &'a AttnRotation,
             &'a AttnBlocks,

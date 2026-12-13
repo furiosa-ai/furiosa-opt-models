@@ -899,19 +899,15 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 (&boundary, &mut bstate),
             ),
         );
-        let mut out: HbmTensor<bf16, Chips, m![Rows, KvHeads, Groups, Head]> = HbmTensor::new();
-        // SAFETY: read back the top `Rows` of `ReachRows<Rows>`.
-        let out_prefix = unsafe {
-            out_reach.view().reshape::<Chips, m![
-                Rows # ({ Symbol<ReachRows<Rows>> }),
-                KvHeads,
-                Groups,
-                Head
-            ]>()
+        // SAFETY: the leading `Rows` of `ReachRows<Rows>` hold the contiguous attended rows.
+        let out_pad: HbmTensor<bf16, Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), Queries]> = unsafe {
+            out_reach
+                .view()
+                .reshape::<Chips, m![Rows # ({ Symbol<ReachRows<Rows>> }), Queries]>()
+                .alias()
         };
-        out_prefix.to_hbm_view(&mut device.tdma, out.view_mut());
-        // SAFETY: inverse of `Queries == KvHeads * Groups * Head`.
-        unsafe { out.reshape() }
+        // SAFETY: aliasing drops only the trailing sink rows beyond `Rows`.
+        unsafe { out_pad.view().alias() }
     }
 }
 

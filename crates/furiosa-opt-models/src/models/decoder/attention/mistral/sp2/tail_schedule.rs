@@ -7,7 +7,7 @@ pub fn nemo_tail_step(
     device: &mut Device,
     model: &super::TailLayer,
     state: &mut (),
-    res: &super::HalvesOut,
+    res: &super::HalvesRes,
     x: &super::HalvesSpillQkv,
     rotation: &super::AttnRotation,
     cache: &super::AttnBlocks,

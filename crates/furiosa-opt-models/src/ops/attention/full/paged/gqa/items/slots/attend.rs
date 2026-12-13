@@ -68,7 +68,9 @@ where
             assert!(Groups::SIZE <= 4);
             assert!(Head::SIZE == 128);
         };
-        let history = |context: &mut Device, wave: usize| -> Self::SlotsInDm<Chips, D, T, J> {
+        let history_into = |context: &mut Device,
+                            wave: usize,
+                            dst: &mut Self::SlotsInDm<Chips, D, T, J>| {
             let indices = Slots::<KvHeads, Head, Waves, T, J, Chips>::wave(&items.entries, wave);
             let lengths = Slots::<KvHeads, Head, Waves, T, J, Chips>::wave(&items.lengths, wave);
             // SAFETY: the host bounds every index up to the longest run by this layer's blocks.
@@ -81,8 +83,31 @@ where
                     .overfetch()
                     .entry(pool.entry)
                     .unchecked()
-                    .to_dm(&mut context.tdma)
+                    .to_dm_view(&mut context.tdma, dst.view_mut())
             }
+        };
+        let gather_q =
+            |context: &mut Device, grp: usize, dst: &mut Self::SlotsQueries<Chips, J>| {
+                let grp_queries =
+                    Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.queries, grp);
+                query
+                    .gather::<m![QRows], m![KvHeads, Groups, Head]>()
+                    .by_byte_offsets(&grp_queries)
+                    .to_dm_view(&mut context.tdma, dst.view_mut());
+            };
+        let broadcast_q = |context: &mut Device,
+                           staged: &Self::SlotsQueries<Chips, J>|
+         -> Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]> {
+            context
+                .main
+                .begin(staged.view())
+                .fetch::<m![J, KvHeads, Groups, Head / 16], m![Head % 16]>()
+                .switch::<ColumnSlices<m![Block]>, m![J, KvHeads, Groups, Head / 16]>(
+                    SwitchConfig::CustomBroadcast { ring_size: 16 },
+                )
+                .collect::<m![J, KvHeads, Groups, Head / 16], m![Head % 16]>()
+                .commit_trim::<m![Head % 16]>()
+                .commit()
         };
         let (any, rest) = (shape.groups.min(1), shape.waves.max(1) - 1);
         for _ in 0..any {
@@ -90,74 +115,273 @@ where
                 items.positions.to_dm(&mut context.tdma);
             let limits: Self::SlotsLimits<Chips, Waves, J> = items.limits.to_dm(&mut context.tdma);
             let mut staged = <Self::SlotsQueries<Chips, J>>::new();
+            let mut buf_a = <Self::SlotsInDm<Chips, D, T, J>>::new();
+            let mut buf_b = <Self::SlotsInDm<Chips, D, T, J>>::new();
             let (mut even, mut odd) = (self.slots_state(), self.slots_state());
             let mut scale = <Self::SlotsLocal<Chips, J>>::new();
-            for grp in 0..shape.groups {
-                let base = grp * shape.waves;
-                let grp_queries =
-                    Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.queries, grp);
-                let grp_outputs =
-                    Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
-                let is_last_grp = (1 - (shape.groups - 1 - grp).min(1)) * guests;
-                query
-                    .gather::<m![QRows], m![KvHeads, Groups, Head]>()
-                    .by_byte_offsets(&grp_queries)
-                    .to_dm_view(&mut context.tdma, staged.view_mut());
-                let mut in_dm = history(context, base);
-                let heads: Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]> = context
-                    .main
-                    .begin(staged.view())
-                    .fetch::<m![J, KvHeads, Groups, Head / 16], m![Head % 16]>()
-                    .switch::<ColumnSlices<m![Block]>, m![J, KvHeads, Groups, Head / 16]>(
-                        SwitchConfig::CustomBroadcast { ring_size: 16 },
-                    )
-                    .collect::<m![J, KvHeads, Groups, Head / 16], m![Head % 16]>()
-                    .commit_trim::<m![Head % 16]>()
-                    .commit();
-                odd.peak.view_mut().memset(-1e30f32, &mut context.sub);
-                odd.mass.view_mut().memset(0.0f32, &mut context.sub);
-                odd.sum.view_mut().memset(0.0f32, &mut context.sub);
-                let tables = ((&positions, &limits, &heads), shape.slices);
-                for pair in 0..rest / 2 {
-                    let next = history(context, base + 2 * pair + 1);
-                    let wave = (base + 2 * pair, (&odd, &mut even, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, false>(
+            gather_q(context, 0, &mut staged);
+            history_into(context, 0, &mut buf_a);
+            if rest == 0 {
+                for grp in 0..shape.groups {
+                    let base = grp * shape.waves;
+                    let grp_outputs =
+                        Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                    let has_next = (shape.groups - 1 - grp).min(1);
+                    let is_last_grp = (1 - has_next) * guests;
+                    let heads = broadcast_q(context, &staged);
+                    let tables = ((&positions, &limits, &heads), shape.slices);
+                    for _ in 0..has_next {
+                        gather_q(context, grp + 1, &mut staged);
+                        if grp % 2 == 0 {
+                            history_into(context, base + shape.waves, &mut buf_b);
+                        } else {
+                            history_into(context, base + shape.waves, &mut buf_a);
+                        }
+                    }
+                    for _ in 0..is_last_grp {
+                        boundary.forward(&mut *context, env, &mut (), &mut *state);
+                    }
+                    let wave = (base, (&odd, &mut even, &mut scale));
+                    let rounded = if grp % 2 == 0 {
+                        self.slots_last::<D, T, J, Waves, Chips, true>(
+                            context,
+                            tables,
+                            (&buf_a, wave),
+                        )
+                    } else {
+                        self.slots_last::<D, T, J, Waves, Chips, true>(
+                            context,
+                            tables,
+                            (&buf_b, wave),
+                        )
+                    };
+                    self.slots_scatter::<J, _, Chips>(
                         context,
-                        tables,
-                        (&in_dm, wave),
+                        (&grp_outputs, &rounded),
+                        attended.view_mut(),
                     );
-                    in_dm = history(context, base + 2 * pair + 2);
-                    let wave = (base + 2 * pair + 1, (&even, &mut odd, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, false>(context, tables, (&next, wave));
                 }
-                for _ in 0..rest % 2 {
-                    let other = history(context, base + rest);
-                    let wave = (base + rest - 1, (&odd, &mut even, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, false>(
-                        context,
-                        tables,
-                        (&in_dm, wave),
-                    );
+            } else if rest % 2 == 1 {
+                for grp in 0..shape.groups {
+                    let base = grp * shape.waves;
+                    let grp_outputs =
+                        Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                    let has_next = (shape.groups - 1 - grp).min(1);
+                    let is_last_grp = (1 - has_next) * guests;
+                    let heads = broadcast_q(context, &staged);
+                    let tables = ((&positions, &limits, &heads), shape.slices);
+                    if rest == 1 {
+                        history_into(context, base + 1, &mut buf_b);
+                        let wave = (base, (&odd, &mut even, &mut scale));
+                        self.slots_wave::<D, T, J, Waves, Chips, true>(
+                            context,
+                            tables,
+                            (&buf_a, wave),
+                        );
+                    } else {
+                        history_into(context, base + 1, &mut buf_b);
+                        let wave = (base, (&odd, &mut even, &mut scale));
+                        self.slots_wave::<D, T, J, Waves, Chips, true>(
+                            context,
+                            tables,
+                            (&buf_a, wave),
+                        );
+                        history_into(context, base + 2, &mut buf_a);
+                        let wave = (base + 1, (&even, &mut odd, &mut scale));
+                        self.slots_wave::<D, T, J, Waves, Chips, false>(
+                            context,
+                            tables,
+                            (&buf_b, wave),
+                        );
+                        for pair in 1..rest / 2 {
+                            history_into(context, base + 2 * pair + 1, &mut buf_b);
+                            let wave = (base + 2 * pair, (&odd, &mut even, &mut scale));
+                            self.slots_wave::<D, T, J, Waves, Chips, false>(
+                                context,
+                                tables,
+                                (&buf_a, wave),
+                            );
+                            history_into(context, base + 2 * pair + 2, &mut buf_a);
+                            let wave = (base + 2 * pair + 1, (&even, &mut odd, &mut scale));
+                            self.slots_wave::<D, T, J, Waves, Chips, false>(
+                                context,
+                                tables,
+                                (&buf_b, wave),
+                            );
+                        }
+                        history_into(context, base + rest, &mut buf_b);
+                        let wave = (base + rest - 1, (&odd, &mut even, &mut scale));
+                        self.slots_wave::<D, T, J, Waves, Chips, false>(
+                            context,
+                            tables,
+                            (&buf_a, wave),
+                        );
+                    }
+                    for _ in 0..has_next {
+                        gather_q(context, grp + 1, &mut staged);
+                        history_into(context, base + shape.waves, &mut buf_a);
+                    }
                     for _ in 0..is_last_grp {
                         boundary.forward(&mut *context, env, &mut (), &mut *state);
                     }
                     let wave = (base + rest, (&even, &mut odd, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, true>(context, tables, (&other, wave));
-                    self.slots_store::<J, _, Chips>(
+                    let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(
                         context,
-                        (&grp_outputs, &odd.sum),
+                        tables,
+                        (&buf_b, wave),
+                    );
+                    self.slots_scatter::<J, _, Chips>(
+                        context,
+                        (&grp_outputs, &rounded),
                         attended.view_mut(),
                     );
                 }
-                for _ in 0..1 - rest % 2 {
+            } else {
+                for gpair in 0..shape.groups / 2 {
+                    let grp = 2 * gpair;
+                    let base = grp * shape.waves;
+                    let grp_outputs =
+                        Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                    let heads = broadcast_q(context, &staged);
+                    let tables = ((&positions, &limits, &heads), shape.slices);
+                    history_into(context, base + 1, &mut buf_b);
+                    let wave = (base, (&odd, &mut even, &mut scale));
+                    self.slots_wave::<D, T, J, Waves, Chips, true>(context, tables, (&buf_a, wave));
+                    history_into(context, base + 2, &mut buf_a);
+                    let wave = (base + 1, (&even, &mut odd, &mut scale));
+                    self.slots_wave::<D, T, J, Waves, Chips, false>(
+                        context,
+                        tables,
+                        (&buf_b, wave),
+                    );
+                    for pair in 1..rest / 2 {
+                        history_into(context, base + 2 * pair + 1, &mut buf_b);
+                        let wave = (base + 2 * pair, (&odd, &mut even, &mut scale));
+                        self.slots_wave::<D, T, J, Waves, Chips, false>(
+                            context,
+                            tables,
+                            (&buf_a, wave),
+                        );
+                        history_into(context, base + 2 * pair + 2, &mut buf_a);
+                        let wave = (base + 2 * pair + 1, (&even, &mut odd, &mut scale));
+                        self.slots_wave::<D, T, J, Waves, Chips, false>(
+                            context,
+                            tables,
+                            (&buf_b, wave),
+                        );
+                    }
+                    gather_q(context, grp + 1, &mut staged);
+                    history_into(context, base + shape.waves, &mut buf_b);
+                    let wave = (base + rest, (&odd, &mut even, &mut scale));
+                    let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(
+                        context,
+                        tables,
+                        (&buf_a, wave),
+                    );
+                    self.slots_scatter::<J, _, Chips>(
+                        context,
+                        (&grp_outputs, &rounded),
+                        attended.view_mut(),
+                    );
+
+                    let grp = 2 * gpair + 1;
+                    let base = grp * shape.waves;
+                    let grp_outputs =
+                        Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                    let has_next = (shape.groups - 1 - grp).min(1);
+                    let is_last_grp = (1 - has_next) * guests;
+                    let heads = broadcast_q(context, &staged);
+                    let tables = ((&positions, &limits, &heads), shape.slices);
+                    history_into(context, base + 1, &mut buf_a);
+                    let wave = (base, (&odd, &mut even, &mut scale));
+                    self.slots_wave::<D, T, J, Waves, Chips, true>(context, tables, (&buf_b, wave));
+                    history_into(context, base + 2, &mut buf_b);
+                    let wave = (base + 1, (&even, &mut odd, &mut scale));
+                    self.slots_wave::<D, T, J, Waves, Chips, false>(
+                        context,
+                        tables,
+                        (&buf_a, wave),
+                    );
+                    for pair in 1..rest / 2 {
+                        history_into(context, base + 2 * pair + 1, &mut buf_a);
+                        let wave = (base + 2 * pair, (&odd, &mut even, &mut scale));
+                        self.slots_wave::<D, T, J, Waves, Chips, false>(
+                            context,
+                            tables,
+                            (&buf_b, wave),
+                        );
+                        history_into(context, base + 2 * pair + 2, &mut buf_b);
+                        let wave = (base + 2 * pair + 1, (&even, &mut odd, &mut scale));
+                        self.slots_wave::<D, T, J, Waves, Chips, false>(
+                            context,
+                            tables,
+                            (&buf_a, wave),
+                        );
+                    }
+                    for _ in 0..has_next {
+                        gather_q(context, grp + 1, &mut staged);
+                        history_into(context, base + shape.waves, &mut buf_a);
+                    }
                     for _ in 0..is_last_grp {
                         boundary.forward(&mut *context, env, &mut (), &mut *state);
                     }
                     let wave = (base + rest, (&odd, &mut even, &mut scale));
-                    self.slots_wave::<D, T, J, Waves, Chips, true>(context, tables, (&in_dm, wave));
-                    self.slots_store::<J, _, Chips>(
+                    let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(
                         context,
-                        (&grp_outputs, &even.sum),
+                        tables,
+                        (&buf_b, wave),
+                    );
+                    self.slots_scatter::<J, _, Chips>(
+                        context,
+                        (&grp_outputs, &rounded),
+                        attended.view_mut(),
+                    );
+                }
+                for _ in 0..shape.groups % 2 {
+                    let grp = shape.groups - 1;
+                    let base = grp * shape.waves;
+                    let grp_outputs =
+                        Slots::<KvHeads, Head, Waves, T, J, Chips>::group(&items.outputs, grp);
+                    let heads = broadcast_q(context, &staged);
+                    let tables = ((&positions, &limits, &heads), shape.slices);
+                    history_into(context, base + 1, &mut buf_b);
+                    let wave = (base, (&odd, &mut even, &mut scale));
+                    self.slots_wave::<D, T, J, Waves, Chips, true>(context, tables, (&buf_a, wave));
+                    history_into(context, base + 2, &mut buf_a);
+                    let wave = (base + 1, (&even, &mut odd, &mut scale));
+                    self.slots_wave::<D, T, J, Waves, Chips, false>(
+                        context,
+                        tables,
+                        (&buf_b, wave),
+                    );
+                    for pair in 1..rest / 2 {
+                        history_into(context, base + 2 * pair + 1, &mut buf_b);
+                        let wave = (base + 2 * pair, (&odd, &mut even, &mut scale));
+                        self.slots_wave::<D, T, J, Waves, Chips, false>(
+                            context,
+                            tables,
+                            (&buf_a, wave),
+                        );
+                        history_into(context, base + 2 * pair + 2, &mut buf_a);
+                        let wave = (base + 2 * pair + 1, (&even, &mut odd, &mut scale));
+                        self.slots_wave::<D, T, J, Waves, Chips, false>(
+                            context,
+                            tables,
+                            (&buf_b, wave),
+                        );
+                    }
+                    for _ in 0..guests {
+                        boundary.forward(&mut *context, env, &mut (), &mut *state);
+                    }
+                    let wave = (base + rest, (&odd, &mut even, &mut scale));
+                    let rounded = self.slots_last::<D, T, J, Waves, Chips, false>(
+                        context,
+                        tables,
+                        (&buf_a, wave),
+                    );
+                    self.slots_scatter::<J, _, Chips>(
+                        context,
+                        (&grp_outputs, &rounded),
                         attended.view_mut(),
                     );
                 }
@@ -189,14 +413,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             .to_vrf()
     }
 
-    fn slots_wave<
-        D: ItemKvScalar,
-        T: AxisName,
-        J: AxisName,
-        Waves: AxisName,
-        Chips: M,
-        const LAST: bool,
-    >(
+    fn slots_body<D: ItemKvScalar, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
         &self,
         context: &mut Device,
         ((positions, limits, heads), slices): (
@@ -218,7 +435,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
                 ),
             ),
         ),
-    ) {
+    ) -> (Self::SlotsPartial<Chips, J>, Self::SlotsOperand<Chips, J>) {
         let lanes: TrfTensor<
             bf16,
             Chips,
@@ -382,6 +599,19 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             .cast::<bf16, m![T % 8 # 16]>()
             .commit_trim::<m![T % 8]>()
             .commit();
+        let weights: TrfTensor<
+            bf16,
+            Chips,
+            m![Half],
+            ColumnSlices<m![Block]>,
+            m![Groups],
+            m![J, KvHeads, T],
+        > = context
+            .sub
+            .begin(probabilities.view())
+            .fetch::<m![Groups, J, KvHeads, T / 16], m![T % 16]>()
+            .collect::<m![Groups, J, KvHeads, T / 16], m![T % 16]>()
+            .to_trf();
         let local: Self::SlotsLocal<Chips, J> = context
             .main
             .begin(probabilities.view())
@@ -408,19 +638,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             .vector_final()
             .commit_trim::<m![1 # 8]>()
             .commit();
-        let weights: TrfTensor<
-            bf16,
-            Chips,
-            m![Half],
-            ColumnSlices<m![Block]>,
-            m![Groups],
-            m![J, KvHeads, T],
-        > = context
-            .sub
-            .begin(probabilities.view())
-            .fetch::<m![Groups, J, KvHeads, T / 16], m![T % 16]>()
-            .collect::<m![Groups, J, KvHeads, T / 16], m![T % 16]>()
-            .to_trf();
         let weighted: Self::SlotsPartial<Chips, J> = context
             .main
             .begin(values.view())
@@ -464,37 +681,280 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
             .vector_final()
             .commit_trim::<m![Lane]>()
             .commit_view(mass);
-        let (carried, weighted) = (old.sum.view(), weighted.view());
-        if LAST {
-            let total: Self::SlotsOperand<Chips, J> = context
-                .main
-                .begin(new.mass.view())
-                .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
-                .collect::<Self::SlotsRows<J>, m![1 # 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_clip(ClipBinaryOpF32::Add, 1e-6f32 / 2.0)
-                .vector_final()
-                .to_vrf(&mut context.sub);
+        (weighted, factor)
+    }
+
+    fn slots_first_body<D: ItemKvScalar, T: AxisName, J: AxisName, Waves: AxisName, Chips: M>(
+        &self,
+        context: &mut Device,
+        ((positions, limits, heads), slices): (
+            (
+                &Self::SlotsDm<Chips, i32, m![T]>,
+                &Self::SlotsLimits<Chips, Waves, J>,
+                &Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
+            ),
+            usize,
+        ),
+        (in_dm, (wave, new)): (
+            &Self::SlotsInDm<Chips, D, T, J>,
+            (
+                usize,
+                &mut Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
+            ),
+        ),
+    ) -> (
+        Self::SlotsDecoded<Chips, T, J>,
+        TrfTensor<bf16, Chips, m![Half], ColumnSlices<m![Block]>, m![Groups], m![J, KvHeads, T]>,
+    ) {
+        let lanes: TrfTensor<
+            bf16,
+            Chips,
+            m![Half],
+            ColumnSlices<m![Block]>,
+            m![Groups],
+            m![J, KvHeads, Head],
+        > = context
+            .sub
+            .begin(heads.view())
+            .fetch::<m![Groups, J, KvHeads, Head / 16], m![Head % 16]>()
+            .collect::<m![Groups, J, KvHeads, Head / 16], m![Head % 16]>()
+            .to_trf();
+        let scores: Self::SlotsScores<Chips, T, J> = D::score_slot_keys::<
+            KvHeads,
+            Groups,
+            Head,
+            Chips,
+            m![Half],
+            ColumnSlices<m![Block]>,
+            T,
+            J,
+        >(
+            context,
+            in_dm
+                .view()
+                .tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head]>(0),
+            &lanes,
+            self.scale,
+        );
+        let limit: Self::SlotsDm<Chips, i32, m![J, 1 # 8]> = context
+            .main
+            .begin(
+                limits
+                    .view()
+                    .tile::<m![Waves], 1, m![Waves = 1 # Waves, J, 1 # 8]>(wave),
+            )
+            .fetch::<m![J], m![1 # 8]>()
+            .switch::<ColumnSlices<m![Block]>, m![J]>(SwitchConfig::CustomBroadcast {
+                ring_size: 16,
+            })
+            .collect::<m![J], m![1 # 8]>()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        let limit: Self::SlotsVrf<Chips, i32, m![J, 1 # 8]> = context
+            .sub
+            .begin(limit.view())
+            .fetch::<m![J], m![1 # 8]>()
+            .collect::<m![J], m![1 # 8]>()
+            .to_vrf();
+        let distance: Self::SlotsDm<Chips, i32, m![J, T]> = context
+            .main
+            .begin(positions.view())
+            .fetch::<m![J, T / 8], m![T % 8]>()
+            .collect::<m![J, T / 8], m![T % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_fxp(FxpBinaryOp::SubFxp, &limit)
+            .vector_final()
+            .commit_trim::<m![T % 8]>()
+            .commit();
+        let present: Self::SlotsVrf<Chips, i4, m![{ Self::SlotsRows<J> }, T]> = context
+            .main
+            .begin(distance.view())
+            .fetch::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
+            .collect::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([
+                Cmp::Less(0),
+                Cmp::False,
+                Cmp::False,
+                Cmp::False,
+            ]))
+            .vector_log(&mut context.sub);
+        let values: Self::SlotsDecoded<Chips, T, J> = context
+            .main
+            .begin(
+                in_dm
+                    .view()
+                    .tile::<m![KeyValue], 1, m![J, T, KeyValue = 1 # 2, KvHeads, Head]>(1),
+            )
+            .fetch::<m![J, KvHeads, T, Head / 8], m![Head % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![J, KvHeads, T, Head / 8], m![Head % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([
+                Cmp::Less(f32::INFINITY),
+                Cmp::Greater(f32::NEG_INFINITY),
+                Cmp::False,
+                Cmp::False,
+            ]))
+            .vector_logic(
+                LogicBinaryOpF32::BitAnd,
+                Branched::imm(CLEARED, 0.0f32).imm(SECOND_CLEARED, 0.0f32),
+            )
+            .vector_final()
+            .cast::<bf16, m![Head % 8 # 16]>()
+            .commit_trim::<m![Head % 8]>()
+            .commit();
+        let local: Self::SlotsLocal<Chips, J> = context
+            .main
+            .begin(scores.view())
+            .fetch::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
+            .collect::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
+            .vector_init()
+            .vector_tagged(&present)
+            .vector_logic(LogicBinaryOpF32::BitAnd, Branched::imm(CLEARED, 0.0f32))
+            .vector_narrow_split::<m![{ Self::SlotsRows<J> }, T / 4], m![T % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, Branched::imm(CLEARED, f32::NEG_INFINITY))
+            .vector_intra_slice_reduce::<T, Self::SlotsRows<J>, m![1 # 4]>(
+                IntraSliceReduceOpF32::Max,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        context
+            .main
+            .begin(local.view())
+            .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
+            .collect::<Self::SlotsRows<J>, m![1 # 8]>()
+            .vector_init()
+            .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Max, slices)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit_view(new.peak.view_mut());
+        let top = Self::slots_operand::<J, Chips>(context, &new.peak);
+        let probabilities: Self::SlotsWeights<Chips, T, J> = context
+            .main
+            .begin(scores.view())
+            .fetch::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
+            .collect::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
+            .vector_init()
+            .vector_tagged(&present)
+            .vector_logic(LogicBinaryOpF32::BitAnd, Branched::imm(CLEARED, 0.0f32))
+            .vector_narrow_split::<m![{ Self::SlotsRows<J> }, T / 4], m![T % 4]>()
+            .vector_fp_binary(
+                FpBinaryOp::SubF,
+                Branched::imm(CLEARED, f32::INFINITY).rf(ADMITTED, &top),
+            )
+            .vector_fp_unary(FpUnaryOp::Exp)
+            .vector_widen_concat::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
+            .vector_final()
+            .cast::<bf16, m![T % 8 # 16]>()
+            .commit_trim::<m![T % 8]>()
+            .commit();
+        let weights: TrfTensor<
+            bf16,
+            Chips,
+            m![Half],
+            ColumnSlices<m![Block]>,
+            m![Groups],
+            m![J, KvHeads, T],
+        > = context
+            .sub
+            .begin(probabilities.view())
+            .fetch::<m![Groups, J, KvHeads, T / 16], m![T % 16]>()
+            .collect::<m![Groups, J, KvHeads, T / 16], m![T % 16]>()
+            .to_trf();
+        let local: Self::SlotsLocal<Chips, J> = context
+            .main
+            .begin(probabilities.view())
+            .fetch::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ Self::SlotsRows<J> }, T / 8], m![T % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ Self::SlotsRows<J> }, T / 4], m![T % 4]>()
+            .vector_intra_slice_reduce::<T, Self::SlotsRows<J>, m![1 # 4]>(
+                IntraSliceReduceOpF32::Add,
+            )
+            .vector_widen_pad::<m![1 # 8]>()
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit();
+        context
+            .main
+            .begin(local.view())
+            .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
+            .collect::<Self::SlotsRows<J>, m![1 # 8]>()
+            .vector_init()
+            .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Add, slices)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit_view(new.mass.view_mut());
+        (values, weights)
+    }
+
+    fn slots_wave<
+        D: ItemKvScalar,
+        T: AxisName,
+        J: AxisName,
+        Waves: AxisName,
+        Chips: M,
+        const FIRST: bool,
+    >(
+        &self,
+        context: &mut Device,
+        tables: (
+            (
+                &Self::SlotsDm<Chips, i32, m![T]>,
+                &Self::SlotsLimits<Chips, Waves, J>,
+                &Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
+            ),
+            usize,
+        ),
+        (in_dm, (wave, (old, new, scale))): (
+            &Self::SlotsInDm<Chips, D, T, J>,
+            (
+                usize,
+                (
+                    &Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
+                    &mut Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
+                    &mut Self::SlotsLocal<Chips, J>,
+                ),
+            ),
+        ),
+    ) {
+        if const { FIRST } {
+            let (values, weights) = self.slots_first_body::<D, T, J, Waves, Chips>(
+                context,
+                tables,
+                (in_dm, (wave, new)),
+            );
             context
                 .main
-                .begin_interleaved::<Term, _, _, _, _, _>(carried, weighted)
-                .fetch::<m![{ Self::SlotsRows<J> }, Head / 8, Term], m![Head % 8]>()
-                .collect::<m![{ Self::SlotsRows<J> }, Head / 8, Term], m![Head % 8]>()
+                .begin(values.view())
+                .fetch::<m![J, KvHeads, Head / 32, T], m![Head % 32]>()
+                .collect::<m![J, KvHeads, Head / 32, T, Head % 32 / 16], m![Head % 16]>()
+                .contract_outer::<m![J, KvHeads, Head / 32, T], m![Head % 32], _, _, _>(&weights)
+                .contract_packet::<m![Head % 32]>()
+                .contract_time::<m![J, KvHeads, Head / 32]>()
+                .contract_lane::<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>(
+                    LaneMode::Sequential,
+                )
                 .vector_init()
-                .vector_intra_slice_unzip::<Term, m![{ Self::SlotsRows<J> }, Head / 8]>()
-                .vector_narrow_split::<m![{ Self::SlotsRows<J> }, Head / 4], m![Head % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &factor, ())
-                .vector_fp_zip(FpBinaryOp::AddF)
-                .vector_fp_div(&total)
-                .vector_widen_concat::<m![{ Self::SlotsRows<J> }, Head / 8], m![Head % 8]>()
+                .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Add, tables.1)
                 .vector_final()
                 .commit_trim::<m![Head % 8]>()
                 .commit_view(new.sum.view_mut());
         } else {
+            let (weighted, factor) = self.slots_body::<D, T, J, Waves, Chips>(
+                context,
+                tables,
+                (in_dm, (wave, (old, new, scale))),
+            );
             context
                 .main
-                .begin_interleaved::<Term, _, _, _, _, _>(carried, weighted)
+                .begin_interleaved::<Term, _, _, _, _, _>(old.sum.view(), weighted.view())
                 .fetch::<m![{ Self::SlotsRows<J> }, Head / 8, Term], m![Head % 8]>()
                 .collect::<m![{ Self::SlotsRows<J> }, Head / 8, Term], m![Head % 8]>()
                 .vector_init()
@@ -509,26 +969,126 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName> Attention<KvHeads, Gro
         }
     }
 
-    fn slots_store<J: AxisName, Rows: AxisName, Chips: M + 'static>(
+    fn slots_last<
+        D: ItemKvScalar,
+        T: AxisName,
+        J: AxisName,
+        Waves: AxisName,
+        Chips: M,
+        const FIRST: bool,
+    >(
         &self,
         context: &mut Device,
-        (outputs, sum): (
+        tables: (
+            (
+                &Self::SlotsDm<Chips, i32, m![T]>,
+                &Self::SlotsLimits<Chips, Waves, J>,
+                &Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
+            ),
+            usize,
+        ),
+        (in_dm, (wave, (old, new, scale))): (
+            &Self::SlotsInDm<Chips, D, T, J>,
+            (
+                usize,
+                (
+                    &Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
+                    &mut Running<Self::SlotsLocal<Chips, J>, Self::SlotsPartial<Chips, J>>,
+                    &mut Self::SlotsLocal<Chips, J>,
+                ),
+            ),
+        ),
+    ) -> Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]> {
+        if const { FIRST } {
+            let (values, weights) = self.slots_first_body::<D, T, J, Waves, Chips>(
+                context,
+                tables,
+                (in_dm, (wave, new)),
+            );
+            let weighted: Self::SlotsPartial<Chips, J> = context
+                .main
+                .begin(values.view())
+                .fetch::<m![J, KvHeads, Head / 32, T], m![Head % 32]>()
+                .collect::<m![J, KvHeads, Head / 32, T, Head % 32 / 16], m![Head % 16]>()
+                .contract_outer::<m![J, KvHeads, Head / 32, T], m![Head % 32], _, _, _>(&weights)
+                .contract_packet::<m![Head % 32]>()
+                .contract_time::<m![J, KvHeads, Head / 32]>()
+                .contract_lane::<m![J, KvHeads, Head / 32, Groups, Head % 32 / 8], m![Head % 8]>(
+                    LaneMode::Sequential,
+                )
+                .vector_init()
+                .vector_inter_slice_reduce_span(InterSliceReduceOpF32::Add, tables.1)
+                .vector_final()
+                .commit_trim::<m![Head % 8]>()
+                .commit();
+            let total: Self::SlotsOperand<Chips, J> = context
+                .main
+                .begin(new.mass.view())
+                .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
+                .collect::<Self::SlotsRows<J>, m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Add, 1e-6f32 / 2.0)
+                .vector_final()
+                .to_vrf(&mut context.sub);
+            context
+                .main
+                .begin(weighted.view())
+                .fetch::<m![{ Self::SlotsRows<J> }, Head / 8], m![Head % 8]>()
+                .collect::<m![{ Self::SlotsRows<J> }, Head / 8], m![Head % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<m![{ Self::SlotsRows<J> }, Head / 4], m![Head % 4]>()
+                .vector_fp_div(&total)
+                .vector_widen_concat::<m![{ Self::SlotsRows<J> }, Head / 8], m![Head % 8]>()
+                .vector_final()
+                .cast::<bf16, m![Head % 8 # 16]>()
+                .commit_trim::<m![Head % 8]>()
+                .commit()
+        } else {
+            let (weighted, factor) = self.slots_body::<D, T, J, Waves, Chips>(
+                context,
+                tables,
+                (in_dm, (wave, (old, new, scale))),
+            );
+            let total: Self::SlotsOperand<Chips, J> = context
+                .main
+                .begin(new.mass.view())
+                .fetch::<Self::SlotsRows<J>, m![1 # 8]>()
+                .collect::<Self::SlotsRows<J>, m![1 # 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_clip(ClipBinaryOpF32::Add, 1e-6f32 / 2.0)
+                .vector_final()
+                .to_vrf(&mut context.sub);
+            context
+                .main
+                .begin_interleaved::<Term, _, _, _, _, _>(old.sum.view(), weighted.view())
+                .fetch::<m![{ Self::SlotsRows<J> }, Head / 8, Term], m![Head % 8]>()
+                .collect::<m![{ Self::SlotsRows<J> }, Head / 8, Term], m![Head % 8]>()
+                .vector_init()
+                .vector_intra_slice_unzip::<Term, m![{ Self::SlotsRows<J> }, Head / 8]>()
+                .vector_narrow_split::<m![{ Self::SlotsRows<J> }, Head / 4], m![Head % 4]>()
+                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &factor, ())
+                .vector_fp_zip(FpBinaryOp::AddF)
+                .vector_fp_div(&total)
+                .vector_widen_concat::<m![{ Self::SlotsRows<J> }, Head / 8], m![Head % 8]>()
+                .vector_final()
+                .cast::<bf16, m![Head % 8 # 16]>()
+                .commit_trim::<m![Head % 8]>()
+                .commit()
+        }
+    }
+
+    fn slots_scatter<J: AxisName, Rows: AxisName, Chips: M + 'static>(
+        &self,
+        context: &mut Device,
+        (outputs, rounded): (
             &HbmTensor<i32, Chips, m![Half, Column, J]>,
-            &Self::SlotsPartial<Chips, J>,
+            &Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]>,
         ),
         attended: HbmTensorViewMut<'_, bf16, Chips, m![Rows, KvHeads, Groups, Head]>,
     ) {
-        let rounded: Self::SlotsDm<Chips, bf16, m![{ Self::SlotsRows<J> }, Head]> = context
-            .main
-            .begin(sum.view())
-            .fetch::<m![{ Self::SlotsRows<J> }, Head / 8], m![Head % 8]>()
-            .collect::<m![{ Self::SlotsRows<J> }, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit();
         // SAFETY: each token slice of a column holds its slots' rows, so its first does.
         let leads: DmTensorView<
             '_,
