@@ -14,8 +14,8 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
-| Text generation | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | Greedy decoding in both frameworks; SGLang also supports native sampling. [Quickstart](../getting-started/quickstart.md#serve-over-http) |
-| Sampling, logprobs and logit controls | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM supports logprobs and request controls; SGLang supports shared controls and native penalties, bias and sampling masks. [Generation controls](generation-controls.md) |
+| Text generation | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | Greedy decoding in both frameworks. [Quickstart](../getting-started/quickstart.md#serve-over-http) |
+| Sampling and logprob reporting | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM uses its sampler for non-greedy requests and requested logprobs; SGLang uses its native sampler. [Generation controls](generation-controls.md) |
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Classification and rewards from a score head | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
@@ -24,7 +24,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Tool calling and reasoning outputs | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM supports `required` and named tool choices; SGLang also supports `auto` and reasoning parsers. [Generation controls](generation-controls.md#structured-outputs-and-tools), [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
 | Prompt embeddings | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Custom logits processors | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM support is limited to Model Runner V1. [Generation controls](generation-controls.md#custom-logits-processors) |
-| Watermarking | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM supports Gumbel; SGLang supports TextSeal and Gumbel. [Generation controls](generation-controls.md#watermarking) |
+| Watermarking | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM supports Gumbel and dual-key Gumbel; SGLang supports TextSeal. [Generation controls](generation-controls.md#watermarking) |
 | Speculative decoding (ngram, suffix, draft model) | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | vLLM supports ngram and suffix; SGLang supports ngram and draft models. [ngram or suffix](#speculate-with-ngram-or-suffix-decoding), [draft model](#speculate-with-a-draft-model) |
 | Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel draft models) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Automatic prefix caching | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Reuse cached prefixes](#reuse-cached-prefixes) |
