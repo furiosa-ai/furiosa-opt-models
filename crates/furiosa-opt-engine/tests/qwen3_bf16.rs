@@ -281,6 +281,33 @@ fn argmax(row: &[f32]) -> usize {
         .0
 }
 
+/// Print enough of a dense score row to compare its finite range and winner with greedy output.
+fn diagnose_scores(label: &str, row: &[f32]) -> usize {
+    let first_nonfinite: Vec<_> = row
+        .iter()
+        .enumerate()
+        .filter(|(_, score)| !score.is_finite())
+        .take(8)
+        .map(|(token, score)| (token, *score))
+        .collect();
+    let mut finite: Vec<_> = row
+        .iter()
+        .enumerate()
+        .filter(|(_, score)| score.is_finite())
+        .map(|(token, score)| (token, *score))
+        .collect();
+    finite.sort_by(|left, right| right.1.total_cmp(&left.1));
+    let top_two = &finite[..finite.len().min(2)];
+    let finite_winner = top_two.first().map_or(0, |(token, _)| *token);
+    let winner = argmax(row);
+    eprintln!(
+        "{label}: finite={}/{}, first_nonfinite={first_nonfinite:?}, top_two_finite={top_two:?}, argmax={winner}, top_finite_token={finite_winner}",
+        finite.len(),
+        row.len(),
+    );
+    winner
+}
+
 /// Selected rows' target-token and token-zero logits from the independent CPU reference.
 ///
 /// Transformers 5.19.0 with Torch 2.14.1+cpu, eager attention, checkpoint
@@ -327,8 +354,26 @@ fn qwen3_0_6b_logits_match_the_answer_key() {
             .unwrap();
         assert_eq!(output.shape, [1, PaddedVocabulary::SIZE]);
         let output = scores(&mut device, output).await;
+        let dense_token = diagnose_scores("qwen3_0_6b prompt dense logits", &output[0]);
+        let greedy_cache = Cache::new(&mut device, &model.limits().cache, CACHED).unwrap();
+        let greedy_prompt = request(&mut device, &BLOCKS, (0, &QWEN), Keep::Last).await;
+        let greedy_tokens = model
+            .forward(
+                &mut device,
+                &greedy_cache,
+                std::slice::from_ref(&greedy_prompt),
+                &[],
+            )
+            .await
+            .unwrap();
+        let greedy_token = token(&mut device, greedy_tokens).await as usize;
+        eprintln!(
+            "qwen3_0_6b prompt comparison: dense_argmax={dense_token}, greedy_token={greedy_token}, expected={}",
+            QWEN3_0_6B.continuation[0]
+        );
         assert!(output[0].iter().all(|score| score.is_finite()));
         assert_eq!(argmax(&output[0]), QWEN3_0_6B.continuation[0] as usize);
+        assert_eq!(greedy_token, QWEN3_0_6B.continuation[0] as usize);
 
         let token = [QWEN3_0_6B.continuation[0]];
         let decode = request(&mut device, &BLOCKS, (QWEN.len(), &token), Keep::Last).await;
@@ -375,18 +420,41 @@ async fn logits_match_qwen3_8b_answer_key(
         .unwrap();
     assert_eq!(next_scores.shape, [1, vocab]);
     let next_scores = scores(device, next_scores).await;
-    let next_token = next_scores[0]
-        .iter()
-        .enumerate()
-        .fold((0, f32::NEG_INFINITY), |best, current| {
-            if *current.1 > best.1 {
-                (current.0, *current.1)
-            } else {
-                best
-            }
-        })
-        .0;
+    let next_token = diagnose_scores("qwen3_8b continuation dense logits", &next_scores[0]);
+    let greedy_cache = Cache::new(device, &model.limits().cache, CACHED).unwrap();
+    let greedy_prompt = request(device, &BLOCKS, (0, &QWEN), Keep::None).await;
+    let _ = model
+        .forward(
+            device,
+            &greedy_cache,
+            std::slice::from_ref(&greedy_prompt),
+            &[],
+        )
+        .await
+        .unwrap();
+    let greedy_next = request(
+        device,
+        &BLOCKS,
+        (QWEN.len(), &QWEN3_8B.continuation[..1]),
+        Keep::Last,
+    )
+    .await;
+    let greedy_tokens = model
+        .forward(
+            device,
+            &greedy_cache,
+            std::slice::from_ref(&greedy_next),
+            &[],
+        )
+        .await
+        .unwrap();
+    let greedy_token = token(device, greedy_tokens).await as usize;
+    eprintln!(
+        "qwen3_8b continuation comparison: dense_argmax={next_token}, greedy_token={greedy_token}, expected={}",
+        QWEN3_8B.continuation[1]
+    );
     assert_eq!(next_token, QWEN3_8B.continuation[1] as usize);
+    assert_eq!(greedy_token, QWEN3_8B.continuation[1] as usize);
     assert!(next_scores[0].iter().all(|score| score.is_finite()));
 
     let cache = Cache::new(device, &model.limits().cache, CACHED).unwrap();
