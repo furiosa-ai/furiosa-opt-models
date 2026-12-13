@@ -16,25 +16,25 @@ pub fn nemo_step_40l(
 ) -> (super::HalvesOut, super::KvRows) {
     let live_n = model.read_live.forward(
         device,
-        Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         live,
     );
     let shape = model.read_items.forward(
         device,
-        Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
         items,
     );
     let entry_q = model.entry_norm.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         (x, live_n),
     );
     let mut carry = model.layers[0].forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         (
             &entry_q.0, &entry_q.1, rotation, &caches[0], items, &shape, pages, live_n,
@@ -43,7 +43,7 @@ pub fn nemo_step_40l(
     for layer in 0..38 {
         carry = model.layers[layer + 1].forward(
             device,
-            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+            Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
             &mut *state,
             (
                 &carry.0.0,
@@ -59,7 +59,7 @@ pub fn nemo_step_40l(
     }
     let out = model.tail.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         (
             &carry.0.0,

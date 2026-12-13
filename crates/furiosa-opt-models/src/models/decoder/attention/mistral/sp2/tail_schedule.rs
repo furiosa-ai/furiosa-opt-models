@@ -18,7 +18,7 @@ pub fn nemo_tail_step(
 ) -> (super::HalvesOut, super::KvRows) {
     let v_0 = model.qkv_proj.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         (x, live_n),
     );
@@ -30,7 +30,7 @@ pub fn nemo_tail_step(
     );
     let v_2 = model.rotary.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
         (&v_0, rotation, live_n),
     );
@@ -42,25 +42,25 @@ pub fn nemo_tail_step(
     );
     let v_4 = model.head_gather.forward(
         device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Sub }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         (&v_3, live_n),
     );
     let v_5 = model.o_proj.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         (&v_4, live_n),
     );
     let v_6 = model.o_norm.forward(
         device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Sub }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         (&v_5, res, live_n),
     );
     let v_7 = model.mlp_down.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         (&v_6.1, &v_6.0, live_n),
     );

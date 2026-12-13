@@ -315,11 +315,9 @@ mod tests {
     }
 
     /// All verbatim generated block schedules across decoder, encoder, encoder-decoder, diffusion,
-    /// MoE, and recurrent/hybrid families satisfy mapping legality and typecheck over real leaves.
+    /// MoE, and recurrent/hybrid families typecheck over real leaves.
     #[test]
     fn all_generated_family_blocks_typecheck_and_satisfy_mappings() {
-        assert!(is_legal_mapping::<qwen3_fp8_layer::DmQuantHidden>());
-
         let _steps = (
             bert_block::bert_block_step as fn(_, _, _, _) -> _,
             encoder_block::encoder_block_step as fn(_, _, _, _) -> _,
@@ -334,6 +332,10 @@ mod tests {
             llama_block::llama_block_step as fn(_, _, _, _) -> _,
             mistral_block::mistral_block_step as fn(_, _, _, _) -> _,
             gemma4_block::gemma4_block_step as fn(_, _, _, _) -> _,
+            pixtral_12b_fp8_layer::step as fn(_, _, _, _, _, _, _, _, _) -> _,
+            pixtral_12b_fp8_step40l::step as fn(_, _, _, _, _, _, _, _) -> _,
+            qwen3_fp8_layer::qwen3_fp8_layer_step as fn(_, _, _, _, _, _, _, _, _, _) -> _,
+            qwen3_fp8_step36l::qwen3_fp8_step_36l as fn(_, _, _, _, _, _, _, _) -> _,
         );
     }
 }

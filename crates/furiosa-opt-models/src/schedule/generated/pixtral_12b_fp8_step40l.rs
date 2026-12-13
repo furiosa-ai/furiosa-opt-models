@@ -34,14 +34,14 @@ pub fn step(
     );
     let mut carry = model.layers[0].forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         (x, &entry_q, rotation, &caches[0], pages, live),
     );
     for layer in 0..39 {
         carry = model.layers[layer + 1].forward(
             device,
-            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+            Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
             &mut *state,
             (
                 &carry.0.0,

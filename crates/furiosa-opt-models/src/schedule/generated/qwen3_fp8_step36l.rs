@@ -15,7 +15,7 @@ pub fn qwen3_fp8_step_36l(
 ) -> crate::models::decoder::attention::qwen3::fp8_block::BlockRows {
     let live_n = model.read_live.forward(
         device,
-        Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut (),
         live,
     );
@@ -45,7 +45,7 @@ pub fn qwen3_fp8_step_36l(
     );
     let mut carry = model.layer.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut *state,
         (&entry.0, &entry.1, &qkv0, rotation, cache, pages, live_n),
     );
@@ -58,14 +58,14 @@ pub fn qwen3_fp8_step_36l(
         );
         carry = model.layer.forward(
             device,
-            Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
+            Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
             &mut *state,
             (&norm.0, &norm.1, &carry.2, rotation, cache, pages, live_n),
         );
     }
     let out = model.exit_store.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
         (&carry.0, &carry.1, live_n),
     );

@@ -51,13 +51,13 @@ pub fn step(
     );
     let attn = model.attend.forward(
         device,
-        Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
+        Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Bf16 }>,
         &mut *state,
         (&q_rot, cache, pages, live),
     );
     let attn_q = model.quant_o.forward(
         device,
-        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Fp8 }>,
+        Method::<{ Context::Sub }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut *state,
         (&attn, live),
     );
