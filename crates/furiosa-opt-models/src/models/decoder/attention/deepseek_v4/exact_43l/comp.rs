@@ -93,7 +93,7 @@ pub fn run_c4_rot(
         c4_idx,
         attn_act,
         input.live_local,
-        INDEX_WEIGHT_SCALE,
+        INDEX_WEIGHT_SCALE * INV_ACT_FP8_SCALE,
         &mut comp.idx_w_f32,
     );
     let iq_in: HbmTensor<bf16, Chips, m![C4LocalRows, IdxH64, IdxD128]> = unsafe {
@@ -116,23 +116,15 @@ pub fn run_c4_rot(
             .reshape::<Chips, m![C4LocalRows, Half64]>()
             .alias()
     };
-    let iw_in: HbmTensor<f32, Chips, m![C4LocalRows, IdxH64]> = unsafe {
-        comp.idx_w_f32
-            .view()
-            .reshape::<Chips, m![C4LocalRows, IdxH64]>()
-            .alias()
-    };
-    IndexPrep::<C4LocalRows, Chips>::new().forward(
+    IndexPrep::<C4LocalRows, Chips>::new().forward_q(
         device,
         &iq_in,
         &rc128,
         &rs128,
         &weights.comp.hadamard_128,
-        &iw_in,
         input.live_local,
         ACT_FP8_SCALE,
         &mut comp.idx_q_fp8,
-        &mut comp.idx_w_eff,
     );
 }
 
@@ -234,6 +226,7 @@ pub fn run_c4_waves(
             &weights.comp.cand_ranks,
             w_start,
             w_end,
+            input.n_idx_iters,
             INDEX_WEIGHT_SCALE,
             &mut comp.c4_block_offsets,
         );

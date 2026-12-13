@@ -56,7 +56,6 @@ async fn alloc_plan_ws<G: AxisName>(
         local_keys: alloc_shared_zero(device).await,
         local_w16: alloc_shared_zero(device).await,
         global_keys: alloc_shared_zero(device).await,
-        gather_ws: alloc_zero_dev(device).await,
         scatter_ws: alloc_zero_dev(device).await,
         words_ws: alloc_zero_dev(device).await,
     }

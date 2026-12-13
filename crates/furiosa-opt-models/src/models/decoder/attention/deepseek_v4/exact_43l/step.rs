@@ -108,8 +108,10 @@ pub fn dsv4_exact_43l(
     live_local: &StrictLive,
     live_close_c4: &StrictLive,
     live_close_c128: &StrictLive,
+    live_idx_iters: &StrictLive,
 ) {
     let n_local = live_local.extent::<m![C4LocalRows]>();
+    let n_idx_iters = live_idx_iters.extent::<m![C4FullIters]>();
     let input = Exact43Input {
         token_ids,
         rope_c_swa: &rope.swa_c,
@@ -135,6 +137,7 @@ pub fn dsv4_exact_43l(
         live_close_c4,
         live_close_c128,
         n_local,
+        n_idx_iters,
     };
 
     run_embed(
@@ -173,6 +176,7 @@ pub fn dsv4_exact_43l(
         run_bridge_inter(device, weights, l, l + 1, state, &input, |_, _| {}, |_| {});
     }
 
+    let mut wqb0 = OutClWeightDm::<C4QLora, ExactQOut, Chips>::new();
     for l in 2..3 {
         let mut bw = FastW32Dm::<C4Streams, C4Hidden, Chips>::new();
         let wqb = OutClWeightDm::<C4QLora, ExactQOut, Chips>::new();
@@ -200,7 +204,7 @@ pub fn dsv4_exact_43l(
                 run_c4_pool(dev, weights, l - 2, &aa, comp, &input);
                 run_c4_rot(dev, weights, l - 2, &aa, comp, &input);
             },
-            |_| {},
+            |dev| preload_wqb(dev, weights, l + 1, &mut wqb0),
         );
     }
 
@@ -210,8 +214,7 @@ pub fn dsv4_exact_43l(
         let c4_idx = 1 + pair;
 
         let mut bw0 = FastW32Dm::<C4Streams, C4Hidden, Chips>::new();
-        let wqb0 = OutClWeightDm::<C4QLora, ExactQOut, Chips>::new();
-        run_attn::<2, false, false>(
+        run_attn::<2, false, true>(
             device,
             weights,
             l_c128,
@@ -230,7 +233,6 @@ pub fn dsv4_exact_43l(
         );
         run_bridge_intra(device, weights, l_c128, state, &input, bw0);
         let n_idx_waves = (n_local + 127) / 128;
-        let idx_split = (n_idx_waves + 1) / 2;
         run_routed_moe(
             device,
             weights,
@@ -238,9 +240,7 @@ pub fn dsv4_exact_43l(
             pair * 2,
             state,
             &input,
-            |dev, _, _, comp| {
-                run_c4_waves(dev, weights, comp, &input, idx_split, n_idx_waves);
-            },
+            |_, _, _, _| {},
         );
         let aa0 = unsafe { state.attn_act_bf16.view().alias() };
         let mut wqb1 = OutClWeightDm::<C4QLora, ExactQOut, Chips>::new();
@@ -253,7 +253,7 @@ pub fn dsv4_exact_43l(
             &input,
             |dev, comp| {
                 run_c128_comp(dev, weights, pair, &aa0, comp, &input);
-                run_c4_waves(dev, weights, comp, &input, 0, idx_split);
+                run_c4_waves(dev, weights, comp, &input, 0, n_idx_waves);
             },
             |dev| preload_wqb(dev, weights, l_c4, &mut wqb1),
         );
@@ -279,6 +279,7 @@ pub fn dsv4_exact_43l(
                 run_c4_prepq(dev, weights, c4_idx, ql, comp, &input);
             },
         );
+        wqb0 = OutClWeightDm::<C4QLora, ExactQOut, Chips>::new();
         if pair + 1 < 20 {
             let aa1 = unsafe { state.attn_act_bf16.view().alias() };
             run_bridge_inter(
@@ -292,7 +293,7 @@ pub fn dsv4_exact_43l(
                     run_c4_pool(dev, weights, c4_idx, &aa1, comp, &input);
                     run_c4_rot(dev, weights, c4_idx, &aa1, comp, &input);
                 },
-                |_| {},
+                |dev| preload_wqb(dev, weights, l_c4 + 1, &mut wqb0),
             );
         } else {
             let shared_mid = &state.shared_mid_fp8;
@@ -317,6 +318,7 @@ pub fn dsv4_exact_43l(
             );
         }
     }
+    drop(wqb0);
 
     run_tail(device, &weights.tail, state, live_local, |dev, comp| {
         run_c4_index(dev, weights, comp, &input);

@@ -49,6 +49,14 @@ impl<Layers: AxisName, MaxGroups: AxisName> AxisName for LayerGroups<Layers, Max
 }
 
 #[derive(Clone, Copy, Debug)]
+pub struct GroupsPlus1<MaxGroups>(PhantomData<MaxGroups>);
+
+impl<MaxGroups: AxisName> AxisName for GroupsPlus1<MaxGroups> {
+    const NAME: Ident = Ident::new("GroupsPlus1");
+    const SIZE: usize = MaxGroups::SIZE + 1;
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct FlatGroupE8<Layers, MaxGroups>(PhantomData<(Layers, MaxGroups)>);
 
 impl<Layers: AxisName, MaxGroups: AxisName> AxisName for FlatGroupE8<Layers, MaxGroups> {
@@ -103,7 +111,8 @@ pub struct DispatchPlanE8<
     pub active_groups: HbmTensor<i32, Chips, m![{ Symbol<FlatLayersE8<Layers>> }]>,
     pub gu_offsets: HbmTensor<i32, Chips, m![Layers, MaxGroups, E8]>,
     pub dn_offsets: HbmTensor<i32, Chips, m![Layers, MaxGroups, E8]>,
-    pub gather_offsets: HbmTensor<i32, Chips, m![Layers, MaxGroups, E8, MaxRows]>,
+    pub gather_offsets:
+        HbmTensor<i32, Chips, m![Layers, { Symbol<GroupsPlus1<MaxGroups>> }, E8, MaxRows]>,
     pub scatter_offsets:
         HbmTensor<i32, Chips, m![Layers, MaxGroups, MaxRows / 64, E8, MaxRows % 64]>,
     pub row_lens: HbmTensor<i32, Chips, m![Layers, MaxGroups, E8]>,

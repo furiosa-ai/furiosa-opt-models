@@ -79,7 +79,8 @@ pub(super) fn order_groups<
         .vector_final()
         .commit_trim::<m![Experts % 8]>()
         .commit();
-    let rem: Lone<Chips4, m![Experts]> = device
+    let kf = lone_keyed::<Experts>(device, &c, &iota);
+    let kr: Lone<Chips4, m![Experts]> = device
         .main
         .begin(c.view())
         .fetch::<m![Experts / 8], m![Experts % 8]>()
@@ -87,13 +88,11 @@ pub(super) fn order_groups<
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_logic(LogicBinaryOpI32::BitAnd, blk_mask)
+        .vector_logic(LogicBinaryOpI32::LeftShift, 8)
+        .vector_logic(LogicBinaryOpI32::BitOr, &iota)
         .vector_final()
         .commit_trim::<m![Experts % 8]>()
         .commit();
-
-    let kf = lone_keyed::<Experts>(device, &c, &iota);
-    let kr = lone_keyed::<Experts>(device, &rem, &iota);
-    drop(rem);
 
     let p = ahead_rank::<Experts>(device, &kf, Some(&nf));
     drop(kf);

@@ -253,4 +253,5 @@ pub struct Exact43Input<'a> {
     pub live_close_c4: &'a StrictLive,
     pub live_close_c128: &'a StrictLive,
     pub n_local: usize,
+    pub n_idx_iters: usize,
 }

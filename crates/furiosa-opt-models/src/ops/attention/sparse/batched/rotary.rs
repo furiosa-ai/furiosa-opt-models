@@ -160,7 +160,6 @@ impl<MaxRows: AxisName, HeadDim: AxisName, Chips: M + 'static>
                       cd: &RTile<HeadDim, Chips>,
                       sd: &RTile<HeadDim, Chips>,
                       qf: &mut QueryFp8<MaxRows, Heads, HeadDim, Chips>| {
-            let inv_rms = head_inv_rms::<Heads, HeadDim, Chips>(dev, qd, eps, q_scale);
             let lco_vrf: VrfTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![OutPair, R32]> = dev
                 .sub
                 .begin(cd.view())
@@ -173,6 +172,7 @@ impl<MaxRows: AxisName, HeadDim: AxisName, Chips: M + 'static>
                 .fetch::<m![OutPair, R32 / 8], m![R32 % 8]>()
                 .collect::<m![OutPair, R32 / 8], m![R32 % 8]>()
                 .to_vrf();
+            let inv_rms = head_inv_rms::<Heads, HeadDim, Chips>(dev, qd, eps, q_scale);
 
             let mut q_out_h: DmTensor<
                 f8e4m3,
@@ -218,7 +218,7 @@ impl<MaxRows: AxisName, HeadDim: AxisName, Chips: M + 'static>
                 m![Heads, Half2, Pair2, R32],
             > = unsafe { qd.view().reshape() };
             let q_h1 = q_h.tile::<m![Half2], 1, m![Heads, Half2 = 1 # 2, Pair2, R32]>(1);
-            let rot_f32: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, OutPair, R32]> = dev
+            let rot_bf16: DmTensor<bf16, Chips, Cl, AttnSl<HeadDim>, m![Heads, OutPair, R32]> = dev
                 .main
                 .begin_interleaved::<OutPair, _, _, _, _, _>(q_h1.clone(), q_h1)
                 .fetch::<m![Heads, OutPair, Pair2, R32 / 16], m![R32 % 16]>()
@@ -232,13 +232,15 @@ impl<MaxRows: AxisName, HeadDim: AxisName, Chips: M + 'static>
                 .vector_fp_zip(FpBinaryOp::AddF)
                 .vector_widen_concat::<m![Heads, OutPair, R32 / 8], m![R32 % 8]>()
                 .vector_final()
+                .cast::<bf16, m![R32 % 8 # 16]>()
                 .commit_trim::<m![R32 % 8]>()
                 .commit();
             drop(lco_vrf);
             drop(rco_vrf);
             dev.main
-                .begin(rot_f32.view())
-                .fetch::<m![Heads, OutPair, R32 / 8], m![R32 % 8]>()
+                .begin(rot_bf16.view())
+                .fetch::<m![Heads, OutPair, R32 / 16], m![R32 % 16]>()
+                .fetch_cast::<f32>()
                 .collect::<m![Heads, OutPair, R32 / 8], m![R32 % 8]>()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
@@ -255,7 +257,7 @@ impl<MaxRows: AxisName, HeadDim: AxisName, Chips: M + 'static>
                         .view_mut()
                         .tile::<m![Half2], 1, m![Heads, Half2 = 1 #{!} 2, OutPair, R32]>(1),
                 );
-            drop(rot_f32);
+            drop(rot_bf16);
             drop(inv_rms);
             let q_out: DmTensor<f8e4m3, Chips, Cl, AttnSl<HeadDim>, m![Heads, HeadDim % 128]> =
                 unsafe { q_out_h.reshape() };

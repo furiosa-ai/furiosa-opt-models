@@ -1,6 +1,6 @@
 //! Top-16 candidate page selection helper for [`BatchedIndexSelect`].
 
-use furiosa_opt_std::prelude::BitReq::{Ignore, One};
+use furiosa_opt_std::prelude::BitReq::{Ignore, One, Zero};
 use furiosa_opt_std::prelude::*;
 
 use super::{
@@ -73,6 +73,7 @@ pub(super) fn score_tail32<IndexHeads: AxisName, IndexDim: AxisName, Chips: M + 
 pub(super) fn pick_topk<MaxRows: AxisName, MaxBlocks: AxisName, Chips: M + 'static>(
     dev: &mut Device,
     w: usize,
+    n_iters: usize,
     page_scores: DmTensor<f32, Chips, Cl, IdxSl, m![GrpPad]>,
     cand_off_dm: DmTensor<i32, Chips, Cl, IdxSl, m![GrpPad]>,
     ranks_dm: &DmTensor<i32, Chips, Cl, IdxSl, m![GrpPad]>,
@@ -119,73 +120,35 @@ pub(super) fn pick_topk<MaxRows: AxisName, MaxBlocks: AxisName, Chips: M + 'stat
         .to_vrf();
     drop(elig_raw);
 
-    let mut eligible: DmTensor<i32, Chips, Cl, IdxSl, m![GrpPad]> = dev
-        .main
-        .begin(ranks_dm.view())
-        .fetch::<m![GrpPad / 8], m![GrpPad % 8]>()
-        .collect::<m![GrpPad / 8], m![GrpPad % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Comparison([
-            Cmp::Greater(6),
-            Cmp::False,
-            Cmp::False,
-            Cmp::False,
-        ]))
-        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-        .vector_logic(
-            LogicBinaryOpI32::BitOr,
-            Branched::imm(UNMATCHED, i32::MIN).rf(MATCHED, &elig_vrf),
-        )
-        .vector_final()
-        .commit_trim::<m![GrpPad % 8]>()
-        .commit();
-    drop(elig_vrf);
-
-    let mut picked_all: DmTensor<i32, Chips, Cl, IdxSl, m![TopBlocks4, 1 # 8]> = DmTensor::new();
-
-    #[unroll]
-    for blk in 0..TopBlocks4::SIZE {
-        let best_key: DmTensor<i32, Chips, Cl, IdxSl, m![1 # 8]> = dev
-            .main
-            .begin(eligible.view())
-            .fetch::<m![GrpPad / 8], m![GrpPad % 8]>()
-            .collect::<m![GrpPad / 8], m![GrpPad % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![GrpPad / 4], m![GrpPad % 4]>()
-            .vector_intra_slice_reduce::<GrpPad, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
-            .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit();
-        let best_key_vrf: VrfTensor<i32, Chips, Cl, IdxSl, m![1 # 8]> = dev
-            .sub
-            .begin(best_key.view())
-            .fetch::<m![1], m![1 # 8]>()
-            .collect::<m![1], m![1 # 8]>()
-            .to_vrf();
-        drop(best_key);
-
-        let key_diff: DmTensor<i32, Chips, Cl, IdxSl, m![GrpPad]> = dev
-            .main
-            .begin(eligible.view())
-            .fetch::<m![GrpPad / 8], m![GrpPad % 8]>()
-            .collect::<m![GrpPad / 8], m![GrpPad % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_fxp(FxpBinaryOp::SubFxpSat, &best_key_vrf)
-            .vector_final()
-            .commit_trim::<m![GrpPad % 8]>()
-            .commit();
-        drop(best_key_vrf);
-
+    let eligible: DmTensor<i32, Chips, Cl, IdxSl, m![GrpPad]> = if n_iters == 1 {
+        let inactive = TagGuard::matches([Zero, Zero, Ignore, Ignore]);
         dev.main
-            .begin(key_diff.view())
+            .begin(ranks_dm.view())
             .fetch::<m![GrpPad / 8], m![GrpPad % 8]>()
             .collect::<m![GrpPad / 8], m![GrpPad % 8]>()
             .vector_init()
             .vector_intra_slice_tag(TagMode::Comparison([
-                Cmp::Equal(0),
+                Cmp::Greater(15),
+                Cmp::Equal(7),
+                Cmp::False,
+                Cmp::False,
+            ]))
+            .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+            .vector_logic(
+                LogicBinaryOpI32::BitOr,
+                Branched::imm(inactive, i32::MIN).rf(TagGuard::all(), &elig_vrf),
+            )
+            .vector_final()
+            .commit_trim::<m![GrpPad % 8]>()
+            .commit()
+    } else {
+        dev.main
+            .begin(ranks_dm.view())
+            .fetch::<m![GrpPad / 8], m![GrpPad % 8]>()
+            .collect::<m![GrpPad / 8], m![GrpPad % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Comparison([
+                Cmp::Greater(6),
                 Cmp::False,
                 Cmp::False,
                 Cmp::False,
@@ -193,75 +156,114 @@ pub(super) fn pick_topk<MaxRows: AxisName, MaxBlocks: AxisName, Chips: M + 'stat
             .vector_logic(LogicBinaryOpI32::BitAnd, 0)
             .vector_logic(
                 LogicBinaryOpI32::BitOr,
-                Branched::imm(UNMATCHED, i32::MIN).rf(MATCHED, &off_vrf),
+                Branched::imm(UNMATCHED, i32::MIN).rf(MATCHED, &elig_vrf),
             )
-            .vector_narrow_split::<m![GrpPad / 4], m![GrpPad % 4]>()
-            .vector_intra_slice_reduce::<GrpPad, m![1], m![1 # 4]>(IntraSliceReduceOpI32::Max)
-            .vector_widen_pad::<m![1 # 8]>()
             .vector_final()
-            .commit_trim::<m![1 # 8]>()
-            .commit_view(
-                picked_all
-                    .view_mut()
-                    .tile::<m![TopBlocks4], 1, m![TopBlocks4 = 1 #{!} TopBlocks4, 1 # 8]>(blk),
-            );
+            .commit_trim::<m![GrpPad % 8]>()
+            .commit()
+    };
+    drop(elig_vrf);
 
-        if blk + 1 < TopBlocks4::SIZE {
-            let prev_vrf: VrfTensor<i32, Chips, Cl, IdxSl, m![GrpPad]> = dev
-                .sub
-                .begin(eligible.view())
-                .fetch::<m![GrpPad / 8], m![GrpPad % 8]>()
-                .collect::<m![GrpPad / 8], m![GrpPad % 8]>()
-                .to_vrf();
-            eligible = dev
-                .main
-                .begin(key_diff.view())
-                .fetch::<m![GrpPad / 8], m![GrpPad % 8]>()
-                .collect::<m![GrpPad / 8], m![GrpPad % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Comparison([
-                    Cmp::Equal(0),
-                    Cmp::False,
-                    Cmp::False,
-                    Cmp::False,
-                ]))
-                .vector_logic(LogicBinaryOpI32::BitAnd, 0)
-                .vector_logic(
-                    LogicBinaryOpI32::BitOr,
-                    Branched::imm(MATCHED, i32::MIN).rf(UNMATCHED, &prev_vrf),
-                )
-                .vector_final()
-                .commit_trim::<m![GrpPad % 8]>()
-                .commit();
-            drop(prev_vrf);
-        }
-        drop(key_diff);
-    }
-    drop(off_vrf);
-    drop(eligible);
-
-    let gathered: DmTensor<i32, Chips, Cl, SelSl, m![TopBlocks4, IdxGrp, 1 # 8]> = dev
+    axes![CandRival = 24, PickFlit = 8];
+    let elig_r_vrf: VrfTensor<i32, Chips, Cl, IdxSl, m![CandRival]> = dev
         .sub
-        .begin(picked_all.view())
-        .fetch::<m![TopBlocks4], m![1 # 8]>()
-        .switch::<SelSl, m![TopBlocks4, IdxGrp]>(SwitchConfig::Broadcast1 {
+        .begin(unsafe { eligible.view().reshape::<Chips, Cl, IdxSl, m![CandRival]>() })
+        .fetch::<m![CandRival / 8], m![CandRival % 8]>()
+        .collect::<m![CandRival / 8], m![CandRival % 8]>()
+        .to_vrf();
+    let pairs: DmTensor<i32, Chips, Cl, IdxSl, m![GrpPad / 8, CandRival, GrpPad % 8]> = dev
+        .main
+        .begin(eligible.view())
+        .fetch::<m![GrpPad / 8, CandRival], m![GrpPad % 8]>()
+        .collect::<m![GrpPad / 8, CandRival], m![GrpPad % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::SubFxpSat, &elig_r_vrf)
+        .vector_final()
+        .commit_trim::<m![GrpPad % 8]>()
+        .commit();
+    drop(eligible);
+    drop(elig_r_vrf);
+
+    let top_rank: DmTensor<i32, Chips, Cl, IdxSl, m![GrpPad]> = dev
+        .main
+        .begin(pairs.view())
+        .fetch::<m![GrpPad / 8, CandRival], m![GrpPad % 8]>()
+        .collect::<m![GrpPad / 8, CandRival], m![GrpPad % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Less(0),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_logic(LogicBinaryOpI32::BitOr, Branched::imm(MATCHED, 1))
+        .vector_narrow_split::<m![GrpPad / 8, CandRival, GrpPad % 8 / 4], m![GrpPad % 4]>()
+        .vector_intra_slice_reduce::<CandRival, m![GrpPad / 8, GrpPad % 8 / 4], m![GrpPad % 4]>(
+            IntraSliceReduceOpI32::AddSat,
+        )
+        .vector_widen_concat::<m![GrpPad / 8], m![GrpPad % 8]>()
+        .vector_final()
+        .commit_trim::<m![GrpPad % 8]>()
+        .commit();
+    drop(pairs);
+
+    let picked_flit: DmTensor<i32, Chips, Cl, IdxSl, m![1, GrpPad % 8]> = dev
+        .main
+        .begin(top_rank.view())
+        .fetch::<m![GrpPad / 8], m![GrpPad % 8]>()
+        .collect::<m![GrpPad / 8], m![GrpPad % 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Comparison([
+            Cmp::Less(TopBlocks4::SIZE as i32),
+            Cmp::False,
+            Cmp::False,
+            Cmp::False,
+        ]))
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_logic(LogicBinaryOpI32::BitOr, Branched::rf(MATCHED, &off_vrf))
+        .vector_filter::<m![1]>(MATCHED)
+        .vector_final()
+        .commit_trim::<m![GrpPad % 8]>()
+        .commit();
+    drop(top_rank);
+    drop(off_vrf);
+
+    let gathered: DmTensor<i32, Chips, Cl, SelSl, m![IdxGrp, TopBlocks4 # 8]> = dev
+        .sub
+        .begin(unsafe {
+            picked_flit
+                .view()
+                .reshape::<Chips, Cl, IdxSl, m![TopBlocks4 # 8]>()
+        })
+        .fetch::<m![1], m![TopBlocks4 # 8]>()
+        .switch::<SelSl, m![IdxGrp]>(SwitchConfig::Broadcast1 {
             slice1: 4,
             slice0: 1,
         })
-        .collect::<m![TopBlocks4, IdxGrp], m![1 # 8]>()
-        .commit_trim::<m![1 # 8]>()
+        .collect::<m![IdxGrp], m![TopBlocks4 # 8]>()
+        .commit_trim::<m![TopBlocks4 # 8]>()
         .commit();
-    drop(picked_all);
+    drop(picked_flit);
 
-    let packed: DmTensor<i32, Chips, Cl, SelSl, m![TopBlocks4, IdxGrp / 2, IdxGrp % 2]> = dev
+    let packed_half: DmTensor<i32, Chips, Cl, SelSl, m![IdxGrp / 2, TopBlocks4, IdxGrp % 2]> = dev
         .main
         .begin(gathered.view())
-        .fetch::<m![TopBlocks4, IdxGrp], m![1 # 8]>()
-        .collect::<m![TopBlocks4, IdxGrp], m![1 # 8]>()
-        .transpose::<m![TopBlocks4, IdxGrp / 2], m![IdxGrp % 2 # 8]>()
+        .fetch::<m![IdxGrp / 2, IdxGrp % 2], m![TopBlocks4 # 8]>()
+        .collect::<m![IdxGrp / 2, IdxGrp % 2], m![TopBlocks4 # 8]>()
+        .transpose::<m![IdxGrp / 2, TopBlocks4], m![IdxGrp % 2 # 8]>()
         .commit_trim::<m![IdxGrp % 2]>()
         .commit();
     drop(gathered);
+    let packed: DmTensor<i32, Chips, Cl, SelSl, m![TopBlocks4, IdxGrp / 2, IdxGrp % 2]> = dev
+        .main
+        .begin(packed_half.view())
+        .fetch::<m![TopBlocks4, IdxGrp / 2], m![IdxGrp % 2]>()
+        .collect::<m![TopBlocks4, IdxGrp / 2], m![IdxGrp % 2 # 8]>()
+        .commit_trim::<m![IdxGrp % 2]>()
+        .commit();
+    drop(packed_half);
 
     // Coalesce 16 rows/slice so each block writes a contiguous 256-B HBM3 burst (0 RMW cliff).
     type BurstSl = m![Rw % 64 / 16, 1 # 64];

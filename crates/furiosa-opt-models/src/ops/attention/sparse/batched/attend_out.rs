@@ -221,6 +221,7 @@ pub(super) fn quantize_out_scaled<
     q_dst: HbmTensorViewMut<'_, f8e4m3, Chips, QDst>,
 ) {
     type QBurstSl<H, Hd> = m![Rw % 64, Hd / 256, H % 2];
+    let (lco_vrf, rco_vrf) = rope_to_vrf::<HeadDim, Chips>(dev, rc_back, rs_back);
     let inv_l: StatTile<Heads, Chips> = dev
         .main
         .begin(l_acc.view())
@@ -246,7 +247,6 @@ pub(super) fn quantize_out_scaled<
         .collect::<m![Heads], m![1 # 8]>()
         .to_vrf();
     drop(inv_l);
-    let (lco_vrf, rco_vrf) = rope_to_vrf::<HeadDim, Chips>(dev, rc_back, rs_back);
 
     let mut q_h: DmTensor<f8e4m3, Chips, Cl, AttnSl<HeadDim>, m![Heads, Half2, OutPair, R32]> =
         DmTensor::new();
@@ -273,7 +273,7 @@ pub(super) fn quantize_out_scaled<
 
     let acc_h1_v: DmTensorView<'_, f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, Half2, Pair2, R32]> =
         unsafe { acc_num.view().reshape() };
-    let acc_h1: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![Heads, Pair2, R32]> = dev
+    let acc_h1: DmTensor<bf16, Chips, Cl, AttnSl<HeadDim>, m![Heads, Pair2, R32]> = dev
         .main
         .begin(acc_h1_v.tile::<m![Half2], 1, m![Heads, Half2 = 1 # 2, Pair2, R32]>(1))
         .fetch::<m![Heads, Pair2, R32 / 8], m![R32 % 8]>()
@@ -284,13 +284,15 @@ pub(super) fn quantize_out_scaled<
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &inv_l_vrf)
         .vector_widen_concat::<m![Heads, Pair2, R32 / 8], m![R32 % 8]>()
         .vector_final()
+        .cast::<bf16, m![R32 % 8 # 16]>()
         .commit_trim::<m![R32 % 8]>()
         .commit();
     drop(acc_num);
     drop(inv_l_vrf);
     dev.main
         .begin_interleaved::<OutPair, _, _, _, _, _>(acc_h1.view(), acc_h1.view())
-        .fetch::<m![Heads, OutPair, Pair2, R32 / 8], m![R32 % 8]>()
+        .fetch::<m![Heads, OutPair, Pair2, R32 / 16], m![R32 % 16]>()
+        .fetch_cast::<f32>()
         .collect::<m![Heads, OutPair, Pair2, R32 / 8], m![R32 % 8]>()
         .vector_init()
         .vector_intra_slice_unzip::<Pair2, m![Heads, OutPair, R32 / 8]>()

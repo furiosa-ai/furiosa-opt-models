@@ -129,82 +129,88 @@ pub async fn run_gate2(
             ("D2048", 512),
         ]
     };
-    for &(name, n_local) in cells {
-        let live = make_live(device, n_local).await;
-        let live_c4 = make_live(device, n_local.div_ceil(4)).await;
-        let live_c128 = make_live(device, n_local.div_ceil(128)).await;
-        for _ in 0..2 {
-            launch(
-                dsv4_exact_43l,
-                (
-                    device,
-                    weights,
-                    kv_pool,
-                    state,
-                    &tok_h,
-                    &rope,
-                    &win_off_h,
-                    &bo_h,
-                    &mb_h,
-                    comp_ape_512,
-                    comp_ape_1024,
-                    key4_pages,
-                    &idx256_h,
-                    &idx32_h,
-                    cand_kv_pages,
-                    &live,
-                    &live_c4,
-                    &live_c128,
-                ),
-            )
-            .await
-            .unwrap();
-        }
-        let mut tasks = Vec::new();
-        let mut hosts = Vec::new();
-        for it in 0..3 {
-            spans.lock().unwrap().clear();
-            let ti = Instant::now();
-            launch(
-                dsv4_exact_43l,
-                (
-                    device,
-                    weights,
-                    kv_pool,
-                    state,
-                    &tok_h,
-                    &rope,
-                    &win_off_h,
-                    &bo_h,
-                    &mb_h,
-                    comp_ape_512,
-                    comp_ape_1024,
-                    key4_pages,
-                    &idx256_h,
-                    &idx32_h,
-                    cand_kv_pages,
-                    &live,
-                    &live_c4,
-                    &live_c128,
-                ),
-            )
-            .await
-            .unwrap();
-            let host_ms = ti.elapsed().as_secs_f64() * 1e3;
-            let sp = spans.lock().unwrap().clone();
-            tasks.push(task_ms(&sp));
-            hosts.push(host_ms);
-            if it == 0 && name == "D1792" {
-                summarize_trace("43L_D1792", &sp);
+    let iter_modes: &[usize] = &[1, 2];
+    for &n_idx_iters in iter_modes {
+        let live_idx = make_live(device, n_idx_iters).await;
+        for &(name, n_local) in cells {
+            let live = make_live(device, n_local).await;
+            let live_c4 = make_live(device, n_local.div_ceil(4)).await;
+            let live_c128 = make_live(device, n_local.div_ceil(128)).await;
+            for _ in 0..2 {
+                launch(
+                    dsv4_exact_43l,
+                    (
+                        device,
+                        weights,
+                        kv_pool,
+                        state,
+                        &tok_h,
+                        &rope,
+                        &win_off_h,
+                        &bo_h,
+                        &mb_h,
+                        comp_ape_512,
+                        comp_ape_1024,
+                        key4_pages,
+                        &idx256_h,
+                        &idx32_h,
+                        cand_kv_pages,
+                        &live,
+                        &live_c4,
+                        &live_c128,
+                        &live_idx,
+                    ),
+                )
+                .await
+                .unwrap();
             }
+            let mut tasks = Vec::new();
+            let mut hosts = Vec::new();
+            for it in 0..3 {
+                spans.lock().unwrap().clear();
+                let ti = Instant::now();
+                launch(
+                    dsv4_exact_43l,
+                    (
+                        device,
+                        weights,
+                        kv_pool,
+                        state,
+                        &tok_h,
+                        &rope,
+                        &win_off_h,
+                        &bo_h,
+                        &mb_h,
+                        comp_ape_512,
+                        comp_ape_1024,
+                        key4_pages,
+                        &idx256_h,
+                        &idx32_h,
+                        cand_kv_pages,
+                        &live,
+                        &live_c4,
+                        &live_c128,
+                        &live_idx,
+                    ),
+                )
+                .await
+                .unwrap();
+                let host_ms = ti.elapsed().as_secs_f64() * 1e3;
+                let sp = spans.lock().unwrap().clone();
+                tasks.push(task_ms(&sp));
+                hosts.push(host_ms);
+                if it == 0 && name == "D1792" {
+                    summarize_trace(&format!("43L_D1792_I{n_idx_iters}"), &sp);
+                }
+            }
+            tasks.sort_by(f64::total_cmp);
+            hosts.sort_by(f64::total_cmp);
+            println!(
+                "TIMING_43L idx_iters={n_idx_iters} cell={name} global={} local={n_local} task_ms={:.3} host_ms={:.3} all_task={tasks:.3?}",
+                n_local * 4,
+                tasks[1],
+                hosts[1]
+            );
         }
-        tasks.sort_by(f64::total_cmp);
-        hosts.sort_by(f64::total_cmp);
-        println!(
-            "TIMING_43L cell={name} global={} local={n_local} task_ms={:.3} host_ms={:.3} all_task={tasks:.3?}",
-            n_local * 4,
-            tasks[1],
-            hosts[1]
-        );
     }
 }

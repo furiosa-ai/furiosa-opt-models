@@ -177,7 +177,6 @@ async fn upload_plan_consts<E: AxisName, G: AxisName>(
     let row_dump_off: Vec<i32> = (0..64)
         .map(|r| ((r & 31) + (((r >> 5) & 1) << 4)) as i32)
         .collect();
-    let blank_gather = vec![0i32; G::SIZE * 8 * 512];
     let mut blank_scatter = Vec::with_capacity(G::SIZE * 8 * 512);
     for g in 0..G::SIZE {
         for e8 in 0..8 {
@@ -200,7 +199,6 @@ async fn upload_plan_consts<E: AxisName, G: AxisName>(
         row_dump_off: upload_bytes_rep(device, &i32_to_bytes(&row_dump_off)).await,
         expert_iota: upload_bytes_rep(device, &i32_to_bytes(&expert_iota)).await,
         expert_grid: upload_bytes_rep(device, &i32_to_bytes(&expert_grid)).await,
-        blank_gather: upload_bytes_rep(device, &i32_to_bytes(&blank_gather)).await,
         blank_scatter: upload_bytes_rep(device, &i32_to_bytes(&blank_scatter)).await,
         blank_words: upload_bytes_rep(device, &i32_to_bytes(&blank_words)).await,
     }

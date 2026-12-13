@@ -8,7 +8,7 @@ use super::{
     Chips4, ExpCl, ExpSl, FlatSlots, GPlus1, ListBlocks, ListDm, Lone, PlanBlk8,
     PlanBuilderE8Constants, PlanBuilderE8Workspace, PlanRow64,
 };
-use crate::ops::linear::grouped_moe::cluster_nvfp4_e8::{DispatchPlanE8, E8};
+use crate::ops::linear::grouped_moe::cluster_nvfp4_e8::{DispatchPlanE8, E8, GroupsPlus1};
 
 fn block_major<E: AxisName, B: AxisName>(
     device: &mut Device,
@@ -118,26 +118,52 @@ pub(super) fn place_plan<
     drop(at_gather_dm);
     drop(slot_bm);
 
+    let active_t: HbmTensor<i32, Chips4, m![E8]> = unsafe {
+        plan.active_groups
+            .view()
+            .reshape::<Chips4, m![Layers, E8]>()
+            .tile::<m![Layers], 1, m![Layers = 1 # Layers, E8]>(layer)
+            .alias()
+    };
+    let n_groups = active_t.extent::<m![MaxGroups]>();
+    if n_groups == 0 {
+        drop(word_exp_r64);
+        drop(dispatch_list);
+        drop(scatter_list);
+        drop(at_word_hbm);
+        drop(at_gather_hbm);
+        drop(rounds_hbm);
+        return;
+    }
+    let last_g = n_groups - 1;
     consts
         .blank_words
         .view()
-        .to_hbm_view(&mut device.tdma, ws.words_ws.view_mut());
-    consts
-        .blank_gather
-        .view()
-        .to_hbm_view(&mut device.tdma, unsafe {
-            ws.gather_ws
-                .view_mut()
-                .reshape::<Chips4, m![MaxGroups #{!} ({ GPlus1<MaxGroups> }), E8, MaxRows]>()
-        });
+        .tile::<
+            m![{ GPlus1<MaxGroups> }],
+            1,
+            m![{ GPlus1<MaxGroups> } = 1 # ({ GPlus1<MaxGroups> }), E8, PlanRow64],
+        >(0)
+        .to_hbm_view(
+            &mut device.tdma,
+            ws.words_ws.view_mut().tile::<
+                m![{ GPlus1<MaxGroups> }],
+                1,
+                m![{ GPlus1<MaxGroups> } = 1 #{!} ({ GPlus1<MaxGroups> }), E8, PlanRow64],
+            >(last_g),
+        );
     consts
         .blank_scatter
         .view()
-        .to_hbm_view(&mut device.tdma, unsafe {
-            ws.scatter_ws
-                .view_mut()
-                .reshape::<Chips4, m![MaxGroups #{!} ({ GPlus1<MaxGroups> }), E8, MaxRows]>()
-        });
+        .tile::<m![MaxGroups], 1, m![MaxGroups = 1 # MaxGroups, E8, MaxRows]>(0)
+        .to_hbm_view(
+            &mut device.tdma,
+            ws.scatter_ws.view_mut().tile::<
+                m![{ GPlus1<MaxGroups> }],
+                1,
+                m![{ GPlus1<MaxGroups> } = 1 #{!} ({ GPlus1<MaxGroups> }), E8, MaxRows],
+            >(last_g),
+        );
 
     let n_rounds = rounds_hbm.extent::<m![{ ListBlocks<LocalRows, MaxRows> }]>();
     for b in 0..n_rounds {
@@ -181,8 +207,13 @@ pub(super) fn place_plan<
                 >(b)
         };
         unsafe {
-            ws.gather_ws
+            plan.gather_offsets
                 .view_mut()
+                .tile::<
+                    m![Layers],
+                    1,
+                    m![Layers = 1 #{!} Layers, { Symbol<GroupsPlus1<MaxGroups>> }, E8, MaxRows],
+                >(layer)
                 .reshape::<Chips4, m![{ FlatSlots<MaxGroups> }, MaxRows]>()
         }
         .scatter::<m![{ FlatSlots<MaxGroups> }], m![MaxRows]>()
@@ -219,18 +250,6 @@ pub(super) fn place_plan<
     drop(at_word_hbm);
     drop(at_gather_hbm);
     drop(rounds_hbm);
-
-    unsafe {
-        ws.gather_ws
-            .view()
-            .reshape::<Chips4, m![MaxGroups # ({ GPlus1<MaxGroups> }), E8, MaxRows]>()
-    }
-    .to_hbm_view(
-        &mut device.tdma,
-        plan.gather_offsets
-            .view_mut()
-            .tile::<m![Layers], 1, m![Layers = 1 #{!} Layers, MaxGroups, E8, MaxRows]>(layer),
-    );
 
     let sc_t: DmTensor<
         i32,

@@ -129,6 +129,7 @@ async fn main() {
     let live_b16 = make_live(&mut device, 4).await;
     let live_b16_c4 = make_live(&mut device, 1).await;
     let live_b16_c128 = make_live(&mut device, 1).await;
+    let live_b16_idx = make_live(&mut device, 1).await;
     let mut cur_toks = [[0i32; 4]; NUM_CHIPS];
     let mut gen_hist: [Vec<i32>; 4] = std::array::from_fn(|i| prompts[i].to_vec());
     let mut nan_count = 0usize;
@@ -214,6 +215,7 @@ async fn main() {
                 &live_b16,
                 &live_b16_c4,
                 &live_b16_c128,
+                &live_b16_idx,
             ),
         )
         .await

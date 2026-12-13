@@ -21,20 +21,17 @@ impl<MaxRows: AxisName, Chips: M> IndexPrep<MaxRows, Chips> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn forward(
+    pub fn forward_q(
         &self,
         device: &mut Device,
         idx_q_bf16: &HbmTensor<bf16, Chips, m![MaxRows, IdxH64, IdxD128]>,
         rope_c: &HbmTensor<f32, Chips, m![MaxRows, Half64]>,
         rope_s: &HbmTensor<f32, Chips, m![MaxRows, Half64]>,
         hadamard_128: &HbmTensor<bf16, Chips, m![IdxOut128, IdxD128]>,
-        idx_w_f32: &HbmTensor<f32, Chips, m![MaxRows, IdxH64]>,
         live: &Value<Chips>,
         fp8_scale: f32,
         idx_q_fp8: &mut HbmTensor<f8e4m3, Chips, m![MaxRows, IdxH64, IdxD128]>,
-        idx_w_eff: &mut HbmTensor<f32, Chips, m![MaxRows, IdxH64]>,
     ) {
-        let inv_fp8_scale = 1.0_f32 / fp8_scale;
         const {
             assert!(MaxRows::SIZE >= Rw::SIZE && MaxRows::SIZE.is_multiple_of(Rw::SIZE));
         }
@@ -102,26 +99,18 @@ impl<MaxRows: AxisName, Chips: M> IndexPrep<MaxRows, Chips> {
                 .view()
                 .reshape::<Chips, m![MaxRows / 128, Rw, OutPair, R32]>()
         };
-        let wp_w = unsafe {
-            idx_w_f32
-                .view()
-                .reshape::<Chips, m![MaxRows / 128, Rw, IdxH64 / 16, IdxH64 % 16]>()
-        };
 
         type QTile<C> = DmTensor<bf16, C, Cl, IdxQSl, m![IdxH64 % 16, IdxD128]>;
         type RTile<C> = DmTensor<f32, C, Cl, IdxQSl, m![OutPair, R32]>;
-        type WTile<C> = DmTensor<f32, C, Cl, IdxQSl, m![IdxH64 % 16]>;
         let (mut q_a, mut q_b) = (QTile::<Chips>::new(), QTile::<Chips>::new());
         let (mut c_a, mut c_b) = (RTile::<Chips>::new(), RTile::<Chips>::new());
         let (mut s_a, mut s_b) = (RTile::<Chips>::new(), RTile::<Chips>::new());
-        let (mut w_a, mut w_b) = (WTile::<Chips>::new(), WTile::<Chips>::new());
 
         let load_w = |dev: &mut Device,
                       w: usize,
                       qd: &mut QTile<Chips>,
                       cd: &mut RTile<Chips>,
-                      sd: &mut RTile<Chips>,
-                      wd: &mut WTile<Chips>| {
+                      sd: &mut RTile<Chips>| {
             q_w.clone()
                 .tile::<
                     m![MaxRows / 128],
@@ -139,84 +128,93 @@ impl<MaxRows: AxisName, Chips: M> IndexPrep<MaxRows, Chips> {
                     w,
                 )
                 .to_dm_view(&mut dev.tdma, sd.view_mut());
-            wp_w.clone()
-                .tile::<
-                    m![MaxRows / 128],
-                    1,
-                    m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, IdxH64 / 16, IdxH64 % 16],
-                >(w)
-                .to_dm_view(&mut dev.tdma, wd.view_mut());
         };
-        let run_w = |dev: &mut Device,
-                     w: usize,
-                     q_dm: &QTile<Chips>,
-                     lco_dm: &RTile<Chips>,
-                     rco_dm: &RTile<Chips>,
-                     wp_dm: &WTile<Chips>,
-                     iq_out: &mut HbmTensor<f8e4m3, Chips, m![MaxRows, IdxH64, IdxD128]>,
-                     iw_out: &mut HbmTensor<f32, Chips, m![MaxRows, IdxH64]>| {
-            let lco_vrf: VrfTensor<f32, Chips, Cl, IdxQSl, m![OutPair, R32]> = dev
-                .sub
-                .begin(lco_dm.view())
-                .fetch::<m![OutPair, R32 / 8], m![R32 % 8]>()
-                .collect::<m![OutPair, R32 / 8], m![R32 % 8]>()
-                .to_vrf();
-            let rco_vrf: VrfTensor<f32, Chips, Cl, IdxQSl, m![OutPair, R32]> = dev
-                .sub
-                .begin(rco_dm.view())
-                .fetch::<m![OutPair, R32 / 8], m![R32 % 8]>()
-                .collect::<m![OutPair, R32 / 8], m![R32 % 8]>()
-                .to_vrf();
+        let run_w =
+            |dev: &mut Device,
+             w: usize,
+             q_dm: &QTile<Chips>,
+             lco_dm: &RTile<Chips>,
+             rco_dm: &RTile<Chips>,
+             iq_out: &mut HbmTensor<f8e4m3, Chips, m![MaxRows, IdxH64, IdxD128]>| {
+                let lco_vrf: VrfTensor<f32, Chips, Cl, IdxQSl, m![OutPair, R32]> = dev
+                    .sub
+                    .begin(lco_dm.view())
+                    .fetch::<m![OutPair, R32 / 8], m![R32 % 8]>()
+                    .collect::<m![OutPair, R32 / 8], m![R32 % 8]>()
+                    .to_vrf();
+                let rco_vrf: VrfTensor<f32, Chips, Cl, IdxQSl, m![OutPair, R32]> = dev
+                    .sub
+                    .begin(rco_dm.view())
+                    .fetch::<m![OutPair, R32 / 8], m![R32 % 8]>()
+                    .collect::<m![OutPair, R32 / 8], m![R32 % 8]>()
+                    .to_vrf();
 
-            let mut rot_h: DmTensor<bf16, Chips, Cl, IdxQSl, m![IdxH64 % 16, Half2, OutPair, R32]> =
-                DmTensor::new();
-            let q_h0: DmTensorView<
-                '_,
-                bf16,
-                Chips,
-                Cl,
-                IdxQSl,
-                m![IdxH64 % 16, Half2, OutPair, R32],
-            > = unsafe { q_dm.view().reshape() };
-            dev.main
-                .begin(q_h0.tile::<m![Half2], 1, m![IdxH64 % 16, Half2 = 1 # 2, OutPair, R32]>(0))
-                .fetch::<m![IdxH64 % 16, OutPair, R32 / 16], m![R32 % 16]>()
-                .collect::<m![IdxH64 % 16, OutPair, R32 / 16], m![R32 % 16]>()
-                .commit_trim::<m![R32 % 16]>()
-                .commit_view(
-                    rot_h
-                        .view_mut()
-                        .tile::<m![Half2], 1, m![IdxH64 % 16, Half2 = 1 #{!} 2, OutPair, R32]>(0),
-                );
-            let q_h: DmTensorView<'_, bf16, Chips, Cl, IdxQSl, m![IdxH64 % 16, Half2, Pair2, R32]> =
-                unsafe { q_dm.view().reshape() };
-            let q_h1 = q_h.tile::<m![Half2], 1, m![IdxH64 % 16, Half2 = 1 # 2, Pair2, R32]>(1);
-            dev.main
-                .begin_interleaved::<OutPair, _, _, _, _, _>(q_h1.clone(), q_h1)
-                .fetch::<m![IdxH64 % 16, OutPair, Pair2, R32 / 16], m![R32 % 16]>()
-                .fetch_cast::<f32>()
-                .collect::<m![IdxH64 % 16, OutPair, Pair2, R32 / 8], m![R32 % 8]>()
-                .vector_init()
-                .vector_intra_slice_unzip::<Pair2, m![IdxH64 % 16, OutPair, R32 / 8]>()
-                .vector_narrow_split::<m![IdxH64 % 16, OutPair, R32 / 4], m![R32 % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &lco_vrf, ())
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), &rco_vrf)
-                .vector_fp_zip(FpBinaryOp::AddF)
-                .vector_widen_concat::<m![IdxH64 % 16, OutPair, R32 / 8], m![R32 % 8]>()
-                .vector_final()
-                .cast::<bf16, m![R32 % 8 # 16]>()
-                .commit_trim::<m![R32 % 8]>()
-                .commit_view(
-                    rot_h
-                        .view_mut()
-                        .tile::<m![Half2], 1, m![IdxH64 % 16, Half2 = 1 #{!} 2, OutPair, R32]>(1),
-                );
-            drop(lco_vrf);
-            drop(rco_vrf);
-            let rot_bf16: DmTensor<bf16, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxD128]> =
-                unsafe { rot_h.reshape() };
+                let mut rot_h: DmTensor<
+                    bf16,
+                    Chips,
+                    Cl,
+                    IdxQSl,
+                    m![IdxH64 % 16, Half2, OutPair, R32],
+                > = DmTensor::new();
+                let q_h0: DmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    Cl,
+                    IdxQSl,
+                    m![IdxH64 % 16, Half2, OutPair, R32],
+                > = unsafe { q_dm.view().reshape() };
+                dev.main
+                    .begin(
+                        q_h0.tile::<m![Half2], 1, m![IdxH64 % 16, Half2 = 1 # 2, OutPair, R32]>(0),
+                    )
+                    .fetch::<m![IdxH64 % 16, OutPair, R32 / 16], m![R32 % 16]>()
+                    .collect::<m![IdxH64 % 16, OutPair, R32 / 16], m![R32 % 16]>()
+                    .commit_trim::<m![R32 % 16]>()
+                    .commit_view(
+                        rot_h
+                            .view_mut()
+                            .tile::<m![Half2], 1, m![IdxH64 % 16, Half2 = 1 #{!} 2, OutPair, R32]>(
+                                0,
+                            ),
+                    );
+                let q_h: DmTensorView<
+                    '_,
+                    bf16,
+                    Chips,
+                    Cl,
+                    IdxQSl,
+                    m![IdxH64 % 16, Half2, Pair2, R32],
+                > = unsafe { q_dm.view().reshape() };
+                let q_h1 = q_h.tile::<m![Half2], 1, m![IdxH64 % 16, Half2 = 1 # 2, Pair2, R32]>(1);
+                dev.main
+                    .begin_interleaved::<OutPair, _, _, _, _, _>(q_h1.clone(), q_h1)
+                    .fetch::<m![IdxH64 % 16, OutPair, Pair2, R32 / 16], m![R32 % 16]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![IdxH64 % 16, OutPair, Pair2, R32 / 8], m![R32 % 8]>()
+                    .vector_init()
+                    .vector_intra_slice_unzip::<Pair2, m![IdxH64 % 16, OutPair, R32 / 8]>()
+                    .vector_narrow_split::<m![IdxH64 % 16, OutPair, R32 / 4], m![R32 % 4]>()
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &lco_vrf, ())
+                    .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), (), &rco_vrf)
+                    .vector_fp_zip(FpBinaryOp::AddF)
+                    .vector_widen_concat::<m![IdxH64 % 16, OutPair, R32 / 8], m![R32 % 8]>()
+                    .vector_final()
+                    .cast::<bf16, m![R32 % 8 # 16]>()
+                    .commit_trim::<m![R32 % 8]>()
+                    .commit_view(
+                        rot_h
+                            .view_mut()
+                            .tile::<m![Half2], 1, m![IdxH64 % 16, Half2 = 1 #{!} 2, OutPair, R32]>(
+                                1,
+                            ),
+                    );
+                drop(lco_vrf);
+                drop(rco_vrf);
+                let rot_bf16: DmTensor<bf16, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxD128]> =
+                    unsafe { rot_h.reshape() };
 
-            let q_out_raw: DmTensor<f8e4m3, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxOut128]> = dev
+                let q_out_raw: DmTensor<f8e4m3, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxOut128]> = dev
                 .main
                 .begin(rot_bf16.view())
                 .fetch::<m![IdxH64 % 16, IdxD128 / 16], m![IdxD128 % 16]>()
@@ -244,64 +242,10 @@ impl<MaxRows: AxisName, Chips: M> IndexPrep<MaxRows, Chips> {
                 .cast::<f8e4m3, m![IdxOut128 % 8 # 32]>()
                 .commit_trim::<m![IdxOut128 % 8]>()
                 .commit();
-            drop(rot_bf16);
-            let q_out: DmTensor<f8e4m3, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxD128]> =
-                unsafe { q_out_raw.reshape() };
-            let wp_eff: DmTensor<f32, Chips, Cl, IdxQSl, m![IdxH64 % 16]> = dev
-                .main
-                .begin(wp_dm.view())
-                .fetch::<m![IdxH64 % 16 / 8], m![IdxH64 % 8]>()
-                .collect::<m![IdxH64 % 16 / 8], m![IdxH64 % 8]>()
-                .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![IdxH64 % 16 / 4], m![IdxH64 % 4]>()
-                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), inv_fp8_scale)
-                .vector_widen_concat::<m![IdxH64 % 16 / 8], m![IdxH64 % 8]>()
-                .vector_final()
-                .commit_trim::<m![IdxH64 % 8]>()
-                .commit();
-            type WpBurstSl = m![Rw % 64, 1 # 4];
-            let wp_sw: DmTensor<
-                f32,
-                Chips,
-                Cl,
-                WpBurstSl,
-                m![IdxH64 % 16 / 8, IdxH64 / 16, IdxH64 % 8],
-            > = dev
-                .sub
-                .begin(wp_eff.view())
-                .fetch::<m![IdxH64 % 16 / 8], m![IdxH64 % 8]>()
-                .switch::<WpBurstSl, m![IdxH64 % 16 / 8, IdxH64 / 16]>(SwitchConfig::Broadcast1 {
-                    slice1: 4,
-                    slice0: 1,
-                })
-                .collect::<m![IdxH64 % 16 / 8, IdxH64 / 16], m![IdxH64 % 8]>()
-                .commit_trim::<m![IdxH64 % 8]>()
-                .commit();
-            drop(wp_eff);
-            let wp_burst: DmTensor<f32, Chips, Cl, WpBurstSl, m![IdxH64 / 16, IdxH64 % 16]> = dev
-                .main
-                .begin(wp_sw.view())
-                .fetch::<m![IdxH64 / 16, IdxH64 % 16 / 8], m![IdxH64 % 8]>()
-                .collect::<m![IdxH64 / 16, IdxH64 % 16 / 8], m![IdxH64 % 8]>()
-                .commit_trim::<m![IdxH64 % 8]>()
-                .commit();
-            drop(wp_sw);
-            wp_burst.view().to_hbm_view(
-                &mut dev.tdma,
-                unsafe {
-                    iw_out
-                        .view_mut()
-                        .reshape::<Chips, m![MaxRows / 128, Rw, IdxH64 / 16, IdxH64 % 16]>()
-                }
-                .tile::<
-                    m![MaxRows / 128],
-                    1,
-                    m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Rw, IdxH64 / 16, IdxH64 % 16],
-                >(w),
-            );
-            drop(wp_burst);
-            q_out.view().to_hbm_view(
+                drop(rot_bf16);
+                let q_out: DmTensor<f8e4m3, Chips, Cl, IdxQSl, m![IdxH64 % 16, IdxD128]> =
+                    unsafe { q_out_raw.reshape() };
+                q_out.view().to_hbm_view(
                 &mut dev.tdma,
                 unsafe {
                     iq_out
@@ -314,31 +258,22 @@ impl<MaxRows: AxisName, Chips: M> IndexPrep<MaxRows, Chips> {
                     m![MaxRows / 128 = 1 #{!} (MaxRows / 128), Rw, IdxH64 / 16, IdxH64 % 16, IdxD128],
                 >(w),
             );
-        };
+            };
 
-        load_w(device, 0, &mut q_a, &mut c_a, &mut s_a, &mut w_a);
+        load_w(device, 0, &mut q_a, &mut c_a, &mut s_a);
         let pairs = waves / 2;
         for pair in 0..pairs {
             let w0 = pair * 2;
             let w1 = w0 + 1;
-            load_w(device, w1, &mut q_b, &mut c_b, &mut s_b, &mut w_b);
-            run_w(device, w0, &q_a, &c_a, &s_a, &w_a, idx_q_fp8, idx_w_eff);
+            load_w(device, w1, &mut q_b, &mut c_b, &mut s_b);
+            run_w(device, w0, &q_a, &c_a, &s_a, idx_q_fp8);
             if w1 + 1 < waves {
-                load_w(device, w1 + 1, &mut q_a, &mut c_a, &mut s_a, &mut w_a);
+                load_w(device, w1 + 1, &mut q_a, &mut c_a, &mut s_a);
             }
-            run_w(device, w1, &q_b, &c_b, &s_b, &w_b, idx_q_fp8, idx_w_eff);
+            run_w(device, w1, &q_b, &c_b, &s_b, idx_q_fp8);
         }
         if waves % 2 == 1 {
-            run_w(
-                device,
-                waves - 1,
-                &q_a,
-                &c_a,
-                &s_a,
-                &w_a,
-                idx_q_fp8,
-                idx_w_eff,
-            );
+            run_w(device, waves - 1, &q_a, &c_a, &s_a, idx_q_fp8);
         }
         drop(h_trf);
     }

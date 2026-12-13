@@ -151,6 +151,22 @@ impl<MaxRows: AxisName, HeadDim: AxisName, Chips: M + 'static>
                     m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, HeadDim / 128, HeadDim % 128],
                 >(w)
                 .to_dm(&mut device.tdma);
+            let lco_dm: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![OutPair, R32]> = rc_w
+                .clone()
+                .tile::<
+                    m![MaxRows / 128],
+                    1,
+                    m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, HeadDim / 128, OutPair, R32],
+                >(w)
+                .to_dm(&mut device.tdma);
+            let rco_dm: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![OutPair, R32]> = rs_w
+                .clone()
+                .tile::<
+                    m![MaxRows / 128],
+                    1,
+                    m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, HeadDim / 128, OutPair, R32],
+                >(w)
+                .to_dm(&mut device.tdma);
             let part_sq: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![1 # 8]> = device
                 .main
                 .begin(x_dm.view())
@@ -198,6 +214,20 @@ impl<MaxRows: AxisName, HeadDim: AxisName, Chips: M + 'static>
                 .to_vrf();
             drop(inv_rms_bc);
 
+            let lco_vrf: VrfTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![OutPair, R32]> = device
+                .sub
+                .begin(lco_dm.view())
+                .fetch::<m![OutPair, R32 / 8], m![R32 % 8]>()
+                .collect::<m![OutPair, R32 / 8], m![R32 % 8]>()
+                .to_vrf();
+            let rco_vrf: VrfTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![OutPair, R32]> = device
+                .sub
+                .begin(rco_dm.view())
+                .fetch::<m![OutPair, R32 / 8], m![R32 % 8]>()
+                .collect::<m![OutPair, R32 / 8], m![R32 % 8]>()
+                .to_vrf();
+            drop(lco_dm);
+            drop(rco_dm);
             let normed: DmTensor<bf16, Chips, Cl, AttnSl<HeadDim>, m![HeadDim % 128]> = device
                 .main
                 .begin(x_dm.view())
@@ -216,37 +246,6 @@ impl<MaxRows: AxisName, HeadDim: AxisName, Chips: M + 'static>
                 .commit();
             drop(x_dm);
             drop(inv_rms);
-
-            let lco_dm: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![OutPair, R32]> = rc_w
-                .clone()
-                .tile::<
-                    m![MaxRows / 128],
-                    1,
-                    m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, HeadDim / 128, OutPair, R32],
-                >(w)
-                .to_dm(&mut device.tdma);
-            let rco_dm: DmTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![OutPair, R32]> = rs_w
-                .clone()
-                .tile::<
-                    m![MaxRows / 128],
-                    1,
-                    m![MaxRows / 128 = 1 # (MaxRows / 128), Rw, HeadDim / 128, OutPair, R32],
-                >(w)
-                .to_dm(&mut device.tdma);
-            let lco_vrf: VrfTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![OutPair, R32]> = device
-                .sub
-                .begin(lco_dm.view())
-                .fetch::<m![OutPair, R32 / 8], m![R32 % 8]>()
-                .collect::<m![OutPair, R32 / 8], m![R32 % 8]>()
-                .to_vrf();
-            let rco_vrf: VrfTensor<f32, Chips, Cl, AttnSl<HeadDim>, m![OutPair, R32]> = device
-                .sub
-                .begin(rco_dm.view())
-                .fetch::<m![OutPair, R32 / 8], m![R32 % 8]>()
-                .collect::<m![OutPair, R32 / 8], m![R32 % 8]>()
-                .to_vrf();
-            drop(lco_dm);
-            drop(rco_dm);
 
             let mut kv_fp8_h: DmTensor<
                 f8e4m3,

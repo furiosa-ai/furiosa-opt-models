@@ -156,7 +156,6 @@ pub struct PlanBuilderE8Constants<
     pub row_dump_off: HbmTensor<i32, Chips, m![PlanRow64]>,
     pub expert_iota: HbmTensor<i32, Chips, m![Experts]>,
     pub expert_grid: HbmTensor<i32, Chips, m![Experts, PlanBlk8]>,
-    pub blank_gather: HbmTensor<i32, Chips, m![MaxGroups, E8, MaxRows]>,
     pub blank_scatter: HbmTensor<i32, Chips, m![MaxGroups, E8, MaxRows]>,
     pub blank_words: HbmTensor<i32, Chips, m![{ GPlus1<MaxGroups> }, E8, PlanRow64]>,
 }
@@ -172,7 +171,6 @@ pub struct PlanBuilderE8Workspace<
     pub local_keys: HbmTensor<i32, Chips, m![LocalRows, PlanL8]>,
     pub local_w16: HbmTensor<f32, Chips, m![LocalRows, PlanW16]>,
     pub global_keys: HbmTensor<i32, Chips, m![{ Symbol<Pieces<LocalRows, 4>> }, PlanL8]>,
-    pub gather_ws: HbmTensor<i32, Chips, m![{ GPlus1<MaxGroups> }, E8, MaxRows]>,
     pub scatter_ws: HbmTensor<i32, Chips, m![{ GPlus1<MaxGroups> }, E8, MaxRows]>,
     pub words_ws: HbmTensor<i32, Chips, m![{ GPlus1<MaxGroups> }, E8, PlanRow64]>,
 }

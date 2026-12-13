@@ -3,8 +3,8 @@
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    ActDm, C, ContribFp8Dm, DHeld, DRed, DispatchPlanE8, DownF8, E8, Fh512, I2, LayerGroups, Out,
-    Own, Pr, Sb2, Sb4, ScalarDRedVrf, SlotTableFp8, SumsDm,
+    ActDm, C, ContribFp8Dm, DHeld, DRed, DispatchPlanE8, DownF8, E8, Fh512, GroupsPlus1, I2,
+    LayerGroups, Out, Own, Pr, Sb2, Sb4, ScalarDRedVrf, SlotTableFp8, SumsDm,
 };
 use crate::ops::pointwise::cast::Finite;
 
@@ -230,8 +230,21 @@ pub(super) fn plan_gather<Layers: AxisName, MaxGroups: AxisName, MaxRows: AxisNa
     unsafe {
         plan.gather_offsets
             .view()
-            .tile::<m![Layers], 1, m![Layers = 1 # Layers, MaxGroups, E8, MaxRows]>(layer)
-            .tile::<m![MaxGroups], 1, m![Layers = 1 # Layers, MaxGroups = 1 # MaxGroups, E8, MaxRows]>(g)
+            .tile::<
+                m![Layers],
+                1,
+                m![Layers = 1 # Layers, { Symbol<GroupsPlus1<MaxGroups>> }, E8, MaxRows],
+            >(layer)
+            .tile::<
+                m![{ Symbol<GroupsPlus1<MaxGroups>> }],
+                1,
+                m![
+                    Layers = 1 # Layers,
+                    { Symbol<GroupsPlus1<MaxGroups>> } = 1 # ({ Symbol<GroupsPlus1<MaxGroups>> }),
+                    E8,
+                    MaxRows
+                ],
+            >(g)
             .alias()
     }
 }
