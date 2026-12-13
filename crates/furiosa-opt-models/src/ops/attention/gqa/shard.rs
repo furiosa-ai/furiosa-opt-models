@@ -23,9 +23,7 @@ type Mask<G, Count> = VrfTensor<
     Chip<G>,
     <G as Partition>::Cluster,
     <G as Partition>::Slices,
-    m![{ Count }, { <G as Partition>::Groups }, {
-        <G as Partition>::Keys
-    }],
+    m![{ Count }, { <G as Partition>::Keys }],
 >;
 
 pub(crate) type Local<G, Count = <G as Partition>::Rows> = DmTensor<
@@ -762,7 +760,13 @@ pub(crate) trait Partition: Sized {
             .cast::<bf16, m![{ Self::Keys } % 8 # 16]>()
             .commit_trim::<m![{ Self::Keys } % 8]>()
             .commit();
-        let rounded: Mask<Self, Count> = device
+        let rounded: VrfTensor<
+            f32,
+            Chip<Self>,
+            Self::Cluster,
+            Self::Slices,
+            m![{ Count }, { Self::Groups }, { Self::Keys }],
+        > = device
             .sub
             .begin(high.view())
             .fetch::<m![{ Count }, { Self::Groups }, { Self::Keys } / 16], m![{ Self::Keys } % 16]>(
@@ -3305,8 +3309,8 @@ fn qk_logits<'a, G: Partition, Count: M, Q: M, K: M, B: M, Kv: KvScalar>(
     let mask: Mask<G, Count> = device
         .main
         .begin(bias.clone())
-        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .fetch::<m![{ Count }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .collect::<m![{ Count }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([
             Cmp::Equal(0.0f32),
@@ -3327,8 +3331,8 @@ fn qk_logits<'a, G: Partition, Count: M, Q: M, K: M, B: M, Kv: KvScalar>(
     let bias: Mask<G, Count> = device
         .main
         .begin(bias.clone())
-        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .fetch::<m![{ Count }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .collect::<m![{ Count }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(0.0f32); 4]))
         .vector_logic(LogicBinaryOpF32::BitAnd, 0.0f32)
@@ -3535,8 +3539,8 @@ fn qk_logits_with_trf<'a, G: Partition, Count: M, Q: M, B: M>(
     let mask: Mask<G, Count> = device
         .main
         .begin(bias.clone())
-        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .fetch::<m![{ Count }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .collect::<m![{ Count }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([
             Cmp::Equal(0.0f32),
@@ -3557,8 +3561,8 @@ fn qk_logits_with_trf<'a, G: Partition, Count: M, Q: M, B: M>(
     let bias: Mask<G, Count> = device
         .main
         .begin(bias.clone())
-        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .fetch::<m![{ Count }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .collect::<m![{ Count }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Comparison([Cmp::Equal(0.0f32); 4]))
         .vector_logic(LogicBinaryOpF32::BitAnd, 0.0f32)
@@ -3846,8 +3850,8 @@ fn qk_logits_fast<G: Partition, Count: M, Q: M, K: M, B: M>(
     let bias_vrf: Mask<G, Count> = device
         .sub
         .begin(bias)
-        .fetch::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
-        .collect::<m![{ Count }, { G::Groups }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .fetch::<m![{ Count }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
+        .collect::<m![{ Count }, { G::Keys } / 8], m![{ G::Keys } % 8]>()
         .to_vrf();
     device
         .main

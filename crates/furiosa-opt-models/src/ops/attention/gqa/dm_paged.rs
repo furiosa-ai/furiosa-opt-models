@@ -409,7 +409,7 @@ fn attend_live1_hbm_to_dm<
                 Chips,
                 m![WideCl2],
                 WideSlices4k<Heads>,
-                m![1, Groups, WideCache4k % 128],
+                m![1, WideCache4k % 128],
             > = DmTensor::new();
             // SAFETY: row 0 groups 16 consecutive 512-token windows into 2 clusters x 4096 slots.
             unsafe {
@@ -440,7 +440,7 @@ fn attend_live1_hbm_to_dm<
             Chips,
             m![WideCl2],
             WideSlices4k<Heads>,
-            m![1, Groups, WideCache4k % 128],
+            m![1, WideCache4k % 128],
         >| {
             <DualPart8k<Heads, Groups, Head, SCALE, Chips> as shard::Partition>::attend_online_first::<
                 m![1],
@@ -479,7 +479,7 @@ fn attend_live1_hbm_to_dm<
                 Chips,
                 m![WideCl2],
                 WideSlices4k<Heads>,
-                m![1, Groups, WideCache4k % 128],
+                m![1, WideCache4k % 128],
             >,
              o: shard::Partial<DualPart8k<Heads, Groups, Head, SCALE, Chips>>,
              m: shard::Local<DualPart8k<Heads, Groups, Head, SCALE, Chips>>,
@@ -622,7 +622,7 @@ fn attend_live1_hbm_to_dm<
             Chips,
             m![WideCl2],
             WideSlices2k<Heads>,
-            m![1, Groups, WideCache2k % 64],
+            m![1, WideCache2k % 64],
         > = DmTensor::new();
         // SAFETY: row 0 groups 8 consecutive 512-token windows into 2 clusters x 2048 slots.
         unsafe {
@@ -745,7 +745,7 @@ fn attend_live1_hbm_to_dm<
                 Chips,
                 SingleCl,
                 WideSlices4k<Heads>,
-                m![1, Groups, WideCache4k % 128],
+                m![1, WideCache4k % 128],
             > = DmTensor::new();
             // SAFETY: row 0 groups 8 consecutive 512-token windows into 4096 slots.
             unsafe {
@@ -864,13 +864,8 @@ fn attend_live1_hbm_to_dm<
             WideSlices1k<Heads>,
             m![1, KeyValue, WideCache1k % 32, Head],
         > = unsafe { raw.reshape() };
-        let mut bias: DmTensor<
-            f32,
-            Chips,
-            SingleCl,
-            WideSlices1k<Heads>,
-            m![1, Groups, WideCache1k % 32],
-        > = DmTensor::new();
+        let mut bias: DmTensor<f32, Chips, SingleCl, WideSlices1k<Heads>, m![1, WideCache1k % 32]> =
+            DmTensor::new();
         // SAFETY: row 0 groups 2 consecutive 512-token windows into 1024 slots.
         unsafe {
             read.bias
@@ -1201,22 +1196,6 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 >(
                     device, q_heads, &history, &read.bias, rest, &mut out_h, on_tail,
                 );
-            } else if shared_hit && live == Rows::SIZE {
-                flash_pe::attend_flash_pe::<
-                    Rows,
-                    PeChunks2,
-                    PeTiles4,
-                    Heads,
-                    Groups,
-                    Head,
-                    Windows,
-                    Chips,
-                    2,
-                    64,
-                    64,
-                    SCALE,
-                >(device, q_heads, &history, &read.bias, rest, &mut out_h);
-                on_tail(device);
             } else {
                 let wide = live.div_ceil(32);
                 for tile in 0..wide {
@@ -1286,12 +1265,13 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     Windows,
                     Chips,
                     SCALE,
-                >(device, q_dm, &history, &read.bias, rest, on_tail);
+                >(device, q_dm, &history, &read.bias, rest, |_| {});
                 store_pe_out128::<Rows, Queries, Heads, Groups, Head, Chips>(
                     device,
                     &out_dm,
                     &mut output,
                 );
+                on_tail(device);
             } else {
                 let mut handled_short = false;
                 if !shared_hit && rest == 0 && (live == 64 || live == 128) {
@@ -1343,7 +1323,7 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     Chips,
                                     SCALE,
                                 >(
-                                    device, q_dm, &history, &read.bias, &mut on_tail
+                                    device, q_dm, &history, &read.bias, |_| {}
                                 )
                             } else {
                                 flash_shared::attend_short_decode_dm_with::<
@@ -1359,7 +1339,7 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     Chips,
                                     SCALE,
                                 >(
-                                    device, q_dm, &history, &read.bias, &mut on_tail
+                                    device, q_dm, &history, &read.bias, |_| {}
                                 )
                             };
                             store_short_out64::<Rows, Queries, Heads, Groups, Head, Chips>(
@@ -1367,6 +1347,7 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                 &out_dm,
                                 &mut output,
                             );
+                            on_tail(device);
                             handled_short = true;
                         }
                     } else {
@@ -1417,7 +1398,7 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     Chips,
                                     SCALE,
                                 >(
-                                    device, q_dm, &history, &read.bias, &mut on_tail
+                                    device, q_dm, &history, &read.bias, |_| {}
                                 )
                             } else {
                                 flash_shared::attend_short_decode_dm_with::<
@@ -1433,7 +1414,7 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     Chips,
                                     SCALE,
                                 >(
-                                    device, q_dm, &history, &read.bias, &mut on_tail
+                                    device, q_dm, &history, &read.bias, |_| {}
                                 )
                             };
                             store_short_out128::<Rows, Queries, Heads, Groups, Head, Chips>(
@@ -1441,6 +1422,7 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                 &out_dm,
                                 &mut output,
                             );
+                            on_tail(device);
                             handled_short = true;
                         }
                     }
@@ -1552,64 +1534,6 @@ impl<Heads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     },
                                     on_tail,
                                 );
-                        } else if rest == 0 {
-                            for tile in 0..wide {
-                                let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
-                                    device,
-                                    q_heads.clone(),
-                                    tile,
-                                );
-                                self.0
-                                    .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 0>(
-                                        device,
-                                        (&history, &read.bias, 0),
-                                        tile,
-                                        staged,
-                                        |d, m| {
-                                            store_merged_tile32::<
-                                                Rows,
-                                                Queries,
-                                                Heads,
-                                                Groups,
-                                                Head,
-                                                Chips,
-                                            >(
-                                                d, &m, tile, &mut output
-                                            );
-                                        },
-                                        |_| {},
-                                    );
-                            }
-                            on_tail(device);
-                        } else if rest == 1 {
-                            for tile in 0..wide {
-                                let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(
-                                    device,
-                                    q_heads.clone(),
-                                    tile,
-                                );
-                                self.0
-                                    .pass_pipelined_with::<Rows, Windows, _, Chips, 32, 1>(
-                                        device,
-                                        (&history, &read.bias, 1),
-                                        tile,
-                                        staged,
-                                        |d, m| {
-                                            store_merged_tile32::<
-                                                Rows,
-                                                Queries,
-                                                Heads,
-                                                Groups,
-                                                Head,
-                                                Chips,
-                                            >(
-                                                d, &m, tile, &mut output
-                                            );
-                                        },
-                                        |_| {},
-                                    );
-                            }
-                            on_tail(device);
                         } else {
                             for tile in 0..wide {
                                 let staged = load_staged_hbm::<Rows, Heads, Groups, Head, Chips, 32>(

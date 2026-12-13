@@ -1002,8 +1002,13 @@ impl<
             type Ws<Rows, Rb, Bk> = Symbol<W<Rows, Rb, Bk>>;
             let waves = count.div_ceil(W::<Rows, RowBlocks, Block>::SIZE);
             let hoisted_shared = if const {
-                can_shared_index_trf::<W<Rows, RowBlocks, Block>, RowBlocks, Block, IndexDim>()
-                    && Rows::SIZE > W::<Rows, RowBlocks, Block>::SIZE
+                can_shared_index_trf::<
+                    IndexHeads,
+                    W<Rows, RowBlocks, Block>,
+                    RowBlocks,
+                    Block,
+                    IndexDim,
+                >() && Rows::SIZE > W::<Rows, RowBlocks, Block>::SIZE
             } && waves > 1
             {
                 are_waves_shared_block_pages::<Rows, RowBlocks, W<Rows, RowBlocks, Block>, Chips>(
@@ -2232,7 +2237,7 @@ impl<
         Block,
         m![RowBlocks % ({ Symbol<BlockChunk<RowBlocks, Block>> })],
     > {
-        if const { can_shared_index_trf::<W, RowBlocks, Block, IndexDim>() }
+        if const { can_shared_index_trf::<IndexHeads, W, RowBlocks, Block, IndexDim>() }
             && is_shared_block_pages::<W, RowBlocks, Chips>(device, pages_wave.clone())
         {
             score_block_keys_shared_trf::<IndexHeads, IndexDim, Pages, RowBlocks, Block, W, Chips>(
@@ -2693,12 +2698,14 @@ fn finish_block_wave_dm<
 }
 
 const fn can_shared_index_trf<
+    IndexHeads: AxisName,
     W: AxisName,
     RowBlocks: AxisName,
     Block: AxisName,
     IndexDim: AxisName,
 >() -> bool {
-    W::SIZE >= 8
+    IndexHeads::SIZE.is_multiple_of(4)
+        && W::SIZE >= 8
         && W::SIZE.is_multiple_of(8)
         && RowBlocks::SIZE <= 256
         && Block::SIZE.is_multiple_of(16)
@@ -2717,7 +2724,7 @@ impl<W: AxisName, RowBlocks: AxisName> AxisName for SharedIdxRowParts<W, RowBloc
             1
         } else {
             let cap_by_slices = 256 / RowBlocks::SIZE;
-            let cap = if cap_by_slices < 2 { cap_by_slices } else { 2 };
+            let cap = if cap_by_slices < 4 { cap_by_slices } else { 4 };
             let mut rp = 1;
             while rp * 2 <= cap && wh.is_multiple_of(rp * 2) && (wh / (rp * 2)).is_multiple_of(4) {
                 rp *= 2;
@@ -2725,6 +2732,44 @@ impl<W: AxisName, RowBlocks: AxisName> AxisName for SharedIdxRowParts<W, RowBloc
             rp
         }
     };
+}
+
+#[derive(Clone, Debug)]
+struct SharedIdxGatherRows<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for SharedIdxGatherRows<W> {
+    const NAME: Ident = Ident::new("SharedIdxGatherRows");
+    const SIZE: usize = {
+        let wh = WaveHalf::<W>::SIZE;
+        if wh >= 16 && wh.is_multiple_of(16) {
+            16
+        } else {
+            wh
+        }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct SharedIdxGatherPad<W>(PhantomData<W>);
+
+impl<W: AxisName> AxisName for SharedIdxGatherPad<W> {
+    const NAME: Ident = Ident::new("SharedIdxGatherPad");
+    const SIZE: usize = {
+        let g = WaveHalf::<W>::SIZE / SharedIdxGatherRows::<W>::SIZE;
+        if g > 0 && g <= 256 && 256usize.is_multiple_of(g) {
+            256 / g
+        } else {
+            1
+        }
+    };
+}
+
+#[derive(Clone, Debug)]
+struct SharedIdxHeadsPad<H>(PhantomData<H>);
+
+impl<H: AxisName> AxisName for SharedIdxHeadsPad<H> {
+    const NAME: Ident = Ident::new("SharedIdxHeadsPad");
+    const SIZE: usize = H::SIZE.div_ceil(4) * 4;
 }
 
 #[derive(Clone, Debug)]
@@ -3068,7 +3113,7 @@ fn run_shared_block_waves<
         unsafe { fallback_bc.reshape() };
 
     for wave in 0..waves {
-        type Hp<H> = Symbol<IndexHeadsPad<H>>;
+        type Hp<H> = Symbol<SharedIdxHeadsPad<H>>;
         type Lr<W, Rb> = Symbol<SharedIdxLocalRows<W, Rb>>;
         let mut q_dm: DmTensor<
             bf16,
@@ -3082,9 +3127,9 @@ fn run_shared_block_waves<
             Chips,
             WaveCl<W>,
             SharedIdxSl<W, RowBlocks>,
-            m![W % ({ Lr<W, RowBlocks> }), { Hp<IndexHeads> }],
+            m![W % ({ Lr<W, RowBlocks> }), { Hp<IndexHeads> } / 4, { Hp<IndexHeads> } % 4 # 8],
         > = DmTensor::new();
-        if const { IndexHeads::SIZE < IndexHeadsPad::<IndexHeads>::SIZE } {
+        if const { IndexHeads::SIZE < SharedIdxHeadsPad::<IndexHeads>::SIZE } {
             q_dm.view_mut()
                 .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
             w_dm.view_mut().memset(0.0f32, &mut device.sub);
@@ -3117,7 +3162,7 @@ fn run_shared_block_waves<
                 Chips,
                 WaveCl<W>,
                 SharedIdxSl<W, RowBlocks>,
-                m![W % ({ Lr<W, RowBlocks> }), IndexHeads # ({ Hp<IndexHeads> })],
+                m![W % ({ Lr<W, RowBlocks> }), IndexHeads / 4, IndexHeads % 4 # 8],
             >()
         });
         let len_bc: DmTensor<
@@ -3144,46 +3189,89 @@ fn run_shared_block_waves<
             &block_scores,
             &len_dm,
         );
-        let pages_staged: DmTensor<
-            i32,
-            Chips,
-            WaveCl<W>,
-            m![1 # 256],
-            m![W % ({ Wh<W> }), { Symbol<TopKBlocks<TOP_K, Block>> }],
-        > = picked_pages.to_dm(&mut device.tdma);
-        let mask_staged: DmTensor<
-            f32,
-            Chips,
-            WaveCl<W>,
-            m![1 # 256],
-            m![W % ({ Wh<W> }), { Symbol<TopKBlocks<TOP_K, Block>> }],
-        > = picked_mask.to_dm(&mut device.tdma);
-        pages_staged.view().to_hbm_view(
-            &mut device.tdma,
-            // SAFETY: `Rows == (Rows / W) * W`; wave tile stores directly without HBM staging.
-            unsafe {
-                pages
-                    .view_mut()
-                    .reshape::<Chips, m![Rows / W, W, { Symbol<TopKBlocks<TOP_K, Block>> }]>()
-            }
-            .tile::<m![Rows / W], 1, m![
-                Rows / W = 1 #{!} (Rows / W),
-                W,
-                { Symbol<TopKBlocks<TOP_K, Block>> }
-            ]>(wave),
-        );
-        mask_staged.view().to_hbm_view(
-            &mut device.tdma,
-            unsafe {
-                mask.view_mut()
-                    .reshape::<Chips, m![Rows / W, W, { Symbol<TopKBlocks<TOP_K, Block>> }]>()
-            }
-            .tile::<m![Rows / W], 1, m![
-                Rows / W = 1 #{!} (Rows / W),
-                W,
-                { Symbol<TopKBlocks<TOP_K, Block>> }
-            ]>(wave),
-        );
+        if const { WaveHalf::<W>::SIZE.is_multiple_of(2) && WaveHalf::<W>::SIZE / 2 <= 256 } {
+            let pages_staged: DmTensor<
+                i32,
+                Chips,
+                WaveCl<W>,
+                m![W % ({ Wh<W> }) / 2 # 256],
+                m![W % 2, { Symbol<TopKBlocks<TOP_K, Block>> }],
+            > = picked_pages.to_dm(&mut device.tdma);
+            let mask_staged: DmTensor<
+                f32,
+                Chips,
+                WaveCl<W>,
+                m![W % ({ Wh<W> }) / 2 # 256],
+                m![W % 2, { Symbol<TopKBlocks<TOP_K, Block>> }],
+            > = picked_mask.to_dm(&mut device.tdma);
+            pages_staged.view().to_hbm_view(
+                &mut device.tdma,
+                // SAFETY: `Rows == (Rows / W) * W`; wave tile stores directly without HBM staging.
+                unsafe {
+                    pages
+                        .view_mut()
+                        .reshape::<Chips, m![Rows / W, W, { Symbol<TopKBlocks<TOP_K, Block>> }]>()
+                }
+                .tile::<m![Rows / W], 1, m![
+                    Rows / W = 1 #{!} (Rows / W),
+                    W,
+                    { Symbol<TopKBlocks<TOP_K, Block>> }
+                ]>(wave),
+            );
+            mask_staged.view().to_hbm_view(
+                &mut device.tdma,
+                unsafe {
+                    mask.view_mut()
+                        .reshape::<Chips, m![Rows / W, W, { Symbol<TopKBlocks<TOP_K, Block>> }]>()
+                }
+                .tile::<m![Rows / W], 1, m![
+                    Rows / W = 1 #{!} (Rows / W),
+                    W,
+                    { Symbol<TopKBlocks<TOP_K, Block>> }
+                ]>(wave),
+            );
+        } else {
+            let pages_staged: DmTensor<
+                i32,
+                Chips,
+                WaveCl<W>,
+                m![1 # 256],
+                m![W % ({ Wh<W> }), { Symbol<TopKBlocks<TOP_K, Block>> }],
+            > = picked_pages.to_dm(&mut device.tdma);
+            let mask_staged: DmTensor<
+                f32,
+                Chips,
+                WaveCl<W>,
+                m![1 # 256],
+                m![W % ({ Wh<W> }), { Symbol<TopKBlocks<TOP_K, Block>> }],
+            > = picked_mask.to_dm(&mut device.tdma);
+            pages_staged.view().to_hbm_view(
+                &mut device.tdma,
+                // SAFETY: `Rows == (Rows / W) * W`; wave tile stores directly without HBM staging.
+                unsafe {
+                    pages
+                        .view_mut()
+                        .reshape::<Chips, m![Rows / W, W, { Symbol<TopKBlocks<TOP_K, Block>> }]>()
+                }
+                .tile::<m![Rows / W], 1, m![
+                    Rows / W = 1 #{!} (Rows / W),
+                    W,
+                    { Symbol<TopKBlocks<TOP_K, Block>> }
+                ]>(wave),
+            );
+            mask_staged.view().to_hbm_view(
+                &mut device.tdma,
+                unsafe {
+                    mask.view_mut()
+                        .reshape::<Chips, m![Rows / W, W, { Symbol<TopKBlocks<TOP_K, Block>> }]>()
+                }
+                .tile::<m![Rows / W], 1, m![
+                    Rows / W = 1 #{!} (Rows / W),
+                    W,
+                    { Symbol<TopKBlocks<TOP_K, Block>> }
+                ]>(wave),
+            );
+        }
     }
 }
 
@@ -3209,7 +3297,7 @@ fn score_block_keys_shared_trf<
     Block,
     m![RowBlocks % ({ Symbol<BlockChunk<RowBlocks, Block>> })],
 > {
-    type Hp<H> = Symbol<IndexHeadsPad<H>>;
+    type Hp<H> = Symbol<SharedIdxHeadsPad<H>>;
     type Lr<W, Rb> = Symbol<SharedIdxLocalRows<W, Rb>>;
 
     let k_dm = preload_shared_index_k::<IndexDim, Pages, RowBlocks, Block, W, Chips>(
@@ -3227,9 +3315,9 @@ fn score_block_keys_shared_trf<
         Chips,
         WaveCl<W>,
         SharedIdxSl<W, RowBlocks>,
-        m![W % ({ Lr<W, RowBlocks> }), { Hp<IndexHeads> }],
+        m![W % ({ Lr<W, RowBlocks> }), { Hp<IndexHeads> } / 4, { Hp<IndexHeads> } % 4 # 8],
     > = DmTensor::new();
-    if const { IndexHeads::SIZE < IndexHeadsPad::<IndexHeads>::SIZE } {
+    if const { IndexHeads::SIZE < SharedIdxHeadsPad::<IndexHeads>::SIZE } {
         q_dm.view_mut()
             .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
         w_dm.view_mut().memset(0.0f32, &mut device.sub);
@@ -3247,7 +3335,7 @@ fn score_block_keys_shared_trf<
             Chips,
             WaveCl<W>,
             SharedIdxSl<W, RowBlocks>,
-            m![W % ({ Lr<W, RowBlocks> }), IndexHeads # ({ Hp<IndexHeads> })],
+            m![W % ({ Lr<W, RowBlocks> }), IndexHeads / 4, IndexHeads % 4 # 8],
         >()
     });
     score_block_keys_shared_dm::<IndexHeads, IndexDim, RowBlocks, Block, W, Chips>(
@@ -3271,7 +3359,7 @@ fn score_block_keys_shared_dm<
         SharedIdxSl<W, RowBlocks>,
         m![
             W % ({ Symbol<SharedIdxLocalRows<W, RowBlocks>> }),
-            { Symbol<IndexHeadsPad<IndexHeads>> },
+            { Symbol<SharedIdxHeadsPad<IndexHeads>> },
             IndexDim
         ],
     >,
@@ -3282,7 +3370,8 @@ fn score_block_keys_shared_dm<
         SharedIdxSl<W, RowBlocks>,
         m![
             W % ({ Symbol<SharedIdxLocalRows<W, RowBlocks>> }),
-            { Symbol<IndexHeadsPad<IndexHeads>> }
+            { Symbol<SharedIdxHeadsPad<IndexHeads>> } / 4,
+            { Symbol<SharedIdxHeadsPad<IndexHeads>> } % 4 # 8
         ],
     >,
     k_dm: &DmTensor<bf16, Chips, WaveCl<W>, SharedIdxSl<W, RowBlocks>, m![Block, IndexDim]>,
@@ -3294,9 +3383,12 @@ fn score_block_keys_shared_dm<
     Block,
     m![RowBlocks % ({ Symbol<BlockChunk<RowBlocks, Block>> })],
 > {
-    type Hp<H> = Symbol<IndexHeadsPad<H>>;
+    type Hp<H> = Symbol<SharedIdxHeadsPad<H>>;
     type Wh<W> = Symbol<WaveHalf<W>>;
     type Lr<W, Rb> = Symbol<SharedIdxLocalRows<W, Rb>>;
+    type Bc<Rb, Bk> = Symbol<BlockChunk<Rb, Bk>>;
+    type Gr<W> = Symbol<SharedIdxGatherRows<W>>;
+    type Gp<W> = Symbol<SharedIdxGatherPad<W>>;
     type SharedSl<W, Rb> = SharedIdxSl<W, Rb>;
 
     let k_trf: TrfTensor<
@@ -3312,21 +3404,6 @@ fn score_block_keys_shared_dm<
         .fetch::<m![Block % 8, Block / 8, IndexDim / 16], m![IndexDim % 16]>()
         .collect::<m![Block % 8, Block / 8, IndexDim / 16], m![IndexDim % 16]>()
         .to_trf();
-
-    let w_vrf: VrfTensor<
-        f32,
-        Chips,
-        WaveCl<W>,
-        SharedSl<W, RowBlocks>,
-        m![W % ({ Lr<W, RowBlocks> }), { Hp<IndexHeads> }],
-    > = device
-        .sub
-        .begin(w_dm.view())
-        .fetch::<m![W % ({ Lr<W, RowBlocks> }), { Hp<IndexHeads> } / 8], m![{ Hp<IndexHeads> } % 8]>()
-        .collect::<m![W % ({ Lr<W, RowBlocks> }), { Hp<IndexHeads> } / 8], m![
-            { Hp<IndexHeads> } % 8
-        ]>()
-        .to_vrf();
 
     let head_scores: DmTensor<
         bf16,
@@ -3368,7 +3445,13 @@ fn score_block_keys_shared_dm<
         Chips,
         WaveCl<W>,
         SharedSl<W, RowBlocks>,
-        m![W % ({ Lr<W, RowBlocks> }), Block, { Hp<IndexHeads> }],
+        m![
+            W % ({ Lr<W, RowBlocks> }),
+            Block / 8,
+            { Hp<IndexHeads> } / 4,
+            Block % 8,
+            { Hp<IndexHeads> } % 4 # 8
+        ],
     > = device
         .main
         .begin(head_scores.view())
@@ -3380,8 +3463,25 @@ fn score_block_keys_shared_dm<
             m![W % ({ Lr<W, RowBlocks> }), Block / 8, { Hp<IndexHeads> } / 4, Block % 8],
             m![{ Hp<IndexHeads> } % 4 # 16],
         >()
-        .commit_trim::<m![{ Hp<IndexHeads> } % 4]>()
+        .commit_trim::<m![{ Hp<IndexHeads> } % 4 # 8]>()
         .commit();
+
+    let w_vrf: VrfTensor<
+        f32,
+        Chips,
+        WaveCl<W>,
+        SharedSl<W, RowBlocks>,
+        m![W % ({ Lr<W, RowBlocks> }), { Hp<IndexHeads> } / 4, { Hp<IndexHeads> } % 4 # 8],
+    > = device
+        .sub
+        .begin(w_dm.view())
+        .fetch::<m![W % ({ Lr<W, RowBlocks> }), { Hp<IndexHeads> } / 4], m![
+            { Hp<IndexHeads> } % 4 # 8
+        ]>()
+        .collect::<m![W % ({ Lr<W, RowBlocks> }), { Hp<IndexHeads> } / 4], m![
+            { Hp<IndexHeads> } % 4 # 8
+        ]>()
+        .to_vrf();
 
     let token_scores: DmTensor<
         bf16,
@@ -3392,23 +3492,20 @@ fn score_block_keys_shared_dm<
     > = device
         .main
         .begin(head_scores_t.view())
-        .fetch::<m![W % ({ Lr<W, RowBlocks> }), Block, { Hp<IndexHeads> } / 8], m![
-            { Hp<IndexHeads> } % 8
+        .fetch::<m![W % ({ Lr<W, RowBlocks> }), Block / 8, { Hp<IndexHeads> } / 4, Block % 8], m![
+            { Hp<IndexHeads> } % 4 # 8
         ]>()
         .fetch_cast::<f32>()
-        .collect::<m![W % ({ Lr<W, RowBlocks> }), Block, { Hp<IndexHeads> } / 8], m![
-            { Hp<IndexHeads> } % 8
+        .collect::<m![W % ({ Lr<W, RowBlocks> }), Block / 8, { Hp<IndexHeads> } / 4, Block % 8], m![
+            { Hp<IndexHeads> } % 4 # 8
         ]>()
         .vector_init()
         .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<
-            m![W % ({ Lr<W, RowBlocks> }), Block, { Hp<IndexHeads> } / 4],
-            m![{ Hp<IndexHeads> } % 4],
-        >()
+        .vector_narrow_trim::<m![{ Hp<IndexHeads> } % 4]>()
         .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &w_vrf)
         .vector_intra_slice_reduce::<
-            IndexHeadsPad<IndexHeads>,
-            m![W % ({ Lr<W, RowBlocks> }), Block],
+            SharedIdxHeadsPad<IndexHeads>,
+            m![W % ({ Lr<W, RowBlocks> }), Block / 8, Block % 8],
             m![1 # 4],
         >(IntraSliceReduceOpF32::Add)
         .vector_widen_pad::<m![1 # 8]>()
@@ -3443,33 +3540,79 @@ fn score_block_keys_shared_dm<
         .commit_trim::<m![W % 4]>()
         .commit();
 
-    let gathered_rb: DmTensor<
-        bf16,
-        Chips,
-        WaveCl<W>,
-        m![W % ({ Wh<W> }) / ({ Lr<W, RowBlocks> }) # 256],
-        m![RowBlocks, W % ({ Lr<W, RowBlocks> })],
-    > = per_page.to_dm(&mut device.tdma);
-    let transposed_rb: DmTensor<
-        bf16,
-        Chips,
-        WaveCl<W>,
-        m![W % ({ Wh<W> }) / ({ Lr<W, RowBlocks> }) # 256],
-        m![RowBlocks / 4, W % ({ Lr<W, RowBlocks> }), RowBlocks % 4],
-    > = device
-        .main
-        .begin(gathered_rb.view())
-        .fetch::<m![RowBlocks / 4, W % ({ Lr<W, RowBlocks> }) / 4, RowBlocks % 4], m![W % 4]>()
-        .collect::<
-            m![RowBlocks / 4, W % ({ Lr<W, RowBlocks> }) / 4, RowBlocks % 4],
-            m![W % 4 # 16],
-        >()
-        .transpose::<m![RowBlocks / 4, W % ({ Lr<W, RowBlocks> }) / 4, W % 4], m![
-            RowBlocks % 4 # 16
-        ]>()
-        .commit_trim::<m![RowBlocks % 4]>()
-        .commit();
-    transposed_rb.to_dm(&mut device.tdma)
+    if const {
+        SharedIdxGatherRows::<W>::SIZE.is_multiple_of(4)
+            && BlockChunk::<RowBlocks, Block>::SIZE.is_multiple_of(4)
+            && BlockChunks::<RowBlocks, Block>::SIZE <= SharedIdxGatherPad::<W>::SIZE
+    } {
+        let gathered_rb: DmTensor<
+            bf16,
+            Chips,
+            WaveCl<W>,
+            m![W % ({ Wh<W> }) / ({ Gr<W> }), RowBlocks / ({ Bc<RowBlocks, Block> }) # ({ Gp<W> })],
+            m![RowBlocks % ({ Bc<RowBlocks, Block> }), W % ({ Gr<W> })],
+        > = per_page.to_dm(&mut device.tdma);
+        let transposed_rb: DmTensor<
+            bf16,
+            Chips,
+            WaveCl<W>,
+            m![W % ({ Wh<W> }) / ({ Gr<W> }), RowBlocks / ({ Bc<RowBlocks, Block> }) # ({ Gp<W> })],
+            m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 4, W % ({ Gr<W> }), RowBlocks % 4],
+        > = device
+            .main
+            .begin(gathered_rb.view())
+            .fetch::<
+                m![
+                    RowBlocks % ({ Bc<RowBlocks, Block> }) / 4,
+                    W % ({ Gr<W> }) / 4,
+                    RowBlocks % 4
+                ],
+                m![W % 4],
+            >()
+            .collect::<
+                m![
+                    RowBlocks % ({ Bc<RowBlocks, Block> }) / 4,
+                    W % ({ Gr<W> }) / 4,
+                    RowBlocks % 4
+                ],
+                m![W % 4 # 16],
+            >()
+            .transpose::<
+                m![RowBlocks % ({ Bc<RowBlocks, Block> }) / 4, W % ({ Gr<W> }) / 4, W % 4],
+                m![RowBlocks % 4 # 16],
+            >()
+            .commit_trim::<m![RowBlocks % 4]>()
+            .commit();
+        transposed_rb.to_dm(&mut device.tdma)
+    } else {
+        let gathered_rb: DmTensor<
+            bf16,
+            Chips,
+            WaveCl<W>,
+            m![W % ({ Wh<W> }) / ({ Lr<W, RowBlocks> }) # 256],
+            m![RowBlocks, W % ({ Lr<W, RowBlocks> })],
+        > = per_page.to_dm(&mut device.tdma);
+        let transposed_rb: DmTensor<
+            bf16,
+            Chips,
+            WaveCl<W>,
+            m![W % ({ Wh<W> }) / ({ Lr<W, RowBlocks> }) # 256],
+            m![RowBlocks / 4, W % ({ Lr<W, RowBlocks> }), RowBlocks % 4],
+        > = device
+            .main
+            .begin(gathered_rb.view())
+            .fetch::<m![RowBlocks / 4, W % ({ Lr<W, RowBlocks> }) / 4, RowBlocks % 4], m![W % 4]>()
+            .collect::<
+                m![RowBlocks / 4, W % ({ Lr<W, RowBlocks> }) / 4, RowBlocks % 4],
+                m![W % 4 # 16],
+            >()
+            .transpose::<m![RowBlocks / 4, W % ({ Lr<W, RowBlocks> }) / 4, W % 4], m![
+                RowBlocks % 4 # 16
+            ]>()
+            .commit_trim::<m![RowBlocks % 4]>()
+            .commit();
+        transposed_rb.to_dm(&mut device.tdma)
+    }
 }
 
 fn score_block_keys<

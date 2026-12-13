@@ -3929,13 +3929,8 @@ pub type Heads<Rows, KvHeads, Groups, Head, Chips = Chip> = DmTensor<
 
 /// Each shard's bias of its 64 slots, held per query row: a register operand repeats a single flit,
 /// so an operand eight flits wide names the `Groups` axis of the logits it multiplies.
-type Bias<Rows, KvHeads, Groups, Count = RowGroups<Rows>, Chips = Chip> = DmTensor<
-    f32,
-    Chips,
-    Cluster<Rows>,
-    CacheSlices<Rows, KvHeads>,
-    m![{ Count }, Groups, Cache % 64],
->;
+type Bias<Rows, KvHeads, Count = RowGroups<Rows>, Chips = Chip> =
+    DmTensor<f32, Chips, Cluster<Rows>, CacheSlices<Rows, KvHeads>, m![{ Count }, Cache % 64]>;
 
 pub(super) type Local<Rows, KvHeads, Groups, Head, const SCALE: usize, Chips = Chip> = shard::Local<
     Partition<Rows, KvHeads, Groups, Head, SCALE, RowGroups<Rows>, Chips>,
@@ -4039,7 +4034,7 @@ where
                     // Staged per window, not before the loop, a slice holds one window's bias
                     // however many a history spans, and a skipped window moves nothing.
                     let chunk = history.forward(&mut *device, at);
-                    let mut admitted = Bias::<Rows, KvHeads, Groups, RowGroups<Rows>, Chips>::new();
+                    let mut admitted = Bias::<Rows, KvHeads, RowGroups<Rows>, Chips>::new();
                     bias.view()
                         .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
                         .to_dm_view(&mut device.tdma, admitted.view_mut());
@@ -4239,7 +4234,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         Chips,
                         Cluster<Rows>,
                         PackedSlices<Rows, KvHeads, N>,
-                        m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+                        m![{ TileRows<Rows, N> }, Cache % 64],
                     > = DmTensor::new();
                     bias.view()
                         .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
@@ -4375,7 +4370,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Rows>,
             PackedSlices<Rows, KvHeads, N>,
-            m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+            m![{ TileRows<Rows, N> }, Cache % 64],
         >| {
             bias.view()
                 .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
@@ -4791,7 +4786,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Rows>,
             PackedSlices<Rows, KvHeads, N>,
-            m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+            m![{ TileRows<Rows, N> }, Cache % 64],
         >| {
             bias.view()
                 .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
@@ -4804,7 +4799,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Rows>,
             PackedSlices<Rows, KvHeads, N>,
-            m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+            m![{ TileRows<Rows, N> }, Cache % 64],
         >,
                            carry: &mut shard::Partial<
             Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
@@ -4970,7 +4965,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Rows>,
             PackedSlices<Rows, KvHeads, N>,
-            m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+            m![{ TileRows<Rows, N> }, Cache % 64],
         >| {
             bias.view()
                 .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
@@ -5112,7 +5107,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         Chips,
                         Cluster<Rows>,
                         PackedSlices<Rows, KvHeads, N>,
-                        m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+                        m![{ TileRows<Rows, N> }, Cache % 64],
                     >| {
                         bias.view()
                             .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
@@ -6039,7 +6034,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         Chips,
                         Cluster<Rows>,
                         PackedSlices<Rows, KvHeads, N>,
-                        m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+                        m![{ TileRows<Rows, N> }, Cache % 64],
                     >,
                                       all_weights: &mut DmTensor<
                         bf16,
@@ -6871,7 +6866,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Rows>,
             PackedSlices<Rows, KvHeads, N>,
-            m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+            m![{ TileRows<Rows, N> }, Cache % 64],
         >,
                            carry: &mut shard::Partial<
             Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
@@ -6922,7 +6917,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Rows>,
             PackedSlices<Rows, KvHeads, N>,
-            m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+            m![{ TileRows<Rows, N> }, Cache % 64],
         >,
                                carry: &mut shard::Partial<
             Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips>,
@@ -7013,7 +7008,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                             Chips,
                             Cluster<Rows>,
                             PackedSlices<Rows, KvHeads, N>,
-                            m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+                            m![{ TileRows<Rows, N> }, Cache % 64],
                         >|
                          -> (
                             TileWeight<Rows, KvHeads, Groups, N, Chips>,
@@ -8454,7 +8449,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Small>,
             PackedSlices<Small, KvHeads, N>,
-            m![{ TileRows<Small, N> }, Groups, Cache % 64],
+            m![{ TileRows<Small, N> }, Cache % 64],
         >| {
             // SAFETY: `PageRows` is a multiple of `Small`; tile 0 selects the first `Small` rows.
             unsafe {
@@ -8492,7 +8487,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Small>,
             PackedSlices<Small, KvHeads, N>,
-            m![{ TileRows<Small, N> }, Groups, Cache % 64],
+            m![{ TileRows<Small, N> }, Cache % 64],
         >,
                            carry: &mut shard::Partial<
             Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips>,
@@ -8536,7 +8531,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Small>,
             PackedSlices<Small, KvHeads, N>,
-            m![{ TileRows<Small, N> }, Groups, Cache % 64],
+            m![{ TileRows<Small, N> }, Cache % 64],
         >,
                                carry: &mut shard::Partial<
             Shards<Small, KvHeads, Groups, Head, SCALE, N, Chips>,
@@ -8703,12 +8698,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             ],
             m![KeyValue, BlockIndex % 4, Block, Head],
         >;
-        type SplitBias<Rows, KvHeads, Groups, WSlot, Chips> = DmTensor<
+        type SplitBias<Rows, KvHeads, WSlot, Chips> = DmTensor<
             f32,
             Chips,
             Cluster<Rows>,
             SplitSlices<Rows, KvHeads, WSlot>,
-            m![WinOne, Groups, Cache % 64],
+            m![WinOne, Cache % 64],
         >;
         type SplitProj<Rows, KvHeads, Groups, Head, WSlot, Chips> = DmTensor<
             bf16,
@@ -8774,7 +8769,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         w: usize|
          -> (
             SplitChunk<PageRows, KvHeads, Head, WinOne, Chips>,
-            SplitBias<PageRows, KvHeads, Groups, WinOne, Chips>,
+            SplitBias<PageRows, KvHeads, WinOne, Chips>,
         ) {
             let mut entries: HbmTensor<i32, Chips, m![{ Layout<PageRows>::Lanes }, BlockIndex]> =
                 HbmTensor::new();
@@ -8829,7 +8824,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 .to_dm(&mut device.tdma);
             let chunk: SplitChunk<PageRows, KvHeads, Head, WinOne, Chips> =
                 unsafe { in_dm.reshape() };
-            let mut admitted: SplitBias<PageRows, KvHeads, Groups, WinOne, Chips> = DmTensor::new();
+            let mut admitted: SplitBias<PageRows, KvHeads, WinOne, Chips> = DmTensor::new();
             unsafe {
                 bias.view().reshape::<Chips, m![
                     { RowGroups<PageRows> },
@@ -9042,7 +9037,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 .to_dm(&mut device.tdma);
             let chunk2: SplitChunk<PageRows, KvHeads, Head, WinPair, Chips> =
                 unsafe { in_dm2.reshape() };
-            let mut adm2: SplitBias<PageRows, KvHeads, Groups, WinPair, Chips> = DmTensor::new();
+            let mut adm2: SplitBias<PageRows, KvHeads, WinPair, Chips> = DmTensor::new();
             unsafe {
                 bias.view().reshape::<Chips, m![
                     { RowGroups<PageRows> },
@@ -9222,7 +9217,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                          q_idx: usize|
          -> (
             SplitChunk<PageRows, KvHeads, Head, WinQuad, Chips>,
-            SplitBias<PageRows, KvHeads, Groups, WinQuad, Chips>,
+            SplitBias<PageRows, KvHeads, WinQuad, Chips>,
         ) {
             let (entries, lengths): (
                 HbmTensor<i32, Chips, m![{ Layout<PageRows>::Lanes }, WinQuad, BlockIndex]>,
@@ -9315,8 +9310,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 .to_dm(&mut device.tdma);
             let chunk: SplitChunk<PageRows, KvHeads, Head, WinQuad, Chips> =
                 unsafe { in_dm.reshape() };
-            let mut admitted: SplitBias<PageRows, KvHeads, Groups, WinQuad, Chips> =
-                DmTensor::new();
+            let mut admitted: SplitBias<PageRows, KvHeads, WinQuad, Chips> = DmTensor::new();
             unsafe {
                 bias.view().reshape::<Chips, m![
                     { RowGroups<PageRows> },
@@ -9345,7 +9339,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         };
         let attend_fold_quad = |device: &mut Device,
                                 ch: &SplitChunk<PageRows, KvHeads, Head, WinQuad, Chips>,
-                                ad: &SplitBias<PageRows, KvHeads, Groups, WinQuad, Chips>,
+                                ad: &SplitBias<PageRows, KvHeads, WinQuad, Chips>,
                                 carry: &mut shard::Partial<
             SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
         >,
@@ -9378,7 +9372,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         let (ch0, ad0) = load_quad(device, 0);
         let attend_init_quad = |device: &mut Device,
                                 ch: &SplitChunk<PageRows, KvHeads, Head, WinQuad, Chips>,
-                                ad: &SplitBias<PageRows, KvHeads, Groups, WinQuad, Chips>,
+                                ad: &SplitBias<PageRows, KvHeads, WinQuad, Chips>,
                                 carry: &mut shard::Partial<
             SplitShards<PageRows, KvHeads, Groups, Head, SCALE, WinQuad, Chips>,
         >,
@@ -9665,7 +9659,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Rows>,
             PackedSlices<Rows, KvHeads, N>,
-            m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+            m![{ TileRows<Rows, N> }, Cache % 64],
         >| {
             bias.view()
                 .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
@@ -9864,8 +9858,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 rest,
                 |device, at| {
                     let chunk = history.forward(&mut *device, (at, pass));
-                    let mut admitted =
-                        Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>, Chips>::new();
+                    let mut admitted = Bias::<Rows, KvHeads, TileRows<Rows, N>, Chips>::new();
                     bias.view()
                         .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
                         .tile::<Tiles<Rows, N>, 1, m![
@@ -10061,7 +10054,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         let load_bias =
             |device: &mut Device,
              tile: usize,
-             admitted: &mut Bias<Rows, KvHeads, Groups, TileRows<Rows, N>, Chips>| {
+             admitted: &mut Bias<Rows, KvHeads, TileRows<Rows, N>, Chips>| {
                 bias.view()
                     .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
                     .tile::<Tiles<Rows, N>, 1, m![
@@ -10106,8 +10099,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 > = DmTensor::new();
                 #[unroll]
                 for tile in 0..tiles {
-                    let mut admitted =
-                        Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>, Chips>::new();
+                    let mut admitted = Bias::<Rows, KvHeads, TileRows<Rows, N>, Chips>::new();
                     load_bias(device, tile, &mut admitted);
                     let max_t =
                         <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::qk_exp_shared::<
@@ -10310,7 +10302,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
 
         for tile in 0..tiles {
             let chunk = history.forward(&mut *device, (at, Pass::<N>(tile)));
-            let mut admitted = Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>, Chips>::new();
+            let mut admitted = Bias::<Rows, KvHeads, TileRows<Rows, N>, Chips>::new();
             load_bias(device, tile, &mut admitted);
             if const { FIRST } {
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend::<
@@ -10507,7 +10499,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 Chips,
                 Cluster<Rows>,
                 PackedSlices<Rows, KvHeads, N>,
-                m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+                m![{ TileRows<Rows, N> }, Cache % 64],
             > = DmTensor::new();
             bias.view()
                 .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
@@ -10812,7 +10804,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Rows>,
             PackedSlices<Rows, KvHeads, N>,
-            m![{ TileRows<Rows, N> }, Groups, Cache % 64],
+            m![{ TileRows<Rows, N> }, Cache % 64],
         >| {
             bias.view()
                 .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
@@ -11218,7 +11210,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
 
         let load_win = |device: &mut Device, at: usize| {
             let chunk = history.forward(&mut *device, (at, Pass::<N>(tile)));
-            let mut admitted = Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>, Chips>::new();
+            let mut admitted = Bias::<Rows, KvHeads, TileRows<Rows, N>, Chips>::new();
             bias.view()
                 .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
                 .tile::<Tiles<Rows, N>, 1, m![
@@ -11264,7 +11256,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 Chips,
                 Cluster<Rows>,
                 CacheSlices<Rows, KvHeads>,
-                m![{ TileRows<Rows, N> }, Win2, Groups, Cache % 64],
+                m![{ TileRows<Rows, N> }, Win2, Cache % 64],
             > = DmTensor::new();
             // SAFETY: `Windows` is even; preload both windows' bias once before the two gathers.
             unsafe {
@@ -11315,7 +11307,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     all_bias.view().tile::<m![Win2], 1, m![
                         { TileRows<Rows, N> },
                         Win2 = 1 # Win2,
-                        Groups,
                         Cache % 64
                     ]>(0),
                 );
@@ -11338,7 +11329,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     all_bias.view().tile::<m![Win2], 1, m![
                         { TileRows<Rows, N> },
                         Win2 = 1 # Win2,
-                        Groups,
                         Cache % 64
                     ]>(1),
                     o,
@@ -11646,6 +11636,42 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             .commit_trim::<m![Head % 16]>()
             .commit();
 
+        let mut all_bias: DmTensor<
+            f32,
+            Chips,
+            Cluster<Rows>,
+            CacheSlices<Rows, KvHeads>,
+            m![{ TileRows<Rows, N> }, Win8, Cache % 64],
+        > = DmTensor::new();
+        // SAFETY: `Windows` is a multiple of 8; preload group-shared bias once before gathers.
+        unsafe {
+            bias.view().reshape::<Chips, m![
+                { Tiles<Rows, N> },
+                { TileRows<Rows, N> },
+                { Layout<Rows>::Lanes },
+                Windows / 8,
+                Win8,
+                Cache
+            ]>()
+        }
+        .tile::<Tiles<Rows, N>, 1, m![
+            { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+            { TileRows<Rows, N> },
+            { Layout<Rows>::Lanes },
+            Windows / 8,
+            Win8,
+            Cache
+        ]>(tile)
+        .tile::<m![Windows / 8], 1, m![
+            { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
+            { TileRows<Rows, N> },
+            { Layout<Rows>::Lanes },
+            Windows / 8 = 1 # (Windows / 8),
+            Win8,
+            Cache
+        ]>(0)
+        .to_dm_view(&mut device.tdma, all_bias.view_mut());
+
         let load_win = |device: &mut Device, at: usize| {
             // SAFETY: window `at` occupies contiguous slice `at` of `entries8`.
             let entries: TileEntries<Rows, N, Chips> = unsafe {
@@ -11668,22 +11694,19 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             // SAFETY: four 16-token blocks fill 64 shard slots in identical order.
             let chunk: Chunk<Rows, KvHeads, Head, TileRows<Rows, N>, Chips> =
                 unsafe { in_dm.reshape() };
-            let mut admitted = Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>, Chips>::new();
-            bias.view()
-                .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
-                .tile::<Tiles<Rows, N>, 1, m![
-                    { Tiles<Rows, N> } = 1 # ({ Tiles<Rows, N> }),
-                    { TileRows<Rows, N> },
-                    { Layout<Rows>::Lanes },
-                    Windows = 1 # Windows,
-                    Cache
-                ]>(tile)
-                .to_dm_view(&mut device.tdma, admitted.view_mut());
-            (chunk, admitted)
+            chunk
         };
 
-        let (mut chunk_cur, mut bias_cur) = load_win(device, 0);
-        let (chunk_1, bias_1) = load_win(device, 1);
+        let bias_at = |at: usize| {
+            all_bias.view().tile::<m![Win8], 1, m![
+                { TileRows<Rows, N> },
+                Win8 = 1 # Win8,
+                Cache % 64
+            ]>(at)
+        };
+
+        let mut chunk_cur = load_win(device, 0);
+        let chunk_1 = load_win(device, 1);
         let (mut o, mut m, mut l) =
             <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_first::<
                 TileRows<Rows, N>,
@@ -11699,15 +11722,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 chunk_cur
                     .view()
                     .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
-                bias_cur.view(),
+                bias_at(0),
             );
         drop(chunk_cur);
-        drop(bias_cur);
         chunk_cur = chunk_1;
-        bias_cur = bias_1;
         #[unroll]
         for at in 1..7 {
-            let (chunk_next, bias_next) = load_win(device, at + 1);
+            let chunk_next = load_win(device, at + 1);
             (o, m, l) =
                 <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_next::<
                     TileRows<Rows, N>,
@@ -11723,15 +11744,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     chunk_cur
                         .view()
                         .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
-                    bias_cur.view(),
+                    bias_at(at),
                     o,
                     m,
                     l,
                 );
             drop(chunk_cur);
-            drop(bias_cur);
             chunk_cur = chunk_next;
-            bias_cur = bias_next;
         }
         on_tail(device);
         (o, m, l) =
@@ -11749,13 +11768,13 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                 chunk_cur
                     .view()
                     .tile::<m![KeyValue], 1, Half<TileRows<Rows, N>, Head>>(1),
-                bias_cur.view(),
+                bias_at(7),
                 o,
                 m,
                 l,
             );
         drop(chunk_cur);
-        drop(bias_cur);
+        drop(all_bias);
         let merged =
             <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::merge_online(
                 device, o, m, l,
@@ -11858,7 +11877,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
             Chips,
             Cluster<Rows>,
             CacheSlices<Rows, KvHeads>,
-            m![Tiles4, { TileRows<Rows, N> }, Win2, Groups, Cache % 64],
+            m![Tiles4, { TileRows<Rows, N> }, Win2, Cache % 64],
         > = DmTensor::new();
         // SAFETY: load all 4 tiles x 2 windows bias once so all 8 KV gathers run back-to-back.
         unsafe {
@@ -11932,14 +11951,12 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                     Tiles4 = 1 # Tiles4,
                     { TileRows<Rows, N> },
                     Win2,
-                    Groups,
                     Cache % 64
                 ]>(tile)
                 .tile::<m![Win2], 1, m![
                     Tiles4 = 1 # Tiles4,
                     { TileRows<Rows, N> },
                     Win2 = 1 # Win2,
-                    Groups,
                     Cache % 64
                 ]>(at)
         };
@@ -12092,7 +12109,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
 
         let load_win = |device: &mut Device, tile: usize, at: usize| {
             let chunk = history.forward(&mut *device, (at, Pass::<N>(tile)));
-            let mut admitted = Bias::<Rows, KvHeads, Groups, TileRows<Rows, N>, Chips>::new();
+            let mut admitted = Bias::<Rows, KvHeads, TileRows<Rows, N>, Chips>::new();
             bias.view()
                 .tile::<m![Windows], 1, m![Rows, Windows = 1 # Windows, Cache]>(at)
                 .tile::<Tiles<Rows, N>, 1, m![
@@ -12297,7 +12314,7 @@ fn attend<
     device: &mut Device,
     query: &Query<Rows, KvHeads, Groups, Head, RowGroups<Rows>, Chips>,
     chunk: &Chunk<Rows, KvHeads, Head, RowGroups<Rows>, Chips>,
-    bias: &Bias<Rows, KvHeads, Groups, RowGroups<Rows>, Chips>,
+    bias: &Bias<Rows, KvHeads, RowGroups<Rows>, Chips>,
 ) -> (
     Partial<Rows, KvHeads, Groups, Head, SCALE, Chips>,
     Local<Rows, KvHeads, Groups, Head, SCALE, Chips>,
@@ -12324,7 +12341,7 @@ fn attend<
                     { Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, KeyValue = 1 # 2, Cache % 64, Head
                 ]>(tile),
             bias.view()
-                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Cache % 64]>(tile),
+                .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 # ({ Tiles<Rows> }), { TileRows<Rows> }, Cache % 64]>(tile),
             partial
                 .view_mut()
                 .tile::<Tiles<Rows>, 1, m![{ Tiles<Rows> } = 1 #{!} ({ Tiles<Rows> }), { TileRows<Rows> }, Groups, Head]>(tile),
@@ -13128,7 +13145,7 @@ mod tests {
     ) {
         let chunk: super::Chunk<Eight, KvHeads, Head> = source.to_dm(&mut device.tdma);
         let query: super::Query<Eight, KvHeads, Groups, Head> = query.to_dm(&mut device.tdma);
-        let bias: super::Bias<Eight, KvHeads, Groups> = bias.to_dm(&mut device.tdma);
+        let bias: super::Bias<Eight, KvHeads> = bias.to_dm(&mut device.tdma);
         <super::Partition<Eight, KvHeads, Groups, Head, INVERSE_ROOT> as Partition>::windows(
             device,
             0,

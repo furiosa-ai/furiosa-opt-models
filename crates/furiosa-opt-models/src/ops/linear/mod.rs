@@ -98,6 +98,19 @@ impl<'x, In: AxisName, Out: AxisName, P: AxisName, Chips: M>
         device: &mut Device,
         input: &'x crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, In]>>,
     ) -> crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Out]>> {
+        if const {
+            (P::SIZE == 32 || P::SIZE == 64)
+                && In::SIZE.is_multiple_of(16 * 8)
+                && P::SIZE * (In::SIZE / 16) * 2 <= crate::specialize::TRF
+                && Out::SIZE.is_multiple_of(16 * 16)
+                && Out::SIZE / 32 <= 16
+        } {
+            return crate::tensor::live::Small(rows::forward_small_bf16::<In, Out, P, Chips>(
+                device,
+                &input.0,
+                &self.affine.weight,
+            ));
+        }
         type Pad<P> = Symbol<SmallBf16Pad<P>>;
         const {
             assert!(SmallBf16Pad::<P>::SIZE.is_multiple_of(128));

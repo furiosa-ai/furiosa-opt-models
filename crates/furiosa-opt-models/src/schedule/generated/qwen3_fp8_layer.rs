@@ -3,26 +3,6 @@
 use furiosa_opt_core::prelude::*;
 use furiosa_opt_core::{Begin, Context, Mapping, Method, Module, Quant, Transfer};
 
-pub struct DmHiddenRows;
-
-impl Mapping for DmHiddenRows {
-    type Sequence = m![1];
-    type Chip = m![1];
-    type Cluster = m![2];
-    type Slice = m![8, 32];
-    type InSlice = m![4, 16, 128];
-}
-
-pub struct DmKeptGateUp;
-
-impl Mapping for DmKeptGateUp {
-    type Sequence = m![1];
-    type Chip = m![1];
-    type Cluster = m![2];
-    type Slice = m![256];
-    type InSlice = m![4, 6, 8, 256];
-}
-
 pub struct DmQuantHidden;
 
 impl Mapping for DmQuantHidden {
@@ -31,16 +11,6 @@ impl Mapping for DmQuantHidden {
     type Cluster = m![2];
     type Slice = m![8, 32];
     type InSlice = m![4, 16, 128];
-}
-
-pub struct DmQuantInter;
-
-impl Mapping for DmQuantInter {
-    type Sequence = m![1];
-    type Chip = m![1];
-    type Cluster = m![2];
-    type Slice = m![4, 64];
-    type InSlice = m![4, 8, 192];
 }
 
 pub fn qwen3_fp8_layer_step(
@@ -54,7 +24,7 @@ pub fn qwen3_fp8_layer_step(
     cache: &crate::models::decoder::attention::qwen3::fp8_block::AttnBlocks,
     pages: &crate::models::decoder::attention::qwen3::fp8_block::AttnPages,
     live_n: usize,
-) -> crate::models::decoder::attention::qwen3::fp8_block::DmResidualPair {
+) -> crate::models::decoder::attention::qwen3::fp8_block::DmCarryNext {
     let qkv = model.qkv_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
@@ -79,59 +49,47 @@ pub fn qwen3_fp8_layer_step(
         &mut (),
         (&q_rot, cache, pages, res, &model.o_proj, live_n),
     );
+    let (post_w, _s_pn) = model.post_norm.forward(
+        device,
+        Method::<{ Context::Tdma }, { Transfer::Tdma }, { Quant::Inherit }>,
+        &mut (),
+        Begin(()),
+    );
     let attn_q = model.quant_o.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
         (&attn_o.0, live_n),
     );
-    let o = model.o_proj.forward(
+    let o_gu = model.o_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut (),
-        (&attn_q, &attn_o.1, live_n),
-    );
-    let (post_w, _s_pn) = model.post_norm.forward(
-        device,
-        Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
-        &mut (),
-        Begin(()),
-    );
-    let (gu_slab, _s_gu) = model.gate_up.forward(
-        device,
-        Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
-        &mut (),
-        Begin((res, live_n)),
+        (&attn_q, &attn_o.1, res, &model.gate_up, live_n),
     );
     let post = model.post_norm.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Bf16 }>,
         &mut (),
-        (res, &o, &post_w, live_n),
+        (res, &o_gu.0, &post_w, live_n),
     );
-    let gu = model.gate_up.forward(
+    let mut gu_dn = model.gate_up.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut (),
-        (&post.1, &gu_slab, live_n),
-    );
-    let (dn_slab, _s_dn) = model.down_proj.forward(
-        device,
-        Method::<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
-        &mut (),
-        Begin((res, live_n)),
+        (&post.1, &o_gu.1, res, &model.down_proj, live_n),
     );
     let act_q = model.swiglu_quant.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Noop }, { Quant::Fp8 }>,
         &mut (),
-        (&gu, live_n),
+        (&gu_dn.0, live_n),
     );
-    let down = model.down_proj.forward(
+    let dn_qkv = model.down_proj.forward(
         device,
         Method::<{ Context::Main }, { Transfer::Tdma }, { Quant::Fp8 }>,
         &mut (),
-        (&act_q, &dn_slab, live_n),
+        (&act_q, &mut gu_dn.1, res, &model.qkv_proj, live_n),
     );
-    (post.0, down)
+    (post.0, dn_qkv.0, dn_qkv.1)
 }

@@ -3766,6 +3766,142 @@ pub(crate) fn forward_small_bf16_pair<
     (o0, o1)
 }
 
+pub(crate) fn forward_small_bf16<I: AxisName, O: AxisName, P: AxisName, Chips: M>(
+    device: &mut Device,
+    input: &HbmTensor<bf16, Chips, m![P, I]>,
+    weight: &HbmTensor<bf16, Chips, m![O, I]>,
+) -> HbmTensor<bf16, Chips, m![P, O]> {
+    type SingleCl = m![1 # 2];
+
+    #[derive(Clone, Debug)]
+    struct K16<I>(PhantomData<I>);
+    impl<I: AxisName> AxisName for K16<I> {
+        const NAME: Ident = Ident::new("SmallBfK16");
+        const SIZE: usize = I::SIZE / 16;
+    }
+    #[derive(Clone, Debug)]
+    struct OutSlice16<O>(PhantomData<O>);
+    impl<O: AxisName> AxisName for OutSlice16<O> {
+        const NAME: Ident = Ident::new("SmallBfOutSlice16");
+        const SIZE: usize = O::SIZE / 16;
+    }
+    #[derive(Clone, Debug)]
+    struct OutKept16<O>(PhantomData<O>);
+    impl<O: AxisName> AxisName for OutKept16<O> {
+        const NAME: Ident = Ident::new("SmallBfOutKept16");
+        const SIZE: usize = O::SIZE / 32;
+    }
+    #[derive(Clone, Debug)]
+    struct OutQuart<O>(PhantomData<O>);
+    impl<O: AxisName> AxisName for OutQuart<O> {
+        const NAME: Ident = Ident::new("SmallBfOutQuart");
+        const SIZE: usize = O::SIZE / 4;
+    }
+    type Kc<I> = Symbol<K16<I>>;
+    type Ns<O> = Symbol<OutSlice16<O>>;
+    type Nr<O> = Symbol<OutKept16<O>>;
+    type Oq<O> = Symbol<OutQuart<O>>;
+
+    const {
+        assert!(P::SIZE == 32 || P::SIZE == 64);
+        assert!(I::SIZE.is_multiple_of(16 * 8));
+        assert!(P::SIZE * (I::SIZE / 16) * 2 <= crate::specialize::TRF);
+        assert!(O::SIZE.is_multiple_of(16 * 16) && O::SIZE / 32 <= 16);
+    }
+
+    let in_dm: DmTensor<
+        bf16,
+        Chips,
+        SingleCl,
+        m![O / ({ Ns<O> }), I / ({ Kc<I> })],
+        m![P, I % ({ Kc<I> })],
+    > = input.to_dm(&mut device.tdma);
+    let w_dm: DmTensor<
+        bf16,
+        Chips,
+        SingleCl,
+        m![O / ({ Ns<O> }), I / ({ Kc<I> })],
+        m![O % ({ Ns<O> }), I % ({ Kc<I> })],
+    > = weight.to_dm(&mut device.tdma);
+    let reg: TrfTensor<
+        bf16,
+        Chips,
+        SingleCl,
+        m![O / ({ Ns<O> }), I / ({ Kc<I> })],
+        m![P % 8],
+        m![I % ({ Kc<I> }) / 4, P / 32, P % 32 / 8, I % 4],
+    > = device
+        .sub
+        .begin(in_dm.view())
+        .fetch::<m![P % 8, I % ({ Kc<I> }) / 4, P / 32], m![P % 32 / 8, I % 4]>()
+        .collect::<m![P % 8, I % ({ Kc<I> }) / 4, P / 32], m![P % 32 / 8, I % 4]>()
+        .to_trf();
+
+    let mut kept: DmTensor<
+        bf16,
+        Chips,
+        SingleCl,
+        m![O / ({ Ns<O> }), O % ({ Ns<O> }) / ({ Nr<O> }), P / 8 # 8],
+        m![P % 8, O % ({ Nr<O> })],
+    > = DmTensor::new();
+    let sums = device
+        .main
+        .begin(w_dm.view())
+        .fetch::<m![O % ({ Ns<O> }) / 8, I % ({ Kc<I> }) / 4, O % 8 / 4], m![O % 4, I % 4]>()
+        .collect::<m![(O % ({ Ns<O> }) / 8, I % ({ Kc<I> }) / 4), O % 8 / 4], m![O % 4, I % 4]>()
+        .contract_outer::<
+            m![O % ({ Ns<O> }) / 8, I % ({ Kc<I> }) / 4, P / 8],
+            m![O % 8, I % 4],
+            _,
+            _,
+            _,
+        >(&reg)
+        .contract_packet::<m![O % 8]>()
+        .contract_time::<m![O % ({ Ns<O> }) / 8, P / 8]>()
+        .contract_lane::<m![O % ({ Ns<O> }) / 8, P / 8, O % 8], m![P % 8]>(LaneMode::Interleaved)
+        .vector_init()
+        .vector_inter_slice_reduce::<
+            m![O / ({ Ns<O> }), O % ({ Ns<O> }) / ({ Nr<O> }), P / 8 # 8],
+            m![O % ({ Nr<O> }) / 8, O % 8],
+        >(InterSliceReduceOpF32::Add)
+        .vector_final();
+    Rounded::tail::<_, _, _, _, m![P % 8], m![O % ({ Nr<O> }) / 4, P % 8], m![O % 4], _, _>(
+        sums,
+        kept.view_mut(),
+    );
+
+    // SAFETY: `(O / Ns, O % Ns / Nr)` and `(O / Oq, O % Oq / Nr)` both partition `O / Nr = 32`.
+    let split: DmTensorView<
+        '_,
+        bf16,
+        Chips,
+        SingleCl,
+        m![O / ({ Oq<O> }), O % ({ Oq<O> }) / ({ Nr<O> }), P / 8 # 8],
+        m![P % 8, O % ({ Nr<O> })],
+    > = unsafe { kept.view().reshape() };
+    let out_dm: DmTensor<
+        bf16,
+        Chips,
+        SingleCl,
+        m![O / ({ Oq<O> }), P % 8, P / 8 # 8],
+        m![O % ({ Oq<O> })],
+    > = device
+        .sub
+        .begin(split)
+        .fetch::<m![P % 8], m![O % ({ Nr<O> }) # 16]>()
+        .switch::<m![O / ({ Oq<O> }), P % 8, P / 8 # 8], m![O % ({ Oq<O> }) / ({ Nr<O> })]>(
+            SwitchConfig::InterTranspose {
+                slice1: 8,
+                slice0: 8,
+                time0: 1,
+            },
+        )
+        .collect::<m![O % ({ Oq<O> }) / ({ Nr<O> })], m![O % ({ Nr<O> }) # 16]>()
+        .commit_trim::<m![O % ({ Nr<O> })]>()
+        .commit();
+    out_dm.to_hbm(&mut device.tdma)
+}
+
 impl<P: AxisName, S: AxisName, Width: AxisName, Chips: M>
     crate::Op<(
         &crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Width]>>,

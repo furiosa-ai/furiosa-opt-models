@@ -6,6 +6,7 @@
 //!   `Broadcast1`.
 
 use core::borrow::Borrow;
+use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
@@ -36,12 +37,34 @@ type Pk<I, O, Tile> = Symbol<PacketK<I, O, Tile>>;
 type Po<I, O, Tile> = Symbol<PacketOut<I, O, Tile>>;
 
 #[derive(Clone, Debug)]
+struct HalfNs<I, O, R>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName> AxisName for HalfNs<I, O, R> {
+    const NAME: Ident = Ident::new("Fp8HalfSliceOut");
+    const SIZE: usize = <super::SliceOutputs<I, O, R> as AxisName>::SIZE / 2;
+}
+
+type Hns<I, O, R> = Symbol<HalfNs<I, O, R>>;
+
+#[derive(Clone, Debug)]
+struct QuarterNs<I, O, R>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName> AxisName for QuarterNs<I, O, R> {
+    const NAME: Ident = Ident::new("Fp8QuarterSliceOut");
+    const SIZE: usize = <super::SliceOutputs<I, O, R> as AxisName>::SIZE / 4;
+}
+
+type Qns<I, O, R> = Symbol<QuarterNs<I, O, R>>;
+
+#[derive(Clone, Debug)]
 struct Fp8C0Span<const N: usize>;
 
 impl<const N: usize> AxisName for Fp8C0Span<N> {
     const NAME: Ident = Ident::new("Fp8DmC0Span");
     const SIZE: usize = if N >= 64 { 64 } else { N };
 }
+
+pub(crate) struct SliceMode<const M: usize>;
 
 pub struct Fp8Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName = DefaultTile> {
     pub(crate) codes: DmTensor<
@@ -69,7 +92,7 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Tile: AxisName> Default
 }
 
 impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chips, Tile> {
-    pub(crate) fn run_paired_with_reg<R: AxisName, Tr: M, const C0: usize>(
+    pub(crate) fn run_paired_with_reg_guest<R: AxisName, Tr: M, const C0: usize>(
         &self,
         device: &mut Device,
         register: &TrfTensor<
@@ -88,6 +111,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
             m![{ Symbol<C0Rows<I, O, R, C0>> } % 8],
         >,
         slab0: &Fp8Slab<I, O, R, Chips, Tile>,
+        mut on_before_main: impl FnMut(&mut Device),
         mut on_pass: impl FnMut(&mut Device, &PairedPassOut<I, O, R, Chips, C0>, usize),
     ) {
         let half_passes = PairedHalfPasses::<I, O, R>::SIZE;
@@ -106,6 +130,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         };
         let mut kept: PairedPassOut<I, O, R, Chips, C0> = DmTensor::new();
         if const { PairedHalfPasses::<I, O, R>::SIZE == 1 } {
+            on_before_main(device);
             contract_paired_generic(device, c0, sc0.view(), register, act_scale, kept.view_mut());
             on_pass(device, &kept, 0);
         } else {
@@ -139,6 +164,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
                 slab = next;
             }
             let last = half_passes - 1;
+            on_before_main(device);
             if const { PairedHalfPasses::<I, O, R>::SIZE % 2 == 0 } {
                 contract_paired_generic(
                     device,
@@ -165,6 +191,57 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         }
     }
 
+    pub(crate) fn run_paired_with_reg<R: AxisName, Tr: M, const C0: usize>(
+        &self,
+        device: &mut Device,
+        register: &TrfTensor<
+            f8e4m3,
+            Chips,
+            PairedCluster<O>,
+            Slices<I, O, R>,
+            m![{ Symbol<C0Rows<I, O, R, C0>> } % 8],
+            Tr,
+        >,
+        act_scale: &VrfTensor<
+            f32,
+            Chips,
+            PairedCluster<O>,
+            PairedKept<I, O, R, C0>,
+            m![{ Symbol<C0Rows<I, O, R, C0>> } % 8],
+        >,
+        slab0: &Fp8Slab<I, O, R, Chips, Tile>,
+        on_pass: impl FnMut(&mut Device, &PairedPassOut<I, O, R, Chips, C0>, usize),
+    ) {
+        self.run_paired_with_reg_guest::<R, Tr, C0>(
+            device,
+            register,
+            act_scale,
+            slab0,
+            |_| {},
+            on_pass,
+        );
+    }
+
+    pub(crate) fn run_dm_paired_8_pref_guest<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        rows: &DmQuantized<R, I, P, Chips>,
+        slab0: &Fp8Slab<I, O, R, Chips, Tile>,
+        on_before_main: impl FnMut(&mut Device),
+        on_pass: impl FnMut(&mut Device, &PairedPassOut<I, O, R, Chips, 8>, usize),
+    ) {
+        let reg = fill_dm_c0_8::<I, O, R, P, Chips, Tile>(device, rows);
+        let act_scale = load_dm_act_scale_c0_8::<I, O, R, P, Chips>(device, rows);
+        self.run_paired_with_reg_guest::<R, _, 8>(
+            device,
+            &reg,
+            &act_scale,
+            slab0,
+            on_before_main,
+            on_pass,
+        );
+    }
+
     pub(crate) fn run_dm_paired_8_pref<R: AxisName, const P: usize>(
         &self,
         device: &mut Device,
@@ -172,9 +249,27 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         slab0: &Fp8Slab<I, O, R, Chips, Tile>,
         on_pass: impl FnMut(&mut Device, &PairedPassOut<I, O, R, Chips, 8>, usize),
     ) {
-        let reg = fill_dm_c0_8::<I, O, R, P, Chips, Tile>(device, rows);
-        let act_scale = load_dm_act_scale_c0_8::<I, O, R, P, Chips>(device, rows);
-        self.run_paired_with_reg::<R, _, 8>(device, &reg, &act_scale, slab0, on_pass);
+        self.run_dm_paired_8_pref_guest::<R, P>(device, rows, slab0, |_| {}, on_pass);
+    }
+
+    pub(crate) fn run_dm_paired_32_pref_guest<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        rows: &DmQuantized<R, I, P, Chips>,
+        slab0: &Fp8Slab<I, O, R, Chips, Tile>,
+        on_before_main: impl FnMut(&mut Device),
+        on_pass: impl FnMut(&mut Device, &PairedPassOut<I, O, R, Chips, 32>, usize),
+    ) {
+        let reg = fill_dm_c0_32::<I, O, R, P, Chips, Tile>(device, rows);
+        let act_scale = load_dm_act_scale_c0::<I, O, R, P, Chips, 32>(device, rows);
+        self.run_paired_with_reg_guest::<R, _, 32>(
+            device,
+            &reg,
+            &act_scale,
+            slab0,
+            on_before_main,
+            on_pass,
+        );
     }
 
     pub(crate) fn run_dm_paired_32_pref<R: AxisName, const P: usize>(
@@ -184,9 +279,27 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         slab0: &Fp8Slab<I, O, R, Chips, Tile>,
         on_pass: impl FnMut(&mut Device, &PairedPassOut<I, O, R, Chips, 32>, usize),
     ) {
-        let reg = fill_dm_c0_32::<I, O, R, P, Chips, Tile>(device, rows);
-        let act_scale = load_dm_act_scale_c0::<I, O, R, P, Chips, 32>(device, rows);
-        self.run_paired_with_reg::<R, _, 32>(device, &reg, &act_scale, slab0, on_pass);
+        self.run_dm_paired_32_pref_guest::<R, P>(device, rows, slab0, |_| {}, on_pass);
+    }
+
+    pub(crate) fn run_dm_paired_64_pref_guest<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        rows: &DmQuantized<R, I, P, Chips>,
+        slab0: &Fp8Slab<I, O, R, Chips, Tile>,
+        on_before_main: impl FnMut(&mut Device),
+        on_pass: impl FnMut(&mut Device, &PairedPassOut<I, O, R, Chips, 64>, usize),
+    ) {
+        let reg = fill_dm_bcast_64::<I, O, R, P, Chips, Tile>(device, rows);
+        let act_scale = load_dm_act_scale_c0::<I, O, R, P, Chips, 64>(device, rows);
+        self.run_paired_with_reg_guest::<R, _, 64>(
+            device,
+            &reg,
+            &act_scale,
+            slab0,
+            on_before_main,
+            on_pass,
+        );
     }
 
     pub(crate) fn run_dm_paired_64_pref<R: AxisName, const P: usize>(
@@ -196,10 +309,27 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         slab0: &Fp8Slab<I, O, R, Chips, Tile>,
         on_pass: impl FnMut(&mut Device, &PairedPassOut<I, O, R, Chips, 64>, usize),
     ) {
-        // Issue `sub` `Broadcast1` BEFORE `act_scale` TDMA so it overlaps `slab0` weight DMA 100%!
-        let reg = fill_dm_bcast_64::<I, O, R, P, Chips, Tile>(device, rows);
-        let act_scale = load_dm_act_scale_c0::<I, O, R, P, Chips, 64>(device, rows);
-        self.run_paired_with_reg::<R, _, 64>(device, &reg, &act_scale, slab0, on_pass);
+        self.run_dm_paired_64_pref_guest::<R, P>(device, rows, slab0, |_| {}, on_pass);
+    }
+
+    pub(crate) fn run_dm_paired_128_pref_guest<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        rows: &DmQuantized<R, I, P, Chips>,
+        slab0: &Fp8Slab<I, O, R, Chips, Tile>,
+        on_before_main: impl FnMut(&mut Device),
+        on_pass: impl FnMut(&mut Device, &PairedPassOut<I, O, R, Chips, 128>, usize),
+    ) {
+        let reg = fill_dm_bcast_128::<I, O, R, P, Chips, Tile>(device, rows);
+        let act_scale = load_dm_act_scale_c0::<I, O, R, P, Chips, 128>(device, rows);
+        self.run_paired_with_reg_guest::<R, _, 128>(
+            device,
+            &reg,
+            &act_scale,
+            slab0,
+            on_before_main,
+            on_pass,
+        );
     }
 
     pub(crate) fn run_dm_paired_128_pref<R: AxisName, const P: usize>(
@@ -209,10 +339,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         slab0: &Fp8Slab<I, O, R, Chips, Tile>,
         on_pass: impl FnMut(&mut Device, &PairedPassOut<I, O, R, Chips, 128>, usize),
     ) {
-        // Issue `sub` `Broadcast1` BEFORE `act_scale` TDMA so it overlaps `slab0` weight DMA 100%!
-        let reg = fill_dm_bcast_128::<I, O, R, P, Chips, Tile>(device, rows);
-        let act_scale = load_dm_act_scale_c0::<I, O, R, P, Chips, 128>(device, rows);
-        self.run_paired_with_reg::<R, _, 128>(device, &reg, &act_scale, slab0, on_pass);
+        self.run_dm_paired_128_pref_guest::<R, P>(device, rows, slab0, |_| {}, on_pass);
     }
 
     pub(crate) fn run_hbm_blocks<R: AxisName, const P: usize>(
@@ -701,6 +828,62 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         self.forward_dm_to_hbm_pref(device, rows, &slab0, live, output);
     }
 
+    fn finish_paired_with_reg_guest<R: AxisName, Tr: M, const P_OUT: usize, const C0: usize>(
+        &self,
+        device: &mut Device,
+        reg: &TrfTensor<
+            f8e4m3,
+            Chips,
+            PairedCluster<O>,
+            Slices<I, O, R>,
+            m![{ Symbol<C0Rows<I, O, R, C0>> } % 8],
+            Tr,
+        >,
+        act_scale: &VrfTensor<
+            f32,
+            Chips,
+            PairedCluster<O>,
+            PairedKept<I, O, R, C0>,
+            m![{ Symbol<C0Rows<I, O, R, C0>> } % 8],
+        >,
+        slab0: &Fp8Slab<I, O, R, Chips, Tile>,
+        on_before_main: impl FnMut(&mut Device),
+        output: &mut DmRows<R, O, P_OUT, Chips>,
+    ) {
+        if const { Passes::<I, O, R>::SIZE == 2 } {
+            self.run_paired_with_reg_guest::<R, _, C0>(
+                device,
+                reg,
+                act_scale,
+                slab0,
+                on_before_main,
+                |d, k, _p| {
+                    store_paired_pass_dm_rows::<I, O, R, P_OUT, Chips, C0>(d, k, output);
+                },
+            );
+        } else {
+            let mut acc: PairedKeptDm<I, O, R, Chips, C0> = DmTensor::new();
+            self.run_paired_with_reg_guest::<R, _, C0>(
+                device,
+                reg,
+                act_scale,
+                slab0,
+                on_before_main,
+                |d, k, p| {
+                    k.view().to_dm_view(
+                        &mut d.tdma,
+                        acc.view_mut().tile::<m![{ Php<I, O, R> }], 1, m![
+                            { Php<I, O, R> } = 1 #{!} ({ Php<I, O, R> }),
+                            { Symbol<C0Rows<I, O, R, C0>> } % 8,
+                            O % ({ Nr<I, O, R> })
+                        ]>(p),
+                    );
+                },
+            );
+            store_paired_dm_rows::<I, O, R, P_OUT, Chips, C0>(device, &acc, output);
+        }
+    }
+
     fn finish_paired_with_reg<R: AxisName, Tr: M, const P_OUT: usize, const C0: usize>(
         &self,
         device: &mut Device,
@@ -722,24 +905,14 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         slab0: &Fp8Slab<I, O, R, Chips, Tile>,
         output: &mut DmRows<R, O, P_OUT, Chips>,
     ) {
-        if const { Passes::<I, O, R>::SIZE == 2 } {
-            self.run_paired_with_reg::<R, _, C0>(device, reg, act_scale, slab0, |d, k, _p| {
-                store_paired_pass_dm_rows::<I, O, R, P_OUT, Chips, C0>(d, k, output);
-            });
-        } else {
-            let mut acc: PairedKeptDm<I, O, R, Chips, C0> = DmTensor::new();
-            self.run_paired_with_reg::<R, _, C0>(device, reg, act_scale, slab0, |d, k, p| {
-                k.view().to_dm_view(
-                    &mut d.tdma,
-                    acc.view_mut().tile::<m![{ Php<I, O, R> }], 1, m![
-                        { Php<I, O, R> } = 1 #{!} ({ Php<I, O, R> }),
-                        { Symbol<C0Rows<I, O, R, C0>> } % 8,
-                        O % ({ Nr<I, O, R> })
-                    ]>(p),
-                );
-            });
-            store_paired_dm_rows::<I, O, R, P_OUT, Chips, C0>(device, &acc, output);
-        }
+        self.finish_paired_with_reg_guest::<R, Tr, P_OUT, C0>(
+            device,
+            reg,
+            act_scale,
+            slab0,
+            |_| {},
+            output,
+        );
     }
 
     pub(crate) fn forward_dm_to_dm_rows<R: AxisName, const P: usize, const P_OUT: usize>(
@@ -748,6 +921,36 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         rows: &DmQuantized<R, I, P, Chips>,
         slab0: &Fp8Slab<I, O, R, Chips, Tile>,
         live: usize,
+    ) -> DmRows<R, O, P_OUT, Chips> {
+        let mut unit = ();
+        self.forward_dm_to_dm_rows_guest::<R, P, P_OUT, ()>(
+            device,
+            rows,
+            slab0,
+            live,
+            &mut unit,
+            |_, _| {},
+            |_, _| {},
+            |_, _| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_dm_to_dm_rows_guest<
+        R: AxisName,
+        const P: usize,
+        const P_OUT: usize,
+        S,
+    >(
+        &self,
+        device: &mut Device,
+        rows: &DmQuantized<R, I, P, Chips>,
+        slab0: &Fp8Slab<I, O, R, Chips, Tile>,
+        live: usize,
+        state: &mut S,
+        mut on_before_main: impl FnMut(&mut Device, &mut S),
+        mut on_after_dm: impl FnMut(&mut Device, &mut S),
+        mut on_after_hbm: impl FnMut(&mut Device, &mut S),
     ) -> DmRows<R, O, P_OUT, Chips> {
         let mut output = DmRows::<R, O, P_OUT, Chips> {
             dm: DmTensor::new(),
@@ -773,61 +976,67 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
                     );
                 });
                 store_unpaired_dm::<I, O, R, P_OUT, Chips>(device, &acc, &mut output);
+                on_after_dm(device, state);
             } else {
                 let mut sink = Output(&mut output.hbm);
                 self.run_hbm_blocks::<R, P>(device, &rows.hbm, |d, k, b, p| {
                     sink.store(d, k, (b, p));
                 });
+                on_after_hbm(device, state);
             }
             return output;
         }
         if live <= 8 {
             if const { Passes::<I, O, R>::SIZE == 2 } {
-                self.run_dm_paired_8_pref::<R, P>(device, rows, slab0, |d, k, _p| {
-                    store_paired_pass_dm_c0_8::<I, O, R, P_OUT, Chips>(d, k, &mut output);
-                });
+                self.run_dm_paired_8_pref_guest::<R, P>(
+                    device,
+                    rows,
+                    slab0,
+                    |d| on_before_main(d, state),
+                    |d, k, _p| {
+                        store_paired_pass_dm_c0_8::<I, O, R, P_OUT, Chips>(d, k, &mut output);
+                    },
+                );
             } else {
                 let mut acc: PairedKeptDm<I, O, R, Chips, 8> = DmTensor::new();
-                self.run_dm_paired_8_pref::<R, P>(device, rows, slab0, |d, k, p| {
-                    k.view().to_dm_view(
-                        &mut d.tdma,
-                        acc.view_mut().tile::<m![{ Php<I, O, R> }], 1, m![
-                            { Php<I, O, R> } = 1 #{!} ({ Php<I, O, R> }),
-                            { Symbol<C0Rows<I, O, R, 8>> } % 8,
-                            O % ({ Nr<I, O, R> })
-                        ]>(p),
-                    );
-                });
+                self.run_dm_paired_8_pref_guest::<R, P>(
+                    device,
+                    rows,
+                    slab0,
+                    |d| on_before_main(d, state),
+                    |d, k, p| {
+                        k.view().to_dm_view(
+                            &mut d.tdma,
+                            acc.view_mut().tile::<m![{ Php<I, O, R> }], 1, m![
+                                { Php<I, O, R> } = 1 #{!} ({ Php<I, O, R> }),
+                                { Symbol<C0Rows<I, O, R, 8>> } % 8,
+                                O % ({ Nr<I, O, R> })
+                            ]>(p),
+                        );
+                    },
+                );
                 store_paired_dm_c0_8::<I, O, R, P_OUT, Chips>(device, &acc, &mut output);
             }
-        } else if live <= 32 {
-            let reg = fill_dm_c0_32::<I, O, R, P, Chips, Tile>(device, rows);
-            let act_scale = load_dm_act_scale_c0::<I, O, R, P, Chips, 32>(device, rows);
-            self.finish_paired_with_reg::<R, _, P_OUT, 32>(
-                device,
-                &reg,
-                &act_scale,
-                slab0,
-                &mut output,
-            );
         } else if live <= 64 {
             let reg = fill_dm_bcast_64::<I, O, R, P, Chips, Tile>(device, rows);
             let act_scale = load_dm_act_scale_c0::<I, O, R, P, Chips, 64>(device, rows);
-            self.finish_paired_with_reg::<R, _, P_OUT, 64>(
+            self.finish_paired_with_reg_guest::<R, _, P_OUT, 64>(
                 device,
                 &reg,
                 &act_scale,
                 slab0,
+                |d| on_before_main(d, state),
                 &mut output,
             );
         } else if live <= 128 {
             let reg = fill_dm_bcast_128::<I, O, R, P, Chips, Tile>(device, rows);
             let act_scale = load_dm_act_scale_c0::<I, O, R, P, Chips, 128>(device, rows);
-            self.finish_paired_with_reg::<R, _, P_OUT, 128>(
+            self.finish_paired_with_reg_guest::<R, _, P_OUT, 128>(
                 device,
                 &reg,
                 &act_scale,
                 slab0,
+                |d| on_before_main(d, state),
                 &mut output,
             );
         } else if const { Passes::<I, O, R>::SIZE == 2 && Half::<R>::SIZE == 128 && R::SIZE == 8 * 128 }
@@ -844,6 +1053,11 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
             self.run_hbm_blocks::<R, P>(device, &rows.hbm, |d, k, b, p| {
                 sink.store(d, k, (b, p));
             });
+        }
+        if live <= 128 {
+            on_after_dm(device, state);
+        } else {
+            on_after_hbm(device, state);
         }
         output
     }
@@ -1922,6 +2136,324 @@ where
             state,
             input,
         )
+    }
+}
+
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const MODE: usize,
+>
+    Op<
+        Begin<(
+            &'a mut Fp8Slab<In, Out, R, Chips, Tile>,
+            usize,
+            SliceMode<MODE>,
+        )>,
+    > for Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        Begin((dst, live, _)): Begin<(
+            &'a mut Fp8Slab<In, Out, R, Chips, Tile>,
+            usize,
+            SliceMode<MODE>,
+        )>,
+    ) {
+        let weight = PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        if const { PairedHalfPasses::<In, Out, R>::SIZE == 1 } || live <= 128 {
+            prefetch_slab0_into::<In, Out, R, Chips, Tile, MODE>(device, &weight, dst);
+        }
+    }
+}
+
+impl<
+    'a,
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    const P: usize,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    Guest,
+    GSlab,
+>
+    Op<(
+        &'x DmQuantized<R, In, P, Chips>,
+        &'x Fp8Slab<In, Out, R, Chips, Tile>,
+        &'a DmRows<R, W0, P0, Chips>,
+        &'x Guest,
+        usize,
+    )> for Dm<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+    GSlab: Default,
+    Guest: for<'s> Module<
+            Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
+            Method<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
+            &'s mut (),
+            Output = (GSlab, ()),
+        > + for<'b> Op<Begin<(&'b mut GSlab, usize, SliceMode<0>)>, Output = ()>
+        + for<'b> Op<Begin<(&'b mut GSlab, usize, SliceMode<1>)>, Output = ()>
+        + for<'b> Op<Begin<(&'b mut GSlab, usize, SliceMode<2>)>, Output = ()>,
+{
+    type Output = (DmRows<R, Out, 32, Chips>, GSlab);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, slab0, _res, guest, live): (
+            &'x DmQuantized<R, In, P, Chips>,
+            &'x Fp8Slab<In, Out, R, Chips, Tile>,
+            &'a DmRows<R, W0, P0, Chips>,
+            &'x Guest,
+            usize,
+        ),
+    ) -> Self::Output {
+        let weight = PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.affine.weight.0.borrow(),
+            scales: self.0.affine.weight.1.borrow(),
+        };
+        let mut next = GSlab::default();
+        let out = weight.forward_dm_to_dm_rows_guest::<R, P, 32, GSlab>(
+            device,
+            input,
+            slab0,
+            live,
+            &mut next,
+            |d, s| Op::forward(guest, d, Begin((s, live, SliceMode::<0>))),
+            |d, s| Op::forward(guest, d, Begin((s, live, SliceMode::<1>))),
+            |d, s| Op::forward(guest, d, Begin((s, live, SliceMode::<2>))),
+        );
+        (out, next)
+    }
+}
+
+fn prefetch_slab0_half<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const HALF: usize,
+>(
+    device: &mut Device,
+    weight: &PackedFp8<'_, I, O, Chips, Tile>,
+    dst: &mut Fp8Slab<I, O, R, Chips, Tile>,
+) {
+    // SAFETY: `Ns` splits into two `Hns` element halves across all 512 slices (`100%` BW).
+    let c_src = unsafe {
+        weight.codes.view().reshape::<Chips, m![
+            O / ({ Pho<O> }),
+            { Php<I, O, R> },
+            O % ({ Pnp<I, O, R> }) / ({ Ns<I, O, R> }),
+            O % ({ Ns<I, O, R> }) / ({ Hns<I, O, R> }),
+            O % ({ Hns<I, O, R> }) / ({ Pb<I, O, Tile> }),
+            I / ({ Ks<I, O, Tile> }),
+            O % ({ Pb<I, O, Tile> }) / ({ Po<I, O, Tile> }),
+            I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+            O % ({ Po<I, O, Tile> }),
+            I % ({ Pk<I, O, Tile> })
+        ]>()
+    }
+    .tile::<m![{ Php<I, O, R> }], 1, m![
+        O / ({ Pho<O> }),
+        { Php<I, O, R> } = 1 # ({ Php<I, O, R> }),
+        O % ({ Pnp<I, O, R> }) / ({ Ns<I, O, R> }),
+        O % ({ Ns<I, O, R> }) / ({ Hns<I, O, R> }),
+        O % ({ Hns<I, O, R> }) / ({ Pb<I, O, Tile> }),
+        I / ({ Ks<I, O, Tile> }),
+        O % ({ Pb<I, O, Tile> }) / ({ Po<I, O, Tile> }),
+        I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+        O % ({ Po<I, O, Tile> }),
+        I % ({ Pk<I, O, Tile> })
+    ]>(0)
+    .tile::<m![O % ({ Ns<I, O, R> }) / ({ Hns<I, O, R> })], 1, m![
+        O / ({ Pho<O> }),
+        { Php<I, O, R> } = 1 # ({ Php<I, O, R> }),
+        O % ({ Pnp<I, O, R> }) / ({ Ns<I, O, R> }),
+        O % ({ Ns<I, O, R> }) / ({ Hns<I, O, R> }) = 1 # 2,
+        O % ({ Hns<I, O, R> }) / ({ Pb<I, O, Tile> }),
+        I / ({ Ks<I, O, Tile> }),
+        O % ({ Pb<I, O, Tile> }) / ({ Po<I, O, Tile> }),
+        I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+        O % ({ Po<I, O, Tile> }),
+        I % ({ Pk<I, O, Tile> })
+    ]>(HALF);
+    // SAFETY: `O % Ns / Po` splits into `[2, Hns / Po]` keeping all 512 slices active.
+    let c_dst = unsafe {
+        dst.codes
+            .view_mut()
+            .reshape::<Chips, PairedCluster<O>, Slices<I, O, R>, m![
+                O % ({ Ns<I, O, R> }) / ({ Hns<I, O, R> }),
+                O % ({ Hns<I, O, R> }) / ({ Po<I, O, Tile> }),
+                I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+                O % ({ Po<I, O, Tile> }),
+                I % ({ Pk<I, O, Tile> })
+            ]>()
+    }
+    .tile::<m![O % ({ Ns<I, O, R> }) / ({ Hns<I, O, R> })], 1, m![
+        O % ({ Ns<I, O, R> }) / ({ Hns<I, O, R> }) = 1 #{!} 2,
+        O % ({ Hns<I, O, R> }) / ({ Po<I, O, Tile> }),
+        I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+        O % ({ Po<I, O, Tile> }),
+        I % ({ Pk<I, O, Tile> })
+    ]>(HALF);
+    c_src.to_dm_view(&mut device.tdma, c_dst);
+}
+
+fn prefetch_slab0_quarter<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const Q: usize,
+>(
+    device: &mut Device,
+    weight: &PackedFp8<'_, I, O, Chips, Tile>,
+    dst: &mut Fp8Slab<I, O, R, Chips, Tile>,
+) {
+    // SAFETY: `Ns` splits into four `Qns` element quarters across all 512 slices (`100%` BW).
+    let c_src = unsafe {
+        weight.codes.view().reshape::<Chips, m![
+            O / ({ Pho<O> }),
+            { Php<I, O, R> },
+            O % ({ Pnp<I, O, R> }) / ({ Ns<I, O, R> }),
+            O % ({ Ns<I, O, R> }) / ({ Qns<I, O, R> }),
+            O % ({ Qns<I, O, R> }) / ({ Pb<I, O, Tile> }),
+            I / ({ Ks<I, O, Tile> }),
+            O % ({ Pb<I, O, Tile> }) / ({ Po<I, O, Tile> }),
+            I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+            O % ({ Po<I, O, Tile> }),
+            I % ({ Pk<I, O, Tile> })
+        ]>()
+    }
+    .tile::<m![{ Php<I, O, R> }], 1, m![
+        O / ({ Pho<O> }),
+        { Php<I, O, R> } = 1 # ({ Php<I, O, R> }),
+        O % ({ Pnp<I, O, R> }) / ({ Ns<I, O, R> }),
+        O % ({ Ns<I, O, R> }) / ({ Qns<I, O, R> }),
+        O % ({ Qns<I, O, R> }) / ({ Pb<I, O, Tile> }),
+        I / ({ Ks<I, O, Tile> }),
+        O % ({ Pb<I, O, Tile> }) / ({ Po<I, O, Tile> }),
+        I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+        O % ({ Po<I, O, Tile> }),
+        I % ({ Pk<I, O, Tile> })
+    ]>(0)
+    .tile::<m![O % ({ Ns<I, O, R> }) / ({ Qns<I, O, R> })], 1, m![
+        O / ({ Pho<O> }),
+        { Php<I, O, R> } = 1 # ({ Php<I, O, R> }),
+        O % ({ Pnp<I, O, R> }) / ({ Ns<I, O, R> }),
+        O % ({ Ns<I, O, R> }) / ({ Qns<I, O, R> }) = 1 # 4,
+        O % ({ Qns<I, O, R> }) / ({ Pb<I, O, Tile> }),
+        I / ({ Ks<I, O, Tile> }),
+        O % ({ Pb<I, O, Tile> }) / ({ Po<I, O, Tile> }),
+        I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+        O % ({ Po<I, O, Tile> }),
+        I % ({ Pk<I, O, Tile> })
+    ]>(Q);
+    // SAFETY: `O % Ns / Po` splits into `[4, Qns / Po]` keeping all 512 slices active.
+    let c_dst = unsafe {
+        dst.codes
+            .view_mut()
+            .reshape::<Chips, PairedCluster<O>, Slices<I, O, R>, m![
+                O % ({ Ns<I, O, R> }) / ({ Qns<I, O, R> }),
+                O % ({ Qns<I, O, R> }) / ({ Po<I, O, Tile> }),
+                I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+                O % ({ Po<I, O, Tile> }),
+                I % ({ Pk<I, O, Tile> })
+            ]>()
+    }
+    .tile::<m![O % ({ Ns<I, O, R> }) / ({ Qns<I, O, R> })], 1, m![
+        O % ({ Ns<I, O, R> }) / ({ Qns<I, O, R> }) = 1 #{!} 4,
+        O % ({ Qns<I, O, R> }) / ({ Po<I, O, Tile> }),
+        I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+        O % ({ Po<I, O, Tile> }),
+        I % ({ Pk<I, O, Tile> })
+    ]>(Q);
+    c_src.to_dm_view(&mut device.tdma, c_dst);
+}
+
+#[inline(always)]
+pub(crate) fn prefetch_slab0_into<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const MODE: usize,
+>(
+    device: &mut Device,
+    weight: &PackedFp8<'_, I, O, Chips, Tile>,
+    dst: &mut Fp8Slab<I, O, R, Chips, Tile>,
+) {
+    if const { MODE == 2 } {
+        // SAFETY: `O` splits evenly into `2` cluster halves, each holding `HalfPasses` passes.
+        let c_src = unsafe {
+            weight.codes.view().reshape::<Chips, m![
+                O / ({ Pho<O> }),
+                { Php<I, O, R> },
+                O % ({ Pnp<I, O, R> }) / ({ Pb<I, O, Tile> }),
+                I / ({ Ks<I, O, Tile> }),
+                O % ({ Pb<I, O, Tile> }) / ({ Po<I, O, Tile> }),
+                I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+                O % ({ Po<I, O, Tile> }),
+                I % ({ Pk<I, O, Tile> })
+            ]>()
+        }
+        .tile::<m![{ Php<I, O, R> }], 1, m![
+            O / ({ Pho<O> }),
+            { Php<I, O, R> } = 1 # ({ Php<I, O, R> }),
+            O % ({ Pnp<I, O, R> }) / ({ Pb<I, O, Tile> }),
+            I / ({ Ks<I, O, Tile> }),
+            O % ({ Pb<I, O, Tile> }) / ({ Po<I, O, Tile> }),
+            I % ({ Ks<I, O, Tile> }) / ({ Pk<I, O, Tile> }),
+            O % ({ Po<I, O, Tile> }),
+            I % ({ Pk<I, O, Tile> })
+        ]>(0);
+        // SAFETY: `PairedCluster<O>` matches `m![2]` clusters for pass 0.
+        let c_dst = unsafe {
+            dst.codes
+                .view_mut()
+                .reshape::<Chips, PairedCluster<O>, Slices<I, O, R>, m![
+                    O % ({ Ns<I, O, R> }) / ({ Po<I, O, Tile> }),
+                    I % ({ Ks<I, O, R> }) / ({ Pk<I, O, Tile> }),
+                    O % ({ Po<I, O, Tile> }),
+                    I % ({ Pk<I, O, Tile> })
+                ]>()
+        };
+        c_src.to_dm_view(&mut device.tdma, c_dst);
+    } else if const { MODE == 0 } {
+        prefetch_slab0_half::<I, O, R, Chips, Tile, 0>(device, weight, dst);
+    } else if const { MODE == 1 } {
+        prefetch_slab0_half::<I, O, R, Chips, Tile, 1>(device, weight, dst);
+    } else if const { MODE == 3 } {
+        prefetch_slab0_half::<I, O, R, Chips, Tile, 0>(device, weight, dst);
+        prefetch_slab0_quarter::<I, O, R, Chips, Tile, 2>(device, weight, dst);
+    } else {
+        prefetch_slab0_quarter::<I, O, R, Chips, Tile, 3>(device, weight, dst);
     }
 }
 

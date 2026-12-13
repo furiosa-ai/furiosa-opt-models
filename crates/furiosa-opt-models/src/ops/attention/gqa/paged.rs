@@ -186,13 +186,8 @@ where
                     Slices<Heads>,
                     m![1, KeyValue, Cache % 32, Head],
                 > = unsafe { in_dm.reshape() };
-                let mut bias: DmTensor<
-                    f32,
-                    Chip,
-                    Cluster,
-                    Slices<Heads>,
-                    m![1, Groups, Cache % 32],
-                > = DmTensor::new();
+                let mut bias: DmTensor<f32, Chip, Cluster, Slices<Heads>, m![1, Cache % 32]> =
+                    DmTensor::new();
                 read.bias
                     .view()
                     .tile::<m![Windows], 1, m![Windows = 1 # Windows, Cache]>(at)
@@ -1027,7 +1022,7 @@ impl<
                         Chips,
                         m![WideCl2],
                         WideSlices4k<Heads>,
-                        m![1, Groups, WideCache4k % 128],
+                        m![1, WideCache4k % 128],
                     > = DmTensor::new();
                     // SAFETY: row 0 groups 16 consecutive 512-token windows into 2 clusters x 4096 slots.
                     unsafe {
@@ -1064,7 +1059,7 @@ impl<
                     Chips,
                     m![WideCl2],
                     WideSlices4k<Heads>,
-                    m![1, Groups, WideCache4k % 128],
+                    m![1, WideCache4k % 128],
                 >| {
                     <DualPart8k<Heads, Groups, Head, SCALE, Chips> as shard::Partition>::attend_online_first::<
                         m![1],
@@ -1103,7 +1098,7 @@ impl<
                     Chips,
                     m![WideCl2],
                     WideSlices4k<Heads>,
-                    m![1, Groups, WideCache4k % 128],
+                    m![1, WideCache4k % 128],
                 >,
                                       o: shard::Partial<
                     DualPart8k<Heads, Groups, Head, SCALE, Chips>,
@@ -1288,7 +1283,7 @@ impl<
                         Chips,
                         SingleCl,
                         WideSlices4k<Heads>,
-                        m![1, Groups, WideCache4k % 128],
+                        m![1, WideCache4k % 128],
                     > = DmTensor::new();
                     // SAFETY: row 0 groups 8 consecutive 512-token windows into 4096 slots.
                     unsafe {
@@ -1439,7 +1434,7 @@ impl<
                     Chips,
                     SingleCl,
                     WideSlices1k<Heads>,
-                    m![1, Groups, WideCache1k % 32],
+                    m![1, WideCache1k % 32],
                 > = DmTensor::new();
                 // SAFETY: row 0 groups 2 consecutive 512-token windows into 1024 slots.
                 unsafe {
@@ -1546,7 +1541,7 @@ impl<
                     Chips,
                     SingleCl,
                     WideSlices<Heads>,
-                    m![1, Groups, WideCache % 64],
+                    m![1, WideCache % 64],
                 > = DmTensor::new();
                 // SAFETY: row 0 groups 4 consecutive 512-token windows into 2048 slots.
                 unsafe {
@@ -1637,13 +1632,8 @@ impl<
                         Slices<Heads>,
                         m![1, KeyValue, Cache % 32, Head],
                     > = unsafe { raw.reshape() };
-                    let mut bias: DmTensor<
-                        f32,
-                        Chips,
-                        Cluster,
-                        Slices<Heads>,
-                        m![1, Groups, Cache % 32],
-                    > = DmTensor::new();
+                    let mut bias: DmTensor<f32, Chips, Cluster, Slices<Heads>, m![1, Cache % 32]> =
+                        DmTensor::new();
                     read.bias
                         .view()
                         .tile::<m![Rows], 1, m![Rows = 1 # Rows, Windows, Cache]>(0)

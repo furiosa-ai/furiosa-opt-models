@@ -5,7 +5,8 @@ use furiosa_opt_std::prelude::*;
 use super::{ClusterI, DmShardedActQ, DnKs, Hi, Pk, Sharded, ShardedDownSlab};
 use crate::ops::linear::rows::dm::{DmHalf2, DmLane8, DmRowGrp8, DmRows};
 use crate::ops::linear::rows::dm_fp8::{
-    prefetch_slab0_always, store_paired_pass_dm_c0_8, store_paired_pass_dm_rows,
+    SliceMode, prefetch_slab0_always, prefetch_slab0_into, store_paired_pass_dm_c0_8,
+    store_paired_pass_dm_rows,
 };
 use crate::ops::linear::rows::grouped::{
     C0Rows, PackedFp8, PairedCluster, PairedFillBlock, PairedFp8Register, PairedHalfPasses,
@@ -447,5 +448,171 @@ where
             state,
             input,
         )
+    }
+}
+
+impl<
+    'a,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    const MODE: usize,
+>
+    Op<
+        Begin<(
+            &'a mut ShardedDownSlab<In, Out, R, Chips, Tile>,
+            usize,
+            SliceMode<MODE>,
+        )>,
+    > for Dm<Sharded<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        Begin((dst, _live, _)): Begin<(
+            &'a mut ShardedDownSlab<In, Out, R, Chips, Tile>,
+            usize,
+            SliceMode<MODE>,
+        )>,
+    ) {
+        let weight = PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.0.affine.weight.0.borrow(),
+            scales: self.0.0.affine.weight.1.borrow(),
+        };
+        prefetch_slab0_into::<In, Out, R, Chips, Tile, MODE>(device, &weight, dst);
+    }
+}
+
+impl<
+    'a,
+    'x,
+    In: AxisName,
+    Out: AxisName,
+    R: AxisName,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    Guest,
+    GSlab,
+>
+    Op<(
+        &'x DmShardedActQ<In, Out, R, Chips>,
+        &'x mut ShardedDownSlab<In, Out, R, Chips, Tile>,
+        &'a DmRows<R, W0, P0, Chips>,
+        &'x Guest,
+        usize,
+    )> for Dm<Sharded<Linear<In, Out, Chips, fp8::Rows<m![In], m![Out], W, S, PackedTile<Tile>>>>>
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, Out, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![Out]>>,
+    GSlab: Default,
+    Guest: for<'s> Module<
+            Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
+            Method<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
+            &'s mut (),
+            Output = (GSlab, ()),
+        > + for<'b> Op<Begin<(&'b mut GSlab, usize, SliceMode<0>)>, Output = ()>
+        + for<'b> Op<Begin<(&'b mut GSlab, usize, SliceMode<1>)>, Output = ()>
+        + for<'b> Op<Begin<(&'b mut GSlab, usize, SliceMode<2>)>, Output = ()>,
+{
+    type Output = (DmRows<R, Out, 32, Chips>, GSlab);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, slab0, _res, guest, live): (
+            &'x DmShardedActQ<In, Out, R, Chips>,
+            &'x mut ShardedDownSlab<In, Out, R, Chips, Tile>,
+            &'a DmRows<R, W0, P0, Chips>,
+            &'x Guest,
+            usize,
+        ),
+    ) -> Self::Output {
+        const {
+            assert!(Half::<R>::SIZE == 128);
+            assert!(R::SIZE == 8 * 128);
+            assert!(PairedHalfPasses::<In, Out, R>::SIZE == 1);
+            assert!(KChunk::<In, 64>::SIZE == <DnKs<In, Out, R> as M>::SIZE);
+        }
+        let weight = PackedFp8::<In, Out, Chips, Tile> {
+            codes: self.0.0.affine.weight.0.borrow(),
+            scales: self.0.0.affine.weight.1.borrow(),
+        };
+        let mut output = DmRows::<R, Out, 32, Chips> {
+            dm: DmTensor::new(),
+            hbm: HbmTensor::new(),
+        };
+        let mut next = GSlab::default();
+        if live <= 8 {
+            let reg = fill_paired_from_dm::<In, Out, R, Chips, Tile, 8>(device, input);
+            let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 8>(device, input);
+            prefetch_slab0_into::<In, Out, R, Chips, Tile, 1>(device, &weight, slab0);
+            weight.run_paired_with_reg_guest::<R, _, 8>(
+                device,
+                &reg,
+                &act_sc,
+                slab0,
+                |d| Op::forward(guest, d, Begin((&mut next, live, SliceMode::<0>))),
+                |d, k, _| store_paired_pass_dm_c0_8::<In, Out, R, 32, Chips>(d, k, &mut output),
+            );
+        } else if live <= 32 {
+            let reg = fill_paired_from_hbm::<In, Out, R, Chips, Tile, 32>(device, input);
+            let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 32>(device, input);
+            prefetch_slab0_into::<In, Out, R, Chips, Tile, 1>(device, &weight, slab0);
+            weight.run_paired_with_reg_guest::<R, _, 32>(
+                device,
+                &reg,
+                &act_sc,
+                slab0,
+                |d| Op::forward(guest, d, Begin((&mut next, live, SliceMode::<0>))),
+                |d, k, _| store_paired_pass_dm_rows::<In, Out, R, 32, Chips, 32>(d, k, &mut output),
+            );
+        } else if live <= 64 {
+            let reg = fill_paired_from_hbm::<In, Out, R, Chips, Tile, 64>(device, input);
+            let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 64>(device, input);
+            prefetch_slab0_into::<In, Out, R, Chips, Tile, 1>(device, &weight, slab0);
+            weight.run_paired_with_reg_guest::<R, _, 64>(
+                device,
+                &reg,
+                &act_sc,
+                slab0,
+                |d| Op::forward(guest, d, Begin((&mut next, live, SliceMode::<0>))),
+                |d, k, _| store_paired_pass_dm_rows::<In, Out, R, 32, Chips, 64>(d, k, &mut output),
+            );
+        } else if live <= 128 {
+            let reg = fill_paired_from_hbm::<In, Out, R, Chips, Tile, 128>(device, input);
+            let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 128>(device, input);
+            prefetch_slab0_into::<In, Out, R, Chips, Tile, 4>(device, &weight, slab0);
+            weight.run_paired_with_reg_guest::<R, _, 128>(
+                device,
+                &reg,
+                &act_sc,
+                slab0,
+                |d| Op::forward(guest, d, Begin((&mut next, live, SliceMode::<2>))),
+                |d, k, _| {
+                    store_paired_pass_dm_rows::<In, Out, R, 32, Chips, 128>(d, k, &mut output)
+                },
+            );
+        } else {
+            weight.run_hbm_blocks_paired_pref::<R, 64>(device, &input.hbm, slab0, &mut output.hbm);
+        }
+        if live <= 64 {
+            Op::forward(guest, device, Begin((&mut next, live, SliceMode::<1>)));
+        } else if live > 128 {
+            Op::forward(guest, device, Begin((&mut next, live, SliceMode::<2>)));
+        }
+        (output, next)
     }
 }

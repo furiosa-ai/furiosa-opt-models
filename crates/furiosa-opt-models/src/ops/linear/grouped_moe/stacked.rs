@@ -914,6 +914,20 @@ where
         routes: &Routes<P, TopK, Chips>,
         residual: &HbmTensor<bf16, Chips, m![P, Hidden]>,
     ) -> crate::tensor::live::Small<HbmTensor<bf16, Chips, m![P, Hidden]>> {
+        if const {
+            P::SIZE >= 32
+                && P::SIZE <= SmallMoeRows::SIZE
+                && P::SIZE.is_power_of_two()
+                && Rows::SIZE.is_multiple_of(P::SIZE)
+        } {
+            return crate::tensor::live::Small(self.run_for::<P>(
+                device,
+                x,
+                routes,
+                Some(residual),
+                Some(live),
+            ));
+        }
         const {
             assert!(P::SIZE <= SmallMoeRows::SIZE && SmallMoeRows::SIZE <= Rows::SIZE);
         }
@@ -2066,7 +2080,7 @@ fn run_slot_out_with<
     let live_rows_val: Option<usize> =
         live_rows.map(|live| live.view().to_spm(&mut device.tdma) as usize);
     let mut run_general = true;
-    if const { Rows::SIZE <= 128 } {
+    if const { Rows::SIZE <= 512 } {
         if let Some(live_val) = live_rows_val {
             if live_val == 1 {
                 run_general = false;
@@ -2710,14 +2724,13 @@ fn run_slot_out_with<
                         .tile::<m![Rows], 1, m![Rows = 1 # Rows, Hidden]>(0)
                         .to_dm(&mut device.tdma);
                     let mut x_p: BatchXDm<Hidden, Wave, Chips, PairCl> = DmTensor::new();
-                    #[unroll]
-                    for w in 0..Wave::SIZE {
-                        row0_dm.view().to_dm_view(
-                            &mut device.tdma,
-                            x_p.view_mut()
-                                .tile::<m![Wave], 1, m![Wave = 1 #{!} Wave, Hidden % 32]>(w),
-                        );
-                    }
+                    x_p.view_mut()
+                        .memset(const { bf16::from_f32(0.0) }, &mut device.sub);
+                    row0_dm.view().to_dm_view(
+                        &mut device.tdma,
+                        x_p.view_mut()
+                            .tile::<m![Wave], 1, m![Wave = 1 #{!} Wave, Hidden % 32]>(0),
+                    );
                     // SAFETY: Each `I / Gb` block replica holds identical row-0 activations.
                     let bx_p: DmTensorView<
                         '_,
@@ -3108,114 +3121,23 @@ fn run_slot_out_with<
                             .to_spm(&mut device.tdma) as usize
                     };
 
-                    let pairs = TopK::SIZE / 2;
-                    if pairs > 0 {
+                    if const { TopK::SIZE == 8 } {
                         let e0 = read_e(device, 0);
                         let e1 = read_e(device, 1);
+                        let e2 = read_e(device, 2);
+                        let e3 = read_e(device, 3);
+                        let e4 = read_e(device, 4);
+                        let e5 = read_e(device, 5);
+                        let e6 = read_e(device, 6);
+                        let e7 = read_e(device, 7);
                         load_weights(device, e0, 0, &mut gu_a, &mut down_a, &mut gs_a, &mut ds_a);
                         load_weights(device, e1, 1, &mut gu_a, &mut down_a, &mut gs_a, &mut ds_a);
-                        let half_iters = pairs.div_ceil(2);
-                        for half in 0..half_iters {
-                            let p_a = 2 * half;
-                            let p_b = p_a + 1;
-                            if p_b < pairs {
-                                let nb0 = read_e(device, 2 * p_b);
-                                let nb1 = read_e(device, 2 * p_b + 1);
-                                load_weights(
-                                    device,
-                                    nb0,
-                                    0,
-                                    &mut gu_b,
-                                    &mut down_b,
-                                    &mut gs_b,
-                                    &mut ds_b,
-                                );
-                                load_weights(
-                                    device,
-                                    nb1,
-                                    1,
-                                    &mut gu_b,
-                                    &mut down_b,
-                                    &mut gs_b,
-                                    &mut ds_b,
-                                );
-                            }
-                            run_row0_pair(
-                                device,
-                                2 * p_a,
-                                Some(2 * p_a + 1),
-                                &gu_a,
-                                &down_a,
-                                &gs_a,
-                                &ds_a,
-                                &mut gu_out_p,
-                                &mut down_out_p,
-                                &mut slot_out,
-                            );
-                            let p_a_next = p_a + 2;
-                            if p_a_next < pairs {
-                                let na0 = read_e(device, 2 * p_a_next);
-                                let na1 = read_e(device, 2 * p_a_next + 1);
-                                load_weights(
-                                    device,
-                                    na0,
-                                    0,
-                                    &mut gu_a,
-                                    &mut down_a,
-                                    &mut gs_a,
-                                    &mut ds_a,
-                                );
-                                load_weights(
-                                    device,
-                                    na1,
-                                    1,
-                                    &mut gu_a,
-                                    &mut down_a,
-                                    &mut gs_a,
-                                    &mut ds_a,
-                                );
-                            }
-                            if p_b < pairs {
-                                run_row0_pair(
-                                    device,
-                                    2 * p_b,
-                                    Some(2 * p_b + 1),
-                                    &gu_b,
-                                    &down_b,
-                                    &gs_b,
-                                    &ds_b,
-                                    &mut gu_out_p,
-                                    &mut down_out_p,
-                                    &mut slot_out,
-                                );
-                            }
-                        }
-                    }
-                    if const { TopK::SIZE % 2 == 1 } {
-                        let k_last = TopK::SIZE - 1;
-                        let e_last = read_e(device, k_last);
-                        load_weights(
-                            device,
-                            e_last,
-                            0,
-                            &mut gu_a,
-                            &mut down_a,
-                            &mut gs_a,
-                            &mut ds_a,
-                        );
-                        load_weights(
-                            device,
-                            e_last,
-                            1,
-                            &mut gu_a,
-                            &mut down_a,
-                            &mut gs_a,
-                            &mut ds_a,
-                        );
+                        load_weights(device, e2, 0, &mut gu_b, &mut down_b, &mut gs_b, &mut ds_b);
+                        load_weights(device, e3, 1, &mut gu_b, &mut down_b, &mut gs_b, &mut ds_b);
                         run_row0_pair(
                             device,
-                            k_last,
-                            None,
+                            0,
+                            Some(1),
                             &gu_a,
                             &down_a,
                             &gs_a,
@@ -3224,6 +3146,180 @@ fn run_slot_out_with<
                             &mut down_out_p,
                             &mut slot_out,
                         );
+                        load_weights(device, e4, 0, &mut gu_a, &mut down_a, &mut gs_a, &mut ds_a);
+                        load_weights(device, e5, 1, &mut gu_a, &mut down_a, &mut gs_a, &mut ds_a);
+                        run_row0_pair(
+                            device,
+                            2,
+                            Some(3),
+                            &gu_b,
+                            &down_b,
+                            &gs_b,
+                            &ds_b,
+                            &mut gu_out_p,
+                            &mut down_out_p,
+                            &mut slot_out,
+                        );
+                        load_weights(device, e6, 0, &mut gu_b, &mut down_b, &mut gs_b, &mut ds_b);
+                        load_weights(device, e7, 1, &mut gu_b, &mut down_b, &mut gs_b, &mut ds_b);
+                        run_row0_pair(
+                            device,
+                            4,
+                            Some(5),
+                            &gu_a,
+                            &down_a,
+                            &gs_a,
+                            &ds_a,
+                            &mut gu_out_p,
+                            &mut down_out_p,
+                            &mut slot_out,
+                        );
+                        run_row0_pair(
+                            device,
+                            6,
+                            Some(7),
+                            &gu_b,
+                            &down_b,
+                            &gs_b,
+                            &ds_b,
+                            &mut gu_out_p,
+                            &mut down_out_p,
+                            &mut slot_out,
+                        );
+                    } else {
+                        let pairs = TopK::SIZE / 2;
+                        if pairs > 0 {
+                            let e0 = read_e(device, 0);
+                            let e1 = read_e(device, 1);
+                            load_weights(
+                                device,
+                                e0,
+                                0,
+                                &mut gu_a,
+                                &mut down_a,
+                                &mut gs_a,
+                                &mut ds_a,
+                            );
+                            load_weights(
+                                device,
+                                e1,
+                                1,
+                                &mut gu_a,
+                                &mut down_a,
+                                &mut gs_a,
+                                &mut ds_a,
+                            );
+                            let half_iters = pairs.div_ceil(2);
+                            for half in 0..half_iters {
+                                let p_a = 2 * half;
+                                let p_b = p_a + 1;
+                                if p_b < pairs {
+                                    let nb0 = read_e(device, 2 * p_b);
+                                    let nb1 = read_e(device, 2 * p_b + 1);
+                                    load_weights(
+                                        device,
+                                        nb0,
+                                        0,
+                                        &mut gu_b,
+                                        &mut down_b,
+                                        &mut gs_b,
+                                        &mut ds_b,
+                                    );
+                                    load_weights(
+                                        device,
+                                        nb1,
+                                        1,
+                                        &mut gu_b,
+                                        &mut down_b,
+                                        &mut gs_b,
+                                        &mut ds_b,
+                                    );
+                                }
+                                run_row0_pair(
+                                    device,
+                                    2 * p_a,
+                                    Some(2 * p_a + 1),
+                                    &gu_a,
+                                    &down_a,
+                                    &gs_a,
+                                    &ds_a,
+                                    &mut gu_out_p,
+                                    &mut down_out_p,
+                                    &mut slot_out,
+                                );
+                                let p_a_next = p_a + 2;
+                                if p_a_next < pairs {
+                                    let na0 = read_e(device, 2 * p_a_next);
+                                    let na1 = read_e(device, 2 * p_a_next + 1);
+                                    load_weights(
+                                        device,
+                                        na0,
+                                        0,
+                                        &mut gu_a,
+                                        &mut down_a,
+                                        &mut gs_a,
+                                        &mut ds_a,
+                                    );
+                                    load_weights(
+                                        device,
+                                        na1,
+                                        1,
+                                        &mut gu_a,
+                                        &mut down_a,
+                                        &mut gs_a,
+                                        &mut ds_a,
+                                    );
+                                }
+                                if p_b < pairs {
+                                    run_row0_pair(
+                                        device,
+                                        2 * p_b,
+                                        Some(2 * p_b + 1),
+                                        &gu_b,
+                                        &down_b,
+                                        &gs_b,
+                                        &ds_b,
+                                        &mut gu_out_p,
+                                        &mut down_out_p,
+                                        &mut slot_out,
+                                    );
+                                }
+                            }
+                        }
+                        if const { TopK::SIZE % 2 == 1 } {
+                            let k_last = TopK::SIZE - 1;
+                            let e_last = read_e(device, k_last);
+                            load_weights(
+                                device,
+                                e_last,
+                                0,
+                                &mut gu_a,
+                                &mut down_a,
+                                &mut gs_a,
+                                &mut ds_a,
+                            );
+                            load_weights(
+                                device,
+                                e_last,
+                                1,
+                                &mut gu_a,
+                                &mut down_a,
+                                &mut gs_a,
+                                &mut ds_a,
+                            );
+                            run_row0_pair(
+                                device,
+                                k_last,
+                                None,
+                                &gu_a,
+                                &down_a,
+                                &gs_a,
+                                &ds_a,
+                                &mut gu_out_p,
+                                &mut down_out_p,
+                                &mut slot_out,
+                            );
+                        }
                     }
                 }
             }
@@ -10271,7 +10367,7 @@ fn compact_keys_to_waves<
         .fetch::<m![Rows / 8], m![Rows % 8]>()
         .collect::<m![Rows / 8], m![Rows % 8]>()
         .to_vrf();
-    let excl: ExpertPacked<i32, Experts, Rows, Chips> = device
+    let excl_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
         .main
         .begin(ps.view())
         .fetch::<m![Rows / 8], m![Rows % 8]>()
@@ -10280,14 +10376,8 @@ fn compact_keys_to_waves<
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::SubFxp, &hit_vrf)
         .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit();
-    let excl_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
-        .sub
-        .begin(excl.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .to_vrf();
+        .to_vrf(&mut device.sub);
+    drop(hit_vrf);
 
     let iota: ExpertPacked<i32, Experts, Rows, Chips> = device
         .main
@@ -10305,7 +10395,7 @@ fn compact_keys_to_waves<
         .vector_final()
         .commit_trim::<m![Rows % 8]>()
         .commit();
-    let raw_sh: ExpertPacked<i32, Experts, Rows, Chips> = device
+    let sh_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
         .main
         .begin(iota.view())
         .fetch::<m![Rows / 8], m![Rows % 8]>()
@@ -10314,15 +10404,9 @@ fn compact_keys_to_waves<
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::SubFxp, &excl_vrf)
         .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit();
-    let sh_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
-        .sub
-        .begin(raw_sh.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .to_vrf();
-    let packed_active: ExpertPacked<i32, Experts, Rows, Chips> = device
+        .to_vrf(&mut device.sub);
+    drop(excl_vrf);
+    let packed_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
         .main
         .begin(keys.view())
         .fetch::<m![Rows / 8], m![Rows % 8]>()
@@ -10332,14 +10416,8 @@ fn compact_keys_to_waves<
         .vector_fxp(FxpBinaryOp::LeftShift, 9)
         .vector_fxp(FxpBinaryOp::AddFxp, &sh_vrf)
         .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit();
-    let packed_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
-        .sub
-        .begin(packed_active.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .to_vrf();
+        .to_vrf(&mut device.sub);
+    drop(sh_vrf);
     let mut state: ExpertPacked<i32, Experts, Rows, Chips> = device
         .main
         .begin(keys.view())
@@ -10360,6 +10438,7 @@ fn compact_keys_to_waves<
         .vector_final()
         .commit_trim::<m![Rows % 8]>()
         .commit();
+    drop(packed_vrf);
 
     state = butterfly_step::<Rows, Experts, Chips, 1>(device, state);
     state = butterfly_step::<Rows, Experts, Chips, 2>(device, state);
@@ -10387,7 +10466,7 @@ fn compact_keys_to_waves<
     let trash_base =
         const { ((SlotRows::SIZE * TopK::SIZE) * (Hidden::SIZE * size_of::<bf16>())) as i32 };
 
-    let raw_row: ExpertPacked<i32, Experts, Rows, Chips> = device
+    let raw_row_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
         .main
         .begin(val.view())
         .fetch::<m![Rows / 8], m![Rows % 8]>()
@@ -10401,14 +10480,7 @@ fn compact_keys_to_waves<
             const { (Rows::SIZE - 1) as i32 },
         )
         .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit();
-    let raw_row_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
-        .sub
-        .begin(raw_row.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .to_vrf();
+        .to_vrf(&mut device.sub);
     let src_row: ExpertPacked<i32, Experts, Rows, Chips> = device
         .main
         .begin(val.view())
@@ -10429,8 +10501,9 @@ fn compact_keys_to_waves<
         .vector_final()
         .commit_trim::<m![Rows % 8]>()
         .commit();
+    drop(raw_row_vrf);
 
-    let slot_base: ExpertPacked<i32, Experts, Rows, Chips> = device
+    let slot_base_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
         .main
         .begin(src_row.view())
         .fetch::<m![Rows / 8], m![Rows % 8]>()
@@ -10439,15 +10512,8 @@ fn compact_keys_to_waves<
         .vector_intra_slice_tag(TagMode::Zero)
         .vector_fxp(FxpBinaryOp::MulInt, const { TopK::SIZE as i32 })
         .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit();
-    let slot_base_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
-        .sub
-        .begin(slot_base.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .to_vrf();
-    let scatter_active: ExpertPacked<i32, Experts, Rows, Chips> = device
+        .to_vrf(&mut device.sub);
+    let scatter_active_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
         .main
         .begin(val.view())
         .fetch::<m![Rows / 8], m![Rows % 8]>()
@@ -10458,16 +10524,10 @@ fn compact_keys_to_waves<
         .vector_fxp(FxpBinaryOp::AddFxp, &slot_base_vrf)
         .vector_fxp(FxpBinaryOp::MulInt, row_bytes)
         .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit();
-    let scatter_active_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
-        .sub
-        .begin(scatter_active.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .to_vrf();
+        .to_vrf(&mut device.sub);
+    drop(slot_base_vrf);
 
-    let trash_vec: ExpertPacked<i32, Experts, Rows, Chips> = device
+    let trash_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
         .main
         .begin(iota.view())
         .fetch::<m![Rows / 8], m![Rows % 8]>()
@@ -10478,14 +10538,7 @@ fn compact_keys_to_waves<
         .vector_fxp(FxpBinaryOp::MulInt, row_bytes)
         .vector_fxp(FxpBinaryOp::AddFxp, trash_base)
         .vector_final()
-        .commit_trim::<m![Rows % 8]>()
-        .commit();
-    let trash_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
-        .sub
-        .begin(trash_vec.view())
-        .fetch::<m![Rows / 8], m![Rows % 8]>()
-        .collect::<m![Rows / 8], m![Rows % 8]>()
-        .to_vrf();
+        .to_vrf(&mut device.sub);
 
     let kept_active_vrf: ExpertPackedOp<i32, Experts, Rows, Chips> = device
         .main
@@ -10506,6 +10559,7 @@ fn compact_keys_to_waves<
         )
         .vector_final()
         .to_vrf(&mut device.sub);
+    drop(scatter_active_vrf);
     let scatter_dm: ExpertPacked<i32, Experts, Rows, Chips> = device
         .main
         .begin(val.view())
@@ -10556,7 +10610,7 @@ fn combine_topk<Rows: AxisName, Hidden: AxisName, TopK: AxisName, Chips: M>(
     };
     let mut output = HbmTensor::<bf16, Chips, m![Rows, Hidden]>::new();
     let mut run_general = true;
-    if const { Rows::SIZE <= 64 } {
+    if const { Rows::SIZE <= 512 } {
         if let (Some(res), Some(live)) = (residual, live_rows) {
             if (live.view().to_spm(&mut device.tdma) as usize) == 1 {
                 run_general = false;

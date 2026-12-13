@@ -45,6 +45,7 @@ pub type DmHidden = DmRows<Rows, Hidden, 32, Chip>;
 pub type DmQuantHidden = DmQuantized<Rows, Hidden, 32, Chip>;
 pub type QkvSlab = Fp8Slab<Hidden, QkvWidth, Rows, Chip>;
 pub type DmResidualPair = (DmHidden, DmHidden);
+pub type DmCarryNext = (DmHidden, DmHidden, QkvSlab);
 pub type AttnRotation = Rotation<Head, Chip, Rows>;
 pub type AttnBlocks = Blocks<KvHeads, Head, bf16, Chip>;
 pub type AttnPages = Pages<Rows, ContextWindows, Chip>;
@@ -96,7 +97,7 @@ impl<'a, 's, Env: Copy>
         &'s mut KvRows,
     > for Fp8Layer
 {
-    type Output = DmResidualPair;
+    type Output = DmCarryNext;
 
     fn forward(
         &self,
@@ -140,9 +141,10 @@ impl Fp8Layer {
         pages: &AttnPages,
         live_n: usize,
     ) -> DmResidualPair {
-        crate::schedule::generated::qwen3_fp8_layer::qwen3_fp8_layer_step(
+        let (r, d, _next_qkv) = crate::schedule::generated::qwen3_fp8_layer::qwen3_fp8_layer_step(
             device, self, k_out, res, norm_q, qkv_slab, rotation, cache, pages, live_n,
-        )
+        );
+        (r, d)
     }
 }
 

@@ -3,10 +3,11 @@ use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
 use super::{
-    ClusterI, DmShardedGateUp, GuBlockSlices, GuKept, GuKs, GuNp, GuNr, GuNs, GuSlices, Hi, Pb, Pk,
-    Po, Sharded, ShardedC0Rows, ShardedGateSlab,
+    ClusterI, DmShardedGateUp, GuBlockSlices, GuKept, GuKs, GuNp, GuNr, GuNs, GuSlices, HguNs, Hi,
+    Pb, Pk, Po, Sharded, ShardedC0Rows, ShardedGateSlab,
 };
 use crate::ops::linear::rows::dm::{DmHalf2, DmLane8, DmParts, DmQuantized, DmRowGrp8, DmRows};
+use crate::ops::linear::rows::dm_fp8::SliceMode;
 use crate::ops::linear::rows::grouped::{
     PackedFp8, PairedActScaleDm, PairedCodedDm, PairedFillBlock, load_quantized_paired_block,
 };
@@ -60,6 +61,94 @@ fn load_sharded_gu_codes<In: AxisName, I: AxisName, R: AxisName, Chips: M, Tile:
         In % ({ Pk<In, GateUp<I>, Tile> })
     ]>(term)
     .to_dm(&mut device.tdma)
+}
+
+fn load_sharded_gu_codes_half<
+    In: AxisName,
+    I: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const HALF: usize,
+>(
+    device: &mut Device,
+    codes: &HbmTensor<f8e4m3, Chips, Packets<In, GateUp<I>, Tile>>,
+    dst: &mut ShardedGateSlab<In, I, R, Chips, Tile>,
+) {
+    // SAFETY: `GuNs` splits into two `HguNs` element halves across all 512 slices (`100%` BW).
+    let src = unsafe {
+        codes.view().reshape::<Chips, m![
+            Term,
+            I / ({ Hi<I> }),
+            I % ({ Hi<I> }) / ({ GuNs<In, I, R> }),
+            I % ({ GuNs<In, I, R> }) / ({ HguNs<In, I, R> }),
+            I % ({ HguNs<In, I, R> }) / ({ Pb<In, GateUp<I>, Tile> }),
+            In / ({ GuKs<In, I, R> }),
+            I % ({ Pb<In, GateUp<I>, Tile> }) / ({ Po<In, GateUp<I>, Tile> }),
+            In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
+            I % ({ Po<In, GateUp<I>, Tile> }),
+            In % ({ Pk<In, GateUp<I>, Tile> })
+        ]>()
+    }
+    .tile::<m![Term], 1, m![
+        Term = 1 # 2,
+        I / ({ Hi<I> }),
+        I % ({ Hi<I> }) / ({ GuNs<In, I, R> }),
+        I % ({ GuNs<In, I, R> }) / ({ HguNs<In, I, R> }),
+        I % ({ HguNs<In, I, R> }) / ({ Pb<In, GateUp<I>, Tile> }),
+        In / ({ GuKs<In, I, R> }),
+        I % ({ Pb<In, GateUp<I>, Tile> }) / ({ Po<In, GateUp<I>, Tile> }),
+        In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
+        I % ({ Po<In, GateUp<I>, Tile> }),
+        In % ({ Pk<In, GateUp<I>, Tile> })
+    ]>(0)
+    .tile::<m![I % ({ GuNs<In, I, R> }) / ({ HguNs<In, I, R> })], 1, m![
+        Term = 1 # 2,
+        I / ({ Hi<I> }),
+        I % ({ Hi<I> }) / ({ GuNs<In, I, R> }),
+        I % ({ GuNs<In, I, R> }) / ({ HguNs<In, I, R> }) = 1 # 2,
+        I % ({ HguNs<In, I, R> }) / ({ Pb<In, GateUp<I>, Tile> }),
+        In / ({ GuKs<In, I, R> }),
+        I % ({ Pb<In, GateUp<I>, Tile> }) / ({ Po<In, GateUp<I>, Tile> }),
+        In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
+        I % ({ Po<In, GateUp<I>, Tile> }),
+        In % ({ Pk<In, GateUp<I>, Tile> })
+    ]>(HALF);
+    // SAFETY: `I % GuNs / Po` splits into `[2, HguNs / Po]` keeping all 512 slices active.
+    let dst_v = unsafe {
+        dst.codes
+            .view_mut()
+            .reshape::<Chips, ClusterI<I>, GuSlices<In, I, R>, m![
+                I % ({ GuNs<In, I, R> }) / ({ HguNs<In, I, R> }),
+                I % ({ HguNs<In, I, R> }) / ({ Po<In, GateUp<I>, Tile> }),
+                In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
+                I % ({ Po<In, GateUp<I>, Tile> }),
+                In % ({ Pk<In, GateUp<I>, Tile> })
+            ]>()
+    }
+    .tile::<m![I % ({ GuNs<In, I, R> }) / ({ HguNs<In, I, R> })], 1, m![
+        I % ({ GuNs<In, I, R> }) / ({ HguNs<In, I, R> }) = 1 #{!} 2,
+        I % ({ HguNs<In, I, R> }) / ({ Po<In, GateUp<I>, Tile> }),
+        In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
+        I % ({ Po<In, GateUp<I>, Tile> }),
+        In % ({ Pk<In, GateUp<I>, Tile> })
+    ]>(HALF);
+    src.to_dm_view(&mut device.tdma, dst_v);
+}
+
+fn load_sharded_gu_scales_into<In: AxisName, I: AxisName, R: AxisName, Chips: M, Tile: AxisName>(
+    device: &mut Device,
+    scales: &HbmTensor<f32, Chips, m![{ Symbol<GateUp<I>> }]>,
+    dst: &mut ShardedGateSlab<In, I, R, Chips, Tile>,
+) {
+    // SAFETY: per-channel scales split into `[Term(2), HalfI(2), HalfI]`.
+    unsafe {
+        scales
+            .view()
+            .reshape::<Chips, m![Term, I / ({ Hi<I> }), I % ({ Hi<I> })]>()
+    }
+    .tile::<m![Term], 1, m![Term = 1 # 2, I / ({ Hi<I> }), I % ({ Hi<I> })]>(0)
+    .to_dm_view(&mut device.tdma, dst.scales.view_mut());
 }
 
 fn load_sharded_gu_scales_dm<In: AxisName, I: AxisName, R: AxisName, Chips: M>(
@@ -685,6 +774,7 @@ fn run_sharded_gu_hbm<
     rows: &QuantizedRows<R, In, P, Chips>,
     slab0: &ShardedGateSlab<In, I, R, Chips, Tile>,
     output: &mut DmShardedGateUp<In, I, R, Chips>,
+    mut on_tail: impl FnMut(&mut Device),
 ) {
     let fill_p = |d: &mut Device,
                   c: &PairedCodedDm<In, GateUp<I>, R, Chips>|
@@ -794,6 +884,7 @@ fn run_sharded_gu_hbm<
     let ab = scale_p(device, &sb);
     (ca, sa) = load_quantized_paired_block::<In, GateUp<I>, R, P, Chips, Tile>(device, rows, 6);
     (cb, sb) = load_quantized_paired_block::<In, GateUp<I>, R, P, Chips, Tile>(device, rows, 7);
+    let up_scales_dm = load_sharded_gu_scales_dm::<In, I, R, Chips>(device, weight.scales, 1);
     let up_codes = load_sharded_gu_codes::<In, I, R, Chips, Tile>(device, weight.codes, 1);
     contract_sharded_gu(
         device,
@@ -825,12 +916,13 @@ fn run_sharded_gu_hbm<
         gu_block_dst::<In, I, R, Chips, 128>(output, 7, false),
     );
     drop(gate_ws);
-    let up_ws = load_sharded_gu_scales::<In, I, R, Chips, 128>(device, weight.scales, 1);
+    let up_ws = sharded_gu_scales_to_vrf::<In, I, R, Chips, 128>(device, &up_scales_dm);
+    drop(up_scales_dm);
     ra = fill_p(device, &ca);
     aa = scale_p(device, &sa);
     (cb, sb) = load_quantized_paired_block::<In, GateUp<I>, R, P, Chips, Tile>(device, rows, 1);
     #[unroll]
-    for pair in 0..3 {
+    for pair in 0..2 {
         let b = 2 * pair;
         contract_sharded_gu(
             device,
@@ -857,6 +949,29 @@ fn run_sharded_gu_hbm<
         (cb, sb) =
             load_quantized_paired_block::<In, GateUp<I>, R, P, Chips, Tile>(device, rows, b + 3);
     }
+    contract_sharded_gu(
+        device,
+        up_codes.view(),
+        &up_ws,
+        &ra,
+        &aa,
+        gu_block_dst::<In, I, R, Chips, 128>(output, 4, true),
+    );
+    let rb = fill_p(device, &cb);
+    let ab = scale_p(device, &sb);
+    (ca, sa) = load_quantized_paired_block::<In, GateUp<I>, R, P, Chips, Tile>(device, rows, 6);
+    (cb, sb) = load_quantized_paired_block::<In, GateUp<I>, R, P, Chips, Tile>(device, rows, 7);
+    on_tail(device);
+    contract_sharded_gu(
+        device,
+        up_codes.view(),
+        &up_ws,
+        &rb,
+        &ab,
+        gu_block_dst::<In, I, R, Chips, 128>(output, 5, true),
+    );
+    ra = fill_p(device, &ca);
+    aa = scale_p(device, &sa);
     contract_sharded_gu(
         device,
         up_codes.view(),
@@ -1087,6 +1202,115 @@ where
                 matches!(QUANT, Quant::Inherit | Quant::Fp8),
                 "Sharded gate-up projection requires Quant::Inherit or Quant::Fp8"
             );
+        }
+        let mut unit = ();
+        self.run_with_guest::<R, P, ()>(
+            device,
+            input,
+            slab0,
+            live,
+            &mut unit,
+            |_, _| {},
+            |_, _| {},
+            |_, _| {},
+        )
+    }
+}
+
+impl<'a, In: AxisName, I: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName, const MODE: usize>
+    Op<
+        Begin<(
+            &'a mut ShardedGateSlab<In, I, R, Chips, Tile>,
+            usize,
+            SliceMode<MODE>,
+        )>,
+    >
+    for Sharded<
+        Linear<
+            In,
+            GateUp<I>,
+            Chips,
+            fp8::Rows<m![In], m![{ Symbol<GateUp<I>> }], W, S, PackedTile<Tile>>,
+        >,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, GateUp<I>, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<I>> }]>>,
+{
+    type Output = ();
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        Begin((dst, _live, _)): Begin<(
+            &'a mut ShardedGateSlab<In, I, R, Chips, Tile>,
+            usize,
+            SliceMode<MODE>,
+        )>,
+    ) {
+        let codes = self.0.affine.weight.0.borrow();
+        let scales = self.0.affine.weight.1.borrow();
+        if const { MODE == 0 } {
+            load_sharded_gu_codes_half::<In, I, R, Chips, Tile, 0>(device, codes, dst);
+        } else if const { MODE == 1 } {
+            load_sharded_gu_codes_half::<In, I, R, Chips, Tile, 1>(device, codes, dst);
+            load_sharded_gu_scales_into::<In, I, R, Chips, Tile>(device, scales, dst);
+        } else {
+            // SAFETY: `GateUp<I>` splits into `[Term(2), HalfI(2), Np]` preserving packet order.
+            unsafe {
+                codes.view().reshape::<Chips, m![
+                    Term,
+                    I / ({ Hi<I> }),
+                    I % ({ Hi<I> }) / ({ Pb<In, GateUp<I>, Tile> }),
+                    In / ({ GuKs<In, I, R> }),
+                    I % ({ Pb<In, GateUp<I>, Tile> }) / ({ Po<In, GateUp<I>, Tile> }),
+                    In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
+                    I % ({ Po<In, GateUp<I>, Tile> }),
+                    In % ({ Pk<In, GateUp<I>, Tile> })
+                ]>()
+            }
+            .tile::<m![Term], 1, m![
+                Term = 1 # 2,
+                I / ({ Hi<I> }),
+                I % ({ Hi<I> }) / ({ Pb<In, GateUp<I>, Tile> }),
+                In / ({ GuKs<In, I, R> }),
+                I % ({ Pb<In, GateUp<I>, Tile> }) / ({ Po<In, GateUp<I>, Tile> }),
+                In % ({ GuKs<In, I, R> }) / ({ Pk<In, GateUp<I>, Tile> }),
+                I % ({ Po<In, GateUp<I>, Tile> }),
+                In % ({ Pk<In, GateUp<I>, Tile> })
+            ]>(0)
+            .to_dm_view(&mut device.tdma, dst.codes.view_mut());
+            load_sharded_gu_scales_into::<In, I, R, Chips, Tile>(device, scales, dst);
+        }
+    }
+}
+
+impl<In: AxisName, I: AxisName, Chips: M, W, S, Tile: AxisName>
+    Sharded<
+        Linear<
+            In,
+            GateUp<I>,
+            Chips,
+            fp8::Rows<m![In], m![{ Symbol<GateUp<I>> }], W, S, PackedTile<Tile>>,
+        >,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, GateUp<I>, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<I>> }]>>,
+{
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_guest<R: AxisName, const P: usize, St>(
+        &self,
+        device: &mut Device,
+        input: &DmQuantized<R, In, P, Chips>,
+        slab0: &ShardedGateSlab<In, I, R, Chips, Tile>,
+        live: usize,
+        state: &mut St,
+        mut on_up_half: impl FnMut(&mut Device, &mut St),
+        mut on_up_3q: impl FnMut(&mut Device, &mut St),
+        mut on_tail_hbm: impl FnMut(&mut Device, &mut St),
+    ) -> DmShardedGateUp<In, I, R, Chips> {
+        const {
             assert!(Half::<R>::SIZE == 128);
             assert!(R::SIZE == 8 * 128);
             assert!(Passes::<In, GateUp<I>, R>::SIZE == 4);
@@ -1121,6 +1345,8 @@ where
         if live <= 8 {
             let reg = fill_dm_gu_c0_8::<In, I, R, P, Chips, Tile>(device, input);
             let act_scale = load_dm_gu_act_scale_c0_8::<In, I, R, P, Chips>(device, input);
+            let up_scales_dm =
+                load_sharded_gu_scales_dm::<In, I, R, Chips>(device, weight.scales, 1);
             let up_codes = load_sharded_gu_codes::<In, I, R, Chips, Tile>(device, weight.codes, 1);
             let gate_ws = sharded_gu_scales_to_vrf::<In, I, R, Chips, 8>(device, &slab0.scales);
             contract_sharded_gu(
@@ -1131,7 +1357,10 @@ where
                 &act_scale,
                 gu_block_dst::<In, I, R, Chips, 8>(&mut output, 0, false),
             );
-            let up_ws = load_sharded_gu_scales::<In, I, R, Chips, 8>(device, weight.scales, 1);
+            drop(gate_ws);
+            let up_ws = sharded_gu_scales_to_vrf::<In, I, R, Chips, 8>(device, &up_scales_dm);
+            drop(up_scales_dm);
+            on_up_half(device, state);
             contract_sharded_gu(
                 device,
                 up_codes.view(),
@@ -1140,31 +1369,11 @@ where
                 &act_scale,
                 gu_block_dst::<In, I, R, Chips, 8>(&mut output, 0, true),
             );
-        } else if live <= 32 {
-            let reg = fill_dm_gu_c0_32::<In, I, R, P, Chips, Tile>(device, input);
-            let act_scale = load_dm_gu_act_scale::<In, I, R, P, Chips, 32>(device, input);
-            let up_codes = load_sharded_gu_codes::<In, I, R, Chips, Tile>(device, weight.codes, 1);
-            let gate_ws = sharded_gu_scales_to_vrf::<In, I, R, Chips, 32>(device, &slab0.scales);
-            contract_sharded_gu(
-                device,
-                slab0.codes.view(),
-                &gate_ws,
-                &reg,
-                &act_scale,
-                gu_block_dst::<In, I, R, Chips, 32>(&mut output, 0, false),
-            );
-            let up_ws = load_sharded_gu_scales::<In, I, R, Chips, 32>(device, weight.scales, 1);
-            contract_sharded_gu(
-                device,
-                up_codes.view(),
-                &up_ws,
-                &reg,
-                &act_scale,
-                gu_block_dst::<In, I, R, Chips, 32>(&mut output, 0, true),
-            );
         } else if live <= 64 {
             let reg = fill_dm_gu_bcast_64::<In, I, R, P, Chips, Tile>(device, input);
             let act_scale = load_dm_gu_act_scale::<In, I, R, P, Chips, 64>(device, input);
+            let up_scales_dm =
+                load_sharded_gu_scales_dm::<In, I, R, Chips>(device, weight.scales, 1);
             let up_codes = load_sharded_gu_codes::<In, I, R, Chips, Tile>(device, weight.codes, 1);
             let gate_ws = sharded_gu_scales_to_vrf::<In, I, R, Chips, 64>(device, &slab0.scales);
             contract_sharded_gu(
@@ -1175,7 +1384,10 @@ where
                 &act_scale,
                 gu_block_dst::<In, I, R, Chips, 64>(&mut output, 0, false),
             );
-            let up_ws = load_sharded_gu_scales::<In, I, R, Chips, 64>(device, weight.scales, 1);
+            drop(gate_ws);
+            let up_ws = sharded_gu_scales_to_vrf::<In, I, R, Chips, 64>(device, &up_scales_dm);
+            drop(up_scales_dm);
+            on_up_half(device, state);
             contract_sharded_gu(
                 device,
                 up_codes.view(),
@@ -1187,6 +1399,8 @@ where
         } else if live <= 128 {
             let reg = fill_dm_gu_bcast_128::<In, I, R, P, Chips, Tile>(device, input);
             let act_scale = load_dm_gu_act_scale::<In, I, R, P, Chips, 128>(device, input);
+            let up_scales_dm =
+                load_sharded_gu_scales_dm::<In, I, R, Chips>(device, weight.scales, 1);
             let up_codes = load_sharded_gu_codes::<In, I, R, Chips, Tile>(device, weight.codes, 1);
             let gate_ws = sharded_gu_scales_to_vrf::<In, I, R, Chips, 128>(device, &slab0.scales);
             contract_sharded_gu(
@@ -1197,7 +1411,10 @@ where
                 &act_scale,
                 gu_block_dst::<In, I, R, Chips, 128>(&mut output, 0, false),
             );
-            let up_ws = load_sharded_gu_scales::<In, I, R, Chips, 128>(device, weight.scales, 1);
+            drop(gate_ws);
+            let up_ws = sharded_gu_scales_to_vrf::<In, I, R, Chips, 128>(device, &up_scales_dm);
+            drop(up_scales_dm);
+            on_up_3q(device, state);
             contract_sharded_gu(
                 device,
                 up_codes.view(),
@@ -1213,9 +1430,82 @@ where
                 &input.hbm,
                 slab0,
                 &mut output,
+                |d| on_tail_hbm(d, state),
             );
         }
         output
+    }
+}
+
+impl<
+    'a,
+    'x,
+    In: AxisName,
+    I: AxisName,
+    R: AxisName,
+    const P: usize,
+    W0: AxisName,
+    const P0: usize,
+    Chips: M,
+    W,
+    S,
+    Tile: AxisName,
+    Guest,
+    GSlab,
+>
+    Op<(
+        &'x DmQuantized<R, In, P, Chips>,
+        &'x ShardedGateSlab<In, I, R, Chips, Tile>,
+        &'a DmRows<R, W0, P0, Chips>,
+        &'x Guest,
+        usize,
+    )>
+    for Sharded<
+        Linear<
+            In,
+            GateUp<I>,
+            Chips,
+            fp8::Rows<m![In], m![{ Symbol<GateUp<I>> }], W, S, PackedTile<Tile>>,
+        >,
+    >
+where
+    W: Borrow<HbmTensor<f8e4m3, Chips, Packets<In, GateUp<I>, Tile>>>,
+    S: Borrow<HbmTensor<f32, Chips, m![{ Symbol<GateUp<I>> }]>>,
+    GSlab: Default,
+    Guest: for<'s> Module<
+            Begin<(&'a DmRows<R, W0, P0, Chips>, usize)>,
+            Method<{ Context::Tdma }, { Transfer::Noop }, { Quant::Inherit }>,
+            &'s mut (),
+            Output = (GSlab, ()),
+        > + for<'b> Op<Begin<(&'b mut GSlab, usize, SliceMode<0>)>, Output = ()>
+        + for<'b> Op<Begin<(&'b mut GSlab, usize, SliceMode<2>)>, Output = ()>
+        + for<'b> Op<Begin<(&'b mut GSlab, usize, SliceMode<3>)>, Output = ()>,
+{
+    type Output = (DmShardedGateUp<In, I, R, Chips>, GSlab);
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (input, slab0, _res, guest, live): (
+            &'x DmQuantized<R, In, P, Chips>,
+            &'x ShardedGateSlab<In, I, R, Chips, Tile>,
+            &'a DmRows<R, W0, P0, Chips>,
+            &'x Guest,
+            usize,
+        ),
+    ) -> Self::Output {
+        let mut next = GSlab::default();
+        let out = self.run_with_guest::<R, P, GSlab>(
+            device,
+            input,
+            slab0,
+            live,
+            &mut next,
+            |d, s| Op::forward(guest, d, Begin((s, live, SliceMode::<0>))),
+            |d, s| Op::forward(guest, d, Begin((s, live, SliceMode::<3>))),
+            |d, s| Op::forward(guest, d, Begin((s, live, SliceMode::<2>))),
+        );
+        (out, next)
     }
 }
 
