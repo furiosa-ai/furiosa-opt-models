@@ -1,4 +1,4 @@
-//! Tail weights, `v17` `to_hbm_prefix` FP8 `Broadcast<4>`, and 4-chip global exact argmax.
+//! Tail weights, chunked PDMA FP8 `Broadcast<4>`, and 4-chip global exact argmax.
 
 use furiosa_opt_std::prelude::BitReq::{Ignore, One, Zero};
 use furiosa_opt_std::prelude::*;
@@ -19,6 +19,7 @@ axes![
     VocabTile = 2048,
     TailLane = 8,
     TailTile = 64,
+    TailChunk = 128,
     Jn = 16384,
     GlobalWave = 256
 ];
@@ -73,16 +74,33 @@ pub fn run_tail(
         &mut state.tail_local_fp8,
     );
 
-    let dst_g = unsafe {
+    let chunks = (n_local + TailChunk::SIZE - 1) / TailChunk::SIZE;
+    let src_g = unsafe {
         state
-            .tail_global_fp8
-            .view_mut()
-            .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, C4LocalRows, C4Hidden]>()
+            .tail_local_fp8
+            .view()
+            .reshape::<Chips, m![C4LocalRows / 128, TailChunk, C4Hidden]>()
     };
-    state
-        .tail_local_fp8
-        .view()
-        .to_hbm_prefix::<m![C4LocalRows], _, _, _, _>(&mut device.pdma, dst_g, n_local);
+    for c in 0..chunks {
+        let s = src_g.clone().tile::<
+            m![C4LocalRows / 128],
+            1,
+            m![C4LocalRows / 128 = 1 # (C4LocalRows / 128), TailChunk, C4Hidden],
+        >(c);
+        let d = unsafe {
+            state.tail_global_fp8.view_mut().reshape::<
+                Broadcast<4>,
+                m![{ Symbol<Shard<4>> }, C4LocalRows / 128, TailChunk, C4Hidden],
+            >()
+        }
+        .tile::<m![C4LocalRows / 128], 1, m![
+            { Symbol<Shard<4>> },
+            C4LocalRows / 128 = 1 #{!} (C4LocalRows / 128),
+            TailChunk,
+            C4Hidden
+        ]>(c);
+        s.to_hbm_view(&mut device.pdma, d);
+    }
 
     let mut w0 = WTileDm::new();
     load_tile(device, tail, 0, &mut w0);

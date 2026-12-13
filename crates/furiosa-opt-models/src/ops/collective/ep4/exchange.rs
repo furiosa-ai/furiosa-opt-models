@@ -23,8 +23,8 @@ impl<MaxLocal: AxisName, Hidden: AxisName> PeerExchange<MaxLocal, Hidden> {
         Self(PhantomData)
     }
 
-    /// Exchanges lossless `(i8, f32 scale)` active prefixes on `pdma` via single-command
-    /// `to_hbm_prefix` transfers overlapped with `work0`/`work1`, then adds peers + `shared_out`.
+    /// Exchanges lossless `(i8, f32 scale)` active `128`-row chunks on `pdma`
+    /// overlapped with `work0`/`work1`, then adds peers + `shared_out`.
     #[allow(clippy::too_many_arguments)]
     pub fn exchange_split(
         &self,
@@ -49,29 +49,55 @@ impl<MaxLocal: AxisName, Hidden: AxisName> PeerExchange<MaxLocal, Hidden> {
         if n_local == 0 {
             return;
         }
+        let chunks = (n_local + CombBlk::SIZE - 1) / CombBlk::SIZE;
         let src_i8 = unsafe {
             local_i8
                 .view()
-                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal, Hidden]>()
+                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal / 128, CombBlk, Hidden]>()
         };
-        let dst_i8 = unsafe {
-            ex_i8
-                .view_mut()
-                .reshape::<m![{ O4 }], m![{ Symbol<Shard<4>> }, MaxLocal, Hidden]>()
-        };
-        src_i8.to_hbm_prefix::<m![MaxLocal], _, _, _, _>(&mut device.pdma, dst_i8, n_local);
-
         let src_sc = unsafe {
             local_sc
                 .view()
-                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal, Hidden / 32]>()
+                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal / 128, CombBlk, Hidden / 32]>()
         };
-        let dst_sc = unsafe {
-            ex_sc
-                .view_mut()
-                .reshape::<m![{ O4 }], m![{ Symbol<Shard<4>> }, MaxLocal, Hidden / 32]>()
-        };
-        src_sc.to_hbm_prefix::<m![MaxLocal], _, _, _, _>(&mut device.pdma, dst_sc, n_local);
+        for c in 0..chunks {
+            let si = src_i8.clone().tile::<
+                m![MaxLocal / 128],
+                1,
+                m![{ O4 }, MaxLocal / 128 = 1 # (MaxLocal / 128), CombBlk, Hidden],
+            >(c);
+            let di = unsafe {
+                ex_i8.view_mut().reshape::<
+                    m![{ O4 }],
+                    m![{ Symbol<Shard<4>> }, MaxLocal / 128, CombBlk, Hidden],
+                >()
+            }
+            .tile::<
+                m![MaxLocal / 128],
+                1,
+                m![{ Symbol<Shard<4>> }, MaxLocal / 128 = 1 #{!} (MaxLocal / 128), CombBlk, Hidden],
+            >(c);
+            si.to_hbm_view(&mut device.pdma, di);
+
+            let ss = src_sc.clone().tile::<
+                m![MaxLocal / 128],
+                1,
+                m![{ O4 }, MaxLocal / 128 = 1 # (MaxLocal / 128), CombBlk, Hidden / 32],
+            >(c);
+            let ds = unsafe {
+                ex_sc.view_mut().reshape::<
+                    m![{ O4 }],
+                    m![{ Symbol<Shard<4>> }, MaxLocal / 128, CombBlk, Hidden / 32],
+                >()
+            }
+            .tile::<m![MaxLocal / 128], 1, m![
+                { Symbol<Shard<4>> },
+                MaxLocal / 128 = 1 #{!} (MaxLocal / 128),
+                CombBlk,
+                Hidden / 32
+            ]>(c);
+            ss.to_hbm_view(&mut device.pdma, ds);
+        }
 
         work0(device, shared_out);
         work1(device);

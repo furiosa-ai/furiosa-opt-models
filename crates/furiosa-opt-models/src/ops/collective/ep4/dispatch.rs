@@ -52,24 +52,44 @@ impl<MaxLocal: AxisName, Hidden: AxisName> TokenDispatch<MaxLocal, Hidden> {
         mut work: impl FnMut(&mut Device),
     ) {
         const {
+            assert!(
+                MaxLocal::SIZE >= CombBlk::SIZE && MaxLocal::SIZE.is_multiple_of(CombBlk::SIZE)
+            );
             assert!(Hidden::SIZE >= 256 && Hidden::SIZE.is_multiple_of(256));
         }
         if n_local == 0 {
             return;
         }
-        let dst = unsafe {
-            global_x8
-                .view_mut()
-                .reshape::<Broadcast<4>, m![{ Symbol<Shard<4>> }, MaxLocal, Hidden]>()
+        let chunks = (n_local + CombBlk::SIZE - 1) / CombBlk::SIZE;
+        let src_c = unsafe {
+            local_x8
+                .view()
+                .reshape::<ChipMap<4>, m![MaxLocal / 128, CombBlk, Hidden]>()
         };
-        local_x8
-            .view()
-            .to_hbm_prefix::<m![MaxLocal], _, _, _, _>(&mut device.pdma, dst, n_local);
+        for c in 0..chunks {
+            let src = src_c.clone().tile::<
+                m![MaxLocal / 128],
+                1,
+                m![MaxLocal / 128 = 1 # (MaxLocal / 128), CombBlk, Hidden],
+            >(c);
+            let dst = unsafe {
+                global_x8.view_mut().reshape::<
+                    Broadcast<4>,
+                    m![{ Symbol<Shard<4>> }, MaxLocal / 128, CombBlk, Hidden],
+                >()
+            }
+            .tile::<
+                m![MaxLocal / 128],
+                1,
+                m![{ Symbol<Shard<4>> }, MaxLocal / 128 = 1 #{!} (MaxLocal / 128), CombBlk, Hidden],
+            >(c);
+            src.to_hbm_view(&mut device.pdma, dst);
+        }
         work(device);
     }
 
-    /// Broadcasts `n_local` active FP8 rows from `local_x8` into `global_x8` via a single
-    /// runtime-length `pdma` `to_hbm_prefix` transfer, overlapping `work` on `tdma`/`main`/`sub`.
+    /// Broadcasts `n_local` active FP8 rows from `local_x8` into `global_x8` in `128`-row
+    /// `pdma` chunks, overlapping `work` on `tdma`/`main`/`sub`.
     pub fn dispatch_prefix(
         &self,
         device: &mut Device,

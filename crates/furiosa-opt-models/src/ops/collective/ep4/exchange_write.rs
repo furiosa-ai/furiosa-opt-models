@@ -10,7 +10,7 @@ use crate::tensor::{parallel::Shard, scalar::Value};
 axes![Terms5 = 5, TermsPad8 = 8];
 
 impl<MaxLocal: AxisName, Hidden: AxisName> PeerExchange<MaxLocal, Hidden> {
-    /// Exchanges scaled FP8 prefixes in a single `pdma` `to_hbm_prefix` call overlapped with
+    /// Exchanges scaled FP8 active `128`-row chunks on `pdma` overlapped with
     /// `work0`/`work1` + wave-0 stream/shared/factor prefetch, then fuses 4-peer add + `ManifoldMix`.
     #[allow(clippy::too_many_arguments)]
     pub fn exchange_write<Streams: AxisName>(
@@ -39,17 +39,31 @@ impl<MaxLocal: AxisName, Hidden: AxisName> PeerExchange<MaxLocal, Hidden> {
         if n_local == 0 {
             return;
         }
+        let chunks = (n_local + CombBlk::SIZE - 1) / CombBlk::SIZE;
         let src_f8 = unsafe {
             local_fp8
                 .view()
-                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal, Hidden]>()
+                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal / 128, CombBlk, Hidden]>()
         };
-        let dst_f8 = unsafe {
-            ex_fp8
-                .view_mut()
-                .reshape::<m![{ O4 }], m![{ Symbol<Shard<4>> }, MaxLocal, Hidden]>()
-        };
-        src_f8.to_hbm_prefix::<m![MaxLocal], _, _, _, _>(&mut device.pdma, dst_f8, n_local);
+        for c in 0..chunks {
+            let sf = src_f8.clone().tile::<
+                m![MaxLocal / 128],
+                1,
+                m![{ O4 }, MaxLocal / 128 = 1 # (MaxLocal / 128), CombBlk, Hidden],
+            >(c);
+            let df = unsafe {
+                ex_fp8.view_mut().reshape::<
+                    m![{ O4 }],
+                    m![{ Symbol<Shard<4>> }, MaxLocal / 128, CombBlk, Hidden],
+                >()
+            }
+            .tile::<
+                m![MaxLocal / 128],
+                1,
+                m![{ Symbol<Shard<4>> }, MaxLocal / 128 = 1 #{!} (MaxLocal / 128), CombBlk, Hidden],
+            >(c);
+            sf.to_hbm_view(&mut device.pdma, df);
+        }
 
         work0(device, shared_out);
         work1(device);

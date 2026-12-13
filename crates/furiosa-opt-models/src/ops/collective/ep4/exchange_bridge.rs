@@ -2,7 +2,7 @@
 
 use furiosa_opt_std::prelude::*;
 
-use super::{ExchangedFp8, GlobalRows, O4, PeerExchange};
+use super::{CombBlk, ExchangedFp8, GlobalRows, O4, PeerExchange};
 use crate::ops::collective::ChipMap;
 use crate::ops::hyper::{
     ExPeers4, FastW32Dm, ManifoldSite, ManifoldSiteCache, SiteWeightsFast, StreamsHbm,
@@ -36,20 +36,39 @@ impl<MaxLocal: AxisName, Hidden: AxisName> PeerExchange<MaxLocal, Hidden> {
         mut work1: impl FnMut(&mut Device),
         on_before_sinkhorn: impl FnMut(&mut Device),
     ) {
+        const {
+            assert!(
+                MaxLocal::SIZE >= CombBlk::SIZE && MaxLocal::SIZE.is_multiple_of(CombBlk::SIZE)
+            );
+        }
         if n_local == 0 {
             return;
         }
+        let chunks = (n_local + CombBlk::SIZE - 1) / CombBlk::SIZE;
         let src_f8 = unsafe {
             local_fp8
                 .view()
-                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal, Hidden]>()
+                .reshape::<ChipMap<4>, m![{ O4 }, MaxLocal / 128, CombBlk, Hidden]>()
         };
-        let dst_f8 = unsafe {
-            ex_fp8
-                .view_mut()
-                .reshape::<m![{ O4 }], m![{ Symbol<Shard<4>> }, MaxLocal, Hidden]>()
-        };
-        src_f8.to_hbm_prefix::<m![MaxLocal], _, _, _, _>(&mut device.pdma, dst_f8, n_local);
+        for c in 0..chunks {
+            let sf = src_f8.clone().tile::<
+                m![MaxLocal / 128],
+                1,
+                m![{ O4 }, MaxLocal / 128 = 1 # (MaxLocal / 128), CombBlk, Hidden],
+            >(c);
+            let df = unsafe {
+                ex_fp8.view_mut().reshape::<
+                    m![{ O4 }],
+                    m![{ Symbol<Shard<4>> }, MaxLocal / 128, CombBlk, Hidden],
+                >()
+            }
+            .tile::<
+                m![MaxLocal / 128],
+                1,
+                m![{ Symbol<Shard<4>> }, MaxLocal / 128 = 1 #{!} (MaxLocal / 128), CombBlk, Hidden],
+            >(c);
+            sf.to_hbm_view(&mut device.pdma, df);
+        }
 
         let mut w_dm = FastW32Dm::<Streams, Hidden, ChipMap<4>>::new();
         work0(device, shared_out);
