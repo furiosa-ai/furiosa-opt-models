@@ -429,7 +429,7 @@ Why each feature is not served yet:
 - **Prompt embeddings**: a decoder call takes token IDs.
 - **Multimodal generation requests**: neither plugin's generation endpoint accepts images, video or audio. Gemma 4 unified's media encoder runs [on an encoder-only instance](#embed-media-on-an-encoder-only-instance), but neither plugin serves its language-only consumer.
 - **Speculative methods other than ngram, suffix and draft model** (vLLM) or NGRAM and STANDALONE (SGLang).
-- **FP8 KV cache outside unquantized Qwen3-8B, and quantized checkpoints**: FP8 KV uses E4M3 with unit K/V scales for the pinned framework defaults; other model and checkpoint pairs cache keys and values in BF16.
+- **FP8 KV cache outside unquantized Qwen3-8B**: Only unquantized Qwen3-8B has FP8 KV-cache support; other model and checkpoint combinations use BF16 KV cache. Weight quantization support is listed separately in the feature matrix above.
 - **Online quantization** with SGLang, and with vLLM any method but `fp8_per_tensor`: the other methods quantize the activations too or use other formats, and the SGLang plugin passes no quantization to the load.
 - **Pipeline, expert and context parallelism**, and serving across nodes.
 - **LoRA with SGLang**: `--enable-lora` and `--lora-paths` are refused; the SGLang plugin runs no adapter yet.
