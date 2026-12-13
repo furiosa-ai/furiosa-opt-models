@@ -381,14 +381,16 @@ impl<D: Decoder + 'static> Served for Instance<D> {
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
-        Box::pin(async move {
-            let adapters = (adapters.iter())
-                .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
-                .collect::<io::Result<Vec<_>>>()?;
-            let call = (cache, &adapters[..]);
-            let rows = AsyncModule::forward(self, device, (), call, requests).await?;
-            rows.try_into()
-        })
+        let future: Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a> =
+            Box::new(async move {
+                let adapters = (adapters.iter())
+                    .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
+                    .collect::<io::Result<Vec<_>>>()?;
+                let call = (cache, &adapters[..]);
+                let rows = AsyncModule::forward(self, device, (), call, requests).await?;
+                rows.try_into()
+            });
+        Box::into_pin(future)
     }
 }
 
