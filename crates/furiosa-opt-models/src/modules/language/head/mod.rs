@@ -251,7 +251,7 @@ where
 /// The lowest score that remains finite when the BF16 logits transport rounds padded vocabulary
 /// entries.
 fn lowest_padded_score() -> f32 {
-    bf16::MIN.to_f32()
+    bf16::from_bits(0xff7f).to_f32()
 }
 
 /// Each row's first maximum among a padded vocabulary's tokens: the head's logits reach the argmax
@@ -338,8 +338,13 @@ where
             let bias = cx.field("head", "", |cx| {
                 cx.field("bias", "bias", |cx| {
                     let tokens = Embedding::<V, H, Chip>::tokens(from, cx)?;
-                    let bias = (0..V::SIZE)
-                        .map(|row| if row < tokens { 0.0 } else { lowest_padded_score() });
+                    let bias = (0..V::SIZE).map(|row| {
+                        if row < tokens {
+                            0.0
+                        } else {
+                            lowest_padded_score()
+                        }
+                    });
                     let bias = HostTensor::from_vec(bias.collect::<Vec<_>>());
                     B::load(cx, bias)
                 })
