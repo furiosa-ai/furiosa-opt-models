@@ -1359,6 +1359,24 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
             assert!(PacketK::<I, O, Tile>::SIZE >= 8);
             assert!(<Bs<R> as M>::SIZE == 1 || <Bs<R> as M>::SIZE.is_multiple_of(2));
         }
+        if const {
+            R::SIZE == 256
+                && Half::<R>::SIZE == 128
+                && Passes::<I, O, R>::SIZE >= 2
+                && Passes::<I, O, R>::SIZE.is_multiple_of(2)
+                && (P == CopyParts::<I, O, R>::SIZE
+                    || P * 2 == CopyParts::<I, O, R>::SIZE
+                    || P == 1)
+                && <Chunked<I, O, R> as AxisName>::SIZE == <Chunked<I, O, Tile> as AxisName>::SIZE
+                && <SliceOutputs<I, O, R> as AxisName>::SIZE
+                    .is_multiple_of(<PacketBlock<I, O, Tile> as AxisName>::SIZE)
+                && <Np<I, O, R> as M>::SIZE
+                    .is_multiple_of(<PacketBlock<I, O, Tile> as AxisName>::SIZE)
+                && 2 * <Self as Slab<I, O, R, Chips>>::SLAB_BYTES <= 10 * 32 * 1024
+        } {
+            self.forward_paired_256(device, rows, output);
+            return;
+        }
         let passes = <Passes<I, O, R> as AxisName>::SIZE;
         let blocks = <Bs<R> as M>::SIZE;
         let mut all_coded: AllCodedDm<I, O, R, Chips> = DmTensor::new();
@@ -5023,15 +5041,6 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
             Slices<I, O, DefaultTile>,
             m![DpPad32, I % ({ Ks<I, O, DefaultTile> })],
         > = unsafe { in_dm_pad.reshape() };
-        let mut qscales: DmTensor<
-            f32,
-            Chips,
-            DpCluster,
-            m![O % ({ Np<I, O, DefaultTile> }) / ({ Ns<I, O, DefaultTile> }), { Cp<I, O, DefaultTile> }],
-            m![DpPad32],
-        > = DmTensor::new();
-        DpQuant::<I, O>::scales_f32(&mut device.main, in_dm.view()).commit_view(qscales.view_mut());
-
         let slab_dp = |device: &mut Device,
                        dp: usize|
          -> (
@@ -5055,6 +5064,18 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                 m![O % ({ Nr<I, O, DefaultTile> })],
             >,
         ) {
+            // SAFETY: `O == HalfPasses * 2 * Np`, matching the two-cluster weight pass order.
+            let scales = unsafe {
+                self.scales
+                    .view()
+                    .reshape::<Chips, m![{ Hp<I, O> }, { Dpp<I, O> }, O % ({ Np<I, O, DefaultTile> })]>()
+            }
+            .tile::<m![{ Hp<I, O> }], 1, m![
+                { Hp<I, O> } = 1 # ({ Hp<I, O> }),
+                { Dpp<I, O> },
+                O % ({ Np<I, O, DefaultTile> })
+            ]>(dp)
+            .to_dm(&mut device.tdma);
             // SAFETY: `O / Np == HalfPasses * 2`, grouping two consecutive passes across the two clusters.
             let codes = unsafe {
                 self.codes.view().reshape::<Chips, m![
@@ -5079,22 +5100,19 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
                 I % ({ Pk<I, O, DefaultTile> })
             ]>(dp)
             .to_dm(&mut device.tdma);
-            // SAFETY: `O == HalfPasses * 2 * Np`, matching the two-cluster weight pass order.
-            let scales = unsafe {
-                self.scales
-                    .view()
-                    .reshape::<Chips, m![{ Hp<I, O> }, { Dpp<I, O> }, O % ({ Np<I, O, DefaultTile> })]>()
-            }
-            .tile::<m![{ Hp<I, O> }], 1, m![
-                { Hp<I, O> } = 1 # ({ Hp<I, O> }),
-                { Dpp<I, O> },
-                O % ({ Np<I, O, DefaultTile> })
-            ]>(dp)
-            .to_dm(&mut device.tdma);
             (codes, scales)
         };
 
         let mut slab = slab_dp(device, 0);
+
+        let mut qscales: DmTensor<
+            f32,
+            Chips,
+            DpCluster,
+            m![O % ({ Np<I, O, DefaultTile> }) / ({ Ns<I, O, DefaultTile> }), { Cp<I, O, DefaultTile> }],
+            m![DpPad32],
+        > = DmTensor::new();
+        DpQuant::<I, O>::scales_f32(&mut device.main, in_dm.view()).commit_view(qscales.view_mut());
 
         // SAFETY: every K-group slice holds the same reduced per-row dynamic scale.
         let broadcast = unsafe {
@@ -5367,26 +5385,25 @@ impl<I: AxisName, O: AxisName, Chips: M> PackedFp8<'_, I, O, Chips> {
             #[unroll]
             for dp in 1..half_passes - 1 {
                 let ws = load_ws(device, &slab.1);
+                next_slab = slab_dp(device, dp + 1);
                 if dp % 2 == 1 {
-                    store_dp(device, &kept_a, dp - 1);
-                    next_slab = slab_dp(device, dp + 1);
                     contract_dp(device, &slab.0, &ws, &mut kept_b);
+                    store_dp(device, &kept_a, dp - 1);
                 } else {
-                    store_dp(device, &kept_b, dp - 1);
-                    next_slab = slab_dp(device, dp + 1);
                     contract_dp(device, &slab.0, &ws, &mut kept_a);
+                    store_dp(device, &kept_b, dp - 1);
                 }
                 slab = next_slab;
             }
             let last = half_passes - 1;
             let ws = load_ws(device, &slab.1);
             if last % 2 == 1 {
-                store_dp(device, &kept_a, last - 1);
                 contract_dp(device, &slab.0, &ws, &mut kept_b);
+                store_dp(device, &kept_a, last - 1);
                 store_dp(device, &kept_b, last);
             } else {
-                store_dp(device, &kept_b, last - 1);
                 contract_dp(device, &slab.0, &ws, &mut kept_a);
+                store_dp(device, &kept_b, last - 1);
                 store_dp(device, &kept_a, last);
             }
         }
@@ -8261,22 +8278,16 @@ pub(crate) fn load_quantized_paired_block<
     PairedCodedDm<I, O, R, Chips>,
     PairedActScaleDm<I, O, R, Chips, 128>,
 ) {
-    const {
-        assert!(
-            P == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts
-                || P * 2 == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts
-                || P == 1
-        );
-        assert!(Half::<R>::SIZE == 128);
-        assert!(PacketK::<I, O, Tile>::SIZE >= 8);
-    }
+    assert!(P == CopyParts::<I, O, R>::SIZE || P * 2 == CopyParts::<I, O, R>::SIZE || P == 1);
+    assert!(Half::<R>::SIZE == 128);
+    assert!(PacketK::<I, O, Tile>::SIZE >= 8);
     let coded_bcast: DmTensor<
         f8e4m3,
         Chips,
         m![2],
         Slices<I, O, R>,
         m![{ Symbol<C0Rows<I, O, R, 128>> }, I % ({ Ks<I, O, R> })],
-    > = if const { P * 2 == RowConfig::new(I::SIZE, O::SIZE, R::SIZE).parts } {
+    > = if const { P * 2 == CopyParts::<I, O, R>::SIZE } {
         type Pc<I0, O0, R0, const P0: usize> = Symbol<PairChunk<I0, O0, R0, P0>>;
         type Prt<I0, O0, R0, const P0: usize> = Symbol<PairRowTile<I0, O0, R0, P0, 128>>;
         // SAFETY: `P * 2 == parts` so `Pc == 2 * Ks`; 64 rows x `Pc` = 96 x 256-B bursts across 256 slices.
@@ -8743,6 +8754,18 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
             <Np<I, O, R> as M>::SIZE.is_multiple_of(<PacketBlock<I, O, Tile> as AxisName>::SIZE)
         );
         assert!(PacketK::<I, O, Tile>::SIZE >= 8);
+        // SAFETY: `O` splits identically into `[2, HalfPasses, Np]` for per-channel scales.
+        let scales: PairedScaleDm<I, O, R, Chips, C0> = unsafe {
+            self.scales
+                .view()
+                .reshape::<Chips, m![O / ({ Pho<O> }), { Php<I, O, R> }, O % ({ Pnp<I, O, R> })]>()
+        }
+        .tile::<m![{ Php<I, O, R> }], 1, m![
+            O / ({ Pho<O> }),
+            { Php<I, O, R> } = 1 # ({ Php<I, O, R> }),
+            O % ({ Pnp<I, O, R> })
+        ]>(pair_pass)
+        .to_dm(&mut device.tdma);
         // SAFETY: `O` splits evenly into `2` cluster halves, each holding `HalfPasses` passes of `Np`.
         let codes: PairedFp8Weight<I, O, R, Chips, Tile> = unsafe {
             self.codes.view().reshape::<Chips, m![
@@ -8767,19 +8790,61 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
             I % ({ Pk<I, O, Tile> })
         ]>(pair_pass)
         .to_dm(&mut device.tdma);
-        // SAFETY: `O` splits identically into `[2, HalfPasses, Np]` for per-channel scales.
-        let scales: PairedScaleDm<I, O, R, Chips, C0> = unsafe {
-            self.scales
-                .view()
-                .reshape::<Chips, m![O / ({ Pho<O> }), { Php<I, O, R> }, O % ({ Pnp<I, O, R> })]>()
-        }
-        .tile::<m![{ Php<I, O, R> }], 1, m![
-            O / ({ Pho<O> }),
-            { Php<I, O, R> } = 1 # ({ Php<I, O, R> }),
-            O % ({ Pnp<I, O, R> })
-        ]>(pair_pass)
-        .to_dm(&mut device.tdma);
         (codes, scales)
+    }
+
+    pub(crate) fn forward_paired_256<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        rows: &QuantizedRows<R, I, P, Chips>,
+        output: &mut HbmTensor<bf16, Chips, m![R, O]>,
+    ) {
+        assert!(R::SIZE == 256);
+        assert!(Half::<R>::SIZE == 128);
+        assert!(Passes::<I, O, R>::SIZE.is_multiple_of(2));
+        let half_passes = PairedHalfPasses::<I, O, R>::SIZE;
+        let (ca, sa) = load_quantized_paired_block::<I, O, R, P, Chips, Tile>(device, rows, 0);
+        let mut slab = self.slab_paired_c0::<R, 128>(device, 0);
+        let ra = fill_paired_trf::<I, O, R, Chips, Tile>(device, &ca);
+        let aa = load_paired_act_scale_vrf::<I, O, R, Chips>(device, &sa);
+        drop(ca);
+        drop(sa);
+        let mut kept: PairedPassOut<I, O, R, Chips, 128> = DmTensor::new();
+        let mut held: PairedPassOut<I, O, R, Chips, 128> = DmTensor::new();
+        let ws0 = load_paired_weight_scale_vrf::<I, O, R, Chips>(device, &slab.1);
+        let (cb, sb) = load_quantized_paired_block::<I, O, R, P, Chips, Tile>(device, rows, 1);
+        contract_paired_vrf(device, &slab.0, &ws0, &ra, &aa, kept.view_mut());
+        let rb = fill_paired_trf::<I, O, R, Chips, Tile>(device, &cb);
+        let ab = load_paired_act_scale_vrf::<I, O, R, Chips>(device, &sb);
+        drop(cb);
+        drop(sb);
+        if const { PairedHalfPasses::<I, O, R>::SIZE == 1 } {
+            store_paired_block(device, &kept, 0, 0, output);
+            contract_paired_vrf(device, &slab.0, &ws0, &rb, &ab, held.view_mut());
+            store_paired_block(device, &held, 1, 0, output);
+            return;
+        }
+        let next_slab = self.slab_paired_c0::<R, 128>(device, 1);
+        store_paired_block(device, &kept, 0, 0, output);
+        contract_paired_vrf(device, &slab.0, &ws0, &rb, &ab, held.view_mut());
+        store_paired_block(device, &held, 1, 0, output);
+        slab = next_slab;
+        #[unroll]
+        for pass in 1..half_passes - 1 {
+            let ws = load_paired_weight_scale_vrf::<I, O, R, Chips>(device, &slab.1);
+            let next_slab = self.slab_paired_c0::<R, 128>(device, pass + 1);
+            contract_paired_vrf(device, &slab.0, &ws, &ra, &aa, kept.view_mut());
+            store_paired_block(device, &kept, 0, pass, output);
+            contract_paired_vrf(device, &slab.0, &ws, &rb, &ab, held.view_mut());
+            store_paired_block(device, &held, 1, pass, output);
+            slab = next_slab;
+        }
+        let last = half_passes - 1;
+        let ws = load_paired_weight_scale_vrf::<I, O, R, Chips>(device, &slab.1);
+        contract_paired_vrf(device, &slab.0, &ws, &ra, &aa, kept.view_mut());
+        store_paired_block(device, &kept, 0, last, output);
+        contract_paired_vrf(device, &slab.0, &ws, &rb, &ab, held.view_mut());
+        store_paired_block(device, &held, 1, last, output);
     }
 
     pub(super) fn store_paired_c0<R: AxisName, const C0: usize>(

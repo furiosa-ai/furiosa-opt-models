@@ -774,11 +774,7 @@ impl<
             &beta_all,
             live_chunks,
             |device, c| {
-                let mut q_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
-                let mut k_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = DmTensor::new();
-                let mut v_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
-                let mut z_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
-                qk_chunks
+                let q_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = qk_chunks
                     .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dk]>(c)
                     .tile::<m![{ Slots<G> }], 1, m![
                         Chunks = 1 # Chunks,
@@ -787,8 +783,8 @@ impl<
                         K,
                         Dk
                     ]>(0)
-                    .to_dm_view(&mut device.tdma, q_shard.view_mut());
-                qk_chunks
+                    .to_dm(&mut device.tdma);
+                let k_shard: ChunkKeyShardDm<K, Dk, ChunkLen, Chips> = qk_chunks
                     .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dk]>(c)
                     .tile::<m![{ Slots<G> }], 1, m![
                         Chunks = 1 # Chunks,
@@ -797,7 +793,9 @@ impl<
                         K,
                         Dk
                     ]>(1)
-                    .to_dm_view(&mut device.tdma, k_shard.view_mut());
+                    .to_dm(&mut device.tdma);
+                let mut v_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
+                let mut z_burst: ChunkBurstDm<K, Dv, ChunkLen, Chips> = DmTensor::new();
                 unsafe {
                     vz_chunks
                         .tile::<m![Chunks], 1, m![Chunks = 1 # Chunks, ChunkLen, { Slots<G> }, K, Dv]>(

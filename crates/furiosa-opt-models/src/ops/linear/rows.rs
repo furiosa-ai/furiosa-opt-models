@@ -537,16 +537,16 @@ impl<const P: usize> QuantizeRows<P> {
                             .tile::<m![R / 256], 1, m![R / 256 = 1 #{!} (R / 256), R % 256]>(at),
                     );
             };
-            let (mut a, mut b): (
-                Staged256<bf16, R, W, P, Chips>,
-                Staged256<bf16, R, W, P, Chips>,
-            ) = (DmTensor::new(), DmTensor::new());
-            let (mut fa, mut fb): (
-                Staged256<f8e4m3, R, W, P, Chips>,
-                Staged256<f8e4m3, R, W, P, Chips>,
-            ) = (DmTensor::new(), DmTensor::new());
-            load_tile(device, 0, &mut a);
             if let Some(count128) = live_tiles {
+                let (mut a, mut b): (
+                    Staged256<bf16, R, W, P, Chips>,
+                    Staged256<bf16, R, W, P, Chips>,
+                ) = (DmTensor::new(), DmTensor::new());
+                let (mut fa, mut fb): (
+                    Staged256<f8e4m3, R, W, P, Chips>,
+                    Staged256<f8e4m3, R, W, P, Chips>,
+                ) = (DmTensor::new(), DmTensor::new());
+                load_tile(device, 0, &mut a);
                 let count = (count128 + 1) / 2;
                 if count <= 1 {
                     quant_and_store(device, &a, &mut fa, 0);
@@ -571,8 +571,22 @@ impl<const P: usize> QuantizeRows<P> {
                     }
                 }
             } else if const { R::SIZE / 256 == 1 } {
+                let a: Staged256<bf16, R, W, P, Chips> = input
+                    .view()
+                    .tile::<m![R / 256], 1, m![R / 256 = 1 # (R / 256), R % 256, W]>(0)
+                    .to_dm(&mut device.tdma);
+                let mut fa: Staged256<f8e4m3, R, W, P, Chips> = DmTensor::new();
                 quant_and_store(device, &a, &mut fa, 0);
             } else {
+                let (mut a, mut b): (
+                    Staged256<bf16, R, W, P, Chips>,
+                    Staged256<bf16, R, W, P, Chips>,
+                ) = (DmTensor::new(), DmTensor::new());
+                let (mut fa, mut fb): (
+                    Staged256<f8e4m3, R, W, P, Chips>,
+                    Staged256<f8e4m3, R, W, P, Chips>,
+                ) = (DmTensor::new(), DmTensor::new());
+                load_tile(device, 0, &mut a);
                 load_tile(device, 1, &mut b);
                 #[unroll]
                 for pair in 0..tiles / 2 {

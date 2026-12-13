@@ -7090,7 +7090,8 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                         type GrpCount<Rows, KvHeads, const N: usize> =
                             m![{ Sga<Rows, KvHeads, N> }, { TileRows<Rows, N> }];
                         if const {
-                            QPack::<Rows, KvHeads>::SIZE == MaxPack::<KvHeads>::SIZE
+                            Windows::SIZE >= 5
+                                && QPack::<Rows, KvHeads>::SIZE == MaxPack::<KvHeads>::SIZE
                                 && QGrps::<Rows, KvHeads>::SIZE
                                     * QRow8::SIZE
                                     * QPack::<Rows, KvHeads>::SIZE
@@ -7113,14 +7114,14 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                             let ring_size = 4usize;
                             let load_bias_online = |device: &mut Device,
                                                     at: usize,
-                                                    mb: usize,
-                                                    admitted: &mut DmTensor<
+                                                    mb: usize|
+                             -> DmTensor<
                                 f32,
                                 Chips,
                                 Cluster<Rows>,
                                 SharedOnlineSlices<Rows, KvHeads>,
                                 m![QRow8, Cache % 64],
-                            >| {
+                            > {
                                 // SAFETY: `Rows == QGrps * QRow8 * QPack * Lanes`.
                                 unsafe {
                                     bias.view().reshape::<Chips, m![
@@ -7148,7 +7149,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     Windows = 1 # Windows,
                                     Cache
                                 ]>(mb)
-                                .to_dm_view(&mut device.tdma, admitted.view_mut());
+                                .to_dm(&mut device.tdma)
                             };
                             for mb in 0..QGrps::<Rows, KvHeads>::SIZE {
                                 let mut staged_mb: DmTensor<
@@ -7221,12 +7222,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
 
                                 let shared0 =
                                     history.load_shared_single_at(device, 0, &shared_lengths);
-                                let mut ad0 = DmTensor::new();
-                                load_bias_online(device, 0, mb, &mut ad0);
-                                let mut shared_cur =
-                                    history.load_shared_single_at(device, 1, &shared_lengths);
-                                let mut ad_cur = DmTensor::new();
-                                load_bias_online(device, 1, mb, &mut ad_cur);
+                                let ad0 = load_bias_online(device, 0, mb);
                                 let (mut o_acc, mut m_acc, mut l_acc) = <QShards<
                                     Rows,
                                     KvHeads,
@@ -7250,6 +7246,9 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                 );
                                 drop(shared0);
                                 drop(ad0);
+                                let mut shared_cur =
+                                    history.load_shared_single_at(device, 1, &shared_lengths);
+                                let mut ad_cur = load_bias_online(device, 1, mb);
 
                                 type OnlineBias<Rows, KvHeads, Chips> = DmTensor<
                                     f32,
@@ -7289,8 +7288,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                         next_w,
                                         &shared_lengths,
                                     );
-                                    let mut next_ad = DmTensor::new();
-                                    load_bias_online(device, next_w, mb, &mut next_ad);
+                                    let next_ad = load_bias_online(device, next_w, mb);
                                     <QShards<Rows, KvHeads, Groups, Head, SCALE, Chips> as shard::Partition>::shared_qstat_next::<
                                         QRow8,
                                         _,
@@ -7382,22 +7380,22 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                 }
                                 drop(q_trf);
 
-                                let o_merge: shard::Partial<
+                                let o_merge: shard::PartialBf16<
                                     MShards<Rows, KvHeads, Groups, Head, SCALE, Chips>,
                                     m![QRow8],
                                 > = device
                                     .main
                                     .begin(o_acc.view())
-                                    .fetch::<m![QRow8, Groups, Head / 8], m![Head % 8]>()
+                                    .fetch::<m![QRow8, Groups, Head / 16], m![Head % 16]>()
                                     .switch::<
                                         SharedMergeSlices<Rows, KvHeads>,
-                                        m![QRow8, Groups, Head / 8],
+                                        m![QRow8, Groups, Head / 16],
                                     >(SwitchConfig::Transpose {
                                         slice1: 8,
                                         slice0: ring_size,
                                     })
-                                    .collect::<m![QRow8, Groups, Head / 8], m![Head % 8]>()
-                                    .commit_trim::<m![Head % 8]>()
+                                    .collect::<m![QRow8, Groups, Head / 16], m![Head % 16]>()
+                                    .commit_trim::<m![Head % 16]>()
                                     .commit();
                                 drop(o_acc);
                                 let m_pad: DmTensor<
@@ -7456,7 +7454,7 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
                                     Head,
                                     SCALE,
                                     Chips,
-                                > as shard::Partition>::merge_online_count::<m![QRow8]>(
+                                > as shard::Partition>::merge_online_bf16::<m![QRow8]>(
                                     device, o_merge, m_merge, l_merge,
                                 );
                                 // SAFETY: `Rows == QGrps * QRow8 * QPack * Lanes`.
