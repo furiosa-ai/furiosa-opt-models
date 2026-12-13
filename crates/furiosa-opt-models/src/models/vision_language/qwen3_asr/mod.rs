@@ -113,13 +113,9 @@ mod tests {
     use crate::models::Implements;
     use crate::models::decoder::attention::qwen3;
     use crate::models::decoder::form;
-    use crate::tensor::cache;
-    use crate::tensor::memory::Hbm;
-    use crate::tensor::parallel::Parallel;
     use serde_json::{Value, json};
 
-    type Text =
-        ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine, Parallel<1>, cache::Bf16, Hbm>;
+    type Text = ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine>;
 
     /// Qwen/Qwen3-ASR-1.7B-hf's config.json at revision bcd2b5b7f32b480ab5790554cfa8347f246a14f3,
     /// its text model's layer types elided.
