@@ -49,6 +49,60 @@ def extract_root_idents(expr: str) -> list[str]:
     return out
 
 
+def path_idents(path: str) -> list[str]:
+    """Extract root identifiers referenced inside bracketed path index expressions."""
+    out: list[str] = []
+    depth, start = 0, -1
+    for i, ch in enumerate(path):
+        if ch == "[":
+            start = i + 1 if depth == 0 else start
+            depth += 1
+        elif ch == "]" and depth > 0:
+            depth -= 1
+            if depth == 0 and start >= 0:
+                out.extend(extract_root_idents(path[start:i]))
+                start = -1
+    return out
+
+
+def collect_idents(stmts: Sequence[si.ScheduleStmt]) -> set[str]:
+    """Collect root identifiers referenced across a statement sequence."""
+    used: set[str] = set()
+    for st in stmts:
+        if isinstance(st, si.RunStmt):
+            used.update(path_idents(st.path))
+            used.update(i for ex in (st.state_expr, *st.args) for i in extract_root_idents(ex))
+        elif isinstance(st, si.ConvertStmt):
+            used.update(extract_root_idents(st.arg))
+        elif isinstance(st, si.BeginStmt):
+            used.update(path_idents(st.path))
+            used.update(i for ex in st.args for i in extract_root_idents(ex))
+        elif isinstance(st, si.ForStmt):
+            used.update(extract_root_idents(st.bound), collect_idents(st.body) - {st.var})
+        elif isinstance(st, si.BranchStmt):
+            used.update(
+                extract_root_idents(st.cond),
+                collect_idents(st.then_body),
+                collect_idents(st.else_body),
+            )
+    return used
+
+
+def path_errors(path: str, kind: str, defined: set[str]) -> list[str]:
+    depth = 0
+    for ch in path:
+        depth += (ch == "[") - (ch == "]")
+        if depth < 0:
+            return [f"unbalanced brackets in {kind} path {path!r}"]
+    if depth != 0:
+        return [f"unbalanced brackets in {kind} path {path!r}"]
+    return [
+        f"undefined index variable {ident!r} in {kind} path {path!r}"
+        for ident in path_idents(path)
+        if ident not in defined
+    ]
+
+
 def branch_writes(stmts: Sequence[si.ScheduleStmt]) -> set[str]:
     """Collect outer mutable variables written along every path through a statement sequence."""
     written: set[str] = set()
@@ -77,6 +131,7 @@ def verify_stmts(
         if isinstance(st, si.RunStmt):
             if forbid_raw_visa_paths and RAW_VISA_PATH_RE.search(st.path):
                 errors.append(f"raw vISA op path leaked into RunStmt: {st.path!r}")
+            errors.extend(path_errors(st.path, "Run", defined))
             for expr in (st.state_expr, *st.args):
                 for ident in extract_root_idents(expr):
                     if ident not in defined:
@@ -114,6 +169,7 @@ def verify_stmts(
         elif isinstance(st, si.BeginStmt):
             if forbid_raw_visa_paths and RAW_VISA_PATH_RE.search(st.path):
                 errors.append(f"raw vISA op path leaked into BeginStmt: {st.path!r}")
+            errors.extend(path_errors(st.path, "Begin", defined))
             for expr in st.args:
                 for ident in extract_root_idents(expr):
                     if ident not in defined:

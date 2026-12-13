@@ -9,12 +9,7 @@ from typing import NamedTuple
 from ...ir import program as ir
 from . import schedule_ir as si
 from .mapping_expr import LogicalTensorSig, has_axis_expr, logical_tensor_sig, same_logical_tensor
-from .op_bindings import (
-    OpBinding as OpBinding,
-    apply_op_bindings,
-    fold_opaque_dm_converts,
-    merge_args,
-)
+from .op_bindings import OpBinding as OpBinding, bind_schedule, fold_opaque_dm_converts, merge_args
 from .prefetch_shift import shift_fold_prefetches
 
 
@@ -25,10 +20,12 @@ class EmitOptions:
     state_type: str | None = None
     input_type: str | None = None
     result_type: str | None = None
+    result_expr: str | None = None
     module_lift: bool = True
     param_types: Mapping[str, str] = field(default_factory=dict)
     extra_params: Sequence[si.ScheduleParam] = ()
     op_bindings: Mapping[str, OpBinding] = field(default_factory=dict)
+    loop_vars: Mapping[str, str] = field(default_factory=dict)
     shift_fold_prefetch: bool = False
     opaque_dm_leaves: bool = False
 
@@ -62,9 +59,11 @@ def apply_emit_options(spec: si.ScheduleIr, opts: EmitOptions) -> si.ScheduleIr:
                 changed_p = True
     if changed_p:
         upd["params"] = params
-    if opts.op_bindings:
-        upd["stmts"] = apply_op_bindings(spec.stmts, opts.op_bindings)
     out = spec.model_copy(update=upd) if upd else spec
+    if opts.op_bindings or opts.loop_vars:
+        out = bind_schedule(out, opts.op_bindings, opts.loop_vars)
+    if opts.result_expr is not None:
+        out = out.model_copy(update={"result": opts.result_expr})
     if opts.shift_fold_prefetch:
         out = shift_fold_prefetches(out)
     return fold_opaque_dm_converts(out) if opts.opaque_dm_leaves else out

@@ -31,6 +31,7 @@ class EmitOpts:
     state_type: str | None = None
     input_type: str | None = None
     result_type: str | None = None
+    result_expr: str | None = None
     module_lift: bool = True
     shift_fold_prefetch: bool = False
     opaque_dm_leaves: bool = False
