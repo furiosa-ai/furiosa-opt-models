@@ -32,6 +32,7 @@ axes![
     ZeroSlices = 256,
     DirectGuWave = 16,
     DirectDownWave = 8,
+    DirectTinyCap = 4,
     DirectSmallCap = 16,
     SuperGroup = 8,
     PairGroup = 16
@@ -2265,6 +2266,173 @@ where
                 }
             }
 
+            if live_rows <= DirectTinyCap::SIZE {
+                // SAFETY: `DirectSmallCap (16) == (4, DirectTinyCap (4))`; tile 0 covers rows `0..4`.
+                let acc_pair_tiny = unsafe {
+                    acc_pair.view().reshape::<Chips, PairCl, DownOutSlices<
+                        Hidden,
+                        Intermediate,
+                        DirectDownWave,
+                    >, m![
+                        DirectSmallCap / DirectTinyCap,
+                        DirectTinyCap,
+                        Hidden % ({ Dhb<Hidden, Intermediate> })
+                    ]>()
+                }
+                .tile::<m![DirectSmallCap / DirectTinyCap], 1, m![
+                    DirectSmallCap / DirectTinyCap = 1 # (DirectSmallCap / DirectTinyCap),
+                    DirectTinyCap,
+                    Hidden % ({ Dhb<Hidden, Intermediate> })
+                ]>(0);
+                let mut acc_hbm: HbmTensor<f32, Chips, m![ClusterHalf, DirectTinyCap, Hidden]> =
+                    HbmTensor::new();
+                acc_pair_tiny.to_hbm_view(&mut device.tdma, acc_hbm.view_mut());
+                let acc_c0: DmTensor<
+                    f32,
+                    Chips,
+                    Cluster,
+                    DownOutSlices<Hidden, Intermediate, DirectDownWave>,
+                    m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> })],
+                > = acc_hbm
+                    .view()
+                    .tile::<m![ClusterHalf], 1, m![
+                        ClusterHalf = 1 # ClusterHalf,
+                        DirectTinyCap,
+                        Hidden
+                    ]>(0)
+                    .to_dm(&mut device.tdma);
+                let acc_c1: DmTensor<
+                    f32,
+                    Chips,
+                    Cluster,
+                    DownOutSlices<Hidden, Intermediate, DirectDownWave>,
+                    m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> })],
+                > = acc_hbm
+                    .view()
+                    .tile::<m![ClusterHalf], 1, m![
+                        ClusterHalf = 1 # ClusterHalf,
+                        DirectTinyCap,
+                        Hidden
+                    ]>(1)
+                    .to_dm(&mut device.tdma);
+                let c1_vrf: VrfTensor<
+                    f32,
+                    Chips,
+                    Cluster,
+                    DownOutSlices<Hidden, Intermediate, DirectDownWave>,
+                    m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> }) / 8, Hidden % 8],
+                > = device
+                    .sub
+                    .begin(acc_c1.view())
+                    .fetch::<m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![
+                        Hidden % 8
+                    ]>()
+                    .collect::<m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![
+                        Hidden % 8
+                    ]>()
+                    .to_vrf();
+                let acc_01: DmTensor<
+                    f32,
+                    Chips,
+                    Cluster,
+                    DownOutSlices<Hidden, Intermediate, DirectDownWave>,
+                    m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> })],
+                > = device
+                    .main
+                    .begin(acc_c0.view())
+                    .fetch::<m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![
+                        Hidden % 8
+                    ]>()
+                    .collect::<m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![
+                        Hidden % 8
+                    ]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![
+                        DirectTinyCap,
+                        Hidden % ({ Dhb<Hidden, Intermediate> }) / 4
+                    ], m![Hidden % 4]>()
+                    .vector_fp_binary(FpBinaryOp::AddF, &c1_vrf)
+                    .vector_widen_concat::<m![
+                        DirectTinyCap,
+                        Hidden % ({ Dhb<Hidden, Intermediate> }) / 8
+                    ], m![Hidden % 8]>()
+                    .vector_final()
+                    .commit_trim::<m![Hidden % 8]>()
+                    .commit();
+                drop(c1_vrf);
+                // SAFETY: `DirectSmallCap (16) == (4, DirectTinyCap (4))`; tile 0 covers rows `0..4`.
+                let acc_s0_tiny = unsafe {
+                    acc_s0.view().reshape::<Chips, Cluster, DownOutSlices<
+                        Hidden,
+                        Intermediate,
+                        DirectDownWave,
+                    >, m![
+                        DirectSmallCap / DirectTinyCap,
+                        DirectTinyCap,
+                        Hidden % ({ Dhb<Hidden, Intermediate> })
+                    ]>()
+                }
+                .tile::<m![DirectSmallCap / DirectTinyCap], 1, m![
+                    DirectSmallCap / DirectTinyCap = 1 # (DirectSmallCap / DirectTinyCap),
+                    DirectTinyCap,
+                    Hidden % ({ Dhb<Hidden, Intermediate> })
+                ]>(0);
+                let s0_vrf: VrfTensor<
+                    f32,
+                    Chips,
+                    Cluster,
+                    DownOutSlices<Hidden, Intermediate, DirectDownWave>,
+                    m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> }) / 8, Hidden % 8],
+                > = device
+                    .sub
+                    .begin(acc_s0_tiny)
+                    .fetch::<m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![
+                        Hidden % 8
+                    ]>()
+                    .collect::<m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![
+                        Hidden % 8
+                    ]>()
+                    .to_vrf();
+                let merged_bf16: DmTensor<
+                    bf16,
+                    Chips,
+                    Cluster,
+                    DownOutSlices<Hidden, Intermediate, DirectDownWave>,
+                    m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> })],
+                > = device
+                    .main
+                    .begin(acc_01.view())
+                    .fetch::<m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![
+                        Hidden % 8
+                    ]>()
+                    .collect::<m![DirectTinyCap, Hidden % ({ Dhb<Hidden, Intermediate> }) / 8], m![
+                        Hidden % 8
+                    ]>()
+                    .vector_init()
+                    .vector_intra_slice_tag(TagMode::Zero)
+                    .vector_narrow_split::<m![
+                        DirectTinyCap,
+                        Hidden % ({ Dhb<Hidden, Intermediate> }) / 4
+                    ], m![Hidden % 4]>()
+                    .vector_fp_binary(FpBinaryOp::AddF, &s0_vrf)
+                    .vector_widen_concat::<m![
+                        DirectTinyCap,
+                        Hidden % ({ Dhb<Hidden, Intermediate> }) / 8
+                    ], m![Hidden % 8]>()
+                    .vector_final()
+                    .cast::<bf16, m![Hidden % 8 # 16]>()
+                    .commit_trim::<m![Hidden % 8]>()
+                    .commit();
+                // SAFETY: Padded outer `DirectTinyCap # Rows` writes the first `4` rows contiguously.
+                merged_bf16.view().to_hbm_view(&mut device.tdma, unsafe {
+                    output
+                        .view_mut()
+                        .reshape::<Chips, m![DirectTinyCap # Rows, Hidden]>()
+                });
+                return output;
+            }
+
             let acc_hbm: HbmTensor<f32, Chips, m![ClusterHalf, DirectSmallCap, Hidden]> =
                 acc_pair.to_hbm(&mut device.tdma);
             let acc_c0: DmTensor<
@@ -2387,7 +2555,7 @@ where
                 .cast::<bf16, m![Hidden % 8 # 16]>()
                 .commit_trim::<m![Hidden % 8]>()
                 .commit();
-            // SAFETY: Padded outer `DirectSmallCap # Rows` writes the first `16` rows contiguously.
+            // SAFETY: Padded outer `DirectSmallCap # Rows` writes the first `DirectSmallCap` rows contiguously.
             merged_bf16.view().to_hbm_view(&mut device.tdma, unsafe {
                 output
                     .view_mut()
@@ -4873,9 +5041,31 @@ fn compact_active_experts<Experts: AxisName, Chips: M>(
         waves.to_dm(&mut device.tdma);
     let ids_vec: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> =
         local_ids.to_dm(&mut device.tdma);
+    let base_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 2]> = local_ids
+        .view()
+        .tile::<m![Experts], 1, m![Experts = 1 # Experts, 1 # 2]>(0)
+        .to_dm(&mut device.tdma);
+    let base_vrf: VrfTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 8]> = device
+        .sub
+        .begin(base_dm.view())
+        .fetch::<m![1], m![1 # 2]>()
+        .collect::<m![1], m![1 # 8]>()
+        .to_vrf();
+    // Normalize shard-global expert IDs to local `0..Experts` so the `Experts` sentinel holds on every chip.
+    let local_iota: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> = device
+        .main
+        .begin(ids_vec.view())
+        .fetch::<m![Experts], m![1 # 2]>()
+        .collect::<m![Experts], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_fxp(FxpBinaryOp::SubFxp, &base_vrf)
+        .vector_final()
+        .commit_trim::<m![1 # 2]>()
+        .commit();
     let ids_vrf: VrfTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 8]> = device
         .sub
-        .begin(ids_vec.view())
+        .begin(local_iota.view())
         .fetch::<m![Experts], m![1 # 2]>()
         .collect::<m![Experts], m![1 # 8]>()
         .to_vrf();
@@ -4901,8 +5091,18 @@ fn compact_active_experts<Experts: AxisName, Chips: M>(
         .commit_trim::<m![1 # 2]>()
         .commit();
 
-    let mut active_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> =
-        DmTensor::new();
+    // Zero-init inactive tail slots so odd-count pair gathers read valid local expert 0.
+    let mut active_dm: DmTensor<i32, Chips, Cluster, m![1 # 256], m![Experts, 1 # 2]> = device
+        .main
+        .begin(local_iota.view())
+        .fetch::<m![Experts], m![1 # 2]>()
+        .collect::<m![Experts], m![1 # 8]>()
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero)
+        .vector_logic(LogicBinaryOpI32::BitAnd, 0)
+        .vector_final()
+        .commit_trim::<m![1 # 2]>()
+        .commit();
     for slot in 0..num_active {
         let best: DmTensor<i32, Chips, Cluster, m![1 # 256], m![1 # 8]> = device
             .main

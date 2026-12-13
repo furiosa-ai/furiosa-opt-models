@@ -704,17 +704,35 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
                 && I::SIZE.is_multiple_of(SliceOutputs::<In, GateUp<I>, R>::SIZE)
         } {
             type B<R> = Symbol<RowBlock<R>>;
+            type Hr<R> = Symbol<Half<R>>;
+            type Spt<In, I, R> = Symbol<SinglePassTerm<In, I, R>>;
+            type Spk<In, I, R> = Symbol<SinglePassKept<In, I, R>>;
             let product = single_pass_product(device, input);
+            // SAFETY: single-pass `HalfDm` (`SwiGluSinglePassHalf`, `GateUp`) aligns with `I` slices.
+            let product_i: DmTensorView<
+                '_,
+                bf16,
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                m![
+                    { Spt<In, I, R> } = 1 # ({ Spt<In, I, R> }),
+                    I / ({ Spk<In, I, R> }),
+                    { B<R> } % ({ Hr<R> }) / 8
+                ],
+                m![{ B<R> } % 8, I % ({ Spk<In, I, R> })],
+            > = unsafe {
+                product
+                    .view()
+                    .tile::<m![{ Symbol<RowBlocks<R>> }], 1, m![
+                        { Symbol<RowBlocks<R>> } = 1 # ({ Symbol<RowBlocks<R>> }),
+                        { Symbol<Passes<In, GateUp<I>, R>> },
+                        { B<R> } % 8,
+                        { Symbol<GateUp<I>> } % ({ Symbol<KeptOutputs<In, GateUp<I>, R>> })
+                    ]>(0)
+                    .reshape()
+            };
             let mut staged: BurstDm<bf16, R, I, I, Chips> = DmTensor::new();
-            product
-                .view()
-                .tile::<m![{ Symbol<RowBlocks<R>> }], 1, m![
-                    { Symbol<RowBlocks<R>> } = 1 # ({ Symbol<RowBlocks<R>> }),
-                    { Symbol<Passes<In, GateUp<I>, R>> },
-                    { B<R> } % 8,
-                    { Symbol<GateUp<I>> } % ({ Symbol<KeptOutputs<In, GateUp<I>, R>> })
-                ]>(0)
-                .to_dm_view(&mut device.tdma, staged.view_mut());
+            product_i.to_dm_view(&mut device.tdma, staged.view_mut());
             let mut output = HbmTensor::new();
             // SAFETY: `R == RowBlock<R>` for a single row block; axis rename preserves every cell.
             let out_b = unsafe { output.view_mut().reshape::<Chips, m![{ B<R> }, I]>() };
@@ -825,6 +843,31 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
         }
 
         let product = single_pass_product(device, input);
+        type Spt<In, I, R> = Symbol<SinglePassTerm<In, I, R>>;
+        type Spk<In, I, R> = Symbol<SinglePassKept<In, I, R>>;
+        // SAFETY: single-pass `HalfDm` (`SwiGluSinglePassHalf`, `GateUp`) aligns with `I` slices.
+        let product_i: DmTensorView<
+            '_,
+            bf16,
+            Chips,
+            m![{ B<R> } / ({ Hr<R> })],
+            m![
+                { Spt<In, I, R> } = 1 # ({ Spt<In, I, R> }),
+                I / ({ Spk<In, I, R> }),
+                { B<R> } % ({ Hr<R> }) / 8
+            ],
+            m![{ B<R> } % 8, I % ({ Spk<In, I, R> })],
+        > = unsafe {
+            product
+                .view()
+                .tile::<m![{ Symbol<RowBlocks<R>> }], 1, m![
+                    { Symbol<RowBlocks<R>> } = 1 # ({ Symbol<RowBlocks<R>> }),
+                    { Symbol<Passes<In, GateUp<I>, R>> },
+                    { B<R> } % 8,
+                    { Symbol<GateUp<I>> } % ({ Symbol<KeptOutputs<In, GateUp<I>, R>> })
+                ]>(0)
+                .reshape()
+        };
         #[derive(Clone, Debug)]
         struct RowGroupPad<In, I, R>(PhantomData<(In, I, R)>);
 
@@ -843,9 +886,7 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, Chips: M>
             ],
             m![{ B<R> } % 8, I % ({ Ns<In, I, R> })],
         > = DmTensor::new();
-        product
-            .view()
-            .to_dm_view(&mut device.tdma, staged.view_mut());
+        product_i.to_dm_view(&mut device.tdma, staged.view_mut());
         let mut output: Self::Output = HbmTensor::new();
         // SAFETY: single block `R == B<R>`; axis rename preserves every cell.
         let dst = unsafe {
@@ -2795,6 +2836,22 @@ impl<In: AxisName, I: AxisName, R: AxisName> AxisName for SinglePassHalf<In, I, 
     const SIZE: usize = {
         let groups = PassOutputs::<In, GateUp<I>, R>::SIZE / SliceOutputs::<In, GateUp<I>, R>::SIZE;
         groups / SinglePassTerm::<In, I, R>::SIZE
+    };
+}
+
+#[derive(Clone, Debug)]
+struct SinglePassKept<In, I, R>(PhantomData<(In, I, R)>);
+
+impl<In: AxisName, I: AxisName, R: AxisName> AxisName for SinglePassKept<In, I, R> {
+    const NAME: Ident = Ident::new("SwiGluSinglePassKept");
+    const SIZE: usize = {
+        let slots = SinglePassHalf::<In, I, R>::SIZE
+            * (SliceOutputs::<In, GateUp<I>, R>::SIZE / KeptOutputs::<In, GateUp<I>, R>::SIZE);
+        if I::SIZE.is_multiple_of(slots) {
+            I::SIZE / slots
+        } else {
+            1
+        }
     };
 }
 
