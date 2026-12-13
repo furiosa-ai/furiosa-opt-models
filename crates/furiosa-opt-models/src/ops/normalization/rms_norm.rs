@@ -219,8 +219,8 @@ where
                 "RmsNorm executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop),
-                "RmsNorm on Spread preserves mapping and requires Transfer::Noop"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "RmsNorm on Spread requires Transfer::Noop or Transfer::Tdma"
             );
         }
         if const { matches!(CONTEXT, ExecContext::Sub) } {
@@ -303,8 +303,8 @@ where
                 "RmsNorm executes on Main or Sub"
             );
             assert!(
-                matches!(TRANSFER, Transfer::Noop),
-                "RmsNorm on Live<Spread> preserves mapping and requires Transfer::Noop"
+                matches!(TRANSFER, Transfer::Noop | Transfer::Tdma),
+                "RmsNorm on Live<Spread> requires Transfer::Noop or Transfer::Tdma"
             );
         }
         if const { Rows::SIZE > 64 && Rows::SIZE.is_multiple_of(64) } {

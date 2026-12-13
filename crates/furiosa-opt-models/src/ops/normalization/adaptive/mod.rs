@@ -416,17 +416,13 @@ where
     }
 }
 
+pub(crate) type TableRow<W> = m![Group = 1 # Group, W];
+
 pub(crate) fn table_row<W: AxisName, X: M>(
     table: &Table<W, X>,
     index: usize,
-) -> HbmTensorView<'_, bf16, X, m![W]> {
-    // SAFETY: a table row is its features, contiguous.
-    unsafe {
-        table
-            .view()
-            .tile::<m![Group], 1, m![Group = 1 # Group, W]>(index)
-            .reshape::<X, m![W]>()
-    }
+) -> HbmTensorView<'_, bf16, X, TableRow<W>> {
+    table.view().tile::<m![Group], 1, TableRow<W>>(index)
 }
 
 pub(super) fn feature_vrf<W: AxisName, E: AxisName, X: M, C: M, S: M>(
@@ -445,7 +441,7 @@ pub(super) fn feature_vrf<W: AxisName, E: AxisName, X: M, C: M, S: M>(
 pub(super) fn modulated_gain<W: AxisName, E: AxisName, X: M, C: M, S: M>(
     device: &mut Device,
     weight: HbmTensorView<'_, bf16, X, m![W]>,
-    scale: HbmTensorView<'_, bf16, X, m![W]>,
+    scale: HbmTensorView<'_, bf16, X, TableRow<W>>,
 ) -> VrfTensor<f32, X, C, S, m![W % ({ Symbol<E> })]> {
     let weight_dm: DmTensor<bf16, X, C, S, m![W % ({ Symbol<E> })]> =
         weight.to_dm(&mut device.tdma);

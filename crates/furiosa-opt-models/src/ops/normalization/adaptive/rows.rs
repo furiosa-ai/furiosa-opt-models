@@ -11,7 +11,7 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
-use super::{feature_vrf, gated_pairs, modulated_gain, norm_pairs, table_row};
+use super::{TableRow, feature_vrf, gated_pairs, modulated_gain, norm_pairs, table_row};
 use crate::Op;
 use crate::ops::index::packed::{Rows, Table};
 use crate::ops::normalization::{Lanes, Root, Squares};
@@ -150,14 +150,14 @@ impl<R: AxisName, W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICE
 }
 
 impl<W: AxisName, X: M, E: AxisName, const ROWS: usize, const SLICES: usize>
-    Op<HbmTensorView<'_, bf16, X, m![W]>> for Lines<E, ROWS, SLICES>
+    Op<HbmTensorView<'_, bf16, X, TableRow<W>>> for Lines<E, ROWS, SLICES>
 {
     type Output = Operand<W, X, E, ROWS, SLICES>;
 
     fn forward(
         &self,
         device: &mut Device,
-        vector: HbmTensorView<'_, bf16, X, m![W]>,
+        vector: HbmTensorView<'_, bf16, X, TableRow<W>>,
     ) -> Self::Output {
         let in_dm: Part<bf16, W, X, E, ROWS, SLICES> = vector.to_dm(&mut device.tdma);
         feature_vrf::<W, E, X, Half<E, ROWS, SLICES>, Slices<W, E, ROWS, SLICES>>(

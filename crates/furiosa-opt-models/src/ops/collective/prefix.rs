@@ -2,9 +2,10 @@
 
 use super::{ChipMap, Exchange, InTiles, O, Pieces, Rows, TileRows};
 use crate::tensor::{
-    live::{Extents, Live, Next, PrefixPlan},
+    live::{Extents, Live, PrefixPlan},
     parallel::{Parallel, Part, Shard},
 };
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 impl<const N: usize, const T: usize, const K: usize, const HEAD: usize>
@@ -75,40 +76,21 @@ impl<const N: usize> Exchange<Parallel<N>> {
         input: &PrefixPlan<&Split<D, N, C, W>, C, G, B>,
         output: &mut Rows<D, N, C, W>,
     ) {
+        const {
+            assert!(
+                G::Step::SIZE > 0
+                    && G::First::SIZE <= G::Last::SIZE
+                    && (G::Last::SIZE - G::First::SIZE) / G::Step::SIZE
+                        < <ExtentTree as Select<N, D, C, W, G>>::SPAN
+            );
+        }
         let prefix = input.prefix();
-        self.write_selected::<D, C, W, G::First, G::Last, G::Step>(
+        <ExtentTree as Select<N, D, C, W, G>>::run::<Zero>(
+            self,
             device,
             &prefix.interval().with(prefix.value()),
             output,
         );
-    }
-
-    fn write_selected<
-        D: MaterializableScalar,
-        C: AxisName,
-        W: AxisName,
-        Current: AxisName,
-        Last: AxisName,
-        Step: AxisName,
-    >(
-        &self,
-        device: &mut Device,
-        input: &Live<&Split<D, N, C, W>, C>,
-        output: &mut Rows<D, N, C, W>,
-    ) {
-        // Keep `if const`: the pinned compiler prunes the recursive arm at `Last` before
-        // instantiating `Next`. A plain `if` keeps growing the type and hits the recursion limit.
-        if const { Current::SIZE < Last::SIZE } {
-            if input.rows() == Current::SIZE {
-                self.write_extent::<D, Current, C, W>(device, input.value(), output);
-            } else {
-                self.write_selected::<D, C, W, Next<Current, Step>, Last, Step>(
-                    device, input, output,
-                );
-            }
-        } else {
-            self.write_extent::<D, Current, C, W>(device, input.value(), output);
-        }
     }
 
     fn write_extent<D: MaterializableScalar, S: AxisName, C: AxisName, W: AxisName>(
@@ -149,6 +131,114 @@ type PaddedRows<D, const N: usize, S, C, W> = HbmTensor<
     ChipMap<N>,
     m![{ Symbol<Pieces<S, N>> } # ({ Symbol<Pieces<C, N>> }), { Symbol<Part<W, N>> }],
 >;
+
+// Bounded binary selection terminates monomorphization even when MIR const-branch pruning is off.
+type ExtentTree = Node<Node<Node<Node<Node<Leaf>>>>>;
+
+trait Index: Clone + core::fmt::Debug + 'static {
+    const VALUE: usize;
+}
+
+#[derive(Clone, Debug)]
+struct Zero;
+#[derive(Clone, Debug)]
+struct Even<I>(PhantomData<I>);
+#[derive(Clone, Debug)]
+struct Odd<I>(PhantomData<I>);
+
+impl Index for Zero {
+    const VALUE: usize = 0;
+}
+
+impl<I: Index> Index for Even<I> {
+    const VALUE: usize = I::VALUE * 2;
+}
+
+impl<I: Index> Index for Odd<I> {
+    const VALUE: usize = I::VALUE * 2 + 1;
+}
+
+#[derive(Clone, Debug)]
+struct Extent<First, Last, Step, At>(PhantomData<(First, Last, Step, At)>);
+
+impl<First: AxisName, Last: AxisName, Step: AxisName, At: Index> AxisName
+    for Extent<First, Last, Step, At>
+{
+    const NAME: Ident = Ident::new("PrefixExtent");
+    const SIZE: usize = {
+        let candidate = First::SIZE.saturating_add(At::VALUE.saturating_mul(Step::SIZE));
+        if candidate <= Last::SIZE {
+            candidate
+        } else {
+            Last::SIZE
+        }
+    };
+}
+
+trait Select<const N: usize, D: MaterializableScalar, C: AxisName, W: AxisName, G: Extents> {
+    const SPAN: usize;
+
+    fn run<At: Index>(
+        exchange: &Exchange<Parallel<N>>,
+        device: &mut Device,
+        input: &Live<&Split<D, N, C, W>, C>,
+        output: &mut Rows<D, N, C, W>,
+    );
+}
+
+struct Leaf;
+struct Node<Sub>(PhantomData<Sub>);
+
+impl<const N: usize, D: MaterializableScalar, C: AxisName, W: AxisName, G: Extents>
+    Select<N, D, C, W, G> for Leaf
+{
+    const SPAN: usize = 1;
+
+    fn run<At: Index>(
+        exchange: &Exchange<Parallel<N>>,
+        device: &mut Device,
+        input: &Live<&Split<D, N, C, W>, C>,
+        output: &mut Rows<D, N, C, W>,
+    ) {
+        exchange.write_extent::<D, Extent<G::First, G::Last, G::Step, At>, C, W>(
+            device,
+            input.value(),
+            output,
+        );
+    }
+}
+
+impl<const N: usize, D: MaterializableScalar, C: AxisName, W: AxisName, G: Extents, Sub>
+    Select<N, D, C, W, G> for Node<Sub>
+where
+    Sub: Select<N, D, C, W, G>,
+{
+    const SPAN: usize = Sub::SPAN * 2;
+
+    fn run<At: Index>(
+        exchange: &Exchange<Parallel<N>>,
+        device: &mut Device,
+        input: &Live<&Split<D, N, C, W>, C>,
+        output: &mut Rows<D, N, C, W>,
+    ) {
+        if const {
+            G::First::SIZE.saturating_add(
+                (At::VALUE * 2 + 1)
+                    .saturating_mul(Sub::SPAN)
+                    .saturating_mul(G::Step::SIZE),
+            ) <= G::Last::SIZE
+        } {
+            let mid = G::First::SIZE + (At::VALUE * 2 + 1) * Sub::SPAN * G::Step::SIZE;
+            if input.rows() < mid {
+                Sub::run::<Even<At>>(exchange, device, input, output);
+            } else {
+                Sub::run::<Odd<At>>(exchange, device, input, output);
+            }
+        } else {
+            Sub::run::<Even<At>>(exchange, device, input, output);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

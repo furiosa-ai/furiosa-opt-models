@@ -115,15 +115,6 @@ impl<First: AxisName, Last: AxisName, Step: AxisName> Extents for ExtentRange<Fi
     type Step = Step;
 }
 
-/// The next fixed extent in a checked range.
-#[derive(Clone, Debug)]
-pub(crate) struct Next<Current, Step>(PhantomData<(Current, Step)>);
-
-impl<Current: AxisName, Step: AxisName> AxisName for Next<Current, Step> {
-    const NAME: Ident = Ident::new("PrefixExtent");
-    const SIZE: usize = Current::SIZE + Step::SIZE;
-}
-
 /// Zero-based work whose row count belongs to `G`, in whole `B`-row blocks.
 /// Construct on the host before upload; device readers retain the same checked extent set.
 pub struct PrefixPlan<X, R, G, B> {
