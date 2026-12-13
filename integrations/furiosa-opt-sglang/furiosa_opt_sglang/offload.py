@@ -7,7 +7,9 @@ arrives. SGLang keeps page selection and lifecycle; the adapter records native e
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -34,6 +36,13 @@ from furiosa_opt_sglang.platform import Hierarchical
 from furiosa_opt_sglang.transfer import AsyncL2TransferEngine
 
 logger = logging.getLogger(__name__)
+
+
+def _trace_transfer(event: str, **fields: object) -> None:
+    if os.environ.get("FURIOSA_SGLANG_TRANSFER_TRACE") != "1":
+        return
+    fields.setdefault("pid", os.getpid())
+    logger.warning("HICACHE_TRANSFER %s", json.dumps({"event": event, **fields}, sort_keys=True))
 
 
 @dataclass
@@ -75,7 +84,11 @@ class _HostPageReservation:
         page_ids: tuple[int, ...],
         writes_host: bool,
         dependencies: list[engine.Copy | _HostPageReservation],
+        operation_id: int,
+        request_label: str | None,
     ) -> None:
+        self.operation_id = operation_id
+        self.request_label = request_label
         self.page_ids = frozenset(page_ids)
         self.writes_host = writes_host
         self.dependencies = dependencies
@@ -87,9 +100,22 @@ class _HostPageReservation:
         return writes_host == self.writes_host and set(page_ids) <= self.page_ids
 
     def wait_dependencies(self) -> None:
+        _trace_transfer(
+            "reservation.wait.begin",
+            operation=self.operation_id,
+            request=self.request_label,
+            pages=sorted(self.page_ids),
+            dependencies=len(self.dependencies),
+        )
         if not self._dependencies_waited:
             self._failure = settle_copies(self.dependencies)
             self._dependencies_waited = True
+        _trace_transfer(
+            "reservation.wait.end",
+            operation=self.operation_id,
+            request=self.request_label,
+            failed=self._failure is not None,
+        )
         if self._failure is not None:
             raise self._failure
 
@@ -387,12 +413,28 @@ class Host(HostKVCache):
             raise ValueError("cache transfer names a page outside the engine host pool")
         batch = getattr(self, "_copy_batch", None)
         reservation = None if batch is None else getattr(batch, "reservation", None)
+        operation_id = None if reservation is None else reservation.operation_id
         if reservation is not None:
             if not reservation.covers(selected, writes_host):
                 raise RuntimeError("asynchronous copy exceeds its reserved host pages")
             reservation.wait_dependencies()
             with self._copier_submit_lock:
-                return submit()
+                _trace_transfer(
+                    "copier.submit.begin",
+                    operation=operation_id,
+                    request=None if reservation is None else reservation.request_label,
+                    direction="device_to_host" if writes_host else "host_to_device",
+                    pages=selected,
+                )
+                copy = submit()
+                _trace_transfer(
+                    "copier.submit.end",
+                    operation=operation_id,
+                    request=None if reservation is None else reservation.request_label,
+                    copy=id(copy),
+                    pages=selected,
+                )
+                return copy
 
         with ExitStack() as locks:
             for page in selected:
@@ -428,13 +470,33 @@ class Host(HostKVCache):
                 raise failure
 
             with self._copier_submit_lock:
+                _trace_transfer(
+                    "copier.submit.begin",
+                    operation=operation_id,
+                    request=None if reservation is None else reservation.request_label,
+                    direction="device_to_host" if writes_host else "host_to_device",
+                    pages=selected,
+                    dependencies=len(to_settle),
+                )
                 copy = submit()
+            _trace_transfer(
+                "copier.submit.end",
+                operation=operation_id,
+                request=None if reservation is None else reservation.request_label,
+                copy=id(copy),
+                pages=selected,
+            )
             for page in selected:
                 self._host_page_copies[page].append((writes_host, copy))
             return copy
 
     def reserve_async_copy_batch(
-        self, host_indices: list[torch.Tensor], *, writes_host: bool
+        self,
+        host_indices: list[torch.Tensor],
+        *,
+        writes_host: bool,
+        operation_id: int,
+        request_label: str | None,
     ) -> _HostPageReservation:
         """Track queued page access before the transfer worker can submit its DMA."""
         selected = tuple(
@@ -464,7 +526,17 @@ class Host(HostKVCache):
                         dependencies.append(dependency)
                 self._host_page_copies[page] = retained
 
-            reservation = _HostPageReservation(selected, writes_host, dependencies)
+            reservation = _HostPageReservation(
+                selected, writes_host, dependencies, operation_id, request_label
+            )
+            _trace_transfer(
+                "reservation.created",
+                operation=operation_id,
+                request=request_label,
+                direction="device_to_host" if writes_host else "host_to_device",
+                pages=selected,
+                dependencies=len(dependencies),
+            )
             for page in selected:
                 self._host_page_copies[page].append((writes_host, reservation))
         return reservation
@@ -569,12 +641,27 @@ class Host(HostKVCache):
             (target, [(group, source) for group in self.engine_group_indices])
             for source, target in zip(device, host, strict=True)
         ]
+        batch = getattr(self, "_copy_batch", None)
+        reservation = None if batch is None else getattr(batch, "reservation", None)
+        _trace_transfer(
+            "d2h.backup.begin",
+            operation=None if reservation is None else reservation.operation_id,
+            request=None if reservation is None else reservation.request_label,
+            pages=host,
+            transfer_count=len(transfers),
+        )
         copy = self._submit_host_page_copy(
             host,
             writes_host=True,
             submit=lambda: self.copier.copy_out(transfers, self.host_cache),
         )
         self._submit_copy(copy)
+        _trace_transfer(
+            "d2h.backup.end",
+            operation=None if reservation is None else reservation.operation_id,
+            request=None if reservation is None else reservation.request_label,
+            copy=id(copy),
+        )
 
     @override
     def load_to_device_per_layer(
@@ -646,6 +733,13 @@ class Host(HostKVCache):
         if copies is None:
             return []
         copies.extend(copy for batch in batch.layer_copies.values() for copy in batch)
+        reservation = getattr(batch, "reservation", None)
+        _trace_transfer(
+            "copy_batch.finish",
+            operation=None if reservation is None else reservation.operation_id,
+            request=None if reservation is None else reservation.request_label,
+            copies=len(copies),
+        )
         del batch.copies
         del batch.layer_copies
         del batch.load_routes
@@ -663,6 +757,14 @@ class Host(HostKVCache):
         copies = None if batch is None else getattr(batch, "copies", None)
         if copies is not None:
             copies.append(copy)
+            reservation = getattr(batch, "reservation", None)
+            _trace_transfer(
+                "copier.queued",
+                operation=None if reservation is None else reservation.operation_id,
+                request=None if reservation is None else reservation.request_label,
+                copy=id(copy),
+                queued=len(copies),
+            )
             return
         copy.wait()
 

@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 from collections.abc import Callable
+from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, Thread
 from typing import Any
@@ -16,6 +20,25 @@ from sglang.srt.mem_cache.l2_transfer import (
 from sglang.srt.mem_cache.pool_host.base import shared_host_layout_domains
 
 from furiosa_opt_engine.cache_transfer import settle as settle_transfers
+
+logger = logging.getLogger(__name__)
+
+
+def _trace(event: str, **fields: object) -> None:
+    if os.environ.get("FURIOSA_SGLANG_TRANSFER_TRACE") != "1":
+        return
+    fields.setdefault("pid", os.getpid())
+    logger.warning("HICACHE_TRANSFER %s", json.dumps({"event": event, **fields}, sort_keys=True))
+
+
+def _current_request_label() -> str | None:
+    path = os.environ.get("FURIOSA_SGLANG_TRANSFER_TRACE_REQUEST_FILE")
+    if path is None:
+        return None
+    try:
+        return Path(path).read_text().strip() or None
+    except OSError:
+        return None
 
 
 class _TransferResult:
@@ -38,13 +61,26 @@ class _TransferResult:
 class _CompletionEvent:
     """SGLang event view with its native event available to device allocators."""
 
-    def __init__(self, event: Any, operation: _TransferOperation) -> None:
+    def __init__(self, event: Any, operation: _TransferOperation, name: str = "completion") -> None:
         self.native_event = event
         self._operation = operation
+        self._name = name
 
     def query(self) -> bool:
         self._operation.result.raise_if_failed()
-        return self._operation.done() and self.native_event.query()
+        operation_done = self._operation.done()
+        native_ready = self.native_event.query()
+        ready = operation_done and native_ready
+        _trace(
+            "event.query",
+            operation=getattr(self._operation, "operation_id", None),
+            request=getattr(self._operation, "request_label", None),
+            event=self._name,
+            operation_done=operation_done,
+            native_ready=native_ready,
+            ready=ready,
+        )
+        return ready
 
     def synchronize(self) -> None:
         failure = None
@@ -136,7 +172,11 @@ class _TransferOperation:
         on_layer_done: Callable[[int], None] | None,
         reservations: list[tuple[Any, Any]],
         on_finish: Callable[[_TransferOperation], None],
+        operation_id: int,
+        request_label: str | None,
     ) -> None:
+        self.operation_id = operation_id
+        self.request_label = request_label
         self.engine = engine
         self.transfers = transfers
         self.stream = stream
@@ -167,14 +207,33 @@ class _TransferOperation:
         self._failure = _combine_errors(self._failure, error)
 
     def mark_completed(self) -> None:
+        _trace(
+            "operation.mark_completed.begin",
+            operation=self.operation_id,
+            request=self.request_label,
+            direction="host_to_device" if self.loading else "device_to_host",
+            failed=self._failure is not None,
+        )
         if self._failure is not None:
             self.result.fail(self._failure)
         for _, reservation in self.reservations:
             reservation.finish(self._failure)
         self._completed.set()
         self._on_finish(self)
+        _trace(
+            "operation.mark_completed.end",
+            operation=self.operation_id,
+            request=self.request_label,
+        )
 
     def submit(self) -> None:
+        _trace(
+            "operation.submit.begin",
+            operation=self.operation_id,
+            request=self.request_label,
+            direction="host_to_device" if self.loading else "device_to_host",
+            transfers=len(self.transfers),
+        )
         opened_batches = []
 
         try:
@@ -203,11 +262,24 @@ class _TransferOperation:
             with device_module.stream(self.stream):
                 self._prepared = self.engine._prepare_transfers(self.transfers)
                 self.start_event.record()
+                _trace(
+                    "operation.submit.prepared",
+                    operation=self.operation_id,
+                    request=self.request_label,
+                    prepared=len(self._prepared),
+                    direction="host_to_device" if self.loading else "device_to_host",
+                )
                 if self.loading:
                     self._load_layers(self._prepared)
                 else:
                     self._store_pages(self._prepared)
         except BaseException as error:
+            _trace(
+                "operation.submit.error",
+                operation=self.operation_id,
+                request=self.request_label,
+                error=repr(error),
+            )
             self.fail(error)
             try:
                 self.stream.synchronize()
@@ -218,10 +290,35 @@ class _TransferOperation:
                 try:
                     self._copies.extend(host.finish_async_copy_batch())
                 except BaseException as error:
+                    _trace(
+                        "operation.submit.finish_batch.error",
+                        operation=self.operation_id,
+                        request=self.request_label,
+                        error=repr(error),
+                    )
                     self.fail(error)
+        _trace(
+            "operation.submit.end",
+            operation=self.operation_id,
+            request=self.request_label,
+            queued_copies=len(self._copies),
+        )
 
     def complete(self) -> None:
+        _trace(
+            "operation.settle.begin",
+            operation=self.operation_id,
+            request=self.request_label,
+            copies=len(self._copies),
+        )
         copy_error = settle_transfers(self._copies)
+        _trace(
+            "operation.settle.end",
+            operation=self.operation_id,
+            request=self.request_label,
+            failed=copy_error is not None,
+            copies=[{"id": id(copy), "done": copy.done()} for copy in self._copies],
+        )
         if copy_error is not None:
             self.fail(copy_error)
         if self.loading:
@@ -322,6 +419,7 @@ class AsyncL2TransferEngine:
         self.device_to_host_stream = engine.device_to_host_stream
         self.host_to_device_stream = engine.host_to_device_stream
         self._lock = Lock()
+        self._next_operation_id = 0
         self._operations: set[_TransferOperation] = set()
         self._device_to_host_lane = _TransferLane("device-to-host")
         try:
@@ -374,6 +472,9 @@ class AsyncL2TransferEngine:
         with self._lock:
             if self._closed:
                 raise RuntimeError("SGLang Furiosa transfer engine is shut down")
+            operation_id = self._next_operation_id
+            self._next_operation_id += 1
+            request_label = _current_request_label()
             start_event = self._engine._start_event(start_event)
             start, finish, timing_enabled = make_timing_event_pair()
             ready = device_module.Event()
@@ -395,7 +496,15 @@ class AsyncL2TransferEngine:
                     entry[1].append(transfer.host_indices)
                 for host, host_indices in by_host.values():
                     reservations.append(
-                        (host, host.reserve_async_copy_batch(host_indices, writes_host=not loading))
+                        (
+                            host,
+                            host.reserve_async_copy_batch(
+                                host_indices,
+                                writes_host=not loading,
+                                operation_id=operation_id,
+                                request_label=request_label,
+                            ),
+                        )
                     )
                 operation = _TransferOperation(
                     self._engine,
@@ -409,8 +518,18 @@ class AsyncL2TransferEngine:
                     on_layer_done=on_layer_done,
                     reservations=reservations,
                     on_finish=self._forget,
+                    operation_id=operation_id,
+                    request_label=request_label,
                 )
                 self._operations.add(operation)
+                _trace(
+                    "operation.queued",
+                    operation=operation_id,
+                    request=request_label,
+                    direction="host_to_device" if loading else "device_to_host",
+                    transfers=len(transfers),
+                    reservations=len(reservations),
+                )
                 lane.submit(operation)
             except BaseException as error:
                 if operation is not None:
@@ -419,8 +538,8 @@ class AsyncL2TransferEngine:
                     reservation.finish(error)
                 raise
         return TransferCompletion(
-            _CompletionEvent(start, operation),
-            _CompletionEvent(finish, operation),
+            _CompletionEvent(start, operation, "start"),
+            _CompletionEvent(finish, operation, "finish"),
             timing_enabled,
         )
 

@@ -33,6 +33,8 @@ jobs:
   compare:
     needs: build
     runs-on: furiosa-opt-models-rngd8-container
+    env:
+      FURIOSA_SGLANG_TRANSFER_TRACE: '1'
     container:
       image: ${{ needs.build.outputs.image }}
       credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}

@@ -62,6 +62,18 @@ PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
 TOP = 5
+TRANSFER_TRACE_ENV = "FURIOSA_SGLANG_TRANSFER_TRACE"
+TRANSFER_TRACE_REQUEST_FILE_ENV = "FURIOSA_SGLANG_TRANSFER_TRACE_REQUEST_FILE"
+
+
+def transfer_trace_env(env: dict[str, str], request_file: Path) -> dict[str, str]:
+    """Enable server transfer traces only when the diagnostic workflow requests them."""
+    if os.environ.get(TRANSFER_TRACE_ENV) != "1":
+        return env
+    return env | {
+        TRANSFER_TRACE_ENV: "1",
+        TRANSFER_TRACE_REQUEST_FILE_ENV: str(request_file),
+    }
 
 
 def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
@@ -300,6 +312,11 @@ class Chips:
             port = get_free_port()
             with ExitStack() as io:
                 output = io.enter_context(log.open("w")) if log is not None else None
+                process_env = os.environ | row.get("env", {})
+                # The diagnostic workflow enables tracing globally, but only target servers opt in.
+                if TRANSFER_TRACE_ENV not in row.get("env", {}):
+                    process_env.pop(TRANSFER_TRACE_ENV, None)
+                    process_env.pop(TRANSFER_TRACE_REQUEST_FILE_ENV, None)
                 process = subprocess.Popen(
                     [
                         sys.executable,
@@ -334,7 +351,7 @@ class Chips:
                     stdout=output,
                     stderr=subprocess.STDOUT if output is not None else None,
                     cwd=cwd,
-                    env=device.env(os.environ | row.get("env", {})),
+                    env=device.env(process_env),
                 )
         except BaseException:
             stack.close()
@@ -796,12 +813,44 @@ def ask(checkpoint: str, people: tuple[tuple[str, str, str], ...]) -> list[int]:
 
 
 def generate(
-    send: Callable[[str, dict[str, object]], HTTPResponse], prompt: list[int], tokens: int = 32
+    send: Callable[[str, dict[str, object]], HTTPResponse],
+    prompt: list[int],
+    tokens: int = 32,
+    *,
+    trace_label: str | None = None,
+    trace_file: Path | None = None,
 ) -> Generated:
     """The server's greedy answer to `prompt`, `tokens` long."""
     params = {"temperature": 0, "max_new_tokens": tokens, "ignore_eos": True}
-    with send("/generate", {"input_ids": prompt, "sampling_params": params}) as response:
-        return GENERATED.validate_json(response.read())
+    tracing = os.environ.get(TRANSFER_TRACE_ENV) == "1"
+    if tracing:
+        if trace_file is not None and trace_label is not None:
+            trace_file.write_text(trace_label)
+        print(
+            f"HICACHE_REQUEST phase=start label={trace_label or 'unlabeled'} "
+            f"pid={os.getpid()} prompt_tokens={len(prompt)} max_new_tokens={tokens} "
+            f"monotonic={time.monotonic():.6f}",
+            flush=True,
+        )
+    try:
+        with send("/generate", {"input_ids": prompt, "sampling_params": params}) as response:
+            result = GENERATED.validate_json(response.read())
+    except BaseException as error:
+        if tracing:
+            print(
+                f"HICACHE_REQUEST phase=error label={trace_label or 'unlabeled'} "
+                f"pid={os.getpid()} error_type={type(error).__name__} "
+                f"error={str(error).splitlines()[0]!r} monotonic={time.monotonic():.6f}",
+                flush=True,
+            )
+        raise
+    if tracing:
+        print(
+            f"HICACHE_REQUEST phase=complete label={trace_label or 'unlabeled'} "
+            f"pid={os.getpid()} monotonic={time.monotonic():.6f}",
+            flush=True,
+        )
+    return result
 
 
 def watcher_plugin(tmp_path_factory: pytest.TempPathFactory) -> Path:
@@ -834,16 +883,32 @@ def test_reloads_evicted_prefix(
         assert resident["meta_info"]["cached_tokens"] == cached, chips.failure_diagnostics()
     plugin = watcher_plugin(tmp_path_factory)
     allocation_log = plugin / "allocations.jsonl"
+    request_trace_file = plugin / "current-request.txt"
     path = os.pathsep.join(filter(None, [str(plugin), os.environ.get("PYTHONPATH")]))
     hierarchical = DEFAULT | {
         "flags": [*flags, *HIERARCHICAL],
-        "env": {"PYTHONPATH": path},
+        "env": transfer_trace_env({"PYTHONPATH": path}, request_trace_file),
     }
     with chips.serve(tmp_path_factory, hierarchical, diagnostic_paths=(allocation_log,)) as server:
-        _ = generate(server, first)
-        for prompt in others:
-            _ = generate(server, prompt)
-        reloaded = generate(server, first)
+        _ = generate(
+            server,
+            first,
+            trace_label="evicted-prefix:first",
+            trace_file=request_trace_file,
+        )
+        for index, prompt in enumerate(others):
+            _ = generate(
+                server,
+                prompt,
+                trace_label=f"evicted-prefix:write-back-{index}",
+                trace_file=request_trace_file,
+            )
+        reloaded = generate(
+            server,
+            first,
+            trace_label="evicted-prefix:reload",
+            trace_file=request_trace_file,
+        )
         assert reloaded["meta_info"].get("cached_tokens_details") == {
             "device": 0,
             "host": cached,
@@ -878,14 +943,30 @@ def test_reloads_reallocated_host_pages(
         assert resident["meta_info"]["cached_tokens"] == 4 * PAGE, chips.failure_diagnostics()
     # SGLang loads the watcher in each server process as the plugin of a distribution here.
     plugin = watcher_plugin(tmp_path_factory)
+    request_trace_file = plugin / "current-request.txt"
     path = os.pathsep.join(filter(None, [str(plugin), os.environ.get("PYTHONPATH")]))
-    hierarchical = DEFAULT | {"flags": [*flags, *WRITE_BACK], "env": {"PYTHONPATH": path}}
+    hierarchical = DEFAULT | {
+        "flags": [*flags, *WRITE_BACK],
+        "env": transfer_trace_env({"PYTHONPATH": path}, request_trace_file),
+    }
     allocation_log = plugin / "allocations.jsonl"
     with chips.serve(tmp_path_factory, hierarchical, diagnostic_paths=(allocation_log,)) as server:
         # The last prompt evicts both others: SGLang frees a page beyond a prefill's own pages.
-        for prompt in (ask(model, NOTES[1])[: 2 * PAGE], prefix, ask(model, NOTES[2])[: 4 * PAGE]):
-            _ = generate(server, prompt, tokens=1)
-        reloaded = generate(server, reloaded_prompt)
+        prompts = (ask(model, NOTES[1])[: 2 * PAGE], prefix, ask(model, NOTES[2])[: 4 * PAGE])
+        for index, prompt in enumerate(prompts):
+            _ = generate(
+                server,
+                prompt,
+                tokens=1,
+                trace_label=f"reallocated-pages:write-back-{index}",
+                trace_file=request_trace_file,
+            )
+        reloaded = generate(
+            server,
+            reloaded_prompt,
+            trace_label="reallocated-pages:reload",
+            trace_file=request_trace_file,
+        )
         log = allocation_log.read_text().splitlines()
         allocations = [ALLOCATION.validate_json(line) for line in log]
         assert any(
