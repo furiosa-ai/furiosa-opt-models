@@ -79,8 +79,10 @@ A STANDALONE draft model loads on the target's chips and shares their memory; it
 
 ## Requests
 
+Native sampling penalties, `min_new_tokens`, `logit_bias`, and sampling-mask output are supported on the vocabulary-score path. See [Generation controls](generation-controls.md) for their limits.
+
 The plugin answers unsupported requests with HTTP 400 before the scheduler runs them:
 
-- Beam search and strict thinking. Native sampling penalties, `min_new_tokens`, `logit_bias`, and sampling-mask output are supported on the vocabulary-score path; beam search uses a separate scheduler and KV-cache path.
+- Beam search and strict thinking.
 - Input embeddings and embedding overrides (`input_embeds`, `positional_embed_overrides`, `embed_overrides`) in place of token IDs.
 - Images, video and audio.
