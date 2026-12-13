@@ -24,8 +24,9 @@ page byte-for-byte and validates the same page format through `CacheSpec`.
 Each cache element occupies one byte instead of two for BF16, so its page bytes are halved. This
 reduces KV-cache memory only; weights and other allocations keep their existing size. The resulting
 increase in cache capacity depends on the serving memory budget and was not measured here. Host
-rounding and opaque-page byte preservation have local oracle coverage. NPU output parity, quality,
-and throughput have not been measured, including the cost of the extra paged-prefill conversion. This
-feature admits unquantized Qwen3 8B configurations without an allowlist of repository IDs or
-revisions. Other architectures, sizes, quantized checkpoints, and non-unit cache scales remain
-unadmitted because they have no FP8 admission coverage.
+rounding and opaque-page byte preservation have local oracle coverage. An NPU test compares selected
+hidden rows between FP8-KV and BF16-KV runs after a cached-token decode; end-to-end generated outputs,
+generation quality, and throughput have not been measured, including the cost of the extra
+paged-prefill conversion. This feature admits unquantized Qwen3 8B configurations without an allowlist
+of repository IDs or revisions. Other architectures, sizes, quantized checkpoints, and non-unit cache
+scales remain unadmitted because they have no FP8 admission coverage.
