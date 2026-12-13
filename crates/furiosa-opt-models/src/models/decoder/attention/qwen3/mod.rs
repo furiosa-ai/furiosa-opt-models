@@ -74,10 +74,14 @@ type Norm<S, W, X> = <S as Geometry>::Norm<W, X>;
 pub trait Front {
     /// The norm of each query or key head of the catalog's layer: `Norm`, or none, `()`.
     type HeadNorm<Norm>;
+    /// The token table `Table` under the name its checkpoints store it at, `embed_tokens` for the
+    /// text families.
+    type Table<Table>;
 }
 
 impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = Norm;
+    type Table<Table> = Named<"embed_tokens", Table>;
 }
 
 type Intermediate<S> = <S as Geometry>::Intermediate;

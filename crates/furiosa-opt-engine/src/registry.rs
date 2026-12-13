@@ -11,19 +11,25 @@
 //!   a checkpoint read for the other part.
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
-use crate::decoder::{Decoder, Instance, Served};
+use crate::decoder::{Decoder, Instance, Overriding, Served};
 use crate::diffusion::minimax_h3;
 use crate::load::Quantization;
 use crate::vision_language::Encoder;
+use furiosa_opt_models::Then;
+use furiosa_opt_models::load::Named;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError, Part};
-use furiosa_opt_models::models::decoder::attention::{llama, qwen3};
+use furiosa_opt_models::models::decoder::attention::{
+    self as attention, Geometry, llama, qwen3, qwen3_tts,
+};
 use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::models::decoder::launch;
-use furiosa_opt_models::models::vision_language::gemma4_unified;
+use furiosa_opt_models::models::vision_language::{gemma4_unified, qwen3_asr};
 use furiosa_opt_models::models::{Class, Implements};
+use furiosa_opt_models::modules::language::Backbone;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
+use furiosa_opt_models::specialize::attention::Decode;
 use furiosa_opt_models::tensor::memory::Hbm;
-use furiosa_opt_std::prelude::Placement;
+use furiosa_opt_std::prelude::{AxisName, HbmBuffer, Placement};
 use safetensors::Dtype;
 use std::any::TypeId;
 
@@ -333,7 +339,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Qwen3NextMTP", &[]),
     ("Qwen3OmniDSparkModel", &[]),
     ("Qwen3OmniMoeTalkerForConditionalGeneration", &[]),
-    ("Qwen3TTSForConditionalGeneration", &[]),
+    (
+        "Qwen3TTSForConditionalGeneration",
+        &[Implementation::of::<
+            qwen3_tts::ForConditionalGeneration<qwen3_tts::Talker<"1.7B">, form::Affine>,
+        >()],
+    ),
     ("Qwen3TTSTalkerForConditionalGeneration", &[]),
     ("Qwen3_5ForCausalLM", &[]),
     ("Qwen3_5ForCausalLMMTP", &[]),
@@ -600,7 +611,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     // Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/qwen2_5_omni/qwen2_5_omni_thinker.py>.
     ("Qwen2_5OmniThinkerModel", &[]),
     ("Qwen2_5_VLForConditionalGeneration", &[]),
-    ("Qwen3ASRForConditionalGeneration", &[]),
+    (
+        "Qwen3ASRForConditionalGeneration",
+        &[Implementation::of::<
+            qwen3_asr::ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine>,
+        >()],
+    ),
     ("Qwen3ASRForcedAlignerForTokenClassification", &[]),
     ("Qwen3ASRRealtimeGeneration", &[]),
     ("Qwen3OmniMoeForConditionalGeneration", &[]),
@@ -912,6 +928,153 @@ impl<D: Implements + for<'a> Load<&'a Checkpoint> + Decoder + 'static> Listed fo
 
     fn served(self, tiling: Tiling) -> Model {
         Model::Decoder(Box::new(Instance::new(self, tiling)))
+    }
+}
+
+/// Share Qwen3-1.7B's token table with a caller that places rows in its unused suffix.
+fn shared_asr_table(
+    model: launch::Base<qwen3::Size<"1.7B">, form::Affine>,
+) -> (launch::Base<qwen3::Size<"1.7B">, form::Affine>, HbmBuffer) {
+    let attention::Model {
+        size,
+        form,
+        body:
+            Then(
+                Backbone {
+                    embedding: Named(table),
+                    body,
+                },
+                norm,
+            ),
+        rotary_emb,
+    } = model;
+    let (table, storage) = table
+        .shared()
+        .unwrap_or_else(|_| unreachable!("a buffer aliases itself"));
+    let model = attention::Model {
+        size,
+        form,
+        body: Then(
+            Backbone {
+                embedding: Named(table),
+                body,
+            },
+            norm,
+        ),
+        rotary_emb,
+    };
+    (model, storage)
+}
+
+/// Share the Qwen3-TTS talker's codec table with its request overrides.
+fn shared_tts_table(
+    model: launch::Base<qwen3_tts::Talker<"1.7B">, form::Affine>,
+) -> (
+    launch::Base<qwen3_tts::Talker<"1.7B">, form::Affine>,
+    HbmBuffer,
+) {
+    let attention::Model {
+        size,
+        form,
+        body:
+            Then(
+                Backbone {
+                    embedding: Named(table),
+                    body,
+                },
+                norm,
+            ),
+        rotary_emb,
+    } = model;
+    let (table, storage) = table
+        .shared()
+        .unwrap_or_else(|_| unreachable!("a buffer aliases itself"));
+    let model = attention::Model {
+        size,
+        form,
+        body: Then(
+            Backbone {
+                embedding: Named(table),
+                body,
+            },
+            norm,
+        ),
+        rotary_emb,
+    };
+    (model, storage)
+}
+
+/// Qwen3-ASR text requests can place their audio rows into the token table's unused suffix.
+impl Listed for qwen3_asr::ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine> {
+    fn reads(part: Part) -> Result<(), LoadError> {
+        match part {
+            Part::Whole => Ok(()),
+            Part::Encoder => Err(LoadError::Unsupported {
+                name: "encoder".into(),
+                reason: "a decoder holds no media encoder that loads alone".into(),
+            }),
+        }
+    }
+
+    fn served(self, tiling: Tiling) -> Model {
+        let qwen3_asr::Conditional {
+            language_model,
+            lm_head,
+            ..
+        } = self;
+        let (model, table) = shared_asr_table(language_model);
+        let decoder = launch::Model {
+            size: std::marker::PhantomData,
+            form: std::marker::PhantomData,
+            model,
+            lm_head,
+        };
+        let first = <qwen3::Size<"1.7B"> as Geometry>::Vocabulary::SIZE
+            - <qwen3::Size<"1.7B"> as Decode>::Rows::SIZE;
+        let decoder = Overriding::new(
+            decoder,
+            table,
+            first,
+            <qwen3::Size<"1.7B"> as Geometry>::Hidden::SIZE,
+        );
+        Model::Decoder(Box::new(Instance::new(decoder, tiling)))
+    }
+}
+
+/// Qwen3-TTS talker requests can place their embedding rows into the token table's unused suffix.
+impl Listed for qwen3_tts::ForConditionalGeneration<qwen3_tts::Talker<"1.7B">, form::Affine> {
+    fn reads(part: Part) -> Result<(), LoadError> {
+        match part {
+            Part::Whole => Ok(()),
+            Part::Encoder => Err(LoadError::Unsupported {
+                name: "encoder".into(),
+                reason: "a decoder holds no media encoder that loads alone".into(),
+            }),
+        }
+    }
+
+    fn served(self, tiling: Tiling) -> Model {
+        let qwen3_tts::Conditional {
+            model: language_model,
+            codec_head,
+            ..
+        } = self;
+        let (model, table) = shared_tts_table(language_model);
+        let decoder = launch::Model {
+            size: std::marker::PhantomData,
+            form: std::marker::PhantomData,
+            model,
+            lm_head: codec_head,
+        };
+        let first = <qwen3_tts::Talker<"1.7B"> as Geometry>::Vocabulary::SIZE
+            - <qwen3_tts::Talker<"1.7B"> as Decode>::Rows::SIZE;
+        let decoder = Overriding::new(
+            decoder,
+            table,
+            first,
+            <qwen3_tts::Talker<"1.7B"> as Geometry>::Hidden::SIZE,
+        );
+        Model::Decoder(Box::new(Instance::new(decoder, tiling)))
     }
 }
 

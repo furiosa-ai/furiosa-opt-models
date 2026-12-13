@@ -16,10 +16,14 @@
 //! - A `Root` of the decoder family's catalog is a decoder of one launch a call: the host plans
 //!   the rows' positions, cache slots, attention work and selected rows, and the launch writes the
 //!   selected rows' outputs in kept order.
+//! - A conditional decoder's request may replace its rows' embeddings with rows of its own
+//!   (`overrides`), as media rows replace their placeholder tokens: the call copies each into a row
+//!   of the token table that no token reads, and the row's token ID names that row.
 
 mod adapters;
 mod batch;
 mod cache;
+mod qwen3_tts;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
 pub use batch::{Batch, Rows, Staged, Table};
@@ -70,7 +74,7 @@ pub struct Request {
     /// the cached positions. `None` is causal.
     pub mask: Option<HbmBuffer>,
     /// BF16 rows of the body's width that replace the embedding of the appended rows from each
-    /// offset on.
+    /// offset on; the spans of one request do not overlap.
     pub overrides: Vec<(usize, HbmBuffer)>,
 }
 
@@ -120,6 +124,9 @@ pub struct Limits {
     pub cache: CacheSpec,
     /// Adapters a call runs at most; none for a decoder whose projections take no adapter terms.
     pub adapters: usize,
+    /// Features of the BF16 rows a request's overrides replace its rows' embeddings with; zero for
+    /// a decoder that takes none.
+    pub overrides: usize,
 }
 
 /// What a call returns of each kept row.
@@ -206,6 +213,65 @@ pub trait Decoder: Send + Sync {
 pub struct Instance<D> {
     decoder: D,
     tiling: Tiling,
+}
+
+/// A decoder whose requests may replace token embeddings with rows in the unused end of its table.
+pub(crate) struct Overriding<D> {
+    decoder: D,
+    table: HbmBuffer,
+    first: usize,
+    width: usize,
+}
+
+impl<D> Overriding<D> {
+    pub(crate) fn new(decoder: D, table: HbmBuffer, first: usize, width: usize) -> Self {
+        Self {
+            decoder,
+            table,
+            first,
+            width,
+        }
+    }
+}
+
+impl<D: Decoder> Decoder for Overriding<D> {
+    const OUTPUT: Output = D::OUTPUT;
+    const ADAPTERS: usize = D::ADAPTERS;
+    type Output = D::Output;
+    type Layers = D::Layers;
+    type Adapter = D::Adapter;
+
+    fn limits(&self, tiling: Tiling) -> Limits {
+        let mut limits = self.decoder.limits(tiling);
+        limits.overrides = self.width;
+        limits
+    }
+
+    fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers> {
+        D::layers(storage)
+    }
+
+    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError> {
+        D::adapter(checkpoint, device)
+    }
+
+    fn call(
+        &self,
+        device: &mut Device,
+        layers: &mut Self::Layers,
+        batch: Batch<'_, Self::Adapter>,
+        tiling: Tiling,
+    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
+        let decoder = &self.decoder;
+        let table = &self.table;
+        let (first, width) = (self.first, self.width);
+        async move {
+            let batch = batch
+                .place(device, table, (first, Rows::<bf16, m![1]>::bytes() * width))
+                .await?;
+            decoder.call(device, layers, batch, tiling).await
+        }
+    }
 }
 
 impl<D> Instance<D> {
@@ -687,6 +753,7 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             }],
         },
         adapters,
+        overrides: 0,
     }
 }
 
