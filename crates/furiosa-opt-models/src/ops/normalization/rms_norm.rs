@@ -1444,14 +1444,14 @@ where
         let rows: SmallTile<bf16, R, Width> = device
             .main
             .begin_interleaved::<ShardPair, _, _, _, _, _>(s0.view(), s1.view())
-            .fetch::<m![{ TilePart<Width, VECTORS> } / 8, ShardPair], m![Width % 8]>()
+            .fetch::<m![{ TilePart<Width, VECTORS> } / 64, ShardPair, Width % 64 / 16], m![Width % 16]>()
             .fetch_cast::<f32>()
-            .collect::<m![{ TilePart<Width, VECTORS> } / 8, ShardPair], m![Width % 8]>()
+            .collect::<m![{ TilePart<Width, VECTORS> } / 64, ShardPair, Width % 64 / 8], m![Width % 8]>()
             .vector_init()
             .vector_zip::<
                 ShardPair,
-                m![{ TilePart<Width, VECTORS> } / 8],
-                m![{ TilePart<Width, VECTORS> } / 8, Width % 8 / 4 % 2],
+                m![{ TilePart<Width, VECTORS> } / 64, Width % 64 / 8],
+                m![{ TilePart<Width, VECTORS> } / 64, Width % 64 / 4],
                 m![Width % 4],
             >(FpBinaryOp::AddF)
             .vector_final()

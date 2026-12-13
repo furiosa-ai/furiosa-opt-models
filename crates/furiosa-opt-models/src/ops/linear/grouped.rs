@@ -1030,6 +1030,61 @@ where
         };
         weight.forward_gathered_kept_dm(device, input)
     }
+
+    pub(crate) fn forward_small_kept_dm<P: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, m![{ Symbol<Shard<2>> }], m![P, In]>,
+    ) -> super::rows::grouped::SmallDpKept<In, Out, P, m![{ Symbol<Shard<2>> }]> {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_small_kept_dm(device, input)
+    }
+
+    pub(crate) fn forward_small_broadcast<P: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, m![{ Symbol<Shard<2>> }], m![P, In]>,
+    ) -> HbmTensor<bf16, Broadcast<2>, m![{ Symbol<Shard<2>> }, P, Out]> {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_small_broadcast(device, input)
+    }
+
+    pub(crate) fn forward_small_from_dm<P: AxisName>(
+        &self,
+        device: &mut Device,
+        load_in_dm: impl FnOnce(
+            &mut Device,
+            &mut super::rows::grouped::SmallDpInDm<In, Out, P, m![{ Symbol<Shard<2>> }]>,
+        ),
+        output: &mut HbmTensor<bf16, m![{ Symbol<Shard<2>> }], m![P, Out]>,
+    ) {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_small_from_dm(device, load_in_dm, output);
+    }
+
+    pub(crate) fn forward_small_broadcast_from_dm<P: AxisName>(
+        &self,
+        device: &mut Device,
+        load_in_dm: impl FnOnce(
+            &mut Device,
+            &mut super::rows::grouped::SmallDpInDm<In, Out, P, m![{ Symbol<Shard<2>> }]>,
+        ),
+    ) -> HbmTensor<bf16, Broadcast<2>, m![{ Symbol<Shard<2>> }, P, Out]> {
+        let weight = super::rows::grouped::PackedFp8 {
+            codes: self.affine.weight.0.borrow(),
+            scales: self.affine.weight.1.borrow(),
+        };
+        weight.forward_small_broadcast_from_dm(device, load_in_dm)
+    }
 }
 
 impl<'x, In: AxisName, Out: AxisName, R: AxisName, Chips: M, W, S, Tile: AxisName>

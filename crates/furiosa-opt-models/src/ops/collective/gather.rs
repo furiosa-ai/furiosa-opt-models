@@ -587,6 +587,11 @@ where
     }
 }
 
+/// Output of a gathered DM-resident projection, keeping paired-cluster layout for 256-row blocks.
+pub struct GatheredKeptDm<In: AxisName, Out: AxisName, S: AxisName, Chips: M = ChipMap<2>>(
+    pub(crate) KeptDm<bf16, In, Out, Pieces<S, 2>, Chips>,
+);
+
 impl<'x, In: AxisName, Out: AxisName, S: AxisName, const P: usize, W, Sc, Format>
     Op<&'x QuantizedRows<S, In, P, ChipMap<2>>>
     for GatherLinear<
@@ -597,14 +602,14 @@ where
     W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Out>>>,
     Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Out]>>,
 {
-    type Output = KeptDm<bf16, In, Out, Pieces<S, 2>, ChipMap<2>>;
+    type Output = GatheredKeptDm<In, Out, S, ChipMap<2>>;
 
     fn forward(
         &self,
         device: &mut Device,
         input: &'x QuantizedRows<S, In, P, ChipMap<2>>,
     ) -> Self::Output {
-        self.linear.0.forward_gathered_kept_dm(device, input)
+        GatheredKeptDm(self.linear.0.forward_gathered_kept_dm(device, input))
     }
 }
 
@@ -663,14 +668,14 @@ where
     W: Borrow<HbmTensor<f8e4m3, ChipMap<2>, Packets<In, Out>>>,
     Sc: Borrow<HbmTensor<f32, ChipMap<2>, m![Out]>>,
 {
-    type Output = Small<HbmTensor<bf16, ChipMap<2>, m![P, Out]>>;
+    type Output = crate::ops::linear::rows::grouped::SmallDpKept<In, Out, P, ChipMap<2>>;
 
     fn forward(
         &self,
         device: &mut Device,
         input: &'x Small<HbmTensor<bf16, ChipMap<2>, m![P, In]>>,
     ) -> Self::Output {
-        Op::forward(&self.linear.0, device, input)
+        self.linear.0.forward_small_kept_dm(device, &input.0)
     }
 }
 

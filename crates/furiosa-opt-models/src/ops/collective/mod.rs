@@ -21,8 +21,8 @@ pub use ep4::{
 };
 use furiosa_opt_std::prelude::*;
 pub use gather::{
-    AllGather, GatherLinear, GatherLinearPair, InTiles, Pieces, Tile as GatherTile, TileRows,
-    Tiled, Whole,
+    AllGather, GatherLinear, GatherLinearPair, GatheredKeptDm, InTiles, Pieces, Tile as GatherTile,
+    TileRows, Tiled, Whole,
 };
 pub(crate) use scatter::ShardPair;
 pub use scatter::{

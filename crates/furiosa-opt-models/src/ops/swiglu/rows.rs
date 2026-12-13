@@ -13,10 +13,10 @@
 use crate::ops::linear::GroupedOut;
 use crate::ops::linear::rows::{
     Bs, BurstDm, Chunked, Half, KChunk, KeptDm, KeptOutputs, PassOutputs, Passes, Quantized,
-    QuantizedRows, RowBlock, RowBlocks, RowDm, SliceOutputs,
+    QuantizedRows, RowBlock, RowBlocks, RowDm, SliceOutputs, Slices as LinearSlices,
     grouped::{
-        C0InDm, C0KeptDm, C0RowGroupsPad, C0Rows, PairedKeptDm, PeOutGroups, PeOutGroupsPad,
-        PeOutputs,
+        C0InDm, C0KeptDm, C0RowGroupsPad, C0Rows, DpCluster, DpPad8, PairedKeptDm, PeOutGroups,
+        PeOutGroupsPad, PeOutputs, SmallDpKept,
     },
 };
 use crate::specialize::contraction::BAND;
@@ -115,6 +115,190 @@ type Part<I, R, U, Chips = Chip> =
 /// Packed gate/up rows as their tiles.
 type Tiled<'a, I, R, U, Chips> =
     HbmTensorView<'a, bf16, Chips, m![{ Ts<R, U> }, { T<R, U> }, Term, I]>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct SmallDpStep<In, I>(PhantomData<(In, I)>);
+
+impl<In: AxisName, I: AxisName> AxisName for SmallDpStep<In, I> {
+    const NAME: Ident = Ident::new("SmallDpStep");
+    const SIZE: usize =
+        2 * PassOutputs::<In, GateUp<I>, crate::tensor::form::grouped::DefaultTile>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SmallDpNp<In, I>(PhantomData<(In, I)>);
+
+impl<In: AxisName, I: AxisName> AxisName for SmallDpNp<In, I> {
+    const NAME: Ident = Ident::new("SmallDpNp");
+    const SIZE: usize =
+        PassOutputs::<In, GateUp<I>, crate::tensor::form::grouped::DefaultTile>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SmallDpNs<In, I>(PhantomData<(In, I)>);
+
+impl<In: AxisName, I: AxisName> AxisName for SmallDpNs<In, I> {
+    const NAME: Ident = Ident::new("SmallDpNs");
+    const SIZE: usize =
+        SliceOutputs::<In, GateUp<I>, crate::tensor::form::grouped::DefaultTile>::SIZE;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SmallDpNr<In, I>(PhantomData<(In, I)>);
+
+impl<In: AxisName, I: AxisName> AxisName for SmallDpNr<In, I> {
+    const NAME: Ident = Ident::new("SmallDpNr");
+    const SIZE: usize =
+        KeptOutputs::<In, GateUp<I>, crate::tensor::form::grouped::DefaultTile>::SIZE;
+}
+
+pub(crate) type SmallSwiGluTensor<In, I, Chips> = DmTensor<
+    bf16,
+    Chips,
+    m![I % ({ Symbol<SmallDpStep<In, I>> }) / ({ Symbol<SmallDpNp<In, I>> })],
+    m![
+        I % ({ Symbol<SmallDpNp<In, I>> }) / ({ Symbol<SmallDpNs<In, I>> }),
+        I % ({ Symbol<SmallDpNs<In, I>> }) / ({ Symbol<SmallDpNr<In, I>> }),
+        DpPad8 / 8 # 16
+    ],
+    m![I / ({ Symbol<SmallDpStep<In, I>> }), DpPad8 % 8, I % ({ Symbol<SmallDpNr<In, I>> })],
+>;
+
+pub struct SmallSwiGluDm<In: AxisName, I: AxisName, P: AxisName, Chips: M>(
+    pub(crate) SmallSwiGluTensor<In, I, Chips>,
+    pub(crate) PhantomData<P>,
+);
+
+impl<In: AxisName, I: AxisName, P: AxisName, Chips: M> SmallSwiGluDm<In, I, P, Chips> {
+    pub(crate) fn copy_to_dp_in_dm<O: AxisName>(
+        &self,
+        device: &mut Device,
+        dst: &mut crate::ops::linear::rows::grouped::SmallDpInDm<I, O, P, Chips>,
+    ) {
+        // SAFETY: `DpPad8 # DpPad<I, O, P>` fills the live 8-row prefix; trailing padded rows are unused.
+        let dst_live = unsafe {
+            dst.view_mut().reshape::<
+                Chips,
+                DpCluster,
+                LinearSlices<I, O, crate::tensor::form::grouped::DefaultTile>,
+                m![
+                    DpPad8 # ({ Symbol<crate::ops::linear::rows::grouped::DpPad<I, O, P>> }),
+                    I % ({ Symbol<Chunked<I, O, crate::tensor::form::grouped::DefaultTile>> })
+                ],
+            >()
+        };
+        self.0.view().to_dm_view(&mut device.tdma, dst_live);
+    }
+}
+
+impl<'x, In: AxisName, I: AxisName, P: AxisName, Chips: M>
+    Op<&'x SmallDpKept<In, GateUp<I>, P, Chips>> for SwiGlu
+{
+    type Output = SmallSwiGluDm<In, I, P, Chips>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x SmallDpKept<In, GateUp<I>, P, Chips>,
+    ) -> Self::Output {
+        type Dt = crate::tensor::form::grouped::DefaultTile;
+        type Step<In, I> = Symbol<SmallDpStep<In, I>>;
+        type Np<In, I> = Symbol<SmallDpNp<In, I>>;
+        type Ns<In, I> = Symbol<SmallDpNs<In, I>>;
+        type Nr<In, I> = Symbol<SmallDpNr<In, I>>;
+        type Fg<In, I> = Symbol<GateFetch<In, I, Dt>>;
+        type Mc<In, I> = Symbol<GateMulChunk<In, I, Dt>>;
+        const {
+            assert!(P::SIZE == 8);
+            assert!(Passes::<In, GateUp<I>, Dt>::SIZE >= 4);
+            assert!(Passes::<In, GateUp<I>, Dt>::SIZE.is_multiple_of(4));
+            assert!(I::SIZE.is_multiple_of(SmallDpStep::<In, I>::SIZE));
+        }
+        // SAFETY: `HalfPasses = 2 * (I / (2 * Np))` splits `GateUp<I>` into `[Term, I / Step]` on matching clusters/slices.
+        let paired = unsafe {
+            input
+                .0
+                .view()
+                .reshape::<Chips, m![I % ({ Step<In, I> }) / ({ Np<In, I> })], m![
+                    I % ({ Np<In, I> }) / ({ Ns<In, I> }),
+                    I % ({ Ns<In, I> }) / ({ Nr<In, I> }),
+                    DpPad8 / 8 # 16
+                ], m![Term, I / ({ Step<In, I> }), DpPad8 % 8, I % ({ Nr<In, I> })]>(
+                )
+        };
+        let gate = paired.tile::<m![Term], 1, m![
+            Term = 1 # 2,
+            I / ({ Step<In, I> }),
+            DpPad8 % 8,
+            I % ({ Nr<In, I> })
+        ]>(0);
+        let up = paired.tile::<m![Term], 1, m![
+            Term = 1 # 2,
+            I / ({ Step<In, I> }),
+            DpPad8 % 8,
+            I % ({ Nr<In, I> })
+        ]>(1);
+        let mut up_buf: SmallSwiGluTensor<In, I, Chips> = DmTensor::new();
+        up.to_dm_view(&mut device.tdma, up_buf.view_mut());
+        let activated: SmallSwiGluTensor<In, I, Chips> = device
+            .main
+            .begin(gate)
+            .fetch::<m![I / ({ Step<In, I> }), DpPad8 % 8, I % ({ Nr<In, I> }) / ({ Fg<In, I> })], m![I % ({ Fg<In, I> })]>()
+            .fetch_cast::<f32>()
+            .collect::<m![I / ({ Step<In, I> }), DpPad8 % 8, I % ({ Nr<In, I> }) / 8], m![I % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<
+                m![I / ({ Step<In, I> }), DpPad8 % 8, I % ({ Nr<In, I> }) / 4],
+                m![I % 4],
+            >()
+            .vector_silu()
+            .vector_widen_concat::<
+                m![I / ({ Step<In, I> }), DpPad8 % 8, I % ({ Nr<In, I> }) / 8],
+                m![I % 8],
+            >()
+            .vector_final()
+            .cast::<bf16, m![I % 8 # 16]>()
+            .commit_trim::<m![I % 8]>()
+            .commit();
+        let prod: SmallSwiGluTensor<In, I, Chips> = device
+            .main
+            .begin_interleaved::<Term, _, _, _, _, _>(activated.view(), up_buf.view())
+            .fetch::<
+                m![
+                    I / ({ Step<In, I> }),
+                    DpPad8 % 8,
+                    I % ({ Nr<In, I> }) / ({ Mc<In, I> }),
+                    Term,
+                    I % ({ Mc<In, I> }) / 8
+                ],
+                m![I % 8],
+            >()
+            .fetch_cast::<f32>()
+            .collect::<
+                m![
+                    I / ({ Step<In, I> }),
+                    DpPad8 % 8,
+                    I % ({ Nr<In, I> }) / ({ Mc<In, I> }),
+                    Term,
+                    I % ({ Mc<In, I> }) / 8
+                ],
+                m![I % 8],
+            >()
+            .vector_init()
+            .vector_zip::<
+                Term,
+                m![I / ({ Step<In, I> }), DpPad8 % 8, I % ({ Nr<In, I> }) / 8],
+                m![I / ({ Step<In, I> }), DpPad8 % 8, I % ({ Nr<In, I> }) / 4],
+                m![I % 4],
+            >(FpBinaryOp::MulF(FpMulAlu::Mul0))
+            .vector_final()
+            .cast::<bf16, m![I % 8 # 16]>()
+            .commit_trim::<m![I % 8]>()
+            .commit();
+        SmallSwiGluDm(prod, PhantomData)
+    }
+}
 
 impl<'x, I: AxisName, R: AxisName, Chips: M>
     Op<&'x Small<HbmTensor<bf16, Chips, m![R, { Symbol<GateUp<I>> }]>>> for SwiGlu
@@ -1080,6 +1264,21 @@ pub(super) fn quantize_kept_blocks<
     input: &KeptDm<bf16, In, GateUp<I>, R, Chips>,
     live_blocks: Option<usize>,
 ) -> QuantizedRows<R, I, K, Chips> {
+    quantize_kept_blocks_impl::<In, I, R, K, Chips, false>(device, input, live_blocks)
+}
+
+fn quantize_kept_blocks_impl<
+    In: AxisName,
+    I: AxisName,
+    R: AxisName,
+    const K: usize,
+    Chips: M,
+    const PAIRED_256: bool,
+>(
+    device: &mut Device,
+    input: &KeptDm<bf16, In, GateUp<I>, R, Chips>,
+    live_blocks: Option<usize>,
+) -> QuantizedRows<R, I, K, Chips> {
     type Np<In, I, R> =
         Symbol<crate::ops::linear::rows::grouped::PairedPassOutputs<In, GateUp<I>, R>>;
     type RawNp<In, I, R> = Symbol<PassOutputs<In, GateUp<I>, R>>;
@@ -1135,6 +1334,73 @@ pub(super) fn quantize_kept_blocks<
     let mut scales: HbmTensor<f32, Chips, m![R]> = HbmTensor::new();
 
     let start_block = |device: &mut Device, block: usize| {
+        if const { PAIRED_256 } {
+            // SAFETY: `GatheredKeptDm` at `S=128, Passes=8` holds paired-cluster `[Term, HalfKept, [Bs, B/Hr, I/Np, B%8, I%Nr]]`.
+            let paired = unsafe {
+                input
+                    .view()
+                    .reshape::<Chips, m![Term], HalfKept<In, I, R>, m![
+                        { Bs<R> },
+                        { B<R> } / ({ Hr<R> }),
+                        I / ({ Np<In, I, R> }),
+                        { B<R> } % 8,
+                        I % ({ Nr<In, I, R> })
+                    ]>()
+            }
+            .tile::<m![{ Bs<R> }], 1, m![
+                { Bs<R> } = 1 # ({ Bs<R> }),
+                { B<R> } / ({ Hr<R> }),
+                I / ({ Np<In, I, R> }),
+                { B<R> } % 8,
+                I % ({ Nr<In, I, R> })
+            ]>(block);
+            let gate_paired = paired.cluster_tile::<m![Term], 1, m![Term = 1 # 2]>(0);
+            let up_paired = paired.cluster_tile::<m![Term], 1, m![Term = 1 # 2]>(1);
+            let mut gate_buf: DmTensor<
+                bf16,
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                HalfKept<In, I, R>,
+                HalfElem<In, I, R>,
+            > = DmTensor::new();
+            gate_paired.to_dm_view(&mut device.tdma, gate_buf.view_mut());
+            let activated: DmTensor<
+                bf16,
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                HalfKept<In, I, R>,
+                HalfElem<In, I, R>,
+            > = device
+                .main
+                .begin(gate_buf.view())
+                .fetch::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / ({ Fg<In, I, R> })], m![I % ({ Fg<In, I, R> })]>()
+                .fetch_cast::<f32>()
+                .collect::<m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8], m![I % 8]>()
+                .vector_init()
+                .vector_intra_slice_tag(TagMode::Zero)
+                .vector_narrow_split::<
+                    m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 4],
+                    m![I % 4],
+                >()
+                .vector_silu()
+                .vector_widen_concat::<
+                    m![I / ({ Np<In, I, R> }), { B<R> } % 8, I % ({ Nr<In, I, R> }) / 8],
+                    m![I % 8],
+                >()
+                .vector_final()
+                .cast::<bf16, m![I % 8 # 16]>()
+                .commit_trim::<m![I % 8]>()
+                .commit();
+            let mut up_buf: DmTensor<
+                bf16,
+                Chips,
+                m![{ B<R> } / ({ Hr<R> })],
+                HalfKept<In, I, R>,
+                HalfElem<In, I, R>,
+            > = DmTensor::new();
+            up_paired.to_dm_view(&mut device.tdma, up_buf.view_mut());
+            return (activated, up_buf);
+        }
         let blk = input.view().tile::<m![{ Bs<R> }], 1, m![
             { Bs<R> } = 1 # ({ Bs<R> }),
             { Symbol<GateUp<I>> } / ({ RawNp<In, I, R> }),
@@ -1946,6 +2212,43 @@ impl<'x, In: AxisName, I: AxisName, R: AxisName, const K: usize, Chips: M>
         input: &'x KeptDm<bf16, In, GateUp<I>, R, Chips>,
     ) -> Self::Output {
         quantize_kept_blocks(device, input, None)
+    }
+}
+
+impl<'x, In: AxisName, I: AxisName, S: AxisName, const K: usize>
+    Op<
+        &'x crate::ops::collective::GatheredKeptDm<
+            In,
+            GateUp<I>,
+            S,
+            m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        >,
+    > for Quantized<SwiGlu, K>
+{
+    type Output = QuantizedRows<
+        crate::ops::collective::Pieces<S, 2>,
+        I,
+        K,
+        m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+    >;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &'x crate::ops::collective::GatheredKeptDm<
+            In,
+            GateUp<I>,
+            S,
+            m![{ Symbol<crate::tensor::parallel::Shard<2>> }],
+        >,
+    ) -> Self::Output {
+        type R<S> = crate::ops::collective::Pieces<S, 2>;
+        type TwoChips = m![{ Symbol<crate::tensor::parallel::Shard<2>> }];
+        if const { S::SIZE == 128 && Passes::<In, GateUp<I>, R<S>>::SIZE == 8 } {
+            quantize_kept_blocks_impl::<In, I, R<S>, K, TwoChips, true>(device, &input.0, None)
+        } else {
+            quantize_kept_blocks_impl::<In, I, R<S>, K, TwoChips, false>(device, &input.0, None)
+        }
     }
 }
 
