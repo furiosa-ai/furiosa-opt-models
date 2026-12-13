@@ -17,6 +17,9 @@ inputs:
   npu-workers:
     description: Optional NPU worker count override, or `serial` to disable xdist.
     default: ''
+  venv-suffix:
+    description: Optional suffix for an isolated framework environment.
+    default: ''
 
 outputs:
   completed:
@@ -35,6 +38,7 @@ runs:
         SCOPE: ${{ inputs.scope }}
         TARGET_LIST: ${{ inputs.target-list }}
         NPU_WORKERS: ${{ inputs.npu-workers }}
+        VENV_SUFFIX: ${{ inputs.venv-suffix }}
         UV_TORCH_BACKEND: cpu
       run: |
         [[ $SUITE =~ ^(cpu|npu)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu or npu)." >&2; exit 1; }
@@ -49,7 +53,11 @@ runs:
             export UV_PRERELEASE=if-necessary-or-explicit
           fi
 
-          local venv=".venv-$fw" target packages=()
+          if [[ -n $VENV_SUFFIX && ! $VENV_SUFFIX =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
+            echo "::error::Invalid virtual environment suffix '$VENV_SUFFIX'." >&2
+            exit 1
+          fi
+          local venv=".venv-$fw${VENV_SUFFIX:+-$VENV_SUFFIX}" target packages=()
           local selected_targets=()
           if [[ -n $TARGET_LIST ]]; then
             [[ -f $TARGET_LIST ]] || { echo "::error::Target list does not exist: $TARGET_LIST." >&2; exit 1; }

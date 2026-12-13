@@ -82,6 +82,7 @@ jobs:
           scope: pr
           target-list: .github/diagnostics/sglang-hicache-nodeids.txt
           npu-workers: serial
+          venv-suffix: serial
 
       - name: Run standard six-worker SGLang NPU suite
         id: parallel
@@ -93,6 +94,7 @@ jobs:
           suite: npu
           scope: pr
           npu-workers: '6'
+          venv-suffix: six-worker
 
       - name: Summarize diagnostic results
         if: always()
@@ -102,10 +104,9 @@ jobs:
           PARALLEL_RESULT: ${{ steps.parallel.outcome }}
         run: |
           {
-            echo '## SGLang HiCache NPU diagnostic'
-            echo
-            echo "Source SHA: `$SOURCE_REF`"
-            echo "Focused serial cases: `$SERIAL_RESULT`"
-            echo "Six-worker SGLang suite: `$PARALLEL_RESULT`"
+            printf '%s\n' '## SGLang HiCache NPU diagnostic' ''
+            printf 'Source SHA: `%s`\n' "$SOURCE_REF"
+            printf 'Focused serial cases: `%s`\n' "$SERIAL_RESULT"
+            printf 'Six-worker SGLang suite: `%s`\n' "$PARALLEL_RESULT"
           } | tee -a "$GITHUB_STEP_SUMMARY"
           [[ $SERIAL_RESULT == success && $PARALLEL_RESULT == success ]]
