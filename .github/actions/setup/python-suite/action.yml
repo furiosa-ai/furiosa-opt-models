@@ -11,6 +11,12 @@ inputs:
   scope:
     description: '`pr` or `nightly`.'
     default: pr
+  target-list:
+    description: Optional file containing one pytest node ID per line.
+    default: ''
+  npu-workers:
+    description: Optional NPU worker count override, or `serial` to disable xdist.
+    default: ''
 
 outputs:
   completed:
@@ -27,6 +33,8 @@ runs:
         FRAMEWORKS: ${{ inputs.framework }}
         SUITE: ${{ inputs.suite }}
         SCOPE: ${{ inputs.scope }}
+        TARGET_LIST: ${{ inputs.target-list }}
+        NPU_WORKERS: ${{ inputs.npu-workers }}
         UV_TORCH_BACKEND: cpu
       run: |
         [[ $SUITE =~ ^(cpu|npu)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu or npu)." >&2; exit 1; }
@@ -42,6 +50,12 @@ runs:
           fi
 
           local venv=".venv-$fw" target packages=()
+          local selected_targets=()
+          if [[ -n $TARGET_LIST ]]; then
+            [[ -f $TARGET_LIST ]] || { echo "::error::Target list does not exist: $TARGET_LIST." >&2; exit 1; }
+            mapfile -t selected_targets < <(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$TARGET_LIST")
+            ((${#selected_targets[@]} > 0)) || { echo "::error::Target list is empty: $TARGET_LIST." >&2; exit 1; }
+          fi
           uv venv --python 3.11 "$venv"
 
           if [[ $fw == engine ]]; then
@@ -77,13 +91,26 @@ runs:
           local flags=(-v)
           if [[ $SUITE == npu ]]; then
             export HF_HUB_OFFLINE=1
-            flags+=(-n "$workers" --max-worker-restart=0 --dist loadgroup --durations=15 --timeout=600)
+            if [[ $NPU_WORKERS == serial ]]; then
+              flags+=(--durations=15 --timeout=600)
+            else
+              local effective_workers=$workers
+              if [[ -n $NPU_WORKERS ]]; then
+                [[ $NPU_WORKERS =~ ^[1-9][0-9]*$ ]] || { echo "::error::Invalid NPU worker override '$NPU_WORKERS'." >&2; exit 1; }
+                effective_workers=$NPU_WORKERS
+              fi
+              flags+=(-n "$effective_workers" --max-worker-restart=0 --dist loadgroup --durations=15 --timeout=600)
+            fi
             if [[ $SCOPE == nightly ]]; then
               flags+=(--all-models)
             fi
           fi
 
-          pytest "${flags[@]}" -m "not mooncake_contract" "$target"
+          local pytest_targets=("$target")
+          if ((${#selected_targets[@]} > 0)); then
+            pytest_targets=("${selected_targets[@]}")
+          fi
+          pytest "${flags[@]}" -m "not mooncake_contract" "${pytest_targets[@]}"
 
           if [[ $fw != engine && $SUITE == npu && $SCOPE == nightly ]]; then
             read -r mooncake_minimum mooncake_latest < <(python - "$fw" <<'PY'

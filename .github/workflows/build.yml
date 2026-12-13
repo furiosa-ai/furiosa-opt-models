@@ -14,6 +14,7 @@ on:
       image: {description: Immutable OCI digest reference of the runner image., value: '${{ jobs.compiler.outputs.image }}'}
       sdk-source: {description: 'Where downstream jobs fetch the Rust SDK archive (`release` or `artifact`).', value: '${{ jobs.compiler.outputs.sdk-source }}'}
       archive-source: {description: 'Where downstream jobs fetch the Rust test archive (`s3` or `artifact`).', value: '${{ jobs.compiler.outputs.archive-source }}'}
+      kernels: {description: Kernel cache URI for this exact source tree., value: '${{ jobs.compiler.outputs.kernels }}'}
 
 permissions: {contents: read, packages: read}
 
