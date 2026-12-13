@@ -248,12 +248,18 @@ where
     }
 }
 
+/// The lowest score that remains finite when the BF16 logits transport rounds padded vocabulary
+/// entries.
+fn lowest_padded_score() -> f32 {
+    bf16::MIN.to_f32()
+}
+
 /// Each row's first maximum among a padded vocabulary's tokens: the head's logits reach the argmax
 /// pass by pass, as candidates, so no row's logits are stored whole.
 #[derive(DeviceSend)]
 pub struct Greedy<H: AxisName, V: AxisName, Head = Biased<H, V>, Select = Argmax<V>> {
     /// The projection onto the padded vocabulary; its bias is zero for the checkpoint's tokens and
-    /// the lowest finite score for the padded rows.
+    /// the lowest finite BF16 score for the padded rows.
     pub head: Head,
     /// The first maximum of each row's logits.
     pub argmax: Select,
@@ -327,12 +333,13 @@ where
                 })
             });
             let weight = children.ask(weight)?;
-            // Zero for the `vocab_size` tokens, the lowest finite score for the padded rows: no
-            // subtraction of two biases turns into a NaN.
+            // Zero for checkpoint tokens, and the lowest finite BF16 score for padded rows. The
+            // latter remains finite when this head transports logits as BF16.
             let bias = cx.field("head", "", |cx| {
                 cx.field("bias", "bias", |cx| {
                     let tokens = Embedding::<V, H, Chip>::tokens(from, cx)?;
-                    let bias = (0..V::SIZE).map(|row| if row < tokens { 0.0 } else { f32::MIN });
+                    let bias = (0..V::SIZE)
+                        .map(|row| if row < tokens { 0.0 } else { lowest_padded_score() });
                     let bias = HostTensor::from_vec(bias.collect::<Vec<_>>());
                     B::load(cx, bias)
                 })
@@ -656,6 +663,13 @@ mod tests {
     /// A checkpoint vocabulary below the compiled one, so the bias, not the padding, bounds the
     /// selection.
     const LIVE: usize = 151_936 - 256;
+
+    #[test]
+    fn padded_score_remains_finite_after_bf16_transport() {
+        let score = lowest_padded_score();
+        assert!(score.is_finite());
+        assert_eq!(bf16::from_f32(score).to_f32(), score);
+    }
 
     #[device(chip = 1)]
     fn selected<V: AxisName, R: AxisName>(
