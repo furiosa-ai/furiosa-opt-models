@@ -72,7 +72,7 @@ transfer.wait()
 
 ## Copy cache pages to host memory
 
-`Cache.layout()` derives a packed host-buffer layout from the cache's logical groups. `Copier` binds the cache's device storage and transfer queue to that layout. `HostBufferPool.buffer_count_for_budget(page_bytes, budget_bytes)` sizes the page pool to a framework budget; `HostBufferPool(buffer_bytes, buffer_count)` allocates those pinned pages, with one allocation per page and a 64 MiB maximum per page. `regions()` reports each page allocation's address and size for framework transports that register pinned memory. See [Copier and host pools](frameworks.md#copier-and-host-pools) for page layout, allocation behavior and registration lifetime.
+`Cache.layout()` and `Copier` describe and transfer the cache's logical pages. Use `HostBufferPool.buffer_count_for_budget(page_bytes, budget_bytes)` to size a pool to the framework's memory budget. See [Copier and host pools](frameworks.md#copier-and-host-pools) for the canonical allocation limit, page layout and registration lifetime.
 
 ```python
 layout = cache.layout()  # All cache groups, in ascending logical-group ID order.
@@ -85,7 +85,7 @@ with host.buffer(0).access() as view:
 copier.shutdown()
 ```
 
-Pass an ordered subset of logical group IDs to `cache.layout(logical_groups)` when the transfer uses only some groups or needs a framework-defined order, then pass that layout to `Copier(cache, layout=layout)`. Construct `HostBufferPool(layout.buffer_bytes, count)` for the same byte size; the pool does not retain the layout. Cache groups sharing a logical block table are combined in one transfer group. `layout.layer_ranges` reports the byte offset and length of each layer in each group. The layout, pool and copier have independent lifetimes. See [Offload cache pages](frameworks.md#offload-cache-pages) for completion, cross-copier page ownership, host-buffer access and batching rules.
+Pass an ordered subset of logical group IDs to `cache.layout(logical_groups)` when a transfer uses a selected set or framework-defined order, then pass that layout to `Copier(cache, layout=layout)`. `layout.layer_ranges` reports each layer's byte offset and length within its group. See [Offload cache pages](frameworks.md#offload-cache-pages) for group packing, object lifetimes, completion, cross-copier page ownership and batching rules.
 
 ## Run requests with LoRA adapters
 

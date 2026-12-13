@@ -2,11 +2,7 @@
 
 from __future__ import annotations
 
-import json
-import logging
-import os
 from collections.abc import Callable
-from pathlib import Path
 from queue import Queue
 from threading import Event, Lock, Thread
 from typing import Any
@@ -20,25 +16,11 @@ from sglang.srt.mem_cache.l2_transfer import (
 from sglang.srt.mem_cache.pool_host.base import shared_host_layout_domains
 
 from furiosa_opt_engine.cache_transfer import settle as settle_transfers
-
-logger = logging.getLogger(__name__)
-
-
-def _trace(event: str, **fields: object) -> None:
-    if os.environ.get("FURIOSA_SGLANG_TRANSFER_TRACE") != "1":
-        return
-    fields.setdefault("pid", os.getpid())
-    logger.warning("HICACHE_TRANSFER %s", json.dumps({"event": event, **fields}, sort_keys=True))
-
-
-def _current_request_label() -> str | None:
-    path = os.environ.get("FURIOSA_SGLANG_TRANSFER_TRACE_REQUEST_FILE")
-    if path is None:
-        return None
-    try:
-        return Path(path).read_text().strip() or None
-    except OSError:
-        return None
+from furiosa_opt_sglang.diagnostics import (
+    current_request_label,
+    trace_transfer,
+    transfer_trace_enabled,
+)
 
 
 class _TransferResult:
@@ -71,7 +53,7 @@ class _CompletionEvent:
         operation_done = self._operation.done()
         native_ready = self.native_event.query()
         ready = operation_done and native_ready
-        _trace(
+        trace_transfer(
             "event.query",
             operation=getattr(self._operation, "operation_id", None),
             request=getattr(self._operation, "request_label", None),
@@ -207,7 +189,7 @@ class _TransferOperation:
         self._failure = _combine_errors(self._failure, error)
 
     def mark_completed(self) -> None:
-        _trace(
+        trace_transfer(
             "operation.mark_completed.begin",
             operation=self.operation_id,
             request=self.request_label,
@@ -220,14 +202,14 @@ class _TransferOperation:
             reservation.finish(self._failure)
         self._completed.set()
         self._on_finish(self)
-        _trace(
+        trace_transfer(
             "operation.mark_completed.end",
             operation=self.operation_id,
             request=self.request_label,
         )
 
     def submit(self) -> None:
-        _trace(
+        trace_transfer(
             "operation.submit.begin",
             operation=self.operation_id,
             request=self.request_label,
@@ -262,7 +244,7 @@ class _TransferOperation:
             with device_module.stream(self.stream):
                 self._prepared = self.engine._prepare_transfers(self.transfers)
                 self.start_event.record()
-                _trace(
+                trace_transfer(
                     "operation.submit.prepared",
                     operation=self.operation_id,
                     request=self.request_label,
@@ -274,7 +256,7 @@ class _TransferOperation:
                 else:
                     self._store_pages(self._prepared)
         except BaseException as error:
-            _trace(
+            trace_transfer(
                 "operation.submit.error",
                 operation=self.operation_id,
                 request=self.request_label,
@@ -290,14 +272,14 @@ class _TransferOperation:
                 try:
                     self._copies.extend(host.finish_async_copy_batch())
                 except BaseException as error:
-                    _trace(
+                    trace_transfer(
                         "operation.submit.finish_batch.error",
                         operation=self.operation_id,
                         request=self.request_label,
                         error=repr(error),
                     )
                     self.fail(error)
-        _trace(
+        trace_transfer(
             "operation.submit.end",
             operation=self.operation_id,
             request=self.request_label,
@@ -305,14 +287,62 @@ class _TransferOperation:
         )
 
     def complete(self) -> None:
-        _trace(
+        trace_transfer(
             "operation.settle.begin",
             operation=self.operation_id,
             request=self.request_label,
             copies=len(self._copies),
         )
+        if transfer_trace_enabled():
+            for index, copy in enumerate(self._copies):
+                try:
+                    done = copy.done(timeout=0.0)
+                except BaseException as error:
+                    trace_transfer(
+                        "copy.wait.begin",
+                        operation=self.operation_id,
+                        request=self.request_label,
+                        copy=id(copy),
+                        index=index,
+                        error=repr(error),
+                        times=copy.times(),
+                    )
+                    continue
+                trace_transfer(
+                    "copy.wait.begin",
+                    operation=self.operation_id,
+                    request=self.request_label,
+                    copy=id(copy),
+                    index=index,
+                    done=done,
+                    times=copy.times(),
+                )
+                while True:
+                    if done:
+                        break
+                    try:
+                        done = copy.done(timeout=5.0)
+                    except BaseException as error:
+                        trace_transfer(
+                            "copy.wait.error",
+                            operation=self.operation_id,
+                            request=self.request_label,
+                            copy=id(copy),
+                            index=index,
+                            error=repr(error),
+                            times=copy.times(),
+                        )
+                        break
+                    trace_transfer(
+                        "copy.wait.ready" if done else "copy.wait.pending",
+                        operation=self.operation_id,
+                        request=self.request_label,
+                        copy=id(copy),
+                        index=index,
+                        times=copy.times(),
+                    )
         copy_error = settle_transfers(self._copies)
-        _trace(
+        trace_transfer(
             "operation.settle.end",
             operation=self.operation_id,
             request=self.request_label,
@@ -474,7 +504,7 @@ class AsyncL2TransferEngine:
                 raise RuntimeError("SGLang Furiosa transfer engine is shut down")
             operation_id = self._next_operation_id
             self._next_operation_id += 1
-            request_label = _current_request_label()
+            request_label = current_request_label()
             start_event = self._engine._start_event(start_event)
             start, finish, timing_enabled = make_timing_event_pair()
             ready = device_module.Event()
@@ -522,7 +552,7 @@ class AsyncL2TransferEngine:
                     request_label=request_label,
                 )
                 self._operations.add(operation)
-                _trace(
+                trace_transfer(
                     "operation.queued",
                     operation=operation_id,
                     request=request_label,

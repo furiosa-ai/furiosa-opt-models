@@ -7,9 +7,7 @@ arrives. SGLang keeps page selection and lifecycle; the adapter records native e
 
 from __future__ import annotations
 
-import json
 import logging
-import os
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
@@ -32,17 +30,11 @@ from typing_extensions import override
 import furiosa_opt_engine as engine
 from furiosa_opt_engine.cache_transfer import settle as settle_copies
 from furiosa_opt_sglang.cache import Cache
+from furiosa_opt_sglang.diagnostics import trace_transfer
 from furiosa_opt_sglang.platform import Hierarchical
 from furiosa_opt_sglang.transfer import AsyncL2TransferEngine
 
 logger = logging.getLogger(__name__)
-
-
-def _trace_transfer(event: str, **fields: object) -> None:
-    if os.environ.get("FURIOSA_SGLANG_TRANSFER_TRACE") != "1":
-        return
-    fields.setdefault("pid", os.getpid())
-    logger.warning("HICACHE_TRANSFER %s", json.dumps({"event": event, **fields}, sort_keys=True))
 
 
 @dataclass
@@ -100,7 +92,7 @@ class _HostPageReservation:
         return writes_host == self.writes_host and set(page_ids) <= self.page_ids
 
     def wait_dependencies(self) -> None:
-        _trace_transfer(
+        trace_transfer(
             "reservation.wait.begin",
             operation=self.operation_id,
             request=self.request_label,
@@ -110,7 +102,7 @@ class _HostPageReservation:
         if not self._dependencies_waited:
             self._failure = settle_copies(self.dependencies)
             self._dependencies_waited = True
-        _trace_transfer(
+        trace_transfer(
             "reservation.wait.end",
             operation=self.operation_id,
             request=self.request_label,
@@ -419,7 +411,7 @@ class Host(HostKVCache):
                 raise RuntimeError("asynchronous copy exceeds its reserved host pages")
             reservation.wait_dependencies()
             with self._copier_submit_lock:
-                _trace_transfer(
+                trace_transfer(
                     "copier.submit.begin",
                     operation=operation_id,
                     request=None if reservation is None else reservation.request_label,
@@ -427,7 +419,7 @@ class Host(HostKVCache):
                     pages=selected,
                 )
                 copy = submit()
-                _trace_transfer(
+                trace_transfer(
                     "copier.submit.end",
                     operation=operation_id,
                     request=None if reservation is None else reservation.request_label,
@@ -470,7 +462,7 @@ class Host(HostKVCache):
                 raise failure
 
             with self._copier_submit_lock:
-                _trace_transfer(
+                trace_transfer(
                     "copier.submit.begin",
                     operation=operation_id,
                     request=None if reservation is None else reservation.request_label,
@@ -479,7 +471,7 @@ class Host(HostKVCache):
                     dependencies=len(to_settle),
                 )
                 copy = submit()
-            _trace_transfer(
+            trace_transfer(
                 "copier.submit.end",
                 operation=operation_id,
                 request=None if reservation is None else reservation.request_label,
@@ -529,7 +521,7 @@ class Host(HostKVCache):
             reservation = _HostPageReservation(
                 selected, writes_host, dependencies, operation_id, request_label
             )
-            _trace_transfer(
+            trace_transfer(
                 "reservation.created",
                 operation=operation_id,
                 request=request_label,
@@ -643,7 +635,7 @@ class Host(HostKVCache):
         ]
         batch = getattr(self, "_copy_batch", None)
         reservation = None if batch is None else getattr(batch, "reservation", None)
-        _trace_transfer(
+        trace_transfer(
             "d2h.backup.begin",
             operation=None if reservation is None else reservation.operation_id,
             request=None if reservation is None else reservation.request_label,
@@ -656,7 +648,7 @@ class Host(HostKVCache):
             submit=lambda: self.copier.copy_out(transfers, self.host_cache),
         )
         self._submit_copy(copy)
-        _trace_transfer(
+        trace_transfer(
             "d2h.backup.end",
             operation=None if reservation is None else reservation.operation_id,
             request=None if reservation is None else reservation.request_label,
@@ -734,7 +726,7 @@ class Host(HostKVCache):
             return []
         copies.extend(copy for batch in batch.layer_copies.values() for copy in batch)
         reservation = getattr(batch, "reservation", None)
-        _trace_transfer(
+        trace_transfer(
             "copy_batch.finish",
             operation=None if reservation is None else reservation.operation_id,
             request=None if reservation is None else reservation.request_label,
@@ -758,7 +750,7 @@ class Host(HostKVCache):
         if copies is not None:
             copies.append(copy)
             reservation = getattr(batch, "reservation", None)
-            _trace_transfer(
+            trace_transfer(
                 "copier.queued",
                 operation=None if reservation is None else reservation.operation_id,
                 request=None if reservation is None else reservation.request_label,

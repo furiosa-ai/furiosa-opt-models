@@ -26,6 +26,8 @@ from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 # Pydantic parses only this module's TypedDict before Python 3.12.
 from typing_extensions import TypedDict
 
+from furiosa_opt_sglang.diagnostics import TRANSFER_TRACE_ENV, TRANSFER_TRACE_REQUEST_FILE_ENV
+
 if TYPE_CHECKING:
     import torch
 
@@ -62,8 +64,6 @@ PROMPTS = ["The capital of France is Paris. " * 5, "What is a compiler?"]
 CACHE_DTYPE = "--kv-cache-dtype"
 """The one row flag SGLang reads as vLLM does; the others select vLLM's own loading."""
 TOP = 5
-TRANSFER_TRACE_ENV = "FURIOSA_SGLANG_TRANSFER_TRACE"
-TRANSFER_TRACE_REQUEST_FILE_ENV = "FURIOSA_SGLANG_TRANSFER_TRACE_REQUEST_FILE"
 
 
 def transfer_trace_env(env: dict[str, str], request_file: Path) -> dict[str, str]:
