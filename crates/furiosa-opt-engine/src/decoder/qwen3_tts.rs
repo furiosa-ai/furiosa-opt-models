@@ -392,20 +392,23 @@ impl Decoder for Scoring {
                 .ok_or_else(|| io::Error::other("the predictor call retained its hidden rows"))?;
             let count = hidden.len();
             let row = Rows::<bf16, Symbol<Hidden>>::bytes();
-            let storage = HbmBuffer::alloc(device, Block::SIZE * row).map_err(io::Error::other)?;
+            // The HBM row projection kernel works on 128-row tiles. Predictor calls hold at most
+            // 64 rows, so stage them in that tile and ignore the unused results below.
+            let storage =
+                HbmBuffer::alloc(device, ProjectionRows::SIZE * row).map_err(io::Error::other)?;
             let source = hidden
                 .buffer()
                 .alias(..count * row)
                 .map_err(io::Error::other)?;
             let mut target = storage.alias(..count * row).map_err(io::Error::other)?;
             copy(device, [(&source, &mut target)])?;
-            let hidden: HbmTensor<bf16, Chip, m![Block, Hidden]> = alias(&storage, ..)?;
+            let hidden: HbmTensor<bf16, Chip, m![ProjectionRows, Hidden]> = alias(&storage, ..)?;
             let head = &predictor.model.lm_head[step - 1].head;
             let projection = Unrounded::<Hidden, PredictorVocabulary, Chip, _, _>(
                 Affine::new(&head.weight, &head.bias),
                 PhantomData,
             );
-            let scores: HbmTensor<f32, Chip, m![Block, PredictorVocabulary]> =
+            let scores: HbmTensor<f32, Chip, m![ProjectionRows, PredictorVocabulary]> =
                 Function::new(&projection, forward)
                     .forward(device, (), &mut (), &hidden)
                     .await?;
@@ -508,19 +511,23 @@ impl Decoder for Speaking {
 
             let count = hidden.len();
             let row = Rows::<bf16, Symbol<TalkerHidden>>::bytes();
-            let storage = HbmBuffer::alloc(device, Block::SIZE * row).map_err(io::Error::other)?;
+            // The HBM row projection kernel works on 128-row tiles. Talker calls hold at most
+            // 64 rows, so stage them in that tile and keep only their scores.
+            let storage =
+                HbmBuffer::alloc(device, ProjectionRows::SIZE * row).map_err(io::Error::other)?;
             let source = hidden
                 .buffer()
                 .alias(..count * row)
                 .map_err(io::Error::other)?;
             let mut target = storage.alias(..count * row).map_err(io::Error::other)?;
             copy(device, [(&source, &mut target)])?;
-            let hidden: HbmTensor<bf16, Chip, m![Block, TalkerHidden]> = alias(&storage, ..)?;
+            let hidden: HbmTensor<bf16, Chip, m![ProjectionRows, TalkerHidden]> =
+                alias(&storage, ..)?;
             let projection = Unrounded::<TalkerHidden, TalkerVocabulary, Chip, _, _>(
                 Affine::new(&head.weight, &head.bias),
                 PhantomData,
             );
-            let scores: HbmTensor<f32, Chip, m![Block, TalkerVocabulary]> =
+            let scores: HbmTensor<f32, Chip, m![ProjectionRows, TalkerVocabulary]> =
                 Function::new(&projection, forward)
                     .forward(device, (), &mut (), &hidden)
                     .await?;
@@ -691,12 +698,33 @@ impl Speaking {
         let picked: HbmTensor<bf16, Chip, m![Picks, Spoken]> = Function::new(&Gather, forward)
             .forward(device, (), &mut (), (&self.embeddings.codecs, &offsets))
             .await?;
-        let stacked: HbmTensor<bf16, Chip, m![Block, TtsStacked]> =
-            alias(&picked.into_buffer(), ..)?;
-        let summed: HbmTensor<bf16, Chip, m![Block, Spoken]> =
+        // The linear row kernel uses 128-row tiles; the live frame rows are a prefix of that tile.
+        // Each stacked row is 16 gathered codebook rows, contiguous in the frame-major buffer.
+        let stacked_bytes = Sixteen::SIZE * row;
+        let stacked_buffer = HbmBuffer::alloc(
+            device,
+            ProjectionRows::SIZE * TtsStacked::SIZE * size_of::<bf16>(),
+        )
+        .map_err(other)?;
+        let source = picked
+            .into_buffer()
+            .alias(..count * stacked_bytes)
+            .map_err(other)?;
+        let mut target = stacked_buffer
+            .alias(..count * stacked_bytes)
+            .map_err(other)?;
+        ops_copy(device, [(&source, &mut target)])?;
+        let stacked: HbmTensor<bf16, Chip, m![ProjectionRows, TtsStacked]> =
+            alias(&stacked_buffer, ..)?;
+        let summed: HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]> =
             Function::new(&self.embeddings.sum, forward)
                 .forward(device, (), &mut (), &stacked)
                 .await?;
+        let summed_buffer = HbmBuffer::alloc(device, Block::SIZE * row).map_err(other)?;
+        let source = summed.into_buffer().alias(..count * row).map_err(other)?;
+        let mut target = summed_buffer.alias(..count * row).map_err(other)?;
+        ops_copy(device, [(&source, &mut target)])?;
+        let summed: HbmTensor<bf16, Chip, m![Block, Spoken]> = alias(&summed_buffer, ..)?;
         let text = HbmBuffer::alloc(device, Block::SIZE * row).map_err(other)?;
         let mut pairs = (texts.iter().enumerate())
             .map(|(at, source)| Ok((source, text.alias(at * row..(at + 1) * row).map_err(other)?)))
@@ -770,14 +798,14 @@ impl Speaking {
         let entry = Rows::<bf16, m![TtsTextWidth]>::bytes();
         let output = HbmBuffer::alloc(device, ids.len().max(1) * row).map_err(io::Error::other)?;
         for (at, block) in ids.chunks(Block::SIZE).enumerate() {
-            let gathered = gather_rows::<TtsTextVocabulary, TtsTextWidth>(
+            let gathered = gather_rows_into::<TtsTextVocabulary, TtsTextWidth, ProjectionRows>(
                 device,
                 &embeddings.text,
                 block,
                 entry,
             )
             .await?;
-            let inner: HbmTensor<bf16, Chip, m![Block, TtsTextInner]> =
+            let inner: HbmTensor<bf16, Chip, m![ProjectionRows, TtsTextInner]> =
                 Function::new(&embeddings.fc1, forward)
                     .forward(device, (), &mut (), &gathered)
                     .await?;
@@ -787,7 +815,7 @@ impl Speaking {
             )
             .forward(device, (), &mut (), &inner)
             .await?;
-            let projected: HbmTensor<bf16, Chip, m![Block, Spoken]> =
+            let projected: HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]> =
                 Function::new(&embeddings.fc2, forward)
                     .forward(device, (), &mut (), &inner)
                     .await?;
@@ -922,7 +950,27 @@ async fn gather_rows<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
     ids: &[i32],
     bytes: usize,
 ) -> io::Result<HbmTensor<bf16, Chip, m![Block, W]>> {
-    let mut offsets = vec![0i32; Block::SIZE];
+    gather_rows_into::<R, W, Block>(device, table, ids, bytes).await
+}
+
+/// Gather `ids` into a larger row tile; unused rows select the table's first row.
+async fn gather_rows_into<
+    R: AxisName + Send + Sync,
+    W: AxisName + Send + Sync,
+    Count: AxisName + Send + Sync,
+>(
+    device: &mut Device,
+    table: &HbmTensor<bf16, Chip, m![R, W]>,
+    ids: &[i32],
+    bytes: usize,
+) -> io::Result<HbmTensor<bf16, Chip, m![Count, W]>> {
+    if ids.len() > Count::SIZE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rows exceed the gathered row tile",
+        ));
+    }
+    let mut offsets = vec![0i32; Count::SIZE];
     for (at, &id) in ids.iter().enumerate() {
         let id = usize::try_from(id)
             .ok()
@@ -936,7 +984,7 @@ async fn gather_rows<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
         .iter()
         .flat_map(|offset| offset.to_le_bytes())
         .collect();
-    let offsets: HbmTensor<i32, Chip, m![Block]> = alias(
+    let offsets: HbmTensor<i32, Chip, m![Count]> = alias(
         &HostBufferSlice::from(&bytes[..])
             .to_hbm(&mut device.pdma)
             .await
