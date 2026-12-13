@@ -44,7 +44,7 @@ class _CompletionEvent:
 
     def query(self) -> bool:
         self._operation.result.raise_if_failed()
-        return self.native_event.query()
+        return self._operation.done() and self.native_event.query()
 
     def synchronize(self) -> None:
         failure = None
@@ -159,6 +159,9 @@ class _TransferOperation:
     def synchronize(self) -> None:
         self._completed.wait()
         self.result.raise_if_failed()
+
+    def done(self) -> bool:
+        return self._completed.is_set()
 
     def fail(self, error: BaseException) -> None:
         self._failure = _combine_errors(self._failure, error)

@@ -171,6 +171,37 @@ def test_host_page_reallocation_waits_for_prior_copy(monkeypatch) -> None:
     assert host._host_page_copies[1] == []
 
 
+def test_async_completion_event_waits_for_operation_and_propagates_failure() -> None:
+    from threading import Event
+
+    from furiosa_opt_sglang import transfer
+
+    class CpuEvent:
+        def query(self) -> bool:
+            # torch.cpu.Event.query() reports ready unconditionally.
+            return True
+
+        def synchronize(self) -> None:
+            pass
+
+    operation = object.__new__(transfer._TransferOperation)
+    operation._completed = Event()
+    operation.result = transfer._TransferResult()
+    completion = transfer._CompletionEvent(CpuEvent(), operation)
+
+    assert not completion.query()
+    operation._completed.set()
+    assert completion.query()
+
+    failed_operation = object.__new__(transfer._TransferOperation)
+    failed_operation._completed = Event()
+    failed_operation.result = transfer._TransferResult()
+    failed_operation.result.fail(RuntimeError("DMA failed"))
+    failed_completion = transfer._CompletionEvent(CpuEvent(), failed_operation)
+    with pytest.raises(RuntimeError, match="Furiosa cache DMA failed"):
+        _ = failed_completion.query()
+
+
 def test_queued_host_page_transfers_reserve_opposite_lane_order(monkeypatch) -> None:
     """Opposite worker lanes preserve host-page order from API submission through completion."""
     from contextlib import contextmanager
