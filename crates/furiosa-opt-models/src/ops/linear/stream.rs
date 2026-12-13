@@ -618,9 +618,7 @@ mod tests {
             .await
             .unwrap();
         let bias = HostTensor::<f32, m![PaddedVocabulary]>::from_vec(
-            (0..PaddedVocabulary::SIZE)
-                .map(|token| (token + 1) as f32)
-                .collect(),
+            (0..PaddedVocabulary::SIZE).map(|token| (token + 1) as f32),
         )
         .to_hbm::<Chip, m![PaddedVocabulary]>(&mut device.pdma)
         .await
