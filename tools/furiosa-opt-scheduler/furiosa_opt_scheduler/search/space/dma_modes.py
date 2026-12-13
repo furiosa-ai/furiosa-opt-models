@@ -22,6 +22,7 @@ from ...machine.spec import Machine
 from .burst_modes import channel_spread_modes
 from .cuts import CutCandidate, Step, make_candidate
 from .fusion import build_io_cuts
+from .stage_modes import preload_ring_modes, row_copy_modes
 from .stos_modes import stos_shatter_modes, strided_dma_modes
 from .transfer_modes import indirect_gather_modes
 
@@ -126,6 +127,8 @@ def dma_hw_modes(
     out.extend(channel_spread_modes(op, ins, outs, ip, tb, m))
     out.extend(strided_dma_modes(op, ins, outs, ip, tb, m))
     out.extend(stos_shatter_modes(op, ic_h, oc_d, ip_t, tb, m))
+    out.extend(row_copy_modes(op, ic_h, oc_d, ip_t, tb, m))
+    out.extend(preload_ring_modes(op, ic_h, oc_d, ip_t, tb, m))
     return tuple(out) if out else None
 
 

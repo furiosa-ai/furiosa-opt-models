@@ -20459,6 +20459,180 @@
         }
       },
       "noise": 0.5
+    },
+    {
+      "id": "outcl_beats_widecl_at_b16",
+      "law": "outcl_wave_crossover",
+      "win": {
+        "tag": "outcl_b16_4r",
+        "silicon": 1132.58,
+        "params": {
+          "weight_bytes": 25165824,
+          "local_rows": 4,
+          "outcl": true
+        }
+      },
+      "lose": {
+        "tag": "widecl_b16_4r",
+        "silicon": 1166.23,
+        "params": {
+          "weight_bytes": 25165824,
+          "local_rows": 4,
+          "outcl": false
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "widecl_beats_outcl_at_d1792",
+      "law": "outcl_wave_crossover",
+      "win": {
+        "tag": "widecl_d1792_448r",
+        "silicon": 2626.00,
+        "params": {
+          "weight_bytes": 25165824,
+          "local_rows": 448,
+          "outcl": false
+        }
+      },
+      "lose": {
+        "tag": "outcl_d1792_448r",
+        "silicon": 2669.73,
+        "params": {
+          "weight_bytes": 25165824,
+          "local_rows": 448,
+          "outcl": true
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "precomp_conj_rot_beats_onthefly",
+      "law": "conj_rot_cost",
+      "win": {
+        "tag": "conj_precomp_448r",
+        "silicon": 51.16,
+        "params": {
+          "rows": 448,
+          "precomputed": true
+        }
+      },
+      "lose": {
+        "tag": "conj_onthefly_448r",
+        "silicon": 83.72,
+        "params": {
+          "rows": 448,
+          "precomputed": false
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "deferred_preload_beats_tdma_ring_contend",
+      "law": "tdma_ring_preload",
+      "win": {
+        "tag": "preload_deferred_24mib",
+        "silicon": 2442.80,
+        "params": {
+          "hbm_bytes": 25165824,
+          "contend": false
+        }
+      },
+      "lose": {
+        "tag": "preload_ring_contend_24mib",
+        "silicon": 2462.60,
+        "params": {
+          "hbm_bytes": 25165824,
+          "contend": true
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "dm_router_plan_fusion_beats_hbm_staged",
+      "law": "router_plan_dm_fusion",
+      "win": {
+        "tag": "router_plan_dm_fused_448r",
+        "silicon": 71.00,
+        "params": {
+          "live_rows": 448,
+          "fused": true
+        }
+      },
+      "lose": {
+        "tag": "router_plan_hbm_staged_448r",
+        "silicon": 202.00,
+        "params": {
+          "live_rows": 448,
+          "fused": false
+        }
+      },
+      "noise": 2.0
+    },
+    {
+      "id": "direct_2048b_row_copy_beats_64b_dm_staged",
+      "law": "dm_staged_row_copy",
+      "win": {
+        "tag": "direct_2048b_128k",
+        "silicon": 0.90,
+        "params": {
+          "nbytes": 131072,
+          "stage_burst": 2048,
+          "active_slices": 256
+        }
+      },
+      "lose": {
+        "tag": "dm_staged_64b_128k",
+        "silicon": 17.77,
+        "params": {
+          "nbytes": 131072,
+          "stage_burst": 64,
+          "active_slices": 256
+        }
+      },
+      "noise": 0.2
+    },
+    {
+      "id": "own_hbm_stage_beats_xcluster_dm_view_d128",
+      "law": "xcluster_bcast_stage",
+      "win": {
+        "tag": "own_hbm_d128_640k",
+        "silicon": 504.00,
+        "params": {
+          "tile_bytes": 655360,
+          "direct_dm_view": false
+        }
+      },
+      "lose": {
+        "tag": "xcluster_dm_view_d128_640k",
+        "silicon": 510.00,
+        "params": {
+          "tile_bytes": 655360,
+          "direct_dm_view": true
+        }
+      },
+      "noise": 0.5
+    },
+    {
+      "id": "dm_residual_3way_fused_beats_hbm_carry_p2048",
+      "law": "residual_dm_carry",
+      "win": {
+        "tag": "dm_3way_fused_p2048",
+        "silicon": 2262.90,
+        "params": {
+          "nbytes": 10485760,
+          "dm_fused": true
+        }
+      },
+      "lose": {
+        "tag": "hbm_residual_carry_p2048",
+        "silicon": 3395.50,
+        "params": {
+          "nbytes": 10485760,
+          "dm_fused": false
+        }
+      },
+      "noise": 5.0
     }
   ]
 }

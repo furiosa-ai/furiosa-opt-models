@@ -23,8 +23,10 @@ from furiosa_opt_scheduler import (
     solve,
 )
 from furiosa_opt_scheduler.cli import main as cli_main
+from furiosa_opt_scheduler.cost.timeline import DmPortMode, TimelineStep, simulate_timeline
 from furiosa_opt_scheduler.ir.program import (
     AxisCut,
+    Engine,
     FrozenMapping,
     Op,
     OpRole,
@@ -39,6 +41,7 @@ from furiosa_opt_scheduler.machine import (
     broadcast_rmw_laws as brlaws,
     collective_laws as claws,
     decode_skew_laws as dslaws,
+    dma_laws as dmalaws,
     dpe_rate_laws as drlaws,
     engine_laws as el,
     expert_dispatch_laws as edlaws,
@@ -55,7 +58,13 @@ from furiosa_opt_scheduler.machine import (
     switch_laws as swlaws,
     window_sweep_laws as wslaws,
 )
-from furiosa_opt_scheduler.search.space import attend_shared, moe_modes, peer_modes, translayout
+from furiosa_opt_scheduler.search.space import (
+    attend_shared,
+    moe_modes,
+    peer_modes,
+    stage_modes,
+    translayout,
+)
 from tests.calibration import (
     arbitration_laws as alaws,
     branch_seam_laws as bslaws,
@@ -5666,6 +5675,72 @@ def eval_arm(m: Machine, law: str, params: Mapping[str, Any], is_win: bool) -> f
         return hit.dur_us
     if law == "flash_fixed_base":
         return eval_fixed_base(m, params)
+    if law == "outcl_wave_crossover":
+        return stage_modes.outcl_wave_us(
+            m,
+            int(params["weight_bytes"]),
+            int(params["local_rows"]),
+            outcl=bool(params["outcl"]),
+        )
+    if law == "conj_rot_cost":
+        return stage_modes.conj_rot_us(
+            m, int(params["rows"]), precomputed=bool(params["precomputed"])
+        )
+    if law == "tdma_ring_preload":
+        hb = int(params["hbm_bytes"])
+        base = laws.gather(m, hb, trusted=True)
+        port = DmPortMode.TDMA_RING_CONTEND if bool(params["contend"]) else DmPortMode.NONE
+        st = (TimelineStep("preload", Engine.DMA, base, (), 0, hb, dm_port=port),)
+        return simulate_timeline(st, m).makespan_us
+    if law == "router_plan_dm_fusion":
+        live = int(params["live_rows"])
+        op = Op(
+            "rp",
+            "route_plan",
+            OpRole.OTHER,
+            (0,),
+            (1,),
+            attrs=FrozenMapping({"router_plan_dm_fused": True}),
+        )
+        tpl = (ShapeTemplate(Space.DM, "bf16", (("Rows", live),), (), 512, 256, False, live * 256),)
+        cands = stage_modes.plan_dm_modes(op, tpl, tpl, (0,), live, m)
+        nm = "route_plan_dm_fused" if bool(params["fused"]) else "route_plan_hbm_staged"
+        return next(c for c in cands if c.name == nm).cp_us()
+    if law == "dm_staged_row_copy":
+        return dmalaws.row_stage_us(
+            m,
+            int(params["nbytes"]),
+            int(params["stage_burst"]),
+            active_slices=int(params.get("active_slices", 256)),
+        )
+    if law == "xcluster_bcast_stage":
+        tb = int(params["tile_bytes"])
+        bc_u = laws.pcie_pair(m, tb)
+        own_u = laws.store(m, tb, 256, active_slices=512) + laws.gather(m, tb, trusted=True)
+        if bool(params["direct_dm_view"]):
+            steps = (
+                TimelineStep("bcast2", Engine.COLLECTIVE, bc_u, (), tb),
+                TimelineStep(
+                    "xcl_dm",
+                    Engine.DMA,
+                    own_u,
+                    (),
+                    0,
+                    tb,
+                    dm_port=DmPortMode.SRAM_XCLUSTER,
+                    sram_write_bytes=tb,
+                ),
+            )
+        else:
+            steps = (
+                TimelineStep("bcast2", Engine.COLLECTIVE, bc_u, (), tb),
+                TimelineStep("own_hbm", Engine.DMA, own_u, (), 0, tb),
+            )
+        return simulate_timeline(steps, m).makespan_us
+    if law == "residual_dm_carry":
+        return stage_modes.residual_carry_us(
+            m, int(params["nbytes"]), dm_fused=bool(params["dm_fused"])
+        )
     raise AssertionError(f"unknown ranking law: {law}")
 
 
@@ -5850,7 +5925,7 @@ def test_calibration_corpus() -> None:
     assert verdict.windows.wape <= 0.015
     # Verify per-layer sub-corpus WAPE independently so whole-step windows cannot mask drift.
     assert WindowCheck.evaluate(windows[:23]).wape <= 0.015
-    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 456
+    assert verdict.ranking is not None and len(verdict.ranking.pairs) == 464
     assert not verdict.ranking.flips and not verdict.ranking.tied
 
 

@@ -12,6 +12,7 @@ from ...machine import laws
 from ...machine.spec import Machine
 from .burst_modes import aligned_store_modes as aligned_store_modes, float_attr, int_attr
 from .cuts import CutCandidate, Step, make_candidate
+from .stage_modes import outcl_wave_modes
 
 TDMA_HBM_BCAST_GBPS: Final[float] = 902.0
 RING_BCAST_NS_PER_PKT_HOP: Final[float] = 0.5
@@ -58,7 +59,11 @@ def weight_mcast_modes(
     """Emit 4x vs 2x weight multicast SRAM-write floor and tiny to_dm_view FIFO HoL modes."""
     ic_t, oc_t, ip_k = tuple(ic), tuple(oc), tuple(ip_t)
     out: list[CutCandidate] = []
-    if bool(op.attrs.get("allow_2x_multicast", False)) or int_attr(op, "multicast_factor", 0) >= 4:
+    if ow := outcl_wave_modes(op, ic_t, oc_t, ip_k, src_b, m):
+        out.extend(ow)
+    elif (
+        bool(op.attrs.get("allow_2x_multicast", False)) or int_attr(op, "multicast_factor", 0) >= 4
+    ):
         fan_hi = max(4, int_attr(op, "multicast_factor", 4))
         sw_tbps = 1.22 * (m.stream_tbps / 1.40)
         u_hi = (src_b * fan_hi) / (sw_tbps * 1e6)

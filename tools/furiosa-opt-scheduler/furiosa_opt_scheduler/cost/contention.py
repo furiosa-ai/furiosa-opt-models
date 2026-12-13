@@ -6,6 +6,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Final
 
+from ..machine.dma_laws import xcluster_bcast_us
 from ..machine.spec import Machine
 from .clock import SpanBuffers, StreamInterval
 
@@ -263,6 +264,20 @@ def sync_hoist_gain(p_taken: float, overlap_saved_us: float, sync_cost_us: float
     return p * max(0.0, float(overlap_saved_us)) - (1.0 - p) * max(0.0, float(sync_cost_us))
 
 
+def xcluster_pcie_pen(
+    pcie: Sequence[StreamInterval], sram_xc: Sequence[StreamInterval], m: Machine
+) -> float:
+    """Price cross-cluster slice-repartitioning DM copy serialized against Broadcast<2>."""
+    tot = 0.0
+    for xs in sram_xc:
+        xd = xs.end_us - xs.start_us
+        if xd <= 0.0 or xs.nbytes <= 0:
+            continue
+        ov = sum(max(0.0, min(xs.end_us, p.end_us) - max(xs.start_us, p.start_us)) for p in pcie)
+        tot += xcluster_bcast_us(m, xs.nbytes) * min(1.0, ov / xd) if ov > 0.0 else 0.0
+    return tot
+
+
 def total_contention(
     sb: SpanBuffers, m: Machine, stretch: Callable[[float, float], float]
 ) -> float:
@@ -273,9 +288,10 @@ def total_contention(
         sb.main_trf, sb.sub_trf, m.trf_write_contention_us, match_trf_half=True
     )
     cont += stovrf_stretch_us(sb.sub_vrf, sb.sram_xc, STOS_STOVRF_STRETCH)
-    cont += sram_xc_penalty(sb.main_all, sb.sram_xc, stretch)
+    cont += sram_xc_penalty(sb.main_all, sb.sram_xc, stretch) + xcluster_pcie_pen(
+        sb.pcie, sb.sram_xc, m
+    )
     cont += gather_dm_penalty(sb.main_all, sb.gather_dm, GATHER_DM_STRETCH)
     cont += gather_dm_penalty(sb.main_all, sb.sub_dm, SUB_MAIN_DM_STRETCH)
-    return cont + mcast_dm_penalty(
-        sb.main_all, sb.mcast_dm, MCAST_DM_CONTEND_TBPS * (m.stream_tbps / 1.40), MCAST_DM_MIN_BYTES
-    )
+    bw = MCAST_DM_CONTEND_TBPS * (m.stream_tbps / 1.40)
+    return cont + mcast_dm_penalty(sb.main_all, sb.mcast_dm, bw, MCAST_DM_MIN_BYTES)

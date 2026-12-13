@@ -69,6 +69,7 @@ class DefectKind(StrEnum):
     SEQ_ACCUM_1024 = "seq_accum_1024"
     INTRA_REDUCE_VOL_8 = "intra_reduce_vol_8"
     MAX_2_LIVE_TRF = "max_2_live_trf"
+    SUB_VRF_FILL_CONTEND = "sub_vrf_fill_contend"
 
 
 class RlirDefect(NamedTuple):
@@ -107,6 +108,8 @@ def defect_floor_us(kind: DefectKind, machine: Machine) -> float:
             return machine.loop_barrier_drain_us
         case DefectKind.SLICE_REDUCE_PAD1:
             return 2.0 * machine.sync_us
+        case DefectKind.SUB_VRF_FILL_CONTEND:
+            return 2.25 * (2.0 / machine.clock_ghz)
         case DefectKind.TASK_SPLIT | DefectKind.SPM_FRAGMENTATION | DefectKind.WAR_CORESYNC_MISSING:
             return machine.core_sync_us
         case DefectKind.DMA_AMPLIFY:
@@ -246,3 +249,26 @@ def check_hw_constraints(cmd: RlirCommand, machine: Machine) -> list[RlirDefect]
             )
         )
     return out
+
+
+def check_sub_fill(cmd: RlirCommand, graph: RlirGraph, machine: Machine) -> RlirDefect | None:
+    """Flag Sub::to_vrf serialized after land_panel/load_tile_into right before fill_trf."""
+    hay = cmd_hay(cmd)
+    vrf = "sub" in cmd.context.lower() and any(k in hay for k in ("stovrf", "to_vrf", "load_scale"))
+    after_lp = vrf and any(
+        any(k in cmd_hay(lp) for k in ("land_panel", "land_all", "load_tile_into"))
+        and (lp.path in cmd.deps or lp.end <= cmd.begin)
+        for lp in graph.commands
+    )
+    hit = after_lp and any(
+        ("fill_trf" in cmd_hay(f) or "to_trf" in cmd_hay(f))
+        and (overlaps(cmd, f) or cmd.path in f.deps or 0 <= f.begin - cmd.end <= 5_000)
+        for f in graph.commands
+    )
+    if not (hit or "sub_vrf_fill_contend" in hay or "scale_after_land_panel" in hay):
+        return None
+    fl = defect_floor_us(DefectKind.SUB_VRF_FILL_CONTEND, machine)
+    msg = cmd.name or "Sub::to_vrf serialized after land_panel contends with fill_trf"
+    return RlirDefect(
+        DefectKind.SUB_VRF_FILL_CONTEND, cmd.path, max(price_rlir_command_us(machine, cmd), fl), msg
+    )

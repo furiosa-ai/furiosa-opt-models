@@ -265,3 +265,28 @@ def hbm_leaf_chain(
     elem_b = rows * width * dtype_bytes
     aux_one = gather(m, elem_b) + store(m, elem_b, 256) + m.tu_start_us + 2.0 * m.core_sync_us
     return lins + (norms + gated) * aux_one
+
+
+def row_stage_us(m: Machine, nbytes: int, stage_burst: int, *, active_slices: int = 256) -> float:
+    """Price direct 256B+ HBM row copy vs sub-256B DM-staged burst scatter."""
+    require_nonneg(nbytes, stage_burst - 1, active_slices - 1)
+    if nbytes == 0:
+        return 0.0
+    bw = nbytes / (m.stream_tbps * 1e6)
+    if stage_burst >= 256:
+        return max(m.store_launch_us, 0.80 * (2.0 / m.clock_ghz)) + bw
+    sc = (256.0 / active_slices) * (1.40 / m.stream_tbps)
+    return m.gather_start_us + bw + math.ceil(nbytes / stage_burst) * 0.00818 * sc
+
+
+def xcluster_bcast_us(m: Machine, tile_bytes: int) -> float:
+    """Price 1->2 cluster slice-repartitioning DM copy overhead during concurrent Broadcast<2>."""
+    require_nonneg(tile_bytes)
+    u = (0.40 + min(6.20, 8.80 * tile_bytes / 1_048_576.0)) * (1.40 / m.stream_tbps)
+    return 0.0 if tile_bytes == 0 else u
+
+
+def tdma_ring_us(dur_us: float, hbm_bytes: int, m: Machine) -> float:
+    """Charge single-ring TDMA bandwidth sharing for overlapping HBM preload streams."""
+    add = hbm_bytes / (m.stream_tbps * 1e6) if (dur_us > 0.0 and hbm_bytes > 0) else 0.0
+    return max(0.0, dur_us) + add

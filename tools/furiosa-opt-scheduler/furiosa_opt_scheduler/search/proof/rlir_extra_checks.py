@@ -10,6 +10,7 @@ from .rlir_defects import (
     DM_NOC_UTIL_CAP_PCT,
     DefectKind,
     RlirDefect,
+    check_sub_fill,
     cmd_hay,
     defect_floor_us,
     overlaps,
@@ -234,6 +235,8 @@ def detect_extra_defects(graph: RlirGraph, machine: Machine) -> list[RlirDefect]
                     cmd.name or "Sub .to_vrf() pinned across ChipOnce/MultiChipOnce barrier",
                 )
             )
+        if (sf := check_sub_fill(cmd, graph, machine)) is not None:
+            defects.append(sf)
 
         is_red = any(k in hay for k in ("reduce", "interslice", "inter_slice", "vru"))
         pad1 = (

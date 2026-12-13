@@ -8,6 +8,7 @@ from enum import StrEnum
 from typing import Final, assert_never
 
 from ..ir.program import Engine, FrozenMapping
+from ..machine.dma_laws import tdma_ring_us
 from ..machine.redistribute_laws import sram_to_sram_main_contention_us
 from ..machine.spec import Machine
 from .clock import (
@@ -58,6 +59,7 @@ class DmPortMode(StrEnum):
     MCAST_DM_CONTEND = "mcast_dm_contend"
     SCATTER_BANK_COLLIDE = "scatter_bank_collide"
     SUB_MAIN_DM_READ = "sub_main_dm_read"
+    TDMA_RING_CONTEND = "tdma_ring_contend"
 
 
 class PcieFloorMode(StrEnum):
@@ -169,6 +171,8 @@ def simulate_timeline(
             dur = max(dur, sw_u, dma_burst_us(st.burst, st.hbm_bytes, machine))
             if st.dm_port == DmPortMode.SCATTER_BANK_COLLIDE:
                 dur = scatter_bank_us(dur, 1, machine.slices_per_chip)
+            elif st.dm_port == DmPortMode.TDMA_RING_CONTEND:
+                dur = tdma_ring_us(dur, st.hbm_bytes, machine)
         elif st.engine == Engine.SUB:
             dur = max(dur, sub_step_us(st.ring_hops, st.burst, machine))
         if st.engine == Engine.COLLECTIVE and st.pcie_bytes > 0:
@@ -215,11 +219,16 @@ def simulate_timeline(
                 sb.dma.append(StreamInterval(ready, end, st.hbm_bytes))
             match step_dm_port(st):
                 case (
-                    DmPortMode.NONE | DmPortMode.SCATTER_BANK_COLLIDE | DmPortMode.SUB_MAIN_DM_READ
+                    DmPortMode.NONE
+                    | DmPortMode.SCATTER_BANK_COLLIDE
+                    | DmPortMode.SUB_MAIN_DM_READ
+                    | DmPortMode.TDMA_RING_CONTEND
                 ):
                     pass
                 case DmPortMode.SRAM_XCLUSTER | DmPortMode.STOS_STOVRF_CONTEND:
-                    sb.sram_xc.append(StreamInterval(ready, end))
+                    sb.sram_xc.append(
+                        StreamInterval(ready, end, st.sram_write_bytes or st.hbm_bytes)
+                    )
                 case DmPortMode.GATHER_DM_CONTEND:
                     sb.gather_dm.append(StreamInterval(ready, end))
                 case DmPortMode.MCAST_DM_CONTEND:

@@ -21,6 +21,7 @@ from ...machine import kernel_laws as kl, laws
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, infer_rows, make_candidate, make_tpl
 from .dm_layout import expand_ve_dm_ios, norm_dm_vrf_fits, uses_partitioned_dm, ve_dm_variants
+from .stage_modes import residual_dm_modes
 from .topology import TopoMap
 
 
@@ -242,6 +243,7 @@ def ve_norm_candidates(
             else max(0.1, mu - m.tu_start_us)
         )
         add_dm(f"{op.role.value}_fused_dm", (Step("ve_fused", Engine.MAIN, fmu, (), ip),), 1)
+    residual_dm_modes(op, ip, nb, m, add_dm)
 
     if eff_c >= 2 and not tms and not has_coll:
         sc = (AxisCut("Rows", eff_c, "chip"),)

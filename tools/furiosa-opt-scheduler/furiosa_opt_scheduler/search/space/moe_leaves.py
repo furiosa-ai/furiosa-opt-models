@@ -19,6 +19,7 @@ from .moe_regimes import (
     int_opt,
     live_rows_of,
 )
+from .stage_modes import plan_dm_modes
 
 ROUTER_TYPES: Final[frozenset[str]] = frozenset(("softmax_topk_router", "moe_router"))
 PLAN_TYPES: Final[frozenset[str]] = frozenset(("route_plan", "moe_route_plan"))
@@ -225,6 +226,7 @@ def route_plan_cands(op: Op, prog: Program, m: Machine) -> Sequence[CutCandidate
                     code_bytes=32_768,
                 )
             )
+    out.extend(plan_dm_modes(op, dm_ic, dm_oc, ip, live, m))
     return tuple(out)
 
 

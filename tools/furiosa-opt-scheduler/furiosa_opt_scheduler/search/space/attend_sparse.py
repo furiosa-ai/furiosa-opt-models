@@ -15,6 +15,7 @@ from ...machine import (
 )
 from ...machine.spec import Machine
 from .cuts import CutCandidate, Step, make_candidate, make_tpl
+from .stage_modes import conj_rot_modes
 
 
 def attr_int(op: Op, key: str, default: int) -> int:
@@ -109,6 +110,7 @@ def emit_sparse_attend(
     emit_qw_decode(
         op, ic, outs, m, rows=rows, ctx=ctx, kv_b=kv_b, qk=qk, pv=pv, fp8_o=fp8_o, res=res
     )
+    conj_rot_modes(op, ic, outs, m, rows=rows, res=res)
     emit_pe_intra(
         op,
         ic,
