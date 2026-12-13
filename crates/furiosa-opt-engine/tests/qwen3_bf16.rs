@@ -298,7 +298,7 @@ const QWEN3_8B_BF16_LOGIT_PROBES: [(usize, f32, f32); 7] = [
 const QWEN3_8B_BF16_LOGIT_TOLERANCE: f32 = 0.5;
 
 /// With Transformers 5.19.0, Torch 2.14.1+cpu and eager attention, the CPU FP8 quantizer
-/// auto-dequantizes revision `furiosa-ai/Qwen3-8B-FP8@187ef89f2eecd7685df013bebd2fe46108aecd12`
+/// auto-dequantizes revision `furiosa-ai/Qwen3-8B-FP8@7219d1f03ad971c5bff7d3310c6b16a5882809f9`
 /// to BF16; the inputs and rows match the BF16 probes. The 1.0 bound reuses the established FP8
 /// score tolerance; NPU-specific deviation is unmeasured.
 const QWEN3_8B_BLOCK_FP8_LOGIT_PROBES: [(usize, f32, f32); 7] = [
@@ -646,7 +646,7 @@ fn qwen3_8b_block_fp8_logits_match_the_answer_key() {
     let directory = snapshot(
         (
             "furiosa-ai/Qwen3-8B-FP8",
-            "187ef89f2eecd7685df013bebd2fe46108aecd12",
+            "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
         ),
         &["*.json", "*.safetensors"],
     );

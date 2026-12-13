@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 
 /// The hub revisions of Qwen/Qwen3-0.6B and of the block-scaled E4M3 Qwen3-8B these tests read.
 const REVISION: &str = "c1899de289a04d12100db370d81485cdf75e47ca";
-const BLOCK_SCALED: &str = "6124ba90c39c8e2299ddd57f4b4f0df5845480c8";
+const BLOCK_SCALED: &str = "7219d1f03ad971c5bff7d3310c6b16a5882809f9";
 
 /// Qwen3-0.6B's adapter tree.
 type Adapter = launch::Adapter<qwen3::Size<"0.6B">, Hbm>;

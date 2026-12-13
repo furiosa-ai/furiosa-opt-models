@@ -17,7 +17,7 @@ WITNESS = "Qwen/Qwen3-0.6B"
 BUDGET = 32
 """Tokens per scheduler step; a prompt longer than this is prefilled in chunks."""
 QWEN3_8B_FP8 = "furiosa-ai/Qwen3-8B-FP8"
-QWEN3_8B_FP8_REVISION = "6124ba90c39c8e2299ddd57f4b4f0df5845480c8"
+QWEN3_8B_FP8_REVISION = INVENTORY.revisions[QWEN3_8B_FP8]
 
 
 def rows_for(name: str, rows: list[Row], session: Session) -> list[Row]:
