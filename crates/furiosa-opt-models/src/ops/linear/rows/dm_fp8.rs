@@ -587,6 +587,17 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
         slab0: &Fp8Slab<I, O, R, Chips, Tile>,
         output: &mut HbmTensor<bf16, Chips, m![R, O]>,
     ) {
+        self.run_hbm_blocks_paired_pref_guest::<R, P>(device, rows, slab0, output, |_| {});
+    }
+
+    pub(crate) fn run_hbm_blocks_paired_pref_guest<R: AxisName, const P: usize>(
+        &self,
+        device: &mut Device,
+        rows: &QuantizedRows<R, I, P, Chips>,
+        slab0: &Fp8Slab<I, O, R, Chips, Tile>,
+        output: &mut HbmTensor<bf16, Chips, m![R, O]>,
+        mut on_tail: impl FnMut(&mut Device),
+    ) {
         assert!(Half::<R>::SIZE == 128);
         assert!(R::SIZE == 8 * 128);
         assert!(Passes::<I, O, R>::SIZE == 2);
@@ -632,6 +643,7 @@ impl<I: AxisName, O: AxisName, Chips: M, Tile: AxisName> PackedFp8<'_, I, O, Chi
             (cb, sb) = load_quantized_paired_block::<I, O, R, P, Chips, Tile>(device, rows, b + 3);
             store_paired_block(device, &held, b + 1, 0, output);
         }
+        on_tail(device);
         contract_paired_vrf_view(device, c0.clone(), &ws, &ra, &aa, kept.view_mut());
         let rb = fill_p(device, &cb);
         let ab = scale_p(device, &sb);

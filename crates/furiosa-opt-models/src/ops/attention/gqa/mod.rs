@@ -11623,17 +11623,6 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         ]>(0)
         .to_hbm_view(&mut device.tdma, entries8.view_mut());
 
-        let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>, Chips> = device
-            .sub
-            .begin(staged.view())
-            .fetch::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
-            .switch::<CacheSlices<Rows, KvHeads>, m![{ TileRows<Rows, N> }, Groups, Head / 16]>(
-                SwitchConfig::CustomBroadcast { ring_size: 8 },
-            )
-            .collect::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
-            .commit_trim::<m![Head % 16]>()
-            .commit();
-
         let mut all_bias: DmTensor<
             f32,
             Chips,
@@ -11704,6 +11693,16 @@ impl<KvHeads: AxisName, Groups: AxisName, Head: AxisName, const SCALE: usize>
         };
 
         let mut chunk_cur = load_win(device, 0);
+        let projected: Query<Rows, KvHeads, Groups, Head, TileRows<Rows, N>, Chips> = device
+            .sub
+            .begin(staged.view())
+            .fetch::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
+            .switch::<CacheSlices<Rows, KvHeads>, m![{ TileRows<Rows, N> }, Groups, Head / 16]>(
+                SwitchConfig::CustomBroadcast { ring_size: 8 },
+            )
+            .collect::<m![{ TileRows<Rows, N> }, Groups, Head / 16], m![Head % 16]>()
+            .commit_trim::<m![Head % 16]>()
+            .commit();
         let chunk_1 = load_win(device, 1);
         let (mut o, mut m, mut l) =
             <Shards<Rows, KvHeads, Groups, Head, SCALE, N, Chips> as shard::Partition>::attend_online_first::<

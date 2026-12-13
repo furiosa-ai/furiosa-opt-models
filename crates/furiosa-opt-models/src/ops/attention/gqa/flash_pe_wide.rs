@@ -355,18 +355,12 @@ fn weigh_window_dims<
     val_t: &TransposedValsDims<KvHeads, Head, Chips>,
 ) -> PeAccF32<Tiles, KvHeads, Groups, Head, Chips> {
     let mut out = PeAccF32::<Tiles, KvHeads, Groups, Head, Chips>::new();
-    let v0 = broadcast_val_dims::<KvHeads, Groups, Head, Chips>(device, val_t, 0);
-    let v1 = broadcast_val_dims::<KvHeads, Groups, Head, Chips>(device, val_t, 1);
-    weigh_dims_tile(device, &weights, &v0, &mut out, 0);
-    drop(v0);
-    let v2 = broadcast_val_dims::<KvHeads, Groups, Head, Chips>(device, val_t, 2);
-    weigh_dims_tile(device, &weights, &v1, &mut out, 1);
-    drop(v1);
-    let v3 = broadcast_val_dims::<KvHeads, Groups, Head, Chips>(device, val_t, 3);
-    weigh_dims_tile(device, &weights, &v2, &mut out, 2);
-    drop(v2);
-    weigh_dims_tile(device, &weights, &v3, &mut out, 3);
-    drop(v3);
+    #[unroll]
+    for d in 0..4 {
+        let v = broadcast_val_dims::<KvHeads, Groups, Head, Chips>(device, val_t, d);
+        weigh_dims_tile(device, &weights, &v, &mut out, d);
+        drop(v);
+    }
     drop(weights);
     out
 }
@@ -490,18 +484,12 @@ fn score_unmasked_pingpong<
 ) -> PeWinScores<Tiles, KvHeads, Groups, Chips> {
     let switched = prepare_keys(device, keys);
     let mut win_scores = PeWinScores::<Tiles, KvHeads, Groups, Chips>::new();
-    let k0 = broadcast_key_panel::<KvHeads, Groups, Head, Chips>(device, &switched, 0);
-    let k1 = broadcast_key_panel::<KvHeads, Groups, Head, Chips>(device, &switched, 1);
-    score_unmasked_view(device, q_view.clone(), &k0, scale, &mut win_scores, 0);
-    drop(k0);
-    let k2 = broadcast_key_panel::<KvHeads, Groups, Head, Chips>(device, &switched, 2);
-    score_unmasked_view(device, q_view.clone(), &k1, scale, &mut win_scores, 1);
-    drop(k1);
-    let k3 = broadcast_key_panel::<KvHeads, Groups, Head, Chips>(device, &switched, 3);
-    score_unmasked_view(device, q_view.clone(), &k2, scale, &mut win_scores, 2);
-    drop(k2);
-    score_unmasked_view(device, q_view, &k3, scale, &mut win_scores, 3);
-    drop(k3);
+    #[unroll]
+    for p in 0..4 {
+        let k = broadcast_key_panel::<KvHeads, Groups, Head, Chips>(device, &switched, p);
+        score_unmasked_view(device, q_view.clone(), &k, scale, &mut win_scores, p);
+        drop(k);
+    }
     drop(switched);
     win_scores
 }
@@ -905,6 +893,50 @@ fn add_acc<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Head: AxisName,
     out
 }
 
+fn sum_weights_dpe<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Chips: M>(
+    device: &mut Device,
+    flat_w: &PeWinFlat<Tiles, KvHeads, Groups, Chips>,
+    l_scaled_vrf: Option<&PeStatVrf<Tiles, KvHeads, Groups, Chips>>,
+) -> PeStat<Tiles, KvHeads, Groups, Chips> {
+    let mut ones =
+        DmTensor::<bf16, Chips, PeCluster<KvHeads>, PeSlice<KvHeads, Groups>, m![Cache % 32]>::new(
+        );
+    ones.view_mut()
+        .memset(const { bf16::from_f32(1.0) }, &mut device.sub);
+    let ones_trf: TrfTensor<
+        bf16,
+        Chips,
+        PeCluster<KvHeads>,
+        PeSlice<KvHeads, Groups>,
+        m![1],
+        m![Cache % 32],
+    > = device
+        .sub
+        .begin(ones.view())
+        .fetch::<m![Cache % 32 / 16], m![Cache % 16]>()
+        .collect::<m![Cache % 32 / 16], m![Cache % 16]>()
+        .to_trf();
+    let base = device
+        .main
+        .begin(flat_w.view())
+        .fetch::<m![Tiles, PeQRows % 8, Cache / 32], m![Cache % 32]>()
+        .collect::<m![Tiles, PeQRows % 8, Cache / 32, Cache % 32 / 16], m![Cache % 16]>()
+        .contract_outer::<m![Tiles, PeQRows % 8, Cache / 32], m![Cache % 32], _, _, _>(&ones_trf)
+        .contract_packet::<m![1]>()
+        .contract_time::<m![Tiles, PeQRows % 8]>()
+        .contract_lane::<m![Tiles, PeQRows % 8], m![1 # 8]>(LaneMode::Sequential)
+        .vector_init()
+        .vector_intra_slice_tag(TagMode::Zero);
+    if let Some(prev) = l_scaled_vrf {
+        base.vector_clip(ClipBinaryOpF32::Add, prev)
+            .vector_final()
+            .commit_trim::<m![1 # 8]>()
+            .commit()
+    } else {
+        base.vector_final().commit_trim::<m![1 # 8]>().commit()
+    }
+}
+
 fn softmax_seed<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Chips: M>(
     device: &mut Device,
     win_scores: PeWinScores<Tiles, KvHeads, Groups, Chips>,
@@ -955,22 +987,7 @@ fn softmax_seed<Tiles: AxisName, KvHeads: AxisName, Groups: AxisName, Chips: M>(
         .commit();
     drop(flat);
     drop(m_vrf);
-    let l: PeStat<Tiles, KvHeads, Groups, Chips> = device
-        .main
-        .begin(flat_w.view())
-        .fetch::<m![Tiles, PeQRows % 8, Cache / 16], m![Cache % 16]>()
-        .fetch_cast::<f32>()
-        .collect::<m![Tiles, PeQRows % 8, Cache / 8], m![Cache % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Tiles, PeQRows % 8, Cache / 4], m![Cache % 4]>()
-        .vector_intra_slice_reduce::<Cache, m![Tiles, PeQRows % 8], m![1 # 4]>(
-            IntraSliceReduceOpF32::Add,
-        )
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
+    let l = sum_weights_dpe(device, &flat_w, None);
     // SAFETY: `Cache == Panels4 * PanelKeys`.
     let weights: PeWinScores<Tiles, KvHeads, Groups, Chips> = unsafe { flat_w.reshape() };
     (weights, m, l)
@@ -1111,23 +1128,7 @@ fn softmax_fold_views<
         .commit();
     drop(flat);
     drop(m_new_vrf);
-    let l_next: PeStat<Tiles, KvHeads, Groups, Chips> = device
-        .main
-        .begin(flat_w.view())
-        .fetch::<m![Tiles, PeQRows % 8, Cache / 16], m![Cache % 16]>()
-        .fetch_cast::<f32>()
-        .collect::<m![Tiles, PeQRows % 8, Cache / 8], m![Cache % 8]>()
-        .vector_init()
-        .vector_intra_slice_tag(TagMode::Zero)
-        .vector_narrow_split::<m![Tiles, PeQRows % 8, Cache / 4], m![Cache % 4]>()
-        .vector_intra_slice_reduce::<Cache, m![Tiles, PeQRows % 8], m![1 # 4]>(
-            IntraSliceReduceOpF32::Add,
-        )
-        .vector_widen_pad::<m![1 # 8]>()
-        .vector_clip(ClipBinaryOpF32::Add, &l_scaled_vrf)
-        .vector_final()
-        .commit_trim::<m![1 # 8]>()
-        .commit();
+    let l_next = sum_weights_dpe(device, &flat_w, Some(&l_scaled_vrf));
     drop(l_scaled_vrf);
     // SAFETY: `Cache == Panels4 * PanelKeys`.
     let weights: PeWinScores<Tiles, KvHeads, Groups, Chips> = unsafe { flat_w.reshape() };

@@ -109,6 +109,54 @@ fn fill_paired_dm_trf<
         .to_trf()
 }
 
+fn load_paired_from_dm<I: AxisName, O: AxisName, R: AxisName, Chips: M, const C0: usize>(
+    device: &mut Device,
+    input: &DmShardedActQ<I, O, R, Chips>,
+) -> DmTensor<
+    f8e4m3,
+    Chips,
+    m![2],
+    Slices<I, O, R>,
+    m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ DnKs<I, O, R> })],
+> {
+    #[derive(Clone, Debug)]
+    struct Span<const N: usize>;
+    impl<const N: usize> AxisName for Span<N> {
+        const NAME: Ident = Ident::new("DownDmSpan");
+        const SIZE: usize = if N >= 64 { 64 } else { N };
+    }
+    let mut coded_bcast: DmTensor<
+        f8e4m3,
+        Chips,
+        m![2],
+        Slices<I, O, R>,
+        m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ DnKs<I, O, R> })],
+    > = DmTensor::new();
+    // SAFETY: `C0 <= 128` rows sit in block 0 of `input.codes` across `ClusterI<I>`.
+    let src = unsafe {
+        input
+            .codes
+            .view()
+            .tile::<m![R / 128], 1, m![
+                R / 128 = 1 # (R / 128),
+                DmHalf2,
+                DmLane8,
+                I % ({ DnKs<I, O, R> })
+            ]>(0)
+            .reshape::<Chips, ClusterI<I>, m![
+                { Symbol<C0Rows<I, O, R, C0>> } % ({ Symbol<Span<C0>> }) / 8 # DmRowGrp8,
+                I % ({ Hi<I> }) / ({ DnKs<I, O, R> })
+            ], m![
+                1 # (R / 128),
+                { Symbol<C0Rows<I, O, R, C0>> } / ({ Symbol<Span<C0>> }) # DmHalf2,
+                { Symbol<C0Rows<I, O, R, C0>> } % 8,
+                I % ({ DnKs<I, O, R> })
+            ]>()
+    };
+    src.to_dm_view(&mut device.tdma, coded_bcast.view_mut());
+    coded_bcast
+}
+
 fn fill_paired_from_dm<
     I: AxisName,
     O: AxisName,
@@ -120,55 +168,23 @@ fn fill_paired_from_dm<
     device: &mut Device,
     input: &DmShardedActQ<I, O, R, Chips>,
 ) -> PairedFp8Register<I, O, R, Chips, Tile, C0> {
-    let mut coded_bcast: DmTensor<
-        f8e4m3,
-        Chips,
-        m![2],
-        Slices<I, O, R>,
-        m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ DnKs<I, O, R> })],
-    > = DmTensor::new();
-    // SAFETY: `C0 <= 32` rows sit in block 0, half 0 of `input.codes` across `ClusterI<I>`.
-    let src = unsafe {
-        input
-            .codes
-            .view()
-            .tile::<m![R / 128], 1, m![
-                R / 128 = 1 # (R / 128),
-                DmHalf2,
-                DmLane8,
-                I % ({ DnKs<I, O, R> })
-            ]>(0)
-            .reshape::<
-                Chips,
-                ClusterI<I>,
-                m![{ Symbol<C0Rows<I, O, R, C0>> } / 8 # DmRowGrp8, I % ({ Hi<I> }) / ({ DnKs<I, O, R> })],
-                m![1 # (R / 128), 1 # DmHalf2, { Symbol<C0Rows<I, O, R, C0>> } % 8, I % ({ DnKs<I, O, R> })],
-            >()
-    };
-    src.to_dm_view(&mut device.tdma, coded_bcast.view_mut());
+    let coded_bcast = load_paired_from_dm::<I, O, R, Chips, C0>(device, input);
     fill_paired_dm_trf::<I, O, R, Chips, Tile, C0>(device, coded_bcast)
 }
 
-fn fill_paired_from_hbm<
-    I: AxisName,
-    O: AxisName,
-    R: AxisName,
-    Chips: M,
-    Tile: AxisName,
-    const C0: usize,
->(
+fn load_paired_from_hbm<I: AxisName, O: AxisName, R: AxisName, Chips: M, const C0: usize>(
     device: &mut Device,
     input: &DmShardedActQ<I, O, R, Chips>,
-) -> PairedFp8Register<I, O, R, Chips, Tile, C0> {
+) -> DmTensor<
+    f8e4m3,
+    Chips,
+    m![2],
+    Slices<I, O, R>,
+    m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ DnKs<I, O, R> })],
+> {
     type Kc<I0> = Symbol<KChunk<I0, 64>>;
     // SAFETY: block 0 holds `C0` rows per K-chunk (`KChunk<I, 64> == DnKs`) for direct 2-cluster HBM multicast.
-    let coded_bcast: DmTensor<
-        f8e4m3,
-        Chips,
-        m![2],
-        Slices<I, O, R>,
-        m![{ Symbol<C0Rows<I, O, R, C0>> }, I % ({ DnKs<I, O, R> })],
-    > = unsafe {
+    unsafe {
         input
             .hbm
             .codes
@@ -186,7 +202,21 @@ fn fill_paired_from_hbm<
                 I % ({ DnKs<I, O, R> })
             ]>()
     }
-    .to_dm(&mut device.tdma);
+    .to_dm(&mut device.tdma)
+}
+
+fn fill_paired_from_hbm<
+    I: AxisName,
+    O: AxisName,
+    R: AxisName,
+    Chips: M,
+    Tile: AxisName,
+    const C0: usize,
+>(
+    device: &mut Device,
+    input: &DmShardedActQ<I, O, R, Chips>,
+) -> PairedFp8Register<I, O, R, Chips, Tile, C0> {
+    let coded_bcast = load_paired_from_hbm::<I, O, R, Chips, C0>(device, input);
     fill_paired_dm_trf::<I, O, R, Chips, Tile, C0>(device, coded_bcast)
 }
 
@@ -556,9 +586,10 @@ where
         };
         let mut next = GSlab::default();
         if live <= 8 {
-            let reg = fill_paired_from_dm::<In, Out, R, Chips, Tile, 8>(device, input);
-            let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 8>(device, input);
+            let coded = load_paired_from_dm::<In, Out, R, Chips, 8>(device, input);
             prefetch_slab0_into::<In, Out, R, Chips, Tile, 1>(device, &weight, slab0);
+            let reg = fill_paired_dm_trf::<In, Out, R, Chips, Tile, 8>(device, coded);
+            let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 8>(device, input);
             weight.run_paired_with_reg_guest::<R, _, 8>(
                 device,
                 &reg,
@@ -568,9 +599,10 @@ where
                 |d, k, _| store_paired_pass_dm_c0_8::<In, Out, R, 32, Chips>(d, k, &mut output),
             );
         } else if live <= 32 {
-            let reg = fill_paired_from_hbm::<In, Out, R, Chips, Tile, 32>(device, input);
-            let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 32>(device, input);
+            let coded = load_paired_from_hbm::<In, Out, R, Chips, 32>(device, input);
             prefetch_slab0_into::<In, Out, R, Chips, Tile, 1>(device, &weight, slab0);
+            let reg = fill_paired_dm_trf::<In, Out, R, Chips, Tile, 32>(device, coded);
+            let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 32>(device, input);
             weight.run_paired_with_reg_guest::<R, _, 32>(
                 device,
                 &reg,
@@ -580,9 +612,10 @@ where
                 |d, k, _| store_paired_pass_dm_rows::<In, Out, R, 32, Chips, 32>(d, k, &mut output),
             );
         } else if live <= 64 {
-            let reg = fill_paired_from_hbm::<In, Out, R, Chips, Tile, 64>(device, input);
-            let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 64>(device, input);
+            let coded = load_paired_from_hbm::<In, Out, R, Chips, 64>(device, input);
             prefetch_slab0_into::<In, Out, R, Chips, Tile, 1>(device, &weight, slab0);
+            let reg = fill_paired_dm_trf::<In, Out, R, Chips, Tile, 64>(device, coded);
+            let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 64>(device, input);
             weight.run_paired_with_reg_guest::<R, _, 64>(
                 device,
                 &reg,
@@ -594,7 +627,6 @@ where
         } else if live <= 128 {
             let reg = fill_paired_from_hbm::<In, Out, R, Chips, Tile, 128>(device, input);
             let act_sc = load_paired_act_scale_dm::<In, Out, R, Chips, 128>(device, input);
-            prefetch_slab0_into::<In, Out, R, Chips, Tile, 4>(device, &weight, slab0);
             weight.run_paired_with_reg_guest::<R, _, 128>(
                 device,
                 &reg,
@@ -606,12 +638,16 @@ where
                 },
             );
         } else {
-            weight.run_hbm_blocks_paired_pref::<R, 64>(device, &input.hbm, slab0, &mut output.hbm);
+            weight.run_hbm_blocks_paired_pref_guest::<R, 64>(
+                device,
+                &input.hbm,
+                slab0,
+                &mut output.hbm,
+                |d| Op::forward(guest, d, Begin((&mut next, live, SliceMode::<2>))),
+            );
         }
         if live <= 64 {
             Op::forward(guest, device, Begin((&mut next, live, SliceMode::<1>)));
-        } else if live > 128 {
-            Op::forward(guest, device, Begin((&mut next, live, SliceMode::<2>)));
         }
         (output, next)
     }

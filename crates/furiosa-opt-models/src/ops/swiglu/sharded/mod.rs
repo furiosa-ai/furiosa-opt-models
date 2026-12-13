@@ -32,11 +32,11 @@ impl<I: AxisName> AxisName for HalfI<I> {
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct HalfGuNs<In, I, R>(PhantomData<(In, I, R)>);
+pub(super) struct ThirdGuNs<In, I, R>(PhantomData<(In, I, R)>);
 
-impl<In: AxisName, I: AxisName, R: AxisName> AxisName for HalfGuNs<In, I, R> {
-    const NAME: Ident = Ident::new("ShardedHalfGuNs");
-    const SIZE: usize = <SliceOutputs<In, super::GateUp<I>, R> as AxisName>::SIZE / 2;
+impl<In: AxisName, I: AxisName, R: AxisName> AxisName for ThirdGuNs<In, I, R> {
+    const NAME: Ident = Ident::new("ShardedThirdGuNs");
+    const SIZE: usize = <SliceOutputs<In, super::GateUp<I>, R> as AxisName>::SIZE / 3;
 }
 
 #[derive(Clone, Debug)]
@@ -48,7 +48,7 @@ impl<const N: usize> AxisName for ShardedC0Rows<N> {
 }
 
 pub(super) type Hi<I> = Symbol<HalfI<I>>;
-pub(super) type HguNs<In, I, R> = Symbol<HalfGuNs<In, I, R>>;
+pub(super) type TguNs<In, I, R> = Symbol<ThirdGuNs<In, I, R>>;
 pub(super) type ClusterI<I> = m![I / ({ Hi<I> })];
 pub(super) type Pb<I, O, Tile> = Symbol<PacketBlock<I, O, Tile>>;
 pub(super) type Pk<I, O, Tile> = Symbol<PacketK<I, O, Tile>>;
