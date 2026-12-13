@@ -568,7 +568,7 @@ mod tests {
     use crate::tests::DEVICE;
     use furiosa_opt_std::runtime::launch;
 
-    axes![Vocabulary = 8192];
+    axes![Vocabulary = 8192, PaddedVocabulary = 152064];
 
     #[device(chip = 1)]
     fn scored<H: AxisName, V: AxisName, R: AxisName>(
@@ -583,12 +583,87 @@ mod tests {
         scores
     }
 
+    /// Projects the same rows into a caller-owned score window rather than an owned tensor.
+    #[device(chip = 1)]
+    fn scored_tile<H: AxisName, V: AxisName, R: AxisName>(
+        device: &mut Device,
+        head: &Biased<H, V>,
+        input: &HbmTensor<bf16, Chip, m![R, H]>,
+        output: &mut HbmBuffer,
+    ) {
+        let input: Spread<H, R> = input.to_dm(&mut device.tdma);
+        let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
+        let mut scores = ScoreTile::<R, V>::new(output, 0);
+        Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
+    }
+
     /// Each row's scores are FP32 feature products plus bias, rounded once to BF16.
     #[tokio::test(flavor = "current_thread")]
     async fn scores_each_row_at_any_hidden_width() {
         let _lease = DEVICE.lock().await;
         scores_each_row::<Hidden<1024>>().await;
         scores_each_row::<Hidden<5120>>().await;
+    }
+
+    /// A non-power-of-two pass geometry writes every padded vocabulary score to both destinations.
+    #[tokio::test(flavor = "current_thread")]
+    async fn direct_score_tile_matches_owned_scores_at_padded_vocabulary() {
+        let _lease = DEVICE.lock().await;
+        type H = Hidden<1024>;
+        type R = Rows<8>;
+
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let weight = HostTensor::<bf16, m![PaddedVocabulary, H]>::zero()
+            .to_hbm::<Chip, m![PaddedVocabulary, H]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let bias = HostTensor::<f32, m![PaddedVocabulary]>::from_vec(
+            (0..PaddedVocabulary::SIZE)
+                .map(|token| (token + 1) as f32)
+                .collect(),
+        )
+        .to_hbm::<Chip, m![PaddedVocabulary]>(&mut device.pdma)
+        .await
+        .unwrap();
+        let head = Biased::<H, PaddedVocabulary>::new(weight, bias);
+        let input = HostTensor::<bf16, m![R, H]>::zero()
+            .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
+            .await
+            .unwrap();
+
+        let owned = launch(scored, (&mut device, &head, &input))
+            .await
+            .unwrap()
+            .to_host::<m![R, PaddedVocabulary]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+
+        let sentinel = bf16::from_f32(-1000.0);
+        let mut direct = HostTensor::<bf16, m![R, PaddedVocabulary]>::from_vec(vec![
+            sentinel;
+            R::SIZE * PaddedVocabulary::SIZE
+        ])
+        .to_hbm::<Chip, m![R, PaddedVocabulary]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_buffer();
+        launch(scored_tile, (&mut device, &head, &input, &mut direct))
+            .await
+            .unwrap();
+        let direct = HbmTensor::<bf16, Chip, m![R, PaddedVocabulary]>::try_from(direct)
+            .unwrap()
+            .to_host::<m![R, PaddedVocabulary]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+
+        for (index, (&owned, &direct)) in owned.iter().zip(&direct).enumerate() {
+            let token = index % PaddedVocabulary::SIZE;
+            let expected = bf16::from_f32((token + 1) as f32);
+            assert_eq!(owned, expected, "owned index {index}");
+            assert_eq!(direct, expected, "direct ScoreTile index {index}");
+        }
     }
 
     /// Row `r` holds 1 at the last feature of slice `r` and 2 near the row's end. The oracle
