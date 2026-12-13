@@ -9,14 +9,23 @@ mod common;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{Cache, HbmTensor, Keep, Request, Rows};
-use furiosa_opt_engine::registry::Listed;
+use furiosa_opt_engine::decoder::{Cache, HbmTensor, Instance, Keep, Request, Rows, Speaking};
+use furiosa_opt_engine::registry::{Listed, Model};
 use furiosa_opt_engine::{Checkpoint, LoadOptions, Tiling};
-use furiosa_opt_models::load::{Context, Load};
+use furiosa_opt_models::load::{Context, Load, Shapes};
 use furiosa_opt_models::models::Implements;
-use furiosa_opt_models::models::decoder::attention::qwen3_tts;
+use furiosa_opt_models::models::decoder::attention::qwen3;
+use furiosa_opt_models::models::decoder::attention::qwen3_tts::{
+    self, Codebook, Talked, Text, TextWidth,
+};
 use furiosa_opt_models::models::decoder::form;
-use furiosa_opt_std::prelude::{Device, HbmBuffer, HostBufferSlice, Topology, bf16};
+use furiosa_opt_models::ops::attention::geometry::Hidden;
+use furiosa_opt_models::ops::linear::Affine;
+use furiosa_opt_models::tensor::memory::Memory;
+use furiosa_opt_models::tensor::parallel::Chip;
+use furiosa_opt_std::prelude::{
+    AxisName, Device, HbmBuffer, HostBufferSlice, Pair, Symbol, Topology, bf16, m,
+};
 use safetensors::{Dtype, SafeTensors};
 
 use common::Published;
@@ -40,6 +49,31 @@ type Predictor = qwen3_tts::CodePredictor<qwen3_tts::Predictor<"1.7B">, form::Af
 /// The BF16 talker over the memory that checks shapes.
 type Talker = qwen3_tts::ForConditionalGeneration<qwen3_tts::Talker<"1.7B">, form::Affine>;
 
+/// The talker, predictor and input projections used by the Qwen3-TTS speaker API.
+type Speaker = qwen3_tts::Speaker<Talker, Predictor>;
+
+/// The talker and code predictor over the memory that checks checkpoint shapes.
+type ShapeTalker = qwen3_tts::Conditional<
+    qwen3_tts::Talker<"1.7B">,
+    qwen3::CatalogBody<qwen3_tts::Talker<"1.7B">, form::Affine, bf16, Shapes>,
+    qwen3::LmHead<qwen3_tts::Talker<"1.7B">, Shapes>,
+    form::Affine,
+>;
+type PredictorSize = qwen3_tts::Predictor<"1.7B">;
+type PredictorHidden = Hidden<1024>;
+type ShapePredictor = qwen3_tts::Codes<
+    PredictorSize,
+    qwen3::CatalogBody<PredictorSize, form::Affine, bf16, Shapes>,
+    qwen3::LmHead<PredictorSize, Shapes>,
+    Affine<
+        <Shapes as Memory>::Tensor<bf16, Chip, m![PredictorHidden, Text]>,
+        <Shapes as Memory>::Tensor<f32, Chip, m![PredictorHidden]>,
+    >,
+    <Shapes as Memory>::Tensor<bf16, Chip, m![Talked, Text]>,
+    <Shapes as Memory>::Tensor<bf16, Chip, m![Codebook, Text]>,
+    form::Affine,
+>;
+
 // # The published checkpoint
 
 /// The published config selects the 1.7B talker of the `qwen3_tts` family, in BF16.
@@ -60,10 +94,12 @@ fn selects_the_talker() {
 #[test]
 fn talker_loads_strictly() {
     let checkpoint = QWEN3_TTS_1_7B.declared();
-    let scope = Talker::scope(&checkpoint).unwrap();
+    let scope = ShapeTalker::scope(&checkpoint).unwrap();
     assert_eq!(scope, "talker");
     Context::new(None)
-        .field("", scope, |cx| <Talker as Load<_>>::load(cx, &checkpoint))
+        .field("", scope, |cx| {
+            <ShapeTalker as Load<_>>::load(cx, &checkpoint)
+        })
         .unwrap();
 }
 
@@ -72,11 +108,11 @@ fn talker_loads_strictly() {
 #[test]
 fn code_predictor_loads_strictly() {
     let checkpoint = QWEN3_TTS_1_7B.declared();
-    let scope = Predictor::scope(&checkpoint).unwrap();
+    let scope = ShapePredictor::scope(&checkpoint).unwrap();
     assert_eq!(scope, "talker");
     Context::new(None)
         .field("", scope, |cx| {
-            <Predictor as Load<_>>::load(cx, &checkpoint)
+            <ShapePredictor as Load<_>>::load(cx, &checkpoint)
         })
         .unwrap();
 }
@@ -145,6 +181,36 @@ async fn token(device: &mut Device, tokens: HbmTensor) -> i32 {
         .await
         .unwrap();
     i32::from_le_bytes(host)
+}
+
+/// BF16 values copied from HBM for an independent CPU reference.
+async fn bf16_values(device: &mut Device, buffer: &HbmBuffer) -> Vec<bf16> {
+    let mut host = vec![0u8; buffer.size()];
+    buffer
+        .to_host(&mut device.pdma)
+        .output(&mut host[..])
+        .await
+        .unwrap();
+    host.chunks_exact(2)
+        .map(|bytes| bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])))
+        .collect()
+}
+
+/// The relative RMS error between device BF16 output and its CPU reference.
+fn assert_reference(got: &[bf16], want: &[bf16], name: &str) {
+    assert_eq!(got.len(), want.len(), "{name} width");
+    let (error, norm) = got
+        .iter()
+        .zip(want)
+        .fold((0.0, 0.0), |(error, norm), (a, b)| {
+            let (a, b) = (a.to_f32(), b.to_f32());
+            (error + (a - b).powi(2), norm + b.powi(2))
+        });
+    let relative_rms = (error / norm.max(f32::MIN_POSITIVE)).sqrt();
+    assert!(
+        relative_rms <= 0.02,
+        "{name}: relative RMS error {relative_rms}"
+    );
 }
 
 /// The talker fed Transformers' input rows one a call through a scattered block table picks, at
@@ -332,4 +398,112 @@ fn predicts_each_codebook_as_transformers() {
         };
         agree(&picked, &expected, score, 0.85, 0.04);
     });
+}
+
+/// The speaker's text projection has one finite row, and its frame rows match Transformers.
+#[test]
+#[ignore = "opens a device"]
+fn projects_text_and_frame_rows_as_transformers() {
+    let inputs = reference("inputs.safetensors");
+    let inputs = SafeTensors::deserialize(&inputs).unwrap();
+    let outputs = reference("outputs.safetensors");
+    let outputs = SafeTensors::deserialize(&outputs).unwrap();
+    let codes = ids(&outputs, "codes");
+    let groups = outputs.tensor("codes").unwrap().shape()[1];
+    assert_eq!(groups, 16);
+    let frame: [i32; 16] = codes[..groups].try_into().unwrap();
+    let prefill = ids(&inputs, "prefill")[0] as usize;
+    let inputs = inputs.tensor("talker_inputs").unwrap();
+    let &[count, width] = inputs.shape() else {
+        panic!("Transformers' talker inputs are rows");
+    };
+    assert_eq!(width, Text::SIZE);
+    assert!(prefill > 0 && prefill < count);
+    let row_bytes = Rows::<bf16, m![Text]>::bytes();
+    let input_row = |at: usize| &inputs.data()[at * row_bytes..(at + 1) * row_bytes];
+
+    let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
+    let checkpoint = Checkpoint::new(directory, None).unwrap();
+    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let loaded: Speaker = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
+    let Model::Decoder(served) = Listed::served(loaded, Tiling::Adaptive) else {
+        panic!("the speaker serves a decoder");
+    };
+    let instance = served
+        .as_any()
+        .downcast_ref::<Instance<Speaking>>()
+        .expect("the TTS speaker decoder is served");
+    let speaker = instance.decoder();
+    let runtime = runtime();
+
+    let text = runtime.block_on(speaker.text(&mut device, &[0])).unwrap();
+    let got_text = runtime.block_on(bf16_values(&mut device, text.buffer()));
+    assert_eq!(got_text.len(), TextWidth::SIZE);
+    assert!(got_text.iter().all(|value| value.to_f32().is_finite()));
+
+    let text_row = runtime.block_on(upload(&mut device, input_row(prefill - 1)));
+    let rows = runtime
+        .block_on(speaker.rows(&mut device, &[frame], &[text_row]))
+        .unwrap();
+    let got_rows = runtime.block_on(bf16_values(&mut device, rows.buffer()));
+    let expected: Vec<bf16> = input_row(prefill)
+        .chunks_exact(2)
+        .map(|bytes| bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])))
+        .collect();
+    assert_reference(&got_rows, &expected, "speaker frame rows");
+}
+
+/// The speaker encoder maps the shortest accepted silent clip to one finite BF16 embedding row.
+#[test]
+#[ignore = "opens a device"]
+fn embeds_a_short_clip_as_one_speaker_row() {
+    let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
+    let checkpoint = Checkpoint::new(directory, None).unwrap();
+    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let encoder: qwen3_tts::speaker::SpeakerEncoder =
+        Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
+    let mels = vec![0.0; 5 * 128];
+    let embedding = runtime()
+        .block_on(furiosa_opt_engine::speech::speaker::embed(
+            &mut device,
+            &encoder,
+            &mels,
+        ))
+        .unwrap();
+    let values = runtime().block_on(bf16_values(&mut device, &embedding));
+    assert_eq!(values.len(), qwen3_tts::speaker::Embedding::SIZE);
+    assert!(values.iter().all(|value| value.to_f32().is_finite()));
+}
+
+/// One fixture codec frame decodes to 1920 finite samples in the expected [-1, 1] range.
+#[test]
+#[ignore = "opens a device"]
+fn decodes_a_fixture_frame_to_one_finite_waveform_frame() {
+    let outputs = reference("outputs.safetensors");
+    let outputs = SafeTensors::deserialize(&outputs).unwrap();
+    let codes = ids(&outputs, "codes");
+    assert!(codes.len() >= 16);
+
+    let directory = snapshot(
+        QWEN3_TTS_1_7B.hub(),
+        &["*.json", "*.safetensors", "speech_tokenizer/**"],
+    );
+    let checkpoint = Checkpoint::new(directory, None).unwrap();
+    let options = LoadOptions::new().architecture("Qwen3TTSCode2Wav").unwrap();
+    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let Model::Vocoder(vocoder) = options.load(&mut device, &checkpoint).unwrap() else {
+        panic!("Qwen3TTSCode2Wav loads as a vocoder");
+    };
+    let samples = runtime()
+        .block_on(vocoder.decode(&mut device, &codes[..16]))
+        .unwrap();
+    assert_eq!(
+        samples.len(),
+        furiosa_opt_engine::speech::qwen3_tts::SAMPLES
+    );
+    assert!(
+        samples
+            .iter()
+            .all(|sample| sample.is_finite() && (-1.0..=1.0).contains(sample))
+    );
 }
