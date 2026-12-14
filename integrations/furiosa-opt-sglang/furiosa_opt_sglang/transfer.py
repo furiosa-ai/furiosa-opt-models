@@ -549,6 +549,24 @@ class AsyncL2TransferEngine:
         with self._lock:
             if self._closed:
                 raise RuntimeError("SGLang Furiosa transfer engine is shut down")
+            # The lane reads these mappings asynchronously. SGLang can reuse its index buffers
+            # as soon as this method returns, so retain a value snapshot for both reservation and
+            # DMA routing instead of retaining only the caller's mutable tensor objects.
+            transfers = [
+                transfer._replace(
+                    host_indices=(
+                        None
+                        if transfer.host_indices is None
+                        else transfer.host_indices.clone()
+                    ),
+                    device_indices=(
+                        None
+                        if transfer.device_indices is None
+                        else transfer.device_indices.clone()
+                    ),
+                )
+                for transfer in transfers
+            ]
             operation_id = self._next_operation_id
             self._next_operation_id += 1
             request_label = current_request_label()

@@ -206,9 +206,9 @@ def test_queued_host_page_transfers_reserve_opposite_lane_order(monkeypatch) -> 
     """Opposite worker lanes preserve host-page order from API submission through completion."""
     from contextlib import contextmanager
     from threading import Event, Lock, Thread
-    from types import SimpleNamespace
 
     import torch
+    from sglang.srt.mem_cache.l2_transfer import L2Transfer
     from sglang.srt.mem_cache.pool_host import HostKVCache
 
     from furiosa_opt_sglang import transfer
@@ -266,10 +266,12 @@ def test_queued_host_page_transfers_reserve_opposite_lane_order(monkeypatch) -> 
     host._host_page_locks = [Lock() for _ in range(host.page_num)]
     host._host_page_copies = [[] for _ in range(host.page_num)]
     host_indices = torch.tensor([2, 3], dtype=torch.int64)
+    device_indices = torch.tensor([4, 5], dtype=torch.int64)
     async_engine = transfer.AsyncL2TransferEngine(L2Engine())
-    transfer_info = SimpleNamespace(host_pool=host, host_indices=host_indices)
-    async_engine.submit_device_to_host([transfer_info])
-    async_engine.submit_host_to_device([transfer_info], transfer_layer_id_max=1)
+    transfer_info = L2Transfer(host, object(), host_indices, device_indices)
+    transfer_list = [transfer_info]
+    async_engine.submit_device_to_host(transfer_list)
+    async_engine.submit_host_to_device(transfer_list, transfer_layer_id_max=1)
     device_to_host = async_engine._device_to_host_lane.operations[0]
     host_to_device = async_engine._host_to_device_lane.operations[0]
     queued_store = device_to_host.reservations[0][1]
@@ -314,6 +316,15 @@ def test_queued_host_page_transfers_reserve_opposite_lane_order(monkeypatch) -> 
     assert not loader.is_alive()
     assert load_finished.is_set()
     assert allocated[0] is not None and allocated[0].tolist() == [2, 3]
+    host_indices.zero_()
+    device_indices.zero_()
+    transfer_list.clear()
+    for operation in (device_to_host, host_to_device):
+        assert len(operation.transfers) == 1
+        assert operation.transfers[0].host_indices.tolist() == [2, 3]
+        assert operation.transfers[0].device_indices.tolist() == [4, 5]
+    assert queued_store.page_ids == frozenset({1})
+    assert queued_load.page_ids == frozenset({1})
 
 
 def test_host_page_reallocation_drains_all_copies_before_freeing_on_error(monkeypatch) -> None:
