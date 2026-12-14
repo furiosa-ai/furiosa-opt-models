@@ -412,8 +412,13 @@ SPEC_LONG: Final = "Explain briefly. " * 24 + "The capital of France is"
 def speculative_baseline(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips
 ) -> tuple[list[tuple[list[str], int]], list[list[list[int]]]]:
-    """Ordinary greedy answers for the speculative parity requests, computed once per module."""
-    with chips.serve(tmp_path_factory, DEFAULT) as send:
+    """Batch-invariant greedy answers for the speculative parity requests, once per module.
+
+    Speculative loads use batch-invariant tiling; the baseline must use the same tiling so this
+    test compares decoding behavior without differences from adaptive attention math.
+    """
+    baseline = DEFAULT | {"flags": ["--enable-deterministic-inference"]}
+    with chips.serve(tmp_path_factory, baseline) as send:
         with send("/v1/tokenize", {"prompt": SPEC_LONG}) as response:
             length = len(json.load(response)["tokens"])
         # The context holds 128 tokens; the last request's final chains run out of room.
