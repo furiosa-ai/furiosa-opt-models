@@ -12,15 +12,22 @@ use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
-use furiosa_opt_engine::decoder::{Cache, Keep, Request, Rows};
+use furiosa_opt_engine::decoder::{Adapter, Cache, Keep, Request, Rows, Served};
 use furiosa_opt_engine::{Checkpoint, LoadOptions};
-use furiosa_opt_std::prelude::{HostBufferSlice, Topology};
+use furiosa_opt_std::prelude::{Device, HostBufferSlice, Topology};
+use safetensors::Dtype;
+use safetensors::tensor::TensorView;
+use serde_json::{Value, json};
 use tracing::Instrument;
 
 /// Unmeasured calls before a case's samples, while the device and the host's caches settle.
 const WARMUPS: usize = 3;
 /// Measured calls of a case, whose median CI records.
 const REPETITIONS: usize = 20;
+/// Cached tokens for the catalog-tree adapter decode cases.
+const LORA_DECODE_CACHED: usize = 128;
+/// Each catalog-tree adapter case measures one decode token per request.
+const LORA_DECODE_TOKENS: usize = 1;
 
 /// Each checkpoint, at the hub revision these tests read, measured as `measure` says.
 macro_rules! forward {
@@ -50,7 +57,14 @@ forward! {
 fn measure((repo, revision): (&str, &str)) {
     let checkpoint = Checkpoint::new(snapshot((repo, revision)), None).unwrap();
     let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
-    let model = LoadOptions::new()
+    let options = LoadOptions::new();
+    // The gate forward benchmark for Qwen3-0.6B also records the adapter path below.
+    let options = if repo == "Qwen/Qwen3-0.6B" {
+        options.adapters()
+    } else {
+        options
+    };
+    let model = options
         .load(&mut device, &checkpoint)
         .unwrap()
         .decoder()
@@ -85,7 +99,12 @@ fn measure((repo, revision): (&str, &str)) {
         .map(|&(_, cached, tokens, _)| used(cached, tokens))
         .max()
         .unwrap();
+    let lora_rows = [1, 4, 16, 64]
+        .into_iter()
+        .filter(|&rows| rows <= chunk)
+        .collect::<Vec<_>>();
     let rows = cases.iter().map(|&(.., rows)| rows).max().unwrap();
+    let adapters = (repo == "Qwen/Qwen3-0.6B").then(|| lora_slots(&*model, &mut device));
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -132,7 +151,159 @@ fn measure((repo, revision): (&str, &str)) {
                 .unwrap();
             }
         }
+        drop(cache);
+        if let Some(adapters) = &adapters {
+            let blocks = used(LORA_DECODE_CACHED, LORA_DECODE_TOKENS);
+            let rows = lora_rows.iter().copied().max().unwrap();
+            let lora_cache = Cache::new(&device, &limits.cache, blocks * rows).unwrap();
+            measure_catalog_lora_decode(
+                &*model,
+                &mut device,
+                &lora_cache,
+                &ids,
+                blocks,
+                block,
+                &lora_rows,
+                adapters,
+            )
+            .await;
+        }
     });
+}
+
+/// Measures the current adapter projection path through Qwen3's catalog-tree decoder.
+/// Rank-8 and rank-32 adapters exercise fixed-rank padding; mixed cases exercise base/adapted row
+/// shares and both adapter slots. Base-only cases at the same row counts and cache length provide
+/// a decode-time control. Every measured forward call uses the same cached-token count and one
+/// decode token per request; the bench workflow records these spans without a new pass threshold.
+async fn measure_catalog_lora_decode(
+    model: &dyn Served,
+    device: &mut Device,
+    cache: &Cache,
+    ids: &furiosa_opt_std::prelude::HbmBuffer,
+    blocks: usize,
+    cache_block: usize,
+    widths: &[usize],
+    adapters: &[Adapter; 2],
+) {
+    let held = [Some(&adapters[0]), Some(&adapters[1])];
+    let patterns: [(&str, bool, fn(usize, usize) -> Option<usize>); 5] = [
+        ("base-only", false, |_, _| None),
+        ("rank8-all", true, |_, _| Some(0)),
+        ("rank32-all", true, |_, _| Some(1)),
+        ("rank8-half-base", true, |row: usize, _: usize| {
+            (row % 2 == 0).then_some(0)
+        }),
+        ("rank8-rank32-split", true, |row: usize, rows: usize| {
+            Some(row * 2 / rows)
+        }),
+    ];
+    let cached = LORA_DECODE_CACHED;
+    let block_count = (cached + LORA_DECODE_TOKENS).div_ceil(cache_block);
+    for (pattern, bind_adapters, select) in patterns {
+        for &width in widths {
+            if width == 1 && (pattern.ends_with("half-base") || pattern.ends_with("split")) {
+                continue;
+            }
+            let case = format!("catalog-lora-decode-{pattern}-rows-{width}");
+            let requests = (0..width)
+                .map(|row| Request {
+                    rows: vec![
+                        (0..block_count)
+                            .map(|block| (row * blocks + block) as u32)
+                            .collect(),
+                    ],
+                    cached,
+                    tokens: Rows::new(
+                        ids,
+                        row * LORA_DECODE_TOKENS..(row + 1) * LORA_DECODE_TOKENS,
+                    )
+                    .unwrap(),
+                    keep: Keep::Last,
+                    adapter: select(row, width),
+                    positions: None,
+                    mask: None,
+                    overrides: Vec::new(),
+                })
+                .collect::<Vec<_>>();
+            let bound = if bind_adapters { &held[..] } else { &[] };
+            for sample in 0..WARMUPS + REPETITIONS {
+                let span = match sample.checked_sub(WARMUPS) {
+                    Some(step) => tracing::info_span!("forward", case, step = step + 1),
+                    None => tracing::Span::none(),
+                };
+                async {
+                    model.forward(device, cache, &requests, bound).await?;
+                    device.synchronize().await.map_err(io::Error::other)
+                }
+                .instrument(span)
+                .await
+                .unwrap();
+            }
+        }
+    }
+}
+
+/// Loads rank-8 and rank-32 synthetic PEFT adapters into the two reusable HBM slots. Zero factors
+/// keep the benchmark focused on the adapter flag and row-selection path rather than LoRA values.
+fn lora_slots(model: &dyn Served, device: &mut Device) -> [Adapter; 2] {
+    let loader = model
+        .adapters()
+        .expect("the Qwen3 benchmark loads adapters");
+    let directories = [(); 2].map(|()| tempfile::tempdir().unwrap());
+    let hosts = [8, 32].map(|rank| {
+        let directory = &directories[usize::from(rank == 32)];
+        let checkpoint = lora_checkpoint(directory.path(), rank);
+        loader.stage(&checkpoint).unwrap()
+    });
+    let mut slots = [(); 2].map(|()| loader.alloc(device).unwrap());
+    for (slot, host) in slots.iter_mut().zip(&hosts) {
+        loader.load(slot, host, device).unwrap();
+    }
+    slots
+}
+
+/// Writes a minimal zero-valued PEFT checkpoint targeting every projection in all Qwen3-0.6B
+/// layers. It still takes the normal staging and rank-padding path used by serving.
+fn lora_checkpoint(directory: &std::path::Path, rank: usize) -> Checkpoint {
+    const MODULES: [(&str, usize, usize); 7] = [
+        ("self_attn.q_proj", 2048, 1024),
+        ("self_attn.k_proj", 1024, 1024),
+        ("self_attn.v_proj", 1024, 1024),
+        ("self_attn.o_proj", 1024, 2048),
+        ("mlp.gate_proj", 3072, 1024),
+        ("mlp.up_proj", 3072, 1024),
+        ("mlp.down_proj", 1024, 3072),
+    ];
+    let config: Value = json!({"peft_type": "LORA", "r": rank, "lora_alpha": rank});
+    let mut tensors = Vec::new();
+    for layer in 0..28 {
+        for (module, outputs, inputs) in MODULES {
+            for (factor, shape, count) in [
+                ("lora_A", vec![rank, inputs], rank * inputs),
+                ("lora_B", vec![outputs, rank], outputs * rank),
+            ] {
+                let name =
+                    format!("base_model.model.model.layers.{layer}.{module}.{factor}.weight");
+                let data = std::iter::repeat_n(0.0f32, count)
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<_>>();
+                tensors.push((name, shape, data));
+            }
+        }
+    }
+    let views = tensors
+        .iter()
+        .map(|(name, shape, data)| {
+            (
+                name.as_str(),
+                TensorView::new(Dtype::F32, shape.clone(), data).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let file = directory.join("adapter_model.safetensors");
+    std::fs::write(file, safetensors::serialize(views, &None).unwrap()).unwrap();
+    Checkpoint::new(directory, Some(config)).unwrap()
 }
 
 /// The nightly serving workloads of the inventory as input and output tokens, and the
@@ -170,8 +341,8 @@ fn workloads() -> (Vec<(usize, usize)>, Vec<usize>) {
     (lengths, common)
 }
 
-/// Records spans as a Chrome trace in `trace/<org>--<name>/forward.json` until both guards drop;
-/// CI reads forward and kernel metrics from it.
+/// Records spans in `<trace-root>/<org>--<name>/forward.json` until both guards drop; CI reads
+/// forward and kernel metrics from the workspace trace root.
 fn trace(
     repo: &str,
 ) -> (
@@ -179,7 +350,10 @@ fn trace(
     tracing_chrometrace::Trace<std::fs::File>,
 ) {
     use tracing_subscriber::prelude::*;
-    let directory = std::path::Path::new("trace").join(repo.to_lowercase().replace('/', "--"));
+    let root = std::env::var_os("FURIOSA_OPT_TRACE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("trace"));
+    let directory = root.join(repo.to_lowercase().replace('/', "--"));
     std::fs::create_dir_all(&directory).unwrap();
     let file = std::fs::File::create(directory.join("forward.json")).unwrap();
     let (layer, trace) = tracing_chrometrace::ChromeLayer::with_writer(file);

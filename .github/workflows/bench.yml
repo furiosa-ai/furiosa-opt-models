@@ -100,6 +100,8 @@ jobs:
         env:
           CASES: ${{ needs.plan.outputs.forward-filter }}
           FURIOSA_OPT_PROFILE: info
+          # Archived nextest runs may not start in the checkout root; upload expects this workspace path.
+          FURIOSA_OPT_TRACE_DIR: ${{ github.workspace }}/trace
         run: |
           export LD_LIBRARY_PATH="$(python -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR"))'):${LD_LIBRARY_PATH:-}"
 
