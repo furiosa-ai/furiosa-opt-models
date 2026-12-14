@@ -13,13 +13,11 @@ use super::{
     layout::{LayerLayout, TransferLayout},
     staging,
 };
-use crate::tensor::HostBuffer as PyHostBuffer;
+use crate::tensor::{HostBuffer as PyHostBuffer, TRANSFER_TRACE_ENV};
 use crate::{Context, Shared};
 
 const COPY_THREADS: usize = 6;
 const COPY_CHUNK_BLOCKS: usize = 2;
-const TRANSFER_TRACE_ENV: &str = "FURIOSA_SGLANG_TRANSFER_TRACE";
-
 pub(super) struct Core {
     pub(super) context: Shared,
     pub(super) layers: Vec<prelude::HbmBuffer>,
@@ -404,7 +402,7 @@ impl Chunk {
         let mut accesses = Vec::with_capacity(self.pages.len());
         for page in &self.pages {
             accesses.push(acquire_dma_traced(copy_id, page, self.loading, || {
-                page.buffer.acquire_dma()
+                page.buffer.acquire_dma(Some(copy_id))
             })?);
         }
         let mut hosts = self
@@ -554,8 +552,9 @@ impl Chunk {
 
         if self.loading {
             Self::for_each_buffer_group(pages, &layout.items, |page, items| {
-                let _access =
-                    acquire_dma_traced(copy_id, page, self.loading, || page.buffer.acquire_dma())?;
+                let _access = acquire_dma_traced(copy_id, page, self.loading, || {
+                    page.buffer.acquire_dma(Some(copy_id))
+                })?;
                 let memory = lock_host_memory(copy_id, page, self.loading);
                 let source_view = memory
                     .slice(page.buffer.bytes.clone())
@@ -656,8 +655,9 @@ impl Chunk {
             result?;
 
             Self::for_each_buffer_group(pages, &layout.items, |page, items| {
-                let _access =
-                    acquire_dma_traced(copy_id, page, self.loading, || page.buffer.acquire_dma())?;
+                let _access = acquire_dma_traced(copy_id, page, self.loading, || {
+                    page.buffer.acquire_dma(Some(copy_id))
+                })?;
                 let mut memory = lock_host_memory(copy_id, page, self.loading);
                 let destination = memory
                     .slice_mut(page.buffer.bytes.clone())

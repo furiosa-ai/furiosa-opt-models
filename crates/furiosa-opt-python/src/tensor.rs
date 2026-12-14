@@ -33,6 +33,7 @@ use std::env::{self, VarError};
 use std::ffi::{c_int, c_void};
 use std::ops::Range;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, TryLockError};
 use std::task::{Poll, Waker};
 use std::{io, slice};
@@ -317,29 +318,92 @@ struct BufferAccessState {
 }
 
 /// Coordinates CPU access and DMA for one logical host buffer, not its whole allocation.
-#[derive(Default)]
 pub(super) struct BufferAccess {
     state: Mutex<BufferAccessState>,
     changed: Condvar,
+    buffer_index: Option<usize>,
 }
 
 /// Holds a pool-backed buffer for CPU or file access.
-pub(super) struct AccessGuard(Arc<BufferAccess>);
+pub(super) struct AccessGuard {
+    access: Arc<BufferAccess>,
+    guard_id: u64,
+}
 
 /// Holds a pool-backed buffer for the duration of DMA.
-pub(super) struct DmaGuard(Arc<BufferAccess>);
+pub(super) struct DmaGuard {
+    access: Arc<BufferAccess>,
+    guard_id: u64,
+    copy_id: Option<usize>,
+}
+
+pub(crate) const TRANSFER_TRACE_ENV: &str = "FURIOSA_SGLANG_TRANSFER_TRACE";
+static NEXT_BUFFER_GUARD_ID: AtomicU64 = AtomicU64::new(1);
+
+impl Default for BufferAccess {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(BufferAccessState::default()),
+            changed: Condvar::new(),
+            buffer_index: None,
+        }
+    }
+}
 
 impl BufferAccess {
+    pub(super) fn for_pool_buffer(buffer_index: usize) -> Self {
+        Self {
+            buffer_index: Some(buffer_index),
+            ..Self::default()
+        }
+    }
+
+    fn trace_state(
+        &self,
+        event: &str,
+        state: &BufferAccessState,
+        guard_id: Option<u64>,
+        copy_id: Option<usize>,
+    ) {
+        if !env::var(TRANSFER_TRACE_ENV).is_ok_and(|value| value == "1") {
+            return;
+        }
+        let buffer_index = self
+            .buffer_index
+            .map_or_else(|| "null".to_owned(), |index| index.to_string());
+        let guard_id = guard_id.map_or_else(|| "null".to_owned(), |id| id.to_string());
+        let copy_id = copy_id.map_or_else(|| "null".to_owned(), |id| id.to_string());
+        let buffer_access_id = self as *const Self as usize;
+        let mut timestamp = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let monotonic_ns =
+            if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut timestamp) } == 0 {
+                ((timestamp.tv_sec as u128) * 1_000_000_000 + timestamp.tv_nsec as u128)
+                    .min(u64::MAX as u128) as u64
+            } else {
+                0
+            };
+        eprintln!(
+            "HICACHE_BUFFER_ACCESS {{\"event\":\"{event}\",\"buffer_access_id\":{buffer_access_id},\"buffer_index\":{buffer_index},\"guard_id\":{guard_id},\"copy_id\":{copy_id},\"dma\":{},\"active_accesses\":{},\"waiting_dma\":{},\"waiting_accesses\":{},\"monotonic_ns\":{monotonic_ns}}}",
+            state.dma, state.active_accesses, state.waiting_dma, state.waiting_accesses,
+        );
+    }
+
     pub(super) fn acquire_access(self: &Arc<Self>) -> io::Result<Arc<AccessGuard>> {
+        let guard_id = NEXT_BUFFER_GUARD_ID.fetch_add(1, Ordering::Relaxed);
         let mut state = self
             .state
             .lock()
             .map_err(|error| io::Error::other(error.to_string()))?;
+        self.trace_state("access.acquire.begin", &state, Some(guard_id), None);
         if state.dma || state.waiting_dma != 0 {
             state.waiting_accesses = state
                 .waiting_accesses
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("too many pending host-buffer accesses"))?;
+            self.trace_state("access.wait.begin", &state, Some(guard_id), None);
             while state.dma || state.waiting_dma != 0 {
                 state = match self.changed.wait(state) {
                     Ok(state) => state,
@@ -349,27 +413,40 @@ impl BufferAccess {
                         return Err(io::Error::other("host-buffer access state is poisoned"));
                     }
                 };
+                self.trace_state("access.wait.wake", &state, Some(guard_id), None);
             }
             state.waiting_accesses -= 1;
+            self.trace_state("access.wait.end", &state, Some(guard_id), None);
         }
         state.active_accesses = state
             .active_accesses
             .checked_add(1)
             .ok_or_else(|| io::Error::other("too many active host-buffer accesses"))?;
-        Ok(Arc::new(AccessGuard(Arc::clone(self))))
+        self.trace_state("access.acquired", &state, Some(guard_id), None);
+        Ok(Arc::new(AccessGuard {
+            access: Arc::clone(self),
+            guard_id,
+        }))
     }
 
-    pub(super) fn acquire_dma(self: &Arc<Self>) -> io::Result<DmaGuard> {
-        self.acquire_dma_inner(false)
+    pub(super) fn acquire_dma(self: &Arc<Self>, copy_id: Option<usize>) -> io::Result<DmaGuard> {
+        self.acquire_dma_inner(false, copy_id)
     }
 
     fn acquire_dma_for_submit(self: &Arc<Self>) -> io::Result<DmaGuard> {
-        self.acquire_dma_inner(true)
+        self.acquire_dma_inner(true, None)
     }
 
-    fn acquire_dma_inner(self: &Arc<Self>, reject_access: bool) -> io::Result<DmaGuard> {
+    fn acquire_dma_inner(
+        self: &Arc<Self>,
+        reject_access: bool,
+        copy_id: Option<usize>,
+    ) -> io::Result<DmaGuard> {
+        let guard_id = NEXT_BUFFER_GUARD_ID.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.trace_state("dma.acquire.begin", &state, Some(guard_id), copy_id);
         if reject_access && state.active_accesses != 0 {
+            self.trace_state("dma.acquire.rejected", &state, Some(guard_id), copy_id);
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "release the host-buffer access view before submitting a direct transfer",
@@ -380,44 +457,62 @@ impl BufferAccess {
                 .waiting_dma
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("too many pending host-buffer transfers"))?;
+            self.trace_state("dma.wait.begin", &state, Some(guard_id), copy_id);
             while state.dma || state.active_accesses != 0 {
                 state = self
                     .changed
                     .wait(state)
                     .unwrap_or_else(PoisonError::into_inner);
+                self.trace_state("dma.wait.wake", &state, Some(guard_id), copy_id);
             }
             state.waiting_dma -= 1;
+            self.trace_state("dma.wait.end", &state, Some(guard_id), copy_id);
         }
         state.dma = true;
-        Ok(DmaGuard(Arc::clone(self)))
+        self.trace_state("dma.acquired", &state, Some(guard_id), copy_id);
+        Ok(DmaGuard {
+            access: Arc::clone(self),
+            guard_id,
+            copy_id,
+        })
     }
 
-    fn release_dma(&self) {
+    fn release_dma(&self, guard_id: u64, copy_id: Option<usize>) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        self.trace_state("dma.release.begin", &state, Some(guard_id), copy_id);
         debug_assert!(state.dma);
         state.dma = false;
         if state.waiting_dma != 0 || state.waiting_accesses != 0 {
             self.changed.notify_all();
         }
+        self.trace_state("dma.released", &state, Some(guard_id), copy_id);
     }
 }
 
 impl Drop for AccessGuard {
     fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut state = self
+            .access
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        self.access
+            .trace_state("access.release.begin", &state, Some(self.guard_id), None);
         debug_assert!(state.active_accesses > 0);
         if state.active_accesses > 0 {
             state.active_accesses -= 1;
         }
         if state.active_accesses == 0 && state.waiting_dma != 0 {
-            self.0.changed.notify_all();
+            self.access.changed.notify_all();
         }
+        self.access
+            .trace_state("access.released", &state, Some(self.guard_id), None);
     }
 }
 
 impl Drop for DmaGuard {
     fn drop(&mut self) {
-        self.0.release_dma();
+        self.access.release_dma(self.guard_id, self.copy_id);
     }
 }
 
@@ -468,7 +563,7 @@ impl HostBuffer {
         }
     }
 
-    pub(super) fn acquire_dma(&self) -> io::Result<Option<DmaGuard>> {
+    pub(super) fn acquire_dma(&self, copy_id: Option<usize>) -> io::Result<Option<DmaGuard>> {
         if self.guard.is_some() {
             return Err(io::Error::other(
                 "cannot submit DMA using an accessed host-buffer view",
@@ -476,7 +571,7 @@ impl HostBuffer {
         }
         self.access
             .as_ref()
-            .map(|access| Arc::clone(access).acquire_dma())
+            .map(|access| Arc::clone(access).acquire_dma(copy_id))
             .transpose()
     }
 }
@@ -561,6 +656,15 @@ impl HostBuffer {
             },
         )?;
         PyMemoryView::from(host.bind(py).as_any())
+    }
+
+    #[gen_stub(skip)]
+    fn _trace_access_id(&self) -> Option<u64> {
+        self.guard.as_ref().and_then(|guard| {
+            env::var(TRANSFER_TRACE_ENV)
+                .is_ok_and(|value| value == "1")
+                .then_some(guard.guard_id)
+        })
     }
 
     /// Copy the bytes into `buffer`, chip after chip; return once submitted. It runs after the
@@ -1303,7 +1407,7 @@ pub(crate) mod tests {
         let dma_access = Arc::clone(&access);
         let dma_worker = std::thread::spawn(move || {
             started_tx.send(()).unwrap();
-            let dma = dma_access.acquire_dma().unwrap();
+            let dma = dma_access.acquire_dma(None).unwrap();
             dma_tx.send(()).unwrap();
             release_dma_rx.recv().unwrap();
             drop(dma);

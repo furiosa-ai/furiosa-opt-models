@@ -80,11 +80,11 @@ impl PyHostBufferPool {
         buffers
             .try_reserve_exact(buffer_count)
             .map_err(|error| PyMemoryError::new_err(error.to_string()))?;
-        for memory in memories {
+        for (buffer_index, memory) in memories.into_iter().enumerate() {
             buffers.push(PyHostBuffer::from_shared(
                 Arc::new(Mutex::new(memory)),
                 0..buffer_bytes,
-                Some(Arc::new(BufferAccess::default())),
+                Some(Arc::new(BufferAccess::for_pool_buffer(buffer_index))),
             ));
         }
         Ok(Self { buffers })
