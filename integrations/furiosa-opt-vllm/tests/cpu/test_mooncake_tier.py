@@ -204,6 +204,67 @@ def test_failed_vllm_tier_load_releases_page_guards() -> None:
     assert all(buffer.active == 0 for buffer in host.buffers)
 
 
+def test_submit_store_enqueues_deferred_callback() -> None:
+    manager, _, store = _manager()
+    key = OffloadKey(b"hash-store\x00\x00\x00\x00")
+
+    class _Pool:
+        tasks: list[Callable[[], None]]
+
+        def enqueue_store(
+            self, job_id: int, task_count: int, tasks: list[Callable[[], None]]
+        ) -> None:
+            assert job_id == 12
+            assert task_count == 1
+            self.tasks = tasks
+
+    pool = _Pool()
+    manager._pool = pool
+    manager.events = None
+    manager._job_bytes = {}
+
+    manager.submit_store(SimpleNamespace(job_id=12, keys=[key], chunk_ids=[0]))
+
+    assert store.put_calls == []
+    assert len(pool.tasks) == 1
+    assert callable(pool.tasks[0])
+    pool.tasks[0]()
+    assert len(store.put_calls) == 1
+
+
+def test_submit_load_enqueues_deferred_callback() -> None:
+    manager, host, store = _manager()
+    key = OffloadKey(b"hash-load\x00\x00\x00\x00")
+    store.values[_storage_key(key, manager.namespace)] = b"x" * 8 + b"y" * 8
+
+    class _Pool:
+        tasks: list[Callable[[], None]]
+
+        def enqueue_load(
+            self, job_id: int, task_count: int, tasks: list[Callable[[], None]]
+        ) -> None:
+            assert job_id == 13
+            assert task_count == 1
+            self.tasks = tasks
+
+    pool = _Pool()
+    manager._pool = pool
+    manager._load_keys = {}
+    manager._load_success = {}
+    manager._job_bytes = {}
+
+    manager.submit_load(SimpleNamespace(job_id=13, keys=[key], chunk_ids=[1]))
+
+    assert store.get_calls == []
+    assert manager._load_success[13] == [False]
+    assert len(pool.tasks) == 1
+    assert callable(pool.tasks[0])
+    pool.tasks[0]()
+    assert host.buffer(2).payload == b"x" * 8
+    assert host.buffer(3).payload == b"y" * 8
+    assert manager._load_success[13] == [True]
+
+
 @pytest.mark.parametrize(
     ("found", "expected"),
     [
