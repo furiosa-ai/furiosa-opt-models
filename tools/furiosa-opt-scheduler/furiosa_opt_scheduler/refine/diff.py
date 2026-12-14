@@ -10,6 +10,7 @@ from ..ir.rl import RlIr
 from ..ir.schedule import Each, Run, ScheduleIr, Step
 from ..ir.visa import VisaIr
 from ..machine import Machine
+from ..result import Err
 from ..structures.graph import reachable
 
 __all__ = [
@@ -77,6 +78,11 @@ def diff(
     machine: Machine,
 ) -> StructuralDiff:
     """Finds extra HBM spills, non-dependent barriers, transfer downgrades, and PE code overflow."""
+    if isinstance(lower, RlIr) and isinstance(checked := lower.require_complete(), Err):
+        sample = "; ".join(checked.error[:3])
+        raise ValueError(
+            f"incomplete RLIR ({len(lower.unsupported)} unsupported command(s)): {sample}"
+        )
 
     def summarize_graph(
         graph: work.Graph,

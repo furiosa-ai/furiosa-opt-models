@@ -34,7 +34,13 @@ app = App(
 def diff(*, upper: IrInput, lower: IrInput) -> Result[CliOutput, CliError]:
     """Computes origin-grouped structural conservation diffs between adjacent IRs."""
     match (upper, lower):
-        case (ScheduleIr(), visa.VisaIr()) | (visa.VisaIr(), rl.RlIr()):
+        case (ScheduleIr(), visa.VisaIr()):
+            return Ok(refine_diff.diff(upper, lower, Machine(chips=lower.chips)))
+        case (visa.VisaIr(), rl.RlIr()):
+            if isinstance(checked := lower.require_complete(), Err):
+                sample = "; ".join(checked.error[:3])
+                msg = f"incomplete RLIR ({len(lower.unsupported)} unsupported command(s)): {sample}"
+                return Err(CliError(ExitCode.INPUT_ERROR, msg))
             return Ok(refine_diff.diff(upper, lower, Machine(chips=lower.chips)))
         case _:
             msg = (

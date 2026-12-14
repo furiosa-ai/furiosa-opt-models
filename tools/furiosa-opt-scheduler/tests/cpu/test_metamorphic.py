@@ -643,3 +643,26 @@ def test_physics_floor_soundness() -> None:
         fl = cost.floor(sched, v, Shape(()), m)
         tl = cost.estimate(sched, Shape(()), m, visa=v)
         assert fl.duration <= tl.total.lower
+
+
+def test_small_hbm_rw_transfer_bounded() -> None:
+    """Single-burst `Hbm(RW)` stays `< 5 us` while multi-burst unaligned writes pay RMW."""
+    m = Machine()
+    uncont = MemoryContention.UNCONTENDED
+    rw_4b = cost.duration(
+        work.Hbm("slot_1", 4, 4, work.HbmDirection.RW, work.Engine.TDMA), uncont, m
+    )
+    rw_32b = cost.duration(
+        work.Hbm("slot_8", 32, 32, work.HbmDirection.RW, work.Engine.TDMA), uncont, m
+    )
+    assert rw_4b.upper < Duration(5.0)
+    assert rw_32b.upper < Duration(5.0)
+    assert rw_4b.lower > Duration.ZERO
+
+    unaligned = cost.duration(
+        work.Hbm("bulk_u", 262144, 64, work.HbmDirection.WRITE, work.Engine.TDMA), uncont, m
+    )
+    aligned = cost.duration(
+        work.Hbm("bulk_a", 262144, 256, work.HbmDirection.WRITE, work.Engine.TDMA), uncont, m
+    )
+    assert unaligned.lower > aligned.upper

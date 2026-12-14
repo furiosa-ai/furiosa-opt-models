@@ -25,10 +25,7 @@ def render(schedule: ScheduleIr) -> str:
         return tuple(f"{pad}{line}" for line in lines)
 
     def primary_bind(bind: str) -> str:
-        text = bind.strip()
-        while text.startswith("(") and text.endswith(")"):
-            text = text[1:-1].split(",", 1)[0].strip()
-        return text
+        return bind.lstrip(" (").split(",", 1)[0].strip().rstrip(")")
 
     def format_positions(positions: tuple[Position, ...]) -> str:
         if not positions:

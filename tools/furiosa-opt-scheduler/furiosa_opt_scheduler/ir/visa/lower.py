@@ -87,7 +87,10 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
                             Hbm(origin, total_b, max(slice_b, 1), HbmDirection.WRITE, Engine.TDMA),
                         )
                     case _:
-                        return (Sram(origin, total_b, 8, False),)
+                        out_b, _ = bytes_of(
+                            args.output_shape, args.output_element_type or args.input_element_type
+                        )
+                        return (Sram(origin, max(total_b, out_b), 8, False),)
             case VisaOpKind.DMA_GATHER:
                 total_b, slice_b = bytes_of(args.values_shape, args.element_type)
                 return (

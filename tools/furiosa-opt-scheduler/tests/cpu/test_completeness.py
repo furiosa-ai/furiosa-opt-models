@@ -28,7 +28,7 @@ from furiosa_opt_scheduler.ir.schedule import (
 )
 from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor, TrfTensor
 from furiosa_opt_scheduler.ir.visa.span import CallerSpan, pick_callsite
-from furiosa_opt_scheduler.machine import Duration, Machine, MemoryContention
+from furiosa_opt_scheduler.machine import Duration, Interval, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import fit, measure
 from furiosa_opt_scheduler.result import Err, Ok
 from furiosa_opt_scheduler.search import (
@@ -42,7 +42,16 @@ from furiosa_opt_scheduler.search import (
     solve,
     verify,
 )
-from furiosa_opt_scheduler.search.program import BuildOptions, Choice, ChoiceId, build, fission, law
+from furiosa_opt_scheduler.search.program import (
+    BuildOptions,
+    Choice,
+    ChoiceId,
+    ShapeCost,
+    build,
+    fission,
+    law,
+)
+from furiosa_opt_scheduler.search.program.assignment import modulo_bounds
 from furiosa_opt_scheduler.search.program.loops import tile_candidates
 from furiosa_opt_scheduler.search.solver.synthesize import apply_assignment
 from furiosa_opt_scheduler.search.solver.synthesize.order import RunPlan, order_bundles
@@ -2103,3 +2112,293 @@ def test_cli_sram_reserve_tightens_dm_without_altering_floor(
     )
     assert rc_a == cli.ExitCode.OK
     assert "hierarchy" in json.loads(capsys.readouterr().out)
+
+
+def test_shift_carry_dm_wrap_enforces_peak_with_origin_dm() -> None:
+    """`shift=1` DM carries wrap across `origin_peak_dm` even without explicit `DmTensor` decls."""
+    l_pos = (Index(var="l"),)
+    ot0 = (Index(var="l"), Index(var="ot"))
+    ot1 = (Index(var="l"), Index(var="ot1"))
+    r_w0 = Run(
+        bind="w_a",
+        op="LoadA",
+        named="w_a",
+        position=l_pos,
+        operands=(),
+        output="w_a",
+        dma=Dma.TENSOR,
+    )
+    r_p0 = Run(
+        bind="p0",
+        op="PartA",
+        named="p0",
+        position=ot0,
+        operands=(Operand(name="x"), Operand(name="w_a"), Operand(name="acc0")),
+        output="p0",
+        tu=Tu.MAIN,
+    )
+    e0 = Each(
+        axis="OutTile",
+        tile=None,
+        count="out_tiles",
+        var="ot",
+        carry="acc0",
+        bind="q0",
+        init="Carry::zero()",
+        result="p0",
+        body=(r_p0,),
+    )
+    r_m0 = Run(
+        bind="m0",
+        op="MidA",
+        named="m0",
+        position=l_pos,
+        operands=(Operand(name="q0"),),
+        output="m0",
+        tu=Tu.MAIN,
+    )
+    r_w1 = Run(
+        bind="w_b",
+        op="LoadB",
+        named="w_b",
+        position=l_pos,
+        operands=(),
+        output="w_b",
+        dma=Dma.TENSOR,
+    )
+    r_p1 = Run(
+        bind="p1",
+        op="PartB",
+        named="p1",
+        position=ot1,
+        operands=(Operand(name="m0"), Operand(name="w_b"), Operand(name="acc1")),
+        output="p1",
+        tu=Tu.MAIN,
+    )
+    e1 = Each(
+        axis="OutTile",
+        tile=None,
+        count="out_tiles",
+        var="ot1",
+        carry="acc1",
+        bind="q1",
+        init="Carry::zero()",
+        result="p1",
+        body=(r_p1,),
+    )
+    r_attn = Run(
+        bind="attn",
+        op="HeavyAttn",
+        named="attn",
+        position=l_pos,
+        operands=(Operand(name="q1"),),
+        output="attn",
+        tu=Tu.MAIN,
+    )
+    r_m1 = Run(
+        bind="m1",
+        op="Tail",
+        named="m1",
+        position=l_pos,
+        operands=(Operand(name="attn"),),
+        output="m1",
+        tu=Tu.MAIN,
+    )
+    layer = Each(
+        axis="Layer",
+        tile=None,
+        count="layers",
+        var="l",
+        carry="x",
+        bind="layer_out",
+        init="x",
+        result="m1",
+        body=(r_w0, e0, r_m0, r_w1, e1, r_attn, r_m1),
+    )
+    hbm_in = HbmTensor(
+        name="x",
+        scalar=Scalar.BF16,
+        chip=Broadcast(size=4),
+        element=Pair(left=Symbol(symbol="Row"), right=Broadcast(size=64)),
+    )
+    sched = ScheduleIr(
+        family="unit::carry_dm_wrap",
+        chips=4,
+        counts=(("Layer", "layers", 4), ("OutTile", "out_tiles", 4)),
+        tensors=(hbm_in,),
+        body=(layer,),
+    )
+    items = (
+        work.Hbm("w_a", 128_000_000, 256, READ, work.Engine.TDMA),
+        work.Dpe("p0", 4 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+        work.Dpe("m0", 8 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+        work.Hbm("w_b", 128_000_000, 256, READ, work.Engine.TDMA),
+        work.Dpe("p1", 4 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+        work.Dpe("attn", 20 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+        work.Dpe("m1", 8 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+    )
+    w_dm = 33_554_432
+    v_ir = VisaIr(
+        "carry_dm",
+        4,
+        work.Graph(items, ()),
+        origin_peak_dm={"attn": 215_000_000, "w_a": w_dm, "w_b": w_dm},
+        origin_output_dm={"w_a": w_dm, "w_b": w_dm},
+    )
+    m = Machine(chips=4)
+    out = solve(sched, v_ir, Envelope(()), m, Duration.parse("3s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, Envelope(()), m), Ok)
+
+    reg = out.certificate.regimes[0]
+    prog = build(sched, v_ir, reg.envelope, m)
+    by_name = {op.named: i for i, op in enumerate(prog.parameters.operations)}
+    i0, i1, i_att = by_name["w_a"], by_name["w_b"], by_name["attn"]
+    st = reg.assignment.shapes[0]
+    for w_idx in (i0, i1):
+        ch = prog.parameters.choices[w_idx][int(reg.assignment.operations[w_idx].choice)]
+        assert ch.memory is work.MemorySpace.DM and ch.costs[0].out_dm == w_dm
+
+    dm_cap = next(
+        e for e in prog.laws if isinstance(e, law.Capacity) and e.resource == law.ResourceId.DM
+    )
+    assert any(d.owner == i0 and d.wrap and d.amount == w_dm for d in dm_cap.demands)
+    assert any(d.owner == i1 and d.wrap and d.amount == w_dm for d in dm_cap.demands)
+
+    bad_ops = tuple(
+        replace(dec, shift=1) if dec.operation in (i0, i1) else dec
+        for dec in reg.assignment.operations
+    )
+    starts, ends = list(st.starts), list(st.ends)
+    d0 = ends[i0].to_ticks() - starts[i0].to_ticks()
+    d1 = ends[i1].to_ticks() - starts[i1].to_ticks()
+    starts[i0], ends[i0] = Duration.from_ticks(0), Duration.from_ticks(d0)
+    starts[i1], ends[i1] = Duration.from_ticks(d0), Duration.from_ticks(d0 + d1)
+    assert ends[i1].to_ticks() <= starts[i_att].to_ticks()
+    outer_sh = [
+        0 if prog.parameters.operations[i].inner_shift else bad_ops[i].shift
+        for i in range(len(bad_ops))
+    ]
+    pro, epi = modulo_bounds(
+        st.period.to_ticks(), [v.to_ticks() for v in starts], [v.to_ticks() for v in ends], outer_sh
+    )
+    bad_st = replace(
+        st,
+        starts=tuple(starts),
+        ends=tuple(ends),
+        prologue=Duration.from_ticks(pro),
+        epilogue=Duration.from_ticks(epi),
+    )
+    bad_assign = replace(reg.assignment, operations=bad_ops, shapes=(bad_st,))
+    viol = check_assignment(prog, bad_assign)
+    assert viol is not None and viol.site == "cap_dm_s0"
+    bad_out = replace(
+        out, certificate=replace(out.certificate, regimes=(replace(reg, assignment=bad_assign),))
+    )
+    assert isinstance(verify(bad_out, sched, v_ir, Envelope(()), m), Err)
+
+
+def test_order_bundles_spaces_tensor_dmas_around_non_each_runs_and_post_each() -> None:
+    """`order_bundles` spaces tensor DMAs around ready runs and keeps post-`Each` DMAs after it."""
+    ch = Choice(
+        ChoiceId(0),
+        work.ComputeUnit.MAIN,
+        MemoryContention.UNCONTENDED,
+        work.MemorySpace.DM,
+        1,
+        False,
+        1,
+        (ShapeCost(Interval.ZERO),),
+    )
+    pos = (Index(var="l"),)
+    inter = Run(
+        bind="inter",
+        op="Inter",
+        named="inter",
+        position=pos,
+        operands=(),
+        output="inter",
+        dma=Dma.PCIE,
+    )
+    w0_next = Run(
+        bind="w0_next",
+        op="Load0",
+        named="w0",
+        position=(Index(var="l", shift=1),),
+        operands=(),
+        output="w0_next",
+        dma=Dma.TENSOR,
+    )
+    w1_dep = Run(
+        bind="w1",
+        op="Load1",
+        named="w1",
+        position=pos,
+        operands=(Operand(name="inter"),),
+        output="w1",
+        dma=Dma.TENSOR,
+    )
+    pre = Run(
+        bind="pre",
+        op="Pre",
+        named="pre",
+        position=pos,
+        operands=(Operand(name="inter"),),
+        output="pre",
+        tu=Tu.MAIN,
+    )
+    plans_dep = {
+        ("inter", "inter"): RunPlan(ch, shift=0, start=10, dual_unit=False, end=100),
+        ("w0", "w0"): RunPlan(ch, shift=1, start=100, dual_unit=False, end=120),
+        ("w1", "w1"): RunPlan(ch, shift=0, start=100, dual_unit=False, end=120),
+        ("pre", "pre"): RunPlan(ch, shift=0, start=100, dual_unit=False, end=150),
+    }
+    ordered_dep = order_bundles(((inter,), (w0_next,), (w1_dep,), (pre,)), plans_dep)
+    assert [st.bind for st in ordered_dep if isinstance(st, Run)] == [
+        "inter",
+        "w0_next",
+        "pre",
+        "w1",
+    ]
+
+    w1_indep = w1_dep.model_copy(update={"operands": ()})
+    plans_pcie = {
+        ("w0", "w0"): RunPlan(ch, shift=1, start=10, dual_unit=False, end=30),
+        ("w1", "w1"): RunPlan(ch, shift=0, start=15, dual_unit=False, end=35),
+        ("inter", "inter"): RunPlan(ch, shift=0, start=20, dual_unit=False, end=100),
+        ("pre", "pre"): RunPlan(ch, shift=0, start=100, dual_unit=False, end=150),
+    }
+    ordered_pcie = order_bundles(((w0_next,), (w1_indep,), (inter,), (pre,)), plans_pcie)
+    assert [st.bind for st in ordered_pcie if isinstance(st, Run)] == [
+        "w0_next",
+        "inter",
+        "w1",
+        "pre",
+    ]
+
+    att = Run(
+        bind="att",
+        op="Attn",
+        named="att",
+        position=(Index(var="l"), Index(var="h")),
+        operands=(),
+        output="att",
+        tu=Tu.MAIN,
+    )
+    e_att = Each(
+        axis="Head",
+        tile=None,
+        count="heads",
+        var="h",
+        carry="acc",
+        bind="att_out",
+        init="Carry::zero()",
+        result="att",
+        body=(att,),
+    )
+    plans_post = {
+        ("att", "att"): RunPlan(ch, shift=0, start=0, dual_unit=False, end=100),
+        ("w0", "w0"): RunPlan(ch, shift=1, start=100, dual_unit=False, end=120),
+    }
+    ordered_post = order_bundles(((e_att,), (w0_next,)), plans_post)
+    assert [st.bind for st in ordered_post if isinstance(st, Run | Each)] == ["att_out", "w0_next"]

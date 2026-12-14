@@ -43,9 +43,9 @@ class DmScale:
                 for lv in lives
                 if any(uo != origin_key and uo != visa.function for uo in lv.use_origins)
             )
-        elif origin_key in visa.origin_peak_dm:
-            peak = visa.origin_peak_dm[origin_key]
+        elif origin_key in visa.origin_peak_dm or origin_key in visa.origin_output_dm:
             ssa_out = visa.origin_output_dm.get(origin_key, 0)
+            peak = max(visa.origin_peak_dm.get(origin_key, 0), ssa_out)
         else:
             scaled = [
                 DmLive.scale_alloc(

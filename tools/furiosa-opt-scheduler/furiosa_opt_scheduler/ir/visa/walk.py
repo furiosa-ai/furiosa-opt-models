@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from ..work import Allocation, Edge, Item
-from .liveness import RETURN_ORIGIN, LiveTracker
+from ..work import Allocation, Dpe, Edge, Hbm, Item, Link, Sram, Switch, Te, Ve
+from .liveness import RETURN_ORIGIN, DmLive, LiveTracker
 from .lower import lower_op, sram_alloc
 from .schema import RawBranch, RawFor, RawStatement, RawTensorOp, VisaOpKind
 from .span import CallerSpan, OriginKey, extract_origin
@@ -115,12 +115,111 @@ class WalkState:
         self.live.extend_loop(start_inner, end_inner, frozenset(handed_off))
 
     def walk_branch(self, branch: RawBranch) -> None:
-        """Walks both arms of a VISA `Branch` and records join phi uses and aliases."""
-        self.walk(branch.then_branch)
-        self.walk(branch.else_branch)
-        end_br = max(0, self.stmt_idx - 1)
+        """Walks mutually exclusive `Branch` arms, keeping the heavier arm per origin."""
+        start_idx = self.stmt_idx
+        pre_defs = frozenset(self.live.defs)
+
+        def item_weight(item: Item) -> int:
+            match item:
+                case Dpe():
+                    return item.macs
+                case Ve():
+                    return item.ops
+                case Te() | Hbm() | Sram() | Switch() | Link():
+                    return item.bytes_count
+
+        def fork_arm(stmts: tuple[RawStatement, ...]) -> WalkState:
+            live = LiveTracker(
+                dict(self.live.aliases),
+                dict(self.live.defs),
+                dict(self.live.last_use),
+                {k: set(v) for k, v in self.live.uses.items()},
+            )
+            arm = WalkState(
+                self.fn_name, self.chips, self.origin_map,
+                producers=dict(self.producers), live=live, stmt_idx=start_idx,
+            )  # fmt: skip
+            arm.walk(stmts)
+            return arm
+
+        def arm_rank(arm: WalkState) -> tuple[int, int, int]:
+            lives = tuple(
+                DmLive(
+                    buf.origin,
+                    buf.allocated,
+                    buf.live,
+                    buf.def_stmt,
+                    arm.live.last_use[var],
+                    tuple(sorted(arm.live.uses[var])),
+                    buf.axes,
+                )  # fmt: skip
+                for var, buf in arm.live.defs.items()
+                if var not in pre_defs
+            )
+            return (
+                DmLive.sweep_peak(lives),
+                sum(item_weight(it) for it in arm.items),
+                len(arm.items),
+            )
+
+        then_st, else_st = fork_arm(branch.then_branch), fork_arm(branch.else_branch)
+        self.stmt_idx = max(then_st.stmt_idx, else_st.stmt_idx)
+
+        t_items: dict[str, list[tuple[Item, tuple[CallerSpan, ...]]]] = {}
+        e_items: dict[str, list[tuple[Item, tuple[CallerSpan, ...]]]] = {}
+        for item, span in zip(then_st.items, then_st.spans, strict=True):
+            t_items.setdefault(item.origin, []).append((item, span))
+        for item, span in zip(else_st.items, else_st.spans, strict=True):
+            e_items.setdefault(item.origin, []).append((item, span))
+        for orig in dict.fromkeys(it.origin for it in (*then_st.items, *else_st.items)):
+            tl, el = t_items.get(orig, []), e_items.get(orig, [])
+            tk = (sum(item_weight(it) for it, _ in tl), len(tl))
+            ek = (sum(item_weight(it) for it, _ in el), len(el))
+            for item, span in tl if tk >= ek else el:
+                self.items.append(item)
+                self.spans.append(span)
+
+        t_allocs: dict[str, list[Allocation]] = {}
+        e_allocs: dict[str, list[Allocation]] = {}
+        for alloc in then_st.allocs:
+            t_allocs.setdefault(alloc.origin, []).append(alloc)
+        for alloc in else_st.allocs:
+            e_allocs.setdefault(alloc.origin, []).append(alloc)
+        for orig in dict.fromkeys(a.origin for a in (*then_st.allocs, *else_st.allocs)):
+            ta, ea = t_allocs.get(orig, []), e_allocs.get(orig, [])
+            self.allocs.extend(
+                ta if sum(a.allocated for a in ta) >= sum(a.allocated for a in ea) else ea
+            )
+
+        self.edges.extend(dict.fromkeys((*then_st.edges, *else_st.edges)))
+        for var in pre_defs:
+            self.live.last_use[var] = max(then_st.live.last_use[var], else_st.live.last_use[var])
+            self.live.uses[var] = then_st.live.uses[var] | else_st.live.uses[var]
+
+        pick_then = arm_rank(then_st) >= arm_rank(else_st)
+        win = then_st if pick_then else else_st
+        for var, buf in win.live.defs.items():
+            if var not in pre_defs:
+                self.live.defs[var] = buf
+                self.live.last_use[var] = win.live.last_use[var]
+                self.live.uses[var] = set(win.live.uses[var])
+        self.live.aliases.update(win.live.aliases)
+        self.producers.update(win.producers)
+
+        end_br = max(start_idx, self.stmt_idx - 1)
         for phi in branch.phi_functions:
-            self.live.use(phi.rhs1, end_br, self.fn_name)
-            self.live.use(phi.rhs2, end_br, self.fn_name)
-            if phi.rhs1 is not None and phi.lhs is not None:
-                self.live.alias(phi.lhs, phi.rhs1)
+            primary, fallback = (phi.rhs1, phi.rhs2) if pick_then else (phi.rhs2, phi.rhs1)
+            chosen = (
+                primary
+                if primary is not None and self.live.root(primary) in self.live.defs
+                else fallback
+                if fallback is not None and self.live.root(fallback) in self.live.defs
+                else primary
+                if primary is not None
+                else fallback
+            )
+            self.live.use(chosen, end_br, self.fn_name)
+            if chosen is not None and phi.lhs is not None:
+                self.live.alias(phi.lhs, chosen)
+                if chosen in self.producers:
+                    self.producers[phi.lhs] = self.producers[chosen]

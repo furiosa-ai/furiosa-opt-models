@@ -68,14 +68,16 @@ def build_choices(
             isinstance(it, work.Hbm | work.Sram | work.Switch | work.Link) for it in items
         )
         pure_io = bool(items) and all(isinstance(it, work.Hbm | work.Link) for it in items)
+        in_dm = op.named in visa.origin_peak_dm or op.named in visa.origin_output_dm
+        origin_key = op.named if in_dm else run.bind
+        dm_out = not is_indirect and visa.origin_output_dm.get(origin_key, 0) > 0
+        io_mem = MemorySpace.DM if dm_out else MemorySpace.HBM
         mems = (
             layout.legal_memories(dma_only=dma_only, indirect=is_indirect, pure_io=pure_io)
             if layout is not None
-            else (
-                (MemorySpace.HBM,)
-                if (dma_only or is_indirect or pure_io)
-                else (MemorySpace.DM, MemorySpace.HBM)
-            )
+            else (io_mem,)
+            if (dma_only or is_indirect or pure_io)
+            else (MemorySpace.DM, MemorySpace.HBM)
         )
         has_dm = MemorySpace.DM in mems
         buses = (
@@ -97,11 +99,6 @@ def build_choices(
         trf_al = trf_allocs.get(op.named) or trf_allocs.get(run.bind) or ()
         vrf_al = vrf_allocs.get(op.named) or vrf_allocs.get(run.bind) or ()
         fallback_dm = max((a.live for a in dm_al), default=0)
-        origin_key = (
-            op.named
-            if (op.named in visa.origin_peak_dm or op.named in visa.origin_output_dm)
-            else run.bind
-        )
         ax_keys: frozenset[str] = (
             frozenset({each.axis.lower(), each.count.lower()}) if each is not None else frozenset()
         )

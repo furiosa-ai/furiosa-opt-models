@@ -36,7 +36,7 @@ from furiosa_opt_scheduler.ir.schedule import (
     ScheduleIr,
     Tu,
 )
-from furiosa_opt_scheduler.ir.schedule.layout import DmTensor
+from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor
 from furiosa_opt_scheduler.ir.visa.liveness import DmLive
 from furiosa_opt_scheduler.machine import Duration, Interval
 from furiosa_opt_scheduler.refine import measure
@@ -819,3 +819,247 @@ def test_visa_sto_trf_nested_fetch_and_trf_mac_rows(tmp_path: Path) -> None:
     trf_allocs = vir.group_allocs(work.MemorySpace.TRF)["trf_w"]
     assert trf_allocs[0].live == 8 * 512
     assert trf_allocs[0].allocated == 8 * 512
+
+
+def test_visa_sram_broadcast_uses_max_bytes(tmp_path: Path) -> None:
+    """`Sram -> Sram` DMA lowers using `max(in_bytes, out_bytes)` for broadcasts and gathers."""
+    sram_small = {
+        "region": "Sram",
+        "mappings": {
+            "Partitioning": {"Broadcast": {"size": 16}},
+            "InSlice": {"Broadcast": {"size": 128}},
+        },
+    }
+    sram_wide = {
+        "region": "Sram",
+        "mappings": {
+            "Partitioning": {"Broadcast": {"size": 512}},
+            "InSlice": {"Broadcast": {"size": 128}},
+        },
+    }
+    sram_gather_in = {
+        "region": "Sram",
+        "mappings": {
+            "Partitioning": {"Broadcast": {"size": 64}},
+            "InSlice": {"Broadcast": {"size": 512}},
+        },
+    }
+    sram_gather_out = {
+        "region": "Sram",
+        "mappings": {
+            "Partitioning": {"Broadcast": {"size": 16}},
+            "InSlice": {"Broadcast": {"size": 512}},
+        },
+    }
+    doc = {
+        "launches": [["step", {"chip": 1}]],
+        "functions": {
+            "step": {
+                "body": [
+                    {
+                        "metadata": {"origin": "bcast_scales"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Sram",
+                                        "output_buffer_type": "Sram",
+                                        "input_shape": sram_small,
+                                        "input_element_type": "Float32",
+                                        "output_shape": sram_wide,
+                                        "output_element_type": "Float32",
+                                    },
+                                    "output": {"Fresh": 1},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "gather_act"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Sram",
+                                        "output_buffer_type": "Sram",
+                                        "input_shape": sram_gather_in,
+                                        "input_element_type": "Bfloat16",
+                                        "output_shape": sram_gather_out,
+                                        "output_element_type": "Bfloat16",
+                                    },
+                                    "output": {"Fresh": 2},
+                                }
+                            }
+                        },
+                    },
+                ]
+            }
+        },
+    }
+    path = tmp_path / "sram_bcast.visa.json"
+    path.write_text(json.dumps(doc))
+    loaded = visa.load(path)
+    assert isinstance(loaded, Ok)
+    by_origin = {item.origin: item for item in loaded.value.graph.items}
+    assert by_origin["bcast_scales"] == work.Sram("bcast_scales", 262144, 8, False)
+    assert by_origin["gather_act"] == work.Sram("gather_act", 65536, 8, False)
+
+
+def test_visa_branch_takes_heavier_arm(tmp_path: Path) -> None:
+    """Mutually exclusive VISA `Branch` arms take the heavier arm per origin and max peak DM."""
+    dm_32k = {
+        "region": "Sram",
+        "mappings": {
+            "Partitioning": {"Broadcast": {"size": 64}},
+            "InSlice": {"Broadcast": {"size": 256}},
+        },
+    }
+    dm_256k = {
+        "region": "Sram",
+        "mappings": {
+            "Partitioning": {"Broadcast": {"size": 512}},
+            "InSlice": {"Broadcast": {"size": 256}},
+        },
+    }
+    then_op = {
+        "metadata": {"origin": "br_op"},
+        "kind": {
+            "TensorOp": {
+                "Dma": {
+                    "args": {
+                        "input_buffer_type": "Dram",
+                        "output_buffer_type": "Sram",
+                        "input_shape": dm_32k,
+                        "input_element_type": "Bfloat16",
+                        "output_shape": dm_32k,
+                        "output_element_type": "Bfloat16",
+                    },
+                    "output": {"Fresh": 10},
+                }
+            }
+        },
+    }
+    else_op = {
+        "metadata": {"origin": "br_op"},
+        "kind": {
+            "TensorOp": {
+                "Dma": {
+                    "args": {
+                        "input_buffer_type": "Dram",
+                        "output_buffer_type": "Sram",
+                        "input_shape": dm_256k,
+                        "input_element_type": "Bfloat16",
+                        "output_shape": dm_256k,
+                        "output_element_type": "Bfloat16",
+                    },
+                    "output": {"Fresh": 20},
+                }
+            }
+        },
+    }
+    consumer = {
+        "metadata": {"origin": "use_op"},
+        "kind": {
+            "TensorOp": {
+                "Dma": {
+                    "args": {
+                        "input_buffer_type": "Sram",
+                        "output_buffer_type": "Dram",
+                        "input_shape": dm_256k,
+                        "input_element_type": "Bfloat16",
+                    },
+                    "input": 30,
+                }
+            }
+        },
+    }
+    doc = {
+        "launches": [["step", {"chip": 1}]],
+        "functions": {
+            "step": {
+                "body": [
+                    {
+                        "kind": {
+                            "Branch": {
+                                "then_branch": [then_op],
+                                "else_branch": [else_op],
+                                "phi_functions": [{"lhs": 30, "rhs1": 10, "rhs2": 20}],
+                            }
+                        }
+                    },
+                    consumer,
+                ]
+            }
+        },
+    }
+    path = tmp_path / "branch_max.visa.json"
+    path.write_text(json.dumps(doc))
+    loaded = visa.load(path)
+    assert isinstance(loaded, Ok)
+    vir = loaded.value
+    br_items = vir.by_origin("br_op")
+    assert len(br_items) == 1
+    assert br_items[0] == work.Hbm("br_op", 262144, 512, work.HbmDirection.READ, work.Engine.TDMA)
+    assert vir.origin_peak_dm["br_op"] == 262144
+    assert vir.origin_output_dm["br_op"] == 262144
+
+
+def test_render_peels_nested_tuple_carry_bind() -> None:
+    """`schedule.render` peels arbitrarily nested left-associated tuple binds cleanly."""
+    hbm = HbmTensor(
+        name="x",
+        scalar=Scalar.BF16,
+        chip=Symbol(symbol="C"),
+        element=Pair(left=Symbol(symbol="R"), right=Broadcast(size=64)),
+    )
+    for bind, carry in (
+        ("(layer_out, _)", "(x, a)"),
+        ("((layer_out, _), _)", "((x, a), b)"),
+        ("((((layer_out, _), _), _), _)", "((((x, a), b), c), d)"),
+    ):
+        sched = ScheduleIr(
+            family="unit::nested_carry",
+            chips=4,
+            counts=(schedule.CountDecl("Layer", "layers", 2),),
+            tensors=(hbm,),
+            body=(
+                Each(
+                    axis="Layer",
+                    tile=None,
+                    count="layers",
+                    var="l",
+                    carry=carry,
+                    init=carry,
+                    bind=bind,
+                    result=carry,
+                    body=(),
+                ),
+            ),
+        )
+        ret_line = schedule.render(sched).splitlines()[-2]
+        assert ret_line == "    layer_out"
+        assert "(" not in ret_line and ")" not in ret_line
+
+
+def test_refiner_diff_fails_closed_on_unsupported_rlir(
+    fixtures_dir: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`refiner diff` rejects RLIR dumps with unsupported commands and passes complete ones."""
+    v_path = fixtures_dir / "visa.json"
+    r_path = fixtures_dir / "rlir_v2.json"
+    assert cli.main(["refiner", "diff", "--upper", str(v_path), "--lower", str(r_path)]) == (
+        cli.ExitCode.OK
+    )
+    capsys.readouterr()
+
+    raw = json.loads(r_path.read_text(encoding="utf-8"))
+    for cmd in raw["commands"]:
+        cmd.pop("work", None)
+    untyped = tmp_path / "untyped_rlir.json"
+    untyped.write_text(json.dumps(raw), encoding="utf-8")
+
+    rc = cli.main(["refiner", "diff", "--upper", str(v_path), "--lower", str(untyped)])
+    captured = capsys.readouterr()
+    assert rc == cli.ExitCode.INPUT_ERROR
+    assert captured.out == ""
+    assert "4 unsupported command(s)" in captured.err

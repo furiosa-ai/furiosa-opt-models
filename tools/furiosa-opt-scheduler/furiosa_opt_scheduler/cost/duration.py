@@ -89,10 +89,12 @@ def duration(item: work.Item, contention: MemoryContention, machine: Machine) ->
                 write_bytes = item.bytes_count * item.replicas * pad_ratio(burst, HBM_WRITE_SECTOR)
                 transfer = transfer.max(write_bytes / (switch.rate * occupancy))
             issue = dma.launch * (1.0 + max(0, item.replicas - 1) / dma.fifo_depth)
+            bursts = (item.bytes_count + burst - 1) // burst
+            wave = chip.slices * dma.fifo_depth
             penalty = (
-                hbm.partial_burst_penalty * amplification
+                hbm.partial_burst_penalty * ((bursts / wave) * (amplification**0.5))
                 if item.direction.is_write and unaligned_burst
-                else dma.launch * (HBM_READ_SECTOR / burst - 1.0)
+                else dma.launch * min(max(0, bursts - 1), HBM_READ_SECTOR / burst - 1.0)
                 if burst < HBM_READ_SECTOR
                 else Interval.ZERO
             )
