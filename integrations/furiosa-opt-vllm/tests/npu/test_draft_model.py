@@ -123,7 +123,6 @@ def test_matches_standalone(config: VllmConfig, draft: Draft, standalone: Decode
             prompt_token_ids=prompt,
             mm_features=[],
             sampling_params=SamplingParams(temperature=0),
-            generator=None,
             block_ids=(tables[req_id],),
             num_computed_tokens=0,
             output_token_ids=[],

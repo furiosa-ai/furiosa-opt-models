@@ -1,26 +1,16 @@
-"""vLLM's cache layouts that the plugin reports, the spec vLLM assigns a group's layers, and the
-blocks a copy to or from host memory moves at once."""
+"""vLLM's cache layouts that the plugin reports and the blocks a host/device copy moves at once."""
 
 from __future__ import annotations
 
 from itertools import pairwise
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 from vllm.v1.kv_cache_layout import KVCacheLayout
-
-if TYPE_CHECKING:
-    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec
-
 
 # The layouts in which each layer's blocks fill one contiguous range, as a layer's view reads them.
 LAYOUTS: Final = tuple(
     layout.name for layout in KVCacheLayout if layout.is_layer_compact and layout.is_block_compact
 )
-
-
-def assigned(group: KVCacheGroup, layer: str) -> KVCacheSpec:
-    """The cache spec vLLM assigned to `layer` within `group`."""
-    return group.kv_cache_specs[layer]
 
 
 def runs(device: list[int], host: list[int], chips: int) -> list[tuple[int, int, int]]:

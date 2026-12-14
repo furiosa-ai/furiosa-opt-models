@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, assert_never, final
+from typing import TYPE_CHECKING, assert_never, cast, final
 
 from typing_extensions import override
 from vllm.distributed import (
@@ -35,6 +35,7 @@ from furiosa_opt_vllm.multimodal import Media
 from furiosa_opt_vllm.selection import Sampling, Speculation
 
 if TYPE_CHECKING:
+    from torch import nn
     from vllm.config import VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
     from vllm.lora.request import LoRARequest
@@ -75,12 +76,15 @@ class FuriosaWorker(WorkerBase):
         if (chips := self.parallel_config.assigned_physical_gpu_ids) is not None:
             set_assigned_physical_gpu_ids(chips)
         set_random_seed(self.model_config.seed)
-        if self.vllm_config.kv_transfer_config is not None:
-            # A KV connector reads its rank from vLLM's process groups: this process is rank 0
-            # of 1, holding every chip's cache.
+        if (
+            self.vllm_config.kv_transfer_config is not None
+            or self.vllm_config.ec_transfer_config is not None
+        ):
+            # Connectors read their rank from vLLM's process groups: this process is rank 0 of 1.
             init_distributed_environment(1, 0, self.distributed_init_method, 0, backend="gloo")
             ensure_model_parallel_initialized(1, 1)
         self.runner = FuriosaModelRunner(self.vllm_config)
+        self.model_runner = cast("nn.Module", cast("object", self.runner))
         # The worker half of an encoder cache connector, when the config names one.
         ensure_ec_transfer_initialized(self.vllm_config)
 
@@ -92,6 +96,7 @@ class FuriosaWorker(WorkerBase):
         finally:
             ensure_ec_transfer_shutdown()
             self.runner = None
+            self.model_runner = None
 
     def get_kv_connector_handshake_metadata(
         self,
@@ -142,6 +147,7 @@ class FuriosaWorker(WorkerBase):
             case Media():
                 model.features.clear()
                 model.transfers.clear()
+                model.connector.reset()
             case None | Decoder():
                 pass
             case _:

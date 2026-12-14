@@ -34,6 +34,8 @@ def test_scores_prompt(tokenizer: PreTrainedTokenizerBase, cached: bool) -> None
         case _:
             raise TypeError("untokenized chat rendering must return text")
     asked = [tokenizer.encode(word, add_special_tokens=False)[0] for word in (" Paris", " Tokyo")]
+    length = len(prompt["prompt_token_ids"])
+    asked_rows = np.tile(np.array(asked, dtype=np.int32), (length - 1 - START, 1))
     with leased_llm(
         CHECKPOINT,
         revision=INVENTORY.revisions[CHECKPOINT],
@@ -50,13 +52,12 @@ def test_scores_prompt(tokenizer: PreTrainedTokenizerBase, cached: bool) -> None
                 SamplingParams(
                     temperature=0,
                     max_tokens=1,
-                    prompt_logprob_token_ids=asked,
+                    prompt_logprob_token_ids=asked_rows,
                     prompt_logprob_start=START,
                     skip_reading_prefix_cache=not cached,
                 ),
             )
         )
-    length = len(prompt["prompt_token_ids"])
     assert length > BUDGET and full.prompt_logprobs is not None
     if cached:
         assert scored.num_cached_tokens > START

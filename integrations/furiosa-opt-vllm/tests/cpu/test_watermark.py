@@ -17,7 +17,6 @@ from vllm.engine.arg_utils import EngineArgs
 from vllm.v1.outputs import LogprobsLists
 from vllm.v1.watermarking import DualKeyGumbelWatermarker, create_watermarker
 
-from furiosa_opt_vllm.replay import Replay
 from furiosa_opt_vllm.selection import Sampling, choose
 from furiosa_opt_vllm.states import CachedRequestState
 
@@ -39,7 +38,11 @@ GUMBEL: Final = Watermark(key=7, context_width=WIDTH)
 
 
 def configured(
-    checkpoint: Path, watermark: Watermark, mode: LogprobsMode = "raw_logprobs"
+    checkpoint: Path,
+    watermark: Watermark,
+    mode: LogprobsMode = "raw_logprobs",
+    *,
+    masks: bool = False,
 ) -> VllmConfig:
     """vLLM's configuration of the checkpoint in `checkpoint`, served with `watermark`."""
     return EngineArgs(
@@ -47,6 +50,7 @@ def configured(
         dtype="bfloat16",
         skip_tokenizer_init=True,
         logprobs_mode=mode,
+        return_sampling_mask=masks,
         watermark_config={**watermark},
     ).create_engine_config()
 
@@ -56,9 +60,9 @@ def scores(rows: int) -> torch.Tensor:
     return torch.randn(rows, VOCAB, generator=torch.Generator().manual_seed(0))
 
 
-def selected(config: VllmConfig, requests: Sequence[CachedRequestState]) -> Sampling:
-    """The runner's selection for `config`, which serves `requests` without speculation."""
-    sampling = choose(config, None, None, {request.req_id: request for request in requests})
+def selected(config: VllmConfig) -> Sampling:
+    """The runner's selection for `config` without speculation."""
+    sampling = choose(config, None, None)
     assert isinstance(sampling, Sampling)
     return sampling
 
@@ -68,9 +72,8 @@ def drawn(
 ) -> tuple[list[int], LogprobsLists | None]:
     """The token and logprobs the runner's selection for `config` draws for each of `requests` from
     its row of `logits`."""
-    replay = Replay.of(requests, set(range(len(requests))), masks=False)
-    tokens, logprobs, _ = selected(config, requests).sample(
-        logits.clone(), batch(requests, vocabulary=VOCAB, config=config), replay
+    tokens, logprobs, _ = selected(config).sample(
+        logits.clone(), batch(requests, vocabulary=VOCAB, config=config)
     )
     return [token for (token,) in tokens], logprobs
 
@@ -79,9 +82,8 @@ def unwatermarked(
     requests: Sequence[CachedRequestState], logits: torch.Tensor, mode: LogprobsMode
 ) -> tuple[list[int], LogprobsLists | None]:
     """The token and logprobs the host sampler draws for each of `requests` without a watermark."""
-    replay = Replay.of(requests, set(range(len(requests))), masks=False)
     tokens, logprobs, _ = Sampling().sample(
-        logits.clone(), batch(requests, vocabulary=VOCAB, logprobs_mode=mode), replay
+        logits.clone(), batch(requests, vocabulary=VOCAB, logprobs_mode=mode)
     )
     return [token for (token,) in tokens], logprobs
 
@@ -188,7 +190,7 @@ def test_watermarks_eligible(served: Path) -> None:
 @pytest.mark.usefixtures("platform_env")
 def test_keeps_support(served: Path) -> None:
     """Watermarking changes token selection without changing the processed sampling support."""
-    config = configured(served, GUMBEL, "processed_logprobs")
+    config = configured(served, GUMBEL, "processed_logprobs", masks=True)
     requests = [
         admitted(
             f"r{index}",
@@ -199,9 +201,8 @@ def test_keeps_support(served: Path) -> None:
         for index in range(4)
     ]
     logits = scores(4)
-    replay = Replay.of(requests, set(range(4)), masks=True)
-    tokens, _, masks = selected(config, requests).sample(
-        logits.clone(), batch(requests, vocabulary=VOCAB, config=config), replay
+    tokens, _, masks = selected(config).sample(
+        logits.clone(), batch(requests, vocabulary=VOCAB, config=config)
     )
     kept = logits.topk(3).indices.sort().values
     assert masks is not None and masks.to_nested_list() == kept.numpy().tolist()

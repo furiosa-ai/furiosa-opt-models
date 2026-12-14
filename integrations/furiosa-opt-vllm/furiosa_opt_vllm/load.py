@@ -54,7 +54,7 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
                 runner.model = Media(encoder, device, transfers=transfers, connector=connector)
             case loaded:
                 raise NotImplementedError(f"{type(loaded).__name__} is no media encoder")
-        runner.selection = selection.choose(config, runner.speculative, None, runner.requests)
+        runner.selection = selection.choose(config, runner.speculative, None)
         return
     decoder = Decoder.load(config)
     model = decoder.model
@@ -77,4 +77,4 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
         assert spec is not None, "a load for adapters selects a model that runs them"
         runner.adapters = lora.Adapters(config.lora_config, spec, config.model_config.max_model_len)
     runner.model = decoder
-    runner.selection = selection.choose(config, runner.speculative, decoder, runner.requests)
+    runner.selection = selection.choose(config, runner.speculative, decoder)

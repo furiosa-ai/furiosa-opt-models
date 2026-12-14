@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -621,6 +622,11 @@ def speculative(config: VllmConfig, section: Section) -> Speculative | None:
             "speculative_config.rejection_sample_method",
             "requires speculative_config.rejection_sample_method=standard",
         )
+    if settings.enable_adaptive_verification:
+        raise Refused(
+            "speculative_config.enable_adaptive_verification",
+            "requires speculative_config.enable_adaptive_verification=false",
+        )
     model = config.model_config
     if model and (
         model.is_hybrid or model.hf_text_config.model_type in ("mamba", "mamba2", "bamba")
@@ -632,11 +638,17 @@ def speculative(config: VllmConfig, section: Section) -> Speculative | None:
         case Method.NGRAM:
             return method
         case Method.SUFFIX:
-            # vLLM's suffix proposer drafts its configured count, which the schedule would shrink.
-            if settings.uses_dynamic_speculative_decoding():
+            if importlib.util.find_spec("arctic_inference") is None:
+                raise ImportError(
+                    "suffix decoding requires arctic-inference (install furiosa-opt-vllm[suffix])"
+                )
+            if (
+                settings.suffix_decoding_corpus_tokens
+                != type(settings).suffix_decoding_corpus_tokens
+            ):
                 raise Refused(
-                    "speculative_config.num_speculative_tokens_per_batch_size",
-                    "takes no num_speculative_tokens_per_batch_size for suffix decoding",
+                    "speculative_config.suffix_decoding_corpus_tokens",
+                    "takes no suffix_decoding_corpus_tokens",
                 )
             return method
         case Method.MODEL:

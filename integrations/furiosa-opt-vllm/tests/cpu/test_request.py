@@ -174,7 +174,7 @@ def test_continues_stream(runner: Runner) -> None:
         stream's alone."""
         update(runner, step)
         even = {req_id: [torch.zeros(32)] for req_id in step.num_scheduled_tokens}
-        drawn, _, _ = draw(runner, even, step, None)
+        drawn, _, _ = draw(runner, even, None)
         return {req_id: tokens[0] for req_id, tokens in drawn.items()}
 
     first = sampled(resent({"a": ([1, 2], []), "b": ([1, 2], [])}, params))
@@ -189,9 +189,14 @@ def test_continues_stream(runner: Runner) -> None:
 
 
 def test_scores_prompt(runner: Runner) -> None:
-    """The first output reports requested token scores from the named prompt row onward."""
+    """The first output reports 2D requested token scores and masks -1 padding to -inf."""
     params = SamplingParams(
-        temperature=0, prompt_logprob_token_ids=np.array([3, 5]), prompt_logprob_start=1
+        temperature=0,
+        prompt_logprob_token_ids=np.array([[3, 5], [2, -1]], dtype=np.int32),
+        prompt_logprob_start=1,
+    )
+    params.verify(
+        runner.vllm_config.model_config, None, runner.vllm_config.structured_outputs_config, None
     )
     update(runner, resent({"a": ([1, 2, 3, 4], [])}, params))
     # Each prompt row but the last scores the vocabulary differently.
@@ -201,7 +206,11 @@ def test_scores_prompt(runner: Runner) -> None:
 
     output = report(runner, {"a": [7]}, None, None)
 
-    expected = rows[1:].log_softmax(-1)[:, [3, 5]]
+    logprobs = rows[1:].log_softmax(-1)
+    expected = torch.tensor(
+        [[logprobs[0, 3], logprobs[0, 5]], [logprobs[1, 2], float("-inf")]],
+        dtype=torch.float32,
+    )
     assert torch.equal(output.prompt_token_id_logprobs_dict["a"], expected)
 
 
@@ -209,9 +218,12 @@ def test_omits_cached(runner: Runner) -> None:
     """A prefix hit past the requested start omits prompt scores, as vLLM does."""
     params = SamplingParams(
         temperature=0,
-        prompt_logprob_token_ids=np.array([3, 5]),
+        prompt_logprob_token_ids=np.array([[3, 5], [3, 5]], dtype=np.int32),
         prompt_logprob_start=1,
         skip_reading_prefix_cache=False,
+    )
+    params.verify(
+        runner.vllm_config.model_config, None, runner.vllm_config.structured_outputs_config, None
     )
     step = resent({"a": ([1, 2, 3, 4], [])}, params)
     step.scheduled_new_reqs[0].num_computed_tokens = 2
@@ -228,38 +240,94 @@ def test_restores_draw(runner: Runner, resend: bool) -> None:
     params = SamplingParams(temperature=1, seed=7)
     step = resent({"a": ([1, 2], [])}, params)
     update(runner, step)
-    first, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
+    first, _, _ = draw(runner, {"a": [torch.zeros(32)]}, None)
     _ = report(runner, first, None, None)
     step = resent({"a": ([1, 2], [])}, params) if resend else schedule(runner, {}, {"a": 0}, {})
 
     update(runner, step)
-    resumed, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
+    resumed, _, _ = draw(runner, {"a": [torch.zeros(32)]}, None)
 
     assert resumed == first
 
 
 def test_restores_pending(runner: Runner) -> None:
-    """Rollback repeats outstanding draws; scheduler confirmation and completion release them."""
+    """Rollback repeats outstanding draws; completion releases request state."""
     params = SamplingParams(temperature=1, seed=7)
     step = resent({"a": ([1, 2], [])}, params)
     update(runner, step)
     expected = []
     for _ in range(3):
-        drawn, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
+        drawn, _, _ = draw(runner, {"a": [torch.zeros(32)]}, None)
         report(runner, drawn, None, None)
         expected.extend(drawn["a"])
 
     update(runner, resent({"a": ([1, 2], expected[:1])}, params))
     resumed = []
     for _ in range(2):
-        drawn, _, _ = draw(runner, {"a": [torch.zeros(32)]}, step, None)
+        drawn, _, _ = draw(runner, {"a": [torch.zeros(32)]}, None)
         report(runner, drawn, None, None)
         resumed.extend(drawn["a"])
     assert resumed == expected[1:]
     update(runner, schedule(runner, {}, {"a": 3}, {}))
-    assert runner.draws == {}
     update(runner, replace(SchedulerOutput.make_empty(), finished_req_ids={"a"}))
-    assert runner.requests == {} and runner.draws == {}
+    assert runner.requests == {} and runner.input_batch.req_id_to_index == {}
+
+
+def test_preserves_unscheduled_and_retires_preempted(runner: Runner) -> None:
+    """Unscheduled live requests keep slots and pooling caches; preemption retires them."""
+    from typing import cast
+
+    from vllm import PoolingParams
+    from vllm.model_executor.layers.pooler.abstract import Pooler, PoolingParamsUpdate
+
+    class _Pooler:
+        def get_pooling_updates(self, task: str) -> PoolingParamsUpdate:
+            assert task == "embed"
+            return PoolingParamsUpdate(requires_token_ids=True)
+
+    runner.pooler = cast("Pooler", cast("object", _Pooler()))
+    step = SchedulerOutput(
+        scheduled_new_reqs=[
+            NewRequestData(
+                req_id=req_id,
+                prompt_token_ids=[1, 2, 3, 4],
+                mm_features=[],
+                sampling_params=None,
+                pooling_params=PoolingParams(task="embed"),
+                block_ids=([0],),
+                num_computed_tokens=0,
+                lora_request=None,
+                prefill_token_ids=[1, 2, 3, 4],
+            )
+            for req_id in ("a", "b")
+        ],
+        scheduled_cached_reqs=CachedRequestData.make_empty(),
+        num_scheduled_tokens={"a": 2, "b": 2},
+        total_num_scheduled_tokens=4,
+        scheduled_spec_decode_tokens={},
+        scheduled_encoder_inputs={},
+        finished_req_ids=set(),
+        free_encoder_mm_hashes=[],
+    )
+    update(runner, step)
+    slot_a = runner.input_batch.req_id_to_index["a"]
+    slot_b = runner.input_batch.req_id_to_index["b"]
+    assert runner.input_batch.pooling_params[slot_a].requires_token_ids is True
+    chunk = torch.ones(2, 4)
+    runner.input_batch.pooling_states[slot_a].hidden_states_cache.append(chunk)
+
+    # Interleaved step schedules only request b: request a stays resident with its cache intact.
+    update(runner, schedule(runner, {}, {"b": 0}, {}))
+    assert runner.input_batch.req_ids == ["b"]
+    assert runner.input_batch.req_id_to_index["a"] == slot_a
+    assert runner.input_batch.pooling_states[slot_a].hidden_states_cache == [chunk]
+
+    # Preempting request a frees its slot, cache, and runner state.
+    update(runner, replace(schedule(runner, {}, {"b": 0}, {}), preempted_req_ids={"a"}))
+    assert "a" not in runner.requests
+    assert "a" not in runner.input_batch.req_id_to_index
+    assert slot_a not in runner.input_batch.pooling_states
+    assert runner.input_batch.req_id_to_index["b"] == slot_b
 
 
 def test_prompt_prefix() -> None:

@@ -17,7 +17,7 @@ from vllm.v1.worker.cpu.states import CPURequestState
 from vllm.v1.worker.gpu.sample.logits_processor import build_custom_logits_processors
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterable, Mapping, Sequence
 
     from numpy.typing import NDArray
     from vllm.config.model import LogprobsMode
@@ -39,7 +39,6 @@ class CachedRequestState:
     prompt_token_ids: list[int] | None
     mm_features: list[MultiModalFeatureSpec]
     sampling_params: SamplingParams | None
-    generator: torch.Generator | None
     block_ids: tuple[list[int], ...]
     num_computed_tokens: int
     output_token_ids: list[int]
@@ -61,8 +60,7 @@ class CachedRequestState:
         return self.num_prompt_tokens + len(self.output_token_ids)
 
     def get_token_id(self, idx: int) -> int:
-        n_prompt = self.num_prompt_tokens
-        if idx < n_prompt:
+        if idx < (n_prompt := self.num_prompt_tokens):
             return self.prompt_token_ids[idx] if self.prompt_token_ids is not None else -1
         offset = idx - n_prompt
         return self.output_token_ids[offset] if 0 <= offset < len(self.output_token_ids) else -1
@@ -81,6 +79,32 @@ class StepContext:
     seq_lens_ub: NDArray[np.int32]
 
 
+@dataclass(frozen=True, slots=True)
+class _BufferView:
+    gpu: torch.Tensor
+    cpu: torch.Tensor
+    np: NDArray[np.int32]
+    uva: torch.Tensor
+    dtype: torch.dtype
+    device: torch.device
+    num_rows: int
+
+
+def _buffer(t: torch.Tensor) -> _BufferView:
+    return _BufferView(t, t, t.numpy(), t, t.dtype, t.device, t.shape[0])
+
+
+@dataclass(frozen=True, slots=True)
+class _StateView:
+    device: torch.device
+    max_num_reqs: int
+    vocab_size: int
+    all_token_ids: _BufferView
+    prompt_len: _BufferView
+    prefill_len: _BufferView
+    total_len: _BufferView
+
+
 class WatermarkSampler(CPUWatermarkSampler):
     """`CPUWatermarkSampler` treating unset `watermarking=None` as enabled."""
 
@@ -97,7 +121,7 @@ class WatermarkSampler(CPUWatermarkSampler):
 
 @final
 class InputBatch:
-    """Thin host batch view composing vLLM's `CPURequestState` and `CPUSampler`."""
+    """Persistent host request slots and per-step active batch over vLLM's CPU MRV2 state."""
 
     def __init__(
         self,
@@ -109,17 +133,16 @@ class InputBatch:
         is_pooling_model: bool = False,
         logprobs_mode: LogprobsMode | None = None,
     ) -> None:
-        device = torch.device("cpu")
-        config = vllm_config or VllmConfig()
-        self.req_states = CPURequestState(
+        device, config = torch.device("cpu"), vllm_config or VllmConfig()
+        rs = self.req_states = CPURequestState(
             max_num_reqs, max_model_len, max_model_len, vocab_size, device
         )
-        # Shared zero-copy host views over `CPURequestState`.
-        self.req_id_to_index: dict[str, int] = self.req_states.req_id_to_index
-        self.token_ids_cpu: NDArray[np.int32] = self.req_states.all_token_ids.numpy()
-        self.num_tokens_no_spec: NDArray[np.int32] = self.req_states.total_len.numpy()
-        self.num_prompt_tokens: NDArray[np.int32] = self.req_states.prompt_len_np
-        self.num_computed_tokens_cpu: NDArray[np.int32] = self.req_states.num_computed_tokens_np
+        self.req_id_to_index: dict[str, int] = rs.req_id_to_index
+        self.req_ids: list[str] = []
+        self.token_ids_cpu: NDArray[np.int32] = rs.all_token_ids.numpy()
+        self.num_tokens_no_spec: NDArray[np.int32] = rs.total_len.numpy()
+        self.num_prompt_tokens: NDArray[np.int32] = rs.prompt_len_np
+        self.num_computed_tokens_cpu: NDArray[np.int32] = rs.num_computed_tokens_np
         self.req_output_token_ids: list[list[int] | None] = [None] * max_num_reqs
         self.spec_token_ids: list[list[int]] = [[] for _ in range(max_num_reqs)]
         self.pooling_params: dict[int, PoolingParams] = {}
@@ -128,117 +151,112 @@ class InputBatch:
         model = vllm_config.model_config if vllm_config is not None else None
         mode: LogprobsMode = logprobs_mode or (model.logprobs_mode if model else "raw_logprobs")
         fp64 = model.use_fp64_gumbel if model else False
+        masks = model.return_sampling_mask if model else False
         wm = vllm_config.watermark_config if vllm_config is not None else None
-        common = (config, max_num_reqs, vocab_size, device, self.req_states)
+        base = (config, max_num_reqs, vocab_size, device, rs, mode, fp64, True, masks)
         self.sampler: CPUSampler = (
             WatermarkSampler(
                 create_watermarker(wm),
-                *common,
-                logprobs_mode=mode,
-                use_fp64_gumbel=fp64,
+                *base,
                 deduplicate_contexts=wm.deduplicate_contexts,
                 deduplicate_contexts_max_history=wm.deduplicate_contexts_max_history,
             )
             if wm is not None
-            else CPUSampler(*common, logprobs_mode=mode, use_fp64_gumbel=fp64)
+            else CPUSampler(*base)
         )
-        custom = model.logits_processors if model is not None else None
-        self.custom_logitsprocs: list[CustomLogitsProcessor] = (
-            build_custom_logits_processors(
+        self.custom_logitsprocs: list[CustomLogitsProcessor] = []
+        if vllm_config is not None:
+            bufs = (rs.all_token_ids, rs.prompt_len, rs.prefill_len, rs.total_len)
+            view = _StateView(device, max_num_reqs, vocab_size, *map(_buffer, bufs))
+            custom = (model.logits_processors or ()) if model is not None else ()
+            self.custom_logitsprocs = build_custom_logits_processors(
                 vllm_config,
-                cast("RequestState", cast("object", self.req_states)),
+                cast("RequestState", cast("object", view)),
                 is_pooling_model,
                 custom_logitsprocs=custom,
             )
-            if vllm_config is not None and not is_pooling_model and custom
-            else []
-        )
-        if self.custom_logitsprocs:
             self.sampler.logits_processors.extend(
                 cast("list[CPULogitsProcessor]", cast("object", self.custom_logitsprocs))
             )
 
-    @property
-    def req_ids(self) -> list[str]:
-        return list(self.req_id_to_index)
-
     def add_request(self, request: CachedRequestState) -> int:
         if not self.req_states.free_indices:
             raise RuntimeError(f"batch capacity {self.req_states.max_num_reqs} exceeded")
-        n_prompt = request.num_prompt_tokens
+        n_prompt, params = request.num_prompt_tokens, request.sampling_params
         prompt = (
             request.prompt_token_ids if request.prompt_token_ids is not None else [0] * n_prompt
         )
-        params = request.sampling_params
+        max_tok = (params.max_tokens or 0) if params is not None else 0
         self.req_states.add_request(
             request.req_id,
             n_prompt,
             [*prompt, *request.output_token_ids],
             request.num_computed_tokens,
-            (params.max_tokens or 0) if params is not None else 0,
+            max_tok,
         )
         slot = self.req_id_to_index[request.req_id]
-        self.req_output_token_ids[slot] = request.output_token_ids
-        self.spec_token_ids[slot] = []
+        self.req_ids.append(request.req_id)
+        self.req_output_token_ids[slot], self.spec_token_ids[slot] = request.output_token_ids, []
         if params is not None:
             self.sampler.add_request(slot, params)
         if request.pooling_params is not None:
             self.pooling_params[slot] = request.pooling_params
             self.pooling_states[slot] = PoolingStates()
         else:
-            _ = self.pooling_params.pop(slot, None)
-            _ = self.pooling_states.pop(slot, None)
+            self.pooling_params.pop(slot, None)
+            self.pooling_states.pop(slot, None)
         return slot
 
     def remove_request(self, req_id: str) -> int | None:
         if (slot := self.req_states.remove_request(req_id)) is None:
             return None
-        self.req_output_token_ids[slot] = None
-        self.spec_token_ids[slot] = []
+        if req_id in self.req_ids:
+            self.req_ids.remove(req_id)
+        self.req_output_token_ids[slot], self.spec_token_ids[slot] = None, []
         _ = self.pooling_params.pop(slot, None)
         if (state := self.pooling_states.pop(slot, None)) is not None:
             state.clean()
         return slot
+
+    def set_scheduled(self, req_ids: Iterable[str]) -> None:
+        self.req_ids = list(req_ids)
 
     def update_req_spec_token_ids(
         self, request: CachedRequestState, drafts: Mapping[str, list[int]]
     ) -> None:
         slot = self.req_id_to_index[request.req_id]
         tokens = list(drafts.get(request.req_id, ()))
-        self.spec_token_ids[slot] = tokens
-        request.prev_num_draft_len = len(tokens)
+        self.spec_token_ids[slot], request.prev_num_draft_len = tokens, len(tokens)
         if tokens:
             start = int(self.num_tokens_no_spec[slot])
             self.token_ids_cpu[slot, start : start + len(tokens)] = tokens
 
     def step_context(self, rows: Sequence[int] | None = None) -> StepContext:
-        """Build per-step slot indices and input positions for `CPUSampler`."""
         for proc in self.custom_logitsprocs:
             proc.apply_staged_writes()
         idx_np = np.fromiter(
-            self.req_id_to_index.values(), dtype=np.intp, count=len(self.req_id_to_index)
+            (self.req_id_to_index[rid] for rid in self.req_ids),
+            dtype=np.intp,
+            count=len(self.req_ids),
         )
         idx = torch.from_numpy(idx_np)
-        exp_idx = (
-            idx if rows is None else idx.repeat_interleave(torch.tensor(rows, dtype=torch.int64))
-        )
+        exp = idx if rows is None else idx.repeat_interleave(torch.tensor(rows, dtype=torch.int64))
         local_pos = (
             torch.zeros(len(idx_np), dtype=torch.int32)
             if rows is None
             else torch.cat([torch.arange(c, dtype=torch.int32) for c in rows])
         )
-        pos = (
-            self.req_states.total_len[exp_idx].to(torch.int64) + local_pos.to(torch.int64) - 1
-        ).clamp(min=0)
-        input_ids = self.req_states.all_token_ids[
-            exp_idx, pos.clamp(max=self.req_states.max_model_len - 1)
-        ]
+        rs = self.req_states
+        pos = (rs.total_len[exp].to(torch.int64) + local_pos.to(torch.int64) - 1).clamp(min=0)
+        input_ids = rs.all_token_ids[exp, pos.clamp(max=rs.max_model_len - 1)]
         return StepContext(
-            idx_np, idx, exp_idx, local_pos, pos, input_ids, self.num_tokens_no_spec[idx_np]
+            idx_np, idx, exp, local_pos, pos, input_ids, self.num_tokens_no_spec[idx_np]
         )
 
     def process(self, logits: torch.Tensor, ctx: StepContext) -> torch.Tensor:
-        """Apply processors, penalties, temperature, min_p, and PyTorch top-k/top-p."""
+        if not np.any(self.sampler.needs_logits_processing[ctx.idx_np]):
+            return logits
+        # Skip upstream apply_top_k_top_p, which dispatches to Triton when HAS_TRITON is set.
         processed = self.sampler.apply_sampling_params(
             logits,
             ctx.expanded_idx,
@@ -250,11 +268,14 @@ class InputBatch:
             ctx.seq_lens_ub,
             skip_top_k_top_p=True,
         )
-        top_k, top_p, _ = self.sampler.sampling_states.get_top_k_top_p(
-            ctx.expanded_idx, ctx.idx_np, logits.shape[-1]
-        )
+        states = self.sampler.sampling_states
+        greedy = states.temperature[ctx.expanded_idx] == 0.0
+        if bool(greedy.all()):
+            return processed
+        vocab = logits.shape[-1]
+        top_k, top_p, _ = states.get_top_k_top_p(ctx.expanded_idx, ctx.idx_np, vocab)
         if top_k is None and top_p is None:
             return processed
-        if processed is logits:
-            processed = processed.float().clone()
+        top_k = torch.where(greedy, vocab, top_k) if top_k is not None else None
+        top_p = torch.where(greedy, 1.0, top_p) if top_p is not None else None
         return apply_top_k_top_p_pytorch(processed, top_k, top_p, allow_cpu_sync=True)

@@ -430,13 +430,8 @@ def tokenizer() -> PreTrainedTokenizerBase:
 @pytest.fixture
 def platform_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """The process environment restored after the test, since the platform's configuration check
-    sets the worker start method and numba's thread count for the whole process."""
+    sets the worker start method for the whole process."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-    # Registering the thread count restores its value or its absence.
-    current = os.environ.get("NUMBA_NUM_THREADS")
-    monkeypatch.setenv("NUMBA_NUM_THREADS", current or "1")
-    if current is None:
-        monkeypatch.delenv("NUMBA_NUM_THREADS")
 
 
 def refused(arguments: EngineArgs) -> Refused:

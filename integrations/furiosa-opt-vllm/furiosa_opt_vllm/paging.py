@@ -7,7 +7,6 @@ from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, ManagerConfig
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm.cache import assigned
 from furiosa_opt_vllm.decoder import RELEASED, Decoder
 from furiosa_opt_vllm.multimodal import Media
 from furiosa_opt_vllm.states import InputBatch
@@ -118,7 +117,7 @@ def initialize(runner: Runner, config: KVCacheConfig) -> None:
             if config.num_blocks <= 0:
                 raise ValueError("the scheduler must allocate at least one cache block")
             if any(
-                assigned(group, name) != expected[name].spec
+                group.kv_cache_specs[name] != expected[name].spec
                 or group.manager_config != expected[name].manager_config
                 for group in config.kv_cache_groups
                 for name in group.layer_names

@@ -11,26 +11,22 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from itertools import accumulate
-from types import SimpleNamespace
-from typing import TYPE_CHECKING, assert_never, cast, final
+from typing import TYPE_CHECKING, assert_never, final
 
 import torch
 from typing_extensions import override
 from vllm.sampling_params import SamplingType
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsTensors, ModelRunnerOutput
-from vllm.v1.worker.cpu.logprob import compute_token_logprobs, compute_topk_scores
-from vllm.v1.worker.cpu.structured_outputs import CPUStructuredOutputsWorker
+from vllm.v1.worker.cpu.logprob import compute_topk_scores
 
 from furiosa_opt_vllm.device import read
-from furiosa_opt_vllm.replay import Replay
 from furiosa_opt_vllm.runner import Argmax, Logits, Runner, Tokens
 from furiosa_opt_vllm.selection import Sampling, Speculation
 
 if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
-    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.core.sched.output import GrammarOutput
     from vllm.v1.outputs import KVConnectorOutput, LogprobsLists, SamplingMaskLists
-    from vllm.v1.worker.cpu.input_batch import InputBatch as CPUInputBatch
 
     import furiosa_opt_engine as engine
     from furiosa_opt_vllm.states import CachedRequestState
@@ -175,7 +171,7 @@ def sample(
                 case _:
                     assert_never(runner.selection)
         case Logits(values=values):
-            drawn, logprobs, masks = draw(runner, values, scheduler, grammar_output)
+            drawn, logprobs, masks = draw(runner, values, grammar_output)
         case _:
             assert_never(outputs)
     sampled = {req_id: drawn.get(req_id, []) for req_id in ids}
@@ -190,13 +186,11 @@ def sample(
 def draw(
     runner: Runner,
     values: Mapping[str, list[torch.Tensor]],
-    scheduler: SchedulerOutput,
     grammar_output: GrammarOutput | None,
 ) -> tuple[dict[str, list[int]], LogprobsLists | None, SamplingMaskLists | None]:
     """The tokens vLLM's sampler, or its rejection, draws from the scores `values` of each
     request's sampled rows under the step's grammar, the logprobs of every batch row, and its
     supports when vLLM asks for sampling masks."""
-    del scheduler
     if not values:
         return {}, None, None
     ids = runner.input_batch.req_ids
@@ -207,25 +201,29 @@ def draw(
     row_counts = [len(rows) for rows in scores]
     logits = torch.stack([row for rows in scores for row in rows])
     if grammar_output is not None and grammar_output.structured_output_request_ids:
-        grammar_req_ids = grammar_output.structured_output_request_ids
-        cu_num_logits = torch.tensor([0, *accumulate(row_counts)], dtype=torch.int32)
-        mask_stride = int(grammar_output.grammar_bitmask.shape[0]) // len(grammar_req_ids)
-        worker = CPUStructuredOutputsWorker(
-            logits.shape[0], logits.shape[1], logits.device, mask_stride
-        )
-        view = cast(
-            "CPUInputBatch",
-            cast("object", SimpleNamespace(req_ids=ids, cu_num_logits=cu_num_logits)),
-        )
-        worker.apply_grammar_bitmask(logits, view, grammar_req_ids, grammar_output.grammar_bitmask)
+        starts = [0, *accumulate(row_counts)]
+        req_ids = grammar_output.structured_output_request_ids
+        stride = int(grammar_output.grammar_bitmask.shape[0]) // len(req_ids)
+        pos_by_id = {req_id: i for i, req_id in enumerate(ids)}
+        rows: list[int] = []
+        mask_rows: list[int] = []
+        for req_pos, req_id in enumerate(req_ids):
+            batch_idx = pos_by_id[req_id]
+            for offset in range(min(stride, starts[batch_idx + 1] - starts[batch_idx])):
+                rows.append(starts[batch_idx] + offset)
+                mask_rows.append(req_pos * stride + offset)
+        if rows:
+            packed = torch.from_numpy(grammar_output.grammar_bitmask[mask_rows]).to(logits.device)
+            token_ids = torch.arange(logits.shape[1], dtype=torch.int64, device=logits.device)
+            allowed = ((packed[:, token_ids // 32] >> (token_ids % 32)) & 1).bool()
+            row_idx = torch.tensor(rows, dtype=torch.int64, device=logits.device)
+            masked = logits.index_select(0, row_idx).masked_fill(~allowed, -torch.inf)
+            _ = logits.index_copy_(0, row_idx, masked)
     match runner.selection:
         case Sampling() as sampling:
-            replay = Replay.of(
-                [runner.requests[req_id] for req_id in ids],
-                {row for row, req_id in enumerate(ids) if req_id in values},
-                runner.vllm_config.model_config.return_sampling_mask,
+            drawn, logprobs, masks = sampling.sample(
+                logits, runner.input_batch, [int(req_id in values) for req_id in ids]
             )
-            drawn, logprobs, masks = sampling.sample(logits, runner.input_batch, replay)
         case Speculation() as speculation:
             # vLLM serves neither trace replay nor sampling masks with speculative decoding.
             drawn, logprobs = speculation.sample(logits, row_counts, runner.input_batch)
@@ -271,13 +269,7 @@ def record(
         _ = prompt.logprobs[position : position + 1].copy_(part.logprobs)
         _ = prompt.selected_token_ranks[position : position + 1].copy_(part.selected_token_ranks)
     if (asked := runner.prompt_scores.get(request.req_id)) is not None:
-        if position >= asked.start:
-            vals = (
-                scores.float()[0, asked.token_ids]
-                if logits_mode
-                else compute_token_logprobs(scores, asked.token_ids[None])[0]
-            )
-            _ = asked.values[position - asked.start].copy_(vals)
+        asked.record(position, scores, logits_mode=logits_mode)
 
 
 def device_argmax(

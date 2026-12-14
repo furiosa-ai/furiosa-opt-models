@@ -5,8 +5,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, assert_never, cast
 
+import numpy as np
+import torch
 from vllm.v1.outputs import DraftTokenIds
 from vllm.v1.worker.cpu.gumbel import gumbel_sample
+from vllm.v1.worker.cpu.sampler import CPUSamplingMaskTensors
 
 from furiosa_opt_vllm.admission import Draft, Method
 from furiosa_opt_vllm.device import read
@@ -17,15 +20,14 @@ from furiosa_opt_vllm.states import WatermarkSampler
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    import torch
     from arctic_inference.suffix_decoding import SuffixDecodingCache  # type: ignore[import-untyped]
+    from numpy.typing import NDArray
     from vllm.config import VllmConfig
     from vllm.v1.outputs import LogprobsLists, SamplingMaskLists
 
     import furiosa_opt_engine as engine
     from furiosa_opt_vllm.admission import Speculative
     from furiosa_opt_vllm.decoder import Decoder
-    from furiosa_opt_vllm.replay import Replay
     from furiosa_opt_vllm.states import CachedRequestState, InputBatch
 
 __all__ = [
@@ -50,31 +52,26 @@ class NgramProposer:
     def propose(self, count: int, batch: InputBatch, sampled: list[list[int]]) -> list[list[int]]:
         if count <= 0:
             return [[] for _ in sampled]
+        drafts: list[list[int]] = []
+        for req_id, tokens in zip(batch.req_ids, sampled, strict=True):
+            if not tokens:
+                drafts.append([])
+                continue
+            slot = batch.req_id_to_index[req_id]
+            seq = batch.token_ids_cpu[slot, : int(batch.num_tokens_no_spec[slot])]
+            drafts.append(self._match(seq, count))
+        return drafts
 
-        def draft(seq: list[int]) -> list[int]:
-            total = len(seq)
-            return next(
-                (
-                    seq[pos + n : pos + n + count]
-                    for n in range(min(self.max_n, total - 1), self.min_n - 1, -1)
-                    for pos in range(total - n - 1, -1, -1)
-                    if seq[pos : pos + n] == seq[total - n :]
-                ),
-                [],
-            )
-
-        return [
-            draft(
-                cast(
-                    "list[int]",
-                    batch.token_ids_cpu[slot, : int(batch.num_tokens_no_spec[slot])].tolist(),
-                )
-            )
-            if tokens
-            else []
-            for req_id, tokens in zip(batch.req_ids, sampled, strict=True)
-            for slot in (batch.req_id_to_index[req_id],)
-        ]
+    def _match(self, seq: NDArray[np.int32], count: int) -> list[int]:
+        total = len(seq)
+        for n in range(min(self.max_n, total - 1), self.min_n - 1, -1):
+            suffix = seq[total - n :]
+            hits = np.flatnonzero(seq[n - 1 : total - 1] == suffix[-1])
+            for pos in hits[::-1]:
+                start = int(pos)
+                if np.array_equal(seq[start : start + n], suffix):
+                    return cast("list[int]", seq[start + n : start + n + count].tolist())
+        return []
 
 
 class SuffixDecodingProposer:
@@ -97,13 +94,11 @@ class SuffixDecodingProposer:
             max_cached_requests=spec.suffix_decoding_max_cached_requests,
         )
 
+    def retire(self, req_id: str) -> None:
+        if req_id in self.cache.active_requests:
+            self.cache.stop_request(req_id)
+
     def propose(self, count: int, batch: InputBatch, sampled: list[list[int]]) -> list[list[int]]:
-        live = set(batch.req_ids)
-        for ended in tuple(self.cache.active_requests):
-            if ended not in live:
-                self.cache.stop_request(ended)
-        if count <= 0:
-            return [[] for _ in sampled]
         drafts: list[list[int]] = []
         for req_id, tokens in zip(batch.req_ids, sampled, strict=True):
             slot = batch.req_id_to_index[req_id]
@@ -117,7 +112,7 @@ class SuffixDecodingProposer:
                     )
             elif tokens:
                 self.cache.add_active_response(req_id, tokens)
-            if not tokens:
+            if count <= 0 or not tokens:
                 drafts.append([])
                 continue
             start = max(0, total - self.max_depth)
@@ -133,10 +128,7 @@ class SuffixDecodingProposer:
 
 
 def choose(
-    config: VllmConfig,
-    speculative: Speculative | None,
-    target: Decoder | None,
-    _requests: Mapping[str, CachedRequestState],
+    config: VllmConfig, speculative: Speculative | None, target: Decoder | None
 ) -> Sampling | Speculation:
     """Choose sampling or rejection; a draft model loads beside the target cache."""
     match speculative:
@@ -158,10 +150,13 @@ class Sampling:
     """Host sampler drawing each request's next token through vLLM's `CPUSampler`."""
 
     def sample(
-        self, logits: torch.Tensor, batch: InputBatch, replay: Replay
+        self,
+        logits: torch.Tensor,
+        batch: InputBatch,
+        sampled: Sequence[int] | None = None,
     ) -> tuple[list[list[int]], LogprobsLists | None, SamplingMaskLists | None]:
-        """Each request's token from its one row of `logits`, in batch order, as `replay` forces
-        or draws it, its logprobs, and the supports `replay` reports."""
+        """Each request's token from its one row of `logits`, in batch order, with trace replay,
+        logprobs, and sampling masks when configured."""
         ctx = batch.step_context()
         processed = batch.process(logits, ctx)
         if isinstance(batch.sampler, WatermarkSampler):
@@ -178,24 +173,34 @@ class Sampling:
                 is_drafting=False,
                 use_fp64=batch.sampler.use_fp64_gumbel,
             )
-        for row, token in replay.forced.items():
-            tokens[row] = token
-        masks = replay.supports(processed)
+        if batch.sampler.trace_replay_state is not None:
+            batch.sampler.trace_replay_state.apply_trace(tokens, ctx.idx)
+        masks = None
+        if batch.sampler.return_sampling_mask:
+            n = len(ctx.idx)
+            counts = (
+                torch.ones(n, dtype=torch.int32)
+                if sampled is None
+                else torch.tensor(sampled, dtype=torch.int32)
+            )
+            max_kept = int(np.max(batch.sampler.sampling_states.top_k_np[ctx.idx_np]))
+            masks = CPUSamplingMaskTensors.from_logits(
+                processed, torch.arange(n + 1, dtype=torch.int32), counts, max_kept
+            ).tolists()
         logprobs = build_logprobs(batch, logits, processed, tokens, ctx)
         return [[int(t)] for t in cast("list[int]", tokens.tolist())], logprobs, masks
 
     def capacity(self, blocks: int) -> int:
-        """`blocks`, since sampling holds no cache."""
         return blocks
 
     def allocate(self, _blocks: int, _requests: Mapping[str, CachedRequestState]) -> None:
-        """Nothing, since sampling holds no cache."""
+        pass
 
     def retire(self, _req_id: str) -> None:
-        """Nothing, since sampling holds no request's state."""
+        pass
 
     def propose(self, _batch: InputBatch, _sampled: list[list[int]], _count: int) -> None:
-        """Nothing, since sampling drafts no tokens."""
+        pass
 
 
 @dataclass(slots=True)
@@ -210,9 +215,7 @@ class Speculation:
     def accept(
         self, tokens: Mapping[str, Sequence[tuple[engine.HbmTensor, int]]], batch: InputBatch
     ) -> dict[str, list[int]]:
-        """The tokens greedy rejection keeps of each request's device argmax `tokens`, one per draft
-        vLLM's `batch` holds for it and one more: each the output of the call that writes it and
-        its row there."""
+        """Keep matching greedy drafts plus one token per request."""
         host = read(tokens)
         return {
             req_id: accepted(host[req_id], batch.spec_token_ids[batch.req_id_to_index[req_id]])
@@ -223,12 +226,10 @@ class Speculation:
     def sample(
         self, logits: torch.Tensor, rows: Sequence[int], batch: InputBatch
     ) -> tuple[list[list[int]], LogprobsLists | None]:
-        """Each request's tokens and their logprobs from its `rows` consecutive rows of
-        `logits`, in batch order: one row per draft vLLM's batch holds for it, then one more."""
+        """Reject drafts and return kept tokens and logprobs in batch order."""
         return reject(logits, rows, batch)
 
     def capacity(self, blocks: int) -> int:
-        """The target's cache `blocks`, or fewer when a draft model's cache must hold as many."""
         match self.proposer:
             case NgramProposer() | SuffixDecodingProposer():
                 return blocks
@@ -238,7 +239,6 @@ class Speculation:
                 assert_never(self.proposer)
 
     def allocate(self, blocks: int, requests: Mapping[str, CachedRequestState]) -> None:
-        """Give a draft model a cache of `blocks` blocks, which `requests`' block tables address."""
         match self.proposer:
             case NgramProposer() | SuffixDecodingProposer():
                 pass
@@ -248,19 +248,15 @@ class Speculation:
                 assert_never(self.proposer)
 
     def retire(self, req_id: str) -> None:
-        """Forget what a draft model's cache holds of `req_id`."""
         match self.proposer:
-            # Suffix decoding ends a request once the batch no longer holds it.
-            case NgramProposer() | SuffixDecodingProposer() | Drafter():
+            case NgramProposer() | Drafter():
                 pass
-            case Drafting():
+            case SuffixDecodingProposer() | Drafting():
                 self.proposer.retire(req_id)
             case _:
                 assert_never(self.proposer)
 
     def propose(self, batch: InputBatch, sampled: list[list[int]], count: int) -> None:
-        """Draft up to `count` tokens after each request's `sampled` tokens, in batch order, from
-        vLLM's batch rows, which hold the sampled tokens."""
         match self.proposer:
             case NgramProposer() | SuffixDecodingProposer():
                 drafts = self.proposer.propose(count, batch, sampled)
@@ -274,15 +270,9 @@ class Speculation:
 
 
 def accepted(targets: Sequence[int], drafts: Sequence[int]) -> list[int]:
-    """The tokens greedy rejection keeps from the greedy `targets` of a request's sampled rows,
-    one per draft and one more: each draft's target while it equals the draft, then the first
-    that differs or, after the last draft, the last row's."""
+    """Keep matching greedy drafts, then the first differing target or final bonus token."""
     kept = next(
-        (
-            index
-            for index, (target, draft) in enumerate(zip(targets[:-1], drafts, strict=True))
-            if target != draft
-        ),
+        (i for i, (t, d) in enumerate(zip(targets[:-1], drafts, strict=True)) if t != d),
         len(drafts),
     )
     return list(targets[: kept + 1])

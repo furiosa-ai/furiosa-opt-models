@@ -40,6 +40,35 @@ class Media:
     # An encoder-only instance holds no cache and allocates as it runs.
     workspace: ClassVar[int] = 0
 
+    def embed_multimodal(self, **kwargs: object) -> list[engine.HbmTensor]:
+        """Embed one dummy item per modality so vLLM can measure the encoder output width."""
+
+        def tensor(key: str) -> torch.Tensor:
+            value = kwargs[key]
+            if isinstance(value, list) and value and isinstance(value[0], torch.Tensor):
+                return value[0]
+            if isinstance(value, torch.Tensor):
+                return value
+            raise ValueError(f"the processor's {key} is no tensor")
+
+        if "pixel_values" in kwargs:
+            pixels = tensor("pixel_values").flatten(0, -2)
+            positions = tensor("pixel_position_ids").flatten(0, -2)
+            valid = ~(positions == -1).all(dim=-1)
+            return self.encoder.vision([image(self, pixels[valid][:1], positions[valid][:1])])
+        if "pixel_values_videos" in kwargs:
+            pixels = tensor("pixel_values_videos").flatten(0, -2)
+            positions = tensor("pixel_position_ids_videos").flatten(0, -2)
+            valid = ~(positions == -1).all(dim=-1)
+            return self.encoder.vision([image(self, pixels[valid][:1], positions[valid][:1])])
+        if "input_features_padded" in kwargs:
+            frames = tensor("input_features_padded").flatten(0, -2)
+            mask = tensor("input_features_mask").flatten().bool()
+            count = int(mask.sum())
+            clip = upload(self, frames[: max(1, min(count, 1))].to(torch.bfloat16))
+            return self.encoder.audio([engine.vision_language.Audio(clip)])
+        raise NotImplementedError(f"the media encoder embeds no inputs with keys {sorted(kwargs)}")
+
 
 def step(
     model: Media, scheduler: SchedulerOutput, requests: dict[str, CachedRequestState]

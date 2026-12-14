@@ -277,7 +277,11 @@ def features(
 
     def patches(pixels: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         valid = ~(positions == -1).all(dim=-1)
-        return vision(pixels[None].to(torch.bfloat16).to(dtype), positions[None])[0][valid]
+        out = vision(
+            pixels[None].to(torch.bfloat16).to(dtype), positions[None], return_dict=True
+        ).pooler_output
+        assert out is not None
+        return out[0][valid]
 
     with torch.inference_mode():
         match modality:

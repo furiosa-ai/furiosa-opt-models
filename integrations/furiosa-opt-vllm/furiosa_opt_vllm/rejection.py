@@ -79,24 +79,33 @@ def reject(
         is_drafting=False,
         use_fp64=batch.sampler.use_fp64_gumbel,
     )
-    uniform = torch.rand(len(drafts_flat), dtype=torch.float32)
-    for row in cast("list[int]", ((~is_greedy) & valid).nonzero().flatten().tolist()):
-        slot = int(ctx.expanded_idx[row])
-        if states.seeds_set[slot]:
-            seed = (int(states.seeds_np[slot]) ^ (int(ctx.pos[row]) * 0x9E3779B9)) & ((1 << 63) - 1)
-            uniform[row] = float(torch.rand((), generator=torch.Generator().manual_seed(seed)))
+    uniform = torch.zeros(len(drafts_flat), dtype=torch.float32)
+    stochastic = (~is_greedy) & valid
+    if bool(stochastic.any()):
+        unseeded: list[int] = []
+        for row in cast("list[int]", stochastic.nonzero().flatten().tolist()):
+            slot = int(ctx.expanded_idx[row])
+            if states.seeds_set[slot]:
+                seed = (int(states.seeds_np[slot]) ^ (int(ctx.pos[row]) * 0x9E3779B9)) & (
+                    (1 << 63) - 1
+                )
+                uniform[row] = float(torch.rand((), generator=torch.Generator().manual_seed(seed)))
+            else:
+                unseeded.append(row)
+        if unseeded:
+            uniform[unseeded] = torch.rand(len(unseeded), dtype=torch.float32)
     accept_row = torch.where(is_greedy, recovered == drafts_flat, valid & (uniform < draft_probs))
     starts = [0, *accumulate(rows)]
     sampled = [
         [*tokens[:kept], int(recovered[start + kept])]
-        for start, tokens in zip(starts, drafts_all, strict=False)
+        for start, tokens in zip(starts[:-1], drafts_all, strict=True)
         for kept in (
             next((k for k in range(len(tokens)) if not bool(accept_row[start + k])), len(tokens)),
         )
     ]
     cu_gen = [0, *accumulate(map(len, sampled))]
     kept_rows = torch.tensor(
-        [r for s, seq in zip(starts, sampled, strict=False) for r in range(s, s + len(seq))],
+        [r for s, seq in zip(starts[:-1], sampled, strict=True) for r in range(s, s + len(seq))],
         dtype=torch.int64,
     )
     kept_tokens = torch.tensor([t for seq in sampled for t in seq], dtype=torch.int64)

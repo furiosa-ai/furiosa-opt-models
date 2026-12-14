@@ -119,6 +119,8 @@ class Overrides(TypedDict, total=False):
 
     rejection_sample_method: RejectionSampleMethod
     synthetic_acceptance_length: float
+    enable_adaptive_verification: bool
+    suffix_decoding_corpus_tokens: int
     num_speculative_tokens_per_batch_size: list[tuple[int, int, int]]
     draft_sample_method: DraftSampleMethod
     kv_cache_dtype: CacheDType
@@ -155,11 +157,15 @@ def refusal(arguments: EngineArgs) -> str:
             Overrides(rejection_sample_method="synthetic", synthetic_acceptance_length=2.0),
             "speculative_config.rejection_sample_method",
         ),
-        # A batch-size schedule that drafts 1 of the 3 tokens from the second request on.
+        (
+            "ngram",
+            Overrides(enable_adaptive_verification=True),
+            "speculative_config.enable_adaptive_verification",
+        ),
         (
             "suffix",
-            Overrides(num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 8, 1)]),
-            "speculative_config.num_speculative_tokens_per_batch_size",
+            Overrides(suffix_decoding_corpus_tokens=1024),
+            "speculative_config.suffix_decoding_corpus_tokens",
         ),
         ("ngram_gpu", Overrides(), "speculative_config.method"),
     ],
@@ -353,6 +359,85 @@ def test_refuses_simple_offloading(served: Path, monkeypatch: pytest.MonkeyPatch
         "VLLM_USE_SIMPLE_KV_OFFLOAD",
         "offloads through RNGDOffloadingConnector, so it serves no VLLM_USE_SIMPLE_KV_OFFLOAD=1",
     )
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_names_missing_package(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Suffix decoding without Arctic Inference stops startup with the package's name."""
+    import importlib.util
+
+    arguments = EngineArgs(
+        model=str(served),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        speculative_config={"method": "suffix", "num_speculative_tokens": 3},
+    )
+    real_find_spec = importlib.util.find_spec
+
+    def find_spec(name: str, package: str | None = None) -> object:
+        return None if name == "arctic_inference" else real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.util, "find_spec", find_spec)
+    with pytest.raises(ImportError, match="arctic-inference"):
+        _ = arguments.create_engine_config()
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_defaults_block_size_to_compiled_cache(served: Path) -> None:
+    """Unspecified block_size defaults to 16; explicit user block_size is preserved."""
+    default_cfg = EngineArgs(
+        model=str(served), dtype="bfloat16", skip_tokenizer_init=True
+    ).create_engine_config()
+    assert default_cfg.cache_config.block_size == 16
+    explicit_cfg = EngineArgs(
+        model=str(served), dtype="bfloat16", skip_tokenizer_init=True, block_size=32
+    ).create_engine_config()
+    assert explicit_cfg.cache_config.block_size == 32
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_resets_encoder_connector(served: Path) -> None:
+    """`reset_encoder_cache` clears cached features, transfers, and resets the EC connector."""
+    from typing import cast, final
+
+    from vllm.v1.worker.cpu.ec_connector import ECConnector
+
+    from furiosa_opt_vllm.model_runner import FuriosaModelRunner
+    from furiosa_opt_vllm.multimodal import Media
+    from furiosa_opt_vllm.worker import FuriosaWorker
+
+    @final
+    class _Connector(ECConnector):
+        def __init__(self) -> None:
+            self.resets = 0
+
+        @override
+        def reset(self) -> None:
+            self.resets += 1
+
+    config = EngineArgs(
+        model=str(served), dtype="bfloat16", skip_tokenizer_init=True
+    ).create_engine_config()
+    worker = FuriosaWorker(config, 0, 0, "tcp://127.0.0.1:0")
+    runner = FuriosaModelRunner(config)
+    connector = _Connector()
+    runner.model = Media(
+        cast("engine.Encoder", cast("object", None)),
+        cast("engine.Device", cast("object", None)),
+        features={"h": cast("engine.HbmTensor", cast("object", None))},
+        transfers={"h": torch.zeros(1)},
+        connector=connector,
+    )
+    worker.runner = runner
+    worker.model_runner = cast("torch.nn.Module", cast("object", runner))
+
+    assert worker.model_runner is runner
+    assert runner.supports_mm_inputs
+    worker.reset_encoder_cache()
+
+    assert runner.model.features == {}
+    assert runner.model.transfers == {}
+    assert connector.resets == 1
 
 
 class Ignored(TypedDict, total=False):

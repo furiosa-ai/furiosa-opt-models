@@ -100,7 +100,7 @@ def pool(
 ) -> ModelRunnerOutput:
     batch = runner.input_batch
     ids = batch.req_ids
-    slots = list(batch.req_id_to_index.values())
+    slots = [batch.req_id_to_index[req_id] for req_id in ids]
     pooling_params = [batch.pooling_params[s] for s in slots]
     prompt_lens = batch.req_states.prompt_len[slots]
     prompt_token_ids_cpu = None
