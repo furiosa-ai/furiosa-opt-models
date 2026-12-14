@@ -4,23 +4,16 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Annotated, ClassVar
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_core import PydanticCustomError
-
-from furiosa_opt_engine.placement import (
-    MAX_CHIP_ID,
-    PE_COUNT,
-    has_distinct_chips,
-    is_nonempty_pe_range,
-)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
-# A physical chip ID in the engine's `u8` range.
-Chip = Annotated[int, Field(strict=True, ge=0, le=MAX_CHIP_ID)]
-# A half-open PE range endpoint; a chip has PEs 0 through 7.
-PE = Annotated[int, Field(strict=True, ge=0, le=PE_COUNT)]
+    import furiosa_opt_engine as engine
+
+# A chip or PE index, which no bool or float stands for.
+Index = Annotated[int, Field(strict=True, ge=0)]
 
 
 class Placement(BaseModel):
@@ -28,22 +21,23 @@ class Placement(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
 
-    chips: tuple[Chip, ...]
-    pes: tuple[PE, PE]
+    chips: tuple[Index, ...]
+    pes: tuple[Index, Index]
 
-    @field_validator("chips")
-    @classmethod
-    def distinct(cls, chips: tuple[int, ...]) -> tuple[int, ...]:
-        if not has_distinct_chips(chips):
-            raise PydanticCustomError("distinct", "Input should be one or more distinct chips")
-        return chips
+    @model_validator(mode="after")
+    def placed(self) -> Placement:
+        """The engine's placement decides which chips and PEs place a model."""
+        try:
+            _ = self.engine()
+        except (ValueError, OverflowError) as error:
+            raise PydanticCustomError("placement", str(error)) from None
+        return self
 
-    @field_validator("pes")
-    @classmethod
-    def ascending(cls, pes: tuple[int, int]) -> tuple[int, int]:
-        if not is_nonempty_pe_range(pes):
-            raise PydanticCustomError("ascending", "Input should be a nonempty half-open range")
-        return pes
+    def engine(self) -> engine.Placement:
+        """These chips and PEs as the engine's placement."""
+        import furiosa_opt_engine as engine
+
+        return engine.Placement(list(self.chips), range(*self.pes))
 
 
 class Section(BaseModel):

@@ -110,8 +110,7 @@ A call takes one `Request` per sequence and the `Cache` they append to; `Cache(s
 
 ## Batch planning
 
-Framework adapters use these shared helpers to map scheduled rows to decoder calls.
-`Identity` carries each framework's request identifier through `Row`, `Request` and `Call` typing.
+[Plan framework batches](../engine/python.md#plan-framework-batches) explains these helpers.
 
 ::: furiosa_opt_engine.batch.Batch
 
@@ -123,33 +122,19 @@ Framework adapters use these shared helpers to map scheduled rows to decoder cal
 
 ::: furiosa_opt_engine.batch.Request
 
-::: furiosa_opt_engine.batch.Chunk
-
-::: furiosa_opt_engine.batch.chunks
-
 ::: furiosa_opt_engine.batch.admit
 
 ::: furiosa_opt_engine.batch.operand
 
 ## Speculative drafting
 
-`draft_device` reuses the target device for a default or exact match, and opens a device for an
-explicit disjoint placement.
-`SequenceId` carries a hashable framework request ID through `DraftRequest` and `DraftSession`.
+[Draft with another decoder](../engine/python.md#draft-with-another-decoder) explains the session.
 
 ::: furiosa_opt_engine.speculative.TokenSource
 
 ::: furiosa_opt_engine.placement.draft_device
 
-::: furiosa_opt_engine.placement.has_distinct_chips
-
-::: furiosa_opt_engine.placement.is_nonempty_pe_range
-
-::: furiosa_opt_engine.placement.MAX_CHIP_ID
-
-::: furiosa_opt_engine.placement.PE_COUNT
-
-::: furiosa_opt_engine.speculative.same_tokenizer_vocabulary
+::: furiosa_opt_engine.speculative.resolve_mask_token
 
 ::: furiosa_opt_engine.speculative.validate_draft_vocabulary
 

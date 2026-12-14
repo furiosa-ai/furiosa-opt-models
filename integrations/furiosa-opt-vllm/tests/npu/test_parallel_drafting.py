@@ -9,9 +9,10 @@ from typing import TYPE_CHECKING, Final
 
 import pytest
 import torch
+from conftest import leased_llm
 from integrations.conftest import INVENTORY, Device, Session
-from integrations.reference import GreedyCache, Reference
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
+from integrations.reference import CausalReference, GreedyCache, Reference
+from transformers import AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
@@ -27,7 +28,6 @@ from furiosa_opt_vllm.runner import Runner
 from furiosa_opt_vllm.selection import Speculation
 
 if TYPE_CHECKING:
-    from conftest import Greedy
     from vllm import RequestOutput
 
     from furiosa_opt_vllm.worker import FuriosaWorker
@@ -64,14 +64,23 @@ def config() -> VllmConfig:
     ).create_engine_config()
 
 
-# Four drafts' masks fit one of Qwen3-0.6B's 16-row calls; eighteen drafts' masks take two.
+@pytest.fixture(scope="module")
+def reference() -> CausalReference:
+    """Transformers' FP32 draft model, which tells ties the engine's BF16 rounds apart."""
+    return AutoModelForCausalLM.from_pretrained(
+        DRAFT, revision=INVENTORY.revisions[DRAFT], dtype=torch.float32
+    ).eval()
+
+
+# The long prompt's known tokens are three rows past a Qwen3-0.6B call, so the first step takes two
+# calls whatever the count, and its masks follow the known tokens in the second.
 @pytest.mark.parametrize(
     ("count", "disjoint"),
     [(4, False), (18, False), (4, True)],
     ids=["one-call", "two-calls", "separate-draft-chip"],
 )
 def test_proposes_parallel_drafts(
-    config: VllmConfig, greedy: Greedy, count: int, disjoint: bool
+    config: VllmConfig, reference: CausalReference, count: int, disjoint: bool
 ) -> None:
     """Each request's drafts are the draft model's greedy tokens at its last known position and
     at `count - 1` mask tokens after it, as one Transformers forward of them all computes them:
@@ -81,12 +90,12 @@ def test_proposes_parallel_drafts(
     if disjoint and len(Device.installed()) < 2:
         pytest.skip("separate draft placement needs two installed NPU chips")
     with Device.open(2 if disjoint else 1) as devices, devices.bind():
-        _propose_parallel_drafts(config, greedy, count, disjoint, devices.chips)
+        _propose_parallel_drafts(config, reference, count, disjoint, devices.chips)
 
 
 def _propose_parallel_drafts(
     config: VllmConfig,
-    greedy: Greedy,
+    reference: CausalReference,
     count: int,
     disjoint: bool,
     chips: tuple[int, ...],
@@ -117,7 +126,7 @@ def _propose_parallel_drafts(
         max_num_blocks_per_req=[128],
     )
     drafter = Drafter.load(draft, target, config.model_config)
-    assert drafter.model is not None
+    assert drafter.decoder.model is not None
     drafting = Drafting(drafter, 256, runner.requests)
     match AutoTokenizer.from_pretrained(DRAFT, revision=INVENTORY.revisions[DRAFT]):
         case PreTrainedTokenizerBase() as tokenizer:
@@ -126,9 +135,10 @@ def _propose_parallel_drafts(
             )
         case _:
             raise TypeError("tokenizer loading must return a pretrained tokenizer")
+    rows = drafter.decoder.model.rows
     prompts = {
         "short": text,
-        "long": (text * (drafter.model.rows // len(text) + 2))[: drafter.model.rows + 3],
+        "long": (text * (rows // len(text) + 2))[: rows + 3],
     }
     tables = {"short": list(range(128)), "long": list(range(128, 256))}
     for req_id, prompt in prompts.items():
@@ -162,16 +172,14 @@ def _propose_parallel_drafts(
         for req_id, prompt in prompts.items():
             known = [*prompt, *runner.requests[req_id].output_token_ids]
             assert len(proposed[req_id]) == count, (req_id, proposed[req_id])
-            scores = greedy.scores(DRAFT, known + [draft.mask] * (count - 1))[len(known) - 1 :]
-            greedy.check(scores, proposed[req_id])
+            Reference.verify_drafts(reference, known, proposed[req_id], mask=draft.mask)
             continued = list(known)
-            for _ in range(count):
-                continued.append(int(greedy.scores(DRAFT, continued)[-1].argmax()))
-            sequential.extend(
-                (req_id, at, token)
-                for at, token, _ in greedy.far(scores, continued[len(known) :])
-                if at > 0
-            )
+            with torch.inference_mode():
+                for _ in range(count):
+                    logits = reference(torch.tensor([continued])).logits[0, -1]
+                    continued.append(int(logits.argmax()))
+            far = Reference.far_drafts(reference, known, continued[len(known) :], mask=draft.mask)
+            sequential.extend((req_id, at, token) for at, token, _ in far if at > 0)
     print(f"SEQUENTIAL refused at {len(sequential)} of {3 * 2 * (count - 1)} later drafts")
     # The check passes only for drafts read after mask tokens, not for drafts read after drafts.
     assert sequential
@@ -197,9 +205,8 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
         return (
             target_model.model is None,
             runner.cache is None,
-            proposer._drafter.model is None,
-            proposer._session._model is None,
-            proposer._session._cache is None,
+            proposer.drafter.decoder.model is None,
+            proposer.session is None,
         )
 
     with Device.open(1) as device, device.bind():
@@ -226,21 +233,21 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
             ]
 
             llm.sleep(level=1)
-            assert llm.collective_rpc(residency) == [(True, True, True, True, True)]
+            assert llm.collective_rpc(residency) == [(True, True, True, True)]
             llm.wake_up()
-            assert llm.collective_rpc(residency) == [(False, False, False, False, False)]
+            assert llm.collective_rpc(residency) == [(False, False, False, False)]
             after_level_one = [
                 list(output.outputs[0].token_ids) for output in llm.generate([prompt], params)
             ]
             assert after_level_one == expected
 
             llm.sleep(level=2)
-            assert llm.collective_rpc(residency) == [(True, True, True, True, True)]
+            assert llm.collective_rpc(residency) == [(True, True, True, True)]
             llm.wake_up(tags=["weights"])
-            assert llm.collective_rpc(residency) == [(False, True, False, False, True)]
+            assert llm.collective_rpc(residency) == [(False, True, False, True)]
             _ = llm.collective_rpc("reload_weights")
             llm.wake_up(tags=["kv_cache"])
-            assert llm.collective_rpc(residency) == [(False, False, False, False, False)]
+            assert llm.collective_rpc(residency) == [(False, False, False, False)]
             after_level_two = [
                 list(output.outputs[0].token_ids) for output in llm.generate([prompt], params)
             ]
@@ -252,18 +259,37 @@ def test_draft_weights_and_cache_follow_sleep_tags(monkeypatch: pytest.MonkeyPat
             _ = gc.collect()
 
 
-@pytest.fixture(scope="module", params=[4, 18], ids=["one-call", "two-calls"])
-def llm(request: pytest.FixtureRequest) -> Generator[LLM]:
-    # The models this module's earlier tests load sit in reference cycles until a collection, and
-    # they hold the chip the engine core opens.
+SERVED: Final = {
+    "model": TARGET,
+    "revision": INVENTORY.revisions[TARGET],
+    "dtype": "bfloat16",
+    "max_model_len": 2048,
+    "generation_config": "vllm",
+}
+
+
+@pytest.fixture(scope="module", name="_baseline")
+def baseline() -> list[list[int]]:
+    """The target's batch-invariant greedy tokens of each prompt alone, without drafts, from an
+    engine that releases its chip first."""
     _ = gc.collect()
-    with Device.open(1) as device, device.bind():
-        llm: LLM | None = LLM(
-            model=TARGET,
-            revision=INVENTORY.revisions[TARGET],
-            dtype="bfloat16",
-            max_model_len=2048,
-            generation_config="vllm",
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
+        with leased_llm(**SERVED) as llm:
+            params = SamplingParams(temperature=0, max_tokens=LENGTH)
+            return [
+                list(llm.generate(prompt, params)[0].outputs[0].token_ids) for prompt in PROMPTS
+            ]
+
+
+# A batch-invariant Qwen3-0.6B call takes 16 rows: four drafts' masks fit one, eighteen take two.
+@pytest.fixture(scope="module", params=[4, 18], ids=["one-call", "two-calls"])
+def llm(request: pytest.FixtureRequest, _baseline: list[list[int]]) -> Generator[LLM]:
+    """The same engine as the baseline's, drafting in parallel."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
+        with leased_llm(
+            **SERVED,
             disable_log_stats=False,
             speculative_config={
                 "method": "draft_model",
@@ -272,14 +298,8 @@ def llm(request: pytest.FixtureRequest) -> Generator[LLM]:
                 "num_speculative_tokens": request.param,
                 "parallel_drafting": True,
             },
-        )
-        try:
+        ) as llm:
             yield llm
-        finally:
-            if llm is not None:
-                llm.llm_engine.engine_core.shutdown()
-            llm = None
-            _ = gc.collect()
 
 
 def counter(llm: LLM, name: str) -> float:
@@ -292,19 +312,18 @@ def counter(llm: LLM, name: str) -> float:
 
 
 @pytest.mark.feature("Speculative decoding (EAGLE, MTP, Medusa, MLP, parallel drafting)")
-def test_keeps_greedy(llm: LLM, config: VllmConfig, pytestconfig: pytest.Config) -> None:
-    """Requests drafted alone and together keep the target's greedy tokens, and on copied text the
-    target accepts a share of the drafts no draft model that lost its prefix reaches."""
+def test_keeps_greedy(
+    llm: LLM, _baseline: list[list[int]], config: VllmConfig, pytestconfig: pytest.Config
+) -> None:
+    """Requests drafted alone and together keep the bits of the same engine's tokens without drafts
+    and Transformers' greedy tokens, and on copied text the target accepts drafts."""
     revision = INVENTORY.revisions[TARGET]
-    eos = AutoTokenizer.from_pretrained(TARGET, revision=revision).eos_token_id
 
     def check(results: list[RequestOutput]) -> None:
-        for result in results:
+        for result, expected in zip(results, _baseline, strict=False):
             assert result.prompt_token_ids is not None
             tokens = list(result.outputs[0].token_ids)
-            stops = [index for index, token in enumerate(tokens) if token == eos]
-            expected = min(LENGTH, stops[0] + 1) if stops else LENGTH
-            assert len(tokens) == expected
+            assert tokens == expected
             GreedyCache.of(Session.of(pytestconfig)).verify(
                 TARGET,
                 result.prompt_token_ids,

@@ -19,7 +19,9 @@ from typing import TYPE_CHECKING, Final
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.admission import Refused
 from furiosa_opt_vllm.decoder import Decoder
+from furiosa_opt_vllm.drafting import Drafter, Drafting
 from furiosa_opt_vllm.runner import Storage, Weights
+from furiosa_opt_vllm.selection import Speculation
 
 if TYPE_CHECKING:
     from collections.abc import Collection
@@ -42,34 +44,56 @@ def decoder(runner: Runner) -> Decoder:
             raise NotImplementedError("sleep mode moves the memory of a decoder only")
 
 
+def drafter(runner: Runner) -> Drafter | None:
+    """The draft model beside the decoder, whose weights and cache move with the target's."""
+    match runner.selection:
+        case Speculation(proposer=(Drafter() as drafter) | Drafting(drafter=drafter)):
+            return drafter
+        case _:
+            return None
+
+
+def synchronize(runner: Runner) -> None:
+    """Wait for the calls of the target and its draft model to end."""
+    decoder(runner).device.synchronize()
+    if (draft := drafter(runner)) is not None:
+        draft.decoder.device.synchronize()
+
+
 def sleep(runner: Runner, level: int) -> None:
     """Release the weights and the KV cache; level 1 keeps the weights' copy."""
     release(runner, TAGS, decoder(runner).copy if level == 1 else None)
 
 
 def release(runner: Runner, tags: Collection[str], copy: engine.Checkpoint | None = None) -> None:
-    """Release the memory of the awake `tags`; released weights keep `copy`."""
+    """Release the memory of the awake `tags`; released weights keep `copy`, and a draft model's
+    its own copy along with it."""
     if not runner.vllm_config.model_config.enable_sleep_mode:
         raise Refused(
             "enable_sleep_mode",
             "sleeps only with enable_sleep_mode, whose loads keep the weights' copy for level 1",
         )
     served = decoder(runner)
-    served.device.synchronize()
-    runner.selection.synchronize()
+    draft = drafter(runner)
+    synchronize(runner)
     for tag in reversed(TAGS):
         if tag not in tags or tag in runner.asleep:
             continue
         match tag:
             case "weights":
-                runner.selection.release_weights(preserve_copy=copy is not None)
+                if draft is not None:
+                    kept = draft.decoder.copy if copy is not None else None
+                    draft.decoder = replace(draft.decoder, model=None, copy=kept)
                 runner.model = replace(served, model=None, copy=None)
                 runner.asleep[tag] = Weights(copy)
             case "kv_cache":
                 if runner.cache is None:
                     raise RuntimeError("initialize_kv_cache must precede sleep mode")
                 runner.asleep[tag] = Storage(runner.cache.spec, runner.cache.blocks)
-                runner.selection.release_cache()
+                if isinstance(runner.selection, Speculation) and isinstance(
+                    proposer := runner.selection.proposer, Drafting
+                ):
+                    proposer.release_cache()
                 runner.cache = None
 
 
@@ -83,39 +107,57 @@ def wake_up(runner: Runner, tags: Collection[str] | None) -> None:
                 released = decoder(runner)
                 copy = released.checkpoint.mapped().read() if copy is None else copy
                 restored = replace(released, copy=copy).loaded(copy)
+                if (draft := drafter(runner)) is not None:
+                    source = draft.decoder.copy
+                    source = draft.decoder.checkpoint.mapped().read() if source is None else source
+                    draft.decoder = replace(draft.decoder, copy=source)
+                    draft.loaded(restored, source)
                 runner.model = restored
-                try:
-                    runner.selection.restore_weights(restored, runner.vllm_config.model_config)
-                except Exception:
-                    runner.model = released
-                    raise
             case Storage(spec, blocks):
                 runner.cache = engine.decoder.Cache(spec, blocks)
-                try:
-                    runner.selection.restore_cache()
-                except Exception:
-                    runner.cache = None
-                    raise
+                if isinstance(runner.selection, Speculation) and isinstance(
+                    proposer := runner.selection.proposer, Drafting
+                ):
+                    try:
+                        proposer.restore_cache()
+                    except Exception:
+                        runner.cache = None
+                        raise
             case None:
                 continue
         del runner.asleep[tag]
-    decoder(runner).device.synchronize()
-    runner.selection.synchronize()
+    synchronize(runner)
 
 
 def reload(runner: Runner) -> None:
-    """Load the awake weights again from the checkpoint's files into the device memory the served
-    ones free first; under sleep mode from a new copy, which replaces the decoder's once they load.
-    The files are read before the served weights leave the device, so files that cannot be read
-    keep them serving; a failed load leaves no weights on the device and the decoder its copy."""
+    """Load the awake weights, a draft model's with the target's, again from the checkpoints'
+    files into the device memory the served ones free first; under sleep mode from new copies,
+    which replace the decoders' once they load. The files are read before the served weights leave
+    the device, so files that cannot be read keep them serving; a failed load leaves no weights on
+    the device and the decoders their copies."""
     if "weights" in runner.asleep:
         raise RuntimeError("reload_weights requires awake weights; wake them up first")
-    served = decoder(runner)
-    mapped = served.checkpoint.mapped()
-    copy = mapped.read() if runner.vllm_config.model_config.enable_sleep_mode else None
+    served, draft = decoder(runner), drafter(runner)
+    target_source, target_copy = read(runner, served)
+    draft_source, draft_copy = (None, None) if draft is None else read(runner, draft.decoder)
     # The load takes the served weights' memory: their calls end (vLLM does not pause its steps
     # for reload_weights), then their last reference drops.
-    served.device.synchronize()
+    synchronize(runner)
     runner.model = released = replace(served, model=None)
     del served
-    runner.model = replace(released, copy=copy).loaded(mapped if copy is None else copy)
+    if draft is not None:
+        draft.decoder = replace(draft.decoder, model=None)
+    runner.model = replace(released, copy=target_copy).loaded(target_source)
+    if draft is not None and draft_source is not None:
+        draft.decoder = replace(draft.decoder, copy=draft_copy)
+        draft.loaded(runner.model, draft_source)
+
+
+def read(runner: Runner, served: Decoder) -> tuple[engine.Checkpoint, engine.Checkpoint | None]:
+    """The checkpoint files `served` loads again from, and under sleep mode their copy, which the
+    load reads instead."""
+    mapped = served.checkpoint.mapped()
+    if not runner.vllm_config.model_config.enable_sleep_mode:
+        return mapped, None
+    copy = mapped.read()
+    return copy, copy

@@ -187,6 +187,13 @@ def test_validates_tokenizer_and_selected_placement_before_draft_load(
         "get_tokenizer",
         get_tokenizer,
     )
+    monkeypatch.setattr(
+        standalone,
+        "get_exec",
+        lambda: SimpleNamespace(
+            deterministic=SimpleNamespace(enable_deterministic_inference=False)
+        ),
+    )
     monkeypatch.setattr(Location, "mapped", mapped)
 
     class LoadOptions:

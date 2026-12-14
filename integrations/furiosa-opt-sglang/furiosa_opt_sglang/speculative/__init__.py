@@ -144,10 +144,10 @@ class Worker(BaseSpecWorker):
 
         def pack(committed: tuple[tuple[int, ...], ...]) -> torch.Tensor:
             # SGLang reads a request's committed tokens at a stride of the verification's width.
-            if any(len(tokens) > width for tokens in committed):
-                raise ValueError("committed tokens exceed the speculative verification width")
-            padded = [list(tokens) + [0] * (width - len(tokens)) for tokens in committed]
-            return torch.tensor(padded, dtype=torch.int64).flatten()
+            strided = torch.zeros((len(committed), width), dtype=torch.int64)
+            for row, tokens in zip(strided, committed, strict=True):
+                row[: len(tokens)] = torch.tensor(tokens)
+            return strided.flatten()
 
         match batch.forward_mode:
             case ForwardMode.EXTEND:

@@ -536,41 +536,30 @@ class Draft:
             raise Refused("speculative_config.quantization", "quantizes no draft model at load")
         mask = None
         if settings.parallel_drafting:
-            # The first token of these the draft config names, as vLLM's proposer reads it.
-            draft = settings.draft_model_config.hf_config
-            dflash = getattr(draft, "dflash_config", None)
-            if dflash is not None and "mask_token_id" in dflash:
-                mask = dflash["mask_token_id"]
-            else:
-                mask = getattr(draft, "mask_token_id", None)
-                if mask is None:
-                    for name in ("dspark_noise_token_id", "pard_token", "ptd_token_id"):
-                        if hasattr(draft, name):
-                            mask = getattr(draft, name)
-                            break
-            vocabulary = settings.draft_model_config.get_vocab_size()
             # The engine reads no token ID, so one past the vocabulary would read other memory.
-            from furiosa_opt_engine.speculative import validate_mask_token
+            from furiosa_opt_engine.speculative import resolve_mask_token
 
-            candidate: object = mask
+            vocabulary = settings.draft_model_config.get_vocab_size()
             try:
-                mask = validate_mask_token(candidate, vocabulary)
-            except ValueError:
-                mask = None
+                config_dict = settings.draft_model_config.hf_config.to_dict()
+                mask = resolve_mask_token(config_dict, vocabulary)
+                reason = "the config names none"
+            except ValueError as error:
+                reason = str(error)
             if mask is None:
                 raise Refused(
                     "speculative_config.parallel_drafting",
-                    (
-                        "requires a draft config whose mask token (dflash_config.mask_token_id, "
-                        "mask_token_id, dspark_noise_token_id, pard_token or ptd_token_id) lies "
-                        f"in the draft vocabulary of {vocabulary} tokens, not {candidate!r}"
-                    ),
+                    "requires a draft config whose mask token (dflash_config.mask_token_id, "
+                    "mask_token_id, dspark_noise_token_id, pard_token or ptd_token_id) lies in "
+                    f"the draft vocabulary of {vocabulary} tokens: {reason}",
                 )
         # The engine loads once vLLM checks a configuration, not when vLLM imports the platform.
         import furiosa_opt_engine as engine
 
         cache_dtype = CACHE_DTYPES[dtype]
         loads = engine.LoadOptions().chips(settings.draft_parallel_config.tensor_parallel_size)
+        if envs.VLLM_BATCH_INVARIANT:
+            loads = loads.batch_invariant()
         verify_checkpoint(
             settings.draft_model_config,
             load,

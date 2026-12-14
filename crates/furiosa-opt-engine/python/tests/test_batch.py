@@ -1,4 +1,4 @@
-"""Framework-neutral framing, call planning and capacity-bounded row batching."""
+"""Framework-neutral framing, call planning and token operands."""
 
 import pickle
 from contextlib import contextmanager
@@ -69,45 +69,3 @@ def test_operand_refuses_ids_outside_the_vocabulary(ids: list[int], vocabulary: 
 def test_operand_holds_vocabulary_ids_as_int32() -> None:
     assert batch.operand([0, 31], 32).tolist() == [0, 31]
     assert batch.operand([0, 31], 32).dtype == "int32"
-
-
-@pytest.mark.parametrize(
-    ("lengths", "rows", "first", "second"),
-    [
-        ((35, 18, 2, 0), 8, ((0, 3), (1, 3), (2, 2)), ((0, 4), (1, 4))),
-        ((2, 3, 4), 1, ((0, 1),), ((1, 1),)),
-    ],
-)
-def test_batches_sequence_rows_within_decoder_capacity(
-    lengths: tuple[int, ...],
-    rows: int,
-    first: tuple[tuple[int, int], ...],
-    second: tuple[tuple[int, int], ...],
-) -> None:
-    """Batch work across requests without duplicating a sequence or exceeding compiled rows."""
-    consumed = [[] for _ in lengths]
-    remaining = sum(lengths)
-    batches = tuple(batch.chunks(lengths, rows))
-    assert tuple((chunk.sequence, chunk.length) for chunk in batches[0]) == first
-    assert tuple((chunk.sequence, chunk.length) for chunk in batches[1]) == second
-    for row_batch in batches:
-        used = sum(chunk.length for chunk in row_batch)
-        assert used == min(rows, remaining)
-        assert len({chunk.sequence for chunk in row_batch}) == len(row_batch)
-        for chunk in row_batch:
-            consumed[chunk.sequence].extend(range(chunk.start, chunk.start + chunk.length))
-        remaining -= used
-
-    assert consumed == [list(range(length)) for length in lengths]
-    assert remaining == 0
-
-
-def test_chunks_rotates_spare_rows_between_sequences() -> None:
-    """Carry the round-robin turn across calls when requests leave spare decoder rows."""
-    batches = tuple(batch.chunks((20, 20, 20), 4))[:3]
-    allocated = tuple(
-        sum(chunk.length for row_batch in batches for chunk in row_batch if chunk.sequence == seq)
-        for seq in range(3)
-    )
-
-    assert allocated == (4, 4, 4)

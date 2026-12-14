@@ -1,32 +1,14 @@
-"""Physical placement checks shared by framework adapters."""
+"""The device a draft model runs on beside its target."""
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from typing import Final
 
 import furiosa_opt_engine as engine
 
-MAX_CHIP_ID: Final = 255
 PE_COUNT: Final = 8
 
-__all__ = [
-    "MAX_CHIP_ID",
-    "PE_COUNT",
-    "draft_device",
-    "has_distinct_chips",
-    "is_nonempty_pe_range",
-]
-
-
-def has_distinct_chips(chips: Sequence[int]) -> bool:
-    """Whether `chips` names one or more distinct physical chips."""
-    return bool(chips) and len(set(chips)) == len(chips)
-
-
-def is_nonempty_pe_range(pes: Sequence[int]) -> bool:
-    """Whether `pes` is a nonempty half-open range."""
-    return len(pes) == 2 and pes[0] < pes[1]
+__all__ = ["PE_COUNT", "draft_device"]
 
 
 def draft_device(

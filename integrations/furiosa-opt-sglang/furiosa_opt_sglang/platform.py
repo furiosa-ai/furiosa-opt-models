@@ -23,28 +23,24 @@ from pydantic import (
     Field,
     RootModel,
     ValidationError,
-    field_validator,
+    model_validator,
 )
+from pydantic_core import PydanticCustomError
 from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
 from typing_extensions import override
-
-from furiosa_opt_engine.placement import (
-    MAX_CHIP_ID,
-    PE_COUNT,
-    has_distinct_chips,
-    is_nonempty_pe_range,
-)
 
 if TYPE_CHECKING:
     from pydantic import JsonValue
     from sglang.srt.server_args import ServerArgs
     from transformers import PretrainedConfig
 
+    import furiosa_opt_engine as engine
+
 CacheDtype = Literal["auto", "bf16", "bfloat16", "fp8", "fp8_e4m3"]
 DraftCacheDtype = Literal["auto", "bf16", "bfloat16", "fp8_e4m3"]
-Chip = Annotated[int, Field(strict=True, ge=0, le=MAX_CHIP_ID)]
-PE = Annotated[int, Field(strict=True, ge=0, le=PE_COUNT)]
+# A chip or PE index, which no bool or float stands for.
+Index = Annotated[int, Field(strict=True, ge=0)]
 DRAFT_PLACEMENT_ENV = "FURIOSA_DRAFT_PLACEMENT"
 # SGLang's spellings of a `--kv-cache-dtype` of one element type, under the engine's dtype name;
 # `auto` keeps the engine's. Whether a model caches in that dtype is the engine's to decide.
@@ -239,22 +235,23 @@ class DraftPlacement(BaseModel):
 
     model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, extra="forbid")
 
-    chips: tuple[Chip, ...]
-    pes: tuple[PE, PE]
+    chips: tuple[Index, ...]
+    pes: tuple[Index, Index]
 
-    @field_validator("chips")
-    @classmethod
-    def distinct(cls, chips: tuple[int, ...]) -> tuple[int, ...]:
-        if not has_distinct_chips(chips):
-            raise ValueError("chips must contain one or more distinct physical chip IDs")
-        return chips
+    @model_validator(mode="after")
+    def placed(self) -> DraftPlacement:
+        """The engine's placement decides which chips and PEs place a model."""
+        try:
+            _ = self.engine()
+        except (ValueError, OverflowError) as error:
+            raise PydanticCustomError("placement", str(error)) from None
+        return self
 
-    @field_validator("pes")
-    @classmethod
-    def ascending(cls, pes: tuple[int, int]) -> tuple[int, int]:
-        if not is_nonempty_pe_range(pes):
-            raise ValueError("pes must be a nonempty half-open range")
-        return pes
+    def engine(self) -> engine.Placement:
+        """These chips and PEs as the engine's placement."""
+        import furiosa_opt_engine as engine
+
+        return engine.Placement(list(self.chips), range(*self.pes))
 
 
 class Ngram(Speculation):

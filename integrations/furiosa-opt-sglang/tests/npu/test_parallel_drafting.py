@@ -37,11 +37,12 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     from unittest.mock import patch
 
     import torch
+    from integrations.reference import Reference
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 
     import furiosa_opt_engine as engine
     from furiosa_opt_sglang.checkpoint import checkout
-    from furiosa_opt_sglang.decoder import PES, Decoder, Location, chips
+    from furiosa_opt_sglang.decoder import PES, Decoder, Location
     from furiosa_opt_sglang.platform import DraftPlacement
     from furiosa_opt_sglang.speculative import Decoding, standalone
     from furiosa_opt_sglang.speculative.standalone import Draft
@@ -49,8 +50,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     target_directory = checkout(TARGET, INVENTORY.revisions[TARGET])
     target_config = AutoConfig.from_pretrained(target_directory)
     target_tokenizer = AutoTokenizer.from_pretrained(target_directory)
-    placement = engine.Placement(chips(0, 1), PES)
-    device = engine.Device(placement)
+    device = engine.Device(engine.Placement.visible([0], PES))
     target = Decoder.load(
         Location(target_directory, None),
         engine.LoadOptions(),
@@ -71,7 +71,9 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         speculative_draft_model_revision=INVENTORY.revisions[DRAFT],
         speculative_draft_kv_cache_dtype=None,
         draft_placement=(
-            DraftPlacement(chips=tuple(chips(1, 1)), pes=(0, 8)) if disjoint else None
+            DraftPlacement(chips=tuple(engine.Placement.visible([1], PES).chips), pes=(0, 8))
+            if disjoint
+            else None
         ),
     )
     with (
@@ -112,17 +114,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     def check(requests: tuple[Decoding, ...], proposals: tuple[tuple[int, ...], ...]) -> None:
         for request, tokens in zip(requests, proposals, strict=True):
             assert len(tokens) == request.drafts, (request.rid, tokens)
-            inputs = [*request.tokens, *([mask] * (request.drafts - 1))]
-            with torch.inference_mode():
-                scores = reference(torch.tensor([inputs], dtype=torch.long)).logits[0]
-            scores = scores[len(request.tokens) - 1 :]
-            chosen = scores.gather(1, torch.tensor(tokens, dtype=torch.long)[:, None])[:, 0]
-            ratios = (chosen - scores.max(dim=-1).values).exp()
-            assert torch.isfinite(ratios).all() and (ratios >= 0.95).all(), (
-                request.rid,
-                tokens,
-                ratios,
-            )
+            Reference.verify_drafts(reference, request.tokens, tokens, mask=mask)
 
     proposals = draft.propose(requests)
     check(requests, proposals)

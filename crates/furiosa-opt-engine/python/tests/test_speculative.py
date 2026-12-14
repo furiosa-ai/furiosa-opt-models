@@ -18,7 +18,7 @@ from furiosa_opt_engine.speculative import (
     cache_blocks_for_memory,
     cache_memory_budget,
     draft_blocks_for_shared_budget,
-    same_tokenizer_vocabulary,
+    resolve_mask_token,
     validate_draft_decoder,
     validate_draft_vocabulary,
     validate_mask_token,
@@ -69,24 +69,24 @@ class Cache:
 @dataclass(slots=True)
 class Model:
     """A decoder-call recorder returning one zero for each row the session asks it to keep, which
-    refuses a call as the engine does: past its rows or prompt slots, or writing a cache slot
-    twice."""
+    refuses a call as the engine does: past its rows or prompt slots, writing a cache slot twice,
+    or naming a block past the cache."""
 
     window: int = 2048
     rows: int = 8
     prompt_slots: int | None = None
     output: engine.decoder.Output = field(default_factory=lambda: engine.decoder.Output.TOKENS)
-    kv_cache: str = "bfloat16"
     cache: SimpleNamespace = field(default_factory=lambda: cache_layout((16,)))
     calls: list[list[Request]] = field(default_factory=list)
 
-    def forward(self, requests: Sequence[Request], _cache: Cache) -> Tensor:
+    def forward(self, requests: Sequence[Request], cache: Cache) -> Tensor:
         assert sum(len(request.tokens.values) for request in requests) <= self.rows
         prompts = sum(len(request.tokens.values) > 1 for request in requests)
         assert self.prompt_slots is None or prompts <= self.prompt_slots, prompts
         written: set[tuple[int, int]] = set()
         for request in requests:
             for group, (table, pool) in enumerate(zip(request.rows, self.cache.pools, strict=True)):
+                assert all(0 <= block < cache.blocks for block in table), table
                 for position in range(request.cached, request.cached + len(request.tokens.values)):
                     slot = (group, table[position // pool.block] * pool.block)
                     slot = (group, slot[1] + position % pool.block)
@@ -105,6 +105,14 @@ class Model:
                 case engine.decoder.Keep.NONE:
                     pass
         return Tensor((0,) * kept)
+
+
+BLOCKS = 32
+
+
+def decoder_of(model: Model) -> engine.Decoder:
+    """The recorder as the decoder a session proposes with."""
+    return cast(engine.Decoder, cast(object, model))
 
 
 def cache_layout(block_sizes: tuple[int, ...]) -> SimpleNamespace:
@@ -198,28 +206,20 @@ def test_refuses_invalid_draft_request(
     assert str(error.value) == reason
 
 
-def test_draft_request_snapshots_block_tables() -> None:
-    blocks = [[3, 4]]
-    request = DraftRequest("sequence", (1,), 0, blocks, 1)
-
-    blocks[0][0] = 9
-    assert request.blocks == ((3, 4),)
-
-
 def test_session_rebuilds_prefix_after_block_table_change(model: Model) -> None:
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        8,
+        BLOCKS,
         5,
     )
     first = DraftRequest("sequence", (1, 2, 3), 0, ((3, 4),), 1)
     changed = DraftRequest("sequence", (1, 2, 3, 4), 3, ((8, 9),), 1)
 
-    _ = session.propose((first,))
+    _ = session.propose(decoder_of(model), (first,))
     model.calls.clear()
     session.retire("sequence")
-    _ = session.propose((changed,))
+    _ = session.propose(decoder_of(model), (changed,))
 
     request = model.calls[0][0]
     assert request.cached == 0
@@ -230,18 +230,18 @@ def test_session_reuses_prefix_when_decode_appends_blocks(model: Model) -> None:
     """An append-only block-table extension preserves the already written draft prefix."""
     model.cache = cache_layout((2,))
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        8,
+        BLOCKS,
         4,
         mask=3,
     )
     first = DraftRequest("sequence", (1, 2), 1, ((3,),), 1)
     appended = DraftRequest("sequence", (1, 2, 0), 2, ((3, 4),), 1)
 
-    _ = session.propose((first,))
+    _ = session.propose(decoder_of(model), (first,))
     model.calls.clear()
-    _ = session.propose((appended,))
+    _ = session.propose(decoder_of(model), (appended,))
 
     assert model.calls[0][0].cached == 2
     assert model.calls[0][0].rows == ((3, 4),)
@@ -251,21 +251,21 @@ def test_session_reuses_prefix_when_decode_appends_blocks(model: Model) -> None:
 def test_session_retires_reused_sequence_and_cache_block(model: Model, reset: bool) -> None:
     """A recycled request ID and block ID cannot reuse the previous owner's draft prefix."""
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        8,
+        BLOCKS,
         4,
     )
     first = DraftRequest("reused", (1, 2, 3), 2, ((7, 8),), 1)
     replacement = DraftRequest("reused", (3, 2, 1, 0), 3, ((7, 8),), 1)
 
-    _ = session.propose((first,))
+    _ = session.propose(decoder_of(model), (first,))
     if reset:
         session.reset()
     else:
         session.retire("reused")
     model.calls.clear()
-    _ = session.propose((replacement,))
+    _ = session.propose(decoder_of(model), (replacement,))
 
     assert model.calls[0][0].cached == 0
     assert model.calls[0][0].rows == ((7, 8),)
@@ -274,27 +274,27 @@ def test_session_retires_reused_sequence_and_cache_block(model: Model, reset: bo
 def test_session_prefills_cold_cache_and_reuses_known_prefix(model: Model) -> None:
     """A cold cache replays input; a warm mask cache reuses only the known prefix."""
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        8,
+        BLOCKS,
         4,
         mask=3,
     )
     first = DraftRequest("sequence", (1, 2, 3), 2, ((3, 4),), 2)
 
-    _ = session.propose((first,))
+    _ = session.propose(decoder_of(model), (first,))
 
     assert model.calls[0][0].cached == 0
     model.calls.clear()
 
     next_step = DraftRequest("sequence", (1, 2, 3, 0), 3, ((3, 4),), 2)
-    _ = session.propose((next_step,))
+    _ = session.propose(decoder_of(model), (next_step,))
 
     assert model.calls[0][0].cached == 3
     model.calls.clear()
 
     limited = DraftRequest("sequence", (1, 2, 3, 0), 0, ((3, 4),), 2)
-    _ = session.propose((limited,))
+    _ = session.propose(decoder_of(model), (limited,))
 
     assert model.calls[0][0].cached == 0
 
@@ -304,13 +304,13 @@ def test_session_rebuilds_after_failed_proposal(
 ) -> None:
     """A failed draft call cannot leave prefix metadata that skips rebuilding its cache."""
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        8,
+        BLOCKS,
         4,
     )
     first = DraftRequest("sequence", (1, 2, 3), 0, ((3, 4),), 1)
-    _ = session.propose((first,))
+    _ = session.propose(decoder_of(model), (first,))
     model.calls.clear()
 
     def fail_after_cache_write(*_args: object) -> None:
@@ -320,53 +320,41 @@ def test_session_rebuilds_after_failed_proposal(
         patch.setattr(session, "_draft_sequential", fail_after_cache_write)
         interrupted = DraftRequest("sequence", (1, 2, 3, 0), 3, ((3, 4),), 2)
         with pytest.raises(RuntimeError, match="draft forward failed"):
-            _ = session.propose((interrupted,))
+            _ = session.propose(decoder_of(model), (interrupted,))
 
     model.calls.clear()
     retry = DraftRequest("sequence", (1, 2, 3, 0, 1), 4, ((3, 4),), 1)
-    _ = session.propose((retry,))
+    _ = session.propose(decoder_of(model), (retry,))
 
     assert model.calls[0][0].cached == 0
 
 
-def test_session_suspends_weights_and_cache_independently(model: Model) -> None:
+def test_session_refuses_a_model_of_another_cache_layout(model: Model) -> None:
+    """A model whose cache differs from the session's cannot write into it."""
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        8,
+        BLOCKS,
         4,
     )
-    first = DraftRequest("sequence", (1, 2, 3), 0, ((3, 4),), 1)
-    _ = session.propose((first,))
-    model.calls.clear()
-    next_step = DraftRequest("sequence", (1, 2, 3, 0), 3, ((3, 4),), 1)
+    model.cache = cache_layout((32,))
+    request = DraftRequest("sequence", (1, 2, 3), 0, ((3,),), 1)
 
-    session.release_weights()
-    with pytest.raises(RuntimeError, match="must be awake"):
-        _ = session.propose((next_step,))
-    session.restore_weights(cast(engine.Decoder, cast(object, model)))
-    _ = session.propose((next_step,))
-    assert model.calls[0][0].cached == 3
-
-    session.release_cache()
-    with pytest.raises(RuntimeError, match="must be awake"):
-        _ = session.propose((next_step,))
-    session.restore_cache()
-    model.calls.clear()
-    _ = session.propose((next_step,))
-    assert model.calls[0][0].cached == 0
+    with pytest.raises(ValueError, match="cache layout differs"):
+        _ = session.propose(decoder_of(model), (request,))
+    assert model.calls == []
 
 
 def test_zero_drafts_skip_the_decoder(model: Model) -> None:
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        8,
+        BLOCKS,
         4,
     )
     request = DraftRequest("sequence", (1,), 0, ((0,),), 0)
 
-    assert session.propose((request,)) == ((),)
+    assert session.propose(decoder_of(model), (request,)) == ((),)
     assert model.calls == []
 
 
@@ -378,9 +366,9 @@ def test_session_refuses_recurrent_cache_groups(model: Model) -> None:
 
     with pytest.raises(ValueError, match="requires paged attention cache groups"):
         _ = engine_speculative.DraftSession[str](
-            cast(engine.Decoder, cast(object, model)),
+            cast(engine.decoder.CacheSpec, model.cache),
             cast(engine.Device, cast(object, None)),
-            8,
+            BLOCKS,
             4,
         )
 
@@ -388,27 +376,27 @@ def test_session_refuses_recurrent_cache_groups(model: Model) -> None:
 def test_session_clips_drafts_to_remaining_context(model: Model) -> None:
     model.window = 5
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        8,
+        BLOCKS,
         4,
     )
     request = DraftRequest("sequence", (1, 2, 3, 0), 0, ((0,),), 3)
 
-    assert len(session.propose((request,))[0]) == 2
+    assert len(session.propose(decoder_of(model), (request,))[0]) == 2
 
 
 def test_session_clips_drafts_to_every_cache_group_capacity(model: Model) -> None:
     model.cache = cache_layout((16, 8))
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        8,
+        BLOCKS,
         4,
     )
     request = DraftRequest("sequence", (1, 2, 3, 0, 1), 0, ((10, 11), (20,)), 6)
 
-    assert len(session.propose((request,))[0]) == 4
+    assert len(session.propose(decoder_of(model), (request,))[0]) == 4
     assert all(call_request.rows == request.blocks for call in model.calls for call_request in call)
 
 
@@ -446,9 +434,7 @@ def test_validates_vocabulary_cache_layout_and_context() -> None:
         )
 
 
-def test_validates_tokenizer_mappings_and_mask_ids() -> None:
-    assert same_tokenizer_vocabulary({"a": 0, "b": 1}, {"a": 0, "b": 1})
-    assert not same_tokenizer_vocabulary({"a": 0, "b": 1}, {"b": 0, "a": 1})
+def test_validates_mask_ids() -> None:
     assert validate_mask_token(None, 3) is None
     assert validate_mask_token(0, 3) == 0
     assert validate_mask_token(2, 3) == 2
@@ -458,13 +444,56 @@ def test_validates_tokenizer_mappings_and_mask_ids() -> None:
             _ = validate_mask_token(invalid, 3)
 
 
+@pytest.mark.parametrize(
+    ("config", "token"),
+    [
+        ({"dflash_config": {"mask_token_id": 1}, "mask_token_id": 2, "pard_token": 3}, 1),
+        ({"dflash_config": {"mask_token_id": None}, "mask_token_id": 2}, None),
+        ({"dflash_config": {"block_size": 16}, "mask_token_id": 2}, 2),
+        ({"mask_token_id": 2, "dspark_noise_token_id": 4}, 2),
+        ({"mask_token_id": None, "pard_token": 3}, 3),
+        ({"dspark_noise_token_id": 4, "pard_token": 3, "ptd_token_id": 5}, 4),
+        ({"pard_token": 3, "ptd_token_id": 5}, 3),
+        ({"pard_token": None, "ptd_token_id": 3}, None),
+        ({"ptd_token_id": 3}, 3),
+        ({}, None),
+    ],
+    ids=[
+        "dflash",
+        "dflash-unset",
+        "dflash-without-mask",
+        "mask",
+        "mask-unset",
+        "dspark",
+        "pard",
+        "pard-unset",
+        "ptd",
+        "none",
+    ],
+)
+def test_reads_the_mask_token_as_vllm_does(config: dict[str, object], token: int | None) -> None:
+    """The first mask key vLLM's proposer reads decides, even when it names no token."""
+    assert resolve_mask_token(config, 8) == token
+
+
+@pytest.mark.parametrize(
+    "config",
+    [{"pard_token": 8}, {"pard_token": True}, {"mask_token_id": 8, "pard_token": 3}],
+    ids=["past", "bool", "before-a-valid-one"],
+)
+def test_refuses_a_mask_token_past_the_vocabulary(config: dict[str, object]) -> None:
+    """The key that decides is refused, not passed over for a later valid one."""
+    with pytest.raises(ValueError, match="mask token ID"):
+        _ = resolve_mask_token(config, 8)
+
+
 def test_session_keeps_each_call_within_prompt_slots(model: Model) -> None:
     """More multi-row requests than a call's prompt slots take more calls, not a refused one."""
     model.rows, model.prompt_slots = 64, 8
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        32,
+        BLOCKS,
         4,
         mask=3,
     )
@@ -472,7 +501,7 @@ def test_session_keeps_each_call_within_prompt_slots(model: Model) -> None:
         DraftRequest(f"sequence-{index}", (1, 2, 0), 0, ((index,),), 2) for index in range(9)
     )
 
-    assert all(len(drafts) == 2 for drafts in session.propose(requests))
+    assert all(len(drafts) == 2 for drafts in session.propose(decoder_of(model), requests))
     assert len(model.calls) == 2
 
 
@@ -483,9 +512,9 @@ def test_session_writes_a_shared_prefix_block_once_a_call(model: Model, mask: in
     # Rows for every request's prompt in one call, so only the shared block separates them.
     model.rows = 64
     session = engine_speculative.DraftSession[str](
-        cast(engine.Decoder, cast(object, model)),
+        cast(engine.decoder.CacheSpec, model.cache),
         cast(engine.Device, cast(object, None)),
-        32,
+        BLOCKS,
         4,
         mask=mask,
     )
@@ -497,7 +526,7 @@ def test_session_writes_a_shared_prefix_block_once_a_call(model: Model, mask: in
         DraftRequest("other", prompt, 0, ((8, 9),), 2),
     )
 
-    assert all(len(drafts) == 2 for drafts in session.propose(requests))
+    assert all(len(drafts) == 2 for drafts in session.propose(decoder_of(model), requests))
     assert [request.rows for request in model.calls[0]] == [((5, 6),), ((8, 9),)]
     assert [request.rows for request in model.calls[1]] == [((5, 7),)]
 

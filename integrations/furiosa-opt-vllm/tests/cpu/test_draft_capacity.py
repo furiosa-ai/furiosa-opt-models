@@ -1,40 +1,25 @@
-"""Draft placement and cache-budget decisions, without opening an NPU device."""
+"""Draft placement admission, cache budgets and reallocation, without opening an NPU device.
+
+The engine's tests cover where a draft model runs."""
 
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, NoReturn, cast
+from typing import TYPE_CHECKING, cast
 
 import pytest
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm import checkpoint
+import furiosa_opt_engine.speculative as engine_speculative
 from furiosa_opt_vllm.additional import Placement, Section
 from furiosa_opt_vllm.admission import Draft, Refused, speculative
 from furiosa_opt_vllm.decoder import Decoder
-from furiosa_opt_vllm.drafting import Drafter, _select_device  # pyright: ignore[reportPrivateUsage]
+from furiosa_opt_vllm.drafting import Drafter, Drafting
+from furiosa_opt_vllm.selection import RejectionSampler, Speculation
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-
-
-def target(chips: list[int]) -> Decoder:
-    """A target placement and device identity for placement decisions."""
-    placement = engine.Placement(chips, range(8))
-    device = SimpleNamespace(placement=placement)
-    return cast(
-        Decoder,
-        cast(
-            object,
-            SimpleNamespace(device=device),
-        ),
-    )
-
-
-def draft(placement: Placement | None, *, parallelism: int) -> Draft:
-    """The explicit placement a draft model requests."""
-    parallel = SimpleNamespace(tensor_parallel_size=parallelism)
-    return cast(Draft, cast(object, SimpleNamespace(placement=placement, parallel=parallel)))
+    from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 
 @pytest.mark.parametrize("method", [None, "ngram", "suffix"])
@@ -54,79 +39,6 @@ def test_refuses_draft_placement_without_draft_model(method: str | None) -> None
     assert error.value.requirement == "requires speculative_config.method=draft_model"
 
 
-def test_reuses_target_device_for_the_same_placement() -> None:
-    """An explicit match reuses the target's open device and shares its HBM budget."""
-    loaded_target = target([1, 2])
-
-    device = _select_device(
-        draft(Placement(chips=(1, 2), pes=(0, 8)), parallelism=2), loaded_target
-    )
-
-    assert device is loaded_target.device
-    assert device.placement == loaded_target.device.placement
-
-
-@pytest.mark.parametrize(
-    "placement",
-    [
-        Placement(chips=(2, 3), pes=(0, 8)),
-        Placement(chips=(1, 2), pes=(0, 4)),
-    ],
-    ids=["partial-chips", "different-pes"],
-)
-def test_refuses_partial_chip_overlap(placement: Placement) -> None:
-    """An overlapping placement that differs by chip or PE cannot open a second device."""
-    loaded_target = target([1, 2])
-    with pytest.raises(Refused) as error:
-        _ = _select_device(draft(placement, parallelism=2), loaded_target)
-
-    assert error.value.option == "additional_config.furiosa.draft_placement"
-    assert repr(loaded_target.device.placement) in error.value.requirement
-    assert (
-        repr(engine.Placement(list(placement.chips), range(*placement.pes)))
-        in error.value.requirement
-    )
-
-
-def test_opens_a_device_for_disjoint_chips(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A disjoint placement opens its own device rather than reusing the target's."""
-    opened: list[engine.Device] = []
-    placements: list[engine.Placement] = []
-
-    def open_device(placement: engine.Placement) -> engine.Device:
-        placements.append(placement)
-        device = cast(engine.Device, cast(object, SimpleNamespace(placement=placement)))
-        opened.append(device)
-        return device
-
-    monkeypatch.setattr(engine, "Device", open_device)
-    loaded_target = target([1, 2])
-
-    device = _select_device(draft(Placement(chips=(3,), pes=(0, 8)), parallelism=1), loaded_target)
-
-    assert device is opened[0]
-    assert device.placement.chips == [3]
-    assert placements[0].chips == [3]
-
-
-def test_refuses_draft_placement_with_wrong_chip_count(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A disjoint placement needs one chip per draft tensor-parallel rank."""
-
-    def fail_to_open(_placement: engine.Placement) -> NoReturn:
-        pytest.fail("opened device")
-
-    monkeypatch.setattr(engine, "Device", fail_to_open)
-    loaded_target = target([1, 2])
-
-    with pytest.raises(Refused) as error:
-        _ = _select_device(draft(Placement(chips=(3,), pes=(0, 8)), parallelism=2), loaded_target)
-
-    assert error.value.option == "additional_config.furiosa.draft_placement"
-    assert "must provide 2 chips; got 1" in error.value.requirement
-
-
 def drafter(
     *, shared_device: bool, available: int, capacity: int = 1000, utilization: float = 0.8
 ) -> Drafter:
@@ -142,13 +54,12 @@ def drafter(
         if shared_device
         else SimpleNamespace(available=available, capacity=capacity, placement=placement)
     )
+    model = SimpleNamespace(cache=cache)
+    decoder = SimpleNamespace(model=model, device=device)
     return Drafter(
-        cast(engine.Decoder, cast(object, SimpleNamespace(cache=cache))),
-        cast(engine.Device, cast(object, device)),
+        cast(Decoder, cast(object, decoder)),
         cast(engine.Device, cast(object, target_device)),
         cast(Draft, cast(object, SimpleNamespace(memory_utilization=utilization))),
-        checkpoint.Location("", {}),
-        engine.LoadOptions(),
     )
 
 
@@ -176,3 +87,39 @@ def test_caps_separate_cache_by_its_free_memory() -> None:
 def test_separate_cache_respects_headroom_larger_than_available_memory() -> None:
     """The draft cache gets no blocks when utilization reserve exceeds free memory."""
     assert drafter(shared_device=False, available=100).capacity(100, 16) == 0
+
+
+def test_reallocates_draft_cache_for_live_request_mapping(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A resized target pool gets a fresh draft cache that reads the new request table."""
+    fake = SimpleNamespace(
+        decoder=SimpleNamespace(
+            Cache=lambda _spec, blocks: SimpleNamespace(blocks=blocks), Kind=engine.decoder.Kind
+        )
+    )
+    monkeypatch.setattr(engine_speculative, "engine", fake)
+    cache = SimpleNamespace(
+        pools=[SimpleNamespace(block=16, bytes=8)],
+        groups=[
+            SimpleNamespace(pool=0, kind=engine.decoder.Kind.Paged(), layers=range(1), window=None)
+        ],
+    )
+    decoder = SimpleNamespace(model=SimpleNamespace(cache=cache), device=None, vocabulary=32)
+    prior = Drafting(
+        Drafter(
+            cast(Decoder, cast(object, decoder)),
+            cast(engine.Device, cast(object, None)),
+            cast(Draft, cast(object, SimpleNamespace(mask=None))),
+        ),
+        64,
+        {},
+    )
+    requests: dict[str, CachedRequestState] = {}
+    speculation = Speculation(cast(RejectionSampler, cast(object, None)), prior)
+
+    speculation.allocate(128, requests)
+
+    assert isinstance(speculation.proposer, Drafting)
+    assert speculation.proposer.session is not prior.session
+    assert speculation.proposer.session is not None
+    assert speculation.proposer.session._cache.blocks == 128
+    assert speculation.proposer._requests is requests

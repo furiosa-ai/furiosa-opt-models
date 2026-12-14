@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import gc
-from collections.abc import Generator
-from typing import TYPE_CHECKING
+from collections.abc import Callable, Generator
+from dataclasses import replace
 
 import pytest
 import torch
+from conftest import leased_llm
 from integrations.conftest import INVENTORY, Device, Session
-from integrations.reference import GreedyCache, Reference
-from transformers import AutoConfig, AutoTokenizer, PreTrainedTokenizerBase
+from integrations.reference import CausalReference, GreedyCache, Reference
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 from vllm.config import VllmConfig
 from vllm.engine.arg_utils import EngineArgs
@@ -19,19 +20,35 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
-from furiosa_opt_vllm.admission import Draft, speculative
+from furiosa_opt_vllm.admission import Draft, Refused, speculative
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.drafting import Drafter, Drafting
 from furiosa_opt_vllm.runner import Runner
-
-if TYPE_CHECKING:
-    from conftest import Greedy
 
 TARGET = "Qwen/Qwen3-1.7B"
 TEXT = "The quick brown fox jumps over the lazy dog. " * 8
 PROMPT = f"Copy the following text exactly, without any explanation:\n{TEXT}"
 DRAFTED = "vllm:spec_decode_num_draft_tokens"
 ACCEPTED = "vllm:spec_decode_num_accepted_tokens"
+SERVED = {
+    "model": TARGET,
+    "revision": INVENTORY.revisions[TARGET],
+    "dtype": "bfloat16",
+    "max_model_len": 2048,
+    "max_num_seqs": 2,
+    "max_num_batched_tokens": 32,
+    "generation_config": "vllm",
+}
+
+
+def refusal(load: Callable[[], Drafter]) -> str:
+    """The option `load` refuses; the `except` clause drops the refusal, and with it any model
+    loaded before it, before another load takes the chips."""
+    try:
+        _ = load()
+    except Refused as error:
+        return error.option
+    raise AssertionError("the draft model loaded")
 
 
 @pytest.fixture(scope="module")
@@ -58,6 +75,14 @@ def draft(config: VllmConfig) -> Draft:
     return draft
 
 
+@pytest.fixture(scope="module")
+def reference() -> CausalReference:
+    """Transformers' FP32 draft model, which tells ties the engine's BF16 rounds apart."""
+    return AutoModelForCausalLM.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"], dtype=torch.float32
+    ).eval()
+
+
 @pytest.fixture
 def target(config: VllmConfig) -> Generator[Decoder]:
     """The target loaded as the runner loads it, released after each test before another load
@@ -75,7 +100,7 @@ def target(config: VllmConfig) -> Generator[Decoder]:
 
 
 def test_proposes_greedy_drafts(
-    config: VllmConfig, draft: Draft, target: Decoder, greedy: Greedy
+    config: VllmConfig, draft: Draft, target: Decoder, reference: CausalReference
 ) -> None:
     """Drafts proposed together are each request's greedy drafts of its known tokens after rejected
     and accepted suffixes, retirement and reset with reassigned blocks, also when its known tokens
@@ -96,7 +121,7 @@ def test_proposes_greedy_drafts(
         max_num_blocks_per_req=[128],
     )
     drafter = Drafter.load(draft, target, config.model_config)
-    assert drafter.model is not None
+    assert drafter.decoder.model is not None
     drafting = Drafting(drafter, 256, runner.requests)
     match AutoTokenizer.from_pretrained(
         "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
@@ -107,7 +132,7 @@ def test_proposes_greedy_drafts(
             )
         case _:
             raise TypeError("tokenizer loading must return a pretrained tokenizer")
-    rows = drafter.model.rows
+    rows = drafter.decoder.model.rows
     prompts = {"short": text, "long": (text * (rows // len(text) + 2))[: rows + 3]}
     tables = {"short": list(range(128)), "long": list(range(128, 256))}
     for req_id, prompt in prompts.items():
@@ -143,7 +168,8 @@ def test_proposes_greedy_drafts(
             runner.requests["long"].block_ids = (tables["short"],)
         elif step == 2:
             # Clearing the session must also invalidate prefixes before block tables move again.
-            drafting._session.reset()
+            assert drafting.session is not None
+            drafting.session.reset()
             runner.requests["short"].block_ids = (tables["short"],)
             runner.requests["long"].block_ids = (tables["long"],)
         drafts = drafting.propose(runner.input_batch, list(sampled.values()), 3)
@@ -151,11 +177,11 @@ def test_proposes_greedy_drafts(
         for req_id, prompt in prompts.items():
             known = [*prompt, *runner.requests[req_id].output_token_ids]
             assert len(proposed[req_id]) == 3, (req_id, proposed[req_id])
-            greedy.drafts("Qwen/Qwen3-0.6B", known, proposed[req_id])
+            Reference.verify_greedy(reference, known, proposed[req_id])
 
 
 def test_stops_at_request_block_table_end(
-    config: VllmConfig, draft: Draft, target: Decoder, greedy: Greedy
+    config: VllmConfig, draft: Draft, target: Decoder, reference: CausalReference
 ) -> None:
     """Drafts stop when the request has no cache slots beyond its block table."""
     model = target.model
@@ -192,29 +218,64 @@ def test_stops_at_request_block_table_end(
     proposed = drafting.propose(runner.input_batch, [[13]], 3)[0]
     assert len(proposed) == 2, proposed
     known = [*request.prompt_token_ids, *request.output_token_ids]
-    greedy.drafts("Qwen/Qwen3-0.6B", known, proposed)
+    Reference.verify_greedy(reference, known, proposed)
 
     runner.extend(request, [13])
     proposed = drafting.propose(runner.input_batch, [[13]], 3)[0]
     assert len(proposed) == 1, proposed
     known = [*request.prompt_token_ids, *request.output_token_ids]
-    greedy.drafts("Qwen/Qwen3-0.6B", known, proposed)
+    Reference.verify_greedy(reference, known, proposed)
+
+
+def test_refuses_shorter_window(config: VllmConfig, draft: Draft, target: Decoder) -> None:
+    """A draft model must hold as long a context as the target serves."""
+    assert target.model is not None
+    shorter = replace(draft, max_model_len=target.model.window + 1)
+    refused = refusal(lambda: Drafter.load(shorter, target, config.model_config))
+    assert refused == "speculative_config.model"
+
+
+def test_refuses_another_vocabulary(draft: Draft) -> None:
+    """A draft model must take the target's token IDs: Qwen3-Embedding-0.6B's 151669-token
+    vocabulary is not Qwen3-0.6B's."""
+    config = EngineArgs(
+        model="Qwen/Qwen3-Embedding-0.6B",
+        revision=INVENTORY.revisions["Qwen/Qwen3-Embedding-0.6B"],
+        runner="pooling",
+        convert="embed",
+        dtype="bfloat16",
+    ).create_engine_config()
+    _ = gc.collect()
+    with Device.open(1) as device, device.bind():
+        target: Decoder | None = Decoder.load(config)
+        try:
+            refused = refusal(lambda: Drafter.load(draft, target, config.model_config))
+            assert refused == "speculative_config.model"
+        finally:
+            target = None
+            _ = gc.collect()
+
+
+@pytest.fixture(scope="module", name="_baseline")
+def baseline() -> list[list[int]]:
+    """The target's batch-invariant greedy tokens of `PROMPT` alone, without drafts, from an
+    engine that releases its chip first."""
+    _ = gc.collect()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
+        with leased_llm(**SERVED) as llm:
+            result = llm.generate(PROMPT, SamplingParams(temperature=0, max_tokens=64))[0]
+            assert result.prompt_token_ids is not None
+            return [list(result.prompt_token_ids), list(result.outputs[0].token_ids)]
 
 
 @pytest.fixture(scope="module")
-def llm() -> Generator[LLM]:
-    # The models this module's earlier tests load sit in reference cycles until a collection, and
-    # they hold the chip the engine core opens.
-    _ = gc.collect()
-    with Device.open(1) as device, device.bind():
-        llm: LLM | None = LLM(
-            model=TARGET,
-            revision=INVENTORY.revisions[TARGET],
-            dtype="bfloat16",
-            max_model_len=2048,
-            max_num_seqs=2,
-            max_num_batched_tokens=32,
-            generation_config="vllm",
+def llm(_baseline: list[list[int]]) -> Generator[LLM]:
+    """The same engine as the baseline's, drafting with Qwen3-0.6B."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
+        with leased_llm(
+            **SERVED,
             disable_log_stats=False,
             speculative_config={
                 "method": "draft_model",
@@ -222,14 +283,8 @@ def llm() -> Generator[LLM]:
                 "revision": INVENTORY.revisions["Qwen/Qwen3-0.6B"],
                 "num_speculative_tokens": 3,
             },
-        )
-        try:
+        ) as llm:
             yield llm
-        finally:
-            if llm is not None:
-                llm.llm_engine.engine_core.shutdown()
-            llm = None
-            _ = gc.collect()
 
 
 def counter(llm: LLM, name: str) -> float:
@@ -242,22 +297,22 @@ def counter(llm: LLM, name: str) -> float:
 
 
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
-def test_keeps_greedy(llm: LLM, pytestconfig: pytest.Config) -> None:
-    """Drafts keep the target's greedy tokens and exercise the accepted-draft path."""
+def test_keeps_greedy(llm: LLM, _baseline: list[list[int]], pytestconfig: pytest.Config) -> None:
+    """Drafts keep the target's greedy tokens: the bits of the same engine's tokens without drafts,
+    alone and batched with another request, and Transformers' greedy tokens."""
+    prompt, expected = _baseline
     drafted, accepted = counter(llm, DRAFTED), counter(llm, ACCEPTED)
-    result = llm.generate(PROMPT, SamplingParams(temperature=0, max_tokens=64))[0]
-    assert result.prompt_token_ids is not None
-    tokens = list(result.outputs[0].token_ids)
+    params = SamplingParams(temperature=0, max_tokens=64)
+    alone = list(llm.generate(PROMPT, params)[0].outputs[0].token_ids)
+    batched = llm.generate([PROMPT, "Describe the water cycle."], params)
+    assert alone == expected
+    assert list(batched[0].outputs[0].token_ids) == expected
     revision = INVENTORY.revisions[TARGET]
-    eos = AutoTokenizer.from_pretrained(TARGET, revision=revision).eos_token_id
-    stops = [index for index, token in enumerate(tokens) if token == eos]
-    expected = min(64, stops[0] + 1) if stops else 64
-    assert len(tokens) == expected
     reference_config = AutoConfig.from_pretrained(TARGET, revision=revision)
     GreedyCache.of(Session.of(pytestconfig)).verify(
         TARGET,
-        result.prompt_token_ids,
-        tokens,
+        prompt,
+        expected,
         revision=revision,
         load_reference=lambda: Reference.load(TARGET, reference_config, revision=revision),
     )
@@ -265,3 +320,14 @@ def test_keeps_greedy(llm: LLM, pytestconfig: pytest.Config) -> None:
     assert drafted > 0
     # Exercise acceptance without making a workload-specific acceptance rate a correctness test.
     assert accepted > 0
+
+
+@pytest.mark.feature("Sampling, logprobs and logit controls")
+def test_sampling_finishes(llm: LLM) -> None:
+    """Rejection sampling finishes seeded requests drafted together."""
+    _ = llm.generate(PROMPT, SamplingParams(temperature=0, max_tokens=1))
+    results = llm.generate(
+        [PROMPT, "Describe the water cycle."],
+        SamplingParams(temperature=0.7, seed=17, max_tokens=16),
+    )
+    assert all(result.finished and result.outputs[0].token_ids for result in results)

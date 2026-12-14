@@ -6,11 +6,12 @@ each position from the previous draft.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import TYPE_CHECKING, cast, final
 
 from pydantic import BaseModel
-from sglang.srt.runtime_context import get_model, get_serving
+from sglang.srt.runtime_context import get_exec, get_model, get_serving
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
 import furiosa_opt_engine as engine
@@ -19,10 +20,9 @@ from furiosa_opt_engine.speculative import (
     DraftRequest,
     DraftSession,
     cache_memory_budget,
-    same_tokenizer_vocabulary,
+    resolve_mask_token,
     validate_draft_decoder,
     validate_draft_vocabulary,
-    validate_mask_token,
 )
 from furiosa_opt_sglang.checkpoint import checkout
 from furiosa_opt_sglang.decoder import RELEASED, Decoder, Location
@@ -44,36 +44,6 @@ class Config(BaseModel):
     """The config fields read from a draft checkpoint."""
 
     vocab_size: int
-    dflash_config: dict[str, object] | None = None
-    mask_token_id: object = None
-    dspark_noise_token_id: object = None
-    pard_token: object = None
-    ptd_token_id: object = None
-
-
-def mask_token(config: Config) -> int | None:
-    """The valid parallel-drafting mask token in the draft config, if one is named."""
-    dflash = config.dflash_config
-    candidates = (
-        dflash.get("mask_token_id") if dflash is not None else None,
-        config.mask_token_id,
-        config.dspark_noise_token_id,
-        config.pard_token,
-        config.ptd_token_id,
-    )
-    for token in candidates:
-        if token is None:
-            continue
-        try:
-            validated = validate_mask_token(token, config.vocab_size)
-        except ValueError:
-            raise Refused(
-                "speculative_draft_model_path",
-                "parallel drafting requires a mask token ID in the draft vocabulary, not "
-                + f"{token!r} for {config.vocab_size} tokens",
-            ) from None
-        return validated
-    return None
 
 
 @final
@@ -100,18 +70,19 @@ class Draft:
             tokenizer_revision=model.revision,
             tokenizer_backend=serving.tokenizer_backend,
         ).get_vocab()
-        if not same_tokenizer_vocabulary(target_vocabulary, draft_vocabulary):
+        if target_vocabulary != draft_vocabulary:
             raise Refused(
                 "speculative_draft_model_path",
                 "speculative_draft_model_path requires the target's token-to-id mapping",
             )
         directory = checkout(path, revision)
-        config = Config.model_validate_json((Path(directory) / "config.json").read_bytes())
+        raw = (Path(directory) / "config.json").read_bytes()
+        config = Config.model_validate_json(raw)
         try:
             validate_draft_vocabulary(target.vocabulary, config.vocab_size)
+            mask = resolve_mask_token(json.loads(raw), config.vocab_size)
         except ValueError as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
-        mask = mask_token(config)
         checkpoint = Location(directory, None)
         if target.model is None:
             raise RuntimeError(RELEASED)
@@ -129,16 +100,15 @@ class Draft:
         loads = engine.LoadOptions().chips(target.model.chips)
         if (engine_cache_dtype := CACHE_DTYPES[cache_dtype]) is not None:
             loads = loads.kv_cache(engine_cache_dtype)
+        # As the target's load is under deterministic inference.
+        if cast("bool", get_exec().deterministic.enable_deterministic_inference):
+            loads = loads.batch_invariant()
         try:
             loads.parse(mapped)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_draft_model_path", str(error)) from error
         requested = options.draft_placement
-        placement = (
-            None
-            if requested is None
-            else engine.Placement(list(requested.chips), range(*requested.pes))
-        )
+        placement = None if requested is None else requested.engine()
         try:
             device = draft_device(
                 target.device,
@@ -163,7 +133,6 @@ class Draft:
                 "speculative_draft_model_path requires a causal draft model",
             )
         try:
-            validate_draft_vocabulary(target.vocabulary, draft.vocabulary)
             validate_draft_decoder(target.model, draft_model, context)
         except ValueError as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
@@ -182,11 +151,8 @@ class Draft:
 
     def allocate(self, blocks: int) -> None:
         """Allocate a shared draft session with the target token pool's block capacity."""
-        model = self._decoder.model
-        if model is None:
-            raise RuntimeError(RELEASED)
         self._session = DraftSession(
-            model,
+            self._decoder.cache_spec,
             self._decoder.device,
             blocks,
             self._decoder.vocabulary,
@@ -195,11 +161,14 @@ class Draft:
 
     def propose(self, requests: tuple[Decoding, ...]) -> tuple[tuple[int, ...], ...]:
         """Draft each request from its known tokens, reusing the common draft-cache prefix."""
-        session = self._session
+        model, session = self._decoder.model, self._session
+        if model is None:
+            raise RuntimeError(RELEASED)
         if session is None:
             raise RuntimeError("the target's token pool must be sized before drafting")
         session.retain(tuple(request.rid for request in requests))
         return session.propose(
+            model,
             tuple(
                 DraftRequest(
                     request.rid,
@@ -209,7 +178,7 @@ class Draft:
                     request.drafts,
                 )
                 for request in requests
-            )
+            ),
         )
 
     def forget(self, rids: Set[str]) -> None:

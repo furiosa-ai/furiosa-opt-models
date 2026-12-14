@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import accumulate, groupby, islice
 from typing import Generic, TypeVar, final
@@ -16,13 +15,11 @@ Identity = TypeVar("Identity")
 __all__ = [
     "Batch",
     "Call",
-    "Chunk",
     "Framing",
     "Identity",
     "Request",
     "Row",
     "admit",
-    "chunks",
     "operand",
 ]
 
@@ -128,57 +125,6 @@ class Call(Generic[Identity]):
             tuple(requests),
             tuple(i for i, row in enumerate(rows) if every or row.complete),
         )
-
-
-@dataclass(frozen=True, slots=True)
-class Chunk:
-    """A sequence's consecutive rows in one capacity-bounded call."""
-
-    sequence: int
-    start: int
-    length: int
-
-
-def chunks(lengths: Sequence[int], rows: int) -> Iterator[tuple[Chunk, ...]]:
-    """Fairly divide row work across calls, with at most one run per sequence per call."""
-    if rows < 1:
-        raise ValueError("a decoder call must serve at least one row")
-    if any(length < 0 for length in lengths):
-        raise ValueError("sequence work cannot have a negative row count")
-
-    pending = deque((sequence, 0) for sequence, length in enumerate(lengths) if length)
-    while pending:
-        selected = [pending.popleft() for _ in range(min(len(pending), rows))]
-        sizes = [1] * len(selected)
-        capacity = rows - len(selected)
-        active = deque(
-            index
-            for index, (sequence, start) in enumerate(selected)
-            if start + sizes[index] < lengths[sequence]
-        )
-        carry_turn = bool(capacity and active)
-        while capacity and active:
-            index = active.popleft()
-            sequence, start = selected[index]
-            sizes[index] += 1
-            capacity -= 1
-            if start + sizes[index] < lengths[sequence]:
-                active.append(index)
-        next_sequence = selected[active[0]][0] if carry_turn and active else None
-
-        yield tuple(
-            Chunk(sequence, start, size)
-            for (sequence, start), size in zip(selected, sizes, strict=True)
-        )
-        pending.extend(
-            (sequence, start + size)
-            for (sequence, start), size in zip(selected, sizes, strict=True)
-            if start + size < lengths[sequence]
-        )
-        if next_sequence is not None:
-            # Continue from the next sequence that would have received a spare row.
-            while pending[0][0] != next_sequence:
-                pending.rotate(-1)
 
 
 def admit(ids: Sequence[int], vocabulary: int | None) -> None:

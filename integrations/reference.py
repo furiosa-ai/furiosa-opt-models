@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import math
 import os
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
@@ -187,6 +188,46 @@ class Reference:
                     f"(expected {int(expected.argmax())})"
                 )
                 tokens = next_tokens
+
+    @staticmethod
+    def far_drafts(
+        reference: CausalReference,
+        known: Sequence[int],
+        drafts: Sequence[int],
+        *,
+        mask: int,
+        min_ratio: float = 0.95,
+    ) -> list[tuple[int, int, float]]:
+        """Each of `drafts` below `min_ratio` of the reference's top probability, with its index and
+        ratio, in one forward of `known` and `mask` at every later position, as parallel drafting
+        reads it. An FP32 reference tells ties a BF16 engine rounds apart."""
+        import torch
+
+        later = [mask] * (len(drafts) - 1)
+        with torch.inference_mode():
+            logits = reference(torch.tensor([[*known, *later]])).logits[0, len(known) - 1 :]
+        scores = logits.float()
+        chosen = scores.gather(1, torch.tensor(list(drafts))[:, None])[:, 0]
+        ratios = (chosen - scores.max(dim=-1).values).exp().tolist()
+        return [
+            (at, token, ratio)
+            for at, (token, ratio) in enumerate(zip(drafts, ratios, strict=True))
+            if not (math.isfinite(ratio) and ratio >= min_ratio)
+        ]
+
+    @staticmethod
+    def verify_drafts(
+        reference: CausalReference,
+        known: Sequence[int],
+        drafts: Sequence[int],
+        *,
+        mask: int,
+        min_ratio: float = 0.95,
+    ) -> None:
+        """Assert each of `drafts` is a greedy token where `far_drafts` reads it."""
+        assert drafts, "expected at least one draft"
+        far = Reference.far_drafts(reference, known, drafts, mask=mask, min_ratio=min_ratio)
+        assert not far, f"drafts below {min_ratio} of the top probability: {far}"
 
     @staticmethod
     def quantize_nvfp4(
