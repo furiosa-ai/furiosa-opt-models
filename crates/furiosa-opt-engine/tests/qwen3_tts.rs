@@ -919,10 +919,9 @@ fn encodes_the_speaker_as_transformers() {
     });
 }
 
-/// The speech tokenizer's encoder turns a 5 s clip into official qwen-tts's FP32 stages: SEANet's
-/// frames, the transformer's and the downsampled codec frames close to them, and the codes of
-/// most frames alike, every codebook's first code nearly always, as the residuals of the later
-/// codebooks near-tie more often.
+/// The speech tokenizer's encoder turns a 5 s clip into qwen-tts stages with BF16 weights and
+/// convolution inputs: SEANet's frames, the transformer's and the downsampled codec frames close
+/// to them, and the codes of most frames alike, every codebook's first code nearly always.
 #[test]
 #[ignore = "opens a device"]
 fn encodes_the_reference_as_transformers() {
@@ -952,8 +951,16 @@ fn encodes_the_reference_as_transformers() {
         };
         for (index, buffer) in &encoded.layers {
             let (want, shape) = stage(&file, &format!("layer{index}"));
+            let (bf16, _) = stage(&file, &format!("layer{index}_bf16"));
             let got = f32s(download(&mut device, buffer, shape[0] * shape[1] * 4).await);
-            eprintln!("layer{index}: cosine {:.6}", cosine(&got, &want));
+            let (full_precision, device_precision) = (cosine(&got, &want), cosine(&got, &bf16));
+            eprintln!(
+                "layer{index}: cosine {full_precision:.6} to FP32, {device_precision:.6} to BF16"
+            );
+            assert!(
+                device_precision > 0.999,
+                "layer{index}: BF16 reference cosine {device_precision}"
+            );
         }
         for (name, buffer) in [
             ("seanet", &encoded.seanet),
@@ -961,10 +968,14 @@ fn encodes_the_reference_as_transformers() {
             ("downsampled", &encoded.latents),
         ] {
             let (want, shape) = stage(&file, name);
+            let (bf16, _) = stage(&file, &format!("{name}_bf16"));
             let got = bf16s(download(&mut device, buffer, shape[0] * shape[1] * 2).await);
-            let similar = cosine(&got, &want);
-            eprintln!("{name}: cosine {similar:.6}");
-            assert!(similar > 0.999, "{name}: cosine {similar}");
+            let (full_precision, device_precision) = (cosine(&got, &want), cosine(&got, &bf16));
+            eprintln!("{name}: cosine {full_precision:.6} to FP32, {device_precision:.6} to BF16");
+            assert!(
+                device_precision > 0.999,
+                "{name}: BF16 reference cosine {device_precision}"
+            );
         }
         let codes = ids(&file, "codes");
         let want: Vec<[i32; 16]> = codes.as_chunks::<16>().0.to_vec();
@@ -980,8 +991,8 @@ fn encodes_the_reference_as_transformers() {
     });
 }
 
-/// The speech decoder past its transformer on a device, fed Transformers' transformer rows, gives
-/// each later stage's rows and the samples within a cosine of 0.99 of Transformers' FP32 ones.
+/// The speech decoder past its transformer on a device, fed BF16 Transformers' transformer rows,
+/// gives each later stage's rows within a cosine of 0.99 of the BF16 reference.
 #[test]
 #[ignore = "opens a device"]
 fn decodes_the_latents_as_transformers() {
@@ -999,7 +1010,7 @@ fn decodes_the_latents_as_transformers() {
     let checkpoint = Checkpoint::new(directory.join("speech_tokenizer"), None).unwrap();
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let waveform: Waveform = checkpoint.load(&mut device).unwrap();
-    let (latent, shape) = stage(&codec, "pre_transformer");
+    let (latent, shape) = stage(&codec, "pre_transformer_bf16");
     assert!(shape[0] <= FRAMES && shape[1] == Latent::SIZE);
     let mut rows = vec![0u8; FRAMES * Latent::SIZE * 2];
     for (at, value) in latent.iter().enumerate() {
@@ -1025,7 +1036,7 @@ fn decodes_the_latents_as_transformers() {
             .unwrap();
         agreements.push(compare(
             &codec,
-            "upsample0",
+            "upsample0_bf16",
             &host(&mut device, &x).await,
             Latent::SIZE,
         ));
@@ -1034,14 +1045,14 @@ fn decodes_the_latents_as_transformers() {
             .unwrap();
         agreements.push(compare(
             &codec,
-            "upsample1",
+            "upsample1_bf16",
             &host(&mut device, &x).await,
             Latent::SIZE,
         ));
         let x = speech::convolve(&mut device, &waveform, x).await.unwrap();
         agreements.push(compare(
             &codec,
-            "decoder0",
+            "decoder0_bf16",
             &host(&mut device, &x).await,
             First::SIZE,
         ));
@@ -1058,7 +1069,7 @@ fn decodes_the_latents_as_transformers() {
         .unwrap();
         agreements.push(compare(
             &codec,
-            "decoder1",
+            "decoder1_bf16",
             &host(&mut device, &x).await,
             Second::SIZE,
         ));
@@ -1075,7 +1086,7 @@ fn decodes_the_latents_as_transformers() {
         .unwrap();
         agreements.push(compare(
             &codec,
-            "decoder2",
+            "decoder2_bf16",
             &host(&mut device, &x).await,
             Third::SIZE,
         ));
@@ -1094,7 +1105,7 @@ fn decodes_the_latents_as_transformers() {
         .unwrap();
         agreements.push(compare(
             &codec,
-            "decoder3",
+            "decoder3_bf16",
             &host(&mut device, &x).await,
             Fourth::SIZE,
         ));
@@ -1112,13 +1123,13 @@ fn decodes_the_latents_as_transformers() {
         .unwrap();
         agreements.push(compare(
             &codec,
-            "decoder4",
+            "decoder4_bf16",
             &host(&mut device, &x).await,
             Fifth::SIZE,
         ));
         let wave = speech::output(&mut device, &waveform, x).await.unwrap();
         let samples = host(&mut device, &wave).await;
-        agreements.push(compare(&codec, "wav", &samples, 1));
+        compare_waveform(&codec, "wav_bf16", &samples);
         assert_eq!(Samples::SIZE, 128);
         for agreement in agreements {
             assert!(agreement >= 0.99, "cosine {agreement}");
@@ -1127,7 +1138,7 @@ fn decodes_the_latents_as_transformers() {
 }
 
 /// The whole speech decoder on a device turns the reference codes into each stage Transformers
-/// computes, the samples within a cosine of 0.99 of Transformers' FP32 ones.
+/// computes with BF16 weights and activations, within a cosine of 0.99 of the BF16 reference.
 #[test]
 #[ignore = "opens a device"]
 fn decodes_the_codes_as_transformers() {
@@ -1178,7 +1189,7 @@ fn decodes_the_codes_as_transformers() {
         let got = host(&mut device, &x).await;
         agreements.push(compare(
             &codec_reference,
-            "quantized",
+            "quantized_bf16",
             &got,
             Quantized::SIZE,
         ));
@@ -1186,14 +1197,19 @@ fn decodes_the_codes_as_transformers() {
             .await
             .unwrap();
         let got = host(&mut device, &x).await;
-        agreements.push(compare(&codec_reference, "pre_conv", &got, Latent::SIZE));
+        agreements.push(compare(
+            &codec_reference,
+            "pre_conv_bf16",
+            &got,
+            Latent::SIZE,
+        ));
         let x = speech::transform(&mut device, &codec.front, &x)
             .await
             .unwrap();
         let got = host(&mut device, &x).await;
         agreements.push(compare(
             &codec_reference,
-            "pre_transformer",
+            "pre_transformer_bf16",
             &got,
             Latent::SIZE,
         ));
@@ -1201,7 +1217,7 @@ fn decodes_the_codes_as_transformers() {
             .await
             .unwrap();
         let samples = host(&mut device, &wave).await;
-        agreements.push(compare(&codec_reference, "wav", &samples, 1));
+        compare_waveform(&codec_reference, "wav_bf16", &samples);
         let wave = speech::synthesize(&mut device, &codec, &offsets)
             .await
             .unwrap();
@@ -1239,6 +1255,42 @@ fn stage(file: &SafeTensors<'_>, name: &str) -> (Vec<f32>, Vec<usize>) {
     (values, view.shape().to_vec())
 }
 
+#[cfg(test)]
+mod reference_stage_tests {
+    use super::{bf16, compare_waveform, stage};
+    use safetensors::tensor::{Dtype, SafeTensors, TensorView, serialize};
+
+    #[test]
+    fn reads_bf16_reference_stages_as_fp32_values() {
+        let storage = [0x3f80u16, 0xc000u16];
+        let bytes: Vec<u8> = storage.into_iter().flat_map(u16::to_le_bytes).collect();
+        let tensor = TensorView::new(Dtype::BF16, vec![2], &bytes).unwrap();
+        let serialized = serialize([("stage", tensor)], &None).unwrap();
+        let file = SafeTensors::deserialize(&serialized).unwrap();
+
+        let (values, shape) = stage(&file, "stage");
+
+        assert_eq!(shape, [2]);
+        assert_eq!(values, [1.0, -2.0]);
+    }
+
+    #[test]
+    fn bounds_near_silent_waveforms_by_absolute_error() {
+        let mut expected = vec![0.0f32; 4096];
+        expected[0] = 1e-5;
+        expected[1] = -1e-5;
+        let bytes: Vec<u8> = expected
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect();
+        let tensor = TensorView::new(Dtype::F32, vec![4096, 1], &bytes).unwrap();
+        let serialized = serialize([("wav", tensor)], &None).unwrap();
+        let file = SafeTensors::deserialize(&serialized).unwrap();
+
+        compare_waveform(&file, "wav", &vec![bf16::from_f32(0.0); expected.len()]);
+    }
+}
+
 /// The cosine of `got` and `want`.
 fn cosine(got: &[f32], want: &[f32]) -> f64 {
     let dot = |a: &[f32], b: &[f32]| -> f64 {
@@ -1265,4 +1317,42 @@ fn compare(codec: &SafeTensors<'_>, name: &str, got: &[bf16], width: usize) -> f
     let scale = want.iter().map(|w| w.abs()).fold(0f32, f32::max);
     eprintln!("{name}: {rows} x {channels}, cosine {agreement:.6}, max error {worst} of {scale}");
     agreement
+}
+
+/// The reference is almost silent, so cosine magnifies harmless BF16 accumulation error. Keep a
+/// fixture-quality guard, then bound its waveform error by twice that fixture's peak amplitude.
+fn compare_waveform(codec: &SafeTensors<'_>, name: &str, got: &[bf16]) {
+    let (want, shape) = stage(codec, name);
+    assert_eq!(shape[1], 1, "wav is one channel");
+    assert_eq!(shape[0], want.len());
+    let peak = want.iter().map(|value| value.abs()).fold(0.0f32, f32::max);
+    let rms = (want
+        .iter()
+        .map(|value| f64::from(*value) * f64::from(*value))
+        .sum::<f64>()
+        / want.len() as f64)
+        .sqrt();
+    assert!(
+        peak <= 1e-4,
+        "the deterministic waveform fixture is no longer near-silent: {peak}"
+    );
+    assert!(
+        rms <= 2e-5,
+        "the deterministic waveform fixture RMS changed: {rms}"
+    );
+    assert!(
+        got.len() >= want.len(),
+        "device output is shorter than the reference"
+    );
+    let worst = got
+        .iter()
+        .zip(&want)
+        .map(|(got, want)| (got.to_f32() - want).abs())
+        .fold(0.0f32, f32::max);
+    let tolerance = 2.0 * peak;
+    eprintln!("wav: peak {peak}, RMS {rms}, max error {worst} (limit {tolerance})");
+    assert!(
+        worst <= tolerance,
+        "wav max error {worst} exceeds {tolerance}"
+    );
 }

@@ -167,8 +167,7 @@ where
             let (spectrum, trained) = match Layer::NAME {
                 None => {
                     // The scope's config: a conditional model's text model reads its own.
-                    let document = cx.scoped_config(from)?;
-                    let spectrum: Spectrum = config::parse(document).map_err(refusal)?;
+                    let (spectrum, document) = scoped_spectrum(cx, from)?;
                     let trained: Trained = config::parse(document).map_err(refusal)?;
                     (spectrum, trained.max_position_embeddings)
                 }
@@ -207,8 +206,7 @@ impl<'a, Head: AxisName, Position: AxisName> Load<&'a Checkpoint>
         context.checkpoint(from, |cx| {
             // Conditional models such as Qwen3-ASR and Qwen3-TTS nest the decoder's config under
             // `text_config` and `talker_config`; use the scope the model loader entered.
-            let document = cx.scoped_config(from)?;
-            let spectrum: Spectrum = config::parse(document).map_err(refusal)?;
+            let (spectrum, _) = scoped_spectrum(cx, from)?;
             let frequencies = spectrum.bind::<Head, Head>().map_err(refusal)?;
             Load::load(cx, &frequencies)
         })
@@ -2578,6 +2576,43 @@ fn refusal(error: io::Error) -> LoadError {
     match error.kind() {
         io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
         _ => LoadError::InvalidData { name, reason },
+    }
+}
+
+/// The rotary spectrum and document at the config scope the current model entered.
+fn scoped_spectrum<'a>(
+    context: &mut load::Context<'_>,
+    source: &'a Checkpoint,
+) -> Result<(Spectrum, &'a serde_json::Value), LoadError> {
+    let document = context.scoped_config(source)?;
+    let spectrum = config::parse(document).map_err(refusal)?;
+    Ok((spectrum, document))
+}
+
+#[cfg(test)]
+mod scoped_rotary_config_tests {
+    use super::scoped_spectrum;
+    use crate::load::{Checkpoint, Context};
+    use serde_json::json;
+
+    #[test]
+    fn reads_a_nested_model_config_for_rotary_tables() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = Checkpoint::new(
+            directory.path(),
+            Some(json!({
+                "text_config": {
+                    "max_position_embeddings": 4096,
+                    "rope_parameters": {"rope_theta": 1_000_000, "rope_type": "default"}
+                }
+            })),
+        )
+        .unwrap();
+        let mut context = Context::new(None);
+        let (spectrum, _) = context
+            .config("text_config", |cx| scoped_spectrum(cx, &source))
+            .unwrap();
+        assert_eq!(f64::from(spectrum.theta().get()), 1_000_000.0);
     }
 }
 

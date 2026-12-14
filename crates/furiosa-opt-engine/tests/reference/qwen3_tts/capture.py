@@ -117,34 +117,50 @@ def capture_encoder(model: Any, audio: np.ndarray, destination: Path) -> torch.T
     tokenizer = model.model.speech_tokenizer
     # qwen-tts 0.1.1 keeps the AutoModel under the tokenizer wrapper's `.model` field.
     mimi = tokenizer.model.encoder
-    seen: dict[str, list[torch.Tensor]] = {
-        **{f"layer{i}": [] for i in (0, 1, 3, 4, 6, 7, 9, 10, 12)},
-        "seanet": [],
-        "transformer": [],
-        "downsampled": [],
-    }
-    hooks = [
-        capture(mimi.encoder.layers[index], seen[f"layer{index}"])
-        for index in (0, 1, 3, 4, 6, 7, 9, 10, 12)
-    ]
-    hooks.extend(
-        [
-            capture(mimi.encoder, seen["seanet"]),
-            capture(mimi.encoder_transformer, seen["transformer"]),
-            capture(mimi.downsample, seen["downsampled"]),
+    indexes = (0, 1, 3, 4, 6, 7, 9, 10, 12)
+
+    def run() -> tuple[dict[str, torch.Tensor], Any]:
+        seen: dict[str, list[torch.Tensor]] = {
+            **{f"layer{i}": [] for i in indexes},
+            "seanet": [],
+            "transformer": [],
+            "downsampled": [],
+        }
+        hooks = [
+            capture(mimi.encoder.layers[index], seen[f"layer{index}"])
+            for index in indexes
         ]
-    )
+        hooks.extend(
+            [
+                capture(mimi.encoder, seen["seanet"]),
+                capture(mimi.encoder_transformer, seen["transformer"]),
+                capture(mimi.downsample, seen["downsampled"]),
+            ]
+        )
+        try:
+            with torch.inference_mode():
+                encoded = tokenizer.encode([audio], sr=SAMPLE_RATE)
+        finally:
+            for hook in hooks:
+                hook.remove()
+        return {name: values[0] for name, values in seen.items()}, encoded
+
+    f32, encoded = run()
+    tokenizer.model.to(dtype=torch.bfloat16)
     try:
-        with torch.inference_mode():
-            encoded = tokenizer.encode([audio], sr=SAMPLE_RATE)
+        bf16, _ = run()
     finally:
-        for hook in hooks:
-            hook.remove()
+        tokenizer.model.to(dtype=torch.float32)
 
     stages = {"audio": torch.from_numpy(audio)}
-    for name, values in seen.items():
-        value = values[0]
+    for name, value in f32.items():
         stages[name] = value.squeeze(0).float() if name == "transformer" else rows(value).float()
+    for name, value in bf16.items():
+        stages[f"{name}_bf16"] = (
+            value.squeeze(0).to(torch.bfloat16)
+            if name == "transformer"
+            else rows(value).to(torch.bfloat16)
+        )
     codes = encoded.audio_codes[0].to(torch.int32).cpu()
     stages["codes"] = codes
     save(destination / "encoder.safetensors", stages)
@@ -154,38 +170,53 @@ def capture_encoder(model: Any, audio: np.ndarray, destination: Path) -> torch.T
 def capture_codec(model: Any, codes: torch.Tensor, destination: Path) -> None:
     decoder = model.model.speech_tokenizer.model.decoder
     input_codes = codes.unsqueeze(0).transpose(1, 2).contiguous()
-    stages: dict[str, torch.Tensor] = {}
-    stages["quantized"] = rows(decoder.quantizer.decode(input_codes)).float()
+    names = (
+        "pre_conv",
+        "pre_transformer",
+        "upsample0",
+        "upsample1",
+        *(f"decoder{i}" for i in range(5)),
+    )
 
-    hooks: list[Any] = []
-    seen: dict[str, list[torch.Tensor]] = {
-        **{name: [] for name in ("pre_conv", "pre_transformer", "upsample0", "upsample1")},
-        **{f"decoder{i}": [] for i in range(5)},
-    }
-    hooks.extend(
-        [
+    def run() -> dict[str, torch.Tensor]:
+        seen: dict[str, list[torch.Tensor]] = {name: [] for name in names}
+        hooks = [
             capture(decoder.pre_conv, seen["pre_conv"]),
             capture(decoder.pre_transformer, seen["pre_transformer"]),
             capture(decoder.upsample[0][1], seen["upsample0"]),
             capture(decoder.upsample[1][1], seen["upsample1"]),
         ]
-    )
-    hooks.extend(capture(decoder.decoder[index], seen[f"decoder{index}"]) for index in range(5))
-    try:
-        with torch.inference_mode():
-            decoded = decoder(input_codes)
-    finally:
-        for hook in hooks:
-            hook.remove()
+        hooks.extend(
+            capture(decoder.decoder[index], seen[f"decoder{index}"])
+            for index in range(5)
+        )
+        try:
+            with torch.inference_mode():
+                quantized = decoder.quantizer.decode(input_codes)
+                decoded = decoder(input_codes)
+        finally:
+            for hook in hooks:
+                hook.remove()
 
-    for name, values in seen.items():
-        value = values[0]
-        if name == "pre_transformer":
-            stages[name] = value.squeeze(0).float()
-        else:
-            stages[name] = rows(value).float()
-    # compare() expects every codec stage as rows by channels, including the waveform.
-    stages["wav"] = decoded.squeeze(0).squeeze(0).float().unsqueeze(-1)
+        stages = {"quantized": rows(quantized)}
+        for name, values in seen.items():
+            value = values[0]
+            if name == "pre_transformer":
+                stages[name] = value.squeeze(0)
+            else:
+                stages[name] = rows(value)
+        # The device comparisons use rows by channels, including the waveform.
+        stages["wav"] = decoded.squeeze(0).squeeze(0).unsqueeze(-1)
+        return stages
+
+    stages = {name: value.float() for name, value in run().items()}
+    decoder.to(dtype=torch.bfloat16)
+    try:
+        stages.update(
+            {f"{name}_bf16": value.to(torch.bfloat16) for name, value in run().items()}
+        )
+    finally:
+        decoder.to(dtype=torch.float32)
     save(destination / "codec.safetensors", stages)
 
 
@@ -377,9 +408,11 @@ def main() -> None:
     voice = waveform(8.5)
     source = waveform(5.0)
     codes = capture_talker(model, voice, args.output)
-    capture_encoder(model, source, args.output)
     capture_codec(model, codes, args.output)
     capture_speaker(model, voice, args.output)
+    # Encoder's BF16 pass mutates tokenizer weights to their device precision in place, so keep it
+    # last after the FP32 codec and speaker references have been captured.
+    capture_encoder(model, source, args.output)
 
     capture_copy = args.output / "capture.py"
     capture_copy.write_text(Path(__file__).read_text())
