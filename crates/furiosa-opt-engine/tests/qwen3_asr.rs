@@ -257,7 +257,9 @@ fn embeds_the_clip_as_transformers() {
         .field("", "model.audio_tower", |cx| Load::load(cx, &checkpoint))
         .unwrap();
     let want = encoder.tensor("embedded").unwrap();
-    let (chunks, times, width) = (want.shape()[0], want.shape()[1], want.shape()[2]);
+    let &[count, width] = want.shape() else {
+        panic!("embedded audio rows are a matrix");
+    };
     let want = values(want.data());
     runtime().block_on(async {
         let frames: Frames<Eight> = upload(&mut device, &rows).await.try_into().unwrap();
@@ -271,7 +273,7 @@ fn embeds_the_clip_as_transformers() {
             .unwrap()
             .into_vec();
         let got: Vec<f32> = got.iter().map(|value| value.to_f32()).collect();
-        for row in 0..chunks * times {
+        for row in 0..count {
             let (got, want) = (&got[row * width..][..width], &want[row * width..][..width]);
             let agreement = cosine(got, want);
             assert!(agreement >= 0.999, "row {row}: cosine {agreement}");

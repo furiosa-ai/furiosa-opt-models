@@ -1219,10 +1219,23 @@ fn decodes_the_codes_as_transformers() {
 /// The FP32 values and shape of the tensor `name`.
 fn stage(file: &SafeTensors<'_>, name: &str) -> (Vec<f32>, Vec<usize>) {
     let view = file.tensor(name).unwrap();
-    assert_eq!(view.dtype(), Dtype::F32, "{name}");
-    let values = (view.data().as_chunks::<4>().0.iter())
-        .map(|&value| f32::from_le_bytes(value))
-        .collect();
+    let values = match view.dtype() {
+        Dtype::F32 => view
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&value| f32::from_le_bytes(value))
+            .collect(),
+        Dtype::BF16 => view
+            .data()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&value| bf16::from_bits(u16::from_le_bytes(value)).to_f32())
+            .collect(),
+        dtype => panic!("{name} has unsupported reference dtype {dtype:?}"),
+    };
     (values, view.shape().to_vec())
 }
 
