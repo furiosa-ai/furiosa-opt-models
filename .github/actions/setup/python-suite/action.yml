@@ -11,15 +11,6 @@ inputs:
   scope:
     description: '`pr` or `nightly`.'
     default: pr
-  target-list:
-    description: Optional file containing one pytest node ID per line.
-    default: ''
-  npu-workers:
-    description: Optional NPU worker count override, or `serial` to disable xdist.
-    default: ''
-  venv-suffix:
-    description: Optional suffix for an isolated framework environment.
-    default: ''
 
 outputs:
   completed:
@@ -36,9 +27,6 @@ runs:
         FRAMEWORKS: ${{ inputs.framework }}
         SUITE: ${{ inputs.suite }}
         SCOPE: ${{ inputs.scope }}
-        TARGET_LIST: ${{ inputs.target-list }}
-        NPU_WORKERS: ${{ inputs.npu-workers }}
-        VENV_SUFFIX: ${{ inputs.venv-suffix }}
         UV_TORCH_BACKEND: cpu
       run: |
         [[ $SUITE =~ ^(cpu|npu)$ ]] || { echo "::error::Invalid suite '$SUITE' (expected cpu or npu)." >&2; exit 1; }
@@ -53,17 +41,7 @@ runs:
             export UV_PRERELEASE=if-necessary-or-explicit
           fi
 
-          if [[ -n $VENV_SUFFIX && ! $VENV_SUFFIX =~ ^[a-z0-9][a-z0-9-]*$ ]]; then
-            echo "::error::Invalid virtual environment suffix '$VENV_SUFFIX'." >&2
-            exit 1
-          fi
-          local venv=".venv-$fw${VENV_SUFFIX:+-$VENV_SUFFIX}" target packages=()
-          local selected_targets=()
-          if [[ -n $TARGET_LIST ]]; then
-            [[ -f $TARGET_LIST ]] || { echo "::error::Target list does not exist: $TARGET_LIST." >&2; exit 1; }
-            mapfile -t selected_targets < <(sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$TARGET_LIST")
-            ((${#selected_targets[@]} > 0)) || { echo "::error::Target list is empty: $TARGET_LIST." >&2; exit 1; }
-          fi
+          local venv=".venv-$fw" target packages=()
           uv venv --python 3.11 "$venv"
 
           if [[ $fw == engine ]]; then
@@ -99,26 +77,13 @@ runs:
           local flags=(-v)
           if [[ $SUITE == npu ]]; then
             export HF_HUB_OFFLINE=1
-            if [[ $NPU_WORKERS == serial ]]; then
-              flags+=(--durations=15 --timeout=600)
-            else
-              local effective_workers=$workers
-              if [[ -n $NPU_WORKERS ]]; then
-                [[ $NPU_WORKERS =~ ^[1-9][0-9]*$ ]] || { echo "::error::Invalid NPU worker override '$NPU_WORKERS'." >&2; exit 1; }
-                effective_workers=$NPU_WORKERS
-              fi
-              flags+=(-n "$effective_workers" --max-worker-restart=0 --dist loadgroup --durations=15 --timeout=600)
-            fi
+            flags+=(-n "$workers" --max-worker-restart=0 --dist loadgroup --durations=15 --timeout=600)
             if [[ $SCOPE == nightly ]]; then
               flags+=(--all-models)
             fi
           fi
 
-          local pytest_targets=("$target")
-          if ((${#selected_targets[@]} > 0)); then
-            pytest_targets=("${selected_targets[@]}")
-          fi
-          pytest "${flags[@]}" -m "not mooncake_contract" "${pytest_targets[@]}"
+          pytest "${flags[@]}" -m "not mooncake_contract" "$target"
 
           if [[ $fw != engine && $SUITE == npu && $SCOPE == nightly ]]; then
             read -r mooncake_minimum mooncake_latest < <(python - "$fw" <<'PY'

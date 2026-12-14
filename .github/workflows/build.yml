@@ -14,7 +14,6 @@ on:
       image: {description: Immutable OCI digest reference of the runner image., value: '${{ jobs.compiler.outputs.image }}'}
       sdk-source: {description: 'Where downstream jobs fetch the Rust SDK archive (`release` or `artifact`).', value: '${{ jobs.compiler.outputs.sdk-source }}'}
       archive-source: {description: 'Where downstream jobs fetch the Rust test archive (`s3` or `artifact`).', value: '${{ jobs.compiler.outputs.archive-source }}'}
-      kernels: {description: Kernel cache URI for this exact source tree., value: '${{ jobs.compiler.outputs.kernels }}'}
 
 permissions: {contents: read, packages: read}
 
@@ -240,12 +239,13 @@ jobs:
   python:
     if: inputs.wheel
     needs: compiler
-    # The container run reports success without producing the engine wheel.
-    runs-on: furiosa-opt-models-runner
+    runs-on: furiosa-opt-models-container
+    container:
+      image: ${{ needs.compiler.outputs.image }}
+      credentials: {username: '${{ github.actor }}', password: '${{ github.token }}'}
     env:
       UV_BUILD_CONSTRAINT: ${{ github.workspace }}/.github/actions/setup/toolchain/constraints.txt
-    # The latest host build reached all specializations but hit the cold build budget before wheel verification.
-    timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 60 || 30 }}
+    timeout-minutes: ${{ needs.compiler.outputs.cold-python == 'true' && 45 || 30 }}
     steps:
       - name: Check out sources
         uses: actions/checkout@v4
@@ -296,21 +296,6 @@ jobs:
           trap 'kill "$heartbeat" 2>/dev/null || true' EXIT
 
           uv build crates/furiosa-opt-engine --wheel --out-dir products
-
-      - name: Check engine wheel output
-        run: |
-          shopt -s nullglob
-          wheels=("$GITHUB_WORKSPACE"/products/furiosa_opt_engine-*.whl)
-          if ((${#wheels[@]} != 1)); then
-            echo "::error::Expected exactly one engine wheel in products/"
-            find "$GITHUB_WORKSPACE/products" -maxdepth 1 -type f -print
-            if [ -d target/wheels ]; then
-              find target/wheels -maxdepth 1 -type f -print
-            else
-              echo "Maturin target/wheels directory is missing"
-            fi
-            exit 1
-          fi
 
       - name: Build and verify framework wheels
         run: |

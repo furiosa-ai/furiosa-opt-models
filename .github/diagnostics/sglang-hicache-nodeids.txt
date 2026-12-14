@@ -1,2 +1,0 @@
-integrations/furiosa-opt-sglang/tests/npu/test_server.py::test_reloads_evicted_prefix
-integrations/furiosa-opt-sglang/tests/npu/test_server.py::test_reloads_reallocated_host_pages
