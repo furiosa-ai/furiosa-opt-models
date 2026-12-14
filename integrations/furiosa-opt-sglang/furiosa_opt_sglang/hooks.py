@@ -38,9 +38,7 @@ def register() -> None:
     from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
 
-    draft_revision: ContextVar[str | None] = ContextVar(
-        "furiosa_draft_revision", default=None
-    )
+    draft_revision: ContextVar[str | None] = ContextVar("furiosa_draft_revision", default=None)
 
     def unbound(*, device: str) -> None:
         _ = device
