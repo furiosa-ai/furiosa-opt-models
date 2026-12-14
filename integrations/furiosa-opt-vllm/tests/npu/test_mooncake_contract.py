@@ -26,6 +26,7 @@ from vllm.v1.kv_offload.config import (
     OffloadingModelConfig,
     OffloadingParallelConfig,
 )
+from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.base import JobResult, TransferJob
 from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
 
@@ -40,7 +41,7 @@ def _spec(engine_id: str) -> Any:
         worker_kv_bytes_per_block=PAGE_BYTES,
         enable_kv_cache_events=False,
         extra_config={
-            "cpu_bytes_to_use": 2 * PAGE_BYTES,
+            "cpu_bytes_to_use": CPUOffloadingSpec.BLOCK_SIZE_ALIGNMENT,
             "secondary_tiers": [{"type": "mooncake"}],
         },
         engine_id=engine_id,
