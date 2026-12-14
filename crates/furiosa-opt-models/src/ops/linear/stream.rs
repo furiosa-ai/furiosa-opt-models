@@ -669,15 +669,16 @@ mod tests {
             .unwrap()
             .into_vec();
 
-        for (index, (&owned, &direct)) in owned.iter().zip(&direct).enumerate() {
+        for (index, (&owned, &snapshot)) in owned.iter().zip(&direct_snapshot).enumerate() {
             let token = index % PaddedVocabulary::SIZE;
             let expected = bf16::from_f32((token + 1) as f32);
             assert_eq!(owned, expected, "owned index {index}");
+            assert_eq!(snapshot, expected, "in-task snapshot index {index}");
+        }
+        for (index, &direct) in direct.iter().enumerate() {
+            let token = index % PaddedVocabulary::SIZE;
+            let expected = bf16::from_f32((token + 1) as f32);
             assert_eq!(direct, expected, "direct ScoreTile index {index}");
-            assert_eq!(
-                direct_snapshot[index], expected,
-                "in-task snapshot index {index}"
-            );
         }
     }
 
