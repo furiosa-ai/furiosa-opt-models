@@ -318,7 +318,8 @@ def register() -> None:
             )
         if device_indices is not None and cursor != len(device_indices):
             raise RuntimeError(
-                f"TreeCore node spans cover {cursor} slots, device transfer has {len(device_indices)}"
+                f"TreeCore node spans cover {cursor} slots, "
+                f"device transfer has {len(device_indices)}"
             )
         return segments
 
