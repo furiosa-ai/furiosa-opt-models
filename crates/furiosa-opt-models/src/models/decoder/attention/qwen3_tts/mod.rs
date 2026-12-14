@@ -131,6 +131,9 @@ pub struct Talker<const N: &'static str>;
 impl<const N: &'static str> Front for Talker<N> {
     type HeadNorm<Norm> = Norm;
     type Table<Table> = Named<"codec_embedding", Table>;
+    fn token_table<Table>(table: &Self::Table<Table>) -> &Table {
+        &table.0
+    }
     type Tokens<Vocabulary: AxisName> = Vocabulary;
 }
 
@@ -522,6 +525,9 @@ pub struct Predictor<const N: &'static str>;
 impl<const N: &'static str> Front for Predictor<N> {
     type HeadNorm<Norm> = Norm;
     type Table<Table> = Named<"rows", Table>;
+    fn token_table<Table>(table: &Self::Table<Table>) -> &Table {
+        &table.0
+    }
     type Tokens<Vocabulary: AxisName> = PredictorRows;
 }
 

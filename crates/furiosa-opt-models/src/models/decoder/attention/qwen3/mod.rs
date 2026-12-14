@@ -78,6 +78,8 @@ pub trait Front {
     /// The token table `Table` under the name its checkpoints store it at, `embed_tokens` for the
     /// text families.
     type Table<Table>;
+    /// The embedding inside this front's named token table.
+    fn token_table<Table>(table: &Self::Table<Table>) -> &Table;
     /// The rows of the token table of a size whose vocabulary is `Vocabulary`: the vocabulary's,
     /// or those of a model whose calls read rows it holds past the checkpoint's tokens.
     type Tokens<Vocabulary: AxisName>: AxisName;
@@ -86,6 +88,9 @@ pub trait Front {
 impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = Norm;
     type Table<Table> = Named<"embed_tokens", Table>;
+    fn token_table<Table>(table: &Self::Table<Table>) -> &Table {
+        &table.0
+    }
     type Tokens<Vocabulary: AxisName> = Vocabulary;
 }
 
