@@ -41,7 +41,8 @@ pub(super) fn load(
     checkpoint: &furiosa_opt_engine::Checkpoint,
     device: &Device,
 ) -> Result<Py<PyAny>, Error> {
-    let shared = py.detach(|| furiosa_opt_engine::residency::SharedDevice::bind(device.0.raw()));
+    let shared =
+        py.detach(|| furiosa_opt_engine::residency::SharedDevice::bind(Arc::clone(&device.0)));
     let prepared =
         py.detach(|| options.prepare_pipeline::<engine::Pipeline>(checkpoint, shared.placement()))?;
     let pipeline = py.detach(|| block_on(prepared.place(shared)))?;
