@@ -126,10 +126,7 @@ def capture_encoder(model: Any, audio: np.ndarray, destination: Path) -> torch.T
             "transformer": [],
             "downsampled": [],
         }
-        hooks = [
-            capture(mimi.encoder.layers[index], seen[f"layer{index}"])
-            for index in indexes
-        ]
+        hooks = [capture(mimi.encoder.layers[index], seen[f"layer{index}"]) for index in indexes]
         hooks.extend(
             [
                 capture(mimi.encoder, seen["seanet"]),
@@ -186,10 +183,7 @@ def capture_codec(model: Any, codes: torch.Tensor, destination: Path) -> None:
             capture(decoder.upsample[0][1], seen["upsample0"]),
             capture(decoder.upsample[1][1], seen["upsample1"]),
         ]
-        hooks.extend(
-            capture(decoder.decoder[index], seen[f"decoder{index}"])
-            for index in range(5)
-        )
+        hooks.extend(capture(decoder.decoder[index], seen[f"decoder{index}"]) for index in range(5))
         try:
             with torch.inference_mode():
                 quantized = decoder.quantizer.decode(input_codes)
@@ -212,9 +206,7 @@ def capture_codec(model: Any, codes: torch.Tensor, destination: Path) -> None:
     stages = {name: value.float() for name, value in run().items()}
     decoder.to(dtype=torch.bfloat16)
     try:
-        stages.update(
-            {f"{name}_bf16": value.to(torch.bfloat16) for name, value in run().items()}
-        )
+        stages.update({f"{name}_bf16": value.to(torch.bfloat16) for name, value in run().items()})
     finally:
         decoder.to(dtype=torch.float32)
     save(destination / "codec.safetensors", stages)
