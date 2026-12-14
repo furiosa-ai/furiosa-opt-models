@@ -215,11 +215,16 @@ def test_queued_host_page_transfers_reserve_opposite_lane_order(monkeypatch) -> 
     from furiosa_opt_sglang.offload import Host
 
     class DeviceEvent:
+        def __init__(self, on_wait=None) -> None:
+            self.on_wait = on_wait
+
         def record(self) -> None:
             pass
 
         def wait(self, stream) -> None:
-            pass
+            if self.on_wait is not None:
+                self.on_wait()
+                self.on_wait = None
 
         def synchronize(self) -> None:
             pass
@@ -271,7 +276,10 @@ def test_queued_host_page_transfers_reserve_opposite_lane_order(monkeypatch) -> 
     transfer_info = L2Transfer(host, object(), host_indices, device_indices)
     transfer_list = [transfer_info]
     async_engine.submit_device_to_host(transfer_list)
-    async_engine.submit_host_to_device(transfer_list, transfer_layer_id_max=1)
+    producer_event = DeviceEvent(lambda: device_indices.copy_(torch.tensor([6, 7])))
+    async_engine.submit_host_to_device(
+        transfer_list, transfer_layer_id_max=1, start_event=producer_event
+    )
     device_to_host = async_engine._device_to_host_lane.operations[0]
     host_to_device = async_engine._host_to_device_lane.operations[0]
     queued_store = device_to_host.reservations[0][1]
@@ -319,10 +327,12 @@ def test_queued_host_page_transfers_reserve_opposite_lane_order(monkeypatch) -> 
     host_indices.zero_()
     device_indices.zero_()
     transfer_list.clear()
-    for operation in (device_to_host, host_to_device):
-        assert len(operation.transfers) == 1
-        assert operation.transfers[0].host_indices.tolist() == [2, 3]
-        assert operation.transfers[0].device_indices.tolist() == [4, 5]
+    assert len(device_to_host.transfers) == 1
+    assert device_to_host.transfers[0].host_indices.tolist() == [2, 3]
+    assert device_to_host.transfers[0].device_indices.tolist() == [4, 5]
+    assert len(host_to_device.transfers) == 1
+    assert host_to_device.transfers[0].host_indices.tolist() == [2, 3]
+    assert host_to_device.transfers[0].device_indices.tolist() == [6, 7]
     assert queued_store.page_ids == frozenset({1})
     assert queued_load.page_ids == frozenset({1})
 
