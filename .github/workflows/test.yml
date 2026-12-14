@@ -11,8 +11,6 @@ on:
       image: {description: Immutable OCI digest reference of the runner image., type: string, default: ''}
       sdk-source: {description: 'Where to fetch the Rust SDK archive (`release` or `artifact`).', type: string, default: ''}
       archive-source: {description: 'Where to fetch the Rust test archive (`s3` or `artifact`).', type: string, default: ''}
-      archive-run-id: {description: 'Producer run that uploaded the Rust test archive to S3.', type: string, default: ''}
-      archive-run-attempt: {description: 'Producer attempt that uploaded the Rust test archive to S3.', type: string, default: ''}
 
 permissions: {contents: read, packages: read}
 
@@ -125,15 +123,10 @@ jobs:
 
       - name: Download Rust test archive from S3
         if: inputs.rust != 'none' && inputs.archive-source == 's3'
-        env:
-          ARCHIVE_RUN_ID: ${{ inputs.archive-run-id }}
-          ARCHIVE_RUN_ATTEMPT: ${{ inputs.archive-run-attempt }}
-        run: |
-          [[ $ARCHIVE_RUN_ID =~ ^[1-9][0-9]*$ ]] || { echo "::error::Missing or invalid Rust archive producer run ID: '$ARCHIVE_RUN_ID'." >&2; exit 1; }
-          [[ $ARCHIVE_RUN_ATTEMPT =~ ^[1-9][0-9]*$ ]] || { echo "::error::Missing or invalid Rust archive producer attempt: '$ARCHIVE_RUN_ATTEMPT'." >&2; exit 1; }
-          uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION" \
-            "${CACHE_URI%/}/tmp/${ARCHIVE_RUN_ID}-${ARCHIVE_RUN_ATTEMPT}/rust.tar.zst" \
-            rust.tar.zst --only-show-errors
+        run: >-
+          uvx --from awscli aws s3 cp --no-sign-request --region "$AWS_REGION"
+          "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
+          rust.tar.zst --only-show-errors
 
       - name: Download Rust test archive
         if: inputs.rust != 'none' && inputs.archive-source == 'artifact'

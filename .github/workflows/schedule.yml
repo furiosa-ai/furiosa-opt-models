@@ -23,8 +23,6 @@ jobs:
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
-      archive-run-id: ${{ needs.build.outputs.archive-run-id }}
-      archive-run-attempt: ${{ needs.build.outputs.archive-run-attempt }}
 
   bench:
     needs: build
@@ -36,8 +34,6 @@ jobs:
       image: ${{ needs.build.outputs.image }}
       sdk-source: ${{ needs.build.outputs.sdk-source }}
       archive-source: ${{ needs.build.outputs.archive-source }}
-      archive-run-id: ${{ needs.build.outputs.archive-run-id }}
-      archive-run-attempt: ${{ needs.build.outputs.archive-run-attempt }}
 
   record:
     needs: [test, bench]
