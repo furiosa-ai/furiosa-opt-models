@@ -99,6 +99,9 @@ impl Decode for Size<"Mistral-7B"> {
 impl<const N: &'static str> Front for Size<N> {
     type HeadNorm<Norm> = ();
     type Table<Table> = Named<"embed_tokens", Table>;
+    fn token_table<Table>(table: &Self::Table<Table>) -> &Table {
+        &table.0
+    }
     type Tokens<Vocabulary: AxisName> = Vocabulary;
 }
 
