@@ -10,7 +10,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 
 from furiosa_opt_sglang import offload
-from furiosa_opt_sglang.diagnostics import TRANSFER_TRACE_ENV
+from furiosa_opt_sglang.diagnostics import TRANSFER_TRACE_ENV, current_request_label
 from furiosa_opt_sglang.transfer import _copy_trace_id
 
 if TYPE_CHECKING:
@@ -34,6 +34,26 @@ def _trace(event: str, **fields: object) -> None:
         ),
         flush=True,
     )
+
+
+def _indices(value: object) -> list[int] | None:
+    if value is None:
+        return None
+    tolist = getattr(value, "tolist", None)
+    if tolist is None:
+        return None
+    return [int(index) for index in tolist()]
+
+
+def _node_span(node: object) -> tuple[int, int, int]:
+    key_length = len(node.key)
+    path = []
+    parent = node.parent
+    while parent is not None and parent.parent is not None:
+        path.append(len(parent.key))
+        parent = parent.parent
+    start = sum(reversed(path))
+    return start, start + key_length, key_length
 
 
 class WatchedCopier:
@@ -146,3 +166,121 @@ def register() -> None:
 
     host.__init__ = initialize
     host._wait_host_pages_locked = wait
+
+    if os.environ.get(TRANSFER_TRACE_ENV) != "1":
+        return
+
+    from sglang.srt.mem_cache.unified_cache.components.base import (
+        CacheTransferPhase,
+        ComponentType,
+    )
+    from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
+
+    build_hicache_transfers = FullComponent.build_hicache_transfers
+    commit_hicache_transfer = FullComponent.commit_hicache_transfer
+
+    def build(self, node, phase, **kwargs):
+        transfers = build_hicache_transfers(self, node, phase, **kwargs)
+        if phase is CacheTransferPhase.LOAD_BACK and transfers:
+            transfer = transfers[0]
+            host_indices = transfer.host_indices
+            segments = []
+            cursor = 0
+            for node_id in transfer.nodes_to_load or ():
+                current = self.tree_core.node_by_id(node_id)
+                full = current.component_data[ComponentType.FULL]
+                start, end, length = _node_span(current)
+                segment_length = len(full.host_value)
+                segments.append(
+                    {
+                        "node_id": node_id,
+                        "token_start": start,
+                        "token_end": end,
+                        "token_length": length,
+                        "host_token_indices": _indices(
+                            host_indices[cursor : cursor + segment_length]
+                        ),
+                    }
+                )
+                cursor += segment_length
+            _trace(
+                "tree_transfer.build",
+                request=current_request_label(),
+                phase=phase.value,
+                anchor_node_id=node.id,
+                host_token_indices=_indices(host_indices),
+                segments=segments,
+            )
+        return transfers
+
+    def commit(
+        self,
+        node,
+        phase,
+        transfers=(),
+        *,
+        cache_actions,
+        insert_result=None,
+        pool_storage_result=None,
+    ) -> None:
+        if phase in {CacheTransferPhase.BACKUP_HOST, CacheTransferPhase.LOAD_BACK}:
+            transfer = transfers[0] if transfers else None
+            host_indices = None if transfer is None else transfer.host_indices
+            device_indices = None if transfer is None else transfer.device_indices
+            node_ids = (
+                list(transfer.nodes_to_load or ())
+                if transfer is not None and phase is CacheTransferPhase.LOAD_BACK
+                else [node.id]
+            )
+            cursor = 0
+            segments = []
+            for node_id in node_ids:
+                current = self.tree_core.node_by_id(node_id)
+                current_full = current.component_data[ComponentType.FULL]
+                start, end, length = _node_span(current)
+                segment = {
+                    "node_id": node_id,
+                    "token_start": start,
+                    "token_end": end,
+                    "token_length": length,
+                }
+                if phase is CacheTransferPhase.BACKUP_HOST:
+                    segment["device_token_indices"] = _indices(current_full.value)
+                    segment["host_token_indices"] = _indices(host_indices)
+                else:
+                    segment_length = len(current_full.host_value)
+                    segment["host_token_indices"] = _indices(
+                        None
+                        if host_indices is None
+                        else host_indices[cursor : cursor + segment_length]
+                    )
+                    segment["device_token_indices"] = _indices(
+                        None
+                        if device_indices is None
+                        else device_indices[cursor : cursor + segment_length]
+                    )
+                    cursor += segment_length
+                segments.append(segment)
+
+            _trace(
+                "tree_transfer.commit",
+                request=current_request_label(),
+                phase=phase.value,
+                anchor_node_id=node.id,
+                host_token_indices=_indices(host_indices),
+                device_token_indices=_indices(device_indices),
+                segments=segments,
+            )
+
+        commit_hicache_transfer(
+            self,
+            node,
+            phase,
+            transfers,
+            cache_actions=cache_actions,
+            insert_result=insert_result,
+            pool_storage_result=pool_storage_result,
+        )
+
+    FullComponent.build_hicache_transfers = build
+    FullComponent.commit_hicache_transfer = commit

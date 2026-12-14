@@ -382,6 +382,28 @@ class _TransferOperation:
                     self._complete_layers()
             except BaseException as error:
                 self.fail(error)
+            if self._failure is None and transfer_trace_enabled():
+                for transfer in self._prepared:
+                    trace_payloads = getattr(
+                        transfer.host_pool, "trace_completed_host_to_device", None
+                    )
+                    if trace_payloads is None:
+                        continue
+                    try:
+                        trace_payloads(
+                            transfer.host_indices,
+                            transfer.device_indices,
+                            operation_id=self.operation_id,
+                            request_label=self.request_label,
+                        )
+                    except Exception as error:
+                        trace_transfer(
+                            "page.payload.trace_error",
+                            direction="host_to_device",
+                            operation=self.operation_id,
+                            request=self.request_label,
+                            error=repr(error),
+                        )
 
         try:
             with device_module.stream(self.stream):

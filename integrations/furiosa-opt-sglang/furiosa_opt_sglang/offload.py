@@ -328,6 +328,14 @@ class Host(HostKVCache):
         assert cache.storage is not None, "a token pool holds its storage until it is released"
         self.storage_layout = cache.storage.layout()
         self.engine_group_indices = tuple(range(len(self.storage_layout.layer_ranges)))
+        layers_by_logical_group: dict[int, list[int]] = {}
+        for group in cache.storage.spec.groups:
+            layers_by_logical_group.setdefault(group.logical_group, []).extend(group.layers)
+        self.group_layer_ids = tuple(
+            tuple(layers_by_logical_group[group]) for group in sorted(layers_by_logical_group)
+        )
+        if len(self.group_layer_ids) != len(self.engine_group_indices):
+            raise ValueError("cache storage groups differ from the packed host layout")
         self.copier = engine.Copier(cache.storage)
         item_bytes = cache.dtype.itemsize
         page_bytes = self.storage_layout.buffer_bytes
@@ -648,6 +656,13 @@ class Host(HostKVCache):
             pages=host,
             transfer_count=len(transfers),
         )
+        self._trace_device_page_payloads(
+            transfers,
+            direction="device_to_host",
+            phase="source_before_copy",
+            operation_id=None if reservation is None else reservation.operation_id,
+            request_label=None if reservation is None else reservation.request_label,
+        )
         copy = self._submit_host_page_copy(
             host,
             writes_host=True,
@@ -720,10 +735,11 @@ class Host(HostKVCache):
                 with self.host_cache.buffer(host_page).access() as page_bytes:
                     for group, device_page in routes:
                         layer_ranges = ranges_by_group[group]
-                        layer_indices = (
-                            range(len(layer_ranges)) if layer_id is None else (layer_id,)
-                        )
-                        for group_layer_index in layer_indices:
+                        for group_layer_index, routed_layer_id in enumerate(
+                            self.group_layer_ids[group]
+                        ):
+                            if layer_id is not None and routed_layer_id != layer_id:
+                                continue
                             offset, size = layer_ranges[group_layer_index]
                             end = offset + size
                             if end > len(page_bytes):
@@ -746,7 +762,7 @@ class Host(HostKVCache):
                                 destination_page=destination_page,
                                 host_page=host_page,
                                 group=group,
-                                layer_id=layer_id,
+                                layer_id=routed_layer_id,
                                 group_layer_index=group_layer_index,
                                 offset=offset,
                                 byte_count=size,
@@ -757,6 +773,111 @@ class Host(HostKVCache):
             trace_transfer(
                 "page.payload.trace_error",
                 direction=direction,
+                operation=operation_id,
+                request=request_label,
+                error=repr(error),
+            )
+
+    def _trace_device_page_payloads(
+        self,
+        transfers: list[tuple[int, list[tuple[int, int]]]],
+        *,
+        direction: str,
+        phase: str,
+        operation_id: int | None,
+        request_label: str | None,
+    ) -> None:
+        """Hash each routed HBM layer page around a diagnostic host transfer."""
+        if not transfer_trace_enabled():
+            return
+        storage = self.device_pool.storage
+        if storage is None:
+            trace_transfer(
+                "page.payload.trace_error",
+                direction=direction,
+                phase=phase,
+                operation=operation_id,
+                request=request_label,
+                error="device cache storage was released",
+            )
+            return
+        page_bytes = self.device_pool.pages.pool.bytes
+        try:
+            for host_page, routes in transfers:
+                for group, device_page in routes:
+                    for group_layer_index, layer_id in enumerate(self.group_layer_ids[group]):
+                        host_bytes = self.storage_layout.layer_ranges[group][group_layer_index][1]
+                        source = storage.layers[layer_id].slice(
+                            device_page * page_bytes, page_bytes
+                        )
+                        host = engine.HostBuffer(host_bytes)
+                        source.to_host(host).wait()
+                        payload = torch.frombuffer(host, dtype=torch.uint8).numpy()
+                        checksum = hashlib.blake2b(payload, digest_size=16).hexdigest()
+                        source_page, destination_page = (
+                            (device_page, host_page)
+                            if direction == "device_to_host"
+                            else (host_page, device_page)
+                        )
+                        trace_transfer(
+                            "page.payload",
+                            direction=direction,
+                            phase=phase,
+                            operation=operation_id,
+                            request=request_label,
+                            source_page=source_page,
+                            destination_page=destination_page,
+                            host_page=host_page,
+                            device_page=device_page,
+                            layer_id=layer_id,
+                            checksum_algorithm="blake2b-128",
+                            checksum=checksum,
+                        )
+        except Exception as error:
+            trace_transfer(
+                "page.payload.trace_error",
+                direction=direction,
+                phase=phase,
+                operation=operation_id,
+                request=request_label,
+                error=repr(error),
+            )
+
+    def trace_completed_host_to_device(
+        self,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        *,
+        operation_id: int,
+        request_label: str | None,
+    ) -> None:
+        """Hash restored HBM pages after every per-layer copy has settled."""
+        if not transfer_trace_enabled():
+            return
+        try:
+            host_pages = pages(host_indices, self.page_size)
+            device_pages = pages(device_indices, self.page_size)
+            if len(host_pages) != len(device_pages):
+                raise ValueError("restore source and destination pages differ")
+            transfers = [
+                (
+                    host_page,
+                    [(group, device_page) for group in self.engine_group_indices],
+                )
+                for host_page, device_page in zip(host_pages, device_pages, strict=True)
+            ]
+            self._trace_device_page_payloads(
+                transfers,
+                direction="host_to_device",
+                phase="destination_after_copy",
+                operation_id=operation_id,
+                request_label=request_label,
+            )
+        except Exception as error:
+            trace_transfer(
+                "page.payload.trace_error",
+                direction="host_to_device",
+                phase="destination_after_copy",
                 operation=operation_id,
                 request=request_label,
                 error=repr(error),

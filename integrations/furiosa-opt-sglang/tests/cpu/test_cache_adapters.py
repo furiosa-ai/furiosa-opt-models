@@ -722,6 +722,8 @@ def test_sglang_layout_does_not_replace_engine_storage_layout(monkeypatch) -> No
     storage_layout = SimpleNamespace(layer_ranges=[[(0, 64)]], buffer_bytes=64)
 
     class Storage:
+        spec = SimpleNamespace(groups=[SimpleNamespace(logical_group=0, layers=[0])])
+
         def layout(self):
             return storage_layout
 
@@ -1406,6 +1408,104 @@ def test_mooncake_storage_allows_coalesced_engine_restore() -> None:
 
     assert host.copier.copy_in_calls == [([(2, [(0, 1)])], host.host_cache, True, 0)]
     assert host.copier.copy_out_calls == [([(2, [(0, 1)])], host.host_cache)]
+
+
+def test_transfer_payload_trace_correlates_host_and_device_layer_bytes(monkeypatch) -> None:
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from furiosa_opt_sglang import offload
+    from furiosa_opt_sglang.offload import Host
+
+    monkeypatch.setenv("FURIOSA_SGLANG_TRANSFER_TRACE", "1")
+    events = []
+    monkeypatch.setattr(
+        offload, "trace_transfer", lambda event, **fields: events.append((event, fields))
+    )
+
+    class HostBuffer(bytearray):
+        def __init__(self, size: int) -> None:
+            super().__init__(size)
+
+    class HbmSlice:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+
+        def to_host(self, host: HostBuffer):
+            host[:] = self.payload
+            return self
+
+        def wait(self) -> None:
+            pass
+
+    class HbmLayer:
+        def slice(self, offset: int, size: int) -> HbmSlice:
+            assert (offset, size) == (4, 4)
+            return HbmSlice(b"abcdefgh")
+
+    class HostPage:
+        @contextmanager
+        def access(self):
+            yield memoryview(b"abcdefgh")
+
+    class HostPool:
+        def buffer(self, page: int) -> HostPage:
+            assert page == 2
+            return HostPage()
+
+    monkeypatch.setattr(offload.engine, "HostBuffer", HostBuffer)
+    host = Host.__new__(Host)
+    host.page_size = 2
+    host.device_pool = SimpleNamespace(
+        storage=SimpleNamespace(layers=[HbmLayer()]),
+        pages=SimpleNamespace(pool=SimpleNamespace(bytes=4)),
+    )
+    host.storage_layout = SimpleNamespace(layer_ranges=[[(0, 8)]])
+    host.group_layer_ids = ((0,),)
+    host.engine_group_indices = (0,)
+    host.host_cache = HostPool()
+    transfers = [(2, [(0, 1)])]
+
+    host._trace_device_page_payloads(
+        transfers,
+        direction="device_to_host",
+        phase="source_before_copy",
+        operation_id=7,
+        request_label="trace-test",
+    )
+    host._trace_page_payloads(
+        transfers,
+        direction="device_to_host",
+        phase="destination_after_copy",
+        layer_id=None,
+        operation_id=7,
+        request_label="trace-test",
+    )
+    host._trace_page_payloads(
+        transfers,
+        direction="host_to_device",
+        phase="source_before_copy",
+        layer_id=0,
+        operation_id=8,
+        request_label="trace-test",
+    )
+    host._trace_device_page_payloads(
+        transfers,
+        direction="host_to_device",
+        phase="destination_after_copy",
+        operation_id=8,
+        request_label="trace-test",
+    )
+
+    payloads = [fields for event, fields in events if event == "page.payload"]
+    assert [payload["phase"] for payload in payloads] == [
+        "source_before_copy",
+        "destination_after_copy",
+        "source_before_copy",
+        "destination_after_copy",
+    ]
+    assert [payload["layer_id"] for payload in payloads] == [0, 0, 0, 0]
+    assert {payload["checksum"] for payload in payloads} == {"8761f56eefb63c8c03768fbd206a9f39"}
 
 
 def test_sglang_coalescing_option_must_be_boolean() -> None:
