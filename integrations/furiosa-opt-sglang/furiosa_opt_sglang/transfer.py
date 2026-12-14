@@ -354,6 +354,28 @@ class _TransferOperation:
             failed=copy_error is not None,
             copies=[{"id": _copy_trace_id(copy), "done": copy.done()} for copy in self._copies],
         )
+        if copy_error is None and not self.loading and transfer_trace_enabled():
+            for transfer in self.transfers:
+                trace_payloads = getattr(
+                    transfer.host_pool, "trace_completed_device_to_host", None
+                )
+                if trace_payloads is None:
+                    continue
+                try:
+                    trace_payloads(
+                        transfer.host_indices,
+                        transfer.device_indices,
+                        operation_id=self.operation_id,
+                        request_label=self.request_label,
+                    )
+                except Exception as error:
+                    trace_transfer(
+                        "page.payload.trace_error",
+                        direction="device_to_host",
+                        operation=self.operation_id,
+                        request=self.request_label,
+                        error=repr(error),
+                    )
         if copy_error is not None:
             self.fail(copy_error)
         if self.loading:

@@ -7,6 +7,7 @@ arrives. SGLang keeps page selection and lifecycle; the adapter records native e
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections.abc import Callable
 from contextlib import ExitStack
@@ -30,7 +31,7 @@ from typing_extensions import override
 import furiosa_opt_engine as engine
 from furiosa_opt_engine.cache_transfer import settle as settle_copies
 from furiosa_opt_sglang.cache import Cache
-from furiosa_opt_sglang.diagnostics import trace_transfer
+from furiosa_opt_sglang.diagnostics import trace_transfer, transfer_trace_enabled
 from furiosa_opt_sglang.platform import Hierarchical
 from furiosa_opt_sglang.transfer import AsyncL2TransferEngine
 
@@ -398,6 +399,7 @@ class Host(HostKVCache):
         *,
         writes_host: bool,
         submit: Callable[[], engine.Copy],
+        before_submit: Callable[[], None] | None = None,
     ) -> engine.Copy:
         """Order DMA that reuses host-page bytes, while leaving unrelated pages independent."""
         selected = tuple(sorted(set(page_ids)))
@@ -418,6 +420,8 @@ class Host(HostKVCache):
                     direction="device_to_host" if writes_host else "host_to_device",
                     pages=selected,
                 )
+                if before_submit is not None:
+                    before_submit()
                 copy = submit()
                 trace_transfer(
                     "copier.submit.end",
@@ -470,6 +474,8 @@ class Host(HostKVCache):
                     pages=selected,
                     dependencies=len(to_settle),
                 )
+                if before_submit is not None:
+                    before_submit()
                 copy = submit()
             trace_transfer(
                 "copier.submit.end",
@@ -655,6 +661,107 @@ class Host(HostKVCache):
             copy=id(copy),
         )
 
+    def trace_completed_device_to_host(
+        self,
+        host_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        *,
+        operation_id: int,
+        request_label: str | None,
+    ) -> None:
+        """Trace host-page contents after an asynchronous D2H operation has settled."""
+        if not transfer_trace_enabled():
+            return
+        try:
+            host_pages = pages(host_indices, self.page_size)
+            device_pages = pages(device_indices, self.page_size)
+            if len(host_pages) != len(device_pages):
+                raise ValueError("backup source and destination pages differ")
+            transfers = [
+                (
+                    host_page,
+                    [(group, device_page) for group in self.engine_group_indices],
+                )
+                for host_page, device_page in zip(host_pages, device_pages, strict=True)
+            ]
+            self._trace_page_payloads(
+                transfers,
+                direction="device_to_host",
+                phase="destination_after_copy",
+                layer_id=None,
+                operation_id=operation_id,
+                request_label=request_label,
+            )
+        except Exception as error:
+            trace_transfer(
+                "page.payload.trace_error",
+                direction="device_to_host",
+                operation=operation_id,
+                request=request_label,
+                error=repr(error),
+            )
+
+    def _trace_page_payloads(
+        self,
+        transfers: list[tuple[int, list[tuple[int, int]]]],
+        *,
+        direction: str,
+        phase: str,
+        layer_id: int | None,
+        operation_id: int | None,
+        request_label: str | None,
+    ) -> None:
+        """Hash host bytes for each routed layer while the transfer trace is enabled."""
+        if not transfer_trace_enabled():
+            return
+        ranges_by_group = self.storage_layout.layer_ranges
+        try:
+            for host_page, routes in transfers:
+                with self.host_cache.buffer(host_page).access() as page_bytes:
+                    for group, device_page in routes:
+                        layer_ranges = ranges_by_group[group]
+                        layer_indices = (
+                            range(len(layer_ranges)) if layer_id is None else (layer_id,)
+                        )
+                        for group_layer_index in layer_indices:
+                            offset, size = layer_ranges[group_layer_index]
+                            end = offset + size
+                            if end > len(page_bytes):
+                                raise ValueError("layer byte range exceeds host page")
+                            checksum = hashlib.blake2b(
+                                page_bytes[offset:end], digest_size=16
+                            ).hexdigest()
+                            source_page, destination_page = (
+                                (device_page, host_page)
+                                if direction == "device_to_host"
+                                else (host_page, device_page)
+                            )
+                            trace_transfer(
+                                "page.payload",
+                                direction=direction,
+                                phase=phase,
+                                operation=operation_id,
+                                request=request_label,
+                                source_page=source_page,
+                                destination_page=destination_page,
+                                host_page=host_page,
+                                group=group,
+                                layer_id=layer_id,
+                                group_layer_index=group_layer_index,
+                                offset=offset,
+                                byte_count=size,
+                                checksum_algorithm="blake2b-128",
+                                checksum=checksum,
+                            )
+        except Exception as error:
+            trace_transfer(
+                "page.payload.trace_error",
+                direction=direction,
+                operation=operation_id,
+                request=request_label,
+                error=repr(error),
+            )
+
     @override
     def load_to_device_per_layer(
         self,
@@ -695,9 +802,30 @@ class Host(HostKVCache):
 
         if copy_batch is not None and layer_id in route.submitted_layers:
             return
+
+        reservation = None if copy_batch is None else getattr(copy_batch, "reservation", None)
+        trace_transfers: list[tuple[int, list[tuple[int, int]]]] = []
+        if transfer_trace_enabled():
+            routes_by_host_page: dict[int, list[tuple[int, int]]] = {}
+            for device_page, host_routes in route.transfers:
+                for group, host_page in host_routes:
+                    routes_by_host_page.setdefault(host_page, []).append((group, device_page))
+            trace_transfers = list(routes_by_host_page.items())
+
+        def trace_host_source() -> None:
+            self._trace_page_payloads(
+                trace_transfers,
+                direction="host_to_device",
+                phase="source_before_copy",
+                layer_id=layer_id,
+                operation_id=None if reservation is None else reservation.operation_id,
+                request_label=None if reservation is None else reservation.request_label,
+            )
+
         copy = self._submit_host_page_copy(
             route.page_key.host,
             writes_host=False,
+            before_submit=trace_host_source if transfer_trace_enabled() else None,
             submit=lambda: self.copier.copy_in(
                 route.transfers,
                 self.host_cache,
