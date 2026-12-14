@@ -927,11 +927,10 @@ class Host(HostKVCache):
         reservation = None if copy_batch is None else getattr(copy_batch, "reservation", None)
         trace_transfers: list[tuple[int, list[tuple[int, int]]]] = []
         if transfer_trace_enabled():
-            routes_by_host_page: dict[int, list[tuple[int, int]]] = {}
-            for device_page, host_routes in route.transfers:
-                for group, host_page in host_routes:
-                    routes_by_host_page.setdefault(host_page, []).append((group, device_page))
-            trace_transfers = list(routes_by_host_page.items())
+            # copy_in routes already use (host page, [(group, device page)]).
+            # Keep that orientation when hashing the host source; reversing it
+            # labels device pages as host pages and can read outside the pool.
+            trace_transfers = route.transfers
 
         def trace_host_source() -> None:
             self._trace_page_payloads(
