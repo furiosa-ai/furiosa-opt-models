@@ -4,15 +4,15 @@
 //!   physical pages of a shared page pool.
 //! - `Packing::new` lays a chip's logical run either disjointly past unpacked pages (`Mode::Static`)
 //!   or overlapping physical pages `1..=from - 1` (`Mode::Dynamic`, zero extra HBM pages).
-//! - `Ownership` tracks per-batch physical-page claims so unpacked pages and overlapping packed
-//!   units cannot alias in one call while distinct packed slots share a unit safely.
+//! - `Ownership` tracks per-batch physical-page claims so unpacked pages and packed units cannot
+//!   alias across tables or modes in one call while one table's packed slots share a unit safely.
 
-use std::fmt;
+mod ownership;
+
+pub use ownership::{ClaimError, Ownership};
+
 use std::io;
 use std::ops::Range;
-
-const MAX_GENERATION: u64 = (1u64 << 48) - 1;
-const MAX_TABLE: u16 = (1u16 << 15) - 1;
 
 /// Whether packed units occupy separate physical pages or share the unpacked page pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -208,121 +208,6 @@ impl Packing {
     }
 }
 
-/// Reason an [`Ownership::claim`] is refused.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClaimError {
-    InvalidChip,
-    InvalidPlace,
-    InvalidTable,
-    Conflict,
-}
-
-impl fmt::Display for ClaimError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::InvalidChip => "chip index is outside the ownership table",
-            Self::InvalidPlace => "logical block place is outside the chip run",
-            Self::InvalidTable => "table identifier exceeds 15-bit tag range",
-            Self::Conflict => "physical page is already claimed by another table or mode",
-        })
-    }
-}
-
-impl std::error::Error for ClaimError {}
-
-/// Generational per-batch physical-page ownership table for dynamic buddy pools.
-pub struct Ownership {
-    entries: Vec<u64>,
-    chips: usize,
-    physical_run: usize,
-    generation: u64,
-    overlap: Option<Packing>,
-}
-
-impl Ownership {
-    /// Build an ownership table for `chips` chips, each with `physical_run` physical pages.
-    pub fn new(chips: usize, physical_run: usize, packing: Option<Packing>) -> io::Result<Self> {
-        if chips == 0 || physical_run == 0 {
-            return Err(invalid(
-                "ownership requires positive chips and physical run",
-            ));
-        }
-        if let Some(plan) = packing
-            && plan.physical_run() != physical_run
-        {
-            return Err(invalid(
-                "packing physical run does not match ownership table",
-            ));
-        }
-        let total = chips
-            .checked_mul(physical_run)
-            .ok_or_else(|| invalid("ownership table size overflows"))?;
-        Ok(Self {
-            entries: vec![0; total],
-            chips,
-            physical_run,
-            // Start at 1 so zero-initialized entries never match the initial generation.
-            generation: 1,
-            overlap: packing.filter(|plan| plan.overlaps()),
-        })
-    }
-
-    pub fn next_batch(&mut self) {
-        if self.generation == MAX_GENERATION {
-            self.entries.fill(0);
-            self.generation = 1;
-        } else {
-            self.generation += 1;
-        }
-    }
-
-    /// Claim physical page(s) for `(chip, place)` under `table` atomically; fails without mutating
-    /// any entry on invalid coordinates or table/mode conflict.
-    pub fn claim(&mut self, chip: usize, place: u32, table: u16) -> Result<(), ClaimError> {
-        if chip >= self.chips {
-            return Err(ClaimError::InvalidChip);
-        }
-        if table > MAX_TABLE {
-            return Err(ClaimError::InvalidTable);
-        }
-        let (phys_range, packed) = match self.overlap {
-            Some(plan) => {
-                if place == 0 || place >= plan.blocks {
-                    return Err(ClaimError::InvalidPlace);
-                }
-                match plan.unit(place) {
-                    Some((bound_first, _)) => {
-                        let phys = (bound_first - plan.spares) as usize;
-                        (phys..phys + plan.pages as usize, true)
-                    }
-                    None => {
-                        let phys = place as usize;
-                        (phys..phys + 1, false)
-                    }
-                }
-            }
-            None => {
-                let phys = place as usize;
-                if place == 0 || phys >= self.physical_run {
-                    return Err(ClaimError::InvalidPlace);
-                }
-                (phys..phys + 1, false)
-            }
-        };
-        let base = chip * self.physical_run;
-        let slice = &mut self.entries[base + phys_range.start..base + phys_range.end];
-        let tag = (self.generation << 16) | (u64::from(packed) << 15) | u64::from(table);
-        if slice
-            .iter()
-            .any(|&entry| (entry >> 16) == self.generation && entry != tag)
-        {
-            return Err(ClaimError::Conflict);
-        }
-        slice.fill(tag);
-        Ok(())
-    }
-}
-
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
@@ -434,50 +319,6 @@ mod tests {
                 io::ErrorKind::InvalidInput
             );
         }
-        Ok(())
-    }
-
-    /// Ownership claims immediately before `next_batch`, rejects aliasing atomically, isolates
-    /// chips, validates inputs, and resets cleanly on 48-bit generation wraparound.
-    #[test]
-    fn ownership_enforces_atomicity_bounds_and_generation_wraparound() -> io::Result<()> {
-        let d = Packing::new(Units::new(2, 3)?, run(1 + 64 + 96, 96, 1), Mode::Dynamic)?;
-        assert!(Ownership::new(0, d.physical_run(), Some(d)).is_err());
-        assert!(Ownership::new(1, d.physical_run() + 1, Some(d)).is_err());
-
-        let mut own = Ownership::new(2, d.physical_run(), Some(d))?;
-        for slot in 0..3u32 {
-            assert_eq!(own.claim(0, d.from() + slot, 1), Ok(()));
-        }
-        assert_eq!(own.claim(0, 1, 1), Err(ClaimError::Conflict));
-        assert_eq!(own.claim(0, 2, 0), Err(ClaimError::Conflict));
-        assert_eq!(own.claim(0, d.from(), 0), Err(ClaimError::Conflict));
-
-        assert_eq!(own.claim(0, 4, 0), Ok(()));
-        assert_eq!(own.claim(0, d.from() + 3, 1), Err(ClaimError::Conflict));
-        assert_eq!(own.claim(0, 3, 2), Ok(()));
-
-        assert_eq!(own.claim(1, 1, 0), Ok(()));
-        assert_eq!(own.claim(2, 1, 0), Err(ClaimError::InvalidChip));
-        assert_eq!(own.claim(0, 0, 0), Err(ClaimError::InvalidPlace));
-        assert_eq!(own.claim(0, d.blocks(), 0), Err(ClaimError::InvalidPlace));
-        assert_eq!(
-            own.claim(0, 1, MAX_TABLE + 1),
-            Err(ClaimError::InvalidTable)
-        );
-
-        own.generation = MAX_GENERATION;
-        assert_eq!(own.claim(0, 10, 7), Ok(()));
-        assert_eq!(own.claim(0, 10, 8), Err(ClaimError::Conflict));
-        own.next_batch();
-        assert_eq!(own.generation, 1);
-        assert_eq!(own.claim(0, 10, 8), Ok(()));
-
-        let mut plain = Ownership::new(2, 8, None)?;
-        assert_eq!(plain.claim(0, 8, 0), Err(ClaimError::InvalidPlace));
-        assert_eq!(plain.claim(0, 0, 0), Err(ClaimError::InvalidPlace));
-        assert_eq!(plain.claim(0, 7, 0), Ok(()));
-        assert_eq!(plain.claim(1, 7, 1), Ok(()));
         Ok(())
     }
 }
