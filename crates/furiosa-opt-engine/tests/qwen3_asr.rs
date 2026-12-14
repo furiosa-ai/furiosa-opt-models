@@ -28,9 +28,8 @@ const QWEN3_ASR_1_7B: Published = Published::new(
     "bcd2b5b7f32b480ab5790554cfa8347f246a14f3",
 );
 
-/// The reference outputs of `QWEN3_ASR_1_7B`: the processor's prompt of the first 4 s of a speech
-/// clip, the audio rows Transformers' tower and projector compute of it, and Transformers' greedy
-/// transcript, "language English<asr_text>We have gone through a presidency that.<|im_end|>".
+/// The reference outputs of `QWEN3_ASR_1_7B`: the processor's prompt for the pinned LibriSpeech
+/// clip, the audio rows Transformers' tower and projector compute of it, and its greedy transcript.
 const REFERENCE: &str = "references/Qwen--Qwen3-ASR-1.7B-hf@bcd2b5b";
 
 /// The prompt's `<|audio_pad|>` token, whose rows the audio rows replace.
