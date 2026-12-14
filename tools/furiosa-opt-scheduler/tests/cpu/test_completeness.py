@@ -42,7 +42,7 @@ from furiosa_opt_scheduler.search import (
     solve,
     verify,
 )
-from furiosa_opt_scheduler.search.program import build, law
+from furiosa_opt_scheduler.search.program import BuildOptions, build, fission, law
 from furiosa_opt_scheduler.search.program.loops import tile_candidates
 from furiosa_opt_scheduler.search.solver.synthesize import apply_assignment
 from furiosa_opt_scheduler.search.solver.synthesize.pipeline import ShiftedRun, pipeline_each
@@ -1459,3 +1459,204 @@ def test_elides_single_trip_tiled_each() -> None:
         then_src, else_src = src_full.split("|else_scope", 1)
         assert "Tile<Row, 64>" not in then_src
         assert "Tile<Row, 64>" in else_src
+
+
+def test_layer_shift_emits_before_downstream_compute() -> None:
+    """`Layer` `shift=1` weight prefetch emits after its consumer and before downstream compute."""
+    el = Pair(left=Symbol(symbol="Tile64", size=64), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=el)
+    l_pos, lt_pos = (Index(var="l"),), (Index(var="l"), Index(var="t"))
+    ot_pos = (Index(var="l"), Index(var="t"), Index(var="ot"))
+    r_in = Run(
+        bind="x", op="Transfer", named="load_x", position=lt_pos, operands=(Operand(name="inp"),),
+        output="x", axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_w1 = Run(
+        bind="w1", op="Transfer", named="load_w1", position=l_pos, operands=(), output="w1",
+        dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_p1 = Run(
+        bind="p1", op="Contract", named="mm1", position=ot_pos,
+        operands=(Operand(name="x"), Operand(name="w1"), Operand(name="acc1")),
+        output="p1", move_operands=("acc1",), axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    e1 = Each(
+        axis="OutTile", tile=None, count="out_tiles", var="ot",
+        carry="acc1", bind="y1", init="Default::default()", result="p1", body=(r_p1,),
+    )  # fmt: skip
+    r_w2 = Run(
+        bind="w2", op="Transfer", named="load_w2", position=l_pos, operands=(), output="w2",
+        dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_p2 = Run(
+        bind="p2", op="Contract", named="mm2", position=ot_pos,
+        operands=(Operand(name="y1"), Operand(name="w2"), Operand(name="acc2")),
+        output="p2", move_operands=("acc2",), axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    e2 = Each(
+        axis="OutTile", tile=None, count="out_tiles", var="ot",
+        carry="acc2", bind="y2", init="Default::default()", result="p2", body=(r_p2,),
+    )  # fmt: skip
+    r_tail = Run(
+        bind="tail", op="ResidualAdd", named="add_tail", position=lt_pos,
+        operands=(Operand(name="x"), Operand(name="y2")), output="tail",
+        axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    r_out = Run(
+        bind="out", op="Transfer", named="store_y", position=lt_pos,
+        operands=(Operand(name="tail"), Operand(name="inp")), output="out",
+        move_operands=("inp",), axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    row_loop = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="inp", bind="row_out", init="inp",
+        result="out", body=(r_in, r_w1, e1, r_w2, e2, r_tail, r_out),
+    )  # fmt: skip
+    layer_loop = Each(
+        axis="Layer", tile=None, count="layers", var="l", carry="inp", bind="layer_out",
+        init="inp", result="row_out", body=(row_loop,),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::early_shift",
+        chips=1,
+        counts=(("Layer", "layers", 6), ("Row", "rows", 64), ("OutTile", "out_tiles", 4)),
+        tensors=(
+            hbm_in,
+            dm_tensor("x", 4096),
+            dm_tensor("w1", 8 * 1024 * 1024),
+            dm_tensor("p1", 4096),
+            dm_tensor("w2", 8 * 1024 * 1024),
+            dm_tensor("p2", 4096),
+            dm_tensor("tail", 4096),
+            hbm_in.model_copy(update={"name": "out"}),
+        ),
+        body=(layer_loop,),
+    )
+    v_ir = VisaIr(
+        "early_shift",
+        1,
+        work.Graph(
+            (
+                work.Hbm("load_x", 16 * 1024, 256, READ, work.Engine.TDMA),
+                work.Hbm("load_w1", 32 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mm1", 3 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("load_w2", 32 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mm2", 8 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Ve("add_tail", 10**6, 1, work.ComputeUnit.MAIN),
+                work.Hbm("store_y", 16 * 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    env = Envelope((AxisRange("Row", range(1, 65)),))
+    out = solve(sched, v_ir, env, Machine(), Duration.parse("5s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
+    src = schedule.render(out.schedule)
+    assert "let w1_next =" in src
+    assert src.index("let y1 =") < src.index("let w1_next =")
+    assert src.index("let w1_next =") < src.index("let y2 =")
+    assert src.index("let w1_next =") < src.index("let tail =")
+
+
+def test_fission_handles_nested_each_inside_tiled_loop() -> None:
+    """`find_cuts` and `apply_fission` split a tiled loop containing nested `Each` steps."""
+    el = Pair(left=Symbol(symbol="RowCap", size=1024), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=el)
+    l_pos, lt_pos = (Index(var="l"),), (Index(var="l"), Index(var="t"))
+    ot_pos = (Index(var="l"), Index(var="t"), Index(var="ot"))
+    r_in = Run(
+        bind="x", op="Transfer", named="load_x", position=lt_pos, operands=(Operand(name="inp"),),
+        output="x", axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_w1 = Run(
+        bind="w1", op="Transfer", named="load_w1", position=l_pos, operands=(), output="w1",
+        dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_p1 = Run(
+        bind="p1", op="Contract", named="mm1", position=ot_pos,
+        operands=(Operand(name="x"), Operand(name="w1"), Operand(name="acc1")),
+        output="p1", move_operands=("acc1",), axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    e1 = Each(
+        axis="OutTile", tile=None, count="out_tiles", var="ot",
+        carry="acc1", bind="y1", init="Default::default()", result="p1", body=(r_p1,),
+    )  # fmt: skip
+    r_mid = Run(
+        bind="mid", op="ResidualAdd", named="add_mid", position=lt_pos,
+        operands=(Operand(name="x"), Operand(name="y1")), output="mid",
+        axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    r_w2 = Run(
+        bind="w2", op="Transfer", named="load_w2", position=l_pos, operands=(), output="w2",
+        dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_p2 = Run(
+        bind="p2", op="Contract", named="mm2", position=ot_pos,
+        operands=(Operand(name="mid"), Operand(name="w2"), Operand(name="acc2")),
+        output="p2", move_operands=("acc2",), axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    e2 = Each(
+        axis="OutTile", tile=None, count="out_tiles", var="ot",
+        carry="acc2", bind="y2", init="Default::default()", result="p2", body=(r_p2,),
+    )  # fmt: skip
+    r_out = Run(
+        bind="out", op="Transfer", named="store_y", position=lt_pos,
+        operands=(Operand(name="y2"), Operand(name="inp")), output="out",
+        move_operands=("inp",), axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    row_loop = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="inp", bind="row_out", init="inp",
+        result="out", body=(r_in, r_w1, e1, r_mid, r_w2, e2, r_out),
+    )  # fmt: skip
+    layer_loop = Each(
+        axis="Layer", tile=None, count="layers", var="l", carry="inp", bind="layer_out",
+        init="inp", result="row_out", body=(row_loop,),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::nested_fission",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Row", "rows", 1024), ("OutTile", "out_tiles", 4)),
+        tensors=(
+            hbm_in,
+            dm_tensor("x", 4096),
+            dm_tensor("w1", 80 * 1024 * 1024),
+            dm_tensor("p1", 4096),
+            dm_tensor("y1", 4096),
+            dm_tensor("mid", 4096),
+            dm_tensor("w2", 80 * 1024 * 1024),
+            dm_tensor("p2", 4096),
+            dm_tensor("y2", 4096),
+            hbm_in.model_copy(update={"name": "out"}),
+        ),
+        body=(layer_loop,),
+    )
+    v_ir = VisaIr(
+        "nested_fission",
+        1,
+        work.Graph(
+            (
+                work.Hbm("load_x", 16 * 1024, 256, READ, work.Engine.TDMA),
+                work.Hbm("load_w1", 160 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mm1", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Ve("add_mid", 10**6, 1, work.ComputeUnit.MAIN),
+                work.Hbm("load_w2", 160 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mm2", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("store_y", 16 * 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    env = Envelope((AxisRange("Row", range(256, 257)),))
+    cuts = fission.find_cuts(sched, v_ir, env, Machine())
+    assert cuts == ("mid",)
+    f_sched = fission.apply_fission(sched, cuts)
+    assert f_sched is not None
+    prog = build(f_sched, v_ir, env, Machine(), BuildOptions(floor_schedule=sched))
+    assert any(op.named == "mm2" for op in prog.parameters.operations)
+    out = solve(sched, v_ir, env, Machine(), Duration.parse("5s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert out.certificate.regimes[0].fission == ("mid",)
+    assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
+    src = schedule.render(out.schedule)
+    assert src.count("Tile<Row, 64>") == 2
+    assert "mid_p2" in src and "mid_hbm" in src

@@ -147,7 +147,7 @@ def collect_sites(
                         end_b = step.result or edge_run_bind(step.body, last=True)
                         nxt_fr = WalkFrame(
                             (*fr.enclosing, step), fr.tiled_id, end_b if nxt_pair else fr.end_bind,
-                            nxt_layers, nxt_pair or fr.carry_pair,
+                            nxt_layers, nxt_pair or fr.carry_pair, fr.prev_end, fr.start_bind,
                         )  # fmt: skip
                     walk(step.body, nxt_fr)
                 case _:

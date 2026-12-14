@@ -35,202 +35,215 @@ def find_cuts(
     compiler: Compiler | None = None,
 ) -> tuple[str, ...]:
     """Finds the best single-tensor cut when multi-trip loop-invariant DM exceeds budget."""
-    resolved_compiler = compiler or Compiler()
     layouts = {t.name: t for t in schedule.tensors}
     sites, _, tiled = loops.collect_sites(schedule.body, schedule.counts, layouts)
-    if len(tiled) != 1:
+    if len(tiled) != 1 or not (each := tiled[0]).tile or each.tile <= 0:
         return ()
-    each = tiled[0]
-    if each.tile is None or each.tile <= 0 or loops.max_extent(each, envelope, 1) <= each.tile:
+    if loops.max_extent(each, envelope, 1) <= each.tile:
         return ()
     joined = visa.join([site.run for site in sites])
     max_tile = max(loops.tile_candidates(each, envelope, 1))
     ext = {entry.axis: max(1, entry.span.stop - 1) for entry in envelope.axes}
-
     allocs = joined.group_allocs(MemorySpace.DM)
-    base = each.tile if each.tile and each.tile > 0 else 1
-    ax_keys = frozenset({each.axis.lower(), each.count.lower()})
+    origins = joined.origin_peak_dm.keys() | joined.origin_output_dm.keys()
+    base, ax_keys = each.tile, frozenset({each.axis.lower(), each.count.lower()})
+
+    def measure_run(run: Run) -> tuple[bool, int, int]:
+        al = allocs.get(run.named) or allocs.get(run.bind) or ()
+        is_inv = not run.operands and each.axis not in {ax for ax, _ in run.axes}
+        scale = loops.tile_scale(base, max_tile, is_inv)
+        fb = max((a.live for a in al), default=0)
+        tb = loops.scaled_dm(layouts.get(run.output), ext, scale, fb)
+        key = run.named if run.named in origins else run.bind
+        dm_b, sc = DmScale(ax_keys, scale, is_inv, tb).footprint(joined, key, al, MemorySpace.DM)
+        return is_inv, dm_b, sc
+
+    def sub_runs(step: Step) -> list[Run]:
+        if isinstance(step, Run):
+            return [step]
+        return [r for c in step.body for r in sub_runs(c)] if isinstance(step, Each) else []
+
     inv_dm, body_dm = dict[int, int](), dict[int, int]()
     for i, step in enumerate(each.body):
-        if not isinstance(step, Run):
-            continue
-        al = allocs.get(step.named) or allocs.get(step.bind) or ()
-        is_inv = not step.operands and each.axis not in {ax for ax, _ in step.axes}
-        scale = loops.tile_scale(base, max_tile, is_inv)
-        tb = loops.scaled_dm(
-            layouts.get(step.output), ext, scale, max((a.live for a in al), default=0)
-        )
-        has_dm = step.named in joined.origin_peak_dm or step.named in joined.origin_output_dm
-        key = step.named if has_dm else step.bind
-        dm_b, scratch = DmScale(ax_keys, scale, is_inv, tb).footprint(
-            joined, key, al, MemorySpace.DM
-        )
-        if is_inv:
-            inv_dm[i] = dm_b
-        else:
-            body_dm[i] = dm_b + scratch
+        if isinstance(step, Run):
+            is_inv, dm_b, sc = measure_run(step)
+            (inv_dm if is_inv else body_dm)[i] = dm_b if is_inv else dm_b + sc
+        elif isinstance(step, Each):
+            runs = sub_runs(step)
+            body_dm[i] = max((d + s for r in runs for _, d, s in (measure_run(r),)), default=0)
 
     fused_peak = sum(inv_dm.values()) + max(body_dm.values(), default=0)
-    if fused_peak <= resolved_compiler.dm_limit(machine) or (runs := body_runs(each)) is None:
+    if fused_peak <= (compiler or Compiler()).dm_limit(machine) or not each.body:
         return ()
     best_cut, best_peak = None, fused_peak
-    for run in runs:
-        if (split := split_runs(each, runs, run.output, layouts)) is None:
+    for step in each.body:
+        if not isinstance(step, Run) or (split := split_steps(each, step.output, layouts)) is None:
             continue
         p1_inv = sum(inv_dm.get(i, 0) for i in split.phase1)
         p2_inv = sum(inv_dm.get(i, 0) for i in split.phase2)
-        if p1_inv == 0 or p2_inv == 0:
+        if not (p1_inv and p2_inv):
             continue
-        peak = max(
-            p1_inv + max((body_dm.get(i, 0) for i in split.phase1), default=0),
-            p2_inv + max((body_dm.get(i, 0) for i in split.phase2), default=0),
-        )
-        if peak < best_peak:
-            best_peak, best_cut = peak, run.output
+        p1_pk = p1_inv + max((body_dm.get(i, 0) for i in split.phase1), default=0)
+        p2_pk = p2_inv + max((body_dm.get(i, 0) for i in split.phase2), default=0)
+        if (peak := max(p1_pk, p2_pk)) < best_peak:
+            best_peak, best_cut = peak, step.output
     return (best_cut,) if best_cut is not None else ()
 
 
 def apply_fission(schedule: ScheduleIr, cuts: tuple[str, ...]) -> ScheduleIr | None:
     """Applies verified single-tensor loop fission cuts; returns `None` if any cut is illegal."""
 
-    def fission_each(
-        each: Each, cut: str, layouts: Mapping[str, ly.Tensor]
-    ) -> tuple[Each, Each, tuple[ly.Tensor, ...]] | None:
-        runs = body_runs(each)
-        if runs is None or (split := split_runs(each, runs, cut, layouts)) is None:
-            return None
-        p1_bind, p1_hbm, p2_load = f"{each.bind or 'phase'}_p1", f"{cut}_hbm", f"{cut}_p2"
-        p1_runs = [runs[i] for i in range(len(runs)) if i in split.phase1]
-        store_upd = {
-            "bind": p1_hbm,
-            "output": p1_hbm,
-            "operands": (Operand(name=cut), Operand(name=each.carry)),
-        }
-        p1_runs.append(split.store_op.model_copy(update=store_upd))
-        load_upd = {"bind": p2_load, "output": p2_load, "operands": (Operand(name=p1_bind),)}
-        p2_runs = [split.load_op.model_copy(update=load_upd)]
+    def rename_step(step: Step, subs: Mapping[str, str]) -> Step:
+        if isinstance(step, Run):
+            ops = tuple(
+                o.model_copy(update={"name": subs.get(o.name, o.name)}) for o in step.operands
+            )
+            mvs = tuple(subs.get(m, m) for m in step.move_operands)
+            return step.model_copy(update={"operands": ops, "move_operands": mvs})
+        if isinstance(step, Each):
+            inner = {k: v for k, v in subs.items() if k != step.carry}
+            ni = subs.get(step.init, step.init) if step.init is not None else None
+            nb = tuple(rename_step(c, inner) for c in step.body)
+            return step.model_copy(update={"init": ni, "body": nb})
+        return step
 
-        def rename(name: str) -> str:
-            return p2_load if name == cut else (p1_bind if name == each.carry else name)
+    def apply_one(cur: ScheduleIr, cut: str) -> ScheduleIr | None:
+        layouts = {t.name: t for t in cur.tensors}
+        added, changed = list[ly.Tensor](), False
 
-        for i, run in enumerate(runs):
-            if i in split.phase2:
-                ops = tuple(o.model_copy(update={"name": rename(o.name)}) for o in run.operands)
-                moves = tuple(rename(m) for m in run.move_operands)
-                p2_runs.append(run.model_copy(update={"operands": ops, "move_operands": moves}))
-        extra: list[ly.Tensor] = []
-        if (cut_t := layouts.get(cut)) is not None:
-            extra.append(cut_t.model_copy(update={"name": p2_load}))
-        if (hbm_t := layouts.get(split.store_op.output)) is not None:
-            extra.append(hbm_t.model_copy(update={"name": p1_hbm}))
-        e1 = each.model_copy(update={"bind": p1_bind, "result": p1_hbm, "body": tuple(p1_runs)})
-        e2 = each.model_copy(update={"carry": p1_bind, "init": p1_bind, "body": tuple(p2_runs)})
-        return e1, e2, tuple(extra)
+        def fission_each(each: Each) -> tuple[Each, Each] | None:
+            if (split := split_steps(each, cut, layouts)) is None:
+                return None
+            p1_bind, p1_hbm, p2_load = f"{each.bind or 'phase'}_p1", f"{cut}_hbm", f"{cut}_p2"
+            st_ops = (Operand(name=cut), Operand(name=each.carry))
+            st_upd = {"bind": p1_hbm, "output": p1_hbm, "operands": st_ops}
+            ld_upd = {"bind": p2_load, "output": p2_load, "operands": (Operand(name=p1_bind),)}
+            p1_body = (
+                *(s for i, s in enumerate(each.body) if i in split.phase1),
+                split.store_op.model_copy(update=st_upd),
+            )
+            p2_subs = {cut: p2_load, each.carry: p1_bind}
+            p2_body = (
+                split.load_op.model_copy(update=ld_upd),
+                *(rename_step(s, p2_subs) for i, s in enumerate(each.body) if i in split.phase2),
+            )
+            added.extend(
+                t.model_copy(update={"name": nm})
+                for src, nm in ((cut, p2_load), (split.store_op.output, p1_hbm))
+                if (t := layouts.get(src)) is not None
+            )
+            return (
+                each.model_copy(update={"bind": p1_bind, "result": p1_hbm, "body": p1_body}),
+                each.model_copy(update={"carry": p1_bind, "init": p1_bind, "body": p2_body}),
+            )
 
-    def rewrite(
-        steps: tuple[Step, ...], cut: str, layouts: Mapping[str, ly.Tensor]
-    ) -> tuple[tuple[Step, ...] | None, tuple[ly.Tensor, ...], bool]:
-        out, extra, changed = list[Step](), list[ly.Tensor](), False
-        for step in steps:
-            if isinstance(step, Run):
-                out.append(step)
-            elif isinstance(step, Each):
-                if (
-                    step.tile is not None
-                    and step.tile > 0
-                    and any(isinstance(s, Run) and s.output == cut for s in step.body)
-                ):
-                    if (res := fission_each(step, cut, layouts)) is None:
-                        return None, (), False
-                    out.extend((res[0], res[1]))
-                    extra.extend(res[2])
-                    changed = True
+        def rewrite(steps: tuple[Step, ...]) -> tuple[Step, ...] | None:
+            nonlocal changed
+            out: list[Step] = []
+            for step in steps:
+                if isinstance(step, Run):
+                    out.append(step)
+                elif isinstance(step, Each):
+                    hit = step.tile is not None and step.tile > 0 and any(
+                        isinstance(s, Run) and s.output == cut for s in step.body
+                    )  # fmt: skip
+                    if hit:
+                        if (pair := fission_each(step)) is None:
+                            return None
+                        out.extend(pair)
+                        changed = True
+                    else:
+                        if (sub := rewrite(step.body)) is None:
+                            return None
+                        out.append(step.model_copy(update={"body": sub}))
                 else:
-                    sub, sub_extra, sub_changed = rewrite(step.body, cut, layouts)
-                    if sub is None:
-                        return None, (), False
-                    out.append(step.model_copy(update={"body": sub}))
-                    extra.extend(sub_extra)
-                    changed = changed or sub_changed
-            else:
-                tb, tb_extra, tb_ch = rewrite(step.then_body, cut, layouts)
-                eb, eb_extra, eb_ch = rewrite(step.else_body, cut, layouts)
-                if tb is None or eb is None:
-                    return None, (), False
-                out.append(step.model_copy(update={"then_body": tb, "else_body": eb}))
-                extra.extend((*tb_extra, *eb_extra))
-                changed = changed or tb_ch or eb_ch
-        return tuple(out), tuple(extra), changed
+                    tb, eb = rewrite(step.then_body), rewrite(step.else_body)
+                    if tb is None or eb is None:
+                        return None
+                    out.append(step.model_copy(update={"then_body": tb, "else_body": eb}))
+            return tuple(out)
+
+        if (new_body := rewrite(cur.body)) is None or not changed:
+            return None
+        unique = tuple(t for t in added if t.name not in layouts)
+        return cur.model_copy(update={"tensors": (*cur.tensors, *unique), "body": new_body})
 
     cur = schedule
     for cut in cuts:
-        layouts = {t.name: t for t in cur.tensors}
-        new_body, added, changed = rewrite(cur.body, cut, layouts)
-        if new_body is None or not changed:
+        nxt = apply_one(cur, cut)
+        if nxt is None:
             return None
-        existing = {t.name for t in cur.tensors}
-        unique = tuple(t for t in added if t.name not in existing)
-        cur = cur.model_copy(update={"tensors": (*cur.tensors, *unique), "body": new_body})
+        cur = nxt
     return cur
 
 
-def body_runs(each: Each) -> list[Run] | None:
-    """Returns flat `Run` list if `each.body` contains only `Run` steps, else `None`."""
-    if not each.body or not all(isinstance(s, Run) for s in each.body):
-        return None
-    return [s for s in each.body if isinstance(s, Run)]
-
-
-def split_runs(
-    each: Each, runs: list[Run], cut: str, layouts: Mapping[str, ly.Tensor]
-) -> FissionSplit | None:
+def split_steps(each: Each, cut: str, layouts: Mapping[str, ly.Tensor]) -> FissionSplit | None:
     """Computes backward slice of `cut` and verifies single-tensor cross-phase cut legality."""
-    prod = {r.output: i for i, r in enumerate(runs)}
-    if cut not in prod:
-        return None
-    cut_idx = prod[cut]
-    target = runs[cut_idx]
-    if loops.is_load(target, layouts) or loops.is_store(target, layouts) or not target.operands:
+    if not each.body or not all(isinstance(s, Run | Each) for s in each.body):
         return None
 
-    def is_carry_load(r: Run) -> bool:
-        return (
-            loops.is_load(r, layouts) and len(r.operands) == 1 and r.operands[0].name == each.carry
-        )
+    def walk_uses(items: tuple[Step, ...], bound: set[str]) -> set[str]:
+        out: set[str] = set()
+        for item in items:
+            if isinstance(item, Run):
+                out.update(o.name for o in item.operands if o.name not in bound)
+                bound.update((item.bind, *item.all_outputs()))
+            elif isinstance(item, Each):
+                if item.init and item.init not in bound:
+                    out.add(item.init)
+                out.update(walk_uses(item.body, bound | {item.carry}))
+                if item.bind:
+                    bound.add(item.bind)
+        return out
 
-    def is_carry_store(r: Run) -> bool:
-        return (
-            loops.is_store(r, layouts)
-            and r.bind == each.result
-            and len(r.operands) == 2
-            and r.operands[1].name == each.carry
-        )
+    prod, uses_by_idx = dict[str, int](), list[set[str]]()
+    load_pair: tuple[int, Run] | None = None
+    store_pair: tuple[int, Run] | None = None
+    for i, step in enumerate(each.body):
+        if isinstance(step, Run):
+            for nm in (step.bind, *step.all_outputs()):
+                prod[nm] = i
+            ops = step.operands
+            if (
+                load_pair is None
+                and len(ops) == 1 and ops[0].name == each.carry
+                and loops.is_load(step, layouts)
+            ):  # fmt: skip
+                load_pair = (i, step)
+            elif (
+                store_pair is None
+                and step.bind == each.result and len(ops) == 2
+                and ops[1].name == each.carry and loops.is_store(step, layouts)
+            ):  # fmt: skip
+                store_pair = (i, step)
+        elif isinstance(step, Each) and step.bind:
+            prod[step.bind] = i
+        uses_by_idx.append(walk_uses((step,), set()))
 
-    load_idx = next((i for i, r in enumerate(runs) if is_carry_load(r)), None)
-    store_idx = next((i for i, r in enumerate(runs) if is_carry_store(r)), None)
-    if load_idx is None or store_idx is None:
+    if cut not in prod or load_pair is None or store_pair is None:
         return None
+    target = each.body[cut_idx := prod[cut]]
+    if (
+        not isinstance(target, Run) or not target.operands
+        or loops.is_load(target, layouts) or loops.is_store(target, layouts)
+    ):  # fmt: skip
+        return None
+    (load_idx, load_op), (store_idx, store_op) = load_pair, store_pair
     p1, stack = set[int](), [cut_idx]
     while stack:
-        u = stack.pop()
-        if u not in p1:
+        if (u := stack.pop()) not in p1:
             p1.add(u)
-            stack.extend(prod[o.name] for o in runs[u].operands if o.name in prod)
-    p2 = set(range(len(runs))) - p1
-    if load_idx not in p1 or store_idx not in p2 or not p2:
-        return None
-    if {o.name for u in p2 for o in runs[u].operands if prod.get(o.name, -1) in p1} != {cut}:
-        return None
-    cut_t, in_t = layouts.get(cut), layouts.get(runs[load_idx].output)
+            stack.extend(prod[nm] for nm in uses_by_idx[u] if nm in prod)
+    p2 = set(range(len(each.body))) - p1
     if (
-        cut_t is not None
-        and in_t is not None
-        and (
-            not isinstance(cut_t, ly.DmTensor)
-            or not isinstance(in_t, ly.DmTensor)
-            or cut_t.scalar != in_t.scalar
-            or cut_t.element != in_t.element
-        )
-    ):
+        load_idx not in p1 or store_idx not in p2 or not p2
+        or {nm for u in p2 for nm in uses_by_idx[u] if prod.get(nm, -1) in p1} != {cut}
+    ):  # fmt: skip
         return None
-    return FissionSplit(frozenset(p1), frozenset(p2), runs[load_idx], runs[store_idx])
+    cut_t, in_t = layouts.get(cut), layouts.get(load_op.output)
+    if cut_t is not None and in_t is not None and (
+        not isinstance(cut_t, ly.DmTensor) or not isinstance(in_t, ly.DmTensor)
+        or cut_t.scalar != in_t.scalar or cut_t.element != in_t.element
+    ):  # fmt: skip
+        return None
+    return FissionSplit(frozenset(p1), frozenset(p2), load_op, store_op)

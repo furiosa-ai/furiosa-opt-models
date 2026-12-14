@@ -21,6 +21,7 @@ class RunPlan:
     start: int
     dual_unit: bool
     inner_shift: bool = False
+    end: int = 0
 
 
 PlanMap = Mapping[tuple[str, str], RunPlan]
@@ -140,9 +141,13 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
             )
         else:
             runs = bundle_runs(bundle)
-            starts = [p.start for r in runs if (p := lookup_plan(plans, r)) is not None]
+            ends = [
+                p.end if p.end > p.start else p.start
+                for r in runs
+                if (p := lookup_plan(plans, r)) is not None
+            ]
             shifts.append(0)
-            priorities.append((max(starts) if starts else i, 1, i))
+            priorities.append((max(ends) if ends else i, 1, i))
 
     indeg, adj, seen = [0] * n, [list[int]() for _ in range(n)], set[tuple[int, int]]()
 
@@ -157,6 +162,15 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
             s = prod.get(nm)
             if s is not None and shifts[s] <= shifts[dst]:
                 add_edge(s, dst)
+    # Keep shifted next-iteration loads after every consumer of their carried base handle.
+    for dst, bundle in enumerate(bundles):
+        if len(bundle) == 1 and isinstance(bundle[0], Run) and shifts[dst] > 0:
+            base_b = bundle[0].bind.removesuffix("_next")
+            base_o = bundle[0].output.removesuffix("_next")
+            if base_b != bundle[0].bind and base_b not in prod:
+                for src, uses in enumerate(uses_list):
+                    if src != dst and (base_b in uses or base_o in uses):
+                        add_edge(src, dst)
     # Keep unit-carry (`bind is None`) loops in their original relative order.
     last_effect: int | None = None
     for i, bundle in enumerate(bundles):

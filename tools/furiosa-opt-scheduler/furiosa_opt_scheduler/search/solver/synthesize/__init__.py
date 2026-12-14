@@ -26,7 +26,8 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
         out_name = program.parameters.tensors[int(op.output)].name
         choice = program.parameters.choices[dec.operation][int(dec.choice)]
         start = last_st.starts[dec.operation].to_ticks() if last_st else 0
-        plan = RunPlan(choice, dec.shift, start, len(op.legal_units) == 2, op.inner_shift)
+        end = last_st.ends[dec.operation].to_ticks() if last_st else 0
+        plan = RunPlan(choice, dec.shift, start, len(op.legal_units) == 2, op.inner_shift, end)
         plans[(op.named, out_name)] = plan
         plans.setdefault((op.named, ""), plan)
     layouts = {t.name: t for t in schedule.tensors}
@@ -48,31 +49,56 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
             if each.tile is not None:
                 chosen_tile = each.tile
                 cin, cout = hoisted_carry(each, plans, layouts)
-                kept, post_hoisted = list[Step](), list[Run]()
-                for child in each.body:
-                    if isinstance(child, Run) and (plan := lookup_plan(plans, child)) is not None:
-                        chosen_tile = plan.choice.tile if plan.choice.tile > 1 else chosen_tile
-                        if child is cin or child is cout:
-                            continue
-                        outer_shift = (
-                            outer_var is not None and plan.shift > 0 and not plan.inner_shift
-                        )
-                        if plan.choice.hoisted or outer_shift:
-                            hr = project_run(child, plans, (eff_outer, each.var), drop_var=each.var)
-                            (post_hoisted if outer_shift else pre_runs).append(hr)
-                            continue
-                    kept.append(child)
-                new_body, _, _, body_ren = rewrite_block(tuple(kept), eff_outer, each.var)
-                post_steps.extend(order_runs(post_hoisted, plans))
                 has_hc = cin is not None and cout is not None
                 eff_init = (
                     cin.bind
                     if has_hc and cin is not None
                     else (each.init if each.init is not None else each.carry)
                 )
+                has_in_shift = False
+                for child in each.body:
+                    if isinstance(child, Run) and (plan := lookup_plan(plans, child)) is not None:
+                        chosen_tile = plan.choice.tile if plan.choice.tile > 1 else chosen_tile
+                        has_in_shift = has_in_shift or (plan.shift > 0 and plan.inner_shift)
+                cap = axis_cap.get(each.axis)
+                will_elide = (
+                    cap is not None
+                    and cap <= chosen_tile
+                    and not has_in_shift
+                    and (
+                        not each.has_carry
+                        or eff_init not in ("Default::default()", "", "Carry::zero()")
+                    )
+                )
+                kept, post_hoisted = list[Step](), list[Run]()
+                for child in each.body:
+                    if isinstance(child, Run) and (plan := lookup_plan(plans, child)) is not None:
+                        if child is cin or child is cout:
+                            continue
+                        outer_shift = (
+                            outer_var is not None and plan.shift > 0 and not plan.inner_shift
+                        )
+                        if not will_elide and (plan.choice.hoisted or outer_shift):
+                            hr = project_run(child, plans, (eff_outer, each.var), drop_var=each.var)
+                            (post_hoisted if outer_shift else pre_runs).append(hr)
+                            continue
+                    kept.append(child)
+                new_body, _, _, body_ren = rewrite_block(tuple(kept), eff_outer, each.var)
+                post_steps.extend(order_runs(post_hoisted, plans))
                 eff_carry = cin.bind if has_hc and cin is not None else each.carry
                 raw_res = cout.operands[0].name if has_hc and cout is not None else each.result
                 eff_res = body_ren.get(raw_res, raw_res) if raw_res else raw_res
+                if will_elide and not collect_shifted(new_body, plans, each.var):
+                    subs = (
+                        {eff_carry: eff_init} if (each.has_carry and eff_carry != eff_init) else {}
+                    )
+                    e_body = elide_loop_steps(new_body, each.var, chosen_tile, subs)
+                    ren = (
+                        (each.bind, eff_res)
+                        if (each.bind and eff_res and each.bind != eff_res)
+                        else None
+                    )
+                    return e_body, (cin, cout), ren
                 upd = (
                     {
                         "tile": chosen_tile,
@@ -89,31 +115,6 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
                     updated, prologues, epilogues, _ = pipeline_each(updated, shifted)
                     pre_runs.extend(prologues)
                     post_steps = [*epilogues, *post_steps]
-                    return (*order_runs(pre_runs, plans), updated, *post_steps), (cin, cout), None
-                cap = axis_cap.get(each.axis)
-                can_elide = (
-                    cap is not None
-                    and cap <= chosen_tile
-                    and (
-                        not each.has_carry
-                        or eff_init not in ("Default::default()", "", "Carry::zero()")
-                    )
-                )
-                if can_elide:
-                    subs = (
-                        {eff_carry: eff_init} if (each.has_carry and eff_carry != eff_init) else {}
-                    )
-                    e_pre = elide_loop_steps(
-                        order_runs(pre_runs, plans), each.var, chosen_tile, subs
-                    )
-                    e_body = elide_loop_steps(new_body, each.var, chosen_tile, subs)
-                    e_post = elide_loop_steps(tuple(post_steps), each.var, chosen_tile, subs)
-                    ren = (
-                        (each.bind, eff_res)
-                        if (each.bind and eff_res and each.bind != eff_res)
-                        else None
-                    )
-                    return (*e_pre, *e_body, *e_post), (cin, cout), ren
                 return (*order_runs(pre_runs, plans), updated, *post_steps), (cin, cout), None
 
             d_cin, d_cout = (
