@@ -153,7 +153,10 @@ def issue(runner: Runner, model: Model, batch: ScheduleBatch, *, overlap: bool) 
         for i, request in enumerate(batch.reqs)
         if (decode or request in running) and (token := selected.get(slots[i])) is not None
     }
-    outputs = sequence.forward(runner, batch, schedule.inputs, every=schedule.logprob, feed=feed)
+    adapters = runner.bound(batch)
+    outputs = sequence.forward(
+        runner, batch, schedule.inputs, adapters=adapters, every=schedule.logprob, feed=feed
+    )
     calls = tuple((kept, tokens) for kept, tokens in outputs if kept)
     for kept, tokens in calls:
         selected.update((slots[i], Token(tokens, row)) for row, (i, _) in enumerate(kept))

@@ -8,6 +8,7 @@ from sglang.srt.server_args import ServerArgs, prepare_server_args
 from transformers import AutoConfig
 
 import furiosa_opt_engine as engine
+from furiosa_opt_sglang.lora.options import Lora
 from furiosa_opt_sglang.platform import (
     Hierarchical,
     Platform,
@@ -48,12 +49,6 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
 @pytest.mark.parametrize(
     ("flags", "option"),
     [
-        pytest.param(
-            ["--enable-lora"],
-            "enable_lora",
-            marks=pytest.mark.feature("LoRA", when="unsupported"),
-        ),
-        (["--lora-paths", "adapter=/nonexistent"], "lora_paths"),
         pytest.param(
             ["--speculative-algorithm", "EAGLE"],
             "speculative_algorithm",
@@ -153,7 +148,7 @@ def test_refuses_unserved_cache(dtype: str) -> None:
 def test_reads_only_options_sglang_declares() -> None:
     """Every option the platform reads is an SGLang server option, so none reads as missing."""
     declared = set(ServerArgs.__annotations__)
-    for served in (Requested, Resolved, Recurrent, Hierarchical):
+    for served in (Requested, Resolved, Recurrent, Hierarchical, Lora):
         assert set(served.model_fields) <= declared, served.__name__
 
 
@@ -246,6 +241,26 @@ def test_refuses_hierarchical_cache(flags: tuple[str, ...], option: str, require
     with pytest.raises(Refused) as error:
         arguments.resolve_once()
     assert (error.value.option, error.value.requirement) == (option, requirement)
+
+
+@pytest.mark.feature("KV cache offloading")
+def test_recurrent_parser_refuses_hierarchical_cache() -> None:
+    """Recurrent state cannot use the attention-page hierarchical cache."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "state-spaces/mamba-130m-hf",
+            "--enable-hierarchical-cache",
+            "--hicache-ratio",
+            "2",
+        ]
+    )
+    with pytest.raises(Refused) as error:
+        Recurrent.parse(arguments)
+    assert (error.value.option, error.value.requirement) == (
+        "enable_hierarchical_cache",
+        "keeps attention pages in host memory, not recurrent state",
+    )
 
 
 @pytest.mark.feature("KV cache offloading")
