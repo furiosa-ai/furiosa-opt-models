@@ -279,3 +279,103 @@ def register() -> None:
     UnifiedTreeCore.commit_backup = commit_host_backup
     UnifiedTreeCore.build_load_back_spec = build_load_back
     UnifiedTreeCore.commit_load_back = commit_load
+
+    # The normal SGLang cache uses RustUnifiedTreeCore, not UnifiedTreeCore.
+    # Keep the same mapping trace on that default backend so a passing H2D
+    # completion can be compared with the exact radix-node spans it restores.
+    from sglang.srt.mem_cache.rust_tree_core.adapter import RustUnifiedTreeCore
+
+    rust_build_backup_spec = RustUnifiedTreeCore.build_backup_spec
+    rust_commit_backup = RustUnifiedTreeCore.commit_backup
+    rust_build_load_back_spec = RustUnifiedTreeCore.build_load_back_spec
+    rust_commit_load_back = RustUnifiedTreeCore.commit_load_back
+
+    def describe_rust_nodes(tree_core, node_ids, host_indices, device_indices=None):
+        paths = tree_core.collect_path_info(node_ids)
+        segments = []
+        cursor = 0
+        for node_id, path in zip(node_ids, paths, strict=True):
+            info = path[-1]
+            if info.node_id != node_id:
+                raise RuntimeError("TreeCore path does not end at its requested node")
+            length = info.path_end - info.path_start
+            segment = {
+                "node_id": node_id,
+                "token_start": info.path_start,
+                "token_end": info.path_end,
+                "token_length": length,
+                "host_token_indices": _indices(
+                    None if host_indices is None else host_indices[cursor : cursor + length]
+                ),
+            }
+            if device_indices is not None:
+                segment["device_token_indices"] = _indices(device_indices[cursor : cursor + length])
+            segments.append(segment)
+            cursor += length
+        if host_indices is not None and cursor != len(host_indices):
+            raise RuntimeError(
+                f"TreeCore node spans cover {cursor} slots, host transfer has {len(host_indices)}"
+            )
+        if device_indices is not None and cursor != len(device_indices):
+            raise RuntimeError(
+                f"TreeCore node spans cover {cursor} slots, device transfer has {len(device_indices)}"
+            )
+        return segments
+
+    def rust_build_backup(self, node_id):
+        result = rust_build_backup_spec(self, node_id)
+        device_indices, _ = result
+        segments = describe_rust_nodes(self, [node_id], None, device_indices)
+        _trace(
+            "tree_transfer.build",
+            request=current_request_label(),
+            phase="backup_host",
+            anchor_node_id=node_id,
+            device_token_indices=_indices(device_indices),
+            segments=segments,
+        )
+        return result
+
+    def rust_commit_host_backup(self, node_id, host_indices, comp_xfers):
+        device_indices = self.get_component_device_value(node_id, ComponentType.FULL)
+        _trace(
+            "tree_transfer.commit",
+            request=current_request_label(),
+            phase="backup_host",
+            anchor_node_id=node_id,
+            host_token_indices=_indices(host_indices),
+            segments=describe_rust_nodes(self, [node_id], host_indices, device_indices),
+        )
+        return rust_commit_backup(self, node_id, host_indices, comp_xfers)
+
+    def rust_build_load_back(self, node_id, req=None):
+        result = rust_build_load_back_spec(self, node_id, req)
+        kv_transfer, _ = result
+        node_ids = list(kv_transfer.nodes_to_load or ())
+        _trace(
+            "tree_transfer.build",
+            request=current_request_label(),
+            phase="load_back",
+            anchor_node_id=node_id,
+            host_token_indices=_indices(kv_transfer.host_indices),
+            segments=describe_rust_nodes(self, node_ids, kv_transfer.host_indices),
+        )
+        return result
+
+    def rust_commit_load(self, node_id, device_indices, kv_transfer, comp_xfers):
+        node_ids = list(kv_transfer.nodes_to_load or ())
+        _trace(
+            "tree_transfer.commit",
+            request=current_request_label(),
+            phase="load_back",
+            anchor_node_id=node_id,
+            host_token_indices=_indices(kv_transfer.host_indices),
+            device_token_indices=_indices(device_indices),
+            segments=describe_rust_nodes(self, node_ids, kv_transfer.host_indices, device_indices),
+        )
+        return rust_commit_load_back(self, node_id, device_indices, kv_transfer, comp_xfers)
+
+    RustUnifiedTreeCore.build_backup_spec = rust_build_backup
+    RustUnifiedTreeCore.commit_backup = rust_commit_host_backup
+    RustUnifiedTreeCore.build_load_back_spec = rust_build_load_back
+    RustUnifiedTreeCore.commit_load_back = rust_commit_load
