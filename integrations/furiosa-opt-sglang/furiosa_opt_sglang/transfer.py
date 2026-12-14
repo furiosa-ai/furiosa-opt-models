@@ -555,14 +555,10 @@ class AsyncL2TransferEngine:
             transfers = [
                 transfer._replace(
                     host_indices=(
-                        None
-                        if transfer.host_indices is None
-                        else transfer.host_indices.clone()
+                        None if transfer.host_indices is None else transfer.host_indices.clone()
                     ),
                     device_indices=(
-                        None
-                        if transfer.device_indices is None
-                        else transfer.device_indices.clone()
+                        None if transfer.device_indices is None else transfer.device_indices.clone()
                     ),
                 )
                 for transfer in transfers
