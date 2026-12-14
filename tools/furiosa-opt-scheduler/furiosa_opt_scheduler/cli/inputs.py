@@ -24,9 +24,9 @@ from ..result import Err, Ok, Result
 from ..search import AxisRange, Counterfactual, FloorHierarchy
 
 __all__ = [
-    "AnalysisOutcome", "AxisSpec", "Budget", "CliError", "CliJson", "CliOutput", "ExitCode",
-    "IrDocument", "IrInput", "ProfileInput", "RenderedSchedule", "RlInput", "ScheduleInput",
-    "VisaInput", "resolve_schedule", "serialize_json",
+    "AnalysisOutcome", "AxisSpec", "Budget", "CliError", "CliJson", "CliOutput", "DEFAULT_SCOPE",
+    "ExitCode", "IrDocument", "IrInput", "ProfileInput", "RenderedSchedule", "RlInput", "RunScope",
+    "ScheduleInput", "VisaInput", "resolve_schedule", "serialize_json",
 ]  # fmt: skip
 
 
@@ -180,3 +180,15 @@ AxisSpec = Annotated[
     tuple[AxisRange, ...],
     Parameter(name="--axis", converter=InputParsers.axis, n_tokens=1, accepts_keys=False),
 ]
+
+
+@Parameter(name="*")
+@dataclass(frozen=True, slots=True)
+class RunScope:
+    """Axis envelope and compiler SRAM headroom reserve for CLI commands."""
+
+    axis: AxisSpec = ()
+    sram_reserve: float = 0.0
+
+
+DEFAULT_SCOPE = RunScope()

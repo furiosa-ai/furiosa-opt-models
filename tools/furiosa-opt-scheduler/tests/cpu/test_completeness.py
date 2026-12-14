@@ -1908,3 +1908,198 @@ def test_order_bundles_never_pulls_dma_past_solved_start() -> None:
     ordered_unshifted = order_bundles(((e1,), (mid,), (w_late,), (e2,)), plans)
     u_binds = [st.bind for st in ordered_unshifted if isinstance(st, Run | Each)]
     assert u_binds == ["e_1", "mid", "w_late", "e_2"]
+
+
+def test_order_bundles_spaces_consecutive_dmas_around_ready_run() -> None:
+    """`order_bundles` interleaves ready non-DMA `Run`s between consecutive DMAs without tails."""
+    pos = (Index(var="l"),)
+    ot_pos = (Index(var="l"), Index(var="ot"))
+    ch = Choice(
+        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
+    )
+    w_5 = Run(
+        bind="w_5", op="Load", named="lw_5", position=pos, operands=(), output="w_5", dma=Dma.TENSOR
+    )
+    w_6 = Run(
+        bind="w_6", op="Load", named="lw_6", position=pos, operands=(), output="w_6", dma=Dma.TENSOR
+    )
+    swap = Run(
+        bind="swap", op="Swap", named="sw_4", position=pos, operands=(), output="swap", tu=Tu.MAIN
+    )
+
+    def make_each(idx: int, dep: str | None) -> Each:
+        acc = Operand(name=f"acc_{idx}")
+        ops = (Operand(name=dep), acc) if dep else (acc,)
+        body_r = Run(
+            bind=f"p_{idx}",
+            op="Contract",
+            named=f"mm_{idx}",
+            position=ot_pos,
+            operands=ops,
+            output=f"p_{idx}",
+            move_operands=(f"acc_{idx}",),
+            tu=Tu.MAIN,
+        )
+        return Each(
+            axis="OutTile",
+            tile=2,
+            count="ots",
+            var="ot",
+            carry=f"acc_{idx}",
+            bind=f"e_{idx}",
+            init="Carry::zero()",
+            result=f"p_{idx}",
+            body=(body_r,),
+        )
+
+    e_5, e_6 = make_each(5, "w_5"), make_each(6, "w_6")
+    plans = {
+        ("lw_5", "w_5"): RunPlan(ch, shift=0, start=10, dual_unit=False, end=50),
+        ("lw_6", "w_6"): RunPlan(ch, shift=0, start=50, dual_unit=False, end=90),
+        ("sw_4", "swap"): RunPlan(ch, shift=0, start=120, dual_unit=False, end=125),
+        ("mm_5", "p_5"): RunPlan(ch, shift=0, start=100, dual_unit=True, end=190),
+        ("mm_6", "p_6"): RunPlan(ch, shift=0, start=200, dual_unit=True, end=290),
+    }
+    ordered = order_bundles(((w_5,), (w_6,), (swap,), (e_5,), (e_6,)), plans)
+    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
+    assert binds == ["w_5", "swap", "w_6", "e_5", "e_6"]
+
+    dmas = tuple(
+        Run(
+            bind=f"d_{k}",
+            op="Load",
+            named=f"ld_{k}",
+            position=pos,
+            operands=(),
+            output=f"d_{k}",
+            dma=Dma.TENSOR,
+        )
+        for k in range(1, 6)
+    )
+    eaches = tuple(make_each(k, None) for k in range(1, 4))
+    spread_plans = {
+        **{
+            (f"ld_{k}", f"d_{k}"): RunPlan(
+                ch, shift=0, start=10 * k, dual_unit=False, end=10 * k + 5
+            )
+            for k in range(1, 6)
+        },
+        **{
+            (f"mm_{k}", f"p_{k}"): RunPlan(
+                ch, shift=0, start=100 * k - 90, dual_unit=True, end=100 * k
+            )
+            for k in range(1, 4)
+        },
+    }
+    spread = order_bundles((*((d,) for d in dmas), *((e,) for e in eaches)), spread_plans)
+    s_binds = [st.bind for st in spread if isinstance(st, Run | Each)]
+    assert s_binds[-1] == "e_3"
+    max_run = 0
+    cur_run = 0
+    for nm in s_binds:
+        cur_run = cur_run + 1 if nm is not None and nm.startswith("d_") else 0
+        max_run = max(max_run, cur_run)
+    assert max_run <= 2
+
+
+def test_cli_sram_reserve_tightens_dm_without_altering_floor(
+    fixtures_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`--sram-reserve 0.125` enforces `224 MiB` DM while keeping physics `cost.floor` fixed."""
+    dm_240m = 240 * 1024 * 1024
+    dm_200m = 200 * 1024 * 1024
+
+    def make_case(nbytes: int) -> tuple[ScheduleIr, VisaIr]:
+        run = Run(
+            bind="x",
+            op="Work",
+            named="w0",
+            position=(At(step=0),),
+            operands=(),
+            output="x",
+            dma=Dma.TENSOR,
+        )
+        sched = ScheduleIr(
+            family="unit::reserve",
+            chips=1,
+            counts=(),
+            tensors=(dm_tensor("x", nbytes // 2),),
+            body=(run,),
+        )
+        v_ir = VisaIr(
+            "reserve",
+            1,
+            work.Graph(
+                (work.Hbm("w0", nbytes, 256, READ, work.Engine.TDMA),),
+                (),
+                (work.Allocation("w0", work.MemorySpace.DM, nbytes, nbytes),),
+            ),
+        )
+        return sched, v_ir
+
+    sched_240, visa_240 = make_case(dm_240m)
+    ok_0 = cli.solve(sched_240, visa=visa_240, budget=Duration.parse("2s"), sram_reserve=0.0)
+    assert isinstance(ok_0, Ok)
+    err_125 = cli.solve(sched_240, visa=visa_240, budget=Duration.parse("2s"), sram_reserve=0.125)
+    assert isinstance(err_125, Err) and err_125.error.code == cli.ExitCode.INFEASIBLE
+
+    scope_125 = cli.inputs.RunScope(sram_reserve=0.125)
+    an_infeas = cli.analyze(sched_240, visa=visa_240, budget=Duration.parse("2s"), scope=scope_125)
+    assert isinstance(an_infeas, Err) and an_infeas.error.code == cli.ExitCode.INFEASIBLE
+    an_relax = cli.analyze(
+        sched_240, visa=visa_240, budget=Duration.parse("2s"), dm_scale=2.0, scope=scope_125
+    )
+    assert isinstance(an_relax, Ok) and isinstance(an_relax.value, cli.AnalysisOutcome)
+    cf = an_relax.value.counterfactual
+    assert cf is not None and cf.baseline.upper is None and cf.relaxed.upper is not None
+
+    sched_200, visa_200 = make_case(dm_200m)
+    an_0 = cli.analyze(sched_200, visa=visa_200, budget=Duration.parse("2s"))
+    an_res = cli.analyze(sched_200, visa=visa_200, budget=Duration.parse("2s"), scope=scope_125)
+    assert isinstance(an_0, Ok) and isinstance(an_0.value, cli.AnalysisOutcome)
+    assert isinstance(an_res, Ok) and isinstance(an_res.value, cli.AnalysisOutcome)
+    assert an_0.value.hierarchy is not None and an_res.value.hierarchy is not None
+    assert an_0.value.hierarchy.stages[0].lower == an_res.value.hierarchy.stages[0].lower
+
+    for bad in (-0.1, 1.0, 1.5, float("nan")):
+        bad_s = cli.solve(sched_200, visa=visa_200, budget=Duration.parse("1s"), sram_reserve=bad)
+        assert isinstance(bad_s, Err) and bad_s.error.code == cli.ExitCode.INPUT_ERROR
+        bad_a = cli.analyze(
+            sched_200,
+            visa=visa_200,
+            budget=Duration.parse("1s"),
+            scope=cli.inputs.RunScope(sram_reserve=bad),
+        )
+        assert isinstance(bad_a, Err) and bad_a.error.code == cli.ExitCode.INPUT_ERROR
+
+    sched_f, visa_f = fixtures_dir / "schedule.json", fixtures_dir / "visa.json"
+    rc_s = cli.main(
+        [
+            "scheduler",
+            "solve",
+            str(sched_f),
+            "--visa",
+            str(visa_f),
+            "--budget",
+            "2s",
+            "--sram-reserve",
+            "0.125",
+        ]
+    )
+    assert rc_s == cli.ExitCode.OK
+    assert "pub fn forward<S: Sequencer<Row>>" in capsys.readouterr().out
+    rc_a = cli.main(
+        [
+            "scheduler",
+            "analyze",
+            str(sched_f),
+            "--visa",
+            str(visa_f),
+            "--budget",
+            "2s",
+            "--sram-reserve",
+            "0.125",
+        ]
+    )
+    assert rc_a == cli.ExitCode.OK
+    assert "hierarchy" in json.loads(capsys.readouterr().out)

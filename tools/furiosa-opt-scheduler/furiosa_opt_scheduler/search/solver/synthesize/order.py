@@ -165,18 +165,20 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
     is_each = [any(isinstance(st, Each) for st in b) for b in bundles]
     rem_dma, rem_each = sum(is_dma), sum(is_each)
     pending_dmas: list[int] = []
+    last_was_dma = False
 
     heap = [priorities[i] for i in range(n) if indeg[i] == 0]
     heapq.heapify(heap)
     ordered, visited = list[Step](), set[int]()
 
-    def pop_non_dma() -> int | None:
+    def pop_non_dma(*, allow_each: bool) -> int | None:
         held: list[tuple[int, int, int]] = []
         found: int | None = None
         while heap:
             item = heapq.heappop(heap)
-            if not is_dma[item[2]]:
-                found = item[2]
+            idx = item[2]
+            if not is_dma[idx] and (allow_each or not is_each[idx]):
+                found = idx
                 break
             held.append(item)
         for item in held:
@@ -184,7 +186,7 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
         return found
 
     while heap:
-        # Defer extra DMAs past the next loop; never pull a DMA earlier than its solved start.
+        # Defer extra DMAs past ready non-DMA work; never pull a DMA earlier than its solved start.
         next_e = min((item for item in heap if is_each[item[2]]), default=None)
         e_uses = uses_list[next_e[2]] if next_e is not None else frozenset[str]()
         indep = (
@@ -193,12 +195,21 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
             else len(pending_dmas)
         )
         cur: int | None = None
-        if indep >= 1 and rem_each > 0 and rem_dma <= rem_each - 1 and is_dma[heap[0][2]]:
-            cur = pop_non_dma()
+        if is_dma[heap[0][2]]:
+            if last_was_dma:
+                cur = pop_non_dma(allow_each=False)
+            if (
+                cur is None
+                and indep >= 1
+                and rem_each > 1
+                and indep >= (indep + rem_dma) // rem_each
+            ):
+                cur = pop_non_dma(allow_each=True)
         if cur is None:
             cur = heapq.heappop(heap)[2]
         visited.add(cur)
         ordered.extend(bundles[cur])
+        last_was_dma = is_dma[cur]
         if is_dma[cur]:
             pending_dmas.append(cur)
             rem_dma -= 1

@@ -9,9 +9,10 @@ from cyclopts import App
 from .. import search
 from ..cost import Shape
 from ..ir import schedule
-from ..machine import Duration, Machine
+from ..machine import Compiler, Duration, Machine
 from ..result import Err, Ok, Result
 from .inputs import (
+    DEFAULT_SCOPE,
     AnalysisOutcome,
     AxisSpec,
     Budget,
@@ -19,6 +20,7 @@ from .inputs import (
     CliOutput,
     ExitCode,
     RenderedSchedule,
+    RunScope,
     ScheduleInput,
     VisaInput,
     resolve_schedule,
@@ -32,6 +34,16 @@ app = App(
 )
 
 
+def resolve_target(chips: int, sram_reserve: float) -> Result[Machine | search.Target, CliError]:
+    """Validates `sram_reserve` in `[0, 1)` and returns `Machine` or `(Machine, Compiler)`."""
+    if not math.isfinite(sram_reserve) or not (0.0 <= sram_reserve < 1.0):
+        return Err(CliError(ExitCode.INPUT_ERROR, f"invalid sram_reserve: {sram_reserve!r}"))
+    machine = Machine(chips=chips)
+    if sram_reserve > 0.0:
+        return Ok(search.Target(machine, Compiler(sram_reserve=sram_reserve)))
+    return Ok(machine)
+
+
 @app.command
 def solve(
     source: ScheduleInput | None = None,
@@ -39,6 +51,7 @@ def solve(
     visa: VisaInput,
     budget: Budget | None = None,
     axis: AxisSpec = (),
+    sram_reserve: float = 0.0,
 ) -> Result[CliOutput, CliError]:
     """Reads `ScheduleIr` (stdin or `source`) + `--visa` and returns rendered Rust `forward`."""
     match resolve_schedule(source):
@@ -46,10 +59,14 @@ def solve(
             return err
         case Ok(sched_ir):
             pass
+    match resolve_target(sched_ir.chips, sram_reserve):
+        case Err() as err:
+            return err
+        case Ok(target):
+            pass
     envelope = search.Envelope(axis)
-    machine = Machine(chips=sched_ir.chips)
     time_budget = budget or Duration(5_000_000.0)
-    outcome = search.solve(sched_ir, visa, envelope, machine, time_budget)
+    outcome = search.solve(sched_ir, visa, envelope, target, time_budget)
     match outcome:
         case search.ProvenInfeasible():
             msg = f"infeasible: {', '.join(outcome.constraints)}"
@@ -60,7 +77,7 @@ def solve(
         case search.ModelInvalid():
             return Err(CliError(ExitCode.MODEL_INVALID, f"model invalid: {outcome.reason}"))
         case search.Optimal() | search.Bounded():
-            match search.verify(outcome, sched_ir, visa, envelope, machine):
+            match search.verify(outcome, sched_ir, visa, envelope, target):
                 case Err(err):
                     msg = f"verification failed ({err.site}): {err.reason}"
                     return Err(CliError(ExitCode.VERIFICATION_FAILED, msg))
@@ -74,8 +91,8 @@ def analyze(
     *,
     visa: VisaInput,
     budget: Budget | None = None,
-    axis: AxisSpec = (),
     dm_scale: float = 1.0,
+    scope: RunScope = DEFAULT_SCOPE,
 ) -> Result[CliOutput, CliError]:
     """Computes `F0..F4` floor hierarchy intervals and optional DM counterfactual relaxation."""
     match resolve_schedule(source):
@@ -85,12 +102,16 @@ def analyze(
             pass
     if not math.isfinite(dm_scale) or dm_scale < 1.0:
         return Err(CliError(ExitCode.INPUT_ERROR, f"invalid dm_scale: {dm_scale!r}"))
-    env = search.Envelope(axis)
+    match resolve_target(sched_ir.chips, scope.sram_reserve):
+        case Err() as err:
+            return err
+        case Ok(target):
+            pass
+    env = search.Envelope(scope.axis)
     shape = Shape(tuple((entry.axis, entry.span.stop - 1) for entry in env.axes))
-    machine = Machine(chips=sched_ir.chips)
     time_budget = budget or Duration(5_000_000.0)
     ladder: search.FloorHierarchy | None = None
-    match search.hierarchy(sched_ir, visa, shape, machine, time_budget):
+    match search.hierarchy(sched_ir, visa, shape, target, time_budget):
         case Err(err):
             if dm_scale == 1.0 or err.kind is not search.ViolationKind.INFEASIBLE:
                 code = (
@@ -105,7 +126,7 @@ def analyze(
     if dm_scale != 1.0:
         spec = search.RelaxSpec("dm_scale", dm_scale, (), time_budget)
         try:
-            counterfactual = search.relax(sched_ir, visa, env, machine, spec)
+            counterfactual = search.relax(sched_ir, visa, env, target, spec)
         except ValueError as exc:
             return Err(CliError(ExitCode.INFEASIBLE, str(exc)))
     return Ok(AnalysisOutcome(hierarchy=ladder, counterfactual=counterfactual))
