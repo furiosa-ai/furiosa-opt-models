@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+from collections.abc import Callable
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 
@@ -137,6 +138,58 @@ def test_vllm_tier_loads_directly_into_engine_pages() -> None:
     assert manager._load_success[11] == [True]
     assert store.get_calls[0][2] == [[8, 8]]
     assert all(buffer.active == 0 for buffer in host.buffers)
+
+
+def test_submit_store_enqueues_the_io_callable() -> None:
+    manager, _, store = _manager()
+    key = OffloadKey(b"queued-store\x00\x00\x00\x00")
+    tasks: list[Callable[[], None]] = []
+
+    class _Pool:
+        def enqueue_store(
+            self, _job_id: int, _n_tasks: int, queued: list[Callable[[], None]]
+        ) -> None:
+            tasks.extend(queued)
+
+    manager.events = None
+    manager._job_bytes = {}
+    manager._pool = _Pool()
+    job = SimpleNamespace(job_id=21, keys=[key], chunk_ids=[0])
+
+    manager.submit_store(job)
+
+    assert store.put_calls == []
+    assert len(tasks) == 1
+    tasks[0]()
+    assert store.values[_storage_key(key, manager.namespace)] == b"a" * 8 + b"b" * 8
+
+
+def test_submit_load_enqueues_the_io_callable() -> None:
+    manager, host, store = _manager()
+    key = OffloadKey(b"queued-load\x00\x00\x00\x00")
+    store.values[_storage_key(key, manager.namespace)] = b"x" * 8 + b"y" * 8
+    tasks: list[Callable[[], None]] = []
+
+    class _Pool:
+        def enqueue_load(
+            self, _job_id: int, _n_tasks: int, queued: list[Callable[[], None]]
+        ) -> None:
+            tasks.extend(queued)
+
+    manager._job_bytes = {}
+    manager._load_keys = {}
+    manager._pool = _Pool()
+    job = SimpleNamespace(job_id=22, keys=[key], chunk_ids=[1])
+
+    manager.submit_load(job)
+
+    assert host.buffer(2).payload == b"c" * 8
+    assert manager._load_success[22] == [False]
+    assert len(tasks) == 1
+    tasks[0]()
+    assert host.buffer(2).payload == b"x" * 8
+    assert host.buffer(3).payload == b"y" * 8
+    assert manager._load_success[22] == [True]
 
 
 def test_failed_vllm_tier_load_releases_page_guards() -> None:

@@ -9,6 +9,7 @@ import logging
 import os
 from collections.abc import Iterable, Sequence
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -263,7 +264,7 @@ class FuriosaMooncakeTierManager(SecondaryTierManager):
         if self.events is not None:
             self._store_keys[job_id] = keys
         self._job_bytes[job_id] = len(keys) * self._block_size
-        tasks = [self._store_batch(keys, chunks)] if keys else [_noop]
+        tasks = [partial(self._store_batch, keys, chunks)] if keys else [_noop]
         assert self._pool is not None
         self._pool.enqueue_store(job_id, len(tasks), tasks)
 
@@ -276,7 +277,7 @@ class FuriosaMooncakeTierManager(SecondaryTierManager):
         self._load_keys[job_id] = keys
         self._load_success[job_id] = [False] * len(keys)
         self._job_bytes[job_id] = len(keys) * self._block_size
-        tasks = [self._load_batch(keys, chunks, job_id)] if keys else [_noop]
+        tasks = [partial(self._load_batch, keys, chunks, job_id)] if keys else [_noop]
         assert self._pool is not None
         self._pool.enqueue_load(job_id, len(tasks), tasks)
 
