@@ -31,6 +31,7 @@ use pyo3_stub_gen::{PyStubType, TypeInfo};
 use std::env::{self, VarError};
 use std::ffi::{c_int, c_void};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::task::{Poll, Waker};
@@ -207,102 +208,96 @@ impl Device {
     /// transfer; return once submitted. Each piece runs after earlier calls and copies on its
     /// bytes, before later ones.
     ///
+    /// Args:
+    ///     pairs: `(host, device)` buffer pairs to copy in one transfer.
+    ///     bulk: When `True`, yield submission while foreground device calls are active or waiting.
+    ///
     /// Raises:
     ///     ValueError: A host buffer's size is not its device buffer's `len` times the chip count,
-    ///         or a device buffer lies on another device.
+    ///         two device buffers overlap, or a device buffer lies on another device.
     ///     RuntimeError: The transfer failed before this returns; the `Transfer` raises a later
     ///         failure.
-    #[pyo3(signature = (pairs, bulk = None))]
+    #[pyo3(signature = (pairs, bulk = false))]
     fn to_hbm(
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[tuple[HostBuffer, HbmBuffer]]", imports = ("collections.abc",)))]
         pairs: Vec<(PyRef<'_, HostBuffer>, PyRef<'_, HbmBuffer>)>,
-        bulk: Option<bool>,
+        bulk: bool,
     ) -> PyResult<Transfer> {
         let raw = self.raw_pairs(pairs.iter().map(|(host, hbm)| (&**hbm, &**host)))?;
-        let context = &self.0;
-        let running = py.detach(move || -> Result<Running, Error> {
-            let (mut targets, hosts) = expand_pieces(raw);
-            if targets.is_empty() {
-                return Ok(Box::pin(async { Ok(()) }));
-            }
-            let bulk = bulk.unwrap_or(targets.len() > BULK_PIECES);
-            let slice_targets = (targets.iter_mut())
-                .map(|buffer| buffer.slice_mut(.., ..))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut held = if bulk {
-                context.lock_bulk()
-            } else {
-                context.lock()
-            };
-            let memories = hosts.lock();
-            let slices = hosts.slices(&memories)?;
-            let submitted = Box::pin(
-                held.device
-                    .pdma
-                    .to_hbm(slices.into_iter().zip(slice_targets))
-                    .submit(),
-            );
-            drop(memories);
-            drop(held);
-            Ok(submitted)
-        })?;
-        Transfer::new(py, running)
+        self.submit_batch(
+            py,
+            raw,
+            bulk,
+            |raw| {
+                let (targets, hosts) = expand_pieces(raw);
+                check_disjoint_hbm(&targets)?;
+                Ok((!targets.is_empty()).then_some((targets, hosts)))
+            },
+            |device, (mut targets, hosts)| {
+                let slice_targets = (targets.iter_mut())
+                    .map(|buffer| buffer.slice_mut(.., ..))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let memories = hosts.lock();
+                let slices = hosts.slices(&memories)?;
+                Ok(Box::pin(
+                    device
+                        .pdma
+                        .to_hbm(slices.into_iter().zip(slice_targets))
+                        .submit(),
+                ))
+            },
+        )
     }
 
     /// Copy each device buffer of `pairs` into the host buffer beside it, chip after chip, as one
     /// transfer; return once submitted. Each piece runs after earlier calls and copies that write
     /// its device bytes, before later ones.
     ///
+    /// Args:
+    ///     pairs: `(device, host)` buffer pairs to copy in one transfer.
+    ///     bulk: When `True`, yield submission while foreground device calls are active or waiting.
+    ///
     /// Raises:
     ///     ValueError: A host buffer's size is not its device buffer's `len` times the chip count,
     ///         two host buffers overlap, or a device buffer lies on another device.
     ///     RuntimeError: The transfer, or a call that writes the bytes, failed before this
     ///         returns; the `Transfer` raises a later failure.
-    #[pyo3(signature = (pairs, bulk = None))]
+    #[pyo3(signature = (pairs, bulk = false))]
     fn to_host(
         &self,
         py: Python<'_>,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[tuple[HbmBuffer, HostBuffer]]", imports = ("collections.abc",)))]
         pairs: Vec<(PyRef<'_, HbmBuffer>, PyRef<'_, HostBuffer>)>,
-        bulk: Option<bool>,
+        bulk: bool,
     ) -> PyResult<Transfer> {
         let raw = self.raw_pairs(pairs.iter().map(|(hbm, host)| (&**hbm, &**host)))?;
-        let context = &self.0;
-        let running = py.detach(move || -> Result<Running, Error> {
-            let (sources, hosts) = expand_pieces(raw);
-            hosts.disjoint()?;
-            if sources.is_empty() {
-                return Ok(Box::pin(async { Ok(()) }));
-            }
-            let bulk = bulk.unwrap_or(sources.len() > BULK_PIECES);
-            let slice_sources = (sources.iter())
-                .map(|buffer| buffer.slice(.., ..))
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut held = if bulk {
-                context.lock_bulk()
-            } else {
-                context.lock()
-            };
-            let mut memories = hosts.lock();
-            let slices = hosts.slices_mut(&mut memories)?;
-            let submitted = Box::pin(
-                held.device
-                    .pdma
-                    .to_host(slice_sources.into_iter().zip(slices))
-                    .submit(),
-            );
-            drop(memories);
-            drop(held);
-            Ok(submitted)
-        })?;
-        Transfer::new(py, running)
+        self.submit_batch(
+            py,
+            raw,
+            bulk,
+            |raw| {
+                let (sources, hosts) = expand_pieces(raw);
+                let hosts = hosts.disjoint()?;
+                Ok((!sources.is_empty()).then_some((sources, hosts)))
+            },
+            |device, (sources, hosts)| {
+                let slice_sources = (sources.iter())
+                    .map(|buffer| buffer.slice(.., ..))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut memories = hosts.lock();
+                let slices = hosts.slices_mut(&mut memories)?;
+                Ok(Box::pin(
+                    device
+                        .pdma
+                        .to_host(slice_sources.into_iter().zip(slices))
+                        .submit(),
+                ))
+            },
+        )
     }
 }
-
-/// Transfers above this piece count use the bulk device-lock lane so foreground calls preempt them.
-const BULK_PIECES: usize = 1024;
 
 struct RawPair {
     hbm: prelude::HbmBuffer,
@@ -334,19 +329,49 @@ impl Device {
         }
         Ok(raw)
     }
+
+    fn submit_batch<P: Send>(
+        &self,
+        py: Python<'_>,
+        raw: Vec<RawPair>,
+        bulk: bool,
+        prepare: impl FnOnce(Vec<RawPair>) -> Result<Option<P>, Error> + Send,
+        submit: impl FnOnce(&mut prelude::Device, P) -> Result<Running, Error> + Send,
+    ) -> PyResult<Transfer> {
+        let context = &self.0;
+        let running = py.detach(move || -> Result<Running, Error> {
+            let Some(prepared) = prepare(raw)? else {
+                return Ok(Box::pin(async { Ok(()) }));
+            };
+            let mut held = context.lock_lane(bulk);
+            submit(&mut held.device, prepared)
+        })?;
+        Transfer::new(py, running)
+    }
+}
+
+fn check_disjoint_hbm(buffers: &[prelude::HbmBuffer]) -> Result<(), Error> {
+    let mut ranges: Vec<(usize, usize)> = buffers
+        .iter()
+        .filter(|buffer| buffer.size() > 0)
+        .map(|buffer| (buffer.addr(), buffer.addr().saturating_add(buffer.size())))
+        .collect();
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    if ranges.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "two device buffers of a transfer overlap",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn expand_pieces(raw: Vec<RawPair>) -> (Vec<prelude::HbmBuffer>, Pieces) {
-    let mut memories: Vec<Arc<Mutex<prelude::HostBuffer>>> = Vec::new();
-    for pair in &raw {
-        if !memories
-            .iter()
-            .any(|memory| Arc::ptr_eq(memory, &pair.memory))
-        {
-            memories.push(Arc::clone(&pair.memory));
-        }
-    }
-    memories.sort_by_key(Arc::as_ptr);
+    let mut memories: Vec<Arc<Mutex<prelude::HostBuffer>>> =
+        raw.iter().map(|pair| Arc::clone(&pair.memory)).collect();
+    memories.sort_unstable_by_key(Arc::as_ptr);
+    memories.dedup_by(|a, b| Arc::ptr_eq(a, b));
 
     let mut views = Vec::with_capacity(raw.len());
     let mut pieces = Vec::with_capacity(raw.len());
@@ -358,32 +383,54 @@ fn expand_pieces(raw: Vec<RawPair>) -> (Vec<prelude::HbmBuffer>, Pieces) {
     (views, Pieces { memories, pieces })
 }
 
+fn lock_memories(
+    memories: &[Arc<Mutex<prelude::HostBuffer>>],
+) -> Vec<std::sync::MutexGuard<'_, prelude::HostBuffer>> {
+    memories
+        .iter()
+        .map(|memory| memory.lock().unwrap_or_else(PoisonError::into_inner))
+        .collect()
+}
+
 struct Pieces {
     memories: Vec<Arc<Mutex<prelude::HostBuffer>>>,
     pieces: Vec<(usize, Range<usize>)>,
 }
 
+/// Host pieces verified disjoint within each backing memory, keeping per-memory ascending order.
+struct DisjointPieces {
+    memories: Vec<Arc<Mutex<prelude::HostBuffer>>>,
+    pieces: Vec<(usize, Range<usize>)>,
+    by_memory: Vec<Vec<usize>>,
+}
+
 impl Pieces {
-    fn disjoint(&self) -> Result<(), Error> {
-        let mut ranges: Vec<_> = self.pieces.iter().collect();
-        ranges.sort_by_key(|(at, bytes)| (*at, bytes.start));
-        let overlap = |pair: &[&(usize, Range<usize>)]| {
-            pair[0].0 == pair[1].0 && pair[0].1.end > pair[1].1.start
-        };
-        if ranges.windows(2).any(overlap) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "two host buffers of a transfer overlap",
-            )
-            .into());
+    fn disjoint(self) -> Result<DisjointPieces, Error> {
+        let mut by_memory = vec![Vec::new(); self.memories.len()];
+        for (index, &(at, _)) in self.pieces.iter().enumerate() {
+            by_memory[at].push(index);
         }
-        Ok(())
+        for order in &mut by_memory {
+            order.sort_unstable_by_key(|&index| self.pieces[index].1.start);
+            let overlap =
+                |pair: &[usize]| self.pieces[pair[0]].1.end > self.pieces[pair[1]].1.start;
+            if order.windows(2).any(overlap) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "two host buffers of a transfer overlap",
+                )
+                .into());
+            }
+        }
+        Ok(DisjointPieces {
+            memories: self.memories,
+            pieces: self.pieces,
+            by_memory,
+        })
     }
 
     fn lock(&self) -> Vec<std::sync::MutexGuard<'_, prelude::HostBuffer>> {
-        (self.memories.iter())
-            .map(|memory| memory.lock().unwrap_or_else(PoisonError::into_inner))
-            .collect()
+        lock_memories(&self.memories)
     }
 
     fn slices<'a>(
@@ -394,6 +441,12 @@ impl Pieces {
             .map(|(at, bytes)| memories[*at].slice(bytes.clone()))
             .collect()
     }
+}
+
+impl DisjointPieces {
+    fn lock(&self) -> Vec<std::sync::MutexGuard<'_, prelude::HostBuffer>> {
+        lock_memories(&self.memories)
+    }
 
     fn slices_mut<'a>(
         &self,
@@ -401,13 +454,9 @@ impl Pieces {
     ) -> Result<Vec<prelude::HostBufferSliceMut<'a>>, prelude::Error> {
         let mut carved: Vec<Option<prelude::HostBufferSliceMut<'a>>> =
             (0..self.pieces.len()).map(|_| None).collect();
-        for (at, memory) in memories.iter_mut().enumerate() {
-            let mut order: Vec<_> = (0..self.pieces.len())
-                .filter(|&piece| self.pieces[piece].0 == at)
-                .collect();
-            order.sort_by_key(|&piece| self.pieces[piece].1.start);
+        for (memory, order) in memories.iter_mut().zip(&self.by_memory) {
             let (mut rest, mut cursor) = (memory.slice_mut(..)?, 0);
-            for piece in order {
+            for &piece in order {
                 let bytes = &self.pieces[piece].1;
                 let (_, tail) = rest.split_at(bytes.start - cursor)?;
                 let (head, tail) = tail.split_at(bytes.len())?;
@@ -429,32 +478,6 @@ impl HostBuffer {
             .filter(|&end| end <= self.bytes.len())
             .ok_or_else(|| PyValueError::new_err("the range is outside the host buffer"))?;
         Ok(self.bytes.start + offset..self.bytes.start + end)
-    }
-
-    fn read_range(
-        &self,
-        path: &str,
-        range: Range<usize>,
-        file_offset: u64,
-    ) -> Result<usize, Error> {
-        use std::os::unix::fs::FileExt;
-        let len = range.len();
-        let file = std::fs::File::open(path)?;
-        if len == 0 {
-            return Ok(0);
-        }
-        let ptr = {
-            let mut memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
-            memory
-                .slice_mut(range)
-                .and_then(|bytes| bytes.into_bytes())?
-                .as_mut_ptr()
-        };
-        // SAFETY: `self.memory` stays alive for `&self` with non-moving backing storage, and
-        // `into_bytes()` waited for prior DMA on `range`; `dst` does not escape this call.
-        let dst = unsafe { slice::from_raw_parts_mut(ptr, len) };
-        file.read_exact_at(dst, file_offset)?;
-        Ok(len)
     }
 }
 
@@ -545,8 +568,8 @@ impl HbmBuffer {
 /// NumPy and PyTorch read and change its bytes in place once a copy's `Transfer` is done.
 ///
 /// Exporting waits for the copies already submitted on the bytes, and only for those. A later
-/// copy through any view of the same bytes reads or writes them while the export is held, so wait
-/// for that copy's `Transfer` before using the export.
+/// copy or `read_from_file` through any view of the same bytes reads or writes them while the
+/// export is held, so wait for it before using the export.
 #[gen_stub_pyclass]
 #[pyclass(frozen, module = "engine")]
 pub(super) struct HostBuffer {
@@ -593,50 +616,50 @@ impl HostBuffer {
         self.bytes.len()
     }
 
-    /// Read `len` bytes from `path` at `file_offset` directly into this buffer at `offset`,
-    /// releasing the GIL during file I/O. Defaults to the remaining bytes from `offset`.
+    /// Read `size` bytes from `path` at `file_offset` directly into this buffer at `offset`,
+    /// releasing the GIL during file I/O. Opens `path` even when `size` is zero; on `OSError`,
+    /// bytes in the target range may be partially written.
+    ///
+    /// Args:
+    ///     path: File to read from.
+    ///     offset: Start offset in bytes within this buffer.
+    ///     size: Bytes to read; `None` reads the remaining bytes from `offset`.
+    ///     file_offset: Byte offset within the file.
     ///
     /// Raises:
     ///     ValueError: The range is outside the buffer.
-    ///     OSError: The file cannot be opened or is shorter than `file_offset + len` bytes.
+    ///     OSError: The file cannot be opened or is shorter than `file_offset + size` bytes.
     ///     RuntimeError: A prior copy writing the bytes failed.
-    #[pyo3(signature = (path, offset = 0, len = None, file_offset = 0))]
+    #[pyo3(signature = (path, offset = 0, size = None, file_offset = 0))]
     fn read_from_file(
         &self,
         py: Python<'_>,
-        path: &str,
+        path: PathBuf,
         offset: usize,
-        len: Option<usize>,
+        size: Option<usize>,
         file_offset: u64,
     ) -> PyResult<usize> {
-        let len = len.unwrap_or_else(|| self.bytes.len().saturating_sub(offset));
-        let range = self.sub_range(offset, len)?;
-        Ok(py.detach(|| self.read_range(path, range, file_offset))?)
-    }
-
-    /// Read each `(path, offset, len)` file from byte 0 directly into this buffer at `offset` in
-    /// one GIL-released pass, returning total bytes read.
-    ///
-    /// Raises:
-    ///     ValueError: Any range is outside the buffer.
-    ///     OSError: A file cannot be opened or is shorter than `len` bytes.
-    ///     RuntimeError: A prior copy writing the bytes failed.
-    fn read_files_into(
-        &self,
-        py: Python<'_>,
-        #[gen_stub(override_type(type_repr = "collections.abc.Sequence[tuple[str, int, int]]", imports = ("collections.abc",)))]
-        jobs: Vec<(String, usize, usize)>,
-    ) -> PyResult<usize> {
-        let ranges = jobs
-            .iter()
-            .map(|(_, offset, len)| self.sub_range(*offset, *len))
-            .collect::<PyResult<Vec<_>>>()?;
+        let size = match size {
+            Some(size) => size,
+            None => self
+                .bytes
+                .len()
+                .checked_sub(offset)
+                .ok_or_else(|| PyValueError::new_err("the range is outside the host buffer"))?,
+        };
+        let range = self.sub_range(offset, size)?;
         Ok(py.detach(|| -> Result<usize, Error> {
-            let mut total = 0usize;
-            for ((path, _, _), range) in jobs.iter().zip(ranges) {
-                total += self.read_range(path, range, 0)?;
+            use std::os::unix::fs::FileExt;
+            let file = std::fs::File::open(&path)?;
+            if size == 0 {
+                return Ok(0);
             }
-            Ok(total)
+            let mut memory = self.memory.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut bytes = memory
+                .slice_mut(range)
+                .and_then(|bytes| bytes.into_bytes())?;
+            file.read_exact_at(&mut bytes, file_offset)?;
+            Ok(size)
         })?)
     }
 
@@ -655,13 +678,9 @@ impl HostBuffer {
                 "a host buffer slice holds at least one byte",
             ));
         }
-        let end = offset
-            .checked_add(size)
-            .filter(|&end| end <= self.bytes.len())
-            .ok_or_else(|| PyValueError::new_err("the range is outside the host buffer"))?;
         Ok(Self {
             memory: Arc::clone(&self.memory),
-            bytes: self.bytes.start + offset..self.bytes.start + end,
+            bytes: self.sub_range(offset, size)?,
         })
     }
 
@@ -1037,7 +1056,7 @@ impl HostTensor {
     /// Raises:
     ///     RuntimeError: The transfer fails.
     fn to_hbm(&self, py: Python<'_>, device: &Device) -> PyResult<HbmTensor> {
-        let chips = usize::from(Context::lock(&device.0, py).device.topology().chips);
+        let chips = device.0.chips();
         let copies;
         let source = match chips {
             1 => &self.buffer,
@@ -1866,8 +1885,8 @@ assert bytes(host.slice(size - 16, 16)) == bytes([1]) * 8 + bytes([2]) * 8
         );
     }
 
-    /// `HostBuffer.read_from_file` and `read_files_into` read exact bytes directly into a buffer
-    /// or slice without holding the GIL, and refuse missing, short, or out-of-range reads.
+    /// `HostBuffer.read_from_file` reads `str`/`Path` into slices without the GIL, serializes
+    /// concurrent reads, and refuses missing, short, or out-of-range reads with exact messages.
     #[test]
     fn reads_files_directly_into_host_buffer() {
         Python::initialize();
@@ -1878,65 +1897,77 @@ assert bytes(host.slice(size - 16, 16)) == bytes([1]) * 8 + bytes([2]) * 8
                 .unwrap();
             py.run(
                 c"
-import os, tempfile
+import os, pathlib, tempfile, threading
 with tempfile.TemporaryDirectory() as root:
     p1 = os.path.join(root, 'a.bin')
-    p2 = os.path.join(root, 'b.bin')
-    p_short = os.path.join(root, 'short.bin')
+    p2 = pathlib.Path(root) / 'b.bin'
+    p_short = pathlib.Path(root) / 'short.bin'
+    missing = pathlib.Path(root) / 'missing.bin'
     d1 = bytes((i * 7 + 3) % 256 for i in range(64))
     d2 = bytes((i * 13 + 5) % 256 for i in range(32))
     with open(p1, 'wb') as f:
         f.write(d1)
-    with open(p2, 'wb') as f:
-        f.write(d2)
-    with open(p_short, 'wb') as f:
-        f.write(b'abc')
+    p2.write_bytes(d2)
+    p_short.write_bytes(b'abc')
 
     buf = HostBuffer(96)
     assert buf.slice(0, 64).read_from_file(p1) == 64
     assert buf.read_from_file(p2, 64, 32) == 32
     assert bytes(buf) == d1 + d2
 
-    sub = HostBuffer(16)
-    assert sub.read_from_file(p1, 0, 16, 20) == 16
-    assert bytes(sub) == d1[20:36]
+    sliced = HostBuffer(96)
+    assert sliced.slice(16, 48).read_from_file(pathlib.Path(p1), offset=8, size=16, file_offset=20) == 16
+    assert bytes(sliced) == bytes(24) + d1[20:36] + bytes(56)
 
-    batch = HostBuffer(96)
-    assert batch.read_files_into([(p1, 0, 64), (p2, 64, 32)]) == 96
-    assert bytes(batch) == d1 + d2
+    assert sliced.read_from_file(p1, offset=0, size=0) == 0
+    assert sliced.read_from_file(p2, offset=len(sliced), size=0) == 0
 
-    for fn in (
-        lambda: buf.read_from_file(os.path.join(root, 'missing.bin'), 0, 16),
-        lambda: buf.read_files_into([(os.path.join(root, 'missing.bin'), 0, 16)]),
+    for call in (
+        lambda: buf.read_from_file(missing, 0, 16),
+        lambda: buf.read_from_file(missing, 0, 0),
     ):
         try:
-            fn()
+            call()
         except FileNotFoundError:
             pass
         else:
             raise AssertionError('missing file must raise FileNotFoundError')
 
-    for fn in (
-        lambda: buf.read_from_file(p_short, 0, 16),
-        lambda: buf.read_files_into([(p_short, 0, 16)]),
-    ):
-        try:
-            fn()
-        except OSError:
-            pass
-        else:
-            raise AssertionError('short file must raise OSError')
+    try:
+        buf.read_from_file(p_short, 0, 16)
+    except OSError:
+        pass
+    else:
+        raise AssertionError('short file must raise OSError')
 
-    for fn in (
+    outside = 'the range is outside the host buffer'
+    for call in (
         lambda: buf.read_from_file(p1, 80, 32),
-        lambda: buf.read_files_into([(p1, 80, 32)]),
+        lambda: buf.read_from_file(p1, 97),
+        lambda: buf.read_from_file(p1, 2**63, 2**63),
     ):
         try:
-            fn()
-        except ValueError:
-            pass
+            call()
+        except ValueError as error:
+            assert str(error) == outside, error
         else:
             raise AssertionError('out-of-range read must raise ValueError')
+
+    shared = HostBuffer(64)
+    errors = []
+    def worker(path):
+        try:
+            for _ in range(16):
+                shared.slice(0, 32).read_from_file(path, 0, 32)
+        except Exception as exc:
+            errors.append(exc)
+    threads = [threading.Thread(target=worker, args=(p,)) for p in (p1, p2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    assert bytes(shared.slice(0, 32)) in (d1[:32], d2)
 ",
                 Some(&scope),
                 None,
@@ -1946,19 +1977,19 @@ with tempfile.TemporaryDirectory() as root:
     }
 
     /// `Pieces::disjoint` accepts adjacent and cross-arena slices, refuses overlapping ranges
-    /// inside one arena, and carves disjoint mutable slices in original pair order.
+    /// inside one arena with its reason, and carves disjoint mutable slices in original pair order.
     #[test]
     fn pieces_checks_disjointness_and_carves_in_pair_order() {
         let a = Arc::new(Mutex::new(prelude::HostBuffer::zero(64)));
         let b = Arc::new(Mutex::new(prelude::HostBuffer::zero(32)));
         let ok = Pieces {
             memories: vec![Arc::clone(&a), Arc::clone(&b)],
-            pieces: vec![(0, 32..48), (1, 0..16), (0, 8..24)],
+            pieces: vec![(0, 32..48), (1, 0..16), (0, 8..24), (0, 24..32)],
         };
-        assert!(ok.disjoint().is_ok());
+        let disjoint = ok.disjoint().unwrap();
         {
-            let mut guards = ok.lock();
-            let carved = ok.slices_mut(&mut guards).unwrap();
+            let mut guards = disjoint.lock();
+            let carved = disjoint.slices_mut(&mut guards).unwrap();
             for (index, slice) in carved.into_iter().enumerate() {
                 slice.into_bytes().unwrap().fill((index + 1) as u8);
             }
@@ -1966,38 +1997,172 @@ with tempfile.TemporaryDirectory() as root:
         let mut a_guard = a.lock().unwrap();
         let a_bytes = a_guard.slice_mut(..).unwrap().into_bytes().unwrap();
         assert_eq!(&a_bytes[8..24], &[3u8; 16]);
+        assert_eq!(&a_bytes[24..32], &[4u8; 8]);
         assert_eq!(&a_bytes[32..48], &[1u8; 16]);
 
         let overlap = Pieces {
             memories: vec![Arc::clone(&a)],
             pieces: vec![(0, 8..24), (0, 20..36)],
         };
-        assert!(overlap.disjoint().is_err());
+        let err = overlap.disjoint().err().unwrap();
+        assert_eq!(err.0.to_string(), "two host buffers of a transfer overlap");
     }
 
-    /// Batched `Device.to_hbm` and `Device.to_host` support packed arena slices, empty pairs, and
-    /// explicit `bulk` flags while refusing overlapping host targets and mismatched sizes.
+    /// Batched `Device.to_hbm`/`to_host` support packed slices, explicit `bulk`, and DMA waits,
+    /// refusing overlapping host or device targets and mismatched sizes with exact reasons.
     #[test]
     fn batches_packed_arena_transfers_with_bulk_flag() {
         run_on_device(
             c"
-hbm0 = engine.HbmBuffer(device, 32)
-hbm1 = engine.HbmBuffer(device, 32)
+import pathlib, tempfile, threading
+
+hbm = engine.HbmBuffer(device, 64)
+hbm0 = hbm.slice(0, 32)
+hbm1 = hbm.slice(32, 32)
 src = engine.HostBuffer(bytes(range(64)))
 dst = engine.HostBuffer(64)
 device.to_hbm([]).wait()
 device.to_host([]).wait()
-for bulk in (True, False, None):
-    device.to_hbm([(src.slice(0, 32), hbm0), (src.slice(32, 32), hbm1)], bulk=bulk).wait()
-    device.to_host([(hbm0, dst.slice(0, 32)), (hbm1, dst.slice(32, 32))], bulk=bulk).wait()
-    assert bytes(dst) == bytes(src), bulk
+for kwargs in ({}, {'bulk': False}, {'bulk': True}):
+    device.to_hbm([(src.slice(0, 32), hbm0), (src.slice(32, 32), hbm1)], **kwargs).wait()
+    device.to_host([(hbm0, dst.slice(0, 32)), (hbm1, dst.slice(32, 32))], **kwargs).wait()
+    assert bytes(dst) == bytes(src), kwargs
+
+mismatch = 'invalid request: the host bytes do not match the memory on its chips'
+for call in (
+    lambda: device.to_hbm([(src.slice(0, 16), hbm0)]),
+    lambda: device.to_host([(hbm0, dst.slice(0, 16))]),
+):
+    try:
+        call()
+    except ValueError as error:
+        assert str(error) == mismatch, error
+    else:
+        raise AssertionError('mismatched size must be refused')
+
 try:
     device.to_host([(hbm0, dst.slice(0, 32)), (hbm1, dst.slice(16, 32))])
-except ValueError:
-    pass
+except ValueError as error:
+    assert str(error) == 'two host buffers of a transfer overlap', error
 else:
     raise AssertionError('overlapping host targets must be refused')
+
+for pairs in (
+    [(src.slice(0, 32), hbm0), (src.slice(32, 32), hbm0)],
+    [(src.slice(0, 32), hbm.slice(0, 32)), (src.slice(32, 32), hbm.slice(16, 32))],
+):
+    try:
+        device.to_hbm(pairs)
+    except ValueError as error:
+        assert str(error) == 'two device buffers of a transfer overlap', error
+    else:
+        raise AssertionError('overlapping device targets must be refused')
+
+with tempfile.TemporaryDirectory() as root:
+    path = pathlib.Path(root) / 'overwrite.bin'
+    payload = bytes([0xA5]) * 64
+    path.write_bytes(payload)
+    pending = device.to_host([(hbm, dst)])
+    assert dst.read_from_file(path) == 64
+    pending.wait()
+    assert bytes(dst) == payload
+
+    errors = []
+    def reader():
+        try:
+            for _ in range(8):
+                dst.read_from_file(path)
+        except Exception as exc:
+            errors.append(exc)
+    def uploader():
+        try:
+            for _ in range(8):
+                device.to_hbm([(dst.slice(0, 32), hbm0)], bulk=True).wait()
+        except Exception as exc:
+            errors.append(exc)
+    t1 = threading.Thread(target=reader)
+    t2 = threading.Thread(target=uploader)
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    assert not errors, errors
 ",
         );
+    }
+
+    /// Multi-chip batched transfers scale host bytes by chip count, and transfers refuse buffers
+    /// allocated on another device with `ValueError`.
+    #[test]
+    fn batches_multi_chip_transfers_and_refuses_foreign_device() {
+        use furiosa_opt_std::prelude::Topology;
+
+        Python::initialize();
+        let two_chip = Context::with_device(furiosa_opt_models::tests::open(Topology {
+            chips: 2,
+            pes: 8,
+        }))
+        .unwrap();
+        Python::attach(|py| {
+            let engine = PyModule::new(py, "engine").unwrap();
+            crate::register(&engine).unwrap();
+            let scope = PyDict::new(py);
+            scope.set_item("engine", engine).unwrap();
+            scope
+                .set_item("device", Py::new(py, Device(two_chip)).unwrap())
+                .unwrap();
+            let result = py.run(
+                c"
+hbm0 = engine.HbmBuffer(device, 32)
+hbm1 = engine.HbmBuffer(device, 32)
+src = engine.HostBuffer(bytes(range(128)))
+dst = engine.HostBuffer(128)
+device.to_hbm([(src.slice(0, 64), hbm0), (src.slice(64, 64), hbm1)]).wait()
+device.to_host([(hbm0, dst.slice(0, 64)), (hbm1, dst.slice(64, 64))]).wait()
+assert bytes(dst) == bytes(src)
+tensor = engine.HostTensor([1, 2, 3, 4], dtype='int32').to_hbm(device)
+assert tensor.to_host().numpy().tolist() == [1, 2, 3, 4]
+",
+                Some(&scope),
+                None,
+            );
+            scope.clear();
+            result.unwrap();
+        });
+
+        let first = context();
+        let second = context();
+        Python::attach(|py| {
+            let engine = PyModule::new(py, "engine").unwrap();
+            crate::register(&engine).unwrap();
+            let scope = PyDict::new(py);
+            scope.set_item("engine", engine).unwrap();
+            scope
+                .set_item("first", Py::new(py, Device(first)).unwrap())
+                .unwrap();
+            scope
+                .set_item("second", Py::new(py, Device(second)).unwrap())
+                .unwrap();
+            let result = py.run(
+                c"
+foreign = engine.HbmBuffer(second, 32)
+host = engine.HostBuffer(32)
+for call in (
+    lambda: first.to_hbm([(host, foreign)]),
+    lambda: first.to_host([(foreign, host)]),
+):
+    try:
+        call()
+    except ValueError as error:
+        assert str(error) == 'a buffer lies on another device', error
+    else:
+        raise AssertionError('foreign device buffer must be refused')
+",
+                Some(&scope),
+                None,
+            );
+            scope.clear();
+            result.unwrap();
+        });
     }
 }
