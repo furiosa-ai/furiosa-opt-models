@@ -164,6 +164,10 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
 pub trait Decoder: Send + Sync {
     /// What a call returns of each kept row.
     const OUTPUT: Output;
+    /// The number of score labels, or `None` for outputs without a score head.
+    fn num_labels(&self) -> Option<usize> {
+        None
+    }
     /// Adapters a call runs at most, which its limits hold: none for a decoder whose projections
     /// take no adapter terms.
     const ADAPTERS: usize = 0;
@@ -267,6 +271,11 @@ pub trait Served: Send + Sync {
     /// What a call returns of each kept row.
     fn output(&self) -> Output;
 
+    /// The number of score labels, or `None` when this decoder has no score head.
+    fn num_labels(&self) -> Option<usize> {
+        None
+    }
+
     /// How the decoder loads the adapters its calls run with; none for a decoder that runs none.
     fn adapters(&self) -> Option<Loader>;
 
@@ -292,6 +301,10 @@ impl<D: Decoder> Served for Instance<D> {
 
     fn output(&self) -> Output {
         D::OUTPUT
+    }
+
+    fn num_labels(&self) -> Option<usize> {
+        self.decoder.num_labels()
     }
 
     fn adapters(&self) -> Option<Loader> {
@@ -325,6 +338,11 @@ pub trait Root {
     type Place: Place;
     type Row: M;
     type Adapting: Adapting<Self::Size>;
+
+    /// The number of score labels, or `None` when this root has no score head.
+    fn num_labels(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// The causal model writes the selected rows' tokens; its projections' form runs its adapters.
@@ -355,6 +373,10 @@ impl<S: Geometry + Decode + 'static, B, P> Root
     type Place = launch::Scores<S>;
     type Row = m![{ Symbol<Columns> }];
     type Adapting = Infallible;
+
+    fn num_labels(&self) -> Option<usize> {
+        Some(self.score.num_labels())
+    }
 }
 
 /// Block-scaled FP8 Qwen3-8B writes the selected rows' tokens; it runs no adapter.
@@ -557,6 +579,10 @@ where
     type Output = Rows<<R::Place as Place>::Scalar, R::Row>;
     type Layers = Blocks<KvHeads, Head>;
     type Adapter = <R::Adapting as Adapting<R::Size>>::Adapter;
+
+    fn num_labels(&self) -> Option<usize> {
+        Root::num_labels(self)
+    }
 
     fn limits(&self, tiling: Tiling) -> Limits {
         limits::<R::Size>(Self::ADAPTERS, tiling)

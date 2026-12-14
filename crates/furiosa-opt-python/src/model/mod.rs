@@ -346,6 +346,12 @@ impl Decoder {
         self.served.output().into()
     }
 
+    /// Number of score labels, or `None` when this decoder has no sequence score head.
+    #[getter]
+    fn num_labels(&self) -> Option<usize> {
+        self.served.num_labels()
+    }
+
     /// The LoRA adapters the model's calls run with, or `None` for a model that runs none.
     #[getter]
     fn adapters(&self) -> Option<AdapterSpec> {
@@ -354,9 +360,10 @@ impl Decoder {
 
     /// The rows `requests` keep, in request order and then position order, as `output` names
     /// them: one-dimensional I32 token IDs, `[rows, hidden]` BF16 hidden values or
-    /// `[rows, columns]` FP32 scores with the label columns first. They are returned once the
-    /// device accepted the call; reading them waits for it. A request with an `adapter` runs with
-    /// that slot of `adapters`, a list of at most `AdapterSpec.SLOTS`.
+    /// `[rows, 256]` FP32 score storage, whose first `num_labels` columns are the labels and whose
+    /// remaining columns are unspecified. They are returned once the device accepted the call;
+    /// reading them waits for it. A request with an `adapter` runs with that slot of `adapters`, a
+    /// list of at most `AdapterSpec.SLOTS`.
     ///
     /// Raises:
     ///     ValueError: A request breaks a rule of the call, names an empty slot, or a tensor or an

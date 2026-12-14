@@ -15,6 +15,12 @@ from pydantic import JsonValue, TypeAdapter
 
 from furiosa_opt_sglang.platform import CACHE_DTYPES, CacheDtype, Refused
 
+
+def is_sequence_classifier(architectures: list[str]) -> bool:
+    """Whether the checkpoint declares a sequence-classification architecture."""
+    return any(name.endswith("ForSequenceClassification") for name in architectures)
+
+
 if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from transformers import PretrainedConfig
@@ -28,7 +34,7 @@ def options(
 ) -> engine.LoadOptions:
     """The engine's options of the load of `model_config`'s checkpoint: on `tensor` chips, with the
     cache dtype SGLang spells `dtype`, batch invariant under deterministic inference, as its base
-    model when SGLang pools the hidden rows of a causal checkpoint."""
+    model when SGLang pools a causal checkpoint or as its score head for sequence classification."""
     from sglang.srt.configs.model_config import is_generation_model
     from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
 
@@ -40,7 +46,17 @@ def options(
         loads = loads.kv_cache(cache_dtype)
     if deterministic:
         loads = loads.batch_invariant()
-    if not model_config.is_generation and is_generation_model(hf_config.architectures or []):
+    if hf_config.to_dict().get("classifier_from_token"):
+        # SGLang has no vocabulary-classifier contract, so any checkpoint would ignore the tokens.
+        raise NotImplementedError(
+            "the Furiosa SGLang adapter does not expose classifier_from_token scores"
+        )
+    architectures = hf_config.architectures or []
+    # The engine loads a sequence classifier's own architecture, which has a score head or is
+    # refused; SGLang counts only some of them out of generation, and the base model of the others
+    # would return hidden rows.
+    score_head = is_sequence_classifier(architectures)
+    if not model_config.is_generation and is_generation_model(architectures) and not score_head:
         # SGLang pools the hidden rows of a causal checkpoint's base model.
         base = MODEL_MAPPING_NAMES.get(hf_config.model_type)
         if base is None:
@@ -51,8 +67,8 @@ def options(
 
 def bind(model_config: ModelConfig, first: int) -> Model:
     """The checkpoint of `model_config` on the chips from SGLang's device index `first`, with the
-    options the platform checked at startup: its causal model to generate with, or its base model
-    when SGLang pools hidden rows."""
+    options the platform checked at startup: its causal model to generate with, its base model for
+    embeddings, or a sequence score head for classification."""
     from sglang.srt.environ import envs
     from sglang.srt.runtime_context import get_exec, get_model, get_parallel
 
@@ -100,5 +116,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
             raise NotImplementedError(
                 "SGLang pools hidden rows, which the calls of a causal model do not return"
             )
+        case engine.Decoder(output=engine.decoder.Output.SCORES) if model_config.is_generation:
+            raise NotImplementedError("a sequence score head requires SGLang's embedding runner")
         case _:
             return text(decoder)

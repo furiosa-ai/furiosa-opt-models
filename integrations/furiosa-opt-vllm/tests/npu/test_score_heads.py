@@ -13,8 +13,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, assert_never
 
 import pytest
-from conftest import Reference, leased_llm
+from conftest import leased_llm
 from integrations.conftest import INVENTORY
+from integrations.reference import ScoreReference
 from pydantic import JsonValue, TypeAdapter
 
 if TYPE_CHECKING:
@@ -45,8 +46,11 @@ class Head(NamedTuple):
     task: Literal["classify", "token_classify"] = "classify"
 
 
+CALIBRATED = Head(3, None, bias=True, calibrated=True)
+"""Three labels with a bias, which the pooler calibrates: the head token scores run with."""
 HEADS = [
-    Head(3, None, bias=True, calibrated=True),
+    Head(1, None, bias=False),
+    CALIBRATED,
     Head(256, "multi_label_classification", bias=False),
     Head(2, "regression", bias=True),
 ]
@@ -98,11 +102,13 @@ def checkpoint(directory: Path, head: Head) -> tuple[torch.Tensor, torch.Tensor 
 
 @pytest.fixture(scope="module")
 def decoder() -> PreTrainedModel:
-    """The decoder in FP32, the reference precision for every head."""
+    """The pinned BF16 decoder backbone; synthetic score heads remain FP32."""
     import torch
     from transformers import AutoModel
 
-    return AutoModel.from_pretrained(DECODER, revision=DECODER_REVISION, dtype=torch.float32).eval()
+    return AutoModel.from_pretrained(
+        DECODER, revision=DECODER_REVISION, dtype=torch.bfloat16
+    ).eval()
 
 
 @pytest.fixture(scope="module")
@@ -116,17 +122,22 @@ def served(head: Head, tmp_path_factory: pytest.TempPathFactory) -> Generator[Se
         if head.calibrated
         else PoolerConfig(task=head.task)
     )
-    with leased_llm(
-        model=str(directory),
-        runner="pooling",
-        convert="classify",
-        dtype="bfloat16",
-        max_num_seqs=2,
-        max_num_batched_tokens=16,
-        enable_chunked_prefill=True,
-        pooler_config=pooler,
-    ) as llm:
-        yield Served(llm, head, weight, bias)
+    # test_activates compares a prompt's scores across calls bit for bit, which only a batch
+    # invariant load keeps: otherwise a row's last bits follow the rows that share its steps, and
+    # chunked prefill with the prefix cache shares them differently from call to call.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
+        with leased_llm(
+            model=str(directory),
+            runner="pooling",
+            convert="classify",
+            dtype="bfloat16",
+            max_num_seqs=2,
+            max_num_batched_tokens=16,
+            enable_chunked_prefill=True,
+            pooler_config=pooler,
+        ) as llm:
+            yield Served(llm, head, weight, bias)
 
 
 def scores(served: Served, use_activation: bool | None) -> tuple[torch.Tensor, list[list[int]]]:
@@ -148,6 +159,7 @@ def test_scores_last(served: Served, decoder: PreTrainedModel) -> None:
     import torch
 
     actual, ids = scores(served, use_activation=False)
+    assert actual.shape == (len(ids), served.head.labels)
     with torch.inference_mode():
         rows = [
             decoder(input_ids=torch.tensor([tokens])).last_hidden_state[0, -1] for tokens in ids
@@ -155,7 +167,7 @@ def test_scores_last(served: Served, decoder: PreTrainedModel) -> None:
     if served.head.calibrated:
         # vLLM calibrates before it activates: (logit - MEAN) / SIGMA.
         actual = actual * SIGMA + MEAN
-    Reference(decoder, served.weight, served.bias).check(actual, torch.stack(rows))
+    ScoreReference(decoder, served.weight, served.bias).check(actual, torch.stack(rows))
 
 
 @heads
@@ -171,6 +183,8 @@ def test_activates(served: Served) -> None:
             expected = torch.sigmoid(raw)
         case "regression":
             expected = raw
+        case None if served.head.labels == 1:
+            expected = torch.sigmoid(raw)
         case None:
             expected = torch.softmax(raw, dim=-1)
         case _:
@@ -227,7 +241,7 @@ def test_refuses_classifier(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    "head", [HEADS[0]._replace(task="token_classify")], ids=["tokens"], scope="module"
+    "head", [CALIBRATED._replace(task="token_classify")], ids=["tokens"], scope="module"
 )
 @pytest.mark.feature("Classification and rewards from a score head")
 def test_scores_tokens(served: Served, decoder: PreTrainedModel) -> None:
@@ -245,7 +259,7 @@ def test_scores_tokens(served: Served, decoder: PreTrainedModel) -> None:
         ids = torch.tensor([unactivated.prompt_token_ids])
         with torch.inference_mode():
             rows = decoder(input_ids=ids).last_hidden_state[0]
-        Reference(decoder, served.weight, served.bias).check(
+        ScoreReference(decoder, served.weight, served.bias).check(
             unactivated.outputs.data * SIGMA + MEAN, rows
         )
         torch.testing.assert_close(scored.outputs.data, unactivated.outputs.data.softmax(-1))

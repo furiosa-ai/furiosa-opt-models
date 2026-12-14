@@ -164,7 +164,11 @@ def forward(
                             )
                         read = Sampled(paged.forward(runner, model.model.forward, call, feed))
                     case engine.decoder.Output.SCORES:
-                        raise NotImplementedError("a sequence classifier's calls are not served")
+                        scores = paged.forward(runner, model.model.forward, call, feed)
+                        num_labels = model.model.num_labels
+                        if num_labels is None:
+                            raise RuntimeError("a score output has no label count")
+                        read = Scored(torch.as_tensor(scores.to_host().numpy())[:, :num_labels])
             case _:
                 assert_never(model)
         pooling = runner.vllm_config.model_config.pooler_config

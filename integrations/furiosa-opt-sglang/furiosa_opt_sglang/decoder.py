@@ -70,13 +70,16 @@ class Decoder:
     ) -> Decoder:
         """`checkpoint` loaded with `options` onto `device`, whose token IDs lie below `vocabulary`;
         with `backup`, loaded from a copy of its tensors in host memory, which the decoder keeps.
-        Refuses a decoder whose calls return scores or whose cache is not one paged full-history
-        group."""
+        Refuses an unsupported output or a cache that is not one paged full-history group."""
         mapped = checkpoint.mapped()
         copy = mapped.read() if backup else None
         loaded = options.load(mapped if copy is None else copy, device)
         match loaded:
-            case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
+            case engine.Decoder(
+                output=engine.decoder.Output.TOKENS
+                | engine.decoder.Output.HIDDEN
+                | engine.decoder.Output.SCORES
+            ):
                 pass
             case _:
                 raise NotImplementedError(f"{type(loaded).__name__} is no served decoder")

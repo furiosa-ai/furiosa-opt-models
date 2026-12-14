@@ -74,7 +74,11 @@ class Decoder:
         """This decoder with the weights of `checkpoint` loaded onto its device by its options."""
         model = self.options.load(checkpoint, self.device)
         match model:
-            case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
+            case engine.Decoder(
+                output=engine.decoder.Output.TOKENS
+                | engine.decoder.Output.HIDDEN
+                | engine.decoder.Output.SCORES
+            ):
                 return replace(self, model=model)
             case _:
                 raise NotImplementedError(f"{type(model).__name__} is no served decoder")
