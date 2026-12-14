@@ -36,6 +36,7 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     from types import SimpleNamespace
     from unittest.mock import patch
 
+    import sglang  # noqa: F401
     import torch
     from integrations.reference import Reference
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
@@ -79,6 +80,13 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     with (
         patch.object(standalone, "get_serving", return_value=serving),
         patch.object(standalone, "get_model", return_value=model_config),
+        patch.object(
+            standalone,
+            "get_exec",
+            return_value=SimpleNamespace(
+                deterministic=SimpleNamespace(enable_deterministic_inference=False)
+            ),
+        ),
         patch.object(
             standalone,
             "get_tokenizer",
