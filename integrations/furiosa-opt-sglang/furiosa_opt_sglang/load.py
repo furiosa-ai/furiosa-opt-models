@@ -24,11 +24,16 @@ if TYPE_CHECKING:
 
 
 def options(
-    model_config: ModelConfig, tensor: int, dtype: CacheDtype, *, deterministic: bool
+    model_config: ModelConfig,
+    tensor: int,
+    dtype: CacheDtype,
+    *,
+    deterministic: bool,
+    speculative: bool = False,
 ) -> engine.LoadOptions:
     """The engine's options of the load of `model_config`'s checkpoint: on `tensor` chips, with the
-    cache dtype SGLang spells `dtype`, batch invariant under deterministic inference, as its base
-    model when SGLang pools the hidden rows of a causal checkpoint."""
+    cache dtype SGLang spells `dtype`, batch invariant under deterministic or speculative
+    inference, as its base model when SGLang pools the hidden rows of a causal checkpoint."""
     from sglang.srt.configs.model_config import is_generation_model
     from transformers.models.auto.modeling_auto import MODEL_MAPPING_NAMES
 
@@ -38,7 +43,7 @@ def options(
     loads = engine.LoadOptions().chips(tensor)
     if (cache_dtype := CACHE_DTYPES[dtype]) is not None:
         loads = loads.kv_cache(cache_dtype)
-    if deterministic:
+    if deterministic or speculative:
         loads = loads.batch_invariant()
     if not model_config.is_generation and is_generation_model(hf_config.architectures or []):
         # SGLang pools the hidden rows of a causal checkpoint's base model.
@@ -49,7 +54,7 @@ def options(
     return loads
 
 
-def bind(model_config: ModelConfig, first: int) -> Model:
+def bind(model_config: ModelConfig, first: int, *, speculative: bool = False) -> Model:
     """The checkpoint of `model_config` on the chips from SGLang's device index `first`, with the
     options the platform checked at startup: its causal model to generate with, or its base model
     when SGLang pools hidden rows."""
@@ -80,7 +85,9 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     # The operator's options keep the tensor degree the platform resolved to one scheduler.
     tensor = cast("int", get_parallel().tp_size)
     try:
-        loads = options(model_config, tensor, dtype, deterministic=deterministic)
+        loads = options(
+            model_config, tensor, dtype, deterministic=deterministic, speculative=speculative
+        )
         loads.parse(checkpoint.mapped())
     except (NotImplementedError, ValueError) as error:
         raise Refused("model_path", str(error)) from None

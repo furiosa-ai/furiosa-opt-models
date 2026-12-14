@@ -340,6 +340,7 @@ class Platform(SRTPlatform):
                 tensor,
                 resolved.kv_cache_dtype,
                 deterministic=resolved.enable_deterministic_inference,
+                speculative=speculative,
             ).parse(configured(server_args.model_path, server_args.revision, overrides))
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
