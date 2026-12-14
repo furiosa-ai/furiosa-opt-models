@@ -28,7 +28,7 @@ from furiosa_opt_scheduler.ir.schedule import (
 )
 from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor, TrfTensor
 from furiosa_opt_scheduler.ir.visa.span import CallerSpan, pick_callsite
-from furiosa_opt_scheduler.machine import Duration, Machine
+from furiosa_opt_scheduler.machine import Duration, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import fit, measure
 from furiosa_opt_scheduler.result import Err, Ok
 from furiosa_opt_scheduler.search import (
@@ -42,9 +42,10 @@ from furiosa_opt_scheduler.search import (
     solve,
     verify,
 )
-from furiosa_opt_scheduler.search.program import BuildOptions, build, fission, law
+from furiosa_opt_scheduler.search.program import BuildOptions, Choice, ChoiceId, build, fission, law
 from furiosa_opt_scheduler.search.program.loops import tile_candidates
 from furiosa_opt_scheduler.search.solver.synthesize import apply_assignment
+from furiosa_opt_scheduler.search.solver.synthesize.order import RunPlan, order_bundles
 from furiosa_opt_scheduler.search.solver.synthesize.pipeline import ShiftedRun, pipeline_each
 from furiosa_opt_scheduler.search.verify import check_assignment
 
@@ -1660,3 +1661,155 @@ def test_fission_handles_nested_each_inside_tiled_loop() -> None:
     src = schedule.render(out.schedule)
     assert src.count("Tile<Row, 64>") == 2
     assert "mid_p2" in src and "mid_hbm" in src
+
+
+def test_single_group_crossover_branch() -> None:
+    """Hardware row-group width splits `Row=1..64` at `8` and `Row=1..256` into 3 regimes."""
+    m = Machine()
+    narrow = m.chip.cluster.pe.tu.te.narrow_rows
+    el = Pair(left=Symbol(symbol="RowCap", size=256), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=el)
+    l_pos, lt_pos = (Index(var="l"),), (Index(var="l"), Index(var="t"))
+    r_in = Run(
+        bind="x", op="Transfer", named="load_x", position=lt_pos, operands=(Operand(name="inp"),),
+        output="x", axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_w = Run(
+        bind="w", op="Transfer", named="load_w", position=l_pos, operands=(), output="w",
+        dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_mm = Run(
+        bind="y", op="Contract", named="mm", position=lt_pos,
+        operands=(Operand(name="x"), Operand(name="w")), output="y",
+        axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    r_out = Run(
+        bind="out", op="Transfer", named="store_y", position=lt_pos,
+        operands=(Operand(name="y"), Operand(name="inp")), output="out",
+        move_operands=("inp",), axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    row_loop = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="inp", bind="row_out", init="inp",
+        result="out", body=(r_in, r_w, r_mm, r_out),
+    )  # fmt: skip
+    layer_loop = Each(
+        axis="Layer", tile=None, count="layers", var="l", carry="inp", bind="layer_out",
+        init="inp", result="row_out", body=(row_loop,),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::group_crossover",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Row", "rows", 256)),
+        tensors=(
+            hbm_in,
+            dm_tensor("x", 4096),
+            dm_tensor("w", 4 * 1024 * 1024),
+            dm_tensor("y", 4096),
+            hbm_in.model_copy(update={"name": "out"}),
+        ),
+        body=(layer_loop,),
+    )
+    v_ir = VisaIr(
+        "group_crossover",
+        1,
+        work.Graph(
+            (
+                work.Hbm("load_x", 64 * 1024, 256, READ, work.Engine.TDMA),
+                work.Hbm("load_w", 8 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mm", 8 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("store_y", 64 * 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+
+    env64 = Envelope((AxisRange("Row", range(1, 65)),))
+    out64 = solve(sched, v_ir, env64, m, Duration.parse("5s"))
+    assert isinstance(out64, Optimal | Bounded)
+    assert isinstance(verify(out64, sched, v_ir, env64, m), Ok)
+    spans64 = [reg.envelope.axes[0].span for reg in out64.certificate.regimes]
+    assert spans64 == [range(1, narrow + 1), range(narrow + 1, 65)]
+    src64 = schedule.render(out64.schedule)
+    assert f'low_label: "Row<={narrow}", high_label: "Row>{narrow}"' in src64
+    assert "Tile<Row, 64>" not in src64
+
+    env256 = Envelope((AxisRange("Row", range(1, 257)),))
+    out256 = solve(sched, v_ir, env256, m, Duration.parse("6s"))
+    assert isinstance(out256, Optimal | Bounded)
+    assert isinstance(verify(out256, sched, v_ir, env256, m), Ok)
+    spans256 = [reg.envelope.axes[0].span for reg in out256.certificate.regimes]
+    assert spans256 == [range(1, narrow + 1), range(narrow + 1, 65), range(65, 257)]
+    src256 = schedule.render(out256.schedule)
+    assert f'low_label: "Row<={narrow}", high_label: "Row>{narrow}"' in src256
+    assert 'low_label: "Row<=64", high_label: "Row>64"' in src256
+    assert src256.count("Tile<Row, 64>") == 1
+
+
+def test_order_bundles_interleaves_dma_per_each() -> None:
+    """`order_bundles` interleaves independent DMAs 1-per-`Each` instead of stacking them."""
+    pos = (Index(var="l"),)
+    ot_pos = (Index(var="l"), Index(var="ot"))
+    ch = Choice(
+        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
+    )
+    w_a = Run(
+        bind="w_a", op="Load", named="lw_a", position=pos, operands=(), output="w_a", dma=Dma.TENSOR
+    )
+    w_b = Run(
+        bind="w_b", op="Load", named="lw_b", position=pos, operands=(), output="w_b", dma=Dma.TENSOR
+    )
+    w_c = Run(
+        bind="w_c", op="Load", named="lw_c", position=pos, operands=(), output="w_c", dma=Dma.TENSOR
+    )
+
+    def make_each(idx: int, dep: str | None) -> Each:
+        acc = Operand(name=f"acc_{idx}")
+        ops = (Operand(name=dep), acc) if dep else (acc,)
+        body_r = Run(
+            bind=f"p_{idx}",
+            op="Contract",
+            named=f"mm_{idx}",
+            position=ot_pos,
+            operands=ops,
+            output=f"p_{idx}",
+            move_operands=(f"acc_{idx}",),
+            tu=Tu.MAIN,
+        )
+        return Each(
+            axis="OutTile",
+            tile=2,
+            count="ots",
+            var="ot",
+            carry=f"acc_{idx}",
+            bind=f"e_{idx}",
+            init="Carry::zero()",
+            result=f"p_{idx}",
+            body=(body_r,),
+        )
+
+    e1, e2, e3 = make_each(1, None), make_each(2, "w_a"), make_each(3, "w_b")
+    plans = {
+        ("lw_a", "w_a"): RunPlan(ch, shift=0, start=10, dual_unit=False, end=50),
+        ("lw_b", "w_b"): RunPlan(ch, shift=0, start=50, dual_unit=False, end=90),
+        ("lw_c", "w_c"): RunPlan(ch, shift=1, start=90, dual_unit=False, end=105),
+        ("mm_1", "p_1"): RunPlan(ch, shift=0, start=10, dual_unit=True, end=100),
+        ("mm_2", "p_2"): RunPlan(ch, shift=0, start=100, dual_unit=True, end=190),
+        ("mm_3", "p_3"): RunPlan(ch, shift=0, start=190, dual_unit=True, end=270),
+    }
+    ordered = order_bundles(((w_a,), (w_b,), (w_c,), (e1,), (e2,), (e3,)), plans)
+    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
+    assert binds == ["w_a", "e_1", "w_b", "e_2", "w_c", "e_3"]
+
+    e1_dep, e2_dep, e3_dep = make_each(1, "w_a"), make_each(2, "w_b"), make_each(3, "w_c")
+    dep_ordered = order_bundles(((w_a,), (w_b,), (w_c,), (e1_dep,), (e2_dep,), (e3_dep,)), plans)
+    dep_binds = [st.bind for st in dep_ordered if isinstance(st, Run | Each)]
+    assert dep_binds == ["w_a", "w_b", "e_1", "w_c", "e_2", "e_3"]
+
+    tail_plans = {
+        ("lw_a", "w_a"): RunPlan(ch, shift=0, start=10, dual_unit=False, end=40),
+        ("lw_c", "w_c"): RunPlan(ch, shift=1, start=40, dual_unit=False, end=70),
+        ("mm_1", "p_1"): RunPlan(ch, shift=0, start=10, dual_unit=True, end=100),
+    }
+    ordered_tail = order_bundles(((w_a,), (w_c,), (e1,)), tail_plans)
+    tail_binds = [st.bind for st in ordered_tail if isinstance(st, Run | Each)]
+    assert tail_binds[-1] == "e_1"

@@ -90,7 +90,10 @@ def add_rules(model: cp_model.CpModel, spec: CspSpec, mv: ModelVars) -> None:
             bound = sum(
                 sm * mv.choice_lits[(op_idx, cid)] for cid, sm in enumerate(shift_row) if sm
             )
-            model.add(mv.shifts[op_idx] <= bound)
+            if op_idx in spec.inner_shift_ops:
+                model.add(mv.shifts[op_idx] == bound)
+            else:
+                model.add(mv.shifts[op_idx] <= bound)
 
     shift_bounds = ShiftBounds(spec.shift_max, frozenset(zero_ops))
 

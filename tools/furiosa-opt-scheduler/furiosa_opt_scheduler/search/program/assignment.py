@@ -54,6 +54,7 @@ class Choice:
     fixed_engine: ResourceId | None = None
     trf_live_to_consumers: bool = False
     vrf_live_to_consumers: bool = False
+    group_rows: int = 0
 
 
 @dataclass(frozen=True, slots=True)

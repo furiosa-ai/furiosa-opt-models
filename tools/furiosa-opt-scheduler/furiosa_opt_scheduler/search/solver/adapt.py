@@ -11,13 +11,9 @@ from .. import program as pg
 from ..program.assignment import modulo_bounds
 
 __all__ = [
-    "ModelInvalid",
-    "ProvenInfeasible",
-    "RegionOutcome",
-    "RegionSolution",
-    "Unknown",
-    "solve_region",
-]
+    "ModelInvalid", "ProvenInfeasible", "RegionOutcome",
+    "RegionSolution", "Unknown", "solve_region",
+]  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,19 +70,23 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
         if len(entry.operations) == 2 and entry.kind == pg.AllowedKind.TILE_LOCK:
             o0, o1 = entry.operations
             eq = opt.CspLinearEquality(
-                left_weights=tuple(ch.tile for ch in choices[o0]),
-                right_weights=tuple(ch.tile for ch in choices[o1]),
+                tuple(c.tile for c in choices[o0]), tuple(c.tile for c in choices[o1])
+            )
+            return opt.CspAllowed(entry.name, entry.operations, equalities=(eq,))
+        if len(entry.operations) == 2 and entry.kind == pg.AllowedKind.GROUP_LOCK:
+            o0, o1 = entry.operations
+            eq = opt.CspLinearEquality(
+                tuple(c.group_rows for c in choices[o0]), tuple(c.group_rows for c in choices[o1])
             )
             return opt.CspAllowed(entry.name, entry.operations, equalities=(eq,))
         if len(entry.operations) == 2 and entry.kind == pg.AllowedKind.CARRY_HOIST:
             o0, o1 = entry.operations
             eq_h = opt.CspLinearEquality(
-                left_weights=tuple(int(ch.hoisted) for ch in choices[o0]),
-                right_weights=tuple(int(ch.hoisted) for ch in choices[o1]),
+                tuple(int(ch.hoisted) for ch in choices[o0]),
+                tuple(int(ch.hoisted) for ch in choices[o1]),
             )
             eq_t = opt.CspLinearEquality(
-                left_weights=tuple(ch.tile for ch in choices[o0]),
-                right_weights=tuple(ch.tile for ch in choices[o1]),
+                tuple(ch.tile for ch in choices[o0]), tuple(ch.tile for ch in choices[o1])
             )
             return opt.CspAllowed(entry.name, entry.operations, equalities=(eq_h, eq_t))
         return opt.CspAllowed(entry.name, entry.operations, tuples=entry.tuples)

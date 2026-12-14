@@ -47,7 +47,7 @@ def partition(
     layouts = {t.name: t for t in schedule.tensors}
     orig_sites, _, _ = pg.loops.collect_sites(schedule.body, schedule.counts, layouts)
     joined = visa.join([site.run for site in orig_sites])
-    max_depth = max(1, sum(1 for entry in envelope.axes if len(entry.span) > 1))
+    max_depth = max(2, sum(1 for entry in envelope.axes if len(entry.span) > 1))
     deadline = time.monotonic() + max(0.2, budget.microseconds * 1e-6)
     query = RegionQuery(envelope, resolved, budget, deadline=deadline)
     initial = partition_region(schedule, joined, query, max_depth)
@@ -92,7 +92,7 @@ def partition_region(
             ctx,
             (lo_b.schedule, lo_b.program, lo_b.solution.assignment),
             (hi_b.schedule, hi_b.program, hi_b.solution.assignment),
-            bool(lo_b.fission or hi_b.fission),
+            lo_b.fission != hi_b.fission,
             query.tolerance,
         )
         lo_t = corner_targets_of(lo_b.program, lo_b.solution.assignment)
@@ -137,7 +137,7 @@ def partition_region(
     )
     sub_lo = sw.slice_envelope(env, win.ctx.axis_idx, range(lo, th + 1))
     sub_hi = sw.slice_envelope(env, win.ctx.axis_idx, range(th + 1, hi + 1))
-    if len(var_axes) == 1 or depth <= 1:
+    if depth <= 1:
         use_ct = query.remaining().microseconds > 6_000_000.0
         lo_b, hi_b = query.slice_query(sub_lo, 0.12).budget, query.slice_query(sub_hi, 0.12).budget
         lo_ct = (

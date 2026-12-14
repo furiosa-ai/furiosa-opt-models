@@ -55,8 +55,15 @@ def refine_interior(
             eff = pg.fission.apply_fission(eff, reg.fission) or eff
         return eff
 
+    narrow = query.target.machine.chip.cluster.pe.tu.te.narrow_rows
+
     def interior_scan_points(lo: int, hi: int, tiles: tuple[int, ...]) -> tuple[int, ...]:
-        raw = collect_breakpoints(lo, hi, tiles, extra=((lo + hi) // 2,))
+        extra = (
+            ((lo + hi) // 2, narrow, narrow + 1)
+            if lo <= narrow < hi and any(t > narrow for t in tiles)
+            else ((lo + hi) // 2,)
+        )
+        raw = collect_breakpoints(lo, hi, tiles, extra=extra)
         mids = tuple((a + b) // 2 for a, b in zip(raw, raw[1:], strict=False))
         pts = tuple(sorted({x for x in (*raw, *mids) if lo < x < hi}))
         if len(pts) <= 24:

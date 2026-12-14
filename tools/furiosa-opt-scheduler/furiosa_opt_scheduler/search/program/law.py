@@ -102,6 +102,7 @@ class AllowedKind(StrEnum):
     TABLE = "table"
     TILE_LOCK = "tile_lock"
     CARRY_HOIST = "carry_hoist"
+    GROUP_LOCK = "group_lock"
 
 
 @dataclass(frozen=True, slots=True)

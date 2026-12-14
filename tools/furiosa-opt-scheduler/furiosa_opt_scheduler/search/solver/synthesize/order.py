@@ -55,52 +55,28 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
         )
 
     def bundle_defs_uses(steps: tuple[Step, ...]) -> tuple[frozenset[str], frozenset[str]]:
-        defs: set[str] = set()
-        uses: set[str] = set()
+        defs, uses = set[str](), set[str]()
 
-        def walk_uses(body: tuple[Step, ...], bound: set[str]) -> None:
+        def walk_uses(body: tuple[Step, ...], bound: set[str], top: bool = False) -> None:
             for s in body:
                 if isinstance(s, Run):
-                    for opnd in s.operands:
-                        if opnd.name not in bound:
-                            uses.add(opnd.name)
-                    bound.add(s.bind)
-                    bound.update(s.all_outputs())
+                    uses.update(opnd.name for opnd in s.operands if opnd.name not in bound)
+                    names = (s.bind, *s.all_outputs())
+                    if top:
+                        defs.update(names)
+                    bound.update(names)
                 elif isinstance(s, Each):
-                    for nm in unpack_names(s.init):
-                        if nm not in bound:
-                            uses.add(nm)
-                    inner = set(bound)
-                    inner.update(unpack_names(s.carry))
-                    walk_uses(s.body, inner)
-                    bound.update(unpack_names(s.bind))
+                    uses.update(nm for nm in unpack_names(s.init) if nm not in bound)
+                    walk_uses(s.body, bound | set(unpack_names(s.carry)))
+                    b_names = unpack_names(s.bind)
+                    if top:
+                        defs.update(b_names)
+                    bound.update(b_names)
                 else:
                     walk_uses(s.then_body, set(bound))
                     walk_uses(s.else_body, set(bound))
 
-        local_bound: set[str] = set()
-        for step in steps:
-            if isinstance(step, Run):
-                for opnd in step.operands:
-                    if opnd.name not in local_bound:
-                        uses.add(opnd.name)
-                defs.add(step.bind)
-                defs.update(step.all_outputs())
-                local_bound.add(step.bind)
-                local_bound.update(step.all_outputs())
-            elif isinstance(step, Each):
-                for nm in unpack_names(step.init):
-                    if nm not in local_bound:
-                        uses.add(nm)
-                inner = set(local_bound)
-                inner.update(unpack_names(step.carry))
-                walk_uses(step.body, inner)
-                b_names = unpack_names(step.bind)
-                defs.update(b_names)
-                local_bound.update(b_names)
-            else:
-                walk_uses(step.then_body, set(local_bound))
-                walk_uses(step.else_body, set(local_bound))
+        walk_uses(steps, set(), top=True)
         return frozenset(defs), frozenset(uses)
 
     def bundle_runs(steps: tuple[Step, ...]) -> list[Run]:
@@ -117,6 +93,7 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
 
     n = len(bundles)
     prod: dict[str, int] = {}
+    defs_list: list[frozenset[str]] = []
     uses_list: list[frozenset[str]] = []
     shifts: list[int] = []
     priorities: list[tuple[int, int, int]] = []
@@ -124,6 +101,7 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
         defs, uses = bundle_defs_uses(bundle)
         for nm in defs:
             prod[nm] = i
+        defs_list.append(defs)
         uses_list.append(uses)
         if len(bundle) == 1 and isinstance(bundle[0], Run):
             run = bundle[0]
@@ -179,13 +157,70 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
                 add_edge(last_effect, i)
             last_effect = i
 
+    is_dma = [
+        len(b) == 1 and isinstance(b[0], Run) and b[0].dma is not None
+        and b[0].tu is None and not b[0].operands
+        for b in bundles
+    ]  # fmt: skip
+    is_each = [any(isinstance(st, Each) for st in b) for b in bundles]
+    rem_dma, rem_each = sum(is_dma), sum(is_each)
+    pending_dmas: list[int] = []
+
     heap = [priorities[i] for i in range(n) if indeg[i] == 0]
     heapq.heapify(heap)
     ordered, visited = list[Step](), set[int]()
+
+    def pop_by(
+        want_dma: bool, max_pri: int | None, blocked: frozenset[str], shifted: bool
+    ) -> int | None:
+        held: list[tuple[int, int, int]] = []
+        found: int | None = None
+        while heap:
+            item = heapq.heappop(heap)
+            idx = item[2]
+            ok = is_dma[idx] == want_dma and (
+                not want_dma
+                or (
+                    not (defs_list[idx] & blocked)
+                    and (not shifted or shifts[idx] > 0)
+                    and (max_pri is None or item[0] <= max_pri)
+                )
+            )
+            if ok:
+                found = idx
+                break
+            held.append(item)
+        for item in held:
+            heapq.heappush(heap, item)
+        return found
+
     while heap:
-        _, _, cur = heapq.heappop(heap)
+        # Interleave one independent DMA per loop so prereq DMAs never block next-loop overlap.
+        next_e = min((item for item in heap if is_each[item[2]]), default=None)
+        e_uses = uses_list[next_e[2]] if next_e is not None else frozenset[str]()
+        indep = (
+            sum(1 for d in pending_dmas if not (defs_list[d] & e_uses))
+            if next_e is not None
+            else len(pending_dmas)
+        )
+        cur: int | None = None
+        if indep >= 1 and rem_each > 0 and rem_dma <= rem_each - 1:
+            cur = pop_by(False, None, e_uses, False)
+        elif indep == 0 and rem_each > 0 and is_each[heap[0][2]]:
+            cap = None if rem_dma >= rem_each else heap[0][0]
+            cur = pop_by(True, None, e_uses, True)
+            if cur is None:
+                cur = pop_by(True, cap, e_uses, False)
+        if cur is None:
+            cur = heapq.heappop(heap)[2]
         visited.add(cur)
         ordered.extend(bundles[cur])
+        if is_dma[cur]:
+            pending_dmas.append(cur)
+            rem_dma -= 1
+        elif is_each[cur]:
+            pending_dmas.clear()
+            rem_each -= 1
         for nxt in adj[cur]:
             indeg[nxt] -= 1
             if indeg[nxt] == 0:

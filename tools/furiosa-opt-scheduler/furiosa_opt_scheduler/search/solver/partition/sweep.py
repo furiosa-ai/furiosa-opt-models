@@ -27,6 +27,7 @@ class ChoicePoint(NamedTuple):
     tile: int
     hoisted: bool
     shift_max: int = 0
+    group_rows: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,7 +58,7 @@ class AxisEvaluation:
 
     @property
     def needs_split(self) -> bool:
-        return self.is_cap or not self.cover.single_covers or self.has_fission
+        return self.is_cap or not self.cover.single_covers
 
 
 def evaluate_axis(
@@ -96,8 +97,13 @@ def evaluate_axis(
         )
 
     cap_th = dm_threshold() if is_cap else None
-    extra = (cap_th, cap_th + 1) if cap_th is not None else ()
-    pts = collect_breakpoints(lo, hi, collect_tiles(lower_program, upper_program), extra=extra)
+    tiles = collect_tiles(lower_program, upper_program)
+    narrow = ctx.target.machine.chip.cluster.pe.tu.te.narrow_rows
+    extra = (
+        *((cap_th, cap_th + 1) if cap_th is not None else ()),
+        *((narrow, narrow + 1) if lo <= narrow < hi and any(t > narrow for t in tiles) else ()),
+    )
+    pts = collect_breakpoints(lo, hi, tiles, extra=extra)
     cover = breakpoint_cover(
         (lo, hi),
         lambda x: eval_point(ctx, lower_schedule, lower_sig, x, check_dm=is_cap),
@@ -204,40 +210,31 @@ def eval_point(
 
 def match_choice(choices: tuple[Choice, ...], pt: ChoicePoint) -> Choice | None:
     """Matches a `ChoicePoint` signature to the closest compatible `Choice` in `choices`."""
-    matched = next(
-        (
-            ch
-            for ch in choices
-            if ChoicePoint(ch.unit, ch.memory, ch.tile, ch.hoisted, ch.shift_max) == pt
-        ),
-        next((ch for ch in choices if (ch.tile, ch.hoisted) == (pt.tile, pt.hoisted)), None),
+    for c in choices:
+        if ChoicePoint(c.unit, c.memory, c.tile, c.hoisted, c.shift_max, c.group_rows) == pt:
+            return c
+    key = (pt.tile, pt.hoisted, pt.group_rows)
+    if by_key := next((c for c in choices if (c.tile, c.hoisted, c.group_rows) == key), None):
+        return by_key
+    hg = (pt.hoisted, pt.group_rows)
+    return max(
+        (c for c in choices if (c.hoisted, c.group_rows) == hg and c.tile <= pt.tile),
+        key=lambda c: c.tile,
+        default=None,
     )
-    if matched is None:
-        same_h = [ch for ch in choices if ch.hoisted == pt.hoisted and ch.tile <= pt.tile]
-        matched = max(same_h, key=lambda ch: ch.tile, default=None)
-    return matched
 
 
 def collect_tiles(lower_program: Program, upper_program: Program) -> tuple[int, ...]:
     """Collects sorted nontrivial tile widths across endpoint programs."""
-    return tuple(
-        sorted(
-            {
-                t
-                for prog in (lower_program, upper_program)
-                for _, dom in prog.variables.tile_domains
-                for t in dom
-                if t > 1
-            }
-        )
-    )
+    doms = (*lower_program.variables.tile_domains, *upper_program.variables.tile_domains)
+    return tuple(sorted({t for _, dom in doms for t in dom if t > 1}))
 
 
 def choice_sig(program: Program, assignment: Assignment) -> tuple[ChoicePoint, ...]:
     """Extracts the per-operation `ChoicePoint` signature from a solved `Assignment`."""
     chs = program.parameters.choices
     return tuple(
-        ChoicePoint(ch.unit, ch.memory, ch.tile, ch.hoisted, ch.shift_max)
+        ChoicePoint(ch.unit, ch.memory, ch.tile, ch.hoisted, ch.shift_max, ch.group_rows)
         for c in assignment.operations
         for ch in (chs[c.operation][int(c.choice)],)
     )

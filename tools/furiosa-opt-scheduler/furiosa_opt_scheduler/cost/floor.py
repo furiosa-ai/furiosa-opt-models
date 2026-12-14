@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from ..ir import work
 from ..ir.mapping import DpePrecision
-from ..ir.schedule import ScheduleIr
+from ..ir.schedule import Branch, Each, Run, ScheduleIr, Step
 from ..ir.visa import VisaIr
 from ..machine import Duration, Machine
 from .timeline import Shape
@@ -38,12 +39,12 @@ class Floor:
 class WorkTotals:
     """Monoid aggregating physical work volumes across origins at a concrete shape."""
 
-    hbm: int = 0
+    hbm: float = 0.0
     dpe: float = 0.0
     max_dpe: float = 0.0
-    ve: int = 0
-    max_ve: int = 0
-    link: int = 0
+    ve: float = 0.0
+    max_ve: float = 0.0
+    link: float = 0.0
 
     def __add__(self, other: WorkTotals) -> WorkTotals:
         return WorkTotals(
@@ -60,7 +61,7 @@ class WorkTotals:
         return replace(self, max_dpe=self.dpe, max_ve=self.ve)
 
     @classmethod
-    def of(cls, item: work.Item, machine: Machine, mult: int = 1) -> WorkTotals:
+    def of(cls, item: work.Item, machine: Machine, mult: float = 1.0) -> WorkTotals:
         """Projects one hardware work item scaled by execution count `mult`."""
         match item:
             case work.Hbm():
@@ -81,14 +82,59 @@ class WorkTotals:
 
 def floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine) -> Floor:
     """Computes the physical lower bound across HBM, DPE, VE, DM capacity, and link ceilings."""
-    counts = schedule.trip_counts(dict(shape.axes))
+    extents = dict(shape.axes)
+    counts = schedule.trip_counts(extents)
+    narrow = machine.chip.cluster.pe.tu.te.narrow_rows
+
+    def tiled_count(steps: tuple[Step, ...]) -> int:
+        return sum(
+            int(s.tile is not None) + tiled_count(s.body)
+            if isinstance(s, Each)
+            else max(tiled_count(s.then_body), tiled_count(s.else_body))
+            if isinstance(s, Branch)
+            else 0
+            for s in steps
+        )
+
+    solo_tiled = tiled_count(schedule.body) == 1 and len(extents) == 1
+    solo_ext = next(iter(extents.values())) if solo_tiled else 0
+    sub_scales: dict[str, float] = {}
+
+    def walk_scales(body: tuple[Step, ...], active: tuple[tuple[str, float], ...]) -> None:
+        for step in body:
+            match step:
+                case Run():
+                    r_axes = {ax for ax, _ in step.axes}
+                    fac = math.prod(f for ax, f in active if ax in r_axes)
+                    for key in (step.named, step.bind):
+                        sub_scales[key] = min(sub_scales.get(key, 1.0), fac)
+                case Each():
+                    nxt = active
+                    if step.tile is not None and step.tile > narrow:
+                        has_ext = step.axis in extents or step.count in extents or solo_tiled
+                        ext = extents.get(step.axis, extents.get(step.count, solo_ext))
+                        if has_ext and 0 < ext < step.tile:
+                            grps = (ext + narrow - 1) // narrow
+                            t_grps = (step.tile + narrow - 1) // narrow
+                            nxt = (*active, (step.axis, grps / t_grps))
+                    walk_scales(step.body, nxt)
+                case Branch():
+                    take = extents.get(step.axis, 0) <= step.threshold
+                    walk_scales(step.then_body if take else step.else_body, active)
+
+    if extents:
+        walk_scales(schedule.body, ())
+
     grouped: dict[str, list[work.Item]] = defaultdict(list)
     for item in visa.graph.items:
         grouped[item.origin].append(item)
 
     totals = sum(
         (
-            sum((WorkTotals.of(it, machine, mult) for it in items), WorkTotals()).as_origin()
+            sum(
+                (WorkTotals.of(it, machine, mult * sub_scales.get(orig, 1.0)) for it in items),
+                WorkTotals(),
+            ).as_origin()
             for orig, items in grouped.items()
             if (mult := counts.get(orig, 1)) > 0
         ),

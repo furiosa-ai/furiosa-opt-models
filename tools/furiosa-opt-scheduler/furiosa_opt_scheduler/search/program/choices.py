@@ -164,9 +164,12 @@ def build_choices(
                 if (hoisted and is_carry)
                 else float(ot if (hoisted and is_inv) else max(1, ot * trips_by_s[s]))
             )
-            total = sum(
-                (duration(item.scale(scale), bus, domain.machine) for item in items),
-                Interval.ZERO,
+            total = (
+                sum(
+                    (duration(item.scale(scale), bus, domain.machine) for item in items),
+                    Interval.ZERO,
+                )
+                * group_scale
             )
             if mem is MemorySpace.HBM and has_dm and tb > 0:
                 spill = work.Hbm(op.named, tb, 256, work.HbmDirection.WRITE, Engine.TDMA)
@@ -183,15 +186,15 @@ def build_choices(
             )
 
         sram = domain.machine.chip.cluster.pe.sram
+        narrow = domain.machine.chip.cluster.pe.tu.te.narrow_rows
+        axis_dep = each is not None and not is_inv and each.axis in {ax for ax, _ in run.axes}
         dm_lim = domain.dm_limit or domain.machine.chip.dm
         reg_db_ok = all(
             2 * t <= sram.trf and 2 * v <= sram.vrf for t, v in zip(trf_by_s, vrf_by_s, strict=True)
         )
         in_e = site.enclosing[-1] if site.enclosing else None
         cnt_b = domain.count_bounds.get(in_e.count) if in_e and in_e.tile is None else None
-        trf_ok = (not trf_live and trf_max == 0) or (
-            cnt_b is not None and cnt_b >= 2 and cnt_b % 2 == 0
-        )
+        trf_ok = (not trf_live and trf_max == 0) or bool(cnt_b and cnt_b >= 2 and cnt_b % 2 == 0)
         built: list[Choice] = []
         for tile in tiles:
             one_trip = each is None or all(
@@ -203,11 +206,8 @@ def build_choices(
                 for e in site.enclosing
                 if e.tile is not None and e.tile > 0
             )
-            hoist_opts = (
-                (False, True)
-                if ((is_inv and max_ext > tiles[0]) or (is_carry and carry_ok))
-                else (False,)
-            )
+            can_hoist = (is_inv and max_ext > tiles[0]) or (is_carry and carry_ok)
+            hoist_opts = (False, True) if can_hoist else (False,)
             scale = tile_scale(base_tile, tile, is_inv)
             tb_by_s = tuple(scaled_dm(layout, ext, scale, fallback_dm) for ext in ext_list)
             trips_by_s = tuple(
@@ -215,33 +215,34 @@ def build_choices(
                 for ext in ext_list
             )
             dm_db_ok = all(2 * tb <= dm_lim for tb in tb_by_s)
-            for hoisted in hoist_opts:
-                outer_smax = int(domain.has_loop and not run.operands and (hoisted or one_trip))
-                for unit in op.legal_units:
-                    for mem in mems:
-                        db_ok = (
-                            op.inner_shift
-                            and trf_ok
-                            and reg_db_ok
-                            and (mem is not MemorySpace.DM or dm_db_ok)
-                        )
-                        variants = ((0, 1), (1, 2)) if db_ok else ((outer_smax, 1),)
-                        for bus in buses:
-                            if (
-                                mem is not MemorySpace.HBM
-                                and not (has_hbm or dma_only)
-                                and bus == MemoryContention.CONTENDED
-                            ):
-                                continue
-                            for smax, buf in variants:
-                                costs = tuple(
-                                    shape_cost(bus, mem, hoisted, s, buf)
-                                    for s in range(len(domain.shapes))
-                                )
-                                built.append(Choice(
-                                    ChoiceId(len(built)), unit, bus, mem, tile, hoisted, smax,
-                                    costs, code_size, eng, trf_live, vrf_live,
-                                ))  # fmt: skip
+            groups = (narrow, 0) if (axis_dep and tile > narrow and max_ext <= narrow) else (0,)
+            base_grps = max(1, (base_tile + narrow - 1) // narrow)
+            for grp in groups:
+                group_scale = 1.0 / base_grps if grp > 0 else 1.0
+                for hoisted in hoist_opts:
+                    outer_smax = int(domain.has_loop and not run.operands and (hoisted or one_trip))
+                    for unit in op.legal_units:
+                        for mem in mems:
+                            db_ok = (
+                                op.inner_shift and trf_ok and reg_db_ok
+                                and (mem is not MemorySpace.DM or dm_db_ok)
+                            )  # fmt: skip
+                            variants = ((0, 1), (1, 2)) if db_ok else ((outer_smax, 1),)
+                            for bus in buses:
+                                if (
+                                    mem is not MemorySpace.HBM and not (has_hbm or dma_only)
+                                    and bus == MemoryContention.CONTENDED
+                                ):  # fmt: skip
+                                    continue
+                                for smax, buf in variants:
+                                    costs = tuple(
+                                        shape_cost(bus, mem, hoisted, s, buf)
+                                        for s in range(len(domain.shapes))
+                                    )
+                                    built.append(Choice(
+                                        ChoiceId(len(built)), unit, bus, mem, tile, hoisted, smax,
+                                        costs, code_size, eng, trf_live, vrf_live, grp,
+                                    ))  # fmt: skip
         return tuple(built)
 
     return tuple(

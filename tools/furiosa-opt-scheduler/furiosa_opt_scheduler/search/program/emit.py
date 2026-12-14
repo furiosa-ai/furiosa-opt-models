@@ -31,23 +31,27 @@ def allowed_laws(
             for k in members[1:]:
                 pairs = tuple(
                     (int(c0.id), int(ck.id))
-                    for c0 in choices[a]
-                    for ck in choices[k]
-                    if c0.tile == ck.tile
-                )
+                    for c0 in choices[a] for ck in choices[k] if c0.tile == ck.tile
+                )  # fmt: skip
                 yield law.Allowed(f"tile_{a}_{k}", (a, k), pairs, AllowedKind.TILE_LOCK)
+        grouped = [i for i in members if len({c.group_rows for c in choices[i]}) > 1]
+        if len(grouped) >= 2:
+            g0 = grouped[0]
+            for gk in grouped[1:]:
+                gpairs = tuple(
+                    (int(c0.id), int(ck.id))
+                    for c0 in choices[g0] for ck in choices[gk] if c0.group_rows == ck.group_rows
+                )  # fmt: skip
+                yield law.Allowed(f"group_{g0}_{gk}", (g0, gk), gpairs, AllowedKind.GROUP_LOCK)
         cin = next((i for i in members if sites[i].hoist_kind == HoistKind.CARRY_IN), None)
         cout = next((i for i in members if sites[i].hoist_kind == HoistKind.CARRY_OUT), None)
         if cin is not None and cout is not None:
             cpairs = tuple(
-                (int(c0.id), int(c1.id))
-                for c0 in choices[cin]
-                for c1 in choices[cout]
+                (int(c0.id), int(c1.id)) for c0 in choices[cin] for c1 in choices[cout]
                 if c0.hoisted == c1.hoisted and c0.tile == c1.tile
-            )
-            yield law.Allowed(
-                f"carry_hoist_{cin}_{cout}", (cin, cout), cpairs, AllowedKind.CARRY_HOIST
-            )
+            )  # fmt: skip
+            name = f"carry_hoist_{cin}_{cout}"
+            yield law.Allowed(name, (cin, cout), cpairs, AllowedKind.CARRY_HOIST)
 
 
 def duration_laws(
@@ -112,12 +116,8 @@ def precedence_laws(
             add("phase", prev, dst)
     prev_ends = {site.prev_end_bind for site in sites if site.prev_end_bind}
     for src, site in enumerate(sites):
-        if (
-            site.loop_end_bind in prev_ends
-            and (end_i := by_bind.get(site.loop_end_bind)) is not None
-            and src != end_i
-            and not op_consumers(params, src)
-        ):
+        end_i = by_bind.get(site.loop_end_bind) if site.loop_end_bind in prev_ends else None
+        if end_i is not None and src != end_i and not op_consumers(params, src):
             add("pclose", src, end_i)
     for edge in visa.graph.edges:
         src, dst = by_name.get(edge.source, -1), by_name.get(edge.target, -1)
