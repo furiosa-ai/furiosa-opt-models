@@ -14,6 +14,8 @@ on:
       image: {description: Immutable OCI digest reference of the runner image., value: '${{ jobs.compiler.outputs.image }}'}
       sdk-source: {description: 'Where downstream jobs fetch the Rust SDK archive (`release` or `artifact`).', value: '${{ jobs.compiler.outputs.sdk-source }}'}
       archive-source: {description: 'Where downstream jobs fetch the Rust test archive (`s3` or `artifact`).', value: '${{ jobs.compiler.outputs.archive-source }}'}
+      archive-run-id: {description: 'Run that produced the Rust test archive.', value: '${{ jobs.rust.outputs.archive-run-id }}'}
+      archive-run-attempt: {description: 'Attempt that produced the Rust test archive.', value: '${{ jobs.rust.outputs.archive-run-attempt }}'}
 
 permissions: {contents: read, packages: read}
 
@@ -116,6 +118,9 @@ jobs:
   rust:
     needs: compiler
     if: inputs.suites || inputs.reference
+    outputs:
+      archive-run-id: ${{ steps.archive_producer.outputs.run_id }}
+      archive-run-attempt: ${{ steps.archive_producer.outputs.run_attempt }}
     runs-on: furiosa-opt-models-container
     container:
       image: ${{ needs.compiler.outputs.image }}
@@ -123,6 +128,13 @@ jobs:
     # Budgets: warm allows adding several new kernels; cold compiles every kernel on a compiler bump.
     timeout-minutes: ${{ needs.compiler.outputs.cold-rust == 'true' && 90 || 35 }}
     steps:
+      - name: Record Rust archive producer identity
+        id: archive_producer
+        if: inputs.suites
+        run: |
+          echo "run_id=$GITHUB_RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "run_attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
       - name: Check out sources
         uses: actions/checkout@v4
         with: {ref: '${{ inputs.ref }}'}
@@ -224,9 +236,12 @@ jobs:
 
       - name: Upload Rust test archive to S3
         if: inputs.suites && needs.compiler.outputs.archive-source == 's3'
+        env:
+          ARCHIVE_RUN_ID: ${{ steps.archive_producer.outputs.run_id }}
+          ARCHIVE_RUN_ATTEMPT: ${{ steps.archive_producer.outputs.run_attempt }}
         run: >-
           uvx --from awscli aws s3 cp rust.tar.zst
-          "${CACHE_URI%/}/tmp/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}/rust.tar.zst"
+          "${CACHE_URI%/}/tmp/${ARCHIVE_RUN_ID}-${ARCHIVE_RUN_ATTEMPT}/rust.tar.zst"
           --region "$AWS_REGION" --only-show-errors
 
       - name: Upload Rust test archive
