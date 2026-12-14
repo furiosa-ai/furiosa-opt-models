@@ -38,7 +38,7 @@ def _spec(engine_id: str) -> Any:
     config = OffloadingConfig(
         groups=(OffloadingGroupConfig(tokens_per_block=1, layer_names=("layers.0",), group_id=0),),
         worker_kv_bytes_per_block=PAGE_BYTES,
-        enable_kv_events=False,
+        enable_kv_cache_events=False,
         extra_config={
             "cpu_bytes_to_use": 2 * PAGE_BYTES,
             "secondary_tiers": [{"type": "mooncake"}],
