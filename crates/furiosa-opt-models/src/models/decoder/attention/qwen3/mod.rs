@@ -486,8 +486,7 @@ type HeadNorm<S, X> = full::HeadNorm<
     F32<EPSILON>,
 >;
 
-type Embed<S, X> = Named<
-    "embed_tokens",
+type Embed<S, X> = <S as Front>::Table<
     Embedding<
         Vocabulary<S>,
         Hidden<S>,
