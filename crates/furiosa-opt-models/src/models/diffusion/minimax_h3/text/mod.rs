@@ -15,15 +15,17 @@ use crate::modules::{attention, language::Backbone, transformer};
 use crate::ops::{
     attention::gqa::causal::Causal,
     embedding,
-    normalization::{PerRow, RmsNorm},
+    linear::Blocked,
+    normalization::{Chunk as NormChunk, PerRow, RmsNorm},
     pointwise::{activation::Silu, add::Add},
 };
 use crate::tensor::{
     form::Weight,
+    mapping::Reshape,
     memory::{Hbm, Memory},
     parallel::{Parallel, Parallelism},
 };
-use crate::{Layers, Rolled};
+use crate::{Layers, Rolled, Sequential};
 use furiosa_opt_std::prelude::*;
 
 pub mod launch;
@@ -58,7 +60,7 @@ pub type Attention<P = Parallel<4>, X = Hbm> = attention::Full<
     attention::Positioned<
         attention::NormalizedQkv<
             attention::Projection<
-                Named<"q_proj", Heads<QueryWidth, Queries, P, X>>,
+                Named<"q_proj", BlockedHeads<QueryWidth, Queries, P, X>>,
                 Named<"k_proj", Heads<KvWidth, KvHeads, P, X>>,
                 Named<"v_proj", Heads<KvWidth, KvHeads, P, X>>,
             >,
@@ -92,6 +94,20 @@ type Norm<W, P, X> = RmsNorm<
     EPSILON,
     Chips<P>,
     Weight<m![W], Chips<P>, <X as Memory>::Tensor<bf16, Chips<P>, m![W]>>,
+>;
+type BlockedHeads<Width, Count, P, X> = Sequential<
+    Blocked<
+        decoder::Projection<
+            ShardedAffine<Hidden, Width>,
+            Hidden,
+            Local<P, Width>,
+            bf16,
+            Chips<P>,
+            X,
+        >,
+        NormChunk<Head>,
+    >,
+    Reshape<decoder::HeadView<Local<P, Count>, Head>>,
 >;
 type Heads<Width, Count, P, X> = decoder::Heads<
     ShardedAffine<Hidden, Width>,

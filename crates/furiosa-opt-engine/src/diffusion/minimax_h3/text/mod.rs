@@ -3,8 +3,9 @@
 use super::flight::Flight;
 use crate::forward_four;
 use crate::residency::{Cells, Resident, SharedDevice, block_on};
-use furiosa_opt_models::models::decoder::attention::Head;
-use furiosa_opt_models::models::diffusion::minimax_h3::{packing::DEFAULT_MAX_TEXT, text};
+use furiosa_opt_models::models::diffusion::minimax_h3::{
+    config::TextEncoder, packing::DEFAULT_MAX_TEXT, text,
+};
 use furiosa_opt_models::ops::attention::gqa::causal::diagonal_mask;
 use furiosa_opt_models::tensor::memory::alias;
 use furiosa_opt_models::tensor::parallel::Parallel;
@@ -14,8 +15,7 @@ use std::{io, sync::Arc};
 use budget::Fit;
 pub(crate) use budget::Limits;
 use text::launch::{
-    ChunkRows, Coordinates, DiagonalMask, Embed, HiddenChunk, Layer, PrepareRotation,
-    RotationTable, Tokens,
+    ChunkRows, DiagonalMask, Embed, HiddenChunk, Layer, RotationTable, Tokens, rotation_table,
 };
 pub(crate) use weights::Weights;
 
@@ -47,32 +47,18 @@ impl Encoder {
         device: SharedDevice,
         limits: Limits,
     ) -> io::Result<Self> {
-        let Weights {
-            body,
-            positions,
-            capacity,
-        } = weights;
+        let Weights { body, capacity } = weights;
         let owner = Resident::<text::Body>::new(body);
         let embedding = owner.part::<text::Embedding>("embedding", |tree| &tree.embedding.0);
         let layers: [_; text::LAYERS] = std::array::from_fn(|at| {
             owner.part::<text::Layer>(&format!("layers.{at}"), |tree| &tree.body.layers[at])
         });
         owner.pin()?;
-        let positions = Resident::<text::position::Positions>::new(positions);
-        positions.pin()?;
         device.with_device(|device| {
             Loadable::<(&mut Device, &Embed<'_, '_>, (), &mut (), &Tokens)>::load(
                 forward_four,
                 device,
             )
-            .map_err(io::Error::other)?;
-            Loadable::<(
-                &mut Device,
-                &PrepareRotation<'_, '_>,
-                (),
-                &mut (),
-                &Coordinates,
-            )>::load(forward_four, device)
             .map_err(io::Error::other)?;
             Loadable::<(&mut Device, &Layer<'_, '_>, &Tokens, &mut (), HiddenChunk)>::load(
                 forward_four,
@@ -86,15 +72,19 @@ impl Encoder {
         // The request budget adds the prompt image and two hidden-row buffers.
         let start = available()?;
         let mask = diagonal_mask::<ChunkRows>();
-        let mask = device.with_device(|device| {
-            block_on(mask.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)
+        let [low, high] = rotation_table(TextEncoder::ROPE_THETA);
+        let (mask, rotation) = device.with_device(|device| {
+            let mask =
+                block_on(mask.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
+            let low =
+                block_on(low.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
+            let high =
+                block_on(high.to_hbm(&mut device.pdma).into_future()).map_err(io::Error::other)?;
+            Ok((mask, (low, high)))
         })?;
         device.upload(&embedding)?;
         // Each admission is awaited outside the shared device context lock.
         device.admit(&embedding)?.landed().await?;
-        let rotation = prepare_rotation(&device, &positions).await?;
-        positions.to_host()?;
-        drop(positions);
         let embedded = available()?;
         device.upload(&layers[0])?;
         device.admit(&layers[0])?.landed().await?;
@@ -107,7 +97,7 @@ impl Encoder {
             .checked_sub(layered)
             .ok_or_else(|| io::Error::other("encoder layer allocation accounting changed"))?;
         let fit = Fit::measured(limits, start, fixed, layer, request_bytes, layers.len())?;
-        for layer in &layers[..fit.resident] {
+        for layer in layers[..fit.resident].iter().skip(1) {
             device.upload(layer)?;
             device.admit(layer)?.landed().await?;
         }
@@ -197,43 +187,6 @@ impl Encoder {
         }
         unreachable!("the encoder contains layers")
     }
-}
-
-async fn prepare_rotation(
-    device: &SharedDevice,
-    positions: &Resident<text::position::Positions>,
-) -> io::Result<RotationTable> {
-    device.upload(positions)?;
-    let ready = device.admit(positions)?.landed().await?;
-    let coordinates: Coordinates = device.with_device(|device| {
-        let rows = (0..ChunkRows::SIZE).flat_map(|row| std::iter::repeat_n(row as f32, Head::SIZE));
-        block_on(
-            HostTensor::<f32, m![ChunkRows, Head]>::from_vec(rows)
-                .to_hbm(&mut device.pdma)
-                .into_future(),
-        )
-        .map_err(io::Error::other)
-    })?;
-    let mut flight = Flight::new((coordinates, None), 1);
-    device.launch(ready, |launches, positions| {
-        let (coordinates, result) = flight.held_mut();
-        let (rotation, work) = launches.forward_tracked(
-            PrepareRotation(positions),
-            forward_four,
-            (),
-            &mut (),
-            &*coordinates,
-        )?;
-        *result = Some(rotation);
-        flight.submitted(work);
-        Ok(())
-    })?;
-    flight.wait().await?;
-    Ok(flight
-        .held_mut()
-        .1
-        .take()
-        .expect("rotation launch submitted"))
 }
 
 /// Prompt metadata uploaded at the explicit preparation boundary.

@@ -1,31 +1,11 @@
 //! Apply a row norm at the projection's panel or head layout.
 
 use super::{Blocked, Chunk, Element, Learned, RmsNorm, Spread};
-use crate::Op;
 use crate::ops::index::panels::{Count, FeaturePanels, read, read_heads};
 use crate::ops::rotary::NormalizedHeads;
-use crate::tensor::live::BlockPrefix;
+use crate::tensor::{live::BlockPrefix, mapping::Reshape};
+use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
-
-type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
-type N<R, T> = Symbol<Count<R, T>>;
-type NormPanel<W, T, C> = Spread<W, T, C>;
-
-impl<W: AxisName, const EPSILON: usize, C: M, P, R: AxisName, T: AxisName>
-    Op<&BlockPrefix<Rows<R, W, C>, R, T>> for RmsNorm<W, EPSILON, C, P>
-where
-    P: Learned<W, C>,
-{
-    type Output = BlockPrefix<FeaturePanels<W, Chunk<W>, R, T, C>, R, T>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        input: &BlockPrefix<Rows<R, W, C>, R, T>,
-    ) -> Self::Output {
-        input.with(normalize(device, self, input.value(), &input.with(())))
-    }
-}
 
 /// Panel-resident heads awaiting per-panel normalization and rotation in SRAM.
 pub struct DeferredHeadNorm<X, R: AxisName, T: AxisName, Norm> {
@@ -56,13 +36,55 @@ pub struct ProjectedHeads<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName
     HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
 );
 
-impl<R: AxisName, Heads: AxisName, H: AxisName, T: AxisName, C: M>
-    ProjectedHeads<R, Heads, H, T, C>
+impl<O, Heads, Head, R, T, C, Env>
+    Module<BlockPrefix<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>, Env, &mut ()>
+    for Reshape<m![Heads, Head]>
+where
+    O: AxisName,
+    Heads: AxisName,
+    Head: AxisName,
+    R: AxisName,
+    T: AxisName,
+    C: M,
 {
-    pub(crate) fn from_tensor(
-        tensor: HbmTensor<bf16, C, m![{ N<R, T> }, Heads, { Blocked<H, T> }]>,
-    ) -> Self {
-        Self(tensor)
+    type Output = BlockPrefix<ProjectedHeads<R, Heads, Head, T, C>, R, T>;
+
+    fn forward(
+        &self,
+        _: &mut Device,
+        _: Env,
+        _: &mut (),
+        input: BlockPrefix<FeaturePanels<O, Chunk<Head>, R, T, C>, R, T>,
+    ) -> Self::Output {
+        const {
+            assert!(O::SIZE == Heads::SIZE * Head::SIZE);
+            assert!(Head::SIZE.is_multiple_of(Chunk::<Head>::SIZE));
+        }
+        let work = input.with(());
+        // SAFETY: O == Heads * Head and each head holds whole norm feature chunks in stored order.
+        work.with(ProjectedHeads(unsafe {
+            input.into_value().into_inner().reshape()
+        }))
+    }
+}
+
+type Rows<R, W, C> = HbmTensor<bf16, C, m![R, W]>;
+type N<R, T> = Symbol<Count<R, T>>;
+type NormPanel<W, T, C> = Spread<W, T, C>;
+
+impl<W: AxisName, const EPSILON: usize, C: M, P, R: AxisName, T: AxisName>
+    Op<&BlockPrefix<Rows<R, W, C>, R, T>> for RmsNorm<W, EPSILON, C, P>
+where
+    P: Learned<W, C>,
+{
+    type Output = BlockPrefix<FeaturePanels<W, Chunk<W>, R, T, C>, R, T>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        input: &BlockPrefix<Rows<R, W, C>, R, T>,
+    ) -> Self::Output {
+        input.with(normalize(device, self, input.value(), &input.with(())))
     }
 }
 
@@ -150,7 +172,7 @@ fn heads<Heads: AxisName, H: AxisName, T: AxisName, C: M>(
 mod tests {
     use super::*;
     use crate::ops::index::panels::FeatureBlock;
-    use crate::ops::linear::rows::panels::project_heads;
+    use crate::ops::linear::rows::panels::blocked;
     use crate::ops::normalization::{EPSILON, UnitRmsNorm};
     use crate::tensor::form::Weight;
     use furiosa_opt_std::runtime::launch;
@@ -181,7 +203,15 @@ mod tests {
     ) -> HbmTensor<bf16, Chip, m![Heads, Panel, Head]> {
         let input: Input = FeaturePanels::from_tensor(input);
         let work = BlockPrefix::<(), Capacity, Panel>::try_over(Capacity::SIZE).unwrap();
-        let heads = project_heads::<_, _, Heads, Head, _, _, _, _>(device, weight, &input, &work);
+        let panels = blocked::<_, _, Chunk<Head>, _, _, _, _>(device, weight, &input, &work);
+        let heads = Module::forward(
+            &Reshape::<m![Heads, Head]>::default(),
+            device,
+            (),
+            &mut (),
+            work.with(panels),
+        )
+        .into_value();
         blocked_heads(device, norm, &heads, 1).to_hbm(&mut device.tdma)
     }
 

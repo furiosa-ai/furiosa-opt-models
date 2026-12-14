@@ -12,6 +12,7 @@ use crate::ops::{
         panels::{self, Count},
         scatter::Store,
     },
+    rotary::Rotation,
 };
 use crate::tensor::{
     live::{BlockPrefix, Live},
@@ -38,8 +39,8 @@ pub struct Tokens {
 }
 
 pub type HiddenChunk = Features<text::Hidden>;
-pub type Coordinates = HbmTensor<f32, Chips, m![ChunkRows, Head]>;
 pub type RotationTable = (Features<Head>, Features<Head>);
+pub type HostRotation = HostTensor<bf16, m![ChunkRows, Head]>;
 pub type DiagonalMask = causal::DiagonalMask<Chips, ChunkRows>;
 
 /// Gather the prompt's padded embedding panels. Padding uses a valid vocabulary ID.
@@ -53,10 +54,6 @@ pub struct Layer<'a, 'w: 'a> {
     pub rotation: &'a RotationTable,
     pub mask: &'a DiagonalMask,
 }
-
-/// Prepare the encoder's absolute text positions once at device placement.
-#[derive(DeviceSend)]
-pub struct PrepareRotation<'a, 'w: 'a>(pub &'a text::position::Positions<&'w Hbm>);
 
 impl Module<&Tokens, (), &mut ()> for Embed<'_, '_> {
     type Output = HiddenChunk;
@@ -98,31 +95,10 @@ impl Module<HiddenChunk, &Tokens, &mut ()> for Layer<'_, '_> {
             read: self.mask,
         };
         let work = Work::read(&tokens.blocks);
-        let mut state = (((((), ((), ()), ((), ())),), ()), ());
+        let mut state = ((((((), ()), ((), ()), ((), ())),), ()), ());
         self.layer
             .forward(device, &context, &mut state, work.with(input))
             .into_value()
-    }
-}
-
-impl Module<&Coordinates, (), &mut ()> for PrepareRotation<'_, '_> {
-    type Output = RotationTable;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: (),
-        _: &mut (),
-        input: &Coordinates,
-    ) -> RotationTable {
-        let (mut low, mut high) = (HbmTensor::new(), HbmTensor::new());
-        for panel in 0..PanelCount::SIZE {
-            let rows = panels::read::<ChunkRows, KeyPanel, _, _, _>(input, panel);
-            let rotation = self.0.forward(device, (), &mut (), &rows);
-            panels::write(device, &mut low, panel, &rotation.low);
-            panels::write(device, &mut high, panel, &rotation.high);
-        }
-        (low, high)
     }
 }
 
@@ -136,11 +112,25 @@ type P = Parallel<4>;
 type Chips = <P as Parallelism>::Chip;
 type Features<W> = HbmTensor<bf16, Chips, m![ChunkRows, W]>;
 
+/// Build the static `[low, high]` rotary coefficient tables for positions `0..ChunkRows`.
+pub fn rotation_table(theta: f32) -> [HostRotation; 2] {
+    let (mut low, mut high) = (
+        Vec::with_capacity(ChunkRows::SIZE * Head::SIZE),
+        Vec::with_capacity(ChunkRows::SIZE * Head::SIZE),
+    );
+    for row in 0..ChunkRows::SIZE {
+        let (l, h) = Rotation::<Head>::coefficients(row, theta);
+        low.extend(l);
+        high.extend(h);
+    }
+    [HostTensor::from_vec(low), HostTensor::from_vec(high)]
+}
+
 #[cfg(test)]
 mod tests {
+    use super::super::super::config::TextEncoder;
     use super::*;
     use crate::load::{Checkpoint, Context, Load};
-    use crate::ops::rotary::{PairFrequencies, Rotation};
     use crate::tensor::{form::Weight, memory::alias};
     use furiosa_opt_std::runtime::launch;
     use text::{Hidden as Width, request::Prepared};
@@ -225,57 +215,6 @@ mod tests {
                         );
                     }
                 }
-            }
-        }
-    }
-
-    #[device(chip = 4)]
-    fn prepare_positions(
-        device: &mut Device,
-        positions: &text::position::Positions<&Hbm>,
-        coordinates: &Coordinates,
-    ) -> RotationTable {
-        PrepareRotation(positions).forward(device, (), &mut (), coordinates)
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn prepares_absolute_rotary_coefficients_through_the_last_panel() {
-        let mut device = crate::tests::open(prepare_positions.topology());
-        let frequencies = PairFrequencies::<Head>::unscaled::<Head>(10_000.0).unwrap();
-        let positions: text::position::Positions =
-            Load::load(&mut Context::new(&mut device), &frequencies).unwrap();
-        let borrowed: text::position::Positions<&Hbm> =
-            Load::load(&mut Context::new(None), &positions).unwrap();
-        let coordinates = HostTensor::<f32, m![{ Chips }, ChunkRows, Head]>::from_vec(
-            (0..Chips::SIZE * ChunkRows::SIZE * Head::SIZE)
-                .map(|at| (at / Head::SIZE % ChunkRows::SIZE) as f32),
-        )
-        .to_hbm(&mut device.pdma)
-        .await
-        .unwrap();
-        let (low, high) = launch(prepare_positions, (&mut device, &borrowed, &coordinates))
-            .await
-            .unwrap();
-        for (first_half, table) in [(true, low), (false, high)] {
-            let actual = table
-                .to_host::<m![{ Chips }, ChunkRows, Head]>(&mut device.pdma)
-                .await
-                .unwrap()
-                .into_vec();
-            for (index, got) in actual.iter().enumerate() {
-                let row = index / Head::SIZE % ChunkRows::SIZE;
-                let feature = index % Head::SIZE;
-                let half = Head::SIZE / 2;
-                let angle = row as f32 * frequencies.pairs()[feature % half];
-                let want = match (first_half, feature < half) {
-                    (true, false) => angle.sin(),
-                    (false, true) => -angle.sin(),
-                    _ => angle.cos(),
-                };
-                assert!(
-                    (got.to_f32() - want).abs() <= 1.0 / 128.0,
-                    "cell {index}: {got:?} != {want}"
-                );
             }
         }
     }
@@ -376,24 +315,10 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let (mut low, mut high) = (
-            Vec::with_capacity(ChunkRows::SIZE * Head::SIZE),
-            Vec::with_capacity(ChunkRows::SIZE * Head::SIZE),
-        );
-        for row in 0..ChunkRows::SIZE {
-            let (l, h) = Rotation::<Head>::coefficients(row, 1_000_000.0);
-            low.extend(l);
-            high.extend(h);
-        }
+        let [low, high] = rotation_table(TextEncoder::ROPE_THETA);
         let rotation = (
-            HostTensor::<bf16, m![ChunkRows, Head]>::from_vec(low)
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap(),
-            HostTensor::<bf16, m![ChunkRows, Head]>::from_vec(high)
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap(),
+            low.to_hbm(&mut device.pdma).await.unwrap(),
+            high.to_hbm(&mut device.pdma).await.unwrap(),
         );
 
         let prefix = 77;

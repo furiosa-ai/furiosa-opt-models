@@ -1,17 +1,26 @@
 //! Apply the existing projection tile to a prompt-sized row buffer.
 
 use super::{InDm, KeptOutputs, LiveProjection, PassOutputs, Result, RowBlock, Rows, Sink, Source};
-use crate::load::Named;
+use crate::load::{Load, Named};
 use crate::modules::feedforward::glu::Glu;
 use crate::modules::residual::Sum;
 use crate::ops::index::panels::{Count, FeatureBlock, FeaturePanels, read};
 use crate::ops::linear::Affine;
-use crate::ops::normalization::{Chunk as NormChunk, panels::ProjectedHeads};
 use crate::ops::pointwise::{activation::Silu, multiply::Multiply};
-use crate::tensor::{form::sharded::Sharded, live::BlockPrefix, mapping::Reshape};
-use crate::{Fork, Module, Op, Sequential, Then};
+use crate::tensor::{form::sharded::Sharded, live::BlockPrefix, memory::residency::Residency};
+use crate::{Fork, Module, Op, Then};
 use core::borrow::Borrow;
+use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+/// Store projected panel rows in contiguous feature blocks of width `Block`.
+#[derive(DeviceSend, Load, Residency)]
+#[residency(children(L))]
+pub struct Blocked<L, Block> {
+    #[load(rename = "")]
+    operation: L,
+    block: PhantomData<fn() -> Block>,
+}
 
 type Block<T> = Symbol<RowBlock<T>>;
 type N<R, T> = Symbol<Count<R, T>>;
@@ -230,38 +239,40 @@ where
         // SAFETY: I == Heads * Head flattens each row's contiguous heads into columns.
         let flat: PromptRows<R, I, C> =
             unsafe { input.value().view().reshape::<C, m![R, I]>().alias() };
-        input.with(linear(device, self.weight.tensor(), &flat, &input.with(())))
+        input.with(linear_from::<I, O, R, T, C, _>(
+            device,
+            self.weight.tensor(),
+            &Input(&flat, PhantomData::<T>),
+            &input.with(()),
+        ))
     }
 }
 
-impl<I, O, WholeI, WholeO, Heads, Head, H, R, T, C, W, Env>
-    Module<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>, Env, &mut ()>
-    for Sequential<Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>, Reshape<m![Heads, Head]>>
+impl<I, O, WholeI, WholeO, H, OutBlock, R, T, C, W>
+    Op<&BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>>
+    for Blocked<Affine<Sharded<I, O, WholeI, WholeO, C, W>, ()>, OutBlock>
 where
     I: AxisName,
     O: AxisName,
     WholeI: AxisName,
     WholeO: AxisName,
-    Heads: AxisName,
-    Head: AxisName,
     H: AxisName,
+    OutBlock: AxisName,
     R: AxisName,
     T: AxisName,
     C: M,
     W: Borrow<HbmTensor<bf16, C, m![O, I]>>,
 {
-    type Output = BlockPrefix<ProjectedHeads<R, Heads, Head, T, C>, R, T>;
+    type Output = BlockPrefix<FeaturePanels<O, OutBlock, R, T, C>, R, T>;
 
     fn forward(
         &self,
         device: &mut Device,
-        _: Env,
-        _: &mut (),
         input: &BlockPrefix<FeaturePanels<I, H, R, T, C>, R, T>,
     ) -> Self::Output {
-        input.with(project_heads(
+        input.with(blocked(
             device,
-            self.0.weight.tensor(),
+            self.operation.weight.tensor(),
             input.value(),
             &input.with(()),
         ))
@@ -315,47 +326,27 @@ where
     }
 }
 
-pub(crate) fn project_heads<I, O, Heads, Head, R, T, C, X>(
+pub(crate) fn blocked<I, O, H, R, T, C, X>(
     device: &mut Device,
     weight: &HbmTensor<bf16, C, m![O, I]>,
     input: &X,
     work: &BlockPrefix<(), R, T>,
-) -> ProjectedHeads<R, Heads, Head, T, C>
+) -> FeaturePanels<O, H, R, T, C>
 where
     I: AxisName,
     O: AxisName,
-    Heads: AxisName,
-    Head: AxisName,
+    H: AxisName,
     R: AxisName,
     T: AxisName,
     C: M,
     X: Source<I, O, T, C, Envelope = R>,
 {
-    const {
-        assert!(O::SIZE == Heads::SIZE * Head::SIZE);
-        assert!(Head::SIZE.is_multiple_of(NormChunk::<Head>::SIZE));
-    }
-    let mut output = FeaturePanels::<O, NormChunk<Head>, R, T, C>::new();
+    let mut output = FeaturePanels::<O, H, R, T, C>::new();
     project(device, weight, input, work, &mut HeadOutput(&mut output));
-    // SAFETY: O == Heads * Head and each head holds whole norm feature chunks in stored order.
-    ProjectedHeads::from_tensor(unsafe { output.into_inner().reshape() })
+    output
 }
 
-pub(crate) fn linear<I: AxisName, O: AxisName, R: AxisName, T: AxisName, C: M>(
-    device: &mut Device,
-    weight: &HbmTensor<bf16, C, m![O, I]>,
-    input: &PromptRows<R, I, C>,
-    work: &BlockPrefix<(), R, T>,
-) -> PromptRows<R, O, C> {
-    linear_from::<I, O, R, T, C, _>(
-        device,
-        weight,
-        &Input(input, core::marker::PhantomData::<T>),
-        work,
-    )
-}
-
-pub(crate) fn linear_from<
+pub(super) fn linear_from<
     I: AxisName,
     O: AxisName,
     R: AxisName,
@@ -402,7 +393,7 @@ fn project<I, O, R, T, C, X, Y>(
     );
 }
 
-pub(crate) fn swiglu<
+pub(super) fn swiglu<
     I: AxisName,
     O: AxisName,
     R: AxisName,
