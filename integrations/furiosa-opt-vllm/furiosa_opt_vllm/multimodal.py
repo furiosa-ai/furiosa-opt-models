@@ -51,21 +51,20 @@ class Media:
                 return value
             raise ValueError(f"the processor's {key} is no tensor")
 
-        if "pixel_values" in kwargs:
-            pixels = tensor("pixel_values").flatten(0, -2)
-            positions = tensor("pixel_position_ids").flatten(0, -2)
-            valid = ~(positions == -1).all(dim=-1)
-            return self.encoder.vision([image(self, pixels[valid][:1], positions[valid][:1])])
-        if "pixel_values_videos" in kwargs:
-            pixels = tensor("pixel_values_videos").flatten(0, -2)
-            positions = tensor("pixel_position_ids_videos").flatten(0, -2)
-            valid = ~(positions == -1).all(dim=-1)
-            return self.encoder.vision([image(self, pixels[valid][:1], positions[valid][:1])])
+        for key, pos_key in (
+            ("pixel_values", "pixel_position_ids"),
+            ("pixel_values_videos", "pixel_position_ids_videos"),
+        ):
+            if key in kwargs:
+                pixels, positions = tensor(key).flatten(0, -2), tensor(pos_key).flatten(0, -2)
+                valid = ~(positions == -1).all(dim=-1)
+                patch = upload(self, pixels[valid][:1].to(torch.bfloat16))
+                return self.encoder.vision(
+                    [engine.vision_language.Image(patch, positions[valid][:1].tolist())]
+                )
         if "input_features_padded" in kwargs:
             frames = tensor("input_features_padded").flatten(0, -2)
-            mask = tensor("input_features_mask").flatten().bool()
-            count = int(mask.sum())
-            clip = upload(self, frames[: max(1, min(count, 1))].to(torch.bfloat16))
+            clip = upload(self, frames[:1].to(torch.bfloat16))
             return self.encoder.audio([engine.vision_language.Audio(clip)])
         raise NotImplementedError(f"the media encoder embeds no inputs with keys {sorted(kwargs)}")
 

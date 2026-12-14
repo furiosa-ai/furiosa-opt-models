@@ -5,8 +5,10 @@ from __future__ import annotations
 from itertools import accumulate
 from typing import TYPE_CHECKING, cast
 
+import numpy as np
 import torch
 from vllm.config.model import PROCESSED_LOGPROBS_MODES
+from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.worker.cpu.gumbel import gumbel_sample
 from vllm.v1.worker.cpu.logprob import compute_topk_scores
 
@@ -16,6 +18,35 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import LogprobsLists
 
     from furiosa_opt_vllm.states import InputBatch, StepContext
+
+
+def process_logits(batch: InputBatch, logits: torch.Tensor, ctx: StepContext) -> torch.Tensor:
+    """Apply sampler penalties and top-k/top-p while leaving greedy rows untouched."""
+    if not np.any(batch.sampler.needs_logits_processing[ctx.idx_np]):
+        return logits
+    # Skip upstream apply_top_k_top_p, which dispatches to Triton when HAS_TRITON is set.
+    processed = batch.sampler.apply_sampling_params(
+        logits,
+        ctx.expanded_idx,
+        ctx.idx,
+        ctx.idx_np,
+        ctx.pos,
+        ctx.input_ids,
+        ctx.local_pos,
+        ctx.seq_lens_ub,
+        skip_top_k_top_p=True,
+    )
+    states = batch.sampler.sampling_states
+    greedy = states.temperature[ctx.expanded_idx] == 0.0
+    if bool(greedy.all()):
+        return processed
+    vocab = logits.shape[-1]
+    top_k, top_p, _ = states.get_top_k_top_p(ctx.expanded_idx, ctx.idx_np, vocab)
+    if top_k is None and top_p is None:
+        return processed
+    top_k = torch.where(greedy, vocab, top_k) if top_k is not None else None
+    top_p = torch.where(greedy, 1.0, top_p) if top_p is not None else None
+    return apply_top_k_top_p_pytorch(processed, top_k, top_p, allow_cpu_sync=True)
 
 
 def build_logprobs(
@@ -54,7 +85,7 @@ def reject(
     if any(count != len(tokens) + 1 for count, tokens in zip(rows, drafts_all, strict=True)):
         raise RuntimeError("a request's sampled rows must number one more than its drafts")
     ctx = batch.step_context(rows)
-    processed = batch.process(logits, ctx)
+    processed = process_logits(batch, logits, ctx)
     vocab = processed.shape[-1]
     states = batch.sampler.sampling_states
     is_greedy = states.temperature[ctx.expanded_idx] == 0.0

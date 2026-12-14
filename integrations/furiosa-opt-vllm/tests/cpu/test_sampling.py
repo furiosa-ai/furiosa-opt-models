@@ -246,7 +246,12 @@ def test_tokens_match_logits() -> None:
 
 
 def step(
-    checkpoint: Path, requests: Sequence[CachedRequestState], mode: LogprobsMode, masks: bool
+    checkpoint: Path,
+    requests: Sequence[CachedRequestState],
+    mode: LogprobsMode,
+    masks: bool,
+    *,
+    trace: bool = False,
 ) -> Runner:
     """A pending step scores only its first request, with optional V2 sampling masks."""
     runner = Runner(
@@ -256,6 +261,7 @@ def step(
             skip_tokenizer_init=True,
             logprobs_mode=mode,
             return_sampling_mask=masks,
+            enable_trace_replay=trace,
         ).create_engine_config()
     )
     runner.requests = {request.req_id: request for request in requests}
@@ -275,7 +281,7 @@ def test_scores_trace(served: Path) -> None:
         "traced", [1], SamplingParams(temperature=0, logprobs=1, trace_decode_token_ids=[5, 6])
     )
     traced.output_token_ids.append(5)
-    runner = step(served, [traced], "raw_logprobs", masks=False)
+    runner = step(served, [traced], "raw_logprobs", masks=False, trace=True)
 
     output = sample(runner, None)
 
@@ -314,7 +320,7 @@ class _ForceToken(LogitsProcessor):
                 self.targets[req_idx] = token
                 return True
             case {"echo_first_prompt_token": True}:
-                # Exercise V2 LogitsProcRequestState buffer views (.gpu/.np/.cpu/.uva).
+                # Exercise V2 LogitsProcRequestState buffer views (.gpu/.np/.cpu).
                 self.targets[req_idx] = -1
                 return True
             case _:
@@ -327,6 +333,7 @@ class _ForceToken(LogitsProcessor):
             if (token := self.targets.get(req_idx)) is None:
                 continue
             if token == -1:
+                assert not hasattr(self.req_states.prompt_len, "uva")
                 assert int(self.req_states.prompt_len.np[req_idx]) >= 1
                 assert int(self.req_states.total_len.gpu[req_idx]) >= 1
                 token = int(self.req_states.all_token_ids.gpu[req_idx, 0])
@@ -465,6 +472,34 @@ def test_applies_grammar_bitmask(served: Path) -> None:
     assert isinstance(output, ModelRunnerOutput)
     assert output.sampled_token_ids == [[3]]
 
+    # Multi-row grammar bitmask masks active rows and rejects non-divisible bitmask shapes.
+    second = admitted("b", [1], SamplingParams(temperature=0))
+    multi = batch([req, second], {}, vocabulary=8, config=config)
+    logits = torch.arange(8, dtype=torch.float32).repeat(3, 1)
+    multi.apply_grammar(
+        logits,
+        [2, 1],
+        GrammarOutput(["a", "b"], np.array([[1 << 1], [1 << 2], [1 << 4], [1 << 5]], np.int32)),
+    )
+    assert logits.argmax(dim=-1).tolist() == [1, 2, 4]
+    with pytest.raises(AssertionError):
+        multi.apply_grammar(
+            logits, [2, 1], GrammarOutput(["a", "b"], np.array([[1], [1], [1]], dtype=np.int32))
+        )
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_trace_replay_allocation(served: Path) -> None:
+    """`InputBatch` allocates `trace_replay_state` only when `enable_trace_replay=True`."""
+    default_cfg = EngineArgs(
+        model=str(served), dtype="bfloat16", skip_tokenizer_init=True
+    ).create_engine_config()
+    traced_cfg = EngineArgs(
+        model=str(served), dtype="bfloat16", skip_tokenizer_init=True, enable_trace_replay=True
+    ).create_engine_config()
+    assert InputBatch(2, 16, 8, vllm_config=default_cfg).sampler.trace_replay_state is None
+    assert InputBatch(2, 16, 8, vllm_config=traced_cfg).sampler.trace_replay_state is not None
+
 
 @pytest.mark.usefixtures("platform_env")
 def test_proposes_ngram_and_suffix(served: Path) -> None:
@@ -513,3 +548,10 @@ def test_rejection_preserves_global_rng_for_greedy_and_seeded(speculation: Specu
         before = torch.get_rng_state()
         _ = speculation.sample(certain([1, 2, 3]), [3], drafted)
         assert torch.equal(torch.get_rng_state(), before)
+    live = batch([admitted("a", [1, 2, 1], SamplingParams(temperature=0), generated=[2])])
+    speculation.propose(live, [[2]], 1)
+    assert speculation.drafts is not None
+    assert speculation.drafts.req_ids == ["a"]
+    assert speculation.drafts.req_ids is not live.req_ids
+    _ = live.remove_request("a")
+    assert speculation.drafts.req_ids == ["a"]

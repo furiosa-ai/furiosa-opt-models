@@ -43,6 +43,7 @@ def configured(
     mode: LogprobsMode = "raw_logprobs",
     *,
     masks: bool = False,
+    trace: bool = False,
 ) -> VllmConfig:
     """vLLM's configuration of the checkpoint in `checkpoint`, served with `watermark`."""
     return EngineArgs(
@@ -51,6 +52,7 @@ def configured(
         skip_tokenizer_init=True,
         logprobs_mode=mode,
         return_sampling_mask=masks,
+        enable_trace_replay=trace,
         watermark_config={**watermark},
     ).create_engine_config()
 
@@ -154,7 +156,7 @@ def test_honors_optout(mode: LogprobsMode, served: Path) -> None:
 @pytest.mark.usefixtures("platform_env")
 def test_watermarks_eligible(served: Path) -> None:
     """Mixed batches watermark eligible rows while preserving greedy, opt-out and trace tokens."""
-    config = configured(served, GUMBEL)
+    config = configured(served, GUMBEL, trace=True)
 
     def requests() -> list[CachedRequestState]:
         traced = SamplingParams(temperature=0.8, seed=5, logprobs=0, trace_decode_token_ids=[3, 30])
@@ -280,3 +282,29 @@ def test_draws_keys(served: Path) -> None:
     assert ((tokens == first) & (first != second)).any()
     assert ((tokens == second) & (first != second)).any()
     assert torch.equal(torch.tensor(drawn(config, requests(), logits)[0]), tokens)
+
+
+@pytest.mark.usefixtures("platform_env")
+def test_skips_watermark_on_trace_rows(served: Path) -> None:
+    """`WatermarkSampler.add_request` disables watermarking on trace-replay rows."""
+    from furiosa_opt_vllm.states import WatermarkSampler
+
+    config = configured(served, GUMBEL, trace=True)
+    reqs = [
+        admitted("eligible", [1, 2], SamplingParams(temperature=0.8)),
+        admitted("optout", [1, 2], SamplingParams(temperature=0.8, watermarking=False)),
+        admitted(
+            "traced_default",
+            [1, 2],
+            SamplingParams(temperature=0.8, trace_decode_token_ids=[3]),
+        ),
+        admitted(
+            "traced_on",
+            [1, 2],
+            SamplingParams(temperature=0.8, watermarking=True, trace_decode_token_ids=[4]),
+        ),
+    ]
+    loaded = batch(reqs, vocabulary=VOCAB, config=config)
+    assert isinstance(loaded.sampler, WatermarkSampler)
+    flags = [bool(loaded.sampler.watermarking_np[loaded.req_id_to_index[r.req_id]]) for r in reqs]
+    assert flags == [True, False, False, False]

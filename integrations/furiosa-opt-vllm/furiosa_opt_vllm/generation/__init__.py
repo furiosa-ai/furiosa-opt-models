@@ -10,7 +10,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from itertools import accumulate
 from typing import TYPE_CHECKING, assert_never, final
 
 import torch
@@ -200,32 +199,15 @@ def draw(
     scores = [values.get(req_id) or [torch.zeros(vocab)] for req_id in ids]
     row_counts = [len(rows) for rows in scores]
     logits = torch.stack([row for rows in scores for row in rows])
-    if grammar_output is not None and grammar_output.structured_output_request_ids:
-        starts = [0, *accumulate(row_counts)]
-        req_ids = grammar_output.structured_output_request_ids
-        stride = int(grammar_output.grammar_bitmask.shape[0]) // len(req_ids)
-        pos_by_id = {req_id: i for i, req_id in enumerate(ids)}
-        rows: list[int] = []
-        mask_rows: list[int] = []
-        for req_pos, req_id in enumerate(req_ids):
-            batch_idx = pos_by_id[req_id]
-            for offset in range(min(stride, starts[batch_idx + 1] - starts[batch_idx])):
-                rows.append(starts[batch_idx] + offset)
-                mask_rows.append(req_pos * stride + offset)
-        if rows:
-            packed = torch.from_numpy(grammar_output.grammar_bitmask[mask_rows]).to(logits.device)
-            token_ids = torch.arange(logits.shape[1], dtype=torch.int64, device=logits.device)
-            allowed = ((packed[:, token_ids // 32] >> (token_ids % 32)) & 1).bool()
-            row_idx = torch.tensor(rows, dtype=torch.int64, device=logits.device)
-            masked = logits.index_select(0, row_idx).masked_fill(~allowed, -torch.inf)
-            _ = logits.index_copy_(0, row_idx, masked)
+    if grammar_output is not None:
+        runner.input_batch.apply_grammar(logits, row_counts, grammar_output)
     match runner.selection:
         case Sampling() as sampling:
             drawn, logprobs, masks = sampling.sample(
                 logits, runner.input_batch, [int(req_id in values) for req_id in ids]
             )
         case Speculation() as speculation:
-            # vLLM serves neither trace replay nor sampling masks with speculative decoding.
+            # Admission refuses sampling masks and trace replay with speculative decoding.
             drawn, logprobs = speculation.sample(logits, row_counts, runner.input_batch)
             masks = None
         case _:

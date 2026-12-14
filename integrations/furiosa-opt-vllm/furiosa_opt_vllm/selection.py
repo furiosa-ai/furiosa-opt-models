@@ -14,7 +14,7 @@ from vllm.v1.worker.cpu.sampler import CPUSamplingMaskTensors
 from furiosa_opt_vllm.admission import Draft, Method
 from furiosa_opt_vllm.device import read
 from furiosa_opt_vllm.drafting import Drafter, Drafting
-from furiosa_opt_vllm.rejection import build_logprobs, reject
+from furiosa_opt_vllm.rejection import build_logprobs, process_logits, reject
 from furiosa_opt_vllm.states import WatermarkSampler
 
 if TYPE_CHECKING:
@@ -158,7 +158,7 @@ class Sampling:
         """Each request's token from its one row of `logits`, in batch order, with trace replay,
         logprobs, and sampling masks when configured."""
         ctx = batch.step_context()
-        processed = batch.process(logits, ctx)
+        processed = process_logits(batch, logits, ctx)
         if isinstance(batch.sampler, WatermarkSampler):
             tokens, processed = batch.sampler.draw(processed, ctx)
         else:
@@ -266,7 +266,7 @@ class Speculation:
                 raise RuntimeError("initialize_kv_cache must precede drafting")
             case _:
                 assert_never(self.proposer)
-        self.drafts = DraftTokenIds(batch.req_ids, drafts)
+        self.drafts = DraftTokenIds(list(batch.req_ids), drafts)
 
 
 def accepted(targets: Sequence[int], drafts: Sequence[int]) -> list[int]:

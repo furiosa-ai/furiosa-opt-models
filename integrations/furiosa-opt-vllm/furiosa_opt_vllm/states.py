@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import partial
+from itertools import accumulate
 from typing import TYPE_CHECKING, cast, final
 
 import numpy as np
@@ -10,7 +12,6 @@ import torch
 from typing_extensions import override
 from vllm.config import VllmConfig
 from vllm.v1.pool.metadata import PoolingStates
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.watermarking import create_watermarker
 from vllm.v1.worker.cpu.sampler import CPUSampler, CPUWatermarkSampler
 from vllm.v1.worker.cpu.states import CPURequestState
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.pooling_params import PoolingParams
     from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.sched.output import GrammarOutput
     from vllm.v1.outputs import LogprobsTensors
     from vllm.v1.worker.cpu.logits_processors import LogitsProcessor as CPULogitsProcessor
     from vllm.v1.worker.gpu.sample.logits_processor import LogitsProcessor as CustomLogitsProcessor
@@ -84,14 +86,13 @@ class _BufferView:
     gpu: torch.Tensor
     cpu: torch.Tensor
     np: NDArray[np.int32]
-    uva: torch.Tensor
     dtype: torch.dtype
     device: torch.device
     num_rows: int
 
 
 def _buffer(t: torch.Tensor) -> _BufferView:
-    return _BufferView(t, t, t.numpy(), t, t.dtype, t.device, t.shape[0])
+    return _BufferView(t, t, t.numpy(), t.dtype, t.device, t.shape[0])
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +112,10 @@ class WatermarkSampler(CPUWatermarkSampler):
     @override
     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
         super().add_request(req_idx, sampling_params)
-        self.watermarking_np[req_idx] = sampling_params.watermarking is not False
+        self.watermarking_np[req_idx] = (
+            sampling_params.watermarking is not False
+            and sampling_params.trace_decode_token_ids is None
+        )
 
     def draw(self, processed: torch.Tensor, ctx: StepContext) -> tuple[torch.Tensor, torch.Tensor]:
         return self._sample_random(
@@ -150,19 +154,27 @@ class InputBatch:
 
         model = vllm_config.model_config if vllm_config is not None else None
         mode: LogprobsMode = logprobs_mode or (model.logprobs_mode if model else "raw_logprobs")
-        fp64 = model.use_fp64_gumbel if model else False
-        masks = model.return_sampling_mask if model else False
         wm = vllm_config.watermark_config if vllm_config is not None else None
-        base = (config, max_num_reqs, vocab_size, device, rs, mode, fp64, True, masks)
-        self.sampler: CPUSampler = (
-            WatermarkSampler(
+        make = (
+            partial(
+                WatermarkSampler,
                 create_watermarker(wm),
-                *base,
                 deduplicate_contexts=wm.deduplicate_contexts,
                 deduplicate_contexts_max_history=wm.deduplicate_contexts_max_history,
             )
             if wm is not None
-            else CPUSampler(*base)
+            else CPUSampler
+        )
+        self.sampler: CPUSampler = make(
+            config,
+            max_num_reqs,
+            vocab_size,
+            device,
+            rs,
+            logprobs_mode=mode,
+            use_fp64_gumbel=model.use_fp64_gumbel if model else False,
+            enable_trace_replay=model.enable_trace_replay if model else False,
+            return_sampling_mask=model.return_sampling_mask if model else False,
         )
         self.custom_logitsprocs: list[CustomLogitsProcessor] = []
         if vllm_config is not None:
@@ -183,9 +195,7 @@ class InputBatch:
         if not self.req_states.free_indices:
             raise RuntimeError(f"batch capacity {self.req_states.max_num_reqs} exceeded")
         n_prompt, params = request.num_prompt_tokens, request.sampling_params
-        prompt = (
-            request.prompt_token_ids if request.prompt_token_ids is not None else [0] * n_prompt
-        )
+        prompt = request.prompt_token_ids or [0] * n_prompt
         max_tok = (params.max_tokens or 0) if params is not None else 0
         self.req_states.add_request(
             request.req_id,
@@ -203,15 +213,14 @@ class InputBatch:
             self.pooling_params[slot] = request.pooling_params
             self.pooling_states[slot] = PoolingStates()
         else:
-            self.pooling_params.pop(slot, None)
-            self.pooling_states.pop(slot, None)
+            _ = self.pooling_params.pop(slot, None)
+            _ = self.pooling_states.pop(slot, None)
         return slot
 
     def remove_request(self, req_id: str) -> int | None:
         if (slot := self.req_states.remove_request(req_id)) is None:
             return None
-        if req_id in self.req_ids:
-            self.req_ids.remove(req_id)
+        self.req_ids = [rid for rid in self.req_ids if rid != req_id]
         self.req_output_token_ids[slot], self.spec_token_ids[slot] = None, []
         _ = self.pooling_params.pop(slot, None)
         if (state := self.pooling_states.pop(slot, None)) is not None:
@@ -235,9 +244,7 @@ class InputBatch:
         for proc in self.custom_logitsprocs:
             proc.apply_staged_writes()
         idx_np = np.fromiter(
-            (self.req_id_to_index[rid] for rid in self.req_ids),
-            dtype=np.intp,
-            count=len(self.req_ids),
+            (self.req_id_to_index[r] for r in self.req_ids), np.intp, len(self.req_ids)
         )
         idx = torch.from_numpy(idx_np)
         exp = idx if rows is None else idx.repeat_interleave(torch.tensor(rows, dtype=torch.int64))
@@ -253,29 +260,25 @@ class InputBatch:
             idx_np, idx, exp, local_pos, pos, input_ids, self.num_tokens_no_spec[idx_np]
         )
 
-    def process(self, logits: torch.Tensor, ctx: StepContext) -> torch.Tensor:
-        if not np.any(self.sampler.needs_logits_processing[ctx.idx_np]):
-            return logits
-        # Skip upstream apply_top_k_top_p, which dispatches to Triton when HAS_TRITON is set.
-        processed = self.sampler.apply_sampling_params(
-            logits,
-            ctx.expanded_idx,
-            ctx.idx,
-            ctx.idx_np,
-            ctx.pos,
-            ctx.input_ids,
-            ctx.local_pos,
-            ctx.seq_lens_ub,
-            skip_top_k_top_p=True,
-        )
-        states = self.sampler.sampling_states
-        greedy = states.temperature[ctx.expanded_idx] == 0.0
-        if bool(greedy.all()):
-            return processed
-        vocab = logits.shape[-1]
-        top_k, top_p, _ = states.get_top_k_top_p(ctx.expanded_idx, ctx.idx_np, vocab)
-        if top_k is None and top_p is None:
-            return processed
-        top_k = torch.where(greedy, vocab, top_k) if top_k is not None else None
-        top_p = torch.where(greedy, 1.0, top_p) if top_p is not None else None
-        return apply_top_k_top_p_pytorch(processed, top_k, top_p, allow_cpu_sync=True)
+    def apply_grammar(
+        self, logits: torch.Tensor, row_counts: Sequence[int], grammar_output: GrammarOutput
+    ) -> None:
+        req_ids = grammar_output.structured_output_request_ids
+        if not req_ids:
+            return
+        bitmask = grammar_output.grammar_bitmask
+        assert bitmask.shape[0] % len(req_ids) == 0
+        stride, dev = int(bitmask.shape[0]) // len(req_ids), logits.device
+        pos = {req_id: i for i, req_id in enumerate(self.req_ids)}
+        cu = torch.tensor([0, *accumulate(row_counts)], device=dev)
+        req_idx = torch.tensor([pos[r] for r in req_ids], device=dev).repeat_interleave(stride)
+        offsets = torch.arange(stride, device=dev).repeat(len(req_ids))
+        starts = cu[req_idx]
+        active = offsets < cu[req_idx + 1] - starts
+        if not bool(active.any()):
+            return
+        rows = starts[active] + offsets[active]
+        packed = torch.from_numpy(bitmask).to(dev)[active]
+        tokens = torch.arange(logits.shape[1], device=dev)
+        allowed = ((packed[:, tokens // 32] >> (tokens % 32)) & 1).bool()
+        logits[rows] = logits[rows].masked_fill(~allowed, -torch.inf)

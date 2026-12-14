@@ -99,7 +99,7 @@ def pool(
     features: Mapping[str, list[torch.Tensor]],
 ) -> ModelRunnerOutput:
     batch = runner.input_batch
-    ids = batch.req_ids
+    ids = list(batch.req_ids)
     slots = [batch.req_id_to_index[req_id] for req_id in ids]
     pooling_params = [batch.pooling_params[s] for s in slots]
     prompt_lens = batch.req_states.prompt_len[slots]

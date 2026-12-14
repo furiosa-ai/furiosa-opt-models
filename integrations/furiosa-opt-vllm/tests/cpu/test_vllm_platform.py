@@ -186,6 +186,30 @@ def test_refuses_unserved_speculation(
     assert refusal(arguments) == option
 
 
+@pytest.mark.usefixtures("platform_env")
+@pytest.mark.parametrize(
+    ("option", "masks", "trace"),
+    [("return_sampling_mask", True, False), ("enable_trace_replay", False, True)],
+)
+def test_refuses_replay_with_speculation(
+    option: str,
+    masks: bool,
+    trace: bool,
+    served: Path,
+) -> None:
+    """Startup refuses sampling masks and trace replay when combined with speculative decoding."""
+    arguments = EngineArgs(
+        model=str(served),
+        dtype="bfloat16",
+        skip_tokenizer_init=True,
+        logprobs_mode="processed_logprobs" if masks else "raw_logprobs",
+        return_sampling_mask=masks,
+        enable_trace_replay=trace,
+        speculative_config={"method": "ngram", "num_speculative_tokens": 3},
+    )
+    assert refusal(arguments) == option
+
+
 def drafting(checkpoint: Path, settings: Overrides) -> EngineArgs:
     """vLLM's arguments of the configuration saved in `checkpoint`, which drafts for itself with
     `settings`; the target's `/target` download directory is no draft's own."""

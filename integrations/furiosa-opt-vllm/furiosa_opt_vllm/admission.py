@@ -634,6 +634,16 @@ def speculative(config: VllmConfig, section: Section) -> Speculative | None:
         raise Refused(
             "speculative_config", "cannot roll back recurrent state for speculative decoding"
         )
+    if model and model.return_sampling_mask:
+        raise Refused(
+            "return_sampling_mask",
+            "does not support return_sampling_mask with speculative decoding",
+        )
+    if model and model.enable_trace_replay:
+        raise Refused(
+            "enable_trace_replay",
+            "does not support enable_trace_replay with speculative decoding",
+        )
     match method:
         case Method.NGRAM:
             return method
