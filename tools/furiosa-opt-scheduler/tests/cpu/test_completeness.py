@@ -1813,3 +1813,98 @@ def test_order_bundles_interleaves_dma_per_each() -> None:
     ordered_tail = order_bundles(((w_a,), (w_c,), (e1,)), tail_plans)
     tail_binds = [st.bind for st in ordered_tail if isinstance(st, Run | Each)]
     assert tail_binds[-1] == "e_1"
+
+
+def test_order_bundles_never_pulls_dma_past_solved_start() -> None:
+    """`order_bundles` never pulls a ready DMA ahead of an `Each` when `d.start > e.end`."""
+    pos = (Index(var="l"),)
+    ot_pos = (Index(var="l"), Index(var="ot"))
+    ch = Choice(
+        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
+    )
+    w_next = Run(
+        bind="w_next",
+        op="Load",
+        named="lw_next",
+        position=pos,
+        operands=(),
+        output="w_next",
+        dma=Dma.TENSOR,
+    )
+    w_late = Run(
+        bind="w_late",
+        op="Load",
+        named="lw_late",
+        position=pos,
+        operands=(),
+        output="w_late",
+        dma=Dma.TENSOR,
+    )
+    e1 = Each(
+        axis="OutTile",
+        tile=2,
+        count="ots",
+        var="ot",
+        carry="acc_1",
+        bind="e_1",
+        init="Carry::zero()",
+        result="p_1",
+        body=(
+            Run(
+                bind="p_1",
+                op="Contract",
+                named="mm_1",
+                position=ot_pos,
+                operands=(Operand(name="acc_1"),),
+                output="p_1",
+                move_operands=("acc_1",),
+                tu=Tu.MAIN,
+            ),
+        ),
+    )
+    mid = Run(
+        bind="mid",
+        op="Attention",
+        named="mid_peak",
+        position=pos,
+        operands=(Operand(name="e_1"),),
+        output="mid",
+        tu=Tu.MAIN,
+    )
+    e2 = Each(
+        axis="OutTile",
+        tile=2,
+        count="ots",
+        var="ot",
+        carry="acc_2",
+        bind="e_2",
+        init="Carry::zero()",
+        result="p_2",
+        body=(
+            Run(
+                bind="p_2",
+                op="Contract",
+                named="mm_2",
+                position=ot_pos,
+                operands=(Operand(name="mid"), Operand(name="w_late"), Operand(name="acc_2")),
+                output="p_2",
+                move_operands=("acc_2",),
+                tu=Tu.MAIN,
+            ),
+        ),
+    )
+    plans = {
+        ("mm_1", "p_1"): RunPlan(ch, shift=0, start=10, dual_unit=True, end=100),
+        ("mid_peak", "mid"): RunPlan(ch, shift=0, start=110, dual_unit=False, end=500),
+        ("lw_late", "w_late"): RunPlan(ch, shift=0, start=510, dual_unit=False, end=540),
+        ("lw_next", "w"): RunPlan(ch, shift=1, start=520, dual_unit=False, end=550),
+        ("mm_2", "p_2"): RunPlan(ch, shift=0, start=510, dual_unit=True, end=600),
+    }
+    ordered = order_bundles(((e1,), (mid,), (w_late,), (w_next,), (e2,)), plans)
+    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
+    assert binds.index("e_1") < binds.index("mid") < binds.index("w_late") < binds.index("e_2")
+    assert binds.index("mid") < binds.index("w_next") < binds.index("e_2")
+
+    ordered_unshifted = order_bundles(((e1,), (mid,), (w_late,), (e2,)), plans)
+    u_binds = [st.bind for st in ordered_unshifted if isinstance(st, Run | Each)]
+    assert u_binds == ["e_1", "mid", "w_late", "e_2"]
