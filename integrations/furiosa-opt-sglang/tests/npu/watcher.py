@@ -71,7 +71,6 @@ def register() -> None:
             earlier = [written.get(page) for page in page_ids]
             observed = [copy for copy in earlier if copy is not None]
             pending = sum(not copy.done() for copy in observed)
-        watcher.release_views(copy_ids)
 
         def record(phase: str) -> None:
             allocation = {
