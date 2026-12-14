@@ -2610,7 +2610,11 @@ mod scoped_rotary_config_tests {
         .unwrap();
         let mut context = Context::new(None);
         let (spectrum, _) = context
-            .config("text_config", |cx| scoped_spectrum(cx, &source))
+            .config("text_config", |cx| {
+                cx.field("rotary_emb", "rotary_emb", |cx| {
+                    scoped_spectrum(cx, &source)
+                })
+            })
             .unwrap();
         assert_eq!(f64::from(spectrum.theta().get()), 1_000_000.0);
     }
