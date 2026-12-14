@@ -1,0 +1,213 @@
+"""Pure functional law generators composed from normalized per-operation `Choice` costs."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator, Sequence
+
+from ...ir.visa import VisaIr
+from ...ir.work import ComputeUnit, MemorySpace
+from ...machine import Compiler
+from . import law
+from .assignment import Choice
+from .law import AllowedKind, ResourceId
+from .loops import HoistKind, RunSite
+from .model import Parameters
+
+__all__ = ["allowed_laws", "capacity_laws", "duration_laws", "precedence_laws"]
+
+
+def allowed_laws(
+    sites: Sequence[RunSite],
+    choices: tuple[tuple[Choice, ...], ...],
+    tile_opts: tuple[tuple[int, ...], ...],
+) -> Iterator[law.Allowed]:
+    """Yields per-op domain, tile-lock, and carry-pair hoist-lock `Allowed` laws."""
+    for i, chs in enumerate(choices):
+        yield law.Allowed(f"choice_op{i}", (i,), tuple((int(ch.id),) for ch in chs))
+    for tid in (*range(len(tile_opts)), None):
+        members = [i for i, site in enumerate(sites) if site.tiled_id == tid]
+        if tid is not None and len(tile_opts[tid]) > 1 and len(members) >= 2:
+            a = members[0]
+            for k in members[1:]:
+                pairs = tuple(
+                    (int(c0.id), int(ck.id))
+                    for c0 in choices[a]
+                    for ck in choices[k]
+                    if c0.tile == ck.tile
+                )
+                yield law.Allowed(f"tile_{a}_{k}", (a, k), pairs, AllowedKind.TILE_LOCK)
+        cin = next((i for i in members if sites[i].hoist_kind == HoistKind.CARRY_IN), None)
+        cout = next((i for i in members if sites[i].hoist_kind == HoistKind.CARRY_OUT), None)
+        if cin is not None and cout is not None:
+            cpairs = tuple(
+                (int(c0.id), int(c1.id))
+                for c0 in choices[cin]
+                for c1 in choices[cout]
+                if c0.hoisted == c1.hoisted and c0.tile == c1.tile
+            )
+            yield law.Allowed(
+                f"carry_hoist_{cin}_{cout}", (cin, cout), cpairs, AllowedKind.CARRY_HOIST
+            )
+
+
+def duration_laws(
+    choices: tuple[tuple[Choice, ...], ...], num_shapes: int
+) -> Iterator[law.Duration]:
+    """Yields per-`(operation, shape)` `Duration` lookup tables from precomputed `Choice.costs`."""
+    for s in range(num_shapes):
+        for i, chs in enumerate(choices):
+            table = tuple((int(ch.id), ch.costs[s].duration) for ch in chs)
+            yield law.Duration(f"dur_op{i}_s{s}", i, s, table)
+
+
+def precedence_laws(
+    params: Parameters, sites: Sequence[RunSite], visa: VisaIr
+) -> Iterator[law.Precedence]:
+    """Yields dataflow, loop-phase, phase-close, and VISA-edge `Precedence` laws across shapes."""
+    ops, tensors = params.operations, params.tensors
+    by_name: dict[str, int] = {}
+    for i, op in enumerate(ops):
+        by_name.setdefault(op.named, i)
+    by_bind = {site.run.bind: i for i, site in enumerate(sites)}
+    seen: set[tuple[int, int]] = set()
+    edges: list[tuple[str, int, int, int]] = []
+
+    def add(tag: str, src: int, dst: int, dist: int = 0) -> None:
+        if (src, dst) not in seen:
+            seen.add((src, dst))
+            edges.append((tag, src, dst, dist))
+
+    for dst, op in enumerate(ops):
+        for use in op.inputs:
+            t = tensors[int(use.tensor)]
+            src = int(t.producer)
+            if src >= 0 and (src != dst or t.recurrent):
+                add("dep", src, dst, int(t.recurrent))
+    for dst, site in enumerate(sites):
+        if (
+            site.prev_end_bind
+            and (prev := by_bind.get(site.prev_end_bind)) is not None
+            and prev != dst
+        ):
+            add("phase", prev, dst)
+    prev_ends = {site.prev_end_bind for site in sites if site.prev_end_bind}
+    for src, site in enumerate(sites):
+        if (
+            site.loop_end_bind in prev_ends
+            and (end_i := by_bind.get(site.loop_end_bind)) is not None
+            and src != end_i
+            and not op_consumers(params, src)
+        ):
+            add("pclose", src, end_i)
+    for edge in visa.graph.edges:
+        src, dst = by_name.get(edge.source, -1), by_name.get(edge.target, -1)
+        if src >= 0 and dst >= 0 and src != dst and sites[src].tiled_id == sites[dst].tiled_id:
+            add("edge", src, dst)
+    for s in range(len(params.shapes)):
+        for tag, src, dst, dist in edges:
+            yield law.Precedence(f"{tag}_{src}_{dst}_s{s}", src, dst, s, dist)
+
+
+def capacity_laws(
+    params: Parameters, sites: Sequence[RunSite], compiler: Compiler | None = None
+) -> Iterator[law.Capacity]:
+    """Yields engine, bus, FIFO, DM, code, TRF, and VRF `Capacity` laws across all shapes."""
+    resolved = compiler or Compiler()
+    by_bind = {site.run.bind: i for i, site in enumerate(sites)}
+    chs = params.choices
+    m = params.machine
+    sram = m.chip.cluster.pe.sram
+
+    def unit_demands(unit: ComputeUnit) -> tuple[law.Demand, ...]:
+        return tuple(
+            law.Demand(i, (i,), 1, int(ch.id))
+            for i in range(len(params.operations))
+            if chs[i] and chs[i][0].fixed_engine is None
+            for ch in chs[i]
+            if ch.unit == unit
+        )
+
+    def regfile_demands(s: int, resource: ResourceId) -> tuple[law.Demand, ...]:
+        is_trf = resource == ResourceId.TRF
+        out: list[law.Demand] = []
+        for i in range(len(params.operations)):
+            if not chs[i]:
+                continue
+            nb = chs[i][0].costs[s].trf if is_trf else chs[i][0].costs[s].vrf
+            if nb > 0:
+                first_ch = chs[i][0]
+                live = first_ch.trf_live_to_consumers if is_trf else first_ch.vrf_live_to_consumers
+                cons = op_consumers(params, i)
+                out.append(law.Demand(i, (i, *cons) if live else (i,), nb))
+        return tuple(out)
+
+    main_d, sub_d = unit_demands(ComputeUnit.MAIN), unit_demands(ComputeUnit.SUB)
+    code_d = tuple(law.Demand(None, (), row[0].code) for row in chs if row and row[0].code > 0)
+    fixed: dict[ResourceId, list[int]] = {
+        ResourceId.TDMA: [], ResourceId.PDMA: [], ResourceId.PCIE: [],
+    }  # fmt: skip
+    for i, row in enumerate(chs):
+        if row and (rid := row[0].fixed_engine) is not None:
+            fixed[rid].append(i)
+
+    for s in range(len(params.shapes)):
+        for rid, eops in fixed.items():
+            if len(eops) >= 2:
+                dems = tuple(law.Demand(o, (o,), 1) for o in eops)
+                yield law.Capacity(f"cap_r{int(rid)}_s{s}", rid, s, 1, dems)
+        hbm_d = tuple(
+            law.Demand(i, (i,), amt, int(ch.id))
+            for i, row in enumerate(chs)
+            for ch in row
+            if (amt := ch.costs[s].hbm_bus) > 0
+        )
+        fifo_d: list[law.Demand] = []
+        for i, row in enumerate(chs):
+            if not row:
+                continue
+            first = row[0].costs[s].dma_fifo
+            if all(ch.costs[s].dma_fifo == first for ch in row):
+                if first > 0:
+                    fifo_d.append(law.Demand(i, (i,), first))
+            else:
+                fifo_d.extend(
+                    law.Demand(i, (i,), a, int(c.id)) for c in row if (a := c.costs[s].dma_fifo)
+                )
+        dm_d: list[law.Demand] = []
+        for i in range(len(params.operations)):
+            site = sites[i]
+            start_op = by_bind.get(site.loop_start_bind) if site.loop_start_bind else None
+            end_op = by_bind.get(site.loop_end_bind) if site.loop_end_bind else None
+            cons = op_consumers(params, i)
+            for ch in chs[i]:
+                cost, cid = ch.costs[s], int(ch.id)
+                if ch.memory is MemorySpace.DM and cost.out_dm > 0:
+                    wrap = ch.shift_max > 0
+                    if ch.hoisted and end_op is not None:
+                        ends = (i, start_op, end_op) if start_op is not None else (i, end_op)
+                        dm_d.append(
+                            law.Demand(start_op, ends, cost.out_dm, cid, wrap=wrap, operation=i)
+                        )
+                    else:
+                        dm_d.append(law.Demand(i, (i, *cons), cost.out_dm, cid, wrap=wrap))
+                if cost.scratch_dm > 0:
+                    dm_d.append(law.Demand(i, (i,), cost.scratch_dm, cid))
+        specs = (
+            (ResourceId.MAIN, f"cap_main_s{s}", 1, main_d),
+            (ResourceId.SUB, f"cap_sub_s{s}", 1, sub_d),
+            (ResourceId.HBM_BUS, f"cap_hbm_s{s}", 2, hbm_d),
+            (ResourceId.DM, f"cap_dm_s{s}", resolved.dm_limit(m), tuple(dm_d)),
+            (ResourceId.CODE, f"cap_code_s{s}", m.chip.cluster.pe.code, code_d),
+            (ResourceId.DMA_FIFO, f"cap_dma_fifo_s{s}", m.chip.dma.fifo_depth, tuple(fifo_d)),
+            (ResourceId.TRF, f"cap_trf_s{s}", sram.trf, regfile_demands(s, ResourceId.TRF)),
+            (ResourceId.VRF, f"cap_vrf_s{s}", sram.vrf, regfile_demands(s, ResourceId.VRF)),
+        )
+        for rid, name, limit, demands in specs:
+            if demands:
+                yield law.Capacity(name, rid, s, limit, demands)
+
+
+def op_consumers(params: Parameters, op_idx: int) -> tuple[int, ...]:
+    """Returns distinct consumer operation indices across every output of `op_idx`."""
+    c = (int(x) for t in params.tensors if int(t.producer) == op_idx for x in t.consumers)
+    return tuple(dict.fromkeys(c))

@@ -1,0 +1,116 @@
+"""Concrete primal `Assignment`, normalized `Choice` costs, and modulo prologue/epilogue bounds."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import NewType
+
+from ...ir.schedule.layout import Tensor
+from ...ir.work import ComputeUnit, MemorySpace
+from ...machine import Duration, Interval, MemoryContention
+from .law import ResourceId
+
+__all__ = [
+    "Assignment",
+    "Choice",
+    "ChoiceId",
+    "OperationChoice",
+    "ShapeCost",
+    "ShapeTiming",
+    "TensorChoice",
+    "modulo_bounds",
+]
+
+ChoiceId = NewType("ChoiceId", int)
+
+
+@dataclass(frozen=True, slots=True)
+class ShapeCost:
+    """Precomputed duration and resource demands for one `(Choice, Shape)` pair."""
+
+    duration: Interval
+    out_dm: int = 0
+    scratch_dm: int = 0
+    trf: int = 0
+    vrf: int = 0
+    hbm_bus: int = 0
+    dma_fifo: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class Choice:
+    """Discrete per-operation execution choice carrying precomputed per-shape costs."""
+
+    id: ChoiceId
+    unit: ComputeUnit
+    bus: MemoryContention
+    memory: MemorySpace
+    tile: int = 1
+    hoisted: bool = False
+    shift_max: int = 0
+    costs: tuple[ShapeCost, ...] = ()
+    code: int = 0
+    fixed_engine: ResourceId | None = None
+    trf_live_to_consumers: bool = False
+    vrf_live_to_consumers: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Assignment:
+    """Complete concrete schedule witness for one regime over its envelope shapes."""
+
+    tiles: tuple[tuple[str, int], ...]
+    loop_order: tuple[str, ...]
+    operations: tuple[OperationChoice, ...]
+    tensors: tuple[TensorChoice, ...]
+    shapes: tuple[ShapeTiming, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class OperationChoice:
+    """Chosen discrete option and modulo shift for one operation."""
+
+    operation: int
+    choice: ChoiceId
+    shift: int
+
+
+@dataclass(frozen=True, slots=True)
+class TensorChoice:
+    """Chosen spatial tensor layout for one tensor."""
+
+    tensor: int
+    layout: Tensor
+
+
+@dataclass(frozen=True, slots=True)
+class ShapeTiming:
+    """Solved period, operation `[start, end]` timestamps, and modulo bounds for one shape."""
+
+    shape: int
+    period: Duration
+    starts: tuple[Duration, ...]
+    ends: tuple[Duration, ...]
+    prologue: Duration = Duration.ZERO
+    epilogue: Duration = Duration.ZERO
+
+    def total_time(self, layers: int = 1) -> Duration:
+        """Computes finite-layer total time `prologue + (layers - 1) * period + epilogue`."""
+        count = max(1, layers)
+        if self.prologue.nanoseconds == 0.0 and self.epilogue.nanoseconds == 0.0:
+            return self.period * count
+        return self.prologue + self.period * (count - 1) + self.epilogue
+
+
+def modulo_bounds(
+    period: int, starts: Sequence[int], ends: Sequence[int], shifts: Sequence[int]
+) -> tuple[int, int]:
+    """Returns `(prologue, epilogue)` ticks for a software-pipelined modulo schedule."""
+    max_sh = max(shifts, default=0)
+    if max_sh <= 0 or not starts:
+        return (0, 0)
+    t_min = min((max_sh - sh) * period + st for sh, st in zip(shifts, starts, strict=True))
+    prologue = max(0, max_sh * period - t_min)
+    epilogue = max(0, max(en - sh * period for sh, en in zip(shifts, ends, strict=True)))
+    return (prologue, epilogue)

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 320" width="680" height="320" role="img" aria-labelledby="mt md">
+  <title id="mt">RNGD physical machine hierarchy</title>
+  <desc id="md">Nested block diagram of Machine containing Chip and Interconnect; Chip containing Hbm, Dma, and two Clusters; each Cluster containing Switch and four Pes; each Pe containing Sram and TensorUnit with Dpe, Ve, and Te.</desc>
+  <defs>
+    <style>
+      .sec { font: 600 11.5px 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #48566b; letter-spacing: 0.01em; }
+      .ttl { font: 600 13.5px 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0b0b0b; }
+      .pill-ttl { font: 600 12px 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0b0b0b; }
+      .sub { font: 400 11px 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace; fill: #48566b; }
+      .sub-inv { font: 500 11px 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace; fill: #e2e8f0; }
+    </style>
+  </defs>
+
+  <!-- Machine outer container -->
+  <rect x="0.5" y="0.5" width="679" height="319" rx="5" fill="#f7f9fc" stroke="#c4ccd9"/>
+  <text x="16" y="23" class="sec">Machine · chips = N</text>
+
+  <!-- Left main: Chip -->
+  <rect x="16.5" y="36.5" width="504" height="267" rx="4" fill="#f0f3f8" stroke="#d4dbe6"/>
+  <text x="30" y="57" class="sec">Chip · 2.0 GHz · 512 slices · 256 MiB DM</text>
+
+  <!-- Chip top row: Hbm + Dma -->
+  <rect x="30.5" y="69.5" width="296" height="50" rx="3" fill="#ffffff" stroke="#d4dbe6"/>
+  <text x="178.5" y="90" text-anchor="middle" class="ttl">Hbm</text>
+  <text x="178.5" y="108" text-anchor="middle" class="sub">peak · stream · gather · mixed_rw</text>
+
+  <rect x="338.5" y="69.5" width="168" height="50" rx="3" fill="#ffffff" stroke="#d4dbe6"/>
+  <text x="422.5" y="90" text-anchor="middle" class="ttl">Dma</text>
+  <text x="422.5" y="108" text-anchor="middle" class="sub">tdma · pdma · fifo = 4</text>
+
+  <!-- Cluster inside Chip -->
+  <rect x="30.5" y="131.5" width="476" height="158" rx="4" fill="#f7f9fc" stroke="#c4ccd9"/>
+  <text x="44" y="155" class="sec">Cluster × 2</text>
+
+  <!-- Switch inside Cluster -->
+  <rect x="366.5" y="139.5" width="126" height="24" rx="3" fill="#ffffff" stroke="#d4dbe6"/>
+  <text x="429.5" y="155.5" text-anchor="middle" class="sub">Switch · ring</text>
+
+  <!-- Pe inside Cluster -->
+  <rect x="44.5" y="173.5" width="448" height="102" rx="3" fill="#ffffff" stroke="#d4dbe6"/>
+  <text x="58" y="193" class="sec">Pe × 4 / cluster · 64 slices · 34 MiB code</text>
+
+  <!-- Sram (left) + TensorUnit (right) inside Pe -->
+  <rect x="58.5" y="204.5" width="156" height="58" rx="3" fill="#f0f3f8" stroke="#d4dbe6"/>
+  <text x="136.5" y="229" text-anchor="middle" class="ttl">Sram</text>
+  <text x="136.5" y="247" text-anchor="middle" class="sub">dm · trf · vrf</text>
+
+  <rect x="226.5" y="204.5" width="252" height="58" rx="3" fill="#1e232b" stroke="#1e232b"/>
+  <text x="238.5" y="221.5" class="sub-inv">TensorUnit · Main / Sub</text>
+
+  <rect x="238.5" y="230.5" width="70" height="23" rx="2.5" fill="#ffffff"/>
+  <text x="273.5" y="246" text-anchor="middle" class="pill-ttl">Dpe</text>
+
+  <rect x="317.5" y="230.5" width="70" height="23" rx="2.5" fill="#ffffff"/>
+  <text x="352.5" y="246" text-anchor="middle" class="pill-ttl">Ve</text>
+
+  <rect x="396.5" y="230.5" width="70" height="23" rx="2.5" fill="#ffffff"/>
+  <text x="431.5" y="246" text-anchor="middle" class="pill-ttl">Te</text>
+
+  <!-- Right side: Interconnect -->
+  <rect x="532.5" y="36.5" width="131" height="267" rx="4" fill="#ffffff" stroke="#c4ccd9"/>
+  <text x="598" y="156" text-anchor="middle" class="ttl">Interconnect</text>
+  <text x="598" y="176" text-anchor="middle" class="sub">PCIe link</text>
+  <text x="598" y="193" text-anchor="middle" class="sub">rate · sync</text>
+</svg>

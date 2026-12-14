@@ -1,0 +1,197 @@
+"""Loader for compiler `--dump-visa` JSON projected onto `ir.work.Graph` and SSA DM peaks."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from pydantic import ValidationError
+
+from ...result import Err, Ok, Result
+from ..schema import ParseError
+from ..work import Allocation, Edge, Graph, Item, MemorySpace
+from .liveness import DmLive
+from .schema import RawVisaDocument
+from .span import CallerSpan, OriginKey, lookup_origin, pick_callsite
+from .walk import WalkState
+
+if TYPE_CHECKING:
+    from ..schedule.tree import Run
+
+__all__ = ["VisaIr", "load"]
+
+
+@dataclass(frozen=True, slots=True)
+class VisaIr:
+    """Real leaf VISA commands from `cargo-furiosa-opt --dump-visa`, grouped by `origin`."""
+
+    function: str
+    chips: int
+    graph: Graph
+    caller_spans: tuple[tuple[CallerSpan, ...], ...] = ()
+    origin_peak_dm: dict[str, int] = field(default_factory=dict)
+    origin_output_dm: dict[str, int] = field(default_factory=dict)
+    dm_lives: tuple[DmLive, ...] = ()
+
+    @classmethod
+    def load(
+        cls,
+        path: Path,
+        *,
+        origin_map: Mapping[OriginKey, str] | None = None,
+    ) -> Result[VisaIr, ParseError]:
+        """Loads `--dump-visa` JSON, optionally mapping `(caller_file, line)` onto `Run.named`."""
+        return load(path, origin_map=origin_map)
+
+    def by_origin(self, origin: str) -> tuple[Item, ...]:
+        """Returns lowered items for `origin`."""
+        return tuple(item for item in self.graph.items if item.origin == origin)
+
+    def group_allocs(
+        self, region: MemorySpace = MemorySpace.DM
+    ) -> dict[str, tuple[Allocation, ...]]:
+        """Groups on-chip allocations for `region` (`Dm`, `Trf`, `Vrf`) by `origin`."""
+        grouped: dict[str, list[Allocation]] = {}
+        for alloc in self.graph.allocations:
+            if alloc.memory is region:
+                grouped.setdefault(alloc.origin, []).append(alloc)
+        return {k: tuple(v) for k, v in grouped.items()}
+
+    def by_span(self, file: str, line: int) -> tuple[Item, ...]:
+        """Returns items whose `caller_spans` or `origin` matches `(file, line)`."""
+        return tuple(
+            item
+            for idx, item in enumerate(self.graph.items)
+            if any(
+                sp.matches(file, line)
+                for sp in (self.caller_spans[idx] if idx < len(self.caller_spans) else ())
+            )
+            or ((orig := CallerSpan.parse(item.origin)) is not None and orig.matches(file, line))
+        )
+
+    def rebind(self, origin_map: Mapping[OriginKey, str]) -> VisaIr:
+        """Rebinds items, edges, allocations, and SSA DM liveness via `origin_map`."""
+        targets = tuple(
+            (
+                item,
+                lookup_origin(
+                    item.origin,
+                    self.caller_spans[idx] if idx < len(self.caller_spans) else (),
+                    origin_map,
+                )
+                or item.origin,
+            )
+            for idx, item in enumerate(self.graph.items)
+        )
+        old_to_new: dict[str, str] = {}
+        for item, target in targets:
+            old_to_new.setdefault(item.origin, target)
+        new_items = tuple(replace(item, origin=target) for item, target in targets)
+        new_edges = tuple(
+            Edge(
+                old_to_new.get(e.source, e.source),
+                old_to_new.get(e.target, e.target),
+                e.reason,
+            )
+            for e in self.graph.edges
+        )
+        new_allocs = tuple(
+            replace(
+                a,
+                origin=old_to_new.get(a.origin)
+                or lookup_origin(a.origin, (), origin_map)
+                or a.origin,
+            )
+            for a in self.graph.allocations
+        )
+        new_lives = DmLive.rebind_all(self.dm_lives, old_to_new, origin_map, self.function)
+
+        def remap_dm(table: Mapping[str, int]) -> dict[str, int]:
+            remapped: dict[str, int] = {}
+            for orig, val in table.items():
+                tgt = old_to_new.get(orig) or lookup_origin(orig, (), origin_map) or orig
+                remapped[tgt] = max(remapped.get(tgt, 0), val)
+            return remapped
+
+        if new_lives:
+            new_peak, new_out = DmLive.origin_dm(new_lives, self.function)
+        else:
+            new_peak = remap_dm(self.origin_peak_dm)
+            new_out = remap_dm(self.origin_output_dm)
+        return VisaIr(
+            self.function,
+            self.chips,
+            Graph(new_items, new_edges, new_allocs),
+            self.caller_spans,
+            new_peak,
+            new_out,
+            new_lives,
+        )
+
+    def join(
+        self,
+        runs: Sequence[Run],
+        *,
+        origin_map: Mapping[OriginKey, str] | None = None,
+    ) -> VisaIr:
+        """Joins commands onto `runs` by explicit `origin`, `origin_map`, or ordered spans."""
+        base = self.rebind(origin_map) if origin_map else self
+        known = {r.named for r in runs} | {r.bind for r in runs}
+        if not runs or any(item.origin in known for item in base.graph.items):
+            return base
+        has_span = bool(self.caller_spans and any(self.caller_spans))
+        seq_seen = tuple(
+            dict.fromkeys(
+                item.origin
+                for idx, item in enumerate(base.graph.items)
+                if (
+                    picked := pick_callsite(
+                        self.caller_spans[idx] if idx < len(self.caller_spans) else ()
+                    )
+                )
+                is not None
+                and picked.via_sequencer
+            )
+        )
+        all_seen = tuple(
+            dict.fromkeys(
+                item.origin for item in base.graph.items if has_span or ":" in item.origin
+            )
+        )
+        seen = seq_seen or all_seen
+        if not seen:
+            return base
+        auto_map: dict[OriginKey, str] = {
+            orig: runs[min(i, len(runs) - 1)].named for i, orig in enumerate(seen)
+        }
+        return base.rebind(auto_map)
+
+
+def load(
+    path: Path,
+    *,
+    origin_map: Mapping[OriginKey, str] | None = None,
+) -> Result[VisaIr, ParseError]:
+    """Loads compiler `--dump-visa` JSON and projects it onto `ir.work.Graph` and SSA DM peaks."""
+    try:
+        doc = RawVisaDocument.model_validate_json(path.read_text(encoding="utf-8"))
+    except (OSError, ValidationError) as exc:
+        return Err(ParseError(path, str(exc)))
+    fn_name, chips = next(iter(doc.functions)), 1
+    if doc.launches:
+        launch_fn, cfg = doc.launches[0]
+        if launch_fn in doc.functions:
+            fn_name = launch_fn
+        if cfg.chip > 0:
+            chips = cfg.chip
+    st = WalkState(fn_name, chips, origin_map)
+    try:
+        st.walk(doc.functions[fn_name].body)
+    except ValueError as exc:
+        return Err(ParseError(path, str(exc)))
+    dm_lives = st.live.finalize()
+    peak_dm, output_dm = DmLive.origin_dm(dm_lives, fn_name)
+    graph = Graph(tuple(st.items), tuple(st.edges), tuple(st.allocs))
+    return Ok(VisaIr(fn_name, chips, graph, tuple(st.spans), peak_dm, output_dm, dm_lives))

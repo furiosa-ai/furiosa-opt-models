@@ -1,0 +1,242 @@
+"""Domain-agnostic CP-SAT discrete modulo-scheduling ADTs and top-level solver."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+from ortools.sat.python import cp_model
+
+from .modulo import ObjectiveMetric as ObjectiveMetric
+from .modulo import configure_solver
+from .objective import SolveBounds, add_objective, compact_asap, extract_shapes
+from .rules import add_rules, build_vars
+from .warmstart import add_warmstart_hint
+
+__all__ = [
+    "CspAllowed",
+    "CspCapacity",
+    "CspDemand",
+    "CspDuration",
+    "CspFeasible",
+    "CspLinearEquality",
+    "CspModelInvalid",
+    "CspOptimal",
+    "CspOutcome",
+    "CspPrecedence",
+    "CspProvenInfeasible",
+    "CspShapeResult",
+    "CspSpec",
+    "CspUnknown",
+    "ObjectiveMetric",
+    "solve_csp",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class CspDuration:
+    """Discrete duration lookup `end[op, shape] - start[op, shape] == table[choice[op]]`."""
+
+    name: str
+    operation: int
+    shape: int
+    table: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CspPrecedence:
+    """Modulo precedence `end[p, s] - start[c, s] <= (shift[p] - shift[c] + distance) * period`."""
+
+    name: str
+    producer: int
+    consumer: int
+    shape: int
+    distance: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class CspDemand:
+    """Resource load over `[begin, max(ends)]` (`begin=None` => `0`, `ends=()` => `period`)."""
+
+    begin: int | None
+    ends: tuple[int, ...]
+    amount: int
+    choice: int | None = None
+    wrap: bool = False
+    operation: int | None = None
+    distance: int = 0
+
+    @property
+    def owner(self) -> int | None:
+        return self.operation if self.operation is not None else self.begin
+
+    @property
+    def is_static(self) -> bool:
+        return self.begin is None and not self.ends
+
+    @property
+    def wrap_consumers(self) -> tuple[int, ...]:
+        owner = self.owner
+        if (
+            self.begin is not None
+            and self.ends
+            and self.ends[0] == self.begin
+            and len(self.ends) > 1
+        ):
+            return self.ends[1:]
+        return tuple(k for k in self.ends if k != owner)
+
+
+@dataclass(frozen=True, slots=True)
+class CspCapacity:
+    """Simultaneous resource capacity limit across `[0, period]` for one shape."""
+
+    name: str
+    shape: int
+    limit: int
+    demands: tuple[CspDemand, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CspLinearEquality:
+    """Linear choice-weight equality between two operations in a binary `CspAllowed` rule."""
+
+    left_weights: tuple[int, ...]
+    right_weights: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CspAllowed:
+    """Permitted choice tuples across `operations`, optionally encoded via linear equalities."""
+
+    name: str
+    operations: tuple[int, ...]
+    tuples: tuple[tuple[int, ...], ...] = ()
+    equalities: tuple[CspLinearEquality, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class CspSpec:
+    """Complete discrete modulo-scheduling CP-SAT specification."""
+
+    num_ops: int
+    num_shapes: int
+    choice_shift_max: tuple[tuple[int, ...], ...]
+    shape_floors: tuple[int, ...]
+    durations: tuple[CspDuration, ...] = ()
+    precedences: tuple[CspPrecedence, ...] = ()
+    capacities: tuple[CspCapacity, ...] = ()
+    allowed: tuple[CspAllowed, ...] = ()
+    budget_seconds: float = 5.0
+    scale: int = 1000
+    hint_choices: tuple[int, ...] = ()
+    deferred_ops: frozenset[int] = frozenset()
+    metric: ObjectiveMetric = ObjectiveMetric.STEADY_STATE_PERIOD
+    layers: int = 1
+
+    @property
+    def shift_max(self) -> int:
+        return max((sm for row in self.choice_shift_max for sm in row), default=0)
+
+
+@dataclass(frozen=True, slots=True)
+class CspShapeResult:
+    """Solved integer period and per-operation `[start, end]` timings for one shape."""
+
+    shape: int
+    period: int
+    starts: tuple[int, ...]
+    ends: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CspOptimal:
+    """Proved-optimal CP-SAT solution with discrete choices, shifts, timings, and regret bounds."""
+
+    choices: tuple[int, ...]
+    shifts: tuple[int, ...]
+    shapes: tuple[CspShapeResult, ...]
+    dual_lower: float
+    primal_upper: float
+    scale: int = 1000
+
+
+@dataclass(frozen=True, slots=True)
+class CspFeasible:
+    """Feasible but unproved CP-SAT solution with dual lower and primal upper regret bounds."""
+
+    choices: tuple[int, ...]
+    shifts: tuple[int, ...]
+    shapes: tuple[CspShapeResult, ...]
+    dual_lower: float
+    primal_upper: float
+    scale: int = 1000
+
+
+@dataclass(frozen=True, slots=True)
+class CspProvenInfeasible:
+    """Proven-unsatisfiable CP-SAT outcome carrying participating constraint names."""
+
+    constraints: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class CspUnknown:
+    """Budget-exhausted CP-SAT outcome preserving the solver's dual lower bound."""
+
+    lower_bound: float
+
+
+@dataclass(frozen=True, slots=True)
+class CspModelInvalid:
+    """Malformed CP-SAT specification rejected before search."""
+
+    reason: str
+
+
+CspOutcome = CspOptimal | CspFeasible | CspProvenInfeasible | CspUnknown | CspModelInvalid
+
+
+def solve_csp(spec: CspSpec) -> CspOutcome:
+    """Solves `spec` with explicit 5-way status mapping, warm start, and ASAP compaction."""
+    if spec.scale <= 0 or spec.layers <= 0 or spec.num_ops < 0 or spec.num_shapes < 0:
+        return CspModelInvalid("spec parameters must be valid positive bounds")
+    if spec.num_ops == 0:
+        empty_shapes = tuple(CspShapeResult(s, 0, (), ()) for s in range(spec.num_shapes))
+        return CspOptimal((), (), empty_shapes, 1.0, 1.0, spec.scale)
+
+    model = cp_model.CpModel()
+    mv = build_vars(model, spec)
+    add_rules(model, spec, mv)
+
+    floors = [max(1, spec.shape_floors[s]) for s in range(spec.num_shapes)]
+    z = add_objective(model, spec, mv, floors)
+    if spec.num_ops > 6 and len(spec.hint_choices) == spec.num_ops:
+        add_warmstart_hint(model, spec, mv, z, floors)
+
+    compact_s = min(0.4, spec.budget_seconds * 0.15) if spec.budget_seconds >= 0.5 else 0.0
+    solver = configure_solver(spec.num_ops, max(0.05, spec.budget_seconds - compact_s))
+    status = solver.solve(model)
+    if status == cp_model.MODEL_INVALID:
+        return CspModelInvalid(reason=model.validate() or "invalid CP-SAT model")
+    if status == cp_model.INFEASIBLE:
+        constraints = (
+            *(c.name for c in spec.capacities),
+            *(p.name for p in spec.precedences),
+            *(a.name for a in spec.allowed),
+        )
+        return CspProvenInfeasible(constraints=constraints or ("infeasible",))
+    if status == cp_model.UNKNOWN:
+        raw_lb = float(solver.best_objective_bound)
+        lb = max(0.0, raw_lb / spec.scale) if math.isfinite(raw_lb) else 0.0
+        return CspUnknown(lower_bound=lb)
+
+    bounds = SolveBounds(
+        dual_lower=float(solver.best_objective_bound) / spec.scale,
+        primal_upper=float(solver.objective_value) / spec.scale,
+        optimal=status == cp_model.OPTIMAL,
+    )
+    compacted = compact_asap(model, spec, mv, z, solver)
+    choices, shifts, shapes = extract_shapes(spec, mv, compacted, CspShapeResult)
+    cls = CspOptimal if bounds.optimal else CspFeasible
+    return cls(choices, shifts, shapes, bounds.dual_lower, bounds.primal_upper, spec.scale)

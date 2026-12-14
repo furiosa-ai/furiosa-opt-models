@@ -1,0 +1,249 @@
+"""Shared hardware-block work graph projected from schedule and compiler IRs."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+from enum import StrEnum
+
+from .mapping import Scalar
+
+__all__ = [
+    "Allocation", "ComputeUnit", "Dpe", "Edge", "Engine", "Graph", "Hbm", "HbmDirection",
+    "Item", "Link", "LinkKind", "MemorySpace", "Sram", "Switch", "Te", "Ve",
+]  # fmt: skip
+
+
+class Engine(StrEnum):
+    """Hardware execution queues modeled across IR, cost, and search layers."""
+
+    MAIN, SUB, TDMA, PDMA, PCIE = "Main", "Sub", "Tdma", "Pdma", "Pcie"
+
+
+class ComputeUnit(StrEnum):
+    """Compute tensor-unit execution context (`Main` or `Sub`)."""
+
+    MAIN, SUB = "Main", "Sub"
+
+    @property
+    def engine(self) -> Engine:
+        match self:
+            case ComputeUnit.MAIN:
+                return Engine.MAIN
+            case ComputeUnit.SUB:
+                return Engine.SUB
+
+
+class LinkKind(StrEnum):
+    """Inter-chip link transport or barrier kind."""
+
+    PCIE, SWITCH, CHIP_SYNC = "Pcie", "Switch", "ChipSync"
+
+
+class MemorySpace(StrEnum):
+    """Hardware memory hierarchy regions modeled across IR, cost, and search."""
+
+    DM, TRF, VRF, HBM, SPM = "Dm", "Trf", "Vrf", "Hbm", "Spm"
+
+    @classmethod
+    def parse(cls, text: str) -> MemorySpace:
+        """Parses canonical memory-space names and compiler region aliases case-insensitively."""
+        if (space := MEMORY_SPACE_ALIASES.get(text.strip().lower())) is not None:
+            return space
+        raise ValueError(f"unknown memory space: {text!r}")
+
+
+@dataclass(frozen=True, slots=True)
+class Graph:
+    """Common hardware-block work graph consumed by `cost` and `refine.diff`."""
+
+    items: tuple[Item, ...]
+    edges: tuple[Edge, ...]
+    allocations: tuple[Allocation, ...] = ()
+
+
+class HbmDirection(StrEnum):
+    """Direction of an HBM transfer used by bandwidth and RMW overhead laws."""
+
+    READ, WRITE, RW, GATHER = "Read", "Write", "Rw", "Gather"
+
+    @property
+    def is_write(self) -> bool:
+        return self in (HbmDirection.WRITE, HbmDirection.RW)
+
+    @classmethod
+    def parse(cls, text: str) -> HbmDirection:
+        """Parses canonical HBM direction names and compiler aliases case-insensitively."""
+        if (direction := HBM_DIRECTION_ALIASES.get(text.strip().lower())) is not None:
+            return direction
+        raise ValueError(f"unknown HBM direction: {text!r}")
+
+
+def scale_count(value: int, factor: float) -> int:
+    """Scales an integer work volume by `factor`, preserving exact integer multiplication."""
+    if factor == 1 or factor == 1.0:
+        return value
+    if isinstance(factor, int) or (factor >= 1.0 and factor.is_integer()):
+        return value * int(factor)
+    return max(1, math.ceil(value * factor)) if value > 0 else 0
+
+
+@dataclass(frozen=True, slots=True)
+class Dpe:
+    origin: str
+    macs: int
+    dtype: Scalar
+    unit: ComputeUnit
+    rows: int | None = None
+
+    @property
+    def engine(self) -> Engine:
+        return self.unit.engine
+
+    def scale(self, factor: float) -> Dpe:
+        return self if factor == 1 else replace(self, macs=scale_count(self.macs, factor))
+
+
+@dataclass(frozen=True, slots=True)
+class Ve:
+    origin: str
+    ops: int
+    vrf_slots: int
+    unit: ComputeUnit
+
+    @property
+    def engine(self) -> Engine:
+        return self.unit.engine
+
+    def scale(self, factor: float) -> Ve:
+        return self if factor == 1 else replace(self, ops=scale_count(self.ops, factor))
+
+
+@dataclass(frozen=True, slots=True)
+class Te:
+    origin: str
+    bytes_count: int
+    in_rows: int
+    dtype: Scalar
+
+    @property
+    def engine(self) -> Engine:
+        return Engine.MAIN
+
+    def scale(self, factor: float) -> Te:
+        if factor == 1:
+            return self
+        return replace(
+            self,
+            bytes_count=scale_count(self.bytes_count, factor),
+            in_rows=scale_count(self.in_rows, factor),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class Hbm:
+    origin: str
+    bytes_count: int
+    burst: int
+    direction: HbmDirection
+    channel: Engine
+    active_clusters: int | None = None
+    active_pes: int | None = None
+    active_slices: int | None = None
+    replicas: int = 1
+    stride: int | None = None
+
+    @property
+    def engine(self) -> Engine:
+        return Engine.PDMA if self.channel is Engine.PDMA else Engine.TDMA
+
+    def scale(self, factor: float) -> Hbm:
+        if factor == 1:
+            return self
+        return replace(self, bytes_count=scale_count(self.bytes_count, factor))
+
+
+@dataclass(frozen=True, slots=True)
+class Sram:
+    origin: str
+    bytes_count: int
+    active_pes: int
+    cross_cluster: bool
+    active_slices: int | None = None
+    burst: int = 256
+
+    @property
+    def engine(self) -> Engine:
+        return Engine.TDMA
+
+    def scale(self, factor: float) -> Sram:
+        if factor == 1:
+            return self
+        return replace(self, bytes_count=scale_count(self.bytes_count, factor))
+
+
+@dataclass(frozen=True, slots=True)
+class Switch:
+    origin: str
+    bytes_count: int
+    ring_size: int
+    config: str
+
+    @property
+    def engine(self) -> Engine:
+        return Engine.TDMA
+
+    def scale(self, factor: float) -> Switch:
+        if factor == 1:
+            return self
+        return replace(self, bytes_count=scale_count(self.bytes_count, factor))
+
+
+@dataclass(frozen=True, slots=True)
+class Link:
+    origin: str
+    bytes_count: int
+    chips: int
+    kind: LinkKind
+
+    @property
+    def engine(self) -> Engine:
+        return Engine.PCIE
+
+    def scale(self, factor: float) -> Link:
+        if factor == 1:
+            return self
+        return replace(self, bytes_count=scale_count(self.bytes_count, factor))
+
+
+Item = Dpe | Ve | Te | Hbm | Sram | Switch | Link
+
+
+@dataclass(frozen=True, slots=True)
+class Edge:
+    source: str
+    target: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class Allocation:
+    origin: str
+    memory: MemorySpace
+    allocated: int
+    live: int
+    axes: tuple[str, ...] = ()
+
+
+MEMORY_SPACE_ALIASES: dict[str, MemorySpace] = {
+    "dm": MemorySpace.DM, "sram": MemorySpace.DM, "trf": MemorySpace.TRF,
+    "vrf": MemorySpace.VRF, "hbm": MemorySpace.HBM, "dram": MemorySpace.HBM,
+    "spm": MemorySpace.SPM,
+}  # fmt: skip
+
+HBM_DIRECTION_ALIASES: dict[str, HbmDirection] = {
+    "read": HbmDirection.READ, "load": HbmDirection.READ, "gather": HbmDirection.GATHER,
+    "write": HbmDirection.WRITE, "store": HbmDirection.WRITE, "scatter": HbmDirection.WRITE,
+    "rw": HbmDirection.RW, "rmw": HbmDirection.RW, "readwrite": HbmDirection.RW,
+    "read_write": HbmDirection.RW,
+}  # fmt: skip

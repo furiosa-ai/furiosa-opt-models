@@ -1,0 +1,1185 @@
+"""Regression tests for multi-output runs, sound pipelining, strict fit, and relaxation."""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from furiosa_opt_scheduler import cli
+from furiosa_opt_scheduler.cost import Shape
+from furiosa_opt_scheduler.ir import RlIr, ScheduleIr, VisaIr, rl, schedule, work
+from furiosa_opt_scheduler.ir.mapping import Broadcast, Pair, Scalar, Symbol
+from furiosa_opt_scheduler.ir.rl import SingleLoop, UnsupportedLoop
+from furiosa_opt_scheduler.ir.rl.schema import RlSchema
+from furiosa_opt_scheduler.ir.schedule import (
+    At,
+    Dma,
+    Each,
+    Index,
+    IteratorKind,
+    Operand,
+    OpRole,
+    Run,
+    Tu,
+)
+from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor
+from furiosa_opt_scheduler.ir.visa.span import CallerSpan, pick_callsite
+from furiosa_opt_scheduler.machine import Duration, Machine
+from furiosa_opt_scheduler.refine import fit, measure
+from furiosa_opt_scheduler.result import Err, Ok
+from furiosa_opt_scheduler.search import (
+    AxisRange,
+    Bounded,
+    Envelope,
+    Optimal,
+    ProvenInfeasible,
+    RelaxSpec,
+    relax,
+    solve,
+    verify,
+)
+from furiosa_opt_scheduler.search.program import build, law
+from furiosa_opt_scheduler.search.program.loops import tile_candidates
+from furiosa_opt_scheduler.search.solver.synthesize import apply_assignment
+from furiosa_opt_scheduler.search.solver.synthesize.pipeline import ShiftedRun, pipeline_each
+
+ONE = Broadcast(size=1)
+READ = work.HbmDirection.READ
+
+
+def dm_tensor(name: str, elems: int, axis: str | None = None, size: int = 1) -> DmTensor:
+    el = (
+        Pair(left=Symbol(symbol=axis, size=size), right=Broadcast(size=elems))
+        if axis is not None
+        else Broadcast(size=elems)
+    )
+    return DmTensor(name=name, scalar=Scalar.BF16, chip=ONE, cluster=ONE, slice=ONE, element=el)
+
+
+def test_multi_output_render() -> None:
+    """`Run.outputs` emits tuple destructuring and resolves downstream consumers in `build`."""
+    pos = (At(step=0),)
+    runs = (
+        Run(
+            bind="pair_out",
+            op="SplitPair",
+            named="split_pair",
+            position=pos,
+            operands=(),
+            output="pair_out",
+            outputs=("first_out", "second_out"),
+            tu=Tu.MAIN,
+        ),
+        Run(
+            bind="use_a",
+            op="ConsumeA",
+            named="use_a",
+            position=pos,
+            operands=(Operand(name="first_out"),),
+            output="use_a",
+            tu=Tu.MAIN,
+        ),
+        Run(
+            bind="use_b",
+            op="ConsumeB",
+            named="use_b",
+            position=pos,
+            operands=(Operand(name="second_out"),),
+            output="use_b",
+            tu=Tu.MAIN,
+        ),
+    )
+    names = ("pair_out", "first_out", "second_out", "use_a", "use_b")
+    sched = ScheduleIr(
+        family="unit::multi",
+        chips=1,
+        counts=(),
+        tensors=tuple(dm_tensor(nm, 1024) for nm in names),
+        body=runs,
+    )
+    src = schedule.render(sched)
+    assert "let (first_out, second_out) = scope.run::<SplitPair, _, _>((First,), ());" in src
+
+    v_ir = VisaIr(
+        "unit",
+        1,
+        work.Graph(
+            (
+                work.Ve("split_pair", 10**6, 1, work.ComputeUnit.MAIN),
+                work.Ve("use_a", 10**6, 1, work.ComputeUnit.MAIN),
+                work.Ve("use_b", 10**6, 1, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    prog = build(sched, v_ir, Envelope(()), Machine())
+    ops = {op.named: int(op.id) for op in prog.parameters.operations}
+    tensors = {t.name: t for t in prog.parameters.tensors}
+    assert int(tensors["first_out"].producer) == ops["split_pair"]
+    assert int(tensors["second_out"].producer) == ops["split_pair"]
+    dep_edges = {
+        (entry.producer, entry.consumer) for entry in prog.laws if isinstance(entry, law.Precedence)
+    }
+    assert (ops["split_pair"], ops["use_a"]) in dep_edges
+    assert (ops["split_pair"], ops["use_b"]) in dep_edges
+
+
+def test_shift_no_unbound_vars() -> None:
+    """`shift=1` prefetch emits no epilogue; `shift>1` refuses epilogues with unbound locals."""
+    pos = (Index(var="l"),)
+    r_w = Run(
+        bind="w", op="LoadWt", named="lw", position=pos, operands=(), output="w", dma=Dma.TENSOR
+    )
+    r_act = Run(
+        bind="act",
+        op="Norm",
+        named="norm",
+        position=pos,
+        operands=(Operand(name="acc"),),
+        output="act",
+        tu=Tu.MAIN,
+    )
+    r_mm = Run(
+        bind="y",
+        op="MM",
+        named="mm",
+        position=pos,
+        operands=(Operand(name="act"), Operand(name="w")),
+        output="y",
+        tu=Tu.MAIN,
+    )
+    loop = Each(
+        axis="Stage",
+        tile=None,
+        count="stages",
+        var="l",
+        carry="acc",
+        bind="out",
+        init="acc",
+        result="y",
+        body=(r_w, r_act, r_mm),
+    )
+    sched = ScheduleIr(
+        family="unit::pipe",
+        chips=1,
+        counts=(("Stage", "stages", 4),),
+        tensors=(
+            dm_tensor("acc", 4096),
+            dm_tensor("w", 2 * 1024 * 1024),
+            dm_tensor("act", 4096),
+            dm_tensor("y", 4096),
+        ),
+        body=(loop,),
+    )
+    v_ir = VisaIr(
+        "pipe",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lw", 4 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Ve("norm", 10**6, 1, work.ComputeUnit.MAIN),
+                work.Dpe("mm", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    out = solve(sched, v_ir, Envelope(()), Machine(), Duration.parse("3s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, Envelope(()), Machine()), Ok)
+    src = schedule.render(out.schedule)
+    assert "_last" not in src
+    if "Shift::<1>" in src:
+        assert "w_init" in src and "(out, _)" in src
+
+    w_next = r_w.model_copy(
+        update={"bind": "w_next", "output": "w_next", "position": (Index(var="l", shift=2),)}
+    )
+    bad_loop = loop.model_copy(update={"body": (w_next, r_act, r_mm)})
+    _, _, bad_epi, _ = pipeline_each(bad_loop, (ShiftedRun(w_next, 2),))
+    assert not bad_epi
+
+    r_mm_pure = r_mm.model_copy(update={"operands": (Operand(name="acc"), Operand(name="w"))})
+    good_loop = loop.model_copy(update={"body": (w_next, r_mm_pure)})
+    _, pro, good_epi, final_b = pipeline_each(good_loop, (ShiftedRun(w_next, 2),))
+    assert len(pro) == 2 and len(good_epi) == 2 and final_b == "y_last_1"
+
+    reg = out.certificate.regimes[0]
+    syn = apply_assignment(sched, build(sched, v_ir, Envelope(()), Machine()), reg.assignment)
+    assert "_last" not in schedule.render(syn)
+
+
+def test_fit_scales_rolled_loop(tmp_path: Path) -> None:
+    """`refine.fit` scales rolled loops only via explicit trips/`loop_axis`/`RlIr.loop_trips`."""
+    m = Machine()
+    graph = work.Graph((work.Hbm("lw", 140_000_000, 256, READ, work.Engine.TDMA),), ())
+    rlir_single = RlIr(RlSchema.V2, "step", 1, graph, (1024,), 1, loop_structure=SingleLoop(1))
+    rlir_rolled = RlIr(RlSchema.V2, "step", 1, graph, (1024,), 1, loop_structure=SingleLoop(5))
+    cond = measure.Condition(2.0e9, 1, 2, 10, 1, "sha1")
+    meas5 = measure.Measurement(
+        Shape((("Stage", 5), ("Tile", 64))),
+        Duration(704.5),
+        Duration(5.0),
+        Duration(0.2),
+        Duration(0.1),
+        cond,
+        windows=(measure.WindowSample("lw", Duration(700.0)),),
+    )
+
+    assert fit.rolled_trips(rlir_single, meas5) == 1
+    assert fit.rolled_trips(rlir_rolled, meas5) == 5
+    assert fit.rolled_trips(rlir_single, meas5, trips=5) == 5
+    assert fit.rolled_trips(rlir_single, meas5, loop_axis="Stage") == 5
+    with pytest.raises(ValueError, match="trips"):
+        fit.rolled_trips(rlir_single, meas5, trips=0)
+
+    res_rlir = fit.fit(((rlir_rolled, meas5),), m)
+    assert res_rlir.explained
+    assert res_rlir.machine.chip.hbm.sequential.nominal > 0.8e12
+    assert res_rlir.machine.chip.hbm.sequential.nominal <= m.chip.hbm.peak
+
+    res_explicit = fit.fit(((rlir_single, meas5),), m, trips=5)
+    assert res_explicit.explained
+    assert res_explicit.machine.chip.hbm.sequential.nominal > 0.8e12
+
+    res_no_guess = fit.fit(((rlir_single, meas5),), m)
+    assert res_no_guess.machine.chip.hbm.sequential.nominal < 0.3e12
+
+    rl_doc = tmp_path / "rolled.rlir.json"
+    rl_doc.write_text(
+        json.dumps(
+            {
+                "schema": "rlir-structure/v2",
+                "chips": 1,
+                "commands": [
+                    {
+                        "path": "root/1",
+                        "context": "control",
+                        "kind": "loop",
+                        "loop_info": {"limit": 5, "dynamic": False},
+                    }
+                ],
+            }
+        )
+    )
+    loaded = rl.load(rl_doc)
+    assert isinstance(loaded, Ok) and loaded.value.loop_trips == 5
+
+
+def test_relax_rejects_restriction() -> None:
+    """`relax()` and `cli.analyze` reject `dm_scale < 1.0` instead of disguising restrictions."""
+    run = Run(
+        bind="x",
+        op="Work",
+        named="w0",
+        position=(At(step=0),),
+        operands=(),
+        output="x",
+        dma=Dma.TENSOR,
+    )
+    sched = ScheduleIr(
+        family="unit::relax",
+        chips=1,
+        counts=(),
+        tensors=(dm_tensor("x", 1024),),
+        body=(run,),
+    )
+    v_ir = VisaIr("relax", 1, work.Graph((work.Hbm("w0", 2048, 256, READ, work.Engine.TDMA),), ()))
+    for bad in (0.5, 0.0, -1.0):
+        with pytest.raises(ValueError, match="dm_scale"):
+            relax(sched, v_ir, Envelope(()), Machine(), RelaxSpec("shrink", dm_scale=bad))
+        cli_res = cli.analyze(sched, visa=v_ir, budget=Duration.parse("1s"), dm_scale=bad)
+        assert isinstance(cli_res, Err) and cli_res.error.code == cli.ExitCode.INPUT_ERROR
+
+
+def test_analyze_dm_scale_infeasible() -> None:
+    """DM-infeasible schedules report `ProvenInfeasible` (`cap_dm`) and relax cleanly at 2x."""
+    big_bytes = 300 * 1024 * 1024
+    run = Run(
+        bind="x",
+        op="Work",
+        named="w0",
+        position=(At(step=0),),
+        operands=(),
+        output="x",
+        dma=Dma.TENSOR,
+    )
+    big_sched = ScheduleIr(
+        family="unit::cf",
+        chips=1,
+        counts=(),
+        tensors=(dm_tensor("x", big_bytes // 2),),
+        body=(run,),
+    )
+    big_visa = VisaIr(
+        "cf",
+        1,
+        work.Graph(
+            (work.Hbm("w0", big_bytes, 256, READ, work.Engine.TDMA),),
+            (),
+            (work.Allocation("w0", work.MemorySpace.DM, big_bytes, big_bytes),),
+        ),
+    )
+    out_1x = solve(big_sched, big_visa, Envelope(()), Machine(), Duration.parse("2s"))
+    assert isinstance(out_1x, ProvenInfeasible)
+    assert any(c.startswith("cap_dm") for c in out_1x.constraints)
+
+    err_1x = cli.analyze(big_sched, visa=big_visa, budget=Duration.parse("2s"), dm_scale=1.0)
+    assert isinstance(err_1x, Err) and err_1x.error.code == cli.ExitCode.INFEASIBLE
+
+    ok_2x = cli.analyze(big_sched, visa=big_visa, budget=Duration.parse("2s"), dm_scale=2.0)
+    assert isinstance(ok_2x, Ok) and isinstance(ok_2x.value, cli.AnalysisOutcome)
+    cf = ok_2x.value.counterfactual
+    assert cf is not None and cf.baseline.upper is None and cf.relaxed.upper is not None
+
+
+def test_rl_typed_work_and_loop_info_bypass_detail(tmp_path: Path) -> None:
+    """`rl.load` consumes typed `work` (all 8 variants) and `loop_info` without reading `detail`."""
+    doc = {
+        "schema": "rlir-structure/v2",
+        "function": "typed_all",
+        "chips": 2,
+        "tasks": 1,
+        "commands": [
+            {
+                "path": "root/0",
+                "context": "control",
+                "kind": "loop",
+                "detail": "limit: 999, dynamic_limit: None",
+                "loop_info": {"limit": 9, "dynamic": True},
+            },
+            {
+                "path": "root/1",
+                "context": "control",
+                "kind": "loop",
+                "detail": "garbage_unparseable_detail",
+                "loop_info": {"limit": 6, "dynamic": False},
+            },
+            {
+                "path": "root/1/0",
+                "context": "dma",
+                "kind": "DmaCommand",
+                "name": "w_hbm",
+                "detail": "sram -> sram bogus",
+                "begin": 0,
+                "end": 17,
+                "work": {
+                    "kind": "hbm",
+                    "bytes": 8192,
+                    "burst": 128,
+                    "direction": "read",
+                    "channel": "pdma",
+                },
+            },
+            {
+                "path": "root/1/1",
+                "context": "dma",
+                "kind": "SyncTensorDmaData",
+                "name": "w_sram",
+                "detail": "bogus",
+                "begin": 17,
+                "end": 30,
+                "work": {
+                    "kind": "sram",
+                    "bytes": 4096,
+                    "active_pes": 4,
+                    "cross_cluster": True,
+                    "burst": 256,
+                },
+            },
+            {
+                "path": "root/1/2",
+                "context": "main",
+                "kind": "ComputeCommand",
+                "name": "w_dpe",
+                "detail": "Bfloat16 bogus",
+                "begin": 30,
+                "end": 55,
+                "work": {"kind": "dpe", "macs": 65536, "dtype": "f8e5m2", "unit": "sub"},
+            },
+            {
+                "path": "root/1/3",
+                "context": "sub",
+                "kind": "ComputeCommand",
+                "name": "w_ve",
+                "detail": "bogus",
+                "begin": 55,
+                "end": 70,
+                "work": {"kind": "ve", "ops": 16384, "vrf_slots": 4, "unit": "sub"},
+            },
+            {
+                "path": "root/1/4",
+                "context": "main",
+                "kind": "ComputeCommand",
+                "name": "w_te",
+                "detail": "bogus",
+                "begin": 70,
+                "end": 90,
+                "work": {"kind": "te", "bytes": 2048, "in_rows": 8, "dtype": "bf16"},
+            },
+            {
+                "path": "root/1/5",
+                "context": "main",
+                "kind": "ComputeCommand",
+                "name": "w_sram_tu",
+                "detail": "bogus",
+                "begin": 90,
+                "end": 100,
+                "work": {"kind": "sram_tu", "bytes": 1024, "unit": "main"},
+            },
+            {
+                "path": "root/1/6",
+                "context": "core",
+                "kind": "ClusterSync",
+                "name": "w_sw",
+                "detail": "bogus",
+                "begin": 100,
+                "end": 105,
+                "work": {"kind": "switch", "bytes": 512, "ring_size": 2, "config": "ring"},
+            },
+            {
+                "path": "root/1/7",
+                "context": "pcie",
+                "kind": "PcieDma",
+                "name": "w_link",
+                "detail": "bogus",
+                "begin": 105,
+                "end": 140,
+                "work": {"kind": "link", "bytes": 32768, "kind_name": "pcie"},
+            },
+        ],
+    }
+    path = tmp_path / "typed.rlir.json"
+    path.write_text(json.dumps(doc))
+    loaded = rl.load(path)
+    assert isinstance(loaded, Ok)
+    rlir = loaded.value
+    assert not rlir.unsupported
+    assert rlir.loop_structure == SingleLoop(6) and rlir.loop_trips == 6
+    by_name = {item.origin: item for item in rlir.graph.items}
+    assert by_name["w_hbm"] == work.Hbm("w_hbm", 8192, 128, READ, work.Engine.PDMA)
+    assert by_name["w_sram"] == work.Sram("w_sram", 4096, 4, True, burst=256)
+    assert by_name["w_dpe"] == work.Dpe("w_dpe", 65536, Scalar.F8E5M2, work.ComputeUnit.SUB)
+    assert by_name["w_ve"] == work.Ve("w_ve", 16384, 4, work.ComputeUnit.SUB)
+    assert by_name["w_te"] == work.Te("w_te", 2048, 8, Scalar.BF16)
+    assert by_name["w_sram_tu"] == work.Sram("w_sram_tu", 1024, 8, False)
+    assert by_name["w_sw"] == work.Switch("w_sw", 512, 2, "ring")
+    assert by_name["w_link"] == work.Link("w_link", 32768, 2, work.LinkKind.PCIE)
+
+
+def test_rl_unknown_dtype_fails_closed(tmp_path: Path) -> None:
+    """Unknown dtypes in typed `work` or missing `work` on a `detail`-only op flag `unsupported`."""
+    doc = {
+        "schema": "rlir-structure/v2",
+        "function": "bad_dtype",
+        "chips": 1,
+        "commands": [
+            {
+                "context": "main",
+                "kind": "ComputeCommand",
+                "name": "typed_bad_dpe",
+                "begin": 0,
+                "end": 42,
+                "work": {"kind": "dpe", "macs": 1024, "dtype": "fp7_mystery", "unit": "main"},
+            },
+            {
+                "context": "main",
+                "kind": "ComputeCommand",
+                "name": "typed_bad_te",
+                "begin": 42,
+                "end": 90,
+                "work": {"kind": "te", "bytes": 512, "in_rows": 4, "dtype": "custom_x"},
+            },
+            {
+                "context": "main",
+                "kind": "ComputeCommand",
+                "name": "legacy_bad_dpe",
+                "detail": "compute_op",
+                "begin": 90,
+                "end": 150,
+            },
+        ],
+    }
+    path = tmp_path / "bad_dtype.rlir.json"
+    path.write_text(json.dumps(doc))
+    loaded = rl.load(path)
+    assert isinstance(loaded, Ok)
+    rlir = loaded.value
+    assert not rlir.graph.items
+    assert len(rlir.unsupported) == 3
+    assert {u.origin: u.cycles for u in rlir.unsupported} == {
+        "typed_bad_dpe": 42,
+        "typed_bad_te": 48,
+        "legacy_bad_dpe": 60,
+    }
+
+
+def test_rl_missing_work_and_admission_gate(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Missing work records `unsupported` (never `cycles` as bytes) and fails `refiner fit`."""
+    doc = {
+        "schema": "rlir-structure/v2",
+        "function": "missing_work",
+        "chips": 1,
+        "commands": [
+            {
+                "context": "dma",
+                "kind": "DmaCommand",
+                "name": "raw_dma",
+                "detail": "dram -> sram",
+                "begin": 10,
+                "end": 500,
+            },
+            {
+                "context": "dma",
+                "kind": "SyncTensorDmaData",
+                "name": "sync_dma",
+                "detail": "",
+                "begin": 500,
+                "end": 620,
+            },
+            {
+                "context": "main",
+                "kind": "ComputeCommand",
+                "name": "raw_mm",
+                "detail": "contraction_unit: Some",
+                "begin": 620,
+                "end": 999,
+            },
+            {
+                "context": "core",
+                "kind": "ClusterSync",
+                "name": "csync",
+                "begin": 999,
+                "end": 1050,
+            },
+        ],
+    }
+    rl_path = tmp_path / "missing.rlir.json"
+    rl_path.write_text(json.dumps(doc))
+    loaded = rl.load(rl_path)
+    assert isinstance(loaded, Ok)
+    rlir = loaded.value
+    assert not rlir.graph.items
+    assert {u.origin: u.cycles for u in rlir.unsupported} == {
+        "raw_dma": 490,
+        "sync_dma": 120,
+        "raw_mm": 379,
+        "csync": 51,
+    }
+
+    machine = Machine()
+    cond = measure.Condition(2.0e9, 1, 2, 10, 1, "sha_missing")
+    meas = measure.Measurement(
+        Shape((("Row", 64),)),
+        Duration(50.0),
+        Duration(1.0),
+        Duration(0.2),
+        Duration(0.1),
+        cond,
+    )
+    res = fit.fit(((rlir, meas),), machine)
+    assert not res.explained
+    assert res.machine == machine
+    assert len(res.rejected_reasons) == 4
+
+    prof_path = tmp_path / "prof.json"
+    prof_path.write_text(
+        json.dumps(
+            {
+                "lost_hits": 0,
+                "shape": {"Row": 64},
+                "device": 50.0,
+                "noise": 1.0,
+                "probe_overhead": 0.2,
+                "blind_spot": 0.1,
+                "condition": {
+                    "clock_hz": 2.0e9,
+                    "chips": 1,
+                    "warmup": 2,
+                    "iters": 10,
+                    "tasks": 1,
+                    "binary_sha": "sha_missing",
+                },
+            }
+        )
+    )
+    rc = cli.main(["refiner", "fit", "--rlir", str(rl_path), "--profile", str(prof_path)])
+    assert rc == cli.ExitCode.INPUT_ERROR
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["explained"] is False
+    assert len(payload["rejected_reasons"]) == 4
+
+
+def test_rl_ambiguous_outer_loops_refused_by_fit(tmp_path: Path) -> None:
+    """Multiple independent top-level static loops or dynamic-only outer loops fail admission."""
+    multi_doc = {
+        "schema": "rlir-structure/v2",
+        "function": "multi_loop",
+        "chips": 1,
+        "commands": [
+            {
+                "path": "root/0",
+                "context": "control",
+                "kind": "loop",
+                "loop_info": {"limit": 4, "dynamic": False},
+            },
+            {
+                "path": "root/0/0",
+                "context": "dma",
+                "kind": "DmaCommand",
+                "name": "a_load",
+                "work": {
+                    "kind": "hbm",
+                    "bytes": 65536,
+                    "burst": 256,
+                    "direction": "read",
+                    "channel": "tdma",
+                },
+            },
+            {
+                "path": "root/1",
+                "context": "control",
+                "kind": "loop",
+                "loop_info": {"limit": 8, "dynamic": False},
+            },
+            {
+                "path": "root/1/0",
+                "context": "dma",
+                "kind": "DmaCommand",
+                "name": "b_load",
+                "work": {
+                    "kind": "hbm",
+                    "bytes": 65536,
+                    "burst": 256,
+                    "direction": "read",
+                    "channel": "tdma",
+                },
+            },
+        ],
+    }
+    multi_path = tmp_path / "multi.rlir.json"
+    multi_path.write_text(json.dumps(multi_doc))
+    loaded = rl.load(multi_path)
+    assert isinstance(loaded, Ok)
+    rlir = loaded.value
+    assert not rlir.unsupported
+    assert isinstance(rlir.loop_structure, UnsupportedLoop)
+    assert rlir.loop_trips is None and isinstance(rlir.require_complete(), Err)
+    assert "root/0" in rlir.loop_structure.reason and "root/1" in rlir.loop_structure.reason
+    assert all(isinstance(it, work.Hbm) and it.bytes_count == 65536 for it in rlir.graph.items)
+
+    machine = Machine()
+    cond = measure.Condition(2.0e9, 1, 2, 10, 1, "sha_multi")
+    meas = measure.Measurement(
+        Shape((("Row", 64),)),
+        Duration(50.0),
+        Duration(1.0),
+        Duration(0.2),
+        Duration(0.1),
+        cond,
+    )
+    res = fit.fit(((rlir, meas),), machine)
+    assert not res.explained
+    assert res.machine == machine
+    assert len(res.rejected_reasons) == 1
+    assert "multiple independent top-level static loops" in res.rejected_reasons[0]
+
+    dyn_doc = {
+        "schema": "rlir-structure/v2",
+        "function": "dyn_only",
+        "chips": 1,
+        "commands": [
+            {
+                "path": "root/0",
+                "context": "control",
+                "kind": "loop",
+                "loop_info": {"limit": 9, "dynamic": True},
+            },
+        ],
+    }
+    dyn_path = tmp_path / "dyn.rlir.json"
+    dyn_path.write_text(json.dumps(dyn_doc))
+    dyn_loaded = rl.load(dyn_path)
+    assert isinstance(dyn_loaded, Ok)
+    assert isinstance(dyn_loaded.value.loop_structure, UnsupportedLoop)
+    dyn_res = fit.fit(((dyn_loaded.value, meas),), machine)
+    assert not dyn_res.explained and dyn_res.machine == machine and dyn_res.rejected_reasons
+
+    detail_only_doc = {
+        "schema": "rlir-structure/v2",
+        "function": "detail_only",
+        "chips": 1,
+        "commands": [
+            {
+                "path": "root/1",
+                "context": "control",
+                "kind": "loop",
+                "detail": "LoopInterface { loop_index: T1, limit: 5, dynamic_limit: None }",
+            },
+            {
+                "path": "root/1/0",
+                "context": "dma",
+                "kind": "DmaCommand",
+                "name": "dma_str",
+                "detail": "DmaCommand: dram -> sram\nsrc0: [Tile=8:256], Dram()",
+                "begin": 0,
+                "end": 100,
+            },
+            {
+                "path": "root/1/1",
+                "context": "main",
+                "kind": "ComputeCommand",
+                "name": "dpe_str",
+                "detail": "compute_op",
+                "begin": 100,
+                "end": 220,
+            },
+            {"path": "root/1/2", "context": "dma", "kind": "Scratchpad", "name": "sp"},
+        ],
+    }
+    detail_path = tmp_path / "detail_only.rlir.json"
+    detail_path.write_text(json.dumps(detail_only_doc))
+    detail_loaded = rl.load(detail_path)
+    assert isinstance(detail_loaded, Ok)
+    detail_rlir = detail_loaded.value
+    assert not detail_rlir.graph.items
+    assert isinstance(detail_rlir.loop_structure, UnsupportedLoop)
+    assert "missing typed loop_info" in detail_rlir.loop_structure.reason
+    assert {u.origin: (u.reason, u.cycles) for u in detail_rlir.unsupported} == {
+        "dma_str": ("missing typed work metadata", 100),
+        "dpe_str": ("missing typed work metadata", 120),
+    }
+    assert isinstance(detail_rlir.require_complete(), Err)
+
+    zero_loop_doc = {
+        "schema": "rlir-structure/v2",
+        "function": "zero_loop",
+        "chips": 1,
+        "commands": [
+            {
+                "path": "root/0",
+                "context": "control",
+                "kind": "loop",
+                "loop_info": {"limit": 0, "dynamic": False},
+            },
+        ],
+    }
+    zero_path = tmp_path / "zero_loop.rlir.json"
+    zero_path.write_text(json.dumps(zero_loop_doc))
+    zero_loaded = rl.load(zero_path)
+    assert isinstance(zero_loaded, Ok)
+    assert isinstance(zero_loaded.value.loop_structure, UnsupportedLoop)
+    assert "non-positive static loop limit" in zero_loaded.value.loop_structure.reason
+
+
+def test_nested_callsite_origins() -> None:
+    """`pick_callsite` preserves nested call chains and ignores internal `sequencer.rs` loops."""
+    base_a = (
+        CallerSpan("entry.rs", 10),
+        CallerSpan("sequencer.rs", 298),
+        CallerSpan("recipe.rs", 40),
+        CallerSpan("sequencer.rs", 298),
+        CallerSpan("recipe.rs", 70),
+        CallerSpan("helper.rs", 20),
+        CallerSpan("sequencer.rs", 298),
+        CallerSpan("helper.rs", 25),
+        CallerSpan("sequencer.rs", 161),
+    )
+    base_b = (
+        CallerSpan("entry.rs", 10),
+        CallerSpan("sequencer.rs", 298),
+        CallerSpan("recipe.rs", 40),
+        CallerSpan("sequencer.rs", 298),
+        CallerSpan("recipe.rs", 80),
+        CallerSpan("helper.rs", 20),
+        CallerSpan("sequencer.rs", 298),
+        CallerSpan("helper.rs", 25),
+        CallerSpan("sequencer.rs", 161),
+    )
+    with_inner_loop = (*base_a, CallerSpan("eval.rs", 90), CallerSpan("sequencer.rs", 298))
+    pa, pb, pi = pick_callsite(base_a), pick_callsite(base_b), pick_callsite(with_inner_loop)
+    assert pa is not None and pb is not None and pi is not None
+    assert pa.via_sequencer and pb.via_sequencer and pi.via_sequencer
+    assert pa.label != pb.label
+    assert pi.label == pa.label
+
+
+def test_multitrip_forbids_carry_hoist() -> None:
+    """Multi-trip tiled `Each` (`max_extent > tile`) forbids carry-hoist of HBM<->DM transfers."""
+    pos = (Index(var="l"), Index(var="t"))
+    ar = (("Row", IteratorKind.PARALLEL),)
+    hbm_el = Pair(left=Symbol(symbol="RowCap", size=1024), right=Broadcast(size=1024))
+    runs = (
+        Run(
+            bind="x", op="LoadAct", named="lx", role=OpRole.LOAD, dma=Dma.TENSOR,
+            position=pos, operands=(Operand(name="inp"),), output="x", axes=ar,
+        ),
+        Run(
+            bind="y", op="ActOp", named="op", position=pos,
+            operands=(Operand(name="x"),), output="y", axes=ar, tu=Tu.MAIN,
+        ),
+        Run(
+            bind="out_h", op="StoreAct", named="sy", role=OpRole.STORE, dma=Dma.TENSOR,
+            position=pos, operands=(Operand(name="y"), Operand(name="inp")),
+            output="out_h", axes=ar,
+        ),
+    )  # fmt: skip
+    row_l = Each(
+        axis="Row", tile=64, count="rows", var="t",
+        carry="inp", bind="ro", init="inp", result="out_h", body=runs,
+    )  # fmt: skip
+    lay = Each(
+        axis="Layer", tile=None, count="layers", var="l",
+        carry="inp", bind="lo", init="inp", result="ro", body=(row_l,),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::carry",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Row", "rows", 1024)),
+        tensors=(
+            HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=hbm_el),
+            dm_tensor("x", 32768),
+            dm_tensor("y", 32768),
+            HbmTensor(name="out_h", scalar=Scalar.BF16, chip=ONE, element=hbm_el),
+        ),
+        body=(lay,),
+    )
+    v_ir = VisaIr(
+        "carry",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lx", 65536, 256, READ, work.Engine.TDMA),
+                work.Ve("op", 10**6, 1, work.ComputeUnit.MAIN),
+                work.Hbm("sy", 65536, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    for env in (Envelope(()), Envelope((AxisRange("Row", range(1, 1025)),))):
+        prog = build(sched, v_ir, env, Machine())
+        for op in prog.parameters.operations:
+            if op.named in ("lx", "sy"):
+                assert not any(c.hoisted for c in prog.parameters.choices[int(op.id)])
+    out = solve(sched, v_ir, Envelope(()), Machine(), Duration.parse("2s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert "(First,)" not in schedule.render(out.schedule)
+    prog_one = build(sched, v_ir, Envelope((AxisRange("Row", range(1, 65)),)), Machine())
+    for op in prog_one.parameters.operations:
+        if op.named in ("lx", "sy"):
+            assert any(c.hoisted for c in prog_one.parameters.choices[int(op.id)])
+
+
+def test_invariant_weight_hoists_out() -> None:
+    """Loop-invariant weight load inside tiled `Each` hoists into outer `Each` when DM fits."""
+    pos_r = (Index(var="l"), Index(var="t"))
+    ar = (("Row", IteratorKind.PARALLEL),)
+    hbm_el = Pair(left=Symbol(symbol="RowCap", size=512), right=Broadcast(size=1024))
+    runs = (
+        Run(
+            bind="x", op="LoadAct", named="lx", role=OpRole.LOAD, dma=Dma.TENSOR,
+            position=pos_r, operands=(Operand(name="inp"),), output="x", axes=ar,
+        ),
+        Run(
+            bind="w", op="LoadWt", named="lw", role=OpRole.STAGE, dma=Dma.TENSOR,
+            position=(Index(var="l"),), operands=(), output="w",
+            axes=(("Out", IteratorKind.PARALLEL),),
+        ),
+        Run(
+            bind="y", op="Matmul", named="mm", position=pos_r,
+            operands=(Operand(name="x"), Operand(name="w")), output="y", axes=ar, tu=Tu.MAIN,
+        ),
+        Run(
+            bind="out_h", op="StoreAct", named="sy", role=OpRole.STORE, dma=Dma.TENSOR,
+            position=pos_r, operands=(Operand(name="y"), Operand(name="inp")),
+            output="out_h", axes=ar,
+        ),
+    )  # fmt: skip
+    row_l = Each(
+        axis="Row", tile=64, count="rows", var="t",
+        carry="inp", bind="ro", init="inp", result="out_h", body=runs,
+    )  # fmt: skip
+    lay = Each(
+        axis="Layer", tile=None, count="layers", var="l",
+        carry="inp", bind="lo", init="inp", result="ro", body=(row_l,),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::hoist",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Row", "rows", 512)),
+        tensors=(
+            HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=hbm_el),
+            dm_tensor("x", 32768),
+            dm_tensor("w", 4 * 1024 * 1024),
+            dm_tensor("y", 32768),
+            HbmTensor(name="out_h", scalar=Scalar.BF16, chip=ONE, element=hbm_el),
+        ),
+        body=(lay,),
+    )
+    v_ir = VisaIr(
+        "hoist",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lx", 65536, 256, READ, work.Engine.TDMA),
+                work.Hbm("lw", 16 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mm", 2 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("sy", 65536, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    env = Envelope((AxisRange("Row", range(512, 513)),))
+    out = solve(sched, v_ir, env, Machine(), Duration.parse("3s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
+    src = schedule.render(out.schedule)
+    assert "row_scope.run::<LoadWt" not in src
+    assert "LoadWt" in src
+
+
+def test_render_carry_zero_and_bound() -> None:
+    """`schedule.render` emits `Carry::zero()` for default carries and `Sequencer<R>` bounds."""
+    hbm_el = Pair(left=Symbol(symbol="RowCap", size=1024), right=Broadcast(size=1024))
+    inner = Each(
+        axis="OutTile", tile=None, count="tiles", var="ot",
+        carry="acc", bind="tile_out", init="Default::default()", result="part",
+        body=(
+            Run(
+                bind="part", op="Part", named="part", position=(Index(var="ot"),),
+                operands=(Operand(name="acc"),), output="part", tu=Tu.MAIN,
+            ),
+        ),
+    )  # fmt: skip
+    with_hbm = ScheduleIr(
+        family="unit::zero",
+        chips=1,
+        counts=(("OutTile", "tiles", 4),),
+        tensors=(
+            HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=hbm_el),
+            dm_tensor("part", 1024),
+        ),
+        body=(inner,),
+    )
+    src_hbm = schedule.render(with_hbm)
+    assert "Carry::zero()" in src_hbm
+    assert "Default::default()" not in src_hbm
+    assert "pub fn forward<S: Sequencer<RowCap>>(" in src_hbm
+
+    no_hbm = with_hbm.model_copy(update={"tensors": (dm_tensor("part", 1024),)})
+    src_plain = schedule.render(no_hbm)
+    assert "Carry::zero()" in src_plain
+    assert "pub fn forward<S: Sequencer>(" in src_plain
+
+
+def test_fixed_width_tile_never_widens() -> None:
+    """`Row=1..1024` over fixed-width `Tile<Row, 64>` ops never emits `Tile<Row, 128>`."""
+    el = Pair(left=Symbol(symbol="RowCap", size=1024), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=el)
+    load_r = Run(
+        bind="x",
+        op="Transfer",
+        named="load_x",
+        position=(Index(var="l"), Index(var="t")),
+        operands=(Operand(name="inp"),),
+        output="x",
+        type_args=("Spread<Tile64>",),
+        axes=(("Row", IteratorKind.PARALLEL),),
+        dma=Dma.TENSOR,
+    )
+    comp_r = Run(
+        bind="y",
+        op="Compute",
+        named="comp",
+        position=(Index(var="l"), Index(var="t")),
+        operands=(Operand(name="x"),),
+        output="y",
+        type_args=("Spread<Tile64>",),
+        axes=(("Row", IteratorKind.PARALLEL),),
+        tu=Tu.MAIN,
+    )
+    store_r = Run(
+        bind="out",
+        op="Transfer",
+        named="store_y",
+        position=(Index(var="l"), Index(var="t")),
+        operands=(Operand(name="y"), Operand(name="inp")),
+        output="out",
+        type_args=("OutputHbm",),
+        axes=(("Row", IteratorKind.PARALLEL),),
+        dma=Dma.TENSOR,
+    )
+    row_loop = Each(
+        axis="Row", tile=64, count="rows", var="t",
+        carry="inp", bind="row_out", init="inp", result="out", body=(load_r, comp_r, store_r),
+    )  # fmt: skip
+    layer_loop = Each(
+        axis="Layer", tile=None, count="layers", var="l",
+        carry="inp", bind="layer_out", init="inp", result="row_out", body=(row_loop,),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::fixed_tile",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Row", "rows", 1024)),
+        tensors=(
+            hbm_in,
+            dm_tensor("x", 4096),
+            dm_tensor("y", 4096),
+            hbm_in.model_copy(update={"name": "out"}),
+        ),
+        body=(layer_loop,),
+    )
+    v_ir = VisaIr(
+        "fixed_tile",
+        1,
+        work.Graph(
+            (
+                work.Hbm("load_x", 16 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("comp", 16 * 10**6, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("store_y", 16 * 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    env = Envelope((AxisRange("Row", range(1, 1025)),))
+    assert tile_candidates(row_loop, env, 1) == (64,)
+    out = solve(sched, v_ir, env, Machine(), Duration.parse("3s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
+    src = schedule.render(out.schedule)
+    assert "Tile<Row, 64>" in src
+    assert "Tile<Row, 128>" not in src
+    assert "Tile<Row, 256>" not in src
+
+
+def test_weight_load_hoists_across_sibling_each() -> None:
+    """`build` links `Each.bind` SSA deps, keeps `Sub` off TDMA, and hoists loads across `Each`."""
+    w0 = Run(
+        bind="w0", op="LoadW0", named="load_w0", position=(Index(var="l"),),
+        operands=(), output="w0", dma=Dma.TENSOR,
+    )  # fmt: skip
+    trf0 = Run(
+        bind="t0", op="TrfW0", named="trf_w0", position=(Index(var="l"), Index(var="ot0")),
+        operands=(Operand(name="w0"),), output="t0", tu=Tu.SUB,
+    )  # fmt: skip
+    p0 = Run(
+        bind="p0", op="Contract0", named="part_0", position=(Index(var="l"), Index(var="ot0")),
+        operands=(Operand(name="t0"), Operand(name="w0"), Operand(name="acc0")),
+        output="p0", tu=Tu.MAIN,
+    )  # fmt: skip
+    e0 = Each(
+        axis="OutTile", tile=None, count="ot_a", var="ot0",
+        carry="acc0", bind="out0", init="Default::default()", result="p0", body=(trf0, p0),
+    )  # fmt: skip
+    r0 = Run(
+        bind="y0", op="Reduce0", named="red_0", position=(Index(var="l"),),
+        operands=(Operand(name="out0"),), output="y0", tu=Tu.MAIN,
+    )  # fmt: skip
+    w1 = Run(
+        bind="w1", op="LoadW1", named="load_w1", position=(Index(var="l"),),
+        operands=(), output="w1", dma=Dma.TENSOR,
+    )  # fmt: skip
+    trf1 = Run(
+        bind="t1", op="TrfW1", named="trf_w1", position=(Index(var="l"), Index(var="ot1")),
+        operands=(Operand(name="w1"),), output="t1", tu=Tu.SUB,
+    )  # fmt: skip
+    p1 = Run(
+        bind="p1", op="Contract1", named="part_1", position=(Index(var="l"), Index(var="ot1")),
+        operands=(Operand(name="y0"), Operand(name="t1"), Operand(name="w1"), Operand(name="acc1")),
+        output="p1", tu=Tu.MAIN,
+    )  # fmt: skip
+    e1 = Each(
+        axis="OutTile", tile=None, count="ot_b", var="ot1",
+        carry="acc1", bind="out1", init="Default::default()", result="p1", body=(trf1, p1),
+    )  # fmt: skip
+    r1 = Run(
+        bind="y1", op="Reduce1", named="red_1", position=(Index(var="l"),),
+        operands=(Operand(name="out1"),), output="y1", tu=Tu.MAIN,
+    )  # fmt: skip
+    layer = Each(
+        axis="Layer", tile=None, count="layers", var="l",
+        carry="()", bind="done", init="()", result="y1", body=(w0, e0, r0, w1, e1, r1),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::hoist_each",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("OutTile", "ot_a", 4), ("OutTile", "ot_b", 4)),
+        tensors=(
+            dm_tensor("w0", 4096),
+            dm_tensor("t0", 1024),
+            dm_tensor("p0", 4096),
+            dm_tensor("y0", 4096),
+            dm_tensor("w1", 4096),
+            dm_tensor("t1", 1024),
+            dm_tensor("p1", 4096),
+            dm_tensor("y1", 4096),
+        ),
+        body=(layer,),
+    )
+    v_ir = VisaIr(
+        "hoist_each",
+        1,
+        work.Graph(
+            (
+                work.Hbm("load_w0", 8 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Sram("trf_w0", 0, 8, False),
+                work.Dpe("part_0", 4 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Ve("red_0", 4 * 10**7, 2, work.ComputeUnit.MAIN),
+                work.Hbm("load_w1", 8 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Sram("trf_w1", 0, 8, False),
+                work.Dpe("part_1", 4 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Ve("red_1", 4 * 10**7, 2, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    env = Envelope(())
+    prog = build(sched, v_ir, env, Machine())
+    by_name = {op.named: i for i, op in enumerate(prog.parameters.operations)}
+    precs = {(e.producer, e.consumer) for e in prog.laws if isinstance(e, law.Precedence)}
+    assert (by_name["part_0"], by_name["red_0"]) in precs
+    assert (by_name["part_1"], by_name["red_1"]) in precs
+    assert prog.parameters.operations[by_name["trf_w0"]].legal_units == (Tu.SUB,)
+    assert prog.parameters.choices[by_name["trf_w0"]][0].fixed_engine is None
+
+    out = solve(sched, v_ir, env, Machine(), Duration.parse("3s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
+    src = schedule.render(out.schedule)
+    assert src.index("LoadW1") < src.index("each::<OutTile")
+
+
+def test_partition_enforces_wall_clock_budget() -> None:
+    """Multi-regime `partition` respects the wall-clock budget without multiplying it."""
+    el = Pair(left=Symbol(symbol="RowCap", size=1024), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=el)
+    r = Run(
+        bind="x", op="Load", named="lx", position=(Index(var="t"),),
+        operands=(Operand(name="inp"),), output="x", type_args=("Tile{tile}",),
+        axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    loop = Each(
+        axis="Row", tile=16, count="rows", var="t",
+        carry="inp", bind="out", init="inp", result="x", body=(r,),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::budget",
+        chips=1,
+        counts=(("Row", "rows", 1024),),
+        tensors=(hbm_in, dm_tensor("x", 1024)),
+        body=(loop,),
+    )
+    v_ir = VisaIr(
+        "budget", 1, work.Graph((work.Hbm("lx", 1_400_000, 256, READ, work.Engine.TDMA),), ())
+    )
+    env = Envelope((AxisRange("Row", range(1, 1025)),))
+    t0 = time.monotonic()
+    out = solve(sched, v_ir, env, Machine(), Duration.parse("1s"))
+    elapsed = time.monotonic() - t0
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
+    assert elapsed < 3.0

@@ -52,9 +52,13 @@ theme:
 
 extra_css:
   - theme/extra.css
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css
 
 extra_javascript:
   - theme/dashboard.js
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js
+  - https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js
+  - theme/math.js
 
 copyright: Copyright &copy; 2026 FuriosaAI, Inc.
 
@@ -89,6 +93,8 @@ markdown_extensions:
       emoji_generator: !!python/name:material.extensions.emoji.to_svg
   - toc:
       toc_depth: 3
+  - pymdownx.arithmatex:
+      generic: true
   - pymdownx.highlight:
       anchor_linenums: true
   - pymdownx.inlinehilite
@@ -156,6 +162,7 @@ nav:
               - models/qwen3-embedding.md
   - Developer guide:
       - design/architecture.md
+      - design/scheduler.md
       - develop/compose.md
       - develop/add-model.md
       - develop/kernel.md
