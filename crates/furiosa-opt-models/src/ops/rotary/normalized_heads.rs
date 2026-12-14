@@ -94,7 +94,7 @@ impl<Head: AxisName, Chips: M> Rotary<Head, Head, bf16, Chips> {
             .fetch_cast::<f32>()
             .collect::<m![OutputHalf, Half, { HalfWidth<Head> } / 8], m![{ HalfWidth<Head> } % 8]>()
             .to_vrf();
-        // The scalar H3 path rounds each product to BF16 before adding the two products.
+        // Round each product to BF16 before summing to match the scalar rotary contract.
         let products: DmTensor<bf16, Chips, Groups<R>, Lanes<R, N>, Products<N, Head>> = device
             .main
             .begin(values.view())
@@ -139,6 +139,7 @@ type Table<R, Head, Chips> = (
     HbmTensor<bf16, Chips, m![R, Head]>,
 );
 
+/// Query and key operands must share the same prefix block count; `query` supplies it.
 impl<'a, Head, QueryHeads, KvHeads, R, T, Chips, QNorm, KNorm>
     Op<(
         (

@@ -15,6 +15,125 @@ use std::marker::PhantomData;
 /// Additive mask for the diagonal key panel.
 pub type DiagonalMask<Placement, Query> = HbmTensor<f32, Placement, Mask<Query>>;
 
+/// Scaled dot-product attention for post-normalization, post-rotary Q/K and projected V.
+/// Each panel uses `attend_precise` with FP32 logits, softmax statistics, and partial sums.
+#[derive(DeviceSend, Load, Residency)]
+pub struct Causal<
+    Placement: M,
+    Query: AxisName,
+    LocalKv: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+>(PhantomData<fn() -> (Placement, Query, LocalKv, Groups, Head)>);
+
+impl<
+    Placement: M,
+    Query: AxisName,
+    LocalKv: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+> Default for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
+{
+    fn default() -> Self {
+        Self(PhantomData)
+    }
+}
+
+/// All operands must share the same prefix block count; `query` supplies it.
+impl<
+    'a,
+    'm,
+    Placement: M,
+    Query: AxisName,
+    LocalKv: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+>
+    Op<(
+        &'a BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
+        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'m DiagonalMask<Placement, Query>,
+    )> for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
+{
+    type Output = BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, key, value, mask): (
+            &'a BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
+            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'m DiagonalMask<Placement, Query>,
+        ),
+    ) -> Self::Output {
+        query.with(Self::attend(
+            device,
+            query.value().view(),
+            key.value(),
+            value.value(),
+            mask,
+            &query.with(()),
+        ))
+    }
+}
+
+/// All operands must share the same prefix block count; `query` supplies it.
+impl<
+    'a,
+    'm,
+    Placement: M,
+    Query: AxisName,
+    QHeads: AxisName,
+    LocalKv: AxisName,
+    Groups: AxisName,
+    Head: AxisName,
+    const SCALE: usize,
+>
+    Op<(
+        &'a BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
+        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+        &'m DiagonalMask<Placement, Query>,
+    )> for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
+{
+    type Output = BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        (query, key, value, mask): (
+            &'a BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
+            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
+            &'m DiagonalMask<Placement, Query>,
+        ),
+    ) -> Self::Output {
+        const { assert!(QHeads::SIZE == LocalKv::SIZE * Groups::SIZE) };
+        // SAFETY: QHeads splits into contiguous (LocalKv, Groups) pairs per token.
+        let grouped = unsafe {
+            query
+                .value()
+                .view()
+                .reshape::<Placement, m![Query, LocalKv, Groups, Head]>()
+        };
+        let attended = Self::attend(
+            device,
+            grouped,
+            key.value(),
+            value.value(),
+            mask,
+            &query.with(()),
+        );
+        // SAFETY: inverse of the head grouping above.
+        query.with(unsafe { attended.reshape() })
+    }
+}
+
 /// Query or attention output in token, local KV head, query group and channel order.
 type QueryRows<Placement, Query, LocalKv, Groups, Head> =
     HbmTensor<bf16, Placement, m![Query, LocalKv, Groups, Head]>;
@@ -86,32 +205,6 @@ impl<
     };
 }
 
-/// Scaled dot-product attention for post-normalization, post-rotary Q/K and projected V.
-/// Each panel uses `attend_precise` with FP32 logits, softmax statistics, and partial sums.
-#[derive(DeviceSend, Load, Residency)]
-pub struct Causal<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
->(PhantomData<fn() -> (Placement, Query, LocalKv, Groups, Head)>);
-
-impl<
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
-> Default for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    fn default() -> Self {
-        Self(PhantomData)
-    }
-}
-
 impl<
     Placement: M,
     Query: AxisName,
@@ -121,11 +214,6 @@ impl<
     const SCALE: usize,
 > Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
 {
-    /// Build the common additive mask for the diagonal key panel.
-    pub fn mask() -> HostTensor<f32, Mask<Query>> {
-        diagonal_mask::<Query>()
-    }
-
     fn load_bias(
         device: &mut Device,
         diagonal: &DiagonalMask<Placement, Query>,
@@ -225,99 +313,12 @@ impl<
     }
 }
 
-impl<
-    'a,
-    'm,
-    Placement: M,
-    Query: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
->
-    Op<(
-        &'a BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
-        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-        &'m DiagonalMask<Placement, Query>,
-    )> for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    type Output = BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, mask): (
-            &'a BlockPrefix<QueryRows<Placement, Query, LocalKv, Groups, Head>, Query, Panel>,
-            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-            &'m DiagonalMask<Placement, Query>,
-        ),
-    ) -> Self::Output {
-        query.with(Self::attend(
-            device,
-            query.value().view(),
-            key.value(),
-            value.value(),
-            mask,
-            &query.with(()),
-        ))
-    }
-}
-
-impl<
-    'a,
-    'm,
-    Placement: M,
-    Query: AxisName,
-    QHeads: AxisName,
-    LocalKv: AxisName,
-    Groups: AxisName,
-    Head: AxisName,
-    const SCALE: usize,
->
-    Op<(
-        &'a BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
-        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-        &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-        &'m DiagonalMask<Placement, Query>,
-    )> for Causal<Placement, Query, LocalKv, Groups, Head, SCALE>
-{
-    type Output = BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (query, key, value, mask): (
-            &'a BlockPrefix<HbmTensor<bf16, Placement, m![Query, QHeads, Head]>, Query, Panel>,
-            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-            &'a BlockPrefix<KvRows<Placement, Query, LocalKv, Head>, Query, Panel>,
-            &'m DiagonalMask<Placement, Query>,
-        ),
-    ) -> Self::Output {
-        const { assert!(QHeads::SIZE == LocalKv::SIZE * Groups::SIZE) };
-        // SAFETY: QHeads splits into contiguous (LocalKv, Groups) pairs per token.
-        let grouped = unsafe {
-            query
-                .value()
-                .view()
-                .reshape::<Placement, m![Query, LocalKv, Groups, Head]>()
-        };
-        let attended = Self::attend(
-            device,
-            grouped,
-            key.value(),
-            value.value(),
-            mask,
-            &query.with(()),
-        );
-        // SAFETY: inverse of the head grouping above.
-        query.with(unsafe { attended.reshape() })
-    }
-}
-
 /// Build the common additive mask for the diagonal key panel.
 pub fn diagonal_mask<Query: AxisName>() -> HostTensor<f32, Mask<Query>> {
+    const {
+        assert!(Query::SIZE > 0 && Query::SIZE.is_multiple_of(Panel::SIZE));
+        assert!(Panel::SIZE.is_multiple_of(Tile::SIZE));
+    }
     let bias = (0..Panel::SIZE * Panel::SIZE).map(|at| {
         if at % Panel::SIZE <= at / Panel::SIZE {
             0.0
@@ -390,7 +391,10 @@ mod tests {
         };
 
         let mut device = crate::tests::open(attend.topology());
-        let mask = Attention::mask().to_hbm(&mut device.pdma).await.unwrap();
+        let mask = diagonal_mask::<Capacity>()
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
         let make_queries = |poison_second: bool| {
             HostTensor::<bf16, m![Capacity, KvHeads, Groups, Head]>::from_vec(
                 (0..Capacity::SIZE * KvHeads::SIZE * Groups::SIZE * Head::SIZE).map(|at| {

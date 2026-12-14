@@ -11,21 +11,6 @@ use crate::specialize::collective;
 use crate::tensor::{axis::Rows, live::BlockPrefix, parallel::Parallel};
 use furiosa_opt_std::prelude::*;
 
-type Tile = Rows<32>;
-type Passes<R> = Symbol<Count<R, Tile>>;
-
-type Clusters = m![Tile / 16];
-type Slices<W> = m![Tile % 16 / 4, W / 128 # 64];
-type Elements<W> = m![Tile % 4, W % 128];
-type Time<W> = m![Tile % 4, W % 128 / 8];
-type Lanes<W> = m![W % 8];
-type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>, Elements<W>>;
-
-/// FP32 all-reduce followed by a BF16 residual add, in 32-row packed tiles.
-pub(crate) struct PackedAdd;
-
-type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
-
 /// Chip-local rows whose pairwise all-reduce fuses into the following residual add.
 pub struct Partial<R: AxisName, W: AxisName, B: AxisName, const N: usize>(
     BlockPrefix<Hidden<R, W, N>, R, B>,
@@ -41,6 +26,7 @@ impl<R: AxisName, W: AxisName, B: AxisName, const N: usize> Op<BlockPrefix<Hidde
     }
 }
 
+/// Residual and partial operands must share the same prefix block count; `residual` supplies it.
 impl<'x, 'z, R: AxisName, W: AxisName, B: AxisName, const N: usize>
     Op<(
         &'x BlockPrefix<Hidden<R, W, N>, R, B>,
@@ -61,6 +47,20 @@ impl<'x, 'z, R: AxisName, W: AxisName, B: AxisName, const N: usize>
         residual.with(Op::forward(&PackedAdd, device, &work))
     }
 }
+
+type Tile = Rows<32>;
+type Passes<R> = Symbol<Count<R, Tile>>;
+
+type Clusters = m![Tile / 16];
+type Slices<W> = m![Tile % 16 / 4, W / 128 # 64];
+type Elements<W> = m![Tile % 4, W % 128];
+type Time<W> = m![Tile % 4, W % 128 / 8];
+type Lanes<W> = m![W % 8];
+type Packed<D, W, const N: usize> = DmTensor<D, ChipMap<N>, Clusters, Slices<W>, Elements<W>>;
+type Hidden<R, W, const N: usize> = HbmTensor<bf16, ChipMap<N>, m![R, W]>;
+
+/// FP32 all-reduce followed by a BF16 residual add, in 32-row packed tiles.
+struct PackedAdd;
 
 impl<'a, R: AxisName, W: AxisName, B: AxisName, const N: usize>
     Op<&BlockPrefix<(&'a Hidden<R, W, N>, &'a Hidden<R, W, N>), R, B>> for PackedAdd
@@ -182,36 +182,53 @@ mod tests {
             bf16::from_f32(((index + chip * 17) % 43) as f32 / 128.0 - 0.25)
         };
         let stride = Capacity::SIZE * Width::SIZE;
-        let host = |sample: &dyn Fn(usize, usize) -> bf16| {
-            HostTensor::<bf16, HostRows>::from_vec(
-                (0..4 * stride).map(|index| sample(index / stride, index % stride)),
-            )
+        let tile_len = Tile::SIZE * Width::SIZE;
+        let host = |sample: &dyn Fn(usize, usize) -> bf16, poison_from: Option<usize>| {
+            HostTensor::<bf16, HostRows>::from_vec((0..4 * stride).map(|index| {
+                let offset = index % stride;
+                if poison_from.is_some_and(|start| offset >= start) {
+                    bf16::from_f32(f32::NAN)
+                } else {
+                    sample(index / stride, offset)
+                }
+            }))
         };
         let mut device = crate::tests::open(reduce_add.topology());
-        let partial_rows = host(&partial).to_hbm(&mut device.pdma).await.unwrap();
-        let residual_rows = host(&residual).to_hbm(&mut device.pdma).await.unwrap();
-        let count = HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![2; 4])
-            .to_hbm(&mut device.pdma)
+        for (tiles, poison_from) in [(2usize, None), (1usize, Some(tile_len))] {
+            let partial_rows = host(&partial, poison_from)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let residual_rows = host(&residual, poison_from)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let count = HostTensor::<i32, m![{ Chips }, 1]>::from_vec(vec![tiles as i32; 4])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let actual = launch(
+                reduce_add,
+                (&mut device, &residual_rows, &partial_rows, &count),
+            )
             .await
-            .unwrap();
-        let actual = launch(
-            reduce_add,
-            (&mut device, &residual_rows, &partial_rows, &count),
-        )
-        .await
-        .unwrap()
-        .to_host::<HostRows>(&mut device.pdma)
-        .await
-        .unwrap()
-        .into_vec();
-        for (chip, rows) in actual.chunks_exact(stride).enumerate() {
-            for (index, got) in rows.iter().take(2 * Tile::SIZE * Width::SIZE).enumerate() {
-                // The scalar oracle retains the shared reduction's two FP32 pairwise rounds
-                // and narrows to BF16 before adding the residual.
-                let [a, b, c, d] = std::array::from_fn(|peer| partial(peer, index).to_f32());
-                let reduced = bf16::from_f32((a + b) + (c + d));
-                let want = bf16::from_f32(reduced.to_f32() + residual(chip, index).to_f32());
-                assert_eq!(got.to_bits(), want.to_bits(), "chip {chip}, cell {index}");
+            .unwrap()
+            .to_host::<HostRows>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+            for (chip, rows) in actual.chunks_exact(stride).enumerate() {
+                for (index, got) in rows.iter().take(tiles * tile_len).enumerate() {
+                    // Retain the shared reduction's two FP32 pairwise rounds before BF16 add.
+                    let [a, b, c, d] = std::array::from_fn(|peer| partial(peer, index).to_f32());
+                    let reduced = bf16::from_f32((a + b) + (c + d));
+                    let want = bf16::from_f32(reduced.to_f32() + residual(chip, index).to_f32());
+                    assert_eq!(
+                        got.to_bits(),
+                        want.to_bits(),
+                        "tiles {tiles}, chip {chip}, cell {index}"
+                    );
+                }
             }
         }
     }
