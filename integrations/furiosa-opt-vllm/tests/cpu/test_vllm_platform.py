@@ -569,8 +569,8 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
                 kv_offloading_size=1, kv_transfer_config=extra(spec_name="TieringOffloadingSpec")
             ),
             "kv_connector_extra_config",
-            "keeps offloaded blocks in host memory by vLLM's CPUOffloadingSpec, so it takes no "
-            + "other spec_name or spec_module_path",
+            "uses CPUOffloadingSpec for host memory and TieringOffloadingSpec with secondary "
+            + "tiers; spec_module_path is unsupported",
         ),
         (
             Ignored(kv_offloading_size=1, kv_transfer_config=extra(canonical_layout=True)),
@@ -584,11 +584,6 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
             ),
             "kv_load_failure_policy",
             "stops the engine when an offloaded block fails to copy: kv_load_failure_policy=fail",
-        ),
-        (
-            Ignored(kv_offloading_size=1, tensor_parallel_size=2),
-            "tensor_parallel_size",
-            RANKS.format("offloads at tensor_parallel_size=1"),
         ),
         (
             Ignored(kv_offloading_size=1, data_parallel_size=2),
@@ -608,7 +603,6 @@ RANKS = "{}: vLLM awaits each rank; one worker drives all chips"
         "tiering",
         "canonical",
         "recompute",
-        "tp",
         "dp",
         "sleep",
     ],

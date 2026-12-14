@@ -7,7 +7,8 @@ import torch
 from vllm.v1.outputs import LogprobsTensors
 from vllm.v1.worker.cpu.logprob import compute_token_logprobs
 
-from furiosa_opt_vllm import generation
+import furiosa_opt_engine as engine
+from furiosa_opt_vllm import generation, paging, spread
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.multimodal import Media
 from furiosa_opt_vllm.states import CachedRequestState
@@ -20,6 +21,15 @@ if TYPE_CHECKING:
     from furiosa_opt_vllm.runner import Runner
 
 
+def groups(runner: Runner) -> list[engine.decoder.Group]:
+    """The cache groups of the runner's decoder, none for another model."""
+    match runner.model:
+        case Decoder(model=engine.Decoder(cache=cache)):
+            return cache.groups
+        case _:
+            return []
+
+
 def retire(runner: Runner, req_id: str) -> None:
     runner.selection.retire(req_id)
     _ = runner.prompt_scores.pop(req_id, None)
@@ -29,70 +39,158 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
     if scheduler.kv_cache_block_copies:
         raise RuntimeError("startup refuses every configuration that copies cache blocks")
     cached = scheduler.scheduled_cached_reqs
+    new_reqs = scheduler.scheduled_new_reqs
     # Requests vLLM sends in full; Model Runner V2's scheduler sends a resumed one as new.
-    resent = {new.req_id for new in scheduler.scheduled_new_reqs}
-    # A step in flight for a request vLLM resends carries tokens vLLM drops: read it now, so that
-    # they extend the request's earlier state and not the tokens vLLM sends.
-    if any(req_id in step.tokens.values for step in runner.issued for req_id in resent):
-        generation.flush(runner)
+    if new_reqs:
+        resent = {new.req_id for new in new_reqs}
+        # A step in flight for a resent request carries tokens vLLM drops: read it now so they
+        # extend the request's earlier state instead of the tokens vLLM sends.
+        if runner.issued and any(
+            step.tokens.selects(req_id) for step in runner.issued for req_id in resent
+        ):
+            generation.flush(runner)
+    else:
+        resent = set()
     model = runner.model
     scheduled = scheduler.num_scheduled_tokens
-    retired = scheduler.finished_req_ids | (scheduler.preempted_req_ids or set())
-    for req_id in sorted(retired):
-        _ = runner.requests.pop(req_id, None)
+    finished = scheduler.finished_req_ids
+    preempted = scheduler.preempted_req_ids or set()
+    ended = finished | preempted
+    if ended:
+        for req_id in ended:
+            _ = runner.slots.pop(req_id, None)
+            _ = runner.restores.pop(req_id, None)
+        forget(runner, runner.sequences.end(ended))
+    runner.leases = scheduler.mirrors if isinstance(scheduler, spread.Mirrored) else {}
+    if runner.mirrors is not None and runner.mirrors.covered:
+        unleased = {
+            req_id
+            for req_id in runner.mirrors.covered
+            if req_id in scheduled and req_id not in runner.leases
+        }
+        for req_id in ended | resent | unleased:
+            runner.mirrors.forget(req_id)
+    batch, requests_map = runner.input_batch, runner.requests
+    req_id_to_index = batch.req_id_to_index
+    for req_id in sorted(ended):
+        _ = runner.draws.pop(req_id, None)
+        _ = runner.draw_base.pop(req_id, None)
+        _ = requests_map.pop(req_id, None)
+        _ = runner.greedy.pop(req_id, None)
+        _ = runner.sampling_info.pop(req_id, None)
         _ = runner.selecting.pop(req_id, None)
-        _ = runner.input_batch.remove_request(req_id)
+        runner.prompt_embeds_reqs.discard(req_id)
+        runner.prompt_logprobs_reqs.discard(req_id)
+        _ = batch.remove_request(req_id)
         retire(runner, req_id)
     for req_id in resent:
-        _ = runner.input_batch.remove_request(req_id)
+        _ = batch.remove_request(req_id)
         retire(runner, req_id)
-    match model:
-        case Media():
-            media = True
-        case None | Decoder():
-            media = False
-        case _:
-            assert_never(model)
-    for new in scheduler.scheduled_new_reqs:
-        if new.mm_features and not media:
-            raise ValueError("media features require a multimodal model")
-        request = runner.requests[new.req_id] = admit(
-            new, lambda: runner.vllm_config.model_config.get_vocab_size()
-        )
-        if (
-            runner.pooler is not None
-            and request.pooling_params is not None
-            and (task := request.pooling_params.task) is not None
+    if new_reqs:
+        match model:
+            case Media():
+                media = True
+            case None | Decoder():
+                media = False
+            case _:
+                assert_never(model)
+        for new in new_reqs:
+            earlier = requests_map.get(new.req_id)
+            if earlier is not None:
+                runner.acknowledge(earlier, len((new.prefill_token_ids or [])[new.prompt_len :]))
+            if new.mm_features and not media:
+                raise ValueError("media features require a multimodal model")
+            request = requests_map[new.req_id] = admit(
+                new,
+                lambda: runner.vllm_config.model_config.get_vocab_size(),
+                earlier,
+            )
+            if (
+                runner.pooler is not None
+                and request.pooling_params is not None
+                and (task := request.pooling_params.task) is not None
+            ):
+                runner.pooler.get_pooling_updates(task).apply(request.pooling_params)
+            if request.prompt_embeds is not None:
+                runner.prompt_embeds_reqs.add(new.req_id)
+            else:
+                runner.prompt_embeds_reqs.discard(new.req_id)
+            if request.in_progress_prompt_logprobs_cpu is not None:
+                runner.prompt_logprobs_reqs.add(new.req_id)
+            else:
+                runner.prompt_logprobs_reqs.discard(new.req_id)
+            forget(
+                runner, [held] if (held := runner.sequences.start(new.req_id)) is not None else []
+            )
+            if runner.paging.restores and new.num_computed_tokens:
+                runner.restores[new.req_id] = new.num_computed_tokens
+            if (asked := TokenScores.ask(request)) is not None:
+                runner.prompt_scores[new.req_id] = asked
+            _ = batch.add_request(request)
+    if cached.req_ids:
+        has_draws, seq_append = bool(runner.draws), runner.sequences.append
+        for req_id, num_comp, num_out, blocks in zip(
+            cached.req_ids,
+            cached.num_computed_tokens,
+            cached.num_output_tokens,
+            cached.new_block_ids,
+            strict=True,
         ):
-            runner.pooler.get_pooling_updates(task).apply(request.pooling_params)
-        if (asked := TokenScores.ask(request)) is not None:
-            runner.prompt_scores[new.req_id] = asked
-        _ = runner.input_batch.add_request(request)
-    for index, req_id in enumerate(cached.req_ids):
-        request = runner.requests[req_id]
-        request.num_computed_tokens = cached.num_computed_tokens[index]
-        del request.output_token_ids[cached.num_output_tokens[index] :]
-        if (blocks := cached.new_block_ids[index]) is not None:
-            for existing, added in zip(request.block_ids, blocks, strict=True):
-                existing.extend(added)
-    runner.input_batch.set_scheduled(scheduled)
-    # vLLM's batch rows, which the samplers and proposers read, hold the tokens `Runner.extend`
-    # writes; a rolled back output only shortens its row, and each step brings its drafts.
+            request = requests_map[req_id]
+            if has_draws and req_id in runner.draws:
+                runner.acknowledge(request, num_out)
+            request.num_computed_tokens = num_comp
+            if len(request.output_token_ids) > num_out:
+                del request.output_token_ids[num_out:]
+            if blocks is not None:
+                for existing, added in zip(request.block_ids, blocks, strict=True):
+                    if added:
+                        existing.extend(added)
+                seq_append(req_id, blocks)
+    all_paged = (
+        all(runner.paged) if runner.paged else all(paging.is_paged(g) for g in groups(runner))
+    )
+    if not all_paged:
+        for req_id in scheduled:
+            if req_id not in runner.slots:
+                held = set(runner.slots.values())
+                runner.slots[req_id] = next(
+                    slot for slot in range(1, len(held) + 2) if slot not in held
+                )
+    batch.set_scheduled(scheduled)
+    drafts = scheduler.scheduled_spec_decode_tokens
+    num_tokens_mv = memoryview(batch.num_tokens_no_spec)
+    num_computed_mv = memoryview(batch.num_computed_tokens_cpu)
     for req_id in scheduled:
-        request = runner.requests[req_id]
-        index = runner.input_batch.req_id_to_index[req_id]
-        runner.input_batch.num_tokens_no_spec[index] = request.num_tokens
-        runner.input_batch.num_computed_tokens_cpu[index] = request.num_computed_tokens
-        runner.input_batch.update_req_spec_token_ids(
-            request, scheduler.scheduled_spec_decode_tokens
-        )
+        request = requests_map[req_id]
+        index = req_id_to_index[req_id]
+        num_tokens_mv[index] = request.num_tokens
+        num_computed_mv[index] = request.num_computed_tokens
+        if drafts or request.prev_num_draft_len:
+            batch.update_req_spec_token_ids(request, drafts)
 
 
-def admit(new: NewRequestData, vocabulary: Callable[[], int]) -> CachedRequestState:
+def forget(runner: Runner, numbers: list[int]) -> None:
+    """The cache forgets the sequences of `numbers`, which ended or start again."""
+    if numbers and runner.cache is not None:
+        runner.cache.forget(numbers)
+
+
+def admit(
+    new: NewRequestData,
+    vocabulary: Callable[[], int],
+    earlier: CachedRequestState | None = None,
+) -> CachedRequestState:
     """Build host state for a newly admitted or resumed request from scheduler data."""
     params = new.sampling_params
     # The tokens a resumed request generated, which only Model Runner V2's scheduler sends.
     generated = (new.prefill_token_ids or [])[new.prompt_len :]
+    if earlier is not None:
+        generator = earlier.generator
+    elif params is not None and params.seed is not None:
+        generator = torch.Generator(device="cpu").manual_seed(params.seed)
+    else:
+        generator = None
     request = CachedRequestState(
         req_id=new.req_id,
         prompt_token_ids=(list(new.prompt_token_ids) if new.prompt_token_ids is not None else None),
@@ -101,6 +199,7 @@ def admit(new: NewRequestData, vocabulary: Callable[[], int]) -> CachedRequestSt
         mm_features=list(new.mm_features),
         sampling_params=params,
         pooling_params=new.pooling_params,
+        generator=generator,
         block_ids=tuple(list(group) for group in new.block_ids),
         num_computed_tokens=new.num_computed_tokens,
         output_token_ids=generated,

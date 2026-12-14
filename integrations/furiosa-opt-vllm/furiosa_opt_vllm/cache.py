@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from itertools import pairwise
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from vllm.v1.kv_cache_layout import KVCacheLayout
+
+if TYPE_CHECKING:
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheSpec
 
 # The layouts in which each layer's blocks fill one contiguous range, as a layer's view reads them.
 LAYOUTS: Final = tuple(
@@ -26,3 +29,8 @@ def runs(device: list[int], host: list[int], chips: int) -> list[tuple[int, int,
     return [
         (device[start], host[start], end - start) for start, end in pairwise([*starts, len(device)])
     ]
+
+
+def assigned(group: KVCacheGroup, layer: str) -> KVCacheSpec:
+    """The cache spec vLLM assigned to `layer` within `group`."""
+    return group.kv_cache_specs[layer]

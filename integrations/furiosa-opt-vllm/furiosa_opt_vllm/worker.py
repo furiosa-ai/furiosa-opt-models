@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import gc
+import os
+import time
 from typing import TYPE_CHECKING, assert_never, cast, final
 
+import torch
 from typing_extensions import override
 from vllm.distributed import (
     ensure_model_parallel_initialized,
@@ -27,7 +31,9 @@ from vllm.platforms.interface import set_assigned_physical_gpu_ids
 from vllm.utils.torch_utils import set_random_seed
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
-from furiosa_opt_vllm import cache, residency
+import furiosa_opt_engine as engine
+from furiosa_opt_vllm import cache, paging, residency
+from furiosa_opt_vllm.additional import Section
 from furiosa_opt_vllm.admission import Refused
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.model_runner import FuriosaModelRunner
@@ -35,6 +41,8 @@ from furiosa_opt_vllm.multimodal import Media
 from furiosa_opt_vllm.selection import Sampling, Speculation
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from torch import nn
     from vllm.config import VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
@@ -45,6 +53,37 @@ if TYPE_CHECKING:
     from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 
     from furiosa_opt_vllm.lora import Adapters
+
+# Engine steps between freezes of the process's heap, beyond vLLM's freeze of its startup heap.
+FREEZE_STEPS = 8
+# Raised cyclic GC thresholds to prevent surprise pauses inside the host scheduling window.
+GC_THRESHOLDS = (50_000, 100, 100)
+# Engine steps between off-critical-path gen-0 collections when `section.collect` is unset.
+GC_GEN0_STEPS = 8
+# Engine steps between gen-0 sweeps when `section.collect` manages collection off the critical path.
+GC_YOUNG_STEPS = 1
+
+
+@final
+class Collections:
+    """A `gc.callbacks` hook writing `span gc<generation> <start> <end>` in monotonic us."""
+
+    def __init__(self, path: Path) -> None:
+        self.file = path.open("a", buffering=1)
+        self.start = 0
+
+    def __call__(self, phase: str, info: dict[str, int]) -> None:
+        if phase == "start":
+            self.start = time.monotonic_ns()
+            return
+        end = time.monotonic_ns()
+        self.file.write(f"span gc{info['generation']} {self.start // 1000} {end // 1000}\n")
+
+    def close(self) -> None:
+        """Leaves `gc.callbacks` and closes the file."""
+        if self in gc.callbacks:
+            gc.callbacks.remove(self)
+        self.file.close()
 
 
 @final
@@ -68,6 +107,20 @@ class FuriosaWorker(WorkerBase):
         )
         self.runner: FuriosaModelRunner | None = None
         self.failure: Exception | None = None
+        self.steps = 0
+        section = Section.parse(vllm_config)
+        if (directory := section.host_trace or section.trace) is not None:
+            engine.trace(directory)
+        if section.check:
+            engine.check()
+        self.spans = None if section.trace is None else Collections(section.trace / "gc.log")
+        if self.spans is not None:
+            gc.callbacks.append(self.spans)
+        self.collect = section.collect
+        if self.collect is not None:
+            gc.disable()
+        else:
+            gc.set_threshold(*GC_THRESHOLDS)
 
     @override
     def init_device(self) -> None:
@@ -76,6 +129,8 @@ class FuriosaWorker(WorkerBase):
         if (chips := self.parallel_config.assigned_physical_gpu_ids) is not None:
             set_assigned_physical_gpu_ids(chips)
         set_random_seed(self.model_config.seed)
+        # Bound host torch OpenMP threads so sampling does not contend with server threads.
+        torch.set_num_threads(min(16, len(os.sched_getaffinity(0))))
         if (
             self.vllm_config.kv_transfer_config is not None
             or self.vllm_config.ec_transfer_config is not None
@@ -97,6 +152,8 @@ class FuriosaWorker(WorkerBase):
             ensure_ec_transfer_shutdown()
             self.runner = None
             self.model_runner = None
+            if self.spans is not None:
+                self.spans.close()
 
     def get_kv_connector_handshake_metadata(
         self,
@@ -160,6 +217,8 @@ class FuriosaWorker(WorkerBase):
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
         self.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
+        # Publish per-chip cache geometry before initializing the KV connector.
+        paging.publish(self._runner(), kv_cache_config)
         # As vLLM's workers do, the connector starts before the cache it registers.
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
         self._runner().initialize_kv_cache(kv_cache_config)
@@ -200,7 +259,18 @@ class FuriosaWorker(WorkerBase):
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | None:
         if self.failure is not None:
             raise RuntimeError("an earlier step failed to sample") from self.failure
-        return self._runner().execute_model(scheduler_output)
+        self.steps += 1
+        output = self._runner().execute_model(scheduler_output)
+        if self.collect is not None:
+            if isinstance(self.collect, int) and self.steps % self.collect == 0:
+                _ = gc.collect(1)
+            elif self.steps % GC_YOUNG_STEPS == 0:
+                _ = gc.collect(0)
+        elif self.steps % GC_GEN0_STEPS == 0:
+            _ = gc.collect(0)
+        if self.steps % FREEZE_STEPS == 0:
+            gc.freeze()
+        return output
 
     @override
     def sample_tokens(

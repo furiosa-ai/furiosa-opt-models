@@ -59,7 +59,9 @@ class FuriosaModelRunner(Runner):
         # holds.
         assert isinstance(connector, RNGDOffloadingConnector) and self.cache is not None
         assert isinstance(self.model, Decoder) and self.model.model is not None
-        connector.register(self.cache, self.model.model.chips)
+        connector.register(
+            self.cache, self.tables, self.model.device, self.model.model.chips, self.model.model
+        )
         # vLLM's attention layers, which the engine replaces, hold no cache tensors to register.
         self.kv_connector = get_kv_connector(self.vllm_config, {})
 
@@ -72,8 +74,14 @@ class FuriosaModelRunner(Runner):
         if isinstance(self.model, Media):
             return multimodal.step(self.model, scheduler_output, self.requests)
         if not scheduler_output.num_scheduled_tokens:
-            return self.kv_connector.no_forward(scheduler_output)
+            idle = self.kv_connector.no_forward(scheduler_output)
+            if not self.issued:
+                self.flush_stores()
+            paging.zero(self, scheduler_output.new_block_ids_to_zero)
+            return idle
+        # Zero newly allocated shared pages after fenced stores finish and before device calls.
         self.kv_connector.pre_forward(scheduler_output)
+        paging.zero(self, scheduler_output.new_block_ids_to_zero)
         match self.model:
             case Decoder():
                 output = sequence.forward(self, self.model, scheduler_output)
@@ -84,6 +92,8 @@ class FuriosaModelRunner(Runner):
             # Sampling reports the step's transfers with its tokens.
             return None
         transferred = self.kv_connector.post_forward(scheduler_output.finished_req_ids)
+        if not self.issued:
+            self.flush_stores()
         return output if transferred is None else replace(output, kv_connector_output=transferred)
 
     def sample_tokens(

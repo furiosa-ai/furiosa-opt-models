@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias, assert_never, final
 import torch
 from typing_extensions import override
 from vllm import envs
+from vllm.exceptions import VLLMClientError
 
 if TYPE_CHECKING:
     from vllm.config import (
@@ -61,8 +62,9 @@ CONNECTOR_MODULE: Final = "furiosa_opt_vllm.offload"
 
 
 @final
-class Refused(ValueError):
-    """A server option the plugin cannot honor, and the requirement it violates."""
+class Refused(VLLMClientError, ValueError):
+    """A server option the plugin cannot honor, and the requirement it violates: a client error,
+    which vLLM answers with 400 and the requirement rather than 500 without it."""
 
     # A plain exception: context managers and pickling set and read exception attributes.
     def __init__(self, option: str, requirement: str) -> None:
@@ -89,19 +91,28 @@ def offload(config: VllmConfig) -> None:
     from vllm.config import KVTransferConfig
 
     cache = config.cache_config
+    transfer = config.kv_transfer_config
     if (
-        cache.kv_offloading_size is None
-        or cache.kv_offloading_backend != "native"
-        or envs.VLLM_USE_SIMPLE_KV_OFFLOAD
+        cache.kv_offloading_size is not None
+        and cache.kv_offloading_backend == "native"
+        and not envs.VLLM_USE_SIMPLE_KV_OFFLOAD
     ):
-        return
-    transfer = config.kv_transfer_config or KVTransferConfig()
-    transfer.kv_connector = CONNECTOR
-    transfer.kv_connector_module_path = CONNECTOR_MODULE
-    transfer.kv_role = "kv_both"
-    transfer.kv_connector_extra_config["cpu_bytes_to_use"] = cache.kv_offloading_size * (1 << 30)
-    config.kv_transfer_config = transfer
-    cache.kv_offloading_size = None
+        transfer = transfer or KVTransferConfig()
+        transfer.kv_connector = CONNECTOR
+        transfer.kv_connector_module_path = CONNECTOR_MODULE
+        transfer.kv_role = "kv_both"
+        transfer.kv_connector_extra_config["cpu_bytes_to_use"] = cache.kv_offloading_size * (
+            1 << 30
+        )
+        config.kv_transfer_config = transfer
+        cache.kv_offloading_size = None
+    if transfer is not None and transfer.kv_connector == CONNECTOR:
+        extra = transfer.kv_connector_extra_config
+        if (
+            extra.get("secondary_tiers")
+            and extra.get("spec_name", "CPUOffloadingSpec") == "CPUOffloadingSpec"
+        ):
+            extra["spec_name"] = "TieringOffloadingSpec"
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,8 +120,7 @@ class Offloading:
     """What the contracts check of an offloading transfer config through `CONNECTOR`, with its
     `kv_connector_extra_config` keys read as vLLM's offloading reads them."""
 
-    # No spec_name but vLLM's CPUOffloadingSpec, and no spec_module_path.
-    cpu_spec: bool
+    supported_spec: bool
     canonical_layout: bool
     load_failure_policy: Literal["recompute", "fail"]
 
@@ -122,11 +132,38 @@ def offloading(config: VllmConfig) -> Offloading | None:
         return None
     extra: Mapping[str, object] = transfer.kv_connector_extra_config
     return Offloading(
-        extra.get("spec_name", "CPUOffloadingSpec") == "CPUOffloadingSpec"
+        extra.get("spec_name", "CPUOffloadingSpec")
+        == ("TieringOffloadingSpec" if extra.get("secondary_tiers") else "CPUOffloadingSpec")
         and "spec_module_path" not in extra,
         bool(extra.get("canonical_layout")),
         transfer.kv_load_failure_policy,
     )
+
+
+class Preset(StrEnum):
+    """A P/D server's role, `kv_connector_extra_config.preset`; a server without one is both."""
+
+    PREFILL = "prefill"
+    DECODE = "decode"
+
+    @classmethod
+    def named(cls, extra: Mapping[str, object]) -> Preset | None:
+        """The preset `extra` names, `None` without one; refuses another name."""
+        name = extra.get("preset")
+        if name is None:
+            return None
+        try:
+            return cls(name)
+        except ValueError:
+            raise Refused(
+                "kv_connector_extra_config.preset", "names a preset of prefill or decode"
+            ) from None
+
+
+def preset(config: VllmConfig) -> Preset | None:
+    """The preset the server's connector names, `None` without one or without a connector."""
+    transfer = config.kv_transfer_config
+    return None if transfer is None else Preset.named(transfer.kv_connector_extra_config)
 
 
 def engine_cache(model: ModelConfig | None) -> bool:
@@ -275,9 +312,9 @@ CONTRACTS: Final = (
     ),
     Contract(
         "kv_connector_extra_config",
-        lambda c: (settings := offloading(c)) is None or settings.cpu_spec,
-        "keeps offloaded blocks in host memory by vLLM's CPUOffloadingSpec, so it takes no other "
-        + "spec_name or spec_module_path",
+        lambda c: (settings := offloading(c)) is None or settings.supported_spec,
+        "uses CPUOffloadingSpec for host memory and TieringOffloadingSpec with secondary tiers; "
+        + "spec_module_path is unsupported",
     ),
     Contract(
         "kv_connector_extra_config",
@@ -289,18 +326,6 @@ CONTRACTS: Final = (
         "kv_load_failure_policy",
         lambda c: (settings := offloading(c)) is None or settings.load_failure_policy == "fail",
         "stops the engine when an offloaded block fails to copy: kv_load_failure_policy=fail",
-    ),
-    # vLLM's offloading scheduler ends a job once each of its ranks' workers reports it, and one
-    # worker drives every chip of the replica.
-    Contract(
-        "tensor_parallel_size",
-        lambda c: offloading(c) is None or c.parallel_config.tensor_parallel_size == 1,
-        "offloads at tensor_parallel_size=1: vLLM awaits each rank; one worker drives all chips",
-    ),
-    Contract(
-        "pipeline_parallel_size",
-        lambda c: offloading(c) is None or c.parallel_config.pipeline_parallel_size == 1,
-        "offloads at pipeline_parallel_size=1: vLLM awaits each rank; one worker drives all chips",
     ),
     # The worker joins vLLM's process groups as rank 0 of 1, which data parallelism renumbers.
     Contract(
@@ -576,16 +601,17 @@ def options(config: VllmConfig) -> engine.LoadOptions:
 
 def verify_checkpoint(
     model: ModelConfig, load: LoadConfig, option: str, options: engine.LoadOptions
-) -> None:
+) -> tuple[engine.decoder.Output | None, int | None]:
     """Refuse under `option` the checkpoint of `model`, where `load` finds it, if the engine cannot
-    load it with `options`: an architecture the engine does not serve, a configuration that no
-    listed model matches, or a choice of `options` its model refuses. The config alone decides
-    first, so a refused checkpoint downloads no weight."""
+    load it with `options`. Returns the model's output kind and context window, or `(None, None)`
+    for a media encoder."""
     from furiosa_opt_vllm import checkpoint
 
     try:
         options.parse(checkpoint.configured(model, load.download_dir))
-        options.parse(checkpoint.located(model, load.download_dir).mapped())
+        mapped = checkpoint.located(model, load.download_dir).mapped()
+        window_fn = getattr(options, "window", None)
+        return options.parse(mapped), (window_fn(mapped) if window_fn is not None else None)
     except (NotImplementedError, ValueError) as error:
         raise Refused(option, str(error)) from None
 

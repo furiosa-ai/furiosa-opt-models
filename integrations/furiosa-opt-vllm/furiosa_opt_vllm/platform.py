@@ -47,6 +47,8 @@ class FuriosaPlatform(Platform):
     ray_device_key: str = ""
     # The runtime's mask of the chips a process may open, which vLLM's local ranks index.
     device_control_env_var: str = "FURIOSA_VISIBLE_CHIPS"
+    # Whether the served model returns kept rows' scores beside tokens for host drawing.
+    drawn: bool = False
 
     @classmethod
     @override
@@ -111,6 +113,8 @@ class FuriosaPlatform(Platform):
         # Host-side sampling runs torch CPU kernels on OpenMP, whose thread pool does not survive
         # fork: an engine core forked after the parent ran one crashes in its first parallel region.
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+        os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
+        os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
         if not vllm_config.cache_config.user_specified_block_size:
             # Compiled paged attention caches use 16-token blocks.
             vllm_config.cache_config.block_size = 16
@@ -119,10 +123,24 @@ class FuriosaPlatform(Platform):
                 # Host preprocessing rescales and normalizes pixels before encoder upload.
                 model_config.multimodal_config.mm_device_do_normalize = False
             recurrent_state(model_config, vllm_config.cache_config)
-            verify_checkpoint(model_config, vllm_config.load_config, "model", options(vllm_config))
+            output, window = verify_checkpoint(
+                model_config, vllm_config.load_config, "model", options(vllm_config)
+            )
+            if window is not None:
+                context(vllm_config, window)
+            import furiosa_opt_engine as engine
+
+            scored = getattr(engine.decoder.Output, "SCORED", None)
+            cls.drawn = (
+                scored is not None and output == scored and vllm_config.speculative_config is None
+            )
             adapters(vllm_config)
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "furiosa_opt_vllm.worker.FuriosaWorker"
+        scheduler = vllm_config.scheduler_config
+        if scheduler.scheduler_cls is None:
+            kind = "AsyncScheduler" if scheduler.async_scheduling else "Scheduler"
+            scheduler.scheduler_cls = f"furiosa_opt_vllm.scheduler.{kind}"
 
     @classmethod
     @override
@@ -198,17 +216,36 @@ class FuriosaPlatform(Platform):
     def validate_request(
         cls, processed_inputs: EngineInput, params: SamplingParams | PoolingParams
     ) -> None:
-        # The engine's calls take token IDs and return each row's greedy token, not its scores.
         from vllm.sampling_params import SamplingParams
 
-        from furiosa_opt_vllm.generation import greedy
+        from furiosa_opt_vllm.generation import drawn, greedy
 
         if isinstance(params, SamplingParams) and not greedy(params):
-            raise Refused(
-                "sampling_params", "serves only greedy decoding, without logprobs or logit changes"
-            )
+            if not cls.drawn:
+                raise Refused(
+                    "sampling_params",
+                    "serves only greedy decoding, without logprobs or logit changes",
+                )
+            if not drawn(params):
+                raise Refused(
+                    "sampling_params",
+                    "samples with temperature, top_k, top_p, min_tokens and seed only, without "
+                    + "logprobs, penalties, logit bias, min_p, bad words, allowed tokens, "
+                    + "structured outputs or decode traces",
+                )
         if processed_inputs["type"] == "embeds":
             raise Refused("prompt_embeds", "takes token IDs, not prompt embeddings")
+
+
+def context(config: VllmConfig, window: int) -> None:
+    """Bound derived context length by `window` when unset/-1; refuse explicit overrides past it."""
+    model = config.model_config
+    if model.max_model_len <= window:
+        return
+    if model.original_max_model_len not in (None, -1):
+        raise Refused("max_model_len", f"requires max_model_len at most {window}")
+    model.max_model_len = window
+    _ = config.scheduler_config.verify_max_model_len(window)
 
 
 def recurrent_state(model: ModelConfig, cache: CacheConfig) -> None:
