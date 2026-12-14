@@ -170,117 +170,112 @@ def register() -> None:
     if os.environ.get(TRANSFER_TRACE_ENV) != "1":
         return
 
-    from sglang.srt.mem_cache.unified_cache.components.base import (
-        CacheTransferPhase,
-        ComponentType,
-    )
-    from sglang.srt.mem_cache.unified_cache.components.full import FullComponent
+    from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+    from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 
-    build_hicache_transfers = FullComponent.build_hicache_transfers
-    commit_hicache_transfer = FullComponent.commit_hicache_transfer
+    build_backup_spec = UnifiedTreeCore.build_backup_spec
+    commit_backup = UnifiedTreeCore.commit_backup
+    build_load_back_spec = UnifiedTreeCore.build_load_back_spec
+    commit_load_back = UnifiedTreeCore.commit_load_back
 
-    def build(self, node, phase, **kwargs):
-        transfers = build_hicache_transfers(self, node, phase, **kwargs)
-        if phase is CacheTransferPhase.LOAD_BACK and transfers:
-            transfer = transfers[0]
-            host_indices = transfer.host_indices
-            segments = []
-            cursor = 0
-            for node_id in transfer.nodes_to_load or ():
-                current = self.tree_core.node_by_id(node_id)
-                full = current.component_data[ComponentType.FULL]
-                start, end, length = _node_span(current)
-                segment_length = len(full.host_value)
-                segments.append(
-                    {
-                        "node_id": node_id,
-                        "token_start": start,
-                        "token_end": end,
-                        "token_length": length,
-                        "host_token_indices": _indices(
-                            host_indices[cursor : cursor + segment_length]
-                        ),
-                    }
+    def describe_nodes(tree_core, node_ids, host_indices, device_indices=None):
+        segments = []
+        cursor = 0
+        for node_id in node_ids:
+            node = tree_core.node_by_id(node_id)
+            full = node.component_data[ComponentType.FULL]
+            start, end, length = _node_span(node)
+            segment_length = len(full.host_value) if full.host_value is not None else length
+            segment = {
+                "node_id": node_id,
+                "token_start": start,
+                "token_end": end,
+                "token_length": length,
+                "host_token_indices": _indices(
+                    None if host_indices is None else host_indices[cursor : cursor + segment_length]
+                ),
+            }
+            if device_indices is not None:
+                segment["device_token_indices"] = _indices(
+                    device_indices[cursor : cursor + segment_length]
                 )
-                cursor += segment_length
-            _trace(
-                "tree_transfer.build",
-                request=current_request_label(),
-                phase=phase.value,
-                anchor_node_id=node.id,
-                host_token_indices=_indices(host_indices),
-                segments=segments,
-            )
-        return transfers
+            segments.append(segment)
+            cursor += segment_length
+        return segments
 
-    def commit(
-        self,
-        node,
-        phase,
-        transfers=(),
-        *,
-        cache_actions,
-        insert_result=None,
-        pool_storage_result=None,
-    ) -> None:
-        if phase in {CacheTransferPhase.BACKUP_HOST, CacheTransferPhase.LOAD_BACK}:
-            transfer = transfers[0] if transfers else None
-            host_indices = None if transfer is None else transfer.host_indices
-            device_indices = None if transfer is None else transfer.device_indices
-            node_ids = (
-                list(transfer.nodes_to_load or ())
-                if transfer is not None and phase is CacheTransferPhase.LOAD_BACK
-                else [node.id]
-            )
-            cursor = 0
-            segments = []
-            for node_id in node_ids:
-                current = self.tree_core.node_by_id(node_id)
-                current_full = current.component_data[ComponentType.FULL]
-                start, end, length = _node_span(current)
-                segment = {
+    def build_backup(self, node_id):
+        result = build_backup_spec(self, node_id)
+        device_indices, _ = result
+        node = self.node_by_id(node_id)
+        start, end, length = _node_span(node)
+        _trace(
+            "tree_transfer.build",
+            request=current_request_label(),
+            phase="backup_host",
+            anchor_node_id=node_id,
+            device_token_indices=_indices(device_indices),
+            segments=[
+                {
                     "node_id": node_id,
                     "token_start": start,
                     "token_end": end,
                     "token_length": length,
+                    "device_token_indices": _indices(device_indices),
                 }
-                if phase is CacheTransferPhase.BACKUP_HOST:
-                    segment["device_token_indices"] = _indices(current_full.value)
-                    segment["host_token_indices"] = _indices(host_indices)
-                else:
-                    segment_length = len(current_full.host_value)
-                    segment["host_token_indices"] = _indices(
-                        None
-                        if host_indices is None
-                        else host_indices[cursor : cursor + segment_length]
-                    )
-                    segment["device_token_indices"] = _indices(
-                        None
-                        if device_indices is None
-                        else device_indices[cursor : cursor + segment_length]
-                    )
-                    cursor += segment_length
-                segments.append(segment)
-
-            _trace(
-                "tree_transfer.commit",
-                request=current_request_label(),
-                phase=phase.value,
-                anchor_node_id=node.id,
-                host_token_indices=_indices(host_indices),
-                device_token_indices=_indices(device_indices),
-                segments=segments,
-            )
-
-        commit_hicache_transfer(
-            self,
-            node,
-            phase,
-            transfers,
-            cache_actions=cache_actions,
-            insert_result=insert_result,
-            pool_storage_result=pool_storage_result,
+            ],
         )
+        return result
 
-    FullComponent.build_hicache_transfers = build
-    FullComponent.commit_hicache_transfer = commit
+    def commit_host_backup(self, node_id, host_indices, comp_xfers):
+        node = self.node_by_id(node_id)
+        full = node.component_data[ComponentType.FULL]
+        start, end, length = _node_span(node)
+        _trace(
+            "tree_transfer.commit",
+            request=current_request_label(),
+            phase="backup_host",
+            anchor_node_id=node_id,
+            host_token_indices=_indices(host_indices),
+            segments=[
+                {
+                    "node_id": node_id,
+                    "token_start": start,
+                    "token_end": end,
+                    "token_length": length,
+                    "device_token_indices": _indices(full.value),
+                    "host_token_indices": _indices(host_indices),
+                }
+            ],
+        )
+        return commit_backup(self, node_id, host_indices, comp_xfers)
+
+    def build_load_back(self, node_id, req=None):
+        kv_transfer, comp_xfers = build_load_back_spec(self, node_id, req)
+        node_ids = list(kv_transfer.nodes_to_load or ())
+        _trace(
+            "tree_transfer.build",
+            request=current_request_label(),
+            phase="load_back",
+            anchor_node_id=node_id,
+            host_token_indices=_indices(kv_transfer.host_indices),
+            segments=describe_nodes(self, node_ids, kv_transfer.host_indices),
+        )
+        return kv_transfer, comp_xfers
+
+    def commit_load(self, node_id, device_indices, kv_transfer, comp_xfers):
+        node_ids = list(kv_transfer.nodes_to_load or ())
+        _trace(
+            "tree_transfer.commit",
+            request=current_request_label(),
+            phase="load_back",
+            anchor_node_id=node_id,
+            host_token_indices=_indices(kv_transfer.host_indices),
+            device_token_indices=_indices(device_indices),
+            segments=describe_nodes(self, node_ids, kv_transfer.host_indices, device_indices),
+        )
+        return commit_load_back(self, node_id, device_indices, kv_transfer, comp_xfers)
+
+    UnifiedTreeCore.build_backup_spec = build_backup
+    UnifiedTreeCore.commit_backup = commit_host_backup
+    UnifiedTreeCore.build_load_back_spec = build_load_back
+    UnifiedTreeCore.commit_load_back = commit_load
