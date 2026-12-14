@@ -1,7 +1,7 @@
 import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Literal, assert_never, cast
+from typing import Literal, assert_never, cast, final
 
 import numpy as np
 import pytest
@@ -306,6 +306,7 @@ def test_reports_support(served: Path) -> None:
     assert output.sampling_masks.to_nested_list() == [[5, 6, 7], []]
 
 
+@final
 class _ForceToken(LogitsProcessor):
     @override
     def __init__(self, vllm_config: VllmConfig, req_states: LogitsProcRequestState) -> None:
@@ -384,6 +385,7 @@ def test_loads_logits_processor_entrypoint_plugins(
     """Installed `vllm.logits_processors` entry points load even without `--logits-processors`."""
     from vllm.v1.worker.gpu.sample.logits_processor import loader
 
+    @final
     class _EntryPoint:
         name = "test_plugin"
         value = "test_sampling:_ForceToken"
@@ -391,7 +393,11 @@ def test_loads_logits_processor_entrypoint_plugins(
         def load(self) -> type[LogitsProcessor]:
             return _ForceToken
 
-    monkeypatch.setattr(loader, "entry_points", lambda *, group: [_EntryPoint()])
+    def _entry_points(*, group: str) -> list[_EntryPoint]:
+        del group
+        return [_EntryPoint()]
+
+    monkeypatch.setattr(loader, "entry_points", _entry_points)
     config = EngineArgs(
         model=str(served), dtype="bfloat16", skip_tokenizer_init=True
     ).create_engine_config()

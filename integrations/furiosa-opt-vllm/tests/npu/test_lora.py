@@ -168,7 +168,8 @@ def test_reloads_in_place(llm: "LLM", adapters: dict[str, Path], tmp_path: Path)
     try:
         with pytest.raises(Exception, match="not the configured 8"):
             _ = engine.add_lora(LoRARequest("swap", 7, str(broken), load_inplace=True))
-        (kept,) = generate(llm, [LoRARequest("swap", 7, str(adapters["rslora"]))])
+        # LLMEngine registers the new path before the worker rejects it; ID 7 still serves rslora.
+        (kept,) = generate(llm, [LoRARequest("swap", 7, str(broken))])
         assert kept == after
     finally:
         _ = engine.remove_lora(7)

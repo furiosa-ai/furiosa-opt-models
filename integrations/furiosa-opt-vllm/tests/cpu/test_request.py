@@ -278,7 +278,8 @@ def test_preserves_unscheduled_and_retires_preempted(runner: Runner) -> None:
     from typing import cast
 
     from vllm import PoolingParams
-    from vllm.model_executor.layers.pooler.abstract import Pooler, PoolingParamsUpdate
+    from vllm.model_executor.layers.pooler.abstract import Pooler
+    from vllm.model_executor.layers.pooler.common import PoolingParamsUpdate
 
     class _Pooler:
         def get_pooling_updates(self, task: str) -> PoolingParamsUpdate:

@@ -155,7 +155,7 @@ def test_encoder_embeds_each_item_as_transformers_does(
     images = [
         patches(stop_sign["pixel_values"][0], stop_sign["image_position_ids"][0]),
         patches(cherry_blossom["pixel_values"][0], cherry_blossom["image_position_ids"][0]),
-        patches(video["pixel_values_videos"][0], video["video_position_ids"][0]),
+        patches(video["pixel_values_videos"], video["video_position_ids"]),
     ]
     audio = inputs["mary_had_lamb"]
     clips = [audio["input_features"][0][audio["input_features_mask"][0]]]
@@ -289,7 +289,7 @@ def features(
                 return patches(inputs["pixel_values"][0], inputs["image_position_ids"][0])
             case "video":
                 frames = zip(
-                    inputs["pixel_values_videos"][0], inputs["video_position_ids"][0], strict=True
+                    inputs["pixel_values_videos"], inputs["video_position_ids"], strict=True
                 )
                 return torch.cat([patches(pixels, positions) for pixels, positions in frames])
             case "audio":

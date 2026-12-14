@@ -1,4 +1,4 @@
-"""Vectorized host speculative rejection sampling over vLLM's `CPUSampler`."""
+"""Host logit processing, logprob extraction, and speculative rejection sampling."""
 
 from __future__ import annotations
 

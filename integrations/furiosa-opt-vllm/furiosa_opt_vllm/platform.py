@@ -115,6 +115,9 @@ class FuriosaPlatform(Platform):
             # Compiled paged attention caches use 16-token blocks.
             vllm_config.cache_config.block_size = 16
         if model_config:
+            if model_config.multimodal_config is not None:
+                # Host preprocessing rescales and normalizes pixels before encoder upload.
+                model_config.multimodal_config.mm_device_do_normalize = False
             recurrent_state(model_config, vllm_config.cache_config)
             verify_checkpoint(model_config, vllm_config.load_config, "model", options(vllm_config))
             adapters(vllm_config)

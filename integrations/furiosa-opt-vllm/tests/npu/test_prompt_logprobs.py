@@ -60,7 +60,7 @@ def test_scores_prompt(tokenizer: PreTrainedTokenizerBase, cached: bool) -> None
         )
     assert length > BUDGET and full.prompt_logprobs is not None
     if cached:
-        assert scored.num_cached_tokens > START
+        assert scored.num_cached_tokens is not None and scored.num_cached_tokens > START
         assert scored.prompt_token_id_logprobs is None
         return
     assert scored.prompt_token_id_logprobs is not None

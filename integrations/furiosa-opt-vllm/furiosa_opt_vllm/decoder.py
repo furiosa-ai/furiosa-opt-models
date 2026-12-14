@@ -33,7 +33,7 @@ PES: Final = range(8)
 RELEASED: Final = "no weights are on the device: wake them up, or reload them after a failed reload"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class Decoder:
     """A loaded decoder, where its checkpoint is and the options it loads with, the device it runs
     on and the vocabulary its token IDs index."""
@@ -85,3 +85,7 @@ class Decoder:
         if self.model is None:
             raise RuntimeError(RELEASED)
         return self.model.rows
+
+    def modules(self) -> tuple[()]:
+        # vLLM's in-process engine finalizer iterates model.modules() for compile hooks.
+        return ()

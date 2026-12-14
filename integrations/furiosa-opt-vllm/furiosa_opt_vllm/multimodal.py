@@ -27,7 +27,7 @@ if TYPE_CHECKING:
     from furiosa_opt_vllm.states import CachedRequestState
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+@dataclass(frozen=True, slots=True, eq=False, weakref_slot=True)
 class Media:
     """A loaded media encoder, its device, and the rows of every hash vLLM has not freed."""
 
@@ -39,6 +39,10 @@ class Media:
     connector: ECConnector = NO_OP_EC_CONNECTOR
     # An encoder-only instance holds no cache and allocates as it runs.
     workspace: ClassVar[int] = 0
+
+    def modules(self) -> tuple[()]:
+        # vLLM's in-process engine finalizer iterates model.modules() for compile hooks.
+        return ()
 
     def embed_multimodal(self, **kwargs: object) -> list[engine.HbmTensor]:
         """Embed one dummy item per modality so vLLM can measure the encoder output width."""

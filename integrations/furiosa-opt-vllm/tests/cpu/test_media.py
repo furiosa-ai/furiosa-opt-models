@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 import torch
+from vllm.compilation.wrapper import remove_bytecode_hooks
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm import multimodal
+from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.multimodal import Media
 
 
@@ -117,3 +120,24 @@ def test_rejects_unsupported_and_non_tensor_inputs(monkeypatch: pytest.MonkeyPat
         _ = media.embed_multimodal(unknown_key=torch.zeros(1))
     with pytest.raises(ValueError, match="pixel_values"):
         _ = media.embed_multimodal(pixel_values=[], pixel_position_ids=torch.zeros((1, 2)))
+
+
+def test_models_support_inproc_cleanup_weakref(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both `Decoder` and `Media` accept `weakref.ref` and vLLM's bytecode-hook cleanup."""
+    from torch import nn
+
+    from furiosa_opt_vllm.checkpoint import Location
+
+    media, _ = _media(monkeypatch)
+    decoder = Decoder(
+        model=None,
+        copy=None,
+        checkpoint=cast("Location", cast("object", None)),
+        options=cast("engine.LoadOptions", cast("object", None)),
+        device=cast("engine.Device", cast("object", None)),
+        vocabulary=32,
+    )
+    for model in (decoder, media):
+        ref = weakref.ref(model)
+        assert ref() is model
+        remove_bytecode_hooks(cast("nn.Module", cast("object", model)))

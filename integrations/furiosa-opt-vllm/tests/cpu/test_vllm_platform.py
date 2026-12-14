@@ -420,6 +420,25 @@ def test_defaults_block_size_to_compiled_cache(served: Path) -> None:
 
 
 @pytest.mark.usefixtures("platform_env")
+def test_disables_mm_device_do_normalize(tmp_path: Path) -> None:
+    """Platform configuration disables on-device normalization so processors normalize pixels."""
+    AutoConfig.from_pretrained(
+        "unsloth/gemma-4-12b-it-NVFP4",
+        revision=INVENTORY.revisions["unsloth/gemma-4-12b-it-NVFP4"],
+    ).save_pretrained(tmp_path)
+    producer = ECTransferConfig(ec_connector="ECExampleConnector", ec_role="ec_producer")
+    config = EngineArgs(
+        model=str(tmp_path),
+        skip_tokenizer_init=True,
+        ec_transfer_config=producer,
+    ).create_engine_config()
+    mm_config = config.model_config.multimodal_config
+    assert mm_config is not None
+    assert mm_config.mm_device_do_normalize is False
+    assert mm_config.merge_mm_processor_kwargs({}) == {}
+
+
+@pytest.mark.usefixtures("platform_env")
 def test_resets_encoder_connector(served: Path) -> None:
     """`reset_encoder_cache` clears cached features, transfers, and resets the EC connector."""
     from typing import cast, final
