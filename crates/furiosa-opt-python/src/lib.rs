@@ -114,10 +114,11 @@ impl Context {
     /// The context of `shared`, for a thread that holds the GIL: while another thread holds the
     /// context, this one waits for it without the GIL while keeping its foreground reservation.
     fn lock<'a>(shared: &'a Shared, py: Python<'_>) -> Lease<'a, Self> {
-        let _urgent = Urgent::enter(&shared.context);
+        let mut urgent = Urgent::enter(&shared.context);
         loop {
-            if let Some(lease) = shared.context.try_lock() {
-                return lease;
+            match urgent.try_lock() {
+                Ok(lease) => return lease,
+                Err(held) => urgent = held,
             }
             py.detach(|| shared.context.wait_free());
         }
@@ -152,6 +153,15 @@ impl<'a, T> Urgent<'a, T> {
     fn enter(lock: &'a PriorityLock<T>) -> Self {
         *lock.urgent.lock().unwrap_or_else(PoisonError::into_inner) += 1;
         Self(lock)
+    }
+
+    fn try_lock(self) -> Result<Lease<'a, T>, Self> {
+        match self.0.inner.try_lock() {
+            Ok(guard) => Ok(Lease::new(guard, Some(self))),
+            // A panicked call leaves the device and runtime usable, so later calls still run.
+            Err(TryLockError::Poisoned(guard)) => Ok(Lease::new(guard.into_inner(), Some(self))),
+            Err(TryLockError::WouldBlock) => Err(self),
+        }
     }
 }
 
@@ -214,18 +224,6 @@ impl<T> PriorityLock<T> {
             inner: Mutex::new(value),
             urgent: Mutex::new(0),
             idle: std::sync::Condvar::new(),
-        }
-    }
-
-    fn try_lock(&self) -> Option<Lease<'_, T>> {
-        let urgent = Urgent::enter(self);
-        match self.inner.try_lock() {
-            Ok(guard) => Some(Lease::new(guard, Some(urgent))),
-            // A panicked call leaves the device and runtime usable, so later calls still run.
-            Err(TryLockError::Poisoned(guard)) => {
-                Some(Lease::new(guard.into_inner(), Some(urgent)))
-            }
-            Err(TryLockError::WouldBlock) => None,
         }
     }
 
@@ -471,9 +469,18 @@ mod tests {
 
         let lock = Arc::new(PriorityLock::new(0usize));
         {
-            let lease = lock.try_lock().expect("uncontended try_lock succeeds");
+            let lease = Urgent::enter(&lock)
+                .try_lock()
+                .ok()
+                .expect("uncontended try_lock succeeds");
             assert_eq!(*lock.urgent.lock().unwrap(), 1);
-            assert!(lock.try_lock().is_none());
+            let held = Urgent::enter(&lock)
+                .try_lock()
+                .err()
+                .expect("contended try_lock preserves reservation");
+            assert_eq!(*lock.urgent.lock().unwrap(), 2);
+            drop(held);
+            assert_eq!(*lock.urgent.lock().unwrap(), 1);
             drop(lease);
         }
         assert_eq!(*lock.urgent.lock().unwrap(), 0);
@@ -544,12 +551,18 @@ mod tests {
             panic!("intentional poison");
         })
         .join();
-        assert_eq!(*lock.try_lock().expect("try_lock recovers poison"), 99);
+        assert_eq!(
+            *Urgent::enter(&lock)
+                .try_lock()
+                .ok()
+                .expect("try_lock recovers poison"),
+            99
+        );
         assert_eq!(*lock.lock(), 99);
         assert_eq!(*lock.lock_bulk(), 99);
     }
 
-    /// `Context::lock` keeps its foreground reservation across GIL detach so bulk callers yield.
+    /// `Context::lock` keeps a single foreground reservation across GIL detach so bulk callers yield.
     #[test]
     fn context_lock_preempts_bulk_across_gil_detach() {
         use std::sync::mpsc;
@@ -557,6 +570,12 @@ mod tests {
 
         Python::initialize();
         let shared = context();
+        Python::attach(|py| {
+            let lease = Context::lock(&shared, py);
+            assert_eq!(*shared.context.urgent.lock().unwrap(), 1);
+            drop(lease);
+        });
+        assert_eq!(*shared.context.urgent.lock().unwrap(), 0);
         let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
         let (bulk_held_tx, bulk_held_rx) = mpsc::channel();
@@ -580,8 +599,10 @@ mod tests {
         let fg_order = Arc::clone(&order);
         let fg = std::thread::spawn(move || {
             Python::attach(|py| {
-                let _lease = Context::lock(&fg_shared, py);
+                let lease = Context::lock(&fg_shared, py);
+                assert_eq!(*fg_shared.context.urgent.lock().unwrap(), 1);
                 fg_order.lock().unwrap().push("fg");
+                drop(lease);
             });
         });
 
