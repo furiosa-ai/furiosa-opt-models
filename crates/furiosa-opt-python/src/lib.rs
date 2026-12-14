@@ -116,12 +116,23 @@ impl Context {
     /// The context of `shared`, for a thread that holds the GIL: while another thread holds the
     /// context, this one waits for it without the GIL.
     fn lock<'a>(shared: &'a Shared, py: Python<'_>) -> MutexGuard<'a, Self> {
+        Self::lock_with(shared, |shared| {
+            py.detach(|| drop(shared.lock().unwrap_or_else(PoisonError::into_inner)))
+        })
+    }
+
+    /// Acquires `shared`, calling `wait` only after contention; `wait` blocks until the lock is
+    /// available to this caller.
+    fn lock_with<'a, T>(
+        shared: &'a Mutex<T>,
+        mut wait: impl FnMut(&Mutex<T>),
+    ) -> MutexGuard<'a, T> {
         loop {
             match shared.try_lock() {
                 Ok(context) => return context,
                 // A panicked call leaves the device and runtime usable, so later calls still run.
                 Err(TryLockError::Poisoned(context)) => return context.into_inner(),
-                Err(TryLockError::WouldBlock) => py.detach(|| drop(shared.lock())),
+                Err(TryLockError::WouldBlock) => wait(shared),
             }
         }
     }
@@ -201,6 +212,9 @@ impl From<Error> for PyErr {
 mod tests {
     use super::*;
     use furiosa_opt_std::prelude::Topology;
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
 
     /// The context of a one-chip device, for objects that need a device but run no entry.
     pub(super) fn context() -> Shared {
@@ -209,6 +223,63 @@ mod tests {
             pes: 8,
         }))
         .unwrap()
+    }
+
+    /// A Python thread makes progress while a GIL holder waits on the contended context lock.
+    #[test]
+    fn releases_gil_while_waiting_for_context_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        Python::initialize();
+        let shared = Arc::new(Mutex::new(()));
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner_shared = shared.clone();
+        let owner = thread::spawn(move || {
+            let held = owner_shared.lock().unwrap();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+        });
+        held_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let progressed = Arc::new(AtomicBool::new(false));
+        let worker_progressed = progressed.clone();
+        let worker = thread::spawn(move || {
+            Python::attach(|_| {
+                worker_progressed.store(true, Ordering::SeqCst);
+                let _ = release_tx.send(());
+            });
+        });
+
+        let made_progress_while_waiting = Python::attach(|py| {
+            let _guard = Context::lock_with(&shared, |shared| {
+                py.detach(|| drop(shared.lock().unwrap_or_else(PoisonError::into_inner)));
+            });
+            progressed.load(Ordering::SeqCst)
+        });
+        worker.join().unwrap();
+        owner.join().unwrap();
+        assert!(
+            made_progress_while_waiting,
+            "the contended lock wait must release the GIL"
+        );
+    }
+
+    #[test]
+    fn recovers_poisoned_context_lock() {
+        let shared = Arc::new(Mutex::new(()));
+        let worker_shared = shared.clone();
+        let join = thread::spawn(move || {
+            let _guard = worker_shared.lock().unwrap();
+            panic!("poison the lock for the recovery check");
+        })
+        .join();
+        assert!(join.is_err());
+        assert!(shared.is_poisoned());
+
+        let guard = Context::lock_with(&shared, |_| unreachable!("poisoned lock is returned"));
+        drop(guard);
     }
 
     /// Each refusal reaches Python as the exception its cause names, with its message: invalid

@@ -73,23 +73,28 @@ transfer.wait()
 ## Run requests with LoRA adapters
 
 A decoder whose projections take LoRA adapters describes them as `decoder.adapters`, an `engine.decoder.AdapterSpec`, and any other decoder as `None`; a load for adapters, `engine.LoadOptions().adapters()`, refuses any other one from its config.
-An `Adapter` is a PEFT checkpoint loaded onto the decoder's device, and a call takes a list of adapters that each request names one of by its index:
+`HostAdapter` validates and prepares a PEFT checkpoint on the host. `Adapter(spec)` allocates reusable storage on the decoder's device, and `adapter.load(host)` replaces its contents. A call takes a list of device adapters that each request names by index:
 
 ```python
 import json
 
 spec = decoder.adapters
 config = json.loads(open("/path/to/adapter/adapter_config.json").read())
-adapter = engine.decoder.Adapter(spec, engine.Checkpoint("/path/to/adapter", config))  # (1)!
+host = engine.decoder.HostAdapter(spec, engine.Checkpoint("/path/to/adapter", config))  # (1)!
+adapter = engine.decoder.Adapter(spec)
+adapter.load(host)
 request = engine.decoder.Request([[0]], 0, prompt, adapter=0)  # (2)!
 token = decoder.forward([request], cache, [adapter])
 ```
 
-1. The directory holds `adapter_model.safetensors`, opened with its `adapter_config.json` as its config; an adapter of a rank above `AdapterSpec.RANK`, or of a module other than an attention or MLP projection, raises when it loads, before any factor reaches the device.
+1. The directory holds `adapter_model.safetensors`, opened with its `adapter_config.json` as its config; an adapter of a rank above `AdapterSpec.RANK`, or of a module other than an attention or MLP projection, raises while it is prepared, before any factor reaches the device.
 2. The request runs with the adapter at index 0 of the list; one with `adapter=None` runs the base model alone.
 
-A list holds at most `AdapterSpec.SLOTS` adapters, and each costs its updates on every row of the call.
-An adapter never changes: a call reads it where it lies, so putting it in a slot copies nothing, and an adapter can leave its slot and return to any slot later.
+A list holds at most `AdapterSpec.SLOTS` adapters. Only a slot named by at least one request adds its LoRA update path, and its row mask selects the rows that receive the update.
+
+Loading a new host adapter reuses the device adapter's storage. The engine serializes each write with calls on the same device: a call submitted before a write reads the previous contents, and a later call reads the replacement.
+
+A device failure can leave the storage partly written. The engine refuses calls with that adapter until a replacement write succeeds.
 
 ## Errors and limits
 

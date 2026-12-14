@@ -3,7 +3,7 @@
 //! projection's form begins the pairs, if any, and stages each period its own way.
 
 use super::Tile;
-use super::group::TilePair;
+use super::group::{TilePair, Tiles};
 use crate::Begin;
 use crate::Module;
 use crate::modules::generic::Either;
@@ -13,6 +13,9 @@ use crate::tensor::live::{Live, Spill};
 use crate::tensor::parallel::Chip;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+type PairPeriod<Hidden, All> = super::matrix::Period<Hidden, TilePair, All>;
+type SinglePeriod<Hidden, All> = super::matrix::Period<Hidden, Tiles<1>, All>;
 
 /// The normalized rows a launch's projections land from, in HBM: groups of eight rows, sixteen
 /// features a block.
@@ -80,10 +83,12 @@ impl<W, Hidden: AxisName, All: AxisName, Env>
 }
 
 /// A projection of a period of a pair of tiles or of a single tile.
-impl<'r, W, P, S, OP, OS, Env: Copy> Module<&'r Either<P, S>, Env, &mut ()> for Affine<W, ()>
+impl<'r, W, Hidden: AxisName, All: AxisName, OP, OS, Env: Copy>
+    Module<&'r Either<PairPeriod<Hidden, All>, SinglePeriod<Hidden, All>>, Env, &mut ()>
+    for Affine<W, ()>
 where
-    Self: for<'s> Module<&'r P, Env, &'s mut (), Output = OP>
-        + for<'s> Module<&'r S, Env, &'s mut (), Output = OS>,
+    Self: for<'s> Module<&'r PairPeriod<Hidden, All>, Env, &'s mut (), Output = OP>
+        + for<'s> Module<&'r SinglePeriod<Hidden, All>, Env, &'s mut (), Output = OS>,
 {
     type Output = Either<OP, OS>;
 
@@ -92,7 +97,7 @@ where
         device: &mut Device,
         env: Env,
         _: &mut (),
-        period: &'r Either<P, S>,
+        period: &'r Either<PairPeriod<Hidden, All>, SinglePeriod<Hidden, All>>,
     ) -> Self::Output {
         match period {
             Either::Left(rows) => Either::Left(self.forward(device, env, &mut (), rows)),
