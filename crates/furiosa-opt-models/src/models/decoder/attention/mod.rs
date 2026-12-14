@@ -205,7 +205,10 @@ impl<'a, Head: AxisName, Position: AxisName> Load<&'a Checkpoint>
 {
     fn load(context: &mut load::Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
         context.checkpoint(from, |cx| {
-            let spectrum: Spectrum = config::parse(from.config()).map_err(refusal)?;
+            // Conditional models such as Qwen3-ASR and Qwen3-TTS nest the decoder's config under
+            // `text_config` and `talker_config`; use the scope the model loader entered.
+            let document = cx.scoped_config(from)?;
+            let spectrum: Spectrum = config::parse(document).map_err(refusal)?;
             let frequencies = spectrum.bind::<Head, Head>().map_err(refusal)?;
             Load::load(cx, &frequencies)
         })
