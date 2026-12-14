@@ -890,7 +890,11 @@ where
             count: live,
             output: &mut *embedded,
         };
-        crate::Op::forward(<Z as qwen3::Front>::token_table(embedding), &mut *device, launch);
+        crate::Op::forward(
+            <Z as qwen3::Front>::token_table(embedding),
+            &mut *device,
+            launch,
+        );
         let (layers, spans) = (&body.layers.0, live.count::<Span>());
         // A layer's attention once every tile stored its rows: the rows attended as items written
         // to its range of the cache before, the deferred rows after.
