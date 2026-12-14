@@ -191,8 +191,18 @@ fn snapshot((repo, revision): (&str, &str), include: &[&str]) -> PathBuf {
 
 /// The bytes of the reference file `name`, where `FURIOSA_OPT_REFERENCES` holds the release.
 fn reference(name: &str) -> Vec<u8> {
-    let root = std::env::var("FURIOSA_OPT_REFERENCES").expect("FURIOSA_OPT_REFERENCES is set");
-    let path = PathBuf::from(root).join(REFERENCE).join(name);
+    let root = std::env::var_os("FURIOSA_OPT_REFERENCES")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let cache = std::env::var_os("XDG_CACHE_HOME")
+                .filter(|cache| !cache.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
+                .expect("XDG_CACHE_HOME or HOME is set");
+            cache.join("furiosa-opt-models")
+        });
+    let path = root.join(REFERENCE).join(name);
     std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
 }
 
