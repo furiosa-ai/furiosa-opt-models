@@ -82,7 +82,7 @@ Keep reference files and test logs in private storage.
 The ignored Qwen3-TTS Rust device tests read six reference files from the standard
 `furiosa-opt-models/references` cache. The pinned-checkpoint capture script, CPU dependencies,
 synthetic waveform, and exact command are documented in
-[the Qwen3-TTS reference README](../../crates/furiosa-opt-engine/tests/reference/qwen3_tts/README.md).
+`crates/furiosa-opt-engine/tests/reference/qwen3_tts/README.md`.
 The Pod helper uses the persistent `/workspace/.cache/furiosa-opt-models` cache by default; set
 `FURIOSA_OPT_REFERENCES` to override its cache root.
 
