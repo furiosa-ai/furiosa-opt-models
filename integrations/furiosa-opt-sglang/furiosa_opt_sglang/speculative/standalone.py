@@ -126,7 +126,7 @@ class Draft:
             if options.speculative_draft_kv_cache_dtype is not None
             else cast(CacheDtype, model.kv_cache_dtype)
         )
-        loads = engine.LoadOptions().chips(target.model.parallel)
+        loads = engine.LoadOptions().chips(target.model.chips)
         if (engine_cache_dtype := CACHE_DTYPES[cache_dtype]) is not None:
             loads = loads.kv_cache(engine_cache_dtype)
         try:
@@ -143,7 +143,7 @@ class Draft:
             device = draft_device(
                 target.device,
                 placement,
-                target.model.parallel,
+                target.model.chips,
             )
         except ValueError as error:
             raise Refused(DRAFT_PLACEMENT_ENV, str(error)) from None

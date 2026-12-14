@@ -43,7 +43,7 @@ def draft_for(decoder: Decoder) -> Draft:
 def causal_model() -> SimpleNamespace:
     """Model metadata the shared compatibility check reads after draft load."""
     return SimpleNamespace(
-        parallel=2,
+        chips=2,
         output=engine.decoder.Output.TOKENS,
         window=2048,
         cache=SimpleNamespace(

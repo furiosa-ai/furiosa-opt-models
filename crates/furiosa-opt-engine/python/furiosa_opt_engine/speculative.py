@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Hashable, Mapping, Sequence
+from collections import deque
+from collections.abc import Hashable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Generic, Protocol, TypeVar, cast, final
 
@@ -10,7 +11,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 import furiosa_opt_engine as engine
-from furiosa_opt_engine.batch import Call, Row, chunks, operand
+from furiosa_opt_engine.batch import Call, Row, operand
 
 SequenceId = TypeVar("SequenceId", bound=Hashable)
 
@@ -67,6 +68,15 @@ class _Plan(Generic[SequenceId]):
     @property
     def end(self) -> int:
         return len(self.request.tokens)
+
+
+@dataclass(frozen=True, slots=True)
+class _Run:
+    """Consecutive positions `start:start + length` of the plan at `index` in one call."""
+
+    index: int
+    start: int
+    length: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,6 +230,42 @@ class DraftSession(Generic[SequenceId]):
             plans[index] = _Plan(request, start, count)
         return plans
 
+    def _calls(
+        self, plans: Mapping[int, _Plan[SequenceId]], runs: Sequence[_Run], model: engine.Decoder
+    ) -> Iterator[tuple[_Run, ...]]:
+        """`runs` split into the calls `model` takes in order: within its rows and prompt slots,
+        and each cache slot written once a call, as requests sharing a prefix block would not."""
+        blocks = tuple(model.cache.pools[group.pool].block for group in model.cache.groups)
+        pending = deque(runs)
+        while pending:
+            rows, prompts = model.rows, model.prompt_slots
+            written: set[tuple[int, int]] = set()
+            call: list[_Run] = []
+            later: list[_Run] = []
+            while pending and rows:
+                run = pending.popleft()
+                length = min(run.length, rows)
+                if length > 1 and prompts == 0:
+                    length = 1
+                tables = plans[run.index].request.blocks
+                slots = {
+                    (group, table[position // block] * block + position % block)
+                    for group, (table, block) in enumerate(zip(tables, blocks, strict=True))
+                    for position in range(run.start, run.start + length)
+                }
+                if not written.isdisjoint(slots):
+                    later.append(run)
+                    continue
+                written |= slots
+                rows -= length
+                if length > 1 and prompts is not None:
+                    prompts -= 1
+                call.append(_Run(run.index, run.start, length))
+                if length < run.length:
+                    later.append(_Run(run.index, run.start + length, run.length - length))
+            pending.extendleft(reversed(later))
+            yield tuple(call)
+
     def _append(
         self,
         plans: dict[int, _Plan[SequenceId]],
@@ -227,23 +273,20 @@ class DraftSession(Generic[SequenceId]):
         cache: engine.decoder.Cache,
     ) -> dict[int, list[_OutputRow]]:
         drafted: dict[int, list[_OutputRow]] = {index: [] for index in plans}
-        sequences = tuple(plans)
-        lengths = tuple(
-            plan.end - plan.start + (plan.count - 1 if self._mask is not None else 0)
-            for plan in plans.values()
+        runs = tuple(
+            _Run(
+                index,
+                plan.start,
+                plan.end - plan.start + (plan.count - 1 if self._mask is not None else 0),
+            )
+            for index, plan in plans.items()
         )
-        for batch in chunks(lengths, model.rows):
-            rows: list[Row[int]] = []
-            for chunk in batch:
-                index = sequences[chunk.sequence]
-                plan = plans[index]
-                rows.extend(
-                    Row(index, position, position + 1 >= plan.end)
-                    for position in range(
-                        plan.start + chunk.start,
-                        plan.start + chunk.start + chunk.length,
-                    )
-                )
+        for call_runs in self._calls(plans, runs, model):
+            rows = [
+                Row(run.index, position, position + 1 >= plans[run.index].end)
+                for run in call_runs
+                for position in range(run.start, run.start + run.length)
+            ]
             call = Call[int].plan(rows, every=False)
             ids = [
                 int(plans[row.sequence].request.tokens[row.position])
@@ -280,20 +323,21 @@ class DraftSession(Generic[SequenceId]):
     ) -> None:
         widest = max((plan.count for plan in plans.values()), default=0)
         for step in range(1, widest):
-            active = tuple(index for index, plan in plans.items() if plan.count > step)
-            for batch in chunks((1,) * len(active), model.rows):
-                indices = tuple(active[chunk.sequence] for chunk in batch)
+            runs = tuple(
+                _Run(index, plan.end + step - 1, 1)
+                for index, plan in plans.items()
+                if plan.count > step
+            )
+            for call_runs in self._calls(plans, runs, model):
                 output = model.forward(
                     [
-                        self._next_request(
-                            plans[index], drafted[index], plans[index].end + step - 1
-                        )
-                        for index in indices
+                        self._next_request(plans[run.index], drafted[run.index], run.start)
+                        for run in call_runs
                     ],
                     cache,
                 )
-                for output_row, index in enumerate(indices):
-                    drafted[index].append(_OutputRow(output, output_row))
+                for output_row, run in enumerate(call_runs):
+                    drafted[run.index].append(_OutputRow(output, output_row))
 
     @staticmethod
     def _next_request(

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 from integrations.conftest import INVENTORY, Device
@@ -23,7 +25,10 @@ def test_replaces_mask_rows_after_acceptance_and_rejection(disjoint: bool) -> No
         args = [sys.executable, __file__]
         if disjoint:
             args.append("--disjoint")
-        _ = subprocess.run(args, check=True, timeout=900, env=device.env())
+        root = str(Path(__file__).resolve().parents[4])
+        paths = os.pathsep.join(filter(None, (root, os.environ.get("PYTHONPATH"))))
+        env = device.env() | {"PYTHONPATH": paths}
+        _ = subprocess.run(args, check=True, timeout=900, env=env)
 
 
 def exercise_cache_transition(*, disjoint: bool = False) -> None:
@@ -97,9 +102,11 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
         tuple(repeated),
         tuple((repeated * (rows // len(repeated) + 2))[: rows + 3]),
     )
+    # The long request's drafts are the most whose two steps fit its blocks, accepting every draft.
+    slots = 128 * draft._decoder.pool.block
     requests = (
         Decoding("short", prompts[0], 4, tuple(range(128))),
-        Decoding("long", prompts[1], rows + 2, tuple(range(128, 256))),
+        Decoding("long", prompts[1], (slots - len(prompts[1])) // 2, tuple(range(128, 256))),
     )
 
     def check(requests: tuple[Decoding, ...], proposals: tuple[tuple[int, ...], ...]) -> None:
@@ -155,6 +162,16 @@ def exercise_cache_transition(*, disjoint: bool = False) -> None:
     proposals = draft.propose((full,))
     assert len(proposals[0]) == 1, proposals
     check((Decoding(full.rid, full.tokens, 1, full.blocks),), proposals)
+
+    # Prefix caching gives two cold requests the same block for a shared prefix.
+    draft.reset()
+    block = draft._decoder.pool.block
+    prefix = tuple((repeated * (block // len(repeated) + 1))[:block])
+    shared = (
+        Decoding("first", (*prefix, *repeated[:3]), 4, (2, 3)),
+        Decoding("second", (*prefix, *repeated[3:6]), 4, (2, 4)),
+    )
+    check(shared, draft.propose(shared))
 
 
 if __name__ == "__main__":

@@ -68,16 +68,30 @@ class Cache:
 
 @dataclass(slots=True)
 class Model:
-    """A decoder-call recorder returning one zero for each row the session asks it to keep."""
+    """A decoder-call recorder returning one zero for each row the session asks it to keep, which
+    refuses a call as the engine does: past its rows or prompt slots, or writing a cache slot
+    twice."""
 
     window: int = 2048
     rows: int = 8
+    prompt_slots: int | None = None
     output: engine.decoder.Output = field(default_factory=lambda: engine.decoder.Output.TOKENS)
     kv_cache: str = "bfloat16"
     cache: SimpleNamespace = field(default_factory=lambda: cache_layout((16,)))
     calls: list[list[Request]] = field(default_factory=list)
 
     def forward(self, requests: Sequence[Request], _cache: Cache) -> Tensor:
+        assert sum(len(request.tokens.values) for request in requests) <= self.rows
+        prompts = sum(len(request.tokens.values) > 1 for request in requests)
+        assert self.prompt_slots is None or prompts <= self.prompt_slots, prompts
+        written: set[tuple[int, int]] = set()
+        for request in requests:
+            for group, (table, pool) in enumerate(zip(request.rows, self.cache.pools, strict=True)):
+                for position in range(request.cached, request.cached + len(request.tokens.values)):
+                    slot = (group, table[position // pool.block] * pool.block)
+                    slot = (group, slot[1] + position % pool.block)
+                    assert slot not in written, "two appended positions share a cache slot"
+                    written.add(slot)
         self.calls.append(list(requests))
         kept = 0
         for request in requests:
@@ -442,6 +456,50 @@ def test_validates_tokenizer_mappings_and_mask_ids() -> None:
     for invalid in (True, -1, 3, "2"):
         with pytest.raises(ValueError, match="mask token ID"):
             _ = validate_mask_token(invalid, 3)
+
+
+def test_session_keeps_each_call_within_prompt_slots(model: Model) -> None:
+    """More multi-row requests than a call's prompt slots take more calls, not a refused one."""
+    model.rows, model.prompt_slots = 64, 8
+    session = engine_speculative.DraftSession[str](
+        cast(engine.Decoder, cast(object, model)),
+        cast(engine.Device, cast(object, None)),
+        32,
+        4,
+        mask=3,
+    )
+    requests = tuple(
+        DraftRequest(f"sequence-{index}", (1, 2, 0), 0, ((index,),), 2) for index in range(9)
+    )
+
+    assert all(len(drafts) == 2 for drafts in session.propose(requests))
+    assert len(model.calls) == 2
+
+
+@pytest.mark.parametrize("mask", [None, 3], ids=["sequential", "parallel"])
+def test_session_writes_a_shared_prefix_block_once_a_call(model: Model, mask: int | None) -> None:
+    """Cold requests whose tables share a prefix block, as prefix caching shares it, write it in
+    separate calls, and a request sharing none still joins the first."""
+    # Rows for every request's prompt in one call, so only the shared block separates them.
+    model.rows = 64
+    session = engine_speculative.DraftSession[str](
+        cast(engine.Decoder, cast(object, model)),
+        cast(engine.Device, cast(object, None)),
+        32,
+        4,
+        mask=mask,
+    )
+    # The prompt fills the shared block, as prefix caching shares full blocks only.
+    prompt = (*(1, 2, 0, 1) * 4, 1)
+    requests = (
+        DraftRequest("first", prompt, 0, ((5, 6),), 2),
+        DraftRequest("second", prompt, 0, ((5, 7),), 2),
+        DraftRequest("other", prompt, 0, ((8, 9),), 2),
+    )
+
+    assert all(len(drafts) == 2 for drafts in session.propose(requests))
+    assert [request.rows for request in model.calls[0]] == [((5, 6),), ((8, 9),)]
+    assert [request.rows for request in model.calls[1]] == [((5, 7),)]
 
 
 def test_cache_sizing_accounts_for_all_groups_and_i32_offsets() -> None:
