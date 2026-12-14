@@ -8,8 +8,8 @@ import hashlib
 import importlib.metadata
 import json
 import math
-from pathlib import Path
 import sys
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -18,7 +18,6 @@ from huggingface_hub import snapshot_download
 from qwen_tts import Qwen3TTSModel
 from qwen_tts.core.models.modeling_qwen3_tts import mel_spectrogram
 from safetensors.torch import save_file
-
 
 REPOSITORY = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 REVISION = "fd4b254389122332181a7c3db7f27e918eec64e3"
@@ -145,9 +144,7 @@ def capture_encoder(model: Any, audio: np.ndarray, destination: Path) -> torch.T
     stages = {"audio": torch.from_numpy(audio)}
     for name, values in seen.items():
         value = values[0]
-        stages[name] = (
-            value.squeeze(0).float() if name == "transformer" else rows(value).float()
-        )
+        stages[name] = value.squeeze(0).float() if name == "transformer" else rows(value).float()
     codes = encoded.audio_codes[0].to(torch.int32).cpu()
     stages["codes"] = codes
     save(destination / "encoder.safetensors", stages)
@@ -250,6 +247,7 @@ def capture_talker(model: Any, audio: np.ndarray, destination: Path) -> torch.Te
     ids = input_ids.to(torch.int64)
     text_embedding = talker.get_text_embeddings()
     codec_embedding = talker.get_input_embeddings()
+
     def project_text(values: torch.Tensor) -> torch.Tensor:
         return talker.text_projection(text_embedding(values))
 
@@ -262,12 +260,14 @@ def capture_talker(model: Any, audio: np.ndarray, destination: Path) -> torch.Te
 
     language = token_config.codec_language_id["english"]
     codec_prefill = torch.tensor(
-        [[
-            token_config.codec_think_id,
-            token_config.codec_think_bos_id,
-            language,
-            token_config.codec_think_eos_id,
-        ]],
+        [
+            [
+                token_config.codec_think_id,
+                token_config.codec_think_bos_id,
+                language,
+                token_config.codec_think_eos_id,
+            ]
+        ],
         dtype=torch.long,
     )
     codec_tail = torch.tensor(
