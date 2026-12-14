@@ -39,6 +39,7 @@ class ChoiceDomain:
     machine: Machine
     has_loop: bool
     count_bounds: Mapping[str, int] = field(default_factory=dict[str, int])
+    dm_limit: int = 0
 
 
 def build_choices(
@@ -134,16 +135,25 @@ def build_choices(
             max(layout.slice_size(e) if isinstance(layout, ly.VrfTensor) else 0, vrf_max)
             for e in ext_list
         )
+
+        def enc_trips(idx: int, e: Each, ext: Mapping[str, int]) -> int:
+            if e is each:
+                return 1
+            if e.tile is not None and e.tile > 0:
+                return trips_for(e, ext, e.tile, len(domain.tiled))
+            if idx > 0:
+                b = domain.count_bounds.get(e.count, domain.count_bounds.get(e.axis, 1))
+                return max(1, ext.get(e.count, ext.get(e.axis, b)))
+            return 1
+
         outer_by_s = tuple(
-            math.prod(
-                trips_for(e, ext, e.tile or 1, len(domain.tiled))
-                for e in site.enclosing
-                if e is not each and e.tile is not None and e.tile > 0
-            )
+            math.prod(enc_trips(idx, e, ext) for idx, e in enumerate(site.enclosing))
             for ext in ext_list
         )
 
-        def shape_cost(bus: MemoryContention, mem: MemorySpace, hoisted: bool, s: int) -> ShapeCost:
+        def shape_cost(
+            bus: MemoryContention, mem: MemorySpace, hoisted: bool, s: int, buf: int = 1
+        ) -> ShapeCost:
             tb = tb_by_s[s]
             dm_b, scratch = DmScale(ax_keys, scale, is_inv, tb).footprint(
                 visa, origin_key, dm_al, mem
@@ -154,23 +164,34 @@ def build_choices(
                 if (hoisted and is_carry)
                 else float(ot if (hoisted and is_inv) else max(1, ot * trips_by_s[s]))
             )
-            total = Interval.ZERO
-            for item in items:
-                total = total + duration(item.scale(scale), bus, domain.machine)
+            total = sum(
+                (duration(item.scale(scale), bus, domain.machine) for item in items),
+                Interval.ZERO,
+            )
             if mem is MemorySpace.HBM and has_dm and tb > 0:
                 spill = work.Hbm(op.named, tb, 256, work.HbmDirection.WRITE, Engine.TDMA)
                 total = total + duration(spill, bus, domain.machine)
             uses_hbm = has_hbm or (mem is MemorySpace.HBM and has_dm and tb > 0)
             return ShapeCost(
                 duration=total * trips_eff,
-                out_dm=dm_b if mem is MemorySpace.DM else 0,
+                out_dm=(dm_b * buf) if mem is MemorySpace.DM else 0,
                 scratch_dm=scratch,
-                trf=trf_by_s[s],
-                vrf=vrf_by_s[s],
+                trf=trf_by_s[s] * buf,
+                vrf=vrf_by_s[s] * buf,
                 hbm_bus=(2 if bus == MemoryContention.UNCONTENDED else 1) if uses_hbm else 0,
                 dma_fifo=1 if (is_dma or uses_hbm) else 0,
             )
 
+        sram = domain.machine.chip.cluster.pe.sram
+        dm_lim = domain.dm_limit or domain.machine.chip.dm
+        reg_db_ok = all(
+            2 * t <= sram.trf and 2 * v <= sram.vrf for t, v in zip(trf_by_s, vrf_by_s, strict=True)
+        )
+        in_e = site.enclosing[-1] if site.enclosing else None
+        cnt_b = domain.count_bounds.get(in_e.count) if in_e and in_e.tile is None else None
+        trf_ok = (not trf_live and trf_max == 0) or (
+            cnt_b is not None and cnt_b >= 2 and cnt_b % 2 == 0
+        )
         built: list[Choice] = []
         for tile in tiles:
             one_trip = each is None or all(
@@ -193,10 +214,18 @@ def build_choices(
                 trips_for(each, ext, tile, len(domain.tiled)) if each is not None else 1
                 for ext in ext_list
             )
+            dm_db_ok = all(2 * tb <= dm_lim for tb in tb_by_s)
             for hoisted in hoist_opts:
-                smax = int(domain.has_loop and not run.operands and (hoisted or one_trip))
+                outer_smax = int(domain.has_loop and not run.operands and (hoisted or one_trip))
                 for unit in op.legal_units:
                     for mem in mems:
+                        db_ok = (
+                            op.inner_shift
+                            and trf_ok
+                            and reg_db_ok
+                            and (mem is not MemorySpace.DM or dm_db_ok)
+                        )
+                        variants = ((0, 1), (1, 2)) if db_ok else ((outer_smax, 1),)
                         for bus in buses:
                             if (
                                 mem is not MemorySpace.HBM
@@ -204,25 +233,15 @@ def build_choices(
                                 and bus == MemoryContention.CONTENDED
                             ):
                                 continue
-                            costs = tuple(
-                                shape_cost(bus, mem, hoisted, s) for s in range(len(domain.shapes))
-                            )
-                            built.append(
-                                Choice(
-                                    ChoiceId(len(built)),
-                                    unit,
-                                    bus,
-                                    mem,
-                                    tile,
-                                    hoisted,
-                                    smax,
-                                    costs,
-                                    code_size,
-                                    eng,
-                                    trf_live,
-                                    vrf_live,
-                                )  # fmt: skip
-                            )
+                            for smax, buf in variants:
+                                costs = tuple(
+                                    shape_cost(bus, mem, hoisted, s, buf)
+                                    for s in range(len(domain.shapes))
+                                )
+                                built.append(Choice(
+                                    ChoiceId(len(built)), unit, bus, mem, tile, hoisted, smax,
+                                    costs, code_size, eng, trf_live, vrf_live,
+                                ))  # fmt: skip
         return tuple(built)
 
     return tuple(

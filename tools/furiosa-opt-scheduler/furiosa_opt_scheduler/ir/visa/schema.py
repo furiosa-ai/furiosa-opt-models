@@ -14,10 +14,11 @@ from .span import RawStatementMeta
 
 __all__ = [
     "IN_SLICE_AXES", "SLICE_AXES", "RawAlias", "RawBranch", "RawContractionArgs", "RawDecl",
-    "RawFor", "RawLaunchConfig", "RawOpArgs", "RawOutputSpec", "RawPhi", "RawResultRef",
-    "RawReturn", "RawScalarFromTensor", "RawStatement", "RawStatementKind", "RawTensorOp",
-    "RawTransposeArgs", "RawVeArgs", "RawVeSignature", "RawVisaDocument", "RawVisaFunction",
-    "RawVisaShape", "RawWriteView", "VisaAxisLevel", "VisaBroadcast", "VisaOpKind", "VisaRegion",
+    "RawFetchArgs", "RawFor", "RawLaunchConfig", "RawOpArgs", "RawOutputSpec", "RawPhi",
+    "RawResultRef", "RawReturn", "RawScalarFromTensor", "RawStatement", "RawStatementKind",
+    "RawTensorOp", "RawTransposeArgs", "RawVeArgs", "RawVeSignature", "RawVisaDocument",
+    "RawVisaFunction", "RawVisaShape", "RawWriteView", "VisaAxisLevel", "VisaBroadcast",
+    "VisaOpKind", "VisaRegion",
 ]  # fmt: skip
 
 
@@ -38,12 +39,13 @@ class VisaBroadcast(StrEnum):
 
 class VisaAxisLevel(StrEnum):
     IN_SLICE, ELEMENT, PACKET, TIME, LANE = "InSlice", "Element", "Packet", "Time", "Lane"
+    TRF_MAC_ROWS = "TrfMacRows"
     CHIP, CLUSTER, PARTITIONING, SLICE = "Chip", "Cluster", "Partitioning", "Slice"
 
 
 IN_SLICE_AXES = frozenset({
     VisaAxisLevel.IN_SLICE, VisaAxisLevel.ELEMENT, VisaAxisLevel.PACKET,
-    VisaAxisLevel.TIME, VisaAxisLevel.LANE,
+    VisaAxisLevel.TIME, VisaAxisLevel.LANE, VisaAxisLevel.TRF_MAC_ROWS,
 })  # fmt: skip
 SLICE_AXES = frozenset({VisaAxisLevel.CLUSTER, VisaAxisLevel.PARTITIONING, VisaAxisLevel.SLICE})
 
@@ -90,6 +92,13 @@ class RawTransposeArgs(InputModel):
     input_shape: RawVisaShape | None = None
 
 
+class RawFetchArgs(InputModel):
+    sram_input_shape: RawVisaShape | None = None
+    sram_input_element_type: str = ""
+    broadcast_kind: VisaBroadcastField = VisaBroadcast.DIRECT
+    is_main_context: bool | None = None
+
+
 class RawOpArgs(InputModel):
     input_buffer_type: VisaRegionField = ""
     output_buffer_type: VisaRegionField = ""
@@ -106,6 +115,7 @@ class RawOpArgs(InputModel):
     element_type: str = ""
     broadcast_kind: VisaBroadcastField = VisaBroadcast.DIRECT
     is_main_context: bool | None = None
+    fetch: RawFetchArgs | None = None
     contraction_args: RawContractionArgs | None = None
     ve_args: RawVeArgs | None = None
     transpose_args: RawTransposeArgs | None = None

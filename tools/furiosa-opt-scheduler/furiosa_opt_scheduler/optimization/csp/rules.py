@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import StrEnum
 from operator import itemgetter
 from typing import TYPE_CHECKING
 
@@ -14,7 +15,15 @@ from .modulo import ModelVars
 if TYPE_CHECKING:
     from . import CspAllowed, CspPrecedence, CspSpec
 
-__all__ = ["ShiftBounds", "add_rules", "build_vars"]
+__all__ = ["ShiftBounds", "ShiftScope", "add_rules", "build_vars"]
+
+
+class ShiftScope(StrEnum):
+    """Which endpoints' modulo shifts participate in a precedence inequality."""
+
+    BOTH = "both"
+    PRODUCER = "producer"
+    NONE = "none"
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,14 +118,29 @@ def add_rules(model: cp_model.CpModel, spec: CspSpec, mv: ModelVars) -> None:
         per_s = mv.periods[rule.shape]
         smax = shift_bounds.max_shift
         zero_shift = shift_bounds.zero_shift
-        if smax == 0 or (rule.producer in zero_shift and rule.consumer in zero_shift):
+        match rule.shift_scope:
+            case ShiftScope.NONE:
+                model.add(p_en - c_st <= rule.distance * per_s)
+                return
+            case ShiftScope.PRODUCER:
+                c_zero = True
+            case ShiftScope.BOTH:
+                c_zero = rule.consumer in zero_shift
+        if smax == 0 or (rule.producer in zero_shift and c_zero):
             model.add(p_en - c_st <= rule.distance * per_s)
             return
-        if smax == 1 and rule.consumer in zero_shift and rule.distance == 0:
+        if smax == 1 and c_zero and rule.distance == 0:
             model.add(p_en - c_st <= mv.horizons[rule.shape] * mv.shifts[rule.producer])
             return
         ds = model.new_int_var(-smax, smax, f"ds_{idx}")
-        model.add(ds == mv.shifts[rule.producer] - mv.shifts[rule.consumer])
+        model.add(
+            ds
+            == (
+                mv.shifts[rule.producer]
+                if c_zero
+                else mv.shifts[rule.producer] - mv.shifts[rule.consumer]
+            )
+        )
         big_m = (smax + rule.distance + 2) * mv.horizons[rule.shape]
         for k in range(-smax, smax + 1):
             flag = model.new_bool_var(f"dsb_{idx}_{k}")

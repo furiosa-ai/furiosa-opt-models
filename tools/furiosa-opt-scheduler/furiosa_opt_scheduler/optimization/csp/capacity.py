@@ -111,7 +111,10 @@ def add_capacity(
         for wkey, pairs in by_wrap.items():
             owner = wkey.owner
             p_sm = max(spec.choice_shift_max[owner], default=0) if owner is not None else 0
-            c_sms = tuple(max(spec.choice_shift_max[c], default=0) for c in wkey.consumers)
+            c_sms = tuple(
+                0 if c in spec.inner_shift_ops else max(spec.choice_shift_max[c], default=0)
+                for c in wkey.consumers
+            )
             tbl = (
                 (sum(map(itemgetter(1), pairs)),)
                 if owner is None

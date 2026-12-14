@@ -146,6 +146,7 @@ class Operation:
     output: TensorId
     legal_units: tuple[ComputeUnit, ...]
     role: OpRole = OpRole.COMPUTE
+    inner_shift: bool = False
 
 
 @dataclass(frozen=True, slots=True)

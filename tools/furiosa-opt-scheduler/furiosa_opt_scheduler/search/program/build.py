@@ -6,7 +6,7 @@ from itertools import chain
 
 from ...cost import floor
 from ...ir import work
-from ...ir.schedule import Branch, Each, ScheduleIr, Step, Tu
+from ...ir.schedule import Branch, Each, Index, Run, ScheduleIr, Step, Tu
 from ...ir.visa import VisaIr
 from ...machine import Machine
 from . import choices as ch_mod
@@ -121,7 +121,63 @@ def build(
                 role=run.role,
             )
         )
-    operations = tuple(op_list)
+    c_bounds = {k: max(1, b) for ax, nm, b in schedule.counts if b is not None for k in (ax, nm)}
+
+    def loop_locals(each: Each) -> frozenset[str]:
+        def walk(body: tuple[Step, ...]) -> set[str]:
+            found: set[str] = set()
+            for step in body:
+                if isinstance(step, Run):
+                    found.add(step.bind)
+                    found.update(step.all_outputs())
+                elif isinstance(step, Each):
+                    if step.bind:
+                        found.add(step.bind)
+                    found.update(walk(step.body))
+                else:
+                    found.update(walk(step.then_body))
+                    found.update(walk(step.else_body))
+            return found
+
+        toks = each.carry.replace("(", " ").replace(")", " ").replace(",", " ").split()
+        return frozenset(walk(each.body) | {t for t in toks if t and t != "_"})
+
+    def is_inner_shift(op_idx: int) -> bool:
+        site = sites[op_idx]
+        run = site.run
+        enc = site.enclosing
+        if not enc:
+            return False
+        inner = enc[-1]
+        if len(enc) < 2 and not run.operands:
+            return False
+        if run not in inner.body or run.bind == inner.result or run.output == inner.result:
+            return False
+        if not any(isinstance(c, Index) and c.var == inner.var for c in run.position):
+            return False
+        if any(o.name in loop_locals(inner) for o in run.operands):
+            return False
+        out_cons = [int(c) for out in run.all_outputs() for c in consumers[int(tids[out])]]
+        if not out_cons or not all(inner in sites[c].enclosing for c in out_cons):
+            return False
+        if inner.tile is not None and inner.tile > 0:
+            return loops.max_extent(inner, envelope, len(tiled), c_bounds) > inner.tile
+        return c_bounds.get(inner.count, c_bounds.get(inner.axis, 2)) >= 2
+
+    operations = tuple(
+        Operation(
+            id=op.id,
+            named=op.named,
+            op=op.op,
+            axes=op.axes,
+            inputs=op.inputs,
+            output=op.output,
+            legal_units=op.legal_units,
+            role=op.role,
+            inner_shift=is_inner_shift(i),
+        )
+        for i, op in enumerate(op_list)
+    )
     tensors = tuple(
         Tensor(
             id=TensorId(i),
@@ -145,7 +201,6 @@ def build(
     axes = tuple(
         Axis(name=entry.axis, capacity=max(1, entry.span.stop - 1)) for entry in envelope.axes
     )
-    c_bounds = {k: max(1, b) for ax, nm, b in schedule.counts if b is not None for k in (ax, nm)}
     tile_env = opts.tile_envelope or envelope
     tile_opts = tuple(loops.tile_candidates(each, tile_env, len(tiled)) for each in tiled)
     domain = ch_mod.ChoiceDomain(
@@ -156,6 +211,7 @@ def build(
         machine=resolved.machine,
         has_loop=has_loop,
         count_bounds=c_bounds,
+        dm_limit=resolved.compiler.dm_limit(resolved.machine),
     )
     op_choices = ch_mod.build_choices(sites, operations, visa, layouts, domain)
     params = Parameters(

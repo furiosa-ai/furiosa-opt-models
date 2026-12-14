@@ -124,7 +124,10 @@ def check_assignment(prog: pg.Program, assign: pg.Assignment) -> Violation | Non
             return Violation(f"shift {dec.shift} out of range", f"op.{dec.operation}")
         op_choice[dec.operation] = cid
         op_shift[dec.operation] = dec.shift
-    shifts = [op_shift[i] for i in range(n_ops)]
+    outer_shifts = [
+        0 if prog.parameters.operations[i].inner_shift else op_shift[i] for i in range(n_ops)
+    ]
+    outer_map = {i: outer_shifts[i] for i in range(n_ops)}
     for s, st in enumerate(assign.shapes):
         if st.shape != s or len(st.starts) != n_ops or len(st.ends) != n_ops:
             return Violation("malformed shape timing", f"shape.{s}")
@@ -135,7 +138,7 @@ def check_assignment(prog: pg.Program, assign: pg.Assignment) -> Violation | Non
             if starts[i] < 0 or ends[i] < starts[i] or ends[i] > period:
                 return Violation(f"interval [{starts[i]}, {ends[i]}] vs {period}", f"op.{i}.s{s}")
         prologue, epilogue = st.prologue.to_ticks(), st.epilogue.to_ticks()
-        exp_pro, exp_epi = modulo_bounds(period, starts, ends, shifts)
+        exp_pro, exp_epi = modulo_bounds(period, starts, ends, outer_shifts)
         if prologue != exp_pro or epilogue != exp_epi:
             msg = f"modulo bounds ({prologue}, {epilogue}) != ({exp_pro}, {exp_epi})"
             return Violation(msg, f"shape.{s}.modulo")
@@ -158,7 +161,13 @@ def check_assignment(prog: pg.Program, assign: pg.Assignment) -> Violation | Non
             case pg.law.Precedence():
                 st = assign.shapes[entry.shape]
                 lhs = st.ends[entry.producer].to_ticks() - st.starts[entry.consumer].to_ticks()
-                sh_d = op_shift[entry.producer] - op_shift[entry.consumer] + entry.distance
+                match entry.shift_scope:
+                    case pg.law.ShiftScope.BOTH:
+                        sh_d = op_shift[entry.producer] - op_shift[entry.consumer] + entry.distance
+                    case pg.law.ShiftScope.PRODUCER:
+                        sh_d = op_shift[entry.producer] + entry.distance
+                    case pg.law.ShiftScope.NONE:
+                        sh_d = entry.distance
                 rhs = sh_d * st.period.to_ticks()
                 if lhs > rhs:
                     return Violation(f"precedence violated: {lhs} > {rhs}", entry.name)
@@ -175,7 +184,7 @@ def check_assignment(prog: pg.Program, assign: pg.Assignment) -> Violation | Non
                         base += d.amount
                         continue
                     begin = 0 if d.begin is None else st.starts[d.begin].to_ticks()
-                    end = d.end_tick(st, op_shift, period, begin)
+                    end = d.end_tick(st, outer_map, period, begin)
                     if end > begin:
                         spans.append(DemandSpan(begin=begin, end=end, amount=d.amount))
                 if base > entry.limit:

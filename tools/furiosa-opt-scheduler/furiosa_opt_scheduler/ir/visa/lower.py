@@ -103,8 +103,9 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
                     else ()
                 )
             case VisaOpKind.STO_TRF | VisaOpKind.STO_VRF:
-                total_b, _ = bytes_of(args.sram_input_shape, args.sram_input_element_type)
-                bcast = args.broadcast_kind
+                src = args.fetch if args.fetch is not None else args
+                total_b, _ = bytes_of(src.sram_input_shape, src.sram_input_element_type)
+                bcast = src.broadcast_kind
                 extra = (
                     (Switch(origin, total_b, 1, str(bcast)),)
                     if bcast is not VisaBroadcast.DIRECT

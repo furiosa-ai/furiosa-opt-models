@@ -26,6 +26,7 @@ class ChoicePoint(NamedTuple):
     memory: MemorySpace
     tile: int
     hoisted: bool
+    shift_max: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,7 +205,11 @@ def eval_point(
 def match_choice(choices: tuple[Choice, ...], pt: ChoicePoint) -> Choice | None:
     """Matches a `ChoicePoint` signature to the closest compatible `Choice` in `choices`."""
     matched = next(
-        (ch for ch in choices if ChoicePoint(ch.unit, ch.memory, ch.tile, ch.hoisted) == pt),
+        (
+            ch
+            for ch in choices
+            if ChoicePoint(ch.unit, ch.memory, ch.tile, ch.hoisted, ch.shift_max) == pt
+        ),
         next((ch for ch in choices if (ch.tile, ch.hoisted) == (pt.tile, pt.hoisted)), None),
     )
     if matched is None:
@@ -232,7 +237,7 @@ def choice_sig(program: Program, assignment: Assignment) -> tuple[ChoicePoint, .
     """Extracts the per-operation `ChoicePoint` signature from a solved `Assignment`."""
     chs = program.parameters.choices
     return tuple(
-        ChoicePoint(ch.unit, ch.memory, ch.tile, ch.hoisted)
+        ChoicePoint(ch.unit, ch.memory, ch.tile, ch.hoisted, ch.shift_max)
         for c in assignment.operations
         for ch in (chs[c.operation][int(c.choice)],)
     )

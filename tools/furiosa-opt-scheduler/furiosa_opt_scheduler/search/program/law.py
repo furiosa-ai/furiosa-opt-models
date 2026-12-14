@@ -8,6 +8,7 @@ from enum import IntEnum, StrEnum
 from typing import TYPE_CHECKING
 
 from ...machine import Interval
+from ...optimization import ShiftScope
 
 if TYPE_CHECKING:
     from .assignment import ShapeTiming
@@ -24,6 +25,7 @@ __all__ = [
     "Law",
     "Precedence",
     "ResourceId",
+    "ShiftScope",
 ]
 
 RESOURCE_LABELS: tuple[str, ...] = (
@@ -172,6 +174,7 @@ class Precedence:
     consumer: int
     shape: int
     distance: int = 0
+    shift_scope: ShiftScope = ShiftScope.BOTH
 
 
 @dataclass(frozen=True, slots=True)

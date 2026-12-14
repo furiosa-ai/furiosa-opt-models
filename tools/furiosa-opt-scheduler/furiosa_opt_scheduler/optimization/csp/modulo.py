@@ -187,7 +187,7 @@ def add_exact_wrap(
             b_terms.append(mv.ends[(c, s)] + key.distance * per_s)
         else:
             lo_d, hi_d = -c_sm + key.distance, wrap.producer_shift_max + key.distance
-            dc = mv.shifts[key.owner] - mv.shifts[c] + key.distance
+            dc = mv.shifts[key.owner] - (0 if c_sm == 0 else mv.shifts[c]) + key.distance
             dc_p = model.new_int_var(min(0, lo_d) * hor, max(0, hi_d) * hor, f"dp_{tag}_{ci}")
             vals = tuple(range(lo_d, hi_d + 1))
             flags = [model.new_bool_var(f"df_{tag}_{ci}_{k}") for k in vals]

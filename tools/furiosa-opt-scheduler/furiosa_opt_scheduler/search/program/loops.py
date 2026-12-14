@@ -142,7 +142,7 @@ def collect_sites(
                         )  # fmt: skip
                         last_end = nxt_end
                     else:
-                        nxt_layers = c_bounds.get(step.axis, c_bounds.get(step.count, 2))
+                        nxt_layers = c_bounds.get(step.count, c_bounds.get(step.axis, 2))
                         nxt_pair = direct_carry_pair(step)
                         end_b = step.result or edge_run_bind(step.body, last=True)
                         nxt_fr = WalkFrame(
@@ -176,9 +176,9 @@ def is_store(run: Run, layouts: Mapping[str, ly.Tensor]) -> bool:
 
 
 def resolve_extent(each: Each, ext: Mapping[str, int], tiled_count: int) -> int:
-    """Resolves runtime extent for `each` from shape extents, matching axis or count name."""
-    if each.axis in ext or each.count in ext:
-        return ext.get(each.axis, ext.get(each.count, 1))
+    """Resolves runtime extent for `each` from shape extents, matching count or axis name."""
+    if each.count in ext or each.axis in ext:
+        return ext.get(each.count, ext.get(each.axis, 1))
     if each.tile is not None and tiled_count > 0 and len(ext) == 1:
         return next(iter(ext.values()))
     return each.tile if each.tile and each.tile > 0 else 1
@@ -194,13 +194,13 @@ def max_extent(
     if envelope.axes:
         hi = {entry.axis: max(1, entry.span.stop - 1) for entry in envelope.axes}
         if (
-            each.axis in hi
-            or each.count in hi
+            each.count in hi
+            or each.axis in hi
             or (each.tile is not None and tiled_count > 0 and len(hi) == 1)
         ):
             return max(1, resolve_extent(each, hi, tiled_count))
-    if bounds and (each.axis in bounds or each.count in bounds):
-        return max(1, bounds.get(each.axis, bounds.get(each.count, 1)))
+    if bounds and (each.count in bounds or each.axis in bounds):
+        return max(1, bounds.get(each.count, bounds.get(each.axis, 1)))
     return each.tile if each.tile and each.tile > 0 else 1
 
 

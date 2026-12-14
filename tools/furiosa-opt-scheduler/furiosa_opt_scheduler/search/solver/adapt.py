@@ -134,7 +134,12 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
                 target_tile = tiles[0]
             cand = [ch for ch in chs if ch.tile == target_tile] or list(chs)
             want_h = i in carry_ops and max_ext <= target_tile and any(ch.hoisted for ch in cand)
-            chosen = next((ch for ch in cand if ch.hoisted == want_h), cand[0])
+            h_cand = [ch for ch in cand if ch.hoisted == want_h] or cand
+            chosen = (
+                next((ch for ch in h_cand if ch.shift_max > 0), h_cand[0])
+                if params.operations[i].inner_shift
+                else h_cand[0]
+            )
             picks.append(int(chosen.id))
         return tuple(picks)
 
@@ -155,7 +160,12 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
             case pg.law.Precedence():
                 precedences.append(
                     opt.CspPrecedence(
-                        entry.name, entry.producer, entry.consumer, entry.shape, entry.distance
+                        entry.name,
+                        entry.producer,
+                        entry.consumer,
+                        entry.shape,
+                        entry.distance,
+                        entry.shift_scope,
                     )
                 )
             case pg.law.Capacity():
@@ -183,6 +193,7 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
         scale=program.objective.scale,
         hint_choices=hint_choices(),
         deferred_ops=frozenset(i for i, op in enumerate(params.operations) if not op.inputs),
+        inner_shift_ops=frozenset(i for i, op in enumerate(params.operations) if op.inner_shift),
         metric=program.objective.metric,
         layers=program.objective.layers,
     )
@@ -193,10 +204,13 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
                 pg.OperationChoice(i, pg.ChoiceId(outcome.choices[i]), outcome.shifts[i])
                 for i in range(n_ops)
             )
+            outer_shifts = tuple(
+                0 if params.operations[i].inner_shift else outcome.shifts[i] for i in range(n_ops)
+            )
             timings: list[pg.ShapeTiming] = []
             for shape_res in outcome.shapes:
                 prologue, epilogue = modulo_bounds(
-                    shape_res.period, shape_res.starts, shape_res.ends, outcome.shifts
+                    shape_res.period, shape_res.starts, shape_res.ends, outer_shifts
                 )
                 timings.append(
                     pg.ShapeTiming(

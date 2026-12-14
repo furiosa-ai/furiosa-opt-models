@@ -20,6 +20,7 @@ class RunPlan:
     shift: int
     start: int
     dual_unit: bool
+    inner_shift: bool = False
 
 
 PlanMap = Mapping[tuple[str, str], RunPlan]
@@ -47,7 +48,9 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
             return ()
         cleaned = text.replace("(", " ").replace(")", " ").replace(",", " ")
         return tuple(
-            tok for tok in cleaned.split() if tok and tok not in ("_", "Default::default()")
+            tok
+            for tok in cleaned.split()
+            if tok and tok not in ("_", "Default::default", "Default::default()", "Carry::zero")
         )
 
     def bundle_defs_uses(steps: tuple[Step, ...]) -> tuple[frozenset[str], frozenset[str]]:
@@ -128,7 +131,10 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
             priorities.append(
                 (
                     plan.start if plan is not None else i,
-                    int(run.dma is None or run.tu is not None),
+                    int(
+                        (plan is None or plan.shift == 0)
+                        and (run.dma is None or run.tu is not None)
+                    ),
                     i,
                 )
             )

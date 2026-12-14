@@ -737,3 +737,85 @@ def test_visa_loop_phi_handoff_avoids_double_count(tmp_path: Path) -> None:
     loaded = visa.load(path)
     assert isinstance(loaded, Ok)
     assert loaded.value.origin_peak_dm["loop_op"] == 2 * 4096 * 2
+
+
+def test_visa_sto_trf_nested_fetch_and_trf_mac_rows(tmp_path: Path) -> None:
+    """`StoTrf` reads nested `args.fetch` SRAM bytes and counts `TrfMacRows` in TRF slice bytes."""
+    sram_in = {
+        "region": "Sram",
+        "mappings": {
+            "Chip": {"Broadcast": {"size": 1}},
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {"Broadcast": {"size": 256}},
+            "InSlice": {"Broadcast": {"size": 4096}},
+        },
+    }
+    trf_out = {
+        "region": "Trf",
+        "mappings": {
+            "Chip": {"Broadcast": {"size": 1}},
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {"Broadcast": {"size": 256}},
+            "TrfMacRows": {"Broadcast": {"size": 8}},
+            "InSlice": {"Broadcast": {"size": 512}},
+        },
+    }
+    vrf_in = {
+        "region": "Sram",
+        "mappings": {"InSlice": {"Broadcast": {"size": 256}}},
+    }
+    doc = {
+        "launches": [["step", {"chip": 1}]],
+        "functions": {
+            "step": {
+                "body": [
+                    {
+                        "metadata": {"origin": "trf_w"},
+                        "kind": {
+                            "TensorOp": {
+                                "StoTrf": {
+                                    "args": {
+                                        "fetch": {
+                                            "sram_input_shape": sram_in,
+                                            "sram_input_element_type": "Float8e4m3",
+                                            "broadcast_kind": "Direct",
+                                            "is_main_context": False,
+                                        },
+                                        "trf_shape": trf_out,
+                                        "trf_element_type": "Float8e4m3",
+                                    },
+                                    "output": {"Fresh": 1},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "vrf_s"},
+                        "kind": {
+                            "TensorOp": {
+                                "StoVrf": {
+                                    "args": {
+                                        "sram_input_shape": vrf_in,
+                                        "sram_input_element_type": "Float32",
+                                        "broadcast_kind": "Direct",
+                                    },
+                                    "output": {"Fresh": 2},
+                                }
+                            }
+                        },
+                    },
+                ]
+            }
+        },
+    }
+    path = tmp_path / "sto_trf_fetch.visa.json"
+    path.write_text(json.dumps(doc))
+    loaded = visa.load(path)
+    assert isinstance(loaded, Ok)
+    vir = loaded.value
+    by_origin = {item.origin: item for item in vir.graph.items}
+    assert by_origin["trf_w"] == work.Sram("trf_w", 2 * 256 * 4096, 8, False)
+    assert by_origin["vrf_s"] == work.Sram("vrf_s", 256 * 4, 8, False)
+    trf_allocs = vir.group_allocs(work.MemorySpace.TRF)["trf_w"]
+    assert trf_allocs[0].live == 8 * 512
+    assert trf_allocs[0].allocated == 8 * 512

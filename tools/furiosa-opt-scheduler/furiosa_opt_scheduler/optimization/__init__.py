@@ -16,6 +16,7 @@ from .csp import (
     CspSpec,
     CspUnknown,
     ObjectiveMetric,
+    ShiftScope,
     solve_csp,
 )
 from .scalar import (
@@ -46,6 +47,7 @@ __all__ = [
     "CspUnknown",
     "ObjectiveMetric",
     "RegimeSplit",
+    "ShiftScope",
     "breakpoint_cover",
     "collect_breakpoints",
     "covers_within",

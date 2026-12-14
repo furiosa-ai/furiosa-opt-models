@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -25,7 +26,7 @@ from furiosa_opt_scheduler.ir.schedule import (
     Run,
     Tu,
 )
-from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor
+from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor, TrfTensor
 from furiosa_opt_scheduler.ir.visa.span import CallerSpan, pick_callsite
 from furiosa_opt_scheduler.machine import Duration, Machine
 from furiosa_opt_scheduler.refine import fit, measure
@@ -45,6 +46,7 @@ from furiosa_opt_scheduler.search.program import build, law
 from furiosa_opt_scheduler.search.program.loops import tile_candidates
 from furiosa_opt_scheduler.search.solver.synthesize import apply_assignment
 from furiosa_opt_scheduler.search.solver.synthesize.pipeline import ShiftedRun, pipeline_each
+from furiosa_opt_scheduler.search.verify import check_assignment
 
 ONE = Broadcast(size=1)
 READ = work.HbmDirection.READ
@@ -1183,3 +1185,277 @@ def test_partition_enforces_wall_clock_budget() -> None:
     assert isinstance(out, Optimal | Bounded)
     assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
     assert elapsed < 3.0
+
+
+def test_inner_each_modulo_pipelining() -> None:
+    """Inner `Each<OutTile>` pipelines loop-invariant `Sub` producer with `1+n+1` and TCB proof."""
+
+    def make_sched(trf_elems: int, out_tiles: int = 8) -> ScheduleIr:
+        w = Run(
+            bind="w", op="LoadW", named="load_w", position=(Index(var="l"),),
+            operands=(), output="w", dma=Dma.TENSOR,
+        )  # fmt: skip
+        w_trf = Run(
+            bind="w_trf", op="LoadTrf", named="trf_w",
+            position=(Index(var="l"), Index(var="ot")),
+            operands=(Operand(name="w"),), output="w_trf", tu=Tu.SUB,
+        )  # fmt: skip
+        part = Run(
+            bind="part", op="Contract", named="contract_w",
+            position=(Index(var="l"), Index(var="ot")),
+            operands=(Operand(name="w_trf"), Operand(name="w"), Operand(name="acc")),
+            output="part", move_operands=("acc",), tu=Tu.MAIN,
+        )  # fmt: skip
+        inner = Each(
+            axis="OutTile", tile=None, count="out_tiles", var="ot",
+            carry="acc", bind="tile_out", init="Default::default()", result="part",
+            body=(w_trf, part),
+        )  # fmt: skip
+        red = Run(
+            bind="y", op="Reduce", named="red_w", position=(Index(var="l"),),
+            operands=(Operand(name="tile_out"),), output="y", tu=Tu.MAIN,
+        )  # fmt: skip
+        layer = Each(
+            axis="Layer", tile=None, count="layers", var="l",
+            carry="()", bind="done", init="()", result="y", body=(w, inner, red),
+        )  # fmt: skip
+        trf_t = TrfTensor(
+            name="w_trf", scalar=Scalar.F8E4M3,
+            chip=ONE, cluster=ONE, slice=ONE, lane=ONE, element=Broadcast(size=trf_elems),
+        )  # fmt: skip
+        return ScheduleIr(
+            family="unit::inner_shift",
+            chips=1,
+            counts=(("Layer", "layers", 4), ("OutTile", "out_tiles", out_tiles)),
+            tensors=(dm_tensor("w", 4096), trf_t, dm_tensor("part", 4096), dm_tensor("y", 4096)),
+            body=(layer,),
+        )
+
+    v_ir = VisaIr(
+        "inner_shift",
+        1,
+        work.Graph(
+            (
+                work.Hbm("load_w", 4 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Sram("trf_w", 2 * 1024 * 1024, 8, False),
+                work.Dpe("contract_w", 2 * 10**7, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Ve("red_w", 10**6, 2, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    env = Envelope(())
+    sched_ok = make_sched(4096)
+    out = solve(sched_ok, v_ir, env, Machine(), Duration.parse("3s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched_ok, v_ir, env, Machine()), Ok)
+    assert ScheduleIr.model_validate_json(out.schedule.model_dump_json()) == out.schedule
+
+    prog_ok = build(sched_ok, v_ir, env, Machine())
+    by_name = {op.named: i for i, op in enumerate(prog_ok.parameters.operations)}
+    trf_idx = by_name["trf_w"]
+    assert prog_ok.parameters.operations[trf_idx].inner_shift
+    reg = out.certificate.regimes[0]
+    assert reg.assignment.operations[trf_idx].shift == 1
+
+    src = schedule.render(out.schedule)
+    assert "let w_trf_init = layer_scope.run::<LoadTrf, _, _>((l, First), &w);" in src
+    assert "let (tile_out, _) = layer_scope.each::<Tile<OutTile, 2>, _, _>(" in src
+    assert "(Carry::zero(), w_trf_init)" in src
+    assert "|outtile_scope, ot, (acc, w_trf)|" in src
+    assert "let part_a = outtile_scope.run::<Contract, _, _>((l, ot), (&w_trf, &w, acc));" in src
+    assert "let w_trf_b = outtile_scope.run::<LoadTrf, _, _>((l, ot + Shift::<1>), &w);" in src
+    part_b_line = (
+        "let part_b = outtile_scope.run::<Contract, _, _>"
+        "((l, ot + Shift::<1>), (&w_trf_b, &w, part_a));"
+    )
+    assert part_b_line in src
+    assert "let w_trf_next = outtile_scope.run::<LoadTrf, _, _>((l, ot + Shift::<2>), &w);" in src
+    assert "(part_b, w_trf_next)" in src
+    assert (
+        src.index("let part_a")
+        < src.index("let w_trf_b")
+        < src.index("let part_b")
+        < src.index("let w_trf_next")
+    )
+    assert "Default::default()" not in src
+
+    sched_odd = make_sched(4096, out_tiles=3)
+    prog_odd = build(sched_odd, v_ir, env, Machine())
+    odd_trf = next(i for i, op in enumerate(prog_odd.parameters.operations) if op.named == "trf_w")
+    assert all(ch.shift_max == 0 for ch in prog_odd.parameters.choices[odd_trf])
+
+    bad_st = reg.assignment.shapes[0]
+    trf_dur = bad_st.ends[trf_idx] - bad_st.starts[trf_idx]
+    bad_starts = list(bad_st.starts)
+    bad_ends = list(bad_st.ends)
+    bad_starts[trf_idx] = bad_st.period - trf_dur
+    bad_ends[trf_idx] = bad_st.period
+    tampered_exit = replace(
+        reg.assignment,
+        shapes=(replace(bad_st, starts=tuple(bad_starts), ends=tuple(bad_ends)),),
+    )
+    assert check_assignment(prog_ok, tampered_exit) is not None
+
+    load_idx = by_name["load_w"]
+    ops_no_outer = tuple(
+        replace(oc, shift=0) if oc.operation == load_idx else oc for oc in reg.assignment.operations
+    )
+    bad_entry_starts = list(bad_st.starts)
+    bad_entry_ends = list(bad_st.ends)
+    bad_entry_starts[trf_idx] = Duration.ZERO
+    bad_entry_ends[trf_idx] = trf_dur
+    tampered_entry = replace(
+        reg.assignment,
+        operations=ops_no_outer,
+        shapes=(
+            replace(
+                bad_st,
+                starts=tuple(bad_entry_starts),
+                ends=tuple(bad_entry_ends),
+                prologue=Duration.ZERO,
+                epilogue=Duration.ZERO,
+            ),
+        ),
+    )
+    assert check_assignment(prog_ok, tampered_entry) is not None
+
+    sched_big = make_sched(40 * 1024)
+    prog_big = build(sched_big, v_ir, env, Machine())
+    big_trf = next(i for i, op in enumerate(prog_big.parameters.operations) if op.named == "trf_w")
+    assert all(ch.shift_max == 0 for ch in prog_big.parameters.choices[big_trf])
+
+
+def test_inner_nontiled_each_trip_scaling() -> None:
+    """Non-tiled inner `Each` loops scale body durations by their `CountDecl` bound."""
+
+    def make_loop(tag: str, count_name: str, prev: str | None) -> Each:
+        ops = (
+            (Operand(name=prev), Operand(name=f"acc_{tag}"))
+            if prev
+            else (Operand(name=f"acc_{tag}"),)
+        )
+        run = Run(
+            bind=f"p_{tag}", op="Contract", named=f"comp_{tag}",
+            position=(Index(var="l"), Index(var=f"ot_{tag}")),
+            operands=ops, output=f"p_{tag}", move_operands=(f"acc_{tag}",), tu=Tu.MAIN,
+        )  # fmt: skip
+        return Each(
+            axis="OutTile", tile=None, count=count_name, var=f"ot_{tag}",
+            carry=f"acc_{tag}", bind=f"out_{tag}", init="Default::default()",
+            result=f"p_{tag}", body=(run,),
+        )  # fmt: skip
+
+    e_small = make_loop("s", "out_tiles_small", None)
+    e_big = make_loop("b", "out_tiles_big", "out_s")
+    layer = Each(
+        axis="Layer", tile=None, count="layers", var="l",
+        carry="()", bind="done", init="()", result="out_b", body=(e_small, e_big),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::inner_scale",
+        chips=1,
+        counts=(
+            ("Layer", "layers", 36),
+            ("OutTile", "out_tiles_small", 2),
+            ("OutTile", "out_tiles_big", 16),
+        ),
+        tensors=(dm_tensor("p_s", 1024), dm_tensor("p_b", 1024)),
+        body=(layer,),
+    )
+    v_ir = VisaIr(
+        "inner_scale",
+        1,
+        work.Graph(
+            (
+                work.Dpe("comp_s", 16 * 10**6, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Dpe("comp_b", 16 * 10**6, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    prog = build(sched, v_ir, Envelope(()), Machine())
+    by_name = {op.named: i for i, op in enumerate(prog.parameters.operations)}
+    d_small = prog.parameters.choices[by_name["comp_s"]][0].costs[0].duration.upper.microseconds
+    d_big = prog.parameters.choices[by_name["comp_b"]][0].costs[0].duration.upper.microseconds
+    assert d_small > 0.0
+    assert abs((d_big / d_small) - 8.0) < 1e-6
+
+
+def test_elides_single_trip_tiled_each() -> None:
+    """`Each<Tile<Row, 64>>` is elided when `hi <= 64`, while `else_scope` (`Row > 64`) keeps it."""
+    el = Pair(left=Symbol(symbol="RowCap", size=1024), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=el)
+    load_r = Run(
+        bind="x", op="Transfer", named="load_x", position=(Index(var="l"), Index(var="t")),
+        operands=(Operand(name="inp"),), output="x", type_args=("Tile{tile}",),
+        axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    part_r = Run(
+        bind="p", op="Contract", named="part_x",
+        position=(Index(var="l"), Index(var="t"), Index(var="ot")),
+        operands=(Operand(name="x"), Operand(name="acc")), output="p",
+        move_operands=("acc",), axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    inner = Each(
+        axis="OutTile", tile=None, count="out_tiles", var="ot",
+        carry="acc", bind="y", init="Default::default()", result="p", body=(part_r,),
+    )  # fmt: skip
+    store_r = Run(
+        bind="out", op="Transfer", named="store_y", position=(Index(var="l"), Index(var="t")),
+        operands=(Operand(name="y"), Operand(name="inp")), output="out",
+        type_args=("OutputHbm",), axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    row_loop = Each(
+        axis="Row", tile=64, count="rows", var="t",
+        carry="inp", bind="row_out", init="inp", result="out", body=(load_r, inner, store_r),
+    )  # fmt: skip
+    layer_loop = Each(
+        axis="Layer", tile=None, count="layers", var="l",
+        carry="inp", bind="layer_out", init="inp", result="row_out", body=(row_loop,),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::elide_tile",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Row", "rows", 1024), ("OutTile", "out_tiles", 4)),
+        tensors=(
+            hbm_in,
+            dm_tensor("x", 4096),
+            dm_tensor("p", 4096),
+            hbm_in.model_copy(update={"name": "out"}),
+        ),
+        body=(layer_loop,),
+    )
+    v_ir = VisaIr(
+        "elide_tile",
+        1,
+        work.Graph(
+            (
+                work.Hbm("load_x", 16 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("part_x", 16 * 10**6, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("store_y", 16 * 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    env_small = Envelope((AxisRange("Row", range(1, 65)),))
+    out_small = solve(sched, v_ir, env_small, Machine(), Duration.parse("3s"))
+    assert isinstance(out_small, Optimal | Bounded)
+    assert isinstance(verify(out_small, sched, v_ir, env_small, Machine()), Ok)
+    src_small = schedule.render(out_small.schedule)
+    assert "Tile<Row, 64>" not in src_small
+    assert "{tile}" not in src_small
+    assert "Tile64" in src_small
+    assert "(l, ot)" in src_small
+    assert "(l, First, ot)" not in src_small
+    assert "row_out" not in src_small
+
+    env_full = Envelope((AxisRange("Row", range(1, 1025)),))
+    out_full = solve(sched, v_ir, env_full, Machine(), Duration.parse("4s"))
+    assert isinstance(out_full, Optimal | Bounded)
+    assert isinstance(verify(out_full, sched, v_ir, env_full, Machine()), Ok)
+    src_full = schedule.render(out_full.schedule)
+    if "|else_scope" in src_full:
+        then_src, else_src = src_full.split("|else_scope", 1)
+        assert "Tile<Row, 64>" not in then_src
+        assert "Tile<Row, 64>" in else_src

@@ -94,9 +94,16 @@ def add_objective(
     floors: Sequence[int],
 ) -> cp_model.IntVar:
     """Adds minimax regret `z` for steady-state period or finite-execution latency."""
-    smax = spec.shift_max
+    outer_smax = max(
+        (
+            max(spec.choice_shift_max[i], default=0)
+            for i in range(spec.num_ops)
+            if i not in spec.inner_shift_ops
+        ),
+        default=0,
+    )
     layers = max(1, spec.layers)
-    if spec.metric is ObjectiveMetric.STEADY_STATE_PERIOD or smax == 0:
+    if spec.metric is ObjectiveMetric.STEADY_STATE_PERIOD or outer_smax == 0:
         z_max = max(
             spec.scale,
             *(mv.horizons[s] * spec.scale // floors[s] + 1 for s in range(spec.num_shapes)),
@@ -107,13 +114,14 @@ def add_objective(
         model.minimize(z)
         return z
 
+    outer_shifts = [mv.shifts[i] for i in range(spec.num_ops) if i not in spec.inner_shift_ops]
     any_shift = model.new_bool_var("any_shift")
-    model.add(sum(mv.shifts) >= any_shift)
-    model.add(sum(mv.shifts) <= spec.num_ops * smax * any_shift)
+    model.add(sum(outer_shifts) >= any_shift)
+    model.add(sum(outer_shifts) <= len(outer_shifts) * outer_smax * any_shift)
 
     shift_lits: dict[tuple[int, int], cp_model.IntVar] = {}
     for i in range(spec.num_ops):
-        op_smax = max(spec.choice_shift_max[i], default=0)
+        op_smax = 0 if i in spec.inner_shift_ops else max(spec.choice_shift_max[i], default=0)
         if op_smax > 0:
             row = [model.new_bool_var(f"shl_{i}_{k}") for k in range(op_smax + 1)]
             model.add_exactly_one(row)
@@ -124,7 +132,7 @@ def add_objective(
     z_max = max(
         spec.scale,
         *(
-            (smax + layers) * mv.horizons[s] * spec.scale // (layers * floors[s]) + 1
+            (outer_smax + layers) * mv.horizons[s] * spec.scale // (layers * floors[s]) + 1
             for s in range(spec.num_shapes)
         ),
     )
@@ -132,13 +140,13 @@ def add_objective(
     for s in range(spec.num_shapes):
         hor = mv.horizons[s]
         per_s = mv.periods[s]
-        pro = model.new_int_var(0, smax * hor, f"pro_{s}")
+        pro = model.new_int_var(0, outer_smax * hor, f"pro_{s}")
         epi = model.new_int_var(0, hor, f"epi_{s}")
-        model.add(pro <= smax * hor * any_shift)
+        model.add(pro <= outer_smax * hor * any_shift)
         model.add(epi <= per_s)
         model.add(epi >= per_s - hor * any_shift)
         for i in range(spec.num_ops):
-            op_smax = max(spec.choice_shift_max[i], default=0)
+            op_smax = 0 if i in spec.inner_shift_ops else max(spec.choice_shift_max[i], default=0)
             if op_smax == 0:
                 model.add(epi >= mv.ends[(i, s)])
             else:

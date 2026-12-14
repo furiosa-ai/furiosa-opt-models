@@ -9,7 +9,7 @@ from ...ir.work import ComputeUnit, MemorySpace
 from ...machine import Compiler
 from . import law
 from .assignment import Choice
-from .law import AllowedKind, ResourceId
+from .law import AllowedKind, ResourceId, ShiftScope
 from .loops import HoistKind, RunSite
 from .model import Parameters
 
@@ -70,12 +70,19 @@ def precedence_laws(
         by_name.setdefault(op.named, i)
     by_bind = {site.run.bind: i for i, site in enumerate(sites)}
     seen: set[tuple[int, int]] = set()
-    edges: list[tuple[str, int, int, int]] = []
+    edges: list[tuple[str, int, int, int, ShiftScope]] = []
+
+    def edge_scope(src: int, dst: int) -> ShiftScope:
+        if ops[src].inner_shift and sites[src].enclosing[-1] not in sites[dst].enclosing:
+            return ShiftScope.NONE
+        if ops[dst].inner_shift and sites[dst].enclosing[-1] not in sites[src].enclosing:
+            return ShiftScope.PRODUCER
+        return ShiftScope.BOTH
 
     def add(tag: str, src: int, dst: int, dist: int = 0) -> None:
         if (src, dst) not in seen:
             seen.add((src, dst))
-            edges.append((tag, src, dst, dist))
+            edges.append((tag, src, dst, dist, edge_scope(src, dst)))
 
     for dst, op in enumerate(ops):
         for use in op.inputs:
@@ -83,6 +90,19 @@ def precedence_laws(
             src = int(t.producer)
             if src >= 0 and (src != dst or t.recurrent):
                 add("dep", src, dst, int(t.recurrent))
+    for i, op in enumerate(ops):
+        if not op.inner_shift:
+            continue
+        loop = sites[i].enclosing[-1]
+        members = [m for m, st in enumerate(sites) if loop in st.enclosing]
+        for m in members:
+            for use in ops[m].inputs:
+                p = int(tensors[int(use.tensor)].producer)
+                if p >= 0 and loop not in sites[p].enclosing:
+                    add("ientry", p, i)
+            for after in op_consumers(params, m):
+                if loop not in sites[after].enclosing:
+                    add("iexit", i, after)
     for dst, site in enumerate(sites):
         if (
             site.prev_end_bind
@@ -104,8 +124,8 @@ def precedence_laws(
         if src >= 0 and dst >= 0 and src != dst and sites[src].tiled_id == sites[dst].tiled_id:
             add("edge", src, dst)
     for s in range(len(params.shapes)):
-        for tag, src, dst, dist in edges:
-            yield law.Precedence(f"{tag}_{src}_{dst}_s{s}", src, dst, s, dist)
+        for tag, src, dst, dist, scope in edges:
+            yield law.Precedence(f"{tag}_{src}_{dst}_s{s}", src, dst, s, dist, scope)
 
 
 def capacity_laws(
@@ -119,26 +139,40 @@ def capacity_laws(
     sram = m.chip.cluster.pe.sram
 
     def unit_demands(unit: ComputeUnit) -> tuple[law.Demand, ...]:
-        return tuple(
-            law.Demand(i, (i,), 1, int(ch.id))
-            for i in range(len(params.operations))
-            if chs[i] and chs[i][0].fixed_engine is None
-            for ch in chs[i]
-            if ch.unit == unit
-        )
+        out: list[law.Demand] = []
+        for i, row in enumerate(chs):
+            if not row or row[0].fixed_engine is not None:
+                continue
+            stall = params.operations[i].inner_shift and any(
+                c_ch.fixed_engine is None and c_ch.unit == unit
+                for c in op_consumers(params, i)
+                for c_ch in chs[c]
+            )
+            for ch in row:
+                if ch.unit == unit or (ch.shift_max == 0 and stall):
+                    out.append(law.Demand(i, (i,), 1, int(ch.id)))
+        return tuple(out)
 
     def regfile_demands(s: int, resource: ResourceId) -> tuple[law.Demand, ...]:
         is_trf = resource == ResourceId.TRF
         out: list[law.Demand] = []
-        for i in range(len(params.operations)):
-            if not chs[i]:
+        for i, row in enumerate(chs):
+            if not row:
                 continue
-            nb = chs[i][0].costs[s].trf if is_trf else chs[i][0].costs[s].vrf
-            if nb > 0:
-                first_ch = chs[i][0]
-                live = first_ch.trf_live_to_consumers if is_trf else first_ch.vrf_live_to_consumers
-                cons = op_consumers(params, i)
-                out.append(law.Demand(i, (i, *cons) if live else (i,), nb))
+            vals = tuple(c.costs[s].trf if is_trf else c.costs[s].vrf for c in row)
+            if not any(vals):
+                continue
+            first = row[0]
+            live = first.trf_live_to_consumers if is_trf else first.vrf_live_to_consumers
+            ends = (i, *op_consumers(params, i)) if live else (i,)
+            if all(v == vals[0] for v in vals):
+                out.append(law.Demand(i, ends, vals[0]))
+            else:
+                out.extend(
+                    law.Demand(i, ends, v, int(c.id))
+                    for c, v in zip(row, vals, strict=True)
+                    if v > 0
+                )
         return tuple(out)
 
     main_d, sub_d = unit_demands(ComputeUnit.MAIN), unit_demands(ComputeUnit.SUB)
@@ -182,7 +216,7 @@ def capacity_laws(
             for ch in chs[i]:
                 cost, cid = ch.costs[s], int(ch.id)
                 if ch.memory is MemorySpace.DM and cost.out_dm > 0:
-                    wrap = ch.shift_max > 0
+                    wrap = ch.shift_max > 0 and not params.operations[i].inner_shift
                     if ch.hoisted and end_op is not None:
                         ends = (i, start_op, end_op) if start_op is not None else (i, end_op)
                         dm_d.append(

@@ -10,6 +10,7 @@ from ....ir.schedule import At, Each, Index, Operand, Position, Run, Step
 __all__ = [
     "EpilogueFrame",
     "collect_locals",
+    "elide_loop_steps",
     "epilogue_unbound",
     "remap_step",
     "replace_loop_pos",
@@ -158,3 +159,86 @@ def replace_loop_pos(
         else:
             out.append(coord)
     return tuple(out) if replaced else (replacement, *out)
+
+
+def elide_loop_steps(
+    steps: tuple[Step, ...], loop_var: str, tile: int, subs: Mapping[str, str]
+) -> tuple[Step, ...]:
+    """Drops `loop_var` coords, substitutes `{tile}` args, and renames bindings across `steps`."""
+
+    def sub_packed(text: str | None, mapping: Mapping[str, str]) -> str | None:
+        if text is None or not mapping:
+            return text
+        if text in mapping:
+            return mapping[text]
+        if "(" not in text:
+            return text
+        parts, tok = list[str](), list[str]()
+        for ch in text:
+            if ch in "(), ":
+                if tok:
+                    word = "".join(tok)
+                    parts.append(mapping.get(word, word))
+                    tok.clear()
+                parts.append(ch)
+            else:
+                tok.append(ch)
+        if tok:
+            word = "".join(tok)
+            parts.append(mapping.get(word, word))
+        return "".join(parts)
+
+    def walk(body: tuple[Step, ...], mapping: Mapping[str, str]) -> tuple[Step, ...]:
+        rewritten: list[Step] = []
+        for step in body:
+            if isinstance(step, Run):
+                if loop_var:
+                    kept = tuple(
+                        c for c in step.position if not (isinstance(c, Index) and c.var == loop_var)
+                    )
+                    pos: tuple[Position, ...] = kept if kept else (At(step=0),)
+                else:
+                    pos = step.position
+                targs = (
+                    tuple(a.replace("{tile}", str(tile)) for a in step.type_args)
+                    if tile > 0 and step.type_args
+                    else step.type_args
+                )
+                ops = tuple(
+                    Operand(name=mapping.get(o.name, o.name), access=o.access)
+                    for o in step.operands
+                )
+                moves = tuple(mapping.get(m, m) for m in step.move_operands)
+                rewritten.append(
+                    step.model_copy(
+                        update={
+                            "position": pos,
+                            "type_args": targs,
+                            "operands": ops,
+                            "move_operands": moves,
+                        }
+                    )
+                )
+            elif isinstance(step, Each):
+                inner_map = {k: v for k, v in mapping.items() if k != step.carry}
+                rewritten.append(
+                    step.model_copy(
+                        update={
+                            "init": sub_packed(step.init, mapping),
+                            "result": sub_packed(step.result, inner_map),
+                            "body": walk(step.body, inner_map),
+                        }
+                    )
+                )
+            else:
+                rewritten.append(
+                    step.model_copy(
+                        update={
+                            "then_body": walk(step.then_body, mapping),
+                            "else_body": walk(step.else_body, mapping),
+                        }
+                    )
+                )
+        return tuple(rewritten)
+
+    return walk(steps, subs)

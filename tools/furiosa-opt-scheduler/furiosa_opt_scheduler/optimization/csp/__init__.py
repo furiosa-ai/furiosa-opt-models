@@ -10,27 +10,16 @@ from ortools.sat.python import cp_model
 from .modulo import ObjectiveMetric as ObjectiveMetric
 from .modulo import configure_solver
 from .objective import SolveBounds, add_objective, compact_asap, extract_shapes
+from .rules import ShiftScope as ShiftScope
 from .rules import add_rules, build_vars
 from .warmstart import add_warmstart_hint
 
 __all__ = [
-    "CspAllowed",
-    "CspCapacity",
-    "CspDemand",
-    "CspDuration",
-    "CspFeasible",
-    "CspLinearEquality",
-    "CspModelInvalid",
-    "CspOptimal",
-    "CspOutcome",
-    "CspPrecedence",
-    "CspProvenInfeasible",
-    "CspShapeResult",
-    "CspSpec",
-    "CspUnknown",
-    "ObjectiveMetric",
-    "solve_csp",
-]
+    "CspAllowed", "CspCapacity", "CspDemand", "CspDuration", "CspFeasible",
+    "CspLinearEquality", "CspModelInvalid", "CspOptimal", "CspOutcome", "CspPrecedence",
+    "CspProvenInfeasible", "CspShapeResult", "CspSpec", "CspUnknown", "ObjectiveMetric",
+    "ShiftScope", "solve_csp",
+]  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +41,7 @@ class CspPrecedence:
     consumer: int
     shape: int
     distance: int = 0
+    shift_scope: ShiftScope = ShiftScope.BOTH
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +121,7 @@ class CspSpec:
     scale: int = 1000
     hint_choices: tuple[int, ...] = ()
     deferred_ops: frozenset[int] = frozenset()
+    inner_shift_ops: frozenset[int] = frozenset()
     metric: ObjectiveMetric = ObjectiveMetric.STEADY_STATE_PERIOD
     layers: int = 1
 

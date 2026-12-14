@@ -42,7 +42,7 @@ def render(schedule: ScheduleIr) -> str:
             tile
             for step in steps
             for tile in (
-                (*((step.tile,) if step.tile is not None else ()), *collect_tiles(step.body))
+                ((step.tile,) if step.tile is not None else collect_tiles(step.body))
                 if isinstance(step, Each)
                 else (*collect_tiles(step.then_body), *collect_tiles(step.else_body))
                 if isinstance(step, Branch)
@@ -87,7 +87,11 @@ def render(schedule: ScheduleIr) -> str:
         axis_ty = f"Tile<{step.axis}, {step.tile}>" if step.tile is not None else step.axis
         inner = f"{step.axis.lower()}_scope"
         raw_init = step.init if step.init is not None else step.carry
-        init = "Carry::zero()" if raw_init in ("Default::default()", "") else raw_init
+        init = (
+            "Carry::zero()"
+            if raw_init in ("Default::default()", "")
+            else raw_init.replace("Default::default()", "Carry::zero()")
+        )
         tail = (step.result,) if step.result is not None else ()
         return (
             f"{prefix}{scope}.each::<{axis_ty}, _, _>({step.count}, {init}, "
@@ -144,7 +148,8 @@ def render(schedule: ScheduleIr) -> str:
                 return render_run(step, scope, tile)
             case Each():
                 inner = f"{step.axis.lower()}_scope"
-                body = render_block(step.body, inner, step.tile or tile, step.carry, False)
+                eff_tile = tile if tile is not None else step.tile
+                body = render_block(step.body, inner, eff_tile, step.carry, False)
                 return render_each(step, scope, body)
             case Branch():
                 cnt = (

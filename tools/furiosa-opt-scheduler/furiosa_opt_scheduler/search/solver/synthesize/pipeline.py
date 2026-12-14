@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from functools import reduce
 
-from ....ir.schedule import At, Each, Run, Step
+from ....ir.schedule import At, Each, Index, Run, Step
 from .epilogue import (
     EpilogueFrame,
     collect_locals,
@@ -15,8 +14,10 @@ from .epilogue import (
     replace_loop_pos,
     select_consumers,
 )
+from .order import PlanMap, lookup_plan
+from .pingpong import pack_tuple, pingpong_each
 
-__all__ = ["ShiftedRun", "pack_tuple", "pipeline_each"]
+__all__ = ["ShiftedRun", "collect_shifted", "pack_tuple", "pipeline_each"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +26,7 @@ class ShiftedRun:
 
     run: Run
     shift: int
+    in_trf: bool = False
 
     @property
     def base_bind(self) -> str:
@@ -39,19 +41,45 @@ class ShiftedRun:
         return self.shift == 1 and not any(opnd.name in body_locals for opnd in self.run.operands)
 
 
-def pack_tuple(items: Sequence[str]) -> str:
-    """Formats carried loop state names into Rust tuple syntax."""
-    if len(items) == 1:
-        return items[0]
-    if len(items) <= 3:
-        return f"({', '.join(items)})"
-    return reduce(lambda a, b: f"({a}, {b})", items)
+def collect_shifted(
+    steps: tuple[Step, ...], plans: PlanMap, loop_var: str
+) -> tuple[ShiftedRun, ...]:
+    """Collects `Run` nodes shifted along `loop_var`."""
+    out: list[ShiftedRun] = []
+    for step in steps:
+        if isinstance(step, Run):
+            p = lookup_plan(plans, step)
+            if (
+                p is not None
+                and p.shift > 0
+                and any(
+                    isinstance(c, Index) and c.var == loop_var and c.shift > 0
+                    for c in step.position
+                )
+            ):
+                in_trf = p.choice.trf_live_to_consumers or any(c.trf > 0 for c in p.choice.costs)
+                out.append(ShiftedRun(step, p.shift, in_trf))
+        elif isinstance(step, Each):
+            out.extend(collect_shifted(step.body, plans, loop_var))
+        else:
+            out.extend(collect_shifted(step.then_body, plans, loop_var))
+    return tuple(out)
 
 
 def pipeline_each(
-    each: Each, shifted: Sequence[ShiftedRun]
+    each: Each, shifted: Sequence[ShiftedRun], pingpong: bool = False
 ) -> tuple[Each, tuple[Run, ...], tuple[Step, ...], str | None]:
-    """Synthesizes `1+n+1` prologues, carried prefetch tuple, and sound epilogue drains."""
+    """Synthesizes `1+n+1` prologues, carry tuples, epilogues, or 2-step TRF ping-pong."""
+    body_locals = collect_locals(each.body)
+    if (
+        pingpong
+        and each.tile is None
+        and any(item.in_trf for item in shifted)
+        and all(item.is_pure_prefetch(body_locals) for item in shifted)
+    ):
+        pp_each, pro_runs = pingpong_each(each, [item.run for item in shifted])
+        return pp_each, pro_runs, (), None
+
     prologues: list[Run] = []
     init_slots, carry_slots, result_slots = list[str](), list[str](), list[str]()
     exit_by_base: dict[str, tuple[str, ...]] = {}
@@ -83,7 +111,6 @@ def pipeline_each(
             result_slots.extend([*pipe_names[1:], item.run.bind])
             exit_by_base[base] = tuple(f"{base}_last_{k}" for k in range(shift))
 
-    body_locals = collect_locals(each.body)
     drain_shifted = tuple(item for item in shifted if not item.is_pure_prefetch(body_locals))
     drain_set = frozenset(item.base_bind for item in drain_shifted)
     shifted_binds = frozenset(item.run.bind for item in shifted)
@@ -92,7 +119,8 @@ def pipeline_each(
     )
     consumers = select_consumers(each.body, drain_names, shifted_binds) if drain_shifted else ()
     has_base = each.has_init_carry
-    base_init = each.init if each.init is not None else each.carry
+    raw_init = each.init if each.init is not None else each.carry
+    base_init = "Carry::zero()" if raw_init in ("Default::default()", "") else raw_init
     base_res = each.result or each.carry
     base_bind = each.bind or (base_res if has_base else None)
 
