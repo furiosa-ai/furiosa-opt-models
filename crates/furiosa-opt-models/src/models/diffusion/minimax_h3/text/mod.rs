@@ -29,7 +29,6 @@ use crate::{Layers, Rolled, Sequential};
 use furiosa_opt_std::prelude::*;
 
 pub mod launch;
-pub mod position;
 pub mod request;
 
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/encoder.py
