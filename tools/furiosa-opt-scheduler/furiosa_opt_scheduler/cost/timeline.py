@@ -159,6 +159,13 @@ def estimate(
                 )
                 if item.direction is HbmDirection.RW or overlaps_hbm or overlaps_pcie:
                     contention = MemoryContention.CONTENDED
+            elif isinstance(item, work.Dpe):
+                base_end = ready + duration(item, MemoryContention.UNCONTENDED, machine)
+                if any(
+                    o_end.upper > ready.lower and o_start.lower < base_end.upper
+                    for _, _, o_start, o_end in active_hbm
+                ):
+                    contention = MemoryContention.CONTENDED
             end = ready + duration(item, contention, machine) + extra_sync
             engine_end[eng] = end
             origin_end[item.origin] = origin_end.get(item.origin, Interval.ZERO).max(end)

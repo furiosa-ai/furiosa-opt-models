@@ -9,6 +9,7 @@ from typing import NamedTuple
 from ....ir.schedule import ScheduleIr
 from ....ir.visa import VisaIr
 from ....ir.work import ComputeUnit, MemorySpace
+from ....machine import MemoryContention
 from ....optimization import RegimeSplit, breakpoint_cover, collect_breakpoints, find_threshold
 from ... import program as pg
 from ...program import Assignment, AxisRange, Choice, Envelope, Program, ResourceId, Target, law
@@ -28,6 +29,7 @@ class ChoicePoint(NamedTuple):
     hoisted: bool
     shift_max: int = 0
     group_rows: int = 0
+    bus: MemoryContention = MemoryContention.UNCONTENDED
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,7 +105,8 @@ def evaluate_axis(
         *((cap_th, cap_th + 1) if cap_th is not None else ()),
         *((narrow, narrow + 1) if lo <= narrow < hi and any(t > narrow for t in tiles) else ()),
     )
-    pts = collect_breakpoints(lo, hi, tiles, extra=extra)
+    same = lower_schedule == upper_schedule and lower_sig == upper_sig
+    pts = (lo, hi) if same else collect_breakpoints(lo, hi, tiles, extra=extra)
     cover = breakpoint_cover(
         (lo, hi),
         lambda x: eval_point(ctx, lower_schedule, lower_sig, x, check_dm=is_cap),
@@ -113,13 +116,11 @@ def evaluate_axis(
     )
 
     def max_cost_regret(costs: tuple[float, ...], best: tuple[float, ...]) -> float:
-        worst = 1.0
-        for c, b in zip(costs, best, strict=True):
-            if math.isinf(c):
-                return math.inf
-            if b > 0.0:
-                worst = max(worst, c / b)
-        return worst
+        ratios = [
+            math.inf if math.isinf(c) else (c / b if b > 0.0 else 1.0)
+            for c, b in zip(costs, best, strict=True)
+        ]
+        return max(ratios, default=1.0)
 
     regret = (
         math.inf
@@ -211,11 +212,13 @@ def eval_point(
 def match_choice(choices: tuple[Choice, ...], pt: ChoicePoint) -> Choice | None:
     """Matches a `ChoicePoint` signature to the closest compatible `Choice` in `choices`."""
     for c in choices:
-        if ChoicePoint(c.unit, c.memory, c.tile, c.hoisted, c.shift_max, c.group_rows) == pt:
+        if ChoicePoint(c.unit, c.memory, c.tile, c.hoisted, c.shift_max, c.group_rows, c.bus) == pt:
             return c
-    key = (pt.tile, pt.hoisted, pt.group_rows)
-    if by_key := next((c for c in choices if (c.tile, c.hoisted, c.group_rows) == key), None):
-        return by_key
+    k4, k3 = (pt.tile, pt.hoisted, pt.group_rows, pt.bus), (pt.tile, pt.hoisted, pt.group_rows)
+    hit = next((c for c in choices if (c.tile, c.hoisted, c.group_rows, c.bus) == k4), None)
+    hit = hit or next((c for c in choices if (c.tile, c.hoisted, c.group_rows) == k3), None)
+    if hit is not None:
+        return hit
     hg = (pt.hoisted, pt.group_rows)
     return max(
         (c for c in choices if (c.hoisted, c.group_rows) == hg and c.tile <= pt.tile),
@@ -234,7 +237,7 @@ def choice_sig(program: Program, assignment: Assignment) -> tuple[ChoicePoint, .
     """Extracts the per-operation `ChoicePoint` signature from a solved `Assignment`."""
     chs = program.parameters.choices
     return tuple(
-        ChoicePoint(ch.unit, ch.memory, ch.tile, ch.hoisted, ch.shift_max, ch.group_rows)
+        ChoicePoint(ch.unit, ch.memory, ch.tile, ch.hoisted, ch.shift_max, ch.group_rows, ch.bus)
         for c in assignment.operations
         for ch in (chs[c.operation][int(c.choice)],)
     )

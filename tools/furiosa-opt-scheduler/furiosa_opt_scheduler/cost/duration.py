@@ -40,6 +40,17 @@ def duration(item: work.Item, contention: MemoryContention, machine: Machine) ->
             * saturate(slices_per_pe, pe.slices, pe.slices * 0.25)
         )
 
+    def dm_port_stretch() -> float:
+        if contention != MemoryContention.CONTENDED:
+            return 1.0
+        dm_bw = chip.slices * pe.tu.dpe.array_rows * chip.clock
+        return 1.0 / max(0.5, 1.0 - chip.hbm.sequential.nominal / dm_bw)
+
+    def sram_port_stretch() -> float:
+        if contention != MemoryContention.CONTENDED:
+            return 1.0
+        return 1.0 + chip.hbm.read_write.nominal / (2.0 * switch.rate.nominal)
+
     match item:
         case work.Dpe():
             dpe = pe.tu.dpe
@@ -48,7 +59,7 @@ def duration(item: work.Item, contention: MemoryContention, machine: Machine) ->
                 dpe.peak_fp8 if is_fp8 else dpe.peak_bf16
             )
             padding = pad_ratio(item.rows, dpe.array_rows) if item.rows and item.rows > 0 else 1.0
-            return (item.macs * padding) / rate + dpe.launch.interval
+            return ((item.macs * padding) / rate + dpe.launch.interval) * dm_port_stretch()
 
         case work.Ve():
             ve = pe.tu.ve
@@ -111,7 +122,8 @@ def duration(item: work.Item, contention: MemoryContention, machine: Machine) ->
             fabric_scale = min(source_slices / chip.slices, 0.5 if item.cross_cluster else 1.0)
             volume = item.bytes_count * pad_ratio(max(1, item.burst), HBM_WRITE_SECTOR)
             sync = chip.dma.sync.interval if item.cross_cluster else Interval.ZERO
-            return volume / (switch.rate * fabric_scale) + chip.dma.launch.interval + sync
+            base = volume / (switch.rate * fabric_scale) + chip.dma.launch.interval + sync
+            return base * sram_port_stretch()
 
         case work.Switch():
             hops = max(0, item.ring_size - 1)

@@ -498,7 +498,11 @@ def test_sota_inclusion() -> None:
     p_pipe = build(s_pipe, v_pipe, Envelope(()), m)
     picks_p = pick_ops(
         p_pipe,
-        lambda _, c: c.memory is work.MemorySpace.DM and c.bus == MemoryContention.UNCONTENDED,
+        lambda op, c: (
+            c.memory is work.MemorySpace.DM
+            and c.bus
+            == (MemoryContention.CONTENDED if op.named == "mm" else MemoryContention.UNCONTENDED)
+        ),
         lambda op: 1 if op.named == "lw" else 0,
     )
     a_pipe, r_p = make_witness(p_pipe, picks_p, ("lw", "mm"), (("lw", "mm"),))

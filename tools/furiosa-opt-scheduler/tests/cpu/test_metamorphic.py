@@ -10,7 +10,7 @@ from furiosa_opt_scheduler import cost
 from furiosa_opt_scheduler.cost import Floor, Resource, Shape
 from furiosa_opt_scheduler.ir import ScheduleIr, VisaIr, work
 from furiosa_opt_scheduler.ir.mapping import Broadcast, Pair, Scalar, Symbol
-from furiosa_opt_scheduler.ir.schedule import Dma, Each, Index, IteratorKind, Operand, Run, Tu
+from furiosa_opt_scheduler.ir.schedule import At, Dma, Each, Index, IteratorKind, Operand, Run, Tu
 from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor
 from furiosa_opt_scheduler.machine import (
     Compiler,
@@ -666,3 +666,51 @@ def test_small_hbm_rw_transfer_bounded() -> None:
         work.Hbm("bulk_a", 262144, 256, work.HbmDirection.WRITE, work.Engine.TDMA), uncont, m
     )
     assert unaligned.lower > aligned.upper
+
+
+def test_dm_port_contention_stretches_overlapped_dpe_sram() -> None:
+    """Concurrent `TDMA` HBM->DM traffic stretches `Dpe`/`Sram` via `DM_PORT` capacity."""
+    m = Machine()
+    uncont, cont = MemoryContention.UNCONTENDED, MemoryContention.CONTENDED
+    dpe = work.Dpe("mm", 4 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN)
+    sram = work.Sram("sr", 4 * 1024 * 1024, 8, False)
+    assert cost.duration(dpe, cont, m).lower > cost.duration(dpe, uncont, m).lower
+    assert cost.duration(sram, cont, m).lower > cost.duration(sram, uncont, m).lower
+
+    hbm = work.Hbm("lw", 48 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.TDMA)
+    solo_v = VisaIr("solo", 1, work.Graph((dpe,), ()))
+    both_v = VisaIr("both", 1, work.Graph((hbm, dpe), ()))
+    solo_tl = cost.estimate(solo_v, Shape(()), m)
+    both_tl = cost.estimate(both_v, Shape(()), m)
+    dpe_both = next(sp for sp in both_tl.spans if sp.origin == "mm")
+    assert dpe_both.end.midpoint > solo_tl.total.midpoint
+
+    pos = (At(step=0),)
+    sched = ScheduleIr(
+        family="dm_port",
+        chips=1,
+        counts=(),
+        tensors=(dm_tensor("w", 4096), dm_tensor("y", 4096)),
+        body=(
+            Run(
+                bind="w",
+                op="Load",
+                named="lw",
+                position=pos,
+                operands=(),
+                output="w",
+                dma=Dma.TENSOR,
+            ),
+            Run(bind="y", op="MM", named="mm", position=pos, operands=(), output="y", tu=Tu.MAIN),
+        ),
+    )
+    prog = partition.pg.build(sched, both_v, partition.pg.Envelope(()), m)
+    dm_port_laws = [
+        entry
+        for entry in prog.laws
+        if isinstance(entry, law.Capacity) and entry.resource == law.ResourceId.DM_PORT
+    ]
+    assert dm_port_laws and dm_port_laws[0].limit == 3
+    out = solve(sched, both_v, partition.pg.Envelope(()), m, Duration.parse("3s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, both_v, partition.pg.Envelope(()), m), Ok)

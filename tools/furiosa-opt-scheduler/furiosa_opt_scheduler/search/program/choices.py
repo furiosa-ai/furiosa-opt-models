@@ -64,6 +64,7 @@ def build_choices(
         layout = layouts.get(run.output)
         dma_only = site.is_dma
         has_hbm = any(isinstance(it, work.Hbm) for it in items)
+        has_dpe = any(isinstance(it, work.Dpe) for it in items)
         is_dma = run.dma is not None or any(
             isinstance(it, work.Hbm | work.Sram | work.Switch | work.Link) for it in items
         )
@@ -82,7 +83,7 @@ def build_choices(
         has_dm = MemorySpace.DM in mems
         buses = (
             (MemoryContention.UNCONTENDED, MemoryContention.CONTENDED)
-            if (has_hbm or dma_only or MemorySpace.HBM in mems)
+            if (has_hbm or has_dpe or dma_only or MemorySpace.HBM in mems)
             else (MemoryContention.UNCONTENDED,)
         )
         each = domain.tiled[site.tiled_id] if site.tiled_id is not None else None
@@ -103,21 +104,14 @@ def build_choices(
             frozenset({each.axis.lower(), each.count.lower()}) if each is not None else frozenset()
         )
         code_size = len(items) * domain.machine.chip.cluster.pe.instruction_size
-        fallback_eng = (
-            (ResourceId.PCIE if run.dma == Dma.PCIE else ResourceId.TDMA)
-            if run.dma is not None
-            else None
-        )
+        fb_eng = (ResourceId.PCIE if run.dma == Dma.PCIE else ResourceId.TDMA) if run.dma else None
         uses_dma_eng = (
             run.dma is not None
             or run.tu is None
             or any(isinstance(it, work.Hbm | work.Link) for it in items)
         )
         eng = (
-            next(
-                (DMA_RESOURCES[it.engine] for it in items if it.engine in DMA_RESOURCES),
-                fallback_eng,
-            )
+            next((DMA_RESOURCES[it.engine] for it in items if it.engine in DMA_RESOURCES), fb_eng)
             if len(op.legal_units) == 1 and uses_dma_eng
             else None
         )
@@ -172,14 +166,18 @@ def build_choices(
                 spill = work.Hbm(op.named, tb, 256, work.HbmDirection.WRITE, Engine.TDMA)
                 total = total + duration(spill, bus, domain.machine)
             uses_hbm = has_hbm or (mem is MemorySpace.HBM and has_dm and tb > 0)
+            uncont = bus == MemoryContention.UNCONTENDED
+            tdma_h = uses_hbm and eng == ResourceId.TDMA
+            dm_p = (3 if uncont else 1) if (has_dpe and not has_hbm) else int(tdma_h)
             return ShapeCost(
-                duration=total * trips_eff,
-                out_dm=(dm_b * buf) if mem is MemorySpace.DM else 0,
-                scratch_dm=scratch,
-                trf=trf_by_s[s] * buf,
-                vrf=vrf_by_s[s] * buf,
-                hbm_bus=(2 if bus == MemoryContention.UNCONTENDED else 1) if uses_hbm else 0,
-                dma_fifo=1 if (is_dma or uses_hbm) else 0,
+                total * trips_eff,
+                (dm_b * buf) if mem is MemorySpace.DM else 0,
+                scratch,
+                trf_by_s[s] * buf,
+                vrf_by_s[s] * buf,
+                (2 if uncont else 1) if uses_hbm else 0,
+                int(is_dma or uses_hbm),
+                dm_p,
             )
 
         sram = domain.machine.chip.cluster.pe.sram
@@ -227,9 +225,10 @@ def build_choices(
                             variants = ((0, 1), (1, 2)) if db_ok else ((outer_smax, 1),)
                             for bus in buses:
                                 if (
-                                    mem is not MemorySpace.HBM and not (has_hbm or dma_only)
-                                    and bus == MemoryContention.CONTENDED
-                                ):  # fmt: skip
+                                    bus == MemoryContention.CONTENDED
+                                    and mem is not MemorySpace.HBM
+                                    and not (has_hbm or has_dpe or dma_only)
+                                ):
                                     continue
                                 for smax, buf in variants:
                                     costs = tuple(

@@ -190,11 +190,13 @@ def capacity_laws(
                 dems = tuple(law.Demand(o, (o,), 1) for o in eops)
                 yield law.Capacity(f"cap_r{int(rid)}_s{s}", rid, s, 1, dems)
         hbm_d = tuple(
-            law.Demand(i, (i,), amt, int(ch.id))
-            for i, row in enumerate(chs)
-            for ch in row
-            if (amt := ch.costs[s].hbm_bus) > 0
-        )
+            law.Demand(i, (i,), a, int(ch.id))
+            for i, row in enumerate(chs) for ch in row if (a := ch.costs[s].hbm_bus) > 0
+        )  # fmt: skip
+        dm_port_d = tuple(
+            law.Demand(i, (i,), a, int(ch.id))
+            for i, row in enumerate(chs) for ch in row if (a := ch.costs[s].dm_port) > 0
+        )  # fmt: skip
         fifo_d: list[law.Demand] = []
         for i, row in enumerate(chs):
             if not row:
@@ -235,6 +237,7 @@ def capacity_laws(
             (ResourceId.DMA_FIFO, f"cap_dma_fifo_s{s}", m.chip.dma.fifo_depth, tuple(fifo_d)),
             (ResourceId.TRF, f"cap_trf_s{s}", sram.trf, regfile_demands(s, ResourceId.TRF)),
             (ResourceId.VRF, f"cap_vrf_s{s}", sram.vrf, regfile_demands(s, ResourceId.VRF)),
+            (ResourceId.DM_PORT, f"cap_dm_port_s{s}", 3, dm_port_d),
         )
         for rid, name, limit, demands in specs:
             if demands:

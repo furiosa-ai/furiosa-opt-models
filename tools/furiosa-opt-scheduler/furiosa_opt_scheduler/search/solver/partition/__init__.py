@@ -196,11 +196,11 @@ def solve_best(schedule: ScheduleIr, visa: VisaIr, query: RegionQuery) -> SolveB
     unknown_lbs: list[float] = []
     infeas_names: list[str] = []
     for idx, (cand, swaps, f_cuts) in enumerate(cands):
-        if idx > 0 and feas and query.expired(0.2):
+        if idx > 0 and feas and not f_cuts and query.expired(0.2):
             break
         rem_b = query.remaining().microseconds
         left = len(cands) - idx
-        floor_b = 1_000_000.0 if idx == 0 and not feas else 150_000.0
+        floor_b = 1_000_000.0 if (f_cuts or (idx == 0 and not feas and not cuts)) else 400_000.0
         sub_b = Duration(max(floor_b, rem_b / left))
         opts = pg.BuildOptions(None if cand is schedule else schedule, query.corner_targets)
         prog = pg.build(cand, visa, query.envelope, query.target, opts)

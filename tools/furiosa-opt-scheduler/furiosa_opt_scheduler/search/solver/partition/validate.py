@@ -116,8 +116,11 @@ class RegionQuery:
             if self.deadline is None
             else min(max(floor_us, rem), max(floor_us, rem * share))
         )
+        sub_dl = (
+            None if self.deadline is None else min(self.deadline, time.monotonic() + sub * 1e-6)
+        )
         return RegionQuery(
-            envelope, self.target, Duration(sub), corner_targets, self.tolerance, self.deadline
+            envelope, self.target, Duration(sub), corner_targets, self.tolerance, sub_dl
         )
 
 

@@ -2402,3 +2402,157 @@ def test_order_bundles_spaces_tensor_dmas_around_non_each_runs_and_post_each() -
     }
     ordered_post = order_bundles(((e_att,), (w0_next,)), plans_post)
     assert [st.bind for st in ordered_post if isinstance(st, Run | Each)] == ["att_out", "w0_next"]
+
+
+def test_order_bundles_pairs_async_dma_with_ready_each_before_swap() -> None:
+    """`order_bundles` pairs an async DMA with a ready independent `Each` ahead of a `Run`."""
+    pos = (Index(var="l"),)
+    ot_pos = (Index(var="l"), Index(var="ot"))
+    ch = Choice(
+        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
+    )
+    w_6 = Run(
+        bind="w_6", op="Load", named="lw_6", position=pos, operands=(), output="w_6", dma=Dma.TENSOR
+    )
+    w_next = Run(
+        bind="w_next",
+        op="Load",
+        named="lw_next",
+        position=(Index(var="l", shift=1),),
+        operands=(),
+        output="w_next",
+        dma=Dma.TENSOR,
+    )
+    swap = Run(
+        bind="gate_swap",
+        op="Swap",
+        named="sw_gate",
+        position=pos,
+        operands=(),
+        output="gate_swap",
+        tu=Tu.MAIN,
+    )
+
+    def make_each(idx: int, deps: tuple[str, ...]) -> Each:
+        acc = Operand(name=f"acc_{idx}")
+        ops = (*(Operand(name=d) for d in deps), acc)
+        body_r = Run(
+            bind=f"p_{idx}",
+            op="Contract",
+            named=f"mm_{idx}",
+            position=ot_pos,
+            operands=ops,
+            output=f"p_{idx}",
+            move_operands=(f"acc_{idx}",),
+            tu=Tu.MAIN,
+        )
+        return Each(
+            axis="OutTile",
+            tile=2,
+            count="ots",
+            var="ot",
+            carry=f"acc_{idx}",
+            bind=f"e_{idx}",
+            init="Carry::zero()",
+            result=f"p_{idx}",
+            body=(body_r,),
+        )
+
+    e_up = make_each(5, ())
+    e_down = make_each(6, ("gate_swap", "w_6"))
+    plans = {
+        ("lw_next", "w"): RunPlan(ch, shift=1, start=48, dual_unit=False, end=63),
+        ("lw_6", "w_6"): RunPlan(ch, shift=0, start=1168, dual_unit=False, end=1208),
+        ("sw_gate", "gate_swap"): RunPlan(ch, shift=0, start=1297, dual_unit=False, end=1301),
+        ("mm_5", "p_5"): RunPlan(ch, shift=0, start=1301, dual_unit=True, end=1430),
+        ("mm_6", "p_6"): RunPlan(ch, shift=0, start=1500, dual_unit=True, end=1620),
+    }
+    ordered = order_bundles(((w_6,), (swap,), (e_up,), (e_down,)), plans)
+    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
+    assert binds == ["w_6", "e_5", "gate_swap", "e_6"]
+
+    ordered_sh = order_bundles(((w_next,), (w_6,), (swap,), (e_up,), (e_down,)), plans)
+    sh_binds = [st.bind for st in ordered_sh if isinstance(st, Run | Each)]
+    assert sh_binds == ["w_6", "e_5", "gate_swap", "w_next", "e_6"]
+
+
+def test_order_bundles_defers_shifted_dma_past_tdma_run_to_overlap_each() -> None:
+    """`order_bundles` defers `shift>0` DMAs off TDMA `Run`s and onto an unshared `Each`."""
+    pos = (Index(var="l"),)
+    ot_pos = (Index(var="l"), Index(var="ot"))
+    ch = Choice(
+        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
+    )
+    w_next = Run(
+        bind="w_next",
+        op="Load",
+        named="lw_q",
+        position=(Index(var="l", shift=1),),
+        operands=(),
+        output="w_next",
+        dma=Dma.TENSOR,
+    )
+    kv = Run(
+        bind="kv",
+        op="KvWrite",
+        named="kv_wr",
+        position=pos,
+        operands=(Operand(name="k_in"),),
+        output="kv",
+        dma=Dma.TENSOR,
+    )
+    attn = Run(
+        bind="attn",
+        op="Attn",
+        named="attn",
+        position=pos,
+        operands=(Operand(name="kv"),),
+        output="attn",
+        tu=Tu.MAIN,
+    )
+    w_4 = Run(
+        bind="w_4", op="Load", named="lw_4", position=pos, operands=(), output="w_4", dma=Dma.TENSOR
+    )
+
+    def make_each(idx: int, deps: tuple[str, ...]) -> Each:
+        acc = Operand(name=f"acc_{idx}")
+        ops = (*(Operand(name=d) for d in deps), acc)
+        body_r = Run(
+            bind=f"p_{idx}",
+            op="Contract",
+            named=f"mm_{idx}",
+            position=ot_pos,
+            operands=ops,
+            output=f"p_{idx}",
+            move_operands=(f"acc_{idx}",),
+            tu=Tu.MAIN,
+        )
+        return Each(
+            axis="OutTile",
+            tile=2,
+            count="ots",
+            var="ot",
+            carry=f"acc_{idx}",
+            bind=f"e_{idx}",
+            init="Carry::zero()",
+            result=f"p_{idx}",
+            body=(body_r,),
+        )
+
+    e_o = make_each(3, ("attn",))
+    e_g = make_each(4, ("e_3", "w_4"))
+    plans = {
+        ("lw_q", "w"): RunPlan(ch, shift=1, start=15, dual_unit=False, end=30),
+        ("kv_wr", "kv"): RunPlan(ch, shift=0, start=196, dual_unit=False, end=201),
+        ("attn", "attn"): RunPlan(ch, shift=0, start=201, dual_unit=False, end=1032),
+        ("lw_4", "w_4"): RunPlan(ch, shift=0, start=1041, dual_unit=False, end=1081),
+        ("mm_3", "p_3"): RunPlan(ch, shift=0, start=1071, dual_unit=True, end=1114),
+        ("mm_4", "p_4"): RunPlan(ch, shift=0, start=1150, dual_unit=True, end=1280),
+    }
+    ordered = order_bundles(((w_next,), (kv,), (attn,), (w_4,), (e_o,), (e_g,)), plans)
+    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
+    assert binds == ["kv", "attn", "w_4", "e_3", "w_next", "e_4"]
+
+    ordered_no_each = order_bundles(((w_next,), (kv,), (attn,)), plans)
+    ne_binds = [st.bind for st in ordered_no_each if isinstance(st, Run | Each)]
+    assert ne_binds == ["kv", "attn", "w_next"]
