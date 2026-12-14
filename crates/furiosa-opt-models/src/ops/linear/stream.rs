@@ -583,23 +583,25 @@ mod tests {
         scores
     }
 
-    /// Projects the same rows into caller storage and an owned tensor used as its oracle.
+    /// Projects into caller storage and returns a snapshot read back from that storage.
     #[device(chip = 1)]
-    fn scored_tile<H: AxisName, V: AxisName, R: AxisName>(
+    fn scored_tile_snapshot<H: AxisName, V: AxisName, R: AxisName>(
         device: &mut Device,
         head: &Biased<H, V>,
         input: &HbmTensor<bf16, Chip, m![R, H]>,
         output: &mut HbmBuffer,
     ) -> HbmTensor<bf16, Chip, m![R, V]> {
         let input: Spread<H, R> = input.to_dm(&mut device.tdma);
-        let direct_bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
-        let mut direct = ScoreTile::<R, V>::new(output, 0);
-        Affine::new(&head.weight, direct_bias).forward(device, (&input, &mut direct));
+        let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
+        {
+            let mut scores = ScoreTile::<R, V>::new(output, 0);
+            Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
+        }
 
-        let owned_bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
-        let mut owned = HbmTensor::new();
-        Affine::new(&head.weight, owned_bias).forward(device, (&input, &mut owned));
-        owned
+        let mut snapshot = HbmTensor::new();
+        HbmTensorView::<bf16, Chip, m![R, V]>::new(output, 0)
+            .to_hbm_view(&mut device.tdma, snapshot.view_mut());
+        snapshot
     }
 
     /// Each row's scores are FP32 feature products plus bias, rounded once to BF16.
@@ -643,7 +645,17 @@ mod tests {
         .await
         .unwrap()
         .into_buffer();
-        let owned = launch(scored_tile, (&mut device, &head, &input, &mut direct))
+        let direct_snapshot = launch(
+            scored_tile_snapshot,
+            (&mut device, &head, &input, &mut direct),
+        )
+        .await
+        .unwrap()
+        .to_host::<m![R, PaddedVocabulary]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
+        let owned = launch(scored, (&mut device, &head, &input))
             .await
             .unwrap()
             .to_host::<m![R, PaddedVocabulary]>(&mut device.pdma)
@@ -662,6 +674,10 @@ mod tests {
             let expected = bf16::from_f32((token + 1) as f32);
             assert_eq!(owned, expected, "owned index {index}");
             assert_eq!(direct, expected, "direct ScoreTile index {index}");
+            assert_eq!(
+                direct_snapshot[index], expected,
+                "in-task snapshot index {index}"
+            );
         }
     }
 
