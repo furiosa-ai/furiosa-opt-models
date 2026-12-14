@@ -498,7 +498,19 @@ def test_refuses_checkpoints(
         from huggingface_hub import snapshot_download
 
         revision = INVENTORY.revisions[draft]
-        path = snapshot_download(draft, revision=revision, local_files_only=True)
+        path = snapshot_download(
+            draft,
+            revision=revision,
+            local_files_only=True,
+            allow_patterns=[
+                "config.json",
+                "tokenizer.json",
+                "tokenizer.model",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+                "added_tokens.json",
+            ],
+        )
         row = row | {"flags": [path if flag == draft else flag for flag in row["flags"]]}
     assert f"furiosa-opt-sglang {requirement}" in chips.refusal(tmp_path_factory, row)
 
