@@ -2,124 +2,131 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, final
+from typing import final
 
+import numpy as np
 import pytest
+from vllm.v1.kv_offload.base import GPULoadStoreSpec
+from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 
 from furiosa_opt_vllm import cache
 from furiosa_opt_vllm.offload import worker
 
-if TYPE_CHECKING:
-    from collections.abc import Iterator
-
 
 @final
-class Copies:
-    """A stand-in for the engine's `Transfer` whose copies end, or fail, when the test says."""
+class FakeCopy:
+    """A stand-in for `worker.Copy` whose completion or failure is controlled by the test."""
 
-    def __init__(self, failure: RuntimeError | None = None) -> None:
+    def __init__(self, failure: OSError | None = None) -> None:
         self.ended = False
         self.waited = False
         self.failure = failure
 
-    def done(self) -> bool:
+    def done(self, wait: bool = False) -> bool:
+        if wait:
+            self.waited = True
+            self.ended = True
         if self.failure is not None:
             raise self.failure
         return self.ended
 
-    def wait(self) -> None:
-        self.waited = True
-        if self.failure is not None:
-            raise self.failure
-        self.ended = True
+
+@final
+class FakeHost:
+    """A minimal host tier returning pre-seeded `FakeCopy` instances for `worker.Handler`."""
+
+    block = 64
+
+    def __init__(self, copies: list[FakeCopy]) -> None:
+        self._copies = iter(copies)
+        self.submitted: list[tuple[bool, worker.Pairs]] = []
+
+    def transfer(self, pairs: worker.Pairs, store: bool) -> FakeCopy:
+        self.submitted.append((store, pairs))
+        return next(self._copies)
+
+    def expect(self, slots: list[int]) -> list[worker.Landing]:
+        return []
+
+    def cancel(self, slots: list[int]) -> None:
+        return None
+
+    def check(self, job: int, pairs: worker.Pairs) -> None:
+        return None
 
 
-def jobs(*copies: Copies) -> worker.Jobs:
-    """Jobs 0, 1, ... each running one of `copies`, of 64 bytes."""
-    running = worker.Jobs()
-    for job_id, transfer in enumerate(copies):
-        running.submit(job_id, [transfer], 64)
-    return running
+def _specs(block: int, slot: int) -> tuple[GPULoadStoreSpec, CPULoadStoreSpec]:
+    gpu = GPULoadStoreSpec(
+        block_ids=np.array([block], dtype=np.int64),
+        group_sizes=np.array([1], dtype=np.int64),
+        block_indices=np.array([0], dtype=np.int64),
+    )
+    cpu = CPULoadStoreSpec([slot])
+    return gpu, cpu
+
+
+def _handler(*copies: FakeCopy) -> worker.Handler:
+    handler = worker.Handler(FakeHost(list(copies)), groups=1, blocks_per_chunk=1)
+    for job_id in range(len(copies)):
+        gpu, cpu = _specs(job_id, job_id)
+        assert handler.submit_store(job_id, gpu, cpu)
+        handler.flush()
+    handler.stores.started()
+    return handler
 
 
 def test_reports_each_job_once_it_ends() -> None:
     """A poll skips running jobs and reports each finished job once in completion order."""
-    first, second = Copies(), Copies()
-    running = jobs(first, second)
-    assert running.finished() == []
-    second.ended = True
-    assert [result.job_id for result in running.finished()] == [1]
-    assert running.finished() == []
-    first.ended = True
-    (result,) = running.finished()
-    assert (result.job_id, result.success, result.transfer_size) == (0, True, 64)
-    assert running.finished() == []
-
-
-def test_reports_job_once_every_copy_ends() -> None:
-    """A job's copies end in any order, and the job ends with the last of them."""
-    first, middle, last = Copies(), Copies(), Copies()
-    running = worker.Jobs()
-    running.submit(0, [first, middle, last], 192)
-    last.ended = True
-    assert running.finished() == []
-    first.ended = True
-    assert running.finished() == []
-    middle.ended = True
-    assert [result.job_id for result in running.finished()] == [0]
+    first, second = FakeCopy(), FakeCopy()
+    handler = _handler(first, second)
+    try:
+        assert handler.get_finished() == []
+        second.ended = True
+        assert [result.job_id for result in handler.get_finished()] == [1]
+        assert handler.get_finished() == []
+        first.ended = True
+        (result,) = handler.get_finished()
+        assert (result.job_id, result.success, result.transfer_size) == (0, True, 64)
+        assert handler.get_finished() == []
+    finally:
+        handler.shutdown()
 
 
 def test_waits_only_for_named_jobs() -> None:
     """A wait ends the named jobs alone and leaves their reports to the next poll."""
-    first, second = Copies(), Copies()
-    running = jobs(first, second)
-    running.wait({0, 7})
-    assert (first.waited, second.waited) == (True, False)
-    assert [result.job_id for result in running.finished()] == [0]
+    first, second = FakeCopy(), FakeCopy()
+    handler = _handler(first, second)
+    try:
+        handler.wait({0, 7})
+        assert (first.waited, second.waited) == (True, False)
+        assert [result.job_id for result in handler.get_finished()] == [0]
+    finally:
+        first.ended = second.ended = True
+        handler.shutdown()
 
 
-def test_waits_for_each_copy_of_a_failed_job() -> None:
-    """A wait that finds a failed copy waits for later copies, then raises the first failure."""
-    copies = (Copies(RuntimeError("first")), Copies(), Copies(RuntimeError("third")))
-    running = worker.Jobs()
-    running.submit(0, copies, 192)
-    with pytest.raises(RuntimeError, match="first"):
-        running.wait({0})
-    assert all(transfer.waited for transfer in copies)
+def test_reports_failed_copy_as_unsuccessful() -> None:
+    """An OSError from a copy marks the job failed instead of crashing the poll."""
+    first, second = FakeCopy(), FakeCopy(OSError("copy failed"))
+    handler = _handler(first, second)
+    try:
+        results = handler.get_finished()
+        assert [(r.job_id, r.success) for r in results] == [(1, False)]
+    finally:
+        first.ended = True
+        handler.shutdown()
 
 
-def test_failed_submission_waits_for_submitted_copies() -> None:
-    """A copy failing to submit waits for earlier submitted copies before raising."""
-    first, second = Copies(RuntimeError("copy failed")), Copies()
-
-    def submitted() -> Iterator[Copies]:
-        yield first
-        yield second
-        raise RuntimeError("submission failed")
-
-    running = worker.Jobs()
-    with pytest.raises(RuntimeError, match="submission failed"):
-        running.submit(0, submitted(), 192)
-    assert (first.waited, second.waited) == (True, True)
-    assert running.finished() == []
-
-
-def test_raises_failed_copy() -> None:
-    """A poll that finds a failed copy raises its error instead of reporting the job."""
-    failure = RuntimeError("copy failed")
-    running = jobs(Copies(), Copies(failure))
-    with pytest.raises(RuntimeError, match="copy failed"):
-        _ = running.finished()
-
-
-def test_shutdown_ends_every_job_then_raises() -> None:
-    """Shutdown waits for every job, then raises the first failure among them."""
-    copies = (Copies(RuntimeError("first")), Copies(), Copies(RuntimeError("second")))
-    running = jobs(*copies)
-    with pytest.raises(RuntimeError, match="first"):
-        running.shutdown()
-    assert all(transfer.waited for transfer in copies)
-    assert running.finished() == []
+def test_wait_retains_failure_for_poll() -> None:
+    """Waiting on a failed job does not raise; the next poll reports `success=False`."""
+    failing = FakeCopy(OSError("io error"))
+    handler = _handler(failing)
+    try:
+        handler.wait({0})
+        assert failing.waited
+        assert [(r.job_id, r.success) for r in handler.get_finished()] == [(0, False)]
+    finally:
+        handler.shutdown()
 
 
 @pytest.mark.parametrize(

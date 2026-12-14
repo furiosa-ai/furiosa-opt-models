@@ -17,6 +17,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Final
 
 import furiosa_opt_engine as engine
+from furiosa_opt_vllm import paging
 from furiosa_opt_vllm.admission import Refused
 from furiosa_opt_vllm.decoder import Decoder
 from furiosa_opt_vllm.runner import Storage, Weights
@@ -81,6 +82,7 @@ def wake_up(runner: Runner, tags: Collection[str] | None) -> None:
                 runner.model = replace(released, copy=copy).loaded(copy)
             case Storage(spec, blocks):
                 runner.cache = engine.decoder.Cache(spec, blocks)
+                runner.sequences = paging.Sequences()
             case None:
                 continue
         del runner.asleep[tag]

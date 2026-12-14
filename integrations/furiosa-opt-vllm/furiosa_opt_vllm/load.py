@@ -10,7 +10,7 @@ from vllm.platforms import current_platform
 from vllm.v1.worker.cpu.ec_connector import NO_OP_EC_CONNECTOR, ActiveECConnector
 
 import furiosa_opt_engine as engine
-from furiosa_opt_vllm import checkpoint, lora, selection
+from furiosa_opt_vllm import checkpoint, lora, paging, selection
 from furiosa_opt_vllm.admission import options
 from furiosa_opt_vllm.decoder import PES, Decoder
 from furiosa_opt_vllm.multimodal import Media
@@ -70,8 +70,9 @@ def bind(runner: Runner, *, load_dummy_weights: bool = False) -> None:
         case _:
             pass
     cache = model.cache
-    if any(pool.block != config.cache_config.block_size for pool in cache.pools):
-        raise ValueError(f"the compiled cache uses block_size={cache.pools[0].block}")
+    paged = {cache.pools[group.pool].block for group in cache.groups if paging.is_paged(group)}
+    if len(paged) == 1 and paged != {config.cache_config.block_size}:
+        raise ValueError(f"the compiled cache uses block_size={min(paged)}")
     if config.lora_config is not None:
         spec = model.adapters
         assert spec is not None, "a load for adapters selects a model that runs them"

@@ -48,6 +48,7 @@ class CachedRequestState:
     prompt_is_token_ids: list[bool] | None = None
     pooling_params: PoolingParams | None = None
     lora_request: LoRARequest | None = None
+    generator: torch.Generator | None = None
     in_progress_prompt_logprobs_cpu: LogprobsTensors | None = None
     prev_num_draft_len: int = 0
 

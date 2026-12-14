@@ -1,228 +1,284 @@
 """vLLM's KV cache offloading to host memory on RNGD: `RNGDOffloadingConnector`, the connector the
 platform makes `--kv-offloading-size` select.
 
-- Its scheduler side is vLLM's offloading scheduler over vLLM's CPU offloading spec: which blocks to
-  store and load, their eviction, and the host tier's size.
-- Its worker side, `worker.Worker`, follows vLLM's offloading worker on the engine cache that
-  `register` gives it.
+- It is vLLM's offloading connector over `spec.FuriosaOffloadingSpec`, where one process drives
+  every rank of a replica: the plugin's scheduler (`scheduler.Scheduler`) keys and stores less, the
+  host tier (`primary.Primary`, with `eviction.LRU`) pins and evicts chunks together, and disk
+  tiers (`disk.Disk`) sit under it through `tiering.Tiering`.
+- Its worker side, `worker.Handler`, moves a step's stores and loads as one copy each, after the
+  step's launches, over the engine cache that `register` gives it.
 """
 
 from __future__ import annotations
 
+from itertools import islice
 from typing import TYPE_CHECKING, final
 
 from typing_extensions import override
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
     KVConnectorBase_V1,
     KVConnectorRole,
-    SupportsHMA,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorTransferResults
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
-    OffloadingWorkerMetadata,
 )
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import build_offloading_config
-from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
-    OffloadingConnectorStats,
-    OffloadPromMetrics,
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
+    build_offloading_config,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
 )
-from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.worker import (
+    OffloadingConnectorWorker,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+    OffloadingConnector,
+)
+from vllm.v1.kv_offload.base import CanonicalKVCaches, GPULoadStoreSpec
 
-from furiosa_opt_vllm.offload.worker import Host, Worker
+import furiosa_opt_engine as engine
+from furiosa_opt_vllm import spread
+from furiosa_opt_vllm.additional import Section
+from furiosa_opt_vllm.offload.scheduler import Reset, Scheduler, Written
+from furiosa_opt_vllm.offload.spec import (
+    BINDINGS,
+    HOSTS,
+    Binding,
+    FuriosaOffloadingSpec,
+    Versions,
+)
+from furiosa_opt_vllm.offload.worker import Handler, Spread
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Sequence
 
     import torch
     from vllm.config import VllmConfig
-    from vllm.distributed.kv_events import KVCacheEvent
-    from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadata
-    from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
-        KVConnectorPromMetrics,
-        PromMetric,
-        PromMetricT,
-    )
-    from vllm.forward_context import ForwardContext
-    from vllm.v1.attention.backend import AttentionMetadata
-    from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
-    from vllm.v1.outputs import KVConnectorOutput
-    from vllm.v1.request import Request
-
-    import furiosa_opt_engine as engine
+    from vllm.v1.kv_offload.base import LoadStoreSpec, OffloadingSpec
 
 
 @final
-class RNGDOffloadingConnector(KVConnectorBase_V1, SupportsHMA):
-    """vLLM's offloading of the engine cache to host memory: vLLM's offloading scheduler chooses the
-    blocks to store and load, and the worker side moves them once `register` gives it the cache."""
-
+class Worker(OffloadingConnectorWorker):
     def __init__(
-        self, vllm_config: VllmConfig, role: KVConnectorRole, kv_cache_config: KVCacheConfig
-    ) -> None:
-        super().__init__(vllm_config, role, kv_cache_config)
-        self._spec = CPUOffloadingSpec(build_offloading_config(vllm_config, kv_cache_config))
-        self._scheduler = (
-            OffloadingConnectorScheduler(self._spec, vllm_config, kv_cache_config)
-            if role == KVConnectorRole.SCHEDULER
-            else None
-        )
-        self._worker: Worker | None = None
-
-    def register(self, cache: engine.decoder.Cache, chips: int) -> None:
-        """Move the blocks of `cache`, whose layers span `chips` chips, from now on: vLLM registers
-        caches as torch tensors, which the engine's cache layers are not."""
-        chunks = self._spec.num_chunks
-        if chunks == 0:
-            raise ValueError("kv_offloading_size must hold at least one chunk of cache blocks")
-        self._worker = Worker(Host(cache, chips, chunks, self._spec.blocks_per_chunk))
-
-    @property
-    def scheduler(self) -> OffloadingConnectorScheduler:
-        assert self._scheduler is not None
-        return self._scheduler
-
-    @property
-    def worker(self) -> Worker:
-        assert self._worker is not None, "the runner registers the cache before the first step"
-        return self._worker
-
-    # The worker side.
-
-    @override
-    def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
-        assert isinstance(kv_connector_metadata, OffloadingConnectorMetadata)
-        self.worker.flush(kv_connector_metadata)
-
-    @override
-    def start_load_kv(self, forward_context: ForwardContext, **kwargs: object) -> None:
-        metadata = self._get_connector_metadata()
-        assert isinstance(metadata, OffloadingConnectorMetadata)
-        self.worker.start(metadata)
-
-    @override
-    def wait_for_layer_load(self, layer_name: str) -> None:
-        # The engine reads a block once the copies writing it ended.
-        pass
-
-    @override
-    def save_kv_layer(
         self,
-        layer_name: str,
-        kv_layer: torch.Tensor,
-        attn_metadata: AttentionMetadata,
-        **kwargs: object,
+        spec: OffloadingSpec,
+        vllm_config: VllmConfig,
+        kv_cache_config: KVCacheConfig,
     ) -> None:
-        # Stores move whole blocks of every layer, in `wait_for_save`.
-        pass
+        super().__init__(spec, vllm_config, kv_cache_config)
+        # The requests whose reload failed, until vLLM learns of them: a failed block names no
+        # request among several cache groups, whose block IDs repeat.
+        self.failed: set[str] = set()
 
     @override
-    def wait_for_save(self) -> None:
-        metadata = self._get_connector_metadata()
-        assert isinstance(metadata, OffloadingConnectorMetadata)
-        self.worker.defer(metadata)
+    def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]) -> None:
+        # The engine's layers reach the spec through `RNGDOffloadingConnector.register`.
+        self._init_worker(CanonicalKVCaches([], []))
+
+    @override
+    def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata) -> None:
+        # Flush stores deferred from a step without a collected output, then wait for every
+        # submitted store to enter the device queue before the next launch.
+        assert isinstance(self.worker, Handler)
+        flush = kv_connector_metadata.jobs_to_flush
+        # Held transfers exist only when the previous step skipped `flush_stores()`.
+        if self.worker.held[True]:
+            self.worker.flush(store=True)
+        if self.worker.held[False]:
+            self.worker.flush(store=False)
+        self.worker.stores.started()
+        if flush and isinstance(kv_connector_metadata, Reset):
+            for job_id in flush:
+                entry = kv_connector_metadata.store_jobs.pop(job_id, None)
+                if entry is None:
+                    continue
+                if not self._is_store_writer:
+                    self._connector_worker_meta.mark_completed(job_id)
+                    continue
+                assert isinstance(entry.src_spec, GPULoadStoreSpec)
+                self._unsubmitted_store_jobs.append((job_id, entry.src_spec, entry.dst_spec))
+            for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
+                assert isinstance(src_spec, GPULoadStoreSpec)
+                assert self.worker.submit_store(job_id, src_spec, dst_spec)
+            self._unsubmitted_store_jobs.clear()
+            self.worker.wait(flush)
+            return
+        if flush and (load_flush := flush & self._load_jobs.keys()):
+            self.worker.wait(load_flush)
+        urgent = False
+        if flush:
+            for job_id in flush:
+                entry = kv_connector_metadata.store_jobs.pop(job_id, None)
+                if entry is None:
+                    continue
+                if not self._is_store_writer:
+                    self._connector_worker_meta.mark_completed(job_id)
+                    continue
+                assert isinstance(entry.src_spec, GPULoadStoreSpec)
+                assert self.worker.submit_store(job_id, entry.src_spec, entry.dst_spec)
+                urgent = True
+        deferred: list[tuple[int, GPULoadStoreSpec, LoadStoreSpec]] = []
+        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
+            assert isinstance(src_spec, GPULoadStoreSpec)
+            if flush and job_id in flush:
+                assert self.worker.submit_store(job_id, src_spec, dst_spec)
+                urgent = True
+            else:
+                deferred.append((job_id, src_spec, dst_spec))
+        self._unsubmitted_store_jobs.clear()
+        if urgent:
+            # Runtime leases order later zeroing and launches behind fenced stores; host slots
+            # stay pinned until get_finished reports completion.
+            self.worker.flush(store=True)
+            self.worker.stores.started()
+        for job_id, src_spec, dst_spec in deferred:
+            assert self.worker.submit_store(job_id, src_spec, dst_spec)
+
+    @override
+    def start_kv_transfers(self, metadata: OffloadingConnectorMetadata) -> None:
+        assert isinstance(self.worker, Handler)
+        if self._is_store_writer:
+            for job, entry in list(metadata.store_jobs.items()):
+                if isinstance(entry.src_spec, Written):
+                    del metadata.store_jobs[job]
+                    self._unsubmitted_store_jobs.append((job, entry.src_spec, entry.dst_spec))
+        if not metadata.offloading_enabled:
+            assert not metadata.store_jobs and not metadata.load_jobs
+        for job_id, src_spec, dst_spec in self._unsubmitted_store_jobs:
+            assert isinstance(src_spec, GPULoadStoreSpec)
+            assert self.worker.submit_store(job_id, src_spec, dst_spec)
+        self._unsubmitted_store_jobs.clear()
+        sync_job_ids: set[int] = set()
+        for job_id, entry in metadata.load_jobs.items():
+            assert isinstance(entry.dst_spec, GPULoadStoreSpec)
+            if entry.sync:
+                sync_job_ids.add(job_id)
+                self._load_jobs[job_id] = None
+                assert self.worker.submit_load(job_id, entry.src_spec, entry.dst_spec)
+            else:
+                self._load_jobs[job_id] = entry.req_id
+                assert self.worker.submit_load(job_id, entry.src_spec, entry.dst_spec)
+        if sync_job_ids:
+            self.worker.wait(sync_job_ids)
+        # Defer both stores and loads until after the host reads the previous step's tokens,
+        # so bulk H2D loads do not contend with token reads on the device lock.
+
+    def flush_stores(self) -> None:
+        if isinstance(self.worker, Handler):
+            self.worker.flush()
 
     @override
     def get_finished(self, finished_req_ids: set[str]) -> tuple[set[str], set[str]]:
-        # Stores report through the worker metadata, which fences their blocks' reuse.
-        return set(), self.worker.finished()
+        assert self.worker is not None
+        received: set[str] = set()
+        meta = self._connector_worker_meta
+        for result in self.worker.get_finished():
+            request = self._load_jobs.pop(result.job_id, None)
+            if result.success:
+                stats = meta.transfer_stats.store if request is None else meta.transfer_stats.load
+                if result.transfer_size is not None and result.transfer_time is not None:
+                    stats.record(result.transfer_size, result.transfer_time)
+            elif request is None:
+                raise OSError(f"KV store {result.job_id} failed")
+            else:
+                self.failed.add(request)
+            meta.mark_completed(result.job_id)
+            if request is not None:
+                received.add(request)
+        return set(), received
 
-    @override
-    def build_connector_worker_meta(self) -> OffloadingWorkerMetadata | None:
-        return None if self._worker is None else self._worker.report()
 
-    @override
-    def shutdown(self) -> None:
-        if self._scheduler is not None:
-            self._scheduler.shutdown()
-        if self._worker is not None:
-            self._worker.shutdown()
+@final
+class RNGDOffloadingConnector(OffloadingConnector):
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        role: KVConnectorRole,
+        kv_cache_config: KVCacheConfig,
+    ) -> None:
+        # vLLM's connector builds the spec its config names and its own scheduler and worker over
+        # it; the plugin's take their place.
+        KVConnectorBase_V1.__init__(self, vllm_config, role, kv_cache_config)
+        copies = (
+            engine.decoder.Copies.EVERY
+            if spread.published(vllm_config) is None
+            else engine.decoder.Copies.ONE
+        )
+        offloading = build_offloading_config(vllm_config, kv_cache_config)
+        section = Section.parse(vllm_config)
+        spec = FuriosaOffloadingSpec(offloading, copies, section.trace, section.check)
+        self.connector_scheduler: OffloadingConnectorScheduler | None = None
+        self.connector_worker: OffloadingConnectorWorker | None = None
+        if role == KVConnectorRole.SCHEDULER:
+            scheduler = Scheduler(spec, vllm_config, kv_cache_config)
+            # One process drives every rank, so a job ends on its one report.
+            scheduler.config = scheduler.config._replace(num_workers=1)
+            self.connector_scheduler = scheduler
+        elif role == KVConnectorRole.WORKER:
+            self.connector_worker = Worker(spec, vllm_config, kv_cache_config)
 
-    # The scheduler side, as vLLM's own offloading connector delegates it.
+    def register(
+        self,
+        cache: engine.decoder.Cache,
+        tables: Sequence[int | None],
+        device: engine.Device,
+        chips: int,
+        decoder: engine.Decoder | None = None,
+    ) -> None:
+        """Move the blocks of `cache`, whose engine groups vLLM pages in the groups `tables` names,
+        `None` for one the engine holds a sequence, and whose layers span the `chips` chips of
+        `device`: vLLM registers caches as torch tensors, which the engine's cache layers are
+        not. `decoder` keeps the versions of the cache's open C128 group states."""
+        groups: dict[int, list[tuple[engine.HbmBuffer, int, Spread | None]] | engine.Pages] = {}
+        storage = iter(cache.layers)
+        spec = cache.spec
+        spread = Spread(cache.blocks // chips) if spec.copies == engine.decoder.Copies.ONE else None
+        if spec.pages:
+            # A cache of lanes lays each table's block as its pages say.
+            groups = {
+                table: cache.pages(group) for group, table in enumerate(tables) if table is not None
+            }
+        else:
+            for group, table in zip(spec.groups, tables, strict=True):
+                page = spec.pools[group.pool].bytes
+                layers = [(layer, page, spread) for layer in islice(storage, len(group.layers))]
+                if table is not None:
+                    groups.setdefault(table, []).extend(layers)
+        versions = None if decoder is None else Versions(decoder, cache)
+        BINDINGS[self.engine_id] = Binding(groups, device, versions)
 
     @property
+    def engine_id(self) -> str:
+        transfer = self._vllm_config.kv_transfer_config
+        assert transfer is not None and transfer.engine_id is not None
+        return transfer.engine_id
+
     @override
-    def requires_kv_delivery(self) -> bool:
-        # A store that never lands is a later cache miss.
-        return False
+    def get_transfer_results(self, finished_req_ids: set[str]) -> KVConnectorTransferResults:
+        sending, received = self.get_finished(finished_req_ids)
+        worker = self.backend
+        failed, worker.failed = worker.failed, set()
+        return KVConnectorTransferResults(set(sending or ()), set(received or ()), failed)
 
     @property
     @override
     def supports_transfer_polling(self) -> bool:
         return False
 
-    @override
-    def on_new_request(self, request: Request) -> None:
-        self.scheduler.on_new_request(request)
+    def flush_stores(self) -> None:
+        if isinstance(self.connector_worker, Worker):
+            self.connector_worker.flush_stores()
+
+    @property
+    def backend(self) -> Worker:
+        assert isinstance(self.connector_worker, Worker)
+        return self.connector_worker
 
     @override
-    def get_num_new_matched_tokens(
-        self, request: Request, num_computed_tokens: int
-    ) -> tuple[int | None, bool]:
-        # The engine cache is one group, so no other group bounds what a load may reach.
-        return self.scheduler.get_num_new_matched_tokens(request, num_computed_tokens)
-
-    @override
-    def update_state_after_alloc(
-        self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
-    ) -> None:
-        self.scheduler.update_state_after_alloc(request, blocks, num_external_tokens)
-
-    @override
-    def build_connector_meta(self, scheduler_output: SchedulerOutput) -> KVConnectorMetadata:
-        return self.scheduler.build_connector_meta(scheduler_output)
-
-    @override
-    def has_pending_push_work(self) -> bool:
-        return self.scheduler.has_pending_push_work()
-
-    @override
-    def update_connector_output(self, connector_output: KVConnectorOutput) -> None:
-        self.scheduler.update_connector_output(connector_output)
-
-    @override
-    def request_finished(
-        self, request: Request, block_ids: list[int]
-    ) -> tuple[bool, dict[str, object] | None]:
-        return self.scheduler.request_finished(request)
-
-    @override
-    def request_finished_all_groups(
-        self, request: Request, block_ids: tuple[list[int], ...]
-    ) -> tuple[bool, dict[str, object] | None]:
-        return self.scheduler.request_finished(request)
-
-    @override
-    def take_events(self) -> Iterable[KVCacheEvent]:
-        return self.scheduler.take_events()
-
-    @override
-    def reset_cache(self) -> bool:
-        self.scheduler.reset_cache()
-        return True
-
-    @override
-    def get_kv_connector_stats(self) -> OffloadingConnectorStats | None:
-        return None if self._scheduler is None else self._scheduler.get_stats()
-
-    @classmethod
-    @override
-    def build_kv_connector_stats(
-        cls, data: dict[str, object] | None = None
-    ) -> OffloadingConnectorStats:
-        return OffloadingConnectorStats() if data is None else OffloadingConnectorStats(data=data)
-
-    @classmethod
-    @override
-    def build_prom_metrics(
-        cls,
-        vllm_config: VllmConfig,
-        metric_types: dict[type[PromMetric], type[PromMetricT]],
-        labelnames: list[str],
-        per_engine_labelvalues: dict[int, list[object]],
-    ) -> KVConnectorPromMetrics:
-        return OffloadPromMetrics(vllm_config, metric_types, labelnames, per_engine_labelvalues)
+    def shutdown(self) -> None:
+        super().shutdown()
+        if self.connector_worker is not None:
+            _ = BINDINGS.pop(self.engine_id, None)
+            _ = HOSTS.pop(self.engine_id, None)
