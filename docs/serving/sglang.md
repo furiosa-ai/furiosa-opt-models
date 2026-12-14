@@ -25,15 +25,14 @@ The platform accepts these values:
 | `--mem-fraction-static` | Unset defaults to 0.9, leaving the headroom a model split over chips needs |
 | `--enable-deterministic-inference` | Off, or on to load the model [batch invariant](index.md#keep-outputs-independent-of-the-batch) with the radix cache on |
 | `--enable-hierarchical-cache` | A model without recurrent state, with the host tier sized by `--hicache-ratio` or `--hicache-size` and kept in memory: `--hicache-host-memory-mode cache`, `--hicache-io-backend kernel`, `--hicache-mem-layout page_first`, no `--hicache-storage-backend` and no memory saver |
-| `--quantization` | Unset, or `fp8` to [quantize a BF16 checkpoint at load](index.md#quantize-a-bf16-checkpoint-at-load) |
-| `--speculative-draft-model-quantization` | Unset (inherits the target's quantization), `unquant` (loads stored weights), or `fp8` (quantizes BF16 weights at load) |
 
 These features are not supported yet, and the plugin refuses them at startup rather than ignore them:
 
 - LoRA and speculative algorithms other than NGRAM and STANDALONE.
 - Speculative decoding with more than one candidate a position, adaptive speculation or an external n-gram corpus.
 - Watermarking (`--enable-watermark`) and strict thinking (`--enable-strict-thinking`), which change the scores of each step.
-- Quantization methods other than `fp8`, of the target or of a STANDALONE draft model, and quantization parameter files.
+- Quantization (`--quantization`), a draft model's quantization other than its checkpoint's own (`--speculative-draft-model-quantization`), and quantization parameter files.
+- A checkpoint whose quantization SGLang reads from `text_config`, `compression_config` or a file beside config.json, which the engine does not read: the engine would load it as BF16.
 - Hierarchical cache storage backends, HiSparse, unified memory, LMCache, FlexKV and the unified cache external linker.
 - The memory saver (`--enable-memory-saver`) with speculative decoding, whose worker and draft model keep device memory a release does not reach yet, and with the hierarchical cache, whose host tier copies the cache storage a release frees.
 - Per-layer embedding offload (`ple_offload_embedding`).

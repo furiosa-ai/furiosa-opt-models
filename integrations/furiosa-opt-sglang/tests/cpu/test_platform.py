@@ -1,13 +1,10 @@
 """The plugin rejects unsupported server options before a scheduler loads the model."""
 
-import pickle
+import json
 from pathlib import Path
-from types import SimpleNamespace
-from typing import cast
 
 import pytest
 from integrations.conftest import INVENTORY
-from pydantic import JsonValue
 from sglang.srt.server_args import ServerArgs, prepare_server_args
 from transformers import AutoConfig
 
@@ -19,8 +16,6 @@ from furiosa_opt_sglang.platform import (
     Refused,
     Requested,
     Resolved,
-    Speculations,
-    Standalone,
 )
 
 
@@ -74,10 +69,10 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
             marks=pytest.mark.feature("Online quantization", when="unsupported"),
         ),
         pytest.param(
-            ["--quantization", "fp8", "--quantization-param-path", "/tmp/quantization.json"],
-            "quantization_param_path",
-            marks=pytest.mark.feature("Online quantization"),
-            id="fp8-param-path",
+            ["--quantization", "fp8"],
+            "quantization",
+            marks=pytest.mark.feature("Online quantization", when="unsupported"),
+            id="fp8",
         ),
         (["--device", "cuda"], "device"),
         (["--dtype", "float32"], "dtype"),
@@ -172,328 +167,6 @@ STANDALONE = (
     "--speculative-draft-model-revision",
     INVENTORY.revisions["Qwen/Qwen3-0.6B"],
 )
-
-
-FP8 = ("--quantization", "fp8")
-
-
-@pytest.mark.feature("Online quantization")
-@pytest.mark.parametrize(
-    "flags",
-    [(), NGRAM, STANDALONE, (*STANDALONE, "--speculative-draft-model-quantization", "unquant")],
-    ids=["alone", "ngram", "inherited-draft", "unquantized-draft"],
-)
-def test_accepts_online_quantization(flags: tuple[str, ...]) -> None:
-    """`--quantization fp8` on a BF16 checkpoint starts, alone and with a speculative algorithm,
-    whether a draft model takes the target's quantization or none."""
-    arguments = prepare_server_args(
-        [
-            "--model-path",
-            "Qwen/Qwen3-1.7B",
-            "--revision",
-            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
-            *FP8,
-            *flags,
-        ]
-    )
-    arguments.resolve_once()
-    assert arguments.resolved_dict()["quantization"] == "fp8"
-
-
-@pytest.mark.feature("Online quantization")
-@pytest.mark.parametrize(
-    ("checkpoint", "reason"),
-    [
-        pytest.param(
-            "Qwen/Qwen3-8B",
-            "a load quantizes the checkpoint, the line holds BF16 projections",
-            id="8B",
-        ),
-        # The engine names its refusal of the stored form, not of a quantization at load.
-        pytest.param(
-            None,
-            "quantization_config: the size's lines here read BF16 checkpoints",
-            id="quantized",
-        ),
-    ],
-)
-def test_refuses_unserved_quantization(checkpoint: str | None, reason: str, tmp_path: Path) -> None:
-    """Startup refuses `--quantization fp8` with the engine's reason, before a scheduler starts:
-    on a size with no FP8 form, and on a quantized checkpoint whose stored form no line serves,
-    which loads as stored, as SGLang loads it."""
-    if checkpoint is None:
-        config = AutoConfig.from_pretrained(
-            "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
-        )
-        config.quantization_config = {"quant_method": "fp8"}
-        config.save_pretrained(tmp_path)
-        checkpoint = str(tmp_path)
-    flags = ["--model-path", checkpoint]
-    if checkpoint in INVENTORY.revisions:
-        flags.extend(("--revision", INVENTORY.revisions[checkpoint]))
-    arguments = prepare_server_args([*flags, *FP8])
-    with pytest.raises(Refused) as error:
-        arguments.resolve_once()
-    assert error.value.option == "model_path"
-    assert reason in error.value.requirement
-
-
-@pytest.mark.feature("Online quantization")
-@pytest.mark.parametrize(
-    ("target_flags", "draft_flags", "quantization"),
-    [
-        pytest.param(FP8, (), "fp8", id="inherited"),
-        pytest.param(
-            FP8, ("--speculative-draft-model-quantization", "unquant"), None, id="unquant"
-        ),
-        pytest.param(
-            (), ("--speculative-draft-model-quantization", "fp8"), "fp8", id="draft-owned-fp8"
-        ),
-    ],
-)
-def test_schedules_the_resolved_draft_quantization(
-    target_flags: tuple[str, ...], draft_flags: tuple[str, ...], quantization: str | None
-) -> None:
-    """A scheduler reads the resolved draft quantization: inherited, explicitly unquantized, or
-    draft-owned `fp8` when the target stays BF16."""
-    arguments = prepare_server_args(
-        [
-            "--model-path",
-            "Qwen/Qwen3-1.7B",
-            "--revision",
-            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
-            *target_flags,
-            *STANDALONE,
-            *draft_flags,
-        ]
-    )
-    arguments.resolve_once()
-    received = cast("ServerArgs", pickle.loads(pickle.dumps(arguments)))
-    options = Speculations.parse(received)
-    assert isinstance(options, Standalone)
-    assert options.speculative_draft_model_quantization == quantization
-
-
-@pytest.mark.feature("Online quantization")
-def test_uses_sglangs_fp8_fallback() -> None:
-    """On this backend SGLang's `fp8` uses one scale per fused projection tensor; a checkpoint's
-    own method, such as ModelOpt, quantizes nothing again at load."""
-    from furiosa_opt_sglang.load import quantization
-
-    assert quantization("fp8", {}) == "fp8_per_tensor"
-    assert quantization("modelopt_fp8", {}) is None
-
-
-@pytest.mark.feature("Online quantization")
-@pytest.mark.parametrize(
-    ("draft_checkpoint", "target_flags", "draft_flags", "failure"),
-    [
-        pytest.param(
-            "Qwen/Qwen3-0.6B",
-            (),
-            ("--speculative-draft-model-quantization", "fp8"),
-            None,
-            id="draft-owned-fp8",
-        ),
-        pytest.param(
-            "Qwen/Qwen3-0.6B",
-            FP8,
-            ("--speculative-draft-model-quantization", "unquant"),
-            None,
-            id="unquant",
-        ),
-        pytest.param(
-            "Qwen/Qwen3-8B",
-            FP8,
-            (),
-            "unsupported draft quantization",
-            id="inherited-unserved-fp8",
-        ),
-        pytest.param(
-            "Qwen/Qwen3-8B",
-            (),
-            ("--speculative-draft-model-quantization", "fp8"),
-            "unsupported draft quantization",
-            id="draft-owned-unserved-fp8",
-        ),
-    ],
-)
-def test_draft_load_uses_resolved_quantization_and_refuses_unserved_forms(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    draft_checkpoint: str,
-    target_flags: tuple[str, ...],
-    draft_flags: tuple[str, ...],
-    failure: str | None,
-) -> None:
-    """Draft applies SGLang's resolved FP8 choice and surfaces unsupported engine loads."""
-    from furiosa_opt_sglang.speculative import standalone
-
-    parsed: list[tuple[str, ...]] = []
-
-    class LoadOptions:
-        def __init__(self, quantizations: tuple[str, ...] = ()) -> None:
-            self.quantizations = quantizations
-
-        def chips(self, _parallel: int) -> "LoadOptions":
-            return LoadOptions(self.quantizations)
-
-        def quantization(self, name: str) -> "LoadOptions":
-            return LoadOptions((*self.quantizations, name))
-
-        def parse(self, _source: object) -> "LoadOptions":
-            parsed.append(self.quantizations)
-            if failure is not None:
-                raise ValueError(failure)
-            return self
-
-    class Location:
-        def __init__(self, _directory: str, _config: None) -> None:
-            pass
-
-        def mapped(self) -> SimpleNamespace:
-            return SimpleNamespace(source=object())
-
-    loads: list[LoadOptions] = []
-
-    tokens = object()
-    monkeypatch.setattr(
-        standalone,
-        "engine",
-        SimpleNamespace(
-            LoadOptions=LoadOptions,
-            decoder=SimpleNamespace(Output=SimpleNamespace(TOKENS=tokens)),
-        ),
-    )
-
-    def load(
-        _checkpoint: object, options: LoadOptions, _device: object, vocabulary: int
-    ) -> SimpleNamespace:
-        loads.append(options)
-        return SimpleNamespace(
-            model=SimpleNamespace(
-                output=tokens,
-                window=4096,
-            ),
-            vocabulary=vocabulary,
-            pool=SimpleNamespace(block=16),
-        )
-
-    monkeypatch.setattr(standalone, "Location", Location)
-    monkeypatch.setattr(standalone.Decoder, "load", staticmethod(load))
-    monkeypatch.setattr(
-        standalone,
-        "get_serving",
-        lambda: SimpleNamespace(
-            tokenizer_mode=None, tokenizer_backend=None, tokenizer_path="target"
-        ),
-    )
-    monkeypatch.setattr(
-        standalone, "get_model", lambda: SimpleNamespace(trust_remote_code=False, revision=None)
-    )
-    monkeypatch.setattr(
-        standalone,
-        "get_tokenizer",
-        lambda *_args, **_kwargs: SimpleNamespace(get_vocab=lambda: {}),
-    )
-    monkeypatch.setattr(standalone, "checkout", lambda _path, _revision: str(tmp_path))
-    (tmp_path / "config.json").write_text('{"vocab_size": 32}', encoding="utf-8")
-
-    draft_revision = INVENTORY.revisions[draft_checkpoint]
-    server_args = prepare_server_args(
-        [
-            "--model-path",
-            "Qwen/Qwen3-1.7B",
-            "--revision",
-            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
-            *target_flags,
-            "--speculative-algorithm",
-            "STANDALONE",
-            "--speculative-draft-model-path",
-            draft_checkpoint,
-            "--speculative-draft-model-revision",
-            draft_revision,
-            *draft_flags,
-        ]
-    )
-    server_args.resolve_once()
-    options = Speculations.parse(pickle.loads(pickle.dumps(server_args)))
-    assert isinstance(options, Standalone)
-    target = SimpleNamespace(
-        model=SimpleNamespace(chips=1),
-        device=object(),
-        vocabulary=32,
-        pool=SimpleNamespace(block=16),
-    )
-    if failure is None:
-        _ = standalone.Draft(options, target, context=128)
-    else:
-        with pytest.raises(Refused, match=failure) as error:
-            _ = standalone.Draft(options, target, context=128)
-        assert error.value.option == "speculative_draft_model_path"
-
-    quantizations = (
-        () if options.speculative_draft_model_quantization is None else ("fp8_per_tensor",)
-    )
-    assert parsed == [quantizations]
-    assert [load_options.quantizations for load_options in loads] == (
-        [quantizations] if failure is None else []
-    )
-
-
-@pytest.mark.feature("Online quantization")
-@pytest.mark.parametrize(
-    "config",
-    [
-        pytest.param(
-            {"quantization_config": {"quant_method": "fp8"}, "text_config": []},
-            id="top-level-precedence",
-        ),
-        pytest.param({"quantization_config": {"quant_method": "fp8"}}, id="top-level"),
-        pytest.param(
-            {"text_config": {"quantization_config": {"quant_method": "fp8"}}},
-            id="text-config",
-        ),
-        pytest.param({"compression_config": {"quant_method": "fp8"}}, id="compression-config"),
-    ],
-)
-def test_does_not_requantize_a_declared_checkpoint(config: dict[str, JsonValue]) -> None:
-    """Every quantization metadata location SGLang recognizes suppresses online conversion."""
-    from furiosa_opt_sglang.load import quantization
-
-    assert quantization("fp8", config) is None
-
-
-@pytest.mark.feature("Online quantization")
-@pytest.mark.parametrize(
-    "config",
-    [
-        pytest.param({"quantization_config": []}, id="top-level"),
-        pytest.param({"text_config": []}, id="text-config"),
-        pytest.param({"compression_config": []}, id="compression-config"),
-    ],
-)
-def test_refuses_malformed_checkpoint_quantization(config: dict[str, JsonValue]) -> None:
-    """Malformed checkpoint metadata becomes a normal load refusal, not a leaked TypeError."""
-    from furiosa_opt_sglang.load import quantization
-
-    with pytest.raises(ValueError, match="invalid checkpoint quantization metadata"):
-        _ = quantization("fp8", config)
-
-
-@pytest.mark.feature("Online quantization")
-def test_does_not_hide_checkpoint_resolver_type_errors(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An unexpected TypeError in SGLang's resolver remains visible as an internal failure."""
-    from sglang.srt.model_loader import checkpoint_quantization
-
-    from furiosa_opt_sglang.load import quantization
-
-    def raise_type_error(_config: object) -> None:
-        raise TypeError("resolver implementation bug")
-
-    monkeypatch.setattr(checkpoint_quantization, "resolve_checkpoint_quant_spec", raise_type_error)
-    with pytest.raises(TypeError, match="resolver implementation bug"):
-        _ = quantization("fp8", {})
 
 
 def test_accepts_embedding_offload_options_without_the_offload() -> None:
@@ -672,24 +345,8 @@ def test_accepts_hierarchical_cache_of_given_size(size: tuple[str, str]) -> None
             "enable_memory_saver",
             "releases no memory under speculative decoding yet; omit --enable-memory-saver",
         ),
-        pytest.param(
-            (*STANDALONE, "--speculative-draft-model-quantization", "awq"),
-            "speculative_draft_model_quantization",
-            "--speculative-draft-model-quantization fp8 quantizes a BF16 draft at load; unset "
-            "inherits the target, unquant loads the stored weights",
-            marks=pytest.mark.feature("Online quantization"),
-        ),
     ],
-    ids=[
-        "max-breadth",
-        "min-breadth",
-        "topk",
-        "adaptive",
-        "corpus",
-        "sam-budget",
-        "sleep",
-        "draft-quantization",
-    ],
+    ids=["max-breadth", "min-breadth", "topk", "adaptive", "corpus", "sam-budget", "sleep"],
 )
 @pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
 def test_refuses_speculation(flags: tuple[str, ...], option: str, requirement: str) -> None:
@@ -717,3 +374,130 @@ def test_refuses_extension(tmp_path: Path) -> None:
     config["rope_parameters"] = {"rope_type": "dynamic", "factor": 2.0, "rope_theta": 1000000.0}
     with pytest.raises(ValueError, match=r'rope_type "dynamic"'):
         engine.LoadOptions().parse(engine.Checkpoint(tmp_path, config=config))
+
+
+def qwen3(directory: Path, key: str | None = None) -> str:
+    """Qwen3-0.6B's config alone at `directory`, declaring a quantization at `key`: AWQ under a
+    config key, where `text_config.quantization_config` nests it in a copy of the text config, or
+    ModelOpt's FP8 in an `hf_quant_config.json` beside config.json."""
+    config = AutoConfig.from_pretrained(
+        "Qwen/Qwen3-0.6B", revision=INVENTORY.revisions["Qwen/Qwen3-0.6B"]
+    ).to_dict()
+    declaration = {"quant_method": "awq", "bits": 4, "group_size": 128}
+    directory.mkdir(parents=True, exist_ok=True)
+    match key:
+        case "hf_quant_config.json":
+            modelopt = {"producer": {"name": "modelopt"}, "quantization": {"quant_algo": "FP8"}}
+            (directory / key).write_text(json.dumps(modelopt))
+        case "text_config.quantization_config":
+            config["text_config"] = config | {"quantization_config": declaration}
+        case str():
+            config[key] = declaration
+        case None:
+            pass
+    (directory / "config.json").write_text(json.dumps(config))
+    return str(directory)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "quantization_config",
+        "text_config.quantization_config",
+        "compression_config",
+        "hf_quant_config.json",
+    ],
+)
+def test_refuses_a_quantization_the_engine_does_not_serve(key: str, tmp_path: Path) -> None:
+    """Wherever the config declares an unserved quantization, startup refuses the checkpoint from
+    its config alone rather than load it as BF16."""
+    arguments = prepare_server_args(["--model-path", qwen3(tmp_path, key)])
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "model_path"
+
+
+@pytest.mark.parametrize(
+    ("quantization", "key", "reason"),
+    [
+        ("fp8", None, "fp8 is not the draft checkpoint's own quantization, BF16"),
+        ("fp8", "quantization_config", "fp8 is not the draft checkpoint's own quantization, awq"),
+    ],
+    ids=["bf16", "awq"],
+)
+@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+def test_refuses_a_draft_quantization_other_than_its_own(
+    quantization: str, key: str | None, reason: str, tmp_path: Path
+) -> None:
+    """A draft quantization the operator names is refused by both names unless it is the draft
+    checkpoint's own, before a draft weight downloads."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            "--speculative-algorithm",
+            "STANDALONE",
+            "--speculative-draft-model-path",
+            qwen3(tmp_path, key),
+            "--speculative-draft-model-quantization",
+            quantization,
+        ]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "speculative_draft_model_quantization"
+    assert reason in error.value.requirement
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "quantization_config",
+        "text_config.quantization_config",
+        "compression_config",
+        "hf_quant_config.json",
+    ],
+)
+@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+def test_refuses_a_draft_the_engine_does_not_serve(key: str, tmp_path: Path) -> None:
+    """The engine refuses a draft from its config alone at startup, before a draft weight
+    downloads, wherever its config declares an unserved quantization."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            "--speculative-algorithm",
+            "STANDALONE",
+            "--speculative-draft-model-path",
+            qwen3(tmp_path, key),
+        ]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert error.value.option == "speculative_draft_model_path"
+
+
+@pytest.mark.parametrize(
+    "quantization", [(), ("--speculative-draft-model-quantization", "unquant")]
+)
+@pytest.mark.feature("Speculative decoding (ngram, suffix, draft model)")
+def test_accepts_a_stored_draft(quantization: tuple[str, ...], tmp_path: Path) -> None:
+    """A BF16 draft loads as stored, unset or with `unquant`."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            "--speculative-algorithm",
+            "STANDALONE",
+            "--speculative-draft-model-path",
+            qwen3(tmp_path),
+            *quantization,
+        ]
+    )
+    arguments.resolve_once()

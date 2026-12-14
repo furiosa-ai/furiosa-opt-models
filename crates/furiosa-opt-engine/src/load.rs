@@ -49,11 +49,10 @@ pub struct LoadOptions {
 /// over 448, each value times its scale's reciprocal rounded to nearest even.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quantization {
-    /// One scale per fused projection tensor (a layer's query, key and value; its gate and up):
-    /// vLLM's `fp8_per_tensor` and SGLang's `fp8` fallback when optimized channel-wise kernels are
-    /// unavailable.
+    /// One scale per projection, shared by the projections of one input that vLLM fuses (a layer's
+    /// query, key and value; its gate and up): vLLM's `fp8_per_tensor`.
     Fp8PerTensor,
-    /// One scale per output channel: SGLang's `fp8` when optimized channel-wise kernels are used.
+    /// One scale per output channel.
     Fp8PerChannel,
 }
 

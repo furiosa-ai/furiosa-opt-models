@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, final
 
-from pydantic import BaseModel, JsonValue, TypeAdapter
+from pydantic import BaseModel
 from sglang.srt.runtime_context import get_model, get_serving
 from sglang.srt.utils.hf_transformers.tokenizer import get_tokenizer
 
@@ -13,7 +13,6 @@ import furiosa_opt_engine as engine
 from furiosa_opt_sglang.batch import operand
 from furiosa_opt_sglang.checkpoint import checkout
 from furiosa_opt_sglang.decoder import RELEASED, Decoder, Location
-from furiosa_opt_sglang.load import quantized_options
 from furiosa_opt_sglang.platform import Refused
 
 if TYPE_CHECKING:
@@ -56,22 +55,17 @@ class Draft:
                 "speculative_draft_model_path requires the target's token-to-id mapping",
             )
         directory = checkout(path, revision)
-        stored = TypeAdapter(dict[str, JsonValue]).validate_json(
-            (Path(directory) / "config.json").read_bytes()
-        )
-        config = Config.model_validate(stored)
+        config = Config.model_validate_json((Path(directory) / "config.json").read_bytes())
         checkpoint = Location(directory, None)
         if target.model is None:
             raise RuntimeError(RELEASED)
         try:
             loads = engine.LoadOptions().chips(target.model.chips)
-            loads = quantized_options(loads, options.speculative_draft_model_quantization, stored)
-            mapped = checkpoint.mapped()
-            loads.parse(mapped.source)
+            loads.parse(checkpoint.mapped())
+            # The draft shares the target's chips, whose memory the target's token pool then sizes.
+            draft = Decoder.load(checkpoint, loads, target.device, config.vocab_size)
         except (NotImplementedError, ValueError) as error:
             raise Refused("speculative_draft_model_path", str(error)) from None
-        # The draft shares the target's chips, whose memory the target's token pool then sizes.
-        draft = Decoder.load(mapped, loads, target.device, config.vocab_size)
         if not (
             draft.model is not None
             and draft.model.output == engine.decoder.Output.TOKENS

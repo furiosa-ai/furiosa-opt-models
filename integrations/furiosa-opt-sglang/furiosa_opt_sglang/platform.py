@@ -92,13 +92,7 @@ class Requested(Served):
 
 
 LORA: Final = "serves no LoRA adapter; omit --enable-lora and --lora-paths"
-# SGLang's quantization option the engine serves as a weight-only subset: E4M3 weights restored to
-# BF16 before each product, while native SGLang dynamically quantizes activations.
-Quantization = Literal["fp8"]
-QUANTIZATION: Final = (
-    "quantizes BF16 weights with --quantization fp8; on this backend, "
-    "one scale covers each fused projection tensor"
-)
+QUANTIZATION: Final = "loads each checkpoint's own weights and quantizes none; omit --quantization"
 
 
 class Resolved(Served):
@@ -114,7 +108,7 @@ class Resolved(Served):
     attn_dp_size: Literal[1] = Field(description="requires attn_dp_size=1")
     enable_lora: Unset = Field(description=LORA)
     lora_paths: Unset = Field(description=LORA)
-    quantization: Quantization | None = Field(description=QUANTIZATION)
+    quantization: Unset = Field(description=QUANTIZATION)
     quantization_param_path: Unset
     enable_hisparse: Unset
     enable_return_hidden_states: Unset
@@ -227,14 +221,8 @@ class Standalone(Speculation):
     )
     speculative_draft_model_path: str
     speculative_draft_model_revision: str | None
-    # SGLang gives the draft the target's quantization unless the operator names the draft's own.
-    speculative_draft_model_quantization: Quantization | None = Field(
-        description=(
-            "--speculative-draft-model-quantization fp8 quantizes "
-            "a BF16 draft at load; unset inherits the target, "
-            "unquant loads the stored weights"
-        )
-    )
+    # SGLang's choice of method, which `load.draft` checks against the draft checkpoint's config.
+    speculative_draft_model_quantization: str | None
 
 
 class Speculations(
@@ -246,17 +234,11 @@ class Speculations(
 
     @classmethod
     def parse(cls, source: object) -> Ngram | Standalone | None:
-        """`source`'s speculative decoding as SGLang resolved it, as its algorithm's options, or
-        none."""
-        from sglang.srt.arg_groups.model_override_base import resolving_view
-
-        # A server record keeps the operator's spellings beside what SGLang resolved from them,
-        # such as a draft model's `unquant`, which resolves to no quantization.
-        resolved = resolving_view(source)
-        if getattr(resolved, "speculative_algorithm", None) is None:
+        """`source`'s speculative decoding, as its algorithm's options, or none."""
+        if getattr(source, "speculative_algorithm", None) is None:
             return None
         try:
-            return cls.model_validate(resolved).root
+            return cls.model_validate(source).root
         except ValidationError as error:
             match error.errors()[0]:
                 case {"type": "union_tag_invalid", "ctx": {"expected_tags": str() as tags}}:
@@ -334,7 +316,8 @@ class Platform(SRTPlatform):
         raw = requested(server_args)
         _ = Requested.parse(raw)
         resolved = Resolved.parse(server_args)
-        speculative = Speculations.parse(server_args) is not None
+        speculation = Speculations.parse(server_args)
+        speculative = speculation is not None
         # One scheduler drives every chip of a split model, as SGLang's would drive one rank;
         # the engine reads the operator's degree, which SGLang's ranks would each load whole.
         # Each data-parallel replica's first chip then lies that many chips past the last one's.
@@ -350,19 +333,26 @@ class Platform(SRTPlatform):
         model_config = model_config_of(server_args)
         # The engine refuses from the config alone, before a scheduler starts or a weight downloads,
         # what the scheduler's load of these options would.
-        from furiosa_opt_sglang.checkpoint import configured
-        from furiosa_opt_sglang.load import options
+        from furiosa_opt_sglang.checkpoint import config_json, configured
+        from furiosa_opt_sglang.load import declared, options
 
         overrides = cast("dict[str, JsonValue]", model_config.model_override_args)
         try:
+            config = config_json(server_args.model_path, server_args.revision) | overrides
+            # SGLang's model config leaves the method it resolves for the checkpoint untyped.
+            declared(config, cast("str | None", model_config.quantization))
             options(
                 model_config,
                 tensor,
                 resolved.kv_cache_dtype,
                 deterministic=resolved.enable_deterministic_inference,
-            ).parse(configured(server_args.model_path, server_args.revision, overrides))
+            ).parse(configured(config))
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
+        if isinstance(speculation, Standalone):
+            from furiosa_opt_sglang.load import draft
+
+            draft(speculation, tensor)
         # SGLang leaves the checkpoint's Transformers config untyped.
         hf_config = cast("PretrainedConfig", model_config.hf_config)
         model_type = hf_config.model_type

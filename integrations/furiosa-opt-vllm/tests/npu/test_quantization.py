@@ -23,11 +23,7 @@ QUESTIONS: Final = (
 TOKENS: Final = 16
 
 
-@pytest.fixture(
-    scope="module",
-    params=["Qwen/Qwen3-0.6B", "Qwen/Qwen3-1.7B", "Qwen/Qwen3-4B"],
-    ids=["qwen306b", "qwen317b", "qwen34b"],
-)
+@pytest.fixture(scope="module", params=["Qwen/Qwen3-0.6B", "Qwen/Qwen3-1.7B", "Qwen/Qwen3-4B"])
 def checkpoint(request: pytest.FixtureRequest) -> str:
     """Each Qwen3 size this quantization serves that RNGD verifies."""
     name = request.param
