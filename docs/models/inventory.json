@@ -113,7 +113,7 @@
       "chat": true,
       "quantization": {"weights": ["NVFP4"], "activations": ["BF16"]},
       "serve": ["--kv-cache-dtype", "bfloat16", "--max-model-len", "40960", "--no-enable-prefix-caching"],
-      "download": ["*.json", "*.safetensors"]
+      "download": ["*.json", "*.safetensors", "chat_template.jinja"]
     },
     {
       "id": "RedHatAI/Meta-Llama-3.1-8B-Instruct-FP8-dynamic", "architecture": "LlamaForCausalLM", "task": "text",
@@ -123,7 +123,7 @@
       "disable_radix_cache": true,
       "quantization": {"weights": ["FP8"], "activations": ["FP8"]},
       "serve": ["--kv-cache-dtype", "bfloat16", "--max-model-len", "40960", "--no-enable-prefix-caching"],
-      "download": ["*.json", "*.safetensors"]
+      "download": ["*.json", "*.safetensors", "README.md"]
     },
     {
       "id": "NousResearch/Meta-Llama-3-8B", "architecture": "LlamaForCausalLM", "task": "text",
