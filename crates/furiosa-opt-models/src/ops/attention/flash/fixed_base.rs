@@ -905,9 +905,6 @@ impl<
         }
         let keys = spans.extent();
         let live = keys.div_ceil(Span::SIZE);
-        if keys == 0 || live < 3 {
-            return interval.with(output);
-        }
         let short = V::PREFIX && live >= 5 && keys - (live - 1) * Span::SIZE <= HalfSpan::SIZE;
         if short {
             Sweep::<_, _, _, _, HalfStep, BITS> {

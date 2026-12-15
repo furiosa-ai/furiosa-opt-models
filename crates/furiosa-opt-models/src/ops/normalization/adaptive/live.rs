@@ -149,7 +149,7 @@ impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize
 }
 
 /// Input for fused gated residual add and adaptive RMS normalization over runtime spans.
-pub struct AddNorm<
+pub(crate) struct AddNorm<
     'a,
     R: AxisName,
     W: AxisName,
@@ -157,11 +157,11 @@ pub struct AddNorm<
     const EDGE: usize,
     const TABLE_ROWS: [usize; 3],
 > {
-    pub input: &'a Rows<R, W, C>,
-    pub branch: &'a Rows<R, W, C>,
-    pub gate: &'a Table<W, C>,
-    pub modulation: &'a (Table<W, C>, Table<W, C>),
-    pub plan: &'a SpanPlan<R, EDGE, TABLE_ROWS>,
+    pub(crate) input: &'a Rows<R, W, C>,
+    pub(crate) branch: &'a Rows<R, W, C>,
+    pub(crate) gate: &'a Table<W, C>,
+    pub(crate) modulation: &'a (Table<W, C>, Table<W, C>),
+    pub(crate) plan: &'a SpanPlan<R, EDGE, TABLE_ROWS>,
 }
 
 type GatedNormOut<R, W, C> = (Live<Rows<R, W, C>, R>, Live<Rows<R, W, C>, R>);

@@ -613,14 +613,16 @@ impl<S: AxisName> PackKeys<S> {
             let start = run.source.min(R::SIZE);
             let end = (start + run.rows).min(R::SIZE);
             if idx < plan.count && end > start {
-                let d = if idx < 4 {
-                    direct.run(idx)
-                } else {
-                    DirectRun {
+                let d = match idx {
+                    0 => direct.run(0),
+                    1 => direct.run(1),
+                    2 => direct.run(2),
+                    3 => direct.run(3),
+                    _ => DirectRun {
                         start: 0,
                         end: 0,
                         dest: 0,
-                    }
+                    },
                 };
                 if d.end > d.start {
                     let first_full = d.start * strip;
