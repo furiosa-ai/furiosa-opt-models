@@ -472,8 +472,10 @@ fn projects_text_and_frame_rows_as_transformers() {
     let inputs = SafeTensors::deserialize(&inputs).unwrap();
     let outputs = reference("outputs.safetensors");
     let outputs = SafeTensors::deserialize(&outputs).unwrap();
-    let codes = ids(&outputs, "codes_bf16");
-    let groups = outputs.tensor("codes_bf16").unwrap().shape()[1];
+    let text_reference = reference("text.safetensors");
+    let text_reference = SafeTensors::deserialize(&text_reference).unwrap();
+    let codes = ids(&outputs, "codes_bf16_bf16");
+    let groups = outputs.tensor("codes_bf16_bf16").unwrap().shape()[1];
     assert_eq!(groups, 16);
     let frame: [i32; 16] = codes[..groups].try_into().unwrap();
     let prefill = ids(&inputs, "prefill")[0] as usize;
@@ -485,6 +487,10 @@ fn projects_text_and_frame_rows_as_transformers() {
     assert!(prefill > 0 && prefill < count);
     let row_bytes = Rows::<bf16, m![Text]>::bytes();
     let input_row = |at: usize| &inputs.data()[at * row_bytes..(at + 1) * row_bytes];
+    let trailing = text_reference.tensor("trailing_bf16_bf16").unwrap();
+    assert_eq!(trailing.dtype(), Dtype::BF16);
+    assert_eq!(trailing.shape()[1], width);
+    let frame_text = trailing.data().get(..row_bytes).unwrap();
 
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let model = speaker(&mut device);
@@ -496,7 +502,7 @@ fn projects_text_and_frame_rows_as_transformers() {
     assert_eq!(got_text.len(), TextWidth::SIZE);
     assert!(got_text.iter().all(|value| value.to_f32().is_finite()));
 
-    let text_row = runtime.block_on(upload(&mut device, input_row(prefill - 1)));
+    let text_row = runtime.block_on(upload(&mut device, frame_text));
     let rows = runtime
         .block_on(speaker.rows(&mut device, &[frame], &[text_row]))
         .unwrap();
@@ -611,15 +617,20 @@ fn speaks_each_frame_as_transformers() {
         SafeTensors::deserialize(&outputs).unwrap(),
     );
     let prefill = ids(&inputs, "prefill")[0] as usize;
-    let rows = inputs.tensor("talker_inputs_bf16").unwrap();
+    let rows = inputs.tensor("talker_inputs_bf16_bf16").unwrap();
     let &[count, width] = rows.shape() else {
         panic!("input rows are a matrix");
     };
     let row = |at: usize| &rows.data()[at * width * 2..(at + 1) * width * 2];
-    let codes = ids(&outputs, "codes_bf16");
-    let groups = outputs.tensor("codes_bf16").unwrap().shape()[1];
+    let codes = ids(&outputs, "codes_bf16_bf16");
+    let groups = outputs.tensor("codes_bf16_bf16").unwrap().shape()[1];
     let frames = codes.len() / groups;
     assert_eq!(count, prefill + frames);
+    let first_scores = outputs.tensor("first_scores_bf16_bf16").unwrap();
+    let entries = first_scores.shape()[1];
+    assert_eq!(first_scores.shape()[0], frames);
+    let fp32_first_scores = outputs.tensor("first_scores_bf16").unwrap();
+    assert_eq!(fp32_first_scores.shape(), first_scores.shape());
 
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let model = speaker(&mut device);
@@ -652,6 +663,34 @@ fn speaks_each_frame_as_transformers() {
                     .collect();
                 // Greedy: the first of the highest.
                 let first = Sampling::GREEDY.pick(&scores, 0.0);
+                if position + 1 == prefill {
+                    let decode = |data: &[u8]| -> Vec<f32> {
+                        data[..entries * 2]
+                        .chunks_exact(2)
+                        .map(|bytes| {
+                            bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32()
+                        })
+                        .collect()
+                    };
+                    let (fp32_reference, bf16_reference) =
+                        (decode(fp32_first_scores.data()), decode(first_scores.data()));
+                    let best_error = |expected: &[f32]| {
+                        scores
+                            .iter()
+                            .zip(expected)
+                            .map(|(got, want)| (got - want).abs())
+                            .fold(0.0_f32, f32::max)
+                    };
+                    let fp32_pick = Sampling::GREEDY.pick(&fp32_reference, 0.0);
+                    let bf16_pick = Sampling::GREEDY.pick(&bf16_reference, 0.0);
+                    eprintln!(
+                        "first talker score row: FP32-model oracle cosine {:.6}, max abs {:.6}, pick {fp32_pick}; BF16-model oracle cosine {:.6}, max abs {:.6}, pick {bf16_pick}; device pick {first}",
+                        cosine(&scores, &fp32_reference),
+                        best_error(&fp32_reference),
+                        cosine(&scores, &bf16_reference),
+                        best_error(&bf16_reference),
+                    );
+                }
                 assert!(
                     first < 2048 || first == 2150,
                     "picked the suppressed row {first}"
@@ -665,20 +704,18 @@ fn speaks_each_frame_as_transformers() {
             }
         }
         let first = |codes: &[i32]| codes.iter().step_by(groups).copied().collect::<Vec<_>>();
-        let scores = outputs.tensor("first_scores_bf16").unwrap();
-        let entries = scores.shape()[1];
         let score = |frame: usize, entry: i32| {
             let at = (frame * entries + entry as usize) * 2;
             bf16::from_bits(u16::from_le_bytes([
-                scores.data()[at],
-                scores.data()[at + 1],
+                first_scores.data()[at],
+                first_scores.data()[at + 1],
             ]))
             .to_f32()
         };
         agree(&first(&picked), &first(&codes), score, 0.95, 0.01);
         // Up to its first difference a frame's picks are conditioned as Transformers' are, so that
         // difference is a near-tie of Transformers' scores; past it the frames are not compared.
-        let rest = outputs.tensor("rest_scores_bf16").unwrap();
+        let rest = outputs.tensor("rest_scores_bf16_bf16").unwrap();
         let rest_score = |frame: usize, group: usize, entry: i32| {
             let at = ((frame * (groups - 1) + group - 1) * rest.shape()[2] + entry as usize) * 2;
             bf16::from_bits(u16::from_le_bytes([rest.data()[at], rest.data()[at + 1]])).to_f32()

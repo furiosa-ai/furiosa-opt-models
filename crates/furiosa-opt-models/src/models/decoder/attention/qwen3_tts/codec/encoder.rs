@@ -317,7 +317,7 @@ impl Encoder {
                     .then(|| row_tap(&weight, (64, 1, FIRST), (PHASES[0], 1), 1 - tap, out, input))
                     .flatten()
             },
-            |out| Some(bias[out % 64]),
+            |out| Some(round_bias(bias[out % 64])),
         )?;
         let stage1 = Stage::read(cx, from, 0, (1, 3))?;
         let stage2 = Stage::read(cx, from, 1, (4, 6))?;
@@ -334,7 +334,7 @@ impl Encoder {
         let last = taps::<LAST, Down4, Hidden>(
             cx,
             |tap, out, input| Some(weight[(out * wide + input) * LAST + tap]),
-            |out| Some(bias[out]),
+            |out| Some(round_bias(bias[out])),
         )?;
         let mut layers = Vec::with_capacity(LAYERS);
         for layer in 0..LAYERS {
@@ -472,7 +472,7 @@ impl<W: AxisName, H: AxisName, D: AxisName> Stage<W, H, D> {
                     })
                     .flatten()
             },
-            |out| (out < phases * half).then(|| bias[out % half]),
+            |out| (out < phases * half).then(|| round_bias(bias[out % half])),
         )?;
         let weight = floats(
             cx,
@@ -488,7 +488,7 @@ impl<W: AxisName, H: AxisName, D: AxisName> Stage<W, H, D> {
                 let (at, from) = (input / half, input % half);
                 (input < phases * half && at == sample).then(|| weight[channel * half + from])
             },
-            |out| Some(bias[out % channels]),
+            |out| Some(round_bias(bias[out % channels])),
         )?;
         let weight = floats(
             cx,
@@ -514,7 +514,7 @@ impl<W: AxisName, H: AxisName, D: AxisName> Stage<W, H, D> {
                     input,
                 )
             },
-            |out| Some(bias[out % (2 * channels)]),
+            |out| Some(round_bias(bias[out % (2 * channels)])),
         )?;
         Ok(Self {
             unit: unit_taps,
@@ -522,6 +522,11 @@ impl<W: AxisName, H: AxisName, D: AxisName> Stage<W, H, D> {
             down: down_taps,
         })
     }
+}
+
+/// The speech-tokenizer encoder runs in BF16, so its convolution biases round with their weights.
+fn round_bias(value: f32) -> f32 {
+    bf16::from_f32(value).to_f32()
 }
 
 impl Layer {
