@@ -23,6 +23,7 @@ use crate::tensor::scalar;
 use core::marker::PhantomData;
 use std::io;
 
+mod fixed_base;
 mod single_pass;
 
 axes![
@@ -1231,20 +1232,28 @@ struct Score<
 
 struct LoadScore;
 
+impl LoadScore {
+    fn on<const T: Tu, Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize>(
+        context: &mut TuContext<T>,
+        key: Key<Chips, G, H, K, KEYS>,
+    ) -> Score<Chips, G, H, K, KEYS> {
+        Score(
+            context
+                .begin(key.view())
+                .fetch::<m![K % 8, K % { KEYS } / 16, H / 16, K % 16 / 8], m![H % 16]>()
+                .collect::<m![K % 8, K % { KEYS } / 16, H / 16, K % 16 / 8], m![H % 16]>()
+                .to_trf(),
+        )
+    }
+}
+
 impl<Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize> Op<Key<Chips, G, H, K, KEYS>>
     for LoadScore
 {
     type Output = Score<Chips, G, H, K, KEYS>;
 
     fn forward(&self, device: &mut Device, key: Key<Chips, G, H, K, KEYS>) -> Self::Output {
-        Score(
-            device
-                .main
-                .begin(key.view())
-                .fetch::<m![K % 8, K % { KEYS } / 16, H / 16, K % 16 / 8], m![H % 16]>()
-                .collect::<m![K % 8, K % { KEYS } / 16, H / 16, K % 16 / 8], m![H % 16]>()
-                .to_trf(),
-        )
+        Self::on(&mut device.main, key)
     }
 }
 
@@ -1655,6 +1664,27 @@ impl<Chips: M, G: M, H: AxisName, C: AxisName, K: AxisName, const KEYS: usize, c
 /// The first `WIDTH` keys of a span: their values kept where the keys are visible.
 struct Keep<const WIDTH: usize>;
 
+impl<const WIDTH: usize> Keep<WIDTH> {
+    fn seen<Chips: M, Spans: AxisName, K: AxisName, const KEYS: usize>(
+        device: &mut Device,
+        visible: &Visible<Spans, Chips>,
+        span: usize,
+    ) -> Seen<Chips, Groups, K, KEYS> {
+        const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
+        let keys = visible
+            .view()
+            .tile::<m![Spans], 1, m![Spans = 1 # Spans, Span]>(span)
+            .tile::<m![Span], WIDTH, m![Spans = 1 # Spans, Span = { WIDTH } # Span]>(0);
+        // SAFETY: the tile is the span's first `WIDTH` keys in order; only the axis is renamed.
+        let keys = unsafe { keys.reshape::<Chips, m![Spans = 1 # Spans, K # Span]>() };
+        let seen: DmTensor<bf16, Chips, m![2], Copies<K, KEYS>, m![K % { KEYS }]> =
+            keys.to_dm(&mut device.tdma);
+        // SAFETY: both clusters and every query group hold the same visibility; only broadcast axes
+        // are named.
+        unsafe { seen.reshape() }
+    }
+}
+
 impl<Chips: M, Spans: AxisName, K: AxisName, const KEYS: usize, const WIDTH: usize>
     Op<(
         &Key<Chips, Groups, Head, K, KEYS>,
@@ -1677,18 +1707,7 @@ impl<Chips: M, Spans: AxisName, K: AxisName, const KEYS: usize, const WIDTH: usi
             usize,
         ),
     ) -> Self::Output {
-        const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
-        let keys = visible
-            .view()
-            .tile::<m![Spans], 1, m![Spans = 1 # Spans, Span]>(span)
-            .tile::<m![Span], WIDTH, m![Spans = 1 # Spans, Span = { WIDTH } # Span]>(0);
-        // SAFETY: the tile is the span's first `WIDTH` keys in order; only the axis is renamed.
-        let keys = unsafe { keys.reshape::<Chips, m![Spans = 1 # Spans, K # Span]>() };
-        let seen: DmTensor<bf16, Chips, m![2], Copies<K, KEYS>, m![K % { KEYS }]> =
-            keys.to_dm(&mut device.tdma);
-        // SAFETY: both clusters and every query group hold the same visibility; only broadcast axes
-        // are named.
-        let seen: Seen<Chips, Groups, K, KEYS> = unsafe { seen.reshape() };
+        let seen = Self::seen(device, visible, span);
         (Clear.forward(device, (value, &seen)), seen)
     }
 }

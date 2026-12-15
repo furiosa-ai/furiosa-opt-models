@@ -34,6 +34,8 @@ pub enum Flash {
     Standard,
     /// Eight mass channels and a single-pass running-maximum update.
     SinglePass,
+    /// Eight mass channels and a single-pass fixed-base softmax without decay.
+    FixedBase,
 }
 
 /// How a decode attends each row's history in the pool.
