@@ -90,7 +90,7 @@ def prompt(medium: Medium) -> list[dict[str, object]]:
     return [{"role": "user", "content": [medium.item, question]}]
 
 
-@pytest.mark.feature("Multimodal inputs (images, video, audio)", when="always")
+@pytest.mark.feature("Encoder-only media", when="always")
 @pytest.mark.parametrize(("model", "revision"), ENCODERS)
 def test_encoder_embeds_each_item_as_transformers_does(
     model: str, revision: str, media: dict[str, Medium]

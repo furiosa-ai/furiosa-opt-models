@@ -91,7 +91,7 @@ def test_refuses_token_ids_outside_the_vocabulary(
         validate_request(manager, request, ids)
 
 
-@pytest.mark.feature("Multimodal inputs (images, video, audio)", when="unsupported")
+@pytest.mark.feature("Multimodal decoder inputs (images, video, audio)", when="unsupported")
 @pytest.mark.parametrize(
     ("request_input", "option"),
     [

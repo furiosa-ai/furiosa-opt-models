@@ -7,9 +7,9 @@ use crate::registry::{Listed, Model, Role};
 use crate::{AsyncModule, Function, forward};
 use furiosa_opt_models::load::{LoadError, Part};
 use furiosa_opt_models::models::vision_language::qwen3_asr::audio::{
-    self, Band, Bidirectional, CHUNKS, Channels, FRAMES, Filters, Flat, Frontend, FusedMajor,
-    Intermediate, Launch, Major, Mel, Offsets, Projected as Projected1, Rows, TIMES, Text, Third,
-    Tile, Tower, Width,
+    self, Band, Bidirectional, CHUNKS, Channels, FRAMES, FREQUENCIES, Filters, Flat, Frontend,
+    FusedMajor, Intermediate, Launch, Major, Mel, Offsets, Projected as Projected1, Rows, TIMES,
+    Text, Third, Tile, Tower, Width,
 };
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
 use furiosa_opt_models::ops::attention::single::Visible;
