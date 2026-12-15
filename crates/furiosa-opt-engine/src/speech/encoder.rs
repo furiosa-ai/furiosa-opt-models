@@ -469,9 +469,11 @@ async fn downsample<S: Span>(
         .map_err(other)?;
     let mut pairs = vec![
         (
-            x.alias(..).map_err(other)?,
+            // The copy submits asynchronously. Copy only live rows so its destination does not
+            // overlap the separate writes that replicate the final live row into the right pad.
+            x.alias(..live_frames * frame_bytes).map_err(other)?,
             framed
-                .alias(frame_bytes..frame_bytes + 2 * coded * frame_bytes)
+                .alias(frame_bytes..frame_bytes + live_frames * frame_bytes)
                 .map_err(other)?,
         ),
         (
