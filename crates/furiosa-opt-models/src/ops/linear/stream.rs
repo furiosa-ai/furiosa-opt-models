@@ -583,8 +583,8 @@ mod tests {
         scores
     }
 
-    /// Projects into both an owned tile and caller storage. Inspect caller storage only after this
-    /// writer launch completes because its argument is write-only inside the task.
+    /// Projects into an owned tile, then publishes it to caller storage. Inspect caller storage
+    /// only after this writer launch completes because its argument is write-only inside the task.
     #[device(chip = 1)]
     fn scored_tile_write<H: AxisName, V: AxisName, R: AxisName>(
         device: &mut Device,
@@ -593,12 +593,13 @@ mod tests {
         output: &mut HbmBuffer,
     ) -> HbmTensor<bf16, Chip, m![R, V]> {
         let input: Spread<H, R> = input.to_dm(&mut device.tdma);
-        let owned_bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
-        let direct_bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
+        let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
         let mut owned = HbmTensor::new();
-        Affine::new(&head.weight, owned_bias).forward(device, (&input, &mut owned));
+        Affine::new(&head.weight, bias).forward(device, (&input, &mut owned));
         let mut scores = ScoreTile::<R, V>::new(output, 0);
-        Affine::new(&head.weight, direct_bias).forward(device, (&input, &mut scores));
+        owned
+            .view()
+            .to_hbm_view(&mut device.tdma, scores.view_mut());
         owned
     }
 
@@ -610,8 +611,8 @@ mod tests {
         scores_each_row::<Hidden<5120>>().await;
     }
 
-    /// A non-power-of-two pass geometry writes every padded vocabulary score directly to caller
-    /// storage, matching the owned projection after the launch completes.
+    /// A non-power-of-two pass geometry publishes every padded-vocabulary score to caller storage,
+    /// matching the owned projection after the launch completes.
     #[tokio::test(flavor = "current_thread")]
     async fn direct_score_tile_matches_owned_scores_at_padded_vocabulary() {
         let _lease = DEVICE.lock().await;

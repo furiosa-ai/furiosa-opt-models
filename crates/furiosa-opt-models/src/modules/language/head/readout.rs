@@ -284,8 +284,14 @@ impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<W
         let rows = self.prepare.apply(device, rows);
         let row_bytes = V::SIZE * std::mem::size_of::<bf16>();
         let offset = (self.tile.start() + index * R::SIZE) * row_bytes;
+        // Publish the completed projection from owned HBM storage. Writing each streamed
+        // vocabulary pass directly through the caller's dynamic buffer leaves its bytes intact.
+        let mut tile_scores = HbmTensor::<bf16, Chip, m![R, V]>::new();
+        crate::Op::forward(self.head, device, (&rows, &mut tile_scores));
         let mut scores = ScoreTile::<R, V>::new(&mut *self.output, offset);
-        crate::Op::forward(self.head, device, (&rows, &mut scores));
+        tile_scores
+            .view()
+            .to_hbm_view(&mut device.tdma, scores.view_mut());
     }
 }
 
