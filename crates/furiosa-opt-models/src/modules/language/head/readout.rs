@@ -41,9 +41,7 @@ impl<Capacity: AxisName, Vocabulary: AxisName> DeviceSend for LogitsOutput<Capac
         access: Access,
         bind: &mut Bind<'a, '_>,
     ) -> Result<(), furiosa_opt_std::Error> {
-        // `ScoreTile` writes through a typed view of the allocation. Bind that same backing range
-        // at the launch boundary instead of exposing HbmBuffer's indirection table as its output.
-        bind(self.buffer.slice(.., ..)?, access)
+        DeviceSend::arguments(&self.buffer, access, bind)
     }
 }
 
