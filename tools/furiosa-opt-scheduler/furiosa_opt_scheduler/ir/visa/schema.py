@@ -28,6 +28,7 @@ class VisaOpKind(StrEnum):
     STO_TRF, STO_VRF, TU = "StoTrf", "StoVrf", "Tu"
     PCIE_DMA, ALL_REDUCE = "PcieDma", "AllReduce"
     COLLECTIVE, LOW_LEVEL_RESHAPE = "Collective", "LowLevelReshape"
+    TENSOR_DMA_SRAM_REDISTRIBUTE = "TensorDmaSramRedistribute"
 
 
 class VisaRegion(StrEnum):

@@ -187,6 +187,14 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
             case VisaOpKind.PCIE_DMA | VisaOpKind.ALL_REDUCE | VisaOpKind.COLLECTIVE:
                 total_b, _ = bytes_of(args.input_shape, args.input_element_type)
                 return (Link(origin, total_b, chips, LinkKind.PCIE),)
+            case VisaOpKind.TENSOR_DMA_SRAM_REDISTRIBUTE:
+                shape = args.output_shape or args.input_shape
+                elem = args.output_element_type or args.input_element_type or args.element_type
+                total_b, _ = bytes_of(shape, elem)
+                placement = Placement.of(shape)
+                return (
+                    Sram(origin, total_b, placement.pes or 8, True, active_slices=placement.slices),
+                )
             case _:
                 return ()
 

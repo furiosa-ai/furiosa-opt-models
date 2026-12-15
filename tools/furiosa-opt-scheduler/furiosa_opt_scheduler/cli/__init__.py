@@ -55,6 +55,12 @@ def main(argv: Sequence[str] | None = None) -> ExitCode:
     match outcome:
         case Ok(RenderedSchedule() as rendered):
             sys.stdout.write(rendered.text)
+            if rendered.floor_ratio is not None:
+                print(
+                    f"floor_scope={rendered.floor_scope.value} "
+                    f"floor_ratio={rendered.floor_ratio:.4f}",
+                    file=sys.stderr,
+                )
             return ExitCode.OK
         case Ok(StructuralDiff() as diff_res):
             sys.stdout.write(serialize_json(diff_res))

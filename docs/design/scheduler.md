@@ -46,7 +46,7 @@ $$
 $$
 
 Pairwise ranking compares two concrete schedules directly and does not depend on solver gap $g$.
-Hardware regret bounds suboptimality relative to $x^*_H$ by combining solver gap $g$, modeling error $2\varepsilon$, and representation gap $\Delta_{\mathrm{repr}}$; the outer CEGIS loop shrinks $\Delta_{\mathrm{repr}}$ whenever `classify` detects a `CoverageGap`.
+Hardware regret bounds suboptimality relative to $x^*_H$ by combining solver gap $g$, modeling error $2\varepsilon$, and representation gap $\Delta_{\mathrm{repr}}$; widening the search space ($S_1 \subseteq S_2$) whenever `classify` detects a `CoverageGap` guarantees $\Delta_{\mathrm{repr}}(S_2) \le \Delta_{\mathrm{repr}}(S_1)$ (non-increasing representation gap).
 The sample diagnostic ranks per-stage residuals so calibration targets the largest source of error first; pairwise decision quality is tracked directly via ranking accuracy (direction agreement across pairs) and counterfactual delta error $|\Delta_{\mathrm{pred}} - \Delta_{\mathrm{meas}}| / |\Delta_{\mathrm{meas}}|$.
 
 ## 3. Editable Rust schedules
@@ -72,8 +72,8 @@ The cost model separates immutable RNGD hardware physics (`Machine`) from snapsh
 ![RNGD physical machine hierarchy: Machine holds N Chips and Interconnect; each Chip holds Hbm, Dma, and two Clusters; each Cluster holds Switch and four Pes; each Pe holds Sram and TensorUnit with Dpe, Ve, and Te.](../assets/machine-hierarchy-dark.svg#only-dark)
 
 - **Hardware physics vs. compiler debt:** `Machine` carries fixed silicon parameters (`512 KiB` DM, `64 KiB` TRF, `16 KiB` VRF per slice; `256 MiB` chip DM; `4`-deep DMA FIFO). Snapshot debt (`rev`, `sram_reserve`, `extra_sync`) lives exclusively on `Compiler`, with `Compiler.ideal()` ($\alpha = 0$) as the target. `Compiler.dm_limit(machine)` caps usable DM for a pinned snapshot without mutating hardware physics.
-- **Physics-only realized floor (`FloorScope`):** `cost.floor(schedule, visa, shape, machine)` computes the **realized VISA floor** (`FloorScope.REALIZED`) over lowered `VisaIr` work items (distinct from a logical workload floor `FloorScope.LOGICAL` independent of lowered layout/expansion). It combines Roofline compute ceilings [[Williams et al. 2009](#references)] (modeling dual-context `Main`/`Sub` compute over indivisible `work.Item` durations as $\max(\max_i t_i,\; \tfrac{1}{2}\sum_i t_i)$), red-blue pebble SRAM I/O bounds [[Hong & Kung 1981](#references), [Ballard et al. 2011](#references)], and collective link bounds [[Irony et al. 2004](#references)] using physical peaks only. The floor never accepts `Compiler` ($\alpha = 0$ by construction), so compiler regressions never masquerade as hardware limits.
-- **Timeline estimator:** one duration formula prices every hardware block as an interval, and the five-engine max-plus timeline [[Baccelli et al. 1992](#references)] evaluates traversal-order-invariant contention and reports hardware time and `compiler_gap` separately. Here `compiler_gap` measures modeled compiler-parameter sensitivity (`extra_sync` and `sram_reserve` spill) on the given graph, distinct from Stage-2 explicit lowering debt.
+- **Physics-only realized floor (`FloorScope`):** `cost.floor(schedule, visa, shape, machine)` computes the **realized VISA floor** (`FloorScope.REALIZED`) over lowered `VisaIr` work items (distinct from a logical workload floor `FloorScope.LOGICAL` independent of lowered layout/expansion) and propagates `FloorScope` onto `Certified`, `FloorHierarchy`, and CLI outputs. It combines Roofline compute ceilings [[Williams et al. 2009](#references)] (modeling dual-context `Main`/`Sub` compute per execution over single-execution duration $t_i$ and execution multiplicity $n_i$ as $\max(\max_i t_i,\; \tfrac{1}{2}\sum_i n_i t_i)$), red-blue pebble SRAM I/O bounds [[Hong & Kung 1981](#references), [Ballard et al. 2011](#references)], and collective link bounds [[Irony et al. 2004](#references)] using physical peaks only. The floor never accepts `Compiler` ($\alpha = 0$ by construction), so compiler regressions never masquerade as hardware limits.
+- **Timeline estimator:** `cost.events.expand` builds a coordinate-indexed `EventGraph` (with exact dataflow and cross-scope broadcast/join edges), one duration formula prices every hardware block as an interval, and the chronological five-engine discrete-event timeline [[Baccelli et al. 1992](#references)] evaluates bounded fixed-point contention with explicit `Convergence` (`CONVERGED`, `OSCILLATING`, `BUDGET_EXHAUSTED`) while reporting hardware time and `compiler_gap` separately. Here `compiler_gap` measures modeled compiler-parameter sensitivity (`extra_sync` and `sram_reserve` spill) on the given graph, distinct from Stage-2 explicit lowering debt.
 
 ## 5. Global search
 
@@ -225,12 +225,12 @@ Counterfactual relaxation scales a pool (`dm_scale >= 1.0`) or drops a law class
 
 ### Trusted computing base and guarantee boundaries
 
-`search/verify.py` (with `search/cover.py`) is the sole trusted computing base (**TCB**) [[Pnueli et al. 1998](#references), [McConnell et al. 2011](#references)] and never imports `ortools` or `optimization.csp`.
-It independently checks all four `Law`s, exact $(q, r)$ periodic wrap occupancy, unconditional modulo bounds, and disjoint `Envelope` covers.
+`search/verify.py` (with `search/cover.py` and `search/realize.py`) is the sole trusted computing base (**TCB**) [[Pnueli et al. 1998](#references), [McConnell et al. 2011](#references)] and never imports `ortools` or `optimization.csp`.
+It verifies modeled assignment legality (all four `Law`s, exact $(q, r)$ periodic wrap occupancy, unconditional modulo bounds, and disjoint `Envelope` covers) together with `SequenceMapping`-based realization equivalence (`check_realization`: exact per-regime ops, compute units, bidirectional tiled `Each` axes, and pipeline `Shift` offsets).
 
 | Guarantee | Owner | Verified by | Boundary |
 | --- | --- | --- | --- |
-| Assignment legality | `verify`, `cover` | Independent TCB | All four `Law`s, $(q, r)$ wrap, modulo bounds, loop transforms, disjoint `Envelope` cover, `Assignment`-to-`ScheduleIr` realization (`check_realization`) |
+| Modeled assignment legality & realization equivalence | `verify`, `cover`, `realize` | Independent TCB | All four `Law`s, $(q, r)$ wrap, modulo bounds, loop transforms, disjoint `Envelope` cover, and `SequenceMapping` realization equivalence (`check_realization`); compiler lowering correctness beyond the modeled IR stays with Stage 2–4 diffs |
 | Floor consistency | `verify`, `analyze` | Independent TCB | $\mathrm{floor}(s) \le P_s$ on every corner and $L_k \le U_k + 1\text{ ns}$ without clamping |
 | Floor soundness | `floor` | Physics derivation | Realized VISA floor (`FloorScope.REALIZED`) with item-level dual-context bound and $\alpha = 0$; sound iff modeled peaks bound silicon |
 | Solver optimality | `csp`, `partition` | Solver dual check | Dual bounds come from CP-SAT; any `Unknown` topology demotes `Optimal` to `Bounded` |

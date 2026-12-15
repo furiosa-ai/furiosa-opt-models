@@ -218,12 +218,14 @@ def carry_edges(sites: Sequence[RunSite], by_bind: Mapping[str, int]) -> list[tu
 def can_outer_shift(site: RunSite, one_trip: bool, hoisted: bool, inner_shift: bool) -> bool:
     """Returns `True` iff `site` is eligible for outer-loop `shift = 1` modulo pipelining."""
     run, enc = site.run, site.enclosing
-    direct = len(enc) == 1 or (len(enc) == 2 and enc[1].tile is not None)
-    if not run.operands and (hoisted or one_trip) and direct:
-        return True
     is_carry = site.hoist_kind in (HoistKind.CARRY_IN, HoistKind.CARRY_OUT)
     if inner_shift or not enc or (is_carry and hoisted):
         return False
+    direct_outer = (not hoisted and len(enc) == 1 and enc[0].tile is None) or (
+        (hoisted or one_trip) and len(enc) == 2 and enc[1].tile is not None
+    )
+    if not run.operands and direct_outer:
+        return True
     outer = enc[0]
     multi = site.outer_layers >= 2 if outer.tile is None else not one_trip
     elided_mid = len(enc) == 2 and outer.tile is None and enc[1].tile is not None and one_trip

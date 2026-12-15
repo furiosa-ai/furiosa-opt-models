@@ -57,6 +57,7 @@ from furiosa_opt_scheduler.search.program import (
     build,
     fission,
     law,
+    loops,
     spacetime,
 )
 from furiosa_opt_scheduler.search.program.assignment import (
@@ -68,7 +69,8 @@ from furiosa_opt_scheduler.search.program.loops import tile_candidates, tile_sca
 from furiosa_opt_scheduler.search.solver.synthesize import apply_assignment
 from furiosa_opt_scheduler.search.solver.synthesize.order import RunPlan, order_bundles
 from furiosa_opt_scheduler.search.solver.synthesize.pipeline import ShiftedRun, pipeline_each
-from furiosa_opt_scheduler.search.verify import check_assignment
+from furiosa_opt_scheduler.search.solver.synthesize.shift import collect_shifted, is_shifted_each
+from furiosa_opt_scheduler.search.verify import check_assignment, check_scope
 
 ONE = Broadcast(size=1)
 READ = work.HbmDirection.READ
@@ -3908,8 +3910,6 @@ def test_nested_hybrid_each_shift_and_hoisted_weight_scope() -> None:
     assert "rt + Shift" not in src
     assert "rq + Shift" not in src
 
-    from furiosa_opt_scheduler.search.verify import check_scope
-
     bad_loop = ScheduleIr(
         family="unit::bad_loop",
         chips=1,
@@ -3996,48 +3996,42 @@ def test_nested_hybrid_each_shift_and_hoisted_weight_scope() -> None:
 
 def test_branch_else_body_preserved_in_loops_and_shift() -> None:
     """`loops.collect_sites`, `collect_shifted`, and `is_shifted_each` traverse `else_body`."""
-    from furiosa_opt_scheduler.search.program import loops as prog_loops
-    from furiosa_opt_scheduler.search.solver.synthesize.shift import (
-        collect_shifted,
-        is_shifted_each,
-    )
-
-    r_then = Run(
+    run_then = Run(
         bind="a_next", op="OpA", named="op_a", position=(Index(var="l", shift=1),),
         operands=(), output="a_next", dma=Dma.TENSOR,
     )  # fmt: skip
-    r_else = Run(
+    run_else = Run(
         bind="b_next", op="OpB", named="op_b", position=(Index(var="l", shift=1),),
         operands=(), output="b_next", dma=Dma.TENSOR,
     )  # fmt: skip
-    br = Branch(
+    branch = Branch(
         axis="Row",
         threshold=32,
         reason=CapacityReason(resource=work.MemorySpace.DM, limit=65536),
-        then_body=(r_then,),
-        else_body=(r_else,),
+        then_body=(run_then,),
+        else_body=(run_else,),
     )
-    sites, _, _ = prog_loops.collect_sites((br,))
-    assert {s.run.named for s in sites} == {"op_a", "op_b"}
+    sites, _, _ = loops.collect_sites((branch,))
+    assert {site.run.named for site in sites} == {"op_a", "op_b"}
 
-    shifted = collect_shifted((br,), {}, "l")
-    assert {s.run.bind for s in shifted} == {"a_next", "b_next"}
+    shifted = collect_shifted((branch,), {}, "l")
+    assert {item.run.bind for item in shifted} == {"a_next", "b_next"}
 
     inner = Each(
         axis="Sub", tile=None, count="subs", var="s", carry="()",
-        bind="sub_out", init="()", result="()", body=(br,),
+        bind="sub_out", init="()", result="()", body=(branch,),
     )  # fmt: skip
-    ch0 = Choice(
+    choice_zero = Choice(
         ChoiceId(0), Tu.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM, 1, False, 1, (), 64
     )
     plans_both = {
-        ("op_a", "a"): RunPlan(ch0, shift=1, start=0, dual_unit=False, end=10),
-        ("op_b", "b"): RunPlan(ch0, shift=0, start=0, dual_unit=False, end=10),
+        ("op_a", "a"): RunPlan(choice_zero, shift=1, start=0, dual_unit=False, end=10),
+        ("op_b", "b"): RunPlan(choice_zero, shift=0, start=0, dual_unit=False, end=10),
     }
     assert not is_shifted_each(inner, plans_both)
     plans_all = {
-        ("op_a", "a"): RunPlan(ch0, shift=1, start=0, dual_unit=False, end=10),
-        ("op_b", "b"): RunPlan(ch0, shift=1, start=0, dual_unit=False, end=10),
+        ("op_a", "a"): RunPlan(choice_zero, shift=1, start=0, dual_unit=False, end=10),
+        ("op_b", "b"): RunPlan(choice_zero, shift=1, start=0, dual_unit=False, end=10),
     }
     assert is_shifted_each(inner, plans_all)
 

@@ -158,22 +158,22 @@ class ScopeChecker:
 
     def check_each(self, step: Each, env: ScopeEnv) -> tuple[Violations, ScopeEnv]:
         raw_init = step.init if step.init is not None else step.carry
-        viols = [
+        violations = [
             Violations.one(f"unbound init {tok!r} in each {step.axis}", f"scope.init.{step.axis}")
             for tok in unpack_names(raw_init)
             if self.is_unbound(tok, env.bound)
         ]
         init_slots, carry_slots = self.raw_slots(raw_init), self.raw_slots(step.carry)
         body_mem = dict(env.mem)
-        for i_tok, c_tok in zip(init_slots, carry_slots, strict=False):
-            if c_tok not in SKIP_TOKS and (im := self.memory(i_tok, env.mem)) is not None:
-                body_mem[c_tok] = im
+        for init_tok, carry_tok in zip(init_slots, carry_slots, strict=False):
+            if carry_tok not in SKIP_TOKS and (mem := self.memory(init_tok, env.mem)) is not None:
+                body_mem[carry_tok] = mem
         body_env = ScopeEnv(
             env.loops | {step.var}, env.bound | frozenset(unpack_names(step.carry)), body_mem
         )
-        body_v, end_env = self.walk(step.body, body_env)
-        viols.append(body_v)
-        viols.extend(
+        body_violations, end_env = self.walk(step.body, body_env)
+        violations.append(body_violations)
+        violations.extend(
             Violations.one(
                 f"unbound result {tok!r} in each {step.axis}", f"scope.result.{step.axis}"
             )
@@ -181,38 +181,40 @@ class ScopeChecker:
             if self.is_unbound(tok, end_env.bound)
         )
         res_slots = self.raw_slots(step.result)
-        for i_tok, r_tok in zip(init_slots, res_slots, strict=False):
-            im, rm = self.memory(i_tok, env.mem), self.memory(r_tok, end_env.mem)
+        for init_tok, res_tok in zip(init_slots, res_slots, strict=False):
+            init_mem, res_mem = self.memory(init_tok, env.mem), self.memory(res_tok, end_env.mem)
             if (
-                im is not None
-                and rm is not None
-                and im != rm
-                and (step.axis, im, rm) not in self.allowed_carry
+                init_mem is not None
+                and res_mem is not None
+                and init_mem != res_mem
+                and (step.axis, init_mem, res_mem) not in self.allowed_carry
             ):
-                msg = f"carry residency mismatch: {i_tok} ({im}) vs {r_tok} ({rm})"
-                viols.append(Violations.one(msg, f"scope.carry.{step.axis}"))
-        nxt_mem = dict(env.mem)
-        for b_tok, s_tok in zip(self.raw_slots(step.bind), res_slots or init_slots, strict=False):
-            if b_tok not in SKIP_TOKS and (sm := self.memory(s_tok, end_env.mem)) is not None:
-                nxt_mem[b_tok] = sm
-        nxt = ScopeEnv(env.loops, env.bound | frozenset(unpack_names(step.bind)), nxt_mem)
-        return reduce(Violations.combine, viols, Violations()), nxt
+                msg = f"carry residency mismatch: {init_tok} ({init_mem}) vs {res_tok} ({res_mem})"
+                violations.append(Violations.one(msg, f"scope.carry.{step.axis}"))
+        next_mem = dict(env.mem)
+        for bind_tok, src_tok in zip(
+            self.raw_slots(step.bind), res_slots or init_slots, strict=False
+        ):
+            if bind_tok not in SKIP_TOKS and (mem := self.memory(src_tok, end_env.mem)) is not None:
+                next_mem[bind_tok] = mem
+        next_env = ScopeEnv(env.loops, env.bound | frozenset(unpack_names(step.bind)), next_mem)
+        return reduce(Violations.combine, violations, Violations()), next_env
 
     def walk(self, steps: tuple[Step, ...], env: ScopeEnv) -> tuple[Violations, ScopeEnv]:
-        acc, cur = Violations(), env
+        acc, current = Violations(), env
         for step in steps:
             match step:
                 case Run():
-                    v, cur = self.check_run(step, cur)
-                    acc = acc.combine(v)
+                    step_violations, current = self.check_run(step, current)
+                    acc = acc.combine(step_violations)
                 case Each():
-                    v, cur = self.check_each(step, cur)
-                    acc = acc.combine(v)
+                    step_violations, current = self.check_each(step, current)
+                    acc = acc.combine(step_violations)
                 case Branch():
-                    tv, _ = self.walk(step.then_body, cur)
-                    ev, _ = self.walk(step.else_body, cur)
-                    acc = acc.combine(tv).combine(ev)
-        return acc, cur
+                    then_violations, _ = self.walk(step.then_body, current)
+                    else_violations, _ = self.walk(step.else_body, current)
+                    acc = acc.combine(then_violations).combine(else_violations)
+        return acc, current
 
 
 def check_scope(schedule: ScheduleIr, base: ScheduleIr | None = None) -> Violations:
@@ -222,11 +224,11 @@ def check_scope(schedule: ScheduleIr, base: ScheduleIr | None = None) -> Violati
         ScopeChecker.free_inputs(base.body) if base is not None else frozenset()
     )
     seed = base_free | frozenset(
-        t.name for t in schedule.tensors
-        if t.name not in checker.all_defs and t.name not in checker.next_bases
+        tensor.name for tensor in schedule.tensors
+        if tensor.name not in checker.all_defs and tensor.name not in checker.next_bases
     )  # fmt: skip
     env = ScopeEnv(
         frozenset(), seed, {nm: checker.tensor_mem[nm] for nm in seed if nm in checker.tensor_mem}
     )
-    viols, _ = checker.walk(schedule.body, env)
-    return viols
+    violations, _ = checker.walk(schedule.body, env)
+    return violations

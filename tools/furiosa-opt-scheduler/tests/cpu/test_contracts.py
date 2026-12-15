@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import product
 from pathlib import Path
 
@@ -11,6 +11,7 @@ import pytest
 from pydantic import ValidationError
 
 from furiosa_opt_scheduler import cli, cost, search
+from furiosa_opt_scheduler.cost.floor import WorkTotals
 from furiosa_opt_scheduler.ir import mapping, rl, schedule, visa, work
 from furiosa_opt_scheduler.ir.mapping import (
     At as MapAt,
@@ -2675,31 +2676,31 @@ def test_render_multi_input_and_compiler_code_limit() -> None:
     assert "kv_cache: S::Handle<mapping::KvCacheHbm>," in src
     assert "state: S::Handle<mapping::StateDm>," in src
 
-    comp = Compiler()
-    m = Machine()
-    assert comp.code_limit == 0x280000
-    assert comp.code_budget(m) == 0x280000
+    compiler = Compiler()
+    machine = Machine()
+    assert compiler.code_limit == 0x280000
+    assert compiler.code_budget(machine) == 0x280000
     rlir_over = RlIr(RlSchema.V2, "step", 1, work.Graph((), ()), (0x280000 + 64,), 1)
-    d_default = diff.diff(visa.VisaIr("step", 1, work.Graph((), ())), rlir_over, m)
-    d_compiler = diff.diff(visa.VisaIr("step", 1, work.Graph((), ())), rlir_over, m, compiler=comp)
-    assert d_default.overflow_pes == ()
-    assert d_compiler.overflow_pes == (diff.CodeOverflow(0, 0x280000 + 64, 0x280000),)
+    default_diff = diff.diff(visa.VisaIr("step", 1, work.Graph((), ())), rlir_over, machine)
+    compiler_diff = diff.diff(
+        visa.VisaIr("step", 1, work.Graph((), ())), rlir_over, machine, compiler=compiler
+    )
+    assert default_diff.overflow_pes == ()
+    assert compiler_diff.overflow_pes == (diff.CodeOverflow(0, 0x280000 + 64, 0x280000),)
 
-    from furiosa_opt_scheduler.cost.floor import WorkTotals
-
-    wt_a = WorkTotals(hbm=100.0, dpe=2.0, max_dpe=2.0)
-    wt_b = WorkTotals(hbm=50.0, dpe=5.0, max_dpe=5.0)
-    assert WorkTotals().combine(wt_a) == wt_a and wt_a.combine(WorkTotals()) == wt_a
-    assert wt_a.combine(wt_b) == WorkTotals(hbm=150.0, dpe=7.0, max_dpe=5.0)
+    left = WorkTotals(hbm=100.0, dpe=2.0, max_dpe=2.0)
+    right = WorkTotals(hbm=50.0, dpe=5.0, max_dpe=5.0)
+    assert WorkTotals().combine(left) == left and left.combine(WorkTotals()) == left
+    assert left.combine(right) == WorkTotals(hbm=150.0, dpe=7.0, max_dpe=5.0)
 
 
 def test_floor_dual_context_single_origin_split_items() -> None:
     """Two independent 40 us `work.Dpe` items sharing one origin yield a 40 us realized floor."""
-    m = Machine()
-    macs_40us = round(40e-6 * m.chip.cluster.pe.tu.dpe.peak_fp8)
+    machine = Machine()
+    macs_40us = round(40e-6 * machine.chip.cluster.pe.tu.dpe.peak_fp8)
     one = Broadcast(size=1)
     run = Run(bind="y", op="MM", named="mm", position=(At(step=0),), operands=(), output="y")
-    sched = ScheduleIr(
+    schedule_ir = ScheduleIr(
         family="unit::dual_ctx_floor",
         chips=1,
         counts=(),
@@ -2708,7 +2709,7 @@ def test_floor_dual_context_single_origin_split_items() -> None:
         ),
         body=(run,),
     )
-    vir = visa.VisaIr(
+    visa_ir = visa.VisaIr(
         "dual_ctx",
         1,
         work.Graph(
@@ -2719,33 +2720,74 @@ def test_floor_dual_context_single_origin_split_items() -> None:
             (),
         ),
     )
-    fl = cost.floor(sched, vir, cost.Shape(()), m)
-    assert fl.bottleneck is cost.Resource.DPE
-    assert fl.scope is cost.FloorScope.REALIZED
-    assert fl.duration.microseconds == pytest.approx(40.0, rel=1e-6)
+    floor_bound = cost.floor(schedule_ir, visa_ir, cost.Shape(()), machine)
+    assert floor_bound.bottleneck is cost.Resource.DPE
+    assert floor_bound.scope is cost.FloorScope.REALIZED
+    assert floor_bound.duration.microseconds == pytest.approx(40.0, rel=1e-6)
     assert cost.Floor(Duration(10.0), cost.Resource.HBM).scope is cost.FloorScope.REALIZED
+
+
+def test_floor_separates_single_execution_from_loop_multiplicity() -> None:
+    """Four independent 10 us DPE loop iterations yield `max(10, 40/2) = 20 us`, not `40 us`."""
+    machine = Machine()
+    macs_10us = round(10e-6 * machine.chip.cluster.pe.tu.dpe.peak_fp8)
+    one = Broadcast(size=1)
+    run_mm = Run(
+        bind="y",
+        op="MM",
+        named="mm",
+        position=(Index(var="k"),),
+        operands=(),
+        output="y",
+        tu=Tu.MAIN,
+    )
+    loop = Each(axis="Layer", tile=None, count="layers", var="k", carry="()", body=(run_mm,))
+    schedule_ir = ScheduleIr(
+        family="unit::loop_mult_floor",
+        chips=1,
+        counts=(("Layer", "layers", 4),),
+        tensors=(
+            DmTensor(name="y", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=one),
+        ),
+        body=(loop,),
+    )
+    visa_ir = visa.VisaIr(
+        "loop_mult",
+        1,
+        work.Graph((work.Dpe("mm", macs_10us, Scalar.F8E4M3, work.ComputeUnit.MAIN),), ()),
+    )
+    floor_bound = cost.floor(schedule_ir, visa_ir, cost.Shape((("Layer", 4),)), machine)
+    assert floor_bound.bottleneck is cost.Resource.DPE
+    assert floor_bound.scope is cost.FloorScope.REALIZED
+    assert floor_bound.duration.microseconds == pytest.approx(20.0, rel=1e-6)
 
 
 def test_timeline_contention_permutation_invariant() -> None:
     """Independent `Hbm` and `Dpe` ready at t=0 yield identical total and spans in either order."""
-    m = Machine()
+    machine = Machine()
     hbm = work.Hbm("h", 32 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.TDMA)
     dpe = work.Dpe("d", 4 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN)
-    solo = cost.estimate(visa.VisaIr("solo", 1, work.Graph((dpe,), ())), cost.Shape(()), m)
-    t_hd = cost.estimate(visa.VisaIr("hd", 1, work.Graph((hbm, dpe), ())), cost.Shape(()), m)
-    t_dh = cost.estimate(visa.VisaIr("dh", 1, work.Graph((dpe, hbm), ())), cost.Shape(()), m)
-    assert t_hd.total == t_dh.total
-    sp_hd = {sp.origin: (sp.start, sp.end) for sp in t_hd.spans}
-    sp_dh = {sp.origin: (sp.start, sp.end) for sp in t_dh.spans}
-    assert sp_hd == sp_dh
-    assert sp_hd["d"][1].midpoint > solo.total.midpoint
+    solo = cost.estimate(visa.VisaIr("solo", 1, work.Graph((dpe,), ())), cost.Shape(()), machine)
+    forward_tl = cost.estimate(
+        visa.VisaIr("hd", 1, work.Graph((hbm, dpe), ())), cost.Shape(()), machine
+    )
+    reverse_tl = cost.estimate(
+        visa.VisaIr("dh", 1, work.Graph((dpe, hbm), ())), cost.Shape(()), machine
+    )
+    assert forward_tl.total == reverse_tl.total
+    assert forward_tl.convergence is cost.Convergence.CONVERGED
+    assert reverse_tl.convergence is cost.Convergence.CONVERGED
+    forward_spans = {span.origin: (span.start, span.end) for span in forward_tl.spans}
+    reverse_spans = {span.origin: (span.start, span.end) for span in reverse_tl.spans}
+    assert forward_spans == reverse_spans
+    assert forward_spans["d"][1].midpoint > solo.total.midpoint
 
 
-def test_timeline_expand_replicates_visa_edges_per_occurrence() -> None:
-    """A 3-trip `Each` loop preserves intra-iteration VISA-only edges on `#0`, `#1`, and `#2`."""
-    m = Machine()
+def test_timeline_expand_replicates_visa_edges_by_coordinate() -> None:
+    """A 3-trip `Each` loop preserves intra-iteration VISA-only edges by exact `coord`."""
+    machine = Machine()
     one = Broadcast(size=1)
-    r_a = Run(
+    run_a = Run(
         bind="a",
         op="Load",
         named="a",
@@ -2754,7 +2796,7 @@ def test_timeline_expand_replicates_visa_edges_per_occurrence() -> None:
         output="a",
         dma=Dma.TENSOR,
     )
-    r_b = Run(
+    run_b = Run(
         bind="b",
         op="MM",
         named="b",
@@ -2763,15 +2805,8 @@ def test_timeline_expand_replicates_visa_edges_per_occurrence() -> None:
         output="b",
         tu=Tu.MAIN,
     )
-    loop = Each(
-        axis="Row",
-        tile=None,
-        count="rows",
-        var="r",
-        carry="()",
-        body=(r_a, r_b),
-    )
-    sched = ScheduleIr(
+    loop = Each(axis="Row", tile=None, count="rows", var="r", carry="()", body=(run_a, run_b))
+    schedule_ir = ScheduleIr(
         family="unit::visa_edges",
         chips=1,
         counts=(("Row", "rows", 3),),
@@ -2781,7 +2816,7 @@ def test_timeline_expand_replicates_visa_edges_per_occurrence() -> None:
         ),
         body=(loop,),
     )
-    vir = visa.VisaIr(
+    visa_ir = visa.VisaIr(
         "edges",
         1,
         work.Graph(
@@ -2792,23 +2827,134 @@ def test_timeline_expand_replicates_visa_edges_per_occurrence() -> None:
             (work.Edge(source="a", target="b", reason="order"),),
         ),
     )
-    graph = cost.timeline.expand(sched, vir, cost.Shape((("Row", 3),)))
-    pairs = {(e.source, e.target) for e in graph.edges}
-    assert {("a", "b"), ("a#1", "b#1"), ("a#2", "b#2")} <= pairs
+    event_graph = cost.expand(schedule_ir, visa_ir, cost.Shape((("Row", 3),)))
+    edge_coords = {
+        (
+            event_graph.events[src].origin,
+            event_graph.events[src].coord,
+            event_graph.events[dst].origin,
+            event_graph.events[dst].coord,
+        )
+        for src, dst in event_graph.edges
+    }
+    expected_coords = {
+        ("a", (("Row", iteration),), "b", (("Row", iteration),)) for iteration in range(3)
+    }
+    assert expected_coords == edge_coords
+    assert all("#" not in event.origin for event in event_graph.events)
 
-    tl = cost.estimate(sched, cost.Shape((("Row", 3),)), m, visa=vir)
-    by_orig = {sp.origin: sp for sp in tl.spans}
-    for suf in ("", "#1", "#2"):
-        assert by_orig[f"b{suf}"].start.lower >= by_orig[f"a{suf}"].end.lower
+    timeline = cost.estimate(schedule_ir, cost.Shape((("Row", 3),)), machine, visa=visa_ir)
+    assert timeline.convergence is cost.Convergence.CONVERGED
+    by_coord = {(span.origin, span.coord): span for span in timeline.spans}
+    for iteration in range(3):
+        coord = (("Row", iteration),)
+        assert by_coord[("b", coord)].start.lower >= by_coord[("a", coord)].end.lower
+
+
+@pytest.mark.parametrize("direction", ["broadcast", "join"])
+def test_event_graph_cross_scope_broadcast_and_join_edges(direction: str) -> None:
+    """`EventGraph` connects outer->inner broadcast and inner->outer join VISA-only edges."""
+    one = Broadcast(size=1)
+    run_outer = Run(
+        bind="outer",
+        op="Load",
+        named="outer",
+        position=(At(step=0),),
+        operands=(),
+        output="outer",
+        dma=Dma.TENSOR,
+    )
+    run_inner = Run(
+        bind="inner",
+        op="MM",
+        named="inner",
+        position=(Index(var="r"),),
+        operands=(),
+        output="inner",
+        tu=Tu.MAIN,
+    )
+    loop = Each(axis="Row", tile=None, count="rows", var="r", carry="()", body=(run_inner,))
+    body = (run_outer, loop) if direction == "broadcast" else (loop, run_outer)
+    schedule_ir = ScheduleIr(
+        family=f"unit::{direction}",
+        chips=1,
+        counts=(("Row", "rows", 3),),
+        tensors=(
+            DmTensor(
+                name="outer", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=one
+            ),
+            DmTensor(
+                name="inner", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=one
+            ),
+        ),
+        body=body,
+    )
+    edge = (
+        work.Edge(source="outer", target="inner", reason="order")
+        if direction == "broadcast"
+        else work.Edge(source="inner", target="outer", reason="order")
+    )
+    visa_ir = visa.VisaIr(
+        direction,
+        1,
+        work.Graph(
+            (
+                work.Hbm("outer", 4 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.TDMA),
+                work.Dpe("inner", 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (edge,),
+        ),
+    )
+    event_graph = cost.expand(schedule_ir, visa_ir, cost.Shape((("Row", 3),)))
+    pairs = {
+        (
+            event_graph.events[src].origin,
+            event_graph.events[src].coord,
+            event_graph.events[dst].origin,
+            event_graph.events[dst].coord,
+        )
+        for src, dst in event_graph.edges
+    }
+    if direction == "broadcast":
+        assert pairs == {("outer", (), "inner", (("Row", idx),)) for idx in range(3)}
+    else:
+        assert pairs == {("inner", (("Row", idx),), "outer", ()) for idx in range(3)}
+
+
+def test_timeline_convergence_detects_oscillation() -> None:
+    """`simulate` reports `Convergence.OSCILLATING` when contention modes revisit a prior state."""
+    machine = Machine()
+    events = (
+        cost.Event("e0", (), work.Sram("e0", 2097152, 8, False, cross_pe=True)),
+        cost.Event("e1", (), work.Ve("e1", 10**9, 1, work.ComputeUnit.MAIN)),
+        cost.Event("e2", (), work.Ve("e2", 2 * 10**8, 1, work.ComputeUnit.SUB)),
+        cost.Event(
+            "e3", (), work.Hbm("e3", 2097152, 256, work.HbmDirection.READ, work.Engine.TDMA)
+        ),
+        cost.Event("e4", (), work.Ve("e4", 2 * 10**9, 1, work.ComputeUnit.SUB)),
+        cost.Event(
+            "e5", (), work.Hbm("e5", 8388608, 256, work.HbmDirection.READ, work.Engine.TDMA)
+        ),
+        cost.Event(
+            "e6", (), work.Hbm("e6", 8388608, 256, work.HbmDirection.READ, work.Engine.TDMA)
+        ),
+        cost.Event("e7", (), work.Sram("e7", 2097152, 8, False, cross_pe=True)),
+        cost.Event("e8", (), work.Hbm("e8", 8388608, 256, work.HbmDirection.RW, work.Engine.TDMA)),
+    )
+    edges = ((0, 8), (1, 3), (1, 4), (1, 6), (2, 5), (2, 6), (2, 8), (3, 6), (4, 7), (5, 8))
+    spans, total, convergence = cost.simulate(
+        cost.EventGraph(events, edges), machine, Interval.ZERO
+    )
+    assert len(spans) == len(events)
+    assert total.lower.microseconds > 0.0
+    assert convergence is cost.Convergence.OSCILLATING
 
 
 def test_verify_rejects_tampered_emitted_schedule_realization() -> None:
-    """`verify()` rejects emitted schedules whose `Each.tile` or `Run` unit mismatches witness."""
-    from dataclasses import replace as dc_replace
-
-    m = Machine()
+    """`verify()` rejects tampered tile, unit, dropped op, dropped tile, bogus tile, and shift."""
+    machine = Machine()
     one = Broadcast(size=1)
-    r_a = Run(
+    run_mm = Run(
         bind="x",
         op="MM",
         named="mm",
@@ -2818,15 +2964,8 @@ def test_verify_rejects_tampered_emitted_schedule_realization() -> None:
         axes=(("Row", IteratorKind.PARALLEL),),
         tu=Tu.MAIN,
     )
-    loop = Each(
-        axis="Row",
-        tile=32,
-        count="rows",
-        var="t",
-        carry="()",
-        body=(r_a,),
-    )
-    sched = ScheduleIr(
+    loop = Each(axis="Row", tile=32, count="rows", var="t", carry="()", body=(run_mm,))
+    schedule_ir = ScheduleIr(
         family="unit::realize",
         chips=1,
         counts=(("Row", "rows", 128),),
@@ -2842,40 +2981,211 @@ def test_verify_rejects_tampered_emitted_schedule_realization() -> None:
         ),
         body=(loop,),
     )
-    vir = visa.VisaIr(
+    visa_ir = visa.VisaIr(
         "realize",
         1,
         work.Graph((work.Dpe("mm", 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),), ()),
     )
-    env = Envelope((AxisRange("Row", range(128, 129)),))
-    out = search.solve(sched, vir, env, m, Duration.parse("2s"))
-    assert isinstance(out, search.Optimal | search.Bounded)
-    assert isinstance(search.verify(out, sched, vir, env, m), Ok)
+    envelope = Envelope((AxisRange("Row", range(128, 129)),))
+    outcome = search.solve(schedule_ir, visa_ir, envelope, machine, Duration.parse("2s"))
+    assert isinstance(outcome, search.Optimal | search.Bounded)
+    verified = search.verify(outcome, schedule_ir, visa_ir, envelope, machine)
+    assert isinstance(verified, Ok)
+    assert verified.value.floor_scope is cost.FloorScope.REALIZED
 
-    em_loop = out.schedule.body[0]
-    assert isinstance(em_loop, Each) and em_loop.tile is not None
-    bad_tile_loop = em_loop.model_copy(update={"tile": em_loop.tile * 2})
-    bad_tile_out = dc_replace(
-        out, schedule=out.schedule.model_copy(update={"body": (bad_tile_loop,)})
+    emitted_loop = outcome.schedule.body[0]
+    assert isinstance(emitted_loop, Each) and emitted_loop.tile is not None
+    bad_tile_loop = emitted_loop.model_copy(update={"tile": emitted_loop.tile * 2})
+    bad_tile_out = replace(
+        outcome, schedule=outcome.schedule.model_copy(update={"body": (bad_tile_loop,)})
     )
-    res_tile = search.verify(bad_tile_out, sched, vir, env, m)
-    assert isinstance(res_tile, Err) and res_tile.error.site == "realization.tile.Row"
+    tile_result = search.verify(bad_tile_out, schedule_ir, visa_ir, envelope, machine)
+    assert isinstance(tile_result, Err) and tile_result.error.site == "realization.tile.Row"
 
-    em_run = em_loop.body[0]
-    assert isinstance(em_run, Run) and isinstance(em_run.method, DirectMethod)
-    flipped = Tu.SUB if em_run.method.tu is Tu.MAIN else Tu.MAIN
-    bad_unit_loop = em_loop.model_copy(
-        update={"body": (em_run.model_copy(update={"tu": flipped, "exec_method": None}),)}
+    dropped_tile_loop = emitted_loop.model_copy(update={"tile": None})
+    dropped_tile_out = replace(
+        outcome, schedule=outcome.schedule.model_copy(update={"body": (dropped_tile_loop,)})
     )
-    bad_unit_out = dc_replace(
-        out, schedule=out.schedule.model_copy(update={"body": (bad_unit_loop,)})
-    )
-    res_unit = search.verify(bad_unit_out, sched, vir, env, m)
-    assert isinstance(res_unit, Err) and res_unit.error.site == "realization.unit.mm"
+    dropped_tile_result = search.verify(dropped_tile_out, schedule_ir, visa_ir, envelope, machine)
+    assert isinstance(dropped_tile_result, Err)
+    assert dropped_tile_result.error.site == "realization.tile.Row"
 
-    bad_drop_loop = em_loop.model_copy(update={"body": ()})
-    bad_drop_out = dc_replace(
-        out, schedule=out.schedule.model_copy(update={"body": (bad_drop_loop,)})
+    bogus_tile_loop = Each(
+        axis="Bogus", tile=16, count="bogus", var="b", carry="()", body=(emitted_loop,)
     )
-    res_drop = search.verify(bad_drop_out, sched, vir, env, m)
-    assert isinstance(res_drop, Err) and res_drop.error.site == "realization.op.mm"
+    bogus_tile_out = replace(
+        outcome, schedule=outcome.schedule.model_copy(update={"body": (bogus_tile_loop,)})
+    )
+    bogus_tile_result = search.verify(bogus_tile_out, schedule_ir, visa_ir, envelope, machine)
+    assert isinstance(bogus_tile_result, Err)
+    assert bogus_tile_result.error.site == "realization.tile.Bogus"
+
+    emitted_run = emitted_loop.body[0]
+    assert isinstance(emitted_run, Run) and isinstance(emitted_run.method, DirectMethod)
+    flipped = Tu.SUB if emitted_run.method.tu is Tu.MAIN else Tu.MAIN
+    bad_unit_loop = emitted_loop.model_copy(
+        update={"body": (emitted_run.model_copy(update={"tu": flipped, "exec_method": None}),)}
+    )
+    bad_unit_out = replace(
+        outcome, schedule=outcome.schedule.model_copy(update={"body": (bad_unit_loop,)})
+    )
+    unit_result = search.verify(bad_unit_out, schedule_ir, visa_ir, envelope, machine)
+    assert isinstance(unit_result, Err) and unit_result.error.site == "realization.unit.mm"
+
+    bad_drop_loop = emitted_loop.model_copy(update={"body": ()})
+    bad_drop_out = replace(
+        outcome, schedule=outcome.schedule.model_copy(update={"body": (bad_drop_loop,)})
+    )
+    drop_result = search.verify(bad_drop_out, schedule_ir, visa_ir, envelope, machine)
+    assert isinstance(drop_result, Err) and drop_result.error.site == "realization.op.mm"
+
+    run_load = Run(
+        bind="w",
+        op="Load",
+        named="lw",
+        position=(Index(var="l"),),
+        operands=(),
+        output="w",
+        dma=Dma.TENSOR,
+    )
+    run_comp = Run(
+        bind="y",
+        op="MM",
+        named="comp",
+        position=(Index(var="l"),),
+        operands=(Operand(name="w"),),
+        output="y",
+        tu=Tu.MAIN,
+    )
+    pipe_loop = Each(
+        axis="Layer",
+        tile=None,
+        count="layers",
+        var="l",
+        carry="y",
+        bind="out",
+        init="y",
+        result="y",
+        body=(run_load, run_comp),
+    )
+    pipe_sched = ScheduleIr(
+        family="unit::pipe_shift",
+        chips=1,
+        counts=(("Layer", "layers", 4),),
+        tensors=(
+            DmTensor(name="w", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=one),
+            DmTensor(name="y", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=one),
+        ),
+        body=(pipe_loop,),
+    )
+    pipe_visa = visa.VisaIr(
+        "pipe_shift",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lw", 16 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.TDMA),
+                work.Dpe("comp", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    pipe_env = Envelope(())
+    pipe_out = search.solve(pipe_sched, pipe_visa, pipe_env, machine, Duration.parse("2s"))
+    assert isinstance(pipe_out, search.Optimal | search.Bounded)
+    assert isinstance(search.verify(pipe_out, pipe_sched, pipe_visa, pipe_env, machine), Ok)
+
+    def strip_shifts(steps: tuple[schedule.Step, ...]) -> tuple[schedule.Step, ...]:
+        cleaned: list[schedule.Step] = []
+        for step in steps:
+            if isinstance(step, Run):
+                pos = tuple(
+                    Index(var=coord.var, shift=0) if isinstance(coord, Index) else coord
+                    for coord in step.position
+                )
+                cleaned.append(step.model_copy(update={"position": pos}))
+            elif isinstance(step, Each):
+                cleaned.append(step.model_copy(update={"body": strip_shifts(step.body)}))
+            else:
+                cleaned.append(step)
+        return tuple(cleaned)
+
+    stripped_out = replace(
+        pipe_out,
+        schedule=pipe_out.schedule.model_copy(
+            update={"body": strip_shifts(pipe_out.schedule.body)}
+        ),
+    )
+    shift_result = search.verify(stripped_out, pipe_sched, pipe_visa, pipe_env, machine)
+    assert isinstance(shift_result, Err) and shift_result.error.site == "realization.shift.lw"
+
+
+def test_floor_scope_propagates_to_certified_hierarchy_and_cli(
+    fixtures_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """`FloorScope` provenance flows into `Certified`, `FloorHierarchy`, `RenderedSchedule`, CLI."""
+    sched_path, visa_path = fixtures_dir / "schedule.json", fixtures_dir / "visa.json"
+    schedule_ir = ScheduleIr.model_validate_json(sched_path.read_text(encoding="utf-8"))
+    loaded_visa = visa.load(visa_path)
+    assert isinstance(loaded_visa, Ok)
+    solved = cli.solve(schedule_ir, visa=loaded_visa.value, budget=Duration.parse("2s"))
+    assert isinstance(solved, Ok) and isinstance(solved.value, cli.RenderedSchedule)
+    assert solved.value.floor_scope is cost.FloorScope.REALIZED
+    assert solved.value.floor_ratio is not None and solved.value.floor_ratio >= 1.0
+
+    exit_code = cli.main(
+        ["scheduler", "solve", str(sched_path), "--visa", str(visa_path), "--budget", "2s"]
+    )
+    assert exit_code == cli.ExitCode.OK
+    captured = capsys.readouterr()
+    assert "floor_scope=realized" in captured.err
+
+    analyzed = cli.analyze(schedule_ir, visa=loaded_visa.value, budget=Duration.parse("2s"))
+    assert isinstance(analyzed, Ok) and isinstance(analyzed.value, cli.AnalysisOutcome)
+    assert analyzed.value.hierarchy is not None
+    assert analyzed.value.hierarchy.floor_scope is cost.FloorScope.REALIZED
+
+
+def test_visa_tensor_dma_sram_redistribute_lowers_to_cross_cluster_sram(tmp_path: Path) -> None:
+    """`TensorDmaSramRedistribute` lowers onto `work.Sram(..., cross_cluster=True)`."""
+    doc = {
+        "functions": {
+            "redist": {
+                "body": [
+                    {
+                        "metadata": {"origin": "cluster_swap_0"},
+                        "kind": {
+                            "TensorOp": {
+                                "TensorDmaSramRedistribute": {
+                                    "args": {
+                                        "output_element_type": "BFloat16",
+                                        "output_shape": {
+                                            "region": "Sram",
+                                            "mappings": {
+                                                "Chip": {"Broadcast": {"size": 1}},
+                                                "Cluster": {"Broadcast": {"size": 2}},
+                                                "Partitioning": {"Broadcast": {"size": 256}},
+                                                "InSlice": {"Broadcast": {"size": 1024}},
+                                            },
+                                        },
+                                    },
+                                    "input": 1,
+                                    "output": {"Fresh": {"result": 2}},
+                                }
+                            }
+                        },
+                    }
+                ]
+            }
+        }
+    }
+    visa_path = tmp_path / "redist.visa.json"
+    visa_path.write_text(json.dumps(doc), encoding="utf-8")
+    loaded = visa.load(visa_path)
+    assert isinstance(loaded, Ok)
+    items = loaded.value.by_origin("cluster_swap_0")
+    assert len(items) == 1
+    assert isinstance(items[0], work.Sram)
+    assert items[0].cross_cluster is True
+    assert items[0].bytes_count == 2 * 256 * 1024 * 2
+    assert items[0].active_pes == 8
+    assert items[0].active_slices == 512

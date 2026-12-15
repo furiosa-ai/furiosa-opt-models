@@ -72,7 +72,11 @@ def solve(
                 return Err(CliError(ExitCode.MODEL_INVALID, f"model invalid: {reason}"))
             case (search.Optimal() | search.Bounded()) as outcome:
                 match search.verify(outcome, sched_ir, visa, envelope, target).map(
-                    lambda cert: RenderedSchedule(text=schedule.render(cert.schedule))
+                    lambda certified: RenderedSchedule(
+                        text=schedule.render(certified.schedule),
+                        floor_scope=certified.floor_scope,
+                        floor_ratio=certified.floor_ratio,
+                    )
                 ):
                     case Err(err):
                         msg = f"verification failed ({err.site}): {err.reason}"

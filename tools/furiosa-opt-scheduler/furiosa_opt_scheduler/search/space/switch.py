@@ -32,85 +32,104 @@ def configs(
 
     pe_slices, pes = machine.chip.cluster.pe.slices, machine.chip.cluster.pes
     cluster_slices = pes * pe_slices
-    s_sl, d_sl = delta.src_slice, delta.dst_slice
-    s_el, d_el = delta.src_elem, delta.dst_elem
-    s_out, s_in = split(s_sl)
-    d_out, d_in = split(d_sl)
-    s_sl_sz, d_sl_sz = max(1, s_sl.allocated(sizes)), max(1, d_sl.allocated(sizes))
-    s_out_sz, s_in_sz = max(1, s_out.allocated(sizes)), max(1, s_in.allocated(sizes))
-    d_out_sz, d_in_sz = max(1, d_out.allocated(sizes)), max(1, d_in.allocated(sizes))
-    fits = d_sl_sz <= cluster_slices
+    source_slice, target_slice = delta.src_slice, delta.dst_slice
+    source_elem, target_elem = delta.src_elem, delta.dst_elem
+    src_out, src_in = split(source_slice)
+    dst_out, dst_in = split(target_slice)
+    src_slice_sz = max(1, source_slice.allocated(sizes))
+    dst_slice_sz = max(1, target_slice.allocated(sizes))
+    src_out_sz, src_in_sz = max(1, src_out.allocated(sizes)), max(1, src_in.allocated(sizes))
+    dst_out_sz, dst_in_sz = max(1, dst_out.allocated(sizes)), max(1, dst_in.allocated(sizes))
+    fits = dst_slice_sz <= cluster_slices
     found: list[tuple[ly.SwitchConfig, int]] = []
 
-    if d_out == s_out and d_in == s_in and s_sl_sz == d_sl_sz and fits:
+    if dst_out == src_out and dst_in == src_in and src_slice_sz == dst_slice_sz and fits:
         found.append((ly.Forwarding(), 1))
 
     if (
-        isinstance(d_out, Broadcast)
-        and d_out.size > 1
-        and d_in == s_in
-        and s_out_sz <= d_out.size
-        and d_out.size * d_in_sz <= cluster_slices
+        isinstance(dst_out, Broadcast)
+        and dst_out.size > 1
+        and dst_in == src_in
+        and src_out_sz <= dst_out.size
+        and dst_out.size * dst_in_sz <= cluster_slices
     ):
         found.append(
-            (ly.Broadcast1(slice1=d_out.size, slice0=d_in_sz), min(pes, max(2, d_out.size)))
+            (ly.Broadcast1(slice1=dst_out.size, slice0=dst_in_sz), min(pes, max(2, dst_out.size)))
         )
-    elif isinstance(d_sl, Broadcast) and 1 < d_sl.size <= pe_slices and s_sl == Broadcast(size=1):
-        found.append((ly.Broadcast1(slice1=d_sl.size, slice0=1), min(pes, max(2, d_sl.size))))
+    elif (
+        isinstance(target_slice, Broadcast)
+        and 1 < target_slice.size <= pe_slices
+        and source_slice == Broadcast(size=1)
+    ):
+        found.append(
+            (ly.Broadcast1(slice1=target_slice.size, slice0=1), min(pes, max(2, target_slice.size)))
+        )
 
-    b01_ok = (d_out == s_out and s_in_sz <= d_in_sz) or (
-        isinstance(d_out, Broadcast)
+    b01_ok = (dst_out == src_out and src_in_sz <= dst_in_sz) or (
+        isinstance(dst_out, Broadcast)
         and (
-            s_sl_sz == 1
-            or (s_out_sz <= d_out.size and s_in_sz <= d_in_sz and s_sl.axes() <= d_el.axes())
+            src_slice_sz == 1
+            or (
+                src_out_sz <= dst_out.size
+                and src_in_sz <= dst_in_sz
+                and source_slice.axes() <= target_elem.axes()
+            )
         )
     )
-    if isinstance(d_sl, Pair) and isinstance(d_in, Broadcast) and d_in.size > 1 and fits and b01_ok:
-        t0 = max(1, d_el.allocated(sizes) // max(1, d_in.size))
-        cfg = ly.Broadcast01(slice1=d_out_sz, slice0=d_in.size, time0=t0)
-        found.append((cfg, min(pes, max(2, d_out_sz))))
+    if (
+        isinstance(target_slice, Pair)
+        and isinstance(dst_in, Broadcast)
+        and dst_in.size > 1
+        and fits
+        and b01_ok
+    ):
+        t0 = max(1, target_elem.allocated(sizes) // max(1, dst_in.size))
+        cfg = ly.Broadcast01(slice1=dst_out_sz, slice0=dst_in.size, time0=t0)
+        found.append((cfg, min(pes, max(2, dst_out_sz))))
 
     if (
-        isinstance(s_sl, Pair)
-        and isinstance(d_sl, Pair)
-        and d_out == s_in
-        and d_in == s_out
+        isinstance(source_slice, Pair)
+        and isinstance(target_slice, Pair)
+        and dst_out == src_in
+        and dst_in == src_out
         and fits
     ):
-        found.append((ly.Transpose(slice1=d_out_sz, slice0=d_in_sz), min(pes, max(2, d_out_sz))))
+        found.append(
+            (ly.Transpose(slice1=dst_out_sz, slice0=dst_in_sz), min(pes, max(2, dst_out_sz)))
+        )
 
     if (
-        isinstance(d_out, Broadcast)
-        and d_out.size > 1
-        and isinstance(s_sl, Pair)
-        and d_in == s_out
-        and s_in_sz <= d_out.size
-        and d_out.size * d_in_sz <= cluster_slices
+        isinstance(dst_out, Broadcast)
+        and dst_out.size > 1
+        and isinstance(source_slice, Pair)
+        and dst_in == src_out
+        and src_in_sz <= dst_out.size
+        and dst_out.size * dst_in_sz <= cluster_slices
     ):
-        cfg_tb = ly.TransposedBroadcast1(slice1=d_out.size, slice0=d_in_sz)
-        found.append((cfg_tb, min(pes, max(2, d_out.size))))
+        cfg_tb = ly.TransposedBroadcast1(slice1=dst_out.size, slice0=dst_in_sz)
+        found.append((cfg_tb, min(pes, max(2, dst_out.size))))
 
-    s0 = max(s_in_sz, d_in_sz)
+    s0 = max(src_in_sz, dst_in_sz)
     if (
-        s_out == d_out
-        and bool(s_in.axes())
-        and bool(d_in.axes())
-        and s_in.axes() <= d_el.axes()
-        and d_in.axes() <= s_el.axes()
-        and s_in.axes().isdisjoint(d_in.axes())
+        src_out == dst_out
+        and bool(src_in.axes())
+        and bool(dst_in.axes())
+        and src_in.axes() <= target_elem.axes()
+        and dst_in.axes() <= source_elem.axes()
+        and src_in.axes().isdisjoint(dst_in.axes())
         and 1 < s0 <= pe_slices
-        and d_out_sz * s0 <= cluster_slices
+        and dst_out_sz * s0 <= cluster_slices
         and fits
     ):
-        t0 = max(1, d_el.allocated(sizes) // s0)
-        cfg_it = ly.InterTranspose(slice1=d_out_sz, slice0=s0, time0=t0)
-        found.append((cfg_it, min(pes, max(2, d_out_sz))))
+        t0 = max(1, target_elem.allocated(sizes) // s0)
+        cfg_it = ly.InterTranspose(slice1=dst_out_sz, slice0=s0, time0=t0)
+        found.append((cfg_it, min(pes, max(2, dst_out_sz))))
 
     if (
-        isinstance(d_sl, Broadcast)
-        and pe_slices < d_sl.size <= cluster_slices
-        and s_sl == Broadcast(size=1)
+        isinstance(target_slice, Broadcast)
+        and pe_slices < target_slice.size <= cluster_slices
+        and source_slice == Broadcast(size=1)
     ):
-        found.append((ly.CustomBroadcast(ring_size=d_sl.size), min(pes, d_sl.size)))
+        found.append((ly.CustomBroadcast(ring_size=target_slice.size), min(pes, target_slice.size)))
 
     return tuple(found)

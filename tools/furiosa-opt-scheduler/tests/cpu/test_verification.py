@@ -278,12 +278,16 @@ def test_verify_soundness(fixtures_dir: Path) -> None:
     assert isinstance(verify(with_regime(o_cap, bad_cap), s_cap, v_cap, Envelope(()), m), Err)
 
     # 4. Allowed tampering, 5. Dual bound tampering, 6. Cover tampering
-    prog0 = build(sched, v_res.value, reg.envelope, m)
+    env_allow = Envelope((AxisRange("Row", range(32, 33)),))
+    out_allow = solve(sched, v_res.value, env_allow, m, Duration.parse("2s"))
+    assert isinstance(out_allow, Optimal | Bounded)
+    reg_allow = out_allow.certificate.regimes[0]
+    prog0 = build(sched, v_res.value, reg_allow.envelope, m)
     allowed_law = next(
         e for e in prog0.laws if isinstance(e, law.Allowed) and len(e.operations) == 2
     )
     o0, o1 = allowed_law.operations[0], allowed_law.operations[1]
-    c1 = int(reg.assignment.operations[o1].choice)
+    c1 = int(reg_allow.assignment.operations[o1].choice)
     bad_c0 = next(
         int(ch.id)
         for ch in prog0.parameters.choices[o0]
@@ -291,10 +295,12 @@ def test_verify_soundness(fixtures_dir: Path) -> None:
     )
     bad_ops = tuple(
         replace(dec, choice=ChoiceId(bad_c0)) if dec.operation == o0 else dec
-        for dec in reg.assignment.operations
+        for dec in reg_allow.assignment.operations
     )
-    bad_all = replace(reg, assignment=replace(reg.assignment, operations=bad_ops))
-    assert isinstance(verify(with_regime(out, bad_all), sched, v_res.value, env, m), Err)
+    bad_all = replace(reg_allow, assignment=replace(reg_allow.assignment, operations=bad_ops))
+    assert isinstance(
+        verify(with_regime(out_allow, bad_all), sched, v_res.value, env_allow, m), Err
+    )
     bad_dual = replace(
         out, certificate=replace(out.certificate, dual_lower=out.certificate.primal_upper + 1.0)
     )
@@ -507,8 +513,9 @@ def test_sota_inclusion() -> None:
         lambda op: 1 if op.named == "lw" else 0,
     )
     a_pipe, r_p = make_witness(p_pipe, picks_p, ("lw", "mm"), (("lw", "mm"),))
+    emitted_pipe = apply_assignment(s_pipe, p_pipe, a_pipe)
     assert_admitted(
-        s_pipe, s_pipe, v_pipe, Envelope(()), m, (RegimeProof(Envelope(()), a_pipe),), r_p
+        emitted_pipe, s_pipe, v_pipe, Envelope(()), m, (RegimeProof(Envelope(()), a_pipe),), r_p
     )
 
     # 3. Hoisted (DM-resident layer carry) & 4. Fissioned (single-tensor cut)

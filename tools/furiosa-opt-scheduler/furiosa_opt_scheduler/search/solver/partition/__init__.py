@@ -98,31 +98,31 @@ def partition_region(
         if scored and query.expired(0.4):
             break
         lo, hi = entry.span.start, entry.span.stop - 1
-        lo_b = solve_anchor(sw.slice_envelope(env, ax_idx, lo), anchor_share)
-        hi_b = solve_anchor(sw.slice_envelope(env, ax_idx, hi), anchor_share)
-        for res in (lo_b, hi_b):
+        lower = solve_anchor(sw.slice_envelope(env, ax_idx, lo), anchor_share)
+        upper = solve_anchor(sw.slice_envelope(env, ax_idx, hi), anchor_share)
+        for res in (lower, upper):
             if isinstance(res, ModelInvalid):
                 return res
-        if not isinstance(lo_b, SolvedRegion) or not isinstance(hi_b, SolvedRegion):
+        if not isinstance(lower, SolvedRegion) or not isinstance(upper, SolvedRegion):
             continue
         ctx = sw.SweepContext(schedule, visa, env, resolved, ax_idx, query.tolerance)
         evaluation = sw.evaluate_axis(
             ctx,
-            (lo_b.schedule, lo_b.program, lo_b.solution.assignment),
-            (hi_b.schedule, hi_b.program, hi_b.solution.assignment),
-            lo_b.fission != hi_b.fission or lo_b.splits != hi_b.splits,
+            (lower.schedule, lower.program, lower.solution.assignment),
+            (upper.schedule, upper.program, upper.solution.assignment),
+            lower.fission != upper.fission or lower.splits != upper.splits,
             query.tolerance,
         )
-        lo_t = corner_targets_of(lo_b.program, lo_b.solution.assignment)
-        hi_t = corner_targets_of(hi_b.program, hi_b.solution.assignment)
-        scored.append((evaluation, lo_t, hi_t))
+        lower_targets = corner_targets_of(lower.program, lower.solution.assignment)
+        upper_targets = corner_targets_of(upper.program, upper.solution.assignment)
+        scored.append((evaluation, lower_targets, upper_targets))
     if not scored:
         return single_regime(schedule, visa, query)
 
     forcing = [item for item in scored if item[0].needs_split]
     best_targets: dict[Shape, Duration] = dict(query.corner_targets)
-    for _, lo_t, hi_t in scored:
-        for shape, dur in (*lo_t, *hi_t):
+    for _, lower_targets, upper_targets in scored:
+        for shape, dur in (*lower_targets, *upper_targets):
             if shape not in best_targets or dur < best_targets[shape]:
                 best_targets[shape] = dur
     if (
@@ -149,7 +149,9 @@ def partition_region(
             schedule, visa, replace(query, corner_targets=tuple(best_targets.items()))
         )
 
-    win, lo_t, hi_t = max(forcing, key=lambda item: (int(item[0].is_cap), item[0].regret))
+    win, lower_targets, upper_targets = max(
+        forcing, key=lambda item: (int(item[0].is_cap), item[0].regret)
+    )
     lo, hi = win.bounds
     th = win.cover.threshold
     reason: BranchReason = (
@@ -161,14 +163,17 @@ def partition_region(
     sub_hi = sw.slice_envelope(env, win.ctx.axis_idx, range(th + 1, hi + 1))
     if depth <= 1:
         use_ct = query.remaining().microseconds > 6_000_000.0
-        lo_b, hi_b = query.slice_query(sub_lo, 0.12).budget, query.slice_query(sub_hi, 0.12).budget
+        lower_budget = query.slice_query(sub_lo, 0.12).budget
+        upper_budget = query.slice_query(sub_hi, 0.12).budget
         lo_ct = (
-            sub_targets(win.ctx, (lo, th), lo_t, lo_b, known_side=Side.LOWER) if use_ct else lo_t
+            sub_targets(win.ctx, (lo, th), lower_targets, lower_budget, known_side=Side.LOWER)
+            if use_ct
+            else lower_targets
         )
         hi_ct = (
-            sub_targets(win.ctx, (th + 1, hi), hi_t, hi_b, known_side=Side.UPPER)
+            sub_targets(win.ctx, (th + 1, hi), upper_targets, upper_budget, known_side=Side.UPPER)
             if use_ct and query.remaining().microseconds > 4_000_000.0
-            else hi_t
+            else upper_targets
         )
         r_lo = solve_best(schedule, visa, query.slice_query(sub_lo, 0.48, lo_ct, 350_000.0))
         r_hi = solve_best(schedule, visa, query.slice_query(sub_hi, 0.90, hi_ct, 350_000.0))
@@ -181,12 +186,12 @@ def partition_region(
         return (lo_reg, Regime.from_solved(r_hi, sub_hi))
 
     left = partition_region(
-        schedule, visa, query.slice_query(sub_lo, 0.5, lo_t), depth - 1, pts_cache
+        schedule, visa, query.slice_query(sub_lo, 0.5, lower_targets), depth - 1, pts_cache
     )
     if isinstance(left, ModelInvalid):
         return left
     right = partition_region(
-        schedule, visa, query.slice_query(sub_hi, 0.95, hi_t), depth - 1, pts_cache
+        schedule, visa, query.slice_query(sub_hi, 0.95, upper_targets), depth - 1, pts_cache
     )
     if isinstance(right, ModelInvalid):
         return right

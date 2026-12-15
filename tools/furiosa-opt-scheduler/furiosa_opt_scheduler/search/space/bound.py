@@ -153,16 +153,16 @@ def solve_space(
     """Solves all legal topologies via one `Space[Topology, Proof]` Branch-and-Bound chain."""
     f0_cache: dict[tuple[tuple[str, str, str], ...], float] = {}
     lb_cache: dict[tuple[tuple[str, str, str], ...], float] = {}
-    prog_cache: dict[tuple[tuple[str, str, str], ...], pg.Program] = {}
+    programs: dict[tuple[tuple[str, str, str], ...], pg.Program] = {}
 
-    def get_prog(cand: Topology) -> pg.Program:
+    def get_program(cand: Topology) -> pg.Program:
         key = topology.canonical(cand)
-        if key not in prog_cache:
+        if key not in programs:
             opts = pg.BuildOptions(
                 None if cand.schedule is schedule else schedule, query.corner_targets
             )
-            prog_cache[key] = pg.build(cand.schedule, visa, query.envelope, query.target, opts)
-        return prog_cache[key]
+            programs[key] = pg.build(cand.schedule, visa, query.envelope, query.target, opts)
+        return programs[key]
 
     def order_key(cand: Topology) -> float:
         f0 = f0_cache.setdefault(topology.canonical(cand), fast_floor(cand, schedule, visa, query))
@@ -175,9 +175,9 @@ def solve_space(
         if key in lb_cache:
             return lb_cache[key]
         f0 = f0_cache.setdefault(key, fast_floor(cand, schedule, visa, query))
-        if query.expired(0.0) and key not in prog_cache:
+        if query.expired(0.0) and key not in programs:
             return f0
-        lb_cache[key] = max(f0, program_floor(get_prog(cand)))
+        lb_cache[key] = max(f0, program_floor(get_program(cand)))
         return lb_cache[key]
 
     expanded = ops.pure(Topology(schedule)).bind(
@@ -205,11 +205,11 @@ def solve_space(
         else:
             floor_us = 580_000.0 if cand.fission else 250_000.0
             sub_b = Duration(min(max(floor_us, rem_b / left), max(floor_us, rem_b)))
-        prog = get_prog(cand)
-        match solver(prog, sub_b):
+        program = get_program(cand)
+        match solver(program, sub_b):
             case RegionSolution() as res:
                 region = SolvedRegion(
-                    cand.schedule, prog, res, cand.fission, cand.interchange,
+                    cand.schedule, program, res, cand.fission, cand.interchange,
                     query.corner_targets, cand.splits,
                 )  # fmt: skip
                 return Solved(region, res.dual_lower, res.primal_upper, res.optimal)

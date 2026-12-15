@@ -302,3 +302,43 @@ def test_no_root_plumbing_leaks() -> None:
             if ext_refs <= 1:
                 offenders.append(f"{rel}: unexported single-use root def {stmt.name!r}")
     assert not offenders, f"root plumbing leaks found: {offenders}"
+
+
+def test_cpu_test_hygiene() -> None:
+    """`tests/cpu/` has zero nested imports, banned constructs, or `_`-prefixed top-level defs."""
+    type_ignore = "type" + ": ignore"
+    cpu_files = tuple(sorted((TESTS_DIR / "cpu").glob("*.py")))
+    offenders: list[tuple[str, str]] = []
+    for path in cpu_files:
+        rel = str(path.relative_to(ROOT))
+        src = path.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=str(path))
+        for stmt in tree.body:
+            if (
+                isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+                and stmt.name.startswith("_")
+                and not is_dunder(stmt.name)
+            ):
+                offenders.append((rel, f"private top-level {stmt.name!r}"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+                for child in ast.walk(node):
+                    if isinstance(child, ast.Import | ast.ImportFrom):
+                        offenders.append((rel, f"line {child.lineno}: nested import"))
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.split(".")[0] == "re":
+                        offenders.append((rel, f"line {node.lineno}: import re"))
+            elif isinstance(node, ast.ImportFrom):
+                if node.module and node.module.split(".")[0] == "re":
+                    offenders.append((rel, f"line {node.lineno}: from re"))
+                if node.module == "typing":
+                    for alias in node.names:
+                        if alias.name in ("Any", "cast"):
+                            offenders.append((rel, f"line {node.lineno}: typing.{alias.name}"))
+            elif isinstance(node, ast.Name) and node.id in ("Any", "cast"):
+                offenders.append((rel, f"line {node.lineno}: {node.id}"))
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.COMMENT and type_ignore in tok.string:
+                offenders.append((rel, f"line {tok.start[0]}: {type_ignore}"))
+    assert not offenders, f"tests/cpu hygiene violations: {offenders}"

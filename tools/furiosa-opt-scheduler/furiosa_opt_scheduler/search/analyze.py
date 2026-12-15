@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
-from ..cost import Shape
+from ..cost import FloorScope, Shape
 from ..ir.schedule import ScheduleIr
 from ..ir.visa import VisaIr
 from ..machine import Duration, Interval, Machine
@@ -87,6 +87,7 @@ class FloorHierarchy:
 
     stages: tuple[FloorStage, ...]
     primal: Duration | None
+    floor_scope: FloorScope = FloorScope.REALIZED
 
     def stage(self, level: FloorLevel) -> FloorStage:
         """Returns the `FloorStage` matching `level`."""
@@ -118,8 +119,8 @@ def hierarchy(
     resolved = pg.resolve_target(target)
     env = pg.Envelope(tuple(pg.AxisRange(ax, range(val, val + 1)) for ax, val in shape.axes))
     prog = pg.build(schedule, visa, env, resolved)
-    f0_dur = prog.objective.shape_floors[0][1].duration
-    f0 = FloorStage(FloorLevel.PHYSICAL, f0_dur, f0_dur, True, None)
+    f0_floor = prog.objective.shape_floors[0][1]
+    f0 = FloorStage(FloorLevel.PHYSICAL, f0_floor.duration, f0_floor.duration, True, None)
     sub_b = Duration(max(200_000.0, budget.microseconds / 4.0))
 
     l1 = tuple(e for e in prog.laws if isinstance(e, pg.law.Duration | pg.law.Precedence))
@@ -139,10 +140,13 @@ def hierarchy(
             return raw
         stages.append(replace(raw.value, lower=max(stages[-1].lower, raw.value.lower)))
 
-    return check_hierarchy(tuple(stages))
+    return check_hierarchy(tuple(stages), f0_floor.scope)
 
 
-def check_hierarchy(stages: tuple[FloorStage, ...]) -> Result[FloorHierarchy, InvariantViolation]:
+def check_hierarchy(
+    stages: tuple[FloorStage, ...],
+    floor_scope: FloorScope = FloorScope.REALIZED,
+) -> Result[FloorHierarchy, InvariantViolation]:
     """Validates `lower <= upper` and `lower <= primal + 1ns` across all stages without clamping."""
     tol = Duration(1e-3)
     primal = stages[-1].upper if stages else None
@@ -154,7 +158,7 @@ def check_hierarchy(stages: tuple[FloorStage, ...]) -> Result[FloorHierarchy, In
         if primal is not None and st.lower > primal + tol:
             lo_u, pr_u = st.lower.microseconds, primal.microseconds
             return Err(InvariantViolation(f"{site} lower {lo_u:.3f}us > primal {pr_u:.3f}us", site))
-    return Ok(FloorHierarchy(stages, primal))
+    return Ok(FloorHierarchy(stages, primal, floor_scope))
 
 
 def counterfactual_gain(baseline: FloorStage, relaxed: FloorStage) -> Interval | None:

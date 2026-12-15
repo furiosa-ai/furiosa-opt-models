@@ -70,23 +70,33 @@ class WorkTotals:
         return self.combine(other)
 
     @classmethod
-    def of(cls, item: work.Item, machine: Machine, mult: float = 1.0) -> WorkTotals:
-        """Projects one indivisible hardware work item scaled by execution count `mult`."""
+    def of(
+        cls,
+        item: work.Item,
+        machine: Machine,
+        count: float = 1.0,
+        scale: float = 1.0,
+    ) -> WorkTotals:
+        """Projects one hardware item separating single-execution work from multiplicity `count`."""
+        if count <= 0.0:
+            return cls()
+        effective = count * scale
+        unit_scale = min(1.0, count) * scale
         match item:
             case work.Hbm():
-                return cls(hbm=item.bytes_count * mult)
+                return cls(hbm=item.bytes_count * effective)
             case work.Dpe():
                 dpe = machine.chip.cluster.pe.tu.dpe
                 peak = (
                     dpe.peak_fp8 if item.dtype.dpe_precision == DpePrecision.FP8 else dpe.peak_bf16
                 )
-                dpe_t = (item.macs * mult / peak) * 1e6
-                return cls(dpe=dpe_t, max_dpe=dpe_t)
+                single_time = (item.macs * unit_scale / peak) * 1e6
+                return cls(dpe=(item.macs * effective / peak) * 1e6, max_dpe=single_time)
             case work.Ve():
-                ve_t = item.ops * mult
-                return cls(ve=ve_t, max_ve=ve_t)
+                single_ops = item.ops * unit_scale
+                return cls(ve=item.ops * effective, max_ve=single_ops)
             case work.Link():
-                return cls(link=item.bytes_count * mult)
+                return cls(link=item.bytes_count * effective)
             case work.Te() | work.Sram() | work.Switch():
                 return cls()
 
@@ -172,9 +182,9 @@ def floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine) ->
     totals = reduce(
         WorkTotals.combine,
         (
-            WorkTotals.of(it, machine, mult * fold.factor(it.origin))
-            for it in visa.graph.items
-            if (mult := counts.get(it.origin, 1)) > 0
+            WorkTotals.of(item, machine, count, fold.factor(item.origin))
+            for item in visa.graph.items
+            if (count := counts.get(item.origin, 1)) > 0
         ),
         WorkTotals(),
     )

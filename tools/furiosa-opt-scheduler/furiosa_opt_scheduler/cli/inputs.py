@@ -12,6 +12,7 @@ from typing import Annotated, TypeVar
 from cyclopts import Parameter, Token
 from pydantic import Field, TypeAdapter, ValidationError
 
+from ..cost import FloorScope
 from ..ir import rl, visa
 from ..ir.rl.schema import RL_SCHEMA_PREFIX, RlSchema
 from ..ir.schedule import ScheduleIr
@@ -47,9 +48,11 @@ class CliError:
 
 @dataclass(frozen=True, slots=True)
 class RenderedSchedule:
-    """Rendered Rust `forward<S: Sequencer>` schedule text."""
+    """Rendered Rust `forward<S: Sequencer>` schedule text with certified floor provenance."""
 
     text: str
+    floor_scope: FloorScope = FloorScope.REALIZED
+    floor_ratio: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
