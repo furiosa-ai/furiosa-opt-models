@@ -870,6 +870,8 @@ fn encodes_the_speaker_as_transformers() {
     let file = reference("speaker.safetensors");
     let file = SafeTensors::deserialize(&file).unwrap();
     let (mels, shape) = stage(&file, "mels");
+    let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
+    let checkpoint = Checkpoint::new(directory, None).unwrap();
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let encoder: SpeakerEncoder = checkpoint.load(&mut device).unwrap();
     let bf16s = |bytes: Vec<u8>| -> Vec<f32> {
