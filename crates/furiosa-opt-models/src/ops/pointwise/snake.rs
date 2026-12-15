@@ -4,7 +4,9 @@
 //! - The cosine takes arguments of at most one turn, so each row tile runs two programs: the first
 //!   multiplies each feature by its `alpha / pi` in FP32 and stores the turns `u = alpha x / pi`
 //!   in Q10.21 fixed point; the second keeps their fraction, a shift pair dropping the sign and
-//!   integer bits, and scales it back into `[0, 2 pi)` before the cosine:
+//!   integer bits, and scales it back into `[0, 2 pi)` before the cosine. If `u` is outside the
+//!   representable phase range `[-512, 512)`, it makes the cosine argument out of domain so the
+//!   result is NaN instead of silently using a saturated or truncated phase:
 //!   `cos(2 alpha x) = cos(2 pi frac(u))`.
 //! - A row tile and its parameters are laid out as a layer norm's are, each slice one contiguous
 //!   part of a row's features and the per-feature parameters in its vector registers.
@@ -74,6 +76,7 @@ impl<W: AxisName, R: AxisName, Chips: M> Op<&HbmTensor<bf16, Chips, m![R, W]>>
             );
             R::SIZE / TileRows::<W, VECTORS>::SIZE
         };
+        axes![Term = 2];
         let feature = |device: &mut Device, vector: &HbmTensor<f32, Chips, m![W]>| {
             let in_dm: Tile<f32, R, W, VECTORS, Chips> = vector.view().to_dm(&mut device.tdma);
             device
@@ -108,15 +111,36 @@ impl<W: AxisName, R: AxisName, Chips: M> Op<&HbmTensor<bf16, Chips, m![R, W]>>
                 .vector_final()
                 .commit_trim::<m![W % 8]>()
                 .commit();
+            // Q10.21 holds signed turns in [-512, 512). Check its top two bits before
+            // dropping the integer part: valid positive turns have 00, valid negative turns 11,
+            // while values outside this range (including saturated conversion) have 01 or 10.
+            // The XOR of bit 30 and the sign bit is therefore 1 exactly for unsupported phases.
+            let unsupported: Tile<i32, R, W, VECTORS, Chips> = device
+                .main
+                .begin_interleaved::<Term, _, _, _, _, _>(turns.view(), turns.view())
+                .fetch::<m![{ Part<W> } / 8, Term], m![W % 8]>()
+                .collect::<m![{ Part<W> } / 8, Term], m![W % 8]>()
+                .vector_init()
+                .vector_intra_slice_unzip::<Term, m![{ Part<W> } / 8]>()
+                .vector_logic(LogicBinaryOpI32::ArithRightShift, 31, 30)
+                .vector_logic(LogicBinaryOpI32::BitAnd, 1, 1)
+                .vector_logic_zip(LogicBinaryOpI32::BitXor)
+                .vector_final()
+                .commit_trim::<m![W % 8]>()
+                .commit();
             let term: Tile<bf16, R, W, VECTORS, Chips> = device
                 .main
-                .begin(turns.view())
-                .fetch::<m![{ Part<W> } / 8], m![W % 8]>()
-                .collect::<m![{ Part<W> } / 8], m![W % 8]>()
+                .begin_interleaved::<Term, _, _, _, _, _>(turns.view(), unsupported.view())
+                .fetch::<m![{ Part<W> } / 8, Term], m![W % 8]>()
+                .collect::<m![{ Part<W> } / 8, Term], m![W % 8]>()
                 .vector_init()
-                .vector_intra_slice_tag(TagMode::Zero)
-                .vector_fxp(FxpBinaryOp::LeftShift, DROPPED as i32)
-                .vector_fxp(FxpBinaryOp::LogicRightShift, DROPPED as i32)
+                .vector_intra_slice_unzip::<Term, m![{ Part<W> } / 8]>()
+                // Keep the valid phase in group 0. In group 1, encode an unsupported phase as
+                // two extra turns; the SDK cosine is defined only through one turn and returns
+                // NaN above it. The guard leaves every in-range phase unchanged.
+                .vector_fxp(FxpBinaryOp::LeftShift, DROPPED as i32, 22)
+                .vector_fxp(FxpBinaryOp::LogicRightShift, DROPPED as i32, ())
+                .vector_fxp_zip(FxpBinaryOp::AddFxp)
                 .vector_fxp_to_fp(INTEGER)
                 .vector_narrow_split::<m![{ Part<W> } / 8, W % 8 / 4 % 2], m![W % 4]>()
                 .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), TAU)

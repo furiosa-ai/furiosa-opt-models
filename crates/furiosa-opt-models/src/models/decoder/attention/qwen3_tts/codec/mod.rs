@@ -203,6 +203,9 @@ impl<'x, R: AxisName, In: AxisName, Out: AxisName, const N: usize, E>
         _: &mut (),
         windows: &'x [HbmTensor<bf16, Chip, m![R, In]>; N],
     ) -> Self::Output {
+        const {
+            assert!(N > 0, "a convolution must have at least one tap");
+        }
         let mut sum = HbmTensor::new();
         #[unroll]
         for tap in 0..N {

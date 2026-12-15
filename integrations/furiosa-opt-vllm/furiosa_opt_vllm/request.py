@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, assert_never
 
@@ -21,20 +22,67 @@ if TYPE_CHECKING:
     from furiosa_opt_vllm.runner import Runner
 
 
+# Bound cached media rows to 512 MiB per worker. Active request rows remain pinned and may
+# temporarily exceed this limit; when requests retire, least-recently-used unreferenced rows leave.
+MAX_EMBEDDED_BYTES = 512 * 1024 * 1024
+
+
+def _drop_embedded(runner: Runner, identifier: str) -> None:
+    if (rows := runner.embedded.pop(identifier, None)) is not None:
+        runner.embedded_bytes -= len(rows.buffer)
+    runner.embedded_pending_free.discard(identifier)
+
+
+def _evict_embedded(runner: Runner) -> None:
+    for identifier in tuple(runner.embedded):
+        if runner.embedded_bytes <= MAX_EMBEDDED_BYTES:
+            break
+        if runner.embedded_references.get(identifier, 0) == 0:
+            _drop_embedded(runner, identifier)
+
+
+def _pin_embedded(runner: Runner, identifier: str) -> None:
+    runner.embedded_pending_free.discard(identifier)
+    runner.embedded_references[identifier] = runner.embedded_references.get(identifier, 0) + 1
+
+
+def _unpin_embedded(runner: Runner, identifiers: Iterable[str]) -> None:
+    for identifier in identifiers:
+        references = runner.embedded_references.get(identifier, 0)
+        if references <= 1:
+            runner.embedded_references.pop(identifier, None)
+            if identifier in runner.embedded_pending_free:
+                _drop_embedded(runner, identifier)
+        else:
+            runner.embedded_references[identifier] = references - 1
+    _evict_embedded(runner)
+
+
 def retire(runner: Runner, req_id: str) -> None:
     runner.selection.retire(req_id)
     _ = runner.prompt_scores.pop(req_id, None)
     _ = runner.media.pop(req_id, None)
+    _unpin_embedded(runner, runner.media_ids.pop(req_id, ()))
 
 
 def embedded(runner: Runner, items: Media, feature: MultiModalFeatureSpec) -> engine.HbmTensor:
-    """The rows of a media item, embedded once by its identifier: vLLM sends an item it sent
-    before without its inputs."""
+    """An item's rows from the bounded cache, or embed supplied inputs on a cache miss.
+
+    vLLM may omit inputs while a hash is live. If its cache entry was already freed or evicted,
+    report the missing input rather than returning stale rows or allocating without a source.
+    """
+    rows = runner.embedded.get(feature.identifier)
     if feature.data is None:
-        if (rows := runner.embedded.get(feature.identifier)) is None:
-            raise ValueError(f"media item {feature.identifier} arrived without its inputs")
-        return rows
-    rows = runner.embedded[feature.identifier] = multimodal.embed(items, feature)
+        if rows is None:
+            raise ValueError(
+                f"media item {feature.identifier} arrived without inputs after its cached rows were freed"
+            )
+    elif rows is None:
+        rows = multimodal.embed(items, feature)
+        runner.embedded[feature.identifier] = rows
+        runner.embedded_bytes += len(rows.buffer)
+    assert rows is not None
+    runner.embedded.move_to_end(feature.identifier)
     return rows
 
 
@@ -83,10 +131,15 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
             runner.prompt_scores[new.req_id] = asked
         if new.mm_features and isinstance(model, Decoder) and model.media is not None:
             items = Media(model.media, model.device)
-            runner.media[new.req_id] = [
-                (feature.mm_position.offset, embedded(runner, items, feature))
-                for feature in new.mm_features
-            ]
+            media_rows = []
+            media_ids = []
+            for feature in new.mm_features:
+                rows = embedded(runner, items, feature)
+                media_rows.append((feature.mm_position.offset, rows))
+                media_ids.append(feature.identifier)
+                _pin_embedded(runner, feature.identifier)
+            runner.media[new.req_id] = media_rows
+            runner.media_ids[new.req_id] = media_ids
     for index, req_id in enumerate(cached.req_ids):
         request = runner.requests[req_id]
         runner.acknowledge(request, cached.num_output_tokens[index])
@@ -115,6 +168,12 @@ def update(runner: Runner, scheduler: SchedulerOutput) -> None:
             request, scheduler.scheduled_spec_decode_tokens
         )
     runner.input_batch.refresh_metadata()
+    for identifier in scheduler.free_encoder_mm_hashes:
+        if runner.embedded_references.get(identifier, 0):
+            runner.embedded_pending_free.add(identifier)
+        else:
+            _drop_embedded(runner, identifier)
+    _evict_embedded(runner)
 
 
 def admit(

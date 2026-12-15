@@ -16,6 +16,7 @@
 
 use furiosa_opt_std::prelude::*;
 
+use std::io;
 use std::marker::PhantomData;
 
 pub use crate::ops::attention::single::Rows;
@@ -273,12 +274,22 @@ impl<L: Launch> Offsets<L> {
             conv1.push(HbmTensor::load(cx, tap)?);
         }
         let mut conv2 = Vec::new();
-        for tap in offsets(L::CHUNKS, 1, L::Second::SIZE, L::EMPTY, pixel) {
+        for tap in offsets(L::CHUNKS, 1, L::Second::SIZE, L::EMPTY, pixel).map_err(|error| {
+            LoadError::InvalidData {
+                name: "conv2d2 offsets".to_owned(),
+                reason: error.to_string(),
+            }
+        })? {
             let tap = HostTensor::<i32, m![{ Symbol<L::Second> }]>::from_vec(tap);
             conv2.push(HbmTensor::load(cx, tap)?);
         }
         let mut conv3 = Vec::new();
-        for tap in offsets(L::CHUNKS, 2, Third::SIZE, L::LIVE, pixel) {
+        for tap in offsets(L::CHUNKS, 2, Third::SIZE, L::LIVE, pixel).map_err(|error| {
+            LoadError::InvalidData {
+                name: "conv2d3 offsets".to_owned(),
+                reason: error.to_string(),
+            }
+        })? {
             conv3.push(HbmTensor::load(
                 cx,
                 HostTensor::<i32, m![Third]>::from_vec(tap),
@@ -577,12 +588,18 @@ pub fn offsets(
     rows: usize,
     zero: usize,
     bytes: usize,
-) -> [Vec<i32>; 9] {
+) -> io::Result<[Vec<i32>; 9]> {
+    if !(1..TIMES.len()).contains(&stage) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ASR convolution stage must be 1 or 2",
+        ));
+    }
     let (inputs, outputs) = (
         (TIMES[stage - 1], FREQUENCIES[stage - 1]),
         (TIMES[stage], FREQUENCIES[stage]),
     );
-    std::array::from_fn(|tap| {
+    Ok(std::array::from_fn(|tap| {
         let (kf, kt) = (tap / 3, tap % 3);
         (0..rows)
             .map(|row| {
@@ -600,7 +617,22 @@ pub fn offsets(
                 (at * bytes) as i32
             })
             .collect()
-    })
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::offsets;
+    use std::io;
+
+    #[test]
+    fn offsets_refuses_stages_outside_the_two_convolutions() {
+        for stage in [0, 3, usize::MAX] {
+            let error = offsets(1, stage, 1, 0, 1).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), "ASR convolution stage must be 1 or 2");
+        }
+    }
 }
 
 /// `N` projections of `In` into `Out`, one a kernel tap: tap `t`'s coefficient of output `out` and

@@ -67,7 +67,11 @@ impl<M, F> Function<M, F> {
         Ok((output, work))
     }
 
-    /// Submit into caller-held storage and return once the runtime accepts the launch.
+    /// Submit into caller-held storage and return once the runtime accepts the launch. The
+    /// runtime binds each direct tensor argument to a memory lease held through hardware
+    /// completion, so dropping a temporary input owner after acceptance cannot free its storage;
+    /// operands reached indirectly through table contents use the runtime's `launch_holding`
+    /// lease as well. The output may still be written after this returns.
     pub fn forward_into<I, E, S, O>(
         &self,
         device: &mut Device,

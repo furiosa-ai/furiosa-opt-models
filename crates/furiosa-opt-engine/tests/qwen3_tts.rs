@@ -114,17 +114,15 @@ fn selects_the_speech_decoder() {
 #[test]
 fn samples_as_transformers() {
     let scores = [1.0, 3.0, 3.0, 2.0, f32::MIN, 0.5];
-    assert_eq!(Sampling::GREEDY.pick(&scores, 0.7), 1);
-    let sampled = |temperature, top_k, top_p| Sampling {
-        temperature,
-        top_k,
-        top_p,
-    };
-    assert_eq!(sampled(0.9, 1, 1.0).pick(&scores, 0.99), 1);
+    assert_eq!(Sampling::GREEDY.pick(&scores, 0.7).unwrap(), 1);
+    let sampled = |temperature, top_k, top_p| Sampling::new(temperature, top_k, top_p).unwrap();
+    assert_eq!(sampled(0.9, 1, 1.0).pick(&scores, 0.99).unwrap(), 1);
     let draws = |sampling: Sampling| -> Vec<usize> {
         let mut counts = vec![0; scores.len()];
         for at in 0..10000 {
-            counts[sampling.pick(&scores, (f64::from(at) + 0.5) / 10000.0)] += 1;
+            counts[sampling
+                .pick(&scores, (f64::from(at) + 0.5) / 10000.0)
+                .unwrap()] += 1;
         }
         counts
     };
@@ -140,6 +138,15 @@ fn samples_as_transformers() {
     let counts = draws(sampled(1.0, 0, 1.0));
     assert_eq!(counts[4], 0);
     assert!(counts[5] > 0);
+}
+
+#[test]
+fn refuses_invalid_sampling_parameters_and_empty_scores() {
+    for (temperature, top_p) in [(-1.0, 1.0), (f32::NAN, 1.0), (0.5, 0.0), (0.5, 1.1)] {
+        assert!(Sampling::new(temperature, 0, top_p).is_err());
+    }
+    assert!(Sampling::GREEDY.pick(&[], 0.0).is_err());
+    assert!(Sampling::GREEDY.pick(&[1.0], 1.0).is_err());
 }
 
 /// The talker reads its body and codec head under `talker` and ignores its text table and
@@ -662,18 +669,26 @@ fn speaks_each_frame_as_transformers() {
                     .map(|&b| f32::from_le_bytes(b))
                     .collect();
                 // Greedy: the first of the highest.
-                let first = Sampling::GREEDY.pick(&scores, 0.0);
+                let first = Sampling::GREEDY.pick(&scores, 0.0).unwrap();
                 if position + 1 == prefill {
-                    let decode = |data: &[u8]| -> Vec<f32> {
+                    let decode_bf16 = |data: &[u8]| -> Vec<f32> {
                         data[..entries * 2]
-                        .chunks_exact(2)
-                        .map(|bytes| {
-                            bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32()
-                        })
-                        .collect()
+                            .chunks_exact(2)
+                            .map(|bytes| {
+                                bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])).to_f32()
+                            })
+                            .collect()
                     };
-                    let (fp32_reference, bf16_reference) =
-                        (decode(fp32_first_scores.data()), decode(first_scores.data()));
+                    let decode_fp32 = |data: &[u8]| -> Vec<f32> {
+                        data[..entries * 4]
+                            .chunks_exact(4)
+                            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                            .collect()
+                    };
+                    let (fp32_reference, bf16_reference) = (
+                        decode_fp32(fp32_first_scores.data()),
+                        decode_bf16(first_scores.data()),
+                    );
                     let best_error = |expected: &[f32]| {
                         scores
                             .iter()
@@ -681,8 +696,8 @@ fn speaks_each_frame_as_transformers() {
                             .map(|(got, want)| (got - want).abs())
                             .fold(0.0_f32, f32::max)
                     };
-                    let fp32_pick = Sampling::GREEDY.pick(&fp32_reference, 0.0);
-                    let bf16_pick = Sampling::GREEDY.pick(&bf16_reference, 0.0);
+                    let fp32_pick = Sampling::GREEDY.pick(&fp32_reference, 0.0).unwrap();
+                    let bf16_pick = Sampling::GREEDY.pick(&bf16_reference, 0.0).unwrap();
                     eprintln!(
                         "first talker score row: FP32-model oracle cosine {:.6}, max abs {:.6}, pick {fp32_pick}; BF16-model oracle cosine {:.6}, max abs {:.6}, pick {bf16_pick}; device pick {first}",
                         cosine(&scores, &fp32_reference),
@@ -1316,7 +1331,8 @@ mod reference_stage_tests {
     }
 
     #[test]
-    fn bounds_near_silent_waveforms_by_absolute_error() {
+    #[should_panic(expected = "synthesis became silent against a nonzero reference")]
+    fn rejects_silent_waveforms_against_a_nonzero_reference() {
         let mut expected = vec![0.0f32; 4096];
         expected[0] = 1e-5;
         expected[1] = -1e-5;
@@ -1361,7 +1377,7 @@ fn compare(codec: &SafeTensors<'_>, name: &str, got: &[bf16], width: usize) -> f
 }
 
 /// The reference is almost silent, so cosine magnifies harmless BF16 accumulation error. Keep a
-/// fixture-quality guard, then bound its waveform error by twice that fixture's peak amplitude.
+/// fixture-quality and activity guard, then bound its waveform error by twice the fixture's peak.
 fn compare_waveform(codec: &SafeTensors<'_>, name: &str, got: &[bf16]) {
     let (want, shape) = stage(codec, name);
     assert_eq!(shape[1], 1, "wav is one channel");
@@ -1385,13 +1401,30 @@ fn compare_waveform(codec: &SafeTensors<'_>, name: &str, got: &[bf16]) {
         got.len() >= want.len(),
         "device output is shorter than the reference"
     );
+    let got = &got[..want.len()];
+    let got_peak = got
+        .iter()
+        .map(|value| value.to_f32().abs())
+        .fold(0.0f32, f32::max);
+    let got_rms = (got
+        .iter()
+        .map(|value| f64::from(value.to_f32()).powi(2))
+        .sum::<f64>()
+        / want.len() as f64)
+        .sqrt();
+    assert!(
+        got_peak >= peak * 0.5 && got_rms >= rms * 0.5,
+        "synthesis became silent against a nonzero reference: peak {got_peak} of {peak}, RMS {got_rms} of {rms}"
+    );
     let worst = got
         .iter()
         .zip(&want)
         .map(|(got, want)| (got.to_f32() - want).abs())
         .fold(0.0f32, f32::max);
     let tolerance = 2.0 * peak;
-    eprintln!("wav: peak {peak}, RMS {rms}, max error {worst} (limit {tolerance})");
+    eprintln!(
+        "wav: peak {peak}, RMS {rms}, output peak {got_peak}, RMS {got_rms}, max error {worst} (limit {tolerance})"
+    );
     assert!(
         worst <= tolerance,
         "wav max error {worst} exceeds {tolerance}"

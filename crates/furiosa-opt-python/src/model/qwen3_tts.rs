@@ -88,11 +88,7 @@ impl Speaker {
     ) -> Result<Py<PyAny>, Error> {
         let decoder = slf.as_super().get();
         let speaking = speaking(&*decoder.served)?;
-        let sampling = decoder::Sampling {
-            temperature,
-            top_k,
-            top_p,
-        };
+        let sampling = decoder::Sampling::new(temperature, top_k, top_p)?;
         let frames = py.detach(|| {
             let mut shared = decoder
                 .context

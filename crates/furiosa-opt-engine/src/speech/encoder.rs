@@ -398,19 +398,32 @@ async fn downsample<S: Span>(
     let other = io::Error::other;
     let (frame_bytes, pair) = (Hidden::SIZE * 2, FramePair::SIZE * 2);
     let coded = S::Coded::SIZE;
-    let framed = HbmBuffer::alloc(device, (1 + coded) * pair).map_err(other)?;
+    // A stride-two kernel-4 convolution with padding 1 reads input indices `2y - 1..2y + 2`.
+    // Replicate the endpoints so its first window is `[x0, x0, x1, x2]` and its final window
+    // includes the final input frame, as PyTorch's padding mode does for this checkpoint.
+    let framed = HbmBuffer::alloc(device, (coded + 1) * pair).map_err(other)?;
     let x = x.into_buffer();
     let first = x.alias(..frame_bytes).map_err(other)?;
+    let last = x
+        .alias((2 * coded - 1) * frame_bytes..2 * coded * frame_bytes)
+        .map_err(other)?;
     let mut pairs = vec![
         (
             x.alias(..).map_err(other)?,
-            framed.alias(pair..).map_err(other)?,
+            framed
+                .alias(frame_bytes..frame_bytes + 2 * coded * frame_bytes)
+                .map_err(other)?,
         ),
         (
             first.alias(..).map_err(other)?,
             framed.alias(..frame_bytes).map_err(other)?,
         ),
-        (first, framed.alias(frame_bytes..pair).map_err(other)?),
+        (
+            last,
+            framed
+                .alias((2 * coded + 1) * frame_bytes..(2 * coded + 2) * frame_bytes)
+                .map_err(other)?,
+        ),
     ];
     copy(device, pairs.iter_mut().map(|(from, to)| (&*from, to)))?;
     let before: Signal<S::Coded, FramePair> = alias(&framed, ..coded * pair)?;

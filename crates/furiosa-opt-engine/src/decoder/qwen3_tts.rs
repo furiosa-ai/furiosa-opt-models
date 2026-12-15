@@ -4,7 +4,6 @@ use super::{Batch, Cache, Decoder, Instance, Keep, Limits, Output, Request, Rows
 use crate::AsyncModule;
 use crate::function::{Function, forward};
 use crate::registry::{Listed, Model};
-use furiosa_opt_models::Then;
 use furiosa_opt_models::load::{LoadError, Named, Part};
 use furiosa_opt_models::models::decoder::attention::{self, Geometry, qwen3_tts};
 use furiosa_opt_models::models::decoder::{form, launch};
@@ -18,12 +17,14 @@ use furiosa_opt_models::ops::index::{
 };
 use furiosa_opt_models::ops::linear::Unrounded;
 use furiosa_opt_models::ops::linear::affine::Affine;
+use furiosa_opt_models::ops::pointwise::{add::Add, cast::Cast};
 use furiosa_opt_models::specialize::attention::Decode;
 use furiosa_opt_models::tensor::axis::{self, Sixteen};
 use furiosa_opt_models::tensor::cache::{Block, Blocks};
 use furiosa_opt_models::tensor::mapping::Packets;
 use furiosa_opt_models::tensor::memory::{Hbm, alias};
 use furiosa_opt_models::tensor::parallel::Chip;
+use furiosa_opt_models::{Module, Op, Then};
 use furiosa_opt_std::prelude::{AxisName, *};
 use std::io;
 use std::marker::PhantomData;
@@ -45,11 +46,35 @@ type TalkerHidden = <Talker as Geometry>::Hidden;
 type TalkerVocabulary = <Talker as Geometry>::Vocabulary;
 type Picks = axis::Rows<{ Block::SIZE * qwen3_tts::GROUPS + Block::SIZE }>;
 type Spoken = qwen3_tts::Text;
-type TtsStacked = qwen3_tts::Stacked;
 type TtsTextWidth = qwen3_tts::TextWidth;
 type TtsTextInner = qwen3_tts::TextInner;
 type TtsTextVocabulary = qwen3_tts::TextVocabulary;
 type TtsCodecRows = qwen3_tts::CodecRows;
+
+/// Sum one frame's sixteen gathered codebook rows in FP32, rounding once to BF16.
+#[derive(DeviceSend)]
+struct SumCodebooks;
+
+impl<'a> Module<&'a [HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>; Sixteen::SIZE], (), &mut ()>
+    for SumCodebooks
+{
+    type Output = HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        _: (),
+        _: &mut (),
+        rows: &'a [HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>; Sixteen::SIZE],
+    ) -> Self::Output {
+        let mut sum = Op::forward(&Cast::<f32>::default(), &mut *device, &rows[0]);
+        for row in &rows[1..] {
+            let row = Op::forward(&Cast::<f32>::default(), &mut *device, row);
+            sum = Op::forward(&Add, &mut *device, (&sum, &row));
+        }
+        Op::forward(&Cast::<bf16>::default(), device, &sum)
+    }
+}
 
 /// The code predictor and an alias of its otherwise unused token table.
 struct CodePredictor {
@@ -332,18 +357,27 @@ struct Scoring {
 }
 
 impl Scoring {
-    fn span(position: usize) -> (usize, usize) {
+    /// The number of entries in the table selected by a sequence position.
+    fn entries(position: usize) -> usize {
         match position {
-            1 => (0, qwen3_tts::Talked::SIZE),
-            _ => (
-                qwen3_tts::Talked::SIZE + (position - 2) * qwen3_tts::Codebook::SIZE,
-                qwen3_tts::Codebook::SIZE,
-            ),
+            1 => qwen3_tts::Talked::SIZE,
+            2..=qwen3_tts::GROUPS => qwen3_tts::Codebook::SIZE,
+            _ => 0,
         }
     }
 
-    fn row(position: usize, entry: usize) -> usize {
-        Self::span(position).0 + entry
+    /// A position selects its embedding table; its token ID is local to that table.
+    fn token(position: usize, entry: i32) -> io::Result<i32> {
+        let entry = usize::try_from(entry)
+            .ok()
+            .filter(|&entry| entry < Self::entries(position))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "an entry lies outside its table",
+                )
+            })?;
+        Ok(entry as i32)
     }
 
     const fn given(call: usize) -> usize {
@@ -414,6 +448,20 @@ impl Decoder for Scoring {
                     .await?;
             Rows::new(&scores.into_buffer(), 0..count)
         }
+    }
+}
+
+#[cfg(test)]
+mod scoring_tests {
+    use super::Scoring;
+
+    #[test]
+    fn code_predictor_tokens_are_local_to_the_selected_table() {
+        assert_eq!(Scoring::token(1, 3071).unwrap(), 3071);
+        assert_eq!(Scoring::token(2, 1).unwrap(), 1);
+        assert_eq!(Scoring::token(3, 2047).unwrap(), 2047);
+        assert!(Scoring::token(2, 2048).is_err());
+        assert!(Scoring::token(16, 0).is_err());
     }
 }
 
@@ -587,13 +635,7 @@ impl Speaking {
         for position in 1..=qwen3_tts::GROUPS {
             // A row's first call reads its hidden row, then its first entry; each later one reads
             // its entry before: each by its token-table row.
-            let named = |position: usize, entry: i32| -> io::Result<i32> {
-                let entry = usize::try_from(entry)
-                    .ok()
-                    .filter(|&entry| entry < Scoring::span(position).1)
-                    .ok_or_else(|| invalid("an entry lies outside its table"))?;
-                Ok(Scoring::row(position, entry) as i32)
-            };
+            let named = Scoring::token;
             let words: Vec<i32> = match position {
                 1 => (firsts.iter().enumerate())
                     .map(|(at, &first)| Ok([Scoring::given(2 * at) as i32, named(1, first)?]))
@@ -648,7 +690,7 @@ impl Speaking {
                 .take(qwen3_tts::Codebook::SIZE)
                 .map(|&bytes| f32::from_le_bytes(bytes))
                 .collect();
-                frame[position] = sampling.pick(&scores, draws[at].uniform()) as i32;
+                frame[position] = sampling.pick(&scores, draws[at].uniform())? as i32;
             }
         }
         Ok(frames)
@@ -673,14 +715,15 @@ impl Speaking {
         }
         let row = Rows::<bf16, m![Spoken]>::bytes();
         let mut offsets = vec![0i32; Picks::SIZE];
-        for (at, frame) in frames.iter().enumerate() {
-            for (group, &code) in frame.iter().enumerate() {
+        for group in 0..Sixteen::SIZE {
+            for (at, frame) in frames.iter().enumerate() {
+                let code = frame[group];
                 let limit = if group == 0 { 3072 } else { 2048 };
                 let code = usize::try_from(code)
                     .ok()
                     .filter(|&code| code < limit)
                     .ok_or_else(|| invalid("an entry lies outside its codebook"))?;
-                offsets[at * Sixteen::SIZE + group] =
+                offsets[group * Block::SIZE + at] =
                     ((qwen3_tts::codec_row(group) + code) * row) as i32;
             }
         }
@@ -698,27 +741,31 @@ impl Speaking {
         let picked: HbmTensor<bf16, Chip, m![Picks, Spoken]> = Function::new(&Gather, forward)
             .forward(device, (), &mut (), (&self.embeddings.codecs, &offsets))
             .await?;
-        // The linear row kernel uses 128-row tiles; the live frame rows are a prefix of that tile.
-        // Each stacked row is 16 gathered codebook rows, contiguous in the frame-major buffer.
+        // Gather codebooks group-major so each codebook is one contiguous 128-row matrix for the
+        // fused FP32 reduction below. The unused tail rows are never read by a caller.
         let stacked_bytes = Sixteen::SIZE * row;
-        let stacked_buffer = HbmBuffer::alloc(
-            device,
-            ProjectionRows::SIZE * TtsStacked::SIZE * size_of::<bf16>(),
-        )
-        .map_err(other)?;
+        let stacked_buffer =
+            HbmBuffer::alloc(device, ProjectionRows::SIZE * stacked_bytes).map_err(other)?;
         let source = picked
             .into_buffer()
-            .alias(..count * stacked_bytes)
+            .alias(..ProjectionRows::SIZE * stacked_bytes)
             .map_err(other)?;
         let mut target = stacked_buffer
-            .alias(..count * stacked_bytes)
+            .alias(..ProjectionRows::SIZE * stacked_bytes)
             .map_err(other)?;
         ops_copy(device, [(&source, &mut target)])?;
-        let stacked: HbmTensor<bf16, Chip, m![ProjectionRows, TtsStacked]> =
-            alias(&stacked_buffer, ..)?;
+        let terms = (0..Sixteen::SIZE)
+            .map(|group| {
+                let start = group * ProjectionRows::SIZE * row;
+                alias(&stacked_buffer, start..start + ProjectionRows::SIZE * row)
+            })
+            .collect::<io::Result<Vec<HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>>>>()?;
+        let terms: [HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>; Sixteen::SIZE] = terms
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("sixteen codebooks"));
         let summed: HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]> =
-            Function::new(&self.embeddings.sum, forward)
-                .forward(device, (), &mut (), &stacked)
+            Function::new(&SumCodebooks, forward)
+                .forward(device, (), &mut (), &terms)
                 .await?;
         let summed_buffer = HbmBuffer::alloc(device, Block::SIZE * row).map_err(other)?;
         let source = summed.into_buffer().alias(..count * row).map_err(other)?;
@@ -867,12 +914,30 @@ impl Speaking {
 /// of those the fewest whose mass reaches `top_p`, as Transformers samples.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sampling {
-    pub temperature: f32,
-    pub top_k: usize,
-    pub top_p: f32,
+    temperature: f32,
+    top_k: usize,
+    top_p: f32,
 }
 
 impl Sampling {
+    /// A sampled pick with Transformers' valid parameter ranges.
+    pub fn new(temperature: f32, top_k: usize, top_p: f32) -> io::Result<Self> {
+        let invalid = |reason| io::Error::new(io::ErrorKind::InvalidInput, reason);
+        if !temperature.is_finite() || temperature < 0.0 {
+            return Err(invalid(
+                "sampling temperature must be finite and nonnegative",
+            ));
+        }
+        if !top_p.is_finite() || !(0.0 < top_p && top_p <= 1.0) {
+            return Err(invalid("sampling top_p must be finite and in (0, 1]"));
+        }
+        Ok(Self {
+            temperature,
+            top_k,
+            top_p,
+        })
+    }
+
     /// The first highest score's.
     pub const GREEDY: Self = Self {
         temperature: 0.0,
@@ -881,13 +946,25 @@ impl Sampling {
     };
 
     /// The entry of `scores` this sampling picks with the uniform draw `uniform` in [0, 1).
-    pub fn pick(&self, scores: &[f32], uniform: f64) -> usize {
+    pub fn pick(&self, scores: &[f32], uniform: f64) -> io::Result<usize> {
+        if scores.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sampling requires at least one score",
+            ));
+        }
+        if !uniform.is_finite() || !(0.0..1.0).contains(&uniform) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "sampling draw must be finite and in [0, 1)",
+            ));
+        }
         let first = (0..scores.len()).fold(
             0,
             |best, at| if scores[at] > scores[best] { at } else { best },
         );
         if self.temperature <= 0.0 || scores.len() < 2 {
-            return first;
+            return Ok(first);
         }
         let temperature = f64::from(self.temperature);
         // Highest first, ties by index: a total order, so the `top_k` it selects and then sorts
@@ -914,16 +991,16 @@ impl Sampling {
         }
         let total: f64 = weights.iter().sum();
         if !(total.is_finite() && total > 0.0) {
-            return first;
+            return Ok(first);
         }
         let mut target = uniform * total;
         for (at, weight) in weights.iter().enumerate() {
             if target < *weight {
-                return order[at];
+                return Ok(order[at]);
             }
             target -= weight;
         }
-        order[weights.len() - 1]
+        Ok(order[weights.len() - 1])
     }
 }
 

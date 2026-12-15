@@ -422,13 +422,12 @@ axes![
     TextVocabulary = 151936,
     TextWidth = 2048,
     TextInner = 2048,
-    CodecRows = 33792,
-    Stacked = 32768
+    CodecRows = 33792
 ];
 
 /// The rows a talker reads: `model.text_embedding` and `text_projection`, a SiLU pair into the
-/// talker's width; the talker's codec table and each later codebook's, stacked; and the projection
-/// that sums a frame's sixteen rows of them in FP32, rounding once.
+/// talker's width; and the talker's codec table and each later codebook's, stacked. The engine
+/// reduces a frame's sixteen gathered rows directly, in FP32, rounding once.
 #[derive(DeviceSend)]
 pub struct Embeddings {
     pub text: HbmTensor<bf16, Chip, m![TextVocabulary, TextWidth]>,
@@ -439,8 +438,6 @@ pub struct Embeddings {
     pub fc2: Affine<HbmTensor<bf16, Chip, m![Text, TextInner]>, HbmTensor<f32, Chip, m![Text]>>,
     /// The talker's 3072 rows, then each later codebook's 2048.
     pub codecs: HbmTensor<bf16, Chip, m![CodecRows, Text]>,
-    /// Ones where an output feature is its input row's feature, zero elsewhere.
-    pub sum: crate::ops::linear::Linear<Stacked, Text, Chip>,
 }
 
 impl<'a> Load<&'a Checkpoint> for Embeddings {
@@ -468,19 +465,11 @@ impl<'a> Load<&'a Checkpoint> for Embeddings {
             cx,
             HostTensor::<bf16, m![CodecRows, Text]>::from_vec(codecs),
         )?;
-        let ones: Vec<bf16> = (0..Text::SIZE * Stacked::SIZE)
-            .map(|at| bf16::from_f32(f32::from(at / Stacked::SIZE == at % Stacked::SIZE % width)))
-            .collect();
-        let sum = crate::ops::linear::Linear::new(Weight::new(HbmTensor::load(
-            cx,
-            HostTensor::<bf16, m![Text, Stacked]>::from_vec(ones),
-        )?));
         Ok(Self {
             text,
             fc1,
             fc2,
             codecs,
-            sum,
         })
     }
 }

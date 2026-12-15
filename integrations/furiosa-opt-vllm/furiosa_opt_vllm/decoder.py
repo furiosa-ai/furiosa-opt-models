@@ -100,7 +100,7 @@ def encoder(
     loads = options.encoder()
     try:
         loads.parse(checkpoint)
-    except (NotImplementedError, ValueError):
+    except NotImplementedError:
         return None
     match loads.load(checkpoint, device):
         case engine.Encoder() as media:
