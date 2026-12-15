@@ -1142,14 +1142,19 @@ mod tests {
                 HostTensor::<bf16, m![Seven, Duo, Six, Span, Head]>::from_vec(
                     (0..HEADS * Six::SIZE * Span::SIZE * Head::SIZE).map(|at| {
                         let k = at / Head::SIZE % (Six::SIZE * Span::SIZE);
-                        bf16::from_f32(if at % Head::SIZE != 0 {
-                            0.0
-                        } else if k >= live_keys {
-                            32.0
-                        } else if k % 2 == 0 {
-                            1.0
+                        let channel = at % Head::SIZE;
+                        bf16::from_f32(if channel == 0 {
+                            if k >= live_keys {
+                                32.0
+                            } else if k % 2 == 0 {
+                                1.0
+                            } else {
+                                -1.0
+                            }
+                        } else if channel == 1 {
+                            if k >= live_keys { 32.0 } else { 1.0 }
                         } else {
-                            -1.0
+                            0.0
                         })
                     }),
                 )
@@ -1233,12 +1238,17 @@ mod tests {
                     HostTensor::<bf16, m![Capacity, Seven, Duo, Head]>::from_vec(
                         (0..Capacity::SIZE * HEADS * Head::SIZE).map(|at| {
                             let row = at / (HEADS * Head::SIZE);
-                            if row >= rows || at % Head::SIZE != 0 {
+                            let channel = at % Head::SIZE;
+                            if row >= rows {
                                 bf16::from_f32(0.0)
-                            } else if row % 2 == 0 {
+                            } else if row % 3 == 0 && channel == 0 {
                                 bf16::from_f32(2048.0)
-                            } else {
+                            } else if row % 3 == 1 && channel == 0 {
                                 bf16::from_f32(-2048.0)
+                            } else if row % 3 == 2 && channel == 1 {
+                                bf16::from_f32(-2048.0)
+                            } else {
+                                bf16::from_f32(0.0)
                             }
                         }),
                     )

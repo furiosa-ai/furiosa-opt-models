@@ -157,12 +157,13 @@ pub(crate) fn pack_rotated<
     let strip_size = tiles::Strip::<Width, Head>::SIZE;
     let interval = input.with(());
     let (first_tile, count) = interval.groups::<tiles::Strip<Width, Head>>();
+    let (rotated_query, boundary_key, packed_keys) = output;
+    let pack = PackKeys::<S>::default();
     if count == 0 {
+        pack.clear_trailing(device, inputs.read_key_count(), packed_keys);
         return interval;
     }
     let (query, key) = *input.value();
-    let (rotated_query, boundary_key, packed_keys) = output;
-    let pack = PackKeys::<S>::default();
 
     let table = |device: &mut Device,
                  coefficients: &CoefficientRows<R, Head, Chips>,
@@ -686,13 +687,7 @@ pub(crate) fn pack_rotated<
             tiles::Layout::<R, Width, Head, Chips>::store(boundary_key, device, &bnd_out.1, strip);
         }
     }
-    pack.write_boundaries(
-        device,
-        interval.with(&*boundary_key),
-        inputs,
-        strip_size,
-        packed_keys,
-    );
+    pack.write_boundaries(device, interval.with(&*boundary_key), inputs, packed_keys);
     interval
 }
 

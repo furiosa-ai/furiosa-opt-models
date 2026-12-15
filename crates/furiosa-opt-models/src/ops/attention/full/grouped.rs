@@ -344,7 +344,7 @@ where
             &mut sink,
         );
         pack.clear_scratch_tail(device, &mut values);
-        pack.write_boundaries(device, rows.with(&boundary_value), inputs, 256, &mut values);
+        pack.write_boundaries(device, rows.with(&boundary_value), inputs, &mut values);
         rows.with((query, key, values))
     }
 }
@@ -357,7 +357,7 @@ mod tests {
     use crate::ops::attention::flash::{Duo, Head, HeadPairs, Span, Tokens};
     use crate::ops::attention::full::{PackInputs, PackPlan};
     use crate::ops::attention::geometry::{Hidden, ProjectionWidth};
-    use crate::ops::collective::{AllGather, InTiles};
+    use crate::ops::collective::InTiles;
     use crate::tensor::axis::Rows;
     use crate::tensor::form::Weight;
     use crate::tensor::parallel::Parallel;
@@ -453,7 +453,6 @@ mod tests {
         )
         .unwrap();
         let request = PlanInput::upload(&mut device, &plan).await.unwrap();
-        let _ = AllGather::<Parallel<4>, Gather>::default();
         let fused = launch(run_packed, (&mut device, &qkv, &input, &blocks, &request))
             .await
             .unwrap();

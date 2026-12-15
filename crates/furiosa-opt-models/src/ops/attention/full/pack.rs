@@ -40,6 +40,7 @@ type MacroHeadTile<W, C, Sub> = super::heads::tiles::Tile<
 
 /// Rows reserved at the tail of a key allocation for branchless direct-pack scratch writes.
 pub const SCRATCH_TAIL: usize = 256;
+const DIRECT_STRIP: usize = 256;
 
 /// One interior strip interval direct-packed from DM without touching boundary staging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +79,6 @@ struct Placement {
 pub struct PackPlan<R, Spans, const N: usize, const SCRATCH: usize = 0> {
     start: usize,
     rows: usize,
-    count: usize,
     direct_mask: usize,
     keys: usize,
     runs: [Placement; N],
@@ -98,7 +98,7 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> fmt::Debug
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PackPlan")
             .field("source", &(self.start..self.start + self.rows))
-            .field("runs", &self.count)
+            .field("runs", &self.run_count())
             .field("keys", &self.keys)
             .field("scratch", &SCRATCH)
             .field("source_capacity", &R::SIZE)
@@ -126,7 +126,6 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
         let mut plan = Self {
             start: source.start,
             rows: source.end - source.start,
-            count: 0,
             direct_mask: 0,
             keys: 0,
             runs: [Placement::default(); N],
@@ -134,8 +133,8 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
         };
         encoded(plan.start)?;
         encoded(plan.rows)?;
-        for (from, to) in runs {
-            if plan.count == N {
+        for (count, (from, to)) in runs.into_iter().enumerate() {
+            if count == N {
                 return Err(invalid("too many valid runs"));
             }
             if from.start >= from.end || from.start < source.start || from.end > source.end {
@@ -156,12 +155,11 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
             encoded(to.start)?;
             encoded(length)?;
             encoded(to.end)?;
-            plan.runs[plan.count] = Placement {
+            plan.runs[count] = Placement {
                 source: from.start,
                 destination: to.start,
                 rows: length,
             };
-            plan.count += 1;
             plan.keys = to.end;
         }
         let required = plan
@@ -173,7 +171,6 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
                 "key spans must leave room for the trailing scratch block",
             ));
         }
-        encoded(plan.count)?;
         plan.direct_mask = plan.compute_direct_mask();
         Ok(plan)
     }
@@ -203,12 +200,12 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
     fn direct_slot<const IDX: usize>(&self) -> DirectRun {
         if const { IDX < N } && (self.direct_mask / (1 << IDX)) % 2 == 1 {
             let run = self.runs[IDX];
-            let a = run.source.div_ceil(256);
-            let b = (run.source + run.rows) / 256;
+            let a = run.source.div_ceil(DIRECT_STRIP);
+            let b = (run.source + run.rows) / DIRECT_STRIP;
             DirectRun {
                 start: a,
                 end: b,
-                dest: run.destination + a * 256 - run.source,
+                dest: run.destination + a * DIRECT_STRIP - run.source,
             }
         } else {
             DirectRun {
@@ -219,23 +216,29 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
         }
     }
 
+    fn run_count(&self) -> usize {
+        self.runs.iter().take_while(|run| run.rows > 0).count()
+    }
+
     fn compute_direct_mask(&self) -> usize {
-        const STRIP: usize = 256;
-        let first_tile = self.start / STRIP;
-        let end_tile = (self.start + self.rows).div_ceil(STRIP).max(first_tile);
+        let count = self.run_count();
+        let first_tile = self.start / DIRECT_STRIP;
+        let end_tile = (self.start + self.rows)
+            .div_ceil(DIRECT_STRIP)
+            .max(first_tile);
         let mut cursor = first_tile;
         let mut mask = 0usize;
-        for idx in 0..4.min(N).min(self.count) {
+        for idx in 0..4.min(N).min(count) {
             let run = self.runs[idx];
             let start = run.source.min(R::SIZE);
             let end = (start + run.rows).min(R::SIZE);
-            let a = start.div_ceil(STRIP).max(first_tile).min(end_tile);
-            let b = (end / STRIP).min(end_tile).max(a);
-            let a_row = a * STRIP;
-            let b_row = b * STRIP;
+            let a = start.div_ceil(DIRECT_STRIP).max(first_tile).min(end_tile);
+            let b = (end / DIRECT_STRIP).min(end_tile).max(a);
+            let a_row = a * DIRECT_STRIP;
+            let b_row = b * DIRECT_STRIP;
             let disjoint = b > a
                 && a >= cursor
-                && (0..self.count).all(|other_idx| {
+                && (0..count).all(|other_idx| {
                     if other_idx == idx {
                         return true;
                     }
@@ -253,7 +256,7 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
     }
     /// Host inspection of the exact source/destination runs in their transfer order.
     pub fn runs(&self) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
-        self.runs.iter().take(self.count).map(|run| {
+        self.runs.iter().take(self.run_count()).map(|run| {
             (
                 run.source..run.source + run.rows,
                 run.destination..run.destination + run.rows,
@@ -270,7 +273,7 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
             [
                 self.start as i32,
                 self.rows as i32,
-                self.count as i32,
+                self.run_count() as i32,
                 self.keys as i32,
             ],
             self.runs.map(|run| [run.source as i32, run.rows as i32]),
@@ -312,15 +315,14 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize, cons
         device: &mut Device,
         plan: &PackPlan<R, S, N, SCRATCH>,
     ) -> io::Result<Self> {
-        let (header, _) = plan.row_counts();
         let upload = async |device: &mut Device, value| {
             HostTensor::<i32, m![1]>::from_vec([value])
                 .to_hbm::<C, m![1]>(&mut device.pdma)
                 .await
                 .map_err(io::Error::other)
         };
-        let start = upload(device, header[0]).await?;
-        let rows = upload(device, header[1]).await?;
+        let start = upload(device, plan.start as i32).await?;
+        let rows = upload(device, plan.rows as i32).await?;
         let direct_mask = upload(device, plan.direct_mask as i32).await?;
         let keys = flash::KeyCount::upload(device, plan.key_count()).await?;
         let mut runs = Vec::with_capacity(N);
@@ -373,12 +375,12 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize, cons
             let destination = self.runs[IDX]
                 .destination
                 .extent::<m![{ Symbol<KeyRows<S>> }]>();
-            let a = source.div_ceil(256);
-            let b = (source + rows) / 256;
+            let a = source.div_ceil(DIRECT_STRIP);
+            let b = (source + rows) / DIRECT_STRIP;
             DirectRun {
                 start: a,
                 end: b,
-                dest: destination + a * 256 - source,
+                dest: destination + a * DIRECT_STRIP - source,
             }
         } else {
             DirectRun {
@@ -419,7 +421,6 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize, cons
         PackPlan {
             start,
             rows,
-            count: 0,
             direct_mask,
             keys,
             runs,
@@ -603,7 +604,6 @@ impl<S: AxisName> PackKeys<S> {
         device: &mut Device,
         input: Source<'_, R, W, C>,
         inputs: &PackInputs<R, S, C, N, MIN_KEYS, SCRATCH>,
-        strip: usize,
         output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
     ) {
         const {
@@ -628,8 +628,8 @@ impl<S: AxisName> PackKeys<S> {
                     _ => false,
                 };
                 if direct_eligible {
-                    let first_full = start.div_ceil(strip) * strip;
-                    let last_full = (end / strip) * strip;
+                    let first_full = start.div_ceil(DIRECT_STRIP) * DIRECT_STRIP;
+                    let last_full = (end / DIRECT_STRIP) * DIRECT_STRIP;
                     if first_full > start {
                         self.copy_short_run(
                             device,
