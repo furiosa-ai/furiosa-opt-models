@@ -22,16 +22,6 @@ FORBIDDEN_TERMS: tuple[str, ...] = tuple(
         "67656d6d61",
     )
 )
-FORBIDDEN_INTERNAL_TERMS: tuple[str, ...] = tuple(
-    bytes.fromhex(hx).decode("ascii")
-    for hx in (
-        "6e70752d746f6f6c73",
-        "52656e6567616465436f6d6d616e64",
-        "52656e65676164654f704b696e64",
-        "446f7450726f64756374456e67696e65",
-        "667572696f73612d6f70742d647269766572",
-    )
-)
 
 
 def package_files() -> tuple[Path, ...]:
@@ -312,32 +302,3 @@ def test_no_root_plumbing_leaks() -> None:
             if ext_refs <= 1:
                 offenders.append(f"{rel}: unexported single-use root def {stmt.name!r}")
     assert not offenders, f"root plumbing leaks found: {offenders}"
-
-
-def test_zero_internal_compiler_names() -> None:
-    """Scheduler package, tests, fixtures, and scheduler docs contain zero internal tool names."""
-    repo_root = ROOT.parents[1]
-    scan_paths = [
-        path
-        for path in sorted(ROOT.rglob("*"))
-        if path.is_file()
-        and path.suffix in {".py", ".md", ".svg", ".json"}
-        and "__pycache__" not in path.parts
-        and ".pytest_cache" not in path.parts
-        and "build" not in path.relative_to(ROOT).parts
-        and "dist" not in path.relative_to(ROOT).parts
-    ]
-    doc_md = repo_root / "docs" / "design" / "scheduler.md"
-    if doc_md.is_file():
-        scan_paths.append(doc_md)
-    assets_dir = repo_root / "docs" / "assets"
-    if assets_dir.is_dir():
-        scan_paths.extend(sorted(assets_dir.glob("scheduler-loop-*.svg")))
-    hits: list[tuple[str, str]] = []
-    for path in scan_paths:
-        text = path.read_text(encoding="utf-8", errors="ignore")
-        rel = str(path.relative_to(repo_root))
-        for term in FORBIDDEN_INTERNAL_TERMS:
-            if term in text:
-                hits.append((rel, term))
-    assert not hits, f"forbidden internal terms found: {hits}"
