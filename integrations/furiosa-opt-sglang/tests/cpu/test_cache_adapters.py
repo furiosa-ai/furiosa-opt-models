@@ -30,6 +30,36 @@ def test_hierarchical_cache_requires_positive_page_size() -> None:
         _ = offload.pages(torch.empty(0, dtype=torch.int64), 0)
 
 
+def test_engine_generation_waits_for_hicache_load_completion() -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from furiosa_opt_sglang.cache import Cache
+
+    finish_event = Mock()
+    cache = Cache.__new__(Cache)
+    cache.layer_transfer_counter = SimpleNamespace(
+        events=[SimpleNamespace(finish_event=finish_event)]
+    )
+
+    cache.wait_for_hicache_load(0)
+
+    finish_event.synchronize.assert_called_once_with()
+
+
+def test_engine_generation_skips_hicache_wait_without_a_consumer() -> None:
+    from unittest.mock import Mock
+
+    from furiosa_opt_sglang.cache import Cache
+
+    cache = Cache.__new__(Cache)
+    cache.layer_transfer_counter = Mock()
+
+    cache.wait_for_hicache_load(-1)
+
+    cache.layer_transfer_counter.events.assert_not_called()
+
+
 @pytest.mark.parametrize("coalescing", [False, True], ids=["direct", "coalesced"])
 def test_layer_load_callbacks_submit_one_copy_per_layer(coalescing: bool) -> None:
     from threading import Lock

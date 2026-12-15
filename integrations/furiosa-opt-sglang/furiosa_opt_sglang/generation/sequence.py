@@ -62,6 +62,7 @@ def paged(
     storage, loaded = model.cache.storage, decoder.model
     if storage is None or loaded is None:
         raise RuntimeError(RELEASED)
+    model.cache.wait_for_hicache_load(batch.hicache_consumer_index)
     block = decoder.pool.block
     queries = [(i, offset) for i, length in enumerate(lengths) for offset in range(length)]
     for start in range(0, len(queries), decoder.rows):

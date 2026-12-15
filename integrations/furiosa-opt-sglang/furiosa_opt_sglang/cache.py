@@ -128,6 +128,18 @@ class Cache(KVCache):
         snapshot = self.get_cpu_copy(src_loc)
         self.load_cpu_copy(snapshot, tgt_loc)
 
+    def wait_for_hicache_load(self, consumer_index: int) -> None:
+        """Wait before the engine reads pages loaded asynchronously from HiCache.
+
+        The ordinary SGLang attention path waits in ``KVCache.get_key_buffer`` and
+        ``get_value_buffer``. Furiosa executes the decoder directly over ``storage``
+        and does not call those tensor accessors, so its generation path must honor
+        the same per-batch load fence explicitly.
+        """
+        if consumer_index < 0 or self.layer_transfer_counter is None:
+            return
+        self.layer_transfer_counter.events[consumer_index].finish_event.synchronize()
+
 
 @final
 class Allocator(PagedTokenToKVPoolAllocator):
