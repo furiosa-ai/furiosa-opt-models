@@ -4,6 +4,7 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
+      fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
       rust: {description: 'Rust NPU scope (`all`, `engine`, `python`, or `none`).', type: string, default: all}
       run-vllm: {description: Run vLLM CPU and NPU tests., type: boolean, default: true}
@@ -37,6 +38,7 @@ jobs:
 
       - name: Configure cache paths
         uses: ./.github/actions/cache/paths
+        with: {fork: '${{ inputs.fork }}'}
 
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
@@ -98,6 +100,7 @@ jobs:
 
       - name: Configure cache paths
         uses: ./.github/actions/cache/paths
+        with: {fork: '${{ inputs.fork }}'}
 
       - name: Verify RNGD chips
         env:
