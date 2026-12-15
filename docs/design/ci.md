@@ -69,8 +69,8 @@ A result counts only if code we trust produced it, from inputs we pinned, in a s
 
 - **Inputs are pinned.**
   A run resolves the runner image to one digest, verifies the compiler against its published checksum, and downloads each checkpoint at the revision the inventory pins.
-- **Forks read, never write.**
-  A fork's run has no secrets and its code produced whatever it would store, so it reads the shared caches anonymously, keeps its own in a separate directory, and compiles what it misses.
+- **Forks have no secrets and never write to S3.**
+  GitHub gates fork runs behind maintainer approval and omits repository secrets, so fork builds read shared S3 caches anonymously and compile what they miss; approved runs share the runner's local caches.
 - **Main's code reports a fork.**
   `report.yml` runs after the fork's run with main's code, holds the keys, and reads the fork's artifacts as data.
 - **A step passes only with its output.**
@@ -122,7 +122,7 @@ A step's data sits beside its action: the dashboard definitions in `metrics/dash
     │   ├── checkpoints/   # downloads the inventory's checkpoints and references
     │   └── python-suite/  # installs the wheels and runs pytest
     ├── cache/          # what a run reuses
-    │   ├── paths/         # local cache directories, separate for forks
+    │   ├── paths/         # shared local cache directories
     │   ├── kernels/       # compiled kernels in S3
     │   └── sccache/       # Rust objects in S3
     ├── metrics/        # what a run measured

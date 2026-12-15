@@ -129,7 +129,6 @@ jobs:
 
       - name: Configure cache paths
         uses: ./.github/actions/cache/paths
-        with: {fork: '${{ !inputs.write }}'}
 
       - name: Install compiler and SDK
         uses: ./.github/actions/setup/toolchain
@@ -254,7 +253,6 @@ jobs:
 
       - name: Configure cache paths
         uses: ./.github/actions/cache/paths
-        with: {fork: '${{ !inputs.write }}'}
 
       - name: Install compiler and SDK
         uses: ./.github/actions/setup/toolchain

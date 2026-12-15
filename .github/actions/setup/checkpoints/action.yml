@@ -28,15 +28,16 @@ runs:
         refs="${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models/references"
 
         while IFS= read -r model; do
-          IFS='|' read -r id rev reference < <(
-            jq -r '[(.id // error("missing id")), (.revision // ""), (.reference // "")] | join("|")' <<< "$model"
+          IFS='|' read -r id kind rev reference < <(
+            jq -r '[(.id // error("missing id")), (if has("type") then .type else "model" end), (.revision // ""), (.reference // "")] | join("|")' <<< "$model"
           )
+          [[ $kind =~ ^(model|dataset)$ ]] || { echo "::error::Inventory entry '$id' must have type model or dataset, got '$kind'." >&2; exit 1; }
           [[ $rev =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Inventory checkpoint '$id' must pin a 40-hex revision, got '$rev'." >&2; exit 1; }
 
           mapfile -t patterns < <(jq -r '.download // [] | .[] | "--include", .' <<< "$model")
-          uvx --from huggingface-hub hf download "$id" --revision "$rev" "${patterns[@]}"
+          uvx --from huggingface-hub hf download "$id" --repo-type "$kind" --revision "$rev" "${patterns[@]}"
 
-          snapshot="$hub/models--${id/\//--}/snapshots/$rev"
+          snapshot="$hub/${kind}s--${id//\//--}/snapshots/$rev"
           [[ -d $snapshot ]] || { echo "::error::Expected downloaded snapshot missing: $snapshot" >&2; exit 1; }
 
           [[ -n $reference ]] || continue

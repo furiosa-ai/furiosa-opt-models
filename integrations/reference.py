@@ -116,7 +116,11 @@ class Reference:
         directory = (
             Path(checkpoint)
             if Path(checkpoint).is_dir()
-            else Path(snapshot_download(checkpoint, revision=revision))
+            else Path(
+                snapshot_download(
+                    checkpoint, revision=revision, allow_patterns=["*.json", "*.safetensors"]
+                )
+            )
         )
         language = config.get_text_config()
         # A language model without a causal LM class runs in its multimodal class with checkpoint

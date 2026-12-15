@@ -50,14 +50,17 @@ def media() -> dict[str, Medium]:
     """vLLM's test assets by name: two images, a video of 32 frames and a clip of audio."""
     from vllm.assets.audio import AudioAsset
     from vllm.assets.image import ImageAsset, ImageAssetName
-    from vllm.assets.video import VideoAsset
+    from vllm.assets.video import video_get_metadata, video_to_ndarrays
 
     def image(name: ImageAssetName) -> Medium:
         image = ImageAsset(name).pil_image.convert("RGB")
         return Medium("image", image, {"type": "image", "image": image}, {})
 
-    video = VideoAsset("baby_reading", num_frames=32)
-    frames, metadata = video.np_ndarrays, video.metadata
+    video_path = str(
+        Path(INVENTORY.snapshot("raushan-testing-hf/videos-test")) / "sample_demo_1.mp4"
+    )
+    frames = video_to_ndarrays(video_path, 32)
+    metadata = video_get_metadata(video_path, 32)
     # vLLM reads its asset's `do_sample_frames` as the processor option, which Transformers takes
     # beside the metadata: the frames are already sampled.
     sampled = {key: value for key, value in metadata.items() if key != "do_sample_frames"}

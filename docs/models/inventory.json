@@ -150,6 +150,11 @@
       "revision": "6a5829f5079c66e78d911e06fe21931cc00232f7"
     },
     {
+      "id": "Qwen/Qwen3-Reranker-0.6B",
+      "revision": "e61197ed45024b0ed8a2d74b80b4d909f1255473",
+      "download": ["*.json", "*.safetensors"]
+    },
+    {
       "id": "furiosa-ai/Qwen3-8B-FP8",
       "revision": "7219d1f03ad971c5bff7d3310c6b16a5882809f9",
       "download": ["config.json"]
@@ -163,6 +168,12 @@
       "id": "hf-internal-testing/tiny-random-MambaForCausalLM",
       "revision": "37d9497313482d89fc4fdd3f5f12163a1f12be7a",
       "download": ["config.json"]
+    },
+    {
+      "id": "raushan-testing-hf/videos-test",
+      "type": "dataset",
+      "revision": "4cba700bd771f44d72b549253da025c32e944d42",
+      "download": ["sample_demo_1.mp4"]
     }
   ]
 }

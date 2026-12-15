@@ -6,12 +6,12 @@ import os
 import re
 import sys
 import time
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path, PurePath
-from typing import ClassVar, Final, NotRequired, TypedDict, TypeVar, cast, final
+from typing import ClassVar, Final, Literal, NotRequired, TypedDict, TypeVar, cast, final
 
 import pytest
 
@@ -149,10 +149,11 @@ class Row(TypedDict):
 
 
 class Fixture(TypedDict):
-    """An ancillary test checkpoint."""
+    """An ancillary test checkpoint or dataset."""
 
     id: str
     revision: str
+    type: NotRequired[Literal["model", "dataset"]]
     download: NotRequired[list[str]]
 
 
@@ -169,16 +170,47 @@ class Inventory:
     @classmethod
     def load(cls, path: Path = PATH) -> Inventory:
         raw = cast("dict[str, object]", json.loads(path.read_text()))
+        fixtures = tuple(cast("list[Fixture]", raw.get("fixtures", [])))
+        for fixture in fixtures:
+            kind = fixture.get("type", "model")
+            if kind not in ("model", "dataset"):
+                raise ValueError(f"unsupported inventory type {kind!r} for {fixture['id']}")
         return cls(
             tasks=cast("Mapping[str, Task]", raw.get("tasks", {})),
             models=tuple(cast("list[Row]", raw.get("models", []))),
-            fixtures=tuple(cast("list[Fixture]", raw.get("fixtures", []))),
+            fixtures=fixtures,
         )
 
     @cached_property
     def revisions(self) -> Mapping[str, str]:
         """The commit SHA pinned for each checkpoint, a model or a fixture."""
         return {entry["id"]: entry["revision"] for entry in (*self.models, *self.fixtures)}
+
+    def snapshot(self, checkpoint: str) -> str:
+        """The cached snapshot directory of `checkpoint` at its pinned revision and patterns."""
+        repo_type: Literal["model", "dataset"]
+        entry: Row | Fixture
+        for row in self.models:
+            if row["id"] == checkpoint:
+                repo_type, entry = "model", row
+                break
+        else:
+            for fixture in self.fixtures:
+                if fixture["id"] == checkpoint:
+                    repo_type, entry = fixture.get("type", "model"), fixture
+                    break
+            else:
+                raise KeyError(checkpoint)
+        import huggingface_hub
+
+        patterns = entry.get("download")
+        download = cast("Callable[..., str]", huggingface_hub.snapshot_download)
+        return download(
+            checkpoint,
+            repo_type=repo_type,
+            revision=entry["revision"],
+            allow_patterns=list(patterns) if patterns is not None else None,
+        )
 
     def row(self, checkpoint: str) -> Row:
         """The model row of `checkpoint`."""

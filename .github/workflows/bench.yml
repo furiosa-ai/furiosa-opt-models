@@ -5,7 +5,6 @@ on:
   workflow_call:
     inputs:
       ref: {type: string, required: true}
-      fork: {description: Isolate caches from trusted runs., type: boolean}
       scope: {description: '`pr` or `nightly`.', type: string, required: true}
       run-forward: {description: Measure Rust forward benchmarks., type: boolean, default: true}
       run-serving: {description: Measure vLLM serving benchmarks., type: boolean, default: true}
@@ -73,7 +72,6 @@ jobs:
 
       - name: Configure cache paths
         uses: ./.github/actions/cache/paths
-        with: {fork: '${{ inputs.fork }}'}
 
       - name: Install SDK and nextest
         uses: ./.github/actions/setup/toolchain
@@ -138,7 +136,6 @@ jobs:
 
       - name: Configure cache paths
         uses: ./.github/actions/cache/paths
-        with: {fork: '${{ inputs.fork }}'}
 
       - name: Set up Python
         uses: astral-sh/setup-uv@v7
