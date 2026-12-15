@@ -5,8 +5,6 @@ from __future__ import annotations
 from collections.abc import Mapping as PyMapping
 from typing import Literal
 
-from pydantic import Field
-
 from ..mapping import (
     STRICT,
     Broadcast,
@@ -27,64 +25,116 @@ from ..mapping import (
     size,
 )
 from ..work import MemorySpace
+from .method import (
+    Broadcast01,
+    Broadcast1,
+    CustomBroadcast,
+    Forwarding,
+    InterTranspose,
+    SliceSwitch,
+    SwitchConfig,
+    Transpose,
+    TransposedBroadcast1,
+)
 
 __all__ = [
     "STRICT", "BaseTensor", "Broadcast", "Broadcast01", "Broadcast1", "CustomBroadcast",
     "DmTensor", "DpePrecision", "DpeTensor", "Forwarding", "HbmTensor", "InterTranspose",
     "Mapping", "MappingDoc", "Modulo", "Padding", "PaddingKind", "Pair", "Resize", "Scalar",
-    "SpmTensor", "Stride", "StrictModel", "SwitchConfig", "Symbol", "Tensor", "Transpose",
-    "TransposedBroadcast1", "TrfTensor", "VrfTensor", "parse", "render", "rewrite_tile", "size",
+    "SliceSwitch", "SpmTensor", "Stride", "StrictModel", "SwitchConfig", "Symbol", "Tensor",
+    "Transpose", "TransposedBroadcast1", "TrfTensor", "VrfTensor", "parse", "render",
+    "rewrite_tile", "size",
 ]  # fmt: skip
 
 
-class Forwarding(StrictModel):
-    kind: Literal["Forwarding"] = "Forwarding"
-
-
-class SliceSwitch(StrictModel):
-    slice1: int = Field(ge=1)
-    slice0: int = Field(ge=1)
-
-
-class Broadcast01(SliceSwitch):
-    kind: Literal["Broadcast01"] = "Broadcast01"
-    time0: int = Field(ge=1)
-
-
-class Broadcast1(SliceSwitch):
-    kind: Literal["Broadcast1"] = "Broadcast1"
-
-
-class Transpose(SliceSwitch):
-    kind: Literal["Transpose"] = "Transpose"
-
-
-class InterTranspose(SliceSwitch):
-    kind: Literal["InterTranspose"] = "InterTranspose"
-    time0: int = Field(ge=1)
-
-
-class CustomBroadcast(StrictModel):
-    kind: Literal["CustomBroadcast"] = "CustomBroadcast"
-    ring_size: int = Field(ge=2)
-
-
-class TransposedBroadcast1(SliceSwitch):
-    kind: Literal["TransposedBroadcast1"] = "TransposedBroadcast1"
-
-
-SwitchConfig = (
-    Forwarding | Broadcast01 | Broadcast1 | Transpose
-    | InterTranspose | CustomBroadcast | TransposedBroadcast1
-)  # fmt: skip
-
-
 class BaseTensor(StrictModel):
-    """Common metadata and memory-residency rules shared by tensor layout variants."""
+    """Common metadata, axis lookup, rescaling, and memory-residency rules for tensor layouts."""
 
     name: str
     scalar: Scalar
     chip: Mapping
+
+    def fields(self) -> tuple[tuple[str, Mapping], ...]:
+        """Returns `(field_name, mapping)` pairs owned by this tensor layout."""
+        match self:
+            case HbmTensor():
+                return (("chip", self.chip), ("element", self.element))
+            case DmTensor() | VrfTensor():
+                return (
+                    ("chip", self.chip), ("cluster", self.cluster),
+                    ("slice", self.slice), ("element", self.element),
+                )  # fmt: skip
+            case SpmTensor():
+                return (
+                    ("chip", self.chip), ("cluster", self.cluster),
+                    ("pe", self.pe), ("element", self.element),
+                )  # fmt: skip
+            case TrfTensor():
+                return (
+                    ("chip", self.chip), ("cluster", self.cluster), ("slice", self.slice),
+                    ("lane", self.lane), ("element", self.element),
+                )  # fmt: skip
+            case DpeTensor():
+                return (
+                    ("chip", self.chip), ("cluster", self.cluster), ("slice", self.slice),
+                    ("time", self.time), ("lane", self.lane), ("packet", self.packet),
+                )  # fmt: skip
+            case _:
+                return (("chip", self.chip),)
+
+    def axes(self) -> frozenset[str]:
+        """Returns all symbolic axis names referenced anywhere in this tensor's mappings."""
+        return frozenset(ax for _, m in self.fields() for ax in m.axes())
+
+    def rescale(self, axis: str, old: int, new: int) -> Tensor:
+        """Rescales mappings referencing `axis` or `Tile{old}` to `new`, preserving others."""
+        if not isinstance(
+            self, HbmTensor | DmTensor | SpmTensor | TrfTensor | VrfTensor | DpeTensor
+        ):
+            raise TypeError(f"unsupported tensor: {type(self).__name__}")
+        pairs = self.fields()
+        upd = {k: m.rescale(axis, old, new) for k, m in pairs}
+        return self if all(upd[k] is m for k, m in pairs) else self.model_copy(update=upd)
+
+    def slice_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        """Evaluates per-slice byte footprint."""
+        match self:
+            case HbmTensor() | DmTensor() | SpmTensor() | VrfTensor():
+                return self.scalar.byte_size(self.element.allocated(sizes))
+            case TrfTensor():
+                return self.scalar.byte_size(
+                    self.lane.allocated(sizes) * self.element.allocated(sizes)
+                )
+            case DpeTensor():
+                elems = (
+                    self.time.allocated(sizes)
+                    * self.lane.allocated(sizes)
+                    * self.packet.allocated(sizes)
+                )
+                return self.scalar.byte_size(elems)
+            case _:
+                return 0
+
+    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        """Evaluates total byte footprint across chip, cluster, and slice dimensions."""
+        match self:
+            case HbmTensor():
+                spatial = self.chip.allocated(sizes)
+            case DmTensor() | TrfTensor() | VrfTensor() | DpeTensor():
+                spatial = (
+                    self.chip.allocated(sizes)
+                    * self.cluster.allocated(sizes)
+                    * self.slice.allocated(sizes)
+                )
+            case SpmTensor():
+                spatial = (
+                    self.chip.allocated(sizes)
+                    * self.cluster.allocated(sizes)
+                    * self.pe.allocated(sizes)
+                )
+            case _:
+                spatial = 1
+        return spatial * self.slice_size(sizes)
 
     def legal_memories(
         self, *, dma_only: bool = False, indirect: bool = False, pure_io: bool = False
@@ -103,12 +153,6 @@ class HbmTensor(BaseTensor):
     kind: Literal["Hbm"] = "Hbm"
     element: Mapping
 
-    def slice_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return self.scalar.byte_size(size(self.element, sizes))
-
-    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return size(self.chip, sizes) * self.slice_size(sizes)
-
 
 class DmTensor(BaseTensor):
     """Exact mirror of `DmTensor<D, Chip, Cluster, Slice, Element>`."""
@@ -117,17 +161,6 @@ class DmTensor(BaseTensor):
     cluster: Mapping
     slice: Mapping
     element: Mapping
-
-    def slice_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return self.scalar.byte_size(size(self.element, sizes))
-
-    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return (
-            size(self.chip, sizes)
-            * size(self.cluster, sizes)
-            * size(self.slice, sizes)
-            * self.slice_size(sizes)
-        )
 
     def legal_memories(
         self, *, dma_only: bool = False, indirect: bool = False, pure_io: bool = False
@@ -145,17 +178,6 @@ class SpmTensor(BaseTensor):
     pe: Mapping
     element: Mapping
 
-    def slice_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return self.scalar.byte_size(size(self.element, sizes))
-
-    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return (
-            size(self.chip, sizes)
-            * size(self.cluster, sizes)
-            * size(self.pe, sizes)
-            * self.slice_size(sizes)
-        )
-
 
 class TrfTensor(BaseTensor):
     """Exact mirror of `TrfTensor<D, Chip, Cluster, Slice, Lane, Element>`."""
@@ -165,17 +187,6 @@ class TrfTensor(BaseTensor):
     slice: Mapping
     lane: Mapping
     element: Mapping
-
-    def slice_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return self.scalar.byte_size(size(self.lane, sizes) * size(self.element, sizes))
-
-    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return (
-            size(self.chip, sizes)
-            * size(self.cluster, sizes)
-            * size(self.slice, sizes)
-            * self.slice_size(sizes)
-        )
 
     def legal_memories(
         self, *, dma_only: bool = False, indirect: bool = False, pure_io: bool = False
@@ -190,17 +201,6 @@ class VrfTensor(BaseTensor):
     cluster: Mapping
     slice: Mapping
     element: Mapping
-
-    def slice_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return self.scalar.byte_size(size(self.element, sizes))
-
-    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return (
-            size(self.chip, sizes)
-            * size(self.cluster, sizes)
-            * size(self.slice, sizes)
-            * self.slice_size(sizes)
-        )
 
     def legal_memories(
         self, *, dma_only: bool = False, indirect: bool = False, pure_io: bool = False
@@ -217,14 +217,6 @@ class DpeTensor(BaseTensor):
     time: Mapping
     lane: Mapping
     packet: Mapping
-
-    def slice_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        elems = size(self.time, sizes) * size(self.lane, sizes) * size(self.packet, sizes)
-        return self.scalar.byte_size(elems)
-
-    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        c, cl, sl = size(self.chip, sizes), size(self.cluster, sizes), size(self.slice, sizes)
-        return c * cl * sl * self.slice_size(sizes)
 
 
 Tensor = HbmTensor | DmTensor | SpmTensor | TrfTensor | VrfTensor | DpeTensor

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
+from itertools import product
 from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
 
-from furiosa_opt_scheduler import cli, cost
+from furiosa_opt_scheduler import cli, cost, search
 from furiosa_opt_scheduler.ir import mapping, rl, schedule, visa, work
 from furiosa_opt_scheduler.ir.mapping import (
     At as MapAt,
@@ -63,8 +65,36 @@ from furiosa_opt_scheduler.ir.schedule.layout import (
 from furiosa_opt_scheduler.ir.visa.liveness import DmLive
 from furiosa_opt_scheduler.machine import Duration, Interval, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import measure
-from furiosa_opt_scheduler.result import Err, Ok
-from furiosa_opt_scheduler.search.program import AxisSwap, Choice, ChoiceId, ResourceId, spacetime
+from furiosa_opt_scheduler.result import Err, Ok, Result, collect
+from furiosa_opt_scheduler.search.program import (
+    AxisRange,
+    AxisSwap,
+    Choice,
+    ChoiceId,
+    Envelope,
+    ResourceId,
+    Target,
+    build,
+    spacetime,
+)
+from furiosa_opt_scheduler.search.solver.partition.validate import RegionQuery, SolvedRegion
+from furiosa_opt_scheduler.search.space import (
+    Bounded as SpaceBounded,
+)
+from furiosa_opt_scheduler.search.space import (
+    Infeasible,
+    Nogood,
+    Proof,
+    Solved,
+    Storage,
+    Transfer,
+    TransferKind,
+    bound,
+    ops,
+    topology,
+    validity,
+)
+from furiosa_opt_scheduler.space import Space
 
 
 def test_mapping_roundtrip() -> None:
@@ -1683,3 +1713,597 @@ def test_transfer_plan_choice_and_mapping_reject_invalid_states() -> None:
         work.Switch("bad", 64, 0, "Broadcast1")
     with pytest.raises(ValueError):
         work.Link("bad", 64, 0, work.LinkKind.PCIE)
+
+
+def test_mapping_extents_and_tensor_rescale() -> None:
+    """`Mapping.logical/allocated/trips` handle non-divisible tiles and weights stay `1x`."""
+    row = Symbol(symbol="Row", size=130)
+    tiled = Pair(left=Stride(inner=row, stride=64), right=Modulo(inner=row, modulo=64))
+    assert tiled.logical({"Row": 130}) == 130
+    assert tiled.trips({"Row": 130}) == 3
+    assert tiled.allocated({"Row": 130}) == 192
+    assert mapping.size(tiled, {"Row": 130}) == 192
+    assert Stride(inner=row, stride=64).trips({"Row": 130}) == 3
+    assert Stride(inner=row, stride=64).allocated({"Row": 130}) == 3
+    padded = Padding(inner=row, padding=192, padding_kind=PaddingKind.TOP)
+    assert padded.logical({"Row": 130}) == 130
+    assert padded.allocated({"Row": 130}) == 192
+
+    one = Broadcast(size=1)
+    act = DmTensor(
+        name="act",
+        scalar=Scalar.BF16,
+        chip=one,
+        cluster=one,
+        slice=one,
+        element=Pair(left=Symbol(symbol="Tile64", size=64), right=Symbol(symbol="Hidden", size=64)),
+    )
+    wt = DmTensor(
+        name="w",
+        scalar=Scalar.F8E4M3,
+        chip=one,
+        cluster=one,
+        slice=one,
+        element=Pair(
+            left=Symbol(symbol="Queries", size=256), right=Symbol(symbol="Hidden", size=64)
+        ),
+    )
+    act32 = act.rescale("Row", 64, 32)
+    assert act32.total_size() * 2 == act.total_size()
+    assert wt.rescale("Row", 64, 32) is wt
+
+    r_w = Run(
+        bind="w", op="LoadWt", named="lw", position=(Index(var="t"),), operands=(), output="w",
+        dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_a = Run(
+        bind="act", op="LoadAct<Tile64>", named="la", position=(Index(var="t"),), operands=(),
+        output="act", axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_mm = Run(
+        bind="y", op="Matmul<Tile64>", named="mm", position=(Index(var="t"),),
+        operands=(Operand(name="act"), Operand(name="w")), output="y",
+        axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    loop = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="()", bind="out", init="()",
+        result="y", body=(r_w, r_a, r_mm),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::rescale",
+        chips=1,
+        counts=(("Row", "rows", 128),),
+        tensors=(act, wt, act.model_copy(update={"name": "y"})),
+        body=(loop,),
+    )
+    v_ir = visa.VisaIr(
+        "rescale",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lw", wt.total_size(), 256, work.HbmDirection.READ, work.Engine.TDMA),
+                work.Hbm("la", act.total_size(), 256, work.HbmDirection.READ, work.Engine.TDMA),
+                work.Dpe("mm", 64 * 64 * 256, Scalar.F8E4M3, work.ComputeUnit.MAIN, rows=64),
+            ),
+            (),
+        ),
+    )
+    prog = build(sched, v_ir, Envelope((AxisRange("Row", range(128, 129)),)), Machine())
+    by_name = {op.named: i for i, op in enumerate(prog.parameters.operations)}
+    lw_dm = {
+        c.tile: c.costs[0].out_dm
+        for c in prog.parameters.choices[by_name["lw"]]
+        if c.shift_max == 0
+    }
+    la_dm = {
+        c.tile: c.costs[0].out_dm
+        for c in prog.parameters.choices[by_name["la"]]
+        if c.shift_max == 0
+    }
+    assert lw_dm[32] == lw_dm[64] == wt.total_size()
+    assert la_dm[32] * 2 == la_dm[64] == act.total_size()
+
+
+def test_sequence_bijection_fail_closed_and_loop_identity() -> None:
+    """`sequence` keeps `(axis, count)` identity, enforces `lift(project)==M'`, and fails closed."""
+    one, el = Broadcast(size=1), Broadcast(size=256)
+    r_q = Run(
+        bind="q", op="ProjQ", named="pq", position=(Index(var="otq"),), operands=(), output="q",
+        axes=(("OutTile", IteratorKind.PARALLEL),),
+    )  # fmt: skip
+    r_k = Run(
+        bind="k", op="ProjK", named="pk", position=(Index(var="otk"),), operands=(), output="k",
+        axes=(("OutTile", IteratorKind.PARALLEL),),
+    )  # fmt: skip
+    lq = Each(
+        axis="OutTile", tile=None, count="out_tiles_q", var="otq", carry="()",
+        bind="bq", init="()", result="q", body=(r_q,),
+    )  # fmt: skip
+    lk = Each(
+        axis="OutTile", tile=None, count="out_tiles_k", var="otk", carry="()",
+        bind="bk", init="()", result="k", body=(r_k,),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="seq::counts",
+        chips=1,
+        counts=(("OutTile", "out_tiles_q", 4), ("OutTile", "out_tiles_k", 2)),
+        tensors=(
+            DmTensor(name="q", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=el),
+            DmTensor(name="k", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=el),
+        ),
+        body=(lq, lk),
+    )
+    lifted = spacetime.from_schedule(sched)
+    assert spacetime.to_schedule(sched, lifted) == sched
+
+    swapped = (
+        spacetime.ScheduleMapping(mapping.parse("m![At(1), OutTile, At(0)]"), lifted[0].tensor),
+        spacetime.ScheduleMapping(mapping.parse("m![At(0), OutTile, At(0)]"), lifted[1].tensor),
+    )
+    proj = spacetime.to_schedule(sched, swapped)
+    assert isinstance(proj.body[0], Each) and proj.body[0].count == "out_tiles_k"
+    assert isinstance(proj.body[1], Each) and proj.body[1].count == "out_tiles_q"
+    assert spacetime.from_schedule(proj) == (
+        spacetime.ScheduleMapping(mapping.parse("m![At(0), OutTile, At(0)]"), lifted[1].tensor),
+        spacetime.ScheduleMapping(mapping.parse("m![At(1), OutTile, At(0)]"), lifted[0].tensor),
+    )
+
+    bad_fuse = (
+        spacetime.ScheduleMapping(mapping.parse("m![At(0), OutTile, At(0)]"), lifted[0].tensor),
+        spacetime.ScheduleMapping(mapping.parse("m![At(0), OutTile, At(1)]"), lifted[1].tensor),
+    )
+    with pytest.raises(ValueError, match="conflicting loop counts"):
+        spacetime.to_schedule(sched, bad_fuse)
+
+    bad_branch = (
+        spacetime.ScheduleMapping(mapping.parse("m![At(0), At(0), At(0)]"), lifted[0].tensor),
+        spacetime.ScheduleMapping(mapping.parse("m![At(0), At(1), At(0)]"), lifted[1].tensor),
+    )
+    with pytest.raises(ValueError, match="unmatched branch"):
+        spacetime.to_schedule(sched, bad_branch)
+
+    r1 = Run(bind="a", op="A", named="a", position=(Index(var="t"),), operands=(), output="a")
+    r2 = Run(bind="b", op="B", named="b", position=(Index(var="t"),), operands=(), output="b")
+    tl = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="()", bind="o", init="()",
+        result="b", body=(r1, r2),
+    )  # fmt: skip
+    t_sched = ScheduleIr(
+        family="seq::tiles",
+        chips=1,
+        counts=(("Row", "rows", 128),),
+        tensors=(
+            DmTensor(name="a", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=el),
+            DmTensor(name="b", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=el),
+        ),
+        body=(tl,),
+    )
+    tl_lifted = spacetime.from_schedule(t_sched)
+    mixed_tiles = (
+        spacetime.ScheduleMapping(mapping.parse("m![At(0), Row / 64, At(0)]"), tl_lifted[0].tensor),
+        spacetime.ScheduleMapping(mapping.parse("m![At(0), Row / 32, At(1)]"), tl_lifted[1].tensor),
+    )
+    with pytest.raises(ValueError, match="mismatched loop"):
+        spacetime.to_schedule(t_sched, mixed_tiles)
+
+
+def test_transfer_semantic_oracle_and_storage_modes() -> None:
+    """Element-level oracle validates all 7 `SwitchConfig`s and rejects `i/4` vs `i%4`."""
+    m = Machine()
+    sizes = {"Row": 8, "Col": 8, "Reduce": 16}
+
+    def eval_map(node: Mapping, env: dict[str, int]) -> frozenset[int]:
+        match node:
+            case Symbol(symbol=sym):
+                return frozenset({env[sym]})
+            case Broadcast(size=n):
+                return frozenset(range(n))
+            case MapAt(index=idx):
+                return frozenset({idx})
+            case Stride(inner=inner, stride=n):
+                return frozenset(v // n for v in eval_map(inner, env))
+            case Modulo(inner=inner, modulo=n):
+                return frozenset(v % n for v in eval_map(inner, env))
+            case Padding(inner=inner) | Resize(inner=inner):
+                return eval_map(inner, env)
+            case Shift(axis=ax, offset=off):
+                return frozenset(v + off for v in eval_map(ax, env))
+            case Pair(left=left, right=right):
+                r_sz = right.allocated(sizes)
+                return frozenset(
+                    lv * r_sz + rv for lv in eval_map(left, env) for rv in eval_map(right, env)
+                )
+
+    def reach(
+        plan: spacetime.TransferPlan, src_locs: frozenset[tuple[int, int]], src_s0: int, dst_s0: int
+    ) -> frozenset[tuple[int, int]]:
+        if plan.kind in (TransferKind.DMA_COPY, TransferKind.HBM_MULTICAST):
+            return frozenset((cl, sl) for cl in range(2) for sl in range(256))
+        if plan.kind is TransferKind.CLUSTER_SWAP:
+            return frozenset((cl, sl) for cl in range(2) for _, sl in src_locs)
+        if plan.kind is TransferKind.DIRECT or isinstance(plan.switch, Forwarding):
+            return src_locs
+        match plan.switch:
+            case Broadcast1(slice1=s1, slice0=s0):
+                return frozenset(
+                    (cl, k * s0 + (sl % src_s0)) for cl, sl in src_locs for k in range(s1)
+                )
+            case Broadcast01(slice1=s1, slice0=s0):
+                return frozenset(
+                    (cl, s1_i * s0 + s0_i)
+                    for cl, sl in src_locs
+                    for s1_i in (range(s1) if len(src_locs) == 1 else (sl // src_s0,))
+                    for s0_i in range(s0)
+                )
+            case Transpose(slice1=s1, slice0=s0):
+                return frozenset(
+                    (cl, (sl % src_s0) * dst_s0 + (sl // src_s0))
+                    for cl, sl in src_locs
+                    if sl // src_s0 < s0 and sl % src_s0 < s1
+                )
+            case TransposedBroadcast1(slice1=s1, slice0=s0):
+                return frozenset(
+                    (cl, k * s0 + (sl // src_s0)) for cl, sl in src_locs for k in range(s1)
+                )
+            case InterTranspose(slice1=s1, slice0=s0):
+                return frozenset(
+                    (cl, (sl // max(1, src_s0)) * s0 + d0)
+                    for cl, sl in src_locs
+                    if sl // max(1, src_s0) < s1
+                    for d0 in range(s0)
+                )
+            case CustomBroadcast(ring_size=rs):
+                return frozenset((cl, d) for cl, _ in src_locs for d in range(rs))
+            case _:
+                return frozenset()
+
+    def assert_oracle(src: DmTensor, dst: DmTensor, plan: spacetime.TransferPlan) -> None:
+        src_s0 = (
+            src.slice.right.allocated(sizes)
+            if isinstance(src.slice, Pair)
+            else src.slice.allocated(sizes)
+        )
+        dst_s0 = (
+            dst.slice.right.allocated(sizes)
+            if isinstance(dst.slice, Pair)
+            else dst.slice.allocated(sizes)
+        )
+        axes = sorted(src.axes() | dst.axes())
+        for vals in product(*(range(sizes[a]) for a in axes)):
+            env = dict(zip(axes, vals, strict=True))
+            s_locs = frozenset(
+                (cl, sl) for cl in eval_map(src.cluster, env) for sl in eval_map(src.slice, env)
+            )
+            d_locs = frozenset(
+                (cl, sl) for cl in eval_map(dst.cluster, env) for sl in eval_map(dst.slice, env)
+            )
+            assert d_locs <= reach(plan, s_locs, src_s0, dst_s0)
+
+    one = Broadcast(size=1)
+    cl_b = Broadcast(size=2)
+    row, col, red = (
+        Symbol(symbol="Row", size=8),
+        Symbol(symbol="Col", size=8),
+        Symbol(symbol="Reduce", size=16),
+    )
+
+    def mk(name: str, sl: Mapping, el: Mapping, cl: Mapping = one) -> DmTensor:
+        return DmTensor(name=name, scalar=Scalar.F8E4M3, chip=one, cluster=cl, slice=sl, element=el)
+
+    base_dm = mk("x", Modulo(inner=red, modulo=4), row)
+    assert (
+        Transfer(base_dm, base_dm, storage=Storage.REUSE).primary(sizes, m).kind
+        is TransferKind.DIRECT
+    )
+    assert Transfer(base_dm, base_dm, storage=Storage.REUSE).primary(sizes, m).items == ()
+    copy_p = Transfer(base_dm, base_dm, storage=Storage.COPY).primary(sizes, m)
+    assert copy_p.kind is TransferKind.DMA_COPY and len(copy_p.items) == 1
+    assert_oracle(base_dm, base_dm, copy_p)
+
+    cases: tuple[tuple[DmTensor, DmTensor, type[object] | TransferKind], ...] = (
+        (
+            mk("a", Pair(left=one, right=Modulo(inner=red, modulo=4)), row),
+            mk("b", Modulo(inner=red, modulo=4), row),
+            Forwarding,
+        ),
+        (
+            mk(
+                "a",
+                Pair(
+                    left=Modulo(inner=Stride(inner=red, stride=4), modulo=4),
+                    right=Modulo(inner=red, modulo=4),
+                ),
+                row,
+            ),
+            mk("b", Pair(left=Broadcast(size=4), right=Modulo(inner=red, modulo=4)), row),
+            Broadcast1,
+        ),
+        (
+            mk("a", one, row),
+            mk("b", Pair(left=Broadcast(size=4), right=Broadcast(size=4)), row),
+            Broadcast01,
+        ),
+        (
+            mk("a", Pair(left=Modulo(inner=row, modulo=4), right=Modulo(inner=col, modulo=2)), red),
+            mk("b", Pair(left=Modulo(inner=col, modulo=2), right=Modulo(inner=row, modulo=4)), red),
+            Transpose,
+        ),
+        (
+            mk("a", Pair(left=Modulo(inner=row, modulo=4), right=Modulo(inner=col, modulo=2)), red),
+            mk("b", Pair(left=Broadcast(size=2), right=Modulo(inner=row, modulo=4)), red),
+            TransposedBroadcast1,
+        ),
+        (
+            mk("a", Modulo(inner=red, modulo=8), row),
+            mk("b", Modulo(inner=row, modulo=4), red),
+            InterTranspose,
+        ),
+        (mk("a", one, row), mk("b", Broadcast(size=128), row), CustomBroadcast),
+        (
+            mk("a", one, row, cl=Modulo(inner=red, modulo=2)),
+            mk("b", one, row, cl=Modulo(inner=col, modulo=2)),
+            TransferKind.CLUSTER_SWAP,
+        ),
+    )
+    for src, dst, expected in cases:
+        alts = Transfer(src, dst).alternatives(sizes, m).items
+        assert any(p.kind is TransferKind.HBM_MULTICAST for p in alts)
+        if isinstance(expected, TransferKind):
+            assert any(p.kind is expected for p in alts)
+        else:
+            assert any(
+                p.kind is TransferKind.SWITCH and isinstance(p.switch, expected) for p in alts
+            )
+        for plan in alts:
+            assert_oracle(src, dst, plan)
+
+    div_src = mk("d0", Stride(inner=row, stride=2), col, cl=cl_b)
+    mod_dst = mk("d1", Modulo(inner=row, modulo=4), col, cl=cl_b)
+    div_mod_alts = Transfer(div_src, mod_dst).alternatives(sizes, m).items
+    assert all(p.kind is TransferKind.HBM_MULTICAST for p in div_mod_alts)
+
+    bad_it_src = mk(
+        "i0", Pair(left=Stride(inner=row, stride=2), right=Modulo(inner=col, modulo=4)), red
+    )
+    bad_it_dst = mk(
+        "i1", Pair(left=Modulo(inner=row, modulo=4), right=Modulo(inner=red, modulo=4)), col
+    )
+    bad_it_alts = Transfer(bad_it_src, bad_it_dst).alternatives(sizes, m).items
+    assert all(p.kind is TransferKind.HBM_MULTICAST for p in bad_it_alts)
+    for plan in bad_it_alts:
+        assert_oracle(bad_it_src, bad_it_dst, plan)
+
+
+def test_cpsat_picks_hbm_multicast_under_switch_contention() -> None:
+    """CP-SAT picks `Switch` uncontended, but picks `HbmMulticast` when `SWITCH` is saturated."""
+    m = Machine()
+    one = Broadcast(size=1)
+    row = Symbol(symbol="Row", size=16)
+    red = Symbol(symbol="Reduce", size=512)
+    sl_src = Pair(
+        left=Modulo(inner=Stride(inner=red, stride=8), modulo=4), right=Modulo(inner=red, modulo=8)
+    )
+    sl_dst = Pair(left=Broadcast(size=4), right=Modulo(inner=red, modulo=8))
+    t_in = DmTensor(
+        name="x",
+        scalar=Scalar.F8E4M3,
+        chip=one,
+        cluster=Broadcast(size=2),
+        slice=sl_src,
+        element=row,
+    )
+    t_out = DmTensor(
+        name="y",
+        scalar=Scalar.F8E4M3,
+        chip=one,
+        cluster=Broadcast(size=2),
+        slice=sl_dst,
+        element=row,
+    )
+    t_bg = DmTensor(
+        name="bg",
+        scalar=Scalar.F8E4M3,
+        chip=one,
+        cluster=one,
+        slice=one,
+        element=Broadcast(size=1024),
+    )
+
+    r_xfer = Run(
+        bind="y", op="Xfer", named="xfer", position=(At(step=0),),
+        operands=(Operand(name="x"),), output="y", tu=Tu.MAIN,
+    )  # fmt: skip
+    r_bg = Run(
+        bind="bg", op="BgSw", named="bg_sw", position=(At(step=0),),
+        operands=(), output="bg", tu=Tu.SUB,
+    )  # fmt: skip
+    env = Envelope((AxisRange("Row", range(16, 17)), AxisRange("Reduce", range(512, 513))))
+
+    sched_solo = ScheduleIr(
+        family="unit::sw_solo", chips=1, counts=(), tensors=(t_in, t_out), body=(r_xfer,)
+    )
+    v_solo = visa.VisaIr(
+        "sw_solo", 1, work.Graph((work.Switch("xfer", 1024, 4, "Broadcast1"),), ())
+    )
+    out_solo = search.solve(sched_solo, v_solo, env, m, Duration.parse("3s"))
+    assert isinstance(out_solo, search.Optimal | search.Bounded)
+    assert isinstance(search.verify(out_solo, sched_solo, v_solo, env, m), Ok)
+    prog_solo = build(sched_solo, v_solo, env, m)
+    solo_ch = prog_solo.parameters.choices[0][
+        int(out_solo.certificate.regimes[0].assignment.operations[0].choice)
+    ]
+    assert solo_ch.mapping is not None and solo_ch.mapping.count_kind(TransferKind.SWITCH) == 1
+
+    sched_both = ScheduleIr(
+        family="unit::sw_contend",
+        chips=1,
+        counts=(),
+        tensors=(t_in, t_out, t_bg),
+        body=(r_bg, r_xfer),
+    )
+    v_both = visa.VisaIr(
+        "sw_contend",
+        1,
+        work.Graph(
+            (
+                work.Switch("bg_sw", 64 * 1024 * 1024, 4, "Broadcast1"),
+                work.Switch("xfer", 1024, 4, "Broadcast1"),
+            ),
+            (),
+        ),
+    )
+    out_both = search.solve(sched_both, v_both, env, m, Duration.parse("3s"))
+    assert isinstance(out_both, search.Optimal | search.Bounded)
+    assert isinstance(search.verify(out_both, sched_both, v_both, env, m), Ok)
+    prog_both = build(sched_both, v_both, env, m)
+    by_name = {op.named: i for i, op in enumerate(prog_both.parameters.operations)}
+    xf_idx = by_name["xfer"]
+    xf_ch = prog_both.parameters.choices[xf_idx][
+        int(out_both.certificate.regimes[0].assignment.operations[xf_idx].choice)
+    ]
+    assert xf_ch.mapping is not None
+    assert xf_ch.mapping.count_kind(TransferKind.HBM_MULTICAST) == 1
+    assert xf_ch.costs[0].switch == 0
+
+
+def test_space_monad_laws_bnb_and_nogood_soundness() -> None:
+    """Root `Space[T, W]` satisfies monad laws and `ops.solve` preserves `L <= OPT <= U`."""
+
+    @dataclass(frozen=True, slots=True)
+    class SumLog:
+        total: int = 0
+
+        def combine(self, other: SumLog) -> SumLog:
+            return SumLog(self.total + other.total)
+
+    @dataclass(frozen=True, slots=True)
+    class Cand:
+        name: str
+        lb: float
+        keys: frozenset[str] = frozenset()
+
+        def live(self) -> frozenset[str]:
+            return self.keys
+
+    empty = SumLog()
+
+    def f(x: int) -> Space[int, SumLog]:
+        return Space.of((x, x + 1), SumLog(x))
+
+    def g(x: int) -> Space[int, SumLog]:
+        return Space.of((x * 10,), SumLog(1))
+
+    assert Space.pure(3, empty).bind(f) == f(3)
+    m_val = Space.of((1, 2), SumLog(5))
+    assert m_val.bind(lambda x: Space.pure(x, empty)) == m_val
+    assert m_val.bind(f).bind(g) == m_val.bind(lambda x: f(x).bind(g))
+    assert m_val.map(lambda x: x * 2) == Space.of((2, 4), SumLog(5))
+    assert m_val.fold(0, lambda acc, x: acc + x) == 3
+
+    bad_ng = Nogood(frozenset({"w@300M", "x@100M"}))
+    cands = (
+        Cand("a", 1.0, frozenset({"w@120M"})),
+        Cand("b_ng", 0.5, frozenset({"w@300M", "x@100M", "y@10M"})),
+        Cand("c_pruned", 1.2, frozenset({"w@120M"})),
+    )
+    calls: list[str] = []
+
+    def step_opt(c: Cand, _best: float) -> Solved[str] | Infeasible | SpaceBounded:
+        calls.append(c.name)
+        return Solved(c.name, 1.0, 1.0, True)
+
+    narrowed = ops.narrow(
+        ops.of(cands),
+        lambda c: Err(Infeasible("oom", bad_ng)) if c.name == "b_ng" else Ok(c),
+    )
+    res_opt = ops.solve(
+        ops.order(ops.reject(narrowed), lambda c: c.lb),
+        step_opt,
+        bound=lambda c: c.lb,
+    )
+    assert res_opt.winner == "a"
+    assert res_opt.lower == 1.0 and res_opt.upper == 1.0 and res_opt.optimal
+    assert res_opt.funnel.bound == 1 and res_opt.funnel.solved == 1
+    assert calls == ["a"]
+
+    def step_mixed(c: Cand, _best: float) -> Solved[str] | Infeasible | SpaceBounded:
+        if c.name == "a":
+            return Solved("a", 1.1, 1.1, True)
+        return SpaceBounded(lower=0.8)
+
+    res_bnd = ops.solve(
+        ops.of((Cand("a", 1.0), Cand("u", 0.8))),
+        step_mixed,
+        bound=lambda c: c.lb,
+    )
+    assert res_bnd.winner == "a"
+    assert res_bnd.lower == 0.8 and res_bnd.upper == 1.1 and not res_bnd.optimal
+
+    m = Machine()
+    one = Broadcast(size=1)
+    el_w = Pair(left=Symbol(symbol="Cols", size=64), right=Broadcast(size=64))
+    w_t = DmTensor(name="w", scalar=Scalar.F8E4M3, chip=one, cluster=one, slice=one, element=el_w)
+    y_t = DmTensor(name="y", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=el_w)
+    rw = Run(
+        bind="w", op="LoadWt", named="lw", position=(Index(var="l"),), operands=(), output="w",
+        axes=(("Cols", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    rm = Run(
+        bind="y",
+        op="MM",
+        named="mm",
+        position=(Index(var="l"),),
+        operands=(Operand(name="w"),),
+        output="y",
+        axes=(("Cols", IteratorKind.PARALLEL),),
+        tu=Tu.MAIN,
+    )
+    lay = Each(
+        axis="Layer", tile=None, count="layers", var="l", carry="()", bind="o", init="()",
+        result="y", body=(rw, rm),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::bnb",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Cols", "cols", 64)),
+        tensors=(w_t, y_t),
+        body=(lay,),
+    )
+    v_ir = visa.VisaIr(
+        "bnb",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lw", 4096, 256, work.HbmDirection.READ, work.Engine.TDMA),
+                work.Dpe("mm", 64 * 1024 * 1024, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    q = RegionQuery(Envelope(()), Target(m), Duration.parse("3s"))
+    expanded = topology.expand(topology.Topology(sched), v_ir, q.envelope, q.target)
+    assert expanded.log.funnel.raw >= 2
+    assert isinstance(validity.check(expanded.items[0], v_ir, q.envelope, q.target), Ok)
+    solved, funnel = bound.solve_space(sched, v_ir, q)
+    assert isinstance(solved, SolvedRegion)
+    assert solved.solution.dual_lower <= solved.solution.primal_upper + 1e-6
+    assert funnel.raw >= funnel.canonical >= funnel.valid >= funnel.solved >= 1
+    for cand in expanded.items:
+        lb = bound.floor(cand, sched, v_ir, q)
+        assert lb >= 0.0
+    assert bound.program_floor(solved.program) <= solved.solution.primal_upper + 1e-6
+
+
+def test_result_map_bind_collect_and_proof_monoid() -> None:
+    """`Result.map`/`bind`, `collect`, and `Proof` satisfy monoid and applicative laws."""
+    ok_v: Result[int, Proof] = Ok(2)
+    err_v: Result[int, Proof] = Err(Proof(lower=2.0, reasons=("r1",)))
+    assert ok_v.map(lambda x: x * 3).bind(lambda x: Ok(x + 1)) == Ok(7)
+    assert err_v.map(lambda x: x * 3).bind(lambda x: Ok(x + 1)) == err_v
+
+    p1 = Proof(lower=2.0, reasons=("a",))
+    p2 = Proof(lower=1.5, reasons=("b",))
+    assert collect((Ok(1), Ok(2)), Proof()) == Ok((1, 2))
+    collected_err = collect((Ok(1), Err(p1), Err(p2)), Proof())
+    assert collected_err == Err(Proof(lower=1.5, reasons=("a", "b")))
+    assert Proof().combine(p1) == p1 and p1.combine(Proof()) == p1

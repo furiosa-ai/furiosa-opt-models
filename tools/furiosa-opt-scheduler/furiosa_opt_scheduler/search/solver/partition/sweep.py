@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from ....ir.schedule import ScheduleIr
@@ -34,7 +34,7 @@ class ChoicePoint(NamedTuple):
 
     @classmethod
     def from_choice(cls, c: Choice) -> ChoicePoint:
-        lk = (c.mapping.cluster, c.mapping.trf_operand) if c.mapping is not None else ("", "")
+        lk = c.mapping.key() if c.mapping is not None else ("", "")
         return cls(c.unit, c.memory, c.tile, c.hoisted, c.shift_max, c.group_rows, c.bus, lk)
 
 
@@ -48,6 +48,17 @@ class SweepContext:
     target: Target
     axis_idx: int
     tolerance: float = 0.03
+    cache: dict[tuple[int, int, bool], Program] = field(default_factory=dict, compare=False)
+
+    def build_at(self, candidate: ScheduleIr, point: int, use_tile_env: bool = True) -> Program:
+        """Builds and caches `Program` at integer `point` along `axis_idx`."""
+        key = (id(candidate), point, use_tile_env)
+        if key not in self.cache:
+            fl = None if candidate is self.base_schedule else self.base_schedule
+            opts = pg.BuildOptions(fl, tile_envelope=self.envelope if use_tile_env else None)
+            env_pt = slice_envelope(self.envelope, self.axis_idx, point)
+            self.cache[key] = pg.build(candidate, self.visa, env_pt, self.target, opts)
+        return self.cache[key]
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,17 +103,11 @@ def evaluate_axis(
     )
 
     def dm_threshold() -> int | None:
-        def prog_at(x: int) -> Program:
-            return pg.build(
-                lower_schedule, ctx.visa, slice_envelope(ctx.envelope, ctx.axis_idx, x), ctx.target
-            )
-
         return find_threshold(
-            lo,
-            hi,
-            feasible=lambda x: dm_feasible(prog_at(x), lower_mems),
-            usage=lambda x: dm_usage(prog_at(x), lower_mems),
-        )
+            lo, hi,
+            feasible=lambda x: dm_feasible(ctx.build_at(lower_schedule, x, False), lower_mems),
+            usage=lambda x: dm_usage(ctx.build_at(lower_schedule, x, False), lower_mems),
+        )  # fmt: skip
 
     cap_th = dm_threshold() if is_cap else None
     tiles = collect_tiles(lower_program, upper_program)
@@ -112,30 +117,41 @@ def evaluate_axis(
         *((narrow, narrow + 1) if lo <= narrow < hi and any(t > narrow for t in tiles) else ()),
     )
     same = lower_schedule == upper_schedule and lower_sig == upper_sig
-    pts = (lo, hi) if same else collect_breakpoints(lo, hi, tiles, extra=extra)
+    raw_pts = (lo, hi) if same else collect_breakpoints(lo, hi, tiles, extra=extra)
+    must = {lo, hi, *(x for x in extra if lo <= x <= hi)}
+    if len(raw_pts) > 12:
+        pts = tuple(
+            x for x in raw_pts
+            if x in must or any(
+                (k := v // t) > 0 and (k & (k - 1)) == 0
+                for t in tiles for v in (x, x - 1) if v > 0 and v % t == 0
+            )
+        )  # fmt: skip
+    else:
+        pts = raw_pts
     cover = breakpoint_cover(
         (lo, hi),
         lambda x: eval_point(ctx, lower_schedule, lower_sig, x, check_dm=is_cap),
         lambda x: eval_point(ctx, upper_schedule, upper_sig, x, check_dm=False),
-        breakpoints=pts,
-        tolerance=tolerance,
-    )
+        breakpoints=pts, tolerance=tolerance,
+    )  # fmt: skip
 
     def max_cost_regret(costs: tuple[float, ...], best: tuple[float, ...]) -> float:
-        ratios = [
-            math.inf if math.isinf(c) else (c / b if b > 0.0 else 1.0)
-            for c, b in zip(costs, best, strict=True)
-        ]
-        return max(ratios, default=1.0)
+        return max(
+            (
+                math.inf if math.isinf(c) else (c / b if b > 0.0 else 1.0)
+                for c, b in zip(costs, best, strict=True)
+            ),
+            default=1.0,
+        )
 
     regret = (
-        math.inf
-        if is_cap
+        math.inf if is_cap
         else min(
             max_cost_regret(cover.lower_costs, cover.best_costs),
             max_cost_regret(cover.upper_costs, cover.best_costs),
         )
-    )
+    )  # fmt: skip
     return AxisEvaluation(
         ctx, entry.axis, (lo, hi), cover, is_cap, has_fission, regret,
         (lower_schedule, lower_sig), (upper_schedule, upper_sig),
@@ -144,21 +160,16 @@ def evaluate_axis(
 
 def dm_usage(prog: Program, mems: tuple[MemorySpace, ...]) -> tuple[int, int]:
     """Returns `(worst_dm, limit)` for static non-hoisted DM checks."""
-    chs = prog.parameters.choices
-    worst_use, lim = 0, 1
+    chs, worst_use, lim = prog.parameters.choices, 0, 1
     for entry in prog.laws:
         if isinstance(entry, law.Capacity) and entry.resource == ResourceId.DM:
-            lim = entry.limit
-            by_op: dict[int, int] = {}
+            lim, by_op = entry.limit, dict[int, int]()
             for d in entry.demands:
                 if (
-                    (o := d.owner) is not None
-                    and o < len(mems)
-                    and mems[o] is MemorySpace.DM
-                    and d.choice is not None
-                    and chs[o][d.choice].memory is MemorySpace.DM
+                    (o := d.owner) is not None and o < len(mems) and mems[o] is MemorySpace.DM
+                    and d.choice is not None and chs[o][d.choice].memory is MemorySpace.DM
                     and not chs[o][d.choice].hoisted
-                ):
+                ):  # fmt: skip
                     by_op[o] = max(by_op.get(o, 0), d.amount)
             worst_use = max(worst_use, sum(by_op.values()))
     return worst_use, lim
@@ -171,19 +182,11 @@ def dm_feasible(prog: Program, mems: tuple[MemorySpace, ...]) -> bool:
 
 
 def eval_point(
-    ctx: SweepContext,
-    candidate: ScheduleIr,
-    sig: tuple[ChoicePoint, ...],
-    point: int,
-    *,
-    check_dm: bool,
-) -> float:
+    ctx: SweepContext, candidate: ScheduleIr, sig: tuple[ChoicePoint, ...],
+    point: int, *, check_dm: bool,
+) -> float:  # fmt: skip
     """Evaluates candidate cost at integer `point`, returning `inf` if DM-infeasible."""
-    fl = None if candidate is ctx.base_schedule else ctx.base_schedule
-    prog = pg.build(
-        candidate, ctx.visa, slice_envelope(ctx.envelope, ctx.axis_idx, point),
-        ctx.target, pg.BuildOptions(floor_schedule=fl, tile_envelope=ctx.envelope),
-    )  # fmt: skip
+    prog = ctx.build_at(candidate, point)
     if check_dm and not dm_feasible(prog, tuple(pt.memory for pt in sig)):
         return math.inf
     n_shapes = max(1, len(prog.parameters.shapes))
@@ -195,13 +198,11 @@ def eval_point(
             }
     worst = 0.0
     for s in range(n_shapes):
-        dur_t = by_shape[s]
-        tdma_cost, compute_cost = 0.0, 0.0
+        dur_t, tdma_cost, compute_cost = by_shape[s], 0.0, 0.0
         for i, op in enumerate(prog.parameters.operations):
             if i >= len(sig):
                 continue
-            matched = match_choice(prog.parameters.choices[i], sig[i])
-            if matched is None:
+            if (matched := match_choice(prog.parameters.choices[i], sig[i])) is None:
                 return math.inf
             cost = dur_t.get(i, {}).get(int(matched.id), 0.0)
             if len(op.legal_units) == 1:

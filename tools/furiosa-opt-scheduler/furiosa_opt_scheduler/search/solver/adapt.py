@@ -135,10 +135,12 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
             cand = [ch for ch in chs if ch.tile == target_tile] or list(chs)
             want_h = i in carry_ops and max_ext <= target_tile and any(ch.hoisted for ch in cand)
             h_cand = [ch for ch in cand if ch.hoisted == want_h] or cand
-            chosen = (
-                next((ch for ch in h_cand if ch.shift_max > 0), h_cand[0])
-                if params.operations[i].inner_shift
-                else h_cand[0]
+            s_cand = (
+                [ch for ch in h_cand if ch.shift_max > 0] or h_cand
+                if params.operations[i].inner_shift else h_cand
+            )  # fmt: skip
+            chosen = min(
+                s_cand, key=lambda c: c.costs[-1].duration.upper.nanoseconds if c.costs else 0.0
             )
             picks.append(int(chosen.id))
         return tuple(picks)
@@ -208,20 +210,16 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
                 0 if params.operations[i].inner_shift else outcome.shifts[i] for i in range(n_ops)
             )
             timings: list[pg.ShapeTiming] = []
-            for shape_res in outcome.shapes:
-                prologue, epilogue = modulo_bounds(
-                    shape_res.period, shape_res.starts, shape_res.ends, outer_shifts
-                )
+            for sh in outcome.shapes:
+                pro, epi = modulo_bounds(sh.period, sh.starts, sh.ends, outer_shifts)
                 timings.append(
                     pg.ShapeTiming(
-                        shape=shape_res.shape,
-                        period=Duration.from_ticks(shape_res.period),
-                        starts=tuple(Duration.from_ticks(v) for v in shape_res.starts),
-                        ends=tuple(Duration.from_ticks(v) for v in shape_res.ends),
-                        prologue=Duration.from_ticks(prologue),
-                        epilogue=Duration.from_ticks(epilogue),
+                        sh.shape, Duration.from_ticks(sh.period),
+                        tuple(Duration.from_ticks(v) for v in sh.starts),
+                        tuple(Duration.from_ticks(v) for v in sh.ends),
+                        Duration.from_ticks(pro), Duration.from_ticks(epi),
                     )
-                )
+                )  # fmt: skip
             chosen_tile = max(
                 (params.choices[c.operation][int(c.choice)].tile for c in op_choices), default=1
             )

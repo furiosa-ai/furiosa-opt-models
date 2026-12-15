@@ -151,14 +151,7 @@ def exact_candidate_cost(
 ) -> float:
     """Evaluates exact legality and period of `sig` at `point` by pinning choices in `Program`."""
     pin_budget = budget or Duration(250_000.0)
-    fl = None if candidate is ctx.base_schedule else ctx.base_schedule
-    prog = pg.build(
-        candidate,
-        ctx.visa,
-        sw.slice_envelope(ctx.envelope, ctx.axis_idx, point),
-        ctx.target,
-        pg.BuildOptions(floor_schedule=fl, tile_envelope=ctx.envelope),
-    )
+    prog = ctx.build_at(candidate, point)
     pins: list[pg.law.Allowed] = []
     for i in range(len(prog.parameters.operations)):
         if i >= len(sig):

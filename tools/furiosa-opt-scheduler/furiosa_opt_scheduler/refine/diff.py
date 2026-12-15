@@ -62,15 +62,24 @@ class CodeOverflow:
 class StructuralDiff:
     """Conservation violations attributed by origin across adjacent IR stages."""
 
-    extra_hbm: tuple[HbmExcess, ...]
-    extra_barriers: tuple[BarrierExcess, ...]
-    transfer_changes: tuple[TransferChange, ...]
-    overflow_pes: tuple[CodeOverflow, ...]
+    extra_hbm: tuple[HbmExcess, ...] = ()
+    extra_barriers: tuple[BarrierExcess, ...] = ()
+    transfer_changes: tuple[TransferChange, ...] = ()
+    overflow_pes: tuple[CodeOverflow, ...] = ()
 
     @property
     def has_drift(self) -> bool:
         """Returns `True` when any conservation check found drift."""
         return any((self.extra_hbm, self.extra_barriers, self.transfer_changes, self.overflow_pes))
+
+    def combine(self, other: StructuralDiff) -> StructuralDiff:
+        """Monoid combination accumulating structural drift across multiple stages."""
+        return StructuralDiff(
+            self.extra_hbm + other.extra_hbm,
+            self.extra_barriers + other.extra_barriers,
+            self.transfer_changes + other.transfer_changes,
+            self.overflow_pes + other.overflow_pes,
+        )
 
 
 def diff(

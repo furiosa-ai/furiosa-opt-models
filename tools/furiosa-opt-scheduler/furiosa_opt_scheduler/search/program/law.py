@@ -41,6 +41,7 @@ RESOURCE_LABELS: tuple[str, ...] = (
     "Trf",
     "Vrf",
     "DmPort",
+    "Switch",
 )
 
 
@@ -59,6 +60,7 @@ class ResourceId(IntEnum):
     TRF = 9
     VRF = 10
     DM_PORT = 11
+    SWITCH = 12
 
     @property
     def label(self) -> str:
@@ -87,6 +89,7 @@ ENGINE_RESOURCES: frozenset[ResourceId] = frozenset(
         ResourceId.HBM_BUS,
         ResourceId.DMA_FIFO,
         ResourceId.DM_PORT,
+        ResourceId.SWITCH,
     }
 )
 MEMORY_RESOURCES: frozenset[ResourceId] = frozenset(

@@ -41,6 +41,7 @@ class ShapeCost:
     hbm_bus: int = 0
     dma_fifo: int = 0
     dm_port: int = 0
+    switch: int = 0
 
 
 @dataclass(frozen=True, slots=True)

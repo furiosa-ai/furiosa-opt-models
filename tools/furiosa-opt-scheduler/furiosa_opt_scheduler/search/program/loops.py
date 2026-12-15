@@ -8,23 +8,21 @@ from enum import StrEnum
 
 from ...ir.schedule import Each, IteratorKind, OpRole, Run, Step, is_dma_method
 from ...ir.schedule import layout as ly
-from .tiling import max_extent, resolve_extent, scaled_dm, tile_candidates, tile_scale, trips_for
+from .tiling import (
+    TileStep,
+    max_extent,
+    resolve_extent,
+    scaled_dm,
+    tile_candidates,
+    tile_scale,
+    trips_for,
+)
 
 __all__ = [
-    "HoistKind",
-    "RunSite",
-    "can_outer_shift",
-    "carry_edges",
-    "collect_sites",
-    "is_load",
-    "is_store",
-    "max_extent",
-    "resolve_extent",
-    "scaled_dm",
-    "tile_candidates",
-    "tile_scale",
-    "trips_for",
-]
+    "HoistKind", "RunSite", "TileStep", "can_outer_shift", "carry_edges", "collect_sites",
+    "is_load", "is_store", "max_extent", "resolve_extent", "scaled_dm", "tile_candidates",
+    "tile_scale", "trips_for",
+]  # fmt: skip
 
 
 class HoistKind(StrEnum):

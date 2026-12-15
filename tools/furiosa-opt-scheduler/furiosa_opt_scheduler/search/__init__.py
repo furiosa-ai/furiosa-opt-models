@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import analyze, cover, program, solver
+from . import analyze, cover, program, solver, space
 from .analyze import (
     Counterfactual,
     FloorHierarchy,
@@ -84,5 +84,6 @@ __all__ = [
     "solve",
     "solve_region",
     "solver",
+    "space",
     "verify",
 ]

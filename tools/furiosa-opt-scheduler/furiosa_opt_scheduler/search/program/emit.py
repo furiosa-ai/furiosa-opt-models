@@ -195,6 +195,10 @@ def capacity_laws(
             law.Demand(i, (i,), a, int(ch.id))
             for i, row in enumerate(chs) for ch in row if (a := ch.costs[s].dm_port) > 0
         )  # fmt: skip
+        sw_d = tuple(
+            law.Demand(i, (i,), a, int(ch.id))
+            for i, row in enumerate(chs) for ch in row if (a := ch.costs[s].switch) > 0
+        )  # fmt: skip
         fifo_d: list[law.Demand] = []
         for i, row in enumerate(chs):
             if not row:
@@ -219,14 +223,12 @@ def capacity_laws(
                     wrap = ch.shift_max > 0 and not params.operations[i].inner_shift
                     if ch.hoisted and end_op is not None:
                         ends = (i, start_op, end_op) if start_op is not None else (i, end_op)
-                        dm_d.append(
-                            law.Demand(start_op, ends, cost.out_dm, cid, wrap=wrap, operation=i)
-                        )
+                        dm_d.append(law.Demand(start_op, ends, cost.out_dm, cid, wrap, i))
                     else:
-                        dm_d.append(law.Demand(i, (i, *cons), cost.out_dm, cid, wrap=wrap))
+                        dm_d.append(law.Demand(i, (i, *cons), cost.out_dm, cid, wrap))
                 if cost.scratch_dm > 0:
                     dm_d.append(law.Demand(i, (i,), cost.scratch_dm, cid))
-        specs = (
+        for rid, name, limit, demands in (
             (ResourceId.MAIN, f"cap_main_s{s}", 1, main_d),
             (ResourceId.SUB, f"cap_sub_s{s}", 1, sub_d),
             (ResourceId.HBM_BUS, f"cap_hbm_s{s}", 2, hbm_d),
@@ -236,8 +238,8 @@ def capacity_laws(
             (ResourceId.TRF, f"cap_trf_s{s}", sram.trf, regfile_demands(s, ResourceId.TRF)),
             (ResourceId.VRF, f"cap_vrf_s{s}", sram.vrf, regfile_demands(s, ResourceId.VRF)),
             (ResourceId.DM_PORT, f"cap_dm_port_s{s}", 3, dm_port_d),
-        )
-        for rid, name, limit, demands in specs:
+            (ResourceId.SWITCH, f"cap_switch_s{s}", 1, sw_d),
+        ):
             if demands:
                 yield law.Capacity(name, rid, s, limit, demands)
 

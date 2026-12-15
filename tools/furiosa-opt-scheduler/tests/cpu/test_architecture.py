@@ -188,7 +188,7 @@ def test_layer_isolation() -> None:
         top = rel.parts[0]
         tree = parse_ast(path)
         imports = imported_targets(path, tree)
-        if top in ("structures", "optimization"):
+        if top in ("structures", "optimization", "result.py", "space.py"):
             bad = sorted(imports & DOMAIN_LAYERS)
             if bad:
                 violations.append(f"{rel}: imports domain layers {bad}")

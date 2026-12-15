@@ -10,11 +10,12 @@ from enum import StrEnum
 from ..cost import Shape, Span, Timeline
 from ..ir.rl import RlIr
 from ..machine import Duration, Interval
-from ..result import Err, Ok, Result
-from .measure import Measurement, Refutation
+from ..result import Err, Ok, Result, collect
+from .measure import Measurement, Refutation, WindowSample
 
 __all__ = [
     "RefutationScope",
+    "Refutations",
     "SignedInterval",
     "Summary",
     "delta_error",
@@ -26,6 +27,16 @@ __all__ = [
     "window_interval",
     "window_mismatch",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class Refutations:
+    """Monoid accumulating independent total and barrier-window refutations."""
+
+    items: tuple[Refutation, ...] = ()
+
+    def combine(self, other: Refutations) -> Refutations:
+        return Refutations(self.items + other.items)
 
 
 class RefutationScope(StrEnum):
@@ -85,34 +96,36 @@ def refute(
     *,
     trips: int = 1,
 ) -> Result[Measurement, tuple[Refutation, ...]]:
-    """Checks every barrier-delimited window and total interval against `predicted +- noise`."""
+    """Checks every barrier-delimited window and total interval via `result.collect`."""
     if trips < 1:
         raise ValueError(f"trips must be >= 1: {trips!r}")
-    total_fail = check_interval(
-        RefutationScope.TOTAL, measured.device, predicted.total * trips, measured.noise
-    )
-    win_fails = tuple(
-        fail
-        for win in measured.windows
-        if (
-            fail := (
-                Refutation(
-                    f"window {win.name!r} absent from predicted timeline",
-                    f"{RefutationScope.WINDOW}:{win.name}",
-                )
-                if (pred_win := window_interval(win.name, predicted.spans)) is None
-                else check_interval(
-                    f"{RefutationScope.WINDOW}:{win.name}",
-                    win.elapsed,
-                    pred_win * trips,
-                    measured.noise,
+
+    def wrap(fail: Refutation | None) -> Result[None, Refutations]:
+        return Ok(None) if fail is None else Err(Refutations((fail,)))
+
+    def check_win(win: WindowSample) -> Result[None, Refutations]:
+        site = f"{RefutationScope.WINDOW}:{win.name}"
+        if (pred_win := window_interval(win.name, predicted.spans)) is None:
+            return Err(
+                Refutations(
+                    (Refutation(f"window {win.name!r} absent from predicted timeline", site),)
                 )
             )
-        )
-        is not None
+        return wrap(check_interval(site, win.elapsed, pred_win * trips, measured.noise))
+
+    checks = (
+        wrap(
+            check_interval(
+                RefutationScope.TOTAL, measured.device, predicted.total * trips, measured.noise
+            )
+        ),
+        *(check_win(win) for win in measured.windows),
     )
-    failures = (*((total_fail,) if total_fail is not None else ()), *win_fails)
-    return Err(failures) if failures else Ok(measured)
+    match collect(checks, Refutations()):
+        case Ok():
+            return Ok(measured)
+        case Err(refs):
+            return Err(refs.items)
 
 
 def summarize(samples: Sequence[tuple[Interval, Measurement]]) -> Summary:

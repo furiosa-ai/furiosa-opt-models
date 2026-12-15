@@ -1,39 +1,22 @@
-"""Disjunctive topology candidate enumeration (`interchange`, `split_axis`, `fission`)."""
+"""Thin re-export of `search.space.topology` for partition consumers."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 from ....ir.schedule import ScheduleIr
 from ....ir.visa import VisaIr
-from ... import program as pg
+from ...space import ops
+from ...space import topology as space_topology
+from ...space.topology import Topology
 from .validate import RegionQuery
 
 __all__ = ["TopologyCandidate", "topology_candidates"]
 
-
-@dataclass(frozen=True, slots=True)
-class TopologyCandidate:
-    """One legal structural loop topology fed into `solve_best`'s disjunctive search."""
-
-    schedule: ScheduleIr
-    interchange: tuple[pg.AxisSwap, ...] = ()
-    fission: tuple[str, ...] = ()
-    splits: tuple[pg.AxisSplit, ...] = ()
+TopologyCandidate = Topology
 
 
 def topology_candidates(
     schedule: ScheduleIr, visa: VisaIr, query: RegionQuery
 ) -> tuple[TopologyCandidate, ...]:
-    """Enumerates base, interchanged, axis-split, and fissioned schedule topologies."""
-    cands: list[TopologyCandidate] = [
-        TopologyCandidate(sc, interchange=swaps)
-        for sc, swaps in pg.spacetime.interchange_plans(schedule)
-    ]
-    for f_sched, f_cuts in pg.fission.fission_plans(
-        schedule, visa, query.envelope, query.target.machine, query.target.compiler
-    ):
-        cands.append(TopologyCandidate(f_sched, fission=f_cuts))
-    for s_sched, splits in pg.spacetime.split_plans(schedule, query.envelope, query.target.machine):
-        cands.append(TopologyCandidate(s_sched, splits=splits))
-    return tuple(cands)
+    """Enumerates deduplicated depth-1 and depth-2 structural loop topologies."""
+    expanded = space_topology.expand(Topology(schedule), visa, query.envelope, query.target)
+    return ops.unique(expanded, space_topology.canonical).items

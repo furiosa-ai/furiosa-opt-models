@@ -4,20 +4,55 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 
 from ...ir.schedule import Each, Index, Run, Step
 from ...ir.schedule import layout as ly
 from .model import Envelope
 
 __all__ = [
+    "TileStep",
     "max_extent",
     "outer_trips",
+    "reg_bytes",
     "resolve_extent",
     "scaled_dm",
     "tile_candidates",
     "tile_scale",
     "trips_for",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class TileStep:
+    """Axis and `(base, tile)` widths for `TensorMapping`-driven footprint rescaling."""
+
+    axis: str
+    base: int
+    tile: int
+
+    def keeps_weight(self, layout: ly.Tensor | None) -> bool:
+        """Returns `True` iff a symbolic `layout` does not depend on this tiled axis."""
+        return (
+            layout is not None
+            and bool(layout.axes())
+            and self.axis not in layout.axes()
+            and layout.rescale(self.axis, self.base, self.tile) is layout
+        )
+
+    def slice_bytes(self, layout: ly.Tensor | None, ext: Mapping[str, int]) -> int:
+        """Evaluates rescaled per-slice byte footprint for `layout` at `ext`."""
+        if layout is None:
+            return 0
+        cur = layout.rescale(self.axis, self.base, self.tile) if self.tile != self.base else layout
+        return cur.slice_size(ext)
+
+
+def reg_bytes(layout: ly.Tensor | None, ext: Mapping[str, int], step: TileStep | None) -> int:
+    """Evaluates per-slice register-file byte footprint under optional `TileStep` rescaling."""
+    if step is not None:
+        return step.slice_bytes(layout, ext)
+    return layout.slice_size(ext) if layout is not None else 0
 
 
 def resolve_extent(
@@ -128,8 +163,21 @@ def tile_scale(base_tile: int, tile: int, hoistable: bool, min_rows: int = 1) ->
     return max(tile, min(base_tile, max(1, min_rows))) / base_tile
 
 
-def scaled_dm(layout: ly.Tensor | None, ext: Mapping[str, int], scale: float, fallback: int) -> int:
-    """Computes DM footprint of a tensor scaled by tile ratio `scale`."""
+def scaled_dm(
+    layout: ly.Tensor | None,
+    ext: Mapping[str, int],
+    scale: float,
+    fallback: int,
+    step: TileStep | None = None,
+) -> int:
+    """Computes DM footprint directly from rescaled `TensorMapping`, keeping weights `1x`."""
+    if layout is not None and step is not None and step.tile != step.base and layout.axes():
+        rescaled = layout.rescale(step.axis, step.base, step.tile)
+        if step.axis in layout.axes():
+            return rescaled.total_size({**ext, step.axis: step.tile})
+        if rescaled is not layout:
+            return rescaled.total_size(ext)
+        return layout.total_size(ext)
     base = layout.total_size(ext) if layout is not None else fallback
     return base if scale == 1.0 else (max(1, math.ceil(base * scale)) if base > 0 else 0)
 

@@ -37,11 +37,17 @@ def diff(*, upper: IrInput, lower: IrInput) -> Result[CliOutput, CliError]:
         case (ScheduleIr(), visa.VisaIr()):
             return Ok(refine_diff.diff(upper, lower, Machine(chips=lower.chips)))
         case (visa.VisaIr(), rl.RlIr()):
-            if isinstance(checked := lower.require_complete(), Err):
-                sample = "; ".join(checked.error[:3])
-                msg = f"incomplete RLIR ({len(lower.unsupported)} unsupported command(s)): {sample}"
-                return Err(CliError(ExitCode.INPUT_ERROR, msg))
-            return Ok(refine_diff.diff(upper, lower, Machine(chips=lower.chips)))
+            checked = lower.require_complete().map(
+                lambda _: refine_diff.diff(upper, lower, Machine(chips=lower.chips))
+            )
+            match checked:
+                case Ok(result):
+                    return Ok(result)
+                case Err(unsupported):
+                    sample = "; ".join(unsupported[:3])
+                    count = len(lower.unsupported)
+                    msg = f"incomplete RLIR ({count} unsupported command(s)): {sample}"
+                    return Err(CliError(ExitCode.INPUT_ERROR, msg))
         case _:
             msg = (
                 f"non-adjacent IR pair: ({type(upper).__name__}, {type(lower).__name__}); "

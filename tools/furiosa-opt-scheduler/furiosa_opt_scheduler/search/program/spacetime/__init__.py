@@ -9,7 +9,7 @@ from ....ir.mapping import At, Mapping, Shift, Stride, Symbol
 from ....ir.schedule import Branch, Each, Index, Run, ScheduleIr, Step
 from ....ir.schedule.layout import Tensor
 from ..model import AxisSwap
-from .delta import TransferKind, TransferPlan, derive_transfer
+from .delta import Storage, Transfer, TransferKind, TransferPlan, alternatives, derive_transfer
 from .plans import apply_splits, split_plans
 from .sequence import (
     decode_loop,
@@ -35,12 +35,13 @@ from .tensor_space import (
 )
 
 __all__ = [
-    "ClusterSharding", "ScheduleMapping", "SequenceMapping", "SplitSpec", "TensorMapping",
-    "TensorRealization", "TransferKind", "TransferPlan", "TrfOperand", "apply_interchange",
-    "apply_splits", "can_swap", "contraction_realizations", "decode_loop", "derive_transfer",
-    "flatten_sequence", "from_schedule", "interchange", "interchange_plans", "map_runs",
-    "pack_sequence", "project_steps", "realization_delta", "sequence_axes", "split_axis",
-    "split_plans", "swap_once", "swap_pair", "swappable_pairs", "to_schedule",
+    "ClusterSharding", "ScheduleMapping", "SequenceMapping", "SplitSpec", "Storage",
+    "TensorMapping", "TensorRealization", "Transfer", "TransferKind", "TransferPlan", "TrfOperand",
+    "alternatives", "apply_interchange", "apply_splits", "can_swap", "contraction_realizations",
+    "decode_loop", "derive_transfer", "flatten_sequence", "from_schedule", "interchange",
+    "interchange_plans", "map_runs", "pack_sequence", "project_steps", "realization_delta",
+    "sequence_axes", "split_axis", "split_plans", "swap_once", "swap_pair", "swappable_pairs",
+    "to_schedule",
 ]  # fmt: skip
 
 SequenceMapping = Mapping
