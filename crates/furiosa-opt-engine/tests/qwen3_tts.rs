@@ -291,15 +291,18 @@ fn picks_each_frame_as_transformers() {
         SafeTensors::deserialize(&outputs).unwrap(),
     );
     let prefill = ids(&inputs, "prefill")[0] as usize;
-    let rows = inputs.tensor("talker_inputs").unwrap();
+    let rows = inputs.tensor("talker_inputs_bf16").unwrap();
     assert_eq!(rows.dtype(), Dtype::BF16);
     let &[count, width] = rows.shape() else {
         panic!("input rows are a matrix");
     };
     let row = |at: usize| &rows.data()[at * width * 2..(at + 1) * width * 2];
-    let codes = outputs.tensor("codes").unwrap();
+    let codes = outputs.tensor("codes_bf16").unwrap();
     let groups = codes.shape()[1];
-    let first: Vec<i32> = ids(&outputs, "codes").into_iter().step_by(groups).collect();
+    let first: Vec<i32> = ids(&outputs, "codes_bf16")
+        .into_iter()
+        .step_by(groups)
+        .collect();
     // The last row picks a frame whose other entries Transformers' generation never predicted.
     assert_eq!(count, prefill + first.len());
 
@@ -339,7 +342,7 @@ fn picks_each_frame_as_transformers() {
         }
         // Transformers rounds its scores to BF16 and picks the first of a tie, where the device
         // picks the larger of its FP32 scores: a pick may differ only where Transformers' tie.
-        let scores = outputs.tensor("first_scores").unwrap();
+        let scores = outputs.tensor("first_scores_bf16").unwrap();
         let rows = scores.shape()[1];
         let score = |frame: usize, entry: i32| {
             let at = (frame * rows + entry as usize) * 2;
@@ -397,15 +400,13 @@ fn agree(
 fn predicts_each_codebook_as_transformers() {
     let outputs = reference("outputs.safetensors");
     let outputs = SafeTensors::deserialize(&outputs).unwrap();
-    let inputs = reference("inputs.safetensors");
-    let inputs = SafeTensors::deserialize(&inputs).unwrap();
-    let prefill = ids(&inputs, "prefill")[0] as usize;
-    let hidden = outputs.tensor("talker_hidden").unwrap();
+    let hidden = outputs.tensor("talker_hidden_bf16").unwrap();
     let width = hidden.shape()[1];
     let talker = |at: usize| &hidden.data()[at * width * 2..(at + 1) * width * 2];
-    let groups = outputs.tensor("codes").unwrap().shape()[1];
-    let codes = ids(&outputs, "codes");
-    let scores = outputs.tensor("rest_scores").unwrap();
+    let groups = outputs.tensor("codes_bf16").unwrap().shape()[1];
+    let codes = ids(&outputs, "codes_bf16");
+    assert_eq!(hidden.shape()[0], codes.len() / groups);
+    let scores = outputs.tensor("rest_scores_bf16").unwrap();
     let entries = scores.shape()[2];
 
     let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
@@ -430,7 +431,7 @@ fn predicts_each_codebook_as_transformers() {
                 let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
                 let ids = upload(&mut device, &bytes).await;
                 let overrides = match position {
-                    1 => vec![(0, upload(&mut device, talker(prefill - 1 + frame)).await)],
+                    1 => vec![(0, upload(&mut device, talker(frame)).await)],
                     _ => Vec::new(),
                 };
                 let request = Request {
@@ -471,12 +472,12 @@ fn projects_text_and_frame_rows_as_transformers() {
     let inputs = SafeTensors::deserialize(&inputs).unwrap();
     let outputs = reference("outputs.safetensors");
     let outputs = SafeTensors::deserialize(&outputs).unwrap();
-    let codes = ids(&outputs, "codes");
-    let groups = outputs.tensor("codes").unwrap().shape()[1];
+    let codes = ids(&outputs, "codes_bf16");
+    let groups = outputs.tensor("codes_bf16").unwrap().shape()[1];
     assert_eq!(groups, 16);
     let frame: [i32; 16] = codes[..groups].try_into().unwrap();
     let prefill = ids(&inputs, "prefill")[0] as usize;
-    let inputs = inputs.tensor("talker_inputs").unwrap();
+    let inputs = inputs.tensor("talker_inputs_bf16").unwrap();
     let &[count, width] = inputs.shape() else {
         panic!("Transformers' talker inputs are rows");
     };
@@ -485,18 +486,9 @@ fn projects_text_and_frame_rows_as_transformers() {
     let row_bytes = Rows::<bf16, m![Text]>::bytes();
     let input_row = |at: usize| &inputs.data()[at * row_bytes..(at + 1) * row_bytes];
 
-    let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
-    let checkpoint = Checkpoint::new(directory, None).unwrap();
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
-    let loaded: Speaker = Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
-    let Model::Decoder(served) = Listed::served(loaded, Tiling::Adaptive) else {
-        panic!("the speaker serves a decoder");
-    };
-    let instance = served
-        .as_any()
-        .downcast_ref::<Instance<Speaking>>()
-        .expect("the TTS speaker decoder is served");
-    let speaker = instance.decoder();
+    let model = speaker(&mut device);
+    let speaker = speaking(&*model);
     let runtime = runtime();
 
     let text = runtime.block_on(speaker.text(&mut device, &[0])).unwrap();
@@ -619,13 +611,13 @@ fn speaks_each_frame_as_transformers() {
         SafeTensors::deserialize(&outputs).unwrap(),
     );
     let prefill = ids(&inputs, "prefill")[0] as usize;
-    let rows = inputs.tensor("talker_inputs").unwrap();
+    let rows = inputs.tensor("talker_inputs_bf16").unwrap();
     let &[count, width] = rows.shape() else {
         panic!("input rows are a matrix");
     };
     let row = |at: usize| &rows.data()[at * width * 2..(at + 1) * width * 2];
-    let codes = ids(&outputs, "codes");
-    let groups = outputs.tensor("codes").unwrap().shape()[1];
+    let codes = ids(&outputs, "codes_bf16");
+    let groups = outputs.tensor("codes_bf16").unwrap().shape()[1];
     let frames = codes.len() / groups;
     assert_eq!(count, prefill + frames);
 
@@ -673,7 +665,7 @@ fn speaks_each_frame_as_transformers() {
             }
         }
         let first = |codes: &[i32]| codes.iter().step_by(groups).copied().collect::<Vec<_>>();
-        let scores = outputs.tensor("first_scores").unwrap();
+        let scores = outputs.tensor("first_scores_bf16").unwrap();
         let entries = scores.shape()[1];
         let score = |frame: usize, entry: i32| {
             let at = (frame * entries + entry as usize) * 2;
@@ -686,7 +678,7 @@ fn speaks_each_frame_as_transformers() {
         agree(&first(&picked), &first(&codes), score, 0.95, 0.01);
         // Up to its first difference a frame's picks are conditioned as Transformers' are, so that
         // difference is a near-tie of Transformers' scores; past it the frames are not compared.
-        let rest = outputs.tensor("rest_scores").unwrap();
+        let rest = outputs.tensor("rest_scores_bf16").unwrap();
         let rest_score = |frame: usize, group: usize, entry: i32| {
             let at = ((frame * (groups - 1) + group - 1) * rest.shape()[2] + entry as usize) * 2;
             bf16::from_bits(u16::from_le_bytes([rest.data()[at], rest.data()[at + 1]])).to_f32()
@@ -736,11 +728,11 @@ fn builds_the_rows_as_transformers() {
         SafeTensors::deserialize(&text).unwrap(),
     );
     let prefill = ids(&inputs, "prefill")[0] as usize;
-    let rows = inputs.tensor("talker_inputs").unwrap();
+    let rows = inputs.tensor("talker_inputs_bf16").unwrap();
     let width = rows.shape()[1];
     let bytes = width * 2;
     let row = |at: usize| &rows.data()[at * bytes..(at + 1) * bytes];
-    let codes = ids(&outputs, "codes");
+    let codes = ids(&outputs, "codes_bf16");
     let frames: Vec<[i32; 16]> = codes.as_chunks::<16>().0.to_vec();
     let floats = |data: &[u8]| -> Vec<f32> {
         (data.as_chunks::<2>().0.iter())
@@ -748,10 +740,10 @@ fn builds_the_rows_as_transformers() {
             .collect()
     };
     let text_ids = ids(&text, "text_ids");
-    let trailing = text.tensor("trailing").unwrap();
+    let trailing = text.tensor("trailing_bf16").unwrap();
     let (tts_bos, tts_pad) = (
-        text.tensor("tts_bos").unwrap(),
-        text.tensor("tts_pad").unwrap(),
+        text.tensor("tts_bos_bf16").unwrap(),
+        text.tensor("tts_pad_bf16").unwrap(),
     );
     // The config's tokens: the text's bos, eos and pad, then the codec's think, think bos, English,
     // think eos, pad and bos.
@@ -878,8 +870,6 @@ fn encodes_the_speaker_as_transformers() {
     let file = reference("speaker.safetensors");
     let file = SafeTensors::deserialize(&file).unwrap();
     let (mels, shape) = stage(&file, "mels");
-    let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
-    let checkpoint = Checkpoint::new(directory, None).unwrap();
     let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
     let encoder: SpeakerEncoder = checkpoint.load(&mut device).unwrap();
     let bf16s = |bytes: Vec<u8>| -> Vec<f32> {

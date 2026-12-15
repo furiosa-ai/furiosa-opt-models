@@ -17,7 +17,7 @@ import torch
 from huggingface_hub import snapshot_download
 from qwen_tts import Qwen3TTSModel
 from qwen_tts.core.models.modeling_qwen3_tts import mel_spectrogram
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 REPOSITORY = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
 REVISION = "fd4b254389122332181a7c3db7f27e918eec64e3"
@@ -52,8 +52,12 @@ def capture(module: torch.nn.Module, values: list[torch.Tensor]) -> Any:
     return module.register_forward_hook(hook)
 
 
-def save(path: Path, tensors: dict[str, torch.Tensor]) -> None:
+def save(path: Path, tensors: dict[str, torch.Tensor], *, merge: bool = False) -> None:
     cpu = {name: value.detach().contiguous().cpu() for name, value in tensors.items()}
+    if merge and path.exists():
+        existing = load_file(str(path), device="cpu")
+        existing.update(cpu)
+        cpu = existing
     save_file(cpu, str(path))
 
 
@@ -213,7 +217,9 @@ def capture_codec(model: Any, codes: torch.Tensor, destination: Path) -> None:
 
 
 @torch.inference_mode()
-def capture_talker(model: Any, audio: np.ndarray, destination: Path) -> torch.Tensor:
+def capture_talker(
+    model: Any, audio: np.ndarray, destination: Path, *, suffix: str = ""
+) -> torch.Tensor:
     wrapper = model
     conditional = wrapper.model
     talker = conditional.talker
@@ -340,27 +346,34 @@ def capture_talker(model: Any, audio: np.ndarray, destination: Path) -> torch.Te
     save(
         destination / "inputs.safetensors",
         {
-            "prefill": torch.tensor([prefill_text.shape[1]], dtype=torch.int32),
-            "talker_inputs": talker_inputs.to(torch.bfloat16),
+            **(
+                {"prefill": torch.tensor([prefill_text.shape[1]], dtype=torch.int32)}
+                if not suffix
+                else {}
+            ),
+            f"talker_inputs{suffix}": talker_inputs.to(torch.bfloat16),
         },
+        merge=bool(suffix),
     )
     save(
         destination / "outputs.safetensors",
         {
-            "codes": codes.to(torch.int32),
-            "first_scores": first.to(torch.bfloat16),
-            "rest_scores": rest.to(torch.bfloat16),
-            "talker_hidden": hidden.to(torch.bfloat16),
+            f"codes{suffix}": codes.to(torch.int32),
+            f"first_scores{suffix}": first.to(torch.bfloat16),
+            f"rest_scores{suffix}": rest.to(torch.bfloat16),
+            f"talker_hidden{suffix}": hidden.to(torch.bfloat16),
         },
+        merge=bool(suffix),
     )
     save(
         destination / "text.safetensors",
         {
-            "text_ids": ids.squeeze(0).to(torch.int32),
-            "trailing": trailing.squeeze(0).to(torch.bfloat16),
-            "tts_bos": tts_bos.squeeze(0).squeeze(0).to(torch.bfloat16),
-            "tts_pad": tts_pad.squeeze(0).squeeze(0).to(torch.bfloat16),
+            **({"text_ids": ids.squeeze(0).to(torch.int32)} if not suffix else {}),
+            f"trailing{suffix}": trailing.squeeze(0).to(torch.bfloat16),
+            f"tts_bos{suffix}": tts_bos.squeeze(0).squeeze(0).to(torch.bfloat16),
+            f"tts_pad{suffix}": tts_pad.squeeze(0).squeeze(0).to(torch.bfloat16),
         },
+        merge=bool(suffix),
     )
     return codes
 
@@ -405,6 +418,14 @@ def main() -> None:
     # Encoder's BF16 pass mutates tokenizer weights to their device precision in place, so keep it
     # last after the FP32 codec and speaker references have been captured.
     capture_encoder(model, source, args.output)
+
+    # The serving decoder loads BF16 weights, so keep a matching BF16 generation oracle alongside
+    # the FP32 reference. This pass also extracts the speaker embedding with BF16 weights.
+    model.model.to(dtype=torch.bfloat16)
+    try:
+        capture_talker(model, voice, args.output, suffix="_bf16")
+    finally:
+        model.model.to(dtype=torch.float32)
 
     capture_copy = args.output / "capture.py"
     capture_copy.write_text(Path(__file__).read_text())

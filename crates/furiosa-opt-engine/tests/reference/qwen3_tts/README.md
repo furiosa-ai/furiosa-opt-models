@@ -36,10 +36,12 @@ The command reads the exact model revision named in the script from the Hugging 
 if that snapshot is missing rather than downloading another copy. It writes `inputs.safetensors`,
 `outputs.safetensors`, `text.safetensors`, `speaker.safetensors`, `encoder.safetensors`,
 `codec.safetensors`, `capture.py`, `freeze.txt`, and a SHA-256 `manifest.json`. The model capture
-runs on CPU. The speech-tokenizer encoder and codec files retain FP32 stages and also record BF16
-passes under the `_bf16` suffix to match the device's BF16 weights and inputs. The speaker reference
-also records a BF16 pass. `torch` deterministic mode, a fixed seed, one CPU thread, and greedy
-generation make repeated captures reproducible for the recorded `freeze.txt` environment.
+runs on CPU. The speech-tokenizer encoder, codec, and speaker files retain FP32 stages and also
+record BF16 passes under the `_bf16` suffix. The talker capture includes both FP32 references and
+matching BF16-generated rows, hidden states, scores, and codes under that suffix. The latter use
+BF16 weights for the speaker embedding and talker, matching the device-loaded checkpoint. `torch`
+deterministic mode, a fixed seed, one CPU thread, and greedy generation make repeated captures
+reproducible for the recorded `freeze.txt` environment.
 
 The Rust lookup accepts `FURIOSA_OPT_REFERENCES` as the cache root. If unset, it uses
 `${XDG_CACHE_HOME:-$HOME/.cache}/furiosa-opt-models`. On the NPU pod, the helper points that
