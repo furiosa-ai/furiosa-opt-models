@@ -438,6 +438,7 @@ mod tests {
     type ScoreTestBufferRows = Rows<48>;
     type ScoreTestRows32 = Rows<32>;
     type ScoreTestRows16 = Rows<16>;
+    type ScoreTestRows8 = Rows<8>;
     type ScoreTestLiveRows = Rows<41>;
     /// A greedy head over borrowed forms of its projection and its ranks.
     type Head<'w> = Greedy<
@@ -705,9 +706,16 @@ mod tests {
 
             if selection.len() == 5 {
                 let rows = Scores::capacity_rows(selection.len()).unwrap();
-                let buffer =
-                    HbmBuffer::alloc(&device, rows * Padded::SIZE * std::mem::size_of::<bf16>())
-                        .unwrap();
+                assert_eq!(rows, ScoreTestRows8::SIZE);
+                let sentinel = bf16::from_f32(-1000.0);
+                let buffer = HostTensor::<bf16, m![ScoreTestRows8, Padded]>::from_vec(vec![
+                    sentinel;
+                    rows * Padded::SIZE
+                ])
+                .to_hbm::<Chip, m![ScoreTestRows8, Padded]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_buffer();
                 let mut output = Scores::new(buffer, selection.len()).unwrap();
                 launch(
                     read_logits,
@@ -740,8 +748,7 @@ mod tests {
                     .collect();
                 for (slot, &row) in selection.iter().enumerate() {
                     let scores = &dense[slot * Padded::SIZE..(slot + 1) * Padded::SIZE];
-                    let probes = [0, FIRST, SECOND, TIED, LATER, 1000 + row, LIVE - 1];
-                    for token in probes {
+                    for token in 0..LIVE {
                         let dot = match row % 4 {
                             0 if token == 1000 + row => 1.0,
                             1 if token == FIRST || token == SECOND => 1.0,

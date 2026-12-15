@@ -716,10 +716,7 @@ mod tests {
                 .unwrap()
                 .into_vec();
             let direct_scores = HostTensor::<bf16, m![R, Vocabulary]>::try_from(
-                direct
-                    .to_host::<m![R, Vocabulary]>(&mut device.pdma)
-                    .await
-                    .unwrap(),
+                direct.to_host(&mut device.pdma).await.unwrap(),
             )
             .unwrap()
             .into_vec();
