@@ -104,8 +104,8 @@ class Runner(ModelRunner):
         from furiosa_opt_sglang.paging import initialize
 
         self.selected, self.issued = {}, deque()
-        loaded = load.bind(self.model_config, self.gpu_id)
         options = Speculations.parse(get_server_args())
+        loaded = load.bind(self.model_config, self.gpu_id, speculative=options is not None)
         if options is not None:
             # Verification selects each draft position's token on the device, which only a causal
             # language model's head does.

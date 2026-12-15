@@ -29,7 +29,7 @@ from vllm.config.cache import CacheDType, KVOffloadingBackend
 from vllm.config.speculative import DraftSampleMethod, RejectionSampleMethod, SpeculativeMethod
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.engine.arg_utils import EngineArgs
-from vllm.inputs import EngineInput, embeds_input, tokens_input
+from vllm.inputs import embeds_input, tokens_input
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.models import ModelRegistry
 from vllm.sampling_params import SamplingParams
@@ -79,29 +79,28 @@ def test_opens_visible_chips(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("inputs", "params", "option"),
+    "params",
     [
-        (tokens_input([1, 2]), SamplingParams(temperature=1.0), "sampling_params"),
-        (
-            tokens_input([1, 2]),
-            SamplingParams(temperature=0, logprobs=1),
-            "sampling_params",
-        ),
-        (
-            embeds_input(torch.zeros(2, 8)),
-            SamplingParams(temperature=0),
-            "prompt_embeds",
-        ),
+        SamplingParams(temperature=1.0),
+        SamplingParams(temperature=0, logprobs=1),
+        SamplingParams(temperature=0, presence_penalty=0.5),
+        SamplingParams(temperature=0, allowed_token_ids=[1, 2]),
+        SamplingParams(temperature=0, logit_bias={1: 1.0}),
     ],
-    ids=["sampling", "logprobs", "embeddings"],
+    ids=["sampling", "logprobs", "penalty", "allowed-tokens", "logit-bias"],
 )
-def test_refuses_unserved_requests(
-    inputs: EngineInput, params: SamplingParams, option: str
-) -> None:
-    """A request that needs vocabulary scores or takes embeddings is refused before it is queued."""
+def test_admits_sampling_and_logit_controls(params: SamplingParams) -> None:
+    """Sampling and score controls are dispatched through the vLLM sampler."""
+    FuriosaPlatform.validate_request(tokens_input([1, 2]), params)
+
+
+def test_refuses_prompt_embeddings() -> None:
+    """The engine accepts token IDs, not prompt embeddings."""
     with pytest.raises(Refused) as error:
-        FuriosaPlatform.validate_request(inputs, params)
-    assert error.value.option == option
+        FuriosaPlatform.validate_request(
+            embeds_input(torch.zeros(2, 8)), SamplingParams(temperature=0)
+        )
+    assert error.value.option == "prompt_embeds"
 
 
 def test_refuses_tensor_parallel_encoder_only() -> None:

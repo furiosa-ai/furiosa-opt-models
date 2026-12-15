@@ -368,6 +368,7 @@ class Platform(SRTPlatform):
                         tensor,
                         resolved.kv_cache_dtype,
                         deterministic=resolved.enable_deterministic_inference,
+                        speculative=speculative,
                     ),
                 )
         except (NotImplementedError, ValueError) as error:

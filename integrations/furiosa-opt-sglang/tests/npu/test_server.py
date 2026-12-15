@@ -226,7 +226,8 @@ class Chips:
                 if row.get("task") == "encoder"
                 else SERVER_START_TIMEOUT_SECONDS
             )
-            deadline = time.monotonic() + timeout
+            # Large checkpoints took up to 256 seconds to reach the health check on the Pod.
+            deadline = time.monotonic() + max(timeout, 360)
             while True:
                 exit_code = process.poll()
                 timed_out = time.monotonic() >= deadline
@@ -464,7 +465,11 @@ def speculative_baseline(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips
 ) -> tuple[list[tuple[list[str], int]], list[list[list[int]]]]:
     """Ordinary greedy answers for the speculative parity requests, computed once per module."""
-    with chips.serve(tmp_path_factory, DEFAULT) as send:
+    # The speculative target uses fixed per-row attention tiling; keep the oracle's target math
+    # identical because adaptive tiling can change the last result bits across batched requests.
+    with chips.serve(
+        tmp_path_factory, DEFAULT | {"flags": ["--enable-deterministic-inference"]}
+    ) as send:
         with send("/v1/tokenize", {"prompt": SPEC_LONG}) as response:
             length = len(json.load(response)["tokens"])
         # The context holds 128 tokens; the last request's final chains run out of room.
@@ -1123,7 +1128,7 @@ def test_repetition_penalty_changes_greedy_continuation(
         free = json.load(response)["output_ids"]
     with server(
         "/generate",
-        {"text": prompt, "sampling_params": params | {"repetition_penalty": 100.0}},
+        {"text": prompt, "sampling_params": params | {"repetition_penalty": 2.0}},
     ) as response:
         penalized = json.load(response)["output_ids"]
 

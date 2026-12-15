@@ -302,18 +302,25 @@ def issue(
         for i, request in enumerate(batch.reqs)
         if (decode or request in running) and (token := selected.get(slots[i])) is not None
     }
-    outputs = sequence.forward(
-        runner,
-        batch,
-        schedule.inputs,
-        every=schedule.logprob,
-        feed=feed,
-        logits=greedy is None,
+    outputs = tuple(
+        sequence.forward(
+            runner,
+            batch,
+            schedule.inputs,
+            every=schedule.logprob,
+            feed=feed,
+            logits=greedy is None,
+        )
     )
     if greedy is None:
         vocab = sampling.vocab_size
         logits = _assemble_logits(outputs, len(slots), vocab)
-        return _sample_logits(runner, batch, sampling, logits, slots)
+        input_logprobs = (
+            _input_token_logprobs(outputs, schedule, vocab)
+            if schedule.logprob and schedule.extend
+            else None
+        )
+        return _sample_logits(runner, batch, sampling, logits, slots, input_logprobs)
     calls = tuple((kept, tokens) for kept, tokens in outputs if kept)
     for kept, tokens in calls:
         selected.update((slots[i], Token(tokens, row)) for row, (i, _) in enumerate(kept))
@@ -403,6 +410,7 @@ def _sample_logits(
     sampling: SamplingBatchInfo,
     logits: torch.Tensor,
     slots: Sequence[int],
+    input_token_logprobs: torch.Tensor | None = None,
 ) -> GenerationBatchResult:
     """Adapt shared scores to SGLang's controls, sampler state, and result carrier."""
     forward = ForwardBatch.init_new(
@@ -412,6 +420,7 @@ def _sample_logits(
     )
     forward.sampling_info = sampling
     output = LogitsProcessorOutput(next_token_logits=logits)
+    output.input_token_logprobs = input_token_logprobs
     watermark_state = runner.watermark_state
     if watermark_state is not None and sampling.has_watermark_candidates:
         runner.watermark_state = cast(
@@ -428,3 +437,20 @@ def _sample_logits(
         next_token_ids=tokens,
         can_run_cuda_graph=False,
     )
+
+
+def _input_token_logprobs(
+    outputs: Sequence[tuple[list[tuple[int, int]], engine.HbmTensor]],
+    schedule: Schedule,
+    vocabulary: int,
+) -> torch.Tensor:
+    """Score the requested prefill tokens from the logits for their preceding input rows."""
+    values: list[torch.Tensor] = []
+    for kept, scores in outputs:
+        host = torch.as_tensor(scores.to_host().numpy()).float()
+        for row, (request, position) in enumerate(kept):
+            if position < schedule.starts[request]:
+                continue
+            target = schedule.targets[request][position]
+            values.append(torch.log_softmax(host[row, :vocabulary], dim=-1)[target])
+    return torch.stack(values) if values else torch.empty(0, dtype=torch.float32)

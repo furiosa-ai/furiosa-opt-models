@@ -5,7 +5,8 @@ from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.sampling.sampling_params import SamplingParams
 
-from furiosa_opt_sglang.generation import Schedule
+from furiosa_opt_sglang.batch import Batch
+from furiosa_opt_sglang.generation import Schedule, _input_token_logprobs
 
 
 def test_copies_scheduled_generation() -> None:
@@ -42,6 +43,37 @@ def test_copies_scheduled_generation() -> None:
     assert schedule.top == (2,)
     assert schedule.ids == ((6,),)
     assert schedule.targets == ((5, 6),)
+
+
+def test_scores_requested_prefill_input_logprobs() -> None:
+    """Prefill logprobs use each retained row's following input token and start offset."""
+
+    class Scores:
+        def __init__(self, values: list[list[float]]) -> None:
+            self.values = torch.tensor(values)
+
+        def to_host(self) -> torch.Tensor:
+            return self.values
+
+    schedule = Schedule(
+        inputs=Batch(((3, 4, 5),), (0,)),
+        extend=True,
+        logprob=True,
+        starts=(1,),
+        top=(0,),
+        ids=((),),
+        targets=((1, 0, 1),),
+    )
+    outputs = (([(0, 0), (0, 1), (0, 2)], Scores([[0.0, 1.0], [2.0, 0.0], [0.0, 3.0]])),)
+
+    actual = _input_token_logprobs(outputs, schedule, vocabulary=2)
+    expected = torch.stack(
+        (
+            torch.log_softmax(torch.tensor([2.0, 0.0]), dim=-1)[0],
+            torch.log_softmax(torch.tensor([0.0, 3.0]), dim=-1)[1],
+        )
+    )
+    torch.testing.assert_close(actual, expected)
 
 
 def test_sampling_state_is_classified_for_device_selection() -> None:

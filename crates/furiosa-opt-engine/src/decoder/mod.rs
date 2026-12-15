@@ -1139,7 +1139,7 @@ where
                     let slots = (0..<R::Size as Geometry>::LAYERS)
                         .map(|_| <launch::Layer>::default())
                         .collect();
-                    submit(device, root, &mut input, (layers, slots), place)?
+                    submit_and_wait(device, root, &mut input, (layers, slots), place)?
                 }
                 Some(binding) => {
                     let mut views = adapter_views.into_iter();
@@ -1160,7 +1160,7 @@ where
                             (Default::default(), states)
                         })
                         .collect();
-                    submit(device, root, &mut input, (layers, slots), place)?
+                    submit_and_wait(device, root, &mut input, (layers, slots), place)?
                 }
             };
             place.into_logits()
@@ -1231,6 +1231,41 @@ where
         .output(&mut ())
         .submit()
         .accepted()
+        .map(drop)
+        .map_err(io::Error::other)?;
+    Ok(places.1)
+}
+
+/// Submit a logits launch and retain its result until every score write has completed.
+fn submit_and_wait<'i, 'a, 'b, R, L, O>(
+    device: &mut Device,
+    root: &R,
+    input: &'i mut launch::Input<'a, R::Size>,
+    (blocks, slots): (&'b mut Blocks<KvHeads, Head>, Vec<L>),
+    place: O,
+) -> io::Result<O>
+where
+    R: Root + DeviceSend,
+    O: DeviceSend,
+    <R::Size as Geometry>::Layers<L>: TryFrom<Vec<L>> + DeviceSend,
+    for<'s> R: Module<
+            &'i mut launch::Input<'a, R::Size>,
+            (),
+            launch::State<'s, R::Size, launch::Stack<'b, <R::Size as Geometry>::Layers<L>>, O>,
+            Output = (),
+        >,
+{
+    let slots: <R::Size as Geometry>::Layers<L> =
+        (slots.try_into()).unwrap_or_else(|_| unreachable!("a launch holds a slot for each layer"));
+    let hidden = DeviceOutput::alloc(device).map_err(io::Error::other)?;
+    let mut places = (((hidden, (blocks, slots)), ()), place);
+    let state: launch::State<'_, R::Size, _, O> = &mut places;
+    let work = launch(forward, (&mut *device, root, (), state, input))
+        .output(&mut ())
+        .submit()
+        .accepted()
+        .map_err(io::Error::other)?;
+    crate::residency::block_on(work)
         .map(drop)
         .map_err(io::Error::other)?;
     Ok(places.1)

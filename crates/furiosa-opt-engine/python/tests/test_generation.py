@@ -222,11 +222,6 @@ def test_textseal_rejects_invalid_row_state(
         apply_textseal_watermark(scores, watermark, contexts, sampling)
 
 
-def test_textseal_rejects_invalid_raw_sampling_settings() -> None:
-    with pytest.raises(ValueError, match="temperatures must be finite and nonnegative"):
-        WatermarkSampling([-1.0], [1], [1.0], [0.0])
-
-
 def test_textseal_bounded_top_k_keeps_stable_tie_order() -> None:
     logits = np.array([4.0, 4.0, 4.0, 4.0, -2.0], dtype=np.float32)
 
@@ -456,6 +451,7 @@ def test_textseal_accepts_numpy_integer_top_k() -> None:
     ("temperatures", "top_ks", "top_ps", "min_ps", "eligible", "message"),
     [
         ([float("nan")], [1], [1.0], [0.0], None, "temperatures"),
+        ([-1.0], [1], [1.0], [0.0], None, "temperatures"),
         ([1.0], [True], [1.0], [0.0], None, "top_ks"),
         ([1.0], [1], [1.1], [0.0], None, "top_ps"),
         ([1.0], [1], [1.0], [-0.1], None, "min_ps"),

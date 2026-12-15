@@ -179,7 +179,7 @@ jobs:
           echo "completed=true" >> "$GITHUB_OUTPUT"
 
       - name: Run nightly Qwen3 and Llama score tests
-        if: ${{ inputs.run-rust && inputs.scope == 'nightly' }}
+        if: ${{ inputs.rust != 'none' && inputs.scope == 'nightly' }}
         timeout-minutes: 35
         run: |
           IFS='|' read -r libdir pyhome purelib < <(python -c 'import sys, sysconfig; print(sysconfig.get_config_var("LIBDIR"), sys.base_prefix, sysconfig.get_path("purelib"), sep="|")')
