@@ -320,7 +320,15 @@ def issue(
             if schedule.logprob and schedule.extend
             else None
         )
-        return _sample_logits(runner, batch, sampling, logits, slots, input_logprobs)
+        return _sample_logits(
+            runner,
+            batch,
+            sampling,
+            logits,
+            slots,
+            input_logprobs,
+            deferred=overlap,
+        )
     calls = tuple((kept, tokens) for kept, tokens in outputs if kept)
     for kept, tokens in calls:
         selected.update((slots[i], Token(tokens, row)) for row, (i, _) in enumerate(kept))
@@ -411,6 +419,8 @@ def _sample_logits(
     logits: torch.Tensor,
     slots: Sequence[int],
     input_token_logprobs: torch.Tensor | None = None,
+    *,
+    deferred: bool = False,
 ) -> GenerationBatchResult:
     """Adapt shared scores to SGLang's controls, sampler state, and result carrier."""
     forward = ForwardBatch.init_new(
@@ -422,6 +432,29 @@ def _sample_logits(
     output = LogitsProcessorOutput(next_token_logits=logits)
     output.input_token_logprobs = input_token_logprobs
     watermark_state = runner.watermark_state
+    if deferred:
+        result = GenerationBatchResult(
+            logits_output=output,
+            next_token_ids=torch.zeros(len(slots), dtype=torch.int64),
+            can_run_cuda_graph=False,
+        )
+
+        def sample() -> GenerationBatchResult:
+            if watermark_state is not None and sampling.has_watermark_candidates:
+                runner.watermark_state = cast(
+                    "WatermarkState", cast(object, _TextSealState(watermark_state))
+                )
+            try:
+                result.next_token_ids = runner.sample(output, forward)
+            finally:
+                runner.watermark_state = watermark_state
+            for slot in slots:
+                runner.selected.pop(slot, None)
+            return result
+
+        result.delay_sample_func = sample
+        return result
+
     if watermark_state is not None and sampling.has_watermark_candidates:
         runner.watermark_state = cast(
             "WatermarkState", cast(object, _TextSealState(watermark_state))

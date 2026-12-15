@@ -207,6 +207,52 @@ def test_sampling_returns_native_sample_and_cleans_selected_rows(
     torch.testing.assert_close(result.next_token_ids, torch.tensor([3]), atol=0, rtol=0)
 
 
+def test_overlap_sampling_waits_for_the_previous_grammar_transition(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Grammar:
+        state = "pending"
+
+    grammar = Grammar()
+    sampling = SimpleNamespace(grammars=[grammar])
+    calls = 0
+
+    @final
+    class Runner:
+        selected: dict[int, object] = {7: object()}
+        watermark_state = None
+
+        def sample(self, _output: object, forward: SimpleNamespace) -> torch.Tensor:
+            nonlocal calls
+            calls += 1
+            assert forward.sampling_info.grammars[0].state == "advanced"
+            return torch.tensor([2])
+
+    monkeypatch.setattr(
+        ForwardBatch,
+        "init_new",
+        lambda *_args, **_kwargs: SimpleNamespace(),
+    )
+
+    runner = Runner()
+    result = _sample_logits(
+        cast("PluginRunner", cast(object, runner)),
+        cast("ScheduleBatch", object()),
+        sampling,
+        torch.zeros((1, 4), dtype=torch.float32),
+        [7],
+        deferred=True,
+    )
+
+    assert calls == 0
+    assert result.delay_sample_func is not None
+    grammar.state = "advanced"
+    assert result.delay_sample_func() is result
+    assert calls == 1
+    torch.testing.assert_close(result.next_token_ids, torch.tensor([2]), atol=0, rtol=0)
+    assert runner.selected == {}
+
+
 def test_native_sampling_order_and_greedy_mask_result_are_forwarded(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

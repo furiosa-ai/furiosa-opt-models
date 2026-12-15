@@ -583,25 +583,19 @@ mod tests {
         scores
     }
 
-    /// Projects into caller storage and returns a snapshot read back from that storage.
+    /// Projects into caller storage. Inspect it after this writer launch completes because its
+    /// argument is bound for writing and cannot be read back reliably from inside the task.
     #[device(chip = 1)]
-    fn scored_tile_snapshot<H: AxisName, V: AxisName, R: AxisName>(
+    fn scored_tile_write<H: AxisName, V: AxisName, R: AxisName>(
         device: &mut Device,
         head: &Biased<H, V>,
         input: &HbmTensor<bf16, Chip, m![R, H]>,
         output: &mut HbmBuffer,
-    ) -> HbmTensor<bf16, Chip, m![R, V]> {
+    ) {
         let input: Spread<H, R> = input.to_dm(&mut device.tdma);
         let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
-        {
-            let mut scores = ScoreTile::<R, V>::new(output, 0);
-            Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
-        }
-
-        let mut snapshot = HbmTensor::new();
-        HbmTensorView::<bf16, Chip, m![R, V]>::new(output, 0)
-            .to_hbm_view(&mut device.tdma, snapshot.view_mut());
-        snapshot
+        let mut scores = ScoreTile::<R, V>::new(output, 0);
+        Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
     }
 
     /// Each row's scores are FP32 feature products plus bias, rounded once to BF16.
@@ -645,16 +639,9 @@ mod tests {
         .await
         .unwrap()
         .into_buffer();
-        let direct_snapshot = launch(
-            scored_tile_snapshot,
-            (&mut device, &head, &input, &mut direct),
-        )
-        .await
-        .unwrap()
-        .to_host::<m![R, PaddedVocabulary]>(&mut device.pdma)
-        .await
-        .unwrap()
-        .into_vec();
+        launch(scored_tile_write, (&mut device, &head, &input, &mut direct))
+            .await
+            .unwrap();
         let owned = launch(scored, (&mut device, &head, &input))
             .await
             .unwrap()
@@ -669,16 +656,14 @@ mod tests {
             .unwrap()
             .into_vec();
 
-        for (index, (&owned, &snapshot)) in owned.iter().zip(&direct_snapshot).enumerate() {
+        for (index, (&owned, &direct)) in owned.iter().zip(&direct).enumerate() {
             let token = index % PaddedVocabulary::SIZE;
             let expected = bf16::from_f32((token + 1) as f32);
             assert_eq!(owned, expected, "owned index {index}");
-            assert_eq!(snapshot, expected, "in-task snapshot index {index}");
-        }
-        for (index, &direct) in direct.iter().enumerate() {
-            let token = index % PaddedVocabulary::SIZE;
-            let expected = bf16::from_f32((token + 1) as f32);
-            assert_eq!(direct, expected, "direct ScoreTile index {index}");
+            assert_eq!(
+                direct, expected,
+                "post-launch direct ScoreTile index {index}"
+            );
         }
     }
 

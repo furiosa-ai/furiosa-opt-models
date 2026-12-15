@@ -41,7 +41,9 @@ impl<Capacity: AxisName, Vocabulary: AxisName> DeviceSend for LogitsOutput<Capac
         access: Access,
         bind: &mut Bind<'a, '_>,
     ) -> Result<(), furiosa_opt_std::Error> {
-        DeviceSend::arguments(&self.buffer, access, bind)
+        // `ScoreTile` writes through a typed view of the allocation. Bind that same backing range
+        // at the launch boundary instead of exposing HbmBuffer's indirection table as its output.
+        bind(self.buffer.slice(.., ..)?, access)
     }
 }
 
@@ -434,6 +436,12 @@ mod tests {
     type Place = HbmTensor<bf16, Chip, Blocked<Hidden, Capacity>>;
     type Tokens = HbmTensor<i32, Chip, m![Capacity]>;
     type Scores = LogitsOutput<Capacity, Padded>;
+    type ScoreTestCapacity = Rows<512>;
+    type ScoreTestOutput = LogitsOutput<ScoreTestCapacity, Padded>;
+    type ScoreTestBufferRows = Rows<48>;
+    type ScoreTestRows32 = Rows<32>;
+    type ScoreTestRows16 = Rows<16>;
+    type ScoreTestLiveRows = Rows<41>;
     /// A greedy head over borrowed forms of its projection and its ranks.
     type Head<'w> = Greedy<
         Hidden,
@@ -476,6 +484,65 @@ mod tests {
         );
     }
 
+    /// Score tiles written through the output wrapper land at row zero and byte offset 32.
+    #[tokio::test(flavor = "current_thread")]
+    async fn logits_output_copies_score_tiles_into_dynamic_rows() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let initial = HostTensor::<bf16, m![ScoreTestBufferRows, Padded]>::from_vec(vec![
+            bf16::from_f32(-1000.0);
+            ScoreTestBufferRows::SIZE * Padded::SIZE
+        ])
+        .to_hbm::<Chip, m![ScoreTestBufferRows, Padded]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_buffer();
+        let mut output = ScoreTestOutput::new(initial, 41).unwrap();
+        assert_eq!(ScoreTestOutput::capacity_rows(41).unwrap(), 48);
+
+        let first = HostTensor::<bf16, m![ScoreTestRows32, Padded]>::from_vec(vec![
+            bf16::from_f32(1.0);
+            32 * Padded::SIZE
+        ])
+        .to_hbm::<Chip, m![ScoreTestRows32, Padded]>(&mut device.pdma)
+        .await
+        .unwrap();
+        let second = HostTensor::<bf16, m![ScoreTestRows16, Padded]>::from_vec(vec![
+            bf16::from_f32(2.0);
+            16 * Padded::SIZE
+        ])
+        .to_hbm::<Chip, m![ScoreTestRows16, Padded]>(&mut device.pdma)
+        .await
+        .unwrap();
+
+        launch(write_first_score_tile, (&mut device, &first, &mut output))
+            .await
+            .unwrap();
+        launch(
+            write_score_tile_after_32,
+            (&mut device, &second, &mut output),
+        )
+        .await
+        .unwrap();
+
+        let (buffer, live_rows) = output.finish_after_launch().unwrap();
+        assert_eq!(live_rows, 41);
+        let scores = HbmTensor::<bf16, Chip, m![ScoreTestLiveRows, Padded]>::try_from(buffer)
+            .unwrap()
+            .to_host::<m![ScoreTestLiveRows, Padded]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for row in 0..41 {
+            let expected = bf16::from_f32(if row < 32 { 1.0 } else { 2.0 });
+            let range = row * Padded::SIZE..(row + 1) * Padded::SIZE;
+            assert!(
+                scores[range].iter().all(|&score| score == expected),
+                "row {row}"
+            );
+        }
+    }
+
     /// The tokens the head reads of the selected rows among a launch's rows.
     #[device(chip = 1)]
     fn read_out(
@@ -487,6 +554,33 @@ mod tests {
         let mut tokens = Tokens::new();
         head.read_into(device, input, selected, &mut tokens, ());
         tokens
+    }
+
+    /// Copies the first score tile through the output wrapper.
+    #[device(chip = 1)]
+    fn write_first_score_tile(
+        device: &mut Device,
+        source: &HbmTensor<bf16, Chip, m![ScoreTestRows32, Padded]>,
+        output: &mut ScoreTestOutput,
+    ) {
+        let mut scores = ScoreTile::<Rows<32>, Padded>::new(&mut output.buffer, 0);
+        source
+            .view()
+            .to_hbm_view(&mut device.tdma, scores.view_mut());
+    }
+
+    /// Copies the next score tile at the 32-row boundary through the same output wrapper.
+    #[device(chip = 1)]
+    fn write_score_tile_after_32(
+        device: &mut Device,
+        source: &HbmTensor<bf16, Chip, m![ScoreTestRows16, Padded]>,
+        output: &mut ScoreTestOutput,
+    ) {
+        let offset = 32 * Padded::SIZE * std::mem::size_of::<bf16>();
+        let mut scores = ScoreTile::<Rows<16>, Padded>::new(&mut output.buffer, offset);
+        source
+            .view()
+            .to_hbm_view(&mut device.tdma, scores.view_mut());
     }
 
     /// Row `row`'s feature values: a feature of its own, the first two, the third, or the second.
