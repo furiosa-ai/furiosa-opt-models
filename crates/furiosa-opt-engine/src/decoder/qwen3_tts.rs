@@ -67,11 +67,46 @@ impl<'a> Module<&'a [HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>; Sixteen:
         _: &mut (),
         rows: &'a [HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>; Sixteen::SIZE],
     ) -> Self::Output {
-        let mut sum = Op::forward(&Cast::<f32>::default(), &mut *device, &rows[0]);
-        for row in &rows[1..] {
-            let row = Op::forward(&Cast::<f32>::default(), &mut *device, row);
-            sum = Op::forward(&Add, &mut *device, (&sum, &row));
+        let [
+            row0,
+            row1,
+            row2,
+            row3,
+            row4,
+            row5,
+            row6,
+            row7,
+            row8,
+            row9,
+            row10,
+            row11,
+            row12,
+            row13,
+            row14,
+            row15,
+        ] = rows;
+        let mut sum = Op::forward(&Cast::<f32>::default(), &mut *device, row0);
+        macro_rules! add_row {
+            ($row:ident) => {{
+                let row = Op::forward(&Cast::<f32>::default(), &mut *device, $row);
+                sum = Op::forward(&Add, &mut *device, (&sum, &row));
+            }};
         }
+        add_row!(row1);
+        add_row!(row2);
+        add_row!(row3);
+        add_row!(row4);
+        add_row!(row5);
+        add_row!(row6);
+        add_row!(row7);
+        add_row!(row8);
+        add_row!(row9);
+        add_row!(row10);
+        add_row!(row11);
+        add_row!(row12);
+        add_row!(row13);
+        add_row!(row14);
+        add_row!(row15);
         Op::forward(&Cast::<bf16>::default(), device, &sum)
     }
 }

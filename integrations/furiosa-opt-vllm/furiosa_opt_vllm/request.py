@@ -75,7 +75,8 @@ def embedded(runner: Runner, items: Media, feature: MultiModalFeatureSpec) -> en
     if feature.data is None:
         if rows is None:
             raise ValueError(
-                f"media item {feature.identifier} arrived without inputs after its cached rows were freed"
+                f"media item {feature.identifier} arrived without inputs "
+                "after its cached rows were freed"
             )
     elif rows is None:
         rows = multimodal.embed(items, feature)
