@@ -570,6 +570,19 @@ mod tests {
 
     axes![Vocabulary = 8192, PaddedVocabulary = 152064];
 
+    #[device(chip = 1)]
+    fn scored<H: AxisName, V: AxisName, R: AxisName>(
+        device: &mut Device,
+        head: &Biased<H, V>,
+        input: &HbmTensor<bf16, Chip, m![R, H]>,
+    ) -> HbmTensor<bf16, Chip, m![R, V]> {
+        let input: Spread<H, R> = input.to_dm(&mut device.tdma);
+        let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
+        let mut scores = HbmTensor::new();
+        Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
+        scores
+    }
+
     /// Projects into an owned tile, then copies it to caller storage. Inspect caller storage after
     /// this writer launch completes because its argument is write-only inside the task.
     #[device(chip = 1)]
