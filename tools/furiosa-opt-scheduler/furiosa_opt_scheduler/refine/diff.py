@@ -7,7 +7,8 @@ from dataclasses import dataclass
 
 from ..ir import work
 from ..ir.rl import RlIr
-from ..ir.schedule import Each, Run, ScheduleIr, Step
+from ..ir.schedule import Dma, Each, Run, ScheduleIr, Step
+from ..ir.schedule import method as sm
 from ..ir.visa import VisaIr
 from ..machine import Machine
 from ..result import Err
@@ -124,8 +125,13 @@ def diff(
         producers: dict[str, str] = {}
         edges_list: list[tuple[str, str]] = []
         for run in collect_runs(upper.body):
-            if run.dma is not None:
-                sched_engines[run.named].add(str(run.dma))
+            match run.method:
+                case sm.TdmaMethod() | sm.HbmMulticastMethod() | sm.ClusterSwapMethod():
+                    sched_engines[run.named].add(str(Dma.TENSOR))
+                case sm.PdmaMethod():
+                    sched_engines[run.named].add(str(Dma.PCIE))
+                case sm.DirectMethod() | sm.SwitchMethod():
+                    pass
             edges_list.extend(
                 (prod, run.named)
                 for operand in run.operands

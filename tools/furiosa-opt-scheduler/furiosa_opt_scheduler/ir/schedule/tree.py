@@ -8,17 +8,39 @@ from enum import StrEnum
 from functools import reduce
 from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple
 
-from pydantic import AfterValidator, Field
+from pydantic import AfterValidator, Field, model_validator
 
 from ..schema import STRICT, StrictModel
-from ..work import ComputeUnit, MemorySpace
+from ..work import ComputeUnit
+from . import method as sm
 from .layout import SwitchConfig, Tensor, rewrite_tile
+from .method import (
+    ClusterSwapMethod,
+    DirectMethod,
+    Dma,
+    ExecMethod,
+    HbmMulticastMethod,
+    PdmaMethod,
+    SwitchMethod,
+    TdmaMethod,
+)
+from .terms import (
+    Access,
+    At,
+    BranchReason,
+    CapacityReason,
+    CrossoverReason,
+    Index,
+    Operand,
+    Position,
+)
 
 __all__ = [
-    "STRICT", "Access", "At", "AxisBinding", "Branch", "BranchReason",
-    "CapacityReason", "CountDecl", "CrossoverReason", "Dma", "Each", "Index",
-    "IteratorKind", "OpRole", "Operand", "Position", "Run", "ScheduleIr",
-    "Step", "StrictModel", "SwitchConfig", "Tu",
+    "STRICT", "Access", "At", "AxisBinding", "Branch", "BranchReason", "CapacityReason",
+    "ClusterSwapMethod", "CountDecl", "CrossoverReason", "DirectMethod", "Dma", "Each",
+    "ExecMethod", "HbmMulticastMethod", "Index", "IteratorKind", "OpRole", "Operand", "PdmaMethod",
+    "Position", "Run", "ScheduleIr", "Step", "StrictModel", "SwitchConfig", "SwitchMethod",
+    "TdmaMethod", "Tu",
 ]  # fmt: skip
 
 
@@ -26,7 +48,7 @@ class ScheduleIr(StrictModel):
     """Strict consumer schema for `forward::<Quote>` JSON; leaves expand from `VisaIr`."""
 
     family: str
-    chips: int
+    chips: int = Field(ge=1)
     counts: tuple[CountDecl, ...]
     tensors: tuple[Tensor, ...]
     body: tuple[Step, ...]
@@ -34,14 +56,10 @@ class ScheduleIr(StrictModel):
     if TYPE_CHECKING:
 
         def __init__(
-            self,
-            *,
-            family: str,
-            chips: int,
+            self, *, family: str, chips: int,
             counts: tuple[CountDecl | tuple[str, str, int | None], ...],
-            tensors: tuple[Tensor, ...],
-            body: tuple[Step, ...],
-        ) -> None: ...
+            tensors: tuple[Tensor, ...], body: tuple[Step, ...],
+        ) -> None: ...  # fmt: skip
 
     def trip_counts(self, extents: PyMapping[str, int]) -> dict[str, int]:
         """Computes effective execution counts per step name and binding at `extents`."""
@@ -73,11 +91,11 @@ class ScheduleIr(StrictModel):
                     case Each():
                         fb = cb.get(step.axis, cb.get(step.count, solo)) if step.tile else 1
                         ext = extents.get(step.axis, extents.get(step.count, fb))
-                        tile = step.tile
-                        trips = (ext + tile - 1) // tile if tile and tile > 0 else ext
+                        t = step.tile
+                        trips = (ext + t - 1) // t if t and t > 0 else ext
                         if trips <= 0:
                             return Counter()
-                        nxt = (*enc, (step.axis, trips)) if tile is not None else enc
+                        nxt = (*enc, (step.axis, trips)) if t is not None else enc
                         return walk(step.body, factor * trips, nxt)
                     case Branch():
                         take = extents.get(step.axis, 0) <= step.threshold
@@ -129,6 +147,24 @@ class Run(StrictModel):
     tu: Tu | None = None
     dma: Dma | None = None
     switch: SwitchConfig | None = None
+    exec_method: ExecMethod | None = None
+
+    @model_validator(mode="after")
+    def validate_method(self) -> Run:
+        derived = sm.resolve_method(self.tu, self.dma, self.switch)
+        if self.exec_method is not None and derived is not None and derived != self.exec_method:
+            raise ValueError(f"conflicting Run exec_method {self.exec_method} vs wire fields")
+        return self
+
+    @property
+    def method(self) -> ExecMethod:
+        if self.exec_method is not None:
+            return self.exec_method
+        if (derived := sm.resolve_method(self.tu, self.dma, self.switch)) is not None:
+            return derived
+        return (
+            TdmaMethod() if self.role in (OpRole.LOAD, OpRole.STORE) else DirectMethod(tu=Tu.MAIN)
+        )
 
     def all_outputs(self) -> tuple[str, ...]:
         """Returns all unique output tensor names produced by this invocation."""
@@ -153,7 +189,7 @@ class Each(StrictModel):
 
     kind: Literal["Each"] = "Each"
     axis: str
-    tile: int | None
+    tile: Annotated[int, Field(ge=1)] | None
     count: str
     var: str
     carry: str
@@ -184,67 +220,8 @@ class Branch(StrictModel):
 
 Step = Run | Each | Branch
 
-
-class Index(StrictModel):
-    kind: Literal["Index"] = "Index"
-    var: str
-    shift: int = 0
-
-    def format_rust(self) -> str:
-        if self.shift == 0:
-            return self.var
-        return f"{self.var} {'+' if self.shift > 0 else '-'} Shift::<{abs(self.shift)}>"
-
-
-class At(StrictModel):
-    kind: Literal["At"] = "At"
-    step: int
-
-    def format_rust(self) -> str:
-        return "First" if self.step == 0 else "Last" if self.step == -1 else f"At::<{self.step}>"
-
-
-Position = Index | At
-
-
-class Operand(StrictModel):
-    name: str
-    access: Access = Field(default_factory=lambda: Access.AFFINE)
-
-
-class CapacityReason(StrictModel):
-    kind: Literal["Capacity"] = "Capacity"
-    resource: MemorySpace
-    limit: int
-
-    def format_rust(self) -> str:
-        return f'BranchReason::Capacity {{ resource: "{self.resource}", limit: {self.limit} }}'
-
-
-class CrossoverReason(StrictModel):
-    kind: Literal["Crossover"] = "Crossover"
-    low_label: str
-    high_label: str
-
-    def format_rust(self) -> str:
-        lo, hi = self.low_label, self.high_label
-        return f'BranchReason::Crossover {{ low_label: "{lo}", high_label: "{hi}" }}'
-
-
-BranchReason = CapacityReason | CrossoverReason
-
-
-class Access(StrEnum):
-    AFFINE, INDIRECT = "Affine", "Indirect"
-
-
 UNIT_CARRY = "()"
 Tu = ComputeUnit
-
-
-class Dma(StrEnum):
-    TENSOR, PCIE = "Tensor", "Pcie"
-
 
 for model in (ScheduleIr, Run, Each, Branch, Operand):
     model.model_rebuild()

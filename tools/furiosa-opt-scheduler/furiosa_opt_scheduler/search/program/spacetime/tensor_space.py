@@ -48,6 +48,10 @@ class TensorRealization:
     trf_slice_bytes: int
     transfers: tuple[TransferPlan, ...]
 
+    def __post_init__(self) -> None:
+        if self.trf_slice_bytes < 0:
+            raise ValueError(f"invalid trf_slice_bytes={self.trf_slice_bytes}")
+
     def count_kind(self, kind: TransferKind) -> int:
         """Counts derived transfers matching `kind` in this realization."""
         return sum(1 for tp in self.transfers if tp.kind == kind)

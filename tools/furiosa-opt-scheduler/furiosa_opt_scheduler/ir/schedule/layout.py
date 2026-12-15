@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping as PyMapping
 from typing import Literal
 
+from pydantic import Field
+
 from ..mapping import (
     STRICT,
     Broadcast,
@@ -40,13 +42,13 @@ class Forwarding(StrictModel):
 
 
 class SliceSwitch(StrictModel):
-    slice1: int
-    slice0: int
+    slice1: int = Field(ge=1)
+    slice0: int = Field(ge=1)
 
 
 class Broadcast01(SliceSwitch):
     kind: Literal["Broadcast01"] = "Broadcast01"
-    time0: int
+    time0: int = Field(ge=1)
 
 
 class Broadcast1(SliceSwitch):
@@ -59,12 +61,12 @@ class Transpose(SliceSwitch):
 
 class InterTranspose(SliceSwitch):
     kind: Literal["InterTranspose"] = "InterTranspose"
-    time0: int
+    time0: int = Field(ge=1)
 
 
 class CustomBroadcast(StrictModel):
     kind: Literal["CustomBroadcast"] = "CustomBroadcast"
-    ring_size: int
+    ring_size: int = Field(ge=2)
 
 
 class TransposedBroadcast1(SliceSwitch):

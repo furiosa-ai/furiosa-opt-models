@@ -59,7 +59,7 @@ class MappingNode(StrictModel):
 class Symbol(MappingNode):
     kind: Literal["Symbol"] = "Symbol"
     symbol: str
-    size: int = 0
+    size: int = Field(default=0, ge=0)
 
     def axes(self) -> frozenset[str]:
         return frozenset({self.symbol})
@@ -74,22 +74,22 @@ class UnaryMapping(MappingNode):
 
 class Stride(UnaryMapping):
     kind: Literal["Stride"] = "Stride"
-    stride: int
+    stride: int = Field(ge=1)
 
 
 class Modulo(UnaryMapping):
     kind: Literal["Modulo"] = "Modulo"
-    modulo: int
+    modulo: int = Field(ge=1)
 
 
 class Resize(UnaryMapping):
     kind: Literal["Resize"] = "Resize"
-    resize: int
+    resize: int = Field(ge=1)
 
 
 class Padding(UnaryMapping):
     kind: Literal["Padding"] = "Padding"
-    padding: int
+    padding: int = Field(ge=1)
     padding_kind: PaddingKind = PaddingKind.TOP
 
     def active_size(self) -> int:
@@ -110,7 +110,7 @@ class Pair(MappingNode):
 
 class Broadcast(MappingNode):
     kind: Literal["Broadcast"] = "Broadcast"
-    size: int
+    size: int = Field(ge=1)
 
 
 class At(MappingNode):

@@ -9,7 +9,7 @@ from typing import Generic, TypeVar
 
 from ..ir import work
 from ..ir.rl import RlIr
-from ..ir.schedule import Branch, Each, Run, ScheduleIr, Step
+from ..ir.schedule import Branch, Each, Run, ScheduleIr, Step, method_tu
 from ..ir.visa import VisaIr
 from ..ir.work import Engine, HbmDirection, MemorySpace
 from ..machine import Compiler, Duration, Interval, Machine, MemoryContention
@@ -75,9 +75,14 @@ def estimate(
                         leaf_items = leaf_visa.by_origin(step.named) or leaf_visa.by_origin(
                             step.bind
                         )
+                        run_tu = (
+                            method_tu(step.method)
+                            if (step.tu is not None or step.exec_method is not None)
+                            else None
+                        )
                         items.extend(
-                            replace(leaf, origin=tag, unit=step.tu)
-                            if step.tu is not None and isinstance(leaf, work.Dpe | work.Ve)
+                            replace(leaf, origin=tag, unit=run_tu)
+                            if run_tu is not None and isinstance(leaf, work.Dpe | work.Ve)
                             else replace(leaf, origin=tag)
                             for leaf in leaf_items
                         )

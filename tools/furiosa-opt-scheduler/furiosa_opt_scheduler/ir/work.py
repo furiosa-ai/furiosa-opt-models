@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from typing import Literal
 
 from .mapping import Scalar
 
@@ -15,14 +16,10 @@ __all__ = [
 
 
 class Engine(StrEnum):
-    """Hardware execution queues modeled across IR, cost, and search layers."""
-
     MAIN, SUB, TDMA, PDMA, PCIE = "Main", "Sub", "Tdma", "Pdma", "Pcie"
 
 
 class ComputeUnit(StrEnum):
-    """Compute tensor-unit execution context (`Main` or `Sub`)."""
-
     MAIN, SUB = "Main", "Sub"
 
     @property
@@ -31,19 +28,14 @@ class ComputeUnit(StrEnum):
 
 
 class LinkKind(StrEnum):
-    """Inter-chip link transport or barrier kind."""
-
     PCIE, SWITCH, CHIP_SYNC = "Pcie", "Switch", "ChipSync"
 
 
 class MemorySpace(StrEnum):
-    """Hardware memory hierarchy regions modeled across IR, cost, and search."""
-
     DM, TRF, VRF, HBM, SPM = "Dm", "Trf", "Vrf", "Hbm", "Spm"
 
     @classmethod
     def parse(cls, text: str) -> MemorySpace:
-        """Parses canonical memory-space names and compiler region aliases case-insensitively."""
         if (space := MEMORY_SPACE_ALIASES.get(text.strip().lower())) is not None:
             return space
         raise ValueError(f"unknown memory space: {text!r}")
@@ -59,8 +51,6 @@ class Graph:
 
 
 class HbmDirection(StrEnum):
-    """Direction of an HBM transfer used by bandwidth and RMW overhead laws."""
-
     READ, WRITE, RW, GATHER = "Read", "Write", "Rw", "Gather"
 
     @property
@@ -69,7 +59,6 @@ class HbmDirection(StrEnum):
 
     @classmethod
     def parse(cls, text: str) -> HbmDirection:
-        """Parses canonical HBM direction names and compiler aliases case-insensitively."""
         if (direction := HBM_DIRECTION_ALIASES.get(text.strip().lower())) is not None:
             return direction
         raise ValueError(f"unknown HBM direction: {text!r}")
@@ -99,10 +88,8 @@ class Dpe:
     def scale(self, factor: float) -> Dpe:
         if factor == 1:
             return self
-        return replace(
-            self, macs=scale_count(self.macs, factor),
-            rows=None if self.rows is None else scale_count(self.rows, factor),
-        )  # fmt: skip
+        rows = None if self.rows is None else scale_count(self.rows, factor)
+        return replace(self, macs=scale_count(self.macs, factor), rows=rows)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,8 +121,8 @@ class Te:
     def scale(self, factor: float) -> Te:
         if factor == 1:
             return self
-        b, rows = scale_count(self.bytes_count, factor), scale_count(self.in_rows, factor)
-        return replace(self, bytes_count=b, in_rows=rows)
+        b, r = scale_count(self.bytes_count, factor), scale_count(self.in_rows, factor)
+        return replace(self, bytes_count=b, in_rows=r)
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,16 +131,22 @@ class Hbm:
     bytes_count: int
     burst: int
     direction: HbmDirection
-    channel: Engine
+    channel: Literal[Engine.TDMA, Engine.PDMA]
     active_clusters: int | None = None
     active_pes: int | None = None
     active_slices: int | None = None
     replicas: int = 1
     stride: int | None = None
 
+    def __post_init__(self) -> None:
+        if self.channel not in (Engine.TDMA, Engine.PDMA):
+            raise ValueError(f"invalid HBM channel {self.channel!r}; expected TDMA or PDMA")
+        if self.burst < 1 or self.replicas < 1:
+            raise ValueError(f"invalid HBM burst={self.burst} replicas={self.replicas}")
+
     @property
     def engine(self) -> Engine:
-        return Engine.PDMA if self.channel is Engine.PDMA else Engine.TDMA
+        return self.channel
 
     def scale(self, factor: float) -> Hbm:
         if factor == 1:
@@ -178,7 +171,7 @@ class Sram:
     def scale(self, factor: float) -> Sram:
         if factor == 1:
             return self
-        sb = scale_count(self.slice_bytes, factor) if self.slice_bytes is not None else None
+        sb = None if self.slice_bytes is None else scale_count(self.slice_bytes, factor)
         return replace(self, bytes_count=scale_count(self.bytes_count, factor), slice_bytes=sb)
 
 
@@ -188,6 +181,10 @@ class Switch:
     bytes_count: int
     ring_size: int
     config: str
+
+    def __post_init__(self) -> None:
+        if self.ring_size < 1:
+            raise ValueError(f"invalid Switch ring_size={self.ring_size}")
 
     @property
     def engine(self) -> Engine:
@@ -205,6 +202,10 @@ class Link:
     bytes_count: int
     chips: int
     kind: LinkKind
+
+    def __post_init__(self) -> None:
+        if self.chips < 1:
+            raise ValueError(f"invalid Link chips={self.chips}")
 
     @property
     def engine(self) -> Engine:
@@ -237,10 +238,8 @@ class Allocation:
 
 MEMORY_SPACE_ALIASES: dict[str, MemorySpace] = {
     "dm": MemorySpace.DM, "sram": MemorySpace.DM, "trf": MemorySpace.TRF,
-    "vrf": MemorySpace.VRF, "hbm": MemorySpace.HBM, "dram": MemorySpace.HBM,
-    "spm": MemorySpace.SPM,
+    "vrf": MemorySpace.VRF, "hbm": MemorySpace.HBM, "dram": MemorySpace.HBM, "spm": MemorySpace.SPM,
 }  # fmt: skip
-
 HBM_DIRECTION_ALIASES: dict[str, HbmDirection] = {
     "read": HbmDirection.READ, "load": HbmDirection.READ, "gather": HbmDirection.GATHER,
     "write": HbmDirection.WRITE, "store": HbmDirection.WRITE, "scatter": HbmDirection.WRITE,

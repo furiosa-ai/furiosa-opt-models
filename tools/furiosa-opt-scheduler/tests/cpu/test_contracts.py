@@ -32,27 +32,39 @@ from furiosa_opt_scheduler.ir.schedule import (
     At,
     Branch,
     CapacityReason,
+    ClusterSwapMethod,
+    DirectMethod,
+    Dma,
     Each,
+    HbmMulticastMethod,
     Index,
     IteratorKind,
     Operand,
+    PdmaMethod,
     Run,
     ScheduleIr,
+    SwitchMethod,
+    TdmaMethod,
     Tu,
 )
 from furiosa_opt_scheduler.ir.schedule.layout import (
+    Broadcast01,
     Broadcast1,
+    CustomBroadcast,
     DmTensor,
+    Forwarding,
     HbmTensor,
     InterTranspose,
+    Transpose,
     TransposedBroadcast1,
     TrfTensor,
+    VrfTensor,
 )
 from furiosa_opt_scheduler.ir.visa.liveness import DmLive
 from furiosa_opt_scheduler.machine import Duration, Interval, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import measure
 from furiosa_opt_scheduler.result import Err, Ok
-from furiosa_opt_scheduler.search.program import AxisSwap, spacetime
+from furiosa_opt_scheduler.search.program import AxisSwap, Choice, ChoiceId, ResourceId, spacetime
 
 
 def test_mapping_roundtrip() -> None:
@@ -1369,5 +1381,305 @@ def test_tensor_mapping_delta_derives_transfer_and_switch() -> None:
     dm_ocl = dm_src.model_copy(update={"cluster": cl_cols})
     tp_cs = spacetime.derive_transfer(dm_kcl, dm_ocl, sizes, m)
     assert tp_cs.kind == spacetime.TransferKind.CLUSTER_SWAP
+    assert isinstance(tp_cs.switch, CustomBroadcast)
     assert any(isinstance(it, work.Switch) for it in tp_cs.items)
     assert any(isinstance(it, work.Sram) and it.cross_cluster for it in tp_cs.items)
+
+    sl_mod8 = Modulo(inner=Symbol(symbol="Reduce", size=512), modulo=8)
+    tp_fwd = spacetime.derive_transfer(
+        dm_src.model_copy(update={"slice": Pair(left=Broadcast(size=1), right=sl_mod8)}),
+        dm_src.model_copy(update={"slice": sl_mod8}),
+        sizes,
+        m,
+    )
+    assert tp_fwd.kind == spacetime.TransferKind.SWITCH and tp_fwd.switch == Forwarding()
+
+    sl_tr_src = Pair(
+        left=Modulo(inner=Symbol(symbol="Row", size=16), modulo=8),
+        right=Modulo(inner=Symbol(symbol="Reduce", size=512), modulo=4),
+    )
+    sl_tr_dst = Pair(
+        left=Modulo(inner=Symbol(symbol="Reduce", size=512), modulo=4),
+        right=Modulo(inner=Symbol(symbol="Row", size=16), modulo=8),
+    )
+    tp_tr = spacetime.derive_transfer(
+        dm_src.model_copy(update={"slice": sl_tr_src}),
+        dm_src.model_copy(update={"slice": sl_tr_dst}),
+        sizes,
+        m,
+    )
+    assert tp_tr.kind == spacetime.TransferKind.SWITCH and tp_tr.switch == Transpose(
+        slice1=4, slice0=8
+    )
+
+    tp_b01_2d = spacetime.derive_transfer(
+        dm_src.model_copy(update={"slice": Broadcast(size=1)}),
+        dm_src.model_copy(update={"slice": Pair(left=Broadcast(size=4), right=Broadcast(size=8))}),
+        sizes,
+        m,
+    )
+    assert tp_b01_2d.kind == spacetime.TransferKind.SWITCH and isinstance(
+        tp_b01_2d.switch, Broadcast01
+    )
+    assert tp_b01_2d.switch == Broadcast01(slice1=4, slice0=8, time0=2)
+
+    sl_g4 = Modulo(inner=Symbol(symbol="Row", size=16), modulo=4)
+    tp_b01_in = spacetime.derive_transfer(
+        dm_src.model_copy(update={"slice": Pair(left=sl_g4, right=Broadcast(size=1))}),
+        dm_src.model_copy(update={"slice": Pair(left=sl_g4, right=Broadcast(size=8))}),
+        sizes,
+        m,
+    )
+    assert tp_b01_in.kind == spacetime.TransferKind.SWITCH and isinstance(
+        tp_b01_in.switch, Broadcast01
+    )
+    assert tp_b01_in.switch.slice1 == 4 and tp_b01_in.switch.slice0 == 8
+
+    tp_cb = spacetime.derive_transfer(
+        dm_src.model_copy(update={"slice": Broadcast(size=1)}),
+        dm_src.model_copy(update={"slice": Broadcast(size=128)}),
+        sizes,
+        m,
+    )
+    assert tp_cb.kind == spacetime.TransferKind.SWITCH and tp_cb.switch == CustomBroadcast(
+        ring_size=128
+    )
+
+
+def test_run_exec_method_rejects_invalid_combinations() -> None:
+    """`Run` normalizes all 6 `ExecMethod` variants and rejects invalid `(tu, dma, switch)`."""
+    sw = Broadcast1(slice1=4, slice0=8)
+    valid_runs = (
+        (
+            Run(bind="a", op="Op", named="a", position=(), operands=(), output="a", tu=Tu.MAIN),
+            DirectMethod(tu=Tu.MAIN),
+        ),
+        (
+            Run(
+                bind="b",
+                op="Op",
+                named="b",
+                position=(),
+                operands=(),
+                output="b",
+                tu=Tu.SUB,
+                switch=sw,
+            ),
+            SwitchMethod(tu=Tu.SUB, switch=sw),
+        ),
+        (
+            Run(
+                bind="c", op="Load", named="c", position=(), operands=(), output="c", dma=Dma.TENSOR
+            ),
+            TdmaMethod(),
+        ),
+        (
+            Run(bind="d", op="Send", named="d", position=(), operands=(), output="d", dma=Dma.PCIE),
+            PdmaMethod(),
+        ),
+        (
+            Run(
+                bind="e",
+                op="Mcast",
+                named="e",
+                position=(),
+                operands=(),
+                output="e",
+                exec_method=HbmMulticastMethod(),
+            ),
+            HbmMulticastMethod(),
+        ),
+        (
+            Run(
+                bind="f",
+                op="Swap",
+                named="f",
+                position=(),
+                operands=(),
+                output="f",
+                exec_method=ClusterSwapMethod(),
+            ),
+            ClusterSwapMethod(),
+        ),
+    )
+    for run, expected in valid_runs:
+        assert run.method == expected
+        assert Run.model_validate_json(run.model_dump_json()) == run
+
+    with pytest.raises(ValidationError):
+        Run(
+            bind="x",
+            op="Op",
+            named="x",
+            position=(),
+            operands=(),
+            output="x",
+            tu=Tu.SUB,
+            dma=Dma.PCIE,
+        )
+    with pytest.raises(ValidationError):
+        Run(
+            bind="x",
+            op="Op",
+            named="x",
+            position=(),
+            operands=(),
+            output="x",
+            tu=Tu.MAIN,
+            dma=Dma.TENSOR,
+        )
+    with pytest.raises(ValidationError):
+        Run(
+            bind="x",
+            op="Op",
+            named="x",
+            position=(),
+            operands=(),
+            output="x",
+            dma=Dma.PCIE,
+            switch=sw,
+        )
+    with pytest.raises(ValidationError):
+        Run(
+            bind="x",
+            op="Op",
+            named="x",
+            position=(),
+            operands=(),
+            output="x",
+            dma=Dma.TENSOR,
+            switch=sw,
+        )
+    with pytest.raises(ValidationError):
+        Run(bind="x", op="Op", named="x", position=(), operands=(), output="x", switch=sw)
+    with pytest.raises(ValidationError):
+        Run(
+            bind="x",
+            op="Op",
+            named="x",
+            position=(),
+            operands=(),
+            output="x",
+            tu=Tu.MAIN,
+            exec_method=PdmaMethod(),
+        )
+    with pytest.raises(ValidationError):
+        Run(
+            bind="x",
+            op="Op",
+            named="x",
+            position=(),
+            operands=(),
+            output="x",
+            dma=Dma.TENSOR,
+            exec_method=ClusterSwapMethod(),
+        )
+    with pytest.raises(ValidationError):
+        Run.model_validate_json(
+            json.dumps(
+                {
+                    "kind": "Run",
+                    "bind": "x",
+                    "op": "Op",
+                    "named": "x",
+                    "position": [],
+                    "operands": [],
+                    "output": "x",
+                    "tu": "Sub",
+                    "dma": "Pcie",
+                }
+            )
+        )
+    with pytest.raises(ValidationError):
+        Each(axis="Row", tile=0, count="rows", var="r", carry="()", body=())
+    with pytest.raises(ValidationError):
+        ScheduleIr(family="bad", chips=0, counts=(), tensors=(), body=())
+    with pytest.raises(ValidationError):
+        Stride(inner=Symbol(symbol="Row"), stride=0)
+    with pytest.raises(ValidationError):
+        CustomBroadcast(ring_size=1)
+
+
+def test_transfer_plan_choice_and_mapping_reject_invalid_states() -> None:
+    """`TransferPlan`, `Choice`, `ScheduleMapping`, and `work` reject invalid hardware states."""
+    sw = Broadcast1(slice1=4, slice0=8)
+    hbm_item = work.Hbm("x", 64, 64, work.HbmDirection.READ, work.Engine.TDMA)
+    for kind in (
+        spacetime.TransferKind.DIRECT,
+        spacetime.TransferKind.DMA_COPY,
+        spacetime.TransferKind.HBM_MULTICAST,
+        spacetime.TransferKind.INTER_CHIP,
+    ):
+        with pytest.raises(ValueError):
+            spacetime.TransferPlan(kind, sw, ())
+    with pytest.raises(ValueError):
+        spacetime.TransferPlan(spacetime.TransferKind.SWITCH, None, ())
+    with pytest.raises(ValueError):
+        spacetime.TransferPlan(spacetime.TransferKind.CLUSTER_SWAP, None, ())
+    with pytest.raises(ValueError):
+        spacetime.TransferPlan(spacetime.TransferKind.CLUSTER_SWAP, sw, ())
+    with pytest.raises(ValueError):
+        spacetime.TransferPlan(spacetime.TransferKind.DIRECT, None, (hbm_item,))
+
+    one = Broadcast(size=1)
+    trf_t = TrfTensor(
+        name="t", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, lane=one, element=one
+    )
+    vrf_t = VrfTensor(name="v", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=one)
+    trf_real = spacetime.TensorRealization(
+        spacetime.ClusterSharding.OUT_CLUSTER, spacetime.TrfOperand.ACTIVATION, trf_t, 64, ()
+    )
+    vrf_real = spacetime.TensorRealization(
+        spacetime.ClusterSharding.OUT_CLUSTER, spacetime.TrfOperand.WEIGHT, vrf_t, 0, ()
+    )
+    with pytest.raises(ValueError):
+        Choice(
+            ChoiceId(0),
+            Tu.MAIN,
+            MemoryContention.UNCONTENDED,
+            work.MemorySpace.HBM,
+            mapping=trf_real,
+        )
+    with pytest.raises(ValueError):
+        Choice(
+            ChoiceId(0),
+            Tu.MAIN,
+            MemoryContention.UNCONTENDED,
+            work.MemorySpace.DM,
+            mapping=vrf_real,
+        )
+    with pytest.raises(ValueError):
+        Choice(
+            ChoiceId(0),
+            Tu.MAIN,
+            MemoryContention.UNCONTENDED,
+            work.MemorySpace.HBM,
+            trf_live_to_consumers=True,
+        )
+    with pytest.raises(ValueError):
+        Choice(
+            ChoiceId(0),
+            Tu.MAIN,
+            MemoryContention.UNCONTENDED,
+            work.MemorySpace.TRF,
+            trf_live_to_consumers=True,
+            vrf_live_to_consumers=True,
+        )
+    with pytest.raises(ValueError):
+        Choice(
+            ChoiceId(0),
+            Tu.MAIN,
+            MemoryContention.UNCONTENDED,
+            work.MemorySpace.DM,
+            fixed_engine=ResourceId.DM,
+        )
+    with pytest.raises(ValueError):
+        Choice(ChoiceId(0), Tu.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM, tile=0)
+    with pytest.raises(ValueError):
+        spacetime.ScheduleMapping(Broadcast(size=4), None)
+    with pytest.raises(ValueError):
+        work.Hbm("bad", 64, 0, work.HbmDirection.READ, work.Engine.TDMA)
+    with pytest.raises(ValueError):
+        work.Switch("bad", 64, 0, "Broadcast1")
+    with pytest.raises(ValueError):
+        work.Link("bad", 64, 0, work.LinkKind.PCIE)

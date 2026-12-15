@@ -54,6 +54,11 @@ class ScheduleMapping:
     sequence: SequenceMapping
     tensor: TensorMapping | None
 
+    def __post_init__(self) -> None:
+        for coord in flatten_sequence(self.sequence):
+            if not isinstance(coord, At) and decode_loop(coord) is None:
+                raise ValueError(f"invalid SequenceMapping coordinate: {coord!r}")
+
 
 def from_schedule(schedule: ScheduleIr) -> tuple[ScheduleMapping, ...]:
     """Lifts `Each`, `Tile`, `Shift`, `Branch`, and phase `At` order into `ScheduleMapping`."""

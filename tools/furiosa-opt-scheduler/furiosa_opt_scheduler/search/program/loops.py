@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from ...ir.schedule import Each, IteratorKind, OpRole, Run, Step
+from ...ir.schedule import Each, IteratorKind, OpRole, Run, Step, is_dma_method
 from ...ir.schedule import layout as ly
 from .tiling import max_extent, resolve_extent, scaled_dm, tile_candidates, tile_scale, trips_for
 
@@ -48,7 +48,7 @@ class RunSite:
 
     @property
     def is_dma(self) -> bool:
-        return self.run.dma is not None and self.run.tu is None
+        return is_dma_method(self.run.method)
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,7 +165,7 @@ def collect_sites(
 def is_load(run: Run, layouts: Mapping[str, ly.Tensor]) -> bool:
     """Returns `True` if `run` is an `Hbm -> Dm` activation transfer."""
     return run.role == OpRole.LOAD or (
-        run.role == OpRole.COMPUTE and run.dma is not None and run.tu is None
+        run.role == OpRole.COMPUTE and is_dma_method(run.method)
         and len(run.operands) == 1 and isinstance(layouts.get(run.operands[0].name), ly.HbmTensor)
         and isinstance(layouts.get(run.output), ly.DmTensor)
     )  # fmt: skip
@@ -174,7 +174,7 @@ def is_load(run: Run, layouts: Mapping[str, ly.Tensor]) -> bool:
 def is_store(run: Run, layouts: Mapping[str, ly.Tensor]) -> bool:
     """Returns `True` if `run` is a `Dm -> Hbm` activation transfer."""
     return run.role == OpRole.STORE or (
-        run.role == OpRole.COMPUTE and run.dma is not None and run.tu is None
+        run.role == OpRole.COMPUTE and is_dma_method(run.method)
         and bool(run.operands) and isinstance(layouts.get(run.operands[0].name), ly.DmTensor)
         and isinstance(layouts.get(run.output), ly.HbmTensor)
     )  # fmt: skip

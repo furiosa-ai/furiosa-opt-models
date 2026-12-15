@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from ....ir.schedule import Each, Index, IteratorKind, Operand, Position, Run, Step
 from ....ir.schedule import layout as ly
+from ....ir.schedule import method as sm
 from ...program import loops
 from .order import PlanMap, lookup_plan
 
@@ -187,7 +188,16 @@ def project_run(
         pos.append(Index(var=shift_var, shift=plan.shift))
         shifted = True
     suf = "_next" if shifted else ""
-    tu = plan.choice.unit if (plan.dual_unit or run.tu is not None) else run.tu
+    tu, em = run.tu, run.exec_method
+    match run.method:
+        case sm.DirectMethod() if plan.dual_unit or run.tu is not None or em is not None:
+            tu = plan.choice.unit if em is None or run.tu is not None else None
+            em = sm.DirectMethod(tu=plan.choice.unit) if em is not None else None
+        case sm.SwitchMethod(switch=sw) if plan.dual_unit or run.tu is not None or em is not None:
+            tu = plan.choice.unit if em is None or run.tu is not None else None
+            em = sm.SwitchMethod(tu=plan.choice.unit, switch=sw) if em is not None else None
+        case _:
+            pass
     ops, moves, outs = run.operands, run.move_operands, run.outputs
     if shifted and lshift is not None and shift_var == lshift.loop_var:
         subs = lshift.operand_subs(run)
@@ -196,6 +206,7 @@ def project_run(
         outs = tuple(f"{o}_next" for o in outs)
     upd = {
         "bind": run.bind + suf, "output": run.output + suf, "outputs": outs,
-        "tu": tu, "position": tuple(pos), "operands": ops, "move_operands": moves,
+        "tu": tu, "exec_method": em, "position": tuple(pos),
+        "operands": ops, "move_operands": moves,
     }  # fmt: skip
     return run.model_copy(update=upd)

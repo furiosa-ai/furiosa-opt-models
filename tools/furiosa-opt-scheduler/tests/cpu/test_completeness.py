@@ -18,6 +18,7 @@ from furiosa_opt_scheduler.ir.rl.schema import RlSchema
 from furiosa_opt_scheduler.ir.schedule import (
     Access,
     At,
+    ClusterSwapMethod,
     Dma,
     Each,
     Index,
@@ -3294,7 +3295,7 @@ def test_order_bundles_prevents_tdma_fifo_hol_blocking() -> None:
     )  # fmt: skip
     o_swap = Run(
         bind="o_swap", op="Swap", named="sw_o", position=pos,
-        operands=(Operand(name="o_tile"),), output="o_swap", tu=Tu.MAIN, dma=Dma.TENSOR,
+        operands=(Operand(name="o_tile"),), output="o_swap", exec_method=ClusterSwapMethod(),
     )  # fmt: skip
     resid = Run(
         bind="resid", op="Add", named="add", position=pos,

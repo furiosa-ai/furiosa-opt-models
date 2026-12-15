@@ -7,6 +7,7 @@ from itertools import chain
 from ...cost import floor
 from ...ir import work
 from ...ir.schedule import Branch, Each, Index, Run, ScheduleIr, Step, Tu
+from ...ir.schedule import method as sm
 from ...ir.visa import VisaIr
 from ...machine import Machine
 from . import choices as ch_mod
@@ -115,13 +116,13 @@ def build(
         for use in inputs:
             consumers[int(use.tensor)].append(OperationId(i))
         has_comp = any(isinstance(item, work.Dpe | work.Ve) for item in items)
-        units = (
-            (Tu.MAIN, Tu.SUB)
-            if (not (run.dma is not None and run.tu is None) and has_comp)
-            else (run.tu,)
-            if (run.dma is None and run.tu is not None)
-            else (Tu.MAIN,)
-        )
+        match run.method:
+            case sm.DirectMethod(tu=tu) | sm.SwitchMethod(tu=tu):
+                units: tuple[Tu, ...] = (Tu.MAIN, Tu.SUB) if has_comp else (tu,)
+            case (
+                sm.TdmaMethod() | sm.PdmaMethod() | sm.HbmMulticastMethod() | sm.ClusterSwapMethod()
+            ):
+                units = (Tu.MAIN,)
         op_list.append(
             Operation(
                 OperationId(i),

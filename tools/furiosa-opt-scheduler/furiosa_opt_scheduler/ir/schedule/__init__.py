@@ -1,7 +1,19 @@
 """Schedule AST schema, tensor layouts, and Rust `forward<S>` renderer."""
 
-from . import layout
+from . import layout, method
 from .layout import Tensor
+from .method import (
+    ClusterSwapMethod,
+    DirectMethod,
+    Dma,
+    ExecMethod,
+    HbmMulticastMethod,
+    PdmaMethod,
+    SwitchMethod,
+    TdmaMethod,
+    is_dma_method,
+    method_tu,
+)
 from .render import render
 from .tree import (
     Access,
@@ -12,7 +24,6 @@ from .tree import (
     CapacityReason,
     CountDecl,
     CrossoverReason,
-    Dma,
     Each,
     Index,
     IteratorKind,
@@ -33,21 +44,31 @@ __all__ = [
     "Branch",
     "BranchReason",
     "CapacityReason",
+    "ClusterSwapMethod",
     "CountDecl",
     "CrossoverReason",
+    "DirectMethod",
     "Dma",
     "Each",
+    "ExecMethod",
+    "HbmMulticastMethod",
     "Index",
     "IteratorKind",
     "OpRole",
     "Operand",
+    "PdmaMethod",
     "Position",
     "Run",
     "ScheduleIr",
     "Step",
     "SwitchConfig",
+    "SwitchMethod",
+    "TdmaMethod",
     "Tensor",
     "Tu",
+    "is_dma_method",
     "layout",
+    "method",
+    "method_tu",
     "render",
 ]

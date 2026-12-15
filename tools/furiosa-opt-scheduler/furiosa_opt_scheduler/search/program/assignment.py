@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NewType
 
-from ...ir.schedule.layout import Tensor
+from ...ir.schedule.layout import Tensor, TrfTensor, VrfTensor
 from ...ir.work import ComputeUnit, MemorySpace
 from ...machine import Duration, Interval, MemoryContention
 from .law import ResourceId
@@ -26,6 +26,7 @@ __all__ = [
 ]
 
 ChoiceId = NewType("ChoiceId", int)
+FIXED_ENGINES = frozenset({ResourceId.TDMA, ResourceId.PDMA, ResourceId.PCIE})
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +61,27 @@ class Choice:
     vrf_live_to_consumers: bool = False
     group_rows: int = 0
     mapping: TensorRealization | None = None
+
+    def __post_init__(self) -> None:
+        if self.tile < 1 or self.shift_max < 0 or self.group_rows < 0 or self.code < 0:
+            raise ValueError(
+                f"invalid Choice bounds: tile={self.tile}, shift_max={self.shift_max}, "
+                f"group_rows={self.group_rows}, code={self.code}"
+            )
+        if self.fixed_engine is not None and self.fixed_engine not in FIXED_ENGINES:
+            raise ValueError(f"invalid Choice fixed_engine: {self.fixed_engine!r}")
+        if self.trf_live_to_consumers and self.vrf_live_to_consumers:
+            raise ValueError("Choice cannot be live in both TRF and VRF")
+        if self.trf_live_to_consumers and self.memory is not MemorySpace.TRF:
+            raise ValueError(f"TRF-live Choice requires MemorySpace.TRF, got {self.memory}")
+        if self.vrf_live_to_consumers and self.memory is not MemorySpace.VRF:
+            raise ValueError(f"VRF-live Choice requires MemorySpace.VRF, got {self.memory}")
+        if self.mapping is not None:
+            out = self.mapping.output
+            if isinstance(out, TrfTensor) and self.memory is not MemorySpace.TRF:
+                raise ValueError(f"TrfTensor mapping requires MemorySpace.TRF, got {self.memory}")
+            if isinstance(out, VrfTensor) and self.memory is not MemorySpace.VRF:
+                raise ValueError(f"VrfTensor mapping requires MemorySpace.VRF, got {self.memory}")
 
 
 @dataclass(frozen=True, slots=True)

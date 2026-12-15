@@ -5,7 +5,8 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from ....ir.schedule import Dma, Each, Run, Step
+from ....ir.schedule import Each, Run, Step
+from ....ir.schedule import method as sm
 from ...program import Choice
 
 __all__ = ["BundleGraph", "PlanMap", "RunPlan", "build_dag", "lookup_plan"]
@@ -123,7 +124,9 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
             starts.append(st)
             ends.append(st + dur)
             dma_weights.append((out_dm, dur))
-            is_comp = (plan is None or plan.shift == 0) and (run.dma is None or run.tu is not None)
+            is_comp = (plan is None or plan.shift == 0) and not isinstance(
+                run.method, sm.TdmaMethod | sm.PdmaMethod | sm.HbmMulticastMethod
+            )
             priorities.append((st, int(is_comp), i))
         else:
             r_plans = [p for r in bundle_runs(bundle) if (p := lookup_plan(plans, r)) is not None]
@@ -164,11 +167,14 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
             last_effect = i
 
     single = [b[0] if len(b) == 1 and isinstance(b[0], Run) else None for b in bundles]
-    is_tdma = tuple(r is not None and r.dma == Dma.TENSOR and r.tu is None for r in single)
+    is_tdma = tuple(r is not None and isinstance(r.method, sm.TdmaMethod) for r in single)
     is_dma = tuple(is_tdma[i] and r is not None and not r.operands for i, r in enumerate(single))
-    is_pcie = tuple(r is not None and r.dma == Dma.PCIE for r in single)
+    is_pcie = tuple(r is not None and isinstance(r.method, sm.PdmaMethod) for r in single)
     crit_tdma = tuple(
-        r is not None and r.dma == Dma.TENSOR and bool(r.operands) and bool(adj[i])
+        r is not None
+        and isinstance(r.method, sm.TdmaMethod | sm.HbmMulticastMethod | sm.ClusterSwapMethod)
+        and bool(r.operands)
+        and bool(adj[i])
         for i, r in enumerate(single)
     )
     cons_start = tuple(

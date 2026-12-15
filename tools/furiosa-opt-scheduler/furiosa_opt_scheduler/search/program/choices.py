@@ -8,8 +8,9 @@ from dataclasses import dataclass, field
 
 from ...cost import Shape, duration
 from ...ir import work
-from ...ir.schedule import Access, Dma, Each
+from ...ir.schedule import Access, Each
 from ...ir.schedule import layout as ly
+from ...ir.schedule import method as sm
 from ...ir.visa import VisaIr
 from ...ir.visa.liveness import DmScale
 from ...ir.work import Engine, MemorySpace
@@ -69,17 +70,19 @@ def build_choices(
         layout, dma_only = layouts.get(run.output), site.is_dma
         has_hbm = any(isinstance(it, work.Hbm) for it in items)
         has_dpe = any(isinstance(it, work.Dpe) for it in items)
-        is_dma = run.dma is not None or any(
+        fb_eng = (
+            ResourceId.PCIE if isinstance(run.method, sm.PdmaMethod)
+            else ResourceId.TDMA if sm.is_dma_method(run.method)
+            else None
+        )  # fmt: skip
+        is_dma = fb_eng is not None or any(
             isinstance(it, work.Hbm | work.Switch | work.Link)
             or (isinstance(it, work.Sram) and it.slice_bytes is None)
             for it in items
         )
         pure_io = bool(items) and all(isinstance(it, work.Hbm | work.Link) for it in items)
-        origin_key = (
-            op.named
-            if (op.named in visa.origin_peak_dm or op.named in visa.origin_output_dm)
-            else run.bind
-        )
+        has_orig = op.named in visa.origin_peak_dm or op.named in visa.origin_output_dm
+        origin_key = op.named if has_orig else run.bind
         dm_ok = not is_indirect and visa.origin_output_dm.get(origin_key, 0) > 0
         io_mem = MemorySpace.DM if dm_ok else MemorySpace.HBM
         mems = (
@@ -89,9 +92,10 @@ def build_choices(
             else (MemorySpace.DM, MemorySpace.HBM)
         )  # fmt: skip
         has_dm = MemorySpace.DM in mems
+        contend = has_hbm or has_dpe or dma_only or MemorySpace.HBM in mems
         buses = (
             (MemoryContention.UNCONTENDED, MemoryContention.CONTENDED)
-            if (has_hbm or has_dpe or dma_only or MemorySpace.HBM in mems)
+            if contend
             else (MemoryContention.UNCONTENDED,)
         )
         each = domain.tiled[site.tiled_id] if site.tiled_id is not None else None
@@ -106,9 +110,8 @@ def build_choices(
         fallback_dm = max((a.live for a in dm_al), default=0)
         ax_keys = frozenset({each.axis.lower(), each.count.lower()}) if each else frozenset[str]()
         code_size = len(items) * domain.machine.chip.cluster.pe.instruction_size
-        fb_eng = (ResourceId.PCIE if run.dma == Dma.PCIE else ResourceId.TDMA) if run.dma else None
         uses_dma_eng = (
-            run.dma is not None or run.tu is None
+            fb_eng is not None or (run.tu is None and run.exec_method is None)
             or any(isinstance(it, work.Hbm | work.Link) for it in items)
         )  # fmt: skip
         eng = (
@@ -171,10 +174,8 @@ def build_choices(
                 (2 if uncont else 1) if uses_hbm else 0, int(is_dma or r_dma or uses_hbm), dm_p,
             )  # fmt: skip
 
-        sram, narrow = (
-            domain.machine.chip.cluster.pe.sram,
-            domain.machine.chip.cluster.pe.tu.te.narrow_rows,
-        )
+        pe = domain.machine.chip.cluster.pe
+        sram, narrow = pe.sram, pe.tu.te.narrow_rows
         axis_dep = each is not None and not is_inv and each.axis in {ax for ax, _ in run.axes}
         dm_lim = domain.dm_limit or domain.machine.chip.dm
         reg_db_ok = all(
@@ -193,11 +194,8 @@ def build_choices(
                 loops.max_extent(e, domain.envelope, n_tiled, cb) <= (tile if e is each else e.tile)
                 for e in site.enclosing if e.tile is not None and e.tile > 0
             )  # fmt: skip
-            hoist_opts = (
-                (False, True)
-                if ((is_inv and max_ext > tile) or (is_carry and carry_ok))
-                else (False,)
-            )
+            can_hoist = (is_inv and max_ext > tile) or (is_carry and carry_ok)
+            hoist_opts = (False, True) if can_hoist else (False,)
             scale = loops.tile_scale(base_tile, tile, is_inv, narrow)
             tmap = {each.axis: tile} if each is not None else {}
             sp_by_s = tuple(
