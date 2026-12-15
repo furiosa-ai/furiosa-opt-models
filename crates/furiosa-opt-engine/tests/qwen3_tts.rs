@@ -1033,17 +1033,28 @@ fn encodes_the_reference_as_transformers() {
                 "{name}: BF16 reference cosine {device_precision}"
             );
         }
-        let codes = ids(&file, "codes");
-        let want: Vec<[i32; 16]> = codes.as_chunks::<16>().0.to_vec();
+        let codes_bf16 = ids(&file, "codes_bf16");
+        let want: Vec<[i32; 16]> = codes_bf16.as_chunks::<16>().0.to_vec();
+        let codes_f32 = ids(&file, "codes");
+        let want_f32: Vec<[i32; 16]> = codes_f32.as_chunks::<16>().0.to_vec();
+        assert_eq!(want_f32.len(), want.len(), "FP32/BF16 code frame count");
         assert_eq!(encoded.codes.len(), want.len());
-        let mut alike = [0usize; 16];
-        for (got, want) in encoded.codes.iter().zip(&want) {
+        let mut bf16_matches = [0usize; 16];
+        let mut f32_matches = [0usize; 16];
+        for (got, (want_bf16, want_f32)) in encoded.codes.iter().zip(want.iter().zip(&want_f32)) {
             for group in 0..16 {
-                alike[group] += usize::from(got[group] == want[group]);
+                bf16_matches[group] += usize::from(got[group] == want_bf16[group]);
+                f32_matches[group] += usize::from(got[group] == want_f32[group]);
             }
         }
-        eprintln!("codes alike by codebook of {}: {alike:?}", want.len());
-        assert!(alike[0] * 10 >= want.len() * 9, "first codebook: {alike:?}");
+        eprintln!(
+            "codes matching BF16 / FP32 by codebook of {}: {bf16_matches:?} / {f32_matches:?}",
+            want.len()
+        );
+        assert!(
+            bf16_matches[0] * 10 >= want.len() * 9,
+            "first codebook against BF16 oracle: {bf16_matches:?}"
+        );
     });
 }
 

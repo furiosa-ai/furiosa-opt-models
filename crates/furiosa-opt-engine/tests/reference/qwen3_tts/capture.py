@@ -149,7 +149,7 @@ def capture_encoder(model: Any, audio: np.ndarray, destination: Path) -> torch.T
     f32, encoded = run()
     tokenizer.model.to(dtype=torch.bfloat16)
     try:
-        bf16, _ = run()
+        bf16, encoded_bf16 = run()
     finally:
         tokenizer.model.to(dtype=torch.float32)
 
@@ -163,7 +163,9 @@ def capture_encoder(model: Any, audio: np.ndarray, destination: Path) -> torch.T
             else rows(value).to(torch.bfloat16)
         )
     codes = encoded.audio_codes[0].to(torch.int32).cpu()
+    codes_bf16 = encoded_bf16.audio_codes[0].to(torch.int32).cpu()
     stages["codes"] = codes
+    stages["codes_bf16"] = codes_bf16
     save(destination / "encoder.safetensors", stages)
     return codes.to(torch.int64)
 

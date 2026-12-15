@@ -37,9 +37,11 @@ if that snapshot is missing rather than downloading another copy. It writes `inp
 `outputs.safetensors`, `text.safetensors`, `speaker.safetensors`, `encoder.safetensors`,
 `codec.safetensors`, `capture.py`, `freeze.txt`, and a SHA-256 `manifest.json`. The model capture
 runs on CPU. The speech-tokenizer encoder, codec, and speaker files retain FP32 stages and also
-record BF16 passes under the `_bf16` suffix. The talker capture includes both FP32 references and
-matching BF16-generated rows, hidden states, scores, and codes under that suffix. The latter use
-BF16 weights for the speaker embedding and talker, matching the device-loaded checkpoint. `torch`
+record BF16 passes under the `_bf16` suffix. The encoder file stores both FP32 `codes` and
+BF16-run `codes_bf16`; Rust compares discrete device codes with that BF16 oracle and reports FP32
+code agreement separately. The talker capture includes both FP32 references and matching
+BF16-generated rows, hidden states, scores, and codes under that suffix. The latter use BF16 weights
+for the speaker embedding and talker, matching the device-loaded checkpoint. `torch`
 deterministic mode, a fixed seed, one CPU thread, and greedy generation make repeated captures
 reproducible for the recorded `freeze.txt` environment.
 
