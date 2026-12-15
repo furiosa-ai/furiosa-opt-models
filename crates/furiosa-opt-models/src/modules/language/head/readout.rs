@@ -3,7 +3,7 @@
 use super::{InDm, InDmProjection, Tree};
 use crate::Module;
 use crate::ops::index::scatter::Store;
-use crate::ops::linear::stream::ScoreTile;
+use crate::ops::linear::stream::{ScoreDestination, ScoreTile};
 use crate::ops::normalization::span::{Selection, Span};
 use crate::ops::normalization::{Blocked, RmsNorm, Spread};
 use crate::ops::reduction;
