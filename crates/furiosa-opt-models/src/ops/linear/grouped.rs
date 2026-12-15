@@ -4,6 +4,8 @@ use core::borrow::Borrow;
 
 use super::Linear;
 use crate::Op;
+use crate::ops::pointwise::SwiGlu;
+use crate::ops::swiglu::GateUp;
 use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live};
 use furiosa_opt_std::prelude::*;
@@ -104,6 +106,45 @@ where
     ) -> Live<HbmTensor<bf16, Chips, m![R, Out]>, R> {
         let mut output = HbmTensor::new();
         self.forward(device, (input, &mut output)).with(output)
+    }
+}
+
+type Matrix<R, C, Chips> = HbmTensor<bf16, Chips, m![R, C]>;
+
+impl<In: AxisName, F: AxisName, Chips: M, T>
+    Linear<In, GateUp<F>, Chips, Grouped<In, GateUp<F>, Chips, T>>
+where
+    T: Borrow<HbmTensor<bf16, Chips, Layout<In, GateUp<F>>>>,
+{
+    pub fn swiglu_prefix<R: AxisName, B: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &BlockPrefix<&Matrix<R, In, Chips>, R, B>,
+    ) -> Live<Matrix<R, F, Chips>, R> {
+        const {
+            assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");
+            assert!(R::SIZE.is_multiple_of(256));
+        }
+        let mut output: HbmTensor<bf16, Chips, m![R, F]> = HbmTensor::new();
+        if input.blocks() > 0 {
+            if const { super::rows::grouped::can_fuse_swiglu::<In, F, R>() } {
+                let weight = super::rows::grouped::PairedGateUp(self.affine.weight.tensor());
+                super::rows::LiveProjection::<In, GateUp<F>, R, Chips, (), bf16, _>::new(
+                    &weight,
+                    &(),
+                )
+                .prefix::<bf16, _, _, _, _, B>(
+                    device,
+                    *input.value(),
+                    input.with(()),
+                    &mut super::rows::grouped::SwiGluOutput(&mut output),
+                );
+            } else {
+                let gate_up = self.forward(device, input);
+                SwiGlu.forward(device, (&input.with(gate_up.value()), &mut output));
+            }
+        }
+        input.interval().with(output)
     }
 }
 

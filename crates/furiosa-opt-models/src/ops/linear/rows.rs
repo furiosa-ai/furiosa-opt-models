@@ -19,6 +19,7 @@ use crate::specialize::contraction;
 use furiosa_opt_std::prelude::*;
 
 pub(crate) use live::Projection as LiveProjection;
+pub(crate) use tiled::QkvPackedSink;
 
 pub(crate) mod grouped;
 mod live;

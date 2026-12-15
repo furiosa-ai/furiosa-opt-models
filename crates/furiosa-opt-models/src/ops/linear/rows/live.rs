@@ -10,6 +10,15 @@ use crate::tensor::live::{BlockPrefix, Live};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
+type PairInDm<'a, I, O, R, Chips, LE> = (
+    &'a mut InDm<I, O, R, Chips, LE>,
+    &'a mut InDm<I, O, R, Chips, LE>,
+);
+type PairResult<'a, D, I, O, R, Chips, RE> = (
+    &'a mut Result<D, I, O, R, Chips, RE>,
+    &'a mut Result<D, I, O, R, Chips, RE>,
+);
+
 /// Row-tile projection with layout-specific coefficient storage for Live and grouped paths.
 pub(crate) struct Projection<
     'a,
@@ -41,6 +50,18 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
 /// The storage layout determines how a row projection lands one weight slab.
 pub(crate) trait Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
     fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips>;
+
+    fn slab_quarter(
+        &self,
+        device: &mut Device,
+        pass: usize,
+        quarter: usize,
+        dst: &mut Weight<I, O, R, Chips>,
+    ) {
+        if quarter == 0 {
+            *dst = self.slab(device, pass);
+        }
+    }
 }
 
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
@@ -57,8 +78,8 @@ where
     W: Slab<I, O, R, Chips>,
 {
     /// Contract only a checked prefix, keeping the allocation's row geometry and coefficient
-    /// layout. Fixed alternating buffers preserve the static contraction pipeline with a runtime
-    /// block count; an empty prefix touches neither source nor destination.
+    /// layout. Double-buffers weight slabs across passes when two fit in DM, and reuses block 0's
+    /// input landing across pass boundaries; an empty prefix touches neither source nor destination.
     pub(crate) fn prefix<D, LE, RE, X, Y, U>(
         &self,
         device: &mut Device,
@@ -73,16 +94,73 @@ where
         Y: Sink<D, I, O, R, Chips, Envelope = X::Envelope, Order = RE>,
         U: AxisName,
     {
-        self.run_prefix(
-            device,
-            rows,
-            work,
-            output,
-            |device, pass| self.weight.slab(device, pass),
-            |device, slab, offsets, register, result| {
-                Bias::contract(device, (slab, offsets), register, result);
-            },
-        );
+        const {
+            assert!(U::SIZE == RowBlock::<R>::SIZE);
+        }
+        let blocks = work.blocks();
+        if blocks == 0 {
+            return;
+        }
+        let mut first: InDm<I, O, R, Chips, LE> = DmTensor::new();
+        let mut second: InDm<I, O, R, Chips, LE> = DmTensor::new();
+        rows.to_dm(device, 0, &mut first);
+        if const {
+            (<Passes<I, O, R> as AxisName>::SIZE > 1)
+                && (2
+                    * <super::SliceOutputs<I, O, R> as AxisName>::SIZE
+                    * <super::Chunked<I, O, R> as AxisName>::SIZE
+                    * 2
+                    + 2 * <super::Half<R> as AxisName>::SIZE
+                        * <super::Chunked<I, O, R> as AxisName>::SIZE
+                        * 2
+                    <= 14 * 32 * 1024)
+        } {
+            let mut slab = self.weight.slab(device, 0);
+            #[unroll]
+            for pass in 0..<Passes<I, O, R> as AxisName>::SIZE - 1 {
+                rows.to_dm(device, 1.min(blocks - 1), &mut second);
+                let mut next_slab: Weight<I, O, R, Chips> = DmTensor::new();
+                self.contract_blocks_paced(
+                    device,
+                    (&slab, pass),
+                    (rows, blocks),
+                    (&mut first, &mut second),
+                    output,
+                    (true, |device: &mut Device, q| {
+                        self.weight
+                            .slab_quarter(device, pass + 1, q, &mut next_slab)
+                    }),
+                );
+                drop(slab);
+                slab = next_slab;
+            }
+            let last_pass = const { <Passes<I, O, R> as AxisName>::SIZE - 1 };
+            rows.to_dm(device, 1.min(blocks - 1), &mut second);
+            self.contract_blocks_paced(
+                device,
+                (&slab, last_pass),
+                (rows, blocks),
+                (&mut first, &mut second),
+                output,
+                (false, |_, _| {}),
+            );
+            drop(slab);
+        } else {
+            #[unroll]
+            for pass in 0..<Passes<I, O, R> as AxisName>::SIZE {
+                let slab = self.weight.slab(device, pass);
+                rows.to_dm(device, 1.min(blocks - 1), &mut second);
+                self.contract_blocks_paced(
+                    device,
+                    (&slab, pass),
+                    (rows, blocks),
+                    (&mut first, &mut second),
+                    output,
+                    (pass + 1 < <Passes<I, O, R> as AxisName>::SIZE, |_, _| {}),
+                );
+                drop(slab);
+            }
+        }
     }
 
     pub(super) fn run_prefix<D, LE, RE, X, Y, U, State>(
@@ -158,6 +236,141 @@ where
             } else {
                 output.store(device, &kept, (last, pass));
             }
+        }
+    }
+
+    fn contract_blocks_paced<D, LE, RE, X, Y, F>(
+        &self,
+        device: &mut Device,
+        (slab, pass): (&Weight<I, O, R, Chips>, usize),
+        (rows, blocks): (&X, usize),
+        (first, second): PairInDm<'_, I, O, R, Chips, LE>,
+        output: &mut Y,
+        (preload_first, mut load_quarter): (bool, F),
+    ) where
+        D: Rounding,
+        LE: M,
+        RE: M,
+        X: Source<I, O, R, Chips, Order = LE>,
+        Y: Sink<D, I, O, R, Chips, Order = RE>,
+        F: FnMut(&mut Device, usize),
+    {
+        let offsets = self.bias.pass(device, pass);
+        let mut kept: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+        let mut held: Result<D, I, O, R, Chips, RE> = DmTensor::new();
+        let fill = |device: &mut Device, landed: &InDm<I, O, R, Chips, LE>| {
+            device.sub.begin(landed.view())
+                .fetch::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
+                .collect::<m![{ B<R> } % 8, I % ({ Ks<I, O, R> }) / 4, { B<R> } % ({ Hr<R> }) / 32], m![{ B<R> } % 32 / 8, I % 4]>()
+                .to_trf()
+        };
+        let last = blocks - 1;
+        let pairs = last / 2;
+        let mut step_pair = |device: &mut Device,
+                             pair: usize,
+                             next_register: Register<I, O, R, Chips>,
+                             (first, second): PairInDm<'_, I, O, R, Chips, LE>,
+                             (q_a, q_b): (usize, usize),
+                             load_quarter: &mut F,
+                             (kept, held): PairResult<'_, D, I, O, R, Chips, RE>|
+         -> Register<I, O, R, Chips> {
+            let block = 2 * pair + 1;
+            Bias::contract(device, (slab, &offsets), &next_register, held);
+            drop(next_register);
+            rows.to_dm(device, (block + 2).min(last), second);
+            if q_a < 4 {
+                load_quarter(device, q_a);
+            }
+            let register = fill(device, first);
+            output.store(device, kept, (block - 1, pass));
+            Bias::contract(device, (slab, &offsets), &register, kept);
+            drop(register);
+            let next_first = if preload_first && block + 3 >= blocks {
+                0
+            } else {
+                (block + 3).min(last)
+            };
+            rows.to_dm(device, next_first, first);
+            if q_b < 4 {
+                load_quarter(device, q_b);
+            }
+            let next_reg = fill(device, second);
+            output.store(device, held, (block, pass));
+            next_reg
+        };
+        let finish = |device: &mut Device,
+                      next_register: Register<I, O, R, Chips>,
+                      kept: &Result<D, I, O, R, Chips, RE>,
+                      held: &mut Result<D, I, O, R, Chips, RE>,
+                      output: &mut Y| {
+            if blocks.is_multiple_of(2) {
+                Bias::contract(device, (slab, &offsets), &next_register, held);
+                drop(next_register);
+                output.store(device, kept, (last - 1, pass));
+                output.store(device, held, (last, pass));
+            } else {
+                drop(next_register);
+                output.store(device, kept, (last, pass));
+            }
+        };
+        if pairs >= 2 {
+            let register = fill(device, first);
+            Bias::contract(device, (slab, &offsets), &register, &mut kept);
+            drop(register);
+            let mut next_register = fill(device, second);
+            rows.to_dm(device, 2.min(last), first);
+            next_register = step_pair(
+                device,
+                0,
+                next_register,
+                (first, second),
+                (0, 1),
+                &mut load_quarter,
+                (&mut kept, &mut held),
+            );
+            next_register = step_pair(
+                device,
+                1,
+                next_register,
+                (first, second),
+                (2, 3),
+                &mut load_quarter,
+                (&mut kept, &mut held),
+            );
+            for pair in 2..pairs {
+                next_register = step_pair(
+                    device,
+                    pair,
+                    next_register,
+                    (first, second),
+                    (4, 4),
+                    &mut load_quarter,
+                    (&mut kept, &mut held),
+                );
+            }
+            finish(device, next_register, &kept, &mut held, output);
+        } else {
+            let register = fill(device, first);
+            Bias::contract(device, (slab, &offsets), &register, &mut kept);
+            drop(register);
+            let mut next_register = fill(device, second);
+            rows.to_dm(device, 2.min(last), first);
+            load_quarter(device, 0);
+            load_quarter(device, 1);
+            load_quarter(device, 2);
+            load_quarter(device, 3);
+            for pair in 0..pairs {
+                next_register = step_pair(
+                    device,
+                    pair,
+                    next_register,
+                    (first, second),
+                    (4, 4),
+                    &mut load_quarter,
+                    (&mut kept, &mut held),
+                );
+            }
+            finish(device, next_register, &kept, &mut held, output);
         }
     }
 

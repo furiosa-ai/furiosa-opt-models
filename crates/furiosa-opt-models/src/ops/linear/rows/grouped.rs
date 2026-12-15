@@ -7,16 +7,26 @@
 
 use super::live::{Projection, Slab};
 use super::{
-    B, Blocked, Bs, Chunked, Cluster, Hr, KeptOutputs, Ks, Np, PassOutputs, Result, Rows, Sink,
-    Weight,
+    B, Blocked, Bs, Chunked, Cluster, Hr, InDm, KeptOutputs, Ks, Np, Nr, Offset, Parts, Pass,
+    PassOutputs, Passes, Result, Rounding, Rows, Sink, Source, Weight, tiled,
 };
-use super::{InDm, Offset, Parts, Pass, Passes, Rounding, Source, tiled};
 use crate::Op;
+use crate::ops::swiglu::GateUp;
+use crate::ops::vector::Silu as _;
 use crate::tensor::form::grouped::Layout;
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 type Tile = crate::tensor::axis::Rows<256>;
+type Qs<I, O, R> = Symbol<Quarter<I, O, R>>;
+
+#[derive(Clone, Debug)]
+struct Quarter<I, O, R>(PhantomData<(I, O, R)>);
+
+impl<I: AxisName, O: AxisName, R: AxisName> AxisName for Quarter<I, O, R> {
+    const NAME: Ident = Ident::new("SlabQuarter");
+    const SIZE: usize = <super::SliceOutputs<I, O, R> as AxisName>::SIZE / 4;
+}
 
 /// A packed tensor borrowed for the duration of a projection.
 pub(crate) struct Packed<'a, I: AxisName, O: AxisName, Chips: M>(
@@ -44,6 +54,53 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
                 I % ({ Ks<I, O, Tile> })
             ]>(pass)
             .to_dm(&mut device.tdma)
+    }
+
+    fn slab_quarter(
+        &self,
+        device: &mut Device,
+        pass: usize,
+        quarter: usize,
+        dst: &mut Weight<I, O, R, Chips>,
+    ) {
+        const {
+            assert!(
+                <Chunked<I, O, R> as AxisName>::SIZE == <Chunked<I, O, Tile> as AxisName>::SIZE,
+                "the rows' K groups differ from the packed weight's"
+            );
+            assert!(<Np<I, O, R> as M>::SIZE.is_multiple_of(32));
+        };
+        if const { <super::Ns<I, O, R> as M>::SIZE.is_multiple_of(128) } {
+            let src = self
+                .0
+                .view()
+                .tile::<m![O / ({ Np<I, O, R> })], 1, m![
+                    O / ({ Np<I, O, R> }) = 1 # (O / ({ Np<I, O, R> })),
+                    O % ({ Np<I, O, R> }) / 32,
+                    I / ({ Ks<I, O, Tile> }),
+                    O % 32,
+                    I % ({ Ks<I, O, Tile> })
+                ]>(pass)
+                .tile::<m![O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> })], 1, m![
+                    O / ({ Np<I, O, R> }) = 1 # (O / ({ Np<I, O, R> })),
+                    O % ({ Np<I, O, R> }) / ({ super::Ns<I, O, R> }),
+                    O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> }) = 1 # 4,
+                    O % ({ Qs<I, O, R> }) / 32,
+                    I / ({ Ks<I, O, Tile> }),
+                    O % 32,
+                    I % ({ Ks<I, O, Tile> })
+                ]>(quarter);
+            let target = dst
+                .view_mut()
+                .tile::<m![O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> })], 1, m![
+                    O % ({ super::Ns<I, O, R> }) / ({ Qs<I, O, R> }) = 1 #{!} 4,
+                    O % ({ Qs<I, O, R> }),
+                    I % ({ Ks<I, O, R> })
+                ]>(quarter);
+            src.to_dm_view(&mut device.tdma, target);
+        } else if quarter == 0 {
+            *dst = self.slab(device, pass);
+        }
     }
 }
 
@@ -272,4 +329,242 @@ where
         );
         store(device, &last, block);
     }
+}
+
+axes![Term = 2];
+
+type Gu<F> = Symbol<GateUp<F>>;
+type Hp<I, F, R> = Symbol<HalfPass<I, F, R>>;
+type Hs<I, F, R> = Symbol<HalfSlice<I, F, R>>;
+type Hk<I, F, R> = Symbol<HalfKept<I, F, R>>;
+
+type KeptHalf<I, F, R> = m![
+    F % ({ Hp<I, F, R> }) / ({ Hs<I, F, R> }),
+    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }),
+    { B<R> } % ({ Hr<R> }) / 8
+];
+
+type HalfTile<I, F, R, Chips> =
+    DmTensor<bf16, Chips, Cluster<R>, KeptHalf<I, F, R>, m![{ B<R> } % 8, F % ({ Hk<I, F, R> })]>;
+
+type UpOperand<I, F, R, Chips> =
+    VrfTensor<f32, Chips, Cluster<R>, KeptHalf<I, F, R>, m![{ B<R> } % 8, F % ({ Hk<I, F, R> })]>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct HalfPass<I, F, R>(PhantomData<(I, F, R)>);
+
+impl<I: AxisName, F: AxisName, R: AxisName> AxisName for HalfPass<I, F, R> {
+    const NAME: Ident = Ident::new("HalfPassOutputs");
+    const SIZE: usize = <PassOutputs<I, GateUp<F>, R> as AxisName>::SIZE / 2;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HalfSlice<I, F, R>(PhantomData<(I, F, R)>);
+
+impl<I: AxisName, F: AxisName, R: AxisName> AxisName for HalfSlice<I, F, R> {
+    const NAME: Ident = Ident::new("HalfSliceOutputs");
+    const SIZE: usize = <super::SliceOutputs<I, GateUp<F>, R> as AxisName>::SIZE / 2;
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct HalfKept<I, F, R>(PhantomData<(I, F, R)>);
+
+impl<I: AxisName, F: AxisName, R: AxisName> AxisName for HalfKept<I, F, R> {
+    const NAME: Ident = Ident::new("HalfKeptOutputs");
+    const SIZE: usize = <KeptOutputs<I, GateUp<F>, R> as AxisName>::SIZE / 2;
+}
+
+/// Gate/up grouped weight loaded with matching gate and up chunks paired inside each kept slice.
+pub(crate) struct PairedGateUp<'a, I: AxisName, F: AxisName, Chips: M>(
+    pub(crate) &'a HbmTensor<bf16, Chips, Layout<I, GateUp<F>>>,
+);
+
+impl<I: AxisName, F: AxisName, R: AxisName, Chips: M> Slab<I, GateUp<F>, R, Chips>
+    for PairedGateUp<'_, I, F, Chips>
+{
+    fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, GateUp<F>, R, Chips> {
+        let mut dst: Weight<I, GateUp<F>, R, Chips> = DmTensor::new();
+        #[unroll]
+        for q in 0..4 {
+            self.slab_quarter(device, pass, q, &mut dst);
+        }
+        dst
+    }
+
+    fn slab_quarter(
+        &self,
+        device: &mut Device,
+        pass: usize,
+        quarter: usize,
+        dst: &mut Weight<I, GateUp<F>, R, Chips>,
+    ) {
+        const {
+            assert!(
+                <Chunked<I, GateUp<F>, R> as AxisName>::SIZE
+                    == <Chunked<I, GateUp<F>, Tile> as AxisName>::SIZE,
+                "the rows' K groups differ from the packed weight's"
+            );
+            assert!(can_fuse_swiglu::<I, F, R>());
+        };
+        // SAFETY: `GateUp<F>` is `F` gate outputs followed by `F` up outputs, both 32-aligned.
+        let terms = unsafe {
+            self.0.view().reshape::<Chips, m![
+                Term,
+                F / 32,
+                I / ({ Ks<I, GateUp<F>, Tile> }),
+                F % 32,
+                I % ({ Ks<I, GateUp<F>, Tile> })
+            ]>()
+        };
+        #[unroll]
+        for term in 0..2 {
+            // SAFETY: each quarter of `Ns` pairs `Term` (gate, up) over `Hk` contiguous features.
+            let dst_view = unsafe {
+                dst.view_mut().reshape::<
+                    Chips,
+                    Cluster<R>,
+                    m![F % ({ Hp<I, F, R> }) / ({ Hs<I, F, R> }), I / ({ Ks<I, GateUp<F>, R> })],
+                    m![F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }), Term, F % ({ Hk<I, F, R> }), I % ({ Ks<I, GateUp<F>, R> })],
+                >()
+            };
+            let src = terms
+                .tile::<m![Term], 1, m![
+                    Term = 1 # 2,
+                    F / ({ Hp<I, F, R> }),
+                    F % ({ Hp<I, F, R> }) / ({ Hs<I, F, R> }),
+                    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }),
+                    F % ({ Hk<I, F, R> }) / 32,
+                    I / ({ Ks<I, GateUp<F>, Tile> }),
+                    F % 32,
+                    I % ({ Ks<I, GateUp<F>, Tile> })
+                ]>(term)
+                .tile::<m![F / ({ Hp<I, F, R> })], 1, m![
+                    Term = 1 # 2,
+                    F / ({ Hp<I, F, R> }) = 1 # (F / ({ Hp<I, F, R> })),
+                    F % ({ Hp<I, F, R> }) / ({ Hs<I, F, R> }),
+                    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }),
+                    F % ({ Hk<I, F, R> }) / 32,
+                    I / ({ Ks<I, GateUp<F>, Tile> }),
+                    F % 32,
+                    I % ({ Ks<I, GateUp<F>, Tile> })
+                ]>(pass)
+                .tile::<m![F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> })], 1, m![
+                    Term = 1 # 2,
+                    F / ({ Hp<I, F, R> }) = 1 # (F / ({ Hp<I, F, R> })),
+                    F % ({ Hp<I, F, R> }) / ({ Hs<I, F, R> }),
+                    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }) = 1 # 4,
+                    F % ({ Hk<I, F, R> }) / 32,
+                    I / ({ Ks<I, GateUp<F>, Tile> }),
+                    F % 32,
+                    I % ({ Ks<I, GateUp<F>, Tile> })
+                ]>(quarter);
+            let target = dst_view
+                .tile::<m![F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> })], 1, m![
+                    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }) = 1 #{!} 4,
+                    Term,
+                    F % ({ Hk<I, F, R> }),
+                    I % ({ Ks<I, GateUp<F>, R> })
+                ]>(quarter)
+                .tile::<m![Term], 1, m![
+                    F % ({ Hs<I, F, R> }) / ({ Hk<I, F, R> }) = 1 #{!} 4,
+                    Term = 1 #{!} 2,
+                    F % ({ Hk<I, F, R> }),
+                    I % ({ Ks<I, GateUp<F>, R> })
+                ]>(term);
+            src.to_dm_view(&mut device.tdma, target);
+        }
+    }
+}
+
+/// Fused in-DM SwiGLU sink staging `up` to VRF on `Sub` and writing `bf16(silu(gate) * up)`.
+pub(crate) struct SwiGluOutput<'a, Chips: M, R: AxisName, F: AxisName>(
+    pub(crate) &'a mut HbmTensor<bf16, Chips, m![R, F]>,
+);
+
+impl<I: AxisName, F: AxisName, R: AxisName, Chips: M> Sink<bf16, I, GateUp<F>, R, Chips>
+    for SwiGluOutput<'_, Chips, R, F>
+{
+    type Order = m![
+        { Gu<F> } % ({ Nr<I, GateUp<F>, R> }) / ({ Hk<I, F, R> }),
+        { B<R> } % 8,
+        { Gu<F> } % ({ Hk<I, F, R> })
+    ];
+
+    fn store(
+        &mut self,
+        device: &mut Device,
+        kept: &Result<bf16, I, GateUp<F>, R, Chips, Self::Order>,
+        (block, pass): (usize, usize),
+    ) {
+        const {
+            assert!(can_fuse_swiglu::<I, F, R>());
+        }
+        // SAFETY: `Order` places `Term` (gate, up) outermost over contiguous `(B % 8, F % Hk)`.
+        let paired = unsafe {
+            kept.view().reshape::<
+                Chips,
+                Cluster<R>,
+                KeptHalf<I, F, R>,
+                m![Term, { B<R> } % 8, F % ({ Hk<I, F, R> })],
+            >()
+        };
+        let gate =
+            paired.tile::<m![Term], 1, m![Term = 1 # 2, { B<R> } % 8, F % ({ Hk<I, F, R> })]>(0);
+        let up =
+            paired.tile::<m![Term], 1, m![Term = 1 # 2, { B<R> } % 8, F % ({ Hk<I, F, R> })]>(1);
+        // SAFETY: tiling `Term` to length 1 leaves contiguous `(B % 8, F % Hk)` in each half.
+        let gate = unsafe {
+            gate.reshape::<Chips, Cluster<R>, KeptHalf<I, F, R>, m![{ B<R> } % 8, F % ({ Hk<I, F, R> })]>()
+        };
+        let up = unsafe {
+            up.reshape::<Chips, Cluster<R>, KeptHalf<I, F, R>, m![{ B<R> } % 8, F % ({ Hk<I, F, R> })]>()
+        };
+        let up_vrf: UpOperand<I, F, R, Chips> = device
+            .sub
+            .begin(up)
+            .fetch::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
+            .to_vrf();
+        let mut product: HalfTile<I, F, R, Chips> = DmTensor::new();
+        device
+            .main
+            .begin(gate)
+            .fetch::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8, F % 8 / 4], m![F % 4]>()
+            .vector_silu()
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul1), &up_vrf)
+            .vector_widen_concat::<m![{ B<R> } % 8, F % ({ Hk<I, F, R> }) / 8], m![F % 8]>()
+            .vector_final()
+            .cast::<bf16, m![F % 8 # 16]>()
+            .commit_trim::<m![F % 8]>()
+            .commit_view(product.view_mut());
+        // SAFETY: the blocks split the rows in order; the pass selects its half-width columns.
+        let blocked = unsafe { self.0.view_mut().reshape::<Chips, Blocked<R, F>>() };
+        let tile = blocked
+            .tile::<m![{ Bs<R> }], 1, m![{ Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, F]>(block)
+            .tile::<m![F / ({ Hp<I, F, R> })], 1, m![
+                { Bs<R> } = 1 #{!} ({ Bs<R> }),
+                { B<R> },
+                F / ({ Hp<I, F, R> }) = 1 #{!} (F / ({ Hp<I, F, R> })),
+                F % ({ Hp<I, F, R> })
+            ]>(pass);
+        product.view().to_hbm_view(&mut device.tdma, tile);
+    }
+}
+
+/// Whether `(I, GateUp<F>, R)` supports in-DM paired gate/up loading and SwiGLU output fusion.
+pub(crate) const fn can_fuse_swiglu<I: AxisName, F: AxisName, R: AxisName>() -> bool {
+    let ns = <super::SliceOutputs<I, GateUp<F>, R> as AxisName>::SIZE;
+    let nr = <KeptOutputs<I, GateUp<F>, R> as AxisName>::SIZE;
+    let hk = nr / 2;
+    ns == 4 * nr
+        && nr.is_multiple_of(2)
+        && hk.is_multiple_of(64)
+        && (hk * 2).is_multiple_of(256)
+        && <PassOutputs<I, GateUp<F>, R> as AxisName>::SIZE.is_multiple_of(2)
 }
