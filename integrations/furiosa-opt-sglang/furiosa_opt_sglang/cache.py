@@ -5,7 +5,8 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Self, cast, final
+from threading import Lock
+from typing import TYPE_CHECKING, Any, Self, cast, final
 
 import torch
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -70,6 +71,8 @@ class Cache(KVCache):
             end_layer=layers.stop - 1,
         )
         self.pages = pages
+        self._hicache_load_lock = Lock()
+        self._latest_hicache_load_operation: Any | None = None
         # The token pool's pages, rounded up, and its dummy page; None while released.
         self.storage: engine.decoder.Cache | None = engine.decoder.Cache(
             spec, (size + 2 * block - 1) // block
@@ -132,69 +135,93 @@ class Cache(KVCache):
         snapshot = self.get_cpu_copy(src_loc)
         self.load_cpu_copy(snapshot, tgt_loc)
 
+    def register_hicache_load_operation(self, operation: Any) -> None:
+        """Keep the newest FIFO H2D operation as the cache's completion fence."""
+        with self._hicache_load_lock:
+            self._latest_hicache_load_operation = operation
+
     def wait_for_hicache_load(self, consumer_index: int) -> None:
         """Wait before the engine reads pages loaded asynchronously from HiCache.
 
         The ordinary SGLang attention path waits in ``KVCache.get_key_buffer`` and
         ``get_value_buffer``. Furiosa executes the decoder directly over ``storage``
-        and does not call those tensor accessors, so its generation path must honor
-        the same per-batch load fence explicitly.
+        and does not call those tensor accessors. SGLang's native event query treats
+        an unrecorded event as ready, so wait on the submitted transfer operation,
+        whose completion includes host-side DMA settlement and event recording. The
+        newest operation also fences earlier loads because one FIFO lane submits them.
         """
         requested_consumer_index = consumer_index
-        counter = self.layer_transfer_counter
-        if counter is None:
+        with self._hicache_load_lock:
+            operation = self._latest_hicache_load_operation
+        counter = getattr(self, "layer_transfer_counter", None)
+        counter_consumer_index = getattr(counter, "consumer_index", None)
+        producer_index = getattr(counter, "producer_index", None)
+        if operation is None and consumer_index < 0:
             trace_transfer(
                 "hicache.load.wait.skip",
                 consumer_index=requested_consumer_index,
-                reason="missing_counter",
+                counter_consumer_index=counter_consumer_index,
+                producer_index=producer_index,
+                reason="no_pending_transfer",
             )
             return
-        producer_fallback = False
-        if consumer_index < 0:
-            # An overlapping forward can arrive after the scheduler has cleared
-            # its per-batch index while the most recently submitted load is still
-            # completing. The producer ring only reuses a slot after it is ready,
-            # so its current slot is a safe conservative fence in that case.
-            consumer_index = counter.producer_index
-            producer_fallback = consumer_index >= 0
-            if consumer_index < 0:
-                trace_transfer(
-                    "hicache.load.wait.skip",
-                    consumer_index=requested_consumer_index,
-                    counter_consumer_index=counter.consumer_index,
-                    producer_index=counter.producer_index,
-                    reason="no_consumer_or_active_producer",
-                )
-                return
-        finish_event = counter.events[consumer_index].finish_event
-        counter_consumer_index = counter.consumer_index
+        if operation is None:
+            trace_transfer(
+                "hicache.load.wait.missing_operation",
+                consumer_index=requested_consumer_index,
+                counter_consumer_index=counter_consumer_index,
+                producer_index=producer_index,
+            )
+            raise RuntimeError(
+                "SGLang scheduled a HiCache load without a registered Furiosa transfer operation "
+                f"(consumer index {requested_consumer_index})"
+            )
         started = time.monotonic()
         deadline = started + HICACHE_LOAD_WAIT_TIMEOUT_SECONDS
+        while not operation.done():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                trace_transfer(
+                    "hicache.load.wait.timeout",
+                    requested_consumer_index=requested_consumer_index,
+                    counter_consumer_index=counter_consumer_index,
+                    operation=getattr(operation, "operation_id", None),
+                    wait_seconds=time.monotonic() - started,
+                )
+                raise TimeoutError(
+                    "HiCache load operation did not complete within "
+                    f"{HICACHE_LOAD_WAIT_TIMEOUT_SECONDS:g} seconds "
+                    f"(consumer index {consumer_index})"
+                )
+            time.sleep(min(0.001, remaining))
+        operation.synchronize()
+        # The transfer worker records this event before marking the operation
+        # done. Only then is query safe: an unrecorded native event reports ready.
+        finish_event = operation.finish_event
         while not finish_event.query():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 trace_transfer(
                     "hicache.load.wait.timeout",
                     requested_consumer_index=requested_consumer_index,
-                    consumer_index=consumer_index,
                     counter_consumer_index=counter_consumer_index,
-                    producer_fallback=producer_fallback,
+                    operation=getattr(operation, "operation_id", None),
                     event_id=id(finish_event),
                     wait_seconds=time.monotonic() - started,
                 )
                 raise TimeoutError(
-                    "HiCache load event was not recorded and completed within "
+                    "HiCache load finish event did not become ready within "
                     f"{HICACHE_LOAD_WAIT_TIMEOUT_SECONDS:g} seconds "
-                    f"(consumer index {consumer_index})"
+                    f"(consumer index {requested_consumer_index})"
                 )
             time.sleep(min(0.001, remaining))
         finish_event.synchronize()
         trace_transfer(
             "hicache.load.wait.complete",
             requested_consumer_index=requested_consumer_index,
-            consumer_index=consumer_index,
             counter_consumer_index=counter_consumer_index,
-            producer_fallback=producer_fallback,
+            operation=getattr(operation, "operation_id", None),
+            operation_id=id(operation),
             event_id=id(finish_event),
             wait_seconds=time.monotonic() - started,
         )

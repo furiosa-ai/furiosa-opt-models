@@ -31,66 +31,78 @@ def test_hierarchical_cache_requires_positive_page_size() -> None:
 
 
 def test_engine_generation_waits_for_hicache_load_completion(monkeypatch) -> None:
-    from types import SimpleNamespace
+    from threading import Lock
     from unittest.mock import Mock
 
     from furiosa_opt_sglang import cache as cache_module
 
-    finish_event = Mock()
-    finish_event.query.side_effect = [False, False, True]
+    operation = Mock(operation_id=7)
+    operation.done.side_effect = [False, False, True]
+    operation.finish_event.query.side_effect = [False, True]
     cache = cache_module.Cache.__new__(cache_module.Cache)
-    cache.layer_transfer_counter = SimpleNamespace(
-        consumer_index=0,
-        events=[SimpleNamespace(finish_event=finish_event)],
-    )
+    cache._hicache_load_lock = Lock()
+    cache._latest_hicache_load_operation = operation
     sleep = Mock()
     monkeypatch.setattr(cache_module.time, "sleep", sleep)
 
     cache.wait_for_hicache_load(0)
 
-    assert finish_event.query.call_count == 3
-    finish_event.synchronize.assert_called_once_with()
-    assert sleep.call_count == 2
+    assert operation.done.call_count == 3
+    operation.synchronize.assert_called_once_with()
+    assert operation.finish_event.query.call_count == 2
+    operation.finish_event.synchronize.assert_called_once_with()
+    assert sleep.call_count == 3
 
 
 def test_engine_generation_waits_for_latest_hicache_load_without_batch_index(monkeypatch) -> None:
-    from types import SimpleNamespace
+    from threading import Lock
     from unittest.mock import Mock
 
     from furiosa_opt_sglang import cache as cache_module
 
-    finish_event = Mock()
-    finish_event.query.side_effect = [False, True]
+    operation = Mock(operation_id=11)
+    operation.done.side_effect = [False, True]
+    operation.finish_event.query.side_effect = [False, True]
     cache = cache_module.Cache.__new__(cache_module.Cache)
-    cache.layer_transfer_counter = SimpleNamespace(
-        consumer_index=-1,
-        producer_index=1,
-        events=[
-            SimpleNamespace(finish_event=Mock()),
-            SimpleNamespace(finish_event=finish_event),
-        ],
-    )
+    cache._hicache_load_lock = Lock()
+    cache._latest_hicache_load_operation = operation
     sleep = Mock()
     monkeypatch.setattr(cache_module.time, "sleep", sleep)
 
     cache.wait_for_hicache_load(-1)
 
-    assert finish_event.query.call_count == 2
-    finish_event.synchronize.assert_called_once_with()
-    assert sleep.call_count == 1
+    assert operation.done.call_count == 2
+    operation.synchronize.assert_called_once_with()
+    assert operation.finish_event.query.call_count == 2
+    operation.finish_event.synchronize.assert_called_once_with()
+    assert sleep.call_count == 2
 
 
-def test_engine_generation_skips_hicache_wait_without_a_consumer() -> None:
-    from unittest.mock import Mock
+def test_engine_generation_rejects_consumer_without_registered_load_operation() -> None:
+    from threading import Lock
 
     from furiosa_opt_sglang.cache import Cache
 
     cache = Cache.__new__(Cache)
-    cache.layer_transfer_counter = Mock(consumer_index=-1, producer_index=-1, events=[])
+    cache._hicache_load_lock = Lock()
+    cache._latest_hicache_load_operation = None
+
+    with pytest.raises(RuntimeError, match="without a registered Furiosa transfer operation"):
+        cache.wait_for_hicache_load(0)
+
+
+def test_engine_generation_skips_hicache_wait_without_a_consumer() -> None:
+    from threading import Lock
+
+    from furiosa_opt_sglang.cache import Cache
+
+    cache = Cache.__new__(Cache)
+    cache._hicache_load_lock = Lock()
+    cache._latest_hicache_load_operation = None
 
     cache.wait_for_hicache_load(-1)
 
-    assert cache.layer_transfer_counter.events == []
+    assert cache._latest_hicache_load_operation is None
 
 
 @pytest.mark.parametrize("coalescing", [False, True], ids=["direct", "coalesced"])

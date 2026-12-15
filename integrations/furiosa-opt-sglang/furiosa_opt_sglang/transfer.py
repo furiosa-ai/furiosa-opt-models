@@ -616,6 +616,13 @@ class AsyncL2TransferEngine:
                     request_label=request_label,
                 )
                 self._operations.add(operation)
+                if loading:
+                    for transfer in transfers:
+                        register_load = getattr(
+                            transfer.device_pool, "register_hicache_load_operation", None
+                        )
+                        if register_load is not None:
+                            register_load(operation)
                 trace_transfer(
                     "operation.queued",
                     operation=operation_id,
