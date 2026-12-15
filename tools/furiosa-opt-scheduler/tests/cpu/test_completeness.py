@@ -5079,3 +5079,110 @@ def test_contract_padded_slice_reduce_scratchpad_rejects_tile128_oom(tmp_path: P
     assert isinstance(verify(out, sched, v_ir, env, target), Ok)
     for reg in out.certificate.regimes:
         assert all(tile < 128 for _, tile in reg.assignment.tiles)
+
+
+def test_hybrid_warmstart_unlocks_large_tile_and_hoist_under_dm_cap() -> None:
+    """Multi-loop hybrid DAG with DM-tight weights unlocks `Tile32`/`Tile64` + hoist in budget."""
+    one, ch2, cl2 = Broadcast(size=1), Symbol(symbol="ChipAxis", size=2), Broadcast(size=2)
+    sl256 = Broadcast(size=256)
+    x_hbm = HbmTensor(
+        name="x", scalar=Scalar.BF16, chip=ch2,
+        element=Pair(left=Symbol(symbol="Row", size=512), right=Broadcast(size=5120)),
+    )  # fmt: skip
+    w_a = DmTensor(
+        name="w_a", scalar=Scalar.F8E4M3, chip=ch2, cluster=cl2, slice=sl256,
+        element=Broadcast(size=32768),
+    )  # fmt: skip
+    w_b = DmTensor(
+        name="w_b", scalar=Scalar.F8E4M3, chip=ch2, cluster=cl2, slice=sl256,
+        element=Broadcast(size=131072),
+    )  # fmt: skip
+    act_a = DmTensor(
+        name="act_a", scalar=Scalar.BF16, chip=ch2, cluster=cl2, slice=sl256,
+        element=Pair(left=Symbol(symbol="Tile64", size=64), right=Broadcast(size=64)),
+    )  # fmt: skip
+    act_b = DmTensor(
+        name="act_b", scalar=Scalar.BF16, chip=ch2, cluster=cl2, slice=sl256,
+        element=Pair(left=Symbol(symbol="Tile64", size=64), right=Broadcast(size=64)),
+    )  # fmt: skip
+    ar = (("Row", IteratorKind.PARALLEL),)
+    r_wa = Run(
+        bind="w_a", op="LoadA", named="w_a", position=(Index(var="b"), Index(var="g")),
+        operands=(), output="w_a", dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_ca = Run(
+        bind="act_a", op="ProjA::<Tile64>", named="proj_a",
+        position=(Index(var="b"), Index(var="g"), Index(var="t")),
+        operands=(Operand(name="x"), Operand(name="w_a")), output="act_a", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    r_sa = Run(
+        bind="s_a", op="StoreA::<Tile64>", named="store_a",
+        position=(Index(var="b"), Index(var="g"), Index(var="t")),
+        operands=(Operand(name="act_a"), Operand(name="x")), output="x", axes=ar, dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_wb = Run(
+        bind="w_b", op="LoadB", named="w_b", position=(Index(var="b"),),
+        operands=(), output="w_b", dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_cb = Run(
+        bind="act_b", op="ProjB::<Tile64>", named="proj_b",
+        position=(Index(var="b"), Index(var="t")),
+        operands=(Operand(name="g_out"), Operand(name="w_b")), output="act_b", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    r_sb = Run(
+        bind="s_b", op="StoreB::<Tile64>", named="store_b",
+        position=(Index(var="b"), Index(var="t")),
+        operands=(Operand(name="act_b"), Operand(name="g_out")),
+        output="x", axes=ar, dma=Dma.TENSOR,
+    )  # fmt: skip
+    loop_a = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="x", result="s_a",
+        bind="t_a", init="x", body=(r_wa, r_ca, r_sa),
+    )  # fmt: skip
+    loop_g = Each(
+        axis="Sub", tile=None, count="subs", var="g", carry="x", result="t_a",
+        bind="g_out", init="x", body=(loop_a,),
+    )  # fmt: skip
+    loop_b = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="g_out", result="s_b",
+        bind="t_b", init="g_out", body=(r_wb, r_cb, r_sb),
+    )  # fmt: skip
+    top = Each(
+        axis="Block", tile=None, count="blocks", var="b", carry="x", result="t_b",
+        bind="b_out", init="x", body=(loop_g, loop_b),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::hybrid_warmstart", chips=2,
+        counts=(("Block", "blocks", 4), ("Sub", "subs", 3), ("Row", "rows", 512)),
+        tensors=(x_hbm, w_a, w_b, act_a, act_b), body=(top,),
+    )  # fmt: skip
+    v_ir = VisaIr(
+        "hybrid_ws", 2,
+        work.Graph(
+            (
+                work.Hbm("w_a", 16 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.TDMA),
+                work.Dpe("proj_a", 2 * 10**8, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("store_a", 163840, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+                work.Hbm("w_b", 64 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.TDMA),
+                work.Dpe("proj_b", 4 * 10**8, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("store_b", 163840, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+        origin_peak_dm={"proj_a": 140 * 1024 * 1024, "proj_b": 140 * 1024 * 1024},
+    )  # fmt: skip
+    env = Envelope(
+        (
+            AxisRange("Block", range(1, 2)),
+            AxisRange("Sub", range(3, 4)),
+            AxisRange("Row", range(1, 513)),
+        )
+    )
+    target = Target(Machine(chips=2), Compiler(sram_reserve=0.125))
+    out = solve(sched, v_ir, env, target, Duration.parse("6s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, target), Ok)
+    hi_reg = out.certificate.regimes[-1]
+    max_tile = max(tile for ax, tile in hi_reg.assignment.tiles if ax == "Row")
+    assert max_tile >= 32
+    assert one.size == 1

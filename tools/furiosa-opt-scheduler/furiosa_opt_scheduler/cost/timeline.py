@@ -13,6 +13,7 @@ from ..ir.schedule import ScheduleIr
 from ..ir.visa import VisaIr
 from ..ir.work import Engine, HbmDirection, MemorySpace
 from ..machine import Compiler, Duration, Interval, Machine, MemoryContention
+from . import events as ev
 from .duration import duration
 from .events import Coord, Event, EventGraph, Shape, branch_levels, expand
 
@@ -75,7 +76,12 @@ def simulate(
     def uses_switch(item: work.Item) -> bool:
         return isinstance(item, work.Switch) or (isinstance(item, work.Ve) and item.inter_slice)
 
-    def run_pass(modes: tuple[MemoryContention, ...]) -> tuple[tuple[Span, ...], Interval]:
+    paired_dm = ev.dm_copy_pairs(event_graph)
+
+    def run_pass(
+        modes: tuple[MemoryContention, ...],
+        lockstep: dict[int, int],
+    ) -> tuple[tuple[Span, ...], Interval]:
         indegree = list(base_indegree)
         dep_ready = [Interval.ZERO] * count
         engine_end, switch_end = dict.fromkeys(Engine, Interval.ZERO), Interval.ZERO
@@ -119,7 +125,12 @@ def simulate(
             scheduled[index] = True
             done += 1
             event = events[index]
-            end = start + duration(event.item, modes[index], machine) + extra_sync
+            dur_iv = duration(event.item, modes[index], machine) + extra_sync
+            if (dm_idx := lockstep.get(index)) is not None:
+                dur_iv = dur_iv.max(
+                    duration(events[dm_idx].item, MemoryContention.UNCONTENDED, machine)
+                )
+            end = start + dur_iv
             engine_end[engine] = end
             if uses_switch(event.item):
                 switch_end = end
@@ -129,10 +140,10 @@ def simulate(
                 dep_ready[dst_index] = dep_ready[dst_index].max(end)
                 indegree[dst_index] -= 1
                 if indegree[dst_index] == 0 and not scheduled[dst_index]:
-                    ready_iv = dep_ready[dst_index]
+                    rv = dep_ready[dst_index]
                     heapq.heappush(
                         ready_queues[events[dst_index].item.engine],
-                        (ready_iv.midpoint.microseconds, ready_iv.lower.microseconds, dst_index),
+                        (rv.midpoint.microseconds, rv.lower.microseconds, dst_index),
                     )
         return tuple(span for span in spans if span is not None), total
 
@@ -143,59 +154,54 @@ def simulate(
         hbm_windows: list[tuple[int, Engine, HbmDirection, Interval, Interval]],
         pcie_windows: list[tuple[int, Interval, Interval]],
     ) -> MemoryContention:
-        start, end = span.start, span.end
+        st, en = span.start, span.end
         if isinstance(item, work.Hbm):
             if item.direction is HbmDirection.RW:
                 return MemoryContention.CONTENDED
-            over_hbm = any(
-                other != index
-                and (win_eng is not item.engine or win_dir is not item.direction)
-                and win_end.upper > start.lower
-                and win_start.lower < end.upper
-                for other, win_eng, win_dir, win_start, win_end in hbm_windows
+            over_h = any(
+                o != index
+                and (we is not item.engine or wd is not item.direction)
+                and wn.upper > st.lower
+                and ws.lower < en.upper
+                for o, we, wd, ws, wn in hbm_windows
             )
-            over_pcie = any(
-                other != index and win_end.upper > start.lower and win_start.lower < end.upper
-                for other, win_start, win_end in pcie_windows
+            over_p = any(
+                o != index and wn.upper > st.lower and ws.lower < en.upper
+                for o, ws, wn in pcie_windows
             )
-            if over_hbm or over_pcie:
-                return MemoryContention.CONTENDED
-        elif isinstance(item, work.Dpe | work.Sram) and any(
-            other != index and win_end.upper > start.lower and win_start.lower < end.upper
-            for other, _, _, win_start, win_end in hbm_windows
+            return MemoryContention.CONTENDED if over_h or over_p else MemoryContention.UNCONTENDED
+        if isinstance(item, work.Dpe | work.Sram) and any(
+            o != index and wn.upper > st.lower and ws.lower < en.upper
+            for o, _, _, ws, wn in hbm_windows
         ):
             return MemoryContention.CONTENDED
         return MemoryContention.UNCONTENDED
 
     modes = (MemoryContention.UNCONTENDED,) * count
+    lockstep: dict[int, int] = dict(paired_dm)
     visited: set[tuple[MemoryContention, ...]] = {modes}
     spans: tuple[Span, ...] = ()
     total, convergence = Interval.ZERO, Convergence.BUDGET_EXHAUSTED
 
     for _ in range(MAX_FIXED_POINT_ITERS):
-        spans, total = run_pass(modes)
+        spans, total = run_pass(modes, lockstep)
         hbm_windows = [
-            (idx, ev.item.engine, ev.item.direction, spans[idx].start, spans[idx].end)
-            for idx, ev in enumerate(events)
-            if isinstance(ev.item, work.Hbm)
-        ]
+            (i, e.item.engine, e.item.direction, spans[i].start, spans[i].end)
+            for i, e in enumerate(events) if isinstance(e.item, work.Hbm)
+        ]  # fmt: skip
         pcie_windows = [
-            (idx, spans[idx].start, spans[idx].end)
-            for idx, ev in enumerate(events)
-            if isinstance(ev.item, work.Link)
-        ]
+            (i, spans[i].start, spans[i].end)
+            for i, e in enumerate(events) if isinstance(e.item, work.Link)
+        ]  # fmt: skip
         next_modes = tuple(
-            classify(idx, ev.item, spans[idx], hbm_windows, pcie_windows)
-            for idx, ev in enumerate(events)
+            classify(i, e.item, spans[i], hbm_windows, pcie_windows) for i, e in enumerate(events)
         )
-        if next_modes == modes:
-            convergence = Convergence.CONVERGED
-            break
-        if next_modes in visited:
-            convergence = Convergence.OSCILLATING
+        next_lock = ev.sram_lockstep(events, tuple((s.start, s.end) for s in spans), paired_dm)
+        if next_lock == lockstep and (next_modes == modes or next_modes in visited):
+            convergence = Convergence.CONVERGED if next_modes == modes else Convergence.OSCILLATING
             break
         visited.add(next_modes)
-        modes = next_modes
+        modes, lockstep = next_modes, next_lock
 
     return spans, total, convergence
 
@@ -240,6 +246,4 @@ def estimate(
     )
     total = comp_total + spill_iv + dispatch_iv
     gap = max(0.0, total.midpoint.microseconds - ideal_total.midpoint.microseconds)
-    return Timeline(
-        spans=comp_spans, total=total, compiler_gap=Duration(gap), convergence=comp_conv
-    )
+    return Timeline(comp_spans, total, Duration(gap), comp_conv)

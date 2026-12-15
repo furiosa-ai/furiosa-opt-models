@@ -13,6 +13,16 @@ from ..schema import InputModel
 from .broadcast import RawBroadcastSpec as BcastSpec
 from .broadcast import RawVeArgs, RawVeSignature
 from .span import RawStatementMeta
+from .ve import (
+    RawAlias,
+    RawLaunchConfig,
+    RawPhi,
+    RawRedistSource,
+    RawResultRef,
+    RawReturn,
+    RawScalarFromTensor,
+    RawWriteView,
+)
 
 __all__ = [
     "IN_SLICE_AXES", "SLICE_AXES", "RawAlias", "RawBranch", "RawContractionArgs", "RawDecl",
@@ -82,12 +92,15 @@ class RawVisaShape(InputModel):
 class RawContractionArgs(InputModel):
     input_shape: RawVisaShape | None = None
     computation_shape: RawVisaShape | None = None
+    trf_shape: RawVisaShape | None = None
     output_shape: RawVisaShape | None = None
     input_element_type: str = "Int8"
 
 
 class RawTransposeArgs(InputModel):
     input_shape: RawVisaShape | None = None
+    te_input_shape: RawVisaShape | None = None
+    element_type: str = ""
 
 
 class RawFetchArgs(InputModel):
@@ -118,15 +131,7 @@ class RawOpArgs(InputModel):
     contraction_args: RawContractionArgs | None = None
     ve_args: RawVeArgs | None = None
     transpose_args: RawTransposeArgs | None = None
-
-
-class RawResultRef(InputModel):
-    result: int | None = None
-
-
-class RawWriteView(InputModel):
-    target: int | None = None
-    result: int | None = None
+    sources: tuple[RawRedistSource, ...] = ()
 
 
 class RawOutputSpec(InputModel):
@@ -134,10 +139,11 @@ class RawOutputSpec(InputModel):
     write_view: RawWriteView | None = Field(default=None, alias="WriteView")
 
     def output_var(self) -> int | None:
-        view = self.write_view
         if isinstance(self.fresh, int):
             return self.fresh
-        return self.fresh.result if self.fresh is not None else (view.result if view else None)
+        if self.fresh is not None:
+            return self.fresh.result
+        return self.write_view.result if self.write_view else None
 
     def write_view_target(self) -> int | None:
         return self.write_view.target if self.write_view is not None else None
@@ -183,25 +189,6 @@ class RawDecl(InputModel):
     element_type: str | None = None
 
 
-class RawAlias(InputModel):
-    src: int | None = None
-    var: int | None = None
-
-
-class RawScalarFromTensor(InputModel):
-    tensor: int | None = None
-
-
-class RawReturn(InputModel):
-    values: tuple[int, ...] = ()
-
-
-class RawPhi(InputModel):
-    lhs: int | None = None
-    rhs1: int | None = None
-    rhs2: int | None = None
-
-
 class RawFor(InputModel):
     phi_functions: tuple[RawPhi, ...] = ()
     inner: tuple[RawStatement, ...] = ()
@@ -231,10 +218,6 @@ class RawStatement(InputModel):
 
 class RawVisaFunction(InputModel):
     body: tuple[RawStatement, ...]
-
-
-class RawLaunchConfig(InputModel):
-    chip: int = 1
 
 
 class RawVisaDocument(InputModel):

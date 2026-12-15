@@ -200,10 +200,10 @@ def partition_region(
         return (lo_reg, Regime.from_solved(r_hi, sub_hi))
 
     q_lo = query.slice_query(sub_lo, 0.5, lower_targets)
-    q_hi = query.slice_query(sub_hi, 0.95, upper_targets)
     left = partition_region(schedule, visa, q_lo, depth - 1, pts_cache)
     if isinstance(left, ModelInvalid):
         return left
+    q_hi = query.slice_query(sub_hi, 0.95, upper_targets)
     right = partition_region(schedule, visa, q_hi, depth - 1, pts_cache)
     if isinstance(right, ModelInvalid):
         return right

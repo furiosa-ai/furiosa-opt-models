@@ -9,6 +9,7 @@ from ... import optimization as opt
 from ...machine import Duration
 from .. import program as pg
 from ..program.assignment import modulo_bounds
+from .hints import choose_hints
 
 __all__ = [
     "ModelInvalid", "ProvenInfeasible", "RegionOutcome",
@@ -91,60 +92,6 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
             return opt.CspAllowed(entry.name, entry.operations, equalities=(eq_h, eq_t))
         return opt.CspAllowed(entry.name, entry.operations, tuples=entry.tuples)
 
-    def hint_choices() -> tuple[int, ...]:
-        axis_cap = {axis.name: axis.capacity for axis in params.axes}
-        dom_ext = {
-            frozenset(dom): axis_cap.get(
-                ax, next(iter(axis_cap.values()), 1) if len(axis_cap) == 1 else 1
-            )
-            for ax, dom in program.variables.tile_domains
-        }
-        carry_ops = {
-            op
-            for entry in program.laws
-            if isinstance(entry, pg.law.Allowed) and entry.kind == pg.AllowedKind.CARRY_HOIST
-            for op in entry.operations
-        }
-        dm_lim = min(
-            (
-                entry.limit
-                for entry in program.laws
-                if isinstance(entry, pg.law.Capacity) and entry.resource == pg.ResourceId.DM
-            ),
-            default=params.machine.chip.dm,
-        )
-        picks: list[int] = []
-        for i, chs in enumerate(params.choices):
-            tiles = sorted({ch.tile for ch in chs})
-            max_ext = dom_ext.get(frozenset(tiles), max(axis_cap.values(), default=1))
-            target_tile = next((t for t in tiles if t >= max_ext), tiles[0])
-            if target_tile != tiles[0] and any(
-                min(
-                    (
-                        c.costs[0].out_dm + c.costs[0].scratch_dm
-                        for c in row
-                        if c.tile == target_tile
-                    ),
-                    default=0,
-                )
-                > dm_lim // 2
-                for row in params.choices
-                if any(c.tile == target_tile for c in row)
-            ):
-                target_tile = tiles[0]
-            cand = [ch for ch in chs if ch.tile == target_tile] or list(chs)
-            want_h = i in carry_ops and max_ext <= target_tile and any(ch.hoisted for ch in cand)
-            h_cand = [ch for ch in cand if ch.hoisted == want_h] or cand
-            s_cand = (
-                [ch for ch in h_cand if ch.shift_max > 0] or h_cand
-                if params.operations[i].inner_shift else h_cand
-            )  # fmt: skip
-            chosen = min(
-                s_cand, key=lambda c: c.costs[-1].duration.upper.nanoseconds if c.costs else 0.0
-            )
-            picks.append(int(chosen.id))
-        return tuple(picks)
-
     n_ops, n_shapes = len(params.operations), len(params.shapes)
     choice_shift_max = tuple(tuple(ch.shift_max for ch in chs) for chs in params.choices)
     shape_floors = tuple(
@@ -193,7 +140,7 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
         allowed=tuple(allowed),
         budget_seconds=max(0.05, budget.microseconds * 1e-6),
         scale=program.objective.scale,
-        hint_choices=hint_choices(),
+        hint_choices=choose_hints(program),
         deferred_ops=frozenset(i for i, op in enumerate(params.operations) if not op.inputs),
         inner_shift_ops=frozenset(i for i, op in enumerate(params.operations) if op.inner_shift),
         metric=program.objective.metric,
@@ -220,12 +167,21 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
                         Duration.from_ticks(pro), Duration.from_ticks(epi),
                     )
                 )  # fmt: skip
-            chosen_tile = max(
-                (params.choices[c.operation][int(c.choice)].tile for c in op_choices), default=1
-            )
+            chosen_tiles = sorted(
+                {
+                    params.choices[c.operation][int(c.choice)].tile
+                    for c in op_choices
+                    if params.choices[c.operation][int(c.choice)].tile > 0
+                }
+            ) or [1]
             axes_t = tuple(
-                (ax, chosen_tile if len(dom) > 1 else (dom[0] if dom else 1))
+                (ax, t)
                 for ax, dom in program.variables.tile_domains
+                for t in (
+                    [t for t in chosen_tiles if t in dom] or [chosen_tiles[-1]]
+                    if len(dom) > 1
+                    else [dom[0] if dom else 1]
+                )
             ) or tuple((axis.name, 1) for axis in params.axes)
             t_choices = tuple(
                 pg.TensorChoice(int(params.operations[c.operation].output), m.output)

@@ -20,6 +20,12 @@ SINGLE_SLICE_FANOUT_RATE = 70e9
 SRAM_FILL_OVERHEAD = Overhead(Duration(0.131), Duration(0.01))
 GATHER_BASE_OVERHEAD = Overhead(Duration(1.4), Duration(0.1))
 GATHER_REQ_OVERHEAD = Overhead(Duration(0.00215), Duration(0.00015))
+VE_SFU_OPS_PER_CYCLE = 2.0
+VE_REDUCE_OPS_PER_CYCLE = 16.0
+VE_SFU_OVERHEAD = Overhead(Duration(2.5), Duration(0.25))
+VE_LOCAL_REDUCE_OVERHEAD = Overhead(Duration(2.0), Duration(0.2))
+VE_INTER_SLICE_OVERHEAD = Overhead(Duration(6.0), Duration(0.6))
+TE_COMMIT_OVERHEAD = Overhead(Duration(2.5), Duration(0.25))
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,26 +73,48 @@ class Pricing:
         return 1.0 + chip.hbm.read_write.nominal / (2.0 * chip.cluster.switch.rate.nominal)
 
     def dpe(self, item: work.Dpe) -> Interval:
-        dpe = self.machine.chip.cluster.pe.tu.dpe
+        chip = self.machine.chip
+        dpe = chip.cluster.pe.tu.dpe
         is_fp8 = item.dtype.dpe_precision == DpePrecision.FP8
         rate = (dpe.fp8 if is_fp8 else dpe.bf16).capped(dpe.peak_fp8 if is_fp8 else dpe.peak_bf16)
+        if item.active_slices is not None and 0 < item.active_slices < chip.slices:
+            rate = rate * (item.active_slices / chip.slices)
         padding = self.pad(item.rows, dpe.array_rows) if item.rows and item.rows > 0 else 1.0
         return ((item.macs * padding) / rate + dpe.launch.interval) * self.stretch()
 
     def ve(self, item: work.Ve) -> Interval:
-        chip = self.machine.chip
+        chip, clk = self.machine.chip, self.machine.chip.clock
         ve = chip.cluster.pe.tu.ve
-        peak = chip.slices * ve.ops_per_cycle * chip.clock
         passes = max(1, (item.vrf_slots + ve.vrf_slots - 1) // ve.vrf_slots)
-        return item.ops / Rate(peak, 0.03, peak) + ve.reduction_latency * passes
+        inter = VE_INTER_SLICE_OVERHEAD.interval if item.inter_slice else Interval.ZERO
+        if item.slice_ops is None and item.sfu_ops == 0 and item.reduce_stages == 0:
+            peak = chip.slices * ve.ops_per_cycle * clk
+            return item.ops / Rate(peak, 0.03, peak) + ve.reduction_latency * passes + inter
+        sl_ops = item.slice_ops if item.slice_ops is not None else max(1, item.ops // chip.slices)
+        sr, sf, rr = (
+            ve.ops_per_cycle * clk, VE_SFU_OPS_PER_CYCLE * clk, VE_REDUCE_OPS_PER_CYCLE * clk,
+        )  # fmt: skip
+        total = (sl_ops * item.linear_stages) / Rate(sr, 0.03, sr) + ve.reduction_latency * passes
+        if item.sfu_ops > 0:
+            sfu_iv = (sl_ops * item.sfu_ops) / Rate(sf, 0.05, sf) + VE_SFU_OVERHEAD * item.sfu_ops
+            total = total + sfu_iv
+        if item.reduce_stages > 0:
+            red_iv = (sl_ops * item.reduce_stages) / Rate(
+                rr, 0.05, rr
+            ) + VE_LOCAL_REDUCE_OVERHEAD * item.reduce_stages
+            total = total + red_iv
+        return total + inter
 
     def te(self, item: work.Te) -> Interval:
-        chip = self.machine.chip
-        tu = chip.cluster.pe.tu
-        peak = chip.slices * tu.te.bytes_per_cycle * chip.clock
+        chip, tu = self.machine.chip, self.machine.chip.cluster.pe.tu
         max_rows = tu.te.max_rows(item.dtype.bits)
         passes = max(1, (item.in_rows + max_rows - 1) // max_rows)
-        return item.bytes_count / Rate(peak, 0.03, peak) + tu.ve.reduction_latency * (passes - 1)
+        lat = tu.ve.reduction_latency * (passes - 1)
+        if item.slice_bytes is not None:
+            sr = tu.te.bytes_per_cycle * chip.clock
+            return item.slice_bytes / Rate(sr, 0.03, sr) + TE_COMMIT_OVERHEAD.interval + lat
+        peak = chip.slices * tu.te.bytes_per_cycle * chip.clock
+        return item.bytes_count / Rate(peak, 0.03, peak) + lat
 
     def hbm(self, item: work.Hbm) -> Interval:
         chip = self.machine.chip
@@ -188,12 +216,8 @@ class Pricing:
 
     def link(self, item: work.Link) -> Interval:
         link = self.machine.interconnect
-        extra_hops = max(0, item.chips - 2)
-        return (
-            item.bytes_count / link.rate.capped(link.peak)
-            + link.sync.interval
-            + self.machine.chip.dma.sync.interval * extra_hops
-        )
+        extra = self.machine.chip.dma.sync.interval * max(0, item.chips - 2)
+        return item.bytes_count / link.rate.capped(link.peak) + link.sync.interval + extra
 
     def price(self, item: work.Item) -> Interval:
         """Dispatches one hardware-block `item` to its physical pricing method."""

@@ -173,7 +173,7 @@ def solve_space(
         if key in lb_cache:
             return lb_cache[key]
         f0 = f0_cache.setdefault(key, fast_floor(cand, schedule, visa, query))
-        if query.expired(0.0) and key not in programs:
+        if query.expired(0.2) and key not in programs:
             return f0
         lb_cache[key] = max(f0, program_floor(get_program(cand)))
         return lb_cache[key]
@@ -197,12 +197,12 @@ def solve_space(
         state[0] = idx + 1
         rem_b, left = query.remaining().microseconds, max(1, total - idx)
         if idx == 0:
-            base_share = rem_b if not has_alt else max(rem_b * 0.48, rem_b / left)
-            floor_b = min(query.budget.microseconds, 350_000.0)
+            base_share = rem_b if not has_alt else max(rem_b * 0.55, rem_b / left)
+            floor_b = min(query.budget.microseconds, 500_000.0)
             sub_b = Duration(max(floor_b, min(rem_b, base_share)))
         else:
-            floor_us = 580_000.0 if cand.fission else 250_000.0
-            sub_b = Duration(min(max(floor_us, rem_b / left), max(floor_us, rem_b)))
+            floor_us = min(rem_b, 400_000.0 if cand.fission else 200_000.0)
+            sub_b = Duration(max(50_000.0, min(rem_b, max(floor_us, rem_b / left))))
         program = get_program(cand)
         match solver(program, sub_b):
             case RegionSolution() as res:
@@ -221,7 +221,7 @@ def solve_space(
                 return Invalid(reason)
 
     folded = ops.solve(
-        space, run_step, bound=bound_of, stop=lambda c: not c.fission and query.expired(0.2)
+        space, run_step, bound=bound_of, stop=lambda _: state[0] > 0 and query.expired(0.2)
     )
     if folded.invalid is not None:
         return ModelInvalid(folded.invalid), folded.funnel

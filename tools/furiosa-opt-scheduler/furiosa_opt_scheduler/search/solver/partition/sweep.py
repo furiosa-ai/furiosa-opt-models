@@ -119,13 +119,10 @@ def evaluate_axis(
     same = lower_schedule == upper_schedule and lower_sig == upper_sig
     raw_pts = (lo, hi) if same else collect_breakpoints(lo, hi, tiles, extra=extra)
     must = {lo, hi, *(x for x in extra if lo <= x <= hi)}
-    if len(raw_pts) > 12:
+    if len(raw_pts) > 8:
         pts = tuple(
             x for x in raw_pts
-            if x in must or any(
-                (k := v // t) > 0 and (k & (k - 1)) == 0
-                for t in tiles for v in (x, x - 1) if v > 0 and v % t == 0
-            )
+            if x in must or any(x in (t, t + 1) for t in tiles)
         )  # fmt: skip
     else:
         pts = raw_pts

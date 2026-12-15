@@ -9,6 +9,7 @@ from ortools.sat.python import cp_model
 
 from .modulo import ModelVars
 from .objective import ScaledCap, peak_over
+from .rules import probe_warmstart
 
 if TYPE_CHECKING:
     from . import CspSpec
@@ -37,7 +38,8 @@ def add_warmstart_hint(
         for dur in spec.durations
         if (ticks := dict(dur.table).get(spec.hint_choices[dur.operation])) is not None
     }
-    deferred = {i for i in spec.deferred_ops if 0 <= i < n and succs[i]}
+    is_load = {i for i in spec.deferred_ops if 0 <= i < n and succs[i]}
+    deferred = {i for i in is_load if not preds[i]}
     while add := {
         i for i in range(n) if i not in deferred and succs[i] and preds[i] and preds[i] <= deferred
     }:
@@ -51,15 +53,19 @@ def add_warmstart_hint(
     )
     for d in cap_dm.demands if cap_dm is not None else ():
         ow = d.owner
-        live_out = len(d.ends) > 1 or (bool(d.ends) and d.ends != (ow,))
-        if ow is not None and live_out and (d.choice is None or d.choice == spec.hint_choices[ow]):
+        if (
+            ow is not None
+            and (len(d.ends) > 1 or (bool(d.ends) and d.ends != (ow,)))
+            and (d.choice is None or d.choice == spec.hint_choices[ow])
+        ):
             out_b[ow] = max(out_b[ow], d.amount)
 
     rem, rem_c = (
         {op: set(ps) - deferred for op, ps in preds.items()},
         [len(succs[i]) for i in range(n)],
     )
-    ready = {i for i in range(n) if i not in deferred and not rem[i]}
+    ready_c = {i for i in range(n) if i not in deferred and i not in is_load and not rem[i]}
+    ready_l = {i for i in range(n) if i not in deferred and i in is_load and not rem[i]}
     main_order, serial_order, done = list[int](), list[int](), set[int]()
 
     def emit_def(x: int) -> None:
@@ -73,9 +79,7 @@ def add_warmstart_hint(
         freed = sum(out_b[p] for p in preds[i] if p not in deferred and rem_c[p] == 1)
         return (out_b[i] - freed, i)
 
-    while ready:
-        u = min(ready, key=score)
-        ready.remove(u)
+    def finish(u: int) -> None:
         for dep in sorted(preds[u] & deferred):
             emit_def(dep)
         done.add(u)
@@ -86,7 +90,22 @@ def add_warmstart_hint(
         for v in succs[u]:
             rem[v].discard(u)
             if not rem[v] and v not in deferred and v not in done:
-                ready.add(v)
+                (ready_l if v in is_load else ready_c).add(v)
+
+    while ready_c or ready_l:
+        if ready_c:
+            u = min(ready_c, key=score)
+            ready_c.remove(u)
+            finish(u)
+            continue
+        unb = [
+            (len(rem[c]), c)
+            for c in range(n)
+            if c not in done and c not in deferred and c not in is_load and rem[c] <= ready_l
+        ]
+        for ld in sorted(rem[min(unb)[1]]) if unb else (min(ready_l),):
+            ready_l.discard(ld)
+            finish(ld)
     rest = [i for i in range(n) if i not in done]
     main_order.extend(rest)
     serial_order.extend(rest)
@@ -210,29 +229,8 @@ def add_warmstart_hint(
         spec.choice_shift_max[i][spec.hint_choices[i]] if i in spec.inner_shift_ops else 0
         for i in range(n)
     ]
-    probe = cp_model.CpModel()
-    probe.proto.copy_from(model.proto)
-    for i in range(n):
-        probe.add(mv.choices[i] == spec.hint_choices[i])
-        probe.add(mv.shifts[i] == shifts[i])
-    for s, (st_s, en_s, per_v) in enumerate(scheds):
-        for i in range(n):
-            probe.add(mv.starts[(i, s)] == st_s[i])
-            probe.add(mv.ends[(i, s)] == en_s[i])
-        probe.add(mv.periods[s] == per_v)
-    p_solver = cp_model.CpSolver()
-    p_solver.parameters.max_time_in_seconds = min(0.15, max(0.05, spec.budget_seconds * 0.15))
-    p_solver.parameters.num_workers = 1
-    p_solver.parameters.cp_model_probing_level = 0
-    if p_solver.solve(probe) in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        for v_idx in range(100_000):
-            try:
-                var = model.get_int_var_from_proto_index(v_idx)
-            except (IndexError, ValueError):
-                return
-            model.add_hint(var, p_solver.value(probe.get_int_var_from_proto_index(v_idx)))
+    if probe_warmstart(model, mv, spec, scheds, shifts):
         return
-
     for i, picked in enumerate(spec.hint_choices):
         model.add_hint(mv.choices[i], picked)
         model.add_hint(mv.shifts[i], shifts[i])

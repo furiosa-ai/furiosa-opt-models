@@ -8,10 +8,22 @@ from dataclasses import dataclass, replace
 from ..ir import work
 from ..ir.schedule import Branch, Each, Run, ScheduleIr, Step, method_tu
 from ..ir.visa import VisaIr
+from ..machine import Interval
 
-__all__ = ["Coord", "Event", "EventGraph", "Shape", "branch_levels", "expand"]
+__all__ = [
+    "Coord",
+    "Event",
+    "EventGraph",
+    "SRAM_CONTENTION_BYTES",
+    "Shape",
+    "branch_levels",
+    "dm_copy_pairs",
+    "expand",
+    "sram_lockstep",
+]
 
 Coord = tuple[tuple[str, int], ...]
+SRAM_CONTENTION_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,3 +188,61 @@ def branch_levels(schedule: ScheduleIr, shape: Shape) -> int:
         return total
 
     return walk(schedule.body)
+
+
+def dm_copy_pairs(event_graph: EventGraph) -> dict[int, int]:
+    """Pairs each heavy intra-cluster DM->DM copy with its co-scheduled `Sub` SRAM fill."""
+    pairs: dict[int, int] = {}
+    last_sub: dict[tuple[str, Coord], int] = {}
+    for idx, ev in enumerate(event_graph.events):
+        it = ev.item
+        if not isinstance(it, work.Sram):
+            continue
+        key = (ev.origin, ev.coord)
+        if it.engine is work.Engine.SUB:
+            last_sub[key] = idx
+        elif (
+            it.slice_bytes is None
+            and not it.cross_cluster
+            and it.bytes_count >= SRAM_CONTENTION_BYTES
+            and (sub_idx := last_sub.get(key)) is not None
+        ):
+            pairs[sub_idx] = idx
+    return pairs
+
+
+def sram_lockstep(
+    events: tuple[Event, ...],
+    windows: tuple[tuple[Interval, Interval], ...],
+    paired_dm: dict[int, int],
+) -> dict[int, int]:
+    """Maps each bank-contended `Sub` SRAM fill to its concurrent heavy DM->DM copy index."""
+    dm_wins = [
+        (idx, windows[idx][0], windows[idx][1])
+        for idx, ev in enumerate(events)
+        if isinstance(ev.item, work.Sram)
+        and ev.item.slice_bytes is None
+        and not ev.item.cross_cluster
+        and ev.item.bytes_count >= SRAM_CONTENTION_BYTES
+    ]
+    if not dm_wins:
+        return {}
+    locks: dict[int, int] = dict(paired_dm)
+    paired_targets = set(paired_dm.values())
+    for idx, ev in enumerate(events):
+        if idx in locks or not (
+            isinstance(ev.item, work.Sram) and ev.item.engine is work.Engine.SUB
+        ):
+            continue
+        st, en = windows[idx]
+        hit = [
+            (dm_i, de)
+            for dm_i, ds, de in dm_wins
+            if dm_i != idx
+            and dm_i not in paired_targets
+            and de.upper > st.lower
+            and ds.lower < en.upper
+        ]
+        if hit:
+            locks[idx] = max(hit, key=lambda w: w[1].midpoint.microseconds)[0]
+    return locks

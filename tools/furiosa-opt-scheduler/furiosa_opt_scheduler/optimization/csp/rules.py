@@ -15,7 +15,7 @@ from .modulo import ModelVars
 if TYPE_CHECKING:
     from . import CspAllowed, CspPrecedence, CspSpec
 
-__all__ = ["ShiftBounds", "ShiftScope", "add_rules", "build_vars"]
+__all__ = ["ShiftBounds", "ShiftScope", "add_rules", "build_vars", "probe_warmstart"]
 
 
 class ShiftScope(StrEnum):
@@ -165,3 +165,48 @@ def add_rules(model: cp_model.CpModel, spec: CspSpec, mv: ModelVars) -> None:
         add_precedence(prec, idx)
     for idx, cap in enumerate(spec.capacities):
         add_capacity(model, spec, cap, idx, mv)
+
+
+def probe_warmstart(
+    model: cp_model.CpModel,
+    mv: ModelVars,
+    spec: CspSpec,
+    scheds: list[tuple[list[int], list[int], int]],
+    shifts: list[int],
+) -> bool:
+    """Completes a full-model CP-SAT warm-start hint via a fast pinned-choice probe."""
+    n = spec.num_ops
+
+    def attempt(cand_shifts: list[int] | None, pin_times: bool, limit_s: float) -> bool:
+        probe = cp_model.CpModel()
+        probe.proto.copy_from(model.proto)
+        for i in range(n):
+            probe.add(mv.choices[i] == spec.hint_choices[i])
+            if cand_shifts is not None:
+                probe.add(mv.shifts[i] == cand_shifts[i])
+        if pin_times:
+            for s, (st_s, en_s, per_v) in enumerate(scheds):
+                for i in range(n):
+                    probe.add(mv.starts[(i, s)] == st_s[i])
+                    probe.add(mv.ends[(i, s)] == en_s[i])
+                probe.add(mv.periods[s] == per_v)
+        ps = cp_model.CpSolver()
+        ps.parameters.max_time_in_seconds = limit_s
+        ps.parameters.num_workers = 1
+        ps.parameters.cp_model_probing_level = 0
+        if ps.solve(probe) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            return False
+        for v_idx in range(100_000):
+            try:
+                var = model.get_int_var_from_proto_index(v_idx)
+            except (IndexError, ValueError):
+                return True
+            model.add_hint(var, ps.value(probe.get_int_var_from_proto_index(v_idx)))
+        return True
+
+    pin_t = min(0.15, max(0.05, spec.budget_seconds * 0.12))
+    if attempt(shifts, True, pin_t):
+        return True
+    return spec.budget_seconds >= 0.6 and attempt(
+        None, False, min(0.20, spec.budget_seconds * 0.15)
+    )

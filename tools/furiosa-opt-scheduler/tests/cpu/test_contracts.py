@@ -3659,3 +3659,241 @@ def test_balanced_branch_tree_depth_and_dispatch_cost() -> None:
     tl_bal = cost.estimate(s_bal, cost.Shape((("Row", 256),)), m, visa=vir)
     delta_us = tl_lin.total.midpoint.microseconds - tl_bal.total.midpoint.microseconds
     assert 4.5 <= delta_us <= 6.0
+
+
+def test_same_chip_dram_copy_lowers_to_hbm_and_cross_chip_redist_to_link(tmp_path: Path) -> None:
+    """Same-chip `Dram->Dram` lowers to `work.Hbm`; cross-chip redist lowers to `work.Link`."""
+    dram_shape = {
+        "region": "Dram",
+        "mappings": {
+            "Chip": {"Symbol": {"symbol": "ChipAxis", "size": 2}},
+            "InSlice": {"Broadcast": {"size": 2_621_440}},
+        },
+    }
+    sram_shape = {
+        "region": "Sram",
+        "mappings": {
+            "Chip": {"Symbol": {"symbol": "ChipAxis", "size": 2}},
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {"Broadcast": {"size": 160}},
+            "InSlice": {"Broadcast": {"size": 256}},
+        },
+    }
+    doc = {
+        "launches": [["step", {"chip": 2}]],
+        "functions": {
+            "step": {
+                "body": [
+                    {
+                        "metadata": {"origin": "store_row"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Dram",
+                                        "output_buffer_type": "Dram",
+                                        "input_shape": dram_shape,
+                                        "input_element_type": "Bfloat16",
+                                        "output_shape": dram_shape,
+                                        "output_element_type": "Bfloat16",
+                                    },
+                                    "output": {"Fresh": 1},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "tp_allreduce"},
+                        "kind": {
+                            "TensorOp": {
+                                "TensorDmaSramRedistribute": {
+                                    "args": {
+                                        "sources": [
+                                            {"placement": {"chip": 1, "cluster": 0}},
+                                            {"placement": {"chip": 1, "cluster": 1}},
+                                            {"placement": {"chip": 0, "cluster": 0}},
+                                            {"placement": {"chip": 0, "cluster": 1}},
+                                        ],
+                                        "output_element_type": "Bfloat16",
+                                        "output_shape": sram_shape,
+                                    },
+                                    "output": {"Fresh": 2},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "cl_swap"},
+                        "kind": {
+                            "TensorOp": {
+                                "TensorDmaSramRedistribute": {
+                                    "args": {
+                                        "sources": [
+                                            {"placement": {"chip": 0, "cluster": 1}},
+                                            {"placement": {"chip": 0, "cluster": 0}},
+                                            {"placement": {"chip": 1, "cluster": 1}},
+                                            {"placement": {"chip": 1, "cluster": 0}},
+                                        ],
+                                        "output_element_type": "Bfloat16",
+                                        "output_shape": sram_shape,
+                                    },
+                                    "output": {"Fresh": 3},
+                                }
+                            }
+                        },
+                    },
+                ]
+            }
+        },
+    }
+    path = tmp_path / "dram_redist.visa.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    loaded = visa.load(path)
+    assert isinstance(loaded, Ok)
+    vir = loaded.value
+    m = Machine(chips=2)
+
+    store_items = vir.by_origin("store_row")
+    assert len(store_items) == 1 and isinstance(store_items[0], work.Hbm)
+    assert store_items[0].engine is work.Engine.TDMA
+    assert store_items[0].direction is work.HbmDirection.RW
+    store_us = cost.duration(store_items[0], MemoryContention.CONTENDED, m).midpoint.microseconds
+    assert 12.0 <= store_us <= 25.0
+
+    ar_items = vir.by_origin("tp_allreduce")
+    assert len(ar_items) == 1 and isinstance(ar_items[0], work.Link)
+    assert ar_items[0].kind is work.LinkKind.CHIP_SYNC
+
+    swap_items = vir.by_origin("cl_swap")
+    assert len(swap_items) == 1 and isinstance(swap_items[0], work.Sram)
+    assert swap_items[0].cross_cluster is True
+
+
+def test_sub_sram_fill_bank_contention_with_heavy_dm_copy() -> None:
+    """`Sub` `StoTrf`/`StoVrf` runs on `Engine.SUB` and locks to concurrent heavy DM->DM copies."""
+    m = Machine()
+    trf_fill = work.Sram("trf_fill", 512 * 24 * 1024, 8, False, slice_bytes=24 * 1024)
+    assert trf_fill.engine is work.Engine.SUB
+    trf_us = cost.duration(trf_fill, MemoryContention.UNCONTENDED, m).midpoint.microseconds
+    assert 1.5 <= trf_us <= 2.0
+
+    vrf_fill = work.Sram("vrf_scales", 1_392_640, 8, False, slice_bytes=4352)
+    dm_copy = work.Sram("wt_copy", 44_564_480, 6, False, active_slices=320)
+    assert vrf_fill.engine is work.Engine.SUB
+    assert dm_copy.engine is work.Engine.TDMA
+
+    solo_vrf = cost.duration(vrf_fill, MemoryContention.UNCONTENDED, m).midpoint.microseconds
+    solo_dm = cost.duration(dm_copy, MemoryContention.UNCONTENDED, m).midpoint.microseconds
+    assert solo_vrf < 1.0 and solo_dm > 70.0
+
+    spans, _, conv = cost.simulate(work.Graph((vrf_fill, dm_copy), ()), m, Interval.ZERO)
+    assert conv is cost.Convergence.CONVERGED
+    vrf_span = next(sp for sp in spans if sp.origin == "vrf_scales")
+    assert vrf_span.engine is work.Engine.SUB
+    vrf_dur = vrf_span.end.midpoint.microseconds - vrf_span.start.midpoint.microseconds
+    assert vrf_dur >= solo_dm * 0.95
+
+
+def test_ve_sfu_inter_slice_and_te_commit_pricing(tmp_path: Path) -> None:
+    """FP32 SFU ops, local/inter-slice reductions, and `commit_transposed` outprice linear VE."""
+    m = Machine()
+    uncont = MemoryContention.UNCONTENDED
+    vau_shape = {
+        "shape": [
+            ["Chip", [{"Axis": {"axis": {"size": 2}}}]],
+            ["Cluster", [{"Axis": {"axis": {"size": 2}}}]],
+            ["Partitioning", [{"Axis": {"axis": {"size": 160}}}]],
+            ["InSlice", [{"Axis": {"axis": {"size": 1024}}}]],
+        ]
+    }
+    te_shape = {
+        "region": "Sram",
+        "mappings": {
+            "Chip": {"Symbol": {"symbol": "ChipAxis", "size": 2}},
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {"Broadcast": {"size": 160}},
+            "InSlice": {"Broadcast": {"size": 1024}},
+        },
+    }
+    doc = {
+        "launches": [["step", {"chip": 2}]],
+        "functions": {
+            "step": {
+                "body": [
+                    {
+                        "metadata": {"origin": "ve_linear"},
+                        "kind": {
+                            "TensorOp": {
+                                "Tu": {
+                                    "args": {
+                                        "output_shape": te_shape,
+                                        "output_element_type": "Float32",
+                                        "ve_args": {
+                                            "vau": {
+                                                "input_shape": vau_shape,
+                                                "float_cluster": [{"op": {"MulF": ["Mode01"]}}],
+                                            }
+                                        },
+                                    },
+                                    "output": {"Fresh": 1},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "ve_sfu_red"},
+                        "kind": {
+                            "TensorOp": {
+                                "Tu": {
+                                    "args": {
+                                        "output_shape": te_shape,
+                                        "output_element_type": "Float32",
+                                        "ve_args": {
+                                            "vau": {
+                                                "input_shape": vau_shape,
+                                                "fp_div": {"op": {"DivF": "Mode01"}},
+                                                "float_cluster": [{"op": {"Exp": "Mode01"}}],
+                                                "local_reduce": {"op": "LocalReduceAddF"},
+                                            },
+                                            "vru": {
+                                                "nodes": [
+                                                    {
+                                                        "operands_per_branch": [
+                                                            {"rhs": "AdjacentSlice"}
+                                                        ]
+                                                    }
+                                                ]
+                                            },
+                                        },
+                                        "transpose_args": {
+                                            "te_input_shape": te_shape,
+                                            "element_type": "Bfloat16",
+                                        },
+                                    },
+                                    "output": {"Fresh": 2},
+                                }
+                            }
+                        },
+                    },
+                ]
+            }
+        },
+    }
+    path = tmp_path / "ve_sfu_te.visa.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    loaded = visa.load(path)
+    assert isinstance(loaded, Ok)
+    vir = loaded.value
+
+    lin_us = sum(
+        cost.duration(it, uncont, m).midpoint.microseconds for it in vir.by_origin("ve_linear")
+    )
+    sfu_items = vir.by_origin("ve_sfu_red")
+    ve_sfu = next(it for it in sfu_items if isinstance(it, work.Ve))
+    te_commit = next(it for it in sfu_items if isinstance(it, work.Te))
+    assert ve_sfu.sfu_ops == 2 and ve_sfu.reduce_stages == 1 and ve_sfu.inter_slice is True
+    assert te_commit.slice_bytes == 2048
+
+    sfu_us = sum(cost.duration(it, uncont, m).midpoint.microseconds for it in sfu_items)
+    assert sfu_us > lin_us * 5.0
+    assert cost.duration(te_commit, uncont, m).midpoint.microseconds >= 2.0

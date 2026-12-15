@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from pydantic import Field
 
 from ..schema import InputModel
+from .ve import RawVauArgs
 
 if TYPE_CHECKING:
     from .schema import RawVisaShape
@@ -215,6 +216,7 @@ class RawVeSignature(InputModel):
 
 class RawVeArgs(InputModel):
     signature: RawVeSignature | None = None
+    vau: RawVauArgs | None = None
     vru: RawVruArgs | None = None
     inter_slice: bool = False
 
