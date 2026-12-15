@@ -53,17 +53,44 @@ def test_engine_generation_waits_for_hicache_load_completion(monkeypatch) -> Non
     assert sleep.call_count == 2
 
 
+def test_engine_generation_waits_for_latest_hicache_load_without_batch_index(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from furiosa_opt_sglang import cache as cache_module
+
+    finish_event = Mock()
+    finish_event.query.side_effect = [False, True]
+    cache = cache_module.Cache.__new__(cache_module.Cache)
+    cache.layer_transfer_counter = SimpleNamespace(
+        consumer_index=-1,
+        producer_index=1,
+        events=[
+            SimpleNamespace(finish_event=Mock()),
+            SimpleNamespace(finish_event=finish_event),
+        ],
+    )
+    sleep = Mock()
+    monkeypatch.setattr(cache_module.time, "sleep", sleep)
+
+    cache.wait_for_hicache_load(-1)
+
+    assert finish_event.query.call_count == 2
+    finish_event.synchronize.assert_called_once_with()
+    assert sleep.call_count == 1
+
+
 def test_engine_generation_skips_hicache_wait_without_a_consumer() -> None:
     from unittest.mock import Mock
 
     from furiosa_opt_sglang.cache import Cache
 
     cache = Cache.__new__(Cache)
-    cache.layer_transfer_counter = Mock()
+    cache.layer_transfer_counter = Mock(consumer_index=-1, producer_index=-1, events=[])
 
     cache.wait_for_hicache_load(-1)
 
-    cache.layer_transfer_counter.events.assert_not_called()
+    assert cache.layer_transfer_counter.events == []
 
 
 @pytest.mark.parametrize("coalescing", [False, True], ids=["direct", "coalesced"])

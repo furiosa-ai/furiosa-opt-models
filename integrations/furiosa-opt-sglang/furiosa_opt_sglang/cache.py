@@ -140,10 +140,34 @@ class Cache(KVCache):
         and does not call those tensor accessors, so its generation path must honor
         the same per-batch load fence explicitly.
         """
-        if consumer_index < 0 or self.layer_transfer_counter is None:
+        requested_consumer_index = consumer_index
+        counter = self.layer_transfer_counter
+        if counter is None:
+            trace_transfer(
+                "hicache.load.wait.skip",
+                consumer_index=requested_consumer_index,
+                reason="missing_counter",
+            )
             return
-        finish_event = self.layer_transfer_counter.events[consumer_index].finish_event
-        counter_consumer_index = self.layer_transfer_counter.consumer_index
+        producer_fallback = False
+        if consumer_index < 0:
+            # An overlapping forward can arrive after the scheduler has cleared
+            # its per-batch index while the most recently submitted load is still
+            # completing. The producer ring only reuses a slot after it is ready,
+            # so its current slot is a safe conservative fence in that case.
+            consumer_index = counter.producer_index
+            producer_fallback = consumer_index >= 0
+            if consumer_index < 0:
+                trace_transfer(
+                    "hicache.load.wait.skip",
+                    consumer_index=requested_consumer_index,
+                    counter_consumer_index=counter.consumer_index,
+                    producer_index=counter.producer_index,
+                    reason="no_consumer_or_active_producer",
+                )
+                return
+        finish_event = counter.events[consumer_index].finish_event
+        counter_consumer_index = counter.consumer_index
         started = time.monotonic()
         deadline = started + HICACHE_LOAD_WAIT_TIMEOUT_SECONDS
         while not finish_event.query():
@@ -151,8 +175,10 @@ class Cache(KVCache):
             if remaining <= 0:
                 trace_transfer(
                     "hicache.load.wait.timeout",
+                    requested_consumer_index=requested_consumer_index,
                     consumer_index=consumer_index,
                     counter_consumer_index=counter_consumer_index,
+                    producer_fallback=producer_fallback,
                     event_id=id(finish_event),
                     wait_seconds=time.monotonic() - started,
                 )
@@ -165,8 +191,10 @@ class Cache(KVCache):
         finish_event.synchronize()
         trace_transfer(
             "hicache.load.wait.complete",
+            requested_consumer_index=requested_consumer_index,
             consumer_index=consumer_index,
             counter_consumer_index=counter_consumer_index,
+            producer_fallback=producer_fallback,
             event_id=id(finish_event),
             wait_seconds=time.monotonic() - started,
         )
