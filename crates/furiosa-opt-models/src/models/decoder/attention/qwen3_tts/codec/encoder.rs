@@ -524,11 +524,6 @@ impl<W: AxisName, H: AxisName, D: AxisName> Stage<W, H, D> {
     }
 }
 
-/// The speech-tokenizer encoder runs in BF16, so its convolution biases round with their weights.
-fn round_bias(value: f32) -> f32 {
-    bf16::from_f32(value).to_f32()
-}
-
 impl Layer {
     fn read(cx: &mut Context<'_>, from: &Checkpoint, at: &str) -> Result<Self, LoadError> {
         let (hidden, heads, inner) = (Hidden::SIZE, Heads::SIZE, Inner::SIZE);
@@ -604,6 +599,11 @@ impl Layer {
             fc2,
         })
     }
+}
+
+/// The speech-tokenizer encoder runs in BF16, so its convolution biases round with their weights.
+fn round_bias(value: f32) -> f32 {
+    bf16::from_f32(value).to_f32()
 }
 
 /// The coefficient of a causal convolution of `taps` taps, `stride` samples apart, over rows of
