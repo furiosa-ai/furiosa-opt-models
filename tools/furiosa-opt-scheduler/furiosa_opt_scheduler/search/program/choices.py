@@ -13,7 +13,7 @@ from ...ir.schedule import layout as ly
 from ...ir.schedule import method as sm
 from ...ir.visa import VisaIr
 from ...ir.work import Engine, MemorySpace
-from ...machine import Machine, MemoryContention
+from ...machine import Compiler, Machine, MemoryContention
 from ..space import dominance, ops
 from . import loops, tiling
 from .assignment import Choice, ChoiceId
@@ -46,7 +46,7 @@ class ChoiceDomain:
     machine: Machine
     has_loop: bool
     count_bounds: Mapping[str, int] = field(default_factory=dict[str, int])
-    dm_limit: int = 0
+    compiler: Compiler = field(default_factory=Compiler)
     split_axes: frozenset[str] = frozenset()
     lifted_origins: Mapping[str, tuple[Each, int]] = field(
         default_factory=dict[str, tuple[Each, int]]
@@ -70,7 +70,7 @@ def build_choices(
     n_tiled, n_sh = len(domain.tiled), len(domain.shapes)
     pe = domain.machine.chip.cluster.pe
     sram, narrow = pe.sram, pe.tu.te.narrow_rows
-    dm_lim = domain.dm_limit or domain.machine.chip.dm
+    dm_lim = domain.compiler.dm_limit(domain.machine)
 
     def for_op(site: RunSite, op: Operation, is_indirect: bool) -> tuple[Choice, ...]:
         run = site.run
@@ -89,7 +89,11 @@ def build_choices(
             for it in items
         )
         pure_io = bool(items) and all(isinstance(it, work.Hbm | work.Link) for it in items)
-        has_orig = op.named in visa.origin_peak_dm or op.named in visa.origin_output_dm
+        has_orig = (
+            op.named in visa.origin_peak_dm
+            or op.named in visa.origin_output_dm
+            or op.named in visa.origin_peak_ppns
+        )
         origin_key = op.named if has_orig else run.bind
         io_mem = (
             MemorySpace.DM
@@ -150,7 +154,7 @@ def build_choices(
         real_opts: tuple[tuple[TensorRealization, ...] | None, ...] = reals or (None,)
         ctx = OpContext(
             op.named, origin_key, items, dm_al, ax_keys, has_hbm, has_dpe, has_sw, is_dma,
-            has_dm, is_inv, is_carry, site.outer_layers, eng, visa, domain.machine,
+            has_dm, is_inv, is_carry, site.outer_layers, eng, visa, domain.machine, domain.compiler,
         )  # fmt: skip
         axis_dep = each is not None and not is_inv and each.axis in {ax for ax, _ in run.axes}
         in_e = site.enclosing[-1] if site.enclosing else None

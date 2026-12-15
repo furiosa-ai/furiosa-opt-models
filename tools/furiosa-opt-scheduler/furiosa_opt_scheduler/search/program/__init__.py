@@ -13,7 +13,7 @@ from .assignment import (
     TensorChoice,
 )
 from .build import build
-from .law import AllowedKind, Law, ResourceId
+from .law import AllowedKind, Law, ResourceId, ppn_subunits
 from .loops import HoistKind, RunSite
 from .model import (
     Axis,
@@ -85,6 +85,7 @@ __all__ = [
     "fission",
     "law",
     "loops",
+    "ppn_subunits",
     "resolve_target",
     "spacetime",
     "split_axis",

@@ -222,7 +222,7 @@ def build(
     )
     domain = ch_mod.ChoiceDomain(
         tiled, tile_opts, raw_shapes, envelope, resolved.machine, has_loop,
-        c_bounds, resolved.compiler.dm_limit(resolved.machine), split_axes, lifted_origins,
+        c_bounds, resolved.compiler, split_axes, lifted_origins,
     )  # fmt: skip
     op_choices = ch_mod.build_choices(sites, operations, visa, layouts, domain)
     params = Parameters(
@@ -233,7 +233,7 @@ def build(
             emit.allowed_laws(sites, op_choices, tile_opts),
             emit.duration_laws(op_choices, len(shapes)),
             emit.precedence_laws(params, sites, visa),
-            emit.capacity_laws(params, sites, resolved.compiler),
+            emit.capacity_laws(params, sites, resolved.compiler, visa),
         )
     )
     tile_domains = tuple((each.axis, tile_opts[k]) for k, each in enumerate(tiled)) or tuple(

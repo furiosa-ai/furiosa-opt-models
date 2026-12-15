@@ -28,9 +28,10 @@ from furiosa_opt_scheduler.ir.schedule import (
     Operand,
     OpRole,
     Run,
+    SwitchMethod,
     Tu,
 )
-from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor, TrfTensor
+from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, Forwarding, HbmTensor, TrfTensor
 from furiosa_opt_scheduler.ir.visa.span import CallerSpan, pick_callsite
 from furiosa_opt_scheduler.machine import Compiler, Duration, Interval, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import fit, measure
@@ -4171,3 +4172,184 @@ def test_pipelined_each_count_decrement_and_tie_breaker() -> None:
     tiled_src = schedule.render(tiled_sched)
     assert "ValidCount::new(rows.get().saturating_sub(16), rows.name())" in tiled_src
     assert ScheduleIr.model_validate_json(tiled_sched.model_dump_json()) == tiled_sched
+
+
+def test_order_bundles_pcie_window_tdma_before_sibling_and_sub_after_tdma() -> None:
+    """Open `PdmaMethod` windows emit ready `TdmaMethod` before sibling `MAIN` and `SUB`."""
+    position = (Index(var="l"),)
+    shifted_position = (Index(var="l", shift=1),)
+
+    def make_choice(dm_bytes: int, unit: work.ComputeUnit = work.ComputeUnit.MAIN) -> Choice:
+        return Choice(
+            ChoiceId(0),
+            unit,
+            MemoryContention.UNCONTENDED,
+            work.MemorySpace.DM,
+            1,
+            False,
+            1,
+            (ShapeCost(Interval.ZERO, out_dm=dm_bytes),),
+        )
+
+    zero_choice = make_choice(0)
+    pcie_run = Run(
+        bind="pcie_run", op="LinkPcie", named="pcie_run", position=position, operands=(),
+        output="pcie_run", dma=Dma.PCIE,
+    )  # fmt: skip
+    local_load = Run(
+        bind="local_load", op="LoadLocal", named="local_load", position=position, operands=(),
+        output="local_load", dma=Dma.TENSOR,
+    )  # fmt: skip
+    sibling_main = Run(
+        bind="sibling_main", op="SiblingMain", named="sibling_main", position=position,
+        operands=(Operand(name="local_load"),), output="sibling_main", tu=Tu.MAIN,
+    )  # fmt: skip
+    large_load = Run(
+        bind="large_load", op="LoadLarge", named="large_load", position=position, operands=(),
+        output="large_load", dma=Dma.TENSOR,
+    )  # fmt: skip
+    medium_load = Run(
+        bind="medium_load", op="LoadMedium", named="medium_load", position=position, operands=(),
+        output="medium_load", dma=Dma.TENSOR,
+    )  # fmt: skip
+    shifted_load = Run(
+        bind="shifted_load_next", op="LoadShifted", named="shifted_load",
+        position=shifted_position, operands=(), output="shifted_load_next", dma=Dma.TENSOR,
+    )  # fmt: skip
+    barrier_run = Run(
+        bind="barrier_run", op="WriteBarrier", named="barrier_run", position=position,
+        operands=(Operand(name="pcie_run"), Operand(name="sibling_main")),
+        output="barrier_run", tu=Tu.MAIN,
+    )  # fmt: skip
+    window_plans = {
+        ("pcie_run", "pcie_run"): RunPlan(zero_choice, shift=0, start=0, dual_unit=False, end=160),
+        ("local_load", "local_load"): RunPlan(
+            make_choice(8 << 20), shift=0, start=0, dual_unit=False, end=8
+        ),
+        ("sibling_main", "sibling_main"): RunPlan(
+            zero_choice, shift=0, start=8, dual_unit=False, end=108
+        ),
+        ("large_load", "large_load"): RunPlan(
+            make_choice(32 << 20), shift=0, start=20, dual_unit=False, end=50
+        ),
+        ("medium_load", "medium_load"): RunPlan(
+            make_choice(8 << 20), shift=0, start=12, dual_unit=False, end=20
+        ),
+        ("shifted_load", "shifted_load"): RunPlan(
+            make_choice(16 << 20), shift=1, start=50, dual_unit=False, end=65
+        ),
+        ("barrier_run", "barrier_run"): RunPlan(
+            zero_choice, shift=0, start=160, dual_unit=False, end=165
+        ),
+    }
+    ordered_window = order_bundles(
+        (
+            (pcie_run,),
+            (local_load,),
+            (sibling_main,),
+            (medium_load,),
+            (large_load,),
+            (shifted_load,),
+            (barrier_run,),
+        ),
+        window_plans,
+    )
+    window_binds = [step.bind for step in ordered_window if isinstance(step, Run)]
+    assert window_binds == [
+        "pcie_run",
+        "local_load",
+        "large_load",
+        "shifted_load_next",
+        "medium_load",
+        "sibling_main",
+        "barrier_run",
+    ]
+
+    early_sibling = sibling_main.model_copy(update={"operands": ()})
+    early_plans = {
+        ("pcie_run", "pcie_run"): RunPlan(
+            zero_choice, shift=0, start=100, dual_unit=False, end=220
+        ),
+        ("sibling_main", "sibling_main"): RunPlan(
+            zero_choice, shift=0, start=10, dual_unit=False, end=30
+        ),
+        ("shifted_load", "shifted_load"): RunPlan(
+            make_choice(32 << 20), shift=1, start=130, dual_unit=False, end=160
+        ),
+        ("barrier_run", "barrier_run"): RunPlan(
+            zero_choice, shift=0, start=220, dual_unit=False, end=225
+        ),
+    }
+    ordered_early = order_bundles(
+        ((early_sibling,), (pcie_run,), (shifted_load,), (barrier_run,)), early_plans
+    )
+    early_binds = [step.bind for step in ordered_early if isinstance(step, Run)]
+    assert early_binds == ["pcie_run", "shifted_load_next", "sibling_main", "barrier_run"]
+
+    sub_choice = make_choice(0, work.ComputeUnit.SUB)
+    sub_direct = Run(
+        bind="sub_stage", op="StageSub", named="sub_stage", position=position, operands=(),
+        output="sub_stage", tu=Tu.SUB,
+    )  # fmt: skip
+    sub_switch = Run(
+        bind="sub_switch", op="StageSwitch", named="sub_switch", position=position, operands=(),
+        output="sub_switch", exec_method=SwitchMethod(tu=Tu.SUB, switch=Forwarding()),
+    )  # fmt: skip
+    tdma_load = Run(
+        bind="tdma_load", op="LoadAct", named="tdma_load", position=position, operands=(),
+        output="tdma_load", dma=Dma.TENSOR,
+    )  # fmt: skip
+    tdma_late = Run(
+        bind="tdma_late", op="LoadLate", named="tdma_late", position=position, operands=(),
+        output="tdma_late", dma=Dma.TENSOR,
+    )  # fmt: skip
+    consumer_main = Run(
+        bind="consumer_main", op="Consume", named="consumer_main", position=position,
+        operands=(Operand(name="sub_stage"), Operand(name="tdma_load")),
+        output="consumer_main", tu=Tu.MAIN,
+    )  # fmt: skip
+    late_consumer = Run(
+        bind="late_consumer", op="ConsumeLate", named="late_consumer", position=position,
+        operands=(Operand(name="consumer_main"), Operand(name="tdma_late")),
+        output="late_consumer", tu=Tu.MAIN,
+    )  # fmt: skip
+    sub_plans = {
+        ("sub_stage", "sub_stage"): RunPlan(sub_choice, shift=0, start=0, dual_unit=False, end=10),
+        ("tdma_load", "tdma_load"): RunPlan(
+            make_choice(8 << 20), shift=0, start=5, dual_unit=False, end=25
+        ),
+        ("tdma_late", "tdma_late"): RunPlan(
+            make_choice(8 << 20), shift=0, start=8, dual_unit=False, end=16
+        ),
+        ("consumer_main", "consumer_main"): RunPlan(
+            zero_choice, shift=0, start=50, dual_unit=False, end=80
+        ),
+        ("late_consumer", "late_consumer"): RunPlan(
+            zero_choice, shift=0, start=120, dual_unit=False, end=140
+        ),
+    }
+    ordered_sub = order_bundles(
+        ((sub_direct,), (tdma_load,), (tdma_late,), (consumer_main,), (late_consumer,)),
+        sub_plans,
+    )
+    sub_binds = [step.bind for step in ordered_sub if isinstance(step, Run)]
+    assert sub_binds.index("tdma_load") < sub_binds.index("sub_stage")
+    assert sub_binds.index("sub_stage") < sub_binds.index("tdma_late")
+
+    switch_consumer = consumer_main.model_copy(
+        update={"operands": (Operand(name="sub_switch"), Operand(name="tdma_load"))}
+    )
+    switch_plans = {
+        ("sub_switch", "sub_switch"): RunPlan(
+            sub_choice, shift=0, start=0, dual_unit=False, end=10
+        ),
+        ("tdma_load", "tdma_load"): RunPlan(
+            make_choice(8 << 20), shift=0, start=5, dual_unit=False, end=25
+        ),
+        ("consumer_main", "consumer_main"): RunPlan(
+            zero_choice, shift=0, start=50, dual_unit=False, end=80
+        ),
+    }
+    ordered_switch = order_bundles(((sub_switch,), (tdma_load,), (switch_consumer,)), switch_plans)
+    switch_binds = [step.bind for step in ordered_switch if isinstance(step, Run)]
+    assert switch_binds == ["tdma_load", "sub_switch", "consumer_main"]

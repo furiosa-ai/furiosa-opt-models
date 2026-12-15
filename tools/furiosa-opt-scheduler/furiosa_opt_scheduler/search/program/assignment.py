@@ -42,6 +42,8 @@ class ShapeCost:
     dma_fifo: int = 0
     dm_port: int = 0
     switch: int = 0
+    out_ppn: int = 0
+    scratch_ppn: int = 0
 
 
 @dataclass(frozen=True, slots=True)

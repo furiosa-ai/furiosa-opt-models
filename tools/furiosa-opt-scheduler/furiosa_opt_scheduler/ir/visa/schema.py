@@ -50,7 +50,6 @@ IN_SLICE_AXES = frozenset({
     VisaAxisLevel.TIME, VisaAxisLevel.LANE, VisaAxisLevel.TRF_MAC_ROWS,
 })  # fmt: skip
 SLICE_AXES = frozenset({VisaAxisLevel.CLUSTER, VisaAxisLevel.PARTITIONING, VisaAxisLevel.SLICE})
-
 VisaOpField = Annotated[VisaOpKind | str, Field(union_mode="left_to_right")]
 VisaRegionField = Annotated[VisaRegion | str, Field(union_mode="left_to_right")]
 VisaAxisField = Annotated[VisaAxisLevel | str, Field(union_mode="left_to_right")]
@@ -64,11 +63,10 @@ class RawVisaShape(InputModel):
     def elements(self) -> tuple[int, int]:
         if not self.mappings:
             return (0, 0)
-        chip = VisaAxisLevel.CHIP
-        ex = [(a, max(m.active_size(), 1)) for a, m in self.mappings.items() if a != chip]
-        if not ex:
+        axes = [(a, max(m.active_size(), 1)) for a, m in self.mappings.items() if a != "Chip"]
+        if not axes:
             return (1, 1)
-        return (math.prod(s for _, s in ex), math.prod(s for a, s in ex if a in IN_SLICE_AXES))
+        return (math.prod(s for _, s in axes), math.prod(s for a, s in axes if a in IN_SLICE_AXES))
 
     def byte_size(self, elem_type: Scalar | str | None) -> tuple[int, int]:
         scalar = elem_type if isinstance(elem_type, Scalar) else Scalar.parse(elem_type or "i8")
@@ -138,11 +136,10 @@ class RawOutputSpec(InputModel):
     write_view: RawWriteView | None = Field(default=None, alias="WriteView")
 
     def output_var(self) -> int | None:
+        view = self.write_view
         if isinstance(self.fresh, int):
             return self.fresh
-        if self.fresh is not None:
-            return self.fresh.result
-        return self.write_view.result if self.write_view is not None else None
+        return self.fresh.result if self.fresh is not None else (view.result if view else None)
 
     def write_view_target(self) -> int | None:
         return self.write_view.target if self.write_view is not None else None
@@ -173,8 +170,10 @@ class RawTensorOp(InputModel):
 
     def input_vars(self) -> tuple[int, ...]:
         extra = tuple(self.inputs.values()) if isinstance(self.inputs, dict) else self.inputs or ()
-        direct = (self.input, self.updates, self.indices, self.table, self.valid_length)
-        vals = (*direct, *extra, self.write_view_target())
+        vals = (
+            self.input, self.updates, self.indices, self.table,
+            self.valid_length, *extra, self.write_view_target(),
+        )  # fmt: skip
         return tuple(
             x for v in vals for x in (v if isinstance(v, tuple) else (v,)) if isinstance(x, int)
         )
@@ -243,6 +242,8 @@ class RawLaunchConfig(InputModel):
 class RawVisaDocument(InputModel):
     functions: dict[str, RawVisaFunction] = Field(min_length=1)
     launches: tuple[tuple[str, RawLaunchConfig], ...] = ()
+    origin_peak_ppns: dict[str, Annotated[int, Field(ge=0)]] = Field(default_factory=dict)
+    pinned_outer_ppns: int = Field(default=0, ge=0)
 
 
 for model in (RawFor, RawBranch, RawStatementKind, RawStatement):

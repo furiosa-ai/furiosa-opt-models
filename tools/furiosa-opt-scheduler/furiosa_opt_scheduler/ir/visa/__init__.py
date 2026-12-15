@@ -34,6 +34,14 @@ class VisaIr:
     origin_peak_dm: dict[str, int] = field(default_factory=dict)
     origin_output_dm: dict[str, int] = field(default_factory=dict)
     dm_lives: tuple[DmLive, ...] = ()
+    origin_peak_ppns: dict[str, int] = field(default_factory=dict)
+    pinned_outer_ppns: int = 0
+
+    def __post_init__(self) -> None:
+        if self.pinned_outer_ppns < 0:
+            raise ValueError(f"pinned_outer_ppns must be non-negative: {self.pinned_outer_ppns!r}")
+        if any(val < 0 for val in self.origin_peak_ppns.values()):
+            raise ValueError("origin_peak_ppns values must be non-negative")
 
     @classmethod
     def load(
@@ -128,6 +136,8 @@ class VisaIr:
             new_peak,
             new_out,
             new_lives,
+            remap_dm(self.origin_peak_ppns),
+            self.pinned_outer_ppns,
         )
 
     def join(
@@ -193,5 +203,22 @@ def load(
         return Err(ParseError(path, str(exc)))
     dm_lives = st.live.finalize()
     peak_dm, output_dm = DmLive.origin_dm(dm_lives, fn_name)
+    peak_ppns = (
+        {lookup_origin(k, (), origin_map) or k: v for k, v in doc.origin_peak_ppns.items()}
+        if origin_map
+        else dict(doc.origin_peak_ppns)
+    )
     graph = Graph(tuple(st.items), tuple(st.edges), tuple(st.allocs))
-    return Ok(VisaIr(fn_name, chips, graph, tuple(st.spans), peak_dm, output_dm, dm_lives))
+    return Ok(
+        VisaIr(
+            fn_name,
+            chips,
+            graph,
+            tuple(st.spans),
+            peak_dm,
+            output_dm,
+            dm_lives,
+            peak_ppns,
+            doc.pinned_outer_ppns,
+        )
+    )

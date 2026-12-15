@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 
 from ...ir.visa import VisaIr
 from ...ir.work import ComputeUnit, MemorySpace
 from ...machine import Compiler
 from . import law
-from .assignment import Choice
+from .assignment import Choice, ShapeCost
 from .law import AllowedKind, ResourceId, ShiftScope
 from .loops import HoistKind, RunSite, carry_edges
 from .model import Parameters
@@ -127,14 +127,17 @@ def precedence_laws(
 
 
 def capacity_laws(
-    params: Parameters, sites: Sequence[RunSite], compiler: Compiler | None = None
-) -> Iterator[law.Capacity]:
-    """Yields engine, bus, FIFO, DM, code, TRF, and VRF `Capacity` laws across all shapes."""
+    params: Parameters, sites: Sequence[RunSite],
+    compiler: Compiler | None = None, visa: VisaIr | None = None,
+) -> Iterator[law.Capacity]:  # fmt: skip
+    """Yields engine, bus, FIFO, DM, DM-PPN, code, TRF, and VRF `Capacity` laws across shapes."""
     resolved = compiler or Compiler()
     by_bind = {site.run.bind: i for i, site in enumerate(sites)}
-    chs = params.choices
-    m = params.machine
-    sram = m.chip.cluster.pe.sram
+    chs, m, sram = params.choices, params.machine, params.machine.chip.cluster.pe.sram
+    pinned_ppns = visa.pinned_outer_ppns if visa is not None else 0
+    ppn_lim = resolved.ppn_limit(m)
+    has_ppn = visa is not None and (bool(visa.origin_peak_ppns) or pinned_ppns > 0)
+    ppn_on = ppn_lim > 0 and (resolved.enforce_ppn or has_ppn)
 
     def unit_demands(unit: ComputeUnit) -> tuple[law.Demand, ...]:
         out: list[law.Demand] = []
@@ -151,25 +154,24 @@ def capacity_laws(
                     out.append(law.Demand(i, (i,), 1, int(ch.id)))
         return tuple(out)
 
-    def regfile_demands(s: int, resource: ResourceId) -> tuple[law.Demand, ...]:
-        is_trf = resource == ResourceId.TRF
+    def choice_demands(
+        s: int,
+        pick: Callable[[ShapeCost], int],
+        live_fn: Callable[[Choice], bool] | None = None,
+    ) -> tuple[law.Demand, ...]:
         out: list[law.Demand] = []
         for i, row in enumerate(chs):
             if not row:
                 continue
-            vals = tuple(c.costs[s].trf if is_trf else c.costs[s].vrf for c in row)
+            vals = tuple(pick(c.costs[s]) for c in row)
             if not any(vals):
                 continue
-            first = row[0]
-            live = first.trf_live_to_consumers if is_trf else first.vrf_live_to_consumers
-            ends = (i, *op_consumers(params, i)) if live else (i,)
+            ends = (i, *op_consumers(params, i)) if live_fn and live_fn(row[0]) else (i,)
             if all(v == vals[0] for v in vals):
                 out.append(law.Demand(i, ends, vals[0]))
             else:
                 out.extend(
-                    law.Demand(i, ends, v, int(c.id))
-                    for c, v in zip(row, vals, strict=True)
-                    if v > 0
+                    law.Demand(i, ends, v, int(c.id)) for c, v in zip(row, vals, strict=True) if v
                 )
         return tuple(out)
 
@@ -182,63 +184,59 @@ def capacity_laws(
         if row and (rid := row[0].fixed_engine) is not None:
             fixed[rid].append(i)
 
+    def cost_demands(s: int, pick: Callable[[ShapeCost], int]) -> tuple[law.Demand, ...]:
+        return tuple(
+            law.Demand(i, (i,), a, int(ch.id))
+            for i, row in enumerate(chs) for ch in row if (a := pick(ch.costs[s])) > 0
+        )  # fmt: skip
+
     for s in range(len(params.shapes)):
         for rid, eops in fixed.items():
             if len(eops) >= 2:
                 dems = tuple(law.Demand(o, (o,), 1) for o in eops)
                 yield law.Capacity(f"cap_r{int(rid)}_s{s}", rid, s, 1, dems)
-        hbm_d = tuple(
-            law.Demand(i, (i,), a, int(ch.id))
-            for i, row in enumerate(chs) for ch in row if (a := ch.costs[s].hbm_bus) > 0
-        )  # fmt: skip
-        dm_port_d = tuple(
-            law.Demand(i, (i,), a, int(ch.id))
-            for i, row in enumerate(chs) for ch in row if (a := ch.costs[s].dm_port) > 0
-        )  # fmt: skip
-        sw_d = tuple(
-            law.Demand(i, (i,), a, int(ch.id))
-            for i, row in enumerate(chs) for ch in row if (a := ch.costs[s].switch) > 0
-        )  # fmt: skip
-        fifo_d: list[law.Demand] = []
-        for i, row in enumerate(chs):
-            if not row:
-                continue
-            first = row[0].costs[s].dma_fifo
-            if all(ch.costs[s].dma_fifo == first for ch in row):
-                if first > 0:
-                    fifo_d.append(law.Demand(i, (i,), first))
-            else:
-                fifo_d.extend(
-                    law.Demand(i, (i,), a, int(c.id)) for c in row if (a := c.costs[s].dma_fifo)
-                )
         dm_d: list[law.Demand] = []
-        for i in range(len(params.operations)):
-            site = sites[i]
+        ppn_d: list[law.Demand] = (
+            [law.Demand(None, (), pinned_ppns)] if ppn_on and pinned_ppns > 0 else []
+        )
+        for i, site in enumerate(sites):
             start_op = by_bind.get(site.loop_start_bind) if site.loop_start_bind else None
             end_op = by_bind.get(site.loop_end_bind) if site.loop_end_bind else None
             cons = op_consumers(params, i)
             for ch in chs[i]:
                 cost, cid = ch.costs[s], int(ch.id)
-                if ch.memory is MemorySpace.DM and cost.out_dm > 0:
-                    wrap = ch.shift_max > 0 and not params.operations[i].inner_shift
+                wrap = ch.shift_max > 0 and not params.operations[i].inner_shift
+                if ch.memory is MemorySpace.DM:
                     if ch.hoisted and end_op is not None:
-                        ends = (i, start_op, end_op) if start_op is not None else (i, end_op)
-                        dm_d.append(law.Demand(start_op, ends, cost.out_dm, cid, wrap, i))
+                        start, owner = start_op, i
+                        ends: tuple[int, ...] = (
+                            (i, start_op, end_op) if start_op is not None else (i, end_op)
+                        )
                     else:
-                        dm_d.append(law.Demand(i, (i, *cons), cost.out_dm, cid, wrap))
+                        start, owner, ends = i, None, (i, *cons)
+                    if cost.out_dm > 0:
+                        dm_d.append(law.Demand(start, ends, cost.out_dm, cid, wrap, owner))
+                    if ppn_on and cost.out_ppn > 0:
+                        ppn_d.append(law.Demand(start, ends, cost.out_ppn, cid, wrap, owner))
                 if cost.scratch_dm > 0:
                     dm_d.append(law.Demand(i, (i,), cost.scratch_dm, cid))
+                if ppn_on and cost.scratch_ppn > 0:
+                    ppn_d.append(law.Demand(i, (i,), cost.scratch_ppn, cid))
+        trf_d = choice_demands(s, lambda c: c.trf, lambda c: c.trf_live_to_consumers)
+        vrf_d = choice_demands(s, lambda c: c.vrf, lambda c: c.vrf_live_to_consumers)
+        fifo_d = choice_demands(s, lambda c: c.dma_fifo)
         for rid, name, limit, demands in (
             (ResourceId.MAIN, f"cap_main_s{s}", 1, main_d),
             (ResourceId.SUB, f"cap_sub_s{s}", 1, sub_d),
-            (ResourceId.HBM_BUS, f"cap_hbm_s{s}", 2, hbm_d),
+            (ResourceId.HBM_BUS, f"cap_hbm_s{s}", 2, cost_demands(s, lambda c: c.hbm_bus)),
             (ResourceId.DM, f"cap_dm_s{s}", resolved.dm_limit(m), tuple(dm_d)),
+            (ResourceId.DM_PPN, f"cap_dm_ppn_s{s}", ppn_lim, tuple(ppn_d)),
             (ResourceId.CODE, f"cap_code_s{s}", resolved.code_budget(m), code_d),
-            (ResourceId.DMA_FIFO, f"cap_dma_fifo_s{s}", m.chip.dma.fifo_depth, tuple(fifo_d)),
-            (ResourceId.TRF, f"cap_trf_s{s}", sram.trf, regfile_demands(s, ResourceId.TRF)),
-            (ResourceId.VRF, f"cap_vrf_s{s}", sram.vrf, regfile_demands(s, ResourceId.VRF)),
-            (ResourceId.DM_PORT, f"cap_dm_port_s{s}", 3, dm_port_d),
-            (ResourceId.SWITCH, f"cap_switch_s{s}", 1, sw_d),
+            (ResourceId.DMA_FIFO, f"cap_dma_fifo_s{s}", m.chip.dma.fifo_depth, fifo_d),
+            (ResourceId.TRF, f"cap_trf_s{s}", sram.trf, trf_d),
+            (ResourceId.VRF, f"cap_vrf_s{s}", sram.vrf, vrf_d),
+            (ResourceId.DM_PORT, f"cap_dm_port_s{s}", 3, cost_demands(s, lambda c: c.dm_port)),
+            (ResourceId.SWITCH, f"cap_switch_s{s}", 1, cost_demands(s, lambda c: c.switch)),
         ):
             if demands:
                 yield law.Capacity(name, rid, s, limit, demands)

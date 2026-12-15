@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from ....ir.schedule import Each, Run, Step
 from ....ir.schedule import method as sm
+from ....ir.work import ComputeUnit
 from ...program import Choice
 
 __all__ = ["BundleGraph", "PlanMap", "RunPlan", "build_dag", "lookup_plan"]
@@ -45,6 +46,7 @@ class BundleGraph:
     is_dma: tuple[bool, ...]
     is_pcie: tuple[bool, ...]
     is_comp: tuple[bool, ...]
+    is_sub: tuple[bool, ...]
     crit_tdma: tuple[bool, ...]
     cons_start: tuple[int, ...]
     is_shifted_dma: tuple[bool, ...]
@@ -178,6 +180,7 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
         and not isinstance(r.method, sm.TdmaMethod | sm.PdmaMethod | sm.HbmMulticastMethod)
         for r in single
     )
+    is_sub = tuple(r is not None and sm.method_tu(r.method) is ComputeUnit.SUB for r in single)
     crit_tdma = tuple(
         r is not None
         and isinstance(r.method, sm.TdmaMethod | sm.HbmMulticastMethod | sm.ClusterSwapMethod)
@@ -206,6 +209,7 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
         is_dma=is_dma,
         is_pcie=is_pcie,
         is_comp=is_comp,
+        is_sub=is_sub,
         crit_tdma=crit_tdma,
         cons_start=cons_start,
         is_shifted_dma=is_shifted_dma,

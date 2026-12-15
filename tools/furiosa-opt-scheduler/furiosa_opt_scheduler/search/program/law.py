@@ -26,6 +26,7 @@ __all__ = [
     "Precedence",
     "ResourceId",
     "ShiftScope",
+    "ppn_subunits",
 ]
 
 RESOURCE_LABELS: tuple[str, ...] = (
@@ -42,6 +43,7 @@ RESOURCE_LABELS: tuple[str, ...] = (
     "Vrf",
     "DmPort",
     "Switch",
+    "DmPpn",
 )
 
 
@@ -61,6 +63,7 @@ class ResourceId(IntEnum):
     VRF = 10
     DM_PORT = 11
     SWITCH = 12
+    DM_PPN = 13
 
     @property
     def label(self) -> str:
@@ -76,7 +79,7 @@ class ResourceId(IntEnum):
 
     @property
     def is_dm(self) -> bool:
-        return self == ResourceId.DM
+        return self in (ResourceId.DM, ResourceId.DM_PPN)
 
 
 ENGINE_RESOURCES: frozenset[ResourceId] = frozenset(
@@ -95,11 +98,22 @@ ENGINE_RESOURCES: frozenset[ResourceId] = frozenset(
 MEMORY_RESOURCES: frozenset[ResourceId] = frozenset(
     {
         ResourceId.DM,
+        ResourceId.DM_PPN,
         ResourceId.CODE,
         ResourceId.TRF,
         ResourceId.VRF,
     }
 )
+
+
+def ppn_subunits(bytes_count: int, ppn_bytes: int, subunits: int = 2) -> int:
+    """Converts a DM byte footprint into page-aligned PPN subunits."""
+    if bytes_count <= 0:
+        return 0
+    unit_bytes = max(1, ppn_bytes // subunits)
+    if bytes_count <= unit_bytes:
+        return 1
+    return subunits * ((bytes_count + ppn_bytes - 1) // ppn_bytes)
 
 
 class AllowedKind(StrEnum):

@@ -55,7 +55,26 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
         indep = sum(1 for d, _ in pending_dmas if not (dag.defs_list[d] & e_uses))
         pcie_end = max((dag.ends[p] for p in active_pcie), default=-1)
         pcie_barriers: frozenset[int] = frozenset(c for p in active_pcie for c in dag.adj[p])
-        in_pcie = bool(active_pcie) and dag.is_dma[top] and dag.starts[top] < pcie_end
+        win_dmas: list[int] = []
+        if active_pcie and top not in pcie_barriers and (dag.is_dma[top] or dag.is_comp[top]):
+            safe_end = min(
+                (
+                    dag.starts[k] if not dag.is_each[k] else dag.priorities[k][0]
+                    for k in range(n)
+                    if k not in visited
+                    and not dag.is_dma[k]
+                    and not (dag.is_comp[k] and k not in pcie_barriers)
+                ),
+                default=pcie_end,
+            )
+            win_dmas = [
+                item[2]
+                for item in heap
+                if dag.is_dma[item[2]]
+                and dag.starts[item[2]] < pcie_end
+                and dag.starts[item[2]] <= safe_end
+            ]
+        in_pcie = bool(win_dmas)
         cur: int | None = None
 
         if top in pcie_barriers and rem_each == 0:
@@ -98,23 +117,11 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
             and (rem_each > 1 or rem_dma == 0) and top_wait
         ):  # fmt: skip
             cur = pop_where(lambda idx, target=next_e[2]: idx == target)
-        if cur is None and dag.is_tdma[top] and last_was_dma:
-            cur = pop_where(
-                lambda idx, p=in_pcie, bs=pcie_barriers, pe=pcie_end: (
-                    not dag.is_tdma[idx]
-                    and not dag.is_each[idx]
-                    and (not p or (idx not in bs and dag.starts[idx] < pe))
-                )
-            )
+        if cur is None and dag.is_tdma[top] and last_was_dma and not in_pcie:
+            cur = pop_where(lambda idx: not dag.is_tdma[idx] and not dag.is_each[idx])
             if cur is None and dag.is_dma[top] and last_dma is not None:
-                cur = pop_where(
-                    lambda idx, p=in_pcie, bs=pcie_barriers, pe=pcie_end: (
-                        dag.is_tdma[idx]
-                        and not dag.is_dma[idx]
-                        and (not p or (idx not in bs and dag.starts[idx] < pe))
-                    )
-                )
-                if cur is None and not in_pcie and rem_dma < rem_each - 1:
+                cur = pop_where(lambda idx: dag.is_tdma[idx] and not dag.is_dma[idx])
+                if cur is None and rem_dma < rem_each - 1:
                     pd = dag.defs_list[last_dma]
                     cur = pop_where(
                         lambda idx, p=pd: dag.is_each[idx] and not (p & dag.uses_list[idx])
@@ -152,29 +159,32 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
             elif not any(not dag.is_tdma[it[2]] for it in heap):
                 cur = pop_where(lambda idx: dag.is_tdma[idx] and not dag.is_shifted_dma[idx])
         if cur is None and in_pcie:
-            safe_end = min(
-                (
-                    dag.starts[k] if not dag.is_each[k] else dag.priorities[k][0]
-                    for k in range(n)
-                    if k not in visited and not dag.is_dma[k]
-                ),
-                default=pcie_end,
-            )
-            win_dmas = [
-                item[2]
-                for item in heap
-                if dag.is_dma[item[2]]
-                and dag.starts[item[2]] < pcie_end
-                and dag.starts[item[2]] <= safe_end
-            ]
             local_dmas = [
                 idx for idx in win_dmas if dag.adj[idx] and dag.cons_start[idx] < pcie_end
             ]
             if local_dmas:
                 best = min(local_dmas, key=lambda idx: (dag.cons_start[idx], dag.starts[idx], idx))
                 cur = pop_where(lambda idx, target=best: idx == target)
-            elif win_dmas:
+            else:
                 best = max(win_dmas, key=lambda idx: (dag.dma_weights[idx], -dag.starts[idx], -idx))
+                cur = pop_where(lambda idx, target=best: idx == target)
+        if (
+            cur is None
+            and dag.is_sub[top]
+            and not in_pcie
+            and not last_was_dma
+            and top not in pcie_barriers
+        ):
+            sub_dmas = [
+                item[2]
+                for item in heap
+                if dag.is_dma[item[2]]
+                and dag.shifts[item[2]] == 0
+                and dag.cons_start[item[2]] <= dag.cons_start[top]
+                and (next_e is None or dag.starts[item[2]] <= next_e[0])
+            ]
+            if sub_dmas:
+                best = min(sub_dmas, key=lambda idx: (dag.cons_start[idx], dag.starts[idx], idx))
                 cur = pop_where(lambda idx, target=best: idx == target)
         if cur is None:
             cur = heapq.heappop(heap)[2]

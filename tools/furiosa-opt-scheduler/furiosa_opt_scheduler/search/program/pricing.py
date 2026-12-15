@@ -9,10 +9,11 @@ from ...cost import duration
 from ...ir import work
 from ...ir.visa import VisaIr
 from ...ir.visa.liveness import DmScale
-from ...ir.work import Allocation, Engine, MemorySpace
-from ...machine import Interval, Machine, MemoryContention
+from ...ir.work import Allocation, Engine, MemorySpace, scale_count
+from ...machine import Compiler, Interval, Machine, MemoryContention
+from ...structures.interval import DemandSpan, peak_load
 from .assignment import ShapeCost
-from .law import ResourceId
+from .law import ResourceId, ppn_subunits
 from .spacetime.tensor_space import TensorRealization, realization_delta
 
 __all__ = ["OpContext", "TileMetrics", "price_shape"]
@@ -38,6 +39,7 @@ class OpContext:
     engine: ResourceId | None
     visa: VisaIr
     machine: Machine
+    compiler: Compiler
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,6 +105,30 @@ def price_shape(
         if (ctx.has_dpe and not ctx.has_hbm)
         else int(uses_hbm and ctx.engine == ResourceId.TDMA)
     )
+    ppn_bytes, ppn_units = ctx.compiler.dm_ppn_bytes, ctx.compiler.dm_ppn_subunits
+    single_ppn = ppn_subunits(dm_b, ppn_bytes, ppn_units) if mem is MemorySpace.DM else 0
+    if ctx.origin_key in ctx.visa.origin_peak_ppns:
+        peak_ppn = scale_count(
+            ctx.visa.origin_peak_ppns[ctx.origin_key], 1.0 if ctx.is_inv else tm.dm_scale
+        )
+        if tm.dm_frac < 1.0 and peak_ppn > 0:
+            peak_ppn = max(1, math.ceil(peak_ppn * tm.dm_frac))
+        scratch_ppn = max(0, peak_ppn - single_ppn)
+    elif lives := tuple(lv for lv in ctx.visa.dm_lives if lv.origin == ctx.origin_key):
+        live_spans = (
+            DemandSpan(
+                lv.def_stmt,
+                lv.last_use_stmt + 1,
+                ppn_subunits(lv.scaled_size(tm.dm_scale, ctx.ax_keys), ppn_bytes, ppn_units),
+            )
+            for lv in lives
+        )
+        peak_ppn = peak_load(live_spans)
+        if tm.dm_frac < 1.0 and peak_ppn > 0:
+            peak_ppn = max(1, math.ceil(peak_ppn * tm.dm_frac))
+        scratch_ppn = max(0, peak_ppn - single_ppn)
+    else:
+        scratch_ppn = ppn_subunits(scratch, ppn_bytes, ppn_units)
     return ShapeCost(
         total * trips_eff,
         (dm_b * buf) if mem is MemorySpace.DM else 0,
@@ -113,4 +139,6 @@ def price_shape(
         int((False if rep else ctx.is_dma) or rc.uses_dma or uses_hbm),
         dm_p,
         int(uses_sw),
+        single_ppn * buf,
+        scratch_ppn,
     )

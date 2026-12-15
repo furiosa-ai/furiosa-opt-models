@@ -77,6 +77,7 @@ from furiosa_opt_scheduler.search.program import (
     ResourceId,
     Target,
     build,
+    ppn_subunits,
     spacetime,
 )
 from furiosa_opt_scheduler.search.solver.partition.validate import RegionQuery, SolvedRegion
@@ -3189,3 +3190,224 @@ def test_visa_tensor_dma_sram_redistribute_lowers_to_cross_cluster_sram(tmp_path
     assert items[0].bytes_count == 2 * 256 * 1024 * 2
     assert items[0].active_pes == 8
     assert items[0].active_slices == 512
+
+
+def test_dm_ppn_granularity_saturation_infeasibility_and_carry_routing(tmp_path: Path) -> None:
+    """`ResourceId.DM_PPN` fits 32/32 half-PPNs, rejects 33>32 under 256 MiB, and routes carries."""
+    machine = Machine()
+    assert Compiler().ppn_limit(machine) == 32
+    assert Compiler(sram_reserve=0.125).ppn_limit(machine) == 28
+    ppn_bytes = 16 << 20
+    assert ppn_subunits(0, ppn_bytes, 2) == 0
+    assert ppn_subunits(16 << 10, ppn_bytes, 2) == 1
+    assert ppn_subunits(2 << 20, ppn_bytes, 2) == 1
+    assert ppn_subunits(8 << 20, ppn_bytes, 2) == 1
+    assert ppn_subunits((8 << 20) + 1, ppn_bytes, 2) == 2
+    assert ppn_subunits(16 << 20, ppn_bytes, 2) == 2
+    assert ppn_subunits(32 << 20, ppn_bytes, 2) == 4
+
+    visa_path = tmp_path / "ppn_meta.visa.json"
+    visa_path.write_text(
+        json.dumps(
+            {
+                "functions": {"ppn_meta": {"body": ()}},
+                "origin_peak_ppns": {"heavy_stage": 28},
+                "pinned_outer_ppns": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    parsed_visa = visa.load(visa_path)
+    assert isinstance(parsed_visa, Ok)
+    assert parsed_visa.value.origin_peak_ppns == {"heavy_stage": 28}
+    assert parsed_visa.value.pinned_outer_ppns == 1
+
+    one = Broadcast(size=1)
+
+    def make_dm_tensor(name: str, byte_count: int) -> DmTensor:
+        return DmTensor(
+            name=name,
+            scalar=Scalar.U8,
+            chip=one,
+            cluster=one,
+            slice=one,
+            element=Broadcast(size=byte_count),
+        )
+
+    read_dir = work.HbmDirection.READ
+    pos = (At(step=0),)
+    load_table = Run(
+        bind="table_dm", op="LoadTable", named="load_table", position=pos, operands=(),
+        output="table_dm", dma=Dma.TENSOR,
+    )  # fmt: skip
+    load_weight = Run(
+        bind="weight_dm", op="LoadWeight", named="load_weight", position=pos, operands=(),
+        output="weight_dm", dma=Dma.TENSOR,
+    )  # fmt: skip
+    heavy_sat = Run(
+        bind="heavy_out", op="HeavyStage", named="heavy_stage", position=pos,
+        operands=(Operand(name="table_dm"), Operand(name="weight_dm")),
+        output="heavy_out", tu=Tu.MAIN,
+    )  # fmt: skip
+    sat_schedule = ScheduleIr(
+        family="unit::ppn_sat",
+        chips=1,
+        counts=(),
+        tensors=(make_dm_tensor("table_dm", 8 << 20), make_dm_tensor("weight_dm", 16 << 20)),
+        body=(load_table, load_weight, heavy_sat),
+    )
+    sat_visa = visa.VisaIr(
+        function="ppn_sat",
+        chips=1,
+        graph=work.Graph(
+            (
+                work.Hbm("load_table", 8 << 20, 256, read_dir, work.Engine.TDMA),
+                work.Hbm("load_weight", 16 << 20, 256, read_dir, work.Engine.TDMA),
+                work.Dpe("heavy_stage", 4 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+        origin_peak_dm={"heavy_stage": 224 << 20, "load_table": 8 << 20, "load_weight": 16 << 20},
+        origin_output_dm={"load_table": 8 << 20, "load_weight": 16 << 20},
+        origin_peak_ppns={"heavy_stage": 28},
+        pinned_outer_ppns=1,
+    )
+    envelope = Envelope(())
+    sat_outcome = search.solve(sat_schedule, sat_visa, envelope, machine, Duration.parse("5s"))
+    assert isinstance(sat_outcome, search.Optimal | search.Bounded)
+    assert isinstance(search.verify(sat_outcome, sat_schedule, sat_visa, envelope, machine), Ok)
+
+    load_extra = Run(
+        bind="extra_dm", op="LoadExtra", named="load_extra", position=pos, operands=(),
+        output="extra_dm", dma=Dma.TENSOR,
+    )  # fmt: skip
+    heavy_overflow = heavy_sat.model_copy(
+        update={
+            "operands": (
+                Operand(name="table_dm"),
+                Operand(name="weight_dm"),
+                Operand(name="extra_dm"),
+            )
+        }
+    )
+    overflow_schedule = ScheduleIr(
+        family="unit::ppn_overflow",
+        chips=1,
+        counts=(),
+        tensors=(
+            make_dm_tensor("table_dm", 8 << 20),
+            make_dm_tensor("weight_dm", 16 << 20),
+            make_dm_tensor("extra_dm", 2 << 20),
+        ),
+        body=(load_table, load_weight, load_extra, heavy_overflow),
+    )
+    overflow_items = (
+        *sat_visa.graph.items,
+        work.Hbm("load_extra", 2 << 20, 256, read_dir, work.Engine.TDMA),
+    )
+    overflow_visa = visa.VisaIr(
+        function="ppn_overflow",
+        chips=1,
+        graph=work.Graph(overflow_items, ()),
+        origin_peak_dm={
+            "heavy_stage": 224 << 20,
+            "load_table": 8 << 20,
+            "load_weight": 16 << 20,
+            "load_extra": 2 << 20,
+        },
+        origin_output_dm={"load_table": 8 << 20, "load_weight": 16 << 20, "load_extra": 2 << 20},
+        origin_peak_ppns={"heavy_stage": 28},
+        pinned_outer_ppns=1,
+    )
+    overflow_program = build(overflow_schedule, overflow_visa, envelope, machine)
+    ppn_laws = [
+        entry
+        for entry in overflow_program.laws
+        if isinstance(entry, search.program.law.Capacity) and entry.resource == ResourceId.DM_PPN
+    ]
+    assert len(ppn_laws) == 1 and ppn_laws[0].limit == 32
+    overflow_region = search.solve_region(overflow_program, Duration.parse("5s"))
+    assert isinstance(overflow_region, search.ProvenInfeasible)
+    assert "cap_dm_ppn_s0" in overflow_region.constraints
+
+    bytes_only_visa = replace(overflow_visa, origin_peak_ppns={}, pinned_outer_ppns=0)
+    bytes_only_region = search.solve_region(
+        build(overflow_schedule, bytes_only_visa, envelope, machine), Duration.parse("5s")
+    )
+    assert isinstance(bytes_only_region, search.RegionSolution)
+
+    def make_hbm_tensor(name: str, byte_count: int) -> HbmTensor:
+        return HbmTensor(
+            name=name,
+            scalar=Scalar.U8,
+            chip=one,
+            element=Broadcast(size=byte_count),
+        )
+
+    loop_pos = (Index(var="l"),)
+    loop_table = load_table.model_copy(update={"position": loop_pos})
+    loop_weight = load_weight.model_copy(update={"position": loop_pos})
+    loop_heavy = Run(
+        bind="heavy_out", op="HeavyStage", named="heavy_stage", position=loop_pos,
+        operands=(Operand(name="state"), Operand(name="table_dm"), Operand(name="weight_dm")),
+        output="heavy_out", tu=Tu.MAIN,
+    )  # fmt: skip
+    loop_extra = load_extra.model_copy(update={"position": loop_pos})
+    loop_tail = Run(
+        bind="state_next", op="TailStage", named="tail_stage", position=loop_pos,
+        operands=(Operand(name="heavy_out"), Operand(name="extra_dm")),
+        output="state_next", tu=Tu.MAIN,
+    )  # fmt: skip
+    loop_schedule = ScheduleIr(
+        family="unit::ppn_route",
+        chips=1,
+        counts=(("Layer", "layers", 4),),
+        tensors=(
+            make_hbm_tensor("state", 4096),
+            make_hbm_tensor("heavy_out", 4096),
+            make_hbm_tensor("state_next", 4096),
+            make_dm_tensor("table_dm", 8 << 20),
+            make_dm_tensor("weight_dm", 16 << 20),
+            make_dm_tensor("extra_dm", 2 << 20),
+        ),
+        body=(
+            Each(
+                axis="Layer",
+                tile=None,
+                count="layers",
+                var="l",
+                carry="state",
+                init="state",
+                bind="layer_out",
+                result="state_next",
+                body=(loop_table, loop_weight, loop_heavy, loop_extra, loop_tail),
+            ),
+        ),
+    )
+    loop_items = (
+        work.Hbm("load_table", 8 << 20, 256, read_dir, work.Engine.TDMA),
+        work.Hbm("load_weight", 16 << 20, 256, read_dir, work.Engine.TDMA),
+        work.Dpe("heavy_stage", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+        work.Hbm("load_extra", 2 << 20, 256, read_dir, work.Engine.TDMA),
+        work.Dpe("tail_stage", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+    )
+    loop_visa = visa.VisaIr(
+        function="ppn_route",
+        chips=1,
+        graph=work.Graph(loop_items, ()),
+        origin_peak_dm=overflow_visa.origin_peak_dm,
+        origin_output_dm=overflow_visa.origin_output_dm,
+        origin_peak_ppns={"heavy_stage": 28},
+        pinned_outer_ppns=1,
+    )
+    loop_outcome = search.solve(loop_schedule, loop_visa, envelope, machine, Duration.parse("5s"))
+    assert isinstance(loop_outcome, search.Optimal | search.Bounded)
+    assert isinstance(search.verify(loop_outcome, loop_schedule, loop_visa, envelope, machine), Ok)
+    loop_program = build(loop_schedule, loop_visa, envelope, machine)
+    loop_assign = loop_outcome.certificate.regimes[0].assignment
+    op_index = {op.named: int(op.id) for op in loop_program.parameters.operations}
+    extra_idx, heavy_idx = op_index["load_extra"], op_index["heavy_stage"]
+    extra_decision = next(d for d in loop_assign.operations if d.operation == extra_idx)
+    timing = loop_assign.shapes[0]
+    assert extra_decision.shift == 0
+    assert timing.starts[extra_idx].to_ticks() >= timing.ends[heavy_idx].to_ticks()
