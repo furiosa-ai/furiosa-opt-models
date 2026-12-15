@@ -570,32 +570,24 @@ mod tests {
 
     axes![Vocabulary = 8192, PaddedVocabulary = 152064];
 
-    #[device(chip = 1)]
-    fn scored<H: AxisName, V: AxisName, R: AxisName>(
-        device: &mut Device,
-        head: &Biased<H, V>,
-        input: &HbmTensor<bf16, Chip, m![R, H]>,
-    ) -> HbmTensor<bf16, Chip, m![R, V]> {
-        let input: Spread<H, R> = input.to_dm(&mut device.tdma);
-        let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
-        let mut scores = HbmTensor::new();
-        Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
-        scores
-    }
-
-    /// Projects into caller storage. Inspect it after this writer launch completes because its
-    /// argument is bound for writing and cannot be read back reliably from inside the task.
+    /// Projects into an owned tile, then copies it to caller storage. Inspect caller storage after
+    /// this writer launch completes because its argument is write-only inside the task.
     #[device(chip = 1)]
     fn scored_tile_write<H: AxisName, V: AxisName, R: AxisName>(
         device: &mut Device,
         head: &Biased<H, V>,
         input: &HbmTensor<bf16, Chip, m![R, H]>,
         output: &mut HbmBuffer,
-    ) {
+    ) -> HbmTensor<bf16, Chip, m![R, V]> {
         let input: Spread<H, R> = input.to_dm(&mut device.tdma);
         let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
+        let mut owned = HbmTensor::new();
+        Affine::new(&head.weight, bias).forward(device, (&input, &mut owned));
         let mut scores = ScoreTile::<R, V>::new(output, 0);
-        Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
+        owned
+            .view()
+            .to_hbm_view(&mut device.tdma, scores.view_mut());
+        owned
     }
 
     /// Each row's scores are FP32 feature products plus bias, rounded once to BF16.
@@ -639,10 +631,7 @@ mod tests {
         .await
         .unwrap()
         .into_buffer();
-        launch(scored_tile_write, (&mut device, &head, &input, &mut direct))
-            .await
-            .unwrap();
-        let owned = launch(scored, (&mut device, &head, &input))
+        let owned = launch(scored_tile_write, (&mut device, &head, &input, &mut direct))
             .await
             .unwrap()
             .to_host::<m![R, PaddedVocabulary]>(&mut device.pdma)
