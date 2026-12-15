@@ -59,10 +59,6 @@ impl DirectPlan {
     pub(crate) const fn runs(&self) -> [DirectRun; 4] {
         self.runs
     }
-
-    pub(crate) const fn run(&self, idx: usize) -> DirectRun {
-        self.runs[idx]
-    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -83,6 +79,7 @@ pub struct PackPlan<R, Spans, const N: usize, const SCRATCH: usize = 0> {
     start: usize,
     rows: usize,
     count: usize,
+    direct_mask: usize,
     keys: usize,
     runs: [Placement; N],
     shape: PhantomData<(R, Spans)>,
@@ -130,6 +127,7 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
             start: source.start,
             rows: source.end - source.start,
             count: 0,
+            direct_mask: 0,
             keys: 0,
             runs: [Placement::default(); N],
             shape: PhantomData,
@@ -176,6 +174,7 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
             ));
         }
         encoded(plan.count)?;
+        plan.direct_mask = plan.compute_direct_mask();
         Ok(plan)
     }
 
@@ -186,98 +185,71 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
         self.keys
     }
 
-    /// Derive monotonic, source-disjoint interior strip ranges for the first four runs.
-    /// Inactive, unsorted, or source-overlapping runs fall back to empty for boundary staging.
-    pub(crate) fn direct_plan(
-        &self,
-        first_tile: usize,
-        end_tile: usize,
-        strip: usize,
-    ) -> DirectPlan {
-        let end_tile = end_tile.max(first_tile);
-        let mut cursor = first_tile;
-        let mut runs = [DirectRun {
-            start: first_tile,
-            end: first_tile,
-            dest: 0,
-        }; 4];
-        if strip == 0 {
-            return DirectPlan { runs };
+    /// Monotonic, source-disjoint 256-row interior strip ranges gated by the host-checked mask.
+    /// Disabled slots are `(0, 0, 0)` so each run is independent without chained expressions.
+    #[cfg(test)]
+    pub(crate) fn direct_plan(&self) -> DirectPlan {
+        DirectPlan {
+            runs: [
+                self.direct_slot::<0>(),
+                self.direct_slot::<1>(),
+                self.direct_slot::<2>(),
+                self.direct_slot::<3>(),
+            ],
         }
-        let mut idx = 0usize;
-        let _ = self.runs.map(|run| {
-            if idx < 4 {
-                let entry = if idx < self.count {
-                    let start = run.source.min(R::SIZE);
-                    let end = (start + run.rows).min(R::SIZE);
-                    let a = start.div_ceil(strip).max(first_tile).min(end_tile);
-                    let b = (end / strip).min(end_tile).max(a);
-                    let mut disjoint = b > a && a >= cursor;
-                    if disjoint {
-                        let a_row = a * strip;
-                        let b_row = b * strip;
-                        let mut other_idx = 0usize;
-                        let _ = self.runs.map(|other| {
-                            if other_idx != idx && other_idx < self.count {
-                                let os = other.source.min(R::SIZE);
-                                let oe = (os + other.rows).min(R::SIZE);
-                                if oe > a_row && os < b_row {
-                                    disjoint = false;
-                                }
-                            }
-                            other_idx += 1;
-                        });
-                    }
-                    if disjoint {
-                        cursor = b;
-                        DirectRun {
-                            start: a,
-                            end: b,
-                            dest: run.destination + a * strip - start,
-                        }
-                    } else {
-                        DirectRun {
-                            start: cursor,
-                            end: cursor,
-                            dest: 0,
-                        }
-                    }
-                } else {
-                    DirectRun {
-                        start: cursor,
-                        end: cursor,
-                        dest: 0,
-                    }
-                };
-                match idx {
-                    0 => runs[0] = entry,
-                    1 => runs[1] = entry,
-                    2 => runs[2] = entry,
-                    _ => runs[3] = entry,
-                }
+    }
+
+    #[cfg(test)]
+    fn direct_slot<const IDX: usize>(&self) -> DirectRun {
+        if const { IDX < N } && (self.direct_mask / (1 << IDX)) % 2 == 1 {
+            let run = self.runs[IDX];
+            let a = run.source.div_ceil(256);
+            let b = (run.source + run.rows) / 256;
+            DirectRun {
+                start: a,
+                end: b,
+                dest: run.destination + a * 256 - run.source,
             }
-            idx += 1;
-        });
-        if const { N < 4 } {
-            let empty = DirectRun {
-                start: cursor,
-                end: cursor,
+        } else {
+            DirectRun {
+                start: 0,
+                end: 0,
                 dest: 0,
-            };
-            if const { N == 0 } {
-                runs[0] = empty;
-            }
-            if const { N <= 1 } {
-                runs[1] = empty;
-            }
-            if const { N <= 2 } {
-                runs[2] = empty;
-            }
-            if const { N <= 3 } {
-                runs[3] = empty;
             }
         }
-        DirectPlan { runs }
+    }
+
+    fn compute_direct_mask(&self) -> usize {
+        const STRIP: usize = 256;
+        let first_tile = self.start / STRIP;
+        let end_tile = (self.start + self.rows).div_ceil(STRIP).max(first_tile);
+        let mut cursor = first_tile;
+        let mut mask = 0usize;
+        for idx in 0..4.min(N).min(self.count) {
+            let run = self.runs[idx];
+            let start = run.source.min(R::SIZE);
+            let end = (start + run.rows).min(R::SIZE);
+            let a = start.div_ceil(STRIP).max(first_tile).min(end_tile);
+            let b = (end / STRIP).min(end_tile).max(a);
+            let a_row = a * STRIP;
+            let b_row = b * STRIP;
+            let disjoint = b > a
+                && a >= cursor
+                && (0..self.count).all(|other_idx| {
+                    if other_idx == idx {
+                        return true;
+                    }
+                    let other = self.runs[other_idx];
+                    let os = other.source.min(R::SIZE);
+                    let oe = (os + other.rows).min(R::SIZE);
+                    !(oe > a_row && os < b_row)
+                });
+            if disjoint {
+                cursor = b;
+                mask |= 1 << idx;
+            }
+        }
+        mask
     }
     /// Host inspection of the exact source/destination runs in their transfer order.
     pub fn runs(&self) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
@@ -306,13 +278,6 @@ impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R,
     }
 }
 
-#[derive(Clone, Debug)]
-struct Slots<const N: usize>;
-impl<const N: usize> AxisName for Slots<N> {
-    const NAME: Ident = Ident::new("PackSlots");
-    const SIZE: usize = N;
-}
-
 #[derive(DeviceSend)]
 struct RunInput<C: M> {
     source: Value<C>,
@@ -334,7 +299,7 @@ pub struct PackInputs<
 > {
     start: Value<C>,
     rows: Value<C>,
-    count: Value<C>,
+    direct_mask: Value<C>,
     keys: flash::KeyCount<S, C, MIN_KEYS>,
     runs: [RunInput<C>; N],
     shape: PhantomData<(R, S)>,
@@ -356,7 +321,7 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize, cons
         };
         let start = upload(device, header[0]).await?;
         let rows = upload(device, header[1]).await?;
-        let count = upload(device, header[2]).await?;
+        let direct_mask = upload(device, plan.direct_mask as i32).await?;
         let keys = flash::KeyCount::upload(device, plan.key_count()).await?;
         let mut runs = Vec::with_capacity(N);
         for run in plan.runs {
@@ -369,7 +334,7 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize, cons
         Ok(Self {
             start,
             rows,
-            count,
+            direct_mask,
             keys,
             runs: runs
                 .try_into()
@@ -383,6 +348,47 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize, cons
         self.keys.as_value()
     }
 
+    /// Decode only the packed key count without loading any run descriptors into SPM.
+    pub(crate) fn read_key_count(&self) -> usize {
+        self.key_count().extent::<m![{ Symbol<KeyRows<S>> }]>()
+    }
+
+    /// Decode only the host-checked direct-pack runs (at most four) to keep SPM pressure low.
+    pub(crate) fn read_direct(&self) -> DirectPlan {
+        let mask = self.direct_mask.extent::<m![16]>();
+        DirectPlan {
+            runs: [
+                self.direct_input_slot::<0>(mask),
+                self.direct_input_slot::<1>(mask),
+                self.direct_input_slot::<2>(mask),
+                self.direct_input_slot::<3>(mask),
+            ],
+        }
+    }
+
+    fn direct_input_slot<const IDX: usize>(&self, mask: usize) -> DirectRun {
+        if const { IDX < N } && (mask / (1 << IDX)) % 2 == 1 {
+            let source = self.runs[IDX].source.extent::<m![R]>();
+            let rows = self.runs[IDX].rows.extent::<m![R]>();
+            let destination = self.runs[IDX]
+                .destination
+                .extent::<m![{ Symbol<KeyRows<S>> }]>();
+            let a = source.div_ceil(256);
+            let b = (source + rows) / 256;
+            DirectRun {
+                start: a,
+                end: b,
+                dest: destination + a * 256 - source,
+            }
+        } else {
+            DirectRun {
+                start: 0,
+                end: 0,
+                dest: 0,
+            }
+        }
+    }
+
     /// Decode before numerical work. The opaque payload comes only from host validation;
     /// source-prefix containment and contiguous destination coverage are checked there.
     /// Individual fields are bounded here, and the leaf bounds each source/destination
@@ -394,7 +400,7 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize, cons
         }
         let start = self.start.extent::<m![R]>();
         let rows = self.rows.extent::<m![R]>();
-        let count = self.count.extent::<m![{ Symbol<Slots<N>> }]>();
+        let direct_mask = self.direct_mask.extent::<m![16]>();
         let keys = self.key_count().extent::<m![{ Symbol<KeyRows<S>> }]>();
         let mut index = 0;
         let runs = [(); N].map(|_| {
@@ -413,7 +419,8 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize, cons
         PackPlan {
             start,
             rows,
-            count,
+            count: 0,
+            direct_mask,
             keys,
             runs,
             shape: PhantomData,
@@ -442,20 +449,14 @@ impl<S> Default for PackKeys<S> {
 }
 
 impl<S: AxisName> PackKeys<S> {
-    /// Clear trailing key spans from `plan.keys / Span::SIZE` to `S::SIZE` with finite zeros.
-    pub(crate) fn clear_trailing<
-        R: AxisName,
-        W: AxisName,
-        C: M,
-        const N: usize,
-        const SCRATCH: usize,
-    >(
+    /// Clear trailing key spans from `keys / Span::SIZE` to `S::SIZE` with finite zeros.
+    pub(crate) fn clear_trailing<W: AxisName, C: M>(
         &self,
         device: &mut Device,
-        plan: &PackPlan<R, S, N, SCRATCH>,
+        keys: usize,
         output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
     ) {
-        self.clear::<W, C>(device, output, plan.keys / flash::Span::SIZE);
+        self.clear::<W, C>(device, output, keys / flash::Span::SIZE);
     }
 
     /// Clear the final 256-row scratch slot of `output` with finite zeros after direct writes.
@@ -502,43 +503,44 @@ impl<S: AxisName> PackKeys<S> {
         use super::heads::tiles;
         type P<W> = Symbol<flash::HeadPairs<W>>;
         type K<S> = Symbol<KeyRows<S>>;
-        const {
-            assert!(tiles::Kept::<W, Head>::SIZE == Duo::SIZE);
-            assert!(tiles::Strip::<W, Head>::SIZE == 256);
-            assert!(KeyRows::<S>::SIZE >= 256);
-        }
-        let to = dest_row.min(KeyRows::<S>::SIZE - 256);
-        // SAFETY: `Kept == Duo`, so splitting `H` by `Kept` matches `(HeadPairs, Duo)` bit for bit.
-        let source = unsafe {
-            tile.view().reshape::<C, tiles::Half<W, Head>, m![
-                { P<W> } # ({ tiles::P<W, Head> }),
-                { tiles::T<W, Head> } % ({ tiles::G<W, Head> }) / ({ tiles::D<W, Head> })
-            ], m![Duo, { tiles::T<W, Head> } % ({ tiles::D<W, Head> }), Head]>(
-            )
-        };
-        type L = Symbol<super::Run<256>>;
-        // SAFETY: a head's keys across all spans are its keys in order.
-        let target = unsafe {
-            output
-                .view_mut()
-                .reshape::<C, m![{ P<W> }, Duo, { K<S> }, Head]>()
-        }
-        .tile::<m![{ K<S> }], 256, m![
-            { P<W> },
-            Duo,
-            { K<S> } = ({ L }) #{!} ({ K<S> }),
-            Head
-        ]>(to);
-        // SAFETY: `Strip::SIZE == 256`, so renaming `L` to `T` preserves every coordinate.
-        let target = unsafe {
-            target.reshape::<C, m![
+        if const {
+            tiles::Kept::<W, Head>::SIZE == Duo::SIZE
+                && tiles::Strip::<W, Head>::SIZE == 256
+                && KeyRows::<S>::SIZE >= 256
+        } {
+            let to = dest_row.min(KeyRows::<S>::SIZE - 256);
+            // SAFETY: `Kept == Duo`, so splitting `H` by `Kept` matches `(HeadPairs, Duo)` bit for bit.
+            let source = unsafe {
+                tile.view().reshape::<C, tiles::Half<W, Head>, m![
+                    { P<W> } # ({ tiles::P<W, Head> }),
+                    { tiles::T<W, Head> } % ({ tiles::G<W, Head> }) / ({ tiles::D<W, Head> })
+                ], m![Duo, { tiles::T<W, Head> } % ({ tiles::D<W, Head> }), Head]>(
+                )
+            };
+            type L = Symbol<super::Run<256>>;
+            // SAFETY: a head's keys across all spans are its keys in order.
+            let target = unsafe {
+                output
+                    .view_mut()
+                    .reshape::<C, m![{ P<W> }, Duo, { K<S> }, Head]>()
+            }
+            .tile::<m![{ K<S> }], 256, m![
                 { P<W> },
                 Duo,
-                { tiles::T<W, Head> } #{!} ({ K<S> }),
+                { K<S> } = ({ L }) #{!} ({ K<S> }),
                 Head
-            ]>()
-        };
-        source.to_hbm_view(&mut device.tdma, target);
+            ]>(to);
+            // SAFETY: `Strip::SIZE == 256`, so renaming `L` to `T` preserves every coordinate.
+            let target = unsafe {
+                target.reshape::<C, m![
+                    { P<W> },
+                    Duo,
+                    { tiles::T<W, Head> } #{!} ({ K<S> }),
+                    Head
+                ]>()
+            };
+            source.to_hbm_view(&mut device.tdma, target);
+        }
     }
 
     /// Write a 1,024-row head-major DM macro-tile directly into `output` at `dest_row`.
@@ -553,54 +555,54 @@ impl<S: AxisName> PackKeys<S> {
         type P<W> = Symbol<flash::HeadPairs<W>>;
         type K<S> = Symbol<KeyRows<S>>;
         type L = Symbol<super::Run<1024>>;
-        const {
-            assert!(Sub::SIZE == 4);
-            assert!(tiles::Kept::<W, Head>::SIZE == Duo::SIZE);
-            assert!(tiles::Strip::<W, Head>::SIZE == 256);
-            assert!(KeyRows::<S>::SIZE >= 1024);
+        if const {
+            Sub::SIZE == 4
+                && tiles::Kept::<W, Head>::SIZE == Duo::SIZE
+                && tiles::Strip::<W, Head>::SIZE == 256
+                && KeyRows::<S>::SIZE >= 1024
+        } {
+            let to = dest_row.min(KeyRows::<S>::SIZE - 1024);
+            // SAFETY: `2 * 32 * 4 * 4 == 1024` preserves monotonic row order into `L = Run<1024>`.
+            let source = unsafe {
+                tile.view().reshape::<
+                    C,
+                    m![{ L } / 512],
+                    m![{ P<W> } # ({ tiles::P<W, Head> }), { L } % 512 / 16],
+                    m![Duo, { L } % 16, Head],
+                >()
+            };
+            // SAFETY: a head's keys across all spans are its keys in order.
+            let target = unsafe {
+                output
+                    .view_mut()
+                    .reshape::<C, m![{ P<W> }, Duo, { K<S> }, Head]>()
+            }
+            .tile::<m![{ K<S> }], 1024, m![
+                { P<W> },
+                Duo,
+                { K<S> } = ({ L }) #{!} ({ K<S> }),
+                Head
+            ]>(to);
+            // SAFETY: renaming the tiled 1024-row axis to `L` preserves every coordinate.
+            let target =
+                unsafe { target.reshape::<C, m![{ P<W> }, Duo, { L } #{!} ({ K<S> }), Head]>() };
+            source.to_hbm_view(&mut device.tdma, target);
         }
-        let to = dest_row.min(KeyRows::<S>::SIZE - 1024);
-        // SAFETY: `2 * 32 * 4 * 4 == 1024` preserves monotonic row order into `L = Run<1024>`.
-        let source = unsafe {
-            tile.view().reshape::<
-                C,
-                m![{ L } / 512],
-                m![{ P<W> } # ({ tiles::P<W, Head> }), { L } % 512 / 16],
-                m![Duo, { L } % 16, Head],
-            >()
-        };
-        // SAFETY: a head's keys across all spans are its keys in order.
-        let target = unsafe {
-            output
-                .view_mut()
-                .reshape::<C, m![{ P<W> }, Duo, { K<S> }, Head]>()
-        }
-        .tile::<m![{ K<S> }], 1024, m![
-            { P<W> },
-            Duo,
-            { K<S> } = ({ L }) #{!} ({ K<S> }),
-            Head
-        ]>(to);
-        // SAFETY: renaming the tiled 1024-row axis to `L` preserves every coordinate.
-        let target =
-            unsafe { target.reshape::<C, m![{ P<W> }, Duo, { L } #{!} ({ K<S> }), Head]>() };
-        source.to_hbm_view(&mut device.tdma, target);
     }
 
-    /// Copy each run's rows outside `direct` from `input` into `output`, assuming strips inside
-    /// `direct` were written directly from DM.
+    /// Copy each run's rows outside direct-packed strips, streaming one run at a time from HBM.
     pub(crate) fn write_boundaries<
         R: AxisName,
         W: AxisName,
         C: M,
         const N: usize,
+        const MIN_KEYS: usize,
         const SCRATCH: usize,
     >(
         &self,
         device: &mut Device,
         input: Source<'_, R, W, C>,
-        plan: &PackPlan<R, S, N, SCRATCH>,
-        direct: &DirectPlan,
+        inputs: &PackInputs<R, S, C, N, MIN_KEYS, SCRATCH>,
         strip: usize,
         output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
     ) {
@@ -608,32 +610,33 @@ impl<S: AxisName> PackKeys<S> {
             assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(flash::Duo::SIZE * flash::Head::SIZE));
             assert!(flash::Span::SIZE == 2048);
         }
+        let mask = inputs.direct_mask.extent::<m![16]>();
         let mut idx = 0usize;
-        let _ = plan.runs.map(|run| {
-            let start = run.source.min(R::SIZE);
-            let end = (start + run.rows).min(R::SIZE);
-            if idx < plan.count && end > start {
-                let d = match idx {
-                    0 => direct.run(0),
-                    1 => direct.run(1),
-                    2 => direct.run(2),
-                    3 => direct.run(3),
-                    _ => DirectRun {
-                        start: 0,
-                        end: 0,
-                        dest: 0,
-                    },
+        let _ = [(); N].map(|_| {
+            let rows = inputs.runs[idx].rows.extent::<m![R]>();
+            if rows > 0 {
+                let start = inputs.runs[idx].source.extent::<m![R]>();
+                let destination = inputs.runs[idx]
+                    .destination
+                    .extent::<m![{ Symbol<KeyRows<S>> }]>();
+                let end = start + rows;
+                let direct_eligible = match idx {
+                    0 => mask % 2 == 1,
+                    1 => (mask / 2) % 2 == 1,
+                    2 => (mask / 4) % 2 == 1,
+                    3 => (mask / 8) % 2 == 1,
+                    _ => false,
                 };
-                if d.end > d.start {
-                    let first_full = d.start * strip;
-                    let last_full = d.end * strip;
+                if direct_eligible {
+                    let first_full = start.div_ceil(strip) * strip;
+                    let last_full = (end / strip) * strip;
                     if first_full > start {
                         self.copy_short_run(
                             device,
                             input.value(),
                             output,
                             start,
-                            run.destination,
+                            destination,
                             first_full - start,
                         );
                     }
@@ -643,20 +646,47 @@ impl<S: AxisName> PackKeys<S> {
                             input.value(),
                             output,
                             last_full,
-                            run.destination + (last_full - start),
+                            destination + (last_full - start),
                             end - last_full,
                         );
                     }
                 } else {
-                    self.copy_run(
-                        device,
-                        input.value(),
-                        output,
-                        start,
-                        run.destination,
-                        end - start,
-                    );
+                    self.copy_run(device, input.value(), output, start, destination, rows);
                 }
+            }
+            idx += 1;
+        });
+    }
+
+    /// Copy every valid run from HBM one descriptor at a time without pinning all runs in SPM.
+    pub(crate) fn write_from_inputs<
+        R: AxisName,
+        W: AxisName,
+        C: M,
+        const N: usize,
+        const MIN_KEYS: usize,
+        const SCRATCH: usize,
+    >(
+        &self,
+        device: &mut Device,
+        input: Source<'_, R, W, C>,
+        inputs: &PackInputs<R, S, C, N, MIN_KEYS, SCRATCH>,
+        output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
+    ) {
+        const {
+            assert!(W::SIZE > 0 && W::SIZE.is_multiple_of(flash::Duo::SIZE * flash::Head::SIZE));
+            assert!(flash::Span::SIZE == 2048);
+        }
+        self.clear_trailing(device, inputs.read_key_count(), output);
+        let mut idx = 0usize;
+        let _ = [(); N].map(|_| {
+            let rows = inputs.runs[idx].rows.extent::<m![R]>();
+            if rows > 0 {
+                let start = inputs.runs[idx].source.extent::<m![R]>();
+                let destination = inputs.runs[idx]
+                    .destination
+                    .extent::<m![{ Symbol<KeyRows<S>> }]>();
+                self.copy_run(device, input.value(), output, start, destination, rows);
             }
             idx += 1;
         });
@@ -950,59 +980,55 @@ pub(crate) mod tests {
         let check_monotonic = |first: usize, end: usize, runs: [DirectRun; 4]| {
             let mut cursor = first;
             for r in runs {
-                assert!(r.start >= cursor, "non-monotonic start: {runs:?}");
-                assert!(r.end >= r.start, "inverted interval: {runs:?}");
-                assert!(r.end <= end, "past end_tile: {runs:?}");
-                cursor = r.end;
+                if r.end > r.start {
+                    assert!(r.start >= cursor, "non-monotonic start: {runs:?}");
+                    assert!(r.end <= end, "past end_tile: {runs:?}");
+                    cursor = r.end;
+                } else {
+                    assert_eq!(
+                        r,
+                        DirectRun {
+                            start: 0,
+                            end: 0,
+                            dest: 0
+                        }
+                    );
+                }
             }
         };
 
         let one_of_two =
             PackPlan::<Rows<4096>, Three, 2>::try_from_runs(0..4096, [(100..900, 0..800)]).unwrap();
-        let d = one_of_two.direct_plan(0, 16, 256);
-        check_monotonic(0, 16, d.runs());
+        let d = one_of_two.direct_plan().runs();
+        check_monotonic(0, 16, d);
         assert_eq!(
-            d.run(0),
+            d[0],
             DirectRun {
                 start: 1,
                 end: 3,
                 dest: 156
             }
         );
-        assert_eq!(
-            d.run(1),
-            DirectRun {
-                start: 3,
-                end: 3,
-                dest: 0
-            }
-        );
-        assert_eq!(
-            d.run(2),
-            DirectRun {
-                start: 3,
-                end: 3,
-                dest: 0
-            }
-        );
-        assert_eq!(
-            d.run(3),
-            DirectRun {
-                start: 3,
-                end: 3,
-                dest: 0
-            }
-        );
+        for run in &d[1..4] {
+            assert_eq!(
+                *run,
+                DirectRun {
+                    start: 0,
+                    end: 0,
+                    dest: 0
+                }
+            );
+        }
 
         let two_of_six = PackPlan::<Rows<4096>, Three, 6>::try_from_runs(
             0..4096,
             [(0..512, 0..512), (1024..1536, 512..1024)],
         )
         .unwrap();
-        let d = two_of_six.direct_plan(0, 16, 256);
-        check_monotonic(0, 16, d.runs());
+        let d = two_of_six.direct_plan().runs();
+        check_monotonic(0, 16, d);
         assert_eq!(
-            d.run(0),
+            d[0],
             DirectRun {
                 start: 0,
                 end: 2,
@@ -1010,7 +1036,7 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(
-            d.run(1),
+            d[1],
             DirectRun {
                 start: 4,
                 end: 6,
@@ -1018,18 +1044,18 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(
-            d.run(2),
+            d[2],
             DirectRun {
-                start: 6,
-                end: 6,
+                start: 0,
+                end: 0,
                 dest: 0
             }
         );
         assert_eq!(
-            d.run(3),
+            d[3],
             DirectRun {
-                start: 6,
-                end: 6,
+                start: 0,
+                end: 0,
                 dest: 0
             }
         );
@@ -1039,10 +1065,10 @@ pub(crate) mod tests {
             [(1024..1536, 0..512), (0..512, 512..1024)],
         )
         .unwrap();
-        let d = unsorted.direct_plan(0, 16, 256);
-        check_monotonic(0, 16, d.runs());
+        let d = unsorted.direct_plan().runs();
+        check_monotonic(0, 16, d);
         assert_eq!(
-            d.run(0),
+            d[0],
             DirectRun {
                 start: 4,
                 end: 6,
@@ -1050,10 +1076,10 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(
-            d.run(1),
+            d[1],
             DirectRun {
-                start: 6,
-                end: 6,
+                start: 0,
+                end: 0,
                 dest: 0
             }
         );
@@ -1063,9 +1089,9 @@ pub(crate) mod tests {
             [(0..512, 0..512), (256..768, 512..1024)],
         )
         .unwrap();
-        let d = overlapping.direct_plan(0, 16, 256);
-        check_monotonic(0, 16, d.runs());
-        for r in d.runs() {
+        let d = overlapping.direct_plan().runs();
+        check_monotonic(0, 16, d);
+        for r in d {
             assert_eq!(r.start, r.end);
         }
 
@@ -1080,10 +1106,10 @@ pub(crate) mod tests {
             ],
         )
         .unwrap();
-        let d = tail_overlap.direct_plan(0, 16, 256);
-        check_monotonic(0, 16, d.runs());
+        let d = tail_overlap.direct_plan().runs();
+        check_monotonic(0, 16, d);
         assert_eq!(
-            d.run(0),
+            d[0],
             DirectRun {
                 start: 0,
                 end: 0,
@@ -1091,7 +1117,7 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(
-            d.run(1),
+            d[1],
             DirectRun {
                 start: 4,
                 end: 6,
@@ -1099,7 +1125,7 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(
-            d.run(2),
+            d[2],
             DirectRun {
                 start: 6,
                 end: 8,
@@ -1107,7 +1133,7 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(
-            d.run(3),
+            d[3],
             DirectRun {
                 start: 8,
                 end: 10,

@@ -256,8 +256,7 @@ impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
         BlockCall {
             spans: self.spans.read(),
             prefix: self.blocks.read(),
-            keys: self.keys.read(),
-            key_count: self.keys.flash_key_count(),
+            key_inputs: &self.keys,
         }
     }
 }
@@ -267,11 +266,10 @@ impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
 pub struct BlockCall<'a, R, K> {
     spans: SpanPlan<R, TEXT_STRIP, TABLE_ROWS>,
     prefix: WorkPlan<R>,
-    keys: Keys<R, K>,
-    key_count: &'a flash::KeyCount<K, Chips>,
+    key_inputs: &'a KeyInputs<R, K>,
 }
 
-impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
+impl<'a, R: AxisName, K: AxisName> BlockCall<'a, R, K> {
     pub fn spans(&self) -> &SpanPlan<R, TEXT_STRIP, TABLE_ROWS> {
         &self.spans
     }
@@ -284,12 +282,16 @@ impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
         &self.prefix
     }
 
-    pub fn keys(&self) -> &Keys<R, K> {
-        &self.keys
+    pub fn keys(&self) -> Keys<R, K> {
+        self.key_inputs.read()
     }
 
-    pub fn key_count(&self) -> &flash::KeyCount<K, Chips> {
-        self.key_count
+    pub(crate) fn key_inputs(&self) -> &'a KeyInputs<R, K> {
+        self.key_inputs
+    }
+
+    pub fn key_count(&self) -> &'a flash::KeyCount<K, Chips> {
+        self.key_inputs.flash_key_count()
     }
 }
 
@@ -297,6 +299,15 @@ impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
 pub type Prefix<R> = BlockPrefix<(), R, Rows<ROW_BLOCK>>;
 /// Valid semantic K/V transfers from the compact joined projection, reserving the scratch tail.
 pub type Keys<R, K> = PackPlan<Pieces<R, PARTS>, K, KEY_RUNS, { SCRATCH_TAIL }>;
+/// Uploaded key-pack transport decoded lazily per stage to stay within SPM scalar limits.
+pub(crate) type KeyInputs<R, K> = PackInputs<
+    Pieces<R, PARTS>,
+    K,
+    Chips,
+    KEY_RUNS,
+    { flash::MULTI_SPAN_MIN_KEYS },
+    { SCRATCH_TAIL },
+>;
 
 /// Whole-transfer work extents inside the Live envelope, derived from the modality geometry.
 /// These are not token buckets: every valid text length still supplies its own keys and spans.
@@ -446,12 +457,8 @@ mod device_tests {
         let normalized: PackedRows<Local, GateUp<Intermediate<128>>, Chips> =
             unsafe { normalized.into_value().reshape() };
         let product = SwiGlu.forward(&mut *device, &call.prefix().with(&normalized));
-        full::PackKeys::<K>::default().write(
-            device,
-            call.keys().source_work().with(source),
-            call.keys(),
-            keys,
-        );
+        let plan = call.keys();
+        full::PackKeys::<K>::default().write(device, plan.source_work().with(source), &plan, keys);
         product.into_value()
     }
 

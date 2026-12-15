@@ -1591,11 +1591,6 @@ type RowPair<'a, R, Width, Chips> = (
     &'a HbmTensor<bf16, Chips, m![R, Width]>,
 );
 
-type HeadNormPair<'a, Head, Chips, W, E, const EPS: usize, Rot> = (
-    &'a crate::ops::attention::full::HeadNorm<Head, Chips, W, E, EPS, Rot>,
-    &'a crate::ops::attention::full::HeadNorm<Head, Chips, W, E, EPS, Rot>,
-);
-
 type PackedRotaryOut<'a, R, Width, S, Chips> = (
     &'a mut HbmTensor<bf16, Chips, m![R, Width]>,
     &'a mut HbmTensor<bf16, Chips, m![R, Width]>,
@@ -1606,31 +1601,53 @@ type PackedRotaryOut<'a, R, Width, S, Chips> = (
     >,
 );
 
-impl<Chips: M>
-    Rotary<crate::ops::attention::flash::Head, crate::ops::attention::flash::Head, bf16, Chips>
+pub(crate) struct PackRotated<
+    'a,
+    Width: AxisName,
+    R: AxisName,
+    S: AxisName,
+    Chips: M,
+    const N: usize,
+    const MIN_KEYS: usize,
+    const SCRATCH: usize,
+> {
+    pub(crate) rows: Live<RowPair<'a, R, Width, Chips>, R>,
+    pub(crate) norms: (
+        &'a tiles::Normalize<Width, crate::ops::attention::flash::Head, Chips>,
+        &'a tiles::Normalize<Width, crate::ops::attention::flash::Head, Chips>,
+    ),
+    pub(crate) rotation: &'a Rotation<crate::ops::attention::flash::Head, Chips, R>,
+    pub(crate) inputs:
+        &'a crate::ops::attention::full::PackInputs<R, S, Chips, N, MIN_KEYS, SCRATCH>,
+    pub(crate) output: PackedRotaryOut<'a, R, Width, S, Chips>,
+}
+
+impl<
+    Width: AxisName,
+    R: AxisName,
+    S: AxisName,
+    Chips: M,
+    const N: usize,
+    const MIN_KEYS: usize,
+    const SCRATCH: usize,
+> crate::Op<PackRotated<'_, Width, R, S, Chips, N, MIN_KEYS, SCRATCH>>
+    for Rotary<crate::ops::attention::flash::Head, crate::ops::attention::flash::Head, bf16, Chips>
 {
-    pub(crate) fn pack_rotated<
-        Width: AxisName,
-        R: AxisName,
-        S: AxisName,
-        W: Borrow<HbmTensor<f32, Chips, m![{ Symbol<crate::ops::attention::flash::Head> }]>>,
-        E: Borrow<HbmTensor<f32, Chips, m![1]>>,
-        const EPS: usize,
-        Rot: AxisName,
-        const N: usize,
-        const SCRATCH: usize,
-    >(
+    type Output = Live<(), R>;
+
+    fn forward(
         &self,
         device: &mut Device,
-        input: Live<RowPair<'_, R, Width, Chips>, R>,
-        norms: HeadNormPair<'_, crate::ops::attention::flash::Head, Chips, W, E, EPS, Rot>,
-        rotation: &Rotation<crate::ops::attention::flash::Head, Chips, R>,
-        plan: &crate::ops::attention::full::PackPlan<R, S, N, SCRATCH>,
-        output: PackedRotaryOut<'_, R, Width, S, Chips>,
+        input: PackRotated<'_, Width, R, S, Chips, N, MIN_KEYS, SCRATCH>,
     ) -> Live<(), R> {
-        let q_norm = norms.0.strip_normalize::<Width>(device);
-        let k_norm = norms.1.strip_normalize::<Width>(device);
-        ahead::pack_rotated(device, input, (&q_norm, &k_norm), rotation, plan, output)
+        ahead::pack_rotated(
+            device,
+            input.rows,
+            input.norms,
+            input.rotation,
+            input.inputs,
+            input.output,
+        )
     }
 }
 

@@ -4,6 +4,7 @@
 
 use crate::Module;
 use crate::load::Load;
+use crate::ops::attention::full::PackedValues;
 use crate::ops::collective::{AllGather, AllReduce, Exchange, InTiles, Whole};
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::{Parallel, Parallelism as Placement, Replicated};
@@ -55,7 +56,7 @@ pub struct Gathered<L, P: Placement, Strategy = Whole> {
 }
 
 /// A composition, not an op.
-impl<X, L, P: Placement, Strategy> !crate::Op<&X> for Gathered<L, P, Strategy> {}
+impl<I, L, P: Placement, Strategy> !crate::Op<I> for Gathered<L, P, Strategy> {}
 
 impl<L, P: Placement, Strategy> Gathered<L, P, Strategy> {
     pub const fn new(operation: L) -> Self {
@@ -113,6 +114,45 @@ where
             input,
         );
         self.operation.forward(device, env, &mut (), &gathered)
+    }
+}
+
+impl<
+    'x,
+    X,
+    P,
+    Y,
+    O,
+    L,
+    const N: usize,
+    Env: Copy,
+    const T: usize,
+    const K: usize,
+    const HEAD: usize,
+> Module<PackedValues<&'x X, P>, Env, &mut ()> for Gathered<L, Parallel<N>, InTiles<T, K, HEAD>>
+where
+    Parallel<N>: Placement,
+    AllGather<Parallel<N>, InTiles<T, K, HEAD>>:
+        for<'a, 's> Module<&'a X, Env, &'s mut (), Output = Y>,
+    L: for<'a, 's> Module<PackedValues<&'a Y, P>, Env, &'s mut (), Output = O>,
+{
+    type Output = O;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        PackedValues(input, plan): PackedValues<&'x X, P>,
+    ) -> Self::Output {
+        let gathered = AllGather::<Parallel<N>, InTiles<T, K, HEAD>>::default().forward(
+            &mut *device,
+            env,
+            &mut (),
+            input,
+        );
+        self.operation
+            .forward(device, env, &mut (), PackedValues(&gathered, plan))
     }
 }
 

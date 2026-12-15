@@ -25,7 +25,8 @@ use rayon::prelude::*;
 
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;
-pub use grouped::Joined;
+pub use grouped::{Joined, PackedValues};
+pub(crate) use heads::tiles::StageNorm;
 pub(crate) use pack::{DirectPlan, DirectRun};
 pub use pack::{PackInputs, PackKeys, PackPlan, SCRATCH_TAIL};
 
@@ -2157,17 +2158,33 @@ pub(crate) mod heads {
             epsilon: VrfTensor<f32, Chips, Half<Width, Head>, Slices<Width, Head>, m![1 # 8]>,
         }
 
-        impl<Head: AxisName, Chips: M, Parameter, Epsilon, const EPSILON: usize, Rotated>
-            HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
+        /// Input marker staging head-norm gain and epsilon into VRF for DM-resident strip fusion.
+        pub(crate) struct StageNorm<Width>(PhantomData<fn() -> Width>);
+
+        impl<Width> StageNorm<Width> {
+            pub(crate) const fn new() -> Self {
+                Self(PhantomData)
+            }
+        }
+
+        /// Stage gain and epsilon into VRF once for DM-resident strip fusion with rotary.
+        impl<
+            Width: AxisName,
+            Head: AxisName,
+            Chips: M,
+            Parameter,
+            Epsilon,
+            const EPSILON: usize,
+            Rotated,
+        > crate::Op<StageNorm<Width>>
+            for HeadNorm<Head, Chips, Parameter, Epsilon, EPSILON, Rotated>
         where
             Parameter: Borrow<HbmTensor<f32, Chips, m![Head]>>,
             Epsilon: Borrow<HbmTensor<f32, Chips, m![1]>>,
         {
-            /// Stage gain and epsilon into VRF once for DM-resident strip fusion with rotary.
-            pub(crate) fn strip_normalize<Width: AxisName>(
-                &self,
-                device: &mut Device,
-            ) -> Normalize<Width, Head, Chips> {
+            type Output = Normalize<Width, Head, Chips>;
+
+            fn forward(&self, device: &mut Device, _: StageNorm<Width>) -> Self::Output {
                 type WeightDm<W, H, C> = DmTensor<f32, C, Half<W, H>, Slices<W, H>, m![H]>;
                 type EpsDm<W, H, C> = DmTensor<f32, C, Half<W, H>, Slices<W, H>, m![1 # 8]>;
                 let weight: &HbmTensor<f32, Chips, m![Head]> = self.weight.borrow();

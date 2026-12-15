@@ -4,33 +4,27 @@
 //! weight ownership. Request preparation bounds text capacity and derives all consumer plans
 //! together; the context binds those readers to the matching positions and visibility.
 
-use super::embeddings::{Chips, EPSILON};
+use super::embeddings::Chips;
 use super::packing::{PARTS, ROW_BLOCK};
-use super::request::{BlockCall, Prefix, Transfers};
-use super::transformer::{Heads, Rotated, SCALE};
+use super::request::{BlockCall, KeyInputs, Prefix, Transfers};
 use crate::load::Named;
 use crate::modules::attention::{Full, NormalizedQkv};
-use crate::modules::parallel::{Exchanged, Gathered};
-use crate::ops::attention::{
-    Attention, flash,
-    full::{self, HeadNorm, QkvSource},
-};
-use crate::ops::collective::{AllGather, GatherTile, InTiles, Pieces, Tiled};
-use crate::ops::linear::Linear;
-use crate::ops::rotary::{Rotary, Rotation};
-use crate::specialize::attention::{Flash, Strategy};
+use crate::modules::parallel::Exchanged;
+use crate::ops::attention::{flash, full};
+use crate::ops::collective::Pieces;
+use crate::ops::rotary::{PackRotated, Rotary, Rotation};
 use crate::tensor::axis::Rows;
-use crate::tensor::form::grouped::{Grouped, Layout};
 use crate::tensor::live::{BlockPrefix, Live};
 use crate::tensor::parallel::{Parallel, Part};
-use crate::tensor::scalar::F32;
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
-use std::{borrow::Borrow, marker::PhantomData};
 
 use exchange::ExchangedPrefix;
 
 mod exchange;
+
+type Tokens<K, A> = flash::Tokens<K, flash::HeadPairs<Part<A, PARTS>>, Chips>;
+type Queries<R, A> = flash::Queries<Joined<R>, flash::HeadPairs<Part<A, PARTS>>, Chips>;
 
 impl<
     'i,
@@ -43,72 +37,70 @@ impl<
     K,
     W,
     A,
-    QkvStorage,
-    NormWeight,
-    NormEps,
-    OutStorage,
-    const T: usize,
-    const TILE_COUNT: usize,
-    const HEAD: usize,
+    Projection,
+    QueryNorm,
+    KeyNorm,
+    Attend,
+    Out,
+    ProjectionState,
+    QueryNormState,
+    KeyNormState,
+    OutState,
+    const OUT: &'static str,
 >
     Module<
         &'i Live<Local<R, W>, R>,
         (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-        &'s mut (((), (), ()), ()),
+        &'s mut ((ProjectionState, QueryNormState, KeyNormState), OutState),
     >
     for Full<
-        NormalizedQkv<
-            Named<
-                "qkv_proj",
-                Gathered<
-                    full::Joined<
-                        full::Projection<
-                            Linear<
-                                W,
-                                full::Joint<Part<A, PARTS>>,
-                                Chips,
-                                Grouped<W, full::Joint<Part<A, PARTS>>, Chips, QkvStorage>,
-                            >,
-                            flash::Head,
-                            Rotated,
-                            { QkvSource::Sharded },
-                        >,
-                    >,
-                    Parallel<PARTS>,
-                    InTiles<T, TILE_COUNT, HEAD>,
-                >,
-            >,
-            Named<"q_norm", HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>>,
-            Named<"k_norm", HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>>,
-        >,
-        Attention<
-            PhantomData<Heads<Part<A, PARTS>>>,
-            F32<SCALE>,
-            { Strategy::Items },
-            { Flash::FixedBase },
-        >,
-        Named<
-            "out_proj",
-            Exchanged<Linear<A, W, Chips, Grouped<A, W, Chips, OutStorage>>, Parallel<PARTS>>,
-        >,
+        NormalizedQkv<Projection, QueryNorm, KeyNorm>,
+        Attend,
+        Named<OUT, Exchanged<Out, Parallel<PARTS>>>,
     >
 where
     R: AxisName,
     K: AxisName,
     W: AxisName,
     A: AxisName,
-    QkvStorage: Borrow<HbmTensor<bf16, Chips, Layout<W, full::Joint<Part<A, PARTS>>>>>,
-    AllGather<Parallel<PARTS>, InTiles<T, TILE_COUNT, HEAD>>: for<'x, 'v> Op<
-            &'v BlockPrefix<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
-            Output = BlockPrefix<
-                Tiled<GatherTile<bf16, PARTS, W, T>, Joined<R>, PARTS, T, TILE_COUNT, HEAD>,
-                R,
-                Rows<ROW_BLOCK>,
+    Projection: for<'x, 'v> Module<
+            full::PackedValues<
+                &'v BlockPrefix<&'x Local<R, W>, R, Rows<ROW_BLOCK>>,
+                &'a KeyInputs<R, K>,
             >,
+            (),
+            &'s mut ProjectionState,
+            Output = Live<(Split<R, A>, Split<R, A>, Tokens<K, A>), Joined<R>>,
         >,
-    NormWeight: Borrow<HbmTensor<f32, Chips, m![{ Symbol<flash::Head> }]>>,
-    NormEps: Borrow<HbmTensor<f32, Chips, m![1]>>,
-    OutStorage: Borrow<HbmTensor<bf16, Chips, Layout<A, W>>>,
+    QueryNorm: Module<
+            full::StageNorm<Part<A, PARTS>>,
+            (),
+            &'s mut QueryNormState,
+            Output = full::heads::tiles::Normalize<Part<A, PARTS>, flash::Head, Chips>,
+        >,
+    KeyNorm: Module<
+            full::StageNorm<Part<A, PARTS>>,
+            (),
+            &'s mut KeyNormState,
+            Output = full::heads::tiles::Normalize<Part<A, PARTS>, flash::Head, Chips>,
+        >,
+    Attend: for<'b, 'd> Module<
+            (
+                Live<&'b Queries<R, A>, Joined<R>>,
+                &'b Tokens<K, A>,
+                &'b Tokens<K, A>,
+                (&'c flash::Visible<K, Chips>, &'c flash::KeyCount<K, Chips>),
+            ),
+            (),
+            &'d mut (),
+            Output = Live<Queries<R, A>, Joined<R>>,
+        >,
+    Out: for<'x, 'v> Module<
+            &'v BlockPrefix<&'x Local<R, A>, R, Rows<ROW_BLOCK>>,
+            (),
+            &'s mut OutState,
+            Output = Live<Local<R, W>, R>,
+        >,
 {
     type Output = Live<Local<R, W>, R>;
 
@@ -116,7 +108,10 @@ where
         &self,
         device: &mut Device,
         (prefix, context): (&'p Prefix<R>, &'e Context<'c, 'a, R, K>),
-        ((_, _, _), output_state): &'s mut (((), (), ()), ()),
+        ((projection_state, query_norm_state, key_norm_state), output_state): &'s mut (
+            (ProjectionState, QueryNormState, KeyNormState),
+            OutState,
+        ),
         input: &'i Live<Local<R, W>, R>,
     ) -> Self::Output {
         const {
@@ -133,37 +128,44 @@ where
                 crate::ops::attention::full::heads::tiles::Strip::<Part<A, PARTS>, flash::Head>::SIZE
             ));
         }
-        let gathered = Op::forward(
-            &AllGather::<Parallel<PARTS>, InTiles<T, TILE_COUNT, HEAD>>::default(),
+        let projected = self.qkv.projection.forward(
             &mut *device,
-            &prefix.with(input.value()),
-        );
-        let projected = self.qkv.projection.0.operation.forward_packed_v(
-            device,
-            &gathered,
-            context.call.keys(),
+            (),
+            projection_state,
+            full::PackedValues(&prefix.with(input.value()), context.call.key_inputs()),
         );
         let rows = projected.with(());
         let (raw_query, raw_key, values) = projected.into_value();
         let mut query: Split<R, A> = HbmTensor::new();
         let mut key: Split<R, A> = HbmTensor::new();
-        let mut keys: flash::Tokens<K, flash::HeadPairs<Part<A, PARTS>>, Chips> = HbmTensor::new();
-        Rotary::<flash::Head, flash::Head, bf16, Chips>::new().pack_rotated(
+        let mut keys: Tokens<K, A> = HbmTensor::new();
+        let query_norm =
+            self.qkv
+                .query_norm
+                .forward(&mut *device, (), query_norm_state, full::StageNorm::new());
+        let key_norm =
+            self.qkv
+                .key_norm
+                .forward(&mut *device, (), key_norm_state, full::StageNorm::new());
+        Op::forward(
+            &Rotary::<flash::Head, flash::Head, bf16, Chips>::new(),
             device,
-            rows.with((&raw_query, &raw_key)),
-            (&self.qkv.query_norm.0, &self.qkv.key_norm.0),
-            context.rotation,
-            context.call.keys(),
-            (&mut query, &mut key, &mut keys),
+            PackRotated {
+                rows: rows.with((&raw_query, &raw_key)),
+                norms: (&query_norm, &key_norm),
+                rotation: context.rotation,
+                inputs: context.call.key_inputs(),
+                output: (&mut query, &mut key, &mut keys),
+            },
         );
-        drop((raw_query, raw_key, key));
+        drop((query_norm, key_norm, raw_query, raw_key, key));
         // SAFETY: the contiguous local attended width is pairs of consecutive 128-wide heads.
         // Splitting only that axis preserves the compact row order and allocation capacity.
-        let query: flash::Queries<Joined<R>, flash::HeadPairs<Part<A, PARTS>>, Chips> =
-            unsafe { query.reshape() };
-        let attended = Op::forward(
-            &self.attend,
-            device,
+        let query: Queries<R, A> = unsafe { query.reshape() };
+        let attended = self.attend.forward(
+            &mut *device,
+            (),
+            &mut (),
             (
                 rows.with(&query),
                 &keys,

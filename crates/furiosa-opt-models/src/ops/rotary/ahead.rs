@@ -135,13 +135,14 @@ pub(crate) fn pack_rotated<
     S: AxisName,
     Chips: M,
     const N: usize,
+    const MIN_KEYS: usize,
     const SCRATCH: usize,
 >(
     device: &mut Device,
     input: Live<RowPair<'_, R, Width, Chips>, R>,
     norms: StripNormPair<'_, Width, Chips>,
     rotation: &Rotation<crate::ops::attention::flash::Head, Chips, R>,
-    plan: &crate::ops::attention::full::PackPlan<R, S, N, SCRATCH>,
+    inputs: &crate::ops::attention::full::PackInputs<R, S, Chips, N, MIN_KEYS, SCRATCH>,
     output: PackedRotaryOut<'_, R, Width, S, Chips>,
 ) -> Live<(), R> {
     use crate::ops::attention::flash::Head;
@@ -153,12 +154,6 @@ pub(crate) fn pack_rotated<
         (Tile<W, H, C>, Tile<W, H, C>),
         (LandedTable<W, H, C>, LandedTable<W, H, C>),
     );
-    const {
-        assert!(
-            tiles::Strip::<Width, Head>::SIZE == 256,
-            "direct DM key packing requires 256-row strips"
-        );
-    }
     let strip_size = tiles::Strip::<Width, Head>::SIZE;
     let interval = input.with(());
     let (first_tile, count) = interval.groups::<tiles::Strip<Width, Head>>();
@@ -168,7 +163,6 @@ pub(crate) fn pack_rotated<
     let (query, key) = *input.value();
     let (rotated_query, boundary_key, packed_keys) = output;
     let pack = PackKeys::<S>::default();
-    pack.clear_trailing(device, plan, packed_keys);
 
     let table = |device: &mut Device,
                  coefficients: &CoefficientRows<R, Head, Chips>,
@@ -217,8 +211,32 @@ pub(crate) fn pack_rotated<
     let mut bnd_out: (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>) =
         (DmTensor::new(), DmTensor::new());
 
-    let end_tile = first_tile + count;
-    let direct = plan.direct_plan(first_tile, end_tile, strip_size);
+    if const { tiles::Strip::<Width, Head>::SIZE != 256 } {
+        let mut process_boundary =
+            |device: &mut Device,
+             landing: &Landing<Width, Head, Chips>,
+             outputs: &mut (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>)| {
+                norms.0.apply(device, &landing.0.0, 0, &mut norm_q);
+                norms.1.apply(device, &landing.0.1, 0, &mut norm_k);
+                let coefficients = (operand(device, &landing.1.0), operand(device, &landing.1.1));
+                RotateTile::<Head>(core::marker::PhantomData)
+                    .forward(device, (&norm_q, &coefficients, &mut outputs.0));
+                RotateTile::<Head>(core::marker::PhantomData)
+                    .forward(device, (&norm_k, &coefficients, &mut outputs.1));
+            };
+        for offset in 0..count {
+            let strip = first_tile + offset;
+            land(device, strip, &mut first);
+            process_boundary(device, &first, &mut bnd_out);
+            tiles::Layout::<R, Width, Head, Chips>::store(rotated_query, device, &bnd_out.0, strip);
+            tiles::Layout::<R, Width, Head, Chips>::store(boundary_key, device, &bnd_out.1, strip);
+        }
+        pack.write_from_inputs(device, interval.with(&*boundary_key), inputs, packed_keys);
+        return interval;
+    }
+
+    pack.clear_trailing(device, inputs.read_key_count(), packed_keys);
+    let direct = inputs.read_direct();
     let [r0, r1, r2, r3] = direct.runs();
     if const { R::SIZE >= 1024 && S::SIZE * crate::ops::attention::flash::Span::SIZE >= 1024 } {
         type MacroRows<W, H> = m![MacroSub, { tiles::Rows<W, H> }];
@@ -655,31 +673,239 @@ pub(crate) fn pack_rotated<
             RotateTile::<Head>(core::marker::PhantomData)
                 .forward(device, (&norm_k, &coefficients, &mut outputs.1));
         };
-    let mut gap = |device: &mut Device,
-                   lo: usize,
-                   hi: usize,
-                   rotated_query: &mut HbmTensor<bf16, Chips, m![R, Width]>,
-                   boundary_key: &mut HbmTensor<bf16, Chips, m![R, Width]>| {
-        for offset in 0..hi.saturating_sub(lo) {
-            let strip = lo + offset;
+    for offset in 0..count {
+        let strip = first_tile + offset;
+        let direct_covered = (r0.start..r0.end).contains(&strip)
+            || (r1.start..r1.end).contains(&strip)
+            || (r2.start..r2.end).contains(&strip)
+            || (r3.start..r3.end).contains(&strip);
+        if !direct_covered {
             land(device, strip, &mut first);
             process_boundary(device, &first, &mut bnd_out);
             tiles::Layout::<R, Width, Head, Chips>::store(rotated_query, device, &bnd_out.0, strip);
             tiles::Layout::<R, Width, Head, Chips>::store(boundary_key, device, &bnd_out.1, strip);
         }
-    };
-    gap(device, first_tile, r0.start, rotated_query, boundary_key);
-    gap(device, r0.end, r1.start, rotated_query, boundary_key);
-    gap(device, r1.end, r2.start, rotated_query, boundary_key);
-    gap(device, r2.end, r3.start, rotated_query, boundary_key);
-    gap(device, r3.end, end_tile, rotated_query, boundary_key);
-    pack.write_boundaries::<R, Width, Chips, N, SCRATCH>(
+    }
+    pack.write_boundaries(
         device,
         interval.with(&*boundary_key),
-        plan,
-        &direct,
+        inputs,
         strip_size,
         packed_keys,
     );
     interval
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::attention::flash::{Duo, Head, HeadPairs, Span, Tokens};
+    use crate::ops::attention::full::{HeadNorm, PackInputs, PackPlan, StageNorm};
+    use crate::ops::rotary::{PackRotated, Rotary};
+    use crate::tensor::axis::Rows;
+    use crate::tensor::parallel::Chip;
+    use core::marker::PhantomData;
+    use furiosa_opt_std::runtime::launch;
+
+    axes![Two = 2, Width = 1792];
+    type Cap = Rows<2048>;
+    type Norm = HeadNorm<
+        Head,
+        Chip,
+        HbmTensor<f32, Chip, m![Head]>,
+        HbmTensor<f32, Chip, m![1]>,
+        EPS,
+        Head,
+    >;
+    type PlanInput = PackInputs<Cap, Two, Chip, 4>;
+    const EPS: usize = (1e-5f32).to_bits() as usize;
+
+    #[device(chip = 1)]
+    fn run_pack_rotated(
+        device: &mut Device,
+        norms: (&Norm, &Norm),
+        rows: (
+            &HbmTensor<bf16, Chip, m![Cap, Width]>,
+            &HbmTensor<bf16, Chip, m![Cap, Width]>,
+        ),
+        rotation: &Rotation<Head, Chip, Cap>,
+        plan: &PlanInput,
+    ) -> (
+        HbmTensor<bf16, Chip, m![Cap, Width]>,
+        Tokens<Two, HeadPairs<Width>, Chip>,
+    ) {
+        let interval = plan.read().source_work();
+        let mut rotated_q = HbmTensor::new();
+        let mut boundary_k = HbmTensor::new();
+        let mut packed_k = HbmTensor::new();
+        let q_norm = norms.0.forward(&mut *device, StageNorm::new());
+        let k_norm = norms.1.forward(&mut *device, StageNorm::new());
+        Rotary::<Head, Head, bf16, Chip>::new().forward(
+            device,
+            PackRotated {
+                rows: interval.with(rows),
+                norms: (&q_norm, &k_norm),
+                rotation,
+                inputs: plan,
+                output: (&mut rotated_q, &mut boundary_k, &mut packed_k),
+            },
+        );
+        (rotated_q, packed_k)
+    }
+
+    /// PackRotated fuses head normalization, rotary embedding, and Macro1024/boundary key packing
+    /// to match the scalar FP64 reference.
+    #[tokio::test(flavor = "current_thread")]
+    async fn pack_rotated_macro1024_and_boundaries_match_fp64() {
+        let _lease = crate::tests::DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let heads = Width::SIZE / Head::SIZE;
+        let eps = f32::from_bits(EPS as u32);
+        let gain = |kind: usize, d: usize| 1.0 + ((d * 7 + kind * 5) % 19) as f32 / 32.0;
+        let raw = |kind: usize, row: usize, col: usize| {
+            bf16::from_f32((((row * 5 + col * 3 + kind * 11) % 31) as f32 - 15.0) / 16.0)
+        };
+        let mut make_norm = async |kind: usize| Norm {
+            weight: HostTensor::<f32, m![Head]>::from_vec((0..Head::SIZE).map(|d| gain(kind, d)))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            epsilon: HostTensor::<f32, m![1]>::from_vec([eps])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            head: PhantomData,
+        };
+        let q_norm = make_norm(0).await;
+        let k_norm = make_norm(1).await;
+        let raw_q = HostTensor::<bf16, m![Cap, Width]>::from_vec(
+            (0..Cap::SIZE * Width::SIZE).map(|at| raw(0, at / Width::SIZE, at % Width::SIZE)),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let raw_k = HostTensor::<bf16, m![Cap, Width]>::from_vec(
+            (0..Cap::SIZE * Width::SIZE).map(|at| raw(1, at / Width::SIZE, at % Width::SIZE)),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let mut low = vec![bf16::from_f32(0.0); Cap::SIZE * Head::SIZE];
+        let mut high = low.clone();
+        for row in 0..Cap::SIZE {
+            for angle in 0..64 {
+                let phase = ((row % 37) as f32 * 0.125) / (1.0 + (angle % 16) as f32);
+                let (c, s) = (bf16::from_f32(phase.cos()), bf16::from_f32(phase.sin()));
+                low[row * Head::SIZE + angle] = c;
+                low[row * Head::SIZE + 64 + angle] = s;
+                high[row * Head::SIZE + angle] = bf16::from_bits(s.to_bits() ^ 0x8000);
+                high[row * Head::SIZE + 64 + angle] = c;
+            }
+        }
+        let rotation = Rotation {
+            low: HostTensor::<bf16, m![Cap, Head]>::from_vec(low.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            high: HostTensor::<bf16, m![Cap, Head]>::from_vec(high.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+        };
+        let runs = [(17..1600, 0..1583), (1700..2020, 1583..1903)];
+        let plan = PackPlan::<Cap, Two, 4>::try_from_runs(0..Cap::SIZE, runs).unwrap();
+        let request = PlanInput::upload(&mut device, &plan).await.unwrap();
+        let (got_q, got_k) = launch(
+            run_pack_rotated,
+            (
+                &mut device,
+                (&q_norm, &k_norm),
+                (&raw_q, &raw_k),
+                &rotation,
+                &request,
+            ),
+        )
+        .await
+        .unwrap();
+        let got_q = got_q
+            .to_host::<m![Cap, Width]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let got_k = got_k
+            .to_host::<m![{ Symbol<HeadPairs<Width>> }, Duo, Two, Span, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let expected_row = |kind: usize, row: usize, head: usize| -> [f64; 128] {
+            let mut norm = [0.0f64; 128];
+            let mean_sq = (0..128)
+                .map(|d| f64::from(raw(kind, row, head * 128 + d).to_f32()).powi(2))
+                .sum::<f64>()
+                / 128.0;
+            let inv = (mean_sq + f64::from(eps)).sqrt().recip();
+            for d in 0..128 {
+                let v = f64::from(raw(kind, row, head * 128 + d).to_f32())
+                    * inv
+                    * f64::from(gain(kind, d));
+                norm[d] = f64::from(bf16::from_f32(v as f32).to_f32());
+            }
+            let mut out = [0.0f64; 128];
+            for d in 0..64 {
+                let c = f64::from(low[row * 128 + d].to_f32());
+                let s = f64::from(low[row * 128 + 64 + d].to_f32());
+                out[d] = norm[d] * c - norm[64 + d] * s;
+                out[64 + d] = norm[d] * s + norm[64 + d] * c;
+            }
+            out
+        };
+        for row in [
+            0usize, 17, 255, 256, 1024, 1280, 1535, 1599, 1700, 2019, 2047,
+        ] {
+            for head in 0..heads {
+                let want = expected_row(0, row, head);
+                for d in 0..128 {
+                    let got = f64::from(got_q[row * Width::SIZE + head * 128 + d].to_f32());
+                    assert!(
+                        (got - want[d]).abs() <= 0.05,
+                        "Q row {row} head {head} d {d}: got {got}, want {}",
+                        want[d]
+                    );
+                }
+            }
+        }
+        let sources: Vec<usize> = plan.runs().flat_map(|(src, _)| src).collect();
+        let cap_keys = Two::SIZE * Span::SIZE;
+        for head in 0..heads {
+            for key_idx in [
+                0usize,
+                238,
+                239,
+                1024,
+                1262,
+                1582,
+                1583,
+                1902,
+                1903,
+                cap_keys - 1,
+            ] {
+                let base = (head * cap_keys + key_idx) * 128;
+                if key_idx < sources.len() {
+                    let want = expected_row(1, sources[key_idx], head);
+                    for d in 0..128 {
+                        let got = f64::from(got_k[base + d].to_f32());
+                        assert!(
+                            (got - want[d]).abs() <= 0.05,
+                            "K head {head} key {key_idx} d {d}: got {got}, want {}",
+                            want[d]
+                        );
+                    }
+                } else {
+                    for d in 0..128 {
+                        assert_eq!(got_k[base + d].to_bits(), 0, "K tail nonzero at {key_idx}");
+                    }
+                }
+            }
+        }
+    }
 }
