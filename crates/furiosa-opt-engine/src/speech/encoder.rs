@@ -31,6 +31,35 @@ use std::marker::PhantomData;
 /// FP32 rows of `W` channels.
 type Wide<R, W> = HbmTensor<f32, Chip, m![R, W]>;
 
+#[derive(Debug)]
+struct StepFailure {
+    operation: String,
+    source: io::Error,
+}
+
+impl std::fmt::Display for StepFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{}: {}", self.operation, self.source)
+    }
+}
+
+impl std::error::Error for StepFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+fn step_failure(operation: impl Into<String>, source: io::Error) -> io::Error {
+    let kind = source.kind();
+    io::Error::new(
+        kind,
+        StepFailure {
+            operation: operation.into(),
+            source,
+        },
+    )
+}
+
 /// The samples a codec frame encodes, at 12.5 Hz.
 pub const SAMPLES_A_FRAME: usize = 1920;
 
@@ -96,43 +125,67 @@ async fn spanned<S: Span>(
         let bits = bf16::from_f32(sample).to_bits().to_le_bytes();
         rows[(row * inputs + phase) * 2..][..2].copy_from_slice(&bits);
     }
-    let framed = upload(device, &rows).await?;
+    let framed = upload(device, &rows)
+        .await
+        .map_err(|error| step_failure("upload sample frames", error))?;
     let (first_raw, first): (Wide<S::Rows1, Wide1>, Wide<S::Rows1, Wide1>) =
-        convolve_wide(device, &framed, &encoder.first, [LEAD - 1, LEAD]).await?;
+        convolve_wide(device, &framed, &encoder.first, [LEAD - 1, LEAD])
+            .await
+            .map_err(|error| step_failure("initial convolution", error))?;
     let [wide1, wide2, wide3, wide4, frames] = &encoder.framed;
     let (copy0, _) = kept(first_raw)?;
     let (rounded0, first) = kept(first)?;
     let mut layers = vec![(0, copy0)];
     let mut rounded_layers = vec![(0, rounded0)];
-    let output: StageOutput<S::Rows1, Down1> = stage(device, &encoder.stage1, wide1, first).await?;
+    let output: StageOutput<S::Rows1, Down1> =
+        stage(device, &encoder.stage1, wide1, first)
+            .await
+            .map_err(|error| step_failure("SEANet stage 1", error))?;
     layers.extend([(1, output.unit_raw), (3, output.down_raw)]);
     rounded_layers.extend([(1, output.unit_rounded), (3, output.down_rounded)]);
     let output: StageOutput<S::Rows2, Down2> =
-        stage(device, &encoder.stage2, wide2, rewide(output.down)?).await?;
+        stage(device, &encoder.stage2, wide2, rewide(output.down)?)
+            .await
+            .map_err(|error| step_failure("SEANet stage 2", error))?;
     layers.extend([(4, output.unit_raw), (6, output.down_raw)]);
     rounded_layers.extend([(4, output.unit_rounded), (6, output.down_rounded)]);
     let output: StageOutput<S::Rows3, Down3> =
-        stage(device, &encoder.stage3, wide3, rewide(output.down)?).await?;
+        stage(device, &encoder.stage3, wide3, rewide(output.down)?)
+            .await
+            .map_err(|error| step_failure("SEANet stage 3", error))?;
     layers.extend([(7, output.unit_raw), (9, output.down_raw)]);
     rounded_layers.extend([(7, output.unit_rounded), (9, output.down_rounded)]);
     let output: StageOutput<S::Frames, Down4> =
-        stage(device, &encoder.stage4, wide4, rewide(output.down)?).await?;
+        stage(device, &encoder.stage4, wide4, rewide(output.down)?)
+            .await
+            .map_err(|error| step_failure("SEANet stage 4", error))?;
     layers.extend([(10, output.unit_raw), (12, output.down_raw)]);
     rounded_layers.extend([(10, output.unit_rounded), (12, output.down_rounded)]);
     let x = output.down;
-    activate_framed(device, &x, (frames, LEAD)).await?;
+    activate_framed(device, &x, (frames, LEAD))
+        .await
+        .map_err(|error| step_failure("final SEANet activation", error))?;
     let (_, x): (_, Wide<S::Frames, Hidden>) =
-        convolve_wide(device, frames, &encoder.last, [LEAD - 2, LEAD - 1, LEAD]).await?;
-    let x: Signal<S::Frames, Hidden> = narrow(device, &x).await?;
+        convolve_wide(device, frames, &encoder.last, [LEAD - 2, LEAD - 1, LEAD])
+            .await
+            .map_err(|error| step_failure("final convolution", error))?;
+    let x: Signal<S::Frames, Hidden> = narrow(device, &x)
+        .await
+        .map_err(|error| step_failure("round SEANet frames", error))?;
     let seanet = x.into_buffer();
     let mut x: Signal<S::Frames, Hidden> = alias(&seanet, ..)?;
-    for layer_ in &encoder.layers {
-        x = layer(device, attending, layer_, x).await?;
+    for (index, layer_) in encoder.layers.iter().enumerate() {
+        x = layer(device, attending, layer_, x)
+            .await
+            .map_err(|error| step_failure(format!("transformer layer {index}"), error))?;
     }
     let transformed = x.into_buffer();
-    let latents =
-        downsample::<S>(device, encoder, alias(&transformed, ..)?, live_frames, live).await?;
-    let codes = quantize::<S>(device, encoder, &latents, live).await?;
+    let latents = downsample::<S>(device, encoder, alias(&transformed, ..)?, live_frames, live)
+        .await
+        .map_err(|error| step_failure("downsample codec frames", error))?;
+    let codes = quantize::<S>(device, encoder, &latents, live)
+        .await
+        .map_err(|error| step_failure("quantize codec frames", error))?;
     Ok(Encoded {
         live,
         layers,
