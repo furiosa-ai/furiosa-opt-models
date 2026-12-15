@@ -9,30 +9,12 @@ from functools import reduce
 from ..ir.schedule import Branch, Each, Index, Run, ScheduleIr, Step
 from ..ir.schedule import layout as ly
 from ..ir.work import MemorySpace
-from .cover import Violation
+from .cover import Violations, check_realization
 from .solver.synthesize.project import SKIP_TOKS, unpack_names
 
-__all__ = ["Violations", "check_scope"]
+__all__ = ["Violations", "check_realization", "check_scope"]
 
 SYNTH_SUFFIXES = ("_next", "_init", "_last")
-
-
-@dataclass(frozen=True, slots=True)
-class Violations:
-    """`Monoid` accumulating independent proof-check violations."""
-
-    items: tuple[Violation, ...] = ()
-
-    @property
-    def messages(self) -> tuple[str, ...]:
-        return tuple(f"{v.site}: {v.reason}" for v in self.items)
-
-    def combine(self, other: Violations) -> Violations:
-        return Violations(self.items + other.items)
-
-    @staticmethod
-    def one(reason: str, site: str) -> Violations:
-        return Violations((Violation(reason, site),))
 
 
 @dataclass(frozen=True, slots=True)

@@ -78,6 +78,7 @@ from furiosa_opt_scheduler.search.program import (
     spacetime,
 )
 from furiosa_opt_scheduler.search.program.assignment import modulo_bounds
+from furiosa_opt_scheduler.search.solver import apply_assignment
 
 ONE, MIB = Broadcast(size=1), 1024 * 1024
 READ, WRITE = work.HbmDirection.READ, work.HbmDirection.WRITE
@@ -646,12 +647,11 @@ def test_sota_inclusion() -> None:
     s_fiss = fission.apply_fission(s_base, ("mid",))
     assert s_fiss is not None
     env_f = Envelope((AxisRange("Row", range(256, 257)),))
-    sol_f = solve_region(
-        build(s_fiss, v_base, env_f, m, BuildOptions(floor_schedule=s_base)), Duration.parse("3s")
-    )
+    p_fiss = build(s_fiss, v_base, env_f, m, BuildOptions(floor_schedule=s_base))
+    sol_f = solve_region(p_fiss, Duration.parse("3s"))
     assert isinstance(sol_f, RegionSolution)
     assert_admitted(
-        s_fiss,
+        apply_assignment(s_fiss, p_fiss, sol_f.assignment),
         s_base,
         v_base,
         env_f,
@@ -816,8 +816,8 @@ def test_sota_inclusion() -> None:
         axis="Row",
         threshold=64,
         reason=CapacityReason(resource=work.MemorySpace.DM, limit=sm.chip.dm),
-        then_body=r_br,
-        else_body=r_br,
+        then_body=apply_assignment(s_br, p_lo, a_lo).body,
+        else_body=apply_assignment(s_br, p_hi, a_hi).body,
     )
     assert_admitted(
         s_br.model_copy(update={"body": (br,)}),

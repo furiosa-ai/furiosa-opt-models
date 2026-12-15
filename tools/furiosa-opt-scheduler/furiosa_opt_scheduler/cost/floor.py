@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from functools import reduce
-from itertools import groupby
 
 from ..ir import work
 from ..ir.mapping import DpePrecision
@@ -16,7 +15,14 @@ from ..ir.visa import VisaIr
 from ..machine import Duration, Machine
 from .timeline import Shape
 
-__all__ = ["Floor", "Resource", "ScaleFold", "WorkTotals", "floor"]
+__all__ = ["Floor", "FloorScope", "Resource", "ScaleFold", "WorkTotals", "floor"]
+
+
+class FloorScope(StrEnum):
+    """Workload abstraction level bounded by a `Floor`."""
+
+    REALIZED = "realized"
+    LOGICAL = "logical"
 
 
 class Resource(StrEnum):
@@ -35,11 +41,12 @@ class Floor:
 
     duration: Duration
     bottleneck: Resource
+    scope: FloorScope = FloorScope.REALIZED
 
 
 @dataclass(frozen=True, slots=True)
 class WorkTotals:
-    """`Monoid` aggregating physical work volumes across origins at a concrete shape."""
+    """`Monoid` aggregating physical work volumes across indivisible `work.Item`s."""
 
     hbm: float = 0.0
     dpe: float = 0.0
@@ -49,7 +56,7 @@ class WorkTotals:
     link: float = 0.0
 
     def combine(self, other: WorkTotals) -> WorkTotals:
-        """Associative `Monoid` combination across origins or work items."""
+        """Associative `Monoid` combination across work items."""
         return WorkTotals(
             hbm=self.hbm + other.hbm,
             dpe=self.dpe + other.dpe,
@@ -62,13 +69,9 @@ class WorkTotals:
     def __add__(self, other: WorkTotals) -> WorkTotals:
         return self.combine(other)
 
-    def as_origin(self) -> WorkTotals:
-        """Records this origin's total DPE/VE work as its single-origin maximum."""
-        return replace(self, max_dpe=self.dpe, max_ve=self.ve)
-
     @classmethod
     def of(cls, item: work.Item, machine: Machine, mult: float = 1.0) -> WorkTotals:
-        """Projects one hardware work item scaled by execution count `mult`."""
+        """Projects one indivisible hardware work item scaled by execution count `mult`."""
         match item:
             case work.Hbm():
                 return cls(hbm=item.bytes_count * mult)
@@ -77,9 +80,11 @@ class WorkTotals:
                 peak = (
                     dpe.peak_fp8 if item.dtype.dpe_precision == DpePrecision.FP8 else dpe.peak_bf16
                 )
-                return cls(dpe=(item.macs * mult / peak) * 1e6)
+                dpe_t = (item.macs * mult / peak) * 1e6
+                return cls(dpe=dpe_t, max_dpe=dpe_t)
             case work.Ve():
-                return cls(ve=item.ops * mult)
+                ve_t = item.ops * mult
+                return cls(ve=ve_t, max_ve=ve_t)
             case work.Link():
                 return cls(link=item.bytes_count * mult)
             case work.Te() | work.Sram() | work.Switch():
@@ -159,22 +164,20 @@ class ScaleFold:
 
 
 def floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine) -> Floor:
-    """Computes the physical lower bound across HBM, DPE, VE, DM capacity, and link ceilings."""
+    """Computes the realized VISA lower bound (`FloorScope.REALIZED`) across physical ceilings."""
     extents = dict(shape.axes)
     counts = schedule.trip_counts(extents)
     fold = ScaleFold.build(schedule, extents, machine.chip.cluster.pe.tu.te.narrow_rows)
 
-    ordered = sorted(visa.graph.items, key=lambda item: item.origin)
-    origin_totals = (
-        reduce(
-            WorkTotals.combine,
-            (WorkTotals.of(it, machine, mult * fold.factor(orig)) for it in items),
-            WorkTotals(),
-        ).as_origin()
-        for orig, items in groupby(ordered, key=lambda item: item.origin)
-        if (mult := counts.get(orig, 1)) > 0
+    totals = reduce(
+        WorkTotals.combine,
+        (
+            WorkTotals.of(it, machine, mult * fold.factor(it.origin))
+            for it in visa.graph.items
+            if (mult := counts.get(it.origin, 1)) > 0
+        ),
+        WorkTotals(),
     )
-    totals = reduce(WorkTotals.combine, origin_totals, WorkTotals())
 
     hbm_peak = machine.chip.hbm.peak
     ve_peak = machine.chip.slices * machine.chip.cluster.pe.tu.ve.ops_per_cycle * machine.chip.clock
@@ -193,4 +196,4 @@ def floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine) ->
         ((totals.link / machine.interconnect.peak) * 1e6, Resource.LINK),
     )
     best_cost, best_res = max(candidates, key=lambda pair: pair[0])
-    return Floor(duration=Duration(best_cost), bottleneck=best_res)
+    return Floor(duration=Duration(best_cost), bottleneck=best_res, scope=FloorScope.REALIZED)

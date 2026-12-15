@@ -34,19 +34,19 @@ Stages 2–4 measure modeling fidelity across lowering and execution; each stage
 | 3 | `VisaIr -> RlIr` | `VisaIr` timeline | `RlIr` timeline |
 | 4 | `RlIr -> Device` | `RlIr` timeline | RNGD trace |
 
-Let $T(x)$ be measured device time, $\hat{T}(x)$ be Stage 1 predicted time, $x^*$ be the true hardware optimum, $x_{\mathrm{found}}$ be the schedule returned by Stage 1, and $\varepsilon = \sup_x |T(x) - \hat{T}(x)|$ be the uniform model error across Stages 2–4.
+Let $T(x)$ be measured device time, $\hat{T}(x)$ be Stage 1 predicted time, $x^*_H$ be the true optimum over the full hardware schedule space $H$, $x^*_S$ be the optimum over the modeled search space $S \subseteq H$, $x_{\mathrm{found}} \in S$ be the schedule returned by Stage 1, $\varepsilon = \sup_{x \in S} |T(x) - \hat{T}(x)|$ be the uniform model error across Stages 2–4, and $\Delta_{\mathrm{repr}} = T(x^*_S) - T(x^*_H) \ge 0$ be the representation gap between $S$ and $H$.
 Three quantities govern decisions (all in microseconds):
 
 $$
 \begin{aligned}
 \text{Pairwise ranking:} &\quad \hat{T}(y) - \hat{T}(x) > 2\varepsilon \implies T(y) > T(x) \\
-\text{Hardware regret:} &\quad T(x_{\mathrm{found}}) - T(x^*) \le g + 2\varepsilon \\
+\text{Hardware regret:} &\quad T(x_{\mathrm{found}}) - T(x^*_H) \le g + 2\varepsilon + \Delta_{\mathrm{repr}} \\
 \text{Sample diagnostic:} &\quad g + 2\bigl(|r_2(x)| + |r_3(x)| + |r_4(x)|\bigr)
 \end{aligned}
 $$
 
 Pairwise ranking compares two concrete schedules directly and does not depend on solver gap $g$.
-Hardware regret bounds suboptimality relative to $x^*$ by combining solver gap $g$ with $2\varepsilon$.
+Hardware regret bounds suboptimality relative to $x^*_H$ by combining solver gap $g$, modeling error $2\varepsilon$, and representation gap $\Delta_{\mathrm{repr}}$; the outer CEGIS loop shrinks $\Delta_{\mathrm{repr}}$ whenever `classify` detects a `CoverageGap`.
 The sample diagnostic ranks per-stage residuals so calibration targets the largest source of error first; pairwise decision quality is tracked directly via ranking accuracy (direction agreement across pairs) and counterfactual delta error $|\Delta_{\mathrm{pred}} - \Delta_{\mathrm{meas}}| / |\Delta_{\mathrm{meas}}|$.
 
 ## 3. Editable Rust schedules
@@ -72,8 +72,8 @@ The cost model separates immutable RNGD hardware physics (`Machine`) from snapsh
 ![RNGD physical machine hierarchy: Machine holds N Chips and Interconnect; each Chip holds Hbm, Dma, and two Clusters; each Cluster holds Switch and four Pes; each Pe holds Sram and TensorUnit with Dpe, Ve, and Te.](../assets/machine-hierarchy-dark.svg#only-dark)
 
 - **Hardware physics vs. compiler debt:** `Machine` carries fixed silicon parameters (`512 KiB` DM, `64 KiB` TRF, `16 KiB` VRF per slice; `256 MiB` chip DM; `4`-deep DMA FIFO). Snapshot debt (`rev`, `sram_reserve`, `extra_sync`) lives exclusively on `Compiler`, with `Compiler.ideal()` ($\alpha = 0$) as the target. `Compiler.dm_limit(machine)` caps usable DM for a pinned snapshot without mutating hardware physics.
-- **Physics-only floor:** combines Roofline compute ceilings [[Williams et al. 2009](#references)] (modeling dual-context `Main`/`Sub` compute as $\max(\max_i t_i,\; \tfrac{1}{2}\sum_i t_i)$), red-blue pebble SRAM I/O bounds [[Hong & Kung 1981](#references), [Ballard et al. 2011](#references)], and collective link bounds [[Irony et al. 2004](#references)] using physical peaks only. The floor never accepts `Compiler` ($\alpha = 0$ by construction), so compiler regressions never masquerade as hardware limits.
-- **Timeline estimator:** one duration formula prices every hardware block as an interval, and the five-engine max-plus timeline [[Baccelli et al. 1992](#references)] reports hardware time and `compiler_gap` separately.
+- **Physics-only realized floor (`FloorScope`):** `cost.floor(schedule, visa, shape, machine)` computes the **realized VISA floor** (`FloorScope.REALIZED`) over lowered `VisaIr` work items (distinct from a logical workload floor `FloorScope.LOGICAL` independent of lowered layout/expansion). It combines Roofline compute ceilings [[Williams et al. 2009](#references)] (modeling dual-context `Main`/`Sub` compute over indivisible `work.Item` durations as $\max(\max_i t_i,\; \tfrac{1}{2}\sum_i t_i)$), red-blue pebble SRAM I/O bounds [[Hong & Kung 1981](#references), [Ballard et al. 2011](#references)], and collective link bounds [[Irony et al. 2004](#references)] using physical peaks only. The floor never accepts `Compiler` ($\alpha = 0$ by construction), so compiler regressions never masquerade as hardware limits.
+- **Timeline estimator:** one duration formula prices every hardware block as an interval, and the five-engine max-plus timeline [[Baccelli et al. 1992](#references)] evaluates traversal-order-invariant contention and reports hardware time and `compiler_gap` separately. Here `compiler_gap` measures modeled compiler-parameter sensitivity (`extra_sync` and `sram_reserve` spill) on the given graph, distinct from Stage-2 explicit lowering debt.
 
 ## 5. Global search
 
@@ -230,9 +230,9 @@ It independently checks all four `Law`s, exact $(q, r)$ periodic wrap occupancy,
 
 | Guarantee | Owner | Verified by | Boundary |
 | --- | --- | --- | --- |
-| Assignment legality | `verify`, `cover` | Independent TCB | All four `Law`s, $(q, r)$ wrap, modulo bounds, loop transforms, disjoint `Envelope` cover |
+| Assignment legality | `verify`, `cover` | Independent TCB | All four `Law`s, $(q, r)$ wrap, modulo bounds, loop transforms, disjoint `Envelope` cover, `Assignment`-to-`ScheduleIr` realization (`check_realization`) |
 | Floor consistency | `verify`, `analyze` | Independent TCB | $\mathrm{floor}(s) \le P_s$ on every corner and $L_k \le U_k + 1\text{ ns}$ without clamping |
-| Floor soundness | `floor` | Physics derivation | Physical ceilings with $\alpha = 0$; sound iff modeled peaks bound silicon |
+| Floor soundness | `floor` | Physics derivation | Realized VISA floor (`FloorScope.REALIZED`) with item-level dual-context bound and $\alpha = 0$; sound iff modeled peaks bound silicon |
 | Solver optimality | `csp`, `partition` | Solver dual check | Dual bounds come from CP-SAT; any `Unknown` topology demotes `Optimal` to `Bounded` |
 | Device performance | `timeline`, `refine` | Silicon profiler | Interval estimates subject to Stage 2–4 residuals; ranking holds on calibrated `lost_hits == 0` runs |
 

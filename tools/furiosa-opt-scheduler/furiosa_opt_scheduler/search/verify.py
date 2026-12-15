@@ -5,18 +5,21 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-from ..ir.schedule import ScheduleIr
+from ..ir.schedule import ScheduleIr, Step
 from ..ir.visa import VisaIr
 from ..machine import Machine
 from ..result import Err, Ok, Result, collect
 from ..structures.interval import DemandSpan, peak_load
 from . import program as pg
-from .cover import Violation, verify_cover
+from .cover import Violation, Violations, check_realization, regime_bodies, verify_cover
 from .program.assignment import modulo_bounds
-from .scope import Violations, check_scope
+from .scope import check_scope
 from .solver import Bounded, Optimal, RegimeProof, RegretBound
 
-__all__ = ["Certified", "Violation", "Violations", "check_assignment", "check_scope", "verify"]
+__all__ = [
+    "Certified", "Violation", "Violations", "check_assignment",
+    "check_realization", "check_scope", "verify",
+]  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,8 +72,11 @@ def verify(
     layouts = {t.name: t for t in schedule.tensors}
     orig_sites, _, _ = pg.loops.collect_sites(schedule.body, schedule.counts, layouts)
     joined_visa = visa.join([site.run for site in orig_sites])
+    bodies = regime_bodies(outcome.schedule.body)
 
-    def check_regime(reg: RegimeProof) -> Result[tuple[float, float], Violations]:
+    def check_regime(
+        reg: RegimeProof, reg_body: tuple[Step, ...]
+    ) -> Result[tuple[float, float], Violations]:
         eff: ScheduleIr | None = schedule
         if reg.splits and (eff := pg.spacetime.apply_splits(eff, reg.splits)) is None:
             return Err(Violations.one(f"illegal axis split {reg.splits}", "regime.splits"))
@@ -89,6 +95,12 @@ def verify(
         )  # fmt: skip
         if (err := check_assignment(prog, reg.assignment)) is not None:
             return Err(Violations((err,)))
+        emitted_reg = (
+            outcome.schedule if len(bodies) == 1
+            else outcome.schedule.model_copy(update={"body": reg_body})
+        )  # fmt: skip
+        if (real_v := check_realization(prog, reg.assignment, emitted_reg)).items:
+            return Err(real_v)
         reg_floor = 1.0
         for s, st in enumerate(reg.assignment.shapes):
             fl_d = prog.objective.shape_floors[s][1].duration
@@ -119,7 +131,10 @@ def verify(
         )
         return Ok((reg_primal, reg_floor))
 
-    match collect((check_regime(reg) for reg in cert.regimes), Violations()):
+    match collect(
+        (check_regime(reg, body) for reg, body in zip(cert.regimes, bodies, strict=True)),
+        Violations(),
+    ):
         case Err(viols):
             return Err(viols.items[0])
         case Ok(pairs):
