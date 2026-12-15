@@ -1,11 +1,14 @@
 //! Bind a checked runtime span plan to an adaptive block's normalization and residual gates.
 
 use crate::Module;
-use crate::load::Load;
+use crate::load::{Load, Named};
 use crate::modules::diffusion::Adaptive;
-use crate::ops::index::packed::{Rows, SpanPlan};
+use crate::ops::index::packed::{Rows, SpanPlan, Table};
+use crate::ops::normalization::adaptive::AdaptiveRms;
+use crate::ops::pointwise::gated;
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
+use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
 /// An adaptive block with request-owned runtime modulation spans.
@@ -31,108 +34,17 @@ impl<I, M> !crate::Op<I> for WithSpans<M> {}
 
 type Hidden<R, W, C> = Live<Rows<R, W, C>, R>;
 
-/// A numerical child's borrowed view, holding the already decoded plan for this call only.
-struct BoundSpans<'m, 'p, M, R, const EDGE: usize, const TABLE_ROWS: [usize; 3]> {
-    module: &'m M,
-    plan: &'p SpanPlan<R, EDGE, TABLE_ROWS>,
-}
-
-impl<I, M, R, const EDGE: usize, const TABLE_ROWS: [usize; 3]> !crate::Op<I>
-    for BoundSpans<'_, '_, M, R, EDGE, TABLE_ROWS>
-{
-}
-
-impl<
-    'p,
-    R: AxisName,
-    W: AxisName,
-    C: M,
-    N,
-    Modulation,
-    Env,
-    const EDGE: usize,
-    const TABLE_ROWS: [usize; 3],
-> Module<(&Hidden<R, W, C>, &Modulation), Env, &mut ()>
-    for BoundSpans<'_, 'p, N, R, EDGE, TABLE_ROWS>
-where
-    N: for<'x, 'm, 's> Module<
-            (
-                &'x Rows<R, W, C>,
-                &'m Modulation,
-                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
-            ),
-            (),
-            &'s mut (),
-            Output = Hidden<R, W, C>,
-        >,
-{
-    type Output = Hidden<R, W, C>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        state: &mut (),
-        (input, modulation): (&Hidden<R, W, C>, &Modulation),
-    ) -> Self::Output {
-        self.module
-            .forward(device, (), state, (input.value(), modulation, self.plan))
-    }
-}
-
-impl<
-    'p,
-    R: AxisName,
-    W: AxisName,
-    C: M,
-    G,
-    Gate,
-    Env,
-    const EDGE: usize,
-    const TABLE_ROWS: [usize; 3],
-> Module<(&Hidden<R, W, C>, &Hidden<R, W, C>, &Gate), Env, &mut ()>
-    for BoundSpans<'_, 'p, G, R, EDGE, TABLE_ROWS>
-where
-    G: for<'x, 'b, 'g, 's> Module<
-            (
-                &'x Rows<R, W, C>,
-                &'b Rows<R, W, C>,
-                &'g Gate,
-                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
-            ),
-            (),
-            &'s mut (),
-            Output = Hidden<R, W, C>,
-        >,
-{
-    type Output = Hidden<R, W, C>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        _: Env,
-        state: &mut (),
-        (input, branch, gate): (&Hidden<R, W, C>, &Hidden<R, W, C>, &Gate),
-    ) -> Self::Output {
-        self.module.forward(
-            device,
-            (),
-            state,
-            (input.value(), branch.value(), gate, self.plan),
-        )
-    }
-}
-
 impl<
     's,
     'e,
     'p,
+    const NORM2: &'static str,
+    const EPSILON: usize,
     R: AxisName,
     W: AxisName,
     C: M,
     E,
-    ModulationValues,
-    GateValues,
+    G,
     ModulationState,
     AttentionState,
     FeedForwardState,
@@ -140,8 +52,6 @@ impl<
     Attention,
     FeedForward,
     Norm,
-    Gate,
-    FeedForwardNorm,
     Env: Copy,
     const EDGE: usize,
     const TABLE_ROWS: [usize; 3],
@@ -150,42 +60,32 @@ impl<
         Hidden<R, W, C>,
         (&'e E, (&'p SpanPlan<R, EDGE, TABLE_ROWS>, Env)),
         &'s mut (ModulationState, AttentionState, FeedForwardState),
-    > for WithSpans<Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>>
+    >
+    for WithSpans<
+        Adaptive<
+            Modulation,
+            Attention,
+            FeedForward,
+            Norm,
+            gated::Add,
+            Named<NORM2, AdaptiveRms<W, EPSILON, C, G>>,
+        >,
+    >
 where
+    G: Borrow<HbmTensor<bf16, C, m![W]>>,
     Modulation: Module<
             &'e E,
             Env,
             &'s mut ModulationState,
             Output = (
-                (ModulationValues, GateValues),
-                (ModulationValues, GateValues),
+                ((Table<W, C>, Table<W, C>), Table<W, C>),
+                ((Table<W, C>, Table<W, C>), Table<W, C>),
             ),
         >,
     Norm: for<'x, 'm, 'd> Module<
             (
                 &'x Rows<R, W, C>,
-                &'m ModulationValues,
-                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
-            ),
-            (),
-            &'d mut (),
-            Output = Hidden<R, W, C>,
-        >,
-    FeedForwardNorm: for<'x, 'm, 'd> Module<
-            (
-                &'x Rows<R, W, C>,
-                &'m ModulationValues,
-                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
-            ),
-            (),
-            &'d mut (),
-            Output = Hidden<R, W, C>,
-        >,
-    Gate: for<'x, 'b, 'g, 'd> Module<
-            (
-                &'x Rows<R, W, C>,
-                &'b Rows<R, W, C>,
-                &'g GateValues,
+                &'m (Table<W, C>, Table<W, C>),
                 &'p SpanPlan<R, EDGE, TABLE_ROWS>,
             ),
             (),
@@ -202,27 +102,45 @@ where
         &self,
         device: &mut Device,
         (condition, (plan, env)): (&'e E, (&'p SpanPlan<R, EDGE, TABLE_ROWS>, Env)),
-        state: &'s mut (ModulationState, AttentionState, FeedForwardState),
+        (modulation, attention, feedforward): &'s mut (
+            ModulationState,
+            AttentionState,
+            FeedForwardState,
+        ),
         hidden: Hidden<R, W, C>,
     ) -> Self::Output {
-        Adaptive {
-            modulation: &self.0.modulation,
-            attention: &self.0.attention,
-            feedforward: &self.0.feedforward,
-            norm: BoundSpans {
-                module: &self.0.norm,
-                plan,
-            },
-            feedforward_norm: BoundSpans {
-                module: &self.0.feedforward_norm,
-                plan,
-            },
-            gate: BoundSpans {
-                module: &self.0.gate,
-                plan,
-            },
-        }
-        .forward(device, (condition, env), state, hidden)
+        let ((attention_norm, attention_gate), (feedforward_norm, feedforward_gate)) = self
+            .0
+            .modulation
+            .forward(&mut *device, env, modulation, condition);
+        let normalized = self.0.norm.forward(
+            &mut *device,
+            (),
+            &mut (),
+            (hidden.value(), &attention_norm, plan),
+        );
+        let attended = self
+            .0
+            .attention
+            .forward(&mut *device, env, attention, &normalized);
+        drop(normalized);
+        let (hidden, normalized) = self.0.feedforward_norm.0.gated_add_and_norm(
+            &mut *device,
+            (hidden.value(), attended.value()),
+            (&attention_gate, &feedforward_norm),
+            plan,
+        );
+        drop(attended);
+        let branch = self
+            .0
+            .feedforward
+            .forward(&mut *device, env, feedforward, &normalized);
+        drop(normalized);
+        crate::Op::forward(
+            &self.0.gate,
+            device,
+            (hidden.value(), branch.value(), &feedforward_gate, plan),
+        )
     }
 }
 

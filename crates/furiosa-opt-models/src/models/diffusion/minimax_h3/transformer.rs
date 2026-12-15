@@ -77,7 +77,7 @@ pub type BlockAttention<W = Width, A = Attended, X = Hbm, Tiles = GatherTiles> =
             Named<"k_norm", HeadNorm<Rotated, X>>,
         >,
     >,
-    Attention<PhantomData<Heads<Local<A>>>, F32<SCALE>, { Strategy::Items }, { Flash::SinglePass }>,
+    Attention<PhantomData<Heads<Local<A>>>, F32<SCALE>, { Strategy::Items }, { Flash::FixedBase }>,
     Named<"out_proj", Exchanged<GroupedLinear<A, W, X>, Placement>>,
 >;
 
@@ -130,10 +130,12 @@ where
 /// Replicated K-grouped gate/up and down matrices, with `bf16(bf16(silu(gate)) * up)` products.
 ///
 /// Source: https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/diffusion/models/minimax_h3/minimax_h3_transformer.py
-pub type BlockFeedForward<W = Width, F = Expanded, X = Hbm> = feedforward::Mlp<
-    Prefix<Named<"fc1", GroupedLinear<W, GateUp<F>, X>>>,
-    Prefix<SwiGlu>,
-    Prefix<Named<"fc2", GroupedLinear<F, W, X>>>,
+pub type BlockFeedForward<W = Width, F = Expanded, X = Hbm> = Prefix<
+    feedforward::Mlp<
+        Named<"fc1", GroupedLinear<W, GateUp<F>, X>>,
+        SwiGlu,
+        Named<"fc2", GroupedLinear<F, W, X>>,
+    >,
 >;
 
 /// A quarter of every one of the eighteen modulation chunks on each chip.
