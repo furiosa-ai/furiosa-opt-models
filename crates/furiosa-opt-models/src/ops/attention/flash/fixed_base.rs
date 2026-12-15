@@ -1102,7 +1102,7 @@ mod tests {
     }
 
     axes![Six = 6, Seven = 7];
-    type Capacity = axis::Rows<1024>;
+    type Capacity = axis::Rows<4096>;
     const INVERSE_ROOT: usize = (FRAC_1_SQRT_2 / 8.0).to_bits() as usize;
 
     #[device(chip = 1)]
