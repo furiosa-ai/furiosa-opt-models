@@ -190,13 +190,17 @@ class _TextSealState:
         contexts = [
             tokens[:length] for tokens, length in zip(context_values, length_values, strict=True)
         ]
+        host_logits = logits.detach().cpu().float()
+        finite = torch.isfinite(host_logits)
+        selectable = finite.any(dim=1) & ~torch.isnan(host_logits).any(dim=1)
+        selectable &= ~torch.isposinf(host_logits).any(dim=1)
         hashes = engine.generation.textseal_context_hashes(contexts)
         device = state.token_ids.device
         context_hashes = torch.tensor(hashes, dtype=torch.int64, device=device)
         eligible = private_state._new_context_mask(  # pyright: ignore[reportPrivateUsage]
             req_pool_indices,
             context_hashes,
-            enabled & (sampling.top_ks > 1) & (lengths > 0),
+            enabled & (sampling.top_ks > 1) & (lengths > 0) & selectable.to(device),
         )
         key_b, mixing_thresholds = private_state._dual_key_rows(req_pool_indices)  # pyright: ignore[reportPrivateUsage]
         integer_fields = [keys, sampling.top_ks, eligible]
@@ -249,7 +253,6 @@ class _TextSealState:
             [row[_MIN_P_COLUMN] for row in float_rows],
             [bool(row[_ELIGIBLE_COLUMN]) for row in integer_rows],
         )
-        host_logits = logits.detach().cpu().float()
         selected = strategy.apply(
             host_logits.numpy(),
             contexts,
@@ -385,7 +388,10 @@ def _assemble_logits(
     next_row = 0
     dense = True
     for kept, scores in outputs:
-        host = torch.as_tensor(scores.to_host().numpy())
+        # The native sampler applies biases, grammars and other transforms to FP32 logits. The
+        # model's shared vocabulary projection is BF16, so preserve that contract on the dense
+        # fast path just as the indexed assembly path below does.
+        host = torch.as_tensor(scores.to_host().numpy()).float()
         if kept:
             request_rows = torch.tensor([request for request, _ in kept], dtype=torch.int64)
             dense &= request_rows.numel() == host.shape[0] and torch.equal(

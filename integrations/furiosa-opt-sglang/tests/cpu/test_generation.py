@@ -128,6 +128,62 @@ def test_textseal_adapter_matches_native_dual_key_selection() -> None:
         torch.testing.assert_close(actual[row : row + 1], single, atol=0, rtol=0)
 
 
+def test_textseal_adapter_skips_rows_without_finite_sampling_scores() -> None:
+    keys = torch.tensor([17, 23, 31], dtype=torch.int64)
+    windows = torch.tensor([3, 3, 3], dtype=torch.int64)
+    enabled = torch.ones(3, dtype=torch.bool)
+    contexts = torch.tensor([[1, 2], [3, 4], [5, 6]], dtype=torch.int64)
+    lengths = torch.tensor([2, 2, 2], dtype=torch.int64)
+    recorded: dict[str, torch.Tensor] = {}
+
+    class State:
+        token_ids = torch.zeros((3, 2), dtype=torch.int64)
+        max_probability = 1.0
+
+        def _watermark_batch_config(self, _sampling: object) -> tuple[torch.Tensor, ...]:
+            return keys, windows, enabled
+
+        def contexts_tail(
+            self, _rows: torch.Tensor, _windows: torch.Tensor
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            return contexts, lengths
+
+        def _new_context_mask(
+            self, _rows: torch.Tensor, _hashes: torch.Tensor, eligible: torch.Tensor
+        ) -> torch.Tensor:
+            return eligible
+
+        def _dual_key_rows(self, _rows: torch.Tensor) -> tuple[None, None]:
+            return None, None
+
+        def _record_contexts(
+            self, _rows: torch.Tensor, _hashes: torch.Tensor, selected: torch.Tensor
+        ) -> None:
+            recorded["selected"] = selected
+
+    sampling = SimpleNamespace(
+        temperatures=torch.ones(3, dtype=torch.float32),
+        top_ks=torch.tensor([4, 4, 4], dtype=torch.int64),
+        top_ps=torch.ones(3, dtype=torch.float32),
+        min_ps=torch.zeros(3, dtype=torch.float32),
+    )
+    logits = torch.tensor(
+        [
+            [float("inf"), 0.0, 0.0, 0.0],
+            [float("-inf"), float("-inf"), float("-inf"), float("-inf")],
+            [0.0, 1.0, 2.0, 3.0],
+        ],
+        dtype=torch.float32,
+    )
+    initial = logits.clone()
+
+    _TextSealState(State()).force(logits, torch.arange(3), sampling)
+
+    torch.testing.assert_close(logits[:2], initial[:2], equal_nan=True)
+    assert recorded["selected"].tolist() == [False, False, True]
+    assert not torch.equal(logits[2], initial[2])
+
+
 def test_score_assembly_preserves_rows_and_zeroes_missing_requests() -> None:
     class Scores:
         def __init__(self, values: list[list[float]]) -> None:
@@ -173,6 +229,20 @@ def test_score_assembly_preserves_rows_and_zeroes_missing_requests() -> None:
         )
         assert actual.shape == (rows, 2)
         assert actual.dtype == torch.float32
+
+
+def test_dense_score_assembly_converts_projection_dtype_to_float32() -> None:
+    class Scores:
+        def to_host(self) -> "Scores":
+            return self
+
+        def numpy(self) -> NDArray[np.float16]:
+            return np.asarray([[1.25, -2.5]], dtype=np.float16)
+
+    actual = _assemble_logits([([(0, 0)], Scores())], rows=1, vocabulary=2)  # type: ignore[list-item]
+
+    assert actual.dtype == torch.float32
+    torch.testing.assert_close(actual, torch.tensor([[1.25, -2.5]], dtype=torch.float32))
 
 
 def test_sampling_returns_native_sample_and_cleans_selected_rows(

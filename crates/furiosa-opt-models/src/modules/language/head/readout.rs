@@ -284,15 +284,8 @@ impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<W
         let rows = self.prepare.apply(device, rows);
         let row_bytes = V::SIZE * std::mem::size_of::<bf16>();
         let offset = (self.tile.start() + index * R::SIZE) * row_bytes;
-        // Keep the streamed vocabulary projection in an owned tensor. Publishing each completed
-        // row tile as one transfer avoids writing the score kernel's many vocabulary passes
-        // directly through a dynamically sized caller buffer view.
-        let mut tile_scores = HbmTensor::<bf16, Chip, m![R, V]>::new();
-        crate::Op::forward(self.head, device, (&rows, &mut tile_scores));
         let mut scores = ScoreTile::<R, V>::new(&mut *self.output, offset);
-        tile_scores
-            .view()
-            .to_hbm_view(&mut device.tdma, scores.view_mut());
+        crate::Op::forward(self.head, device, (&rows, &mut scores));
     }
 }
 
