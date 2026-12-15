@@ -309,6 +309,7 @@ async fn activate_framed<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
         &activated,
         &mut narrowed,
     )?;
+    narrowed.ready().await.map_err(io::Error::other)?;
     Ok(narrowed)
 }
 
