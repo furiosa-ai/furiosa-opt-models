@@ -23,7 +23,6 @@ use crate::tensor::scalar;
 use core::marker::PhantomData;
 use std::io;
 
-mod fixed_base;
 mod single_pass;
 
 axes![
@@ -1232,28 +1231,20 @@ struct Score<
 
 struct LoadScore;
 
-impl LoadScore {
-    fn on<const T: Tu, Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize>(
-        context: &mut TuContext<T>,
-        key: Key<Chips, G, H, K, KEYS>,
-    ) -> Score<Chips, G, H, K, KEYS> {
-        Score(
-            context
-                .begin(key.view())
-                .fetch::<m![K % 8, K % { KEYS } / 16, H / 16, K % 16 / 8], m![H % 16]>()
-                .collect::<m![K % 8, K % { KEYS } / 16, H / 16, K % 16 / 8], m![H % 16]>()
-                .to_trf(),
-        )
-    }
-}
-
 impl<Chips: M, G: M, H: AxisName, K: AxisName, const KEYS: usize> Op<Key<Chips, G, H, K, KEYS>>
     for LoadScore
 {
     type Output = Score<Chips, G, H, K, KEYS>;
 
     fn forward(&self, device: &mut Device, key: Key<Chips, G, H, K, KEYS>) -> Self::Output {
-        Self::on(&mut device.main, key)
+        Score(
+            device
+                .main
+                .begin(key.view())
+                .fetch::<m![K % 8, K % { KEYS } / 16, H / 16, K % 16 / 8], m![H % 16]>()
+                .collect::<m![K % 8, K % { KEYS } / 16, H / 16, K % 16 / 8], m![H % 16]>()
+                .to_trf(),
+        )
     }
 }
 
@@ -1664,27 +1655,6 @@ impl<Chips: M, G: M, H: AxisName, C: AxisName, K: AxisName, const KEYS: usize, c
 /// The first `WIDTH` keys of a span: their values kept where the keys are visible.
 struct Keep<const WIDTH: usize>;
 
-impl<const WIDTH: usize> Keep<WIDTH> {
-    fn seen<Chips: M, Spans: AxisName, K: AxisName, const KEYS: usize>(
-        device: &mut Device,
-        visible: &Visible<Spans, Chips>,
-        span: usize,
-    ) -> Seen<Chips, Groups, K, KEYS> {
-        const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
-        let keys = visible
-            .view()
-            .tile::<m![Spans], 1, m![Spans = 1 # Spans, Span]>(span)
-            .tile::<m![Span], WIDTH, m![Spans = 1 # Spans, Span = { WIDTH } # Span]>(0);
-        // SAFETY: the tile is the span's first `WIDTH` keys in order; only the axis is renamed.
-        let keys = unsafe { keys.reshape::<Chips, m![Spans = 1 # Spans, K # Span]>() };
-        let seen: DmTensor<bf16, Chips, m![2], Copies<K, KEYS>, m![K % { KEYS }]> =
-            keys.to_dm(&mut device.tdma);
-        // SAFETY: both clusters and every query group hold the same visibility; only broadcast axes
-        // are named.
-        unsafe { seen.reshape() }
-    }
-}
-
 impl<Chips: M, Spans: AxisName, K: AxisName, const KEYS: usize, const WIDTH: usize>
     Op<(
         &Key<Chips, Groups, Head, K, KEYS>,
@@ -1707,7 +1677,18 @@ impl<Chips: M, Spans: AxisName, K: AxisName, const KEYS: usize, const WIDTH: usi
             usize,
         ),
     ) -> Self::Output {
-        let seen = Self::seen(device, visible, span);
+        const { assert!(K::SIZE == WIDTH && WIDTH == 32 * KEYS && WIDTH <= Span::SIZE) };
+        let keys = visible
+            .view()
+            .tile::<m![Spans], 1, m![Spans = 1 # Spans, Span]>(span)
+            .tile::<m![Span], WIDTH, m![Spans = 1 # Spans, Span = { WIDTH } # Span]>(0);
+        // SAFETY: the tile is the span's first `WIDTH` keys in order; only the axis is renamed.
+        let keys = unsafe { keys.reshape::<Chips, m![Spans = 1 # Spans, K # Span]>() };
+        let seen: DmTensor<bf16, Chips, m![2], Copies<K, KEYS>, m![K % { KEYS }]> =
+            keys.to_dm(&mut device.tdma);
+        // SAFETY: both clusters and every query group hold the same visibility; only broadcast axes
+        // are named.
+        let seen: Seen<Chips, Groups, K, KEYS> = unsafe { seen.reshape() };
         (Clear.forward(device, (value, &seen)), seen)
     }
 }
@@ -1859,94 +1840,6 @@ impl<
 /// Every row's weighted values of `HEAD`-wide heads `H` divided by its mass: the attended rows.
 struct Average<H, const HEAD: usize>(PhantomData<H>);
 
-impl<H: AxisName, const HEAD: usize> Average<H, HEAD> {
-    fn load_mass<
-        Chips: M,
-        G: M,
-        R: AxisName,
-        C: AxisName,
-        const GROUP: usize,
-        const SLICE: usize,
-    >(
-        context: &mut TuContext<{ Tu::Sub }>,
-        sum: &Product<Chips, G, R, C, GROUP, SLICE>,
-    ) -> VrfTensor<f32, Chips, Cluster, QuerySlices<G, R, GROUP, SLICE>, m![R % { SLICE }, 1 # 8]>
-    {
-        const { assert!(H::SIZE == HEAD, "the head is HEAD channels wide") };
-        let ones = sum
-            .view()
-            .tile::<m![C], 8, m![R % { SLICE }, C = 8 # C]>(HEAD);
-        // SAFETY: every ones channel holds the row's mass.
-        let mass = unsafe {
-            ones.reshape::<
-                Chips,
-                Cluster,
-                QuerySlices<G, R, GROUP, SLICE>,
-                m![R % { SLICE }, [1 # 8] # C],
-            >()
-        };
-        context
-            .begin(mass)
-            .fetch::<m![R % { SLICE }], m![1 # 8]>()
-            .collect::<m![R % { SLICE }], m![1 # 8]>()
-            .to_vrf()
-    }
-
-    fn divide<
-        const T: Tu,
-        Chips: M,
-        G: M,
-        R: AxisName,
-        C: AxisName,
-        const GROUP: usize,
-        const SLICE: usize,
-    >(
-        context: &mut TuContext<T>,
-        sum: &Product<Chips, G, R, C, GROUP, SLICE>,
-        total: &VrfTensor<
-            f32,
-            Chips,
-            Cluster,
-            QuerySlices<G, R, GROUP, SLICE>,
-            m![R % { SLICE }, 1 # 8],
-        >,
-    ) -> Attended<Chips, G, R, H, GROUP, SLICE> {
-        let values = sum
-            .view()
-            .tile::<m![C], HEAD, m![R % { SLICE }, C = { HEAD } # C]>(0);
-        // SAFETY: the value channels are consecutive; only the axis is renamed.
-        let values = unsafe {
-            values.reshape::<
-                Chips,
-                Cluster,
-                QuerySlices<G, R, GROUP, SLICE>,
-                m![R % { SLICE }, H # C],
-            >()
-        };
-        context
-            .begin(values)
-            .fetch::<m![R % { SLICE }, H / 8], m![H % 8]>()
-            .collect::<m![R % { SLICE }, H / 8], m![H % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R % { SLICE }, H / 4], m![H % 4]>()
-            .vector_fp_div(total)
-            .vector_widen_concat::<m![R % { SLICE }, H / 8], m![H % 8]>()
-            .vector_final()
-            .cast::<bf16, m![H % 8 # 16]>()
-            .commit_trim::<m![H % 8]>()
-            .commit()
-    }
-
-    fn on<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: usize>(
-        context: &mut TuContext<{ Tu::Sub }>,
-        sum: &Product<Chips, G, R, C, GROUP, SLICE>,
-    ) -> Attended<Chips, G, R, H, GROUP, SLICE> {
-        let total = Self::load_mass(context, sum);
-        Self::divide(context, sum, &total)
-    }
-}
-
 impl<
     Chips: M,
     G: M,
@@ -1965,8 +1858,57 @@ impl<
         device: &mut Device,
         sum: &Product<Chips, G, R, C, GROUP, SLICE>,
     ) -> Self::Output {
-        let total = Self::load_mass(&mut device.sub, sum);
-        Self::divide(&mut device.main, sum, &total)
+        const { assert!(H::SIZE == HEAD, "the head is HEAD channels wide") };
+        let ones = sum
+            .view()
+            .tile::<m![C], 8, m![R % { SLICE }, C = 8 # C]>(HEAD);
+        // SAFETY: every ones channel holds the row's mass.
+        let mass = unsafe {
+            ones.reshape::<
+                Chips,
+                Cluster,
+                QuerySlices<G, R, GROUP, SLICE>,
+                m![R % { SLICE }, [1 # 8] # C],
+            >()
+        };
+        let total: VrfTensor<
+            f32,
+            Chips,
+            Cluster,
+            QuerySlices<G, R, GROUP, SLICE>,
+            m![R % { SLICE }, 1 # 8],
+        > = device
+            .sub
+            .begin(mass)
+            .fetch::<m![R % { SLICE }], m![1 # 8]>()
+            .collect::<m![R % { SLICE }], m![1 # 8]>()
+            .to_vrf();
+        let values = sum
+            .view()
+            .tile::<m![C], HEAD, m![R % { SLICE }, C = { HEAD } # C]>(0);
+        // SAFETY: the value channels are consecutive; only the axis is renamed.
+        let values = unsafe {
+            values.reshape::<
+                Chips,
+                Cluster,
+                QuerySlices<G, R, GROUP, SLICE>,
+                m![R % { SLICE }, H # C],
+            >()
+        };
+        device
+            .main
+            .begin(values)
+            .fetch::<m![R % { SLICE }, H / 8], m![H % 8]>()
+            .collect::<m![R % { SLICE }, H / 8], m![H % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R % { SLICE }, H / 4], m![H % 4]>()
+            .vector_fp_div(&total)
+            .vector_widen_concat::<m![R % { SLICE }, H / 8], m![H % 8]>()
+            .vector_final()
+            .cast::<bf16, m![H % 8 # 16]>()
+            .commit_trim::<m![H % 8]>()
+            .commit()
     }
 }
 
