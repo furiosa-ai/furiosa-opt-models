@@ -1,6 +1,6 @@
 //! Fused query/key/value projection with grouped weights and tiled gather input.
 
-use super::{Joint, PackKeys, PackPlan, Projection, QkvSource, flash};
+use super::{Joint, PackKeys, PackPlan, Projection, QkvSource, SCRATCH_TAIL, flash};
 use crate::Op;
 use crate::load::Load;
 use crate::ops::collective::{GatherTile as Tile, Pieces, Tiled};
@@ -273,8 +273,6 @@ impl<In: AxisName, W: AxisName, Storage, Head, Rotated, const N: usize, const SO
 where
     Storage: Borrow<HbmTensor<bf16, m![{ Symbol<Shard<N>> }], Layout<In, Joint<W>>>>,
 {
-    /// Requires `plan.key_count() + 256 <= Spans::SIZE * flash::Span::SIZE` so boundary blocks
-    /// can land unconditionally in the trailing scratch slot before `clear_scratch_tail`.
     pub(crate) fn forward_packed_v<
         S: AxisName,
         U: AxisName,
@@ -283,12 +281,19 @@ where
         const K: usize,
         const HEAD: usize,
         const RUNS: usize,
+        const SCRATCH: usize,
     >(
         &self,
         device: &mut Device,
         tiles: &GatheredPrefix<In, S, U, N, T, K, HEAD>,
-        plan: &PackPlan<Pieces<S, N>, Spans, RUNS>,
+        plan: &PackPlan<Pieces<S, N>, Spans, RUNS, SCRATCH>,
     ) -> Live<PackedQkv<S, W, Spans, N>, Pieces<S, N>> {
+        const {
+            assert!(
+                SCRATCH >= SCRATCH_TAIL,
+                "packed V sink requires a checked 256-row trailing scratch slot"
+            );
+        }
         let (mut query, mut key, mut boundary_value) =
             (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
         let mut values: flash::Tokens<Spans, flash::HeadPairs<W>, m![{ Symbol<Shard<N>> }]> =
@@ -297,7 +302,7 @@ where
         let rows = Live::<(), Pieces<S, N>>::all().subrange(0, N * tiles.rows());
         let pack = PackKeys::<Spans>::default();
         pack.clear_trailing(device, plan, &mut values);
-        let direct = direct_pack_blocks(plan, N * tiles.blocks());
+        let direct = plan.direct_plan(0, N * tiles.blocks(), 256);
         let mut sink = linear::rows::QkvPackedSink {
             query: &mut query,
             key: &mut key,
@@ -316,27 +321,14 @@ where
             &mut sink,
         );
         pack.clear_scratch_tail(device, &mut values);
-        pack.write_boundaries(device, rows.with(&boundary_value), plan, 256, &mut values);
+        pack.write_boundaries(
+            device,
+            rows.with(&boundary_value),
+            plan,
+            &direct,
+            256,
+            &mut values,
+        );
         rows.with((query, key, values))
     }
-}
-
-fn direct_pack_blocks<R: AxisName, Spans: AxisName, const RUNS: usize>(
-    plan: &PackPlan<R, Spans, RUNS>,
-    total_blocks: usize,
-) -> [(usize, usize, usize); 4] {
-    let placements = plan.placements();
-    let entry = |idx: usize| -> (usize, usize, usize) {
-        if idx >= RUNS {
-            return (0, 0, 0);
-        }
-        let (s, d, r) = placements[idx];
-        let start = s.min(R::SIZE);
-        let end = (start + r).min(R::SIZE);
-        let a = start.div_ceil(256).min(total_blocks);
-        let b = (end / 256).min(total_blocks).max(a);
-        let dest_base = if b > a { d + a * 256 - start } else { 0 };
-        (a, b, dest_base)
-    };
-    [entry(0), entry(1), entry(2), entry(3)]
 }

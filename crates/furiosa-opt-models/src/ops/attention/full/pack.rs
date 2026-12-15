@@ -38,6 +38,33 @@ type MacroHeadTile<W, C, Sub> = super::heads::tiles::Tile<
     ],
 >;
 
+/// Rows reserved at the tail of a key allocation for branchless direct-pack scratch writes.
+pub const SCRATCH_TAIL: usize = 256;
+
+/// One interior strip interval direct-packed from DM without touching boundary staging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectRun {
+    pub start: usize,
+    pub end: usize,
+    pub dest: usize,
+}
+
+/// Monotonic, source-disjoint direct-pack strip ranges for up to four runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DirectPlan {
+    runs: [DirectRun; 4],
+}
+
+impl DirectPlan {
+    pub(crate) const fn runs(&self) -> [DirectRun; 4] {
+        self.runs
+    }
+
+    pub(crate) const fn run(&self, idx: usize) -> DirectRun {
+        self.runs[idx]
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Placement {
     source: usize,
@@ -49,9 +76,10 @@ struct Placement {
 ///
 /// Construct on the host, upload once, then decode before numerical work. All counts and
 /// offsets use individual rows, never projection blocks or modality strips. Source reads may
-/// overlap; destination runs must cover a contiguous prefix exactly once. No modality or model
-/// constants are owned here. Unused destination rows are initialized by [`PackKeys`].
-pub struct PackPlan<R, Spans, const N: usize> {
+/// overlap; destination runs must cover a contiguous prefix exactly once. `SCRATCH` reserves
+/// that many trailing rows after the valid keys. Unused destination rows are initialized by
+/// [`PackKeys`].
+pub struct PackPlan<R, Spans, const N: usize, const SCRATCH: usize = 0> {
     start: usize,
     rows: usize,
     count: usize,
@@ -60,26 +88,29 @@ pub struct PackPlan<R, Spans, const N: usize> {
     shape: PhantomData<(R, Spans)>,
 }
 
-impl<R, S, const N: usize> Copy for PackPlan<R, S, N> {}
-impl<R, S, const N: usize> Clone for PackPlan<R, S, N> {
+impl<R, S, const N: usize, const SCRATCH: usize> Copy for PackPlan<R, S, N, SCRATCH> {}
+impl<R, S, const N: usize, const SCRATCH: usize> Clone for PackPlan<R, S, N, SCRATCH> {
     fn clone(&self) -> Self {
         *self
     }
 }
 
-impl<R: AxisName, S: AxisName, const N: usize> fmt::Debug for PackPlan<R, S, N> {
+impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> fmt::Debug
+    for PackPlan<R, S, N, SCRATCH>
+{
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PackPlan")
             .field("source", &(self.start..self.start + self.rows))
             .field("runs", &self.count)
             .field("keys", &self.keys)
+            .field("scratch", &SCRATCH)
             .field("source_capacity", &R::SIZE)
             .field("key_capacity", &S::SIZE.checked_mul(flash::Span::SIZE))
             .finish()
     }
 }
 
-impl<R: AxisName, S: AxisName, const N: usize> PackPlan<R, S, N> {
+impl<R: AxisName, S: AxisName, const N: usize, const SCRATCH: usize> PackPlan<R, S, N, SCRATCH> {
     /// Check every range, its transport representation, and complete destination coverage
     /// before uploading anything. Empty run lists are allowed; individual runs must be nonempty.
     pub fn try_from_runs(
@@ -135,6 +166,15 @@ impl<R: AxisName, S: AxisName, const N: usize> PackPlan<R, S, N> {
             plan.count += 1;
             plan.keys = to.end;
         }
+        let required = plan
+            .keys
+            .checked_add(SCRATCH)
+            .ok_or_else(|| invalid("key count plus scratch tail overflows usize"))?;
+        if required > capacity {
+            return Err(invalid(
+                "key spans must leave room for the trailing scratch block",
+            ));
+        }
         encoded(plan.count)?;
         Ok(plan)
     }
@@ -146,8 +186,98 @@ impl<R: AxisName, S: AxisName, const N: usize> PackPlan<R, S, N> {
         self.keys
     }
 
-    pub(crate) fn placements(&self) -> [(usize, usize, usize); N] {
-        self.runs.map(|run| (run.source, run.destination, run.rows))
+    /// Derive monotonic, source-disjoint interior strip ranges for the first four runs.
+    /// Inactive, unsorted, or source-overlapping runs fall back to empty for boundary staging.
+    pub(crate) fn direct_plan(
+        &self,
+        first_tile: usize,
+        end_tile: usize,
+        strip: usize,
+    ) -> DirectPlan {
+        let end_tile = end_tile.max(first_tile);
+        let mut cursor = first_tile;
+        let mut runs = [DirectRun {
+            start: first_tile,
+            end: first_tile,
+            dest: 0,
+        }; 4];
+        if strip == 0 {
+            return DirectPlan { runs };
+        }
+        let mut idx = 0usize;
+        let _ = self.runs.map(|run| {
+            if idx < 4 {
+                let entry = if idx < self.count {
+                    let start = run.source.min(R::SIZE);
+                    let end = (start + run.rows).min(R::SIZE);
+                    let a = start.div_ceil(strip).max(first_tile).min(end_tile);
+                    let b = (end / strip).min(end_tile).max(a);
+                    let mut disjoint = b > a && a >= cursor;
+                    if disjoint {
+                        let a_row = a * strip;
+                        let b_row = b * strip;
+                        let mut other_idx = 0usize;
+                        let _ = self.runs.map(|other| {
+                            if other_idx != idx && other_idx < self.count {
+                                let os = other.source.min(R::SIZE);
+                                let oe = (os + other.rows).min(R::SIZE);
+                                if oe > a_row && os < b_row {
+                                    disjoint = false;
+                                }
+                            }
+                            other_idx += 1;
+                        });
+                    }
+                    if disjoint {
+                        cursor = b;
+                        DirectRun {
+                            start: a,
+                            end: b,
+                            dest: run.destination + a * strip - start,
+                        }
+                    } else {
+                        DirectRun {
+                            start: cursor,
+                            end: cursor,
+                            dest: 0,
+                        }
+                    }
+                } else {
+                    DirectRun {
+                        start: cursor,
+                        end: cursor,
+                        dest: 0,
+                    }
+                };
+                match idx {
+                    0 => runs[0] = entry,
+                    1 => runs[1] = entry,
+                    2 => runs[2] = entry,
+                    _ => runs[3] = entry,
+                }
+            }
+            idx += 1;
+        });
+        if const { N < 4 } {
+            let empty = DirectRun {
+                start: cursor,
+                end: cursor,
+                dest: 0,
+            };
+            if const { N == 0 } {
+                runs[0] = empty;
+            }
+            if const { N <= 1 } {
+                runs[1] = empty;
+            }
+            if const { N <= 2 } {
+                runs[2] = empty;
+            }
+            if const { N <= 3 } {
+                runs[3] = empty;
+            }
+        }
+        DirectPlan { runs }
     }
     /// Host inspection of the exact source/destination runs in their transfer order.
     pub fn runs(&self) -> impl Iterator<Item = (Range<usize>, Range<usize>)> + '_ {
@@ -194,7 +324,14 @@ struct RunInput<C: M> {
 /// Retain it until all launches borrowing it finish. Decode once at entry and share the local
 /// plan between K and V; reading counts between transfers can wait for previous DMA work.
 #[derive(DeviceSend)]
-pub struct PackInputs<R, S, C: M, const N: usize, const MIN_KEYS: usize = 0> {
+pub struct PackInputs<
+    R,
+    S,
+    C: M,
+    const N: usize,
+    const MIN_KEYS: usize = 0,
+    const SCRATCH: usize = 0,
+> {
     start: Value<C>,
     rows: Value<C>,
     count: Value<C>,
@@ -203,10 +340,13 @@ pub struct PackInputs<R, S, C: M, const N: usize, const MIN_KEYS: usize = 0> {
     shape: PhantomData<(R, S)>,
 }
 
-impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize>
-    PackInputs<R, S, C, N, MIN_KEYS>
+impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize, const SCRATCH: usize>
+    PackInputs<R, S, C, N, MIN_KEYS, SCRATCH>
 {
-    pub async fn upload(device: &mut Device, plan: &PackPlan<R, S, N>) -> io::Result<Self> {
+    pub async fn upload(
+        device: &mut Device,
+        plan: &PackPlan<R, S, N, SCRATCH>,
+    ) -> io::Result<Self> {
         let (header, _) = plan.row_counts();
         let upload = async |device: &mut Device, value| {
             HostTensor::<i32, m![1]>::from_vec([value])
@@ -248,7 +388,7 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize>
     /// Individual fields are bounded here, and the leaf bounds each source/destination
     /// transfer to its allocation. Keeping direct scalar fields avoids recursively expanded
     /// address expressions on the retained compiler.
-    pub fn read(&self) -> PackPlan<R, S, N> {
+    pub fn read(&self) -> PackPlan<R, S, N, SCRATCH> {
         const {
             assert!(N.checked_mul(R::SIZE).is_some());
         }
@@ -281,7 +421,9 @@ impl<R: AxisName, S: AxisName, C: M, const N: usize, const MIN_KEYS: usize>
     }
 }
 
-impl<R, S, C: M, const N: usize> PackInputs<R, S, C, N, { flash::MULTI_SPAN_MIN_KEYS }> {
+impl<R, S, C: M, const N: usize, const SCRATCH: usize>
+    PackInputs<R, S, C, N, { flash::MULTI_SPAN_MIN_KEYS }, SCRATCH>
+{
     /// The same uploaded extent, checked for the SinglePass sweep.
     pub(crate) fn flash_key_count(&self) -> &flash::KeyCount<S, C> {
         &self.keys
@@ -301,10 +443,16 @@ impl<S> Default for PackKeys<S> {
 
 impl<S: AxisName> PackKeys<S> {
     /// Clear trailing key spans from `plan.keys / Span::SIZE` to `S::SIZE` with finite zeros.
-    pub(crate) fn clear_trailing<R: AxisName, W: AxisName, C: M, const N: usize>(
+    pub(crate) fn clear_trailing<
+        R: AxisName,
+        W: AxisName,
+        C: M,
+        const N: usize,
+        const SCRATCH: usize,
+    >(
         &self,
         device: &mut Device,
-        plan: &PackPlan<R, S, N>,
+        plan: &PackPlan<R, S, N, SCRATCH>,
         output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
     ) {
         self.clear::<W, C>(device, output, plan.keys / flash::Span::SIZE);
@@ -439,13 +587,20 @@ impl<S: AxisName> PackKeys<S> {
         source.to_hbm_view(&mut device.tdma, target);
     }
 
-    /// Copy each run's non-strip-aligned prefix and suffix rows (`< strip`) from `input` into
-    /// `output`, assuming interior `strip`-aligned strips were written directly from DM.
-    pub(crate) fn write_boundaries<R: AxisName, W: AxisName, C: M, const N: usize>(
+    /// Copy each run's rows outside `direct` from `input` into `output`, assuming strips inside
+    /// `direct` were written directly from DM.
+    pub(crate) fn write_boundaries<
+        R: AxisName,
+        W: AxisName,
+        C: M,
+        const N: usize,
+        const SCRATCH: usize,
+    >(
         &self,
         device: &mut Device,
         input: Source<'_, R, W, C>,
-        plan: &PackPlan<R, S, N>,
+        plan: &PackPlan<R, S, N, SCRATCH>,
+        direct: &DirectPlan,
         strip: usize,
         output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
     ) {
@@ -457,38 +612,49 @@ impl<S: AxisName> PackKeys<S> {
         let _ = plan.runs.map(|run| {
             let start = run.source.min(R::SIZE);
             let end = (start + run.rows).min(R::SIZE);
-            if idx < 4 {
-                let first_full = (start.div_ceil(strip) * strip).min(end);
-                let last_full = (end / strip * strip).max(first_full);
-                if first_full > start {
-                    self.copy_short_run(
+            if idx < plan.count && end > start {
+                let d = if idx < 4 {
+                    direct.run(idx)
+                } else {
+                    DirectRun {
+                        start: 0,
+                        end: 0,
+                        dest: 0,
+                    }
+                };
+                if d.end > d.start {
+                    let first_full = d.start * strip;
+                    let last_full = d.end * strip;
+                    if first_full > start {
+                        self.copy_short_run(
+                            device,
+                            input.value(),
+                            output,
+                            start,
+                            run.destination,
+                            first_full - start,
+                        );
+                    }
+                    if end > last_full {
+                        self.copy_short_run(
+                            device,
+                            input.value(),
+                            output,
+                            last_full,
+                            run.destination + (last_full - start),
+                            end - last_full,
+                        );
+                    }
+                } else {
+                    self.copy_run(
                         device,
                         input.value(),
                         output,
                         start,
                         run.destination,
-                        first_full - start,
+                        end - start,
                     );
                 }
-                if end > last_full {
-                    self.copy_short_run(
-                        device,
-                        input.value(),
-                        output,
-                        last_full,
-                        run.destination + (last_full - start),
-                        end - last_full,
-                    );
-                }
-            } else if end > start {
-                self.copy_run(
-                    device,
-                    input.value(),
-                    output,
-                    start,
-                    run.destination,
-                    end - start,
-                );
             }
             idx += 1;
         });
@@ -506,6 +672,10 @@ impl<S: AxisName> PackKeys<S> {
         let from = from.min(R::SIZE);
         let to = to.min(KeyRows::<S>::SIZE);
         let rows = rows.min(R::SIZE - from).min(KeyRows::<S>::SIZE - to);
+        if rows > 256 {
+            self.copy_run(device, input, output, from, to, rows);
+            return;
+        }
         if rows >= 128 {
             if const { R::SIZE >= 128 && KeyRows::<S>::SIZE >= 128 } {
                 CopyRows::<S, 128>(PhantomData)
@@ -553,11 +723,11 @@ impl<S: AxisName> PackKeys<S> {
     /// Rows outside valid runs may be NaN, including modality guards and the allocation tail.
     /// Complete trailing spans are cleared BEFORE copies, so the valid portion of a partial
     /// span is restored before return. No valid source run is rounded up or over-read.
-    pub fn write<R: AxisName, W: AxisName, C: M, const N: usize>(
+    pub fn write<R: AxisName, W: AxisName, C: M, const N: usize, const SCRATCH: usize>(
         &self,
         device: &mut Device,
         input: Source<'_, R, W, C>,
-        plan: &PackPlan<R, S, N>,
+        plan: &PackPlan<R, S, N, SCRATCH>,
         output: &mut flash::Tokens<S, flash::HeadPairs<W>, C>,
     ) {
         const {
@@ -654,10 +824,10 @@ impl<S: AxisName> PackKeys<S> {
     }
 }
 
-impl<'a, R: AxisName, W: AxisName, S: AxisName, C: M, const N: usize>
+impl<'a, R: AxisName, W: AxisName, S: AxisName, C: M, const N: usize, const SCRATCH: usize>
     Op<(
         Live<&'a HbmTensor<bf16, C, m![R, W]>, R>,
-        &PackPlan<R, S, N>,
+        &PackPlan<R, S, N, SCRATCH>,
     )> for PackKeys<S>
 {
     type Output = flash::Tokens<S, flash::HeadPairs<W>, C>;
@@ -666,7 +836,7 @@ impl<'a, R: AxisName, W: AxisName, S: AxisName, C: M, const N: usize>
         device: &mut Device,
         (input, plan): (
             Live<&'a HbmTensor<bf16, C, m![R, W]>, R>,
-            &PackPlan<R, S, N>,
+            &PackPlan<R, S, N, SCRATCH>,
         ),
     ) -> Self::Output {
         let mut output = HbmTensor::new();
@@ -745,6 +915,203 @@ pub(crate) mod tests {
         let empty = PackPlan::<Rows<8192>, Three, 4>::try_from_runs(8192..8192, []).unwrap();
         assert_eq!(empty.row_counts(), ([8192, 0, 0, 0], [[0, 0]; 4]));
         assert_eq!(empty.key_count(), 0);
+    }
+
+    /// Host construction enforces the reserved trailing scratch block when `SCRATCH > 0`.
+    #[test]
+    fn scratch_plan_enforces_trailing_slot_at_host_boundary() {
+        use super::SCRATCH_TAIL;
+        type OneSpan = PackPlan<Rows<4096>, Rows<1>, 2, { SCRATCH_TAIL }>;
+        let max_keys = Span::SIZE - SCRATCH_TAIL;
+        let ok = OneSpan::try_from_runs(0..4096, [(0..max_keys, 0..max_keys)]).unwrap();
+        assert_eq!(ok.key_count(), max_keys);
+        assert_eq!(
+            OneSpan::try_from_runs(0..4096, [(0..max_keys + 1, 0..max_keys + 1)])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        type OversizedScratch = PackPlan<Rows<4096>, Rows<1>, 1, { Span::SIZE + 1 }>;
+        assert_eq!(
+            OversizedScratch::try_from_runs(0..0, [])
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    /// `direct_plan` stays monotonic and source-disjoint across `< 4`, unsorted, and overlapping runs.
+    #[test]
+    fn direct_plan_is_monotonic_for_few_unsorted_and_overlapping_runs() {
+        use super::DirectRun;
+
+        let check_monotonic = |first: usize, end: usize, runs: [DirectRun; 4]| {
+            let mut cursor = first;
+            for r in runs {
+                assert!(r.start >= cursor, "non-monotonic start: {runs:?}");
+                assert!(r.end >= r.start, "inverted interval: {runs:?}");
+                assert!(r.end <= end, "past end_tile: {runs:?}");
+                cursor = r.end;
+            }
+        };
+
+        let one_of_two =
+            PackPlan::<Rows<4096>, Three, 2>::try_from_runs(0..4096, [(100..900, 0..800)]).unwrap();
+        let d = one_of_two.direct_plan(0, 16, 256);
+        check_monotonic(0, 16, d.runs());
+        assert_eq!(
+            d.run(0),
+            DirectRun {
+                start: 1,
+                end: 3,
+                dest: 156
+            }
+        );
+        assert_eq!(
+            d.run(1),
+            DirectRun {
+                start: 3,
+                end: 3,
+                dest: 0
+            }
+        );
+        assert_eq!(
+            d.run(2),
+            DirectRun {
+                start: 3,
+                end: 3,
+                dest: 0
+            }
+        );
+        assert_eq!(
+            d.run(3),
+            DirectRun {
+                start: 3,
+                end: 3,
+                dest: 0
+            }
+        );
+
+        let two_of_six = PackPlan::<Rows<4096>, Three, 6>::try_from_runs(
+            0..4096,
+            [(0..512, 0..512), (1024..1536, 512..1024)],
+        )
+        .unwrap();
+        let d = two_of_six.direct_plan(0, 16, 256);
+        check_monotonic(0, 16, d.runs());
+        assert_eq!(
+            d.run(0),
+            DirectRun {
+                start: 0,
+                end: 2,
+                dest: 0
+            }
+        );
+        assert_eq!(
+            d.run(1),
+            DirectRun {
+                start: 4,
+                end: 6,
+                dest: 512
+            }
+        );
+        assert_eq!(
+            d.run(2),
+            DirectRun {
+                start: 6,
+                end: 6,
+                dest: 0
+            }
+        );
+        assert_eq!(
+            d.run(3),
+            DirectRun {
+                start: 6,
+                end: 6,
+                dest: 0
+            }
+        );
+
+        let unsorted = PackPlan::<Rows<4096>, Three, 4>::try_from_runs(
+            0..4096,
+            [(1024..1536, 0..512), (0..512, 512..1024)],
+        )
+        .unwrap();
+        let d = unsorted.direct_plan(0, 16, 256);
+        check_monotonic(0, 16, d.runs());
+        assert_eq!(
+            d.run(0),
+            DirectRun {
+                start: 4,
+                end: 6,
+                dest: 0
+            }
+        );
+        assert_eq!(
+            d.run(1),
+            DirectRun {
+                start: 6,
+                end: 6,
+                dest: 0
+            }
+        );
+
+        let overlapping = PackPlan::<Rows<4096>, Three, 4>::try_from_runs(
+            0..4096,
+            [(0..512, 0..512), (256..768, 512..1024)],
+        )
+        .unwrap();
+        let d = overlapping.direct_plan(0, 16, 256);
+        check_monotonic(0, 16, d.runs());
+        for r in d.runs() {
+            assert_eq!(r.start, r.end);
+        }
+
+        let tail_overlap = PackPlan::<Rows<4096>, Three, 6>::try_from_runs(
+            0..4096,
+            [
+                (0..1024, 0..1024),
+                (1024..1536, 1024..1536),
+                (1536..2048, 1536..2048),
+                (2048..2560, 2048..2560),
+                (256..300, 2560..2604),
+            ],
+        )
+        .unwrap();
+        let d = tail_overlap.direct_plan(0, 16, 256);
+        check_monotonic(0, 16, d.runs());
+        assert_eq!(
+            d.run(0),
+            DirectRun {
+                start: 0,
+                end: 0,
+                dest: 0
+            }
+        );
+        assert_eq!(
+            d.run(1),
+            DirectRun {
+                start: 4,
+                end: 6,
+                dest: 1024
+            }
+        );
+        assert_eq!(
+            d.run(2),
+            DirectRun {
+                start: 6,
+                end: 8,
+                dest: 1536
+            }
+        );
+        assert_eq!(
+            d.run(3),
+            DirectRun {
+                start: 8,
+                end: 10,
+                dest: 2048
+            }
+        );
     }
 
     // Exact finite BF16 payload, sensitive to chip, source row, head, feature and K/V plane.

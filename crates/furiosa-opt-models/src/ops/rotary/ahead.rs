@@ -129,22 +129,23 @@ pub(super) fn write_live<Head: AxisName, Width: AxisName, R: AxisName, Chips: M>
 
 /// Fuse Q/K head normalization, rotary embedding, and direct DM-to-Tokens K packing over every
 /// strip fully contained in a [`PackPlan`] run; boundary strips fall back to `boundary_key`.
-pub(crate) fn norm_and_rotate_and_pack_live<
+pub(crate) fn pack_rotated<
     Width: AxisName,
     R: AxisName,
     S: AxisName,
     Chips: M,
     const N: usize,
+    const SCRATCH: usize,
 >(
     device: &mut Device,
     input: Live<RowPair<'_, R, Width, Chips>, R>,
     norms: StripNormPair<'_, Width, Chips>,
     rotation: &Rotation<crate::ops::attention::flash::Head, Chips, R>,
-    plan: &crate::ops::attention::full::PackPlan<R, S, N>,
+    plan: &crate::ops::attention::full::PackPlan<R, S, N, SCRATCH>,
     output: PackedRotaryOut<'_, R, Width, S, Chips>,
 ) -> Live<(), R> {
     use crate::ops::attention::flash::Head;
-    use crate::ops::attention::full::PackKeys;
+    use crate::ops::attention::full::{DirectRun, PackKeys};
     use tiles::Pass as _;
     type Tile<W, H, C> = tiles::Tile<bf16, W, H, C, tiles::Rows<W, H>>;
     type HeadTile<W, H, C> = tiles::Tile<bf16, W, H, C, tiles::Columns<W, H>>;
@@ -153,7 +154,10 @@ pub(crate) fn norm_and_rotate_and_pack_live<
         (LandedTable<W, H, C>, LandedTable<W, H, C>),
     );
     const {
-        assert!(tiles::Strip::<Width, Head>::SIZE > 0);
+        assert!(
+            tiles::Strip::<Width, Head>::SIZE == 256,
+            "direct DM key packing requires 256-row strips"
+        );
     }
     let strip_size = tiles::Strip::<Width, Head>::SIZE;
     let interval = input.with(());
@@ -213,29 +217,10 @@ pub(crate) fn norm_and_rotate_and_pack_live<
     let mut bnd_out: (Tile<Width, Head, Chips>, Tile<Width, Head, Chips>) =
         (DmTensor::new(), DmTensor::new());
 
-    let placements = plan.placements();
     let end_tile = first_tile + count;
-    let bounds = |idx: usize| {
-        let (s, _, r) = placements[idx];
-        let start = s.min(R::SIZE);
-        let end = (start + r).min(R::SIZE);
-        let a = start.div_ceil(strip_size).max(first_tile).min(end_tile);
-        let b = (end / strip_size).min(end_tile).max(a);
-        (a, b)
-    };
-    let (a0, b0) = if const { N > 0 } {
-        bounds(0)
-    } else {
-        (first_tile, first_tile)
-    };
-    let (a1, b1) = if const { N > 1 } { bounds(1) } else { (b0, b0) };
-    let (a2, b2) = if const { N > 2 } { bounds(2) } else { (b1, b1) };
-    let (a3, b3) = if const { N > 3 } { bounds(3) } else { (b2, b2) };
-    if const {
-        R::SIZE >= 1024
-            && tiles::Strip::<Width, Head>::SIZE == 256
-            && S::SIZE * crate::ops::attention::flash::Span::SIZE >= 1024
-    } {
+    let direct = plan.direct_plan(first_tile, end_tile, strip_size);
+    let [r0, r1, r2, r3] = direct.runs();
+    if const { R::SIZE >= 1024 && S::SIZE * crate::ops::attention::flash::Span::SIZE >= 1024 } {
         type MacroRows<W, H> = m![MacroSub, { tiles::Rows<W, H> }];
         type MacroCols<W, H> = m![
             { crate::ops::attention::full::heads::H<W, H> } % ({ tiles::K<W, H> }),
@@ -480,23 +465,20 @@ pub(crate) fn norm_and_rotate_and_pack_live<
             }
         };
         let mut direct_run_macro = |device: &mut Device,
-                                    (src, dst, _rows): (usize, usize, usize),
-                                    a_strip: usize,
-                                    b_strip: usize,
+                                    run: DirectRun,
                                     rotated_query: &mut HbmTensor<bf16, Chips, m![R, Width]>,
                                     packed_keys: &mut crate::ops::attention::flash::Tokens<
             S,
             crate::ops::attention::flash::HeadPairs<Width>,
             Chips,
         >| {
-            if b_strip > a_strip {
-                let start = src.min(R::SIZE);
-                let run_count = b_strip - a_strip;
-                let dest_base = dst + a_strip * strip_size - start;
+            if run.end > run.start {
+                let run_count = run.end - run.start;
+                let dest_base = run.dest;
                 let macros = run_count / 4;
                 let rem = run_count % 4;
                 if macros > 0 {
-                    let base_row = a_strip * strip_size;
+                    let base_row = run.start * strip_size;
                     land_macro(device, base_row, &mut m_first);
                     if macros > 1 {
                         land_macro(device, base_row + 1024, &mut m_second);
@@ -548,7 +530,7 @@ pub(crate) fn norm_and_rotate_and_pack_live<
                     }
                 }
                 for r in 0..rem {
-                    let strip = a_strip + macros * 4 + r;
+                    let strip = run.start + macros * 4 + r;
                     land(device, strip, &mut first);
                     norms.0.apply(device, &first.0.0, 0, &mut norm_q);
                     norms.1.apply(device, &first.0.1, 0, &mut norm_k);
@@ -572,18 +554,10 @@ pub(crate) fn norm_and_rotate_and_pack_live<
                 }
             }
         };
-        if const { N > 0 } {
-            direct_run_macro(device, placements[0], a0, b0, rotated_query, packed_keys);
-        }
-        if const { N > 1 } {
-            direct_run_macro(device, placements[1], a1, b1, rotated_query, packed_keys);
-        }
-        if const { N > 2 } {
-            direct_run_macro(device, placements[2], a2, b2, rotated_query, packed_keys);
-        }
-        if const { N > 3 } {
-            direct_run_macro(device, placements[3], a3, b3, rotated_query, packed_keys);
-        }
+        direct_run_macro(device, r0, rotated_query, packed_keys);
+        direct_run_macro(device, r1, rotated_query, packed_keys);
+        direct_run_macro(device, r2, rotated_query, packed_keys);
+        direct_run_macro(device, r3, rotated_query, packed_keys);
     } else {
         let mut second: Landing<Width, Head, Chips> = (
             (DmTensor::new(), DmTensor::new()),
@@ -606,41 +580,38 @@ pub(crate) fn norm_and_rotate_and_pack_live<
                     .forward(device, (&norm_k, &coefficients, &mut outputs.1));
             };
         let mut direct_run = |device: &mut Device,
-                              (src, dst, _rows): (usize, usize, usize),
-                              a_strip: usize,
-                              b_strip: usize,
+                              run: DirectRun,
                               rotated_query: &mut HbmTensor<bf16, Chips, m![R, Width]>,
                               packed_keys: &mut crate::ops::attention::flash::Tokens<
             S,
             crate::ops::attention::flash::HeadPairs<Width>,
             Chips,
         >| {
-            if b_strip > a_strip {
-                let start = src.min(R::SIZE);
-                let run_count = b_strip - a_strip;
-                let dest_base = dst + a_strip * strip_size - start;
-                land(device, a_strip, &mut first);
+            if run.end > run.start {
+                let run_count = run.end - run.start;
+                let dest_base = run.dest;
+                land(device, run.start, &mut first);
                 if run_count > 1 {
-                    land(device, a_strip + 1, &mut second);
+                    land(device, run.start + 1, &mut second);
                 }
                 for pair in 0..run_count / 2 {
                     let at = 2 * pair;
                     process_direct(device, &first, &mut kept);
-                    land(device, a_strip + (at + 2).min(run_count - 1), &mut first);
+                    land(device, run.start + (at + 2).min(run_count - 1), &mut first);
                     tiles::Layout::<R, Width, Head, Chips>::store(
                         rotated_query,
                         device,
                         &kept.0,
-                        a_strip + at,
+                        run.start + at,
                     );
                     pack.store_dm_strip(device, &kept.1, packed_keys, dest_base + at * strip_size);
                     process_direct(device, &second, &mut held);
-                    land(device, a_strip + (at + 3).min(run_count - 1), &mut second);
+                    land(device, run.start + (at + 3).min(run_count - 1), &mut second);
                     tiles::Layout::<R, Width, Head, Chips>::store(
                         rotated_query,
                         device,
                         &held.0,
-                        a_strip + at + 1,
+                        run.start + at + 1,
                     );
                     pack.store_dm_strip(
                         device,
@@ -650,7 +621,7 @@ pub(crate) fn norm_and_rotate_and_pack_live<
                     );
                 }
                 if run_count % 2 == 1 {
-                    let last = a_strip + run_count - 1;
+                    let last = run.start + run_count - 1;
                     process_direct(device, &first, &mut kept);
                     tiles::Layout::<R, Width, Head, Chips>::store(
                         rotated_query,
@@ -667,18 +638,10 @@ pub(crate) fn norm_and_rotate_and_pack_live<
                 }
             }
         };
-        if const { N > 0 } {
-            direct_run(device, placements[0], a0, b0, rotated_query, packed_keys);
-        }
-        if const { N > 1 } {
-            direct_run(device, placements[1], a1, b1, rotated_query, packed_keys);
-        }
-        if const { N > 2 } {
-            direct_run(device, placements[2], a2, b2, rotated_query, packed_keys);
-        }
-        if const { N > 3 } {
-            direct_run(device, placements[3], a3, b3, rotated_query, packed_keys);
-        }
+        direct_run(device, r0, rotated_query, packed_keys);
+        direct_run(device, r1, rotated_query, packed_keys);
+        direct_run(device, r2, rotated_query, packed_keys);
+        direct_run(device, r3, rotated_query, packed_keys);
     }
     let mut process_boundary =
         |device: &mut Device,
@@ -697,7 +660,7 @@ pub(crate) fn norm_and_rotate_and_pack_live<
                    hi: usize,
                    rotated_query: &mut HbmTensor<bf16, Chips, m![R, Width]>,
                    boundary_key: &mut HbmTensor<bf16, Chips, m![R, Width]>| {
-        for offset in 0..hi - lo {
+        for offset in 0..hi.saturating_sub(lo) {
             let strip = lo + offset;
             land(device, strip, &mut first);
             process_boundary(device, &first, &mut bnd_out);
@@ -705,15 +668,16 @@ pub(crate) fn norm_and_rotate_and_pack_live<
             tiles::Layout::<R, Width, Head, Chips>::store(boundary_key, device, &bnd_out.1, strip);
         }
     };
-    gap(device, first_tile, a0, rotated_query, boundary_key);
-    gap(device, b0, a1, rotated_query, boundary_key);
-    gap(device, b1, a2, rotated_query, boundary_key);
-    gap(device, b2, a3, rotated_query, boundary_key);
-    gap(device, b3, end_tile, rotated_query, boundary_key);
-    pack.write_boundaries::<R, Width, Chips, N>(
+    gap(device, first_tile, r0.start, rotated_query, boundary_key);
+    gap(device, r0.end, r1.start, rotated_query, boundary_key);
+    gap(device, r1.end, r2.start, rotated_query, boundary_key);
+    gap(device, r2.end, r3.start, rotated_query, boundary_key);
+    gap(device, r3.end, end_tile, rotated_query, boundary_key);
+    pack.write_boundaries::<R, Width, Chips, N, SCRATCH>(
         device,
         interval.with(&*boundary_key),
         plan,
+        &direct,
         strip_size,
         packed_keys,
     );

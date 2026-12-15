@@ -7,7 +7,7 @@ use super::packing::{
 use super::{embeddings::Chips, positions::Positions};
 use crate::ops::attention::{
     flash,
-    full::{PackInputs, PackPlan},
+    full::{PackInputs, PackPlan, SCRATCH_TAIL},
 };
 use crate::ops::collective::Pieces;
 use crate::ops::index::packed::{RowInputs, RowPlan, SpanPlan, live::SpanInputs};
@@ -162,18 +162,6 @@ impl<R: AxisName, K: AxisName> BlockPlan<R, K> {
             0..plan.query_rows(),
             plan.key_runs().map(|run| (run.source(), run.destination())),
         )?;
-        let key_capacity = K::SIZE.checked_mul(flash::Span::SIZE).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "key span capacity exceeds usize",
-            )
-        })?;
-        if keys.key_count() + ROW_BLOCK > key_capacity {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "key spans must leave at least one trailing 256-row scratch block",
-            ));
-        }
         spans.strip_counts()?;
         Ok(Self {
             plan,
@@ -251,7 +239,14 @@ impl<R: AxisName, K: AxisName, T, A, V> Inputs<R, K, T, A, V> {
 pub struct BlockInputs<R, K> {
     spans: SpanInputs<R, Chips, TEXT_STRIP, TABLE_ROWS>,
     blocks: PrefixInputs<R, Transfers, Rows<ROW_BLOCK>, Chips>,
-    keys: PackInputs<Pieces<R, PARTS>, K, Chips, KEY_RUNS, { flash::MULTI_SPAN_MIN_KEYS }>,
+    keys: PackInputs<
+        Pieces<R, PARTS>,
+        K,
+        Chips,
+        KEY_RUNS,
+        { flash::MULTI_SPAN_MIN_KEYS },
+        { SCRATCH_TAIL },
+    >,
 }
 
 impl<R: AxisName, K: AxisName> BlockInputs<R, K> {
@@ -300,8 +295,8 @@ impl<R: AxisName, K: AxisName> BlockCall<'_, R, K> {
 
 /// A block's local initialized work, within the compiled gather allocation.
 pub type Prefix<R> = BlockPrefix<(), R, Rows<ROW_BLOCK>>;
-/// Valid semantic K/V transfers from the compact joined projection.
-pub type Keys<R, K> = PackPlan<Pieces<R, PARTS>, K, KEY_RUNS>;
+/// Valid semantic K/V transfers from the compact joined projection, reserving the scratch tail.
+pub type Keys<R, K> = PackPlan<Pieces<R, PARTS>, K, KEY_RUNS, { SCRATCH_TAIL }>;
 
 /// Whole-transfer work extents inside the Live envelope, derived from the modality geometry.
 /// These are not token buckets: every valid text length still supplies its own keys and spans.
@@ -361,6 +356,14 @@ mod tests {
             io::ErrorKind::InvalidInput
         );
         let exact = Capacity::new(1202).unwrap().plan(1202).unwrap();
+        assert_eq!(exact.capacity().key_spans(), 20);
+        assert_eq!(
+            Envelope::<Local, Nineteen>::new(exact.capacity())
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
         assert_eq!(
             BlockPlan::<Local, Nineteen>::new(exact)
                 .err()
@@ -368,7 +371,18 @@ mod tests {
                 .kind(),
             io::ErrorKind::InvalidInput
         );
+        let over_nineteen = Capacity::new(947).unwrap();
+        assert_eq!(over_nineteen.key_spans(), 20);
+        assert_eq!(
+            Envelope::<Local, Nineteen>::new(over_nineteen)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
         let with_scratch = Capacity::new(946).unwrap().plan(946).unwrap();
+        assert_eq!(with_scratch.capacity().key_spans(), 19);
+        Envelope::<Local, Nineteen>::new(with_scratch.capacity()).unwrap();
         let prepared = BlockPlan::<Local, Nineteen>::new(with_scratch).unwrap();
         assert_eq!(prepared.keys().key_count(), 38656);
         assert_eq!(prepared.keys().runs().last().unwrap().1.end, 38656);

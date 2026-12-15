@@ -266,8 +266,8 @@ where
     }
 }
 
-/// Branchless QKV sink writing Q, K, and boundary V row-major while scattering interior 256-row V
-/// blocks directly into head-major attention tokens.
+/// Branchless QKV sink writing Q, K, and all V blocks row-major while scattering interior 256-row
+/// V blocks directly into head-major attention tokens.
 pub(crate) struct QkvPackedSink<'a, Chips: M, R: AxisName, W: AxisName, S: AxisName> {
     pub query: &'a mut HbmTensor<bf16, Chips, m![R, W]>,
     pub key: &'a mut HbmTensor<bf16, Chips, m![R, W]>,
@@ -277,7 +277,7 @@ pub(crate) struct QkvPackedSink<'a, Chips: M, R: AxisName, W: AxisName, S: AxisN
         crate::ops::attention::flash::HeadPairs<W>,
         Chips,
     >,
-    pub direct: [(usize, usize, usize); 4],
+    pub direct: crate::ops::attention::full::DirectPlan,
 }
 
 impl<I, O, R, Chips, W, S> Sink<bf16, I, O, R, Chips> for QkvPackedSink<'_, Chips, R, W, S>
@@ -337,15 +337,15 @@ where
         leave(device, 2, &mut *self.boundary_value);
 
         let scratch = const { KeyRows::<S>::SIZE - 256 };
-        let [(a0, b0, d0), (a1, b1, d1), (a2, b2, d2), (a3, b3, d3)] = self.direct;
-        let dest_row = if (a0..b0).contains(&block) {
-            d0 + (block - a0) * 256
-        } else if (a1..b1).contains(&block) {
-            d1 + (block - a1) * 256
-        } else if (a2..b2).contains(&block) {
-            d2 + (block - a2) * 256
-        } else if (a3..b3).contains(&block) {
-            d3 + (block - a3) * 256
+        let [r0, r1, r2, r3] = self.direct.runs();
+        let dest_row = if (r0.start..r0.end).contains(&block) {
+            r0.dest + (block - r0.start) * 256
+        } else if (r1.start..r1.end).contains(&block) {
+            r1.dest + (block - r1.start) * 256
+        } else if (r2.start..r2.end).contains(&block) {
+            r2.dest + (block - r2.start) * 256
+        } else if (r3.start..r3.end).contains(&block) {
+            r3.dest + (block - r3.start) * 256
         } else {
             scratch
         };

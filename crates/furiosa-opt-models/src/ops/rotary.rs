@@ -1609,7 +1609,7 @@ type PackedRotaryOut<'a, R, Width, S, Chips> = (
 impl<Chips: M>
     Rotary<crate::ops::attention::flash::Head, crate::ops::attention::flash::Head, bf16, Chips>
 {
-    pub(crate) fn norm_and_rotate_and_pack_live<
+    pub(crate) fn pack_rotated<
         Width: AxisName,
         R: AxisName,
         S: AxisName,
@@ -1618,25 +1618,19 @@ impl<Chips: M>
         const EPS: usize,
         Rot: AxisName,
         const N: usize,
+        const SCRATCH: usize,
     >(
         &self,
         device: &mut Device,
         input: Live<RowPair<'_, R, Width, Chips>, R>,
         norms: HeadNormPair<'_, crate::ops::attention::flash::Head, Chips, W, E, EPS, Rot>,
         rotation: &Rotation<crate::ops::attention::flash::Head, Chips, R>,
-        plan: &crate::ops::attention::full::PackPlan<R, S, N>,
+        plan: &crate::ops::attention::full::PackPlan<R, S, N, SCRATCH>,
         output: PackedRotaryOut<'_, R, Width, S, Chips>,
     ) -> Live<(), R> {
         let q_norm = norms.0.strip_normalize::<Width>(device);
         let k_norm = norms.1.strip_normalize::<Width>(device);
-        ahead::norm_and_rotate_and_pack_live(
-            device,
-            input,
-            (&q_norm, &k_norm),
-            rotation,
-            plan,
-            output,
-        )
+        ahead::pack_rotated(device, input, (&q_norm, &k_norm), rotation, plan, output)
     }
 }
 

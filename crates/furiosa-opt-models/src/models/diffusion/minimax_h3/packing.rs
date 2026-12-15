@@ -276,11 +276,16 @@ impl Capacity {
                 "gather_rows: {gather_rows} must be {GATHER_HEAD} + n * {GATHER_BODY}"
             )));
         }
+        let key_rows = round_up(
+            add(key_count, ROW_BLOCK, "key capacity with scratch tail")?,
+            KEY_SPAN,
+            "key capacity",
+        )?;
         Ok(Self {
             max_text,
             gather_rows,
             gathered_rows: multiply(PARTS, gather_rows, "gathered allocation rows")?,
-            key_rows: round_up(key_count, KEY_SPAN, "key capacity")?,
+            key_rows,
         })
     }
 }
@@ -753,9 +758,10 @@ pub(super) mod tests {
         for text in [1, 64, 77, 128, 129, 1153, 1202, 2048] {
             check::<axis::Rows<20>>(Capacity::default().plan(text).unwrap());
         }
-        let model = Capacity::new(1202).unwrap().plan(1202).unwrap();
-        assert_eq!(model.key_count(), model.capacity().key_rows());
+        let model = Capacity::new(946).unwrap().plan(946).unwrap();
+        assert_eq!(model.key_count() + ROW_BLOCK, model.capacity().key_rows());
         check::<axis::Rows<19>>(model);
+        assert_eq!(Capacity::new(947).unwrap().key_spans(), 20);
     }
 
     #[test]
@@ -831,7 +837,7 @@ mod device_tests {
         let _lease = crate::tests::DEVICE.lock().await;
         let mut device = crate::tests::open(Topology { chips: 4, pes: 8 });
         run_keys::<axis::Rows<20>>(&mut device, &[77, 2048, 129, 77], 2048).await;
-        run_keys::<axis::Rows<19>>(&mut device, &[1202], 1202).await;
+        run_keys::<axis::Rows<19>>(&mut device, &[946], 946).await;
     }
 
     #[tokio::test(flavor = "current_thread")]

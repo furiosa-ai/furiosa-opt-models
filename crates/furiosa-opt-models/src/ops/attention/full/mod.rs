@@ -26,7 +26,8 @@ use rayon::prelude::*;
 /// The attention op, as the FP8 execution form's files implement it from here.
 pub(crate) use super::Attention;
 pub use grouped::Joined;
-pub use pack::{PackInputs, PackKeys, PackPlan};
+pub(crate) use pack::{DirectPlan, DirectRun};
+pub use pack::{PackInputs, PackKeys, PackPlan, SCRATCH_TAIL};
 
 mod grouped;
 pub mod head;
