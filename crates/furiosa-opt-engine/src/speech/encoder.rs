@@ -11,8 +11,8 @@ use super::qwen3_tts::{Signal, add, combine, linear, masked, norm_blocks, window
 use crate::{AsyncModule, Function, forward};
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::Biased;
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
-    Attending, Code, Encoder, Entries, FRAMES, FramePair, GROUPS, Heads, Hidden, HiddenOut, Input,
-    LEAD, Layer, Long, SAMPLES, Short, Span, Stage, Wide1,
+    Attending, Code, Down1, Down2, Down3, Down4, Encoder, Entries, FRAMES, FramePair, GROUPS,
+    Heads, Hidden, HiddenOut, Input, LEAD, Layer, Long, SAMPLES, Short, Span, Stage, Wide1,
 };
 use furiosa_opt_models::ops::index::copy;
 use furiosa_opt_models::ops::index::gather::Gather;
@@ -102,16 +102,19 @@ async fn spanned<S: Span>(
     let (rounded0, first) = kept(first)?;
     let mut layers = vec![(0, copy0)];
     let mut rounded_layers = vec![(0, rounded0)];
-    let output = stage(device, &encoder.stage1, wide1, first).await?;
+    let output: StageOutput<S::Rows1, Down1> = stage(device, &encoder.stage1, wide1, first).await?;
     layers.extend([(1, output.unit_raw), (3, output.down_raw)]);
     rounded_layers.extend([(1, output.unit_rounded), (3, output.down_rounded)]);
-    let output = stage(device, &encoder.stage2, wide2, rewide(output.down)?).await?;
+    let output: StageOutput<S::Rows2, Down2> =
+        stage(device, &encoder.stage2, wide2, rewide(output.down)?).await?;
     layers.extend([(4, output.unit_raw), (6, output.down_raw)]);
     rounded_layers.extend([(4, output.unit_rounded), (6, output.down_rounded)]);
-    let output = stage(device, &encoder.stage3, wide3, rewide(output.down)?).await?;
+    let output: StageOutput<S::Rows3, Down3> =
+        stage(device, &encoder.stage3, wide3, rewide(output.down)?).await?;
     layers.extend([(7, output.unit_raw), (9, output.down_raw)]);
     rounded_layers.extend([(7, output.unit_rounded), (9, output.down_rounded)]);
-    let output = stage(device, &encoder.stage4, wide4, rewide(output.down)?).await?;
+    let output: StageOutput<S::Frames, Down4> =
+        stage(device, &encoder.stage4, wide4, rewide(output.down)?).await?;
     layers.extend([(10, output.unit_raw), (12, output.down_raw)]);
     rounded_layers.extend([(10, output.unit_rounded), (12, output.down_rounded)]);
     let x = output.down;
