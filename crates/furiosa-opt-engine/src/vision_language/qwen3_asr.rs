@@ -42,6 +42,25 @@ fn zero(
     copy(device, [(zeros, &mut target)])
 }
 
+/// Writes `count` zero rows over `buffer` from `start`, one row each from `zeros`.
+fn zero_rows(
+    device: &mut Device,
+    zeros: &HbmBuffer,
+    buffer: &HbmBuffer,
+    start: usize,
+    count: usize,
+) -> io::Result<()> {
+    let row = zeros.size();
+    let mut targets = (0..count)
+        .map(|at| {
+            buffer
+                .alias(start + at * row..start + (at + 1) * row)
+                .map_err(io::Error::other)
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    copy(device, targets.iter_mut().map(|target| (zeros, target)))
+}
+
 /// The sum of each tap's projection of the rows of `table` its offsets name, through GELU.
 async fn convolve<Table, R, In, Out>(
     device: &mut Device,
@@ -113,7 +132,19 @@ pub async fn embed<L: Launch>(
             &frontend.conv3,
         )
         .await?;
-    let flat: HbmTensor<bf16, Chip, m![Times, Flat]> = alias(&third.into_buffer(), ..)?;
+    // `Third` has room for 128 output times, while each chunk contributes only 13. Every
+    // out-of-range convolution tap gathers the zero row, but tap zero still adds its bias. Match
+    // Transformers' zero convolution output for the 24 padded times before flattening.
+    let third = third.into_buffer();
+    let live = L::CHUNKS * TIMES[2] * FREQUENCIES[2];
+    zero_rows(
+        device,
+        &frontend.zero,
+        &third,
+        live * Channels::SIZE * size_of::<bf16>(),
+        Third::SIZE - live,
+    )?;
+    let flat: HbmTensor<bf16, Chip, m![Times, Flat]> = alias(&third, ..)?;
     let projected: Embedded = Function::new(&frontend.conv_out, forward)
         .forward(device, (), &mut (), &flat)
         .await?;

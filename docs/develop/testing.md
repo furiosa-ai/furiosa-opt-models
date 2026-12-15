@@ -77,11 +77,19 @@ The same test file covers callback failure, cache recovery, and queued reset.
 The tests compare media in memory and fail if the local checkpoint or reference files are missing or incompatible.
 Keep reference files and test logs in private storage.
 
-### Qwen3-TTS reference tests
+### Qwen3-ASR and Qwen3-TTS reference tests
 
-The ignored Qwen3-TTS Rust device tests read six reference files from the standard
-`furiosa-opt-models/references` cache. The pinned-checkpoint capture script, CPU dependencies,
-synthetic waveform, and exact command are documented in
+The Qwen3-ASR and Qwen3-TTS Rust device tests are marked ignored and are not included by the NPU
+workflow's default `cargo nextest run`. Their pinned-checkpoint references are not part of the
+global checkpoint inventory, so run them explicitly after staging their reference bundles:
+
+```bash
+cargo nextest run --profile ci -p furiosa-opt-engine \
+  --test qwen3_asr --test qwen3_tts --run-ignored all --test-threads 1
+```
+
+The capture scripts, dependencies, and fixture commands are documented in
+`crates/furiosa-opt-engine/tests/reference/qwen3_asr/README.md` and
 `crates/furiosa-opt-engine/tests/reference/qwen3_tts/README.md`.
 The Pod helper uses the persistent `/workspace/.cache/furiosa-opt-models` cache by default; set
 `FURIOSA_OPT_REFERENCES` to override its cache root.

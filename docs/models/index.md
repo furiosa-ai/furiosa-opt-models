@@ -8,8 +8,8 @@
 {%- endmacro -%}
 # Models
 
-These checkpoints run on RNGD at the speed CI measures for them.
-A model is listed only while it runs in CI, so a listed model runs at its measured speed, not merely runs.
+This performance inventory lists checkpoints CI measures on RNGD.
+A model appears only while it runs in CI, so the inventory does not enumerate every architecture the engine can load.
 
 ## Available models
 

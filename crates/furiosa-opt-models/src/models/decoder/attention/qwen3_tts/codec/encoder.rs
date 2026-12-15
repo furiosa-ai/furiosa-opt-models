@@ -25,7 +25,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::{Biased, floats, taps, zeros};
 use crate::load::{Checkpoint, Context, Load, LoadError};
-use crate::ops::linear::Linear;
+use crate::ops::linear::{Affine, Linear};
 use crate::ops::normalization::LayerNorm;
 use crate::tensor::axis;
 use crate::tensor::form::Weight;
@@ -187,8 +187,9 @@ pub struct Encoder {
     pub stage4: Stage<Wide4, Hidden4, Down4>,
     pub last: [Biased<Down4, Hidden>; LAST],
     pub layers: [Layer; LAYERS],
-    /// The downsampling convolution's projections of the frame pair before and of its own.
-    pub downsample: [Linear<FramePair, HiddenOut, Chip>; 2],
+    /// The downsampling convolution's projections of the frame pair before and of its own, with
+    /// unrounded sums so the two projections meet at the convolution's BF16 output boundary.
+    pub downsample: [Biased<FramePair, HiddenOut>; 2],
     /// The semantic codebook's input projection, then the acoustic ones'.
     pub projections: [Linear<HiddenOut, Code, Chip>; 2],
     pub codebooks: [Codebook; GROUPS],
@@ -349,9 +350,23 @@ impl Encoder {
         // before and its own.
         let weight = floats(cx, from, "downsample.conv.weight", &[hidden, hidden, 4])?;
         let downsample = [0, 1].map(|half| {
-            linear::<FramePair, HiddenOut>(cx, |out, input| {
-                let (frame, channel) = (input / hidden, input % hidden);
-                weight[(out * hidden + channel) * 4 + 2 * half + frame]
+            let coefficients: Vec<bf16> = (0..HiddenOut::SIZE * FramePair::SIZE)
+                .map(|at| {
+                    let (out, input) = (at / FramePair::SIZE, at % FramePair::SIZE);
+                    let (frame, channel) = (input / hidden, input % hidden);
+                    bf16::from_f32(weight[(out * hidden + channel) * 4 + 2 * half + frame])
+                })
+                .collect();
+            cx.field(if half == 0 { "before" } else { "own" }, "", |cx| {
+                let weight = HbmTensor::load(
+                    cx,
+                    HostTensor::<bf16, m![HiddenOut, FramePair]>::from_vec(coefficients),
+                )?;
+                let bias = HbmTensor::load(
+                    cx,
+                    HostTensor::<f32, m![HiddenOut]>::from_vec(vec![0.0; HiddenOut::SIZE]),
+                )?;
+                Ok::<_, LoadError>(Affine::new(weight, bias))
             })
         });
         let [before, own] = downsample;

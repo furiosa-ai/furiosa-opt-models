@@ -63,6 +63,7 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
 ```
 
 A STANDALONE draft model loads on the target's chips and shares their memory; it must share the target's token-to-id mapping, vocabulary and cache block size, and its window must hold the context.
+Pass `--speculative-draft-model-revision <commit>` to pin the draft tokenizer, config and weights to one Hugging Face revision. This flag applies to text draft models; it does not add audio or speech serving to SGLang.
 
 ## Requests
 

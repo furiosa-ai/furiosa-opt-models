@@ -8,8 +8,8 @@ hide: [navigation, toc]
 
 # Serve models on FuriosaAI RNGD
 
-One model stack on the RNGD accelerator, for any serving framework.
-vLLM and SGLang serve it today through their own Python and HTTP APIs, and FuriosaAI's own engine, Furiosa LLM, is next.
+The engine runs compiled model functions on RNGD; serving plugins connect frameworks to it.
+The vLLM and SGLang plugins are available today, while Furiosa LLM integration is planned.
 
 [Get started](getting-started/installation.md){ .md-button .md-button--primary }
 [Supported models](models/index.md){ .md-button }
@@ -44,7 +44,7 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
     ---
 
-    Run an OpenAI-compatible server for text generation, embeddings or reranking.
+    Run a framework API for text generation, embeddings or Qwen3-TTS speech generation.
 
     [Serving :octicons-arrow-right-24:](serving/index.md)
 

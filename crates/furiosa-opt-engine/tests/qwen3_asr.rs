@@ -184,10 +184,12 @@ fn transcribes_the_clip_as_transformers() {
         .unwrap()
         .decoder()
         .unwrap();
-    // 96 positions over six of the seven blocks, out of order.
-    let blocks: [u32; 6] = [2, 0, 5, 3, 6, 1];
+    // The audio placeholders make the prompt longer than the familiar 96-token six-block case.
+    // Allocate enough pages for the whole prompt and continuation.
+    let pages = (prompt.len() + continuation.len()).div_ceil(model.limits().cache.pools[0].block);
+    let blocks: Vec<u32> = (0..pages as u32).collect();
     runtime().block_on(async {
-        let cache = Cache::new(&device, &model.limits().cache, 7).unwrap();
+        let cache = Cache::new(&device, &model.limits().cache, pages).unwrap();
         let (mut selected, mut transcript) = (0, Vec::new());
         for position in 0..prompt.len() + continuation.len() - 1 {
             let input = prompt.get(position).copied().unwrap_or(selected);
@@ -197,7 +199,7 @@ fn transcribes_the_clip_as_transformers() {
                 _ => Vec::new(),
             };
             let request = Request {
-                rows: vec![blocks.to_vec()],
+                rows: vec![blocks.clone()],
                 cached: position,
                 tokens: Rows::new(&ids, 0..1).unwrap(),
                 keep: Keep::Last,
@@ -340,7 +342,8 @@ fn transcribes_the_clip_from_its_mel_frames() {
         .unwrap()
         .decoder()
         .unwrap();
-    let blocks: [u32; 6] = [2, 0, 5, 3, 6, 1];
+    let pages = (prompt.len() + continuation.len()).div_ceil(model.limits().cache.pools[0].block);
+    let blocks: Vec<u32> = (0..pages as u32).collect();
     runtime().block_on(async {
         let frames = inputs.tensor("input_features").unwrap().shape()[1];
         let mel = mel_frames(&inputs);
@@ -365,7 +368,7 @@ fn transcribes_the_clip_from_its_mel_frames() {
         let least = agreements.iter().copied().fold(1.0, f64::min);
         eprintln!("least cosine of the audio rows: {least}");
         assert!(least >= 0.998, "{agreements:?}");
-        let cache = Cache::new(&device, &model.limits().cache, 7).unwrap();
+        let cache = Cache::new(&device, &model.limits().cache, pages).unwrap();
         let (mut selected, mut transcript) = (0, Vec::new());
         let row = width * 2;
         for position in 0..prompt.len() + continuation.len() - 1 {
@@ -376,7 +379,7 @@ fn transcribes_the_clip_from_its_mel_frames() {
                 _ => Vec::new(),
             };
             let request = Request {
-                rows: vec![blocks.to_vec()],
+                rows: vec![blocks.clone()],
                 cached: position,
                 tokens: Rows::new(&ids, 0..1).unwrap(),
                 keep: Keep::Last,

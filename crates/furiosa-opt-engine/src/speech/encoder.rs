@@ -388,8 +388,8 @@ async fn layer<S: Span>(
     add(device, &x, &down).await
 }
 
-/// The downsampling convolution of the frames `x` into codec frames: pairs of frames, the pair
-/// before a codec frame's and its own, the pair before the first two copies of the first frame.
+/// The downsampling convolution of the frames `x` into codec frames: project both frame pairs in
+/// FP32 and round once after their sums, as one convolution does at its BF16 output boundary.
 async fn downsample<S: Span>(
     device: &mut Device,
     encoder: &Encoder,
@@ -416,9 +416,10 @@ async fn downsample<S: Span>(
     let before: Signal<S::Coded, FramePair> = alias(&framed, ..coded * pair)?;
     let own: Signal<S::Coded, FramePair> = alias(&framed, pair..)?;
     let [early, late] = &encoder.downsample;
-    let early = linear(device, early, &before).await?;
-    let late = linear(device, late, &own).await?;
-    add(device, &early, &late).await
+    let early = unrounded(device, early, &before).await?;
+    let late = unrounded(device, late, &own).await?;
+    let sum = add_wide(device, &early, &late).await?;
+    narrow(device, &sum).await
 }
 
 /// Each live codec frame's sixteen codes: the semantic codebook's pick of the frames through its

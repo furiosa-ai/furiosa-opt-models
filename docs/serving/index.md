@@ -2,15 +2,16 @@
 {%- set embedding = inventory.models | selectattr("id", "equalto", "Qwen/Qwen3-Embedding-0.6B") | first -%}
 # Serving
 
-The vLLM and SGLang plugins serve model functions through each framework's own Python and HTTP APIs, and the model computation runs on RNGD.
-This page shows each serving task for both frameworks; the tabs switch together.
+The vLLM and SGLang plugins serve decoder and pooling models through each framework's Python and HTTP APIs, with model computation on RNGD.
+vLLM-Omni also serves the validated [Qwen3-TTS speech profile](qwen3-speech.md) and [MiniMax H3 video profile](minimax-h3.md).
+This page covers the generic decoder and pooling options shared by vLLM and SGLang; the tabs switch together.
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
-For video with stereo audio through vLLM-Omni, see [MiniMax H3](minimax-h3.md).
 
 ## Feature support
 
 This table describes decoder and pooling servers.
-For text-to-video with stereo audio, see the separately validated [MiniMax H3 vLLM-Omni profile](minimax-h3.md).
+The multimodal row covers images, video or audio passed into those decoder and pooling models; the separate encoder-only media path is described below.
+For model-specific vLLM-Omni profiles, see [Qwen3-TTS](qwen3-speech.md) and [MiniMax H3](minimax-h3.md).
 
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
@@ -19,7 +20,7 @@ For text-to-video with stereo audio, see the separately validated [MiniMax H3 vL
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Classification and rewards from a score head | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Multimodal inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Multimodal decoder inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Structured outputs | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Tool calling and reasoning outputs | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> (`tool_choice` `auto`) | [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |
 | Prompt embeddings | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
