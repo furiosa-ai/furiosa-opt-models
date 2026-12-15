@@ -105,13 +105,13 @@ async fn spanned<S: Span>(
     let output = stage(device, &encoder.stage1, wide1, first).await?;
     layers.extend([(1, output.unit_raw), (3, output.down_raw)]);
     rounded_layers.extend([(1, output.unit_rounded), (3, output.down_rounded)]);
-    let output = stage(device, &encoder.stage2, wide2, output.down).await?;
+    let output = stage(device, &encoder.stage2, wide2, rewide(output.down)?).await?;
     layers.extend([(4, output.unit_raw), (6, output.down_raw)]);
     rounded_layers.extend([(4, output.unit_rounded), (6, output.down_rounded)]);
-    let output = stage(device, &encoder.stage3, wide3, output.down).await?;
+    let output = stage(device, &encoder.stage3, wide3, rewide(output.down)?).await?;
     layers.extend([(7, output.unit_raw), (9, output.down_raw)]);
     rounded_layers.extend([(7, output.unit_rounded), (9, output.down_rounded)]);
-    let output = stage(device, &encoder.stage4, wide4, output.down).await?;
+    let output = stage(device, &encoder.stage4, wide4, rewide(output.down)?).await?;
     layers.extend([(10, output.unit_raw), (12, output.down_raw)]);
     rounded_layers.extend([(10, output.unit_rounded), (12, output.down_rounded)]);
     let x = output.down;
@@ -145,7 +145,7 @@ async fn stage<R, W, H, D>(
     stage: &Stage<W, H, D>,
     framed: &HbmBuffer,
     x: Wide<R, W>,
-) -> io::Result<StageOutput<R, W, D>>
+) -> io::Result<StageOutput<R, D>>
 where
     R: AxisName + Send + Sync,
     W: AxisName + Send + Sync,
@@ -176,12 +176,17 @@ where
     })
 }
 
-struct StageOutput<R: AxisName, W: M, D: M> {
+struct StageOutput<R: AxisName, D: AxisName> {
     unit_raw: HbmBuffer,
     unit_rounded: HbmBuffer,
     down: Wide<R, D>,
     down_raw: HbmBuffer,
     down_rounded: HbmBuffer,
+}
+
+/// `x`'s FP32 storage as rows of another shape.
+fn rewide<A: M, B: M>(x: HbmTensor<f32, Chip, A>) -> io::Result<HbmTensor<f32, Chip, B>> {
+    alias(&x.into_buffer(), ..)
 }
 
 /// The sum of each of `taps`' FP32 projection of its window of `framed`, tap `k`'s from row
