@@ -905,7 +905,12 @@ def test_follows_grammar(server: Callable[..., HTTPResponse]) -> None:
     constrained = params | {"max_new_tokens": 32, "json_schema": json.dumps(schema)}
     body = {"text": "The capital of France, in JSON:", "sampling_params": constrained}
     with server("/generate", body) as response:
-        assert set(json.loads(json.load(response)["text"])) == {"city"}
+        generated = json.load(response)["text"]
+    try:
+        parsed = json.loads(generated)
+    except json.JSONDecodeError as error:
+        raise AssertionError(f"JSON schema output is malformed: {generated!r}") from error
+    assert set(parsed) == {"city"}
 
 
 @pytest.mark.feature("Per-request metrics")

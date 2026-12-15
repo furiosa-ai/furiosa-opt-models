@@ -554,18 +554,6 @@ mod tests {
         tokens
     }
 
-    /// The scores of selected rows through the same dynamic output used by model logits calls.
-    #[device(chip = 1)]
-    fn read_logits(
-        device: &mut Device,
-        head: &Head<'_>,
-        selected: &Selected<Capacity>,
-        input: &Place,
-        output: &mut Scores,
-    ) {
-        head.read_into(device, input, selected, output, ());
-    }
-
     /// Copies the first score tile through the output wrapper.
     #[device(chip = 1)]
     fn write_first_score_tile(
@@ -675,7 +663,13 @@ mod tests {
         let ranks = ranks.unwrap();
         // Out of order across both spans, the last span partial; none, and a tile of eight.
         let chosen: Vec<usize> = (0..140).map(|index| (index * 37 + 11) % rows).collect();
-        for selection in [&chosen[..], &[], &[517, 2, 513, 1, 0]] {
+        for selection in [
+            &chosen[..],
+            &[][..],
+            &[517, 2, 513, 1, 0][..],
+            &chosen[..9],
+            &chosen[..17],
+        ] {
             let mut offsets = vec![0; Capacity::SIZE];
             for (slot, &row) in selection.iter().enumerate() {
                 offsets[slot] = i32::try_from(row * 32).unwrap();
@@ -704,25 +698,30 @@ mod tests {
                 assert_eq!(tokens[slot] as usize, token(row), "slot {slot} row {row}");
             }
 
-            if selection.len() == 5 {
-                let rows = Scores::capacity_rows(selection.len()).unwrap();
-                assert_eq!(rows, ScoreTestRows8::SIZE);
+            if matches!(selection.len(), 5 | 9 | 17) {
+                let capacity_rows = Scores::capacity_rows(selection.len()).unwrap();
+                assert_eq!(
+                    capacity_rows,
+                    match selection.len() {
+                        5 => ScoreTestRows8::SIZE,
+                        9 => ScoreTestRows16::SIZE,
+                        17 => ScoreTestRows32::SIZE,
+                        _ => unreachable!(),
+                    }
+                );
                 let sentinel = bf16::from_f32(-1000.0);
-                let buffer = HostTensor::<bf16, m![ScoreTestRows8, Padded]>::from_vec(vec![
+                let buffer = HostTensor::<bf16, m![ScoreTestRows32, Padded]>::from_vec(vec![
                     sentinel;
-                    rows * Padded::SIZE
+                    ScoreTestRows32::SIZE * Padded::SIZE
                 ])
-                .to_hbm::<Chip, m![ScoreTestRows8, Padded]>(&mut device.pdma)
+                .to_hbm::<Chip, m![ScoreTestRows32, Padded]>(&mut device.pdma)
                 .await
                 .unwrap()
                 .into_buffer();
                 let mut output = Scores::new(buffer, selection.len()).unwrap();
-                launch(
-                    read_logits,
-                    (&mut device, &head, &selected, &input_rows, &mut output),
-                )
-                .await
-                .unwrap();
+                // `read_into` dispatches several streamed NPU tasks; exercise it through the same
+                // host orchestration used by the decoder rather than one `#[device]` image.
+                head.read_into(&mut device, &input_rows, &selected, &mut output, ());
                 let (buffer, live_rows) = output.finish_after_launch().unwrap();
                 assert_eq!(live_rows, selection.len());
                 let mut first_read = vec![0; buffer.size()];

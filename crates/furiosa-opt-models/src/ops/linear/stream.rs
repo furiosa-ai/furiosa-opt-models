@@ -471,30 +471,9 @@ fn stage<
 ) -> Lanes<Chips, Hidden, V, Rows, Count> {
     type C<Hidden> = Chunk<Hidden>;
     type Slices<Hidden, V> = Slice<Hidden, V>;
-    if const { Hidden::SIZE == 16 * 256 } {
-        // Every slice holds sixteen features in both clusters, preserving the source addresses.
-        let input = unsafe { input.reshape::<Chips, Cluster<V>, FeatureSlices<Hidden>, Element>() };
-        device
-            .sub
-            .begin(input)
-            .fetch::<m![{ Layout<Rows>::Lanes }, { Count }], m![Hidden % 16]>()
-            .switch::<Slices<Hidden, V>, m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ C<Hidden> }) / 16
-            ]>(SwitchConfig::TransposedBroadcast1 {
-                slice1: Hidden::SIZE / <C<Hidden> as M>::SIZE,
-                slice0: <C<Hidden> as M>::SIZE / 16,
-            })
-            .collect::<m![
-                { Layout<Rows>::Lanes },
-                { Count },
-                Hidden % ({ C<Hidden> }) / 16
-            ], m![Hidden % 16]>()
-            .to_trf()
-    } else if const { Hidden::SIZE > 16 * 256 } {
-        // A slice holds several switch packets, delivered with other slices' parts innermost, so
-        // the parts are written in DM before their lanes fill in feature order.
+    if const { Hidden::SIZE >= 16 * 256 } {
+        // The 4096-wide projection sits at the transposed route's lane-group boundary. Stage it
+        // through DM just like wider projections so every row tile uses the same broadcast map.
         let input = unsafe { input.reshape::<Chips, Cluster<V>, FeatureSlices<Hidden>, Element>() };
         let mut staged: DmTensor<
             bf16,
@@ -596,6 +575,8 @@ mod tests {
         let _lease = DEVICE.lock().await;
         scores_each_row::<Hidden<1024>, Rows<16>>().await;
         scores_each_row::<Hidden<4096>, Rows<8>>().await;
+        scores_each_row::<Hidden<4096>, Rows<16>>().await;
+        scores_each_row::<Hidden<4096>, Rows<32>>().await;
         scores_each_row::<Hidden<5120>, Rows<16>>().await;
     }
 
