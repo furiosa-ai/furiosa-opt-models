@@ -30,21 +30,27 @@ def test_hierarchical_cache_requires_positive_page_size() -> None:
         _ = offload.pages(torch.empty(0, dtype=torch.int64), 0)
 
 
-def test_engine_generation_waits_for_hicache_load_completion() -> None:
+def test_engine_generation_waits_for_hicache_load_completion(monkeypatch) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
 
-    from furiosa_opt_sglang.cache import Cache
+    from furiosa_opt_sglang import cache as cache_module
 
     finish_event = Mock()
-    cache = Cache.__new__(Cache)
+    finish_event.query.side_effect = [False, False, True]
+    cache = cache_module.Cache.__new__(cache_module.Cache)
     cache.layer_transfer_counter = SimpleNamespace(
-        events=[SimpleNamespace(finish_event=finish_event)]
+        consumer_index=0,
+        events=[SimpleNamespace(finish_event=finish_event)],
     )
+    sleep = Mock()
+    monkeypatch.setattr(cache_module.time, "sleep", sleep)
 
     cache.wait_for_hicache_load(0)
 
+    assert finish_event.query.call_count == 3
     finish_event.synchronize.assert_called_once_with()
+    assert sleep.call_count == 2
 
 
 def test_engine_generation_skips_hicache_wait_without_a_consumer() -> None:

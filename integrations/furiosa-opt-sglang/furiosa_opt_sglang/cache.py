@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Self, cast, final
@@ -14,11 +15,14 @@ from typing_extensions import override
 
 import furiosa_opt_engine as engine
 from furiosa_opt_sglang.decoder import RELEASED
+from furiosa_opt_sglang.diagnostics import trace_transfer
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
 
     from furiosa_opt_sglang.decoder import Decoder
+
+HICACHE_LOAD_WAIT_TIMEOUT_SECONDS = 60.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,7 +142,34 @@ class Cache(KVCache):
         """
         if consumer_index < 0 or self.layer_transfer_counter is None:
             return
-        self.layer_transfer_counter.events[consumer_index].finish_event.synchronize()
+        finish_event = self.layer_transfer_counter.events[consumer_index].finish_event
+        counter_consumer_index = self.layer_transfer_counter.consumer_index
+        started = time.monotonic()
+        deadline = started + HICACHE_LOAD_WAIT_TIMEOUT_SECONDS
+        while not finish_event.query():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                trace_transfer(
+                    "hicache.load.wait.timeout",
+                    consumer_index=consumer_index,
+                    counter_consumer_index=counter_consumer_index,
+                    event_id=id(finish_event),
+                    wait_seconds=time.monotonic() - started,
+                )
+                raise TimeoutError(
+                    "HiCache load event was not recorded and completed within "
+                    f"{HICACHE_LOAD_WAIT_TIMEOUT_SECONDS:g} seconds "
+                    f"(consumer index {consumer_index})"
+                )
+            time.sleep(min(0.001, remaining))
+        finish_event.synchronize()
+        trace_transfer(
+            "hicache.load.wait.complete",
+            consumer_index=consumer_index,
+            counter_consumer_index=counter_consumer_index,
+            event_id=id(finish_event),
+            wait_seconds=time.monotonic() - started,
+        )
 
 
 @final
