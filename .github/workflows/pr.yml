@@ -145,7 +145,6 @@ jobs:
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
       rust: ${{ needs.changes.outputs.rust }}
       run-vllm: ${{ needs.changes.outputs.vllm == 'true' }}
@@ -163,7 +162,6 @@ jobs:
     permissions: {contents: read, packages: read}
     with:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      fork: ${{ github.event.pull_request.head.repo.fork == true }}
       scope: pr
       run-forward: ${{ needs.changes.outputs.rust != 'none' }}
       run-serving: ${{ needs.changes.outputs.vllm == 'true' }}
