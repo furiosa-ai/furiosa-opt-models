@@ -21,6 +21,7 @@ from furiosa_opt_scheduler.ir.schedule import (
     Branch,
     CapacityReason,
     ClusterSwapMethod,
+    CrossoverReason,
     Dma,
     Each,
     Index,
@@ -45,6 +46,7 @@ from furiosa_opt_scheduler.search import (
     RegionSolution,
     RelaxSpec,
     Target,
+    hierarchy,
     relax,
     solve,
     solve_region,
@@ -970,7 +972,7 @@ def test_invariant_weight_hoists_out() -> None:
 
 
 def test_render_carry_zero_and_bound() -> None:
-    """`schedule.render` emits `Carry::zero()` for default carries and `Sequencer<R>` bounds."""
+    """`schedule.render` emits `Carry::zero()` for default carries and `Sequencer` bounds."""
     hbm_el = Pair(left=Symbol(symbol="RowCap", size=1024), right=Broadcast(size=1024))
     inner = Each(
         axis="OutTile", tile=None, count="tiles", var="ot",
@@ -995,7 +997,7 @@ def test_render_carry_zero_and_bound() -> None:
     src_hbm = schedule.render(with_hbm)
     assert "Carry::zero()" in src_hbm
     assert "Default::default()" not in src_hbm
-    assert "pub fn forward<S: Sequencer<RowCap>>(" in src_hbm
+    assert "pub fn forward<S: Sequencer>(" in src_hbm
 
     no_hbm = with_hbm.model_copy(update={"tensors": (dm_tensor("part", 1024),)})
     src_plain = schedule.render(no_hbm)
@@ -2111,7 +2113,7 @@ def test_cli_sram_reserve_tightens_dm_without_altering_floor(
         ]
     )
     assert rc_s == cli.ExitCode.OK
-    assert "pub fn forward<S: Sequencer<Row>>" in capsys.readouterr().out
+    assert "pub fn forward<S: Sequencer>" in capsys.readouterr().out
     rc_a = cli.main(
         [
             "scheduler",
@@ -4353,3 +4355,219 @@ def test_order_bundles_pcie_window_tdma_before_sibling_and_sub_after_tdma() -> N
     ordered_switch = order_bundles(((sub_switch,), (tdma_load,), (switch_consumer,)), switch_plans)
     switch_binds = [step.bind for step in ordered_switch if isinstance(step, Run)]
     assert switch_binds == ["tdma_load", "sub_switch", "consumer_main"]
+
+
+def test_render_shift_carry_scaled_and_sequencer_calls() -> None:
+    """`render()` keeps Shift DM carries out of `forward`, emits single `Scaled`, and `call`s."""
+    hbm_el = Pair(left=Symbol(symbol="Row", size=512), right=Broadcast(size=64))
+    x_hbm = HbmTensor(name="x", scalar=Scalar.BF16, chip=ONE, element=hbm_el)
+    st_hbm = HbmTensor(name="state", scalar=Scalar.F32, chip=ONE, element=Broadcast(size=64))
+    w_init = Run(
+        bind="w_init", op="Transfer", named="w_init", position=(At(step=0),), operands=(),
+        output="w_init", outputs=("w_init", "w_scales_init"), call="load", leaf="wt",
+        type_args=("WtDm",), dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_ld = Run(
+        bind="h",
+        op="LoadRow",
+        named="ld",
+        position=(Index(var="b"),),
+        operands=(Operand(name="x"),),
+        output="h",
+        call="run_at",
+        type_args=("Tile64",),
+        dma=Dma.TENSOR,
+    )
+    r_mm = Run(
+        bind="y", op="Contract", named="mm", position=(Index(var="b"),),
+        operands=(Operand(name="h"), Operand(name="w")), output="y",
+        call="run2", type_args=("OutDm<Tile64>",), tu=Tu.MAIN,
+    )  # fmt: skip
+    r_use = Run(
+        bind="z", op="Update", named="upd", position=(Index(var="b"),),
+        operands=(Operand(name="y"), Operand(name="state")), output="z",
+        call="run2", type_args=("Tile64",), tu=Tu.MAIN,
+    )  # fmt: skip
+    r_st = Run(
+        bind="x_out", op="StoreRow", named="st", position=(Index(var="b"),),
+        operands=(Operand(name="z"), Operand(name="x")), output="x_out",
+        call="run2_at", type_args=("Tile64",), dma=Dma.TENSOR,
+    )  # fmt: skip
+    w_next = Run(
+        bind="w_next", op="Transfer", named="w_next", position=(Index(var="b", shift=1),),
+        operands=(), output="w_next", outputs=("w_next", "w_scales_next"), call="load", leaf="wt",
+        type_args=("WtDm",), dma=Dma.TENSOR,
+    )  # fmt: skip
+    loop = Each(
+        axis="Block", tile=None, count="blocks", var="b", carry="(x, w)", bind="(b_out, _)",
+        init="(x, w_init)", result="(x_out, w_next)", body=(r_ld, r_mm, r_use, r_st, w_next),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::hybrid",
+        chips=1,
+        counts=(("Block", "blocks", 4),),
+        tensors=(
+            x_hbm,
+            st_hbm,
+            dm_tensor("w", 4096),
+            dm_tensor("w_scales", 256, Scalar.F32),
+            dm_tensor("h", 4096),
+            dm_tensor("y", 4096),
+            dm_tensor("z", 4096),
+            x_hbm.model_copy(update={"name": "x_out"}),
+        ),
+        body=(w_init, loop),
+    )
+    src = schedule.render(sched)
+    sig = src.split("-> S::Handle<mapping::OutputHbm>", 1)[0]
+    assert "pub fn forward<S: Sequencer<Model = Model>>(" in sig
+    assert "use super::layout::*;" in src
+    assert "w: S::Handle<" not in sig
+    assert "w_scales: S::Handle<" not in sig
+    assert "x: S::Handle<mapping::OutputHbm>" in sig
+    assert "state: S::Handle<mapping::StateHbm>" in sig
+    assert 'let w_init = scope.load::<"wt", _, WtDm, _>((First,));' in src
+    assert 'let w_next = block_scope.load::<"wt", _, WtDm, _>((b + Shift::<1>,));' in src
+    assert "(w_init, w_scales_init)" not in src
+    assert "(w_next, w_scales_next)" not in src
+    assert "block_scope.run_at((b,), LoadRow::<Tile64>::new(), &x)" in src
+    assert "block_scope.run2((b,), Contract::<OutDm<Tile64>>::new(), &h, &w)" in src
+    assert "block_scope.run2_at((b,), StoreRow::<Tile64>::new(), &z, &x)" in src
+
+
+def test_multiblock_envelope_verify_and_hierarchy_period_floor() -> None:
+    """Multi-block `Envelope` `verify()` and multi-block `Shape` `hierarchy()` match 1 period."""
+    el = Pair(left=Symbol(symbol="Row", size=512), right=Broadcast(size=64))
+    hbm = HbmTensor(name="x", scalar=Scalar.BF16, chip=ONE, element=el)
+    ar = (("Row", IteratorKind.PARALLEL),)
+    p_sub = (Index(var="b"), Index(var="g"), Index(var="t"))
+    p_tail = (Index(var="b"), Index(var="t"))
+    r_s1 = Run(
+        bind="w1", op="LoadWt", named="w1", position=(Index(var="b"), Index(var="g")),
+        operands=(), output="w1", dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_s2 = Run(
+        bind="y1", op="MM", named="m1", position=p_sub, operands=(Operand(name="w1"),),
+        output="y1", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    r_t1 = Run(
+        bind="w2", op="LoadWt", named="w2", position=(Index(var="b"),), operands=(), output="w2",
+        dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_t2 = Run(
+        bind="y2", op="MM", named="m2", position=p_tail, operands=(Operand(name="w2"),),
+        output="y2", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    e_sub_row = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="x", bind="sr", init="x",
+        result="y1", body=(r_s1, r_s2),
+    )  # fmt: skip
+    e_sub = Each(
+        axis="GdnSub", tile=None, count="gdn_subs", var="g", carry="x", bind="sg", init="x",
+        result="sr", body=(e_sub_row,),
+    )  # fmt: skip
+    e_tail_row = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="sg", bind="tr", init="sg",
+        result="y2", body=(r_t1, r_t2),
+    )  # fmt: skip
+    e_blk = Each(
+        axis="Block", tile=None, count="blocks", var="b", carry="x", bind="bo", init="x",
+        result="tr", body=(e_sub, e_tail_row),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::multiblock",
+        chips=2,
+        counts=(("Block", "blocks", 16), ("GdnSub", "gdn_subs", 3), ("Row", "rows", 512)),
+        tensors=(
+            hbm,
+            dm_tensor("w1", 1024 * 1024),
+            dm_tensor("y1", 4096),
+            dm_tensor("w2", 1024 * 1024),
+            dm_tensor("y2", 4096),
+        ),  # fmt: skip
+        body=(e_blk,),
+    )
+    v_ir = VisaIr(
+        "multiblock",
+        2,
+        work.Graph(
+            (
+                work.Hbm("w1", 2 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("m1", 8 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("w2", 2 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("m2", 8 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    m = Machine(chips=2)
+    env = Envelope((
+        AxisRange("Block", range(16, 17)),
+        AxisRange("GdnSub", range(3, 4)),
+        AxisRange("Row", range(1, 513)),
+    ))  # fmt: skip
+    out = solve(sched, v_ir, env, m, Duration.parse("3s"))
+    assert isinstance(out, Optimal | Bounded)
+    ver = verify(out, sched, v_ir, env, m)
+    assert isinstance(ver, Ok), f"multi-block verify failed: {ver}"
+
+    hier = hierarchy(
+        sched,
+        v_ir,
+        Shape((("Block", 10), ("GdnSub", 3), ("Row", 1))),
+        m,
+        Duration.parse("3s"),
+    )
+    assert isinstance(hier, Ok), f"multi-block hierarchy failed: {hier}"
+
+
+def test_dead_branch_pruning_and_inner_index_hoist_guard() -> None:
+    """Dead inner `Branch` folds on sub-envelopes and inner-index `Run`s are never hoisted."""
+    r_small = Run(
+        bind="s_out", op="SmallOp", named="small_op", position=(Index(var="t"),), operands=(),
+        output="s_out", axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    r_large = Run(
+        bind="l_out", op="LargeOp", named="large_op", position=(Index(var="t"),), operands=(),
+        output="l_out", axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    br = Branch(
+        axis="Row", threshold=32,
+        reason=CrossoverReason(low_label="Row<=32", high_label="Row>32"),
+        then_body=(Each(axis="Row", tile=32, count="rows", var="t", carry="()", body=(r_small,)),),
+        else_body=(Each(axis="Row", tile=64, count="rows", var="t", carry="()", body=(r_large,)),),
+    )  # fmt: skip
+    sched_br = ScheduleIr(
+        family="unit::prune_br", chips=1, counts=(("Row", "rows", 64),),
+        tensors=(dm_tensor("s_out", 4096), dm_tensor("l_out", 4096)), body=(br,),
+    )  # fmt: skip
+    v_br = VisaIr(
+        "prune_br",
+        1,
+        work.Graph(
+            (
+                work.Dpe("small_op", 4 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Dpe("large_op", 8 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    env_br = Envelope((AxisRange("Row", range(1, 65)),))
+    out_br = solve(sched_br, v_br, env_br, Machine(), Duration.parse("3s"))
+    assert isinstance(out_br, Optimal | Bounded)
+    assert isinstance(verify(out_br, sched_br, v_br, env_br, Machine()), Ok)
+
+    r_pg = Run(
+        bind="g_w", op="LoadGroup", named="lg", position=(Index(var="t"), Index(var="pg")),
+        operands=(), output="g_w", axes=(), dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_pg_c = Run(
+        bind="g_y", op="ExecGroup", named="eg", position=(Index(var="t"), Index(var="pg")),
+        operands=(Operand(name="g_w"),), output="g_y", axes=(("Row", IteratorKind.PARALLEL),),
+        tu=Tu.MAIN,
+    )  # fmt: skip
+    e_pg = Each(axis="PairGroup", tile=None, count="pgs", var="pg", carry="()", body=(r_pg, r_pg_c))
+    e_row = Each(axis="Row", tile=64, count="rows", var="t", carry="()", body=(e_pg,))
+    sites, _, _ = loops.collect_sites((e_row,), (("Row", "rows", 512), ("PairGroup", "pgs", 16)))
+    pg_site = next(s for s in sites if s.run.named == "lg")
+    assert pg_site.hoist_kind == loops.HoistKind.NONE

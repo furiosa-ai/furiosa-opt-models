@@ -66,13 +66,10 @@ class ScheduleIr(StrictModel):
 
         def tiled(steps: tuple[Step, ...]) -> int:
             return sum(
-                int(s.tile is not None) + tiled(s.body)
-                if isinstance(s, Each)
-                else max(tiled(s.then_body), tiled(s.else_body))
-                if isinstance(s, Branch)
-                else 0
+                int(s.tile is not None) + tiled(s.body) if isinstance(s, Each)
+                else max(tiled(s.then_body), tiled(s.else_body)) if isinstance(s, Branch) else 0
                 for s in steps
-            )
+            )  # fmt: skip
 
         solo = next(iter(extents.values())) if tiled(self.body) == 1 and len(extents) == 1 else 1
         cb = {k: max(1, b) for ax, nm, b in self.counts if b is not None for k in (ax, nm)}
@@ -141,6 +138,7 @@ class Run(StrictModel):
     output: str
     outputs: tuple[str, ...] = ()
     role: OpRole = OpRole.COMPUTE
+    call: str | None = None
     type_args: tuple[str, ...] = ()
     leaf: str | None = None
     move_operands: tuple[str, ...] = ()
@@ -163,9 +161,8 @@ class Run(StrictModel):
             return self.exec_method
         if (derived := sm.resolve_method(self.tu, self.dma, self.switch)) is not None:
             return derived
-        return (
-            TdmaMethod() if self.role in (OpRole.LOAD, OpRole.STORE) else DirectMethod(tu=Tu.MAIN)
-        )
+        is_io = self.role in (OpRole.LOAD, OpRole.STORE)
+        return TdmaMethod() if is_io else DirectMethod(tu=Tu.MAIN)
 
     def all_outputs(self) -> tuple[str, ...]:
         """Returns all unique output tensor names produced by this invocation."""
@@ -177,6 +174,29 @@ class Run(StrictModel):
             return op
         args = [rewrite_tile(a, tile, base_tile) if tile else a for a in self.type_args]
         return f"{op}<{', '.join(args)}>"
+
+    def format_ctor(self, tile: int | None, base_tile: int | None = None) -> str:
+        op = rewrite_tile(self.op, tile, base_tile) if tile else self.op
+        if "<" in op:
+            head, tail = op.split("<", 1)
+            return f"{head}::<{tail}::new()"
+        if not self.type_args:
+            return f"{op}::new()"
+        args = [rewrite_tile(a, tile, base_tile) if tile else a for a in self.type_args]
+        return f"{op}::<{', '.join(args)}>::new()"
+
+    def format_lhs(self) -> str:
+        outs = self.outputs
+        if len(outs) <= 1:
+            return outs[0] if outs else self.bind
+        if len(outs) == 2:
+            b, s = outs
+            if s == f"{b}_scales" or any(
+                b.endswith(x) and s == f"{b.removesuffix(x)}_scales{x}"
+                for x in ("_init", "_next", "_last")
+            ):
+                return b
+        return f"({', '.join(outs)})"
 
     def format_args(self) -> str:
         moves = frozenset(self.move_operands)

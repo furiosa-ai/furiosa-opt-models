@@ -76,7 +76,7 @@ def verify(
         def fail(reason: str, site: str) -> Result[tuple[float, float, FloorScope], Violations]:
             return Err(Violations.one(reason, site))
 
-        eff: ScheduleIr | None = schedule
+        eff: ScheduleIr | None = pg.loops.prune_branches(schedule, regime.envelope)
         if regime.splits and (eff := pg.spacetime.apply_splits(eff, regime.splits)) is None:
             return fail(f"illegal axis split {regime.splits}", "regime.splits")
         if (

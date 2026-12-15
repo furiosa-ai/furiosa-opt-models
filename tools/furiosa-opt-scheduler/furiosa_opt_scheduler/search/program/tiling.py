@@ -6,7 +6,8 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from ...ir.schedule import Each, Index, Run, Step
+from ...cost import Shape
+from ...ir.schedule import Branch, Each, Index, Run, ScheduleIr, Step
 from ...ir.schedule import layout as ly
 from .model import Envelope
 
@@ -14,6 +15,8 @@ __all__ = [
     "TileStep",
     "max_extent",
     "outer_trips",
+    "period_shape",
+    "prune_branches",
     "reg_bytes",
     "resolve_extent",
     "scaled_dm",
@@ -200,3 +203,46 @@ def outer_trips(
         return max(1, ext.get(e.count, ext.get(e.axis, b))) if idx > 0 else 1
 
     return tuple(math.prod(one(i, e, ext) for i, e in enumerate(enclosing)) for ext in ext_list)
+
+
+def period_shape(schedule: ScheduleIr, shape: Shape) -> Shape:
+    """Clamps outermost sequential non-tiled `Each` axes to 1 period to match modulo `period`."""
+    outer: set[str] = set()
+
+    def walk(steps: tuple[Step, ...]) -> None:
+        for step in steps:
+            if isinstance(step, Each):
+                if step.tile is None:
+                    outer.update((step.axis, step.count))
+            elif isinstance(step, Branch):
+                walk(step.then_body)
+                walk(step.else_body)
+
+    walk(schedule.body)
+    if not outer or not any(ax in outer and val != 1 for ax, val in shape.axes):
+        return shape
+    return Shape(tuple((ax, 1 if ax in outer else val) for ax, val in shape.axes))
+
+
+def prune_branches(schedule: ScheduleIr, envelope: Envelope) -> ScheduleIr:
+    """Folds dead `Branch` nodes whose threshold lies outside `envelope` bounds."""
+    spans = {entry.axis: entry.span for entry in envelope.axes}
+
+    def walk(steps: tuple[Step, ...]) -> tuple[Step, ...]:
+        out: list[Step] = []
+        for s in steps:
+            if isinstance(s, Run):
+                out.append(s)
+            elif isinstance(s, Each):
+                out.append(s.model_copy(update={"body": walk(s.body)}))
+            elif (sp := spans.get(s.axis)) is not None and sp.stop - 1 <= s.threshold:
+                out.extend(walk(s.then_body))
+            elif sp is not None and sp.start > s.threshold:
+                out.extend(walk(s.else_body))
+            else:
+                upd = {"then_body": walk(s.then_body), "else_body": walk(s.else_body)}
+                out.append(s.model_copy(update=upd))
+        return tuple(out)
+
+    new_body = walk(schedule.body)
+    return schedule if new_body == schedule.body else schedule.model_copy(update={"body": new_body})

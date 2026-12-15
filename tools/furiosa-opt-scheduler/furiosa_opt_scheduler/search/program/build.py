@@ -158,11 +158,12 @@ def build(
 
     def is_inner_shift(op_idx: int) -> bool:
         site = sites[op_idx]
-        run = site.run
-        enc = site.enclosing
+        run, enc = site.run, site.enclosing
         if not enc:
             return False
         inner = enc[-1]
+        if len(enc) >= 2 and site.hoist_kind == loops.HoistKind.INVARIANT:
+            return False
         if len(enc) < 2 and not run.operands and inner.tile is None:
             return False
         if run not in inner.body or run.bind == inner.result or run.output == inner.result:
@@ -209,8 +210,9 @@ def build(
 
     raw_shapes = envelope.corners()
     floor_sched = opts.floor_schedule or schedule
+    ps = loops.period_shape
     shapes = tuple(
-        (shape, floor(floor_sched, visa, shape, resolved.machine)) for shape in raw_shapes
+        (sh, floor(floor_sched, visa, ps(floor_sched, sh), resolved.machine)) for sh in raw_shapes
     )
     axes = tuple(
         Axis(name=entry.axis, capacity=max(1, entry.span.stop - 1)) for entry in envelope.axes

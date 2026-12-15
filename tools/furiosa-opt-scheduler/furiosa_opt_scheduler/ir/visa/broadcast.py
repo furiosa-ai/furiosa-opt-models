@@ -18,6 +18,11 @@ __all__ = [
     "Placement",
     "RawBroadcastBody",
     "RawBroadcastSpec",
+    "RawVeArgs",
+    "RawVeSignature",
+    "RawVruArgs",
+    "RawVruNode",
+    "RawVruOperand",
     "RemapLayout",
     "parse_broadcast",
 ]
@@ -178,3 +183,40 @@ class RemapLayout:
         pes = in_pl.pes if in_pl.pes is not None else (out_pl.pes or 8)
         sl = in_pl.slices if in_pl.slices is not None else out_pl.slices
         return cls(pes, sl, cross_cl, cross_pe)
+
+
+class RawVruOperand(InputModel):
+    """One branch operand inside a VISA VRU reduction node."""
+
+    rhs: str | InputModel | None = None
+
+
+class RawVruNode(InputModel):
+    """One node inside a VISA VRU reduction graph."""
+
+    operands_per_branch: tuple[RawVruOperand, ...] = ()
+
+
+class RawVruArgs(InputModel):
+    """VRU reduction arguments carrying inter-slice adjacency operands."""
+
+    nodes: tuple[RawVruNode, ...] = ()
+
+    @property
+    def has_inter_slice(self) -> bool:
+        return any(
+            ob.rhs == "AdjacentSlice" for node in self.nodes for ob in node.operands_per_branch
+        )
+
+
+class RawVeSignature(InputModel):
+    input_shape: RawVisaShape | None = None
+
+
+class RawVeArgs(InputModel):
+    signature: RawVeSignature | None = None
+    vru: RawVruArgs | None = None
+    inter_slice: bool = False
+
+    def is_inter_slice(self) -> bool:
+        return self.inter_slice or (self.vru is not None and self.vru.has_inter_slice)

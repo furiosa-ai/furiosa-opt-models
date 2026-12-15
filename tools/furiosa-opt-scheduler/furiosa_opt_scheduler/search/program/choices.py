@@ -78,16 +78,17 @@ def build_choices(
         layout, dma_only = layouts.get(run.output), site.is_dma
         has_hbm = any(isinstance(it, work.Hbm) for it in items)
         has_dpe = any(isinstance(it, work.Dpe) for it in items)
-        has_sw = any(isinstance(it, work.Switch) for it in items)
+        has_sw = any(
+            isinstance(x, work.Switch) or (isinstance(x, work.Ve) and x.inter_slice) for x in items
+        )
         fb_eng = (
             ResourceId.PCIE if isinstance(run.method, sm.PdmaMethod)
             else ResourceId.TDMA if sm.is_dma_method(run.method) else None
         )  # fmt: skip
         is_dma = fb_eng is not None or any(
-            isinstance(it, work.Hbm | work.Switch | work.Link)
-            or (isinstance(it, work.Sram) and it.slice_bytes is None)
-            for it in items
-        )
+            isinstance(x, work.Hbm | work.Switch | work.Link)
+            or (isinstance(x, work.Sram) and x.slice_bytes is None) for x in items
+        )  # fmt: skip
         pure_io = bool(items) and all(isinstance(it, work.Hbm | work.Link) for it in items)
         has_orig = (
             op.named in visa.origin_peak_dm

@@ -9,7 +9,7 @@ from ..ir import work
 from ..ir.schedule import Branch, Each, Run, ScheduleIr, Step, method_tu
 from ..ir.visa import VisaIr
 
-__all__ = ["Coord", "Event", "EventGraph", "Shape", "expand"]
+__all__ = ["Coord", "Event", "EventGraph", "Shape", "branch_levels", "expand"]
 
 Coord = tuple[tuple[str, int], ...]
 
@@ -153,3 +153,26 @@ def expand(schedule: ScheduleIr, visa: VisaIr, shape: Shape) -> EventGraph:
         edges=tuple(edges),
         allocations=visa.graph.allocations,
     )
+
+
+def branch_levels(schedule: ScheduleIr, shape: Shape) -> int:
+    """Counts active runtime `Branch` dispatch levels executed at `shape`."""
+    extents = dict(shape.axes)
+
+    def walk(steps: tuple[Step, ...]) -> int:
+        total = 0
+        for step in steps:
+            if isinstance(step, Each):
+                ext, tile = extents.get(step.axis, 1), step.tile
+                trips = (ext + tile - 1) // tile if tile and tile > 0 else ext
+                total += max(0, trips) * walk(step.body)
+            elif isinstance(step, Branch):
+                arm = (
+                    step.then_body
+                    if extents.get(step.axis, 0) <= step.threshold
+                    else step.else_body
+                )
+                total += 1 + walk(arm)
+        return total
+
+    return walk(schedule.body)

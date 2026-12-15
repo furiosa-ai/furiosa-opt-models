@@ -98,7 +98,7 @@ def refine_interior(
                         continue
                     pt_env = sw.slice_envelope(reg.envelope, ax_idx, x)
                     shape = Shape(tuple((e.axis, e.span.start) for e in pt_env.axes))
-                    fl = floor(base, visa, shape, query.target.machine)
+                    fl = floor(base, visa, pg.loops.period_shape(base, shape), query.target.machine)
                     floor_cost = fl.duration.microseconds
                     cand_cost = sw.eval_point(ctx, candidate, sig, x, check_dm=True)
                     ratio = cand_cost / floor_cost if floor_cost > 0.0 else 1.0

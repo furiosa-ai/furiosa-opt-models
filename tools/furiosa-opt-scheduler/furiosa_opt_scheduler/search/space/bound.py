@@ -31,16 +31,14 @@ def fast_floor(cand: Topology, base: ScheduleIr, visa: VisaIr, query: RegionQuer
     corners = query.envelope.corners()
     if not corners:
         return 0.0
-    machine, targets = query.target.machine, dict(query.corner_targets)
+    m, targets = query.target.machine, dict(query.corner_targets)
     fl_sched = base if cand.splits else cand.schedule
+    ps = pg.loops.period_shape
     return max(
         (
-            math.floor(cost_floor(fl_sched, visa, shape, machine).duration.nanoseconds)
-            / max(
-                1,
-                (targets.get(shape) or cost_floor(base, visa, shape, machine).duration).to_ticks(),
-            )
-            for shape in corners
+            math.floor(cost_floor(fl_sched, visa, ps(fl_sched, s), m).duration.nanoseconds)
+            / max(1, (targets.get(s) or cost_floor(base, visa, ps(base, s), m).duration).to_ticks())
+            for s in corners
         ),
         default=0.0,
     )

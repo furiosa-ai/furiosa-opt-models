@@ -10,16 +10,23 @@ from .time import Duration, Overhead
 if TYPE_CHECKING:
     from . import Machine
 
-__all__ = ["DEFAULT_CODE_LIMIT", "DEFAULT_DM_PPN_BYTES", "DEFAULT_DM_PPN_SUBUNITS", "Compiler"]
+__all__ = [
+    "DEFAULT_BRANCH_DISPATCH",
+    "DEFAULT_CODE_LIMIT",
+    "DEFAULT_DM_PPN_BYTES",
+    "DEFAULT_DM_PPN_SUBUNITS",
+    "Compiler",
+]
 
 DEFAULT_CODE_LIMIT = 0x280000
 DEFAULT_DM_PPN_BYTES = 16 * 1024 * 1024
 DEFAULT_DM_PPN_SUBUNITS = 2
+DEFAULT_BRANCH_DISPATCH = Overhead(Duration(1.75), Duration(0.25))
 
 
 @dataclass(frozen=True, slots=True)
 class Compiler:
-    """Compiler snapshot debt (`sram_reserve`, `extra_sync`, `code_limit`, and DM PPN packing)."""
+    """Compiler snapshot debt (`sram_reserve`, `extra_sync`, `branch_dispatch`, `code_limit`)."""
 
     rev: str = "ideal"
     sram_reserve: float = 0.0
@@ -28,6 +35,7 @@ class Compiler:
     dm_ppn_bytes: int = DEFAULT_DM_PPN_BYTES
     dm_ppn_subunits: int = DEFAULT_DM_PPN_SUBUNITS
     enforce_ppn: bool = False
+    branch_dispatch: Overhead = field(default_factory=lambda: DEFAULT_BRANCH_DISPATCH)
 
     def __post_init__(self) -> None:
         if not (0.0 <= self.sram_reserve < 1.0):

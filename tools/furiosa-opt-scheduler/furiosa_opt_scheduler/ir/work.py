@@ -98,6 +98,7 @@ class Ve:
     ops: int
     vrf_slots: int
     unit: ComputeUnit
+    inter_slice: bool = False
 
     @property
     def engine(self) -> Engine:

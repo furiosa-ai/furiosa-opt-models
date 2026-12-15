@@ -6,7 +6,7 @@ import time
 from dataclasses import replace
 
 from ....cost import Shape
-from ....ir.schedule import BranchReason, CapacityReason, CrossoverReason, ScheduleIr
+from ....ir.schedule import Branch, BranchReason, CapacityReason, CrossoverReason, ScheduleIr
 from ....ir.visa import VisaIr
 from ....ir.work import MemorySpace
 from ....machine import Duration, Machine
@@ -77,6 +77,26 @@ def partition_region(
 ) -> PartitionOutcome:
     """Recursively splits `query.envelope` only along axes where hardware regret exceeds tol."""
     env, resolved = query.envelope, query.target
+    schedule = pg.loops.prune_branches(schedule, env)
+    if len(schedule.body) == 1 and isinstance(br := schedule.body[0], Branch):
+        for ax_i, e in enumerate(env.axes):
+            if e.axis == br.axis and e.span.start <= br.threshold < e.span.stop - 1:
+                s_lo = sw.slice_envelope(env, ax_i, range(e.span.start, br.threshold + 1))
+                s_hi = sw.slice_envelope(env, ax_i, range(br.threshold + 1, e.span.stop))
+                q_lo, q_hi = query.slice_query(s_lo, 0.5), query.slice_query(s_hi, 0.95)
+                l_res = partition_region(schedule, visa, q_lo, depth, cache)
+                if isinstance(l_res, ModelInvalid):
+                    return l_res
+                r_res = partition_region(schedule, visa, q_hi, depth, cache)
+                if isinstance(r_res, ModelInvalid):
+                    return r_res
+                if isinstance(l_res, tuple) and isinstance(r_res, tuple):
+                    mark = (br.axis, br.threshold, br.reason)
+                    hd = replace(
+                        l_res[0], boundary=l_res[0].boundary or br.reason,
+                        boundaries=(mark, *l_res[0].boundaries),
+                    )  # fmt: skip
+                    return (hd, *l_res[1:], *r_res)
     var_axes = [(i, e) for i, e in enumerate(env.axes) if len(e.span) > 1]
     if not var_axes or depth <= 0 or query.expired(0.4):
         return single_regime(schedule, visa, query)
@@ -130,17 +150,13 @@ def partition_region(
         and all(not ev.is_cap and not ev.has_fission for ev, _, _ in scored)
         and (not forcing or max(ev.regret for ev, _, _ in forcing) <= 1.5)
     ):
-        full_share = 0.25 if forcing else 0.75
-        full = solve_best(
-            schedule, visa, query.slice_query(env, full_share, tuple(best_targets.items()))
-        )
+        full_q = query.slice_query(env, 0.25 if forcing else 0.75, tuple(best_targets.items()))
+        full = solve_best(schedule, visa, full_q)
         if isinstance(full, ModelInvalid):
             return full
+        evs = tuple(ev for ev, _, _ in scored)
         if isinstance(full, SolvedRegion) and (
-            not forcing
-            or full_covers_all(
-                full, tuple(ev for ev, _, _ in scored), query.tolerance, query.deadline
-            )
+            not forcing or full_covers_all(full, evs, query.tolerance, query.deadline)
         ):
             return (Regime.from_solved(full, env),)
 
@@ -167,14 +183,12 @@ def partition_region(
         upper_budget = query.slice_query(sub_hi, 0.12).budget
         lo_ct = (
             sub_targets(win.ctx, (lo, th), lower_targets, lower_budget, known_side=Side.LOWER)
-            if use_ct
-            else lower_targets
-        )
+            if use_ct else lower_targets
+        )  # fmt: skip
         hi_ct = (
             sub_targets(win.ctx, (th + 1, hi), upper_targets, upper_budget, known_side=Side.UPPER)
-            if use_ct and query.remaining().microseconds > 4_000_000.0
-            else upper_targets
-        )
+            if use_ct and query.remaining().microseconds > 4_000_000.0 else upper_targets
+        )  # fmt: skip
         r_lo = solve_best(schedule, visa, query.slice_query(sub_lo, 0.48, lo_ct, 350_000.0))
         r_hi = solve_best(schedule, visa, query.slice_query(sub_hi, 0.90, hi_ct, 350_000.0))
         for res in (r_lo, r_hi):
@@ -185,23 +199,20 @@ def partition_region(
         lo_reg = Regime.from_solved(r_lo, sub_lo, reason, ((win.axis, th, reason),))
         return (lo_reg, Regime.from_solved(r_hi, sub_hi))
 
-    left = partition_region(
-        schedule, visa, query.slice_query(sub_lo, 0.5, lower_targets), depth - 1, pts_cache
-    )
+    q_lo = query.slice_query(sub_lo, 0.5, lower_targets)
+    q_hi = query.slice_query(sub_hi, 0.95, upper_targets)
+    left = partition_region(schedule, visa, q_lo, depth - 1, pts_cache)
     if isinstance(left, ModelInvalid):
         return left
-    right = partition_region(
-        schedule, visa, query.slice_query(sub_hi, 0.95, upper_targets), depth - 1, pts_cache
-    )
+    right = partition_region(schedule, visa, q_hi, depth - 1, pts_cache)
     if isinstance(right, ModelInvalid):
         return right
     if not isinstance(left, tuple) or not isinstance(right, tuple):
         return single_regime(schedule, visa, query)
     head = replace(
-        left[0],
-        boundary=left[0].boundary or reason,
+        left[0], boundary=left[0].boundary or reason,
         boundaries=((win.axis, th, reason), *left[0].boundaries),
-    )
+    )  # fmt: skip
     return (head, *left[1:], *right)
 
 
@@ -215,7 +226,8 @@ def single_regime(schedule: ScheduleIr, visa: VisaIr, query: RegionQuery) -> Par
 
 def solve_best(schedule: ScheduleIr, visa: VisaIr, query: RegionQuery) -> SolveBestOutcome:
     """Solves all topologies with sound `Space[Topology, Proof]` Branch-and-Bound pruning."""
-    return space_bound.solve_best(schedule, visa, query, solver=solve_region)
+    pruned = pg.loops.prune_branches(schedule, query.envelope)
+    return space_bound.solve_best(pruned, visa, query, solver=solve_region)
 
 
 def sub_targets(

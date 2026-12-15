@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from ...cost import Shape
-from ...ir.schedule import Branch, BranchReason, CountDecl, ScheduleIr, Step
+from ...ir.schedule import Branch, BranchReason, CountDecl, CrossoverReason, ScheduleIr, Step
 from ...ir.schedule.layout import Tensor
 from ...ir.visa import VisaIr
 from ...machine import Duration, Machine
@@ -39,11 +39,73 @@ __all__ = [
     "Unknown",
     "adapt",
     "apply_assignment",
+    "compose_regimes",
     "partition",
     "solve",
     "solve_region",
     "synthesize",
 ]
+
+
+def compose_regimes(regimes: tuple[partition.Regime, ...]) -> tuple[Step, ...]:
+    """Composes guillotine regimes into a balanced binary `Branch` tree (depth <= ceil(log2 N))."""
+
+    def try_split(
+        group: tuple[partition.Regime, ...], axis: str, threshold: int
+    ) -> tuple[tuple[partition.Regime, ...], tuple[partition.Regime, ...]] | None:
+        left, right = list[partition.Regime](), list[partition.Regime]()
+        for reg in group:
+            span = next(entry.span for entry in reg.envelope.axes if entry.axis == axis)
+            if span.stop - 1 <= threshold:
+                left.append(reg)
+            elif span.start > threshold:
+                right.append(reg)
+            else:
+                return None
+        return (
+            (tuple(left), tuple(right)) if (left and right and (*left, *right) == group) else None
+        )
+
+    def build_tree(group: tuple[partition.Regime, ...]) -> tuple[Step, ...]:
+        if len(group) == 1:
+            return group[0].schedule.body
+        cands: list[
+            tuple[
+                str, int, BranchReason, tuple[partition.Regime, ...], tuple[partition.Regime, ...]
+            ]
+        ] = []
+        seen_cuts: set[tuple[str, int]] = set()
+        for reg in group:
+            for axis, th, reason in reg.boundaries:
+                if (axis, th) not in seen_cuts and (found := try_split(group, axis, th)):
+                    seen_cuts.add((axis, th))
+                    cands.append((axis, th, reason, found[0], found[1]))
+            for entry in reg.envelope.axes:
+                th = entry.span.stop - 1
+                if (entry.axis, th) not in seen_cuts and (
+                    found := try_split(group, entry.axis, th)
+                ):
+                    seen_cuts.add((entry.axis, th))
+                    reason = reg.boundary or CrossoverReason(
+                        low_label=f"{entry.axis}<={th}", high_label=f"{entry.axis}>{th}"
+                    )
+                    cands.append((entry.axis, th, reason, found[0], found[1]))
+        if not cands:
+            raise ValueError("regimes do not form a valid binary guillotine partition")
+        axis, threshold, reason, left, right = min(
+            cands, key=lambda c: (abs(len(c[3]) - len(c[4])), max(len(c[3]), len(c[4])))
+        )
+        return (
+            Branch(
+                axis=axis,
+                threshold=threshold,
+                reason=reason,
+                then_body=build_tree(left),
+                else_body=build_tree(right),
+            ),
+        )
+
+    return build_tree(regimes)
 
 
 def solve(
@@ -63,60 +125,10 @@ def solve(
             if not regimes:
                 return ProvenInfeasible(("infeasible",))
 
-    def try_split(
-        group: tuple[partition.Regime, ...], axis: str, threshold: int
-    ) -> tuple[tuple[partition.Regime, ...], tuple[partition.Regime, ...]] | None:
-        left, right = list[partition.Regime](), list[partition.Regime]()
-        for reg in group:
-            span = next(entry.span for entry in reg.envelope.axes if entry.axis == axis)
-            if span.stop - 1 <= threshold:
-                left.append(reg)
-            elif span.start > threshold:
-                right.append(reg)
-            else:
-                return None
-        if not left or not right or (*left, *right) != group:
-            return None
-        return tuple(left), tuple(right)
-
-    def compose_body(group: tuple[partition.Regime, ...]) -> tuple[Step, ...]:
-        if len(group) == 1:
-            return group[0].schedule.body
-        split_info: (
-            tuple[
-                str, int, BranchReason, tuple[partition.Regime, ...], tuple[partition.Regime, ...]
-            ]
-            | None
-        ) = None
-        for axis, th, reason in group[0].boundaries:
-            if (found := try_split(group, axis, th)) is not None:
-                split_info = (axis, th, reason, found[0], found[1])
-                break
-        if split_info is None:
-            lo, hi = group[0], group[-1]
-            for lo_ax, hi_ax in zip(lo.envelope.axes, hi.envelope.axes, strict=True):
-                if lo_ax.span != hi_ax.span:
-                    th = lo_ax.span.stop - 1
-                    if (found := try_split(group, lo_ax.axis, th)) is not None and lo.boundary:
-                        split_info = (lo_ax.axis, th, lo.boundary, found[0], found[1])
-                        break
-        if split_info is None:
-            raise ValueError("regimes do not form a valid binary guillotine partition")
-        axis, threshold, reason, left, right = split_info
-        return (
-            Branch(
-                axis=axis,
-                threshold=threshold,
-                reason=reason,
-                then_body=compose_body(left),
-                else_body=compose_body(right),
-            ),
-        )
-
     if len(regimes) == 1:
         out_schedule = regimes[0].schedule
     else:
-        body = compose_body(regimes)
+        body = compose_regimes(regimes)
         seen = {t.name for t in schedule.tensors}
         extra: list[Tensor] = []
         seen_c = {(c.axis, c.name) for c in schedule.counts}

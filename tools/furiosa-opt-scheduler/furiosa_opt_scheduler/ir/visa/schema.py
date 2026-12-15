@@ -11,6 +11,7 @@ from pydantic import Field
 from ..mapping import Mapping, Scalar
 from ..schema import InputModel
 from .broadcast import RawBroadcastSpec as BcastSpec
+from .broadcast import RawVeArgs, RawVeSignature
 from .span import RawStatementMeta
 
 __all__ = [
@@ -41,8 +42,8 @@ class VisaBroadcast(StrEnum):
 
 class VisaAxisLevel(StrEnum):
     IN_SLICE, ELEMENT, PACKET, TIME, LANE = "InSlice", "Element", "Packet", "Time", "Lane"
-    TRF_MAC_ROWS = "TrfMacRows"
-    CHIP, CLUSTER, PARTITIONING, SLICE = "Chip", "Cluster", "Partitioning", "Slice"
+    TRF_MAC_ROWS, CHIP, CLUSTER = "TrfMacRows", "Chip", "Cluster"
+    PARTITIONING, SLICE = "Partitioning", "Slice"
 
 
 IN_SLICE_AXES = frozenset({
@@ -78,14 +79,6 @@ class RawContractionArgs(InputModel):
     input_shape: RawVisaShape | None = None
     computation_shape: RawVisaShape | None = None
     input_element_type: str = "Int8"
-
-
-class RawVeSignature(InputModel):
-    input_shape: RawVisaShape | None = None
-
-
-class RawVeArgs(InputModel):
-    signature: RawVeSignature | None = None
 
 
 class RawTransposeArgs(InputModel):
@@ -246,5 +239,7 @@ class RawVisaDocument(InputModel):
     pinned_outer_ppns: int = Field(default=0, ge=0)
 
 
+for model in (RawVeSignature, RawVeArgs):
+    model.model_rebuild(_types_namespace={"RawVisaShape": RawVisaShape})
 for model in (RawFor, RawBranch, RawStatementKind, RawStatement):
     model.model_rebuild()

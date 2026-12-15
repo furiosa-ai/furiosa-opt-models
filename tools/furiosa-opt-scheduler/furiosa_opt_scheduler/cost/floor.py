@@ -179,12 +179,24 @@ def floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine) ->
     counts = schedule.trip_counts(extents)
     fold = ScaleFold.build(schedule, extents, machine.chip.cluster.pe.tu.te.narrow_rows)
 
+    def known_origins(steps: tuple[Step, ...]) -> frozenset[str]:
+        found: set[str] = set()
+        for s in steps:
+            if isinstance(s, Run):
+                found.update((s.named, s.bind))
+            elif isinstance(s, Each):
+                found.update(known_origins(s.body))
+            else:
+                found.update(known_origins((*s.then_body, *s.else_body)))
+        return frozenset(found)
+
+    known = known_origins(schedule.body)
     totals = reduce(
         WorkTotals.combine,
         (
             WorkTotals.of(item, machine, count, fold.factor(item.origin))
             for item in visa.graph.items
-            if (count := counts.get(item.origin, 1)) > 0
+            if (count := counts.get(item.origin, 0 if item.origin in known else 1)) > 0
         ),
         WorkTotals(),
     )

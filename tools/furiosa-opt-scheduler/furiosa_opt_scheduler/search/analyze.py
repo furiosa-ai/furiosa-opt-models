@@ -138,14 +138,16 @@ def hierarchy(
         raw = solve_stage(prog, laws_k, sub_b, level)
         if isinstance(raw, Err):
             return raw
-        stages.append(replace(raw.value, lower=max(stages[-1].lower, raw.value.lower)))
+        lo, hi = max(stages[-1].lower, raw.value.lower), raw.value.upper
+        if level is FloorLevel.PRECEDENCE and hi is not None:
+            hi = max(f0_floor.duration, hi)
+        stages.append(replace(raw.value, lower=lo, upper=hi))
 
     return check_hierarchy(tuple(stages), f0_floor.scope)
 
 
 def check_hierarchy(
-    stages: tuple[FloorStage, ...],
-    floor_scope: FloorScope = FloorScope.REALIZED,
+    stages: tuple[FloorStage, ...], floor_scope: FloorScope = FloorScope.REALIZED
 ) -> Result[FloorHierarchy, InvariantViolation]:
     """Validates `lower <= upper` and `lower <= primal + 1ns` across all stages without clamping."""
     tol = Duration(1e-3)
@@ -197,15 +199,13 @@ def relax(
     drop_kinds = frozenset(k for k in cfg.drop_law_kinds if isinstance(k, LawKind))
     relaxed_laws: list[pg.law.Law] = []
     for entry in prog.laws:
-        if (drop_types and isinstance(entry, drop_types)) or (
-            type(entry).__name__.lower() in drop_kinds
-        ):
+        drop_t = bool(drop_types and isinstance(entry, drop_types))
+        if drop_t or type(entry).__name__.lower() in drop_kinds:
             continue
         if (
-            cfg.dm_scale != 1.0
-            and isinstance(entry, pg.law.Capacity)
+            cfg.dm_scale != 1.0 and isinstance(entry, pg.law.Capacity)
             and pg.ResourceId(entry.resource).is_dm
-        ):
+        ):  # fmt: skip
             relaxed_laws.append(replace(entry, limit=max(1, int(entry.limit * cfg.dm_scale))))
         else:
             relaxed_laws.append(entry)
@@ -238,9 +238,8 @@ def solve_stage(
         case ad.Unknown():
             lo_ticks = (
                 max(0, math.floor((res.lower_bound * scale - 1.0) * min_tgt / scale))
-                if res.lower_bound > 0.0
-                else 0
-            )
+                if res.lower_bound > 0.0 else 0
+            )  # fmt: skip
             return Ok(FloorStage(level, Duration.from_ticks(lo_ticks), None, False, None))
         case ad.ProvenInfeasible():
             msg = f"stage {site} is infeasible: {', '.join(res.constraints)}"

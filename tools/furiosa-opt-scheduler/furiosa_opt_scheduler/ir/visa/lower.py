@@ -165,13 +165,13 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
                 )
                 vrf_raw = op.inputs.get("vrf_inputs") if isinstance(op.inputs, dict) else None
                 vrf_slots = len(vrf_raw) if isinstance(vrf_raw, tuple) else 0
-                ve_shape = (
-                    (args.ve_args.signature.input_shape if args.ve_args.signature else None)
-                    or args.output_shape
-                    if args.ve_args is not None
-                    else None
-                )
-                ve = (Ve(origin, elems_of(ve_shape), vrf_slots, unit),) if args.ve_args else ()
+                va = args.ve_args
+                sig_sh = va.signature.input_shape if va and va.signature else None
+                ve_shape = sig_sh or args.output_shape
+                ve = (
+                    (Ve(origin, elems_of(ve_shape), vrf_slots, unit, va.is_inter_slice()),)
+                    if va else ()
+                )  # fmt: skip
                 scalar = parse_dtype(args.output_element_type)
                 te_shape = (
                     args.transpose_args.input_shape or args.output_shape

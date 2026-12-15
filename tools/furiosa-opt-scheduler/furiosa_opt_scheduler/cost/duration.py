@@ -12,8 +12,11 @@ __all__ = ["Pricing", "duration"]
 
 HBM_READ_SECTOR = 128
 HBM_WRITE_SECTOR = 256
+HBM_SUB256_READ_RATE = 450e9
+HBM_SUB256_WRITE_RATE = 19e9
 SWITCH_PACKET_BYTES = 32
 CROSS_PE_REMAP_RATE = 0.38e12
+SINGLE_SLICE_FANOUT_RATE = 70e9
 SRAM_FILL_OVERHEAD = Overhead(Duration(0.131), Duration(0.01))
 GATHER_BASE_OVERHEAD = Overhead(Duration(1.4), Duration(0.1))
 GATHER_REQ_OVERHEAD = Overhead(Duration(0.00215), Duration(0.00015))
@@ -101,7 +104,13 @@ class Pricing:
             else hbm.sequential
         ).capped(hbm.peak)
         occ = self.occupancy(item)
+        if not item.direction.is_write and unaligned_burst and HBM_READ_SECTOR < burst < 512:
+            cap = min(channel_rate.nominal, HBM_SUB256_READ_RATE)
+            channel_rate = Rate(cap, channel_rate.tolerance, hbm.peak)
         transfer = (item.bytes_count * amplification) / (channel_rate * occ)
+        if item.direction.is_write and burst < HBM_WRITE_SECTOR:
+            rmw_rate = Rate(HBM_SUB256_WRITE_RATE, hbm.gather.tolerance)
+            transfer = transfer.max(item.bytes_count / (rmw_rate * occ))
         if item.replicas > 1:
             write_bytes = item.bytes_count * item.replicas * self.pad(burst, HBM_WRITE_SECTOR)
             transfer = transfer.max(write_bytes / (switch.rate * occ))
@@ -126,7 +135,12 @@ class Pricing:
     def sram(self, item: work.Sram) -> Interval:
         chip = self.machine.chip
         pe, switch = chip.cluster.pe, chip.cluster.switch
-        if item.slice_bytes is not None:
+        single_fanout = (
+            item.active_slices == 1
+            and item.slice_bytes is not None
+            and item.bytes_count > item.slice_bytes
+        )
+        if item.slice_bytes is not None and not single_fanout:
             # Local DM->TRF/VRF fills stream per slice in parallel at 8 B/cy.
             slice_rate = pe.tu.te.bytes_per_cycle * chip.clock
             transfer = item.slice_bytes / Rate(slice_rate, 0.03, slice_rate)
@@ -137,14 +151,17 @@ class Pricing:
             if item.active_slices is not None
             else max(1, item.active_pes) * pe.slices,
         )
+        volume = item.bytes_count * self.pad(max(1, item.burst), HBM_WRITE_SECTOR)
+        sync = chip.dma.sync.interval if item.cross_cluster else Interval.ZERO
+        if single_fanout or (source_slices == 1 and item.bytes_count > max(1, item.burst)):
+            fanout_rate = Rate(SINGLE_SLICE_FANOUT_RATE, switch.rate.tolerance)
+            return (volume / fanout_rate + chip.dma.launch.interval + sync) * self.fabric()
         fabric_scale = min(source_slices / chip.slices, 0.5 if item.cross_cluster else 1.0)
         base_rate = (
             Rate(CROSS_PE_REMAP_RATE, switch.rate.tolerance)
             if item.cross_pe and not item.cross_cluster
             else switch.rate
         )
-        volume = item.bytes_count * self.pad(max(1, item.burst), HBM_WRITE_SECTOR)
-        sync = chip.dma.sync.interval if item.cross_cluster else Interval.ZERO
         base = volume / (base_rate * fabric_scale) + chip.dma.launch.interval + sync
         return base * self.fabric()
 

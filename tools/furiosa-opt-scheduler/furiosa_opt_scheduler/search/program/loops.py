@@ -6,11 +6,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from ...ir.schedule import Each, IteratorKind, OpRole, Run, Step, is_dma_method
+from ...ir.schedule import Each, Index, IteratorKind, OpRole, Run, Step, is_dma_method
 from ...ir.schedule import layout as ly
 from .tiling import (
     TileStep,
     max_extent,
+    period_shape,
+    prune_branches,
     resolve_extent,
     scaled_dm,
     tile_candidates,
@@ -20,8 +22,8 @@ from .tiling import (
 
 __all__ = [
     "HoistKind", "RunSite", "TileStep", "can_outer_shift", "carry_edges", "collect_sites",
-    "is_load", "is_store", "max_extent", "resolve_extent", "scaled_dm", "tile_candidates",
-    "tile_scale", "trips_for",
+    "is_load", "is_store", "max_extent", "period_shape", "prune_branches", "resolve_extent",
+    "scaled_dm", "tile_candidates", "tile_scale", "trips_for",
 ]  # fmt: skip
 
 
@@ -72,18 +74,22 @@ def collect_sites(
     c_bounds = {k: max(1, b) for ax, nm, b in counts if b is not None for k in (ax, nm)}
     ly_map: Mapping[str, ly.Tensor] = layouts or {}
 
-    def classify_hoist(step: Run, inner: Each | None, pair: tuple[str, str] | None) -> HoistKind:
+    def classify_hoist(
+        step: Run, inner: Each | None, enc: tuple[Each, ...], pair: tuple[str, str] | None
+    ) -> HoistKind:
         if pair is not None and step.bind == pair[0]:
             return HoistKind.CARRY_IN
         if pair is not None and step.bind == pair[1]:
             return HoistKind.CARRY_OUT
-        if (
-            inner is not None
-            and not step.operands
-            and inner.axis not in {ax for ax, _ in step.axes}
-        ):
-            return HoistKind.INVARIANT
-        return HoistKind.NONE
+        if inner is None or step.operands or inner.axis in {ax for ax, _ in step.axes}:
+            return HoistKind.NONE
+        inner_pos = enc.index(inner) if inner in enc else len(enc)
+        deeper_vars = {e.var for e in enc[inner_pos + 1 :]}
+        if inner.tile == 1:
+            deeper_vars.add(inner.var)
+        if any(isinstance(c, Index) and c.var in deeper_vars for c in step.position):
+            return HoistKind.NONE
+        return HoistKind.INVARIANT
 
     def direct_carry_pair(each: Each) -> tuple[str, str] | None:
         cin, cout = None, None
@@ -115,7 +121,7 @@ def collect_sites(
             match step:
                 case Run():
                     inner = tiled[fr.tiled_id] if fr.tiled_id is not None else None
-                    hk = classify_hoist(step, inner, fr.carry_pair)
+                    hk = classify_hoist(step, inner, fr.enclosing, fr.carry_pair)
                     sites.append(
                         RunSite(
                             step, fr.enclosing, fr.tiled_id, hk, fr.end_bind,

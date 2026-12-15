@@ -14,11 +14,11 @@ from ..ir.visa import VisaIr
 from ..ir.work import Engine, HbmDirection, MemorySpace
 from ..machine import Compiler, Duration, Interval, Machine, MemoryContention
 from .duration import duration
-from .events import Coord, Event, EventGraph, Shape, expand
+from .events import Coord, Event, EventGraph, Shape, branch_levels, expand
 
 __all__ = [
     "Convergence", "Coord", "Event", "EventGraph", "Shape",
-    "Span", "Timeline", "estimate", "expand", "simulate",
+    "Span", "Timeline", "branch_levels", "estimate", "expand", "simulate",
 ]  # fmt: skip
 
 S = TypeVar("S", ScheduleIr, VisaIr, RlIr)
@@ -46,11 +46,7 @@ class Span:
 
 @dataclass(frozen=True, slots=True)
 class Timeline(Generic[S]):
-    """Five-engine max-plus timeline tagged with its IR stage `S`.
-
-    `compiler_gap` measures modeled compiler-parameter sensitivity (`extra_sync` and
-    `sram_reserve` spill) on this graph, distinct from Stage-2 explicit lowering debt.
-    """
+    """Five-engine max-plus timeline tagged with its IR stage `S`."""
 
     spans: tuple[Span, ...]
     total: Interval
@@ -76,13 +72,14 @@ def simulate(
         successors[src_index].append(dst_index)
         base_indegree[dst_index] += 1
 
+    def uses_switch(item: work.Item) -> bool:
+        return isinstance(item, work.Switch) or (isinstance(item, work.Ve) and item.inter_slice)
+
     def run_pass(modes: tuple[MemoryContention, ...]) -> tuple[tuple[Span, ...], Interval]:
         indegree = list(base_indegree)
         dep_ready = [Interval.ZERO] * count
-        engine_end = dict.fromkeys(Engine, Interval.ZERO)
-        ready_queues: dict[Engine, list[tuple[float, float, int]]] = {
-            engine: [] for engine in Engine
-        }
+        engine_end, switch_end = dict.fromkeys(Engine, Interval.ZERO), Interval.ZERO
+        ready_queues: dict[Engine, list[tuple[float, float, int]]] = {e: [] for e in Engine}
         scheduled = [False] * count
         spans: list[Span | None] = [None] * count
         total = Interval.ZERO
@@ -100,6 +97,8 @@ def simulate(
                 if queue:
                     head_idx = queue[0][2]
                     start = dep_ready[head_idx].max(engine_end[engine])
+                    if uses_switch(events[head_idx].item):
+                        start = start.max(switch_end)
                     key = (start.midpoint.microseconds, start.lower.microseconds, head_idx)
                     if best_key is None or key < best_key:
                         best_key, best_engine, best_start = key, engine, start
@@ -110,6 +109,8 @@ def simulate(
                 )
                 engine = events[index].item.engine
                 start = dep_ready[index].max(engine_end[engine])
+                if uses_switch(events[index].item):
+                    start = start.max(switch_end)
             else:
                 _, _, index = heapq.heappop(ready_queues[best_engine])
                 engine, start = best_engine, best_start
@@ -120,6 +121,8 @@ def simulate(
             event = events[index]
             end = start + duration(event.item, modes[index], machine) + extra_sync
             engine_end[engine] = end
+            if uses_switch(event.item):
+                switch_end = end
             spans[index] = Span(event.origin, engine, start, end, event.coord)
             total = total.max(end)
             for dst_index in successors[index]:
@@ -167,24 +170,23 @@ def simulate(
     modes = (MemoryContention.UNCONTENDED,) * count
     visited: set[tuple[MemoryContention, ...]] = {modes}
     spans: tuple[Span, ...] = ()
-    total = Interval.ZERO
-    convergence = Convergence.BUDGET_EXHAUSTED
+    total, convergence = Interval.ZERO, Convergence.BUDGET_EXHAUSTED
 
     for _ in range(MAX_FIXED_POINT_ITERS):
         spans, total = run_pass(modes)
         hbm_windows = [
-            (idx, event.item.engine, event.item.direction, spans[idx].start, spans[idx].end)
-            for idx, event in enumerate(events)
-            if isinstance(event.item, work.Hbm)
+            (idx, ev.item.engine, ev.item.direction, spans[idx].start, spans[idx].end)
+            for idx, ev in enumerate(events)
+            if isinstance(ev.item, work.Hbm)
         ]
         pcie_windows = [
             (idx, spans[idx].start, spans[idx].end)
-            for idx, event in enumerate(events)
-            if isinstance(event.item, work.Link)
+            for idx, ev in enumerate(events)
+            if isinstance(ev.item, work.Link)
         ]
         next_modes = tuple(
-            classify(idx, event.item, spans[idx], hbm_windows, pcie_windows)
-            for idx, event in enumerate(events)
+            classify(idx, ev.item, spans[idx], hbm_windows, pcie_windows)
+            for idx, ev in enumerate(events)
         )
         if next_modes == modes:
             convergence = Convergence.CONVERGED
@@ -207,7 +209,7 @@ def estimate(
     compiler: Compiler | None = None,
 ) -> Timeline[S]:
     """Evaluates `ScheduleIr` (with leaf `visa`), `VisaIr`, or `RlIr` on one shared timeline."""
-    resolved_compiler = compiler or Compiler()
+    comp = compiler or Compiler()
     if isinstance(ir, ScheduleIr):
         if visa is None:
             raise ValueError("ScheduleIr estimate requires VisaIr leaf commands")
@@ -215,31 +217,29 @@ def estimate(
     else:
         event_graph = EventGraph.from_work(ir.graph)
     ideal_spans, ideal_total, ideal_conv = simulate(event_graph, machine, Interval.ZERO)
-    sync_iv = resolved_compiler.extra_sync.interval
+    sync_iv = comp.extra_sync.interval
     dm_live = max(
-        (alloc.live for alloc in event_graph.allocations if alloc.memory is MemorySpace.DM),
-        default=0,
+        (a.live for a in event_graph.allocations if a.memory is MemorySpace.DM), default=0
     )
-    extra_dm = max(0, dm_live - resolved_compiler.dm_limit(machine)) - max(
-        0, dm_live - machine.chip.dm
-    )
+    extra_dm = max(0, dm_live - comp.dm_limit(machine)) - max(0, dm_live - machine.chip.dm)
     spill_iv = (
         duration(
             work.Hbm("compiler_spill", 2 * extra_dm, 256, HbmDirection.WRITE, Engine.TDMA),
-            MemoryContention.UNCONTENDED,
-            machine,
+            MemoryContention.UNCONTENDED, machine,
         )
-        if extra_dm > 0
-        else Interval.ZERO
-    )
-    if sync_iv == Interval.ZERO and spill_iv == Interval.ZERO:
+        if extra_dm > 0 else Interval.ZERO
+    )  # fmt: skip
+    levels = branch_levels(ir, shape) if isinstance(ir, ScheduleIr) else 0
+    dispatch_iv = comp.branch_dispatch * levels if levels > 0 else Interval.ZERO
+    if sync_iv == Interval.ZERO and spill_iv == Interval.ZERO and dispatch_iv == Interval.ZERO:
         return Timeline(spans=ideal_spans, total=ideal_total, convergence=ideal_conv)
-    comp_spans, comp_total, comp_conv = simulate(event_graph, machine, sync_iv)
-    total = comp_total + spill_iv
+    comp_spans, comp_total, comp_conv = (
+        simulate(event_graph, machine, sync_iv)
+        if sync_iv != Interval.ZERO
+        else (ideal_spans, ideal_total, ideal_conv)
+    )
+    total = comp_total + spill_iv + dispatch_iv
     gap = max(0.0, total.midpoint.microseconds - ideal_total.midpoint.microseconds)
     return Timeline(
-        spans=comp_spans,
-        total=total,
-        compiler_gap=Duration(gap),
-        convergence=comp_conv,
+        spans=comp_spans, total=total, compiler_gap=Duration(gap), convergence=comp_conv
     )
