@@ -484,6 +484,7 @@ pub(crate) struct SwiGluOutput<'a, Chips: M, R: AxisName, F: AxisName>(
 impl<I: AxisName, F: AxisName, R: AxisName, Chips: M> Sink<bf16, I, GateUp<F>, R, Chips>
     for SwiGluOutput<'_, Chips, R, F>
 {
+    type Envelope = R;
     type Order = m![
         { Gu<F> } % ({ Nr<I, GateUp<F>, R> }) / ({ Hk<I, F, R> }),
         { B<R> } % 8,

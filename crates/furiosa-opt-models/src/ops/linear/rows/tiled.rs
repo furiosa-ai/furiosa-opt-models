@@ -289,6 +289,7 @@ where
     W: AxisName,
     S: AxisName,
 {
+    type Envelope = R;
     type Order = Rows<I, O, R>;
 
     fn store(
