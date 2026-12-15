@@ -53,18 +53,18 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out, W>
 
 /// The storage layout determines how a row projection lands one weight slab.
 pub(crate) trait Slab<I: AxisName, O: AxisName, R: AxisName, Chips: M> {
+    /// Whether `slab_quarter` writes directly into `dst` without staging a third slab in DM.
+    const PACED_QUARTERS: bool = false;
+
     fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips>;
 
     fn slab_quarter(
         &self,
-        device: &mut Device,
-        pass: usize,
-        quarter: usize,
-        dst: &mut Weight<I, O, R, Chips>,
+        _device: &mut Device,
+        _pass: usize,
+        _quarter: usize,
+        _dst: &mut Weight<I, O, R, Chips>,
     ) {
-        if quarter == 0 {
-            *dst = self.slab(device, pass);
-        }
     }
 }
 
@@ -109,7 +109,8 @@ where
         let mut second: InDm<I, O, R, Chips, LE> = DmTensor::new();
         rows.to_dm(device, 0, &mut first);
         if const {
-            (<Passes<I, O, R> as AxisName>::SIZE > 1)
+            W::PACED_QUARTERS
+                && (<Passes<I, O, R> as AxisName>::SIZE > 1)
                 && (2
                     * <super::SliceOutputs<I, O, R> as AxisName>::SIZE
                     * <super::Chunked<I, O, R> as AxisName>::SIZE

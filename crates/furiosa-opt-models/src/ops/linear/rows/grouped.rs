@@ -36,6 +36,8 @@ pub(crate) struct Packed<'a, I: AxisName, O: AxisName, Chips: M>(
 impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
     for Packed<'_, I, O, Chips>
 {
+    const PACED_QUARTERS: bool = <super::Ns<I, O, R> as M>::SIZE.is_multiple_of(128);
+
     fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, O, R, Chips> {
         const {
             assert!(
@@ -98,8 +100,6 @@ impl<I: AxisName, O: AxisName, R: AxisName, Chips: M> Slab<I, O, R, Chips>
                     I % ({ Ks<I, O, R> })
                 ]>(quarter);
             src.to_dm_view(&mut device.tdma, target);
-        } else if quarter == 0 {
-            *dst = self.slab(device, pass);
         }
     }
 }
@@ -382,6 +382,8 @@ pub(crate) struct PairedGateUp<'a, I: AxisName, F: AxisName, Chips: M>(
 impl<I: AxisName, F: AxisName, R: AxisName, Chips: M> Slab<I, GateUp<F>, R, Chips>
     for PairedGateUp<'_, I, F, Chips>
 {
+    const PACED_QUARTERS: bool = true;
+
     fn slab(&self, device: &mut Device, pass: usize) -> Weight<I, GateUp<F>, R, Chips> {
         let mut dst: Weight<I, GateUp<F>, R, Chips> = DmTensor::new();
         #[unroll]
