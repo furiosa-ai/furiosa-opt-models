@@ -209,6 +209,7 @@ class Inventory:
             checkpoint,
             repo_type=repo_type,
             revision=entry["revision"],
+            local_files_only=huggingface_hub.constants.HF_HUB_OFFLINE,
             allow_patterns=list(patterns) if patterns is not None else None,
         )
 
