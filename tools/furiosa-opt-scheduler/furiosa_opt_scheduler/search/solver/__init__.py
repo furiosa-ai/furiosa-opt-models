@@ -7,11 +7,11 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from ...cost import Shape
-from ...ir.schedule import Branch, BranchReason, ScheduleIr, Step
+from ...ir.schedule import Branch, BranchReason, CountDecl, ScheduleIr, Step
 from ...ir.schedule.layout import Tensor
 from ...ir.visa import VisaIr
 from ...machine import Duration, Machine
-from ..program import Assignment, AxisSwap, Envelope, Target, resolve_target
+from ..program import Assignment, AxisSplit, AxisSwap, Envelope, Target, resolve_target
 from . import adapt, partition, synthesize
 from .adapt import (
     ModelInvalid,
@@ -119,13 +119,23 @@ def solve(
         body = compose_body(regimes)
         seen = {t.name for t in schedule.tensors}
         extra: list[Tensor] = []
+        seen_c = {(c.axis, c.name) for c in schedule.counts}
+        extra_c: list[CountDecl] = []
         for reg in regimes:
             for tensor in reg.schedule.tensors:
                 if tensor.name not in seen:
                     seen.add(tensor.name)
                     extra.append(tensor)
+            for decl in reg.schedule.counts:
+                if (decl.axis, decl.name) not in seen_c:
+                    seen_c.add((decl.axis, decl.name))
+                    extra_c.append(decl)
         out_schedule = schedule.model_copy(
-            update={"tensors": (*schedule.tensors, *extra), "body": body}
+            update={
+                "counts": (*schedule.counts, *extra_c),
+                "tensors": (*schedule.tensors, *extra),
+                "body": body,
+            }
         )
 
     dual_lower = max(r.dual_lower for r in regimes)
@@ -133,7 +143,9 @@ def solve(
     all_optimal = all(r.optimal for r in regimes)
     cert = Certificate(
         regimes=tuple(
-            RegimeProof(r.envelope, r.assignment, r.fission, r.interchange, r.corner_targets)
+            RegimeProof(
+                r.envelope, r.assignment, r.fission, r.interchange, r.corner_targets, r.splits
+            )
             for r in regimes
         ),
         dual_lower=dual_lower,
@@ -177,13 +189,14 @@ class RegretBound:
 
 @dataclass(frozen=True, slots=True)
 class RegimeProof:
-    """One regime's sub-envelope paired with its solved `Assignment`, fission, and interchange."""
+    """One regime's sub-envelope paired with its solved `Assignment`, fission, splits, swaps."""
 
     envelope: Envelope
     assignment: Assignment
     fission: tuple[str, ...] = ()
     interchange: tuple[AxisSwap, ...] = ()
     corner_targets: tuple[tuple[Shape, Duration], ...] = ()
+    splits: tuple[AxisSplit, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

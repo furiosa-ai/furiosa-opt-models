@@ -6,6 +6,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from ....ir.schedule import At, Each, Index, Operand, Position, Run, Step
+from ....ir.schedule.layout import rewrite_tile
+from .project import sub_packed, unpack_names
 
 __all__ = [
     "EpilogueFrame",
@@ -59,15 +61,12 @@ def epilogue_unbound(
                 scope_bound.add(step.bind)
                 scope_bound.update(step.all_outputs())
             elif isinstance(step, Each):
-                if (
-                    step.init is not None
-                    and step.init in body_locals
-                    and step.init not in scope_bound
-                ):
-                    missing.add(step.init)
-                walk(step.body, scope_bound | {step.carry})
+                for tok in unpack_names(step.init):
+                    if tok in body_locals and tok not in scope_bound:
+                        missing.add(tok)
+                walk(step.body, scope_bound | set(unpack_names(step.carry)))
                 if step.bind is not None:
-                    scope_bound.add(step.bind)
+                    scope_bound.update(unpack_names(step.bind))
             else:
                 walk(step.then_body, set(scope_bound))
                 walk(step.else_body, set(scope_bound))
@@ -125,7 +124,8 @@ def remap_step(step: Step, frame: EpilogueFrame, subs: Mapping[str, str]) -> Ste
             }
         )
     if isinstance(step, Each):
-        inner_subs = dict(subs)
+        carry_set = frozenset(unpack_names(step.carry))
+        inner_subs = {k: v for k, v in subs.items() if k not in carry_set}
         sub_body: list[Step] = []
         for child in step.body:
             remapped = remap_step(child, frame, inner_subs)
@@ -135,9 +135,10 @@ def remap_step(step: Step, frame: EpilogueFrame, subs: Mapping[str, str]) -> Ste
                 inner_subs[child.output] = remapped.output
                 for old_o, new_o in zip(child.outputs, remapped.outputs, strict=True):
                     inner_subs[old_o] = new_o
-        new_init = subs.get(step.init, step.init) if step.init is not None else None
-        new_bind = f"{step.bind}{frame.suffix}" if step.bind is not None else None
-        new_res = f"{step.result}{frame.suffix}" if step.result is not None else None
+        bind_map = {t: f"{t}{frame.suffix}" for t in unpack_names(step.bind)}
+        new_init = sub_packed(step.init, subs)
+        new_bind = sub_packed(step.bind, bind_map)
+        new_res = sub_packed(step.result, inner_subs)
         return step.model_copy(
             update={"init": new_init, "bind": new_bind, "result": new_res, "body": tuple(sub_body)}
         )
@@ -162,31 +163,13 @@ def replace_loop_pos(
 
 
 def elide_loop_steps(
-    steps: tuple[Step, ...], loop_var: str, tile: int, subs: Mapping[str, str]
+    steps: tuple[Step, ...],
+    loop_var: str,
+    tile: int,
+    subs: Mapping[str, str],
+    base_tile: int | None = None,
 ) -> tuple[Step, ...]:
     """Drops `loop_var` coords, substitutes `{tile}` args, and renames bindings across `steps`."""
-
-    def sub_packed(text: str | None, mapping: Mapping[str, str]) -> str | None:
-        if text is None or not mapping:
-            return text
-        if text in mapping:
-            return mapping[text]
-        if "(" not in text:
-            return text
-        parts, tok = list[str](), list[str]()
-        for ch in text:
-            if ch in "(), ":
-                if tok:
-                    word = "".join(tok)
-                    parts.append(mapping.get(word, word))
-                    tok.clear()
-                parts.append(ch)
-            else:
-                tok.append(ch)
-        if tok:
-            word = "".join(tok)
-            parts.append(mapping.get(word, word))
-        return "".join(parts)
 
     def walk(body: tuple[Step, ...], mapping: Mapping[str, str]) -> tuple[Step, ...]:
         rewritten: list[Step] = []
@@ -199,8 +182,9 @@ def elide_loop_steps(
                     pos: tuple[Position, ...] = kept if kept else (At(step=0),)
                 else:
                     pos = step.position
+                op_str = rewrite_tile(step.op, tile, base_tile) if tile > 0 else step.op
                 targs = (
-                    tuple(a.replace("{tile}", str(tile)) for a in step.type_args)
+                    tuple(rewrite_tile(a, tile, base_tile) for a in step.type_args)
                     if tile > 0 and step.type_args
                     else step.type_args
                 )
@@ -212,13 +196,11 @@ def elide_loop_steps(
                 rewritten.append(
                     step.model_copy(
                         update={
-                            "position": pos,
-                            "type_args": targs,
-                            "operands": ops,
-                            "move_operands": moves,
+                            "op": op_str, "position": pos, "type_args": targs,
+                            "operands": ops, "move_operands": moves,
                         }
                     )
-                )
+                )  # fmt: skip
             elif isinstance(step, Each):
                 inner_map = {k: v for k, v in mapping.items() if k != step.carry}
                 rewritten.append(

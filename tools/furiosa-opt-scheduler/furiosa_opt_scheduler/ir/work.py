@@ -27,11 +27,7 @@ class ComputeUnit(StrEnum):
 
     @property
     def engine(self) -> Engine:
-        match self:
-            case ComputeUnit.MAIN:
-                return Engine.MAIN
-            case ComputeUnit.SUB:
-                return Engine.SUB
+        return Engine.MAIN if self is ComputeUnit.MAIN else Engine.SUB
 
 
 class LinkKind(StrEnum):
@@ -101,7 +97,12 @@ class Dpe:
         return self.unit.engine
 
     def scale(self, factor: float) -> Dpe:
-        return self if factor == 1 else replace(self, macs=scale_count(self.macs, factor))
+        if factor == 1:
+            return self
+        return replace(
+            self, macs=scale_count(self.macs, factor),
+            rows=None if self.rows is None else scale_count(self.rows, factor),
+        )  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,11 +134,8 @@ class Te:
     def scale(self, factor: float) -> Te:
         if factor == 1:
             return self
-        return replace(
-            self,
-            bytes_count=scale_count(self.bytes_count, factor),
-            in_rows=scale_count(self.in_rows, factor),
-        )
+        b, rows = scale_count(self.bytes_count, factor), scale_count(self.in_rows, factor)
+        return replace(self, bytes_count=b, in_rows=rows)
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,6 +169,7 @@ class Sram:
     cross_cluster: bool
     active_slices: int | None = None
     burst: int = 256
+    slice_bytes: int | None = None
 
     @property
     def engine(self) -> Engine:
@@ -179,7 +178,8 @@ class Sram:
     def scale(self, factor: float) -> Sram:
         if factor == 1:
             return self
-        return replace(self, bytes_count=scale_count(self.bytes_count, factor))
+        sb = scale_count(self.slice_bytes, factor) if self.slice_bytes is not None else None
+        return replace(self, bytes_count=scale_count(self.bytes_count, factor), slice_bytes=sb)
 
 
 @dataclass(frozen=True, slots=True)

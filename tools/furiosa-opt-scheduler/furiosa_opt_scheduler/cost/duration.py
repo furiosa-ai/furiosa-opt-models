@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from ..ir import work
 from ..ir.mapping import DpePrecision
-from ..machine import Interval, Machine, MemoryContention, Rate
+from ..machine import Duration, Interval, Machine, MemoryContention, Overhead, Rate
 
 __all__ = ["duration"]
 
 HBM_READ_SECTOR = 128
 HBM_WRITE_SECTOR = 256
+SRAM_FILL_OVERHEAD = Overhead(Duration(0.131), Duration(0.01))
 
 
 def duration(item: work.Item, contention: MemoryContention, machine: Machine) -> Interval:
@@ -112,6 +113,11 @@ def duration(item: work.Item, contention: MemoryContention, machine: Machine) ->
             return transfer + issue + penalty
 
         case work.Sram():
+            if item.slice_bytes is not None:
+                # Local DM->TRF/VRF fills stream per slice in parallel at 8 B/cy.
+                slice_rate = pe.tu.te.bytes_per_cycle * chip.clock
+                transfer = item.slice_bytes / Rate(slice_rate, 0.03, slice_rate)
+                return (transfer + SRAM_FILL_OVERHEAD.interval) * dm_port_stretch()
             source_slices = min(
                 chip.slices,
                 max(1, item.active_slices)

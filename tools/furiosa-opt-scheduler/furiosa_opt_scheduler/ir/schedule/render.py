@@ -145,7 +145,7 @@ def render(schedule: ScheduleIr) -> str:
                 return render_run(step, scope, tile)
             case Each():
                 inner = f"{step.axis.lower()}_scope"
-                eff_tile = tile if tile is not None else step.tile
+                eff_tile = step.tile if step.tile is not None else tile
                 body = render_block(step.body, inner, eff_tile, step.carry, False)
                 return render_each(step, scope, body)
             case Branch():

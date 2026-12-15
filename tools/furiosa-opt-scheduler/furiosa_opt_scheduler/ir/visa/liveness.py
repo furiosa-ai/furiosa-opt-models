@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from ...structures.interval import DemandSpan, peak_load
-from ..work import Allocation, MemorySpace
+from ..work import Allocation, MemorySpace, scale_count
 from .span import OriginKey, lookup_origin
 
 if TYPE_CHECKING:
@@ -23,7 +24,7 @@ class DmScale:
     """Tile scaling metadata used to resolve SSA DM peak and output footprints."""
 
     ax_keys: frozenset[str]
-    scale: int
+    scale: float
     is_inv: bool
     tensor_size: int
 
@@ -44,16 +45,17 @@ class DmScale:
                 if any(uo != origin_key and uo != visa.function for uo in lv.use_origins)
             )
         elif origin_key in visa.origin_peak_dm or origin_key in visa.origin_output_dm:
-            ssa_out = visa.origin_output_dm.get(origin_key, 0)
-            peak = max(visa.origin_peak_dm.get(origin_key, 0), ssa_out)
+            fac = 1.0 if self.is_inv else self.scale
+            ssa_out = scale_count(visa.origin_output_dm.get(origin_key, 0), fac)
+            peak = max(scale_count(visa.origin_peak_dm.get(origin_key, 0), fac), ssa_out)
         else:
             scaled = [
                 DmLive.scale_alloc(
                     a.allocated,
                     a.live,
                     self.scale
-                    if (self.scale > 1 and any(ax.lower() in self.ax_keys for ax in a.axes))
-                    else 1,
+                    if (self.scale != 1.0 and any(ax.lower() in self.ax_keys for ax in a.axes))
+                    else 1.0,
                 )
                 for a in allocs
             ]
@@ -77,37 +79,35 @@ class DmLive:
     axes: tuple[str, ...] = ()
 
     @staticmethod
-    def scale_alloc(allocated: int, live: int, scale: int) -> int:
-        """Scales one aligned DM allocation by integer tile factor `scale`."""
-        if scale <= 1:
+    def scale_alloc(allocated: int, live: int, scale: float) -> int:
+        """Scales one aligned DM allocation by tile factor `scale` (widening or narrowing)."""
+        if scale == 1.0 or scale <= 0.0:
             return allocated
-        scaled_live = live * scale
+        scaled_live = scale_count(live, scale)
         if allocated <= 0:
             return scaled_live
+        if scale < 1.0:
+            return min(allocated, max(scaled_live, math.ceil(allocated * scale)))
         if scaled_live <= allocated:
             return allocated
         return ((scaled_live + allocated - 1) // allocated) * allocated
 
-    def scaled_size(self, scale: int, scale_axes: frozenset[str]) -> int:
+    def scaled_size(self, scale: float, scale_axes: frozenset[str]) -> int:
         """Returns page-rounded DM size, scaling when any axis belongs to `scale_axes`."""
-        factor = scale if (scale > 1 and any(ax.lower() in scale_axes for ax in self.axes)) else 1
-        return DmLive.scale_alloc(self.allocated, self.live, factor)
+        hit = scale != 1.0 and any(ax.lower() in scale_axes for ax in self.axes)
+        return DmLive.scale_alloc(self.allocated, self.live, scale if hit else 1.0)
 
     @classmethod
     def sweep_peak(
         cls,
         lives: Sequence[DmLive],
         *,
-        scale: int = 1,
+        scale: float = 1.0,
         scale_axes: frozenset[str] = frozenset(),
     ) -> int:
         """Computes exact peak simultaneous DM size over `[def_stmt, last_use_stmt]` intervals."""
         spans = (
-            DemandSpan(
-                begin=lv.def_stmt,
-                end=lv.last_use_stmt + 1,
-                amount=lv.scaled_size(scale, scale_axes),
-            )
+            DemandSpan(lv.def_stmt, lv.last_use_stmt + 1, lv.scaled_size(scale, scale_axes))
             for lv in lives
         )
         return peak_load(spans)
@@ -118,7 +118,7 @@ class DmLive:
         lives: Sequence[DmLive],
         fn_name: str,
         *,
-        scale: int = 1,
+        scale: float = 1.0,
         scale_axes: frozenset[str] = frozenset(),
     ) -> tuple[dict[str, int], dict[str, int]]:
         """Returns `(origin_peak_dm, origin_output_dm)` from SSA `DmLive` intervals."""

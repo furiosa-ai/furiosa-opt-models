@@ -129,6 +129,8 @@ def add_rules(model: cp_model.CpModel, spec: CspSpec, mv: ModelVars) -> None:
                 c_zero = True
             case ShiftScope.BOTH:
                 c_zero = rule.consumer in zero_shift
+                if smax > 0 and not c_zero:
+                    model.add(mv.shifts[rule.producer] >= mv.shifts[rule.consumer] - rule.distance)
         if smax == 0 or (rule.producer in zero_shift and c_zero):
             model.add(p_en - c_st <= rule.distance * per_s)
             return

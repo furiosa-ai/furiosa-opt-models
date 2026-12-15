@@ -34,7 +34,7 @@ class VisaRegion(StrEnum):
 
 
 class VisaBroadcast(StrEnum):
-    DIRECT = "Direct"
+    DIRECT, DIRECT_CAST = "Direct", "DirectCast"
 
 
 class VisaAxisLevel(StrEnum):

@@ -15,23 +15,10 @@ from .schema import STRICT as STRICT
 from .schema import StrictModel
 
 __all__ = [
-    "STRICT",
-    "Broadcast",
-    "DpePrecision",
-    "Mapping",
-    "MappingDoc",
-    "Modulo",
-    "Padding",
-    "PaddingKind",
-    "Pair",
-    "Resize",
-    "Scalar",
-    "Stride",
-    "Symbol",
-    "parse",
-    "render",
-    "size",
-]
+    "STRICT", "At", "Broadcast", "DpePrecision", "Mapping", "MappingDoc", "Modulo",
+    "Padding", "PaddingKind", "Pair", "Resize", "Scalar", "Shift", "Stride", "Symbol",
+    "parse", "render", "size",
+]  # fmt: skip
 
 
 class PaddingKind(StrEnum):
@@ -62,16 +49,11 @@ class MappingNode(StrictModel):
         tag, body = next(iter(value.items()))
         if not isinstance(tag, str) or not isinstance(body, RawDict):
             return value
-        entries = tuple((str(k), v) for k, v in body.items())
-        if tag != "Padding":
-            return {"kind": tag, **dict(entries)}
-        body_map = dict(entries)
-        pad_kind = body_map.get("padding_kind") or body_map.get("kind") or PaddingKind.TOP
-        return {
-            "kind": "Padding",
-            **{k: v for k, v in entries if k not in ("kind", "padding_kind")},
-            "padding_kind": PaddingKind(pad_kind) if isinstance(pad_kind, str) else pad_kind,
-        }
+        out = {str(k): v for k, v in body.items()}
+        if tag == "Padding":
+            pk = out.pop("padding_kind", None) or out.pop("kind", None) or PaddingKind.TOP
+            out["padding_kind"] = PaddingKind(pk) if isinstance(pk, str) else pk
+        return {"kind": tag, **out}
 
 
 class Symbol(MappingNode):
@@ -131,7 +113,21 @@ class Broadcast(MappingNode):
     size: int
 
 
-MappingLeaf = Symbol | Stride | Modulo | Resize | Padding | Pair | Broadcast
+class At(MappingNode):
+    kind: Literal["At"] = "At"
+    index: int
+
+
+class Shift(MappingNode):
+    kind: Literal["Shift"] = "Shift"
+    axis: Mapping
+    offset: int
+
+    def axes(self) -> frozenset[str]:
+        return self.axis.axes()
+
+
+MappingLeaf = Symbol | Stride | Modulo | Resize | Padding | Pair | Broadcast | At | Shift
 Mapping = Annotated[MappingLeaf, Field(discriminator="kind"), BeforeValidator(MappingNode.unwrap)]
 
 
@@ -163,13 +159,17 @@ def parse(text: str, sizes: PyMapping[str, int] | None = None) -> Mapping:
             case "resize":
                 return Resize(inner=walk(ch[0]), resize=int(str(ch[1])))
             case "pad_bottom" | "pad_zero" | "pad_top":
-                kind = PaddingKind(node.data.removeprefix("pad_").capitalize())
-                return Padding(inner=walk(ch[0]), padding=int(str(ch[1])), padding_kind=kind)
+                pk = PaddingKind(node.data[4:].capitalize())
+                return Padding(inner=walk(ch[0]), padding=int(str(ch[1])), padding_kind=pk)
+            case "shift_pos" | "shift_neg":
+                off = int(str(ch[1]))
+                return Shift(axis=walk(ch[0]), offset=-off if node.data == "shift_neg" else off)
+            case "at":
+                return At(index=int(str(ch[0])))
             case "broadcast":
                 return Broadcast(size=int(str(ch[0])))
             case "symbol":
-                sym = str(ch[0])
-                return Symbol(symbol=sym, size=size_map.get(sym, 0))
+                return Symbol(symbol=(sym := str(ch[0])), size=size_map.get(sym, 0))
             case _:
                 raise ValueError(f"unexpected mapping rule: {node.data!r}")
 
@@ -185,6 +185,10 @@ def render(mapping: Mapping) -> str:
                 return sym
             case Broadcast(size=sz):
                 return str(sz)
+            case At(index=idx):
+                return f"At({idx})"
+            case Shift(axis=ax, offset=off):
+                return f"{fmt(ax, True)} {'-' if off < 0 else '+'} Shift({abs(off)})"
             case Pair(left=left, right=right):
                 out = f"{fmt(left)}, {fmt(right, True)}"
                 return f"({out})" if parens else out
@@ -210,6 +214,10 @@ def size(mapping: Mapping, sizes: PyMapping[str, int] | None = None) -> int:
             return size(inner, sizes) // n
         case Pair(left=left, right=right):
             return size(left, sizes) * size(right, sizes)
+        case Shift(axis=ax):
+            return size(ax, sizes)
+        case At():
+            return 1
         case Modulo(modulo=n) | Resize(resize=n) | Padding(padding=n) | Broadcast(size=n):
             return n
 
@@ -224,15 +232,19 @@ MAPPING_GRAMMAR = r"""
 ?pair: pair "," term -> pair | term
 ?term: term "/" POS_INT -> stride | term "%" POS_INT -> modulo | term "=" POS_INT -> resize
      | term "#{!}" POS_INT -> pad_bottom | term "#{0}" POS_INT -> pad_zero
-     | term "#{*}" POS_INT -> pad_top | term "#" POS_INT -> pad_top | atom
-?atom: "(" pair ")" | POS_INT -> broadcast | IDENT -> symbol
+     | term "#{*}" POS_INT -> pad_top | term "#" POS_INT -> pad_top
+     | term "+" "Shift" "(" signed_int ")" -> shift_pos
+     | term "-" "Shift" "(" signed_int ")" -> shift_neg | atom
+?atom: "(" pair ")" | "At" "(" signed_int ")" -> at | POS_INT -> broadcast | IDENT -> symbol
+?signed_int: POS_INT | NONPOS_INT
 MACRO_OPEN.2: "m!["
 POS_INT: /[1-9][0-9]*/
+NONPOS_INT: /0|-[1-9][0-9]*/
 IDENT: /[A-Za-z_][A-Za-z0-9_]*/
 %import common.WS
 %ignore WS
 """
 MAPPING_PARSER: MappingParser = Lark(MAPPING_GRAMMAR, parser="lalr")
 
-for model in (UnaryMapping, Stride, Modulo, Resize, Padding, Pair, MappingDoc):
+for model in (UnaryMapping, Stride, Modulo, Resize, Padding, Pair, Shift, MappingDoc):
     model.model_rebuild()

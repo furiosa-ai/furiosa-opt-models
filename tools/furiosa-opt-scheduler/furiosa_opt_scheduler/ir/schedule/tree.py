@@ -12,7 +12,7 @@ from pydantic import AfterValidator, Field
 
 from ..schema import STRICT, StrictModel
 from ..work import ComputeUnit, MemorySpace
-from .layout import SwitchConfig, Tensor
+from .layout import SwitchConfig, Tensor, rewrite_tile
 
 __all__ = [
     "STRICT", "Access", "At", "AxisBinding", "Branch", "BranchReason",
@@ -57,6 +57,7 @@ class ScheduleIr(StrictModel):
             )
 
         solo = next(iter(extents.values())) if tiled(self.body) == 1 and len(extents) == 1 else 1
+        cb = {k: max(1, b) for ax, nm, b in self.counts if b is not None for k in (ax, nm)}
 
         def walk(
             body: tuple[Step, ...], factor: int, enc: tuple[tuple[str, int], ...]
@@ -70,8 +71,8 @@ class ScheduleIr(StrictModel):
                         keys = (step.named,) if step.bind == step.named else (step.named, step.bind)
                         return Counter(dict.fromkeys(keys, eff))
                     case Each():
-                        fallback = solo if step.tile is not None else 1
-                        ext = extents.get(step.axis, extents.get(step.count, fallback))
+                        fb = cb.get(step.axis, cb.get(step.count, solo)) if step.tile else 1
+                        ext = extents.get(step.axis, extents.get(step.count, fb))
                         tile = step.tile
                         trips = (ext + tile - 1) // tile if tile and tile > 0 else ext
                         if trips <= 0:
@@ -133,11 +134,12 @@ class Run(StrictModel):
         """Returns all unique output tensor names produced by this invocation."""
         return tuple(dict.fromkeys((self.output, *self.outputs)))
 
-    def format_op(self, tile: int | None) -> str:
-        if "<" in self.op or not self.type_args:
-            return self.op
-        args = (a.replace("{tile}", str(tile)) for a in self.type_args) if tile else self.type_args
-        return f"{self.op}<{', '.join(args)}>"
+    def format_op(self, tile: int | None, base_tile: int | None = None) -> str:
+        op = rewrite_tile(self.op, tile, base_tile) if tile else self.op
+        if "<" in op or not self.type_args:
+            return op
+        args = [rewrite_tile(a, tile, base_tile) if tile else a for a in self.type_args]
+        return f"{op}<{', '.join(args)}>"
 
     def format_args(self) -> str:
         moves = frozenset(self.move_operands)

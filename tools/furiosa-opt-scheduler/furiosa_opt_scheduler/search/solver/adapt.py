@@ -229,19 +229,18 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
                 (ax, chosen_tile if len(dom) > 1 else (dom[0] if dom else 1))
                 for ax, dom in program.variables.tile_domains
             ) or tuple((axis.name, 1) for axis in params.axes)
+            t_choices = tuple(
+                pg.TensorChoice(int(params.operations[c.operation].output), m.output)
+                for c in op_choices
+                if (m := params.choices[c.operation][int(c.choice)].mapping) is not None
+            )
             assignment = pg.Assignment(
-                tiles=axes_t,
-                loop_order=tuple(axis.name for axis in params.axes),
-                operations=op_choices,
-                tensors=(),
-                shapes=tuple(timings),
-            )
+                axes_t, tuple(a.name for a in params.axes), op_choices, t_choices, tuple(timings),
+            )  # fmt: skip
             return RegionSolution(
-                assignment,
-                outcome.dual_lower,
-                outcome.primal_upper,
+                assignment, outcome.dual_lower, outcome.primal_upper,
                 isinstance(outcome, opt.CspOptimal),
-            )
+            )  # fmt: skip
         case opt.CspProvenInfeasible():
             return ProvenInfeasible(constraints=outcome.constraints)
         case opt.CspUnknown():

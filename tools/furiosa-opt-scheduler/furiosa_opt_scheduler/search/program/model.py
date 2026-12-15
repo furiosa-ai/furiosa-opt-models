@@ -18,6 +18,7 @@ from .law import Law
 __all__ = [
     "Axis",
     "AxisRange",
+    "AxisSplit",
     "AxisSwap",
     "BuildOptions",
     "Envelope",
@@ -60,6 +61,15 @@ class AxisSwap(NamedTuple):
 
     outer: str
     inner: str
+
+
+@dataclass(frozen=True, slots=True)
+class AxisSplit:
+    """Spatial-to-temporal axis split (`axis`, `tile`, `count`)."""
+
+    axis: str
+    tile: int
+    count: str
 
 
 @dataclass(frozen=True, slots=True)

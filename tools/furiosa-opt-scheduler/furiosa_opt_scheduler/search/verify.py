@@ -57,6 +57,10 @@ def verify(
     worst_primal, worst_floor = 0.0, 1.0
     for reg in cert.regimes:
         eff: ScheduleIr | None = schedule
+        if reg.splits:
+            eff = pg.spacetime.apply_splits(eff, reg.splits)
+            if eff is None:
+                return Err(Violation(f"illegal axis split {reg.splits}", "regime.splits"))
         if reg.interchange:
             eff = pg.spacetime.apply_interchange(eff, reg.interchange)
             if eff is None:
@@ -164,6 +168,8 @@ def check_assignment(prog: pg.Program, assign: pg.Assignment) -> Violation | Non
                 match entry.shift_scope:
                     case pg.law.ShiftScope.BOTH:
                         sh_d = op_shift[entry.producer] - op_shift[entry.consumer] + entry.distance
+                        if sh_d < 0:
+                            return Violation(f"illegal shift cut: {sh_d} < 0", entry.name)
                     case pg.law.ShiftScope.PRODUCER:
                         sh_d = op_shift[entry.producer] + entry.distance
                     case pg.law.ShiftScope.NONE:

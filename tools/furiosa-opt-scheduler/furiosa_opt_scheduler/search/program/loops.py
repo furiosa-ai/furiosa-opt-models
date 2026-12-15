@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 
-from ...ir.schedule import Each, OpRole, Run, Step
+from ...ir.schedule import Each, IteratorKind, OpRole, Run, Step
 from ...ir.schedule import layout as ly
-from .model import Envelope
+from .tiling import max_extent, resolve_extent, scaled_dm, tile_candidates, tile_scale, trips_for
 
 __all__ = [
     "HoistKind",
     "RunSite",
+    "can_outer_shift",
+    "carry_edges",
     "collect_sites",
     "is_load",
     "is_store",
     "max_extent",
+    "resolve_extent",
     "scaled_dm",
     "tile_candidates",
     "tile_scale",
@@ -118,9 +121,11 @@ def collect_sites(
                     sites.append(
                         RunSite(
                             step, fr.enclosing, fr.tiled_id, hk, fr.end_bind,
-                            fr.outer_layers, fr.prev_end, fr.start_bind,
+                            fr.outer_layers, last_end, fr.start_bind,
                         )
                     )  # fmt: skip
+                    if fr.tiled_id is None and last_end is not None:
+                        last_end = step.bind
                 case Each():
                     has_loop = True
                     if step.tile is not None and step.tile > 0:
@@ -175,70 +180,70 @@ def is_store(run: Run, layouts: Mapping[str, ly.Tensor]) -> bool:
     )  # fmt: skip
 
 
-def resolve_extent(each: Each, ext: Mapping[str, int], tiled_count: int) -> int:
-    """Resolves runtime extent for `each` from shape extents, matching count or axis name."""
-    if each.count in ext or each.axis in ext:
-        return ext.get(each.count, ext.get(each.axis, 1))
-    if each.tile is not None and tiled_count > 0 and len(ext) == 1:
-        return next(iter(ext.values()))
-    return each.tile if each.tile and each.tile > 0 else 1
+def carry_edges(sites: Sequence[RunSite], by_bind: Mapping[str, int]) -> list[tuple[int, int]]:
+    """Collects loop-carried `(result_op, carry_reader_op)` pairs with recurrence distance 1."""
+    aliases = {
+        e.bind: e.result
+        for st in sites
+        for e in st.enclosing
+        if e.bind and e.result and e.bind != e.result
+    }
+    loops_by_id: dict[int, Each] = {id(e): e for st in sites for e in st.enclosing}
+    edges: list[tuple[int, int]] = []
+    for each in loops_by_id.values():
+        if not each.has_carry or not each.result:
+            continue
+        cur, seen_a = each.result, set[str]()
+        while cur not in by_bind and cur in aliases and cur not in seen_a:
+            seen_a.add(cur)
+            cur = aliases[cur]
+        src = by_bind.get(cur)
+        if src is None:
+            continue
+        carry_toks = frozenset(
+            tok
+            for tok in each.carry.replace("(", " ").replace(")", " ").replace(",", " ").split()
+            if tok and tok != "_"
+        )
+        for dst, st in enumerate(sites):
+            if dst == src or each not in st.enclosing:
+                continue
+            if not any(o.name in carry_toks for o in st.run.operands):
+                continue
+            if each.tile is not None and (each.axis, IteratorKind.PARALLEL) in st.run.axes:
+                continue
+            edges.append((src, dst))
+    return edges
 
 
-def max_extent(
-    each: Each,
-    envelope: Envelope,
-    tiled_count: int,
-    bounds: Mapping[str, int] | None = None,
-) -> int:
-    """Returns the largest runtime extent for `each` across `envelope` or declared counts."""
-    if envelope.axes:
-        hi = {entry.axis: max(1, entry.span.stop - 1) for entry in envelope.axes}
-        if (
-            each.count in hi
-            or each.axis in hi
-            or (each.tile is not None and tiled_count > 0 and len(hi) == 1)
-        ):
-            return max(1, resolve_extent(each, hi, tiled_count))
-    if bounds and (each.count in bounds or each.axis in bounds):
-        return max(1, bounds.get(each.count, bounds.get(each.axis, 1)))
-    return each.tile if each.tile and each.tile > 0 else 1
-
-
-def tile_candidates(each: Each, envelope: Envelope, tiled_count: int) -> tuple[int, ...]:
-    """Derives legal tile widths, keeping `(each.tile,)` unless body ops parameterize `{tile}`."""
-    if each.tile is None or each.tile <= 0:
-        return (1,)
-
-    def runs_in(steps: tuple[Step, ...]) -> list[Run]:
-        return [
-            r
-            for s in steps
-            for r in (
-                (s,) if isinstance(s, Run)
-                else runs_in(s.body) if isinstance(s, Each)
-                else (*runs_in(s.then_body), *runs_in(s.else_body))
+def can_outer_shift(site: RunSite, one_trip: bool, hoisted: bool, inner_shift: bool) -> bool:
+    """Returns `True` iff `site` is eligible for outer-loop `shift = 1` modulo pipelining."""
+    run, enc = site.run, site.enclosing
+    if not run.operands and (hoisted or one_trip):
+        return True
+    is_carry = site.hoist_kind in (HoistKind.CARRY_IN, HoistKind.CARRY_OUT)
+    if inner_shift or not enc or (is_carry and hoisted):
+        return False
+    outer = enc[0]
+    multi = site.outer_layers >= 2 if outer.tile is None else not one_trip
+    elided_mid = len(enc) == 2 and outer.tile is None and enc[1].tile is not None and one_trip
+    atomic_sub = (len(enc) == 2 and outer.tile is None and enc[1].tile is None) or (
+        len(enc) == 3 and outer.tile is None and enc[1].tile is not None and one_trip
+    )
+    is_res = outer.result is not None and (
+        run.bind == outer.result
+        or run.output == outer.result
+        or (elided_mid and outer.result == enc[1].bind and run.bind == site.loop_end_bind)
+        or (
+            atomic_sub
+            and (
+                enc[-1].bind == outer.result
+                or (
+                    len(enc) == 3
+                    and outer.result == enc[1].bind
+                    and enc[2].bind == site.loop_end_bind
+                )
             )
-        ]  # fmt: skip
-
-    dep = [r for r in runs_in(each.body) if r.operands or each.axis in {ax for ax, _ in r.axes}]
-    if not dep or not all("<" not in r.op and any("{tile}" in a for a in r.type_args) for r in dep):
-        return (each.tile,)
-    hi = max_extent(each, envelope, tiled_count)
-    cands = tuple(each.tile * k for k in (1, 2, 4) if k == 1 or each.tile * (k // 2) < hi)
-    return cands or (each.tile,)
-
-
-def trips_for(each: Each, ext: Mapping[str, int], tile: int, tiled_count: int) -> int:
-    """Computes ceil-divided trip count for `each` at `ext` with tile width `tile`."""
-    width = max(1, tile)
-    return max(1, (resolve_extent(each, ext, tiled_count) + width - 1) // width)
-
-
-def tile_scale(base_tile: int, tile: int, hoistable: bool) -> int:
-    """Returns integer DM/work widening ratio `tile // base_tile` for non-hoistable tiles."""
-    return 1 if (hoistable or base_tile <= 0 or tile <= base_tile) else tile // base_tile
-
-
-def scaled_dm(layout: ly.Tensor | None, ext: Mapping[str, int], scale: int, fallback: int) -> int:
-    """Computes DM footprint of a tensor scaled by integer tile widening ratio `scale`."""
-    return (layout.total_size(ext) if layout is not None else fallback) * scale
+        )
+    )
+    return multi and (len(enc) == 1 or elided_mid or atomic_sub) and not is_res

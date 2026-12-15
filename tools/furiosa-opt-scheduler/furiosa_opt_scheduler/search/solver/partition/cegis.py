@@ -49,6 +49,8 @@ def refine_interior(
 
     def regime_base(reg: Regime) -> ScheduleIr:
         eff = base
+        if reg.splits:
+            eff = pg.spacetime.apply_splits(eff, reg.splits) or eff
         if reg.interchange:
             eff = pg.spacetime.apply_interchange(eff, reg.interchange) or eff
         if reg.fission:
@@ -69,7 +71,11 @@ def refine_interior(
         if len(pts) <= 24:
             return pts
         step = max(1, len(pts) // 24)
-        return tuple(sorted({pts[0], pts[-1], (lo + hi) // 2, *pts[::step]}))
+        must = {
+            pts[0], pts[-1], (lo + hi) // 2,
+            *(x for t in tiles for x in (t, t + 1) if lo < x < hi),
+        }  # fmt: skip
+        return tuple(sorted(must | set(pts[::step])))
 
     def worst_interior(
         active: tuple[Regime, ...], tested: set[tuple[int, int, int]]
@@ -114,7 +120,9 @@ def refine_interior(
         x_mid, mid_solved = midpoint
         current_schedule, current_sig = current
         mid_sig = sw.choice_sig(mid_solved.program, mid_solved.solution.assignment)
-        tiles = sw.collect_tiles(mid_solved.program, mid_solved.program)
+        reg_opts = pg.BuildOptions(None if current_schedule is base else base, reg.corner_targets)
+        reg_prog = pg.build(current_schedule, visa, reg.envelope, query.target, reg_opts)
+        tiles = sw.collect_tiles(reg_prog, mid_solved.program)
         tol = ctx.tolerance
         cov_l = breakpoint_cover(
             (lo, x_mid),

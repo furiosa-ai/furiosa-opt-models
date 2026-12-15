@@ -17,6 +17,7 @@ from .analyze import (
 )
 from .program import (
     AxisRange,
+    AxisSplit,
     AxisSwap,
     BuildOptions,
     Envelope,
@@ -45,6 +46,7 @@ from .verify import Certified, Violation, verify
 
 __all__ = [
     "AxisRange",
+    "AxisSplit",
     "AxisSwap",
     "Bounded",
     "BuildOptions",

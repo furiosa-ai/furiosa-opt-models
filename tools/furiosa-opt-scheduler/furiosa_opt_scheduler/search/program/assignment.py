@@ -4,12 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import NewType
+from typing import TYPE_CHECKING, NewType
 
 from ...ir.schedule.layout import Tensor
 from ...ir.work import ComputeUnit, MemorySpace
 from ...machine import Duration, Interval, MemoryContention
 from .law import ResourceId
+
+if TYPE_CHECKING:
+    from .spacetime.tensor_space import TensorRealization
 
 __all__ = [
     "Assignment",
@@ -56,6 +59,7 @@ class Choice:
     trf_live_to_consumers: bool = False
     vrf_live_to_consumers: bool = False
     group_rows: int = 0
+    mapping: TensorRealization | None = None
 
 
 @dataclass(frozen=True, slots=True)

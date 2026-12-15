@@ -31,7 +31,7 @@ __all__ = [
     "DmTensor", "DpePrecision", "DpeTensor", "Forwarding", "HbmTensor", "InterTranspose",
     "Mapping", "MappingDoc", "Modulo", "Padding", "PaddingKind", "Pair", "Resize", "Scalar",
     "SpmTensor", "Stride", "StrictModel", "SwitchConfig", "Symbol", "Tensor", "Transpose",
-    "TransposedBroadcast1", "TrfTensor", "VrfTensor", "parse", "render", "size",
+    "TransposedBroadcast1", "TrfTensor", "VrfTensor", "parse", "render", "rewrite_tile", "size",
 ]  # fmt: skip
 
 
@@ -221,15 +221,27 @@ class DpeTensor(BaseTensor):
         return self.scalar.byte_size(elems)
 
     def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        return (
-            size(self.chip, sizes)
-            * size(self.cluster, sizes)
-            * size(self.slice, sizes)
-            * self.slice_size(sizes)
-        )
+        c, cl, sl = size(self.chip, sizes), size(self.cluster, sizes), size(self.slice, sizes)
+        return c * cl * sl * self.slice_size(sizes)
 
 
 Tensor = HbmTensor | DmTensor | SpmTensor | TrfTensor | VrfTensor | DpeTensor
+
+
+def rewrite_tile(text: str, tile: int, base_tile: int | None = None) -> str:
+    """Rewrites `{tile}` and whole-token `Tile{base_tile}` occurrences to `tile`."""
+    out = text.replace("{tile}", str(tile))
+    if not base_tile or base_tile == tile:
+        return out
+    needle, repl, parts, pos = f"Tile{base_tile}", f"Tile{tile}", list[str](), 0
+    while (hit := out.find(needle, pos)) >= 0:
+        end = hit + len(needle)
+        ok_l = hit == 0 or not (out[hit - 1].isalnum() or out[hit - 1] == "_")
+        ok_r = end == len(out) or not (out[end].isalnum() or out[end] == "_")
+        parts.append(out[pos:hit] + repl if ok_l and ok_r else out[pos:end])
+        pos = end
+    return "".join((*parts, out[pos:]))
+
 
 for model in (HbmTensor, DmTensor, SpmTensor, TrfTensor, VrfTensor, DpeTensor):
     model.model_rebuild()

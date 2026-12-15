@@ -8,8 +8,11 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from furiosa_opt_scheduler import cli
+from furiosa_opt_scheduler import cli, cost
 from furiosa_opt_scheduler.ir import mapping, rl, schedule, visa, work
+from furiosa_opt_scheduler.ir.mapping import (
+    At as MapAt,
+)
 from furiosa_opt_scheduler.ir.mapping import (
     Broadcast,
     Mapping,
@@ -20,6 +23,7 @@ from furiosa_opt_scheduler.ir.mapping import (
     Pair,
     Resize,
     Scalar,
+    Shift,
     Stride,
     Symbol,
 )
@@ -36,9 +40,16 @@ from furiosa_opt_scheduler.ir.schedule import (
     ScheduleIr,
     Tu,
 )
-from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor
+from furiosa_opt_scheduler.ir.schedule.layout import (
+    Broadcast1,
+    DmTensor,
+    HbmTensor,
+    InterTranspose,
+    TransposedBroadcast1,
+    TrfTensor,
+)
 from furiosa_opt_scheduler.ir.visa.liveness import DmLive
-from furiosa_opt_scheduler.machine import Duration, Interval
+from furiosa_opt_scheduler.machine import Duration, Interval, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import measure
 from furiosa_opt_scheduler.result import Err, Ok
 from furiosa_opt_scheduler.search.program import AxisSwap, spacetime
@@ -56,10 +67,27 @@ def test_mapping_roundtrip() -> None:
         Padding(inner=Symbol(symbol="Row"), padding=64, padding_kind=PaddingKind.BOTTOM),
         Padding(inner=Symbol(symbol="Row"), padding=64, padding_kind=PaddingKind.ZERO),
         Pair(left=Stride(inner=Symbol(symbol="Row"), stride=2), right=Broadcast(size=8)),
+        MapAt(index=0),
+        MapAt(index=-1),
+        Shift(axis=Symbol(symbol="Layer"), offset=1),
+        Shift(axis=Stride(inner=Symbol(symbol="Row"), stride=64), offset=-1),
+        Pair(
+            left=Pair(left=MapAt(index=0), right=Shift(axis=Symbol(symbol="Layer"), offset=1)),
+            right=MapAt(index=2),
+        ),
     )
     for node in samples:
         assert mapping.parse(mapping.render(node)) == node
-    assert mapping.size(samples[-1], {"Row": 16}) == 64
+    assert mapping.size(samples[8], {"Row": 16}) == 64
+    assert mapping.size(MapAt(index=3)) == 1
+    assert MapAt(index=3).axes() == frozenset()
+    sh_node = Shift(axis=Stride(inner=Symbol(symbol="Row"), stride=64), offset=1)
+    assert sh_node.axes() == frozenset({"Row"})
+    assert mapping.size(sh_node, {"Row": 256}) == 4
+    assert MappingDoc.model_validate_json(
+        '{"kind": "Shift", "axis": {"kind": "Symbol", "symbol": "Layer"}, "offset": 1}'
+    ).root == Shift(axis=Symbol(symbol="Layer"), offset=1)
+    assert MappingDoc.model_validate_json('{"At": {"index": 2}}').root == MapAt(index=2)
 
     ext = '{"Padding": {"inner": {"Symbol": {"symbol": "Row"}}, "padding": 16, "kind": "Zero"}}'
     intern = '{"kind": "Stride", "inner": {"kind": "Symbol", "symbol": "Row"}, "stride": 2}'
@@ -154,7 +182,7 @@ def test_dsl_roundtrip(fixtures_dir: Path) -> None:
 
 
 def test_spacetime_duality() -> None:
-    """`SpaceTime <-> ScheduleIr` is lossless and rejects illegal reduction-axis swaps."""
+    """`ScheduleMapping <-> ScheduleIr` is lossless and rejects illegal reduction-axis swaps."""
     one, el = Broadcast(size=1), Broadcast(size=4096)
     pos = (Index(var="r"), Index(var="n"))
     runs = (
@@ -207,7 +235,7 @@ def test_spacetime_duality() -> None:
     topos = spacetime.interchange(sched)
     assert len(topos) == 2
     st_swapped = spacetime.from_schedule(topos[1])
-    assert tuple(ta.axis for ta in st_swapped[0].time) == ("Out", "Row")
+    assert spacetime.sequence_axes(st_swapped[0].sequence) == ("Out", "Row")
     assert spacetime.to_schedule(sched, st_swapped) == topos[1]
     assert spacetime.apply_interchange(sched, (AxisSwap("Row", "K"),)) is None
 
@@ -814,8 +842,8 @@ def test_visa_sto_trf_nested_fetch_and_trf_mac_rows(tmp_path: Path) -> None:
     assert isinstance(loaded, Ok)
     vir = loaded.value
     by_origin = {item.origin: item for item in vir.graph.items}
-    assert by_origin["trf_w"] == work.Sram("trf_w", 2 * 256 * 4096, 8, False)
-    assert by_origin["vrf_s"] == work.Sram("vrf_s", 256 * 4, 8, False)
+    assert by_origin["trf_w"] == work.Sram("trf_w", 2 * 256 * 4096, 8, False, slice_bytes=4096)
+    assert by_origin["vrf_s"] == work.Sram("vrf_s", 256 * 4, 8, False, slice_bytes=256 * 4)
     trf_allocs = vir.group_allocs(work.MemorySpace.TRF)["trf_w"]
     assert trf_allocs[0].live == 8 * 512
     assert trf_allocs[0].allocated == 8 * 512
@@ -1063,3 +1091,283 @@ def test_refiner_diff_fails_closed_on_unsupported_rlir(
     assert rc == cli.ExitCode.INPUT_ERROR
     assert captured.out == ""
     assert "4 unsupported command(s)" in captured.err
+
+
+def test_direct_sto_trf_prices_per_slice_rate(tmp_path: Path) -> None:
+    """`Direct`/`DirectCast` `StoTrf` prices at per-slice `8 B/cy` (`~0.39-1.67 us`), not fabric."""
+    m = Machine()
+    uncont, cont = MemoryContention.UNCONTENDED, MemoryContention.CONTENDED
+    expected = ((4, 0.388), (8, 0.643), (16, 1.155), (24, 1.667))
+    body: list[dict[str, object]] = []
+    for idx, (kb, _) in enumerate(expected):
+        bcast = "DirectCast" if idx % 2 == 0 else "Direct"
+        sram_in = {
+            "region": "Sram",
+            "mappings": {
+                "Chip": {"Broadcast": {"size": 1}},
+                "Cluster": {"Broadcast": {"size": 2}},
+                "Partitioning": {"Broadcast": {"size": 256}},
+                "InSlice": {"Broadcast": {"size": kb * 1024}},
+            },
+        }
+        body.append(
+            {
+                "metadata": {"origin": f"trf_{kb}k"},
+                "kind": {
+                    "TensorOp": {
+                        "StoTrf": {
+                            "args": {
+                                "fetch": {
+                                    "sram_input_shape": sram_in,
+                                    "sram_input_element_type": "Float8e4m3",
+                                    "broadcast_kind": bcast,
+                                    "is_main_context": False,
+                                }
+                            },
+                            "output": {"Fresh": idx + 1},
+                        }
+                    }
+                },
+            }
+        )
+    path = tmp_path / "direct_sto_trf.visa.json"
+    path.write_text(
+        json.dumps({"launches": [["step", {"chip": 1}]], "functions": {"step": {"body": body}}})
+    )
+    loaded = visa.load(path)
+    assert isinstance(loaded, Ok)
+    vir = loaded.value
+    for kb, target_us in expected:
+        items = vir.by_origin(f"trf_{kb}k")
+        assert len(items) == 1
+        item = items[0]
+        assert isinstance(item, work.Sram) and item.slice_bytes == kb * 1024
+        u = cost.duration(item, uncont, m)
+        c = cost.duration(item, cont, m)
+        assert u.lower.microseconds <= target_us <= u.upper.microseconds
+        assert u.upper.microseconds < 2.0
+        assert c.lower > u.lower
+
+
+def test_sequence_mapping_roundtrips_phases_and_shifts() -> None:
+    """`from_schedule`/`to_schedule` bijects loops, `At(k)` phase fusion/fission, and `Shift`."""
+    one, el = Broadcast(size=1), Broadcast(size=4096)
+    r_w = Run(
+        bind="w", op="LoadWt", named="lw", position=(Index(var="l", shift=1),),
+        operands=(), output="w",
+    )  # fmt: skip
+    r_q = Run(
+        bind="q", op="Proj", named="proj", position=(Index(var="l"), Index(var="t")),
+        operands=(Operand(name="w"),), output="q", axes=(("Row", IteratorKind.PARALLEL),),
+    )  # fmt: skip
+    r_a = Run(
+        bind="a", op="Attn", named="attn", position=(Index(var="l"), Index(var="t")),
+        operands=(Operand(name="q"),), output="a", axes=(("Row", IteratorKind.PARALLEL),),
+    )  # fmt: skip
+    r_mid = Run(
+        bind="mid", op="Barrier", named="mid", position=(Index(var="l"),),
+        operands=(Operand(name="a"),), output="mid",
+    )  # fmt: skip
+    r_m = Run(
+        bind="m", op="Mlp", named="mlp", position=(Index(var="l"), Index(var="t")),
+        operands=(Operand(name="mid"),), output="m", axes=(("Row", IteratorKind.PARALLEL),),
+    )  # fmt: skip
+    loop1 = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="x",
+        bind="p1", init="x", result="a", body=(r_q, r_a),
+    )  # fmt: skip
+    loop2 = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="mid",
+        bind="p2", init="mid", result="m", body=(r_m,),
+    )  # fmt: skip
+    layer = Each(
+        axis="Layer", tile=None, count="layers", var="l", carry="x",
+        bind="out", init="x", result="p2", body=(r_w, loop1, r_mid, loop2),
+    )  # fmt: skip
+    tensors = tuple(
+        DmTensor(name=nm, scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=el)
+        for nm in ("w", "q", "a", "mid", "m")
+    )
+    sched = ScheduleIr(
+        family="seq::phases",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Row", "rows", 128)),
+        tensors=tensors,
+        body=(layer,),
+    )
+
+    lifted = spacetime.from_schedule(sched)
+    assert len(lifted) == 5
+    for item in lifted:
+        assert mapping.parse(mapping.render(item.sequence)) == item.sequence
+    assert mapping.render(lifted[0].sequence) == "m![At(0), Layer + Shift(1), At(0)]"
+    assert mapping.render(lifted[1].sequence) == "m![At(0), Layer, At(1), Row / 64, At(0)]"
+    assert mapping.render(lifted[2].sequence) == "m![At(0), Layer, At(1), Row / 64, At(1)]"
+    assert mapping.render(lifted[3].sequence) == "m![At(0), Layer, At(2)]"
+    assert mapping.render(lifted[4].sequence) == "m![At(0), Layer, At(3), Row / 64, At(0)]"
+    assert spacetime.to_schedule(sched, lifted) == sched
+
+    reordered = (
+        lifted[0],
+        spacetime.ScheduleMapping(
+            mapping.parse("m![At(0), Layer, At(1), Row / 64, At(1)]"), lifted[1].tensor
+        ),
+        spacetime.ScheduleMapping(
+            mapping.parse("m![At(0), Layer, At(1), Row / 64, At(0)]"), lifted[2].tensor
+        ),
+        lifted[3],
+        lifted[4],
+    )
+    reord_sched = spacetime.to_schedule(sched, reordered)
+    reord_layer = reord_sched.body[0]
+    assert isinstance(reord_layer, Each) and isinstance(reord_layer.body[1], Each)
+    assert tuple(r.bind for r in reord_layer.body[1].body if isinstance(r, Run)) == ("a", "q")
+
+    fissioned = (
+        lifted[0],
+        lifted[1],
+        spacetime.ScheduleMapping(
+            mapping.parse("m![At(0), Layer, At(2), Row / 64, At(0)]"), lifted[2].tensor
+        ),
+        spacetime.ScheduleMapping(mapping.parse("m![At(0), Layer, At(3)]"), lifted[3].tensor),
+        spacetime.ScheduleMapping(
+            mapping.parse("m![At(0), Layer, At(4), Row / 64, At(0)]"), lifted[4].tensor
+        ),
+    )
+    fiss_sched = spacetime.to_schedule(sched, fissioned)
+    fiss_layer = fiss_sched.body[0]
+    assert isinstance(fiss_layer, Each)
+    assert len(fiss_layer.body) == 5
+    assert isinstance(fiss_layer.body[1], Each) and isinstance(fiss_layer.body[2], Each)
+    assert isinstance(fiss_layer.body[3], Run) and fiss_layer.body[3].bind == "mid"
+
+    fused = (
+        lifted[0],
+        lifted[1],
+        lifted[2],
+        lifted[3],
+        spacetime.ScheduleMapping(
+            mapping.parse("m![At(0), Layer, At(1), Row / 64, At(2)]"), lifted[4].tensor
+        ),
+    )
+    fused_sched = spacetime.to_schedule(sched, fused)
+    fused_layer = fused_sched.body[0]
+    assert isinstance(fused_layer, Each) and len(fused_layer.body) == 3
+    assert isinstance(fused_layer.body[1], Each)
+    assert tuple(r.bind for r in fused_layer.body[1].body if isinstance(r, Run)) == ("q", "a", "m")
+
+    br = Branch(
+        axis="Row",
+        threshold=64,
+        reason=CapacityReason(resource=work.MemorySpace.DM, limit=65536),
+        then_body=(r_w,),
+        else_body=(r_mid,),
+    )
+    br_sched = sched.model_copy(update={"body": (br,)})
+    br_lifted = spacetime.from_schedule(br_sched)
+    assert mapping.render(br_lifted[0].sequence) == "m![At(0), At(0), At(0)]"
+    assert mapping.render(br_lifted[1].sequence) == "m![At(0), At(1), At(0)]"
+    assert spacetime.to_schedule(br_sched, br_lifted) == br_sched
+
+
+def test_tensor_mapping_delta_derives_transfer_and_switch() -> None:
+    """`derive_transfer` algebraically maps `(src, dst)` deltas to `Transfer`, `Switch`, `work`."""
+    m = Machine()
+    sizes = {"Row": 16, "Cols": 256, "Reduce": 512}
+    chip = Broadcast(size=1)
+    cl_b = Broadcast(size=2)
+    cl_cols = Modulo(inner=Symbol(symbol="Cols", size=256), modulo=2)
+    cl_k = Modulo(inner=Symbol(symbol="Reduce", size=512), modulo=2)
+    sl_k32 = Pair(
+        left=Modulo(inner=Stride(inner=Symbol(symbol="Reduce", size=512), stride=8), modulo=4),
+        right=Modulo(inner=Symbol(symbol="Reduce", size=512), modulo=8),
+    )
+    sl_b1 = Pair(
+        left=Broadcast(size=4), right=Modulo(inner=Symbol(symbol="Reduce", size=512), modulo=8)
+    )
+    el_row = Symbol(symbol="Row", size=16)
+
+    dm_src = DmTensor(
+        name="x", scalar=Scalar.F8E4M3, chip=chip, cluster=cl_b, slice=sl_k32, element=el_row
+    )
+    tp_id = spacetime.derive_transfer(dm_src, dm_src, sizes, m)
+    assert tp_id.kind == spacetime.TransferKind.DIRECT and tp_id.items == ()
+
+    hbm_t = HbmTensor(
+        name="x_hbm",
+        scalar=Scalar.F8E4M3,
+        chip=chip,
+        element=Pair(left=el_row, right=Symbol(symbol="Reduce", size=512)),
+    )
+    tp_ld = spacetime.derive_transfer(hbm_t, dm_src, sizes, m)
+    tp_st = spacetime.derive_transfer(dm_src, hbm_t, sizes, m)
+    assert tp_ld.kind == spacetime.TransferKind.DMA_COPY and isinstance(tp_ld.items[0], work.Hbm)
+    assert tp_st.kind == spacetime.TransferKind.DMA_COPY and isinstance(tp_st.items[0], work.Hbm)
+
+    trf_same = TrfTensor(
+        name="x_trf",
+        scalar=Scalar.F8E4M3,
+        chip=chip,
+        cluster=cl_b,
+        slice=sl_k32,
+        lane=Broadcast(size=1),
+        element=el_row,
+    )
+    tp_trf = spacetime.derive_transfer(dm_src, trf_same, sizes, m)
+    assert tp_trf.kind == spacetime.TransferKind.DIRECT
+    assert len(tp_trf.items) == 1 and isinstance(tp_trf.items[0], work.Sram)
+    assert tp_trf.items[0].slice_bytes == trf_same.slice_size(sizes)
+
+    dm_b1 = dm_src.model_copy(update={"slice": sl_b1})
+    tp_b1 = spacetime.derive_transfer(dm_src, dm_b1, sizes, m)
+    assert tp_b1.kind == spacetime.TransferKind.SWITCH and isinstance(tp_b1.switch, Broadcast1)
+    assert tp_b1.switch == Broadcast1(slice1=4, slice0=8)
+
+    sl_tb_src = Pair(
+        left=Modulo(inner=Symbol(symbol="Row", size=16), modulo=8),
+        right=Modulo(inner=Symbol(symbol="Reduce", size=512), modulo=4),
+    )
+    sl_tb_dst = Pair(
+        left=Broadcast(size=4), right=Modulo(inner=Symbol(symbol="Row", size=16), modulo=8)
+    )
+    tp_tb = spacetime.derive_transfer(
+        dm_src.model_copy(update={"slice": sl_tb_src}),
+        dm_src.model_copy(update={"slice": sl_tb_dst}),
+        sizes,
+        m,
+    )
+    assert tp_tb.kind == spacetime.TransferKind.SWITCH and isinstance(
+        tp_tb.switch, TransposedBroadcast1
+    )
+
+    dm_it_src = dm_src.model_copy(
+        update={
+            "slice": Modulo(inner=Symbol(symbol="Reduce", size=512), modulo=32),
+            "element": el_row,
+        }
+    )
+    dm_it_dst = dm_src.model_copy(
+        update={
+            "slice": Modulo(inner=Symbol(symbol="Row", size=16), modulo=16),
+            "element": Symbol(symbol="Reduce", size=512),
+        }
+    )
+    tp_it = spacetime.derive_transfer(dm_it_src, dm_it_dst, sizes, m)
+    assert tp_it.kind == spacetime.TransferKind.SWITCH and isinstance(tp_it.switch, InterTranspose)
+
+    dm_mc = dm_src.model_copy(
+        update={
+            "slice": Broadcast(size=32),
+            "element": Pair(left=el_row, right=Symbol(symbol="Reduce", size=512)),
+        }
+    )
+    tp_mc = spacetime.derive_transfer(dm_src, dm_mc, sizes, m)
+    assert tp_mc.kind == spacetime.TransferKind.HBM_MULTICAST and tp_mc.switch is None
+    assert len(tp_mc.items) == 2 and all(isinstance(it, work.Hbm) for it in tp_mc.items)
+
+    dm_kcl = dm_src.model_copy(update={"cluster": cl_k})
+    dm_ocl = dm_src.model_copy(update={"cluster": cl_cols})
+    tp_cs = spacetime.derive_transfer(dm_kcl, dm_ocl, sizes, m)
+    assert tp_cs.kind == spacetime.TransferKind.CLUSTER_SWAP
+    assert any(isinstance(it, work.Switch) for it in tp_cs.items)
+    assert any(isinstance(it, work.Sram) and it.cross_cluster for it in tp_cs.items)

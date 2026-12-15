@@ -10,7 +10,7 @@ from ...machine import Compiler
 from . import law
 from .assignment import Choice
 from .law import AllowedKind, ResourceId, ShiftScope
-from .loops import HoistKind, RunSite
+from .loops import HoistKind, RunSite, carry_edges
 from .model import Parameters
 
 __all__ = ["allowed_laws", "capacity_laws", "duration_laws", "precedence_laws"]
@@ -94,12 +94,13 @@ def precedence_laws(
             src = int(t.producer)
             if src >= 0 and (src != dst or t.recurrent):
                 add("dep", src, dst, int(t.recurrent))
+    for src, dst in carry_edges(sites, by_bind):
+        add("carry", src, dst, 1)
     for i, op in enumerate(ops):
         if not op.inner_shift:
             continue
         loop = sites[i].enclosing[-1]
-        members = [m for m, st in enumerate(sites) if loop in st.enclosing]
-        for m in members:
+        for m in (m for m, st in enumerate(sites) if loop in st.enclosing):
             for use in ops[m].inputs:
                 p = int(tensors[int(use.tensor)].producer)
                 if p >= 0 and loop not in sites[p].enclosing:
@@ -108,11 +109,8 @@ def precedence_laws(
                 if loop not in sites[after].enclosing:
                     add("iexit", i, after)
     for dst, site in enumerate(sites):
-        if (
-            site.prev_end_bind
-            and (prev := by_bind.get(site.prev_end_bind)) is not None
-            and prev != dst
-        ):
+        prev = by_bind.get(site.prev_end_bind) if site.prev_end_bind else None
+        if prev is not None and prev != dst:
             add("phase", prev, dst)
     prev_ends = {site.prev_end_bind for site in sites if site.prev_end_bind}
     for src, site in enumerate(sites):

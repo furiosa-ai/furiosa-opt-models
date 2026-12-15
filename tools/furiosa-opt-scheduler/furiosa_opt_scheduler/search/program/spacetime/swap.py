@@ -1,68 +1,21 @@
-"""Loop-interchange legality, AST swaps, and SpaceTime projection helpers."""
+"""Loop-interchange legality and AST swap helpers."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import TYPE_CHECKING
 
 from ....ir.schedule import Branch, Each, Index, IteratorKind, Run, Step
 from ..model import AxisSwap
-
-if TYPE_CHECKING:
-    from . import SpaceTime
 
 __all__ = [
     "can_swap",
     "fresh_loop_var",
     "map_runs",
-    "project_steps",
     "swap_once",
     "swap_pair",
     "swappable_pairs",
     "used_loop_vars",
 ]
-
-
-def project_steps(
-    steps: tuple[Step, ...],
-    enc: tuple[Each, ...],
-    mappings: tuple[SpaceTime, ...],
-    cursor: int,
-) -> tuple[tuple[Step, ...], int]:
-    """Pure functional projection of `SpaceTime` coordinates onto a step tuple."""
-    out: list[Step] = []
-    pos_idx = cursor
-    for step in steps:
-        if isinstance(step, Run):
-            st = mappings[pos_idx]
-            pos_idx += 1
-            by_var = {e.var: t.shift for e in enc for t in st.time if t.axis == e.axis}
-            pos = tuple(
-                Index(var=p.var, shift=by_var[p.var])
-                if isinstance(p, Index) and p.var in by_var
-                else p
-                for p in step.position
-            )
-            out.append(step.model_copy(update={"position": pos}))
-        elif isinstance(step, Each):
-            lo = pos_idx
-            sub, pos_idx = project_steps(step.body, (*enc, step), mappings, pos_idx)
-            used = mappings[lo:pos_idx]
-            tile = next((t.tile for m in used for t in m.time if t.axis == step.axis), step.tile)
-            hoist, kept, k = list[Step](), list[Step](), 0
-            for child in sub:
-                if isinstance(child, Run) and all(ta.axis != step.axis for ta in used[k].time):
-                    hp = tuple(p for p in child.position if getattr(p, "var", None) != step.var)
-                    hoist.append(child.model_copy(update={"position": hp}))
-                else:
-                    kept.append(child)
-                k += isinstance(child, Run)
-            out.extend((*hoist, step.model_copy(update={"tile": tile, "body": tuple(kept)})))
-        else:
-            tb, pos_idx = project_steps(step.then_body, enc, mappings, pos_idx)
-            eb, pos_idx = project_steps(step.else_body, enc, mappings, pos_idx)
-            out.append(step.model_copy(update={"then_body": tb, "else_body": eb}))
-    return tuple(out), pos_idx
 
 
 def map_runs(

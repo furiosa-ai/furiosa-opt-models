@@ -113,10 +113,12 @@ def floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine) ->
                     if step.tile is not None and step.tile > narrow:
                         has_ext = step.axis in extents or step.count in extents or solo_tiled
                         ext = extents.get(step.axis, extents.get(step.count, solo_ext))
-                        if has_ext and 0 < ext < step.tile:
+                        if has_ext and ext > 0:
+                            trips = (ext + step.tile - 1) // step.tile
                             grps = (ext + narrow - 1) // narrow
                             t_grps = (step.tile + narrow - 1) // narrow
-                            nxt = (*active, (step.axis, grps / t_grps))
+                            if grps < trips * t_grps:
+                                nxt = (*active, (step.axis, grps / (trips * t_grps)))
                     walk_scales(step.body, nxt)
                 case Branch():
                     take = extents.get(step.axis, 0) <= step.threshold

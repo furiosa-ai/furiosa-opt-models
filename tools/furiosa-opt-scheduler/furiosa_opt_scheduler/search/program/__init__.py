@@ -18,6 +18,7 @@ from .loops import HoistKind, RunSite
 from .model import (
     Axis,
     AxisRange,
+    AxisSplit,
     AxisSwap,
     BuildOptions,
     Envelope,
@@ -35,13 +36,20 @@ from .model import (
     Variables,
     resolve_target,
 )
-from .spacetime import SpaceTime, TimeAxis, split_axis, split_plans
+from .spacetime import (
+    ScheduleMapping,
+    SequenceMapping,
+    TensorMapping,
+    split_axis,
+    split_plans,
+)
 
 __all__ = [
     "AllowedKind",
     "Assignment",
     "Axis",
     "AxisRange",
+    "AxisSplit",
     "AxisSwap",
     "BuildOptions",
     "Choice",
@@ -58,16 +66,17 @@ __all__ = [
     "Program",
     "ResourceId",
     "RunSite",
+    "ScheduleMapping",
+    "SequenceMapping",
     "ShapeCost",
     "ShapeId",
     "ShapeTiming",
-    "SpaceTime",
     "Target",
     "Tensor",
     "TensorChoice",
     "TensorId",
+    "TensorMapping",
     "TensorUse",
-    "TimeAxis",
     "Variables",
     "assignment",
     "build",

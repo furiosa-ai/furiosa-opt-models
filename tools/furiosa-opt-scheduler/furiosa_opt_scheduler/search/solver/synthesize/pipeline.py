@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 
-from ....ir.schedule import At, Each, Index, Run, Step
+from ....ir.schedule import At, Each, Operand, Run, Step
 from .epilogue import (
     EpilogueFrame,
     collect_locals,
@@ -14,89 +13,108 @@ from .epilogue import (
     replace_loop_pos,
     select_consumers,
 )
-from .order import PlanMap, lookup_plan
 from .pingpong import pack_tuple, pingpong_each
+from .project import LoopShift, collect_uses, make_loop_shift, unpack_names
+from .shift import ShiftedRun, collect_shifted
 
-__all__ = ["ShiftedRun", "collect_shifted", "pack_tuple", "pipeline_each"]
-
-
-@dataclass(frozen=True, slots=True)
-class ShiftedRun:
-    """One shifted producer `Run` inside an `Each` loop paired with its positive `shift`."""
-
-    run: Run
-    shift: int
-    in_trf: bool = False
-
-    @property
-    def base_bind(self) -> str:
-        return self.run.bind.removesuffix("_next")
-
-    @property
-    def base_output(self) -> str:
-        return self.run.output.removesuffix("_next")
-
-    def is_pure_prefetch(self, body_locals: frozenset[str]) -> bool:
-        """Returns `True` for a `shift == 1` prefetch independent of loop-local activations."""
-        return self.shift == 1 and not any(opnd.name in body_locals for opnd in self.run.operands)
-
-
-def collect_shifted(
-    steps: tuple[Step, ...], plans: PlanMap, loop_var: str
-) -> tuple[ShiftedRun, ...]:
-    """Collects `Run` nodes shifted along `loop_var`."""
-    out: list[ShiftedRun] = []
-    for step in steps:
-        if isinstance(step, Run):
-            p = lookup_plan(plans, step)
-            if (
-                p is not None
-                and p.shift > 0
-                and any(
-                    isinstance(c, Index) and c.var == loop_var and c.shift > 0
-                    for c in step.position
-                )
-            ):
-                in_trf = p.choice.trf_live_to_consumers or any(c.trf > 0 for c in p.choice.costs)
-                out.append(ShiftedRun(step, p.shift, in_trf))
-        elif isinstance(step, Each):
-            out.extend(collect_shifted(step.body, plans, loop_var))
-        else:
-            out.extend(collect_shifted(step.then_body, plans, loop_var))
-    return tuple(out)
+__all__ = [
+    "LoopShift",
+    "ShiftedRun",
+    "collect_shifted",
+    "make_loop_shift",
+    "pack_tuple",
+    "pipeline_each",
+]
 
 
 def pipeline_each(
     each: Each, shifted: Sequence[ShiftedRun], pingpong: bool = False
-) -> tuple[Each, tuple[Run, ...], tuple[Step, ...], str | None]:
+) -> tuple[Each, tuple[Step, ...], tuple[Step, ...], str | None]:
     """Synthesizes `1+n+1` prologues, carry tuples, epilogues, or 2-step TRF ping-pong."""
     body_locals = collect_locals(each.body)
+    local_scope = body_locals | frozenset(unpack_names(each.carry))
     if (
         pingpong
         and each.tile is None
         and any(item.in_trf for item in shifted)
-        and all(item.is_pure_prefetch(body_locals) for item in shifted)
+        and all(item.is_pure_prefetch(local_scope) for item in shifted)
     ):
-        pp_each, pro_runs = pingpong_each(each, [item.run for item in shifted])
+        pp_runs = [item.run for item in shifted if isinstance(item.run, Run)]
+        pp_each, pro_runs = pingpong_each(each, pp_runs)
         return pp_each, pro_runs, (), None
 
-    prologues: list[Run] = []
+    has_base = each.has_init_carry
+    raw_init = each.init if each.init is not None else each.carry
+    base_init = "Carry::zero()" if raw_init in ("Default::default()", "") else raw_init
+    base_res = each.result or each.carry
+    base_bind = each.bind or (base_res if has_base else None)
+
+    shifted_binds = frozenset(item.run.bind for item in shifted if item.run.bind)
+    unshifted = tuple(
+        s for s in each.body if not (isinstance(s, Run | Each) and s.bind in shifted_binds)
+    )
+    unshifted_uses = collect_uses(unshifted)
+    carried_items = tuple(
+        item
+        for item in shifted
+        if not unshifted or item.shift > 1 or any(nm in unshifted_uses for nm in item.base_names())
+    )
+    carried_binds = frozenset(item.run.bind for item in carried_items if item.run.bind)
+
+    pro_subs: dict[str, str] = {}
+    if each.has_carry:
+        pro_subs[each.carry] = base_init
+        if base_res:
+            pro_subs[base_res] = base_init
+    prologues: list[Step] = []
     init_slots, carry_slots, result_slots = list[str](), list[str](), list[str]()
     exit_by_base: dict[str, tuple[str, ...]] = {}
 
     for item in shifted:
         base, base_out, shift = item.base_bind, item.base_output, item.shift
-        if shift == 1:
+        if shift == 1 and isinstance(item.run, Each):
+            p_bind = f"{base}_init"
+            frame = EpilogueFrame(each.var, At(step=0), "_init")
+            stripped = item.run.model_copy(update={"bind": base})
+            pro_step = remap_step(stripped, frame, pro_subs)
+            prologues.append(pro_step)
+            if item.run.bind:
+                pro_subs[item.run.bind] = p_bind
+            pro_subs[base] = p_bind
+            if item.run.bind is not None and item.run.bind in carried_binds:
+                init_slots.append(p_bind)
+                carry_slots.append(base)
+                result_slots.append(item.run.bind)
+                exit_by_base[base] = (f"{base}_last",)
+        elif shift == 1 and isinstance(item.run, Run):
             p_bind, p_out = f"{base}_init", f"{base_out}_init"
+            p_outs = tuple(f"{o.removesuffix('_next')}_init" for o in item.run.outputs)
+            ops = tuple(
+                Operand(name=pro_subs.get(o.name, o.name), access=o.access)
+                for o in item.run.operands
+            )
+            moves = tuple(pro_subs.get(m, m) for m in item.run.move_operands)
             pos = replace_loop_pos(item.run.position, each.var, At(step=0))
             prologues.append(
-                item.run.model_copy(update={"bind": p_bind, "output": p_out, "position": pos})
+                item.run.model_copy(
+                    update={
+                        "bind": p_bind, "output": p_out, "outputs": p_outs,
+                        "position": pos, "operands": ops, "move_operands": moves,
+                    }
+                )
+            )  # fmt: skip
+            pro_subs.update(
+                {item.run.bind: p_bind, item.run.output: p_out, base: p_bind, base_out: p_out}
             )
-            init_slots.append(p_bind)
-            carry_slots.append(base)
-            result_slots.append(item.run.bind)
-            exit_by_base[base] = (f"{base}_last",)
-        else:
+            for old_o, new_o in zip(item.run.outputs, p_outs, strict=True):
+                pro_subs[old_o] = new_o
+                pro_subs[old_o.removesuffix("_next")] = new_o
+            if item.run.bind in carried_binds:
+                init_slots.append(p_bind)
+                carry_slots.append(base)
+                result_slots.append(item.run.bind)
+                exit_by_base[base] = (f"{base}_last",)
+        elif isinstance(item.run, Run):
             p_binds = [f"{base}_init_{k}" for k in range(shift)]
             for k, p_bind in enumerate(p_binds):
                 pos = replace_loop_pos(item.run.position, each.var, At(step=k))
@@ -111,23 +129,23 @@ def pipeline_each(
             result_slots.extend([*pipe_names[1:], item.run.bind])
             exit_by_base[base] = tuple(f"{base}_last_{k}" for k in range(shift))
 
-    drain_shifted = tuple(item for item in shifted if not item.is_pure_prefetch(body_locals))
-    drain_set = frozenset(item.base_bind for item in drain_shifted)
-    shifted_binds = frozenset(item.run.bind for item in shifted)
-    drain_names = frozenset(
-        name for item in drain_shifted for name in (item.base_bind, item.base_output)
+    drain_shifted = tuple(item for item in shifted if not item.is_pure_prefetch(local_scope))
+    is_cut = bool(drain_shifted) and max(item.shift for item in shifted) == 1
+    drain_carried = carried_items if is_cut else drain_shifted
+    drain_set = frozenset(item.base_bind for item in drain_carried)
+    drain_names = frozenset(nm for item in drain_carried for nm in item.base_names())
+    consumers = (
+        unshifted
+        if is_cut
+        else select_consumers(each.body, drain_names, shifted_binds)
+        if drain_carried
+        else ()
     )
-    consumers = select_consumers(each.body, drain_names, shifted_binds) if drain_shifted else ()
-    has_base = each.has_init_carry
-    raw_init = each.init if each.init is not None else each.carry
-    base_init = "Carry::zero()" if raw_init in ("Default::default()", "") else raw_init
-    base_res = each.result or each.carry
-    base_bind = each.bind or (base_res if has_base else None)
 
     epilogue_list: list[Step] = []
     final_bind: str | None = None
-    if consumers and drain_shifted:
-        max_shift = max(item.shift for item in drain_shifted)
+    if consumers and drain_carried:
+        max_shift = max(item.shift for item in drain_carried)
         carry_val = base_bind
         for stage in range(max_shift):
             suf = "_last" if max_shift == 1 else f"_last_{stage}"
@@ -135,40 +153,39 @@ def pipeline_each(
             subs: dict[str, str] = {}
             if each.has_carry and carry_val is not None:
                 subs[each.carry] = carry_val
-            for item in drain_shifted:
+            for item in drain_carried:
                 slots = exit_by_base[item.base_bind]
                 slot = slots[min(stage, len(slots) - 1)]
-                subs[item.base_bind] = slot
-                subs[item.base_output] = slot
+                for nm in item.base_names():
+                    subs[nm] = slot
             for step in consumers:
                 remapped = remap_step(step, frame, subs)
                 epilogue_list.append(remapped)
                 if isinstance(step, Run) and isinstance(remapped, Run):
-                    subs[step.bind] = remapped.bind
-                    subs[step.output] = remapped.output
+                    subs[step.bind], subs[step.output] = remapped.bind, remapped.output
                     for old_o, new_o in zip(step.outputs, remapped.outputs, strict=True):
                         subs[old_o] = new_o
                     final_bind = remapped.bind
                 elif isinstance(step, Each) and isinstance(remapped, Each) and remapped.bind:
-                    if step.bind:
-                        subs[step.bind] = remapped.bind
-                    final_bind = remapped.bind
+                    for old_b, new_b in zip(
+                        unpack_names(step.bind), unpack_names(remapped.bind), strict=False
+                    ):
+                        subs[old_b] = new_b
+                    final_bind = unpack_names(remapped.bind)[0]
+            final_bind = subs.get(base_res, final_bind)
             if final_bind is not None:
                 carry_val = final_bind
 
     epilogues = tuple(epilogue_list)
-    carried = frozenset(
-        (
-            *((base_bind,) if base_bind is not None else ()),
-            *(slot for item in drain_shifted for slot in exit_by_base[item.base_bind]),
-        )
-    )
+    carried = frozenset((
+        *((base_bind,) if base_bind is not None else ()),
+        *(slot for item in drain_carried for slot in exit_by_base[item.base_bind]),
+    ))  # fmt: skip
     if epilogues and epilogue_unbound(epilogues, body_locals, carried):
         epilogues, final_bind = (), None
-
     exit_slots = [
         slot if (epilogues and item.base_bind in drain_set) else "_"
-        for item in shifted
+        for item in carried_items
         for slot in exit_by_base[item.base_bind]
     ]
     if has_base:
@@ -180,9 +197,7 @@ def pipeline_each(
         }
     else:
         upd = {
-            "init": pack_tuple(init_slots),
-            "carry": pack_tuple(carry_slots),
-            "result": pack_tuple(result_slots),
-            "bind": pack_tuple(exit_slots),
-        }
+            "init": pack_tuple(init_slots), "carry": pack_tuple(carry_slots),
+            "result": pack_tuple(result_slots), "bind": pack_tuple(exit_slots),
+        }  # fmt: skip
     return each.model_copy(update=upd), tuple(prologues), epilogues, final_bind

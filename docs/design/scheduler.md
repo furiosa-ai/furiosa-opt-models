@@ -92,16 +92,20 @@ Prose, equations, and code share seven canonical terms, one `Demand`, and four `
 | `Law` | Four-variant constraint union: `Duration`, `Precedence`, `Capacity`, `Allowed` |
 | `Assignment` | Witness mapping each operation to $(\mathrm{choice}, \mathrm{shift})$ and each shape to timing and modulo bounds |
 
-### Space-time duality and loop topologies
+### Sequence Mapping, Tensor Mapping, and Method
 
 External schedules keep readable `Each`, `Branch`, and `Run` blocks.
-Internally, every operation lifts losslessly into a `SpaceTime(time, space)` coordinate pairing ordered outer-to-inner temporal axes (`TimeAxis`, where an absent inner axis marks hoisting) with its spatial `Tensor` layout (`Chip`, `Cluster`, `Slice`, `InSlice`).
+Internally, every operation lifts losslessly into one 3-axis model built on a single `Mapping` algebra (`Symbol`, `Stride`, `Modulo`, `Pair`, `Broadcast`, `At`, `Shift`):
 
-Three structural transforms operate on this representation while preserving `quote(render(ir)) == ir`:
+- **Sequence Mapping (`SequenceMapping`):** represents each operation's exact execution coordinate as a `Mapping` — `Each` loops as `Symbol` / `Stride` (`Row / 64`), modulo pipeline offsets as `Shift(axis, offset)` (`Layer + Shift(1)`), and interleaved phase, branch-arm, and statement order as `At(index)` (`At(0)`, `At(1)`). Shared outer `At(k)` fuses operations into one loop; distinct `At(k)` fissions them or inserts an untiled middle phase.
+- **Tensor Mapping (`TensorMapping`):** assigns each tensor's 5-level device residency (`HbmTensor`, `DmTensor`, `TrfTensor`, `VrfTensor` over `Chip`, `Cluster`, `Slice`, `[Lane,] Element`) using the same `Mapping` algebra. `ScheduleMapping(sequence, tensor)` pairs both coordinates with a 1:1 lossless round-trip to `ScheduleIr`.
+- **Method (`Transfer` and compute realization):** algebraic `TensorMapping` deltas (`(src, dst)`) derive the required transfer method, `SwitchConfig`, and `work` items directly — `Direct` (`0` cost on identity; `8 B/cy/slice` `work.Sram` on per-slice `DM -> TRF/VRF`), `DmaCopy` (`HBM <-> DM`), intra-cluster `Switch` (`Broadcast1`, `TransposedBroadcast1`, `InterTranspose`, or `HbmMulticast` fallback when switch constraints fail), and `ClusterSwap` across clusters. For contractions, CP-SAT evaluates `(Cluster = Cols | Reduce, TrfOperand = Act | Weight)` realizations priced by these derived deltas.
+
+Three structural transforms operate on `ScheduleMapping` while preserving `quote(render(ir)) == ir`:
 
 - **Axis split:** turns a spatial axis into a tiled temporal `Each` loop, adding carry accumulation on `Reduction` axes.
 - **Loop interchange:** permutes adjacent `Parallel` nested loops (such as row groups and output tiles) while rejecting `Reduction` swaps.
-- **Loop fission:** splits independent phases across separate loops when combined pressure exceeds SRAM or register limits.
+- **Loop fission:** splits independent phases across separate `At(k)` loops when combined pressure exceeds SRAM or register limits.
 
 Disjunctive topology search evaluates candidate loop nests soundly.
 Only `ProvenInfeasible` topologies are excluded; any `Unknown` topology contributes its dual bound to $L_{\mathrm{global}}$ and demotes the outcome from `Optimal` to `Bounded`:
@@ -249,13 +253,13 @@ Soundness ("every emitted schedule is legal and satisfies $\mathrm{floor}(s) \le
 | --- | --- |
 | `test_architecture.py` | Layer DAG, TCB isolation (zero `ortools` in `search/`), and module hygiene gates |
 | `test_formal.py` | Exhaustive small-graph oracles, CP-SAT/verifier equivalence, and Hypothesis fuzzing |
-| `test_contracts.py` | Boundary parsers, `SpaceTime`/`ScheduleIr` round-trips, `cost/`, `refine/`, and CLI contracts |
+| `test_contracts.py` | Boundary parsers, `ScheduleMapping`/`ScheduleIr` round-trips, `TensorMapping` deltas, `cost/`, `refine/`, and CLI contracts |
 | `test_verification.py` | End-to-end verification across the four axes below |
 
 1. **SOTA inclusion:** concrete assignments for all six canonical schedules — Weight-in-TRF via loop interchange, Act-in-TRF, `shift = 1` cross-layer prefetch, multi-phase loop fission, DM-resident layer carry, and decode/prefill `Branch` with `HbmBus` contention — pass `verify()`.
 2. **CEGIS completeness and ambiguity:** disabling a search axis triggers `CoverageGap`, and `classify` separates all five verdicts including `Ambiguous` with competing hypotheses and a discriminating experiment. Decision fidelity is pinned directly by `ranking_accuracy` and `delta_error`.
 3. **Physics floor and compiler debt:** $\mathrm{floor}(s) \le P_s$ holds across all corners, and the floor ladder satisfies $F_0 \le F_1 \le F_2 \le F_3 \le F_4 \le U$. Relaxing DM produces a non-zero gain witness when DM binds, and adding `Compiler` reserve exposes `compiler_gap` without altering the physics floor.
-4. **Disjunctive optimality and general modulo:** `SpaceTime` round-trips losslessly, `solve` selects the faster interchanged loop order, and relative minimax regret avoids floor-ratio distortion. Breakpoint sweeps split non-monotonic sawtooth curves, and generalized $(q, r)$ wraps and finite-layer latency match across solver and verifier.
+4. **Disjunctive optimality and general modulo:** `ScheduleMapping` round-trips loops, `At` phases, and `Shift` offsets losslessly, `solve` selects the faster interchanged loop order and contraction `TensorMapping`, and relative minimax regret avoids floor-ratio distortion. Breakpoint sweeps split non-monotonic sawtooth curves, and generalized $(q, r)$ wraps and finite-layer latency match across solver and verifier.
 
 ## 8. Rejected alternatives
 

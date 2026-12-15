@@ -2,18 +2,18 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-
-from ....ir.schedule import At, Each, Index, Operand, Position, Run, ScheduleIr, Step
-from ....ir.schedule import layout as ly
-from ...program import Assignment, Program, loops
-from . import epilogue, order, pipeline
+from ....ir.schedule import At, Each, Operand, Run, ScheduleIr, Step
+from ...program import Assignment, Program
+from . import epilogue, order, pipeline, project
 from .epilogue import elide_loop_steps
 from .order import PlanMap, RunPlan, lookup_plan, order_bundles, order_runs
 from .pipeline import collect_shifted, pack_tuple, pipeline_each
+from .project import LoopShift, hoisted_carry, make_loop_shift, project_run
+from .shift import shift_nested_each
 
 __all__ = [
-    "PlanMap", "RunPlan", "apply_assignment", "epilogue", "order", "pack_tuple", "pipeline",
+    "PlanMap", "RunPlan", "apply_assignment", "epilogue", "order", "pack_tuple",
+    "pipeline", "project",
 ]  # fmt: skip
 
 
@@ -35,7 +35,10 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
     count_bounds = {nm: b for _, nm, b in schedule.counts if b is not None}
 
     def rewrite_block(
-        steps: tuple[Step, ...], outer_var: str | None, cur_var: str | None
+        steps: tuple[Step, ...],
+        outer_var: str | None,
+        cur_var: str | None,
+        lshift: LoopShift | None = None,
     ) -> tuple[tuple[Step, ...], Run | None, Run | None, dict[str, str]]:
         def rewrite_each(
             each: Each,
@@ -45,7 +48,7 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
             tuple[str, str] | None,
         ]:
             eff_outer = outer_var if outer_var is not None else each.var
-            pre_runs, post_steps = list[Run](), list[Step]()
+            pre_steps, post_steps = list[Step](), list[Step]()
             if each.tile is not None:
                 chosen_tile = each.tile
                 cin, cout = hoisted_carry(each, plans, layouts)
@@ -79,26 +82,35 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
                             outer_var is not None and plan.shift > 0 and not plan.inner_shift
                         )
                         if not will_elide and (plan.choice.hoisted or outer_shift):
-                            hr = project_run(child, plans, (eff_outer, each.var), drop_var=each.var)
-                            (post_hoisted if outer_shift else pre_runs).append(hr)
+                            hr = project_run(child, plans, (eff_outer, each.var), each.var, lshift)
+                            (post_hoisted if outer_shift else pre_steps).append(hr)
                             continue
                     kept.append(child)
-                new_body, _, _, body_ren = rewrite_block(tuple(kept), eff_outer, each.var)
-                post_steps.extend(order_runs(post_hoisted, plans))
                 eff_carry = cin.bind if has_hc and cin is not None else each.carry
                 raw_res = cout.operands[0].name if has_hc and cout is not None else each.result
+                child_ls = (
+                    lshift
+                    if will_elide
+                    else make_loop_shift(
+                        each, tuple(kept), plans, (eff_carry, raw_res), outer_var is None
+                    )
+                )
+                new_body, _, _, body_ren = rewrite_block(tuple(kept), eff_outer, each.var, child_ls)
+                post_steps.extend(order_runs(post_hoisted, plans))
                 eff_res = body_ren.get(raw_res, raw_res) if raw_res else raw_res
                 if will_elide and not collect_shifted(new_body, plans, each.var):
                     subs = (
                         {eff_carry: eff_init} if (each.has_carry and eff_carry != eff_init) else {}
                     )
-                    e_body = elide_loop_steps(new_body, each.var, chosen_tile, subs)
+                    e_body = elide_loop_steps(new_body, each.var, chosen_tile, subs, each.tile)
                     ren = (
                         (each.bind, eff_res)
                         if (each.bind and eff_res and each.bind != eff_res)
                         else None
                     )
                     return e_body, (cin, cout), ren
+                if chosen_tile != each.tile:
+                    new_body = elide_loop_steps(new_body, "", chosen_tile, {}, each.tile)
                 upd = (
                     {
                         "tile": chosen_tile,
@@ -110,12 +122,18 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
                     if has_hc
                     else {"tile": chosen_tile, "body": new_body, "result": eff_res}
                 )
-                updated = each.model_copy(update=upd)
+                updated, final_b = each.model_copy(update=upd), None
                 if shifted := collect_shifted(new_body, plans, each.var):
-                    updated, prologues, epilogues, _ = pipeline_each(updated, shifted)
-                    pre_runs.extend(prologues)
+                    updated, prologues, epilogues, final_b = pipeline_each(updated, shifted)
+                    pre_steps.extend(prologues)
                     post_steps = [*epilogues, *post_steps]
-                return (*order_runs(pre_runs, plans), updated, *post_steps), (cin, cout), None
+                ren = (
+                    (each.bind, final_b)
+                    if (each.bind and final_b and each.bind != final_b)
+                    else None
+                )
+                ordered_pre = order_bundles(tuple((s,) for s in pre_steps), plans)
+                return (*ordered_pre, updated, *post_steps), (cin, cout), ren
 
             d_cin, d_cout = (
                 hoisted_carry(each, plans, layouts) if outer_var is None else (None, None)
@@ -123,7 +141,20 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
             body_in = (
                 tuple(s for s in each.body if s not in (d_cin, d_cout)) if d_cin else each.body
             )
-            new_body, cin, cout, body_ren = rewrite_block(body_in, eff_outer, each.var)
+            pre_carry = d_cin.bind if d_cin is not None else each.carry
+            pre_res = d_cout.operands[0].name if d_cout is not None else each.result
+            atomic_outer = (
+                outer_var is not None
+                and lshift is not None
+                and lshift.loop_var == outer_var
+                and each.bind in lshift.shifted_names
+            )
+            child_ls = (
+                lshift
+                if atomic_outer
+                else make_loop_shift(each, body_in, plans, (pre_carry, pre_res), outer_var is None)
+            )
+            new_body, cin, cout, body_ren = rewrite_block(body_in, eff_outer, each.var, child_ls)
             if d_cin is not None and d_cout is not None:
                 cin, cout = d_cin, d_cout
             base_bind, base_carry, base_res = each.bind, each.carry, each.result
@@ -133,7 +164,7 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
             hoisted_store: Run | None = None
             if outer_var is None and cin is not None and cout is not None:
                 init_nm = f"{cin.bind}_init"
-                pre_runs.append(
+                pre_steps.append(
                     cin.model_copy(
                         update={"bind": init_nm, "output": init_nm, "position": (At(step=0),)}
                     )
@@ -148,19 +179,27 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
                 )
                 cin, cout = None, None
             upd = {"body": new_body, "init": base_init, "carry": base_carry, "result": base_res}
-            updated = each.model_copy(update=upd)
+            updated, final_bind = each.model_copy(update=upd), None
             if shifted := collect_shifted(new_body, plans, each.var):
                 cnt_b = count_bounds.get(each.count)
                 pp = outer_var is not None and cnt_b is not None and cnt_b >= 2 and cnt_b % 2 == 0
                 updated, prologues, epilogues, final_bind = pipeline_each(updated, shifted, pp)
-                pre_runs.extend(prologues)
+                pre_steps.extend(prologues)
                 post_steps.extend(epilogues)
                 if hoisted_store is not None and final_bind is not None:
                     store_ops = (Operand(name=final_bind), *hoisted_store.operands[1:])
                     hoisted_store = hoisted_store.model_copy(update={"operands": store_ops})
+            if atomic_outer and lshift is not None:
+                updated, pre_steps = shift_nested_each(updated, lshift, pre_steps)
             if hoisted_store is not None:
                 post_steps.append(hoisted_store)
-            return (*order_runs(pre_runs, plans), updated, *post_steps), (cin, cout), None
+            ren = (
+                (each.bind, final_bind)
+                if (hoisted_store is None and each.bind and final_bind and each.bind != final_bind)
+                else None
+            )
+            ordered_pre = order_bundles(tuple((s,) for s in pre_steps), plans)
+            return (*ordered_pre, updated, *post_steps), (cin, cout), ren
 
         out, bundles = list[Step](), list[tuple[Step, ...]]()
         carry_pair: tuple[Run | None, Run | None] = (None, None)
@@ -175,7 +214,7 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
             if renames:
                 step = elide_loop_steps((step,), "", 0, renames)[0]
             if isinstance(step, Run):
-                bundles.append((project_run(step, plans, (outer_var, cur_var), drop_var=None),))
+                bundles.append((project_run(step, plans, (outer_var, cur_var), None, lshift),))
             elif isinstance(step, Each):
                 bundle, pair, ren = rewrite_each(step)
                 if pair[0] is not None and pair[1] is not None:
@@ -185,60 +224,11 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
                 bundles.append(bundle)
             else:
                 flush()
-                tb, _, _, _ = rewrite_block(step.then_body, outer_var, cur_var)
-                eb, _, _, _ = rewrite_block(step.else_body, outer_var, cur_var)
+                tb, _, _, _ = rewrite_block(step.then_body, outer_var, cur_var, lshift)
+                eb, _, _, _ = rewrite_block(step.else_body, outer_var, cur_var, lshift)
                 out.append(step.model_copy(update={"then_body": tb, "else_body": eb}))
         flush()
         return tuple(out), carry_pair[0], carry_pair[1], renames
 
     body, _, _, _ = rewrite_block(schedule.body, outer_var=None, cur_var=None)
     return schedule.model_copy(update={"body": body})
-
-
-def hoisted_carry(
-    each: Each, plans: PlanMap, layouts: Mapping[str, ly.Tensor]
-) -> tuple[Run | None, Run | None]:
-    """Finds a hoisted `(load, store)` carry pair inside loop `each`."""
-    cin, cout = None, None
-    for step in each.body:
-        if not isinstance(step, Run) or not (p := lookup_plan(plans, step)) or not p.choice.hoisted:
-            continue
-        ops = step.operands
-        if loops.is_load(step, layouts) and len(ops) == 1 and ops[0].name == each.carry:
-            cin = step
-        elif (
-            loops.is_store(step, layouts)
-            and step.bind == each.result
-            and len(ops) == 2 and ops[1].name == each.carry
-        ):  # fmt: skip
-            cout = step
-    return (cin, cout) if cin is not None and cout is not None else (None, None)
-
-
-def project_run(
-    run: Run,
-    plans: PlanMap,
-    loop_vars: tuple[str | None, str | None],
-    drop_var: str | None,
-) -> Run:
-    """Projects solved execution unit and modulo shift onto one `Run`."""
-    if (plan := lookup_plan(plans, run)) is None:
-        return run
-    outer_var, cur_var = loop_vars
-    shift_var = cur_var if plan.inner_shift else outer_var
-    pos, shifted = list[Position](), False
-    for coord in run.position:
-        if drop_var is not None and isinstance(coord, Index) and coord.var == drop_var:
-            continue
-        if plan.shift > 0 and shift_var and isinstance(coord, Index) and coord.var == shift_var:
-            pos.append(Index(var=coord.var, shift=plan.shift))
-            shifted = True
-        else:
-            pos.append(coord)
-    if plan.shift > 0 and shift_var and not shifted:
-        pos.append(Index(var=shift_var, shift=plan.shift))
-        shifted = True
-    suf = "_next" if shifted else ""
-    tu = plan.choice.unit if (plan.dual_unit or run.tu is not None) else run.tu
-    upd = {"bind": run.bind + suf, "output": run.output + suf, "tu": tu, "position": tuple(pos)}
-    return run.model_copy(update=upd)

@@ -43,14 +43,27 @@ def build(
     opts = options or BuildOptions()
     resolved = resolve_target(target)
     layouts = {t.name: t for t in schedule.tensors}
+    orig_axes: frozenset[str] = frozenset()
+    lifted_origins: dict[str, tuple[Each, int]] = {}
     if opts.floor_schedule is not None:
-        orig_sites, _, _ = loops.collect_sites(
+        orig_sites, _, orig_tiled = loops.collect_sites(
             opts.floor_schedule.body,
             opts.floor_schedule.counts,
             {t.name: t for t in opts.floor_schedule.tensors},
         )
         visa = visa.join([site.run for site in orig_sites])
+        orig_axes = frozenset(e.axis for e in orig_tiled)
+        lifted_origins = {
+            s.run.named: (orig_tiled[s.tiled_id], len(orig_tiled))
+            for s in orig_sites
+            if s.tiled_id is not None
+        }
     sites, has_loop, tiled = loops.collect_sites(schedule.body, schedule.counts, layouts)
+    split_axes: frozenset[str] = (
+        frozenset(e.axis for e in tiled) - orig_axes
+        if opts.floor_schedule is not None
+        else frozenset()
+    )
     visa = visa.join([site.run for site in sites])
     sites.sort(key=lambda site: (site.run.named, site.run.bind))
 
@@ -111,15 +124,15 @@ def build(
         )
         op_list.append(
             Operation(
-                id=OperationId(i),
-                named=run.named,
-                op=run.op,
-                axes=run.axes,
-                inputs=inputs,
-                output=tids[run.output],
-                legal_units=units,
-                role=run.role,
-            )
+                OperationId(i),
+                run.named,
+                run.op,
+                run.axes,
+                inputs,
+                tids[run.output],
+                units,
+                run.role,
+            )  # fmt: skip
         )
     c_bounds = {k: max(1, b) for ax, nm, b in schedule.counts if b is not None for k in (ax, nm)}
 
@@ -149,7 +162,7 @@ def build(
         if not enc:
             return False
         inner = enc[-1]
-        if len(enc) < 2 and not run.operands:
+        if len(enc) < 2 and not run.operands and inner.tile is None:
             return False
         if run not in inner.body or run.bind == inner.result or run.output == inner.result:
             return False
@@ -166,16 +179,16 @@ def build(
 
     operations = tuple(
         Operation(
-            id=op.id,
-            named=op.named,
-            op=op.op,
-            axes=op.axes,
-            inputs=op.inputs,
-            output=op.output,
-            legal_units=op.legal_units,
-            role=op.role,
-            inner_shift=is_inner_shift(i),
-        )
+            op.id,
+            op.named,
+            op.op,
+            op.axes,
+            op.inputs,
+            op.output,
+            op.legal_units,
+            op.role,
+            is_inner_shift(i),
+        )  # fmt: skip
         for i, op in enumerate(op_list)
     )
     tensors = tuple(
@@ -202,26 +215,17 @@ def build(
         Axis(name=entry.axis, capacity=max(1, entry.span.stop - 1)) for entry in envelope.axes
     )
     tile_env = opts.tile_envelope or envelope
-    tile_opts = tuple(loops.tile_candidates(each, tile_env, len(tiled)) for each in tiled)
-    domain = ch_mod.ChoiceDomain(
-        tiled=tiled,
-        tile_opts=tile_opts,
-        shapes=raw_shapes,
-        envelope=envelope,
-        machine=resolved.machine,
-        has_loop=has_loop,
-        count_bounds=c_bounds,
-        dm_limit=resolved.compiler.dm_limit(resolved.machine),
+    narrow = resolved.machine.chip.cluster.pe.tu.te.narrow_rows
+    tile_opts = tuple(
+        loops.tile_candidates(e, tile_env, len(tiled), narrow, layouts) for e in tiled
     )
+    domain = ch_mod.ChoiceDomain(
+        tiled, tile_opts, raw_shapes, envelope, resolved.machine, has_loop,
+        c_bounds, resolved.compiler.dm_limit(resolved.machine), split_axes, lifted_origins,
+    )  # fmt: skip
     op_choices = ch_mod.build_choices(sites, operations, visa, layouts, domain)
     params = Parameters(
-        operations=operations,
-        tensors=tensors,
-        axes=axes,
-        resources=RESOURCE_LABELS,
-        choices=op_choices,
-        shapes=shapes,
-        machine=resolved.machine,
+        operations, tensors, axes, RESOURCE_LABELS, op_choices, shapes, resolved.machine
     )
     laws = tuple(
         chain(
@@ -236,13 +240,8 @@ def build(
     )
     shift_max = max((ch.shift_max for chs in op_choices for ch in chs), default=0)
     return Program(
-        parameters=params,
-        variables=Variables(tile_domains=tile_domains, shift_max=shift_max),
-        laws=laws,
-        objective=Objective(
-            shape_floors=shapes,
-            corner_targets=opts.corner_targets,
-            metric=opts.metric,
-            layers=opts.layers,
-        ),
+        params,
+        Variables(tile_domains=tile_domains, shift_max=shift_max),
+        laws,
+        Objective(shapes, opts.corner_targets, opts.metric, opts.layers),
     )

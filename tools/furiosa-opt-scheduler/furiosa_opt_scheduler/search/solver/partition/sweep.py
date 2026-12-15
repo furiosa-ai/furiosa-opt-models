@@ -30,6 +30,12 @@ class ChoicePoint(NamedTuple):
     shift_max: int = 0
     group_rows: int = 0
     bus: MemoryContention = MemoryContention.UNCONTENDED
+    layout_key: tuple[str, str] = ("", "")
+
+    @classmethod
+    def from_choice(cls, c: Choice) -> ChoicePoint:
+        lk = (c.mapping.cluster, c.mapping.trf_operand) if c.mapping is not None else ("", "")
+        return cls(c.unit, c.memory, c.tile, c.hoisted, c.shift_max, c.group_rows, c.bus, lk)
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,12 +181,9 @@ def eval_point(
     """Evaluates candidate cost at integer `point`, returning `inf` if DM-infeasible."""
     fl = None if candidate is ctx.base_schedule else ctx.base_schedule
     prog = pg.build(
-        candidate,
-        ctx.visa,
-        slice_envelope(ctx.envelope, ctx.axis_idx, point),
-        ctx.target,
-        pg.BuildOptions(floor_schedule=fl, tile_envelope=ctx.envelope),
-    )
+        candidate, ctx.visa, slice_envelope(ctx.envelope, ctx.axis_idx, point),
+        ctx.target, pg.BuildOptions(floor_schedule=fl, tile_envelope=ctx.envelope),
+    )  # fmt: skip
     if check_dm and not dm_feasible(prog, tuple(pt.memory for pt in sig)):
         return math.inf
     n_shapes = max(1, len(prog.parameters.shapes))
@@ -188,7 +191,7 @@ def eval_point(
     for entry in prog.laws:
         if isinstance(entry, law.Duration):
             by_shape[entry.shape][entry.operation] = {
-                cid: iv.upper.microseconds for cid, iv in entry.table
+                c: iv.upper.microseconds for c, iv in entry.table
             }
     worst = 0.0
     for s in range(n_shapes):
@@ -211,9 +214,8 @@ def eval_point(
 
 def match_choice(choices: tuple[Choice, ...], pt: ChoicePoint) -> Choice | None:
     """Matches a `ChoicePoint` signature to the closest compatible `Choice` in `choices`."""
-    for c in choices:
-        if ChoicePoint(c.unit, c.memory, c.tile, c.hoisted, c.shift_max, c.group_rows, c.bus) == pt:
-            return c
+    if (exact := next((c for c in choices if ChoicePoint.from_choice(c) == pt), None)) is not None:
+        return exact
     k4, k3 = (pt.tile, pt.hoisted, pt.group_rows, pt.bus), (pt.tile, pt.hoisted, pt.group_rows)
     hit = next((c for c in choices if (c.tile, c.hoisted, c.group_rows, c.bus) == k4), None)
     hit = hit or next((c for c in choices if (c.tile, c.hoisted, c.group_rows) == k3), None)
@@ -222,9 +224,8 @@ def match_choice(choices: tuple[Choice, ...], pt: ChoicePoint) -> Choice | None:
     hg = (pt.hoisted, pt.group_rows)
     return max(
         (c for c in choices if (c.hoisted, c.group_rows) == hg and c.tile <= pt.tile),
-        key=lambda c: c.tile,
-        default=None,
-    )
+        key=lambda c: c.tile, default=None,
+    )  # fmt: skip
 
 
 def collect_tiles(lower_program: Program, upper_program: Program) -> tuple[int, ...]:
@@ -237,9 +238,7 @@ def choice_sig(program: Program, assignment: Assignment) -> tuple[ChoicePoint, .
     """Extracts the per-operation `ChoicePoint` signature from a solved `Assignment`."""
     chs = program.parameters.choices
     return tuple(
-        ChoicePoint(ch.unit, ch.memory, ch.tile, ch.hoisted, ch.shift_max, ch.group_rows, ch.bus)
-        for c in assignment.operations
-        for ch in (chs[c.operation][int(c.choice)],)
+        ChoicePoint.from_choice(chs[c.operation][int(c.choice)]) for c in assignment.operations
     )
 
 

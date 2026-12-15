@@ -12,10 +12,11 @@ import pytest
 from furiosa_opt_scheduler import cli
 from furiosa_opt_scheduler.cost import Shape
 from furiosa_opt_scheduler.ir import RlIr, ScheduleIr, VisaIr, rl, schedule, work
-from furiosa_opt_scheduler.ir.mapping import Broadcast, Pair, Scalar, Symbol
+from furiosa_opt_scheduler.ir.mapping import Broadcast, Modulo, Pair, Scalar, Stride, Symbol
 from furiosa_opt_scheduler.ir.rl import SingleLoop, UnsupportedLoop
 from furiosa_opt_scheduler.ir.rl.schema import RlSchema
 from furiosa_opt_scheduler.ir.schedule import (
+    Access,
     At,
     Dma,
     Each,
@@ -37,9 +38,11 @@ from furiosa_opt_scheduler.search import (
     Envelope,
     Optimal,
     ProvenInfeasible,
+    RegionSolution,
     RelaxSpec,
     relax,
     solve,
+    solve_region,
     verify,
 )
 from furiosa_opt_scheduler.search.program import (
@@ -50,9 +53,14 @@ from furiosa_opt_scheduler.search.program import (
     build,
     fission,
     law,
+    spacetime,
 )
-from furiosa_opt_scheduler.search.program.assignment import modulo_bounds
-from furiosa_opt_scheduler.search.program.loops import tile_candidates
+from furiosa_opt_scheduler.search.program.assignment import (
+    OperationChoice,
+    ShapeTiming,
+    modulo_bounds,
+)
+from furiosa_opt_scheduler.search.program.loops import tile_candidates, tile_scale
 from furiosa_opt_scheduler.search.solver.synthesize import apply_assignment
 from furiosa_opt_scheduler.search.solver.synthesize.order import RunPlan, order_bundles
 from furiosa_opt_scheduler.search.solver.synthesize.pipeline import ShiftedRun, pipeline_each
@@ -2266,26 +2274,32 @@ def test_shift_carry_dm_wrap_enforces_peak_with_origin_dm() -> None:
     assert any(d.owner == i1 and d.wrap and d.amount == w_dm for d in dm_cap.demands)
 
     bad_ops = tuple(
-        replace(dec, shift=1) if dec.operation in (i0, i1) else dec
+        replace(dec, shift=1 if dec.operation in (i0, i1) else 0)
         for dec in reg.assignment.operations
     )
-    starts, ends = list(st.starts), list(st.ends)
-    d0 = ends[i0].to_ticks() - starts[i0].to_ticks()
-    d1 = ends[i1].to_ticks() - starts[i1].to_ticks()
-    starts[i0], ends[i0] = Duration.from_ticks(0), Duration.from_ticks(d0)
-    starts[i1], ends[i1] = Duration.from_ticks(d0), Duration.from_ticks(d0 + d1)
-    assert ends[i1].to_ticks() <= starts[i_att].to_ticks()
+    durs = [
+        st.ends[k].to_ticks() - st.starts[k].to_ticks()
+        for k in range(len(prog.parameters.operations))
+    ]
+    starts_t, ends_t = [0] * len(durs), [0] * len(durs)
+    starts_t[i0], ends_t[i0] = 0, durs[i0]
+    starts_t[i1], ends_t[i1] = durs[i0], durs[i0] + durs[i1]
+    cursor = ends_t[i1]
+    for nm in ("p0", "m0", "p1", "attn", "m1"):
+        idx = by_name[nm]
+        starts_t[idx], ends_t[idx] = cursor, cursor + durs[idx]
+        cursor += durs[idx]
+    assert ends_t[i1] <= starts_t[i_att]
     outer_sh = [
         0 if prog.parameters.operations[i].inner_shift else bad_ops[i].shift
         for i in range(len(bad_ops))
     ]
-    pro, epi = modulo_bounds(
-        st.period.to_ticks(), [v.to_ticks() for v in starts], [v.to_ticks() for v in ends], outer_sh
-    )
+    pro, epi = modulo_bounds(cursor, starts_t, ends_t, outer_sh)
     bad_st = replace(
         st,
-        starts=tuple(starts),
-        ends=tuple(ends),
+        period=Duration.from_ticks(cursor),
+        starts=tuple(Duration.from_ticks(v) for v in starts_t),
+        ends=tuple(Duration.from_ticks(v) for v in ends_t),
         prologue=Duration.from_ticks(pro),
         epilogue=Duration.from_ticks(epi),
     )
@@ -2556,3 +2570,1202 @@ def test_order_bundles_defers_shifted_dma_past_tdma_run_to_overlap_each() -> Non
     ordered_no_each = order_bundles(((w_next,), (kv,), (attn,)), plans)
     ne_binds = [st.bind for st in ordered_no_each if isinstance(st, Run | Each)]
     assert ne_binds == ["kv", "attn", "w_next"]
+
+
+def test_solve_discovers_parallel_and_reduction_axis_splits() -> None:
+    """`solve_best` discovers `split_axis` for parallel pipelining and reduction carry panels."""
+    m = Machine()
+    env = Envelope(())
+    x_t = dm_tensor("x", 4096)
+    w_par = DmTensor(
+        name="w",
+        scalar=Scalar.I8,
+        chip=ONE,
+        cluster=ONE,
+        slice=ONE,
+        element=Pair(left=Symbol(symbol="Cols", size=4096), right=Broadcast(size=40 * 1024)),
+    )
+    y_par = DmTensor(
+        name="y",
+        scalar=Scalar.BF16,
+        chip=ONE,
+        cluster=ONE,
+        slice=ONE,
+        element=Pair(left=Symbol(symbol="Cols", size=4096), right=Broadcast(size=16)),
+    )
+    l_pos = (Index(var="l"),)
+    r_w = Run(
+        bind="w", op="LoadWt", named="lw", position=l_pos, operands=(), output="w",
+        axes=(("Cols", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_mm = Run(
+        bind="y", op="Matmul", named="mm", position=l_pos,
+        operands=(Operand(name="x"), Operand(name="w")), output="y",
+        axes=(("Cols", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    lay = Each(
+        axis="Layer", tile=None, count="layers", var="l", carry="x", bind="out",
+        init="x", result="y", body=(r_w, r_mm),
+    )  # fmt: skip
+    sched_par = ScheduleIr(
+        family="unit::par_split",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Cols", "cols", 4096)),
+        tensors=(x_t, w_par, y_par),
+        body=(lay,),
+    )
+    v_par = VisaIr(
+        "par_split",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lw", 160 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mm", 3 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    unsplit = solve_region(build(sched_par, v_par, env, m), Duration.parse("3s"))
+    assert isinstance(unsplit, RegionSolution)
+    out_par = solve(sched_par, v_par, env, m, Duration.parse("5s"))
+    assert isinstance(out_par, Optimal | Bounded)
+    assert out_par.certificate.regimes[0].splits
+    assert out_par.certificate.primal_upper < unsplit.primal_upper
+    assert isinstance(verify(out_par, sched_par, v_par, env, m), Ok)
+    assert ScheduleIr.model_validate_json(out_par.schedule.model_dump_json()) == out_par.schedule
+    src_par = schedule.render(out_par.schedule)
+    assert "Tile<Cols," in src_par and "Shift::<1>" in src_par
+
+    w_red = DmTensor(
+        name="w",
+        scalar=Scalar.I8,
+        chip=ONE,
+        cluster=ONE,
+        slice=ONE,
+        element=Pair(left=Symbol(symbol="K", size=4096), right=Broadcast(size=70 * 1024)),
+    )
+    r_wk = Run(
+        bind="w", op="LoadWt", named="lw", position=l_pos, operands=(), output="w",
+        axes=(("K", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_mmk = Run(
+        bind="y", op="Matmul", named="mm", position=l_pos,
+        operands=(Operand(name="x"), Operand(name="w")), output="y",
+        axes=(("K", IteratorKind.REDUCTION),), tu=Tu.MAIN,
+    )  # fmt: skip
+    lay_k = Each(
+        axis="Layer", tile=None, count="layers", var="l", carry="x", bind="out",
+        init="x", result="y", body=(r_wk, r_mmk),
+    )  # fmt: skip
+    sched_red = ScheduleIr(
+        family="unit::red_split",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("K", "ks", 4096)),
+        tensors=(x_t, w_red, dm_tensor("y", 4096)),
+        body=(lay_k,),
+    )
+    v_red = VisaIr(
+        "red_split",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lw", 280 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mm", 5 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    out_red = solve(sched_red, v_red, env, m, Duration.parse("5s"))
+    assert isinstance(out_red, Optimal | Bounded)
+    assert out_red.certificate.regimes[0].splits
+    assert isinstance(verify(out_red, sched_red, v_red, env, m), Ok)
+    assert ScheduleIr.model_validate_json(out_red.schedule.model_dump_json()) == out_red.schedule
+    src_red = schedule.render(out_red.schedule)
+    assert "Tile<K," in src_red and "Carry::zero()" in src_red and "&y_acc" in src_red
+
+
+def test_multiphase_and_untiled_barrier_fission() -> None:
+    """Fission supports N-phase multi-cut DM splitting and 3-phase untiled-barrier extraction."""
+    m = Machine()
+    el = Pair(left=Symbol(symbol="RowCap", size=1024), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=el)
+    l_pos, lt_pos = (Index(var="l"),), (Index(var="l"), Index(var="t"))
+    ar = (("Row", IteratorKind.PARALLEL),)
+    r_in = Run(
+        bind="x", op="Load", named="lx", position=lt_pos, operands=(Operand(name="inp"),),
+        output="x", axes=ar, dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_w1 = Run(
+        bind="w1",
+        op="LoadW1",
+        named="lw1",
+        position=l_pos,
+        operands=(),
+        output="w1",
+        dma=Dma.TENSOR,
+    )
+    r_m1 = Run(
+        bind="m1", op="Proj1", named="p1", position=lt_pos,
+        operands=(Operand(name="x"), Operand(name="w1")), output="m1", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    r_w2 = Run(
+        bind="w2",
+        op="LoadW2",
+        named="lw2",
+        position=l_pos,
+        operands=(),
+        output="w2",
+        dma=Dma.TENSOR,
+    )
+    r_m2 = Run(
+        bind="m2", op="Proj2", named="p2", position=lt_pos,
+        operands=(Operand(name="m1"), Operand(name="w2")), output="m2", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    r_w3 = Run(
+        bind="w3",
+        op="LoadW3",
+        named="lw3",
+        position=l_pos,
+        operands=(),
+        output="w3",
+        dma=Dma.TENSOR,
+    )
+    r_y3 = Run(
+        bind="y", op="Proj3", named="p3", position=lt_pos,
+        operands=(Operand(name="m2"), Operand(name="w3")), output="y", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    r_out = Run(
+        bind="out", op="Store", named="sy", position=lt_pos,
+        operands=(Operand(name="y"), Operand(name="inp")), output="out",
+        move_operands=("inp",), axes=ar, dma=Dma.TENSOR,
+    )  # fmt: skip
+    row3 = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="inp", bind="row_out",
+        init="inp", result="out", body=(r_in, r_w1, r_m1, r_w2, r_m2, r_w3, r_y3, r_out),
+    )  # fmt: skip
+    lay3 = Each(
+        axis="Layer", tile=None, count="layers", var="l", carry="inp", bind="layer_out",
+        init="inp", result="row_out", body=(row3,),
+    )  # fmt: skip
+    sched3 = ScheduleIr(
+        family="unit::three_phase",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Row", "rows", 1024)),
+        tensors=(
+            hbm_in,
+            dm_tensor("x", 4096),
+            dm_tensor("w1", 80 * 1024 * 1024),
+            dm_tensor("m1", 4096),
+            dm_tensor("w2", 80 * 1024 * 1024),
+            dm_tensor("m2", 4096),
+            dm_tensor("w3", 80 * 1024 * 1024),
+            dm_tensor("y", 4096),
+            hbm_in.model_copy(update={"name": "out"}),
+        ),
+        body=(lay3,),
+    )
+    v3 = VisaIr(
+        "three_phase",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lx", 16 * 1024, 256, READ, work.Engine.TDMA),
+                work.Hbm("lw1", 160 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("p1", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("lw2", 160 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("p2", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("lw3", 160 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("p3", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("sy", 16 * 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    env = Envelope((AxisRange("Row", range(256, 257)),))
+    cuts3 = fission.find_cuts(sched3, v3, env, m)
+    assert len(cuts3) == 2
+    out3 = solve(sched3, v3, env, m, Duration.parse("5s"))
+    assert isinstance(out3, Optimal | Bounded)
+    assert len(out3.certificate.regimes[0].fission) == 2
+    assert isinstance(verify(out3, sched3, v3, env, m), Ok)
+    assert ScheduleIr.model_validate_json(out3.schedule.model_dump_json()) == out3.schedule
+    src3 = schedule.render(out3.schedule)
+    assert src3.count("Tile<Row, 64>") == 3
+    assert "row_out_p1" in src3 and "row_out_p2" in src3
+
+    kv_hbm = HbmTensor(name="kv", scalar=Scalar.BF16, chip=ONE, element=el)
+    r_bar = Run(
+        bind="att", op="CrossAttn", named="attn", position=lt_pos,
+        operands=(Operand(name="m1"), Operand(name="kv", access=Access.INDIRECT)),
+        output="att", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    r_y2 = Run(
+        bind="y", op="Proj2", named="p2", position=lt_pos,
+        operands=(Operand(name="att"), Operand(name="w2")), output="y", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    row_b = Each(
+        axis="Row", tile=64, count="rows", var="t", carry="inp", bind="row_out",
+        init="inp", result="out", body=(r_in, r_w1, r_m1, r_bar, r_w2, r_y2, r_out),
+    )  # fmt: skip
+    lay_b = Each(
+        axis="Layer", tile=None, count="layers", var="l", carry="inp", bind="layer_out",
+        init="inp", result="row_out", body=(row_b,),
+    )  # fmt: skip
+    sched_b = ScheduleIr(
+        family="unit::barrier_fission",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Row", "rows", 1024)),
+        tensors=(
+            hbm_in,
+            kv_hbm,
+            dm_tensor("x", 4096),
+            dm_tensor("w1", 80 * 1024 * 1024),
+            dm_tensor("m1", 4096),
+            dm_tensor("att", 4096),
+            dm_tensor("w2", 80 * 1024 * 1024),
+            dm_tensor("y", 4096),
+            hbm_in.model_copy(update={"name": "out"}),
+        ),
+        body=(lay_b,),
+    )
+    v_b = VisaIr(
+        "barrier_fission",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lx", 16 * 1024, 256, READ, work.Engine.TDMA),
+                work.Hbm("lw1", 160 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("p1", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Dpe("attn", 1 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("lw2", 160 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("p2", 2 * 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("sy", 16 * 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    assert fission.find_cuts(sched_b, v_b, env, m) == ("att",)
+    out_b = solve(sched_b, v_b, env, m, Duration.parse("5s"))
+    assert isinstance(out_b, Optimal | Bounded)
+    assert out_b.certificate.regimes[0].fission == ("att",)
+    assert isinstance(verify(out_b, sched_b, v_b, env, m), Ok)
+    assert ScheduleIr.model_validate_json(out_b.schedule.model_dump_json()) == out_b.schedule
+    src_b = schedule.render(out_b.schedule)
+    assert src_b.count("Tile<Row, 64>") == 2
+    assert "let att_hbm = layer_scope.run::<CrossAttn, _, _>((l,), (&row_out_p1, &kv));" in src_b
+    assert "att_p2" in src_b and "m1_hbm" in src_b
+
+
+def test_bidirectional_tile_candidates_scaling_and_render() -> None:
+    """Generic `Tile{N}` ops rescale bidirectionally (`8..256`) honoring `narrow_rows` floor."""
+    el = Pair(left=Symbol(symbol="RowCap", size=256), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=el)
+    pos = (Index(var="t"),)
+    r_ld = Run(
+        bind="x", op="Load<Spread<Tile64>>", named="lx", position=pos,
+        operands=(Operand(name="inp"),), output="x",
+        axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_mm = Run(
+        bind="y", op="Linear<Tile64, Tile640>", named="mm", position=pos,
+        operands=(Operand(name="x"),), output="y",
+        axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    r_st = Run(
+        bind="out", op="Store<Tile64, OutputHbm>", named="sy", position=pos,
+        operands=(Operand(name="y"), Operand(name="inp")), output="out",
+        axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    row_loop = Each(
+        axis="Row", tile=64, count="rows", var="t",
+        carry="inp", bind="row_out", init="inp", result="out", body=(r_ld, r_mm, r_st),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::bidir_tile",
+        chips=1,
+        counts=(("Row", "rows", 256),),
+        tensors=(
+            hbm_in,
+            dm_tensor("x", 64 * 1024),
+            dm_tensor("y", 64 * 1024),
+            hbm_in.model_copy(update={"name": "out"}),
+        ),
+        body=(row_loop,),
+    )
+    v_ir = VisaIr(
+        "bidir_tile",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lx", 256 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mm", 64 * 4096 * 4096, Scalar.F8E4M3, work.ComputeUnit.MAIN, rows=64),
+                work.Hbm("sy", 256 * 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    env_full = Envelope((AxisRange("Row", range(1, 257)),))
+    env_small = Envelope((AxisRange("Row", range(1, 65)),))
+    assert tile_candidates(row_loop, env_full, 1) == (8, 16, 32, 64, 128, 256)
+    assert tile_candidates(row_loop, env_small, 1) == (8, 16, 32, 64)
+
+    assert tile_scale(64, 8, False, 8) == pytest.approx(0.125)
+    assert tile_scale(64, 4, False, 8) == pytest.approx(0.125)
+    assert tile_scale(64, 32, False, 8) == pytest.approx(0.5)
+    assert tile_scale(64, 128, False, 8) == pytest.approx(2.0)
+    assert tile_scale(64, 8, True, 8) == pytest.approx(1.0)
+
+    assert r_mm.format_op(32, 64) == "Linear<Tile32, Tile640>"
+    assert r_ld.format_op(8, 64) == "Load<Spread<Tile8>>"
+
+    m = Machine()
+    prog = build(sched, v_ir, Envelope((AxisRange("Row", range(64, 65)),)), m)
+    by_name = {op.named: i for i, op in enumerate(prog.parameters.operations)}
+    lx_chs = {
+        c.tile: c
+        for c in prog.parameters.choices[by_name["lx"]]
+        if c.memory is work.MemorySpace.DM and c.bus is MemoryContention.UNCONTENDED
+    }
+    assert set(lx_chs) == {8, 16, 32, 64}
+    assert lx_chs[8].costs[0].out_dm * 4 == lx_chs[32].costs[0].out_dm
+    assert lx_chs[32].costs[0].out_dm * 2 == lx_chs[64].costs[0].out_dm
+
+    mm_chs = {
+        c.tile: c
+        for c in prog.parameters.choices[by_name["mm"]]
+        if c.memory is work.MemorySpace.DM
+        and c.bus is MemoryContention.UNCONTENDED
+        and c.unit is Tu.MAIN
+    }
+    d8 = mm_chs[8].costs[0].duration.upper.microseconds / 8.0
+    d16 = mm_chs[16].costs[0].duration.upper.microseconds / 4.0
+    assert d8 >= d16 * 0.95
+
+    for rows_pt, exp_tile in ((1, 8), (8, 8), (32, 32), (64, 64), (256, 256)):
+        pt_env = Envelope((AxisRange("Row", range(rows_pt, rows_pt + 1)),))
+        out = solve(sched, v_ir, pt_env, m, Duration.parse("3s"))
+        assert isinstance(out, Optimal | Bounded)
+        assert isinstance(verify(out, sched, v_ir, pt_env, m), Ok)
+        assert dict(out.certificate.regimes[0].assignment.tiles)["Row"] == exp_tile
+        src = schedule.render(out.schedule)
+        assert f"Tile{exp_tile}" in src
+        assert "Tile640" in src
+        assert ScheduleIr.model_validate_json(out.schedule.model_dump_json()) == out.schedule
+
+
+def test_bidirectional_tile_partition_discovers_subtiles_and_widened_tiles() -> None:
+    """`partition()` discovers both downward (`< base`) and upward (`> base`) tile regimes."""
+    el = Pair(left=Symbol(symbol="RowCap", size=256), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=el)
+    r_ld = Run(
+        bind="x", op="Load<Tile64>", named="lx", position=(Index(var="t"),),
+        operands=(Operand(name="inp"),), output="x",
+        axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    loop = Each(
+        axis="Row", tile=64, count="rows", var="t",
+        carry="inp", bind="out", init="inp", result="x", body=(r_ld,),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::bidir_part",
+        chips=1,
+        counts=(("Row", "rows", 256),),
+        tensors=(hbm_in, dm_tensor("x", 4096)),
+        body=(loop,),
+    )
+    v_ir = VisaIr(
+        "bidir_part", 1, work.Graph((work.Hbm("lx", 256 * 1024, 256, READ, work.Engine.TDMA),), ())
+    )
+    env = Envelope((AxisRange("Row", range(1, 257)),))
+    m = Machine()
+    out = solve(sched, v_ir, env, m, Duration.parse("6s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, m), Ok)
+    tiles = {dict(reg.assignment.tiles)["Row"] for reg in out.certificate.regimes}
+    assert any(t < 64 for t in tiles) and 8 in tiles
+    assert any(t > 64 for t in tiles)
+    src = schedule.render(out.schedule)
+    assert "Load<Tile8>" in src
+    assert any(f"Load<Tile{t}>" in src for t in (128, 256))
+
+
+def test_attention_to_attention_shift_cut_verify_solve_and_codegen() -> None:
+    """Multi-op `shift=1` cut with operands passes TCB verify, CP-SAT, and `1+n+1` codegen."""
+    l_pos = (Index(var="l"),)
+    r_wq = Run(
+        bind="wq", op="LoadWq", named="wq", position=l_pos, operands=(), output="wq", dma=Dma.TENSOR
+    )
+    r_ln = Run(
+        bind="xn", op="RmsNorm", named="ln", position=l_pos,
+        operands=(Operand(name="h"),), output="xn", tu=Tu.MAIN,
+    )  # fmt: skip
+    r_qkv = Run(
+        bind="qkv", op="QkvProj", named="qkv", position=l_pos,
+        operands=(Operand(name="xn"), Operand(name="wq")), output="qkv", tu=Tu.MAIN,
+    )  # fmt: skip
+    r_rot = Run(
+        bind="q", op="Rotary", named="rot", position=l_pos,
+        operands=(Operand(name="qkv"),), output="q", tu=Tu.MAIN,
+    )  # fmt: skip
+    r_attn = Run(
+        bind="a", op="Attention", named="attn", position=l_pos,
+        operands=(Operand(name="q"),), output="a", tu=Tu.MAIN,
+    )  # fmt: skip
+    r_wo = Run(
+        bind="wo", op="LoadWo", named="wo", position=l_pos, operands=(), output="wo", dma=Dma.TENSOR
+    )
+    r_o = Run(
+        bind="o", op="OProj", named="oproj", position=l_pos,
+        operands=(Operand(name="a"), Operand(name="wo")), output="o", tu=Tu.MAIN,
+    )  # fmt: skip
+    r_wm = Run(
+        bind="wm", op="LoadWm", named="wm", position=l_pos, operands=(), output="wm", dma=Dma.TENSOR
+    )
+    r_mlp = Run(
+        bind="h_next", op="Mlp", named="mlp", position=l_pos,
+        operands=(Operand(name="o"), Operand(name="wm"), Operand(name="h")),
+        output="h_next", tu=Tu.MAIN,
+    )  # fmt: skip
+    r_kv = Run(
+        bind="kv_out", op="KvWrite", named="kv_wr", position=l_pos,
+        operands=(Operand(name="q"),), output="kv_out", dma=Dma.TENSOR,
+    )  # fmt: skip
+    layer = Each(
+        axis="Layer", tile=None, count="layers", var="l",
+        carry="h", bind="layer_out", init="h", result="h_next",
+        body=(r_wq, r_ln, r_qkv, r_rot, r_attn, r_wo, r_o, r_wm, r_mlp, r_kv),
+    )  # fmt: skip
+    r_final = Run(
+        bind="out_f", op="FinalNorm", named="fnorm", position=(At(step=0),),
+        operands=(Operand(name="layer_out"),), output="out_f", tu=Tu.MAIN,
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::a2a_cut",
+        chips=1,
+        counts=(("Layer", "layers", 4),),
+        tensors=(
+            dm_tensor("h", 4096),
+            dm_tensor("wq", 4096),
+            dm_tensor("xn", 4096),
+            dm_tensor("qkv", 4096),
+            dm_tensor("q", 4096),
+            dm_tensor("a", 4096),
+            dm_tensor("wo", 4096),
+            dm_tensor("o", 4096),
+            dm_tensor("wm", 4096),
+            dm_tensor("h_next", 4096),
+            dm_tensor("kv_out", 4096),
+            dm_tensor("out_f", 4096),
+        ),
+        body=(layer, r_final),
+    )
+    v_ir = VisaIr(
+        "a2a_cut",
+        1,
+        work.Graph(
+            (
+                work.Hbm("wq", 2 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Ve("ln", 2 * 10**6, 1, work.ComputeUnit.MAIN),
+                work.Dpe("qkv", 16 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Ve("rot", 2 * 10**9, 1, work.ComputeUnit.MAIN),
+                work.Dpe("attn", 10 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("wo", 2 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("oproj", 5 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("wm", 2 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mlp", 5 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm(
+                    "kv_wr", 215 * 1024 * 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA
+                ),
+                work.Ve("fnorm", 10**6, 1, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    m, env = Machine(), Envelope(())
+    prog = build(sched, v_ir, env, m)
+    by_name = {op.named: i for i, op in enumerate(prog.parameters.operations)}
+    for nm in ("wq", "ln", "qkv", "rot", "attn"):
+        assert any(ch.shift_max == 1 for ch in prog.parameters.choices[by_name[nm]])
+    assert all(ch.shift_max == 0 for ch in prog.parameters.choices[by_name["mlp"]])
+
+    out = solve(sched, v_ir, env, m, Duration.parse("5s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, m), Ok)
+    reg = out.certificate.regimes[0]
+    shifts = {
+        prog.parameters.operations[d.operation].named: d.shift for d in reg.assignment.operations
+    }
+    assert shifts["ln"] == 1 and shifts["qkv"] == 1 and shifts["rot"] == 1
+    assert shifts["mlp"] == 0 and shifts["kv_wr"] == 0
+
+    zero_chs = tuple(tuple(replace(c, shift_max=0) for c in row) for row in prog.parameters.choices)
+    no_shift = replace(
+        prog,
+        parameters=replace(prog.parameters, choices=zero_chs),
+        variables=replace(prog.variables, shift_max=0),
+    )
+    base_sol = solve_region(no_shift, Duration.parse("3s"))
+    assert isinstance(base_sol, RegionSolution)
+    assert reg.assignment.shapes[0].period < base_sol.assignment.shapes[0].period
+
+    pre_attn = frozenset({"wq", "ln", "qkv", "rot"})
+    a2a_chs = tuple(
+        tuple(
+            replace(c, shift_max=1 if prog.parameters.operations[i].named in pre_attn else 0)
+            for c in row
+        )
+        for i, row in enumerate(prog.parameters.choices)
+    )
+    a2a_prog = replace(prog, parameters=replace(prog.parameters, choices=a2a_chs))
+    a2a_sol = solve_region(a2a_prog, Duration.parse("3s"))
+    assert isinstance(a2a_sol, RegionSolution)
+    assert check_assignment(prog, a2a_sol.assignment) is None
+    assert a2a_sol.assignment.shapes[0].period < base_sol.assignment.shapes[0].period
+    a2a_shifts = {
+        prog.parameters.operations[d.operation].named: d.shift
+        for d in a2a_sol.assignment.operations
+    }
+    assert a2a_shifts["ln"] == 1 and a2a_shifts["qkv"] == 1 and a2a_shifts["rot"] == 1
+    assert a2a_shifts["attn"] == 0 and a2a_shifts["oproj"] == 0 and a2a_shifts["mlp"] == 0
+
+    bad_ops = tuple(
+        OperationChoice(d.operation, d.choice, 1 if d.operation == by_name["rot"] else 0)
+        for d in base_sol.assignment.operations
+    )
+    st0 = base_sol.assignment.shapes[0]
+    bad_sh = [d.shift for d in bad_ops]
+    pro_b, epi_b = modulo_bounds(
+        st0.period.to_ticks(),
+        [v.to_ticks() for v in st0.starts],
+        [v.to_ticks() for v in st0.ends],
+        bad_sh,
+    )
+    bad_assign = replace(
+        base_sol.assignment,
+        operations=bad_ops,
+        shapes=(
+            ShapeTiming(
+                0,
+                st0.period,
+                st0.starts,
+                st0.ends,
+                Duration.from_ticks(pro_b),
+                Duration.from_ticks(epi_b),
+            ),
+        ),
+    )
+    err = check_assignment(prog, bad_assign)
+    assert err is not None and "shift" in err.reason
+
+    a2a_sched = apply_assignment(sched, prog, a2a_sol.assignment)
+    src = schedule.render(a2a_sched)
+    assert "let xn_init = scope.run::<RmsNorm, _, _>((First,), &h);" in src
+    assert "let qkv_init = scope.run::<QkvProj, _, _>((First,), (&xn_init, &wq_init));" in src
+    assert "let q_init = scope.run::<Rotary, _, _>((First,), &qkv_init);" in src
+    assert "let (layer_out, q_last) = scope.each::<Layer, _, _>(layers, (h, q_init), " in src
+    assert "|layer_scope, l, (h, q)|" in src
+    assert "let xn_next = layer_scope.run::<RmsNorm, _, _>((l + Shift::<1>,), &h_next);" in src
+    assert (
+        "let qkv_next = layer_scope.run::<QkvProj, _, _>((l + Shift::<1>,), (&xn_next, &wq_next));"
+        in src
+    )
+    assert "let q_next = layer_scope.run::<Rotary, _, _>((l + Shift::<1>,), &qkv_next);" in src
+    assert "(h_next, q_next)" in src
+    assert "let a_last = scope.run::<Attention, _, _>((Last,), &q_last);" in src
+    assert (
+        "let h_next_last = scope.run::<Mlp, _, _>((Last,), (&o_last, &wm_last, &layer_out));" in src
+    )
+    assert "let out_f = scope.run::<FinalNorm, _, _>((First,), &h_next_last);" in src
+    assert "xn_last" not in src and "qkv_last" not in src and "wq_last" not in src
+    assert ScheduleIr.model_validate_json(a2a_sched.model_dump_json()) == a2a_sched
+    assert ScheduleIr.model_validate_json(out.schedule.model_dump_json()) == out.schedule
+
+
+def test_tiled_panel_shift_with_operands_pipelines_and_verifies() -> None:
+    """Multi-trip tiled `Each<Row>` pipelines ops with operands into `1+n+1` with TCB proof."""
+    el = Pair(left=Symbol(symbol="RowCap", size=64), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="inp", scalar=Scalar.BF16, chip=ONE, element=el)
+    pos = (Index(var="t"),)
+    r_ld = Run(
+        bind="x", op="LoadPanel", named="lx", position=pos,
+        operands=(Operand(name="inp"),), output="x",
+        axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_nm = Run(
+        bind="xn", op="NormPanel", named="nm", position=pos,
+        operands=(Operand(name="x"),), output="xn",
+        axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    r_mm = Run(
+        bind="y", op="MatmulPanel", named="mm", position=pos,
+        operands=(Operand(name="xn"),), output="y",
+        axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
+    )  # fmt: skip
+    r_st = Run(
+        bind="out", op="StorePanel", named="sy", position=pos,
+        operands=(Operand(name="y"), Operand(name="inp")), output="out",
+        axes=(("Row", IteratorKind.PARALLEL),), dma=Dma.TENSOR,
+    )  # fmt: skip
+    loop = Each(
+        axis="Row", tile=16, count="rows", var="t",
+        carry="inp", bind="row_out", init="inp", result="out", body=(r_ld, r_nm, r_mm, r_st),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::panel_pipe",
+        chips=1,
+        counts=(("Row", "rows", 64),),
+        tensors=(
+            hbm_in,
+            dm_tensor("x", 4096),
+            dm_tensor("xn", 4096),
+            dm_tensor("y", 4096),
+            hbm_in.model_copy(update={"name": "out"}),
+        ),
+        body=(loop,),
+    )
+    v_ir = VisaIr(
+        "panel_pipe",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lx", 40 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Ve("nm", 2 * 10**6, 1, work.ComputeUnit.MAIN),
+                work.Dpe("mm", 12 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("sy", 40 * 1024 * 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    env = Envelope((AxisRange("Row", range(64, 65)),))
+    m = Machine()
+    out = solve(sched, v_ir, env, m, Duration.parse("5s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, m), Ok)
+    reg = out.certificate.regimes[0]
+    prog = build(sched, v_ir, env, m)
+    shifts = {
+        prog.parameters.operations[d.operation].named: d.shift for d in reg.assignment.operations
+    }
+    assert shifts["lx"] == 1 and shifts["sy"] == 0
+
+    src = schedule.render(out.schedule)
+    assert "let x_init = scope.run::<LoadPanel, _, _>((First,), &inp);" in src
+    assert "t + Shift::<1>" in src
+    assert "let out_last = scope.run::<StorePanel, _, _>((Last,), (&y_last, &row_out));" in src
+    assert ScheduleIr.model_validate_json(out.schedule.model_dump_json()) == out.schedule
+
+
+def test_order_bundles_prevents_tdma_fifo_hol_blocking() -> None:
+    """Critical-path TDMA exchanges/activations preempt downstream weight prefetches on TDMA."""
+    pos = (Index(var="l"),)
+    ot_pos = (Index(var="l"), Index(var="ot"))
+    ch = Choice(
+        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
+    )
+
+    def make_each(idx: int, deps: tuple[str, ...]) -> Each:
+        acc = Operand(name=f"acc_{idx}")
+        ops = (*(Operand(name=d) for d in deps), acc)
+        body_r = Run(
+            bind=f"p_{idx}",
+            op="Contract",
+            named=f"mm_{idx}",
+            position=ot_pos,
+            operands=ops,
+            output=f"p_{idx}",
+            move_operands=(f"acc_{idx}",),
+            tu=Tu.MAIN,
+        )
+        return Each(
+            axis="OutTile",
+            tile=2,
+            count="ots",
+            var="ot",
+            carry=f"acc_{idx}",
+            bind=f"e_{idx}",
+            init="Carry::zero()",
+            result=f"p_{idx}",
+            body=(body_r,),
+        )
+
+    w_gate = Run(
+        bind="w_gate", op="Load", named="lw_g", position=pos, operands=(), output="w_gate",
+        dma=Dma.TENSOR,
+    )  # fmt: skip
+    o_swap = Run(
+        bind="o_swap", op="Swap", named="sw_o", position=pos,
+        operands=(Operand(name="o_tile"),), output="o_swap", tu=Tu.MAIN, dma=Dma.TENSOR,
+    )  # fmt: skip
+    resid = Run(
+        bind="resid", op="Add", named="add", position=pos,
+        operands=(Operand(name="o_swap"),), output="resid", tu=Tu.MAIN,
+    )  # fmt: skip
+    act_mlp = Run(
+        bind="act_mlp", op="Multicast", named="mc_mlp", position=pos,
+        operands=(Operand(name="resid"),), output="act_mlp", dma=Dma.TENSOR,
+    )  # fmt: skip
+    e_gate = make_each(4, ("act_mlp", "w_gate"))
+    plans_swap = {
+        ("lw_g", "w_gate"): RunPlan(ch, shift=0, start=300, dual_unit=False, end=343),
+        ("sw_o", "o_swap"): RunPlan(ch, shift=0, start=305, dual_unit=False, end=315),
+        ("add", "resid"): RunPlan(ch, shift=0, start=315, dual_unit=False, end=325),
+        ("mc_mlp", "act_mlp"): RunPlan(ch, shift=0, start=325, dual_unit=False, end=335),
+        ("mm_4", "p_4"): RunPlan(ch, shift=0, start=350, dual_unit=True, end=380),
+    }
+    ordered = order_bundles(((w_gate,), (o_swap,), (resid,), (act_mlp,), (e_gate,)), plans_swap)
+    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
+    assert binds.index("o_swap") < binds.index("w_gate")
+    assert binds == ["o_swap", "w_gate", "resid", "act_mlp", "e_4"]
+
+    w_q = Run(
+        bind="w_q", op="Load", named="lw_q", position=pos, operands=(), output="w_q",
+        dma=Dma.TENSOR,
+    )  # fmt: skip
+    act_qkv = Run(
+        bind="act_qkv", op="Multicast", named="mc_qkv", position=pos,
+        operands=(Operand(name="q_in"),), output="act_qkv", dma=Dma.TENSOR,
+    )  # fmt: skip
+    e_k = make_each(1, ("act_qkv",))
+    e_q = make_each(2, ("act_qkv", "w_q"))
+    plans_act = {
+        ("lw_q", "w_q"): RunPlan(ch, shift=0, start=10, dual_unit=False, end=25),
+        ("mc_qkv", "act_qkv"): RunPlan(ch, shift=0, start=12, dual_unit=False, end=18),
+        ("mm_1", "p_1"): RunPlan(ch, shift=0, start=20, dual_unit=True, end=30),
+        ("mm_2", "p_2"): RunPlan(ch, shift=0, start=35, dual_unit=True, end=50),
+    }
+    ordered_act = order_bundles(((w_q,), (act_qkv,), (e_k,), (e_q,)), plans_act)
+    act_binds = [st.bind for st in ordered_act if isinstance(st, Run | Each)]
+    assert act_binds == ["act_qkv", "w_q", "e_1", "e_2"]
+
+
+def test_cpsat_chooses_outcluster_act_in_trf_and_clusterswap_only_on_k_split() -> None:
+    """CP-SAT picks `OutCluster` + `Act-in-TRF` (0 swap/multicast) and swaps only on K split."""
+    m = Machine()
+    chip = ONE
+    cl_b = Broadcast(size=2)
+    cl_cols = Modulo(inner=Symbol(symbol="Cols", size=4096), modulo=2)
+    cl_k = Modulo(inner=Symbol(symbol="Reduce", size=4096), modulo=2)
+    sl_k32 = Pair(
+        left=Modulo(inner=Stride(inner=Symbol(symbol="Reduce", size=4096), stride=8), modulo=4),
+        right=Modulo(inner=Symbol(symbol="Reduce", size=4096), modulo=8),
+    )
+    sl_cols32 = Modulo(inner=Stride(inner=Symbol(symbol="Cols", size=4096), stride=2), modulo=32)
+    el_row = Symbol(symbol="Row", size=16)
+    el_k_part = Stride(inner=Symbol(symbol="Reduce", size=4096), stride=32)
+    el_w = Pair(
+        left=Stride(inner=Symbol(symbol="Cols", size=4096), stride=64),
+        right=Symbol(symbol="Reduce", size=4096),
+    )
+
+    act_dm = DmTensor(
+        name="x",
+        scalar=Scalar.F8E4M3,
+        chip=chip,
+        cluster=cl_b,
+        slice=sl_k32,
+        element=Pair(left=el_row, right=el_k_part),
+    )
+    wt_out = DmTensor(
+        name="w", scalar=Scalar.F8E4M3, chip=chip, cluster=cl_cols, slice=sl_cols32, element=el_w
+    )
+    out_dm = DmTensor(
+        name="y",
+        scalar=Scalar.F8E4M3,
+        chip=chip,
+        cluster=cl_cols,
+        slice=sl_cols32,
+        element=Pair(left=el_row, right=Stride(inner=Symbol(symbol="Cols", size=4096), stride=64)),
+    )
+    r_x = Run(
+        bind="x",
+        op="Act",
+        named="act_op",
+        position=(At(step=0),),
+        operands=(),
+        output="x",
+        axes=(("Row", IteratorKind.PARALLEL), ("Reduce", IteratorKind.PARALLEL)),
+        tu=Tu.MAIN,
+    )
+    r_w = Run(
+        bind="w",
+        op="LoadWt",
+        named="wt_op",
+        position=(At(step=0),),
+        operands=(),
+        output="w",
+        axes=(("Cols", IteratorKind.PARALLEL), ("Reduce", IteratorKind.PARALLEL)),
+        dma=Dma.TENSOR,
+    )
+    r_mm = Run(
+        bind="y",
+        op="Contract",
+        named="mm",
+        position=(At(step=0),),
+        operands=(Operand(name="x"), Operand(name="w")),
+        output="y",
+        axes=(
+            ("Row", IteratorKind.PARALLEL),
+            ("Cols", IteratorKind.PARALLEL),
+            ("Reduce", IteratorKind.REDUCTION),
+        ),
+        tu=Tu.MAIN,
+    )
+    v_ir = VisaIr(
+        "tensor_space",
+        1,
+        work.Graph(
+            (
+                work.Ve("act_op", 65536, 1, work.ComputeUnit.MAIN),
+                work.Hbm("wt_op", 8 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("mm", 16 * 4096 * 4096, Scalar.F8E4M3, work.ComputeUnit.MAIN, rows=16),
+            ),
+            (),
+        ),
+    )
+    env = Envelope(
+        (
+            AxisRange("Row", range(16, 17)),
+            AxisRange("Cols", range(4096, 4097)),
+            AxisRange("Reduce", range(4096, 4097)),
+        )
+    )
+    sched_out = ScheduleIr(
+        family="unit::tensor_out",
+        chips=1,
+        counts=(("Row", "rows", 16), ("Cols", "cols", 4096), ("Reduce", "ks", 4096)),
+        tensors=(act_dm, wt_out, out_dm),
+        body=(r_x, r_w, r_mm),
+    )
+    res_out = solve(sched_out, v_ir, env, m, Duration.parse("3s"))
+    assert isinstance(res_out, Optimal | Bounded)
+    assert isinstance(verify(res_out, sched_out, v_ir, env, m), Ok)
+    prog_out = build(sched_out, v_ir, env, m)
+    mm_idx = next(i for i, o in enumerate(prog_out.parameters.operations) if o.named == "mm")
+    reg_out = res_out.certificate.regimes[0]
+    chosen_out = prog_out.parameters.choices[mm_idx][
+        int(reg_out.assignment.operations[mm_idx].choice)
+    ]
+    assert chosen_out.mapping is not None
+    assert chosen_out.mapping.cluster == spacetime.ClusterSharding.OUT_CLUSTER
+    assert chosen_out.mapping.trf_operand == spacetime.TrfOperand.ACTIVATION
+    assert chosen_out.mapping.count_kind(spacetime.TransferKind.CLUSTER_SWAP) == 0
+    assert chosen_out.mapping.count_kind(spacetime.TransferKind.HBM_MULTICAST) == 0
+    assert chosen_out.mapping.count_kind(spacetime.TransferKind.SWITCH) >= 1
+    assert any(
+        c.mapping is not None
+        and c.mapping.cluster == spacetime.ClusterSharding.REDUCE_CLUSTER
+        and c.mapping.trf_operand == spacetime.TrfOperand.WEIGHT
+        and c.costs[0].duration.upper > chosen_out.costs[0].duration.upper
+        for c in prog_out.parameters.choices[mm_idx]
+    )
+
+    wt_k = wt_out.model_copy(update={"cluster": cl_k})
+    out_b = out_dm.model_copy(update={"cluster": cl_b})
+    sched_k = sched_out.model_copy(
+        update={"family": "unit::tensor_k", "tensors": (act_dm, wt_k, out_b)}
+    )
+    res_k = solve(sched_k, v_ir, env, m, Duration.parse("3s"))
+    assert isinstance(res_k, Optimal | Bounded)
+    assert isinstance(verify(res_k, sched_k, v_ir, env, m), Ok)
+    prog_k = build(sched_k, v_ir, env, m)
+    mm_k = next(i for i, o in enumerate(prog_k.parameters.operations) if o.named == "mm")
+    reg_k = res_k.certificate.regimes[0]
+    chosen_k = prog_k.parameters.choices[mm_k][int(reg_k.assignment.operations[mm_k].choice)]
+    assert chosen_k.mapping is not None
+    assert chosen_k.mapping.cluster == spacetime.ClusterSharding.REDUCE_CLUSTER
+    assert chosen_k.mapping.count_kind(spacetime.TransferKind.CLUSTER_SWAP) == 1
+
+
+def test_tiling_excludes_axis_independent_runs_and_unlocks_512() -> None:
+    """`tile_candidates` ignores `each.axis`/`each.var`-independent runs and unlocks `8..512`."""
+    r_trf = Run(
+        bind="w_trf",
+        op="DirectCast",
+        named="trf_w",
+        position=(Index(var="l"), Index(var="ot")),
+        operands=(Operand(name="w_dm"),),
+        output="w_trf",
+        axes=(("Out", IteratorKind.PARALLEL), ("In", IteratorKind.REDUCTION)),
+        dma=Dma.TENSOR,
+    )
+    r_mm = Run(
+        bind="y",
+        op="Contract<Tile64>",
+        named="mm",
+        position=(Index(var="l"), Index(var="t"), Index(var="ot")),
+        operands=(Operand(name="x"), Operand(name="w_trf")),
+        output="y",
+        axes=(("Row", IteratorKind.PARALLEL), ("Out", IteratorKind.PARALLEL)),
+        tu=Tu.MAIN,
+    )
+    ot_loop = Each(
+        axis="OutTile",
+        tile=None,
+        count="ots",
+        var="ot",
+        carry="acc",
+        bind="mm_out",
+        init="Carry::zero()",
+        result="y",
+        body=(r_trf, r_mm),
+    )
+    row_loop = Each(
+        axis="Row",
+        tile=64,
+        count="rows",
+        var="t",
+        carry="x",
+        bind="row_out",
+        init="x",
+        result="mm_out",
+        body=(ot_loop,),
+    )
+    env_512 = Envelope((AxisRange("Row", range(1, 513)),))
+    assert tile_candidates(row_loop, env_512, 1) == (8, 16, 32, 64, 128, 256, 512)
+
+
+def test_nested_each_len3_outer_shift_attention_cut() -> None:
+    """Nested `Each<OutTile>` inside `Each<Row>` inside `Each<Layer>` shifts atomically."""
+    el = Pair(left=Symbol(symbol="Row", size=64), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="h_in", scalar=Scalar.BF16, chip=ONE, element=el)
+    r_wq = Run(
+        bind="wq",
+        op="LoadQ",
+        named="lw_q",
+        position=(Index(var="l"),),
+        operands=(),
+        output="wq",
+        dma=Dma.TENSOR,
+    )
+    r_qmm = Run(
+        bind="qt",
+        op="QProj",
+        named="q_mm",
+        position=(Index(var="l"), Index(var="t"), Index(var="ot")),
+        operands=(Operand(name="wq"), Operand(name="q_acc")),
+        output="qt",
+        move_operands=("q_acc",),
+        axes=(("Row", IteratorKind.PARALLEL), ("OutTile", IteratorKind.PARALLEL)),
+        tu=Tu.MAIN,
+    )
+    e_ot = Each(
+        axis="OutTile",
+        tile=None,
+        count="ots",
+        var="ot",
+        carry="q_acc",
+        bind="q_out",
+        init="Carry::zero()",
+        result="qt",
+        body=(r_qmm,),
+    )
+    r_attn = Run(
+        bind="ao",
+        op="Attn",
+        named="attn",
+        position=(Index(var="l"), Index(var="t")),
+        operands=(Operand(name="h"), Operand(name="q_out")),
+        output="ao",
+        axes=(("Row", IteratorKind.PARALLEL),),
+        tu=Tu.MAIN,
+    )
+    r_mlp = Run(
+        bind="ho",
+        op="Mlp",
+        named="mlp",
+        position=(Index(var="l"), Index(var="t")),
+        operands=(Operand(name="ao"),),
+        output="ho",
+        axes=(("Row", IteratorKind.PARALLEL),),
+        tu=Tu.MAIN,
+    )
+    e_row = Each(
+        axis="Row",
+        tile=64,
+        count="rows",
+        var="t",
+        carry="h",
+        bind="row_out",
+        init="h",
+        result="ho",
+        body=(r_wq, e_ot, r_attn, r_mlp),
+    )
+    e_layer = Each(
+        axis="Layer",
+        tile=None,
+        count="layers",
+        var="l",
+        carry="h",
+        bind="layer_out",
+        init="h_in",
+        result="row_out",
+        body=(e_row,),
+    )
+    sched = ScheduleIr(
+        family="unit::nested_len3_shift",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Row", "rows", 64), ("OutTile", "ots", 2)),
+        tensors=(
+            hbm_in,
+            dm_tensor("wq", 8 * 1024 * 1024),
+            dm_tensor("qt", 4096),
+            dm_tensor("ao", 4096),
+            dm_tensor("ho", 4096),
+        ),
+        body=(e_layer,),
+    )
+    v_ir = VisaIr(
+        "nested_len3_shift",
+        1,
+        work.Graph(
+            (
+                work.Hbm("lw_q", 16 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("q_mm", 20 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Dpe("attn", 20 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Dpe("mlp", 20 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    env = Envelope((AxisRange("Row", range(16, 17)),))
+    m = Machine()
+    out = solve(sched, v_ir, env, m, Duration.parse("3s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, m), Ok)
+    reg = out.certificate.regimes[0]
+    prog = build(sched, v_ir, env, m)
+    shifts = {
+        prog.parameters.operations[d.operation].named: d.shift for d in reg.assignment.operations
+    }
+    assert (
+        shifts["lw_q"] == 1 and shifts["q_mm"] == 1 and shifts["attn"] == 0 and shifts["mlp"] == 0
+    )
+    src = schedule.render(out.schedule)
+    assert "q_out_init" in src and "q_out_next" in src and "l + Shift::<1>" in src
+    assert "ao_last" in src and "ho_last" in src
+    assert ScheduleIr.model_validate_json(out.schedule.model_dump_json()) == out.schedule
+
+
+def test_order_bundles_pcie_window_largest_dma_and_shifted_drain() -> None:
+    """`Dma.PCIE` windows prioritize largest ready `Dma.TENSOR` loads and drain `shift=1` tails."""
+    pos = (Index(var="l"),)
+    shift_pos = (Index(var="l", shift=1),)
+
+    def make_choice(dm_bytes: int) -> Choice:
+        return Choice(
+            ChoiceId(0),
+            work.ComputeUnit.MAIN,
+            MemoryContention.UNCONTENDED,
+            work.MemorySpace.DM,
+            1,
+            False,
+            1,
+            (ShapeCost(Interval.ZERO, out_dm=dm_bytes),),
+        )
+
+    ch0 = make_choice(0)
+    pcie_a = Run(
+        bind="pcie_a", op="LinkA", named="pcie_a", position=pos, operands=(),
+        output="pcie_a", dma=Dma.PCIE,
+    )  # fmt: skip
+    w_loc = Run(
+        bind="w_loc", op="Load", named="w_loc", position=pos, operands=(),
+        output="w_loc", dma=Dma.TENSOR,
+    )  # fmt: skip
+    sh_a = Run(
+        bind="sh_a", op="SharedA", named="sh_a", position=pos, operands=(Operand(name="w_loc"),),
+        output="sh_a", tu=Tu.MAIN,
+    )  # fmt: skip
+    w_small = Run(
+        bind="w_small", op="Load", named="w_small", position=pos, operands=(),
+        output="w_small", dma=Dma.TENSOR,
+    )  # fmt: skip
+    w_med = Run(
+        bind="w_med", op="Load", named="w_med", position=pos, operands=(),
+        output="w_med", dma=Dma.TENSOR,
+    )  # fmt: skip
+    w_big = Run(
+        bind="w_big", op="Load", named="w_big", position=pos, operands=(),
+        output="w_big", dma=Dma.TENSOR,
+    )  # fmt: skip
+    write_a = Run(
+        bind="write_a", op="WriteA", named="write_a", position=pos,
+        operands=(Operand(name="pcie_a"), Operand(name="sh_a")), output="write_a", tu=Tu.MAIN,
+    )  # fmt: skip
+    post_a = Run(
+        bind="post_a", op="PostA", named="post_a", position=pos, operands=(),
+        output="post_a", tu=Tu.MAIN,
+    )  # fmt: skip
+    plans_a = {
+        ("pcie_a", "pcie_a"): RunPlan(ch0, shift=0, start=0, dual_unit=False, end=120),
+        ("w_loc", "w_loc"): RunPlan(
+            make_choice(8 << 20), shift=0, start=2, dual_unit=False, end=10
+        ),
+        ("sh_a", "sh_a"): RunPlan(ch0, shift=0, start=10, dual_unit=False, end=25),
+        ("w_small", "w_small"): RunPlan(
+            make_choice(512 << 10), shift=0, start=1, dual_unit=False, end=3
+        ),
+        ("w_med", "w_med"): RunPlan(
+            make_choice(8 << 20), shift=0, start=30, dual_unit=False, end=38
+        ),
+        ("w_big", "w_big"): RunPlan(
+            make_choice(32 << 20), shift=0, start=40, dual_unit=False, end=70
+        ),
+        ("write_a", "write_a"): RunPlan(ch0, shift=0, start=120, dual_unit=False, end=125),
+        ("post_a", "post_a"): RunPlan(ch0, shift=0, start=200, dual_unit=False, end=240),
+    }
+    ordered_a = order_bundles(
+        ((pcie_a,), (w_small,), (w_loc,), (sh_a,), (w_med,), (w_big,), (write_a,), (post_a,)),
+        plans_a,
+    )
+    binds_a = [st.bind for st in ordered_a if isinstance(st, Run)]
+    assert binds_a.index("pcie_a") < binds_a.index("w_big") < binds_a.index("write_a")
+    assert binds_a.index("w_big") < binds_a.index("w_med") < binds_a.index("w_small")
+    assert binds_a.index("sh_a") < binds_a.index("write_a") < binds_a.index("post_a")
+
+    pcie_b = Run(
+        bind="pcie_b", op="LinkB", named="pcie_b", position=pos, operands=(),
+        output="pcie_b", dma=Dma.PCIE,
+    )  # fmt: skip
+    sh_b = Run(
+        bind="sh_b", op="SharedB", named="sh_b", position=pos, operands=(),
+        output="sh_b", tu=Tu.MAIN,
+    )  # fmt: skip
+    write_b = Run(
+        bind="write_b", op="WriteB", named="write_b", position=pos,
+        operands=(Operand(name="pcie_b"), Operand(name="sh_b")), output="write_b", tu=Tu.MAIN,
+    )  # fmt: skip
+    w_next_big = Run(
+        bind="w_next_big", op="Load", named="w_nb", position=shift_pos, operands=(),
+        output="w_next_big", dma=Dma.TENSOR,
+    )  # fmt: skip
+    w_next_small = Run(
+        bind="w_next_small", op="Load", named="w_ns", position=shift_pos, operands=(),
+        output="w_next_small", dma=Dma.TENSOR,
+    )  # fmt: skip
+    w_next_late = Run(
+        bind="w_next_late", op="Load", named="w_nl", position=shift_pos, operands=(),
+        output="w_next_late", dma=Dma.TENSOR,
+    )  # fmt: skip
+    plans_b = {
+        ("pcie_b", "pcie_b"): RunPlan(ch0, shift=0, start=0, dual_unit=False, end=120),
+        ("sh_b", "sh_b"): RunPlan(ch0, shift=0, start=5, dual_unit=False, end=20),
+        ("w_nb", "w_next_big"): RunPlan(
+            make_choice(32 << 20), shift=1, start=30, dual_unit=False, end=60
+        ),
+        ("w_ns", "w_next_small"): RunPlan(
+            make_choice(4 << 20), shift=1, start=121, dual_unit=False, end=124
+        ),
+        ("w_nl", "w_next_late"): RunPlan(
+            make_choice(4 << 20), shift=1, start=125, dual_unit=False, end=130
+        ),
+        ("write_b", "write_b"): RunPlan(ch0, shift=0, start=120, dual_unit=False, end=125),
+    }
+    ordered_b = order_bundles(
+        ((pcie_b,), (sh_b,), (w_next_big,), (w_next_small,), (w_next_late,), (write_b,)),
+        plans_b,
+    )
+    binds_b = [st.bind for st in ordered_b if isinstance(st, Run)]
+    assert binds_b.index("pcie_b") < binds_b.index("w_next_big") < binds_b.index("write_b")
+    assert binds_b.index("w_next_big") < binds_b.index("w_next_small") < binds_b.index("write_b")
+    assert binds_b.index("write_b") < binds_b.index("w_next_late")

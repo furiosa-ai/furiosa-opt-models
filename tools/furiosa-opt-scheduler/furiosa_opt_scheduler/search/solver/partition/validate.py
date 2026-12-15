@@ -61,6 +61,7 @@ class Regime:
     interchange: tuple[pg.AxisSwap, ...] = ()
     corner_targets: CornerTargets = ()
     boundaries: tuple[SplitMark, ...] = ()
+    splits: tuple[pg.AxisSplit, ...] = ()
 
     @classmethod
     def from_solved(
@@ -76,7 +77,7 @@ class Regime:
         return cls(
             env, sched, sol.assignment, boundary, sol.dual_lower, sol.primal_upper,
             sol.optimal, solved.fission, solved.interchange, solved.corner_targets,
-            boundaries,
+            boundaries, solved.splits,
         )  # fmt: skip
 
 
@@ -134,6 +135,7 @@ class SolvedRegion:
     fission: tuple[str, ...] = ()
     interchange: tuple[pg.AxisSwap, ...] = ()
     corner_targets: CornerTargets = ()
+    splits: tuple[pg.AxisSplit, ...] = ()
 
 
 SolveBestOutcome = SolvedRegion | ProvenInfeasible | Unknown | ModelInvalid
