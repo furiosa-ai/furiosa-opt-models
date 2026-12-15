@@ -27,6 +27,7 @@ use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::io;
 use std::marker::PhantomData;
+use std::ops::Range;
 
 /// FP32 rows of `W` channels.
 type Wide<R, W> = HbmTensor<f32, Chip, m![R, W]>;
@@ -457,35 +458,17 @@ async fn downsample<S: Span>(
     let other = io::Error::other;
     let (frame_bytes, pair) = (Hidden::SIZE * 2, FramePair::SIZE * 2);
     let coded = S::Coded::SIZE;
-    // A stride-two kernel-4 convolution with padding 1 reads input indices `2y - 1..2y + 2`.
-    // Replicate the first frame at the left edge and the final live frame after the clip. The
-    // launch's padded frame capacity can extend much farther than the clip, so do not use it as
-    // the right padding boundary.
+    // Transformers' causal stride-two kernel-4 convolution pads two frames on the left. It adds
+    // one replicated frame on the right only when the number of live frames is odd.
     let framed = HbmBuffer::alloc(device, (coded + 1) * pair).map_err(other)?;
     let x = x.into_buffer();
-    let first = x.alias(..frame_bytes).map_err(other)?;
-    let last = x
-        .alias((live_frames - 1) * frame_bytes..live_frames * frame_bytes)
-        .map_err(other)?;
-    let mut pairs = vec![
-        (
-            // The copy submits asynchronously. Copy only live rows so its destination does not
-            // overlap the separate writes that replicate the final live row into the right pad.
-            x.alias(..live_frames * frame_bytes).map_err(other)?,
-            framed
-                .alias(frame_bytes..frame_bytes + live_frames * frame_bytes)
-                .map_err(other)?,
-        ),
-        (
-            first.alias(..).map_err(other)?,
-            framed.alias(..frame_bytes).map_err(other)?,
-        ),
-    ];
-    for frame in live_frames + 1..2 * live_codes + 2 {
+    let mut pairs = Vec::new();
+    for (source, destination) in downsample_frame_copies(live_frames, live_codes) {
         pairs.push((
-            last.alias(..).map_err(other)?,
+            x.alias(source.start * frame_bytes..source.end * frame_bytes)
+                .map_err(other)?,
             framed
-                .alias(frame * frame_bytes..(frame + 1) * frame_bytes)
+                .alias(destination.start * frame_bytes..destination.end * frame_bytes)
                 .map_err(other)?,
         ));
     }
@@ -497,6 +480,54 @@ async fn downsample<S: Span>(
     let late = unrounded(device, late, &own).await?;
     let sum = add_wide(device, &early, &late).await?;
     narrow(device, &sum).await
+}
+
+/// The frame-row copies that pad Transformers' causal kernel-4, stride-two convolution.
+///
+/// The returned destination ranges are disjoint: two left replicas, the live input rows, and any
+/// extra right replica required to produce `live_codes` outputs.
+fn downsample_frame_copies(
+    live_frames: usize,
+    live_codes: usize,
+) -> Vec<(Range<usize>, Range<usize>)> {
+    let mut copies = vec![
+        (0..1, 0..1),
+        (0..1, 1..2),
+        (0..live_frames, 2..live_frames + 2),
+    ];
+    for destination in live_frames + 2..2 * live_codes + 2 {
+        copies.push((live_frames - 1..live_frames, destination..destination + 1));
+    }
+    copies
+}
+
+#[cfg(test)]
+mod downsample_tests {
+    use super::downsample_frame_copies;
+
+    fn window(live_frames: usize, live_codes: usize, output: usize) -> [usize; 4] {
+        let mut padded = vec![None; 2 * live_codes + 2];
+        for (source, destination) in downsample_frame_copies(live_frames, live_codes) {
+            for (source, destination) in source.zip(destination) {
+                assert!(padded[destination].replace(source).is_none());
+            }
+        }
+        let start = 2 * output;
+        std::array::from_fn(|tap| padded[start + tap].expect("causal window is initialized"))
+    }
+
+    #[test]
+    fn odd_live_frames_add_only_the_required_right_replica() {
+        assert_eq!(window(125, 63, 0), [0, 0, 0, 1]);
+        assert_eq!(window(125, 63, 1), [0, 1, 2, 3]);
+        assert_eq!(window(125, 63, 62), [122, 123, 124, 124]);
+    }
+
+    #[test]
+    fn even_live_frames_need_no_right_replica() {
+        assert_eq!(window(124, 62, 0), [0, 0, 0, 1]);
+        assert_eq!(window(124, 62, 61), [120, 121, 122, 123]);
+    }
 }
 
 /// Each live codec frame's sixteen codes: the semantic codebook's pick of the frames through its
