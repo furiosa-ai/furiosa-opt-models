@@ -7,7 +7,7 @@
 use super::embeddings::{Chips, EPSILON};
 use super::packing::{PARTS, ROW_BLOCK};
 use super::request::{BlockCall, Prefix, Transfers};
-use super::transformer::{Heads, LiveNormalizedQkv, Rotated, SCALE};
+use super::transformer::{Heads, Rotated, SCALE};
 use crate::load::Named;
 use crate::modules::attention::{Full, NormalizedQkv};
 use crate::modules::parallel::{Exchanged, Gathered};
@@ -57,37 +57,29 @@ impl<
         &'s mut (((), (), ()), ()),
     >
     for Full<
-        LiveNormalizedQkv<
-            NormalizedQkv<
-                Named<
-                    "qkv_proj",
-                    Gathered<
-                        full::Joined<
-                            full::Projection<
-                                Linear<
-                                    W,
-                                    full::Joint<Part<A, PARTS>>,
-                                    Chips,
-                                    Grouped<W, full::Joint<Part<A, PARTS>>, Chips, QkvStorage>,
-                                >,
-                                flash::Head,
-                                Rotated,
-                                { QkvSource::Sharded },
+        NormalizedQkv<
+            Named<
+                "qkv_proj",
+                Gathered<
+                    full::Joined<
+                        full::Projection<
+                            Linear<
+                                W,
+                                full::Joint<Part<A, PARTS>>,
+                                Chips,
+                                Grouped<W, full::Joint<Part<A, PARTS>>, Chips, QkvStorage>,
                             >,
+                            flash::Head,
+                            Rotated,
+                            { QkvSource::Sharded },
                         >,
-                        Parallel<PARTS>,
-                        InTiles<T, TILE_COUNT, HEAD>,
                     >,
-                >,
-                Named<
-                    "q_norm",
-                    HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>,
-                >,
-                Named<
-                    "k_norm",
-                    HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>,
+                    Parallel<PARTS>,
+                    InTiles<T, TILE_COUNT, HEAD>,
                 >,
             >,
+            Named<"q_norm", HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>>,
+            Named<"k_norm", HeadNorm<flash::Head, Chips, NormWeight, NormEps, EPSILON, Rotated>>,
         >,
         Attention<
             PhantomData<Heads<Part<A, PARTS>>>,
@@ -146,7 +138,7 @@ where
             &mut *device,
             &prefix.with(input.value()),
         );
-        let projected = self.qkv.0.projection.0.operation.forward_packed_v(
+        let projected = self.qkv.projection.0.operation.forward_packed_v(
             device,
             &gathered,
             context.call.keys(),
@@ -156,10 +148,10 @@ where
         let mut query: Split<R, A> = HbmTensor::new();
         let mut key: Split<R, A> = HbmTensor::new();
         let mut keys: flash::Tokens<K, flash::HeadPairs<Part<A, PARTS>>, Chips> = HbmTensor::new();
-        Rotary::<flash::Head, flash::Head, bf16, Chips>::new().norm_and_rotate_and_pack_live(
+        Rotary::<flash::Head, flash::Head, bf16, Chips>::new().pack_rotated(
             device,
             rows.with((&raw_query, &raw_key)),
-            (&self.qkv.0.query_norm.0, &self.qkv.0.key_norm.0),
+            (&self.qkv.query_norm.0, &self.qkv.key_norm.0),
             context.rotation,
             context.call.keys(),
             (&mut query, &mut key, &mut keys),

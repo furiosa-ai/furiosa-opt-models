@@ -1,27 +1,20 @@
 //! Bind a checked runtime span plan to an adaptive block's normalization and residual gates.
 
 use crate::Module;
-use crate::load::{Load, Named};
+use crate::load::Load;
 use crate::modules::diffusion::Adaptive;
 use crate::ops::index::packed::{Rows, SpanPlan, Table};
-use crate::ops::normalization::adaptive::AdaptiveRms;
-use crate::ops::pointwise::gated;
+use crate::ops::normalization::adaptive::AddNorm;
 use crate::tensor::live::Live;
 use crate::tensor::memory::residency::Residency;
-use core::borrow::Borrow;
 use furiosa_opt_std::prelude::*;
 
 /// An adaptive block with request-owned runtime modulation spans.
 ///
-/// The environment is `(&condition, (&spans, env))`. Only the two norms and the gate receive
-/// `spans`; modulation, attention and feed-forward receive the original `env`. The residual is
-/// an owned [`Live`] tensor throughout. Request preparation must bind its initialized work and
-/// the branches' work to the same `spans.work()` interval, including guards. Modality padding
-/// does not acquire semantic visibility, and allocation rows beyond work remain unread.
-///
-/// This wrapper reuses [`Adaptive`]'s execution through borrowed children. It adds no tensor
-/// allocation or copy; the numerical leaves retain their ordinary output allocations and
-/// exact-zero guard policy. Loading and residency keep the wrapped tree's existing names.
+/// The environment is `(&condition, (&spans, env))`. Only the norms and residual gate receive
+/// `spans`; modulation, attention and feed-forward receive the original `env`. The attention
+/// residual gate and feed-forward pre-norm run fused in DM via [`AddNorm`] while keeping every
+/// child of [`Adaptive`] generic. Loading and residency keep the wrapped tree's existing names.
 #[derive(DeviceSend, Load, Residency)]
 #[residency(children(M))]
 pub struct WithSpans<M>(
@@ -38,13 +31,10 @@ impl<
     's,
     'e,
     'p,
-    const NORM2: &'static str,
-    const EPSILON: usize,
     R: AxisName,
     W: AxisName,
     C: M,
     E,
-    G,
     ModulationState,
     AttentionState,
     FeedForwardState,
@@ -52,6 +42,8 @@ impl<
     Attention,
     FeedForward,
     Norm,
+    Gate,
+    FeedForwardNorm,
     Env: Copy,
     const EDGE: usize,
     const TABLE_ROWS: [usize; 3],
@@ -60,19 +52,8 @@ impl<
         Hidden<R, W, C>,
         (&'e E, (&'p SpanPlan<R, EDGE, TABLE_ROWS>, Env)),
         &'s mut (ModulationState, AttentionState, FeedForwardState),
-    >
-    for WithSpans<
-        Adaptive<
-            Modulation,
-            Attention,
-            FeedForward,
-            Norm,
-            gated::Add,
-            Named<NORM2, AdaptiveRms<W, EPSILON, C, G>>,
-        >,
-    >
+    > for WithSpans<Adaptive<Modulation, Attention, FeedForward, Norm, Gate, FeedForwardNorm>>
 where
-    G: Borrow<HbmTensor<bf16, C, m![W]>>,
     Modulation: Module<
             &'e E,
             Env,
@@ -86,6 +67,23 @@ where
             (
                 &'x Rows<R, W, C>,
                 &'m (Table<W, C>, Table<W, C>),
+                &'p SpanPlan<R, EDGE, TABLE_ROWS>,
+            ),
+            (),
+            &'d mut (),
+            Output = Hidden<R, W, C>,
+        >,
+    FeedForwardNorm: for<'x, 'd> Module<
+            AddNorm<'x, R, W, C, EDGE, TABLE_ROWS>,
+            (),
+            &'d mut (),
+            Output = (Hidden<R, W, C>, Hidden<R, W, C>),
+        >,
+    Gate: for<'x, 'b, 'g, 'd> Module<
+            (
+                &'x Rows<R, W, C>,
+                &'b Rows<R, W, C>,
+                &'g Table<W, C>,
                 &'p SpanPlan<R, EDGE, TABLE_ROWS>,
             ),
             (),
@@ -124,11 +122,17 @@ where
             .attention
             .forward(&mut *device, env, attention, &normalized);
         drop(normalized);
-        let (hidden, normalized) = self.0.feedforward_norm.0.gated_add_and_norm(
+        let (hidden, normalized) = self.0.feedforward_norm.forward(
             &mut *device,
-            (hidden.value(), attended.value()),
-            (&attention_gate, &feedforward_norm),
-            plan,
+            (),
+            &mut (),
+            AddNorm {
+                input: hidden.value(),
+                branch: attended.value(),
+                gate: &attention_gate,
+                modulation: &feedforward_norm,
+                plan,
+            },
         );
         drop(attended);
         let branch = self
@@ -136,9 +140,10 @@ where
             .feedforward
             .forward(&mut *device, env, feedforward, &normalized);
         drop(normalized);
-        crate::Op::forward(
-            &self.0.gate,
+        self.0.gate.forward(
             device,
+            (),
+            &mut (),
             (hidden.value(), branch.value(), &feedforward_gate, plan),
         )
     }

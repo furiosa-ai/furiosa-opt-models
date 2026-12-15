@@ -11,9 +11,9 @@ use core::marker::PhantomData;
 
 use furiosa_opt_std::prelude::*;
 
+use super::AdaptiveRms;
 use super::rows::Narrow;
 use super::rows::Wide;
-use super::{GatedPairRows, gated_norm_pairs};
 use crate::Op;
 use crate::ops::index::packed::{Group, Join, Packed, Rows, Table};
 use crate::ops::normalization::{self, Root, Squares};
@@ -351,30 +351,7 @@ where
                         type R<T, A, V> = Packed<T, A, V>;
                         type B<T, A, V> = Block<R<T, A, V>>;
                         let (shift, scale) = tables;
-                        let gain = {
-                            let (weight, scale) = (weight.view(), B::<T, A, V>::row(scale, index));
-                            let weight = B::<T, A, V>::new().forward(&mut *device, weight);
-                            let scale: Feature<R<T, A, V>, Width, Chips> =
-                                scale.to_dm(&mut device.tdma);
-                            device.main.begin(scale.view())
-                                .fetch::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                                .fetch_cast::<f32>()
-                                .collect::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                                .vector_init()
-                                .vector_intra_slice_tag(TagMode::Zero)
-                                .vector_narrow_split::<
-                                    m![Width % ({ E<Width> }) / 8, Width % 8 / 4 % 2],
-                                    m![Width % 4],
-                                >()
-                                .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
-                                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
-                                .vector_widen_concat::<
-                                    m![Width % ({ E<Width> }) / 8],
-                                    m![Width % 8],
-                                >()
-                                .vector_final()
-                                .to_vrf(&mut device.sub)
-                        };
+                        let gain = B::<T, A, V>::gain_vrf(device, weight, scale, index);
                         let shift = B::<T, A, V>::new()
                             .forward(&mut *device, B::<T, A, V>::row(shift, index));
                         let last = first + count - 1;
@@ -454,29 +431,7 @@ where
                 if count > 0 {
                     if region == 1 {
                         let (shift, scale) = tables;
-                        let gain = {
-                            let (weight, scale) = (weight.view(), Block::<R>::row(scale, index));
-                            let weight = Block::<R>::new().forward(&mut *device, weight);
-                            let scale: Feature<R, Width, Chips> = scale.to_dm(&mut device.tdma);
-                            device.main.begin(scale.view())
-                                .fetch::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                                .fetch_cast::<f32>()
-                                .collect::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                                .vector_init()
-                                .vector_intra_slice_tag(TagMode::Zero)
-                                .vector_narrow_split::<
-                                    m![Width % ({ E<Width> }) / 8, Width % 8 / 4 % 2],
-                                    m![Width % 4],
-                                >()
-                                .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
-                                .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
-                                .vector_widen_concat::<
-                                    m![Width % ({ E<Width> }) / 8],
-                                    m![Width % 8],
-                                >()
-                                .vector_final()
-                                .to_vrf(&mut device.sub)
-                        };
+                        let gain = Block::<R>::gain_vrf(device, weight, scale, index);
                         let shift =
                             Block::<R>::new().forward(&mut *device, Block::<R>::row(shift, index));
                         let last = first + count - 1;
@@ -595,31 +550,7 @@ where
                     Block::<R>::row(gate, index).to_dm(&mut device.tdma);
                 let shift_dm: Feature<R, Width, Chips> =
                     Block::<R>::row(shift, index).to_dm(&mut device.tdma);
-                let gain = {
-                    let (weight, scale) = (weight.view(), Block::<R>::row(scale, index));
-                    let weight = block.forward(&mut *device, weight);
-                    let scale: Feature<R, Width, Chips> = scale.to_dm(&mut device.tdma);
-                    device
-                        .main
-                        .begin(scale.view())
-                        .fetch::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                        .fetch_cast::<f32>()
-                        .collect::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
-                        .vector_init()
-                        .vector_intra_slice_tag(TagMode::Zero)
-                        .vector_narrow_split::<
-                            m![Width % ({ E<Width> }) / 8, Width % 8 / 4 % 2],
-                            m![Width % 4],
-                        >()
-                        .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
-                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
-                        .vector_widen_concat::<
-                            m![Width % ({ E<Width> }) / 8],
-                            m![Width % 8],
-                        >()
-                        .vector_final()
-                        .to_vrf(&mut device.sub)
-                };
+                let gain = Block::<R>::gain_vrf(device, weight, scale, index);
                 gated_norm_pairs(
                     device,
                     &block,
@@ -638,6 +569,40 @@ where
         });
     }
 }
+
+impl<R: AxisName> Block<R> {
+    fn gain_vrf<W: AxisName, X: M>(
+        device: &mut Device,
+        weight: &HbmTensor<bf16, X, m![W]>,
+        scale: &Table<W, X>,
+        index: usize,
+    ) -> Operand<R, W, X> {
+        let (weight, scale) = (weight.view(), Self::row(scale, index));
+        let weight = Self::new().forward(&mut *device, weight);
+        let scale: Feature<R, W, X> = scale.to_dm(&mut device.tdma);
+        device
+            .main
+            .begin(scale.view())
+            .fetch::<m![W % ({ E<W> }) / 8], m![W % 8]>()
+            .fetch_cast::<f32>()
+            .collect::<m![W % ({ E<W> }) / 8], m![W % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![W % ({ E<W> }) / 8, W % 8 / 4 % 2], m![W % 4]>()
+            .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
+            .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
+            .vector_widen_concat::<m![W % ({ E<W> }) / 8], m![W % 8]>()
+            .vector_final()
+            .to_vrf(&mut device.sub)
+    }
+}
+
+type GatedPairRows<'a, R, W, X> = (
+    &'a Rows<R, W, X>,
+    &'a Rows<R, W, X>,
+    &'a mut Rows<R, W, X>,
+    &'a mut Rows<R, W, X>,
+);
 
 axes![Term = 2];
 
@@ -707,5 +672,61 @@ impl<R: AxisName, W: AxisName, X: M>
     ) {
         self.forward(&mut *device, (input, at, rows));
         self.forward(device, (branch, at, update));
+    }
+}
+
+fn gated_norm_pairs<R, W, X, T, P, Inv, O, const EPSILON: usize, G>(
+    device: &mut Device,
+    tile: &T,
+    (input, branch, residual, normalized): GatedPairRows<'_, R, W, X>,
+    (load_gate, norm, gain, load_shift): (
+        impl Fn(&mut Device) -> O,
+        &AdaptiveRms<W, EPSILON, X, G>,
+        &O,
+        impl Fn(&mut Device) -> O,
+    ),
+    (first, count): (usize, usize),
+    mut alloc: impl FnMut() -> P,
+) where
+    R: AxisName,
+    W: AxisName,
+    X: M,
+    T: for<'a> Op<(&'a Rows<R, W, X>, usize, &'a mut P), Output = ()>
+        + for<'a> Op<(&'a P, &'a mut Rows<R, W, X>, usize), Output = ()>
+        + for<'a> Op<((&'a P, &'a P), &'a O, &'a mut P), Output = ()>
+        + for<'a> Op<(&'a P, &'a AdaptiveRms<W, EPSILON, X, G>), Output = Inv>
+        + for<'a> Op<(&'a P, (&'a Inv, &'a O, &'a O), &'a mut P), Output = ()>,
+{
+    let last = first + count - 1;
+    let mut current = (alloc(), alloc());
+    let mut next = (alloc(), alloc());
+    let (mut mid_a, mut mid_b) = (alloc(), alloc());
+    let (mut norm_a, mut norm_b) = (alloc(), alloc());
+    tile.forward(&mut *device, (input, first, &mut current.0));
+    tile.forward(&mut *device, (branch, first, &mut current.1));
+    tile.forward(&mut *device, (input, (first + 1).min(last), &mut next.0));
+    tile.forward(&mut *device, (branch, (first + 1).min(last), &mut next.1));
+    for pair in 0..count.div_ceil(2) {
+        let at = first + 2 * pair;
+        let at1 = (at + 1).min(last);
+        let gate = load_gate(device);
+        tile.forward(&mut *device, ((&current.0, &current.1), &gate, &mut mid_a));
+        tile.forward(&mut *device, (&mid_a, &mut *residual, at));
+        tile.forward(&mut *device, (input, (at + 2).min(last), &mut current.0));
+        tile.forward(&mut *device, (branch, (at + 2).min(last), &mut current.1));
+        let inv_a = tile.forward(&mut *device, (&mid_a, norm));
+        tile.forward(&mut *device, ((&next.0, &next.1), &gate, &mut mid_b));
+        drop(gate);
+        tile.forward(&mut *device, (&mid_b, &mut *residual, at1));
+        tile.forward(&mut *device, (input, (at + 3).min(last), &mut next.0));
+        tile.forward(&mut *device, (branch, (at + 3).min(last), &mut next.1));
+        let shift = load_shift(device);
+        let inv_b = tile.forward(&mut *device, (&mid_b, norm));
+        tile.forward(&mut *device, (&mid_a, (&inv_a, gain, &shift), &mut norm_a));
+        drop(inv_a);
+        tile.forward(&mut *device, (&norm_a, &mut *normalized, at));
+        tile.forward(&mut *device, (&mid_b, (&inv_b, gain, &shift), &mut norm_b));
+        drop((inv_b, shift));
+        tile.forward(&mut *device, (&norm_b, &mut *normalized, at1));
     }
 }

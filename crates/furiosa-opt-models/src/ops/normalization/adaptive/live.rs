@@ -148,31 +148,57 @@ impl<R: AxisName, W: AxisName, C: M, const EDGE: usize, const TABLE_ROWS: [usize
     }
 }
 
-type GatedModulation<'a, W, C> = (&'a Table<W, C>, &'a (Table<W, C>, Table<W, C>));
+/// Input for fused gated residual add and adaptive RMS normalization over runtime spans.
+pub struct AddNorm<
+    'a,
+    R: AxisName,
+    W: AxisName,
+    C: M,
+    const EDGE: usize,
+    const TABLE_ROWS: [usize; 3],
+> {
+    pub input: &'a Rows<R, W, C>,
+    pub branch: &'a Rows<R, W, C>,
+    pub gate: &'a Table<W, C>,
+    pub modulation: &'a (Table<W, C>, Table<W, C>),
+    pub plan: &'a SpanPlan<R, EDGE, TABLE_ROWS>,
+}
+
 type GatedNormOut<R, W, C> = (Live<Rows<R, W, C>, R>, Live<Rows<R, W, C>, R>);
 
-impl<W: AxisName, C: M, G, const EPSILON: usize> AdaptiveRms<W, EPSILON, C, G>
+impl<
+    R: AxisName,
+    W: AxisName,
+    C: M,
+    G,
+    const EPSILON: usize,
+    const EDGE: usize,
+    const TABLE_ROWS: [usize; 3],
+> Op<AddNorm<'_, R, W, C, EDGE, TABLE_ROWS>> for AdaptiveRms<W, EPSILON, C, G>
 where
     G: Borrow<HbmTensor<bf16, C, m![W]>>,
 {
-    pub fn gated_add_and_norm<R: AxisName, const EDGE: usize, const TABLE_ROWS: [usize; 3]>(
+    type Output = GatedNormOut<R, W, C>;
+
+    fn forward(
         &self,
         device: &mut Device,
-        (input, branch): (&Rows<R, W, C>, &Rows<R, W, C>),
-        (gate, modulation): GatedModulation<'_, W, C>,
-        plan: &SpanPlan<R, EDGE, TABLE_ROWS>,
-    ) -> GatedNormOut<R, W, C> {
+        args: AddNorm<'_, R, W, C, EDGE, TABLE_ROWS>,
+    ) -> Self::Output {
         let mut residual = HbmTensor::new();
         let mut normalized = HbmTensor::new();
         self.apply_gated_spans::<R, EDGE>(
             device,
-            (input, branch, &mut residual, &mut normalized),
-            (gate, modulation),
-            Block::<R>::plan_live(plan.spans(), EDGE),
+            (args.input, args.branch, &mut residual, &mut normalized),
+            (args.gate, args.modulation),
+            Block::<R>::plan_live(args.plan.spans(), EDGE),
         );
-        clear_guards(device, &mut residual, plan);
-        clear_guards(device, &mut normalized, plan);
-        (plan.work().with(residual), plan.work().with(normalized))
+        clear_guards(device, &mut residual, args.plan);
+        clear_guards(device, &mut normalized, args.plan);
+        (
+            args.plan.work().with(residual),
+            args.plan.work().with(normalized),
+        )
     }
 }
 
