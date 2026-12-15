@@ -261,6 +261,17 @@ async fn scores(device: &mut Device, scores: HbmTensor) -> Vec<Vec<f32>> {
         .output(&mut host[..])
         .await
         .unwrap();
+    let mut repeated = vec![0; host.len()];
+    scores
+        .buffer
+        .to_host(&mut device.pdma)
+        .output(&mut repeated[..])
+        .await
+        .unwrap();
+    assert_eq!(
+        host, repeated,
+        "repeated BF16 logits readback at width {width}"
+    );
     let values: Vec<f32> = host
         .chunks_exact(2)
         .map(|value| bf16::from_bits(u16::from_le_bytes(value.try_into().unwrap())).to_f32())

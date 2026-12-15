@@ -570,19 +570,6 @@ mod tests {
 
     axes![Vocabulary = 8192, PaddedVocabulary = 152064];
 
-    #[device(chip = 1)]
-    fn scored<H: AxisName, V: AxisName, R: AxisName>(
-        device: &mut Device,
-        head: &Biased<H, V>,
-        input: &HbmTensor<bf16, Chip, m![R, H]>,
-    ) -> HbmTensor<bf16, Chip, m![R, V]> {
-        let input: Spread<H, R> = input.to_dm(&mut device.tdma);
-        let bias: Columns<H, V, f32> = head.bias.view().to_dm(&mut device.tdma);
-        let mut scores = HbmTensor::new();
-        Affine::new(&head.weight, bias).forward(device, (&input, &mut scores));
-        scores
-    }
-
     /// Projects into an owned tile, then publishes it to caller storage. Inspect caller storage
     /// only after this writer launch completes because its argument is write-only inside the task.
     #[device(chip = 1)]
@@ -607,8 +594,9 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn scores_each_row_at_any_hidden_width() {
         let _lease = DEVICE.lock().await;
-        scores_each_row::<Hidden<1024>>().await;
-        scores_each_row::<Hidden<5120>>().await;
+        scores_each_row::<Hidden<1024>, Rows<16>>().await;
+        scores_each_row::<Hidden<4096>, Rows<8>>().await;
+        scores_each_row::<Hidden<5120>, Rows<16>>().await;
     }
 
     /// A non-power-of-two pass geometry publishes every padded-vocabulary score to caller storage,
@@ -672,8 +660,7 @@ mod tests {
 
     /// Row `r` holds 1 at the last feature of slice `r` and 2 near the row's end. The oracle
     /// compares the FP32 projection rounded once to BF16.
-    async fn scores_each_row<H: AxisName>() {
-        type R = Rows<16>;
+    async fn scores_each_row<H: AxisName, R: AxisName>() {
         let slice = <Symbol<normalization::Chunk<H>> as M>::SIZE;
         let features = |row: usize| [row * slice + slice - 1, H::SIZE - 1 - row * (slice + 1)];
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -710,28 +697,62 @@ mod tests {
             .to_hbm::<Chip, m![R, H]>(&mut device.pdma)
             .await
             .unwrap();
-        let scores = launch(scored, (&mut device, &head, &input))
-            .await
+        let sentinel = bf16::from_f32(-1000.0);
+        let mut direct = HostTensor::<bf16, m![R, Vocabulary]>::from_vec(vec![
+            sentinel;
+            R::SIZE * Vocabulary::SIZE
+        ])
+        .to_hbm::<Chip, m![R, Vocabulary]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_buffer();
+        let mut previous: Option<Vec<bf16>> = None;
+        for repetition in 0..2 {
+            let owned = launch(scored_tile_write, (&mut device, &head, &input, &mut direct))
+                .await
+                .unwrap()
+                .to_host::<m![R, Vocabulary]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+            let direct_scores = HostTensor::<bf16, m![R, Vocabulary]>::try_from(
+                direct
+                    .to_host::<m![R, Vocabulary]>(&mut device.pdma)
+                    .await
+                    .unwrap(),
+            )
             .unwrap()
-            .to_host::<m![R, Vocabulary]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec()
-            .into_iter()
-            .map(bf16::to_f32)
-            .collect::<Vec<_>>();
-        for row in 0..R::SIZE {
-            let [first, second] = features(row);
-            for token in 0..Vocabulary::SIZE {
-                let coefficient = |feature: usize| weight[token * H::SIZE + feature].to_f32();
+            .into_vec();
+            if let Some(previous) = previous.as_ref() {
                 assert_eq!(
-                    scores[row * Vocabulary::SIZE + token],
-                    bf16::from_f32(coefficient(first) + 2.0 * coefficient(second) + bias[token],)
-                        .to_f32(),
-                    "width {}, row {row}, token {token}",
-                    H::SIZE,
+                    &direct_scores, previous,
+                    "repeated production-geometry readback {repetition}"
                 );
             }
+
+            for row in 0..R::SIZE {
+                let [first, second] = features(row);
+                for token in 0..Vocabulary::SIZE {
+                    let coefficient = |feature: usize| weight[token * H::SIZE + feature].to_f32();
+                    let expected = bf16::from_f32(
+                        coefficient(first) + 2.0 * coefficient(second) + bias[token],
+                    );
+                    let index = row * Vocabulary::SIZE + token;
+                    assert_eq!(
+                        owned[index],
+                        expected,
+                        "owned width {}, row {row}, token {token}",
+                        H::SIZE,
+                    );
+                    assert_eq!(
+                        direct_scores[index],
+                        expected,
+                        "direct width {}, row {row}, token {token}, repetition {repetition}",
+                        H::SIZE,
+                    );
+                }
+            }
+            previous = Some(direct_scores);
         }
     }
 }

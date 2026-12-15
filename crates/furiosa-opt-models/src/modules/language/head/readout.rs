@@ -553,6 +553,18 @@ mod tests {
         tokens
     }
 
+    /// The scores of selected rows through the same dynamic output used by model logits calls.
+    #[device(chip = 1)]
+    fn read_logits(
+        device: &mut Device,
+        head: &Head<'_>,
+        selected: &Selected<Capacity>,
+        input: &Place,
+        output: &mut Scores,
+    ) {
+        head.read_into(device, input, selected, output, ());
+    }
+
     /// Copies the first score tile through the output wrapper.
     #[device(chip = 1)]
     fn write_first_score_tile(
@@ -586,11 +598,11 @@ mod tests {
         CASES[row % 4]
     }
 
-    /// Row `row`'s token: its own, the first of two tied, or the second feature's.
+    /// Row `row`'s token: its own, the FP32 winner of the rounded tie, or a tied feature's first.
     fn token(row: usize) -> usize {
         match row % 4 {
             0 => 1000 + row,
-            1 => FIRST,
+            1 => SECOND,
             2 => TIED,
             _ => SECOND,
         }
@@ -648,7 +660,12 @@ mod tests {
             .to_hbm(&mut device.pdma)
             .await
             .unwrap();
-        let mask = (0..Padded::SIZE).map(|token| if token < LIVE { 0.0 } else { f32::MIN });
+        let mask = (0..Padded::SIZE).map(|token| match token {
+            token if token >= LIVE => f32::MIN,
+            FIRST => 0.001,
+            SECOND => 0.002,
+            _ => 0.0,
+        });
         let mask = HostTensor::<f32, m![Padded]>::from_vec(mask)
             .to_hbm::<Chip, m![Padded]>(&mut device.pdma)
             .await
@@ -684,6 +701,81 @@ mod tests {
                 .into_vec();
             for (slot, &row) in selection.iter().enumerate() {
                 assert_eq!(tokens[slot] as usize, token(row), "slot {slot} row {row}");
+            }
+
+            if selection.len() == 5 {
+                let rows = Scores::capacity_rows(selection.len()).unwrap();
+                let buffer =
+                    HbmBuffer::alloc(&device, rows * Padded::SIZE * std::mem::size_of::<bf16>())
+                        .unwrap();
+                let mut output = Scores::new(buffer, selection.len()).unwrap();
+                launch(
+                    read_logits,
+                    (&mut device, &head, &selected, &input_rows, &mut output),
+                )
+                .await
+                .unwrap();
+                let (buffer, live_rows) = output.finish_after_launch().unwrap();
+                assert_eq!(live_rows, selection.len());
+                let mut first_read = vec![0; buffer.size()];
+                buffer
+                    .to_host(&mut device.pdma)
+                    .output(&mut first_read[..])
+                    .await
+                    .unwrap();
+                let mut repeated_read = vec![0; buffer.size()];
+                buffer
+                    .to_host(&mut device.pdma)
+                    .output(&mut repeated_read[..])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    first_read, repeated_read,
+                    "repeated padded-vocabulary readback"
+                );
+
+                let dense: Vec<bf16> = first_read
+                    .chunks_exact(2)
+                    .map(|bytes| bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]])))
+                    .collect();
+                for (slot, &row) in selection.iter().enumerate() {
+                    let scores = &dense[slot * Padded::SIZE..(slot + 1) * Padded::SIZE];
+                    let probes = [0, FIRST, SECOND, TIED, LATER, 1000 + row, LIVE - 1];
+                    for token in probes {
+                        let dot = match row % 4 {
+                            0 if token == 1000 + row => 1.0,
+                            1 if token == FIRST || token == SECOND => 1.0,
+                            2 if token == TIED || token == LATER => 1.0,
+                            3 if token == SECOND => 1.0,
+                            _ => 0.0,
+                        };
+                        let bias = match token {
+                            FIRST => 0.001,
+                            SECOND => 0.002,
+                            _ => 0.0,
+                        };
+                        assert_eq!(
+                            scores[token],
+                            bf16::from_f32(dot + bias),
+                            "slot {slot}, source row {row}, token {token}",
+                        );
+                    }
+
+                    let dense_token = scores[..LIVE]
+                        .iter()
+                        .enumerate()
+                        .fold((0, f32::NEG_INFINITY), |best, (token, score)| {
+                            if score.to_f32() > best.1 {
+                                (token, score.to_f32())
+                            } else {
+                                best
+                            }
+                        })
+                        .0;
+                    let expected_dense = if row % 4 == 1 { FIRST } else { token(row) };
+                    assert_eq!(dense_token, expected_dense, "dense row {row}");
+                    assert_eq!(tokens[slot] as usize, token(row), "FP32 greedy row {row}");
+                }
             }
         }
     }
