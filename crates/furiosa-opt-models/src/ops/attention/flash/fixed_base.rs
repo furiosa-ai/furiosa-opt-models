@@ -1,3 +1,10 @@
+//! One-pass bidirectional attention with a fixed exponent shift and clamped BF16 weights.
+//!
+//! - Uses a fixed shift `BASE` instead of per-row online max tracking, eliminating the running-max
+//!   reduction and rescaling passes when scaled scores stay within BF16/FP32 dynamic range.
+//! - Clamps each weight to `[MIN_WEIGHT, MAX_WEIGHT]` before BF16 conversion so extreme logits or
+//!   masked keys never produce `inf * 0 = NaN` or `0 / 0 = NaN`.
+
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
@@ -16,7 +23,12 @@ use crate::tensor::scalar::F32;
 
 axes![Channel = 136];
 
+/// Fixed shift centering QK-normalized attention logits inside BF16's normal exponent range.
 const BASE: f32 = 4.0;
+/// Upper weight clamp keeping FP32 sums finite and preventing `inf * 0 = NaN` on masked keys.
+const MAX_WEIGHT: f32 = 1.0e30;
+/// Lower weight clamp preventing `0 / 0 = NaN` when every visible logit underflows.
+const MIN_WEIGHT: f32 = 1.0e-30;
 
 // Spread Channel/8 across DM banks (32B = 4-bank stride) so Sub Register avoids bank bursts.
 type Transposed<Chips = Chip, K = Span, const KEYS: usize = 64> = DmTensor<
@@ -35,13 +47,6 @@ type ValueRegister<Chips = Chip, K = Span, const KEYS: usize = 64> = TrfTensor<
     m![K % { KEYS } / 16, Channel / 8, K % 16],
 >;
 type Sums<Chips = Chip> = Product<Chips, Groups, Rows, Channel, GROUP_ROWS, SLICE_ROWS>;
-type MassTotal<Chips = Chip> = VrfTensor<
-    f32,
-    Chips,
-    Cluster,
-    QuerySlices<Groups, Rows, GROUP_ROWS, SLICE_ROWS>,
-    m![Rows % { SLICE_ROWS }, 1 # 8],
->;
 
 trait Visibility<Spans: AxisName, Chips: M = Chip> {
     const PREFIX: bool;
@@ -109,19 +114,55 @@ impl<Chips: M> Pending<Chips> {
     }
 }
 
-struct Sweep<
-    'a,
-    Spans: AxisName,
-    Pairs: AxisName,
-    V,
-    Chips: M,
-    const SCALE: usize,
-    const HALF: bool,
-> {
+trait Mode<Chips: M> {
+    type Carry;
+    const DEFERRED: bool;
+
+    fn start(device: &mut Device) -> Self::Carry;
+
+    fn flush(
+        device: &mut Device,
+        carry: Self::Carry,
+        store: impl FnOnce(&mut Device, &Attended<Chips>),
+    );
+}
+
+struct FullStep;
+struct HalfStep;
+
+impl<Chips: M> Mode<Chips> for FullStep {
+    type Carry = ();
+    const DEFERRED: bool = false;
+
+    fn start(_: &mut Device) {}
+
+    fn flush(_: &mut Device, (): (), _: impl FnOnce(&mut Device, &Attended<Chips>)) {}
+}
+
+impl<Chips: M> Mode<Chips> for HalfStep {
+    type Carry = Pending<Chips>;
+    const DEFERRED: bool = true;
+
+    fn start(device: &mut Device) -> Self::Carry {
+        Pending::empty(device)
+    }
+
+    fn flush(
+        device: &mut Device,
+        Pending { sum, product }: Self::Carry,
+        store: impl FnOnce(&mut Device, &Attended<Chips>),
+    ) {
+        let finished = finish_unit(device, sum, product);
+        store(device, &finished);
+    }
+}
+
+struct Sweep<'a, Spans: AxisName, Pairs: AxisName, V, Chips: M, Step, const SCALE: usize> {
     key: &'a Tokens<Spans, Pairs, Chips>,
     value: &'a Tokens<Spans, Pairs, Chips>,
     visible: &'a V,
     live: usize,
+    step: PhantomData<Step>,
 }
 
 impl<
@@ -130,14 +171,16 @@ impl<
     Pairs: AxisName,
     V: Visibility<Spans, Chips>,
     Chips: M,
+    Step: Mode<Chips>,
     const SCALE: usize,
-    const HALF: bool,
 >
     Op<(
         &Queries<R, Pairs, Chips>,
         &mut Queries<R, Pairs, Chips>,
         Live<(), R>,
-    )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
+    )> for Sweep<'_, Spans, Pairs, V, Chips, Step, SCALE>
+where
+    for<'s> Sweep<'s, Spans, Pairs, V, Chips, Step, SCALE>: RunUnit<Spans, Pairs, V, Chips, Step>,
 {
     type Output = ();
 
@@ -168,6 +211,16 @@ impl<
         };
         let pairs = const { Pairs::SIZE };
         let first_row = |tile: usize| start + (tile * Rows::SIZE).min(rows - Rows::SIZE);
+        let store_target = |from: usize, prev_row: usize, pair: usize| {
+            if const { Step::DEFERRED } {
+                (
+                    if pair == 0 { prev_row } else { from },
+                    if pair == 0 { pairs - 1 } else { pair - 1 },
+                )
+            } else {
+                (from, pair)
+            }
+        };
         let mut transposed = Transposed::<Chips>::new();
         transposed
             .view_mut()
@@ -195,7 +248,7 @@ impl<
                 second,
             }
         };
-        let mut pending = Pending::empty(device);
+        let mut pending = Step::start(device);
         for tile in 0..tiles - 1 {
             let (from, next) = (first_row(tile), first_row(tile + 1));
             let prev_tile_row = first_row(tile.max(1) - 1);
@@ -203,39 +256,25 @@ impl<
             for pair in 0..pairs {
                 let wraps = (pair + 1) / pairs;
                 let has_prev = tile > 0 || pair > 0;
-                let (store_from, store_pair) = if const { HALF } {
-                    (
-                        if pair == 0 { prev_tile_row } else { from },
-                        if pair == 0 { pairs - 1 } else { pair - 1 },
-                    )
-                } else {
-                    (from, pair)
-                };
-                let (next_ready, next_pending) = UnitSweep::<Whole, _>(PhantomData, self).forward(
+                let (store_from, store_pair) = store_target(from, prev_tile_row, pair);
+                let (next_ready, next_pending) = self.run_unit::<Whole, _, _>(
                     device,
+                    (ready, &mut transposed, pending),
+                    (pair, |device: &mut Device| {
+                        ToDm::<Whole>(PhantomData).forward(
+                            device,
+                            (
+                                (query, key, value),
+                                from + (next - from) * wraps,
+                                (pair + 1) % pairs,
+                            ),
+                        )
+                    }),
                     (
-                        (ready, &mut transposed, pending),
-                        (pair, |device: &mut Device| {
-                            ToDm::<Whole>(PhantomData).forward(
-                                device,
-                                (
-                                    (query, key, value),
-                                    from + (next - from) * wraps,
-                                    (pair + 1) % pairs,
-                                ),
-                            )
-                        }),
-                        (
-                            has_prev,
-                            |device: &mut Device, attended: &Attended<Chips>| {
-                                Whole::store(
-                                    device,
-                                    attended,
-                                    (&mut *output, store_from),
-                                    store_pair,
-                                )
-                            },
-                        ),
+                        has_prev,
+                        |device: &mut Device, attended: &Attended<Chips>| {
+                            Whole::store(device, attended, (&mut *output, store_from), store_pair)
+                        },
                     ),
                 );
                 ready = next_ready;
@@ -247,28 +286,19 @@ impl<
         #[unroll]
         for pair in 0..pairs - 1 {
             let has_prev = tiles > 1 || pair > 0;
-            let (store_from, store_pair) = if const { HALF } {
-                (
-                    if pair == 0 { prev_tile_row } else { from },
-                    if pair == 0 { pairs - 1 } else { pair - 1 },
-                )
-            } else {
-                (from, pair)
-            };
-            let (next_ready, next_pending) = UnitSweep::<Whole, _>(PhantomData, self).forward(
+            let (store_from, store_pair) = store_target(from, prev_tile_row, pair);
+            let (next_ready, next_pending) = self.run_unit::<Whole, _, _>(
                 device,
+                (ready, &mut transposed, pending),
+                (pair, |device: &mut Device| {
+                    ToDm::<Whole>(PhantomData)
+                        .forward(device, ((query, key, value), from, pair + 1))
+                }),
                 (
-                    (ready, &mut transposed, pending),
-                    (pair, |device: &mut Device| {
-                        ToDm::<Whole>(PhantomData)
-                            .forward(device, ((query, key, value), from, pair + 1))
-                    }),
-                    (
-                        has_prev,
-                        |device: &mut Device, attended: &Attended<Chips>| {
-                            Whole::store(device, attended, (&mut *output, store_from), store_pair)
-                        },
-                    ),
+                    has_prev,
+                    |device: &mut Device, attended: &Attended<Chips>| {
+                        Whole::store(device, attended, (&mut *output, store_from), store_pair)
+                    },
                 ),
             );
             ready = next_ready;
@@ -276,34 +306,25 @@ impl<
         }
         let last = pairs - 1;
         let has_prev_last = tiles > 1 || last > 0;
-        let (store_from_last, store_pair_last) = if const { HALF } {
-            (
-                if last == 0 { prev_tile_row } else { from },
-                if last == 0 { pairs - 1 } else { last - 1 },
-            )
-        } else {
-            (from, last)
-        };
+        let (store_from_last, store_pair_last) = store_target(from, prev_tile_row, last);
         if tail {
             let at = start + rows - TailRows::SIZE;
-            let (next_ready, next_pending) = UnitSweep::<Whole, _>(PhantomData, self).forward(
+            let (next_ready, next_pending) = self.run_unit::<Whole, _, _>(
                 device,
+                (ready, &mut transposed, pending),
+                (last, |device: &mut Device| {
+                    ToDm::<Tail>(PhantomData).forward(device, ((query, key, value), at, 0))
+                }),
                 (
-                    (ready, &mut transposed, pending),
-                    (last, |device: &mut Device| {
-                        ToDm::<Tail>(PhantomData).forward(device, ((query, key, value), at, 0))
-                    }),
-                    (
-                        has_prev_last,
-                        |device: &mut Device, attended: &Attended<Chips>| {
-                            Whole::store(
-                                device,
-                                attended,
-                                (&mut *output, store_from_last),
-                                store_pair_last,
-                            )
-                        },
-                    ),
+                    has_prev_last,
+                    |device: &mut Device, attended: &Attended<Chips>| {
+                        Whole::store(
+                            device,
+                            attended,
+                            (&mut *output, store_from_last),
+                            store_pair_last,
+                        )
+                    },
                 ),
             );
             ready = next_ready;
@@ -312,99 +333,96 @@ impl<
             #[unroll]
             for unit in 0..units {
                 let next = (unit + 1).min(units - 1);
-                let (next_ready, next_pending) = UnitSweep::<Tail, _>(PhantomData, self).forward(
+                let (next_ready, next_pending) = self.run_unit::<Tail, _, _>(
                     device,
-                    (
-                        (ready, &mut transposed, pending),
-                        (unit, |device: &mut Device| {
-                            ToDm::<Tail>(PhantomData)
-                                .forward(device, ((query, key, value), at, next))
-                        }),
-                        (true, |device: &mut Device, attended: &Attended<Chips>| {
-                            if const { HALF } {
-                                if unit == 0 {
-                                    Whole::store(device, attended, (&mut *output, from), last);
-                                } else {
-                                    Tail::store(device, attended, (&mut *output, at), unit - 1);
-                                }
+                    (ready, &mut transposed, pending),
+                    (unit, |device: &mut Device| {
+                        ToDm::<Tail>(PhantomData).forward(device, ((query, key, value), at, next))
+                    }),
+                    (true, |device: &mut Device, attended: &Attended<Chips>| {
+                        if const { Step::DEFERRED } {
+                            if unit == 0 {
+                                Whole::store(device, attended, (&mut *output, from), last);
                             } else {
-                                Tail::store(device, attended, (&mut *output, at), unit);
+                                Tail::store(device, attended, (&mut *output, at), unit - 1);
                             }
-                        }),
-                    ),
+                        } else {
+                            Tail::store(device, attended, (&mut *output, at), unit);
+                        }
+                    }),
                 );
                 ready = next_ready;
                 pending = next_pending;
             }
-            if const { HALF } {
-                let Pending { sum, product } = pending;
-                let finished = finish_unit(device, sum, product);
-                Tail::store(device, &finished, (&mut *output, at), units - 1);
-            }
+            Step::flush(device, pending, |device, finished| {
+                Tail::store(device, finished, (&mut *output, at), units - 1);
+            });
         } else {
-            let (next_ready, next_pending) = UnitSweep::<Whole, _>(PhantomData, self).forward(
+            let (next_ready, next_pending) = self.run_unit::<Whole, _, _>(
                 device,
+                (ready, &mut transposed, pending),
+                (last, |device: &mut Device| {
+                    ToDm::<Whole>(PhantomData).forward(device, ((query, key, value), from, last))
+                }),
                 (
-                    (ready, &mut transposed, pending),
-                    (last, |device: &mut Device| {
-                        ToDm::<Whole>(PhantomData)
-                            .forward(device, ((query, key, value), from, last))
-                    }),
-                    (
-                        has_prev_last,
-                        |device: &mut Device, attended: &Attended<Chips>| {
-                            Whole::store(
-                                device,
-                                attended,
-                                (&mut *output, store_from_last),
-                                store_pair_last,
-                            )
-                        },
-                    ),
+                    has_prev_last,
+                    |device: &mut Device, attended: &Attended<Chips>| {
+                        Whole::store(
+                            device,
+                            attended,
+                            (&mut *output, store_from_last),
+                            store_pair_last,
+                        )
+                    },
                 ),
             );
             ready = next_ready;
-            if const { HALF } {
-                let Pending { sum, product } = next_pending;
-                let finished = finish_unit(device, sum, product);
-                Whole::store(device, &finished, (&mut *output, from), last);
-            }
+            Step::flush(device, next_pending, |device, finished| {
+                Whole::store(device, finished, (&mut *output, from), last);
+            });
         }
         drop(ready);
     }
 }
 
-struct UnitSweep<'a, U, S>(PhantomData<U>, &'a S);
-
-impl<
+trait RunUnit<
     Spans: AxisName,
     Pairs: AxisName,
     V: Visibility<Spans, Chips>,
     Chips: M,
-    const SCALE: usize,
-    const HALF: bool,
-    U: Unit<Pairs>,
-    F: FnOnce(&mut Device) -> InDm<Chips>,
-    S: FnOnce(&mut Device, &Attended<Chips>),
+    Step: Mode<Chips>,
 >
-    Op<(
-        (Ready<Chips>, &mut Transposed<Chips>, Pending<Chips>),
-        (usize, F),
-        (bool, S),
-    )> for UnitSweep<'_, U, Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>>
 {
-    type Output = (Ready<Chips>, Pending<Chips>);
-
-    fn forward(
+    fn run_unit<U, F, S>(
         &self,
         device: &mut Device,
-        ((ready, transposed, prev), (unit, following), (has_prev, store)): (
-            (Ready<Chips>, &mut Transposed<Chips>, Pending<Chips>),
-            (usize, F),
-            (bool, S),
-        ),
-    ) -> (Ready<Chips>, Pending<Chips>) {
-        let (key, value, visible, live) = (self.1.key, self.1.value, self.1.visible, self.1.live);
+        state: (Ready<Chips>, &mut Transposed<Chips>, Step::Carry),
+        next: (usize, F),
+        write: (bool, S),
+    ) -> (Ready<Chips>, Step::Carry)
+    where
+        U: Unit<Pairs>,
+        F: FnOnce(&mut Device) -> InDm<Chips>,
+        S: FnOnce(&mut Device, &Attended<Chips>);
+}
+
+impl<Spans: AxisName, Pairs: AxisName, V: Visibility<Spans, Chips>, Chips: M, const SCALE: usize>
+    RunUnit<Spans, Pairs, V, Chips, HalfStep>
+    for Sweep<'_, Spans, Pairs, V, Chips, HalfStep, SCALE>
+{
+    fn run_unit<U, F, S>(
+        &self,
+        device: &mut Device,
+        (ready, transposed, prev): (Ready<Chips>, &mut Transposed<Chips>, Pending<Chips>),
+        (unit, following): (usize, F),
+        (has_prev, store): (bool, S),
+    ) -> (Ready<Chips>, Pending<Chips>)
+    where
+        U: Unit<Pairs>,
+        F: FnOnce(&mut Device) -> InDm<Chips>,
+        S: FnOnce(&mut Device, &Attended<Chips>),
+    {
+        let (key, value, visible, live) = (self.key, self.value, self.visible, self.live);
         let scale = const { f32::from_bits(SCALE as u32) };
         let Ready {
             rows,
@@ -412,95 +430,118 @@ impl<
             second: (later, values),
         } = ready;
         let score = LoadScore::on(&mut device.main, later);
-        if const { HALF } {
-            // Peel steps 0 and 1 (keeping the remaining rolled trip count even) so previous-unit
-            // finish hides under step 0's Calculate and step 0/1 seed sum and pending directly.
-            let landed0 = (
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-                    device,
-                    key,
-                    unit,
-                    2usize.min(Spans::SIZE - 1),
-                ),
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-                    device,
-                    value,
-                    unit,
-                    2usize.min(Spans::SIZE - 1),
-                ),
-            );
-            let next = Calculate.forward(device, (score, &rows));
-            let weights = FixedExp.forward(device, (&scored, scale));
-            drop(scored);
-            let prev_total = AddSub.forward(device, (&prev.sum, &prev.product));
-            drop(prev);
-            let prev_finished = AverageSub.forward(device, &prev_total);
-            drop(prev_total);
-            let vreg = Register::on(&mut device.sub, &*transposed);
-            if has_prev {
-                store(device, &prev_finished);
-            }
-            drop(prev_finished);
-            let sum = Multiply.forward(device, (weights, vreg));
-            visible.stage(device, &values, 1, transposed);
-            drop(values);
-            let score = LoadScore::on(&mut device.sub, landed0.0);
-            let landed1 = (
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-                    device,
-                    key,
-                    unit,
-                    3usize.min(Spans::SIZE - 1),
-                ),
-                U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-                    device,
-                    value,
-                    unit,
-                    3usize.min(Spans::SIZE - 1),
-                ),
-            );
-            let next1 = Calculate.forward(device, (score, &rows));
-            let weights1 = FixedExp.forward(device, (&next, scale));
-            drop(next);
-            let vreg1 = Register::on(&mut device.sub, &*transposed);
-            let product1 = Multiply.forward(device, (weights1, vreg1));
-            visible.stage(device, &landed0.1, 2, transposed);
-            drop(landed0.1);
-            let score1 = LoadScore::on(&mut device.sub, landed1.0);
-            let mut trip = Trip {
-                score: score1,
-                scored: next1,
-                values: landed1.1,
-                sum,
-                pending: product1,
-            };
-            for step in 2..live - 3 {
-                let landed = (
-                    U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-                        device,
-                        key,
-                        unit,
-                        (step + 2).min(Spans::SIZE - 1),
-                    ),
-                    U::tokens::<_, _, Span, 64, { Span::SIZE }>(
-                        device,
-                        value,
-                        unit,
-                        (step + 2).min(Spans::SIZE - 1),
-                    ),
-                );
-                let staged = (visible, step + 1, &mut *transposed);
-                trip = self
-                    .1
-                    .forward(&mut *device, (trip, (&rows, staged), landed));
-            }
-            return finish_half::<Spans, Pairs, V, Chips, SCALE, HALF, U, F>(
+        // Peel steps 0 and 1 so the prior unit finishes under step 0's Calculate and steps 0/1 seed
+        // `sum` and `pending` directly without zero-initialization.
+        let landed0 = (
+            U::tokens::<_, _, Span, 64, { Span::SIZE }>(
                 device,
-                self.1,
-                (trip, rows, transposed),
-                (unit, following),
-            );
+                key,
+                unit,
+                2usize.min(Spans::SIZE - 1),
+            ),
+            U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                device,
+                value,
+                unit,
+                2usize.min(Spans::SIZE - 1),
+            ),
+        );
+        let next = Calculate.forward(device, (score, &rows));
+        let weights = FixedExp.forward(device, (&scored, scale));
+        drop(scored);
+        let prev_total = Add::on(&mut device.sub, (&prev.sum, &prev.product));
+        drop(prev);
+        let prev_finished = Average::<Head, { Head::SIZE }>::on(&mut device.sub, &prev_total);
+        drop(prev_total);
+        let vreg = Register::on(&mut device.sub, &*transposed);
+        if has_prev {
+            store(device, &prev_finished);
         }
+        drop(prev_finished);
+        let sum = Multiply.forward(device, (weights, vreg));
+        visible.stage(device, &values, 1, transposed);
+        drop(values);
+        let score = LoadScore::on(&mut device.sub, landed0.0);
+        let landed1 = (
+            U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                device,
+                key,
+                unit,
+                3usize.min(Spans::SIZE - 1),
+            ),
+            U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                device,
+                value,
+                unit,
+                3usize.min(Spans::SIZE - 1),
+            ),
+        );
+        let next1 = Calculate.forward(device, (score, &rows));
+        let weights1 = FixedExp.forward(device, (&next, scale));
+        drop(next);
+        let vreg1 = Register::on(&mut device.sub, &*transposed);
+        let product1 = Multiply.forward(device, (weights1, vreg1));
+        visible.stage(device, &landed0.1, 2, transposed);
+        drop(landed0.1);
+        let score1 = LoadScore::on(&mut device.sub, landed1.0);
+        let mut trip = Trip {
+            score: score1,
+            scored: next1,
+            values: landed1.1,
+            sum,
+            pending: product1,
+        };
+        for step in 2..live - 3 {
+            let landed = (
+                U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                    device,
+                    key,
+                    unit,
+                    (step + 2).min(Spans::SIZE - 1),
+                ),
+                U::tokens::<_, _, Span, 64, { Span::SIZE }>(
+                    device,
+                    value,
+                    unit,
+                    (step + 2).min(Spans::SIZE - 1),
+                ),
+            );
+            let staged = (visible, step + 1, &mut *transposed);
+            trip = self.forward(&mut *device, (trip, (&rows, staged), landed));
+        }
+        finish_half::<Spans, Pairs, V, Chips, HalfStep, SCALE, U, F>(
+            device,
+            self,
+            (trip, rows, transposed),
+            (unit, following),
+        )
+    }
+}
+
+impl<Spans: AxisName, Pairs: AxisName, V: Visibility<Spans, Chips>, Chips: M, const SCALE: usize>
+    RunUnit<Spans, Pairs, V, Chips, FullStep>
+    for Sweep<'_, Spans, Pairs, V, Chips, FullStep, SCALE>
+{
+    fn run_unit<U, F, S>(
+        &self,
+        device: &mut Device,
+        (ready, transposed, ()): (Ready<Chips>, &mut Transposed<Chips>, ()),
+        (unit, following): (usize, F),
+        (_, store): (bool, S),
+    ) -> (Ready<Chips>, ())
+    where
+        U: Unit<Pairs>,
+        F: FnOnce(&mut Device) -> InDm<Chips>,
+        S: FnOnce(&mut Device, &Attended<Chips>),
+    {
+        let (key, value, visible, live) = (self.key, self.value, self.visible, self.live);
+        let scale = const { f32::from_bits(SCALE as u32) };
+        let Ready {
+            rows,
+            scored,
+            second: (later, values),
+        } = ready;
+        let score = LoadScore::on(&mut device.main, later);
         let mut sum = Sums::<Chips>::new();
         sum.view_mut().memset(0.0_f32, &mut device.sub);
         let mut pending = Sums::<Chips>::new();
@@ -528,9 +569,7 @@ impl<
                 ),
             );
             let staged = (visible, step + 1, &mut *transposed);
-            trip = self
-                .1
-                .forward(&mut *device, (trip, (&rows, staged), landed));
+            trip = self.forward(&mut *device, (trip, (&rows, staged), landed));
         }
         let landed = (
             U::tokens::<_, _, Span, 64, { Span::SIZE }>(device, key, unit, live - 1),
@@ -542,7 +581,7 @@ impl<
             values,
             sum,
             pending,
-        } = self.1.forward(
+        } = self.forward(
             &mut *device,
             (trip, (&rows, (visible, live - 2, &mut *transposed)), landed),
         );
@@ -550,7 +589,7 @@ impl<
         let next = Calculate.forward(device, (score, &rows));
         let weights = FixedExp.forward(device, (&scored, scale));
         drop((scored, rows));
-        let sum = AddSub.forward(device, (&sum, &pending));
+        let sum = Add::on(&mut device.sub, (&sum, &pending));
         drop(pending);
         let vreg = Register::on(&mut device.sub, &*transposed);
         let product = Multiply.forward(device, (weights, vreg));
@@ -576,7 +615,7 @@ impl<
         };
         let weights = FixedExp.forward(device, (&scored, scale));
         drop(scored);
-        let sum = AddSub.forward(device, (&sum, &pending));
+        let sum = Add::on(&mut device.sub, (&sum, &pending));
         drop(pending);
         let vreg = {
             let cleared = cleared;
@@ -595,7 +634,7 @@ impl<
                 scored: next,
                 second,
             },
-            prev,
+            (),
         )
     }
 }
@@ -613,14 +652,14 @@ impl<
     Pairs: AxisName,
     V: Visibility<Spans, Chips>,
     Chips: M,
+    Step,
     const SCALE: usize,
-    const HALF: bool,
 >
     Op<(
         Trip<Chips>,
         (&Query<Chips>, (&V, usize, &mut Transposed<Chips>)),
         (Key<Chips>, Key<Chips>),
-    )> for Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>
+    )> for Sweep<'_, Spans, Pairs, V, Chips, Step, SCALE>
 {
     type Output = Trip<Chips>;
 
@@ -645,7 +684,7 @@ impl<
         let next = Calculate.forward(device, (score, rows));
         let weights = FixedExp.forward(device, (&scored, scale));
         drop(scored);
-        let sum = AddSub.forward(device, (&sum, &pending));
+        let sum = Add::on(&mut device.sub, (&sum, &pending));
         drop(pending);
         let vreg = Register::on(&mut device.sub, &*transposed);
         let product = Multiply.forward(device, (weights, vreg));
@@ -689,6 +728,8 @@ impl<Chips: M, K: AxisName, const KEYS: usize>
             .vector_fp_binary(FpBinaryOp::AddF, -BASE)
             .vector_fp_unary(FpUnaryOp::Exp)
             .vector_widen_concat::<m![Rows % { GROUP_ROWS }, K % { KEYS } / 8], m![K % 8]>()
+            .vector_clip(ClipBinaryOpF32::Min, MAX_WEIGHT)
+            .vector_clip(ClipBinaryOpF32::Max, MIN_WEIGHT)
             .vector_final()
             .cast::<bf16, m![K % 8 # 16]>()
             .commit_trim::<m![K % 8]>()
@@ -697,44 +738,14 @@ impl<Chips: M, K: AxisName, const KEYS: usize>
     }
 }
 
-struct AddMain;
+struct Add;
 
-impl<Chips: M> Op<(&Sums<Chips>, &Sums<Chips>)> for AddMain {
-    type Output = Sums<Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
+impl Add {
+    fn on<const T: Tu, Chips: M>(
+        context: &mut TuContext<T>,
         (sum, product): (&Sums<Chips>, &Sums<Chips>),
-    ) -> Self::Output {
-        device
-            .main
-            .begin_interleaved::<Term, _, _, _, _, _>(sum.view(), product.view())
-            .fetch::<m![Rows % { SLICE_ROWS }, Term, Channel / 8], m![Channel % 8]>()
-            .collect::<m![Rows % { SLICE_ROWS }, Term, Channel / 8], m![Channel % 8]>()
-            .vector_init()
-            .vector_intra_slice_unzip::<Term, m![Rows % { SLICE_ROWS }, Channel / 8]>()
-            .vector_narrow_split::<m![Rows % { SLICE_ROWS }, Channel / 8, Channel % 8 / 4], m![Channel % 4]>()
-            .vector_fp_zip(FpBinaryOp::AddF)
-            .vector_widen_concat::<m![Rows % { SLICE_ROWS }, Channel / 8], m![Channel % 8]>()
-            .vector_final()
-            .commit_trim::<m![Channel % 8]>()
-            .commit()
-    }
-}
-
-struct AddSub;
-
-impl<Chips: M> Op<(&Sums<Chips>, &Sums<Chips>)> for AddSub {
-    type Output = Sums<Chips>;
-
-    fn forward(
-        &self,
-        device: &mut Device,
-        (sum, product): (&Sums<Chips>, &Sums<Chips>),
-    ) -> Self::Output {
-        device
-            .sub
+    ) -> Sums<Chips> {
+        context
             .begin_interleaved::<Term, _, _, _, _, _>(sum.view(), product.view())
             .fetch::<m![Rows % { SLICE_ROWS }, Term, Channel / 8], m![Channel % 8]>()
             .collect::<m![Rows % { SLICE_ROWS }, Term, Channel / 8], m![Channel % 8]>()
@@ -816,59 +827,6 @@ impl<Chips: M, K: AxisName, const KEYS: usize>
     }
 }
 
-struct AverageSub;
-
-impl<Chips: M> Op<&Sums<Chips>> for AverageSub {
-    type Output = Attended<Chips>;
-
-    fn forward(&self, device: &mut Device, sum: &Sums<Chips>) -> Self::Output {
-        let ones = sum
-            .view()
-            .tile::<m![Channel], 8, m![Rows % { SLICE_ROWS }, Channel = 8 # Channel]>(Head::SIZE);
-        // SAFETY: every ones channel holds the row's mass.
-        let mass = unsafe {
-            ones.reshape::<
-                Chips,
-                Cluster,
-                QuerySlices<Groups, Rows, GROUP_ROWS, SLICE_ROWS>,
-                m![Rows % { SLICE_ROWS }, [1 # 8] # Channel],
-            >()
-        };
-        let total: MassTotal<Chips> = device
-            .sub
-            .begin(mass)
-            .fetch::<m![Rows % { SLICE_ROWS }], m![1 # 8]>()
-            .collect::<m![Rows % { SLICE_ROWS }], m![1 # 8]>()
-            .to_vrf();
-        let values = sum
-            .view()
-            .tile::<m![Channel], { Head::SIZE }, m![Rows % { SLICE_ROWS }, Channel = { Head::SIZE } # Channel]>(0);
-        // SAFETY: the value channels are consecutive; only the axis is renamed.
-        let values = unsafe {
-            values.reshape::<
-                Chips,
-                Cluster,
-                QuerySlices<Groups, Rows, GROUP_ROWS, SLICE_ROWS>,
-                m![Rows % { SLICE_ROWS }, Head # Channel],
-            >()
-        };
-        device
-            .sub
-            .begin(values)
-            .fetch::<m![Rows % { SLICE_ROWS }, Head / 8], m![Head % 8]>()
-            .collect::<m![Rows % { SLICE_ROWS }, Head / 8], m![Head % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![Rows % { SLICE_ROWS }, Head / 4], m![Head % 4]>()
-            .vector_fp_div(&total)
-            .vector_widen_concat::<m![Rows % { SLICE_ROWS }, Head / 8], m![Head % 8]>()
-            .vector_final()
-            .cast::<bf16, m![Head % 8 # 16]>()
-            .commit_trim::<m![Head % 8]>()
-            .commit()
-    }
-}
-
 impl<
     R: AxisName,
     Spans: AxisName,
@@ -947,21 +905,26 @@ impl<
         }
         let keys = spans.extent();
         let live = keys.div_ceil(Span::SIZE);
+        if keys == 0 || live < 3 {
+            return interval.with(output);
+        }
         let short = V::PREFIX && live >= 5 && keys - (live - 1) * Span::SIZE <= HalfSpan::SIZE;
         if short {
-            Sweep::<_, _, _, _, BITS, true> {
+            Sweep::<_, _, _, _, HalfStep, BITS> {
                 key,
                 value,
                 visible,
                 live,
+                step: PhantomData,
             }
             .forward(device, (query, &mut output, interval));
         } else {
-            Sweep::<_, _, _, _, BITS, false> {
+            Sweep::<_, _, _, _, FullStep, BITS> {
                 key,
                 value,
                 visible,
                 live,
+                step: PhantomData,
             }
             .forward(device, (query, &mut output, interval));
         }
@@ -1033,13 +996,13 @@ fn finish_half<
     Pairs: AxisName,
     V: Visibility<Spans, Chips>,
     Chips: M,
+    Step,
     const SCALE: usize,
-    const HALF: bool,
     U: Unit<Pairs>,
     F: FnOnce(&mut Device) -> InDm<Chips>,
 >(
     device: &mut Device,
-    sweep: &Sweep<'_, Spans, Pairs, V, Chips, SCALE, HALF>,
+    sweep: &Sweep<'_, Spans, Pairs, V, Chips, Step, SCALE>,
     (trip, rows, transposed): (Trip<Chips>, Query<Chips>, &mut Transposed<Chips>),
     (unit, following): (usize, F),
 ) -> (Ready<Chips>, Pending<Chips>) {
@@ -1061,7 +1024,7 @@ fn finish_half<
     let next = Calculate.forward(device, (score, &rows));
     let weights = FixedExp.forward(device, (&scored, scale));
     drop(scored);
-    let sum = AddSub.forward(device, (&sum, &pending));
+    let sum = Add::on(&mut device.sub, (&sum, &pending));
     drop(pending);
     let kept = Clear.forward(device, (&half.1, &seen));
     drop(half.1);
@@ -1091,9 +1054,9 @@ fn finish_half<
     let next = Calculate.forward(device, (score, &rows));
     let weights = FixedExp.forward(device, (&scored, scale));
     drop(scored);
-    let sum = AddSub.forward(device, (&sum, &pending));
+    let sum = Add::on(&mut device.sub, (&sum, &pending));
     drop(pending);
-    let sum = AddSub.forward(device, (&sum, &product));
+    let sum = Add::on(&mut device.sub, (&sum, &product));
     drop(product);
     let vreg = Register::on(&mut device.sub, &cleared);
     drop(cleared);
@@ -1117,7 +1080,7 @@ fn finish_unit<Chips: M>(
     sum: Sums<Chips>,
     product: Sums<Chips>,
 ) -> Attended<Chips> {
-    let total = AddMain.forward(device, (&sum, &product));
+    let total = Add::on(&mut device.main, (&sum, &product));
     drop((sum, product));
     Average::<Head, { Head::SIZE }>(PhantomData).forward(device, &total)
 }

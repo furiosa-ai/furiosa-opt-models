@@ -1859,6 +1859,94 @@ impl<
 /// Every row's weighted values of `HEAD`-wide heads `H` divided by its mass: the attended rows.
 struct Average<H, const HEAD: usize>(PhantomData<H>);
 
+impl<H: AxisName, const HEAD: usize> Average<H, HEAD> {
+    fn load_mass<
+        Chips: M,
+        G: M,
+        R: AxisName,
+        C: AxisName,
+        const GROUP: usize,
+        const SLICE: usize,
+    >(
+        context: &mut TuContext<{ Tu::Sub }>,
+        sum: &Product<Chips, G, R, C, GROUP, SLICE>,
+    ) -> VrfTensor<f32, Chips, Cluster, QuerySlices<G, R, GROUP, SLICE>, m![R % { SLICE }, 1 # 8]>
+    {
+        const { assert!(H::SIZE == HEAD, "the head is HEAD channels wide") };
+        let ones = sum
+            .view()
+            .tile::<m![C], 8, m![R % { SLICE }, C = 8 # C]>(HEAD);
+        // SAFETY: every ones channel holds the row's mass.
+        let mass = unsafe {
+            ones.reshape::<
+                Chips,
+                Cluster,
+                QuerySlices<G, R, GROUP, SLICE>,
+                m![R % { SLICE }, [1 # 8] # C],
+            >()
+        };
+        context
+            .begin(mass)
+            .fetch::<m![R % { SLICE }], m![1 # 8]>()
+            .collect::<m![R % { SLICE }], m![1 # 8]>()
+            .to_vrf()
+    }
+
+    fn divide<
+        const T: Tu,
+        Chips: M,
+        G: M,
+        R: AxisName,
+        C: AxisName,
+        const GROUP: usize,
+        const SLICE: usize,
+    >(
+        context: &mut TuContext<T>,
+        sum: &Product<Chips, G, R, C, GROUP, SLICE>,
+        total: &VrfTensor<
+            f32,
+            Chips,
+            Cluster,
+            QuerySlices<G, R, GROUP, SLICE>,
+            m![R % { SLICE }, 1 # 8],
+        >,
+    ) -> Attended<Chips, G, R, H, GROUP, SLICE> {
+        let values = sum
+            .view()
+            .tile::<m![C], HEAD, m![R % { SLICE }, C = { HEAD } # C]>(0);
+        // SAFETY: the value channels are consecutive; only the axis is renamed.
+        let values = unsafe {
+            values.reshape::<
+                Chips,
+                Cluster,
+                QuerySlices<G, R, GROUP, SLICE>,
+                m![R % { SLICE }, H # C],
+            >()
+        };
+        context
+            .begin(values)
+            .fetch::<m![R % { SLICE }, H / 8], m![H % 8]>()
+            .collect::<m![R % { SLICE }, H / 8], m![H % 8]>()
+            .vector_init()
+            .vector_intra_slice_tag(TagMode::Zero)
+            .vector_narrow_split::<m![R % { SLICE }, H / 4], m![H % 4]>()
+            .vector_fp_div(total)
+            .vector_widen_concat::<m![R % { SLICE }, H / 8], m![H % 8]>()
+            .vector_final()
+            .cast::<bf16, m![H % 8 # 16]>()
+            .commit_trim::<m![H % 8]>()
+            .commit()
+    }
+
+    fn on<Chips: M, G: M, R: AxisName, C: AxisName, const GROUP: usize, const SLICE: usize>(
+        context: &mut TuContext<{ Tu::Sub }>,
+        sum: &Product<Chips, G, R, C, GROUP, SLICE>,
+    ) -> Attended<Chips, G, R, H, GROUP, SLICE> {
+        let total = Self::load_mass(context, sum);
+        Self::divide(context, sum, &total)
+    }
+}
+
 impl<
     Chips: M,
     G: M,
@@ -1877,57 +1965,8 @@ impl<
         device: &mut Device,
         sum: &Product<Chips, G, R, C, GROUP, SLICE>,
     ) -> Self::Output {
-        const { assert!(H::SIZE == HEAD, "the head is HEAD channels wide") };
-        let ones = sum
-            .view()
-            .tile::<m![C], 8, m![R % { SLICE }, C = 8 # C]>(HEAD);
-        // SAFETY: every ones channel holds the row's mass.
-        let mass = unsafe {
-            ones.reshape::<
-                Chips,
-                Cluster,
-                QuerySlices<G, R, GROUP, SLICE>,
-                m![R % { SLICE }, [1 # 8] # C],
-            >()
-        };
-        let total: VrfTensor<
-            f32,
-            Chips,
-            Cluster,
-            QuerySlices<G, R, GROUP, SLICE>,
-            m![R % { SLICE }, 1 # 8],
-        > = device
-            .sub
-            .begin(mass)
-            .fetch::<m![R % { SLICE }], m![1 # 8]>()
-            .collect::<m![R % { SLICE }], m![1 # 8]>()
-            .to_vrf();
-        let values = sum
-            .view()
-            .tile::<m![C], HEAD, m![R % { SLICE }, C = { HEAD } # C]>(0);
-        // SAFETY: the value channels are consecutive; only the axis is renamed.
-        let values = unsafe {
-            values.reshape::<
-                Chips,
-                Cluster,
-                QuerySlices<G, R, GROUP, SLICE>,
-                m![R % { SLICE }, H # C],
-            >()
-        };
-        device
-            .main
-            .begin(values)
-            .fetch::<m![R % { SLICE }, H / 8], m![H % 8]>()
-            .collect::<m![R % { SLICE }, H / 8], m![H % 8]>()
-            .vector_init()
-            .vector_intra_slice_tag(TagMode::Zero)
-            .vector_narrow_split::<m![R % { SLICE }, H / 4], m![H % 4]>()
-            .vector_fp_div(&total)
-            .vector_widen_concat::<m![R % { SLICE }, H / 8], m![H % 8]>()
-            .vector_final()
-            .cast::<bf16, m![H % 8 # 16]>()
-            .commit_trim::<m![H % 8]>()
-            .commit()
+        let total = Self::load_mass(&mut device.sub, sum);
+        Self::divide(&mut device.main, sum, &total)
     }
 }
 
