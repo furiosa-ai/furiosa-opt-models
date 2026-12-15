@@ -3897,3 +3897,29 @@ def test_ve_sfu_inter_slice_and_te_commit_pricing(tmp_path: Path) -> None:
     sfu_us = sum(cost.duration(it, uncont, m).midpoint.microseconds for it in sfu_items)
     assert sfu_us > lin_us * 5.0
     assert cost.duration(te_commit, uncont, m).midpoint.microseconds >= 2.0
+
+
+def test_dm_tensor_chip_size_counts_active_padded_slices() -> None:
+    """Padded-out slice indices allocate 0 DM bytes; chip_size sums active slices only."""
+    hidden = Symbol(symbol="Hidden", size=5120)
+    inter = Symbol(symbol="InterPerCl", size=4352)
+    weight = schedule.layout.DmTensor(
+        name="w_down",
+        scalar=Scalar.F8E4M3,
+        chip=Symbol(symbol="ChipAxis", size=2),
+        cluster=Symbol(symbol="InterCl", size=2),
+        slice=Pair(
+            left=Stride(inner=hidden, stride=1280),
+            right=Padding(
+                inner=Stride(inner=inter, stride=128),
+                padding=64,
+                padding_kind=PaddingKind.TOP,
+            ),
+        ),
+        element=Pair(
+            left=Modulo(inner=hidden, modulo=1280),
+            right=Modulo(inner=inter, modulo=128),
+        ),
+    )
+    assert weight.chip_size() == 2 * (4 * 34) * (1280 * 128)
+    assert weight.chip_size() == 44_564_480

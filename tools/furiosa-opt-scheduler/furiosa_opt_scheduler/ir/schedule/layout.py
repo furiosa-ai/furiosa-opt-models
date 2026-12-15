@@ -124,7 +124,7 @@ class BaseTensor(StrictModel):
                 spatial = (
                     self.chip.allocated(sizes)
                     * self.cluster.allocated(sizes)
-                    * self.slice.allocated(sizes)
+                    * self.slice.logical(sizes)
                 )
             case SpmTensor():
                 spatial = (
