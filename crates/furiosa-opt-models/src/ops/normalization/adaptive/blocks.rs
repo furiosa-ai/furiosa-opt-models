@@ -13,6 +13,7 @@ use furiosa_opt_std::prelude::*;
 
 use super::rows::Narrow;
 use super::rows::Wide;
+use super::{GatedPairRows, gated_norm_pairs};
 use crate::Op;
 use crate::ops::index::packed::{Group, Join, Packed, Rows, Table};
 use crate::ops::normalization::{self, Root, Squares};
@@ -76,6 +77,8 @@ type Feature<R, W, X> = DmTensor<bf16, X, Half<R>, Slices<R, W>, m![W % ({ E<W> 
 type Operand<R, W, X> = VrfTensor<f32, X, Half<R>, Slices<R, W>, m![W % ({ E<W> })]>;
 type RowOperand<R, W, X> =
     VrfTensor<f32, X, Half<R>, Slices<R, W>, m![{ Bk<R> } % ({ Ln<R> }), 1 # 8]>;
+type GatedTables<'a, W, C> = (&'a Table<W, C>, &'a (Table<W, C>, Table<W, C>));
+
 /// How a slice's rows of a block move through a norm's statistic pass.
 type BlockLanes<R, W> = normalization::Lanes<
     m![{ Bk<R> } % ({ Ln<R> }), W % ({ E<W> }) / 8],
@@ -522,6 +525,117 @@ where
                 }
             }
         }
+    }
+
+    pub(crate) fn apply_gated_spans<R: AxisName, const EDGE: usize>(
+        &self,
+        device: &mut Device,
+        (input, branch, residual, normalized): GatedPairRows<'_, R, Width, Chips>,
+        (gate, tables): GatedTables<'_, Width, Chips>,
+        plan: [[(usize, usize, usize); 3]; 3],
+    ) {
+        const { assert!(EDGE == 16 || EDGE == 64) };
+        let weight = self.weight.tensor();
+        let block = Block::<R>::new();
+        let wide = Wide::<Width>::new();
+        let narrow = Narrow::<Width>::new();
+        let (shift, scale) = tables;
+        let to_vrf =
+            |device: &mut Device, feature: &Feature<R, Width, Chips>| -> Operand<R, Width, Chips> {
+                device
+                    .sub
+                    .begin(feature.view())
+                    .fetch::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
+                    .fetch_cast::<f32>()
+                    .collect::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
+                    .to_vrf()
+            };
+        let run_edge = |device: &mut Device,
+                        residual: &mut Rows<R, Width, Chips>,
+                        normalized: &mut Rows<R, Width, Chips>,
+                        (first, count, index): (usize, usize, usize)| {
+            if count > 0 {
+                if const { EDGE == 64 } {
+                    wide.forward(
+                        &mut *device,
+                        (input, branch, &mut *residual, gate, (first, count, index)),
+                    );
+                    wide.forward(
+                        &mut *device,
+                        (
+                            &*residual,
+                            &mut *normalized,
+                            self,
+                            tables,
+                            (first, count, index),
+                        ),
+                    );
+                } else {
+                    narrow.forward(
+                        &mut *device,
+                        (input, branch, &mut *residual, gate, (first, count, index)),
+                    );
+                    narrow.forward(
+                        &mut *device,
+                        (
+                            &*residual,
+                            &mut *normalized,
+                            self,
+                            tables,
+                            (first, count, index),
+                        ),
+                    );
+                }
+            }
+        };
+        let _ = plan.map(|[head, (first, count, index), tail]| {
+            run_edge(device, &mut *residual, &mut *normalized, head);
+            if count > 0 {
+                let gate_dm: Feature<R, Width, Chips> =
+                    Block::<R>::row(gate, index).to_dm(&mut device.tdma);
+                let shift_dm: Feature<R, Width, Chips> =
+                    Block::<R>::row(shift, index).to_dm(&mut device.tdma);
+                let gain = {
+                    let (weight, scale) = (weight.view(), Block::<R>::row(scale, index));
+                    let weight = block.forward(&mut *device, weight);
+                    let scale: Feature<R, Width, Chips> = scale.to_dm(&mut device.tdma);
+                    device
+                        .main
+                        .begin(scale.view())
+                        .fetch::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
+                        .fetch_cast::<f32>()
+                        .collect::<m![Width % ({ E<Width> }) / 8], m![Width % 8]>()
+                        .vector_init()
+                        .vector_intra_slice_tag(TagMode::Zero)
+                        .vector_narrow_split::<
+                            m![Width % ({ E<Width> }) / 8, Width % 8 / 4 % 2],
+                            m![Width % 4],
+                        >()
+                        .vector_fp_binary(FpBinaryOp::AddF, 1.0f32)
+                        .vector_fp_binary(FpBinaryOp::MulF(FpMulAlu::Mul0), &weight)
+                        .vector_widen_concat::<
+                            m![Width % ({ E<Width> }) / 8],
+                            m![Width % 8],
+                        >()
+                        .vector_final()
+                        .to_vrf(&mut device.sub)
+                };
+                gated_norm_pairs(
+                    device,
+                    &block,
+                    (input, branch, &mut *residual, &mut *normalized),
+                    (
+                        |device| to_vrf(device, &gate_dm),
+                        self,
+                        &gain,
+                        |device| to_vrf(device, &shift_dm),
+                    ),
+                    (first, count),
+                    || Part::<bf16, R, Width, Chips>::new(),
+                );
+            }
+            run_edge(device, &mut *residual, &mut *normalized, tail);
+        });
     }
 }
 
