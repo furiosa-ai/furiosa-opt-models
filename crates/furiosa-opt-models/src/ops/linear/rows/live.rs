@@ -2,13 +2,17 @@
 
 use super::tiled::{Pending, Strided};
 use super::{
-    B, Bs, Chunked, Hr, InDm, Ks, Lines, Matrix, Offset, Passes, Register, Result, Rounding,
-    RowBlock, Sink, Source, Weight,
+    B, Bs, Chunked, Hr, InDm, KeptOutputs, Ks, Lines, Matrix, Offset, Passes, Register, Result,
+    Rounding, RowBlock, Sink, Source, Weight,
 };
 use crate::ops::collective::{Owners, Pieces, TileRows, Tiled};
 use crate::tensor::live::{BlockPrefix, Live};
 use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
+
+/// Slice DM budget (15 of 16 32-KiB pages) for double-buffered slabs, inputs, and outputs,
+/// leaving 32 KiB for bias offsets and sink staging.
+const DOUBLE_BUFFER_DM: usize = 15 * 32 * 1024;
 
 type PairInDm<'a, I, O, R, Chips, LE> = (
     &'a mut InDm<I, O, R, Chips, LE>,
@@ -109,11 +113,12 @@ where
                 && (2
                     * <super::SliceOutputs<I, O, R> as AxisName>::SIZE
                     * <super::Chunked<I, O, R> as AxisName>::SIZE
-                    * 2
+                    * core::mem::size_of::<bf16>()
                     + 2 * <super::Half<R> as AxisName>::SIZE
                         * <super::Chunked<I, O, R> as AxisName>::SIZE
-                        * 2
-                    <= 14 * 32 * 1024)
+                        * core::mem::size_of::<bf16>()
+                    + 2 * 8 * <KeptOutputs<I, O, R> as AxisName>::SIZE * core::mem::size_of::<D>()
+                    <= DOUBLE_BUFFER_DM)
         } {
             let mut slab = self.weight.slab(device, 0);
             #[unroll]
@@ -354,7 +359,12 @@ where
             Bias::contract(device, (slab, &offsets), &register, &mut kept);
             drop(register);
             let mut next_register = fill(device, second);
-            rows.to_dm(device, 2.min(last), first);
+            let next_first = if preload_first && pairs == 0 {
+                0
+            } else {
+                2.min(last)
+            };
+            rows.to_dm(device, next_first, first);
             load_quarter(device, 0);
             load_quarter(device, 1);
             load_quarter(device, 2);

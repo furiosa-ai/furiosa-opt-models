@@ -111,15 +111,24 @@ where
 
 type Matrix<R, C, Chips> = HbmTensor<bf16, Chips, m![R, C]>;
 
-impl<In: AxisName, F: AxisName, Chips: M, T>
-    Linear<In, GateUp<F>, Chips, Grouped<In, GateUp<F>, Chips, T>>
+/// Input marker selecting fused in-DM SwiGLU activation on a grouped gate/up projection.
+/// Fused shapes compute `bf16(silu(gate) * up)` in FP32; unfused shapes fall back to [`SwiGlu`].
+pub struct FusedSwiGlu<'a, R: AxisName, B: AxisName, In: AxisName, Chips: M>(
+    pub &'a BlockPrefix<&'a Matrix<R, In, Chips>, R, B>,
+);
+
+impl<In: AxisName, F: AxisName, R: AxisName, B: AxisName, Chips: M, T>
+    Op<FusedSwiGlu<'_, R, B, In, Chips>>
+    for Linear<In, GateUp<F>, Chips, Grouped<In, GateUp<F>, Chips, T>>
 where
     T: Borrow<HbmTensor<bf16, Chips, Layout<In, GateUp<F>>>>,
 {
-    pub fn swiglu_prefix<R: AxisName, B: AxisName>(
+    type Output = Live<Matrix<R, F, Chips>, R>;
+
+    fn forward(
         &self,
         device: &mut Device,
-        input: &BlockPrefix<&Matrix<R, In, Chips>, R, B>,
+        FusedSwiGlu(input): FusedSwiGlu<'_, R, B, In, Chips>,
     ) -> Live<Matrix<R, F, Chips>, R> {
         const {
             assert!(B::SIZE == 256, "grouped prefixes use 256-row blocks");

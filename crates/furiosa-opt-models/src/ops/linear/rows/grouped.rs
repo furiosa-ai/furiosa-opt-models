@@ -562,9 +562,25 @@ pub(crate) const fn can_fuse_swiglu<I: AxisName, F: AxisName, R: AxisName>() -> 
     let ns = <super::SliceOutputs<I, GateUp<F>, R> as AxisName>::SIZE;
     let nr = <KeptOutputs<I, GateUp<F>, R> as AxisName>::SIZE;
     let hk = nr / 2;
-    ns == 4 * nr
+    F::SIZE.is_multiple_of(32)
+        && ns == 4 * nr
         && nr.is_multiple_of(2)
-        && hk.is_multiple_of(64)
-        && (hk * 2).is_multiple_of(256)
+        && hk.is_multiple_of(128)
+        && 8 * hk * core::mem::size_of::<f32>() <= crate::specialize::VRF
         && <PassOutputs<I, GateUp<F>, R> as AxisName>::SIZE.is_multiple_of(2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::can_fuse_swiglu;
+    use furiosa_opt_std::prelude::*;
+
+    axes![H5376 = 5376, F14336 = 14336, F1024 = 1024, R10496 = 10496];
+
+    /// `can_fuse_swiglu` accepts VRF-safe paired tilings and rejects shapes that cannot fuse.
+    #[test]
+    fn swiglu_fusion_guard_checks_alignment_and_vrf_budget() {
+        assert!(can_fuse_swiglu::<H5376, F14336, R10496>());
+        assert!(!can_fuse_swiglu::<H5376, F1024, R10496>());
+    }
 }
