@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 from ortools.sat.python import cp_model
@@ -129,6 +128,16 @@ class CspSpec:
     def shift_max(self) -> int:
         return max((sm for row in self.choice_shift_max for sm in row), default=0)
 
+    @property
+    def cut_ops(self) -> tuple[int, ...]:
+        return tuple(
+            i
+            for i in range(self.num_ops)
+            if i not in self.deferred_ops
+            and i not in self.inner_shift_ops
+            and max(self.choice_shift_max[i], default=0) > 0
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class CspShapeResult:
@@ -201,9 +210,9 @@ def solve_csp(spec: CspSpec) -> CspOutcome:
     add_rules(model, spec, mv)
 
     floors = [max(1, spec.shape_floors[s]) for s in range(spec.num_shapes)]
-    z = add_objective(model, spec, mv, floors)
+    target = add_objective(model, spec, mv, floors)
     if spec.num_ops > 6 and len(spec.hint_choices) == spec.num_ops:
-        add_warmstart_hint(model, spec, mv, z, floors)
+        add_warmstart_hint(model, spec, mv, target.regret, floors)
 
     compact_s = min(0.4, spec.budget_seconds * 0.15) if spec.budget_seconds >= 0.5 else 0.0
     solver = configure_solver(spec.num_ops, max(0.05, spec.budget_seconds - compact_s))
@@ -218,16 +227,13 @@ def solve_csp(spec: CspSpec) -> CspOutcome:
         )
         return CspProvenInfeasible(constraints=constraints or ("infeasible",))
     if status == cp_model.UNKNOWN:
-        raw_lb = float(solver.best_objective_bound)
-        lb = max(0.0, raw_lb / spec.scale) if math.isfinite(raw_lb) else 0.0
+        lb = target.lower_regret(float(solver.best_objective_bound), spec.scale)
         return CspUnknown(lower_bound=lb)
 
-    bounds = SolveBounds(
-        dual_lower=float(solver.best_objective_bound) / spec.scale,
-        primal_upper=float(solver.objective_value) / spec.scale,
-        optimal=status == cp_model.OPTIMAL,
-    )
-    compacted = compact_asap(model, spec, mv, z, solver)
+    primal = float(solver.value(target.regret)) / spec.scale
+    dual = min(target.lower_regret(float(solver.best_objective_bound), spec.scale), primal)
+    bounds = SolveBounds(dual_lower=dual, primal_upper=primal, optimal=status == cp_model.OPTIMAL)
+    compacted = compact_asap(model, spec, mv, target.regret, solver)
     choices, shifts, shapes = extract_shapes(spec, mv, compacted, CspShapeResult)
     cls = CspOptimal if bounds.optimal else CspFeasible
     return cls(choices, shifts, shapes, bounds.dual_lower, bounds.primal_upper, spec.scale)

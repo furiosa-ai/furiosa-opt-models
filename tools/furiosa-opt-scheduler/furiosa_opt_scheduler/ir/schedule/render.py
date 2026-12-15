@@ -128,14 +128,16 @@ class Printer:
         axis_ty = f"Tile<{step.axis}, {step.tile}>" if step.tile is not None else step.axis
         inner = f"{step.axis.lower()}_scope"
         raw = step.init if step.init is not None else step.carry
-        init = (
-            "Carry::zero()"
-            if raw in ("Default::default()", "")
-            else raw.replace("Default::default()", "Carry::zero()")
+        init = raw.replace("Default::default()", "Carry::zero()") or "Carry::zero()"
+        sub = -step.trip_offset * (step.tile or 1)
+        cnt = (
+            f"ValidCount::new({step.count}.get().saturating_sub({sub}), {step.count}.name())"
+            if sub
+            else step.count
         )
         tail = (step.result,) if step.result is not None else ()
         return (
-            f"{prefix}{scope}.each::<{axis_ty}, _, _>({step.count}, {init}, "
+            f"{prefix}{scope}.each::<{axis_ty}, _, _>({cnt}, {init}, "
             f"|{inner}, {step.var}, {step.carry}| {{",
             *self.indent((*body, *tail)),
             "});",

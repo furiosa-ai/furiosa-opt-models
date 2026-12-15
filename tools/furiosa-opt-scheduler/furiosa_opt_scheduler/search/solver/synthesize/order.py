@@ -71,6 +71,23 @@ def order_bundles(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> tuple[
                 )
                 cur = pop_where(lambda idx, target=best: idx == target)
 
+        if (
+            cur is None
+            and not in_pcie
+            and top not in pcie_barriers
+            and (dag.is_comp[top] or dag.is_shifted_dma[top])
+        ):
+            cur = pop_where(
+                lambda idx, t=top: (
+                    dag.is_pcie[idx]
+                    and (
+                        dag.is_comp[t]
+                        or dag.starts[idx] <= dag.starts[t]
+                        or bool(dag.uses_list[idx])
+                    )
+                )
+            )
+
         top_wait = not in_pcie and (
             (not dag.is_tdma[top] and not dag.is_each[top])
             or (dag.is_shifted_dma[top] and rem_s_dma <= rem_each)

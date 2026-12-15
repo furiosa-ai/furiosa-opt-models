@@ -3166,7 +3166,10 @@ def test_attention_to_attention_shift_cut_verify_solve_and_codegen() -> None:
     assert "let xn_init = scope.run::<RmsNorm, _, _>((First,), &h);" in src
     assert "let qkv_init = scope.run::<QkvProj, _, _>((First,), (&xn_init, &wq_init));" in src
     assert "let q_init = scope.run::<Rotary, _, _>((First,), &qkv_init);" in src
-    assert "let (layer_out, q_last) = scope.each::<Layer, _, _>(layers, (h, q_init), " in src
+    assert (
+        "let (layer_out, q_last) = scope.each::<Layer, _, _>("
+        "ValidCount::new(layers.get().saturating_sub(1), layers.name()), (h, q_init), " in src
+    )
     assert "|layer_scope, l, (h, q)|" in src
     assert "let xn_next = layer_scope.run::<RmsNorm, _, _>((l + Shift::<1>,), &h_next);" in src
     assert (
@@ -4037,3 +4040,140 @@ def test_branch_else_body_preserved_in_loops_and_shift() -> None:
         ("op_b", "b"): RunPlan(ch0, shift=1, start=0, dual_unit=False, end=10),
     }
     assert is_shifted_each(inner, plans_all)
+
+
+def test_order_bundles_pcie_preempts_shifted_compute_and_dma() -> None:
+    """`PdmaMethod` launches ahead of ready `shift=1` compute and `shift=1` TDMA loads."""
+    pos1 = (Index(var="l", shift=1),)
+    ch0 = Choice(
+        ChoiceId(0),
+        work.ComputeUnit.MAIN,
+        MemoryContention.UNCONTENDED,
+        work.MemorySpace.DM,
+        1,
+        False,
+        1,
+        (ShapeCost(Interval.ZERO),),
+    )
+    w_hc = Run(
+        bind="w_hc_next", op="LoadHc", named="w_hc", position=pos1, operands=(),
+        output="w_hc_next", dma=Dma.TENSOR,
+    )  # fmt: skip
+    prod = Run(
+        bind="prod_next", op="ProdOp", named="prod", position=pos1, operands=(),
+        output="prod_next", tu=Tu.MAIN,
+    )  # fmt: skip
+    sib = Run(
+        bind="sib_next", op="SiblingComp", named="sib", position=pos1, operands=(),
+        output="sib_next", tu=Tu.MAIN,
+    )  # fmt: skip
+    pcie = Run(
+        bind="pcie_next", op="PcieLink", named="pcie", position=pos1,
+        operands=(Operand(name="prod_next"),), output="pcie_next", dma=Dma.PCIE,
+    )  # fmt: skip
+    bar = Run(
+        bind="bar_next", op="Barrier", named="bar", position=pos1,
+        operands=(Operand(name="pcie_next"), Operand(name="sib_next")),
+        output="bar_next", tu=Tu.MAIN,
+    )  # fmt: skip
+    plans_eq = {
+        ("w_hc", "w_hc"): RunPlan(ch0, shift=1, start=100, dual_unit=False, end=105),
+        ("prod", "prod"): RunPlan(ch0, shift=1, start=0, dual_unit=False, end=100),
+        ("sib", "sib"): RunPlan(ch0, shift=1, start=100, dual_unit=False, end=120),
+        ("pcie", "pcie"): RunPlan(ch0, shift=1, start=100, dual_unit=False, end=210),
+        ("bar", "bar"): RunPlan(ch0, shift=1, start=210, dual_unit=False, end=215),
+    }
+    ordered_eq = order_bundles(((w_hc,), (prod,), (sib,), (pcie,), (bar,)), plans_eq)
+    binds_eq = [s.bind for s in ordered_eq if isinstance(s, Run)]
+    assert binds_eq.index("pcie_next") < binds_eq.index("sib_next") < binds_eq.index("bar_next")
+    assert binds_eq.index("pcie_next") < binds_eq.index("w_hc_next")
+
+    plans_early = {
+        **plans_eq,
+        ("sib", "sib"): RunPlan(ch0, shift=1, start=95, dual_unit=False, end=115),
+        ("w_hc", "w_hc"): RunPlan(ch0, shift=1, start=98, dual_unit=False, end=102),
+    }
+    ordered_early = order_bundles(((w_hc,), (prod,), (sib,), (pcie,), (bar,)), plans_early)
+    binds_early = [s.bind for s in ordered_early if isinstance(s, Run)]
+    assert binds_early.index("pcie_next") < binds_early.index("sib_next")
+    assert binds_early.index("pcie_next") < binds_early.index("w_hc_next")
+
+
+def test_pipelined_each_count_decrement_and_tie_breaker() -> None:
+    """`1+n+1` cuts decrement `Each` counts while period ties prefer pure weight prefetch."""
+    l_pos = (Index(var="l"),)
+    r_w0 = Run(
+        bind="w0", op="LoadW0", named="w0", position=l_pos, operands=(), output="w0", dma=Dma.TENSOR
+    )
+    r_m0 = Run(
+        bind="a0", op="Stage0", named="m0", position=l_pos,
+        operands=(Operand(name="h"), Operand(name="w0")), output="a0", tu=Tu.MAIN,
+    )  # fmt: skip
+    r_w1 = Run(
+        bind="w1", op="LoadW1", named="w1", position=l_pos, operands=(), output="w1", dma=Dma.TENSOR
+    )
+    r_m1 = Run(
+        bind="h_next", op="Stage1", named="m1", position=l_pos,
+        operands=(Operand(name="a0"), Operand(name="w1")), output="h_next", tu=Tu.MAIN,
+    )  # fmt: skip
+    layer = Each(
+        axis="Layer", tile=None, count="layers", var="l",
+        carry="h", bind="layer_out", init="h", result="h_next", body=(r_w0, r_m0, r_w1, r_m1),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::tie_wp",
+        chips=1,
+        counts=(("Layer", "layers", 8),),
+        tensors=(
+            dm_tensor("h", 4096),
+            dm_tensor("w0", 4096),
+            dm_tensor("a0", 4096),
+            dm_tensor("w1", 4096),
+            dm_tensor("h_next", 4096),
+        ),
+        body=(layer,),
+    )
+    v_ir = VisaIr(
+        "tie_wp",
+        1,
+        work.Graph(
+            (
+                work.Hbm("w0", 4 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("m0", 20 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("w1", 4 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("m1", 20 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    m, env = Machine(), Envelope(())
+    out = solve(sched, v_ir, env, m, Duration.parse("5s"))
+    assert isinstance(out, Optimal | Bounded)
+    assert isinstance(verify(out, sched, v_ir, env, m), Ok)
+    prog = build(sched, v_ir, env, m)
+    shifts = {
+        prog.parameters.operations[d.operation].named: d.shift
+        for d in out.certificate.regimes[0].assignment.operations
+    }
+    assert shifts["m0"] == 0 and shifts["m1"] == 0
+    src = schedule.render(out.schedule)
+    assert "(Last,)" not in src
+    assert "scope.each::<Layer, _, _>(layers," in src
+    assert "saturating_sub" not in src
+    each_node = next(s for s in out.schedule.body if isinstance(s, Each))
+    assert each_node.trip_offset == 0
+
+    tiled_cut = Each(
+        axis="Row", tile=16, count="rows", var="t", carry="h", bind="row_out",
+        init="h", result="h_next", body=(r_m0,), trip_offset=-1,
+    )  # fmt: skip
+    tiled_sched = ScheduleIr(
+        family="unit::tiled_dec",
+        chips=1,
+        counts=(("Row", "rows", 64),),
+        tensors=(dm_tensor("h", 4096), dm_tensor("w0", 4096), dm_tensor("a0", 4096)),
+        body=(tiled_cut,),
+    )
+    tiled_src = schedule.render(tiled_sched)
+    assert "ValidCount::new(rows.get().saturating_sub(16), rows.name())" in tiled_src
+    assert ScheduleIr.model_validate_json(tiled_sched.model_dump_json()) == tiled_sched

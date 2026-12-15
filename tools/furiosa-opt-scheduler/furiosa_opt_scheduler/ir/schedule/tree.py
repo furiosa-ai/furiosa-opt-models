@@ -93,6 +93,7 @@ class ScheduleIr(StrictModel):
                         ext = extents.get(step.axis, extents.get(step.count, fb))
                         t = step.tile
                         trips = (ext + t - 1) // t if t and t > 0 else ext
+                        trips = max(0, trips + step.trip_offset)
                         if trips <= 0:
                             return Counter()
                         nxt = (*enc, (step.axis, trips)) if t is not None else enc
@@ -197,6 +198,7 @@ class Each(StrictModel):
     bind: str | None = None
     init: str | None = None
     result: str | None = None
+    trip_offset: Annotated[int, Field(le=0)] = 0
 
     @property
     def has_carry(self) -> bool:

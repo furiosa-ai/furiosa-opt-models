@@ -198,6 +198,7 @@ def pipeline_each(
         for item in carried_items
         for slot in exit_by_base[item.base_bind]
     ]
+    upd: dict[str, str | int | None]
     if has_base:
         upd = {
             "init": pack_tuple([base_init, *init_slots]),
@@ -210,4 +211,6 @@ def pipeline_each(
             "init": pack_tuple(init_slots), "carry": pack_tuple(carry_slots),
             "result": pack_tuple(result_slots), "bind": pack_tuple(exit_slots),
         }  # fmt: skip
+    if epilogues:
+        upd["trip_offset"] = -max(item.shift for item in drain_carried)
     return each.model_copy(update=upd), tuple(prologues), epilogues, final_bind

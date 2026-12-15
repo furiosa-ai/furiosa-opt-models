@@ -44,6 +44,7 @@ class BundleGraph:
     is_tdma: tuple[bool, ...]
     is_dma: tuple[bool, ...]
     is_pcie: tuple[bool, ...]
+    is_comp: tuple[bool, ...]
     crit_tdma: tuple[bool, ...]
     cons_start: tuple[int, ...]
     is_shifted_dma: tuple[bool, ...]
@@ -124,10 +125,12 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
             starts.append(st)
             ends.append(st + dur)
             dma_weights.append((out_dm, dur))
-            is_comp = (plan is None or plan.shift == 0) and not isinstance(
+            is_pcie_run = isinstance(run.method, sm.PdmaMethod)
+            is_comp_run = not isinstance(
                 run.method, sm.TdmaMethod | sm.PdmaMethod | sm.HbmMulticastMethod
             )
-            priorities.append((st, int(is_comp), i))
+            rank = 0 if is_pcie_run else (2 if is_comp_run else 1)
+            priorities.append((st, rank, i))
         else:
             r_plans = [p for r in bundle_runs(bundle) if (p := lookup_plan(plans, r)) is not None]
             st = min((p.start for p in r_plans), default=i)
@@ -170,6 +173,11 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
     is_tdma = tuple(r is not None and isinstance(r.method, sm.TdmaMethod) for r in single)
     is_dma = tuple(is_tdma[i] and r is not None and not r.operands for i, r in enumerate(single))
     is_pcie = tuple(r is not None and isinstance(r.method, sm.PdmaMethod) for r in single)
+    is_comp = tuple(
+        r is not None
+        and not isinstance(r.method, sm.TdmaMethod | sm.PdmaMethod | sm.HbmMulticastMethod)
+        for r in single
+    )
     crit_tdma = tuple(
         r is not None
         and isinstance(r.method, sm.TdmaMethod | sm.HbmMulticastMethod | sm.ClusterSwapMethod)
@@ -197,6 +205,7 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
         is_tdma=is_tdma,
         is_dma=is_dma,
         is_pcie=is_pcie,
+        is_comp=is_comp,
         crit_tdma=crit_tdma,
         cons_start=cons_start,
         is_shifted_dma=is_shifted_dma,

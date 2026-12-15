@@ -15,6 +15,7 @@ if TYPE_CHECKING:
     from . import CspCapacity, CspShapeResult, CspSpec
 
 __all__ = [
+    "ObjectiveTarget",
     "ScaledCap",
     "SolveBounds",
     "add_objective",
@@ -87,13 +88,30 @@ class SolveBounds:
     optimal: bool
 
 
+@dataclass(frozen=True, slots=True)
+class ObjectiveTarget:
+    """Primary minimax regret variable and secondary tie-break divisor."""
+
+    regret: cp_model.IntVar
+    tie_scale: int = 1
+
+    def lower_regret(self, raw_bound: float, scale: int) -> float:
+        if not math.isfinite(raw_bound):
+            return 0.0
+        if self.tie_scale <= 1:
+            return max(0.0, raw_bound / scale)
+        return max(0.0, (math.ceil(raw_bound - 1e-6) // self.tie_scale) / scale)
+
+
 def add_objective(
     model: cp_model.CpModel,
     spec: CspSpec,
     mv: ModelVars,
     floors: Sequence[int],
-) -> cp_model.IntVar:
-    """Adds minimax regret `z` for steady-state period or finite-execution latency."""
+) -> ObjectiveTarget:
+    """Adds minimax regret `z` with a sub-tick tie-breaker against unnecessary compute cuts."""
+    cut_ops = spec.cut_ops
+    tie_scale = sum(max(spec.choice_shift_max[i], default=0) for i in cut_ops) + 1
     outer_smax = max(
         (
             max(spec.choice_shift_max[i], default=0)
@@ -111,54 +129,57 @@ def add_objective(
         z = model.new_int_var(0, z_max, "Z")
         for s in range(spec.num_shapes):
             model.add(mv.periods[s] * spec.scale <= z * floors[s])
-        model.minimize(z)
-        return z
+    else:
+        outer_shifts = [mv.shifts[i] for i in range(spec.num_ops) if i not in spec.inner_shift_ops]
+        any_shift = model.new_bool_var("any_shift")
+        model.add(sum(outer_shifts) >= any_shift)
+        model.add(sum(outer_shifts) <= len(outer_shifts) * outer_smax * any_shift)
 
-    outer_shifts = [mv.shifts[i] for i in range(spec.num_ops) if i not in spec.inner_shift_ops]
-    any_shift = model.new_bool_var("any_shift")
-    model.add(sum(outer_shifts) >= any_shift)
-    model.add(sum(outer_shifts) <= len(outer_shifts) * outer_smax * any_shift)
-
-    shift_lits: dict[tuple[int, int], cp_model.IntVar] = {}
-    for i in range(spec.num_ops):
-        op_smax = 0 if i in spec.inner_shift_ops else max(spec.choice_shift_max[i], default=0)
-        if op_smax > 0:
-            row = [model.new_bool_var(f"shl_{i}_{k}") for k in range(op_smax + 1)]
-            model.add_exactly_one(row)
-            model.add(mv.shifts[i] == sum(k * lit for k, lit in enumerate(row)))
-            for k, lit in enumerate(row):
-                shift_lits[(i, k)] = lit
-
-    z_max = max(
-        spec.scale,
-        *(
-            (outer_smax + layers) * mv.horizons[s] * spec.scale // (layers * floors[s]) + 1
-            for s in range(spec.num_shapes)
-        ),
-    )
-    z = model.new_int_var(0, z_max, "Z")
-    for s in range(spec.num_shapes):
-        hor = mv.horizons[s]
-        per_s = mv.periods[s]
-        pro = model.new_int_var(0, outer_smax * hor, f"pro_{s}")
-        epi = model.new_int_var(0, hor, f"epi_{s}")
-        model.add(pro <= outer_smax * hor * any_shift)
-        model.add(epi <= per_s)
-        model.add(epi >= per_s - hor * any_shift)
+        shift_lits: dict[tuple[int, int], cp_model.IntVar] = {}
         for i in range(spec.num_ops):
             op_smax = 0 if i in spec.inner_shift_ops else max(spec.choice_shift_max[i], default=0)
-            if op_smax == 0:
-                model.add(epi >= mv.ends[(i, s)])
-            else:
-                sp = model.new_int_var(0, op_smax * hor, f"sp_{i}_{s}")
-                for k in range(op_smax + 1):
-                    add_eq_if(model, sp, k * per_s, shift_lits[(i, k)], op_smax * hor)
-                model.add(pro >= sp - mv.starts[(i, s)])
-                model.add(epi >= mv.ends[(i, s)] - sp)
-        total_s = pro + (layers - 1) * per_s + epi
-        model.add(total_s * spec.scale <= z * (layers * floors[s]))
-    model.minimize(z)
-    return z
+            if op_smax > 0:
+                row = [model.new_bool_var(f"shl_{i}_{k}") for k in range(op_smax + 1)]
+                model.add_exactly_one(row)
+                model.add(mv.shifts[i] == sum(k * lit for k, lit in enumerate(row)))
+                for k, lit in enumerate(row):
+                    shift_lits[(i, k)] = lit
+
+        z_max = max(
+            spec.scale,
+            *(
+                (outer_smax + layers) * mv.horizons[s] * spec.scale // (layers * floors[s]) + 1
+                for s in range(spec.num_shapes)
+            ),
+        )
+        z = model.new_int_var(0, z_max, "Z")
+        for s in range(spec.num_shapes):
+            hor = mv.horizons[s]
+            per_s = mv.periods[s]
+            pro = model.new_int_var(0, outer_smax * hor, f"pro_{s}")
+            epi = model.new_int_var(0, hor, f"epi_{s}")
+            model.add(pro <= outer_smax * hor * any_shift)
+            model.add(epi <= per_s)
+            model.add(epi >= per_s - hor * any_shift)
+            for i in range(spec.num_ops):
+                op_smax = (
+                    0 if i in spec.inner_shift_ops else max(spec.choice_shift_max[i], default=0)
+                )
+                if op_smax == 0:
+                    model.add(epi >= mv.ends[(i, s)])
+                else:
+                    sp = model.new_int_var(0, op_smax * hor, f"sp_{i}_{s}")
+                    for k in range(op_smax + 1):
+                        add_eq_if(model, sp, k * per_s, shift_lits[(i, k)], op_smax * hor)
+                    model.add(pro >= sp - mv.starts[(i, s)])
+                    model.add(epi >= mv.ends[(i, s)] - sp)
+            total_s = pro + (layers - 1) * per_s + epi
+            model.add(total_s * spec.scale <= z * (layers * floors[s]))
+    if tie_scale > 1:
+        model.minimize(z * tie_scale + sum(mv.shifts[i] for i in cut_ops))
+    else:
+        model.minimize(z)
+    return ObjectiveTarget(z, tie_scale)
 
 
 def compact_asap(
@@ -174,6 +195,10 @@ def compact_asap(
     if spec.metric is ObjectiveMetric.STEADY_STATE_PERIOD:
         for s, val in enumerate(p_vals):
             model.add(mv.periods[s] <= val)
+    cut_ops = spec.cut_ops
+    if cut_ops:
+        cap = sum(int(first.value(mv.shifts[i])) for i in cut_ops)
+        model.add(sum(mv.shifts[i] for i in cut_ops) <= cap)
     for i in range(spec.num_ops):
         model.add_hint(mv.choices[i], int(first.value(mv.choices[i])))
         model.add_hint(mv.shifts[i], int(first.value(mv.shifts[i])))
@@ -181,7 +206,8 @@ def compact_asap(
             model.add_hint(mv.starts[(i, s)], int(first.value(mv.starts[(i, s)])))
     shift_w = sum(p_vals) * (6 * spec.num_ops + 1) + 1
     tie: cp_model.LinearExprT = (
-        sum(mv.shifts) * shift_w
+        sum(mv.shifts[i] for i in cut_ops) * shift_w
+        + sum(mv.shifts) * shift_w
         + sum(mv.periods)
         + sum(mv.durs[(i, s)] * 4 for i in range(spec.num_ops) for s in range(spec.num_shapes))
         + sum(
