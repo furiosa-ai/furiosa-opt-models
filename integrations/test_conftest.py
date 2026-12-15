@@ -733,3 +733,48 @@ def test_inventory_refuses_unknown_fixture_type_and_missing_snapshot(tmp_path: P
         _ = conftest.Inventory.load(bad)
     with pytest.raises(KeyError, match="org/missing"):
         _ = INVENTORY.snapshot("org/missing")
+
+
+@pytest.mark.parametrize("offline", (False, True))
+def test_inventory_snapshot_uses_local_files_only_when_hub_is_offline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, offline: bool
+) -> None:
+    """Pinned snapshots use the cache offline and retain download behavior online."""
+    from types import SimpleNamespace
+
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def snapshot_download(*args: object, **kwargs: object) -> str:
+        calls.append((args, kwargs))
+        return "/cache/snapshot"
+
+    huggingface_hub = SimpleNamespace(
+        constants=SimpleNamespace(HF_HUB_OFFLINE=offline), snapshot_download=snapshot_download
+    )
+    monkeypatch.setitem(sys.modules, "huggingface_hub", huggingface_hub)
+    inventory_path = tmp_path / "inventory.json"
+    _ = inventory_path.write_text(
+        json.dumps(
+            {
+                "fixtures": [
+                    {
+                        "id": "org/data",
+                        "revision": "a" * 40,
+                        "type": "dataset",
+                        "download": ["sample.mp4"],
+                    }
+                ]
+            }
+        )
+    )
+
+    assert conftest.Inventory.load(inventory_path).snapshot("org/data") == "/cache/snapshot"
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == ("org/data",)
+    assert kwargs == {
+        "repo_type": "dataset",
+        "revision": "a" * 40,
+        "allow_patterns": ["sample.mp4"],
+        "local_files_only": offline,
+    }
