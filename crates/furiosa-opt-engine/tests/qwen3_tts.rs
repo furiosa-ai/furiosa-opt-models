@@ -941,17 +941,29 @@ fn encodes_the_reference_as_transformers() {
                 .map(|&b| f32::from_le_bytes(b))
                 .collect()
         };
-        for (index, buffer) in &encoded.layers {
+        for ((index, raw_buffer), (rounded_index, rounded_buffer)) in
+            encoded.layers.iter().zip(&encoded.rounded_layers)
+        {
+            assert_eq!(index, rounded_index);
             let (want, shape) = stage(&file, &format!("layer{index}"));
             let (bf16, _) = stage(&file, &format!("layer{index}_bf16"));
-            let got = f32s(download(&mut device, buffer, shape[0] * shape[1] * 4).await);
-            let (full_precision, device_precision) = (cosine(&got, &want), cosine(&got, &bf16));
+            let raw = f32s(download(&mut device, raw_buffer, shape[0] * shape[1] * 4).await);
+            let rounded = f32s(
+                download(&mut device, rounded_buffer, shape[0] * shape[1] * 4).await,
+            );
+            let host_rounded: Vec<f32> = raw
+                .iter()
+                .map(|&value| bf16::from_f32(value).to_f32())
+                .collect();
+            assert_eq!(rounded, host_rounded, "layer{index}: BF16 module boundary");
+            let (full_precision, raw_bf16) = (cosine(&raw, &want), cosine(&raw, &bf16));
+            let rounded_bf16 = cosine(&rounded, &bf16);
             eprintln!(
-                "layer{index}: cosine {full_precision:.6} to FP32, {device_precision:.6} to BF16"
+                "layer{index}: raw F32 cosine {full_precision:.6} to FP32, {raw_bf16:.6} to BF16; rounded BF16 cosine {rounded_bf16:.6} to BF16"
             );
             assert!(
-                device_precision > 0.999,
-                "layer{index}: BF16 reference cosine {device_precision}"
+                rounded_bf16 > 0.999,
+                "layer{index}: rounded BF16 reference cosine {rounded_bf16} (raw F32 {raw_bf16})"
             );
         }
         for (name, buffer) in [

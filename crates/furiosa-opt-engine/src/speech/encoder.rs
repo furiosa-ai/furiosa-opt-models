@@ -11,8 +11,8 @@ use super::qwen3_tts::{Signal, add, combine, linear, masked, norm_blocks, window
 use crate::{AsyncModule, Function, forward};
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::Biased;
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
-    Attending, Code, Down1, Down2, Down3, Down4, Encoder, Entries, FRAMES, FramePair, GROUPS,
-    Heads, Hidden, HiddenOut, Input, LEAD, Layer, Long, SAMPLES, Short, Span, Stage, Wide1,
+    Attending, Code, Encoder, Entries, FRAMES, FramePair, GROUPS, Heads, Hidden, HiddenOut, Input,
+    LEAD, Layer, Long, SAMPLES, Short, Span, Stage, Wide1,
 };
 use furiosa_opt_models::ops::index::copy;
 use furiosa_opt_models::ops::index::gather::Gather;
@@ -37,9 +37,11 @@ pub const SAMPLES_A_FRAME: usize = 1920;
 /// codec frames, and the live codec frames' codes.
 pub struct Encoded {
     pub live: usize,
-    /// SEANet's layers' outputs by Transformers' layer index: the first convolution's, each
-    /// residual unit's and each downsampling convolution's, sample-major.
+    /// SEANet's FP32 convolution and residual sums before the Transformers BF16 boundary, by layer
+    /// index and sample-major.
     pub layers: Vec<(usize, HbmBuffer)>,
+    /// The same SEANet layer outputs after rounding to BF16, widened for comparison.
+    pub rounded_layers: Vec<(usize, HbmBuffer)>,
     pub seanet: HbmBuffer,
     pub transformed: HbmBuffer,
     pub latents: HbmBuffer,
@@ -93,29 +95,28 @@ async fn spanned<S: Span>(
         rows[(row * inputs + phase) * 2..][..2].copy_from_slice(&bits);
     }
     let framed = upload(device, &rows).await?;
-    let first: Wide<S::Rows1, Wide1> =
+    let (first_raw, first): (Wide<S::Rows1, Wide1>, Wide<S::Rows1, Wide1>) =
         convolve_wide(device, &framed, &encoder.first, [LEAD - 1, LEAD]).await?;
     let [wide1, wide2, wide3, wide4, frames] = &encoder.framed;
-    let (copy0, first) = kept(first)?;
+    let (copy0, _) = kept(first_raw)?;
+    let (rounded0, first) = kept(first)?;
     let mut layers = vec![(0, copy0)];
-    let (unit, x): (_, Wide<S::Rows1, Down1>) =
-        stage(device, &encoder.stage1, wide1, first).await?;
-    let (down, x) = kept(x)?;
-    layers.extend([(1, unit), (3, down)]);
-    let (unit, x): (_, Wide<S::Rows2, Down2>) =
-        stage(device, &encoder.stage2, wide2, rewide(x)?).await?;
-    let (down, x) = kept(x)?;
-    layers.extend([(4, unit), (6, down)]);
-    let (unit, x): (_, Wide<S::Rows3, Down3>) =
-        stage(device, &encoder.stage3, wide3, rewide(x)?).await?;
-    let (down, x) = kept(x)?;
-    layers.extend([(7, unit), (9, down)]);
-    let (unit, x): (_, Wide<S::Frames, Down4>) =
-        stage(device, &encoder.stage4, wide4, rewide(x)?).await?;
-    let (down, x) = kept(x)?;
-    layers.extend([(10, unit), (12, down)]);
+    let mut rounded_layers = vec![(0, rounded0)];
+    let output = stage(device, &encoder.stage1, wide1, first).await?;
+    layers.extend([(1, output.unit_raw), (3, output.down_raw)]);
+    rounded_layers.extend([(1, output.unit_rounded), (3, output.down_rounded)]);
+    let output = stage(device, &encoder.stage2, wide2, output.down).await?;
+    layers.extend([(4, output.unit_raw), (6, output.down_raw)]);
+    rounded_layers.extend([(4, output.unit_rounded), (6, output.down_rounded)]);
+    let output = stage(device, &encoder.stage3, wide3, output.down).await?;
+    layers.extend([(7, output.unit_raw), (9, output.down_raw)]);
+    rounded_layers.extend([(7, output.unit_rounded), (9, output.down_rounded)]);
+    let output = stage(device, &encoder.stage4, wide4, output.down).await?;
+    layers.extend([(10, output.unit_raw), (12, output.down_raw)]);
+    rounded_layers.extend([(10, output.unit_rounded), (12, output.down_rounded)]);
+    let x = output.down;
     activate_framed(device, &x, (frames, LEAD)).await?;
-    let x: Wide<S::Frames, Hidden> =
+    let (_, x): (_, Wide<S::Frames, Hidden>) =
         convolve_wide(device, frames, &encoder.last, [LEAD - 2, LEAD - 1, LEAD]).await?;
     let x: Signal<S::Frames, Hidden> = narrow(device, &x).await?;
     let seanet = x.into_buffer();
@@ -129,6 +130,7 @@ async fn spanned<S: Span>(
     Ok(Encoded {
         live,
         layers,
+        rounded_layers,
         seanet,
         transformed,
         latents: latents.into_buffer(),
@@ -136,15 +138,14 @@ async fn spanned<S: Span>(
     })
 }
 
-/// A SEANet stage of `x`: its residual unit, `x` plus the ELU-led convolutions, then the ELU-led
-/// downsampling convolution, framed in `framed`; each convolution's taps summed and the residual
-/// added in FP32, each projection's input rounded once to BF16.
+/// A SEANet residual unit and downsampling convolution, rounded at each Transformers BF16 module
+/// boundary. Keep the unrounded sums for diagnostics and use rounded values in following ops.
 async fn stage<R, W, H, D>(
     device: &mut Device,
     stage: &Stage<W, H, D>,
     framed: &HbmBuffer,
     x: Wide<R, W>,
-) -> io::Result<(HbmBuffer, Wide<R, D>)>
+) -> io::Result<StageOutput<R, W, D>>
 where
     R: AxisName + Send + Sync,
     W: AxisName + Send + Sync,
@@ -152,14 +153,35 @@ where
     D: AxisName + Send + Sync,
 {
     activate_framed(device, &x, (framed, LEAD)).await?;
-    let hidden: Wide<R, H> = convolve_wide(device, framed, &stage.unit, [LEAD - 1, LEAD]).await?;
+    let (_, hidden): (_, Wide<R, H>) =
+        convolve_wide(device, framed, &stage.unit, [LEAD - 1, LEAD]).await?;
     let hidden = activate(device, &hidden).await?;
     let expanded = unrounded(device, &stage.expand, &hidden).await?;
-    let x = add_wide(device, &x, &expanded).await?;
-    activate_framed(device, &x, (framed, LEAD)).await?;
-    let (unit, _) = kept(x)?;
-    let down = convolve_wide(device, framed, &stage.down, [LEAD - 1, LEAD]).await?;
-    Ok((unit, down))
+    let expanded = round_wide(device, &expanded).await?;
+    let unit = add_wide(device, &x, &expanded).await?;
+    let (unit_raw, unit_f32) = kept(unit)?;
+    let unit = round_wide(device, &unit_f32).await?;
+    let (unit_rounded, unit) = kept(unit)?;
+    activate_framed(device, &unit, (framed, LEAD)).await?;
+    let (down, down_rounded): (Wide<R, D>, Wide<R, D>) =
+        convolve_wide(device, framed, &stage.down, [LEAD - 1, LEAD]).await?;
+    let (down_raw, _) = kept(down)?;
+    let (down_rounded, down) = kept(down_rounded)?;
+    Ok(StageOutput {
+        unit_raw,
+        unit_rounded,
+        down,
+        down_raw,
+        down_rounded,
+    })
+}
+
+struct StageOutput<R: AxisName, W: M, D: M> {
+    unit_raw: HbmBuffer,
+    unit_rounded: HbmBuffer,
+    down: Wide<R, D>,
+    down_raw: HbmBuffer,
+    down_rounded: HbmBuffer,
 }
 
 /// The sum of each of `taps`' FP32 projection of its window of `framed`, tap `k`'s from row
@@ -169,7 +191,7 @@ async fn convolve_wide<R, In, Out, const N: usize>(
     framed: &HbmBuffer,
     taps: &[Biased<In, Out>; N],
     starts: [usize; N],
-) -> io::Result<Wide<R, Out>>
+) -> io::Result<(Wide<R, Out>, Wide<R, Out>)>
 where
     R: AxisName + Send + Sync,
     In: AxisName + Send + Sync,
@@ -184,7 +206,20 @@ where
             Some(sum) => add_wide(device, &sum, &projected).await?,
         });
     }
-    sum.ok_or_else(|| io::Error::other("a convolution of taps"))
+    let sum = sum.ok_or_else(|| io::Error::other("a convolution of taps"))?;
+    let rounded = round_wide(device, &sum).await?;
+    Ok((sum, rounded))
+}
+
+/// Round a module output to BF16 and widen it for the next FP32 accumulator operation.
+async fn round_wide<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
+    device: &mut Device,
+    x: &Wide<R, W>,
+) -> io::Result<Wide<R, W>> {
+    let rounded = narrow(device, x).await?;
+    Function::new(&Cast::<f32>::default(), forward)
+        .forward(device, (), &mut (), &rounded)
+        .await
 }
 
 /// `rows` projected by `projection` into FP32, unrounded.
@@ -225,11 +260,6 @@ async fn narrow<R: AxisName + Send + Sync, W: AxisName + Send + Sync>(
     Function::new(&Cast::<bf16>::default(), forward)
         .forward(device, (), &mut (), x)
         .await
-}
-
-/// `x`'s FP32 storage as rows of another shape.
-fn rewide<A: M, B: M>(x: HbmTensor<f32, Chip, A>) -> io::Result<HbmTensor<f32, Chip, B>> {
-    alias(&x.into_buffer(), ..)
 }
 
 /// `tensor`, and a second owner of its storage.
