@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
 from ...cost import duration
 from ...ir import work
+from ...ir.schedule import layout as ly
 from ...ir.visa import VisaIr
 from ...ir.visa.liveness import DmScale
 from ...ir.work import Allocation, Engine, MemorySpace, scale_count
 from ...machine import Compiler, Interval, Machine, MemoryContention
 from ...structures.interval import DemandSpan, peak_load
+from . import law, loops, tiling
 from .assignment import ShapeCost
 from .law import ResourceId, ppn_subunits
+from .loops import RunSite
+from .model import Parameters
 from .spacetime.tensor_space import TensorRealization, realization_delta
 
-__all__ = ["OpContext", "TileMetrics", "price_shape"]
+__all__ = ["OpContext", "TileMetrics", "dm_sizes", "price_shape", "static_dm_laws"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +63,84 @@ class TileMetrics:
     scale: float
     dm_scale: float
     group_scale: float
+    tile: int = 0
+    slice_dm: int = 0
+
+
+def dm_sizes(
+    tensors: tuple[ly.Tensor | None, ly.Tensor | None],
+    ext: Mapping[str, int],
+    scale: float,
+    fallback: int,
+    step: tiling.TileStep | None = None,
+) -> tuple[int, int]:
+    """Computes `(per_chip_bytes, per_slice_bytes)` for a tensor and optional companion scales."""
+    main, extra = tensors
+    chip_b = loops.scaled_dm(main, ext, scale, fallback, step)
+    if isinstance(extra, ly.DmTensor):
+        chip_b += loops.scaled_dm(extra, ext, scale, 0, step)
+    slice_b = 0
+    for tensor in (main, extra):
+        if isinstance(tensor, ly.DmTensor) and (
+            tensor.cluster.allocated(ext) * tensor.slice.allocated(ext) > 1
+        ):
+            slice_b += tiling.reg_bytes(tensor, ext, step)
+    return chip_b, slice_b
+
+
+def static_dm_laws(
+    params: Parameters,
+    sites: Sequence[RunSite],
+    compiler: Compiler,
+    shape_idx: int,
+) -> Iterator[law.Capacity]:
+    """Yields static DM and per-slice SRAM laws for hoisted groups and single-op peaks."""
+    chs, machine = params.choices, params.machine
+    dm_lim, slice_lim = compiler.dm_limit(machine), compiler.slice_dm_limit(machine)
+    for tid in sorted({st.tiled_id for st in sites if st.tiled_id is not None}):
+        members = tuple(i for i, st in enumerate(sites) if st.tiled_id == tid)
+        hoist_dm = tuple(
+            law.Demand(None, (), ch.costs[shape_idx].out_dm, int(ch.id), False, i)
+            for i in members
+            for ch in chs[i]
+            if ch.hoisted and ch.memory is MemorySpace.DM and ch.costs[shape_idx].out_dm > 0
+        )
+        if hoist_dm:
+            yield law.Capacity(
+                f"cap_hdm_t{tid}_s{shape_idx}", ResourceId.DM, shape_idx, dm_lim, hoist_dm
+            )
+        hoist_sl = tuple(
+            law.Demand(None, (), ch.costs[shape_idx].slice_dm, int(ch.id), False, i)
+            for i in members
+            for ch in chs[i]
+            if ch.hoisted and ch.memory is MemorySpace.DM and ch.costs[shape_idx].slice_dm > 0
+        )
+        if hoist_sl:
+            yield law.Capacity(
+                f"cap_hsl_t{tid}_s{shape_idx}", ResourceId.DM, shape_idx, slice_lim, hoist_sl
+            )
+    for i, row in enumerate(chs):
+        over_dm = tuple(
+            law.Demand(
+                None, (), ch.costs[shape_idx].out_dm + ch.costs[shape_idx].scratch_dm,
+                int(ch.id), False, i,
+            )
+            for ch in row
+            if ch.costs[shape_idx].out_dm + ch.costs[shape_idx].scratch_dm > dm_lim
+        )  # fmt: skip
+        if over_dm:
+            yield law.Capacity(
+                f"cap_pdm_o{i}_s{shape_idx}", ResourceId.DM, shape_idx, dm_lim, over_dm
+            )
+        over_sl = tuple(
+            law.Demand(None, (), ch.costs[shape_idx].slice_dm, int(ch.id), False, i)
+            for ch in row
+            if ch.memory is MemorySpace.DM and ch.costs[shape_idx].slice_dm > slice_lim
+        )
+        if over_sl:
+            yield law.Capacity(
+                f"cap_psl_o{i}_s{shape_idx}", ResourceId.DM, shape_idx, slice_lim, over_sl
+            )
 
 
 def price_shape(
@@ -68,7 +151,7 @@ def price_shape(
 ) -> ShapeCost:
     """Prices one `(bus, memory, hoisted, buf, realization)` option at one shape."""
     bus, mem, hoisted, buf = choice_cfg
-    dm_b, scratch = DmScale(ctx.ax_keys, tm.dm_scale, ctx.is_inv, tm.raw_tb).footprint(
+    dm_b, scratch = DmScale(ctx.ax_keys, tm.dm_scale, ctx.is_inv, tm.raw_tb, tm.tile).footprint(
         ctx.visa, ctx.origin_key, ctx.dm_allocs, mem
     )
     if tm.dm_frac < 1.0:
@@ -119,7 +202,9 @@ def price_shape(
             DemandSpan(
                 lv.def_stmt,
                 lv.last_use_stmt + 1,
-                ppn_subunits(lv.scaled_size(tm.dm_scale, ctx.ax_keys), ppn_bytes, ppn_units),
+                ppn_subunits(
+                    lv.scaled_size(tm.dm_scale, ctx.ax_keys, tm.tile), ppn_bytes, ppn_units
+                ),
             )
             for lv in lives
         )
@@ -141,4 +226,5 @@ def price_shape(
         int(uses_sw),
         single_ppn * buf,
         scratch_ppn,
+        (tm.slice_dm * buf) if mem is MemorySpace.DM else 0,
     )

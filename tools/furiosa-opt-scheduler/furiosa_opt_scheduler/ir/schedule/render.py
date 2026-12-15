@@ -63,9 +63,9 @@ class Printer:
     @classmethod
     def of(cls, schedule: ScheduleIr) -> Printer:
         counts = {k: d.name for d in schedule.counts for k in (d.axis, d.name)}
-        defs, free, leaf = cls.scan(schedule.body)
+        _, free, leaf = cls.scan(schedule.body)
         all_hbm = tuple(t for t in schedule.tensors if isinstance(t, HbmTensor))
-        ext_hbm = tuple(t for t in all_hbm if t.name in free or t.name not in defs)
+        ext_hbm = tuple(t for t in all_hbm if t.name in free)
         hbm_in = ext_hbm or ((all_hbm[0],) if all_hbm else ())
         state_in = tuple(
             t for t in schedule.tensors if isinstance(t, DmTensor | SpmTensor) and t.name in free

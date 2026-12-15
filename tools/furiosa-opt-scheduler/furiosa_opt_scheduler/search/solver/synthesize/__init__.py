@@ -33,6 +33,7 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
     layouts = {t.name: t for t in schedule.tensors}
     axis_cap = {ax.name: ax.capacity for ax in program.parameters.axes}
     count_bounds = {nm: b for _, nm, b in schedule.counts if b is not None}
+    elided_binds: set[str] = set()
 
     def rewrite_block(
         steps: tuple[Step, ...],
@@ -116,6 +117,8 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
                         if (each.bind and eff_res and each.bind != eff_res)
                         else None
                     )
+                    if ren is not None:
+                        elided_binds.add(ren[0])
                     return e_body, (cin, cout), ren
                 if chosen_tile != each.tile:
                     new_body = elide_loop_steps(new_body, "", chosen_tile, {}, each.tile)
@@ -239,4 +242,9 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
         return tuple(out), carry_pair[0], carry_pair[1], renames
 
     body, _, _, _ = rewrite_block(schedule.body, outer_var=None, cur_var=None)
-    return schedule.model_copy(update={"body": body})
+    tensors = (
+        tuple(t for t in schedule.tensors if t.name not in elided_binds)
+        if elided_binds
+        else schedule.tensors
+    )
+    return schedule.model_copy(update={"tensors": tensors, "body": body})

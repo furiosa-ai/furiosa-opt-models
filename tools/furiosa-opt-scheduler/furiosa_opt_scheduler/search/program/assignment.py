@@ -44,6 +44,7 @@ class ShapeCost:
     switch: int = 0
     out_ppn: int = 0
     scratch_ppn: int = 0
+    slice_dm: int = 0
 
 
 @dataclass(frozen=True, slots=True)

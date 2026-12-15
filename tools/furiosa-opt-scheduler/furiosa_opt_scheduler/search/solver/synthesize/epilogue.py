@@ -176,8 +176,13 @@ def elide_loop_steps(
         for step in body:
             if isinstance(step, Run):
                 if loop_var:
+                    indexed = step.call is not None and step.call.endswith("_at")
                     kept = tuple(
-                        c for c in step.position if not (isinstance(c, Index) and c.var == loop_var)
+                        At(step=c.shift)
+                        if (indexed and isinstance(c, Index) and c.var == loop_var)
+                        else c
+                        for c in step.position
+                        if indexed or not (isinstance(c, Index) and c.var == loop_var)
                     )
                     pos: tuple[Position, ...] = kept if kept else (At(step=0),)
                 else:

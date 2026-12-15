@@ -54,6 +54,10 @@ class Compiler:
     def dm_limit(self, machine: Machine) -> int:
         return max(1, int(machine.chip.dm * (1.0 - self.sram_reserve)))
 
+    def slice_dm_limit(self, machine: Machine) -> int:
+        """Per-slice DM byte capacity after reserving `sram_reserve` headroom."""
+        return max(1, int(machine.chip.cluster.pe.sram.dm * (1.0 - self.sram_reserve)))
+
     def ppn_limit(self, machine: Machine) -> int:
         """DM page-granularity capacity in PPN subunits (`(dm_limit // ppn_bytes) * subunits`)."""
         return (self.dm_limit(machine) // self.dm_ppn_bytes) * self.dm_ppn_subunits

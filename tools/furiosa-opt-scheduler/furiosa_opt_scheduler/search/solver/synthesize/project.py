@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from ....ir.schedule import Each, Index, IteratorKind, Operand, Position, Run, Step
+from ....ir.schedule import At, Each, Index, IteratorKind, Operand, Position, Run, Step
 from ....ir.schedule import layout as ly
 from ....ir.schedule import method as sm
 from ...program import loops
@@ -191,8 +191,11 @@ def project_run(
         )
     )
     pos, shifted = list[Position](), False
+    indexed = run.call is not None and run.call.endswith("_at")
     for coord in run.position:
         if drop_var is not None and isinstance(coord, Index) and coord.var == drop_var:
+            if indexed:
+                pos.append(At(step=coord.shift))
             continue
         if can_shift and isinstance(coord, Index) and coord.var == shift_var:
             pos.append(Index(var=coord.var, shift=plan.shift))

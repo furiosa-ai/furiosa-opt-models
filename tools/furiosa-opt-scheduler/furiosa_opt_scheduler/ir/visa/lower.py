@@ -25,7 +25,6 @@ from ..work import (
 from .broadcast import Placement, RemapLayout, parse_broadcast
 from .schema import (
     IN_SLICE_AXES,
-    SLICE_AXES,
     RawTensorOp,
     RawVisaShape,
     VisaBroadcast,
@@ -51,6 +50,7 @@ class LoweredOp:
     items: tuple[Item, ...]
     alloc: Allocation | None = None
     defined: DefinedAlloc | None = None
+    scratch: Allocation | None = None
 
 
 def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) -> LoweredOp:
@@ -152,37 +152,27 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
                 unit = ComputeUnit.SUB if args.is_main_context is False else ComputeUnit.MAIN
                 ca = args.contraction_args
                 dpe = (
-                    (
-                        Dpe(
-                            origin,
-                            elems_of(ca.computation_shape or ca.input_shape),
-                            parse_dtype(ca.input_element_type),
-                            unit,
-                        ),
-                    )  # fmt: skip
-                    if ca is not None
-                    else ()
-                )
+                    (Dpe(
+                        origin, elems_of(ca.computation_shape or ca.input_shape),
+                        parse_dtype(ca.input_element_type), unit,
+                    ),)
+                    if ca is not None else ()
+                )  # fmt: skip
                 vrf_raw = op.inputs.get("vrf_inputs") if isinstance(op.inputs, dict) else None
                 vrf_slots = len(vrf_raw) if isinstance(vrf_raw, tuple) else 0
                 va = args.ve_args
                 sig_sh = va.signature.input_shape if va and va.signature else None
-                ve_shape = sig_sh or args.output_shape
                 ve = (
-                    (Ve(origin, elems_of(ve_shape), vrf_slots, unit, va.is_inter_slice()),)
+                    (Ve(
+                        origin, elems_of(sig_sh or args.output_shape),
+                        vrf_slots, unit, va.is_inter_slice(),
+                    ),)
                     if va else ()
                 )  # fmt: skip
                 scalar = parse_dtype(args.output_element_type)
-                te_shape = (
-                    args.transpose_args.input_shape or args.output_shape
-                    if args.transpose_args is not None
-                    else None
-                )
-                te = (
-                    (Te(origin, bytes_of(te_shape, scalar)[0], 1, scalar),)
-                    if args.transpose_args
-                    else ()
-                )
+                ta = args.transpose_args
+                te_sh = (ta.input_shape or args.output_shape) if ta is not None else None
+                te = (Te(origin, bytes_of(te_sh, scalar)[0], 1, scalar),) if ta else ()
                 return (*dpe, *ve, *te)
             case VisaOpKind.PCIE_DMA | VisaOpKind.ALL_REDUCE | VisaOpKind.COLLECTIVE:
                 total_b, _ = bytes_of(args.input_shape, args.input_element_type)
@@ -199,6 +189,15 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
                 return ()
 
     items = project_items()
+    scratch: Allocation | None = None
+    if (
+        tag is VisaOpKind.TU
+        and (ca := args.contraction_args) is not None
+        and ca.output_shape is not None
+        and args.output_shape is not None
+        and (ca_sl := ca.output_shape.slice_counts())[0] > args.output_shape.slice_counts()[0]
+    ):
+        scratch = sram_alloc(origin, args.output_shape, "Float32", allocated_slices=ca_sl[1])
     writes_existing = op.write_view_target() is not None
     out_shape = args.output_shape or args.trf_shape or args.values_shape
     out_dtype = args.output_element_type or args.trf_element_type or args.element_type
@@ -209,11 +208,13 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
     ):
         out_v = op.output_var()
         defined = DefinedAlloc(out_v, alloc) if out_v is not None else None
-        return LoweredOp(items, alloc, defined)
-    return LoweredOp(items)
+        return LoweredOp(items, alloc, defined, scratch)
+    return LoweredOp(items, scratch=scratch)
 
 
-def sram_alloc(origin: str, shape: RawVisaShape | None, elem_type: str | None) -> Allocation | None:
+def sram_alloc(
+    origin: str, shape: RawVisaShape | None, elem_type: str | None, *, allocated_slices: int = 0
+) -> Allocation | None:
     """Projects one on-chip VISA shape onto a 256-byte-aligned per-active-slice `Allocation`."""
     if shape is None:
         return None
@@ -229,15 +230,11 @@ def sram_alloc(origin: str, shape: RawVisaShape | None, elem_type: str | None) -
             in_slice = math.prod(
                 max(m.active_size(), 1) for ax, m in shape.mappings.items() if ax in IN_SLICE_AXES
             )
-            active_slices = math.prod(
-                m.active_size() for ax, m in shape.mappings.items() if ax in SLICE_AXES
-            )
+            slices = allocated_slices or shape.slice_counts()[0]
             axes = tuple(sorted({ax for m in shape.mappings.values() for ax in m.axes()}))
             in_slice_b = scalar.byte_size(in_slice)
-            live_b = in_slice_b * active_slices
+            live_b = in_slice_b * slices
             aligned = ((in_slice_b + 255) // 256) * 256 if in_slice_b else 0
-            return Allocation(
-                origin, MemorySpace.DM, max(live_b, aligned * active_slices), live_b, axes
-            )
+            return Allocation(origin, MemorySpace.DM, max(live_b, aligned * slices), live_b, axes)
         case _:
             return None

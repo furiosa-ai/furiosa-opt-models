@@ -12,6 +12,7 @@ from .assignment import Choice, ShapeCost
 from .law import AllowedKind, ResourceId, ShiftScope
 from .loops import HoistKind, RunSite, carry_edges
 from .model import Parameters
+from .pricing import static_dm_laws
 
 __all__ = ["allowed_laws", "capacity_laws", "duration_laws", "precedence_laws"]
 
@@ -240,6 +241,7 @@ def capacity_laws(
         ):
             if demands:
                 yield law.Capacity(name, rid, s, limit, demands)
+        yield from static_dm_laws(params, sites, resolved, s)
 
 
 def op_consumers(params: Parameters, op_idx: int) -> tuple[int, ...]:

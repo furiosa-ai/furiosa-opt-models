@@ -74,10 +74,15 @@ class RawVisaShape(InputModel):
         total, in_slice = self.elements()
         return (scalar.byte_size(total), scalar.byte_size(in_slice))
 
+    def slice_counts(self) -> tuple[int, int]:
+        sl = tuple(m for ax, m in self.mappings.items() if ax in SLICE_AXES)
+        return (math.prod(m.active_size() for m in sl), math.prod(m.allocated() for m in sl))
+
 
 class RawContractionArgs(InputModel):
     input_shape: RawVisaShape | None = None
     computation_shape: RawVisaShape | None = None
+    output_shape: RawVisaShape | None = None
     input_element_type: str = "Int8"
 
 

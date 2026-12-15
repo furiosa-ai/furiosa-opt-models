@@ -27,6 +27,7 @@ class DmScale:
     scale: float
     is_inv: bool
     tensor_size: int
+    cand_tile: int = 0
 
     def footprint(
         self,
@@ -38,9 +39,11 @@ class DmScale:
         """Returns `(out_dm, scratch_dm)` from VISA SSA def-use DM liveness."""
         lives = tuple(lv for lv in visa.dm_lives if lv.origin == origin_key)
         if lives:
-            peak = DmLive.sweep_peak(lives, scale=self.scale, scale_axes=self.ax_keys)
+            peak = DmLive.sweep_peak(
+                lives, scale=self.scale, scale_axes=self.ax_keys, cand_tile=self.cand_tile
+            )
             ssa_out = sum(
-                lv.scaled_size(self.scale, self.ax_keys)
+                lv.scaled_size(self.scale, self.ax_keys, self.cand_tile)
                 for lv in lives
                 if any(uo != origin_key and uo != visa.function for uo in lv.use_origins)
             )
@@ -53,9 +56,7 @@ class DmScale:
                 DmLive.scale_alloc(
                     a.allocated,
                     a.live,
-                    self.scale
-                    if (self.scale != 1.0 and any(ax.lower() in self.ax_keys for ax in a.axes))
-                    else 1.0,
+                    DmLive.axis_scale(a.axes, self.scale, self.ax_keys, self.cand_tile),
                 )
                 for a in allocs
             ]
@@ -92,60 +93,61 @@ class DmLive:
             return allocated
         return ((scaled_live + allocated - 1) // allocated) * allocated
 
-    def scaled_size(self, scale: float, scale_axes: frozenset[str]) -> int:
-        """Returns page-rounded DM size, scaling when any axis belongs to `scale_axes`."""
-        hit = scale != 1.0 and any(ax.lower() in scale_axes for ax in self.axes)
-        return DmLive.scale_alloc(self.allocated, self.live, scale if hit else 1.0)
+    @staticmethod
+    def axis_scale(
+        axes: tuple[str, ...], scale: float, scale_axes: frozenset[str], cand_tile: int = 0
+    ) -> float:
+        """Resolves scaling factor for `axes` from concrete `Tile<N>` or symbolic `scale_axes`."""
+        if cand_tile > 0:
+            for ax in axes:
+                if ax.startswith("Tile") and ax[4:].isdigit() and (src := int(ax[4:])) > 0:
+                    return cand_tile / src
+        return scale if (scale != 1.0 and any(ax.lower() in scale_axes for ax in axes)) else 1.0
+
+    def scaled_size(self, scale: float, scale_axes: frozenset[str], cand_tile: int = 0) -> int:
+        """Returns page-rounded DM size, scaling tiled buffers by tile ratio or `scale`."""
+        fac = DmLive.axis_scale(self.axes, scale, scale_axes, cand_tile)
+        return DmLive.scale_alloc(self.allocated, self.live, fac)
 
     @classmethod
     def sweep_peak(
-        cls,
-        lives: Sequence[DmLive],
-        *,
-        scale: float = 1.0,
-        scale_axes: frozenset[str] = frozenset(),
-    ) -> int:
+        cls, lives: Sequence[DmLive], *, scale: float = 1.0,
+        scale_axes: frozenset[str] = frozenset(), cand_tile: int = 0,
+    ) -> int:  # fmt: skip
         """Computes exact peak simultaneous DM size over `[def_stmt, last_use_stmt]` intervals."""
-        spans = (
-            DemandSpan(lv.def_stmt, lv.last_use_stmt + 1, lv.scaled_size(scale, scale_axes))
+        return peak_load(
+            DemandSpan(
+                lv.def_stmt, lv.last_use_stmt + 1, lv.scaled_size(scale, scale_axes, cand_tile)
+            )
             for lv in lives
         )
-        return peak_load(spans)
 
     @classmethod
     def origin_dm(
-        cls,
-        lives: Sequence[DmLive],
-        fn_name: str,
-        *,
-        scale: float = 1.0,
-        scale_axes: frozenset[str] = frozenset(),
-    ) -> tuple[dict[str, int], dict[str, int]]:
+        cls, lives: Sequence[DmLive], fn_name: str, *,
+        scale: float = 1.0, scale_axes: frozenset[str] = frozenset(),
+    ) -> tuple[dict[str, int], dict[str, int]]:  # fmt: skip
         """Returns `(origin_peak_dm, origin_output_dm)` from SSA `DmLive` intervals."""
         origins = tuple(dict.fromkeys(lv.origin for lv in lives))
         groups = {orig: tuple(lv for lv in lives if lv.origin == orig) for orig in origins}
         peak_dm = {
-            orig: cls.sweep_peak(group, scale=scale, scale_axes=scale_axes)
-            for orig, group in groups.items()
+            orig: cls.sweep_peak(grp, scale=scale, scale_axes=scale_axes)
+            for orig, grp in groups.items()
         }
         output_dm = {
             orig: sum(
-                lv.scaled_size(scale, scale_axes)
-                for lv in group
+                lv.scaled_size(scale, scale_axes) for lv in grp
                 if any(uo != orig and uo != fn_name for uo in lv.use_origins)
             )
-            for orig, group in groups.items()
-        }
+            for orig, grp in groups.items()
+        }  # fmt: skip
         return peak_dm, output_dm
 
     @classmethod
     def rebind_all(
-        cls,
-        lives: Sequence[DmLive],
-        old_to_new: Mapping[str, str],
-        origin_map: Mapping[OriginKey, str],
-        fn_name: str,
-    ) -> tuple[DmLive, ...]:
+        cls, lives: Sequence[DmLive], old_to_new: Mapping[str, str],
+        origin_map: Mapping[OriginKey, str], fn_name: str,
+    ) -> tuple[DmLive, ...]:  # fmt: skip
         """Rebinds origins and consumer origins on every `DmLive` record."""
 
         def remap(orig: str) -> str:
@@ -155,12 +157,11 @@ class DmLive:
 
         return tuple(
             replace(
-                lv,
-                origin=remap(lv.origin),
+                lv, origin=remap(lv.origin),
                 use_origins=tuple(sorted({remap(u) for u in lv.use_origins})),
             )
             for lv in lives
-        )
+        )  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,13 +237,8 @@ class LiveTracker:
     def finalize(self) -> tuple[DmLive, ...]:
         return tuple(
             DmLive(
-                buf.origin,
-                buf.allocated,
-                buf.live,
-                buf.def_stmt,
-                self.last_use[var],
-                tuple(sorted(self.uses[var])),
-                buf.axes,
+                b.origin, b.allocated, b.live, b.def_stmt,
+                self.last_use[v], tuple(sorted(self.uses[v])), b.axes,
             )
-            for var, buf in self.defs.items()
-        )
+            for v, b in self.defs.items()
+        )  # fmt: skip

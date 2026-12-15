@@ -11,10 +11,10 @@ from pydantic import ValidationError
 
 from ...result import Err, Ok, Result
 from ..schema import ParseError
-from ..work import Allocation, Edge, Graph, Item, MemorySpace
+from ..work import Allocation, Dpe, Edge, Graph, Item, MemorySpace, Ve
 from .liveness import DmLive
 from .schema import RawVisaDocument
-from .span import CallerSpan, OriginKey, lookup_origin, pick_callsite
+from .span import CallerSpan, OriginKey, lookup_origin, pick_callsite, resolve_source_origins
 from .walk import WalkState
 
 if TYPE_CHECKING:
@@ -129,16 +129,10 @@ class VisaIr:
             new_peak = remap_dm(self.origin_peak_dm)
             new_out = remap_dm(self.origin_output_dm)
         return VisaIr(
-            self.function,
-            self.chips,
-            Graph(new_items, new_edges, new_allocs),
-            self.caller_spans,
-            new_peak,
-            new_out,
-            new_lives,
-            remap_dm(self.origin_peak_ppns),
-            self.pinned_outer_ppns,
-        )
+            self.function, self.chips, Graph(new_items, new_edges, new_allocs),
+            self.caller_spans, new_peak, new_out, new_lives,
+            remap_dm(self.origin_peak_ppns), self.pinned_outer_ppns,
+        )  # fmt: skip
 
     def join(
         self,
@@ -173,6 +167,32 @@ class VisaIr:
         seen = seq_seen or all_seen
         if not seen:
             return base
+        if src_map := resolve_source_origins(seen, runs):
+            live_o = frozenset(lv.origin for lv in base.dm_lives)
+            wins: dict[str, tuple[str, tuple[int, int, int]]] = {}
+            for orig, tgt in src_map.items():
+                its = base.by_origin(orig)
+                wt = sum(
+                    it.macs if isinstance(it, Dpe) else it.ops if isinstance(it, Ve)
+                    else it.bytes_count for it in its
+                )  # fmt: skip
+                rk = (int(orig in live_o), wt, len(its))
+                if tgt not in wins or rk > wins[tgt][1]:
+                    wins[tgt] = (orig, rk)
+            keep = frozenset(o for o, _ in wins.values())
+            dropped = frozenset(orig for orig in src_map if orig not in keep)
+            if dropped:
+                kp = tuple(
+                    (it, base.caller_spans[i] if i < len(base.caller_spans) else ())
+                    for i, it in enumerate(base.graph.items) if it.origin not in dropped
+                )  # fmt: skip
+                k_sp = tuple(p[1] for p in kp) if base.caller_spans else ()
+                k_al = tuple(a for a in base.graph.allocations if a.origin not in dropped)
+                base = replace(
+                    base, graph=Graph(tuple(p[0] for p in kp), base.graph.edges, k_al),
+                    caller_spans=k_sp,
+                )  # fmt: skip
+            return base.rebind({o: t for o, t in src_map.items() if o in keep})
         auto_map: dict[OriginKey, str] = {
             orig: runs[min(i, len(runs) - 1)].named for i, orig in enumerate(seen)
         }
@@ -209,16 +229,7 @@ def load(
         else dict(doc.origin_peak_ppns)
     )
     graph = Graph(tuple(st.items), tuple(st.edges), tuple(st.allocs))
-    return Ok(
-        VisaIr(
-            fn_name,
-            chips,
-            graph,
-            tuple(st.spans),
-            peak_dm,
-            output_dm,
-            dm_lives,
-            peak_ppns,
-            doc.pinned_outer_ppns,
-        )
-    )
+    return Ok(VisaIr(
+        fn_name, chips, graph, tuple(st.spans), peak_dm, output_dm,
+        dm_lives, peak_ppns, doc.pinned_outer_ppns,
+    ))  # fmt: skip

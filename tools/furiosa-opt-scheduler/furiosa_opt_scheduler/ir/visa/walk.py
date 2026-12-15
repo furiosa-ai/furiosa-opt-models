@@ -83,6 +83,11 @@ class WalkState:
         self.spans.extend((spans,) * len(lowered.items))
         if lowered.alloc is not None:
             self.allocs.append(lowered.alloc)
+        if lowered.scratch is not None:
+            self.allocs.append(lowered.scratch)
+            tmp_var = -(si + 1)
+            self.live.define(tmp_var, lowered.scratch, si)
+            self.live.use(tmp_var, si, origin)
         out_v = op.output_var()
         if op_tag is VisaOpKind.LOW_LEVEL_RESHAPE:
             if op.input is not None and out_v is not None:

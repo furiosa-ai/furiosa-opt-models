@@ -136,6 +136,10 @@ class BaseTensor(StrictModel):
                 spatial = 1
         return spatial * self.slice_size(sizes)
 
+    def chip_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        """Evaluates per-chip byte footprint across cluster and slice dimensions."""
+        return self.total_size(sizes) // max(1, self.chip.allocated(sizes))
+
     def legal_memories(
         self, *, dma_only: bool = False, indirect: bool = False, pure_io: bool = False
     ) -> tuple[MemorySpace, ...]:

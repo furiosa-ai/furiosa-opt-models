@@ -20,13 +20,9 @@ from .assignment import Choice, ChoiceId
 from .law import ResourceId
 from .loops import HoistKind, RunSite
 from .model import Envelope, Operation
-from .pricing import OpContext, TileMetrics, price_shape
+from .pricing import OpContext, TileMetrics, dm_sizes, price_shape
+from .spacetime import tensor_space as ts
 from .spacetime.plans import split_scales
-from .spacetime.tensor_space import (
-    TensorRealization,
-    contraction_realizations,
-    transfer_realizations,
-)
 
 __all__ = ["ChoiceDomain", "build_choices"]
 
@@ -75,7 +71,9 @@ def build_choices(
     def for_op(site: RunSite, op: Operation, is_indirect: bool) -> tuple[Choice, ...]:
         run = site.run
         items = visa.by_origin(op.named) or visa.by_origin(run.bind)
-        layout, dma_only = layouts.get(run.output), site.is_dma
+        layout, scales, dma_only = (
+            layouts.get(run.output), layouts.get(f"{run.output}_scales"), site.is_dma
+        )  # fmt: skip
         has_hbm = any(isinstance(it, work.Hbm) for it in items)
         has_dpe = any(isinstance(it, work.Dpe) for it in items)
         has_sw = any(
@@ -147,12 +145,12 @@ def build_choices(
         )  # fmt: skip
         has_comp = has_dpe or any(isinstance(it, work.Ve | work.Te) for it in items)
         reals = (
-            contraction_realizations(run, layouts, ext_list, domain.machine, has_dpe)
+            ts.contraction_realizations(run, layouts, ext_list, domain.machine, has_dpe)
             if has_dpe
-            else transfer_realizations(run, layouts, ext_list, domain.machine)
+            else ts.transfer_realizations(run, layouts, ext_list, domain.machine)
             if not has_comp else ()
         )  # fmt: skip
-        real_opts: tuple[tuple[TensorRealization, ...] | None, ...] = reals or (None,)
+        real_opts: tuple[tuple[ts.TensorRealization, ...] | None, ...] = reals or (None,)
         ctx = OpContext(
             op.named, origin_key, items, dm_al, ax_keys, has_hbm, has_dpe, has_sw, is_dma,
             has_dm, is_inv, is_carry, site.outer_layers, eng, visa, domain.machine, domain.compiler,
@@ -190,25 +188,25 @@ def build_choices(
                 split_scales(run, site.enclosing, domain.split_axes, tmap, {**cb, **ext})
                 for ext in ext_list
             )
-            raw_tb_by_s = tuple(
-                loops.scaled_dm(layout, ext, dm_scale, fallback_dm, step) for ext in ext_list
+            dm_pairs = tuple(
+                dm_sizes((layout, scales), ext, dm_scale, fallback_dm, step) for ext in ext_list
             )
             tb_by_s = tuple(
-                max(1, math.ceil(raw * sp[1])) if raw > 0 and sp[1] < 1.0 else raw
-                for raw, sp in zip(raw_tb_by_s, sp_by_s, strict=True)
+                max(1, math.ceil(p[0] * sp[1])) if p[0] > 0 and sp[1] < 1.0 else p[0]
+                for p, sp in zip(dm_pairs, sp_by_s, strict=True)
             )
             dm_db_ok = all(2 * tb <= dm_lim for tb in tb_by_s)
             no_sub = narrow not in tiles and tile > narrow and max_ext <= narrow
             groups = (narrow, 0) if (axis_dep and no_sub) else (0,)
             tile_grps = max(1, (max(narrow, tile) + narrow - 1) // narrow)
-            db_base = op.inner_shift and trf_ok and reg_db_ok
+            db_base, cand_t = op.inner_shift and trf_ok and reg_db_ok, (tile if each else 0)
             for grp in groups:
                 g_scale = 1.0 / tile_grps if grp > 0 else 1.0
                 tms = tuple(
                     TileMetrics(
-                        raw_tb_by_s[s], tb_by_s[s], sp_by_s[s][0], sp_by_s[s][1], outer_by_s[s],
+                        dm_pairs[s][0], tb_by_s[s], sp_by_s[s][0], sp_by_s[s][1], outer_by_s[s],
                         trips_by_s[s], lift_by_s[s], trf_by_s[s], vrf_by_s[s],
-                        scale, dm_scale, g_scale,
+                        scale, dm_scale, g_scale, cand_t, dm_pairs[s][1],
                     )
                     for s in range(n_sh)
                 )  # fmt: skip

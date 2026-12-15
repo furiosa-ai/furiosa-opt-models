@@ -173,15 +173,15 @@ def scaled_dm(
     fallback: int,
     step: TileStep | None = None,
 ) -> int:
-    """Computes DM footprint directly from rescaled `TensorMapping`, keeping weights `1x`."""
+    """Computes per-chip DM footprint from rescaled `TensorMapping`, keeping weights `1x`."""
     if layout is not None and step is not None and step.tile != step.base and layout.axes():
         rescaled = layout.rescale(step.axis, step.base, step.tile)
         if step.axis in layout.axes():
-            return rescaled.total_size({**ext, step.axis: step.tile})
+            return rescaled.chip_size({**ext, step.axis: step.tile})
         if rescaled is not layout:
-            return rescaled.total_size(ext)
-        return layout.total_size(ext)
-    base = layout.total_size(ext) if layout is not None else fallback
+            return rescaled.chip_size(ext)
+        return layout.chip_size(ext)
+    base = layout.chip_size(ext) if layout is not None else fallback
     return base if scale == 1.0 else (max(1, math.ceil(base * scale)) if base > 0 else 0)
 
 
