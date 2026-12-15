@@ -10,6 +10,7 @@ from pydantic import Field
 
 from ..mapping import Mapping, Scalar
 from ..schema import InputModel
+from .broadcast import RawBroadcastSpec as BcastSpec
 from .span import RawStatementMeta
 
 __all__ = [
@@ -52,7 +53,7 @@ SLICE_AXES = frozenset({VisaAxisLevel.CLUSTER, VisaAxisLevel.PARTITIONING, VisaA
 VisaOpField = Annotated[VisaOpKind | str, Field(union_mode="left_to_right")]
 VisaRegionField = Annotated[VisaRegion | str, Field(union_mode="left_to_right")]
 VisaAxisField = Annotated[VisaAxisLevel | str, Field(union_mode="left_to_right")]
-VisaBroadcastField = Annotated[VisaBroadcast | str | InputModel, Field(union_mode="left_to_right")]
+VisaBroadcastField = Annotated[VisaBroadcast | str | BcastSpec, Field(union_mode="left_to_right")]
 
 
 class RawVisaShape(InputModel):
@@ -112,6 +113,7 @@ class RawOpArgs(InputModel):
     trf_element_type: str = ""
     values_shape: RawVisaShape | None = None
     updates_shape: RawVisaShape | None = None
+    indices_shape: RawVisaShape | None = None
     element_type: str = ""
     broadcast_kind: VisaBroadcastField = VisaBroadcast.DIRECT
     is_main_context: bool | None = None

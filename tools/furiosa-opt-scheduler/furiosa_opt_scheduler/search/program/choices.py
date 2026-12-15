@@ -212,7 +212,9 @@ def build_choices(
                     outer_smax = int(domain.has_loop and can_sh)
                     for unit in op.legal_units:
                         for mem in mems:
-                            db_ok = db_base and (mem is not MemorySpace.DM or dm_db_ok)
+                            db_ok = (
+                                not hoisted and db_base and (mem is not MemorySpace.DM or dm_db_ok)
+                            )
                             variants = ((0, 1), (1, 2)) if db_ok else ((outer_smax, 1),)
                             for bus in buses:
                                 if (

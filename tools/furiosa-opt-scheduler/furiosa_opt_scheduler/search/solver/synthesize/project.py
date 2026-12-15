@@ -114,6 +114,7 @@ def make_loop_shift(
                     collect(s.body)
                 else:
                     collect(s.then_body)
+                    collect(s.else_body)
 
         collect(step.body)
         outer_p = [
@@ -134,7 +135,7 @@ def make_loop_shift(
                 if is_outer and step.bind and step.tile is None and nested_shifted(step):
                     for tok in unpack_names(step.bind):
                         names[tok] = f"{tok}_next"
-                elif each.tile is None and step.tile is not None:
+                elif is_outer and each.tile is None and step.tile is not None:
                     walk(step.body)
 
     walk(body)
@@ -175,16 +176,30 @@ def project_run(
         return run
     outer_var, cur_var = loop_vars
     shift_var = cur_var if plan.inner_shift else outer_var
+    if drop_var is not None and shift_var == drop_var:
+        shift_var = None
+    can_shift = (
+        plan.shift > 0
+        and shift_var is not None
+        and (
+            plan.inner_shift
+            or (
+                lshift is not None
+                and shift_var == lshift.loop_var
+                and run.bind in lshift.shifted_names
+            )
+        )
+    )
     pos, shifted = list[Position](), False
     for coord in run.position:
         if drop_var is not None and isinstance(coord, Index) and coord.var == drop_var:
             continue
-        if plan.shift > 0 and shift_var and isinstance(coord, Index) and coord.var == shift_var:
+        if can_shift and isinstance(coord, Index) and coord.var == shift_var:
             pos.append(Index(var=coord.var, shift=plan.shift))
             shifted = True
         else:
             pos.append(coord)
-    if plan.shift > 0 and shift_var and not shifted:
+    if can_shift and not shifted and shift_var is not None:
         pos.append(Index(var=shift_var, shift=plan.shift))
         shifted = True
     suf = "_next" if shifted else ""

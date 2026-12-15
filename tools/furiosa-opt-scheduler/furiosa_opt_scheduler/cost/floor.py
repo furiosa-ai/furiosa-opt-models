@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from functools import reduce
+from itertools import groupby
 
 from ..ir import work
 from ..ir.mapping import DpePrecision
@@ -14,7 +16,7 @@ from ..ir.visa import VisaIr
 from ..machine import Duration, Machine
 from .timeline import Shape
 
-__all__ = ["Floor", "Resource", "floor"]
+__all__ = ["Floor", "Resource", "ScaleFold", "WorkTotals", "floor"]
 
 
 class Resource(StrEnum):
@@ -37,7 +39,7 @@ class Floor:
 
 @dataclass(frozen=True, slots=True)
 class WorkTotals:
-    """Monoid aggregating physical work volumes across origins at a concrete shape."""
+    """`Monoid` aggregating physical work volumes across origins at a concrete shape."""
 
     hbm: float = 0.0
     dpe: float = 0.0
@@ -46,7 +48,8 @@ class WorkTotals:
     max_ve: float = 0.0
     link: float = 0.0
 
-    def __add__(self, other: WorkTotals) -> WorkTotals:
+    def combine(self, other: WorkTotals) -> WorkTotals:
+        """Associative `Monoid` combination across origins or work items."""
         return WorkTotals(
             hbm=self.hbm + other.hbm,
             dpe=self.dpe + other.dpe,
@@ -55,6 +58,9 @@ class WorkTotals:
             max_ve=max(self.max_ve, other.max_ve),
             link=self.link + other.link,
         )
+
+    def __add__(self, other: WorkTotals) -> WorkTotals:
+        return self.combine(other)
 
     def as_origin(self) -> WorkTotals:
         """Records this origin's total DPE/VE work as its single-origin maximum."""
@@ -80,68 +86,95 @@ class WorkTotals:
                 return cls()
 
 
-def floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine) -> Floor:
-    """Computes the physical lower bound across HBM, DPE, VE, DM capacity, and link ceilings."""
-    extents = dict(shape.axes)
-    counts = schedule.trip_counts(extents)
-    narrow = machine.chip.cluster.pe.tu.te.narrow_rows
+@dataclass(frozen=True, slots=True)
+class ScaleFold:
+    """Immutable fold projecting sub-tile narrow-row scale factors from a `ScheduleIr`."""
 
-    def tiled_count(steps: tuple[Step, ...]) -> int:
+    extents: Mapping[str, int]
+    narrow: int
+    solo_tiled: bool
+    solo_ext: int
+    scales: Mapping[str, float]
+
+    @staticmethod
+    def tiled(steps: tuple[Step, ...]) -> int:
         return sum(
-            int(s.tile is not None) + tiled_count(s.body)
+            int(s.tile is not None) + ScaleFold.tiled(s.body)
             if isinstance(s, Each)
-            else max(tiled_count(s.then_body), tiled_count(s.else_body))
+            else max(ScaleFold.tiled(s.then_body), ScaleFold.tiled(s.else_body))
             if isinstance(s, Branch)
             else 0
             for s in steps
         )
 
-    solo_tiled = tiled_count(schedule.body) == 1 and len(extents) == 1
-    solo_ext = next(iter(extents.values())) if solo_tiled else 0
-    sub_scales: dict[str, float] = {}
+    @classmethod
+    def build(cls, schedule: ScheduleIr, extents: Mapping[str, int], narrow: int) -> ScaleFold:
+        solo_tiled = cls.tiled(schedule.body) == 1 and len(extents) == 1
+        solo_ext = next(iter(extents.values())) if solo_tiled else 0
+        seed = cls(extents, narrow, solo_tiled, solo_ext, {})
+        if not extents:
+            return seed
+        pairs = seed.collect(schedule.body, ())
+        merged: dict[str, float] = {}
+        for key, fac in pairs:
+            merged[key] = min(merged.get(key, 1.0), fac)
+        return replace(seed, scales=merged)
 
-    def walk_scales(body: tuple[Step, ...], active: tuple[tuple[str, float], ...]) -> None:
+    def collect(
+        self, body: tuple[Step, ...], active: tuple[tuple[str, float], ...]
+    ) -> tuple[tuple[str, float], ...]:
+        out: list[tuple[str, float]] = []
         for step in body:
             match step:
                 case Run():
                     r_axes = {ax for ax, _ in step.axes}
                     fac = math.prod(f for ax, f in active if ax in r_axes)
-                    for key in (step.named, step.bind):
-                        sub_scales[key] = min(sub_scales.get(key, 1.0), fac)
+                    out.extend(((step.named, fac), (step.bind, fac)))
                 case Each():
-                    nxt = active
-                    if step.tile is not None and step.tile > narrow:
-                        has_ext = step.axis in extents or step.count in extents or solo_tiled
-                        ext = extents.get(step.axis, extents.get(step.count, solo_ext))
-                        if has_ext and ext > 0:
-                            trips = (ext + step.tile - 1) // step.tile
-                            grps = (ext + narrow - 1) // narrow
-                            t_grps = (step.tile + narrow - 1) // narrow
-                            if grps < trips * t_grps:
-                                nxt = (*active, (step.axis, grps / (trips * t_grps)))
-                    walk_scales(step.body, nxt)
+                    nxt = self.advance(step, active)
+                    out.extend(self.collect(step.body, nxt))
                 case Branch():
-                    take = extents.get(step.axis, 0) <= step.threshold
-                    walk_scales(step.then_body if take else step.else_body, active)
+                    take = self.extents.get(step.axis, 0) <= step.threshold
+                    out.extend(self.collect(step.then_body if take else step.else_body, active))
+        return tuple(out)
 
-    if extents:
-        walk_scales(schedule.body, ())
+    def advance(
+        self, step: Each, active: tuple[tuple[str, float], ...]
+    ) -> tuple[tuple[str, float], ...]:
+        if step.tile is None or step.tile <= self.narrow:
+            return active
+        has_ext = step.axis in self.extents or step.count in self.extents or self.solo_tiled
+        ext = self.extents.get(step.axis, self.extents.get(step.count, self.solo_ext))
+        if not (has_ext and ext > 0):
+            return active
+        trips = (ext + step.tile - 1) // step.tile
+        grps = (ext + self.narrow - 1) // self.narrow
+        t_grps = (step.tile + self.narrow - 1) // self.narrow
+        if grps < trips * t_grps:
+            return (*active, (step.axis, grps / (trips * t_grps)))
+        return active
 
-    grouped: dict[str, list[work.Item]] = defaultdict(list)
-    for item in visa.graph.items:
-        grouped[item.origin].append(item)
+    def factor(self, origin: str) -> float:
+        return self.scales.get(origin, 1.0)
 
-    totals = sum(
-        (
-            sum(
-                (WorkTotals.of(it, machine, mult * sub_scales.get(orig, 1.0)) for it in items),
-                WorkTotals(),
-            ).as_origin()
-            for orig, items in grouped.items()
-            if (mult := counts.get(orig, 1)) > 0
-        ),
-        WorkTotals(),
+
+def floor(schedule: ScheduleIr, visa: VisaIr, shape: Shape, machine: Machine) -> Floor:
+    """Computes the physical lower bound across HBM, DPE, VE, DM capacity, and link ceilings."""
+    extents = dict(shape.axes)
+    counts = schedule.trip_counts(extents)
+    fold = ScaleFold.build(schedule, extents, machine.chip.cluster.pe.tu.te.narrow_rows)
+
+    ordered = sorted(visa.graph.items, key=lambda item: item.origin)
+    origin_totals = (
+        reduce(
+            WorkTotals.combine,
+            (WorkTotals.of(it, machine, mult * fold.factor(orig)) for it in items),
+            WorkTotals(),
+        ).as_origin()
+        for orig, items in groupby(ordered, key=lambda item: item.origin)
+        if (mult := counts.get(orig, 1)) > 0
     )
+    totals = reduce(WorkTotals.combine, origin_totals, WorkTotals())
 
     hbm_peak = machine.chip.hbm.peak
     ve_peak = machine.chip.slices * machine.chip.cluster.pe.tu.ve.ops_per_cycle * machine.chip.clock

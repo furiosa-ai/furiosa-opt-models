@@ -22,11 +22,15 @@ class ShiftedRun:
 
     @property
     def base_bind(self) -> str:
-        return (self.run.bind or "").removesuffix("_next")
+        raw = self.run.bind or ""
+        if "(" not in raw:
+            return raw.removesuffix("_next")
+        ren = {t: t.removesuffix("_next") for t in unpack_names(raw) if t.endswith("_next")}
+        return sub_packed(raw, ren) or raw
 
     @property
     def base_output(self) -> str:
-        raw = self.run.output if isinstance(self.run, Run) else (self.run.bind or "")
+        raw = self.run.output if isinstance(self.run, Run) else self.base_bind
         return raw.removesuffix("_next")
 
     def base_names(self) -> tuple[str, ...]:
@@ -47,7 +51,7 @@ class ShiftedRun:
 def collect_shifted(
     steps: tuple[Step, ...], plans: PlanMap, loop_var: str
 ) -> tuple[ShiftedRun, ...]:
-    """Collects `Run` and atomic nested `Each` nodes shifted along `loop_var`."""
+    """Collects direct `Run` and atomic nested `Each` nodes shifted along `loop_var`."""
     out: list[ShiftedRun] = []
 
     def max_loop_shift(body: tuple[Step, ...]) -> int:
@@ -60,7 +64,7 @@ def collect_shifted(
             elif isinstance(s, Each):
                 best = max(best, max_loop_shift(s.body))
             else:
-                best = max(best, max_loop_shift(s.then_body))
+                best = max(best, max_loop_shift(s.then_body), max_loop_shift(s.else_body))
         return best
 
     for step in steps:
@@ -79,13 +83,15 @@ def collect_shifted(
                 )
                 out.append(ShiftedRun(step, eff_sh, in_trf))
         elif isinstance(step, Each):
-            if step.var != loop_var and step.bind and step.bind.endswith("_next"):
-                if (sh := max_loop_shift(step.body)) > 0:
-                    out.append(ShiftedRun(step, sh, False))
-            else:
-                out.extend(collect_shifted(step.body, plans, loop_var))
+            has_next = bool(step.bind) and (
+                step.bind.endswith("_next")
+                or any(t.endswith("_next") for t in unpack_names(step.bind))
+            )
+            if step.var != loop_var and has_next and (sh := max_loop_shift(step.body)) > 0:
+                out.append(ShiftedRun(step, sh, False))
         else:
             out.extend(collect_shifted(step.then_body, plans, loop_var))
+            out.extend(collect_shifted(step.else_body, plans, loop_var))
     return tuple(out)
 
 
@@ -101,6 +107,7 @@ def is_shifted_each(step: Each, plans: PlanMap) -> bool:
                 collect(s.body)
             else:
                 collect(s.then_body)
+                collect(s.else_body)
 
     collect(step.body)
     outer_plans = [
@@ -171,7 +178,8 @@ def shift_nested_each(
     res = each.result
     if res and f"{res}_next" in local_defs and res not in local_defs:
         res = f"{res}_next"
-    new_bind = f"{each.bind}_next" if each.bind and not each.bind.endswith("_next") else each.bind
+    bind_ren = {t: f"{t}_next" for t in unpack_names(each.bind) if not t.endswith("_next")}
+    new_bind = sub_packed(each.bind, bind_ren) if bind_ren else each.bind
     upd_each = each.model_copy(
         update={
             "bind": new_bind,

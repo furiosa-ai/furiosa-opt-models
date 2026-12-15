@@ -13,27 +13,10 @@ from ..structures.interval import DemandSpan, peak_load
 from . import program as pg
 from .cover import Violation, verify_cover
 from .program.assignment import modulo_bounds
+from .scope import Violations, check_scope
 from .solver import Bounded, Optimal, RegimeProof, RegretBound
 
-__all__ = ["Certified", "Violation", "Violations", "check_assignment", "verify"]
-
-
-@dataclass(frozen=True, slots=True)
-class Violations:
-    """Monoid accumulating independent proof-check violations."""
-
-    items: tuple[Violation, ...] = ()
-
-    @property
-    def messages(self) -> tuple[str, ...]:
-        return tuple(f"{v.site}: {v.reason}" for v in self.items)
-
-    def combine(self, other: Violations) -> Violations:
-        return Violations(self.items + other.items)
-
-    @staticmethod
-    def one(reason: str, site: str) -> Violations:
-        return Violations((Violation(reason, site),))
+__all__ = ["Certified", "Violation", "Violations", "check_assignment", "check_scope", "verify"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +47,7 @@ def verify(
         return Ok(None) if ok else Err(Violations.one(reason, site))
 
     cov_err = verify_cover(outcome.schedule, envelope, cert.regimes)
+    scope_viols = check_scope(outcome.schedule, schedule)
     header_checks = (
         chk(cert.cover_complete, "envelope cover is incomplete", "certificate.cover_complete"),
         chk(
@@ -77,6 +61,7 @@ def verify(
             "certificate.dual_lower",
         ),  # fmt: skip
         Ok(None) if cov_err is None else Err(Violations((cov_err,))),
+        Ok(None) if not scope_viols.items else Err(scope_viols),
     )
     if isinstance(hdr := collect(header_checks, Violations()), Err):
         return Err(hdr.error.items[0])

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import Literal
+from typing import ClassVar, Literal
 
 from .mapping import Scalar
 
@@ -113,10 +113,7 @@ class Te:
     bytes_count: int
     in_rows: int
     dtype: Scalar
-
-    @property
-    def engine(self) -> Engine:
-        return Engine.MAIN
+    engine: ClassVar[Engine] = Engine.MAIN
 
     def scale(self, factor: float) -> Te:
         if factor == 1:
@@ -137,12 +134,11 @@ class Hbm:
     active_slices: int | None = None
     replicas: int = 1
     stride: int | None = None
+    requests: int | None = None
 
     def __post_init__(self) -> None:
-        if self.channel not in (Engine.TDMA, Engine.PDMA):
-            raise ValueError(f"invalid HBM channel {self.channel!r}; expected TDMA or PDMA")
-        if self.burst < 1 or self.replicas < 1:
-            raise ValueError(f"invalid HBM burst={self.burst} replicas={self.replicas}")
+        if self.channel not in (Engine.TDMA, Engine.PDMA) or self.burst < 1 or self.replicas < 1:
+            raise ValueError(f"invalid HBM {self.channel!r} b={self.burst} r={self.replicas}")
 
     @property
     def engine(self) -> Engine:
@@ -151,7 +147,9 @@ class Hbm:
     def scale(self, factor: float) -> Hbm:
         if factor == 1:
             return self
-        return replace(self, bytes_count=scale_count(self.bytes_count, factor))
+        b = scale_count(self.bytes_count, factor)
+        r = None if self.requests is None else scale_count(self.requests, factor)
+        return replace(self, bytes_count=b, requests=r)
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,16 +161,15 @@ class Sram:
     active_slices: int | None = None
     burst: int = 256
     slice_bytes: int | None = None
-
-    @property
-    def engine(self) -> Engine:
-        return Engine.TDMA
+    cross_pe: bool = False
+    engine: ClassVar[Engine] = Engine.TDMA
 
     def scale(self, factor: float) -> Sram:
         if factor == 1:
             return self
-        sb = None if self.slice_bytes is None else scale_count(self.slice_bytes, factor)
-        return replace(self, bytes_count=scale_count(self.bytes_count, factor), slice_bytes=sb)
+        b = scale_count(self.bytes_count, factor)
+        s = None if self.slice_bytes is None else scale_count(self.slice_bytes, factor)
+        return replace(self, bytes_count=b, slice_bytes=s)
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,19 +178,20 @@ class Switch:
     bytes_count: int
     ring_size: int
     config: str
+    slice0: int | None = None
+    slice_bytes: int | None = None
+    engine: ClassVar[Engine] = Engine.TDMA
 
     def __post_init__(self) -> None:
         if self.ring_size < 1:
             raise ValueError(f"invalid Switch ring_size={self.ring_size}")
 
-    @property
-    def engine(self) -> Engine:
-        return Engine.TDMA
-
     def scale(self, factor: float) -> Switch:
         if factor == 1:
             return self
-        return replace(self, bytes_count=scale_count(self.bytes_count, factor))
+        b = scale_count(self.bytes_count, factor)
+        s = None if self.slice_bytes is None else scale_count(self.slice_bytes, factor)
+        return replace(self, bytes_count=b, slice_bytes=s)
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,14 +200,11 @@ class Link:
     bytes_count: int
     chips: int
     kind: LinkKind
+    engine: ClassVar[Engine] = Engine.PCIE
 
     def __post_init__(self) -> None:
         if self.chips < 1:
             raise ValueError(f"invalid Link chips={self.chips}")
-
-    @property
-    def engine(self) -> Engine:
-        return Engine.PCIE
 
     def scale(self, factor: float) -> Link:
         if factor == 1:
@@ -237,8 +232,8 @@ class Allocation:
 
 
 MEMORY_SPACE_ALIASES: dict[str, MemorySpace] = {
-    "dm": MemorySpace.DM, "sram": MemorySpace.DM, "trf": MemorySpace.TRF,
-    "vrf": MemorySpace.VRF, "hbm": MemorySpace.HBM, "dram": MemorySpace.HBM, "spm": MemorySpace.SPM,
+    "dm": MemorySpace.DM, "sram": MemorySpace.DM, "trf": MemorySpace.TRF, "vrf": MemorySpace.VRF,
+    "hbm": MemorySpace.HBM, "dram": MemorySpace.HBM, "spm": MemorySpace.SPM,
 }  # fmt: skip
 HBM_DIRECTION_ALIASES: dict[str, HbmDirection] = {
     "read": HbmDirection.READ, "load": HbmDirection.READ, "gather": HbmDirection.GATHER,

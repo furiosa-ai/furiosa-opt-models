@@ -22,6 +22,7 @@ from ..work import (
     Te,
     Ve,
 )
+from .broadcast import Placement, RemapLayout, parse_broadcast
 from .schema import (
     IN_SLICE_AXES,
     SLICE_AXES,
@@ -71,63 +72,95 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
                 total_b, slice_b = bytes_of(args.input_shape, args.input_element_type)
                 match (args.input_buffer_type, args.output_buffer_type):
                     case (VisaRegion.DRAM, VisaRegion.DRAM):
+                        if chips > 1:
+                            return (Link(origin, total_b, chips, LinkKind.PCIE),)
                         return (
-                            (Link(origin, total_b, chips, LinkKind.PCIE),)
-                            if chips > 1
-                            else (
-                                Hbm(origin, total_b, max(slice_b, 1), HbmDirection.RW, Engine.TDMA),
-                            )
+                            Hbm(origin, total_b, max(slice_b, 1), HbmDirection.RW, Engine.TDMA),
                         )
                     case (VisaRegion.DRAM, _):
-                        return (
-                            Hbm(origin, total_b, max(slice_b, 1), HbmDirection.READ, Engine.TDMA),
+                        pl = Placement.of(args.output_shape)
+                        out_b, _ = bytes_of(
+                            args.output_shape, args.output_element_type or args.input_element_type
                         )
+                        reps = max(1, out_b // total_b) if total_b > 0 and out_b > total_b else 1
+                        return (
+                            Hbm(
+                                origin, total_b, max(slice_b, 1), HbmDirection.READ, Engine.TDMA,
+                                pl.clusters, pl.pes, pl.slices, reps,
+                            ),
+                        )  # fmt: skip
                     case (_, VisaRegion.DRAM):
+                        pl = Placement.of(args.input_shape)
                         return (
-                            Hbm(origin, total_b, max(slice_b, 1), HbmDirection.WRITE, Engine.TDMA),
-                        )
+                            Hbm(
+                                origin, total_b, max(slice_b, 1), HbmDirection.WRITE, Engine.TDMA,
+                                pl.clusters, pl.pes, pl.slices,
+                            ),
+                        )  # fmt: skip
                     case _:
                         out_b, _ = bytes_of(
                             args.output_shape, args.output_element_type or args.input_element_type
                         )
-                        return (Sram(origin, max(total_b, out_b), 8, False),)
+                        rm = RemapLayout.between(args.input_shape, args.output_shape)
+                        return (
+                            Sram(
+                                origin, max(total_b, out_b), rm.pes, rm.cross_cluster,
+                                active_slices=rm.slices, cross_pe=rm.cross_pe,
+                            ),
+                        )  # fmt: skip
             case VisaOpKind.DMA_GATHER:
                 total_b, slice_b = bytes_of(args.values_shape, args.element_type)
+                if args.values_shape is None or total_b <= 0:
+                    return ()
+                pl = Placement.of(args.values_shape)
+                reqs = elems_of(args.indices_shape) if args.indices_shape is not None else 0
                 return (
-                    (Hbm(origin, total_b, max(slice_b, 1), HbmDirection.GATHER, Engine.TDMA),)
-                    if args.values_shape is not None and total_b > 0
-                    else ()
-                )
+                    Hbm(
+                        origin, total_b, max(slice_b, 1), HbmDirection.GATHER, Engine.TDMA,
+                        pl.clusters, pl.pes, pl.slices, requests=reqs if reqs > 0 else None,
+                    ),
+                )  # fmt: skip
             case VisaOpKind.DMA_SCATTER:
                 total_b, slice_b = bytes_of(args.updates_shape, args.element_type)
+                if args.updates_shape is None or total_b <= 0:
+                    return ()
+                pl = Placement.of(args.updates_shape)
                 return (
-                    (Hbm(origin, total_b, max(slice_b, 1), HbmDirection.WRITE, Engine.TDMA),)
-                    if args.updates_shape is not None and total_b > 0
-                    else ()
-                )
+                    Hbm(
+                        origin, total_b, max(slice_b, 1), HbmDirection.WRITE, Engine.TDMA,
+                        pl.clusters, pl.pes, pl.slices,
+                    ),
+                )  # fmt: skip
             case VisaOpKind.STO_TRF | VisaOpKind.STO_VRF:
                 src = args.fetch if args.fetch is not None else args
                 total_b, slice_b = bytes_of(src.sram_input_shape, src.sram_input_element_type)
                 bcast = src.broadcast_kind
                 direct = bcast in (VisaBroadcast.DIRECT, VisaBroadcast.DIRECT_CAST)
-                extra = () if direct else (Switch(origin, total_b, 1, str(bcast)),)
+                if direct:
+                    extra: tuple[Item, ...] = ()
+                else:
+                    p = parse_broadcast(bcast)
+                    extra = (
+                        Switch(
+                            origin, total_b, p.ring_size, p.label, p.slice0,
+                            slice_b if slice_b > 0 else None,
+                        ),
+                    )  # fmt: skip
                 fill = Sram(origin, total_b, 8, False, slice_bytes=slice_b if direct else None)
                 return (fill, *extra)
             case VisaOpKind.TU:
                 unit = ComputeUnit.SUB if args.is_main_context is False else ComputeUnit.MAIN
+                ca = args.contraction_args
                 dpe = (
                     (
                         Dpe(
                             origin,
-                            elems_of(
-                                args.contraction_args.computation_shape
-                                or args.contraction_args.input_shape
-                            ),
-                            parse_dtype(args.contraction_args.input_element_type),
+                            elems_of(ca.computation_shape or ca.input_shape),
+                            parse_dtype(ca.input_element_type),
                             unit,
                         ),
-                    )
-                    if args.contraction_args is not None
+                    )  # fmt: skip
+                    if ca is not None
                     else ()
                 )
                 vrf_raw = op.inputs.get("vrf_inputs") if isinstance(op.inputs, dict) else None
@@ -172,11 +205,7 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
     return LoweredOp(items)
 
 
-def sram_alloc(
-    origin: str,
-    shape: RawVisaShape | None,
-    elem_type: str | None,
-) -> Allocation | None:
+def sram_alloc(origin: str, shape: RawVisaShape | None, elem_type: str | None) -> Allocation | None:
     """Projects one on-chip VISA shape onto a 256-byte-aligned per-active-slice `Allocation`."""
     if shape is None:
         return None
@@ -199,7 +228,8 @@ def sram_alloc(
             in_slice_b = scalar.byte_size(in_slice)
             live_b = in_slice_b * active_slices
             aligned = ((in_slice_b + 255) // 256) * 256 if in_slice_b else 0
-            alloc_b = max(live_b, aligned * active_slices)
-            return Allocation(origin, MemorySpace.DM, alloc_b, live_b, axes)
+            return Allocation(
+                origin, MemorySpace.DM, max(live_b, aligned * active_slices), live_b, axes
+            )
         case _:
             return None

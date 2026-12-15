@@ -29,6 +29,7 @@ from furiosa_opt_scheduler.ir.mapping import (
     Stride,
     Symbol,
 )
+from furiosa_opt_scheduler.ir.rl import RlIr
 from furiosa_opt_scheduler.ir.rl.schema import RlSchema
 from furiosa_opt_scheduler.ir.schedule import (
     At,
@@ -63,8 +64,8 @@ from furiosa_opt_scheduler.ir.schedule.layout import (
     VrfTensor,
 )
 from furiosa_opt_scheduler.ir.visa.liveness import DmLive
-from furiosa_opt_scheduler.machine import Duration, Interval, Machine, MemoryContention
-from furiosa_opt_scheduler.refine import measure
+from furiosa_opt_scheduler.machine import Compiler, Duration, Interval, Machine, MemoryContention
+from furiosa_opt_scheduler.refine import diff, measure
 from furiosa_opt_scheduler.result import Err, Ok, Result, collect
 from furiosa_opt_scheduler.search.program import (
     AxisRange,
@@ -610,10 +611,24 @@ def test_visa_gather_and_scatter_lowering(tmp_path: Path) -> None:
     by_origin = {item.origin: item for item in vir.graph.items}
     assert set(by_origin) == {"gather_op", "scatter_op"}
     assert by_origin["gather_op"] == work.Hbm(
-        "gather_op", 2 * 8 * 256, 256, work.HbmDirection.GATHER, work.Engine.TDMA
+        "gather_op",
+        2 * 8 * 256,
+        256,
+        work.HbmDirection.GATHER,
+        work.Engine.TDMA,
+        active_clusters=2,
+        active_pes=2,
+        active_slices=16,
     )
     assert by_origin["scatter_op"] == work.Hbm(
-        "scatter_op", 2 * 4 * 512 * 2, 512 * 2, work.HbmDirection.WRITE, work.Engine.TDMA
+        "scatter_op",
+        2 * 4 * 512 * 2,
+        512 * 2,
+        work.HbmDirection.WRITE,
+        work.Engine.TDMA,
+        active_clusters=2,
+        active_pes=2,
+        active_slices=8,
     )
     assert vir.origin_peak_dm["gather_op"] >= 2 * 8 * 256
 
@@ -726,7 +741,14 @@ def test_visa_active_size_chip_exclusion_and_compute_shape(tmp_path: Path) -> No
     vir = loaded.value
     by_origin = {item.origin: item for item in vir.graph.items}
     assert by_origin["dma_w"] == work.Hbm(
-        "dma_w", 1024, 1024, work.HbmDirection.READ, work.Engine.TDMA
+        "dma_w",
+        1024,
+        1024,
+        work.HbmDirection.READ,
+        work.Engine.TDMA,
+        active_clusters=2,
+        active_pes=2,
+        active_slices=2,
     )
     dm_allocs = vir.group_allocs(work.MemorySpace.DM)["dma_w"]
     assert dm_allocs[0].live == 2 * 256
@@ -971,8 +993,8 @@ def test_visa_sram_broadcast_uses_max_bytes(tmp_path: Path) -> None:
     loaded = visa.load(path)
     assert isinstance(loaded, Ok)
     by_origin = {item.origin: item for item in loaded.value.graph.items}
-    assert by_origin["bcast_scales"] == work.Sram("bcast_scales", 262144, 8, False)
-    assert by_origin["gather_act"] == work.Sram("gather_act", 65536, 8, False)
+    assert by_origin["bcast_scales"] == work.Sram("bcast_scales", 262144, 1, True, active_slices=16)
+    assert by_origin["gather_act"] == work.Sram("gather_act", 65536, 1, False, active_slices=64)
 
 
 def test_visa_branch_takes_heavier_arm(tmp_path: Path) -> None:
@@ -1069,7 +1091,16 @@ def test_visa_branch_takes_heavier_arm(tmp_path: Path) -> None:
     vir = loaded.value
     br_items = vir.by_origin("br_op")
     assert len(br_items) == 1
-    assert br_items[0] == work.Hbm("br_op", 262144, 512, work.HbmDirection.READ, work.Engine.TDMA)
+    assert br_items[0] == work.Hbm(
+        "br_op",
+        262144,
+        512,
+        work.HbmDirection.READ,
+        work.Engine.TDMA,
+        active_clusters=2,
+        active_pes=8,
+        active_slices=512,
+    )
     assert vir.origin_peak_dm["br_op"] == 262144
     assert vir.origin_output_dm["br_op"] == 262144
 
@@ -2307,3 +2338,356 @@ def test_result_map_bind_collect_and_proof_monoid() -> None:
     collected_err = collect((Ok(1), Err(p1), Err(p2)), Proof())
     assert collected_err == Err(Proof(lower=1.5, reasons=("a", "b")))
     assert Proof().combine(p1) == p1 and p1.combine(Proof()) == p1
+
+
+def test_broadcast1_ring_cycle_law_and_lowering(tmp_path: Path) -> None:
+    """`Broadcast1` lowers `slice0`/`ring_size` and prices at `(2 * slice0 + 3)` cycles/packet."""
+    m = Machine()
+    uncont = MemoryContention.UNCONTENDED
+
+    def make_sto(origin: str, elem_type: str, elems: int) -> dict[str, object]:
+        return {
+            "metadata": {"origin": origin},
+            "kind": {
+                "TensorOp": {
+                    "StoTrf": {
+                        "args": {
+                            "fetch": {
+                                "sram_input_shape": {
+                                    "region": "Sram",
+                                    "mappings": {
+                                        "Cluster": {"Broadcast": {"size": 2}},
+                                        "Partitioning": {"Broadcast": {"size": 256}},
+                                        "InSlice": {"Broadcast": {"size": elems}},
+                                    },
+                                },
+                                "sram_input_element_type": elem_type,
+                                "broadcast_kind": {"Broadcast1": {"slice1": 4, "slice0": 64}},
+                            }
+                        },
+                        "output": {"Fresh": 1},
+                    }
+                }
+            },
+        }
+
+    doc = {
+        "launches": [["step", {"chip": 1}]],
+        "functions": {
+            "step": {
+                "body": [
+                    make_sto("b1_bf16", "Bfloat16", 2048),
+                    make_sto("b1_fp8", "Float8e4m3", 2048),
+                ]
+            }
+        },
+    }
+    path = tmp_path / "bcast1.visa.json"
+    path.write_text(json.dumps(doc))
+    loaded = visa.load(path)
+    assert isinstance(loaded, Ok)
+    sw_bf16 = next(it for it in loaded.value.by_origin("b1_bf16") if isinstance(it, work.Switch))
+    sw_fp8 = next(it for it in loaded.value.by_origin("b1_fp8") if isinstance(it, work.Switch))
+    assert sw_bf16.ring_size == 64 and sw_bf16.slice0 == 64 and sw_bf16.slice_bytes == 4096
+    assert sw_fp8.ring_size == 64 and sw_fp8.slice0 == 64 and sw_fp8.slice_bytes == 2048
+
+    d_bf16 = cost.duration(sw_bf16, uncont, m)
+    d_fp8 = cost.duration(sw_fp8, uncont, m)
+    assert 8.5 <= d_bf16.midpoint.microseconds <= 10.0
+    assert 4.5 <= d_fp8.midpoint.microseconds <= 5.7
+    assert d_bf16.lower > d_fp8.upper
+
+
+def test_hbm_occupancy_cross_pe_remap_and_gather_floor(tmp_path: Path) -> None:
+    """VISA lowering populates HBM occupancy/replicas, cross-PE remap cap, and gather req floor."""
+    m = Machine()
+    uncont = MemoryContention.UNCONTENDED
+    dram_4m = {"region": "Dram", "mappings": {"InSlice": {"Broadcast": {"size": 4 * 1024 * 1024}}}}
+    dram_1m = {"region": "Dram", "mappings": {"InSlice": {"Broadcast": {"size": 1024 * 1024}}}}
+    sram_1cl = {
+        "region": "Sram",
+        "mappings": {
+            "Cluster": {
+                "Padding": {"inner": {"Broadcast": {"size": 1}}, "padding": 2, "kind": "Top"}
+            },
+            "Partitioning": {"Broadcast": {"size": 256}},
+            "InSlice": {"Broadcast": {"size": 16384}},
+        },
+    }
+    sram_2cl_half_pe = {
+        "region": "Sram",
+        "mappings": {
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {"Broadcast": {"size": 128}},
+            "InSlice": {"Broadcast": {"size": 16384}},
+        },
+    }
+    sram_full = {
+        "region": "Sram",
+        "mappings": {
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {"Broadcast": {"size": 256}},
+            "InSlice": {"Broadcast": {"size": 8192}},
+        },
+    }
+    sram_remap_dst = {
+        "region": "Sram",
+        "mappings": {
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {
+                "Pair": {
+                    "left": {"Broadcast": {"size": 4}},
+                    "right": {"Broadcast": {"size": 64}},
+                }
+            },
+            "InSlice": {"Broadcast": {"size": 8192}},
+        },
+    }
+    sram_rep8 = {
+        "region": "Sram",
+        "mappings": {
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {"Broadcast": {"size": 256}},
+            "InSlice": {"Broadcast": {"size": 16384}},
+        },
+    }
+    gather_vals = {
+        "region": "Sram",
+        "mappings": {
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {"Broadcast": {"size": 256}},
+            "InSlice": {"Broadcast": {"size": 256}},
+        },
+    }
+    idx_2048 = {"region": "Dram", "mappings": {"InSlice": {"Broadcast": {"size": 4096}}}}
+    idx_512 = {"region": "Dram", "mappings": {"InSlice": {"Broadcast": {"size": 1024}}}}
+
+    doc = {
+        "launches": [["step", {"chip": 1}]],
+        "functions": {
+            "step": {
+                "body": [
+                    {
+                        "metadata": {"origin": "rd_1cl"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Dram",
+                                        "output_buffer_type": "Sram",
+                                        "input_shape": dram_4m,
+                                        "input_element_type": "Float8e4m3",
+                                        "output_shape": sram_1cl,
+                                        "output_element_type": "Float8e4m3",
+                                    },
+                                    "output": {"Fresh": 1},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "rd_half"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Dram",
+                                        "output_buffer_type": "Sram",
+                                        "input_shape": dram_4m,
+                                        "input_element_type": "Float8e4m3",
+                                        "output_shape": sram_2cl_half_pe,
+                                        "output_element_type": "Float8e4m3",
+                                    },
+                                    "output": {"Fresh": 2},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "rd_full"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Dram",
+                                        "output_buffer_type": "Sram",
+                                        "input_shape": dram_4m,
+                                        "input_element_type": "Float8e4m3",
+                                        "output_shape": sram_full,
+                                        "output_element_type": "Float8e4m3",
+                                    },
+                                    "output": {"Fresh": 3},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "rd_rep8"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Dram",
+                                        "output_buffer_type": "Sram",
+                                        "input_shape": dram_1m,
+                                        "input_element_type": "Float8e4m3",
+                                        "output_shape": sram_rep8,
+                                        "output_element_type": "Float8e4m3",
+                                    },
+                                    "output": {"Fresh": 4},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "dm_remap"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Sram",
+                                        "output_buffer_type": "Sram",
+                                        "input_shape": sram_full,
+                                        "input_element_type": "Float8e4m3",
+                                        "output_shape": sram_remap_dst,
+                                        "output_element_type": "Float8e4m3",
+                                    },
+                                    "output": {"Fresh": 5},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "gather_hi"},
+                        "kind": {
+                            "TensorOp": {
+                                "DmaGather": {
+                                    "args": {
+                                        "values_shape": gather_vals,
+                                        "indices_shape": idx_2048,
+                                        "element_type": "Float8e4m3",
+                                    },
+                                    "output": {"Fresh": 6},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "gather_lo"},
+                        "kind": {
+                            "TensorOp": {
+                                "DmaGather": {
+                                    "args": {
+                                        "values_shape": gather_vals,
+                                        "indices_shape": idx_512,
+                                        "element_type": "Float8e4m3",
+                                    },
+                                    "output": {"Fresh": 7},
+                                }
+                            }
+                        },
+                    },
+                ]
+            }
+        },
+    }
+    path = tmp_path / "physics.visa.json"
+    path.write_text(json.dumps(doc))
+    loaded = visa.load(path)
+    assert isinstance(loaded, Ok)
+    vir = loaded.value
+
+    it_1cl = vir.by_origin("rd_1cl")[0]
+    it_half = vir.by_origin("rd_half")[0]
+    it_full = vir.by_origin("rd_full")[0]
+    it_rep8 = vir.by_origin("rd_rep8")[0]
+    assert isinstance(it_1cl, work.Hbm) and it_1cl.active_clusters == 1 and it_1cl.active_pes == 4
+    assert (
+        isinstance(it_half, work.Hbm) and it_half.active_clusters == 2 and it_half.active_pes == 4
+    )
+    assert isinstance(it_rep8, work.Hbm) and it_rep8.replicas == 8
+    d_1cl = cost.duration(it_1cl, uncont, m)
+    d_half = cost.duration(it_half, uncont, m)
+    d_full = cost.duration(it_full, uncont, m)
+    assert d_1cl.lower > d_half.lower > d_full.lower
+    assert d_1cl.midpoint.microseconds >= 6.0
+
+    remap = vir.by_origin("dm_remap")[0]
+    assert isinstance(remap, work.Sram) and remap.cross_pe and not remap.cross_cluster
+    d_remap = cost.duration(remap, uncont, m)
+    d_plain = cost.duration(work.Sram("plain", remap.bytes_count, 8, False), uncont, m)
+    assert d_remap.midpoint.microseconds >= 10.5
+    assert d_remap.lower > d_plain.upper
+
+    bg_hbm = work.Hbm("bg", 32 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.PDMA)
+    solo_sram = cost.estimate(visa.VisaIr("s", 1, work.Graph((remap,), ())), cost.Shape(()), m)
+    both_sram = cost.estimate(
+        visa.VisaIr("b", 1, work.Graph((bg_hbm, remap), ())), cost.Shape(()), m
+    )
+    sp_both = next(sp for sp in both_sram.spans if sp.origin == "dm_remap")
+    assert sp_both.end.midpoint > solo_sram.total.midpoint
+
+    g_hi = vir.by_origin("gather_hi")[0]
+    g_lo = vir.by_origin("gather_lo")[0]
+    assert isinstance(g_hi, work.Hbm) and g_hi.requests == 4096
+    assert isinstance(g_lo, work.Hbm) and g_lo.requests == 1024
+    dg_hi = cost.duration(g_hi, uncont, m)
+    dg_lo = cost.duration(g_lo, uncont, m)
+    assert 5.2 <= dg_hi.midpoint.microseconds <= 6.3
+    assert 2.2 <= dg_lo.midpoint.microseconds <= 2.9
+    assert dg_hi.lower > dg_lo.upper
+
+
+def test_render_multi_input_and_compiler_code_limit() -> None:
+    """`Printer` renders 0, 1, and multi-HBM/state signatures; `Compiler` caps code at 0x280000."""
+    one = Broadcast(size=1)
+    el_row = Pair(left=Symbol(symbol="Row", size=64), right=Broadcast(size=64))
+    h0 = HbmTensor(name="streams", scalar=Scalar.BF16, chip=one, element=el_row)
+    h1 = HbmTensor(name="kv_cache", scalar=Scalar.F8E4M3, chip=one, element=Broadcast(size=4096))
+    st = DmTensor(
+        name="state",
+        scalar=Scalar.F32,
+        chip=one,
+        cluster=one,
+        slice=one,
+        element=Broadcast(size=64),
+    )
+    run = Run(
+        bind="out",
+        op="Step",
+        named="step",
+        position=(At(step=0),),
+        operands=(Operand(name="streams"), Operand(name="kv_cache"), Operand(name="state")),
+        output="out",
+    )
+    sched = ScheduleIr(
+        family="unit::multi_sig",
+        chips=1,
+        counts=(("Row", "rows", 64),),
+        tensors=(h0, h1, st, HbmTensor(name="out", scalar=Scalar.BF16, chip=one, element=el_row)),
+        body=(run,),
+    )
+    src = schedule.render(sched)
+    assert "pub type OutputHbm = HbmTensor<bf16, Chip, m![Row, 64]>;" in src
+    assert "pub type KvCacheHbm = HbmTensor<f8e4m3, Chip, m![4096]>;" in src
+    assert "pub type StateDm = DmTensor<f32, Chip, m![1], m![1], m![64]>;" in src
+    assert "streams: S::Handle<mapping::OutputHbm>," in src
+    assert "kv_cache: S::Handle<mapping::KvCacheHbm>," in src
+    assert "state: S::Handle<mapping::StateDm>," in src
+
+    comp = Compiler()
+    m = Machine()
+    assert comp.code_limit == 0x280000
+    assert comp.code_budget(m) == 0x280000
+    rlir_over = RlIr(RlSchema.V2, "step", 1, work.Graph((), ()), (0x280000 + 64,), 1)
+    d_default = diff.diff(visa.VisaIr("step", 1, work.Graph((), ())), rlir_over, m)
+    d_compiler = diff.diff(visa.VisaIr("step", 1, work.Graph((), ())), rlir_over, m, compiler=comp)
+    assert d_default.overflow_pes == ()
+    assert d_compiler.overflow_pes == (diff.CodeOverflow(0, 0x280000 + 64, 0x280000),)
+
+    from furiosa_opt_scheduler.cost.floor import WorkTotals
+
+    wt_a = WorkTotals(hbm=100.0, dpe=2.0, max_dpe=2.0)
+    wt_b = WorkTotals(hbm=50.0, dpe=5.0, max_dpe=5.0)
+    assert WorkTotals().combine(wt_a) == wt_a and wt_a.combine(WorkTotals()) == wt_a
+    assert wt_a.combine(wt_b) == WorkTotals(hbm=150.0, dpe=7.0, max_dpe=5.0)

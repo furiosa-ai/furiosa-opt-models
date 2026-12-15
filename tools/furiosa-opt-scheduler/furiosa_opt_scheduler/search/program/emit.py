@@ -233,7 +233,7 @@ def capacity_laws(
             (ResourceId.SUB, f"cap_sub_s{s}", 1, sub_d),
             (ResourceId.HBM_BUS, f"cap_hbm_s{s}", 2, hbm_d),
             (ResourceId.DM, f"cap_dm_s{s}", resolved.dm_limit(m), tuple(dm_d)),
-            (ResourceId.CODE, f"cap_code_s{s}", m.chip.cluster.pe.code, code_d),
+            (ResourceId.CODE, f"cap_code_s{s}", resolved.code_budget(m), code_d),
             (ResourceId.DMA_FIFO, f"cap_dma_fifo_s{s}", m.chip.dma.fifo_depth, tuple(fifo_d)),
             (ResourceId.TRF, f"cap_trf_s{s}", sram.trf, regfile_demands(s, ResourceId.TRF)),
             (ResourceId.VRF, f"cap_vrf_s{s}", sram.vrf, regfile_demands(s, ResourceId.VRF)),

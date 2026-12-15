@@ -79,10 +79,18 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
                         if child is cin or child is cout:
                             continue
                         outer_shift = (
-                            outer_var is not None and plan.shift > 0 and not plan.inner_shift
+                            outer_var is not None
+                            and plan.shift > 0
+                            and not plan.inner_shift
+                            and lshift is not None
+                            and lshift.loop_var == outer_var
+                            and child.bind in lshift.shifted_names
                         )
                         if not will_elide and (plan.choice.hoisted or outer_shift):
-                            hr = project_run(child, plans, (eff_outer, each.var), each.var, lshift)
+                            hoist_ls = lshift if outer_shift else None
+                            hr = project_run(
+                                child, plans, (eff_outer, each.var), each.var, hoist_ls
+                            )
                             (post_hoisted if outer_shift else pre_steps).append(hr)
                             continue
                     kept.append(child)
@@ -199,7 +207,7 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
                 else None
             )
             ordered_pre = order_bundles(tuple((s,) for s in pre_steps), plans)
-            return (*ordered_pre, updated, *post_steps), (cin, cout), ren
+            return (*ordered_pre, updated, *post_steps), (None, None), ren
 
         out, bundles = list[Step](), list[tuple[Step, ...]]()
         carry_pair: tuple[Run | None, Run | None] = (None, None)

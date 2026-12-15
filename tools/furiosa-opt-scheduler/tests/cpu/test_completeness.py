@@ -18,6 +18,8 @@ from furiosa_opt_scheduler.ir.rl.schema import RlSchema
 from furiosa_opt_scheduler.ir.schedule import (
     Access,
     At,
+    Branch,
+    CapacityReason,
     ClusterSwapMethod,
     Dma,
     Each,
@@ -30,7 +32,7 @@ from furiosa_opt_scheduler.ir.schedule import (
 )
 from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor, TrfTensor
 from furiosa_opt_scheduler.ir.visa.span import CallerSpan, pick_callsite
-from furiosa_opt_scheduler.machine import Duration, Interval, Machine, MemoryContention
+from furiosa_opt_scheduler.machine import Compiler, Duration, Interval, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import fit, measure
 from furiosa_opt_scheduler.result import Err, Ok
 from furiosa_opt_scheduler.search import (
@@ -41,6 +43,7 @@ from furiosa_opt_scheduler.search import (
     ProvenInfeasible,
     RegionSolution,
     RelaxSpec,
+    Target,
     relax,
     solve,
     solve_region,
@@ -3770,3 +3773,267 @@ def test_order_bundles_pcie_window_largest_dma_and_shifted_drain() -> None:
     assert binds_b.index("pcie_b") < binds_b.index("w_next_big") < binds_b.index("write_b")
     assert binds_b.index("w_next_big") < binds_b.index("w_next_small") < binds_b.index("write_b")
     assert binds_b.index("write_b") < binds_b.index("w_next_late")
+
+
+def test_nested_hybrid_each_shift_and_hoisted_weight_scope() -> None:
+    """Nested `Block -> SubBlock -> Row -> Group` + `Row` solves, verifies, and keeps scope."""
+    el = Pair(left=Symbol(symbol="RowCap", size=512), right=Broadcast(size=64))
+    hbm_in = HbmTensor(name="streams_in", scalar=Scalar.BF16, chip=Broadcast(size=2), element=el)
+    ar = (("Row", IteratorKind.PARALLEL),)
+    g_pos = (Index(var="b"), Index(var="g"))
+    rt_pos = (Index(var="b"), Index(var="g"), Index(var="rt"))
+    pg_pos = (Index(var="b"), Index(var="g"), Index(var="rt"), Index(var="pg"))
+    rq_pos = (Index(var="b"), Index(var="rq"))
+
+    r_sub_lx = Run(
+        bind="s_x", op="LoadAct", named="sub_load_x", position=rt_pos,
+        operands=(Operand(name="streams_in"),), output="s_x", axes=ar, dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_sub_lw = Run(
+        bind="s_w", op="LoadWt", named="sub_load_w", position=rt_pos,
+        operands=(), output="s_w", dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_sub_p = Run(
+        bind="s_p", op="Contract", named="sub_proj", position=rt_pos,
+        operands=(Operand(name="s_x"), Operand(name="s_w")), output="s_p", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    r_grp_g = Run(
+        bind="g_w", op="GatherWt", named="grp_gather", position=pg_pos,
+        operands=(), output="g_w", dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_grp_e = Run(
+        bind="g_y", op="GroupExec", named="grp_exec", position=pg_pos,
+        operands=(Operand(name="s_p"), Operand(name="g_w"), Operand(name="g_acc")),
+        output="g_y", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    e_grp = Each(
+        axis="Group", tile=1, count="groups", var="pg", carry="g_acc",
+        bind="s_grp_loop", init="Carry::zero()", result="g_y", body=(r_grp_g, r_grp_e),
+    )  # fmt: skip
+    r_sub_st = Run(
+        bind="sub_out", op="StoreAct", named="sub_store", position=rt_pos,
+        operands=(Operand(name="s_grp_loop"), Operand(name="streams_in")),
+        output="sub_out", axes=ar, dma=Dma.TENSOR,
+    )  # fmt: skip
+    e_sub_row = Each(
+        axis="Row", tile=64, count="rows", var="rt", carry="streams_in",
+        bind="s_tile_out", init="streams_in", result="sub_out",
+        body=(r_sub_lx, r_sub_lw, r_sub_p, e_grp, r_sub_st),
+    )  # fmt: skip
+    e_sub = Each(
+        axis="SubBlock", tile=None, count="sub_blocks", var="g", carry="streams_in",
+        bind="sub_blk_out", init="streams_in", result="s_tile_out", body=(e_sub_row,),
+    )  # fmt: skip
+    r_tail_lx = Run(
+        bind="t_x", op="LoadAct", named="tail_load_x", position=rq_pos,
+        operands=(Operand(name="sub_blk_out"),), output="t_x", axes=ar, dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_tail_lw = Run(
+        bind="t_w", op="LoadWt", named="tail_load_w", position=rq_pos,
+        operands=(), output="t_w", dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_tail_p = Run(
+        bind="t_p", op="Contract", named="tail_proj", position=rq_pos,
+        operands=(Operand(name="t_x"), Operand(name="t_w")), output="t_p", axes=ar, tu=Tu.MAIN,
+    )  # fmt: skip
+    r_tail_st = Run(
+        bind="tail_out", op="StoreAct", named="tail_store", position=rq_pos,
+        operands=(Operand(name="t_p"), Operand(name="sub_blk_out")),
+        output="tail_out", axes=ar, dma=Dma.TENSOR,
+    )  # fmt: skip
+    e_tail_row = Each(
+        axis="Row", tile=64, count="rows", var="rq", carry="sub_blk_out",
+        bind="t_tile_out", init="sub_blk_out", result="tail_out",
+        body=(r_tail_lx, r_tail_lw, r_tail_p, r_tail_st),
+    )  # fmt: skip
+    e_blk = Each(
+        axis="Block", tile=None, count="blocks", var="b", carry="streams_in",
+        bind="blk_out", init="streams_in", result="t_tile_out", body=(e_sub, e_tail_row),
+    )  # fmt: skip
+    sched = ScheduleIr(
+        family="unit::nested_hybrid",
+        chips=2,
+        counts=(
+            ("Block", "blocks", 10),
+            ("SubBlock", "sub_blocks", 3),
+            ("Row", "rows", 512),
+            ("Group", "groups", 16),
+        ),
+        tensors=(
+            hbm_in,
+            dm_tensor("s_x", 65536),
+            dm_tensor("s_w", 8 * 1024 * 1024),
+            dm_tensor("s_p", 65536),
+            dm_tensor("g_w", 4 * 1024 * 1024),
+            dm_tensor("g_y", 65536),
+            hbm_in.model_copy(update={"name": "sub_out"}),
+            dm_tensor("t_x", 65536),
+            dm_tensor("t_w", 8 * 1024 * 1024),
+            dm_tensor("t_p", 65536),
+            hbm_in.model_copy(update={"name": "tail_out"}),
+        ),
+        body=(e_blk,),
+    )
+    v_ir = VisaIr(
+        "nested_hybrid",
+        2,
+        work.Graph(
+            (
+                work.Hbm("sub_load_x", 65536, 256, READ, work.Engine.TDMA),
+                work.Hbm("sub_load_w", 8 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("sub_proj", 8 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("grp_gather", 4 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("grp_exec", 4 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("sub_store", 65536, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+                work.Hbm("tail_load_x", 65536, 256, READ, work.Engine.TDMA),
+                work.Hbm("tail_load_w", 8 * 1024 * 1024, 256, READ, work.Engine.TDMA),
+                work.Dpe("tail_proj", 8 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Hbm("tail_store", 65536, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
+            ),
+            (),
+        ),
+    )
+    env = Envelope((AxisRange("Row", range(1, 513)),))
+    tgt = Target(Machine(chips=2), Compiler(sram_reserve=0.125))
+    out = solve(sched, v_ir, env, tgt, Duration.parse("5s"))
+    assert isinstance(out, Optimal | Bounded)
+    ver = verify(out, sched, v_ir, env, tgt)
+    assert isinstance(ver, Ok), f"verify failed: {ver}"
+    src = schedule.render(out.schedule)
+    assert src.count("(") == src.count(")")
+    assert "(First, g)" not in src
+    assert "rt + Shift" not in src
+    assert "rq + Shift" not in src
+
+    from furiosa_opt_scheduler.search.verify import check_scope
+
+    bad_loop = ScheduleIr(
+        family="unit::bad_loop",
+        chips=1,
+        counts=(("Block", "blocks", 2),),
+        tensors=(dm_tensor("w", 4096),),
+        body=(
+            Run(
+                bind="w_init",
+                op="LoadWt",
+                named="lw",
+                position=(At(step=0), Index(var="g")),
+                operands=(),
+                output="w_init",
+            ),  # fmt: skip
+        ),
+    )
+    assert any("unbound loop var 'g'" in msg for msg in check_scope(bad_loop).messages)
+
+    bad_next = ScheduleIr(
+        family="unit::bad_next",
+        chips=1,
+        counts=(("Block", "blocks", 2), ("SubBlock", "subs", 2)),
+        tensors=(hbm_in, dm_tensor("w", 4096), dm_tensor("y", 4096)),
+        body=(
+            Run(
+                bind="w_next",
+                op="LoadWt",
+                named="lw",
+                position=(At(step=0),),
+                operands=(),
+                output="w_next",
+            ),  # fmt: skip
+            Run(
+                bind="y",
+                op="Op",
+                named="op",
+                position=(At(step=0),),
+                operands=(Operand(name="w"),),
+                output="y",
+            ),  # fmt: skip
+        ),
+    )
+    assert any("unbound operand 'w'" in msg for msg in check_scope(bad_next).messages)
+
+    bad_carry = ScheduleIr(
+        family="unit::bad_carry",
+        chips=1,
+        counts=(("Block", "blocks", 2),),
+        tensors=(hbm_in, dm_tensor("x", 4096), hbm_in.model_copy(update={"name": "out"})),
+        body=(
+            Run(
+                bind="x_init",
+                op="Load",
+                named="lx",
+                position=(At(step=0),),
+                operands=(Operand(name="streams_in"),),
+                output="x_init",
+            ),  # fmt: skip
+            Each(
+                axis="Block",
+                tile=None,
+                count="blocks",
+                var="b",
+                carry="x",
+                bind="blk",
+                init="x_init",
+                result="out",
+                body=(
+                    Run(
+                        bind="out",
+                        op="Store",
+                        named="st",
+                        position=(Index(var="b"),),
+                        operands=(Operand(name="x"),),
+                        output="out",
+                    ),
+                ),  # fmt: skip
+            ),
+        ),
+    )
+    assert any("carry residency mismatch" in msg for msg in check_scope(bad_carry).messages)
+    assert g_pos[0].var == "b"
+
+
+def test_branch_else_body_preserved_in_loops_and_shift() -> None:
+    """`loops.collect_sites`, `collect_shifted`, and `is_shifted_each` traverse `else_body`."""
+    from furiosa_opt_scheduler.search.program import loops as prog_loops
+    from furiosa_opt_scheduler.search.solver.synthesize.shift import (
+        collect_shifted,
+        is_shifted_each,
+    )
+
+    r_then = Run(
+        bind="a_next", op="OpA", named="op_a", position=(Index(var="l", shift=1),),
+        operands=(), output="a_next", dma=Dma.TENSOR,
+    )  # fmt: skip
+    r_else = Run(
+        bind="b_next", op="OpB", named="op_b", position=(Index(var="l", shift=1),),
+        operands=(), output="b_next", dma=Dma.TENSOR,
+    )  # fmt: skip
+    br = Branch(
+        axis="Row",
+        threshold=32,
+        reason=CapacityReason(resource=work.MemorySpace.DM, limit=65536),
+        then_body=(r_then,),
+        else_body=(r_else,),
+    )
+    sites, _, _ = prog_loops.collect_sites((br,))
+    assert {s.run.named for s in sites} == {"op_a", "op_b"}
+
+    shifted = collect_shifted((br,), {}, "l")
+    assert {s.run.bind for s in shifted} == {"a_next", "b_next"}
+
+    inner = Each(
+        axis="Sub", tile=None, count="subs", var="s", carry="()",
+        bind="sub_out", init="()", result="()", body=(br,),
+    )  # fmt: skip
+    ch0 = Choice(
+        ChoiceId(0), Tu.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM, 1, False, 1, (), 64
+    )
+    plans_both = {
+        ("op_a", "a"): RunPlan(ch0, shift=1, start=0, dual_unit=False, end=10),
+        ("op_b", "b"): RunPlan(ch0, shift=0, start=0, dual_unit=False, end=10),
+    }
+    assert not is_shifted_each(inner, plans_both)
+    plans_all = {
+        ("op_a", "a"): RunPlan(ch0, shift=1, start=0, dual_unit=False, end=10),
+        ("op_b", "b"): RunPlan(ch0, shift=1, start=0, dual_unit=False, end=10),
+    }
+    assert is_shifted_each(inner, plans_all)

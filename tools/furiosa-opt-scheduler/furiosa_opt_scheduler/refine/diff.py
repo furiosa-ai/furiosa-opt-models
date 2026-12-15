@@ -10,7 +10,7 @@ from ..ir.rl import RlIr
 from ..ir.schedule import Dma, Each, Run, ScheduleIr, Step
 from ..ir.schedule import method as sm
 from ..ir.visa import VisaIr
-from ..machine import Machine
+from ..machine import Compiler, Machine
 from ..result import Err
 from ..structures.graph import reachable
 
@@ -86,6 +86,8 @@ def diff(
     upper: ScheduleIr | VisaIr,
     lower: VisaIr | RlIr,
     machine: Machine,
+    *,
+    compiler: Compiler | None = None,
 ) -> StructuralDiff:
     """Finds extra HBM spills, non-dependent barriers, transfer downgrades, and PE code overflow."""
     if isinstance(lower, RlIr) and isinstance(checked := lower.require_complete(), Err):
@@ -178,7 +180,7 @@ def diff(
         for origin in sorted(upper_engines.keys() & lower_engines.keys())
         if upper_engines[origin] != lower_engines[origin]
     )
-    limit = machine.chip.cluster.pe.code
+    limit = compiler.code_budget(machine) if compiler is not None else machine.chip.cluster.pe.code
     overflow_pes = (
         tuple(
             CodeOverflow(pe_idx, text_size, limit)

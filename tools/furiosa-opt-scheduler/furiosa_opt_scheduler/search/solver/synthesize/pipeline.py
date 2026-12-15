@@ -73,19 +73,29 @@ def pipeline_each(
     for item in shifted:
         base, base_out, shift = item.base_bind, item.base_output, item.shift
         if shift == 1 and isinstance(item.run, Each):
-            p_bind = f"{base}_init"
             frame = EpilogueFrame(each.var, At(step=0), "_init")
             stripped = item.run.model_copy(update={"bind": base})
             pro_step = remap_step(stripped, frame, pro_subs)
             prologues.append(pro_step)
+            p_bind = (pro_step.bind if isinstance(pro_step, Each) else None) or f"{base}_init"
+            toks = tuple(t.removesuffix("_next") for t in unpack_names(base))
+            for tok in toks:
+                pro_subs[tok] = f"{tok}_init"
+                pro_subs[f"{tok}_next"] = f"{tok}_init"
             if item.run.bind:
                 pro_subs[item.run.bind] = p_bind
             pro_subs[base] = p_bind
             if item.run.bind is not None and item.run.bind in carried_binds:
-                init_slots.append(p_bind)
-                carry_slots.append(base)
-                result_slots.append(item.run.bind)
-                exit_by_base[base] = (f"{base}_last",)
+                if toks:
+                    init_slots.extend(f"{t}_init" for t in toks)
+                    carry_slots.extend(toks)
+                    result_slots.extend(f"{t}_next" for t in toks)
+                    exit_by_base[base] = tuple(f"{t}_last" for t in toks)
+                else:
+                    init_slots.append(p_bind)
+                    carry_slots.append(base)
+                    result_slots.append(item.run.bind)
+                    exit_by_base[base] = (f"{base}_last",)
         elif shift == 1 and isinstance(item.run, Run):
             p_bind, p_out = f"{base}_init", f"{base_out}_init"
             p_outs = tuple(f"{o.removesuffix('_next')}_init" for o in item.run.outputs)

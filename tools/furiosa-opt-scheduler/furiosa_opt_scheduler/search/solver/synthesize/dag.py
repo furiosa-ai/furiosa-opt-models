@@ -149,7 +149,7 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
 
     for dst, uses in enumerate(uses_list):
         for nm in uses:
-            if (s := prod.get(nm)) is not None and shifts[s] <= shifts[dst]:
+            if (s := prod.get(nm)) is not None:
                 add_edge(s, dst)
     for dst, bundle in enumerate(bundles):
         if len(bundle) == 1 and isinstance(bundle[0], Run) and shifts[dst] > 0:

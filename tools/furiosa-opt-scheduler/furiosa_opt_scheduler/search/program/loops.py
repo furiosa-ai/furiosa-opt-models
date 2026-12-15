@@ -131,7 +131,7 @@ def collect_sites(
                         nxt_end = step.result or edge_run_bind(step.body, last=True)
                         nxt_start = edge_run_bind(step.body, last=False) if last_end else None
                         enc = fr.enclosing
-                        outer = enc[-1] if enc and enc[-1].tile is None else None
+                        outer = enc[0] if len(enc) == 1 and enc[0].tile is None else None
                         nxt_pair = (
                             direct_carry_pair(step)
                             if outer is not None
@@ -155,6 +155,7 @@ def collect_sites(
                     walk(step.body, nxt_fr)
                 case _:
                     walk(step.then_body, fr)
+                    walk(step.else_body, fr)
 
     walk(steps, WalkFrame())
     return sites, has_loop, tuple(tiled)
@@ -217,7 +218,8 @@ def carry_edges(sites: Sequence[RunSite], by_bind: Mapping[str, int]) -> list[tu
 def can_outer_shift(site: RunSite, one_trip: bool, hoisted: bool, inner_shift: bool) -> bool:
     """Returns `True` iff `site` is eligible for outer-loop `shift = 1` modulo pipelining."""
     run, enc = site.run, site.enclosing
-    if not run.operands and (hoisted or one_trip):
+    direct = len(enc) == 1 or (len(enc) == 2 and enc[1].tile is not None)
+    if not run.operands and (hoisted or one_trip) and direct:
         return True
     is_carry = site.hoist_kind in (HoistKind.CARRY_IN, HoistKind.CARRY_OUT)
     if inner_shift or not enc or (is_carry and hoisted):
@@ -228,20 +230,11 @@ def can_outer_shift(site: RunSite, one_trip: bool, hoisted: bool, inner_shift: b
     atomic_sub = (len(enc) == 2 and outer.tile is None and enc[1].tile is None) or (
         len(enc) == 3 and outer.tile is None and enc[1].tile is not None and one_trip
     )
+    end_res = len(enc) == 3 and outer.result == enc[1].bind and enc[2].bind == site.loop_end_bind
     is_res = outer.result is not None and (
         run.bind == outer.result
         or run.output == outer.result
-        or (elided_mid and outer.result == enc[1].bind and run.bind == site.loop_end_bind)
-        or (
-            atomic_sub
-            and (
-                enc[-1].bind == outer.result
-                or (
-                    len(enc) == 3
-                    and outer.result == enc[1].bind
-                    and enc[2].bind == site.loop_end_bind
-                )
-            )
-        )
+        or (elided_mid and outer.result == enc[-1].bind and run.bind == site.loop_end_bind)
+        or (atomic_sub and (enc[-1].bind == outer.result or end_res))
     )
     return multi and (len(enc) == 1 or elided_mid or atomic_sub) and not is_res

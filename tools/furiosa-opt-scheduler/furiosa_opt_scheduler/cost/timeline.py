@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from functools import reduce
 from typing import Generic, TypeVar
 
@@ -16,7 +17,7 @@ from ..machine import Compiler, Duration, Interval, Machine, MemoryContention
 from ..structures.graph import toposort
 from .duration import duration
 
-__all__ = ["Shape", "Span", "Timeline", "estimate"]
+__all__ = ["Shape", "SimState", "Span", "Timeline", "estimate", "expand"]
 
 S = TypeVar("S", ScheduleIr, VisaIr, RlIr)
 
@@ -47,6 +48,170 @@ class Timeline(Generic[S]):
     compiler_gap: Duration = Duration.ZERO
 
 
+@dataclass(frozen=True, slots=True)
+class HbmWindow:
+    """One active HBM transfer interval tracked for bus and SRAM port contention."""
+
+    engine: Engine
+    direction: HbmDirection
+    start: Interval
+    end: Interval
+
+
+@dataclass(frozen=True, slots=True)
+class ExpandState:
+    """Immutable fold state expanding a `ScheduleIr` tree against leaf `VisaIr` items."""
+
+    items: tuple[work.Item, ...] = ()
+    edges: tuple[work.Edge, ...] = ()
+    producers: Mapping[str, str] = field(default_factory=dict[str, str])
+    seen: Mapping[str, int] = field(default_factory=dict[str, int])
+
+    def run(self, step: Run, visa: VisaIr) -> ExpandState:
+        occ = self.seen.get(step.named, 0)
+        tag = step.named if occ == 0 else f"{step.named}#{occ}"
+        leaves = visa.by_origin(step.named) or visa.by_origin(step.bind)
+        tu = (
+            method_tu(step.method)
+            if (step.tu is not None or step.exec_method is not None)
+            else None
+        )
+        added = tuple(
+            replace(leaf, origin=tag, unit=tu)
+            if tu is not None and isinstance(leaf, work.Dpe | work.Ve)
+            else replace(leaf, origin=tag)
+            for leaf in leaves
+        )
+        new_edges = tuple(
+            work.Edge(source=src, target=tag, reason="data")
+            for opnd in step.operands
+            if (src := self.producers.get(opnd.name)) is not None and src != tag
+        )
+        next_prod = {**self.producers, **{out: tag for out in step.all_outputs()}}
+        next_seen = {**self.seen, step.named: occ + 1}
+        return ExpandState((*self.items, *added), (*self.edges, *new_edges), next_prod, next_seen)
+
+    def walk(
+        self, steps: tuple[Step, ...], visa: VisaIr, extents: Mapping[str, int]
+    ) -> ExpandState:
+        state = self
+        for step in steps:
+            match step:
+                case Run():
+                    state = state.run(step, visa)
+                case Each():
+                    ext = extents.get(step.axis, 1)
+                    trips = (
+                        (ext + step.tile - 1) // step.tile if step.tile and step.tile > 0 else ext
+                    )
+                    for _ in range(max(0, trips)):
+                        state = state.walk(step.body, visa, extents)
+                case Branch():
+                    chosen = (
+                        step.then_body
+                        if extents.get(step.axis, 0) <= step.threshold
+                        else step.else_body
+                    )
+                    state = state.walk(chosen, visa, extents)
+        return state
+
+
+def expand(schedule: ScheduleIr, visa: VisaIr, shape: Shape) -> work.Graph:
+    """Expands `schedule` at `shape` by instantiating leaf `visa` commands in tree order."""
+    final = ExpandState().walk(schedule.body, visa, dict(shape.axes))
+    valid = frozenset(item.origin for item in final.items)
+    visa_edges = tuple(e for e in visa.graph.edges if e.source in valid and e.target in valid)
+    return work.Graph(final.items, (*final.edges, *visa_edges), visa.graph.allocations)
+
+
+@dataclass(frozen=True, slots=True)
+class SimState:
+    """Immutable max-plus simulation state folded functionally over ordered work items."""
+
+    engine_end: Mapping[Engine, Interval]
+    origin_end: Mapping[str, Interval]
+    active_hbm: tuple[HbmWindow, ...]
+    active_pcie: tuple[tuple[Interval, Interval], ...]
+    spans: tuple[Span, ...]
+    total: Interval
+
+    @classmethod
+    def empty(cls) -> SimState:
+        return cls(dict.fromkeys(Engine, Interval.ZERO), {}, (), (), (), Interval.ZERO)
+
+    def contention(self, item: work.Item, ready: Interval, machine: Machine) -> MemoryContention:
+        if isinstance(item, work.Hbm):
+            end = ready + duration(item, MemoryContention.UNCONTENDED, machine)
+            over_hbm = any(
+                (w.engine is not item.engine or w.direction is not item.direction)
+                and w.end.upper > ready.lower and w.start.lower < end.upper
+                for w in self.active_hbm
+            )  # fmt: skip
+            over_pcie = any(
+                p_end.upper > ready.lower and p_start.lower < end.upper
+                for p_start, p_end in self.active_pcie
+            )
+            if item.direction is HbmDirection.RW or over_hbm or over_pcie:
+                return MemoryContention.CONTENDED
+        elif isinstance(item, work.Dpe | work.Sram):
+            end = ready + duration(item, MemoryContention.UNCONTENDED, machine)
+            if any(
+                w.end.upper > ready.lower and w.start.lower < end.upper for w in self.active_hbm
+            ):
+                return MemoryContention.CONTENDED
+        return MemoryContention.UNCONTENDED
+
+    def advance(
+        self,
+        item: work.Item,
+        preds: Mapping[str, tuple[str, ...]],
+        machine: Machine,
+        sync: Interval,
+    ) -> SimState:
+        eng = item.engine
+        ready = reduce(
+            Interval.max,
+            (self.origin_end[src] for src in preds.get(item.origin, ()) if src in self.origin_end),
+            self.engine_end[eng],
+        )
+        end = ready + duration(item, self.contention(item, ready, machine), machine) + sync
+        next_eng = {**self.engine_end, eng: end}
+        next_orig = {
+            **self.origin_end,
+            item.origin: self.origin_end.get(item.origin, Interval.ZERO).max(end),
+        }
+        next_hbm = (
+            (*self.active_hbm, HbmWindow(eng, item.direction, ready, end))
+            if isinstance(item, work.Hbm)
+            else self.active_hbm
+        )
+        next_pcie = (
+            (*self.active_pcie, (ready, end)) if isinstance(item, work.Link) else self.active_pcie
+        )
+        span = Span(origin=item.origin, engine=eng, start=ready, end=end)
+        return SimState(
+            next_eng, next_orig, next_hbm, next_pcie, (*self.spans, span), self.total.max(end)
+        )
+
+    @classmethod
+    def run(cls, graph: work.Graph, machine: Machine, extra_sync: Interval) -> SimState:
+        if not graph.edges or len(graph.items) <= 1:
+            ordered = graph.items
+        else:
+            grouped: dict[str, list[work.Item]] = defaultdict(list)
+            for item in graph.items:
+                grouped[item.origin].append(item)
+            names = toposort(tuple(grouped), ((edge.source, edge.target) for edge in graph.edges))
+            ordered = tuple(item for origin in names for item in grouped[origin])
+        raw_preds: dict[str, list[str]] = defaultdict(list)
+        for edge in graph.edges:
+            raw_preds[edge.target].append(edge.source)
+        preds = {target: tuple(srcs) for target, srcs in raw_preds.items()}
+        return reduce(
+            lambda st, it: st.advance(it, preds, machine, extra_sync), ordered, cls.empty()
+        )
+
+
 def estimate(
     ir: S,
     shape: Shape,
@@ -57,139 +222,13 @@ def estimate(
 ) -> Timeline[S]:
     """Evaluates `ScheduleIr` (with leaf `visa`), `VisaIr`, or `RlIr` on one shared timeline."""
     resolved_compiler = compiler or Compiler()
-
-    def expand_schedule(schedule: ScheduleIr, leaf_visa: VisaIr) -> work.Graph:
-        extents = dict(shape.axes)
-        items: list[work.Item] = []
-        edges: list[work.Edge] = []
-        producers: dict[str, str] = {}
-        seen_runs: dict[str, int] = {}
-
-        def walk(steps: tuple[Step, ...]) -> None:
-            for step in steps:
-                match step:
-                    case Run():
-                        occ = seen_runs.get(step.named, 0)
-                        seen_runs[step.named] = occ + 1
-                        tag = step.named if occ == 0 else f"{step.named}#{occ}"
-                        leaf_items = leaf_visa.by_origin(step.named) or leaf_visa.by_origin(
-                            step.bind
-                        )
-                        run_tu = (
-                            method_tu(step.method)
-                            if (step.tu is not None or step.exec_method is not None)
-                            else None
-                        )
-                        items.extend(
-                            replace(leaf, origin=tag, unit=run_tu)
-                            if run_tu is not None and isinstance(leaf, work.Dpe | work.Ve)
-                            else replace(leaf, origin=tag)
-                            for leaf in leaf_items
-                        )
-                        edges.extend(
-                            work.Edge(source=src, target=tag, reason="data")
-                            for opnd in step.operands
-                            if (src := producers.get(opnd.name)) is not None and src != tag
-                        )
-                        for out_name in step.all_outputs():
-                            producers[out_name] = tag
-                    case Each():
-                        extent = extents.get(step.axis, 1)
-                        trips = (
-                            (extent + step.tile - 1) // step.tile
-                            if step.tile and step.tile > 0
-                            else extent
-                        )
-                        for _ in range(max(0, trips)):
-                            walk(step.body)
-                    case Branch():
-                        chosen = (
-                            step.then_body
-                            if extents.get(step.axis, 0) <= step.threshold
-                            else step.else_body
-                        )
-                        walk(chosen)
-
-        walk(schedule.body)
-        valid = {item.origin for item in items}
-        visa_edges = tuple(
-            edge for edge in leaf_visa.graph.edges if edge.source in valid and edge.target in valid
-        )
-        return work.Graph(
-            items=tuple(items),
-            edges=(*edges, *visa_edges),
-            allocations=leaf_visa.graph.allocations,
-        )
-
-    def simulate(graph: work.Graph, extra_sync: Interval) -> Timeline[S]:
-        if not graph.edges or len(graph.items) <= 1:
-            ordered = graph.items
-        else:
-            grouped: dict[str, list[work.Item]] = defaultdict(list)
-            for item in graph.items:
-                grouped[item.origin].append(item)
-            names = toposort(tuple(grouped), ((edge.source, edge.target) for edge in graph.edges))
-            ordered = tuple(item for origin in names for item in grouped[origin])
-
-        preds: dict[str, list[str]] = defaultdict(list)
-        for edge in graph.edges:
-            preds[edge.target].append(edge.source)
-
-        engine_end: dict[Engine, Interval] = dict.fromkeys(Engine, Interval.ZERO)
-        origin_end: dict[str, Interval] = {}
-        active_hbm: list[tuple[Engine, HbmDirection, Interval, Interval]] = []
-        active_pcie: list[tuple[Interval, Interval]] = []
-        spans: list[Span] = []
-        total = Interval.ZERO
-
-        for item in ordered:
-            eng = item.engine
-            ready = reduce(
-                Interval.max,
-                (origin_end[src] for src in preds.get(item.origin, ()) if src in origin_end),
-                engine_end[eng],
-            )
-            contention = MemoryContention.UNCONTENDED
-            if isinstance(item, work.Hbm):
-                base_end = ready + duration(item, MemoryContention.UNCONTENDED, machine)
-                overlaps_hbm = any(
-                    (o_eng is not eng or o_dir is not item.direction)
-                    and o_end.upper > ready.lower
-                    and o_start.lower < base_end.upper
-                    for o_eng, o_dir, o_start, o_end in active_hbm
-                )
-                overlaps_pcie = any(
-                    p_end.upper > ready.lower and p_start.lower < base_end.upper
-                    for p_start, p_end in active_pcie
-                )
-                if item.direction is HbmDirection.RW or overlaps_hbm or overlaps_pcie:
-                    contention = MemoryContention.CONTENDED
-            elif isinstance(item, work.Dpe):
-                base_end = ready + duration(item, MemoryContention.UNCONTENDED, machine)
-                if any(
-                    o_end.upper > ready.lower and o_start.lower < base_end.upper
-                    for _, _, o_start, o_end in active_hbm
-                ):
-                    contention = MemoryContention.CONTENDED
-            end = ready + duration(item, contention, machine) + extra_sync
-            engine_end[eng] = end
-            origin_end[item.origin] = origin_end.get(item.origin, Interval.ZERO).max(end)
-            total = total.max(end)
-            if isinstance(item, work.Hbm):
-                active_hbm.append((eng, item.direction, ready, end))
-            elif isinstance(item, work.Link):
-                active_pcie.append((ready, end))
-            spans.append(Span(origin=item.origin, engine=eng, start=ready, end=end))
-
-        return Timeline(spans=tuple(spans), total=total)
-
     if isinstance(ir, ScheduleIr):
         if visa is None:
             raise ValueError("ScheduleIr estimate requires VisaIr leaf commands")
-        graph = expand_schedule(ir, visa)
+        graph = expand(ir, visa, shape)
     else:
         graph = ir.graph
-    ideal = simulate(graph, Interval.ZERO)
+    ideal = SimState.run(graph, machine, Interval.ZERO)
     sync_iv = resolved_compiler.extra_sync.interval
     dm_live = max((a.live for a in graph.allocations if a.memory is MemorySpace.DM), default=0)
     extra_dm = max(0, dm_live - resolved_compiler.dm_limit(machine)) - max(
@@ -198,15 +237,14 @@ def estimate(
     spill_iv = (
         duration(
             work.Hbm("compiler_spill", 2 * extra_dm, 256, HbmDirection.WRITE, Engine.TDMA),
-            MemoryContention.UNCONTENDED,
-            machine,
+            MemoryContention.UNCONTENDED, machine,
         )
         if extra_dm > 0
         else Interval.ZERO
-    )
+    )  # fmt: skip
     if sync_iv == Interval.ZERO and spill_iv == Interval.ZERO:
-        return ideal
-    comp = simulate(graph, sync_iv)
+        return Timeline(spans=ideal.spans, total=ideal.total)
+    comp = SimState.run(graph, machine, sync_iv)
     total = comp.total + spill_iv
     gap = max(0.0, total.midpoint.microseconds - ideal.total.midpoint.microseconds)
     return Timeline(spans=comp.spans, total=total, compiler_gap=Duration(gap))
