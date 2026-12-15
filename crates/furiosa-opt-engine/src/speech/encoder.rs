@@ -12,7 +12,8 @@ use crate::{AsyncModule, Function, forward};
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::Biased;
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
     Attending, Code, Down1, Down2, Down3, Down4, Encoder, Entries, FRAMES, FramePair, GROUPS,
-    Heads, Hidden, HiddenOut, Input, LEAD, Layer, Long, SAMPLES, Short, Span, Stage, Wide1,
+    Heads, Hidden, HiddenOut, Input, LEAD, Layer, Long, SAMPLES,
+    SAMPLES_A_FRAME as ENCODER_SAMPLES_A_FRAME, Short, Span, Stage, Wide1,
 };
 use furiosa_opt_models::ops::index::copy;
 use furiosa_opt_models::ops::index::gather::Gather;
@@ -86,6 +87,7 @@ async fn spanned<S: Span>(
     samples: &[f32],
 ) -> io::Result<Encoded> {
     let live = samples.len().div_ceil(SAMPLES_A_FRAME);
+    let live_frames = samples.len().div_ceil(ENCODER_SAMPLES_A_FRAME);
     // The first convolution's rows: 16 samples a row, zeros to 64 inputs, after the lead rows.
     let (phases, inputs) = (16, Input::SIZE);
     let mut rows = vec![0u8; (LEAD + S::Rows1::SIZE) * inputs * 2];
@@ -128,7 +130,8 @@ async fn spanned<S: Span>(
         x = layer(device, attending, layer_, x).await?;
     }
     let transformed = x.into_buffer();
-    let latents = downsample::<S>(device, encoder, alias(&transformed, ..)?).await?;
+    let latents =
+        downsample::<S>(device, encoder, alias(&transformed, ..)?, live_frames, live).await?;
     let codes = quantize::<S>(device, encoder, &latents, live).await?;
     Ok(Encoded {
         live,
@@ -394,18 +397,21 @@ async fn downsample<S: Span>(
     device: &mut Device,
     encoder: &Encoder,
     x: Signal<S::Frames, Hidden>,
+    live_frames: usize,
+    live_codes: usize,
 ) -> io::Result<Signal<S::Coded, HiddenOut>> {
     let other = io::Error::other;
     let (frame_bytes, pair) = (Hidden::SIZE * 2, FramePair::SIZE * 2);
     let coded = S::Coded::SIZE;
     // A stride-two kernel-4 convolution with padding 1 reads input indices `2y - 1..2y + 2`.
-    // Replicate the endpoints so its first window is `[x0, x0, x1, x2]` and its final window
-    // includes the final input frame, as PyTorch's padding mode does for this checkpoint.
+    // Replicate the first frame at the left edge and the final live frame after the clip. The
+    // launch's padded frame capacity can extend much farther than the clip, so do not use it as
+    // the right padding boundary.
     let framed = HbmBuffer::alloc(device, (coded + 1) * pair).map_err(other)?;
     let x = x.into_buffer();
     let first = x.alias(..frame_bytes).map_err(other)?;
     let last = x
-        .alias((2 * coded - 1) * frame_bytes..2 * coded * frame_bytes)
+        .alias((live_frames - 1) * frame_bytes..live_frames * frame_bytes)
         .map_err(other)?;
     let mut pairs = vec![
         (
@@ -418,13 +424,15 @@ async fn downsample<S: Span>(
             first.alias(..).map_err(other)?,
             framed.alias(..frame_bytes).map_err(other)?,
         ),
-        (
-            last,
-            framed
-                .alias((2 * coded + 1) * frame_bytes..(2 * coded + 2) * frame_bytes)
-                .map_err(other)?,
-        ),
     ];
+    for frame in live_frames + 1..2 * live_codes + 2 {
+        pairs.push((
+            last.alias(..).map_err(other)?,
+            framed
+                .alias(frame * frame_bytes..(frame + 1) * frame_bytes)
+                .map_err(other)?,
+        ));
+    }
     copy(device, pairs.iter_mut().map(|(from, to)| (&*from, to)))?;
     let before: Signal<S::Coded, FramePair> = alias(&framed, ..coded * pair)?;
     let own: Signal<S::Coded, FramePair> = alias(&framed, pair..)?;

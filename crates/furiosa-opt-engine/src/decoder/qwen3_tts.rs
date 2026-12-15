@@ -55,17 +55,17 @@ type TtsCodecRows = qwen3_tts::CodecRows;
 #[derive(DeviceSend)]
 struct SumCodebooks;
 
-impl<'a> Module<&'a [HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>; Sixteen::SIZE], (), &mut ()>
+impl<'a> Module<&'a [HbmTensor<bf16, Chip, m![Block, Spoken]>; Sixteen::SIZE], (), &mut ()>
     for SumCodebooks
 {
-    type Output = HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>;
+    type Output = HbmTensor<bf16, Chip, m![Block, Spoken]>;
 
     fn forward(
         &self,
         device: &mut Device,
         _: (),
         _: &mut (),
-        rows: &'a [HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>; Sixteen::SIZE],
+        rows: &'a [HbmTensor<bf16, Chip, m![Block, Spoken]>; Sixteen::SIZE],
     ) -> Self::Output {
         let [
             row0,
@@ -776,29 +776,29 @@ impl Speaking {
         let picked: HbmTensor<bf16, Chip, m![Picks, Spoken]> = Function::new(&Gather, forward)
             .forward(device, (), &mut (), (&self.embeddings.codecs, &offsets))
             .await?;
-        // Gather codebooks group-major so each codebook is one contiguous 128-row matrix for the
-        // fused FP32 reduction below. The unused tail rows are never read by a caller.
+        // Gather codebooks group-major so each codebook is one contiguous block of frame rows for
+        // the fused FP32 reduction below. The unused tail rows are never read by a caller.
         let stacked_bytes = Sixteen::SIZE * row;
         let stacked_buffer =
-            HbmBuffer::alloc(device, ProjectionRows::SIZE * stacked_bytes).map_err(other)?;
+            HbmBuffer::alloc(device, Block::SIZE * stacked_bytes).map_err(other)?;
         let source = picked
             .into_buffer()
-            .alias(..ProjectionRows::SIZE * stacked_bytes)
+            .alias(..Block::SIZE * stacked_bytes)
             .map_err(other)?;
         let mut target = stacked_buffer
-            .alias(..ProjectionRows::SIZE * stacked_bytes)
+            .alias(..Block::SIZE * stacked_bytes)
             .map_err(other)?;
         ops_copy(device, [(&source, &mut target)])?;
         let terms = (0..Sixteen::SIZE)
             .map(|group| {
-                let start = group * ProjectionRows::SIZE * row;
-                alias(&stacked_buffer, start..start + ProjectionRows::SIZE * row)
+                let start = group * Block::SIZE * row;
+                alias(&stacked_buffer, start..start + Block::SIZE * row)
             })
-            .collect::<io::Result<Vec<HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>>>>()?;
-        let terms: [HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]>; Sixteen::SIZE] = terms
+            .collect::<io::Result<Vec<HbmTensor<bf16, Chip, m![Block, Spoken]>>>>()?;
+        let terms: [HbmTensor<bf16, Chip, m![Block, Spoken]>; Sixteen::SIZE] = terms
             .try_into()
             .unwrap_or_else(|_| unreachable!("sixteen codebooks"));
-        let summed: HbmTensor<bf16, Chip, m![ProjectionRows, Spoken]> =
+        let summed: HbmTensor<bf16, Chip, m![Block, Spoken]> =
             Function::new(&SumCodebooks, forward)
                 .forward(device, (), &mut (), &terms)
                 .await?;
