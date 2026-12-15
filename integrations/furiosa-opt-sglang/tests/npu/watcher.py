@@ -10,6 +10,7 @@ from threading import Lock
 from typing import TYPE_CHECKING, cast
 
 from furiosa_opt_sglang import offload
+from furiosa_opt_sglang import transfer as transfer_module
 from furiosa_opt_sglang.diagnostics import TRANSFER_TRACE_ENV, current_request_label
 from furiosa_opt_sglang.transfer import _copy_trace_id
 
@@ -88,6 +89,16 @@ class WatchedCopier:
             copy_object_id=id(copy),
             copy_trace_id=copy_trace_id,
             page_indices=page_indices,
+            routes=[
+                {
+                    "host_page": buffer_index,
+                    "device_pages": [
+                        {"logical_group": group, "device_page": device_page}
+                        for group, device_page in routes
+                    ],
+                }
+                for buffer_index, routes in pages
+            ],
         )
         return copy
 
@@ -172,6 +183,94 @@ def register() -> None:
 
     from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
     from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
+
+    load_to_device_per_layer = host.load_to_device_per_layer
+
+    def trace_load_to_device_per_layer(
+        self: offload.Host,
+        device_pool,
+        host_indices,
+        device_indices,
+        layer_id: int,
+        io_backend: str,
+        *,
+        is_draft: bool = False,
+    ) -> None:
+        load_to_device_per_layer(
+            self,
+            device_pool,
+            host_indices,
+            device_indices,
+            layer_id,
+            io_backend,
+            is_draft=is_draft,
+        )
+        batch = getattr(self, "_copy_batch", None)
+        routes = getattr(batch, "load_routes", None)
+        route = None if routes is None else routes.get((id(device_indices), id(host_indices)))
+        if route is None or not route.page_key.device:
+            return
+        reservation = getattr(batch, "reservation", None)
+        _trace(
+            "page.route",
+            operation=None if reservation is None else reservation.operation_id,
+            request=current_request_label(),
+            direction="host_to_device",
+            layer_id=layer_id,
+            host_pages=list(route.page_key.host),
+            device_pages=list(route.page_key.device),
+            routes=[
+                {
+                    "host_page": host_page,
+                    "device_pages": [
+                        {"logical_group": group, "device_page": device_page}
+                        for group, device_page in device_routes
+                    ],
+                }
+                for host_page, device_routes in route.transfers
+            ],
+        )
+
+    host.load_to_device_per_layer = trace_load_to_device_per_layer
+
+    complete_layers = transfer_module._TransferOperation._complete_layers
+
+    def trace_complete_layers(operation) -> None:
+        on_layer_done = operation.on_layer_done
+        if on_layer_done is None:
+            return complete_layers(operation)
+
+        def trace_layer_ready(layer_id: int) -> None:
+            copies = next(
+                (
+                    copies
+                    for submitted_layer, copies in operation._layer_copies
+                    if submitted_layer == layer_id
+                ),
+                [],
+            )
+            _trace(
+                "layer.ready.begin",
+                operation=operation.operation_id,
+                request=operation.request_label,
+                layer_id=layer_id,
+                copies=[_copy_trace_id(copy) for copy in copies],
+            )
+            on_layer_done(layer_id)
+            _trace(
+                "layer.ready.end",
+                operation=operation.operation_id,
+                request=operation.request_label,
+                layer_id=layer_id,
+            )
+
+        operation.on_layer_done = trace_layer_ready
+        try:
+            complete_layers(operation)
+        finally:
+            operation.on_layer_done = on_layer_done
+
+    transfer_module._TransferOperation._complete_layers = trace_complete_layers
 
     build_backup_spec = UnifiedTreeCore.build_backup_spec
     commit_backup = UnifiedTreeCore.commit_backup
