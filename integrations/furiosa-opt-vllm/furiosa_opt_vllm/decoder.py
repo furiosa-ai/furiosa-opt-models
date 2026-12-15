@@ -31,6 +31,10 @@ if TYPE_CHECKING:
 
 # Every PE of an RNGD chip.
 PES: Final = range(8)
+_NO_ENCODER_REASON: Final = (
+    "encoder: unsupported, a decoder holds no media encoder that loads alone"
+)
+_NO_IMPLEMENTATION: Final = ": no implementation serves the checkpoint: "
 
 RELEASED: Final = "no weights are on the device: wake them up, or reload them after a failed reload"
 
@@ -102,6 +106,19 @@ def encoder(
         loads.parse(checkpoint)
     except NotImplementedError:
         return None
+    except ValueError as error:
+        # Several registered model sizes can each refuse an ordinary decoder-only checkpoint.
+        # The registry combines identical refusals into InvalidData, exposed as ValueError; only
+        # that exact all-refused result means there is no media encoder. Keep malformed configs
+        # and mixed/ambiguous registry results visible to the caller.
+        _, separator, refusals = str(error).partition(_NO_IMPLEMENTATION)
+        if (
+            separator
+            and refusals
+            and all(refusal == _NO_ENCODER_REASON for refusal in refusals.split("; "))
+        ):
+            return None
+        raise
     match loads.load(checkpoint, device):
         case engine.Encoder() as media:
             return media
