@@ -1081,3 +1081,195 @@ fn finish_unit<Chips: M>(
     drop((sum, product));
     Average::<Head, { Head::SIZE }>(PhantomData).forward(device, &total)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::attention::flash::Duo;
+    use crate::tensor::axis;
+    use crate::tensor::live::tests::count;
+    use crate::tensor::scalar::Value;
+    use crate::tests::DEVICE;
+    use furiosa_opt_std::runtime::launch;
+    use std::f32::consts::FRAC_1_SQRT_2;
+
+    #[derive(Clone, Debug)]
+    struct Heads<Pairs>(PhantomData<Pairs>);
+
+    impl<Pairs: AxisName> AxisName for Heads<Pairs> {
+        const NAME: Ident = Ident::new("Heads");
+        const SIZE: usize = 2 * Pairs::SIZE;
+    }
+
+    axes![Six = 6, Seven = 7];
+    type Capacity = axis::Rows<512>;
+    const INVERSE_ROOT: usize = (FRAC_1_SQRT_2 / 8.0).to_bits() as usize;
+
+    #[device(chip = 1)]
+    fn attend_fixed_base<R: AxisName, Spans: AxisName>(
+        device: &mut Device,
+        query: &Queries<R, Seven>,
+        key: &Tokens<Spans, Seven>,
+        value: &Tokens<Spans, Seven>,
+        visible: &Visible<Spans>,
+        keys: &KeyCount<Spans>,
+        queries: &Value,
+    ) -> Queries<R, Seven> {
+        let rows = Live::<(), R>::all().subrange(0, Live::<(), R>::read(queries).rows());
+        Attention::<
+            PhantomData<Heads<Seven>>,
+            F32<INVERSE_ROOT>,
+            { Strategy::Items },
+            { Flash::FixedBase },
+        >::default()
+        .forward(device, (rows.with(query), key, value, (visible, keys)))
+        .into_value()
+    }
+
+    /// FixedBase matches FP64 softmax across FullStep and HalfStep spans and clamps extreme logits
+    /// without producing NaN or infinity.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fixed_base_matches_fp64_and_clamps_extreme_logits() {
+        const HEADS: usize = Seven::SIZE * Duo::SIZE;
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let scale = f64::from(f32::from_bits(INVERSE_ROOT as u32));
+        let base = |head: usize, channel: usize| (head * 8 + channel % 8 + 1) as f64 / 128.0;
+        let amplitude = |row: usize, head: usize| ((row * 7 + head * 3) % 17) as f32 - 8.0;
+
+        for live_keys in [5000usize, 9000] {
+            let key: Tokens<Six, Seven> =
+                HostTensor::<bf16, m![Seven, Duo, Six, Span, Head]>::from_vec(
+                    (0..HEADS * Six::SIZE * Span::SIZE * Head::SIZE).map(|at| {
+                        let k = at / Head::SIZE % (Six::SIZE * Span::SIZE);
+                        bf16::from_f32(if at % Head::SIZE != 0 {
+                            0.0
+                        } else if k >= live_keys {
+                            32.0
+                        } else if k % 2 == 0 {
+                            1.0
+                        } else {
+                            -1.0
+                        })
+                    }),
+                )
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let value: Tokens<Six, Seven> =
+                HostTensor::<bf16, m![Seven, Duo, Six, Span, Head]>::from_vec(
+                    (0..HEADS * Six::SIZE * Span::SIZE * Head::SIZE).map(|at| {
+                        let head = at / (Six::SIZE * Span::SIZE * Head::SIZE);
+                        let k = at / Head::SIZE % (Six::SIZE * Span::SIZE);
+                        bf16::from_f32(if k >= live_keys {
+                            8.0
+                        } else {
+                            (base(head, at % Head::SIZE) + if k % 2 == 0 { 0.25 } else { -0.25 })
+                                as f32
+                        })
+                    }),
+                )
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let visible: Visible<Six> = HostTensor::<bf16, m![Six, Span]>::from_vec(
+                (0..Six::SIZE * Span::SIZE)
+                    .map(|k| bf16::from_f32(if k < live_keys { 1.0 } else { 0.0 })),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+            let rows = 256usize;
+            let query: Queries<Capacity, Seven> =
+                HostTensor::<bf16, m![Capacity, Seven, Duo, Head]>::from_vec(
+                    (0..Capacity::SIZE * HEADS * Head::SIZE).map(|at| {
+                        let row = at / (HEADS * Head::SIZE);
+                        if row >= rows {
+                            bf16::from_bits(0x7fc1)
+                        } else if at % Head::SIZE == 0 {
+                            bf16::from_f32(amplitude(row, at / Head::SIZE % HEADS))
+                        } else {
+                            bf16::from_f32(0.0)
+                        }
+                    }),
+                )
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+            let keys = KeyCount::upload(&mut device, live_keys).await.unwrap();
+            let queries = count(rows).to_hbm(&mut device.pdma).await.unwrap();
+            let output = launch(
+                attend_fixed_base,
+                (&mut device, &query, &key, &value, &visible, &keys, &queries),
+            )
+            .await
+            .unwrap()
+            .to_host::<m![Capacity, Seven, Duo, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+            let n_even = live_keys.div_ceil(2) as f64;
+            let n_odd = (live_keys / 2) as f64;
+            for row in 0..rows {
+                for head in 0..HEADS {
+                    let s = f64::from(amplitude(row, head)) * scale;
+                    let w_even = n_even * s.exp();
+                    let w_odd = n_odd * (-s).exp();
+                    let delta = 0.25 * (w_even - w_odd) / (w_even + w_odd);
+                    for channel in 0..Head::SIZE {
+                        let expected = base(head, channel) + delta;
+                        let actual =
+                            f64::from(output[(row * HEADS + head) * Head::SIZE + channel].to_f32());
+                        assert!(
+                            (actual - expected).abs() <= 0.02,
+                            "keys {live_keys}, row {row}, head {head}, ch {channel}: got {actual}, want {expected}"
+                        );
+                    }
+                }
+            }
+
+            if live_keys == 5000 {
+                let extreme: Queries<Capacity, Seven> =
+                    HostTensor::<bf16, m![Capacity, Seven, Duo, Head]>::from_vec(
+                        (0..Capacity::SIZE * HEADS * Head::SIZE).map(|at| {
+                            let row = at / (HEADS * Head::SIZE);
+                            if row >= rows || at % Head::SIZE != 0 {
+                                bf16::from_f32(0.0)
+                            } else if row % 2 == 0 {
+                                bf16::from_f32(2048.0)
+                            } else {
+                                bf16::from_f32(-2048.0)
+                            }
+                        }),
+                    )
+                    .to_hbm(&mut device.pdma)
+                    .await
+                    .unwrap();
+                let clamped = launch(
+                    attend_fixed_base,
+                    (
+                        &mut device,
+                        &extreme,
+                        &key,
+                        &value,
+                        &visible,
+                        &keys,
+                        &queries,
+                    ),
+                )
+                .await
+                .unwrap()
+                .to_host::<m![Capacity, Seven, Duo, Head]>(&mut device.pdma)
+                .await
+                .unwrap()
+                .into_vec();
+                for (at, sample) in clamped[..rows * HEADS * Head::SIZE].iter().enumerate() {
+                    assert!(
+                        sample.to_f32().is_finite(),
+                        "extreme logit produced non-finite output at {at}: {sample:?}"
+                    );
+                }
+            }
+        }
+    }
+}

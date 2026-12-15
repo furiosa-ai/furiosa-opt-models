@@ -265,6 +265,46 @@ mod tests {
         (norm.into_value(), gated.into_value())
     }
 
+    #[device(chip = 1)]
+    fn fused_add_norm<R: AxisName, W: AxisName, const EDGE: usize>(
+        device: &mut Device,
+        norm: &AdaptiveRms<W, EPSILON>,
+        input: &Rows<R, W>,
+        branch: &Rows<R, W>,
+        modulation: &(Table<W>, Table<W>),
+        gate: &Table<W>,
+        header: &SpanInputs<R, Chip, EDGE>,
+    ) -> (Rows<R, W>, Rows<R, W>) {
+        let plan = header.read();
+        let (hidden, normalized) = norm.forward(
+            device,
+            AddNorm {
+                input,
+                branch,
+                gate,
+                modulation,
+                plan: &plan,
+            },
+        );
+        (hidden.into_value(), normalized.into_value())
+    }
+
+    #[device(chip = 1)]
+    fn separate_add_norm<R: AxisName, W: AxisName, const EDGE: usize>(
+        device: &mut Device,
+        norm: &AdaptiveRms<W, EPSILON>,
+        input: &Rows<R, W>,
+        branch: &Rows<R, W>,
+        modulation: &(Table<W>, Table<W>),
+        gate: &Table<W>,
+        header: &SpanInputs<R, Chip, EDGE>,
+    ) -> (Rows<R, W>, Rows<R, W>) {
+        let plan = header.read();
+        let hidden = gated::Add.forward(&mut *device, (input, branch, gate, &plan));
+        let normalized = norm.forward(device, (hidden.value(), modulation, &plan));
+        (hidden.into_value(), normalized.into_value())
+    }
+
     fn input(row: usize, column: usize) -> bf16 {
         let magnitude = [1.0 / 256.0, 1.0 / 8.0, 8.0, 512.0][row % 4];
         bf16::from_f32((((row * 13 + column * 7) % 251) as f32 - 125.0) / 64.0 * magnitude)
@@ -507,5 +547,109 @@ mod tests {
             false,
         )
         .await;
+    }
+
+    /// AddNorm fuses gated residual addition and adaptive RMS normalization identically to
+    /// running gated::Add followed by AdaptiveRms over the same runtime spans.
+    #[tokio::test(flavor = "current_thread")]
+    async fn add_norm_matches_separate_gated_add_and_adaptive_rms() {
+        type R = axis::Rows<1536>;
+        type W = axis::Rows<256>;
+        const EDGE: usize = 64;
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let norm = AdaptiveRms::<W, EPSILON>::new(Weight::new(
+            HostTensor::<bf16, m![W]>::from_vec((0..W::SIZE).map(weight))
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+        ));
+        let modulation = (
+            HostTensor::<bf16, m![Group, W]>::from_vec(
+                (0..Group::SIZE * W::SIZE).map(|at| shift(at / W::SIZE, at % W::SIZE)),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+            HostTensor::<bf16, m![Group, W]>::from_vec(
+                (0..Group::SIZE * W::SIZE).map(|at| scale(at / W::SIZE, at % W::SIZE)),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap(),
+        );
+        let gate_table: Table<W> = HostTensor::<bf16, m![Group, W]>::from_vec(
+            (0..Group::SIZE * W::SIZE).map(|at| gate(at / W::SIZE, at % W::SIZE)),
+        )
+        .to_hbm(&mut device.pdma)
+        .await
+        .unwrap();
+        let plan = SpanPlan::<R, EDGE>::try_packed([128, 128, 768], 1280).unwrap();
+        let mut upload = async |value: fn(usize, usize) -> bf16| {
+            HostTensor::<bf16, m![R, W]>::from_vec((0..R::SIZE * W::SIZE).map(|at| {
+                if at / W::SIZE < plan.packed_rows() {
+                    value(at / W::SIZE, at % W::SIZE)
+                } else {
+                    bf16::from_bits(0x7fc1)
+                }
+            }))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap()
+        };
+        let x = upload(input).await;
+        let b = upload(branch).await;
+        let header = SpanInputs::<R, Chip, EDGE>::upload(&mut device, &plan)
+            .await
+            .unwrap();
+        let fused = launch(
+            fused_add_norm,
+            (
+                &mut device,
+                &norm,
+                &x,
+                &b,
+                &modulation,
+                &gate_table,
+                &header,
+            ),
+        )
+        .await
+        .unwrap();
+        let separate = launch(
+            separate_add_norm,
+            (
+                &mut device,
+                &norm,
+                &x,
+                &b,
+                &modulation,
+                &gate_table,
+                &header,
+            ),
+        )
+        .await
+        .unwrap();
+        let work_bytes = plan.work_rows() * W::SIZE * 2;
+        for (label, got, want) in [
+            ("hidden", fused.0, separate.0),
+            ("normalized", fused.1, separate.1),
+        ] {
+            let got = got
+                .into_buffer()
+                .slice(.., ..work_bytes)
+                .unwrap()
+                .to_host(&mut device.pdma)
+                .await
+                .unwrap();
+            let want = want
+                .into_buffer()
+                .slice(.., ..work_bytes)
+                .unwrap()
+                .to_host(&mut device.pdma)
+                .await
+                .unwrap();
+            assert_eq!(&*got, &*want, "AddNorm {label} diverged from separate ops");
+        }
     }
 }

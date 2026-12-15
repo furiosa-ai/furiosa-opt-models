@@ -573,14 +573,110 @@ pub(crate) const fn can_fuse_swiglu<I: AxisName, F: AxisName, R: AxisName>() -> 
 #[cfg(test)]
 mod tests {
     use super::can_fuse_swiglu;
+    use crate::Op;
+    use crate::ops::linear::{FusedSwiGlu, Linear};
+    use crate::ops::swiglu::GateUp;
+    use crate::tensor::axis::Rows;
+    use crate::tensor::form::Weight;
+    use crate::tensor::form::grouped::{Grouped, Layout};
+    use crate::tensor::live::BlockPrefix;
+    use crate::tensor::parallel::Chip;
+    use crate::tensor::scalar::Value;
     use furiosa_opt_std::prelude::*;
+    use furiosa_opt_std::runtime::launch;
 
     axes![H5376 = 5376, F14336 = 14336, F1024 = 1024, R10496 = 10496];
+    type SmallRows = Rows<512>;
+    type GateUpLinear = Linear<H5376, GateUp<F14336>, Chip, Grouped<H5376, GateUp<F14336>, Chip>>;
 
     /// `can_fuse_swiglu` accepts VRF-safe paired tilings and rejects shapes that cannot fuse.
     #[test]
     fn swiglu_fusion_guard_checks_alignment_and_vrf_budget() {
         assert!(can_fuse_swiglu::<H5376, F14336, R10496>());
+        assert!(can_fuse_swiglu::<H5376, F14336, SmallRows>());
         assert!(!can_fuse_swiglu::<H5376, F1024, R10496>());
+    }
+
+    #[device(chip = 1)]
+    fn run_fused_swiglu(
+        device: &mut Device,
+        linear: &GateUpLinear,
+        input: &HbmTensor<bf16, Chip, m![SmallRows, H5376]>,
+        blocks: &Value<Chip>,
+    ) -> HbmTensor<bf16, Chip, m![SmallRows, F14336]> {
+        let prefix = BlockPrefix::<(), SmallRows, Rows<256>>::read(blocks);
+        linear
+            .forward(device, FusedSwiGlu(&prefix.with(input)))
+            .into_value()
+    }
+
+    /// FusedSwiGlu computes `bf16(silu(gate) * up)` in FP32 matching the FP64 reference and
+    /// ignores poisoned rows outside the checked block prefix.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fused_swiglu_matches_fp64_reference_and_ignores_tail() {
+        let _lease = crate::tests::DEVICE.lock().await;
+        let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
+        let coeff =
+            |out: usize, k: usize| bf16::from_f32((((out * 7 + k * 3) % 19) as f32 - 9.0) / 512.0);
+        let elem =
+            |row: usize, k: usize| bf16::from_f32((((row * 11 + k * 5) % 23) as f32 - 11.0) / 32.0);
+        let canonical = Tensor::<bf16, m![{ Symbol<GateUp<F14336>> }, H5376]>::from_vec(
+            (0..GateUp::<F14336>::SIZE * H5376::SIZE)
+                .map(|at| coeff(at / H5376::SIZE, at % H5376::SIZE)),
+        );
+        let packed = canonical
+            .transpose::<Layout<H5376, GateUp<F14336>>>(false)
+            .into_vec();
+        let linear = GateUpLinear::new(Weight::new(Grouped::new(Weight::new(
+            HostTensor::<bf16, Layout<H5376, GateUp<F14336>>>::from_vec(packed)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+        ))));
+        let rows = 256usize;
+        let input: HbmTensor<bf16, Chip, m![SmallRows, H5376]> =
+            HostTensor::<bf16, m![SmallRows, H5376]>::from_vec(
+                (0..SmallRows::SIZE * H5376::SIZE).map(|at| {
+                    if at / H5376::SIZE < rows {
+                        elem(at / H5376::SIZE, at % H5376::SIZE)
+                    } else {
+                        bf16::from_bits(0x7fc1)
+                    }
+                }),
+            )
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let blocks: Value<Chip> = HostTensor::<i32, m![1]>::from_vec([1])
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let got = launch(run_fused_swiglu, (&mut device, &linear, &input, &blocks))
+            .await
+            .unwrap()
+            .to_host::<m![SmallRows, F14336]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        for row in [0usize, 1, 127, 128, 255] {
+            for col in [0usize, 1, 127, 128, 1024, 7168, F14336::SIZE - 1] {
+                let gate: f64 = (0..H5376::SIZE)
+                    .map(|k| f64::from(elem(row, k).to_f32()) * f64::from(coeff(col, k).to_f32()))
+                    .sum();
+                let up: f64 = (0..H5376::SIZE)
+                    .map(|k| {
+                        f64::from(elem(row, k).to_f32())
+                            * f64::from(coeff(F14336::SIZE + col, k).to_f32())
+                    })
+                    .sum();
+                let want = (gate / (1.0 + (-gate).exp())) * up;
+                let actual = f64::from(got[row * F14336::SIZE + col].to_f32());
+                let tol = 0.05 + 0.02 * want.abs();
+                assert!(
+                    (actual - want).abs() <= tol,
+                    "row {row} col {col}: got {actual}, want {want}"
+                );
+            }
+        }
     }
 }
