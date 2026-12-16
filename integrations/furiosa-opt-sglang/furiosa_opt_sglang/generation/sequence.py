@@ -6,10 +6,10 @@ from typing import TYPE_CHECKING, cast
 import torch
 
 import furiosa_opt_engine as engine
+from furiosa_opt_sglang import multimodal
 from furiosa_opt_sglang.batch import Batch, Call, Row, operand
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation.model import Model
-from furiosa_opt_sglang import multimodal
 
 if TYPE_CHECKING:
     from collections.abc import Callable

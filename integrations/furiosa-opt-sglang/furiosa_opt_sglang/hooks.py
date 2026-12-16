@@ -19,13 +19,13 @@ def register() -> None:
         SchedulerWeightUpdaterManager,
     )
     from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import register_stack_strategy
+    from sglang.srt.models.registry import ModelRegistry
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
     from sglang.srt.server_args import (
         ServerArgs,
         add_deterministic_attention_backend_choices,
         add_radix_supported_deterministic_attention_backend_choices,
     )
-    from sglang.srt.models.registry import ModelRegistry
     from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
     from transformers import AutoConfig
 

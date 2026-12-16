@@ -13,7 +13,6 @@ from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 from typing_extensions import override
 
 import furiosa_opt_engine as engine
-
 from furiosa_opt_sglang.cache import Allocator, Cache, Pages
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation.model import Model

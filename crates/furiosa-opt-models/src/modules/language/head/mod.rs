@@ -269,6 +269,16 @@ impl<H: AxisName, V: AxisName, Head, Select> Greedy<H, V, Head, Select> {
     }
 }
 
+/// A greedy head adapted to consume already-contiguous HBM rows.
+#[derive(DeviceSend)]
+pub struct DenseGreedy<Head>(Head);
+
+impl<Head> DenseGreedy<Head> {
+    pub const fn new(head: Head) -> Self {
+        Self(head)
+    }
+}
+
 /// A greedy head with its bias and the argmax's indices in data memory, where each call's passes
 /// read them.
 pub(crate) type InDm<'a, H, V> = Greedy<
@@ -452,7 +462,7 @@ where
 
 /// Project contiguous HBM rows directly, without staging them through per-row storage.
 impl<H: AxisName, V: AxisName, R: AxisName, W, B, I, Env: Copy> Module<&Spread<H, R>, Env, &mut ()>
-    for Tree<H, V, W, B, I>
+    for DenseGreedy<Tree<H, V, W, B, I>>
 where
     W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
     B: Borrow<HbmTensor<f32, Chip, m![V]>>,
@@ -467,7 +477,8 @@ where
         _: &mut (),
         input: &Spread<H, R>,
     ) -> Self::Output {
-        self.to_dm(&mut *device)
+        self.0
+            .to_dm(&mut *device)
             .forward(&mut *device, env, &mut (), input)
             .to_hbm(&mut device.tdma)
     }
