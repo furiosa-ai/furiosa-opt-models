@@ -203,16 +203,22 @@ class Transfer:
             fill = work.Sram(origin, total_b, act_pe, False, act_sl, slice_bytes=sb)
             return ops.of((TransferPlan(TransferKind.DIRECT, None, (fill,)),))
 
+        def sw_plan(cfg: ly.SwitchConfig, ring: int) -> TransferPlan:
+            is_it = isinstance(cfg, ly.InterTranspose)
+            u_it = work.ComputeUnit.SUB if is_it else None
+            sw_it = work.Switch(
+                origin, total_b, ring, cfg.kind,
+                cfg.slice0 if isinstance(cfg, ly.InterTranspose) else None,
+                slice_b if is_it else None, u_it,
+            )  # fmt: skip
+            sr_it = work.Sram(
+                origin, total_b, act_pe, False, act_sl,
+                slice_bytes=slice_b if is_it else None, unit=u_it,
+            )  # fmt: skip
+            return TransferPlan(TransferKind.SWITCH, cfg, (sw_it, sr_it, *reg_fill))
+
         sw_plans = [
-            TransferPlan(
-                TransferKind.SWITCH,
-                cfg,
-                (
-                    work.Switch(origin, total_b, ring, cfg.kind),
-                    work.Sram(origin, total_b, act_pe, False, act_sl),
-                    *reg_fill,
-                ),
-            )
+            sw_plan(cfg, ring)
             for cfg, ring in switch.configs(
                 switch.SliceDelta(s_sl, s_el, d_sl, d_el), sizes, machine
             )
@@ -225,22 +231,16 @@ class Transfer:
 
 
 def alternatives(
-    src: ly.Tensor,
-    dst: ly.Tensor,
-    sizes: PyMapping[str, int],
-    machine: Machine,
-    storage: Storage = Storage.REUSE,
-) -> Space[TransferPlan, Proof]:
+    src: ly.Tensor, dst: ly.Tensor, sizes: PyMapping[str, int],
+    machine: Machine, storage: Storage = Storage.REUSE,
+) -> Space[TransferPlan, Proof]:  # fmt: skip
     """Enumerates all Pareto-optimal legal transfer realizations for `src -> dst`."""
     return Transfer(src, dst, storage=storage).alternatives(sizes, machine)
 
 
 def derive_transfer(
-    src: ly.Tensor,
-    dst: ly.Tensor,
-    sizes: PyMapping[str, int],
-    machine: Machine,
-    origin: str = "transfer",
-) -> TransferPlan:
+    src: ly.Tensor, dst: ly.Tensor, sizes: PyMapping[str, int],
+    machine: Machine, origin: str = "transfer",
+) -> TransferPlan:  # fmt: skip
     """Computes the primary `TransferPlan` algebraically from `src` to `dst` `TensorMapping`."""
     return Transfer(src, dst, origin=origin).primary(sizes, machine)

@@ -8,6 +8,7 @@ from enum import StrEnum
 
 from ...ir.schedule import Each, Index, IteratorKind, Run, Step, is_dma_method
 from ...ir.schedule import layout as ly
+from ...ir.schedule.names import unpack_names
 from .assignment import is_load, is_store
 from .tiling import (
     TileLimits,
@@ -117,9 +118,9 @@ def collect_sites(
                 return (step.result if last else None) or edge_run_bind(step.body, last=last)
         return None
 
-    def walk(body: tuple[Step, ...], fr: WalkFrame) -> None:
+    def walk(body: tuple[Step, ...], fr: WalkFrame, bound: frozenset[str] = frozenset()) -> None:
         nonlocal has_loop, next_lid
-        last_end = fr.prev_end
+        last_end, cur_b = fr.prev_end, set(bound)
         for step in body:
             match step:
                 case Run():
@@ -131,8 +132,10 @@ def collect_sites(
                             fr.outer_layers, last_end, fr.start_bind, fr.enclosing_ids,
                         )
                     )  # fmt: skip
-                    if fr.tiled_id is None and last_end is not None:
+                    ext_only = not any(o.name in cur_b for o in step.operands)
+                    if fr.tiled_id is None and last_end is not None and not ext_only:
                         last_end = step.bind
+                    cur_b.update(step.lhs_names())
                 case Each():
                     has_loop, lid, next_lid = True, next_lid, next_lid + 1
                     nxt_ids, nxt_enc = (*fr.enclosing_ids, lid), (*fr.enclosing, step)
@@ -162,10 +165,12 @@ def collect_sites(
                             nxt_enc, fr.tiled_id, end_b if nxt_pair else fr.end_bind, nxt_layers,
                             nxt_pair or fr.carry_pair, fr.prev_end, fr.start_bind, nxt_ids,
                         )  # fmt: skip
-                    walk(step.body, nxt_fr)
+                    walk(step.body, nxt_fr, frozenset(cur_b) | frozenset(unpack_names(step.carry)))
+                    if step.bind:
+                        cur_b.update(unpack_names(step.bind))
                 case _:
-                    walk(step.then_body, fr)
-                    walk(step.else_body, fr)
+                    walk(step.then_body, fr, frozenset(cur_b))
+                    walk(step.else_body, fr, frozenset(cur_b))
 
     walk(steps, WalkFrame())
     return sites, has_loop, tuple(tiled)

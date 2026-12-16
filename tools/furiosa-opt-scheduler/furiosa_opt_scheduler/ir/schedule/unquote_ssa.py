@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from . import ssa
 from .format import render_tensor_type, tensor_alias
 from .ssa import SsaSchedule, SsaStep, SsaTensor, ValId
-from .ssa_types import InputTyping, fold_moves, op_type_args, pack_items
+from .ssa_types import InputTyping, fold_moves, is_moved_arg, op_type_args, pack_items
 
 __all__ = ["SsaPrinter", "unquote_ssa"]
 
@@ -127,10 +127,10 @@ class SsaPrinter:
             self.format_index(a.index) if isinstance(a, ssa.IndexRef)
             else (
                 self.val_name[a.val]
-                if a.val in move_map and move_map[a.val] in step.outs
+                if is_moved_arg(step, idx, a.val, move_map)
                 else f"&{self.val_name[a.val]}"
             )
-            for a in step.args
+            for idx, a in enumerate(step.args)
         )  # fmt: skip
         call = f"s.op({ctor}, {pack_items(args)});"
         return f"let {self.pack_vals(step.outs)} = {call}" if step.outs else call
@@ -138,11 +138,19 @@ class SsaPrinter:
     def emit_steps(
         self, steps: tuple[SsaStep, ...], move_map: PyMapping[ValId, ValId] | None = None
     ) -> tuple[str, ...]:
-        moves = move_map or {}
+        moves, emitted_empty = move_map or {}, set[ValId]()
         lines: list[str] = []
         for st in steps:
             match st:
                 case ssa.OpStep():
+                    for a in st.args:
+                        if (
+                            isinstance(a, ssa.TensorRef)
+                            and a.val not in self.produced | emitted_empty
+                        ):
+                            emitted_empty.add(a.val)
+                            vn, al = self.val_name[a.val], self.val_alias[a.val]
+                            lines.append(f"let {vn} = s.empty::<mapping::{al}>();")
                     lines.append(self.emit_op(st, moves))
                 case ssa.FoldStep():
                     ax_ty = f"Tile<{st.axis}, {st.tile}>" if st.tile is not None else st.axis
@@ -201,8 +209,18 @@ class SsaPrinter:
             f"pub type {self.val_alias[v]} = {self.render_ssa_tensor(t)};"
             for v, t in sorted(self.schedule.tensors.items())
         )
+        syn_axes = sorted(
+            {
+                (sym, sz) for t in self.schedule.tensors.values()
+                for sym, sz in t.axis_sizes().items() if sz > 0 and sym.endswith(f"_{sz}")
+            }
+        )  # fmt: skip
+        ax_lines = (
+            (f"axes![{', '.join(f'{sym} = {sz}' for sym, sz in syn_axes)}];", "")
+            if syn_axes else ()
+        )  # fmt: skip
         m_body = self.indent(("use super::*;", *decls))
-        mod_lines = ("pub mod mapping {", *m_body, "}", "") if decls else ()
+        mod_lines = (*ax_lines, "pub mod mapping {", *m_body, "}", "") if decls else ax_lines
         generics = ", ".join(("S: Sequencer", *self.typing.type_params))
         in_p = tuple(
             f"{self.val_name[v]}: Handle<S, {self.typing.val_type[v]}>"

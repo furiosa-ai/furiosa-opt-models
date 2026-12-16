@@ -59,6 +59,8 @@ def producer_tensor(base: ly.Tensor, choice: Choice, op_name: str) -> ly.Tensor:
 def consumer_tensor(base: ly.Tensor, choice: Choice) -> ly.Tensor:
     """Resolves the `(TensorMapping, MemorySpace)` expected by `(consumer, choice)`."""
     if choice.mapping is not None:
+        if any(tp.kind is TransferKind.SWITCH for tp in choice.mapping.transfers):
+            return base
         for nm, layout in choice.mapping.input_layouts:
             if nm == base.name:
                 return layout
@@ -126,7 +128,10 @@ def build_edge_transfers(
             for cu in chs[u]:
                 src_t = producer_tensor(base_t, cu, op_u.named)
                 for cv in chs[v]:
-                    if cu.mapping is None and cv.mapping is None:
+                    if cu.mapping is None and (
+                        cv.mapping is None
+                        or any(tp.kind is TransferKind.SWITCH for tp in cv.mapping.transfers)
+                    ):
                         continue
                     if same_tile and (cu.tile != cv.tile or cu.group_rows != cv.group_rows):
                         continue

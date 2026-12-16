@@ -736,10 +736,11 @@ def test_to_ssa_round_trips_interleaved_args_scaled_layouts_and_rewrites() -> No
 
     rs = unquote_ssa(out_ssa)
     assert "pub fn forward<S: Sequencer, I0, I1>(" in rs
+    assert "axes![RowTile_128 = 128];" in rs
     assert "s.empty::<mapping::" in rs
-    assert "TileLoad::<HbmTile<RowCap, RowTile, m![Hidden]>, mapping::" in rs
+    assert "TileLoad::<HbmTile<RowCap, RowTile_128, m![Hidden]>, mapping::" in rs
     assert "Transfer::<mapping::" in rs
-    assert "TileStore::<HbmTile<RowCap, RowTile, m![Hidden]>, (), Tdma>::new()" in rs
+    assert "TileStore::<HbmTile<RowCap, RowTile_128, m![Hidden]>, (), Tdma>::new()" in rs
     assert "s.fold::<Tile<Row, 128>, _>(rows.start..rows.end - 1," in rs
     assert "rows.start" in rs and "t + 1" in rs and "rows.end - 1" in rs
     assert "(&x_dm, &w_fp8)" in rs

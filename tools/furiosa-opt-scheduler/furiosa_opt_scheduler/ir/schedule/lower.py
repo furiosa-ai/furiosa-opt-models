@@ -88,7 +88,7 @@ def elide_steps(
         rewritten: list[Step] = []
         for step in body:
             if isinstance(step, Run):
-                if loop_var:
+                if loop_var and step.position:
                     indexed = is_indexed_call(step.call)
                     kept = tuple(
                         At(step=c.shift) if (indexed and isinstance(c, Index) and c.var == loop_var)
@@ -195,7 +195,7 @@ def merge_regime_tensors(
     def patch_steps(steps: tuple[Step, ...], rmap: PyMapping[str, str]) -> tuple[Step, ...]:
         def patch_run(r: Run) -> Run:
             key = r.dst_tensor or strip_pipeline_suffix(r.output)
-            if r.synthesized_dst and key in rmap:
+            if key in rmap:
                 return r.model_copy(update={"dst_tensor": rmap[key]})
             return r
 

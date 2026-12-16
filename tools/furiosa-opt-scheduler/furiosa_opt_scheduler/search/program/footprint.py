@@ -6,6 +6,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+from ...ir import mapping as mp
 from ...ir import work
 from ...ir.schedule import OpKind, Run
 from ...ir.schedule import layout as ly
@@ -17,6 +18,7 @@ __all__ = [
     "invariant_axes",
     "is_dma_item",
     "known_origins",
+    "max_tile_divisor",
     "reg_bytes",
     "scaled_dm",
     "scaled_slice_dm",
@@ -147,7 +149,7 @@ def can_rescale(
     tags = frozenset({tile_ax, each_axis})
     if run.op_kind is OpKind.CONTRACT:
         return bool(t.axes() & tags)
-    if run.op_kind is not OpKind.TRANSFER:
+    if run.op_kind not in (OpKind.TRANSFER, OpKind.TILE_LOAD, OpKind.TILE_STORE):
         return False
     if t.axes() & tags:
         return True
@@ -167,6 +169,41 @@ def is_dma_item(item: work.Item) -> bool:
         or (isinstance(item, work.Switch) and item.unit is None)
         or (isinstance(item, work.Sram) and item.slice_bytes is None)
     )
+
+
+def max_tile_divisor(
+    runs: Sequence[Run], tile_ax: str, layouts: Mapping[str, ly.Tensor] | None
+) -> int:
+    """Returns the largest `Stride`/`Modulo` divisor applied to `tile_ax` across `runs`."""
+    if not layouts:
+        return 1
+
+    def walk(node: ly.Mapping) -> int:
+        match node:
+            case mp.Pair(left=l, right=r):
+                return max(walk(l), walk(r))
+            case mp.Stride(inner=inn, stride=k) if tile_ax in inn.axes():
+                return max(k, walk(inn))
+            case mp.Modulo(inner=inn, modulo=k) if tile_ax in inn.axes():
+                return max(k, walk(inn))
+            case mp.UnaryMapping(inner=inn):
+                return walk(inn)
+            case _:
+                return 1
+
+    div = 1
+    for run in runs:
+        for nm in (run.output, *(o.name for o in run.operands)):
+            if (t := layouts.get(nm)) is None or tile_ax not in t.axes():
+                continue
+            nodes: tuple[ly.Mapping, ...] = (
+                (t.cluster, t.slice, t.element) if isinstance(t, ly.DmTensor | ly.VrfTensor)
+                else (t.cluster, t.slice, t.lane, t.element) if isinstance(t, ly.TrfTensor)
+                else (t.element,) if isinstance(t, ly.HbmTensor) else ()
+            )  # fmt: skip
+            for m_node in nodes:
+                div = max(div, walk(m_node))
+    return div
 
 
 def known_origins(visa: VisaIr) -> frozenset[str]:

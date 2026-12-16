@@ -9,9 +9,18 @@ from . import ssa
 from .ssa import SsaSchedule, SsaStep, ValId
 from .terms import OpKind
 
-__all__ = ["InputTyping", "fold_moves", "op_type_args", "pack_items", "val_uses"]
+__all__ = ["InputTyping", "fold_moves", "is_moved_arg", "op_type_args", "pack_items", "val_uses"]
 
 TYPED_DST_KINDS = frozenset({OpKind.TRANSFER, OpKind.CONTRACT, OpKind.TILE_LOAD})
+
+
+def is_moved_arg(
+    step: ssa.OpStep, arg_idx: int, val: ValId, move_map: PyMapping[ValId, ValId]
+) -> bool:
+    """Returns `True` iff tensor argument `arg_idx` (`val`) is passed by value into `step`."""
+    return (val in move_map and move_map[val] in step.outs) or (
+        OpKind.parse(step.op) is OpKind.TILE_STORE and arg_idx == 0
+    )
 
 
 def pack_items(items: tuple[str, ...]) -> str:
@@ -157,10 +166,10 @@ class InputTyping:
                         op_ty = f"{st.op}<{', '.join(targs)}>" if targs else st.op
                         lifetimes: list[str] = []
                         arg_tys: list[str] = []
-                        for a in st.args:
+                        for idx, a in enumerate(st.args):
                             if isinstance(a, ssa.IndexRef):
                                 arg_tys.append("usize")
-                            elif a.val in moves and moves[a.val] in st.outs:
+                            elif is_moved_arg(st, idx, a.val, moves):
                                 arg_tys.append(val_type[a.val])
                             else:
                                 lt = f"'{chr(ord('a') + len(lifetimes))}"

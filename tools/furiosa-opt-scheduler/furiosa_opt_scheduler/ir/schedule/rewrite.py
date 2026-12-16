@@ -85,8 +85,11 @@ def apply(
             body, hit = rewrite_tile_steps(ir.body, ax, fac, {t.name: t for t in ir.tensors}, idx)
             if hit is None:
                 return Err(Violation("Tile", f"no tiled Each for axis {ax!r}"))
+            touched = hit[2]
             tensors = tuple(
-                t if isinstance(t, ly.HbmTensor) else t.rescale(hit[1], hit[0], fac)
+                t
+                if isinstance(t, ly.HbmTensor) or (touched is not None and t.name not in touched)
+                else t.rescale(hit[1], hit[0], fac)
                 for t in ir.tensors
             )
             bad = next(

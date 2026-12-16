@@ -10,7 +10,7 @@ from ..schema import InputModel
 
 __all__ = [
     "CallerSpan", "OriginKey", "RawOperatorMeta", "RawSpan", "RawStatementMeta", "SpanPos",
-    "extract_origin", "lookup_origin",
+    "extract_origin", "lookup_axis_size", "lookup_origin",
 ]  # fmt: skip
 
 OriginKey = tuple[str, int] | str
@@ -109,6 +109,30 @@ def extract_origin(
         mapped = lookup_origin(label, (src_sp,), origin_map) if origin_map else None
         return (mapped or label, spans)
     return (fallback, spans)
+
+
+def lookup_axis_size(ax_map: Mapping[str, int] | None, tile_axis: str | None) -> int | None:
+    """Resolves dumped extent of `tile_axis` (exact, case-insensitive, or numeric-suffix stem)."""
+    if not tile_axis or not ax_map:
+        return None
+    if (exact := ax_map.get(tile_axis)) is not None and exact > 0:
+        return exact
+    low = tile_axis.lower()
+    if (
+        ci := next((sz for k, sz in ax_map.items() if k.lower() == low and sz > 0), None)
+    ) is not None:
+        return ci
+    stem = low.rstrip("0123456789")
+    if stem and stem != low:
+        return next(
+            (
+                sz
+                for k, sz in ax_map.items()
+                if sz > 0 and k.lower().startswith(stem) and k[len(stem) :].isdigit()
+            ),
+            None,
+        )
+    return None
 
 
 def lookup_origin(

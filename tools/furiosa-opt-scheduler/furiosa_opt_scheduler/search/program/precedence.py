@@ -70,7 +70,8 @@ def inner_shift_ops(
         inner = enc[-1]
         if len(enc) >= 2 and site.hoist_kind == HoistKind.INVARIANT:
             return False
-        if len(enc) < 2 and not run.operands and inner.tile is None:
+        ext_in = all(graph.producers.get(graph.resolve(o.name)) is None for o in run.operands)
+        if len(enc) < 2 and inner.tile is None and ext_in:
             return False
         if run not in inner.body or run.bind == inner.result or run.output == inner.result:
             return False
@@ -130,8 +131,7 @@ def precedence_laws(
     params: Parameters, sites: Sequence[RunSite], visa: VisaIr
 ) -> Iterator[law.Precedence]:
     """Yields dataflow, carry, loop-init, inner-barrier, phase, and acyclic VISA precedence laws."""
-    ops, tensors = params.operations, params.tensors
-    by_name: dict[str, int] = {}
+    ops, tensors, by_name = params.operations, params.tensors, dict[str, int]()
     for i, op in enumerate(ops):
         by_name.setdefault(op.named, i)
     by_bind = {site.run.bind: i for i, site in enumerate(sites)}
@@ -228,10 +228,12 @@ def precedence_laws(
                     add("ientry", p, m)
             for after in ext_cons:
                 add("iexit", m, after)
-
     for dst, site in enumerate(sites):
         prev = by_bind.get(site.prev_end_bind) if site.prev_end_bind else None
-        if prev is not None and prev != dst:
+        if prev is not None and prev != dst and not (
+            site.tiled_id is None
+            and all(int(tensors[int(u.tensor)].producer) < 0 for u in ops[dst].inputs)
+        ):  # fmt: skip
             add("phase", prev, dst)
     prev_ends = {site.prev_end_bind for site in sites if site.prev_end_bind}
     for src, site in enumerate(sites):
@@ -240,10 +242,8 @@ def precedence_laws(
             add("pclose", src, end_i)
     for edge in visa.graph.edges:
         src, dst = by_name.get(edge.source, -1), by_name.get(edge.target, -1)
-        if (
-            src >= 0 and dst >= 0 and src != dst
-            and sites[src].tiled_id == sites[dst].tiled_id and not reaches(dst, src)
-        ):  # fmt: skip
+        same_t = src >= 0 and dst >= 0 and src != dst and sites[src].tiled_id == sites[dst].tiled_id
+        if same_t and not reaches(dst, src):
             add("edge", src, dst)
     for s in range(len(params.shapes)):
         for tag, src, dst, dist, scope in edges:

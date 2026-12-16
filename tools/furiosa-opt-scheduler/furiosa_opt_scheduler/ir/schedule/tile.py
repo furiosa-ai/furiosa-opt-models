@@ -27,12 +27,12 @@ def rewrite_tile_steps(
     fac: int,
     layouts: PyMapping[str, Tensor],
     index: int | None = None,
-) -> tuple[tuple[Step, ...], tuple[int, str] | None]:
+) -> tuple[tuple[Step, ...], tuple[int, str, frozenset[str] | None] | None]:
     """Rewrites `Each(axis=ax)` tile width and inner `Run` type args to `fac`."""
     from .tree import Branch, Run
     from .tree import Each as EachNode
 
-    found, seen = list[tuple[int, str]](), [0]
+    found, seen, touched = list[tuple[int, str]](), [0], set[str]()
 
     def walk(seq: tuple[Step, ...], base: int | None, t_ax: str | None) -> tuple[Step, ...]:
         def one(s: Step) -> Step:
@@ -47,6 +47,8 @@ def rewrite_tile_steps(
             if isinstance(s, EachNode):
                 return s.model_copy(update={"body": walk(s.body, base, t_ax)})
             if isinstance(s, Run) and base is not None:
+                for nm in (*s.all_outputs(), s.bind, *(o.name for o in s.operands)):
+                    touched.update((nm, f"{nm}_scales", f"{nm}_scale"))
                 op = rewrite_tile(s.op, fac, base, t_ax)
                 ta = tuple(rewrite_tile(a, fac, base, t_ax) for a in s.type_args)
                 return s.model_copy(update={"op": op, "type_args": ta})
@@ -61,7 +63,11 @@ def rewrite_tile_steps(
 
         return tuple(one(s) for s in seq)
 
-    return walk(steps, None, None), (found[0] if found else None)
+    body = walk(steps, None, None)
+    if not found:
+        return body, None
+    scope = frozenset(touched) if index is not None else None
+    return body, (found[0][0], found[0][1], scope)
 
 
 def run_lhs_args(run: Run) -> tuple[tuple[str, ...], str]:

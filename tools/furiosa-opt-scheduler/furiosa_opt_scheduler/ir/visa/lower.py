@@ -80,15 +80,17 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
                         )  # fmt: skip
                     case (_, VisaRegion.DRAM):
                         pl = Placement.of(args.input_shape)
+                        out_b, _ = bytes_of(
+                            args.output_shape, args.output_element_type or args.input_element_type
+                        )
+                        reps = max(1, total_b // out_b) if out_b > 0 and total_b > out_b else 1
                         burst = write_burst(
                             args.input_shape, args.output_shape, args.input_element_type, slice_b
                         )
-                        return (
-                            wk.Hbm(
-                                origin, total_b, burst, wk.HbmDirection.WRITE,
-                                wk.Engine.TDMA, pl.clusters, pl.pes, pl.slices, axes=ax,
-                            ),
-                        )  # fmt: skip
+                        return (wk.Hbm(
+                            origin, total_b, burst, wk.HbmDirection.WRITE, wk.Engine.TDMA,
+                            pl.clusters, pl.pes, pl.slices, reps, axes=ax,
+                        ),)  # fmt: skip
                     case _:
                         out_b, _ = bytes_of(
                             args.output_shape, args.output_element_type or args.input_element_type

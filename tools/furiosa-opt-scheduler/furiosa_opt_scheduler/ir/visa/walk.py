@@ -9,35 +9,11 @@ from ..work import Allocation, Dpe, Edge, Item, MemorySpace, Ve
 from .arms import for_static_trips
 from .liveness import RETURN_ORIGIN
 from .lower import lower_op, sram_alloc
-from .meta import CallerSpan, OriginKey, extract_origin
+from .meta import CallerSpan, OriginKey, extract_origin, lookup_axis_size
 from .schema import RawBranch, RawFor, RawStatement, RawTensorOp, VisaOpKind
 from .tracker import LiveTracker
 
 __all__ = ["WalkState", "lookup_axis_size"]
-
-
-def lookup_axis_size(ax_map: Mapping[str, int] | None, tile_axis: str | None) -> int | None:
-    """Resolves dumped extent of `tile_axis` (exact, case-insensitive, or numeric-suffix stem)."""
-    if not tile_axis or not ax_map:
-        return None
-    if (exact := ax_map.get(tile_axis)) is not None and exact > 0:
-        return exact
-    low = tile_axis.lower()
-    if (
-        ci := next((sz for k, sz in ax_map.items() if k.lower() == low and sz > 0), None)
-    ) is not None:
-        return ci
-    stem = low.rstrip("0123456789")
-    if stem and stem != low:
-        return next(
-            (
-                sz
-                for k, sz in ax_map.items()
-                if sz > 0 and k.lower().startswith(stem) and k[len(stem) :].isdigit()
-            ),
-            None,
-        )
-    return None
 
 
 @dataclass(slots=True)
@@ -64,8 +40,15 @@ class WalkState:
     def trackers(self) -> tuple[LiveTracker, LiveTracker, LiveTracker]:
         return (self.live, self.trf_live, self.vrf_live)
 
+    @staticmethod
+    def item_weight(it: Item) -> int:
+        return (
+            it.macs if isinstance(it, Dpe) else (it.ops if isinstance(it, Ve) else it.bytes_count)
+        )
+
     def walk(self, stmts: tuple[RawStatement, ...]) -> None:
         """Walks VISA statements in order, emitting work items, edges, allocations, and lives."""
+        rt_arms: dict[str, list[tuple[int, int]]] = {}
         for stmt in stmts:
             si, self.stmt_idx = self.stmt_idx, self.stmt_idx + 1
             origin, spans = extract_origin(stmt.metadata, self.fn_name, self.origin_map)
@@ -80,8 +63,9 @@ class WalkState:
                         if alias.src in self.producers:
                             self.producers[alias.var] = self.producers[alias.src]
             elif kind.decl is not None:
-                alloc = sram_alloc(origin, kind.decl.shape, kind.decl.element_type)
-                if alloc is not None:
+                if (
+                    alloc := sram_alloc(origin, kind.decl.shape, kind.decl.element_type)
+                ) is not None:
                     self.allocs.append(alloc)
                 if (var_id := kind.decl.var) is not None:
                     self.producers[var_id] = origin
@@ -98,9 +82,33 @@ class WalkState:
                     for tr in self.trackers:
                         tr.use(rv, si, RETURN_ORIGIN)
             elif kind.for_loop is not None:
+                s_it = len(self.items)
                 self.walk_for(kind.for_loop, si)
+                if for_static_trips(kind.for_loop) is None and len(self.items) > s_it:
+                    origs = {x.origin for x in self.items[s_it:] if x.origin != self.fn_name}
+                    if len(origs) == 1:
+                        rt_arms.setdefault(next(iter(origs)), []).append((s_it, len(self.items)))
             elif kind.branch is not None:
                 self.walk_branch(kind.branch)
+        drop: set[int] = set()
+        for arms in rt_arms.values():
+            if len(arms) > 1:
+                best = max(
+                    arms,
+                    key=lambda r: (
+                        sum(self.item_weight(x) for x in self.items[r[0] : r[1]]),
+                        r[1] - r[0],
+                    ),
+                )
+                for s, e in arms:
+                    if (s, e) != best:
+                        drop.update(range(s, e))
+        if drop:
+            self.items = [x for i, x in enumerate(self.items) if i not in drop]
+            self.spans = [x for i, x in enumerate(self.spans) if i not in drop]
+            self.item_outer_trips = [
+                x for i, x in enumerate(self.item_outer_trips) if i not in drop
+            ]
 
     def walk_tensor_op(
         self, op_wrap: dict[VisaOpKind | str, RawTensorOp],
@@ -178,11 +186,6 @@ class WalkState:
         """Walks mutually exclusive `Branch` arms, keeping both arms at disjoint indices."""
         start_idx = self.stmt_idx
 
-        def item_weight(it: Item) -> int:
-            if isinstance(it, Dpe):
-                return it.macs
-            return it.ops if isinstance(it, Ve) else it.bytes_count
-
         def fork_arm(stmts: tuple[RawStatement, ...], arm_start: int) -> WalkState:
             arm = WalkState(
                 self.fn_name, self.chips, self.origin_map, producers=dict(self.producers),
@@ -206,8 +209,8 @@ class WalkState:
                 da.setdefault(alloc.origin, []).append(alloc)
         for orig in dict.fromkeys(it.origin for it in (*then_st.items, *else_st.items)):
             tl, el = t_i.get(orig, []), e_i.get(orig, [])
-            tk = (sum(item_weight(it) for it, _, _ in tl), len(tl))
-            ek = (sum(item_weight(it) for it, _, _ in el), len(el))
+            tk = (sum(self.item_weight(it) for it, _, _ in tl), len(tl))
+            ek = (sum(self.item_weight(it) for it, _, _ in el), len(el))
             for item, span, ot in tl if tk >= ek else el:
                 self.items.append(item)
                 self.spans.append(span)

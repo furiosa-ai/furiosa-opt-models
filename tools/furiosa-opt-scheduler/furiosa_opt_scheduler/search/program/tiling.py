@@ -16,6 +16,7 @@ from .footprint import (
     TileStep,
     can_rescale,
     invariant_axes,
+    max_tile_divisor,
     reg_bytes,
     scaled_dm,
     scaled_slice_dm,
@@ -92,8 +93,9 @@ def tile_candidates(
     dep = dependent_runs(each)
     if not dep or not all(can_rescale(r, base, tile_ax, each.axis, layouts) for r in dep):
         return (base,)
-    floor_t, down, cur = max(1, min_tile), list[int](), base // 2
-    while cur >= floor_t and base % cur == 0:
+    div = max_tile_divisor(dep, tile_ax, layouts)
+    floor_t, down, cur = max(1, min_tile, div), list[int](), base // 2
+    while cur >= floor_t and base % cur == 0 and cur % div == 0:
         down.append(cur)
         cur //= 2
     hi, chip = max_extent(each, envelope, tiled_count), Chip()

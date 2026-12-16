@@ -62,7 +62,14 @@ def choose_hints(program: pg.Program) -> tuple[int, ...]:
         ):
             preds[entry.consumer].add(entry.producer)
             succs[entry.producer].add(entry.consumer)
-    is_load = {i for i in range(n) if not params.operations[i].inputs and succs[i]}
+    is_load = {
+        i
+        for i in range(n)
+        if succs[i]
+        and all(
+            int(params.tensors[int(u.tensor)].producer) < 0 for u in params.operations[i].inputs
+        )
+    }
     indeg = [len(preds[i]) for i in range(n)]
     ready_comp = {i for i in range(n) if indeg[i] == 0 and i not in is_load}
     ready_load = {i for i in range(n) if indeg[i] == 0 and i in is_load}

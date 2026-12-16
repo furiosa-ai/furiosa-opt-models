@@ -126,7 +126,8 @@ class Pricing:
             channel_rate = Rate(cap, channel_rate.tolerance, hbm.peak)
         transfer = (item.bytes_count * amplification) / (channel_rate * occ)
         if item.direction.is_write and burst < hbm.write_sector:
-            transfer = transfer.max(item.bytes_count / (hbm.sub256_write_rate * occ))
+            rmw = amplification**0.5 if item.replicas > 1 else 1.0
+            transfer = transfer.max((item.bytes_count * rmw) / (hbm.sub256_write_rate * occ))
         if item.replicas > 1:
             write_bytes = item.bytes_count * item.replicas * self.pad(burst, hbm.write_sector)
             transfer = transfer.max(write_bytes / (hbm.sequential * occ))

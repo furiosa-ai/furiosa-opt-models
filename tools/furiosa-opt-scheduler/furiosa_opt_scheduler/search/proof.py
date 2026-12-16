@@ -125,11 +125,9 @@ def check_realization(
     def normalize(steps: tuple[Step, ...]) -> tuple[Step, ...]:
         out: list[Step] = []
         for s in steps:
-            if (
-                isinstance(s, Run) and s.synthesized_dst and s.dst_tensor
-                and s.dst_tensor != s.output and s.dst_tensor in got_t and s.output in exp_t
-            ):  # fmt: skip
-                alias_map[s.output] = s.dst_tensor
+            if isinstance(s, Run) and s.dst_tensor:
+                if s.dst_tensor != s.output and s.dst_tensor in got_t and s.output in exp_t:
+                    alias_map[s.output] = s.dst_tensor
                 out.append(s.model_copy(update={"dst_tensor": None}))
             elif isinstance(s, Each):
                 out.append(s.model_copy(update={"body": normalize(s.body)}))
@@ -141,7 +139,7 @@ def check_realization(
                 out.append(s)
         return tuple(out)
 
-    if normalize(emitted.body) != expected.body:
+    if normalize(emitted.body) != normalize(expected.body):
         viols.append(Violation("emitted body diverges from derivation replay", "realization.body"))
 
     def flat_runs(steps: tuple[Step, ...]) -> list[Run]:

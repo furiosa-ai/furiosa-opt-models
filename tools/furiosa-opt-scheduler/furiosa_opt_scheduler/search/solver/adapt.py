@@ -148,7 +148,11 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
         budget_seconds=max(0.05, budget.microseconds * 1e-6),
         scale=program.objective.scale,
         hint_choices=choose_hints(program),
-        deferred_ops=frozenset(i for i, op in enumerate(params.operations) if not op.inputs),
+        deferred_ops=frozenset(
+            i
+            for i, op in enumerate(params.operations)
+            if all(int(params.tensors[int(u.tensor)].producer) < 0 for u in op.inputs)
+        ),
         inner_shift_ops=frozenset(i for i, op in enumerate(params.operations) if op.inner_shift),
         metric=program.objective.metric,
         layers=program.objective.layers,

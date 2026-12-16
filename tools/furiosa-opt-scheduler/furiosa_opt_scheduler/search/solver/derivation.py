@@ -10,6 +10,7 @@ from ...ir.schedule.layout import DmTensor, HbmTensor, TrfTensor, VrfTensor
 from ...ir.work import ComputeUnit, MemorySpace
 from ...result import Err
 from ..program import Assignment, Program
+from ..program import coalesce as cl
 from ..program import projection as pj
 from . import plans as pl
 from .plans import PlanMap, RunPlan, is_shifted_each, lookup_plan, loop_shifts
@@ -134,6 +135,7 @@ def lower_derivation(
                 emit_mat(s.else_body)
 
     emit_mat(cur.body)
+    cl.emit_input_transfers(cur, {k: p.choice for k, p in plans.items()}, machine, emit)
 
     seen_each: dict[tuple[str, str], int] = {}
 
