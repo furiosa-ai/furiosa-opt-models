@@ -19,6 +19,7 @@ use furiosa_opt_models::modules::language::Greedy;
 use furiosa_opt_models::ops::index::copy;
 use furiosa_opt_models::ops::index::gather::Gather;
 use furiosa_opt_models::ops::linear::{Affine, Linear, Unrounded};
+use furiosa_opt_models::ops::normalization::Spread;
 use furiosa_opt_models::ops::pointwise::activation::{Exp, ExpBelow, Gelu, Relu};
 use furiosa_opt_models::ops::pointwise::cast::Cast;
 use furiosa_opt_models::ops::pointwise::multiply::{Divide, Multiply, Subtract};
