@@ -19,7 +19,7 @@ use furiosa_opt_models::modules::language::{DenseGreedy, Greedy};
 use furiosa_opt_models::ops::index::copy;
 use furiosa_opt_models::ops::index::gather::Gather;
 use furiosa_opt_models::ops::linear::{Affine, Linear, Unrounded};
-use furiosa_opt_models::ops::normalization::Spread;
+use furiosa_opt_models::ops::normalization::{Cluster, Element, FeatureSlices, Spread};
 use furiosa_opt_models::ops::pointwise::activation::{Exp, ExpBelow, Gelu, Relu};
 use furiosa_opt_models::ops::pointwise::cast::Cast;
 use furiosa_opt_models::ops::pointwise::multiply::{Divide, Multiply, Subtract};
@@ -34,6 +34,15 @@ use std::ops::Range;
 
 /// FP32 rows of `W` channels.
 type Wide<R, W> = HbmTensor<f32, Chip, m![R, W]>;
+
+/// A span's dynamically selected codec rows, named as a row axis for dense projection.
+#[derive(Clone, Debug)]
+struct CodedRows<S>(PhantomData<S>);
+
+impl<S: Span> AxisName for CodedRows<S> {
+    const NAME: Ident = Ident::new("CodedRows");
+    const SIZE: usize = S::Coded::SIZE;
+}
 
 #[derive(Debug)]
 struct StepFailure {
@@ -601,7 +610,8 @@ async fn pick<S: Span>(
     rows: &Signal<S::Coded, Code>,
     ranks: &HbmTensor<i32, Chip, m![Entries]>,
 ) -> io::Result<Vec<i32>> {
-    let input: Spread<Code, S::Coded> = rows.to_dm(&mut device.tdma);
+    let input: Spread<Code, CodedRows<S>> =
+        rows.to_dm::<Cluster, FeatureSlices<Code>, Element<Code, CodedRows<S>>>(&mut device.tdma);
     let head = DenseGreedy::new(Greedy::new(
         Affine::new(&codebook.weight, &codebook.bias),
         Argmax::<Entries, Chip, _>::new(ranks),
@@ -610,7 +620,7 @@ async fn pick<S: Span>(
         .forward(device, (), &mut (), &input)
         .await?;
     selected
-        .to_host::<m![S::Coded]>(&mut device.pdma)
+        .to_host::<m![{ Symbol<S::Coded> }]>(&mut device.pdma)
         .await
         .map(|indices| indices.into_vec())
         .map_err(io::Error::other)

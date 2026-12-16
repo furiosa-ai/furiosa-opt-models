@@ -39,11 +39,6 @@ const QWEN3_TTS_1_7B: Published = Published::new(
     "fd4b254389122332181a7c3db7f27e918eec64e3",
 );
 
-/// The reference outputs of `QWEN3_TTS_1_7B`: Transformers' greedy voice clone of "Hello, this is a
-/// test." in English from a clip's speaker embedding, its talker's input rows, the prompt's and
-/// then one a frame, each frame's sixteen codebook entries and its BF16 scores of the first.
-const REFERENCE: &str = "references/Qwen--Qwen3-TTS-12Hz-1.7B-Base@fd4b254";
-
 /// The codec pad, the token of a row whose input row the caller gives.
 const PAD: i32 = 2148;
 
@@ -207,21 +202,23 @@ fn snapshot((repo, revision): (&str, &str), include: &[&str]) -> PathBuf {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-/// The bytes of the reference file `name`, where `FURIOSA_OPT_REFERENCES` holds the release.
-fn reference(name: &str) -> Vec<u8> {
-    let root = std::env::var_os("FURIOSA_OPT_REFERENCES")
-        .filter(|root| !root.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let cache = std::env::var_os("XDG_CACHE_HOME")
-                .filter(|cache| !cache.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache")))
-                .expect("XDG_CACHE_HOME or HOME is set");
-            cache.join("furiosa-opt-models")
-        });
-    let path = root.join(REFERENCE).join(name);
-    std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+/// The checked-in, compact reference file `name` for the pinned TTS checkpoint.
+fn reference(name: &str) -> &'static [u8] {
+    match name {
+        "inputs.safetensors" => include_bytes!("reference/qwen3_tts/fixtures/inputs.safetensors"),
+        "outputs.safetensors" => {
+            include_bytes!("reference/qwen3_tts/fixtures/outputs.safetensors")
+        }
+        "text.safetensors" => include_bytes!("reference/qwen3_tts/fixtures/text.safetensors"),
+        "speaker.safetensors" => {
+            include_bytes!("reference/qwen3_tts/fixtures/speaker.safetensors")
+        }
+        "encoder.safetensors" => {
+            include_bytes!("reference/qwen3_tts/fixtures/encoder.safetensors")
+        }
+        "codec.safetensors" => include_bytes!("reference/qwen3_tts/fixtures/codec.safetensors"),
+        _ => panic!("unknown Qwen3-TTS reference file {name}"),
+    }
 }
 
 /// The I32 values of the tensor `name` of a reference file.
@@ -298,7 +295,6 @@ fn assert_reference(got: &[bf16], want: &[bf16], name: &str) {
 /// the prompt's last row and at each frame's but the last, the first codebook entry Transformers
 /// picks, or one its BF16 scores tie with.
 #[test]
-#[ignore = "opens a device"]
 fn picks_each_frame_as_transformers() {
     let (inputs, outputs) = (
         reference("inputs.safetensors"),
@@ -414,7 +410,6 @@ fn agree(
 /// talker's hidden row of the frame and then Transformers' entries one a call, picks most later
 /// codebooks' entries as Transformers does, and each other one among Transformers' near-ties.
 #[test]
-#[ignore = "opens a device"]
 fn predicts_each_codebook_as_transformers() {
     let outputs = reference("outputs.safetensors");
     let outputs = SafeTensors::deserialize(&outputs).unwrap();
@@ -484,7 +479,6 @@ fn predicts_each_codebook_as_transformers() {
 
 /// The speaker's text projection has one finite row, and its frame rows match Transformers.
 #[test]
-#[ignore = "opens a device"]
 fn projects_text_and_frame_rows_as_transformers() {
     let inputs = reference("inputs.safetensors");
     let inputs = SafeTensors::deserialize(&inputs).unwrap();
@@ -534,7 +528,6 @@ fn projects_text_and_frame_rows_as_transformers() {
 
 /// The speaker encoder maps the shortest accepted silent clip to one finite BF16 embedding row.
 #[test]
-#[ignore = "opens a device"]
 fn embeds_a_short_clip_as_one_speaker_row() {
     let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
@@ -556,7 +549,6 @@ fn embeds_a_short_clip_as_one_speaker_row() {
 
 /// One fixture codec frame decodes to 1920 finite samples in the expected [-1, 1] range.
 #[test]
-#[ignore = "opens a device"]
 fn decodes_a_fixture_frame_to_one_finite_waveform_frame() {
     let outputs = reference("outputs.safetensors");
     let outputs = SafeTensors::deserialize(&outputs).unwrap();
@@ -624,7 +616,6 @@ async fn download(device: &mut Device, buffer: &HbmBuffer, bytes: usize) -> Vec<
 /// predictor picks from the device talker's own hidden row and its own earlier picks, are
 /// Transformers' up to a frame's first near-tie.
 #[test]
-#[ignore = "opens a device"]
 fn speaks_each_frame_as_transformers() {
     let (inputs, outputs) = (
         reference("inputs.safetensors"),
@@ -791,7 +782,6 @@ fn speaks_each_frame_as_transformers() {
 /// Transformers' and the sums of Transformers' rows its own; and each frame's, its sixteen entries'
 /// rows summed in FP32 and rounded once, then its text row added, as Transformers sums them.
 #[test]
-#[ignore = "opens a device"]
 fn builds_the_rows_as_transformers() {
     let (inputs, outputs, text) = (
         reference("inputs.safetensors"),
@@ -933,12 +923,11 @@ fn builds_the_rows_as_transformers() {
     });
 }
 
-/// The speaker encoder turns official qwen-tts's mel frames of an 8.5 s clip into its FP32 stages
+/// The speaker encoder turns official qwen-tts's mel frames of a 0.5 s clip into its FP32 stages
 /// and speaker embedding: each block's live rows, the aggregation's, the attentive mean and
 /// standard deviation, then the embedding, as BF16 runs of Transformers' encoder come close to its
 /// FP32 run.
 #[test]
-#[ignore = "opens a device"]
 fn encodes_the_speaker_as_transformers() {
     use furiosa_opt_engine::speech::speaker;
     use furiosa_opt_models::models::decoder::attention::qwen3_tts::speaker::SpeakerEncoder;
@@ -987,11 +976,10 @@ fn encodes_the_speaker_as_transformers() {
     });
 }
 
-/// The speech tokenizer's encoder turns a 5 s clip into qwen-tts stages with BF16 weights and
+/// The speech tokenizer's encoder turns a 0.5 s clip into qwen-tts stages with BF16 weights and
 /// convolution inputs: SEANet's frames, the transformer's and the downsampled codec frames close
 /// to them, and the codes of most frames alike, every codebook's first code nearly always.
 #[test]
-#[ignore = "opens a device"]
 fn encodes_the_reference_as_transformers() {
     use furiosa_opt_engine::speech::encoder;
     use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::Encoder;
@@ -1093,7 +1081,6 @@ fn encodes_the_reference_as_transformers() {
 /// The speech decoder past its transformer on a device, fed BF16 Transformers' transformer rows,
 /// gives each later stage's rows within a cosine of 0.99 of the BF16 reference.
 #[test]
-#[ignore = "opens a device"]
 fn decodes_the_latents_as_transformers() {
     use furiosa_opt_engine::speech::qwen3_tts::{
         self as speech, First, Fourth, Rows1, Rows2, Rows3, Rows4, Second, Signal, Third,
@@ -1239,7 +1226,6 @@ fn decodes_the_latents_as_transformers() {
 /// The whole speech decoder on a device turns the reference codes into each stage Transformers
 /// computes with BF16 weights and activations, within a cosine of 0.99 of the BF16 reference.
 #[test]
-#[ignore = "opens a device"]
 fn decodes_the_codes_as_transformers() {
     use furiosa_opt_engine::speech::qwen3_tts::{self as speech, Quantized, Signal};
     use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::front::{GROUPS, Picks};

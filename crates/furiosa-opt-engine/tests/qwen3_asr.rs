@@ -28,10 +28,6 @@ const QWEN3_ASR_1_7B: Published = Published::new(
     "bcd2b5b7f32b480ab5790554cfa8347f246a14f3",
 );
 
-/// The reference outputs of `QWEN3_ASR_1_7B`: the processor's prompt for the pinned LibriSpeech
-/// clip, the audio rows Transformers' tower and projector compute of it, and its greedy transcript.
-const REFERENCE: &str = "references/Qwen--Qwen3-ASR-1.7B-hf@bcd2b5b";
-
 /// The prompt's `<|audio_pad|>` token, whose rows the audio rows replace.
 const AUDIO: i32 = 151676;
 
@@ -104,11 +100,18 @@ fn snapshot((repo, revision): (&str, &str), include: &[&str]) -> PathBuf {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-/// The bytes of the reference file `name`, where `FURIOSA_OPT_REFERENCES` holds the release.
-fn reference(name: &str) -> Vec<u8> {
-    let root = std::env::var("FURIOSA_OPT_REFERENCES").expect("FURIOSA_OPT_REFERENCES is set");
-    let path = PathBuf::from(root).join(REFERENCE).join(name);
-    std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
+/// The checked-in, compact reference file `name` for the pinned ASR checkpoint.
+fn reference(name: &str) -> &'static [u8] {
+    match name {
+        "inputs.safetensors" => include_bytes!("reference/qwen3_asr/fixtures/inputs.safetensors"),
+        "outputs.safetensors" => {
+            include_bytes!("reference/qwen3_asr/fixtures/outputs.safetensors")
+        }
+        "encoder.safetensors" => {
+            include_bytes!("reference/qwen3_asr/fixtures/encoder.safetensors")
+        }
+        _ => panic!("unknown Qwen3-ASR reference file {name}"),
+    }
 }
 
 /// The I32 values of the tensor `name` of a reference file.
@@ -155,7 +158,6 @@ async fn token(device: &mut Device, tokens: HbmTensor) -> i32 {
 /// placeholder's row replaced by Transformers' audio row, continues it with Transformers' greedy
 /// transcript.
 #[test]
-#[ignore = "opens a device"]
 fn transcribes_the_clip_as_transformers() {
     let (inputs, outputs) = (
         reference("inputs.safetensors"),
@@ -264,7 +266,6 @@ fn relative_rms(got: &[f32], want: &[f32]) -> f64 {
 /// The tower's convolutions, flattening and positions on a device turn the clip's mel frames into
 /// the rows Transformers' do, each within a cosine of 0.999.
 #[test]
-#[ignore = "opens a device"]
 fn embeds_the_clip_as_transformers() {
     use furiosa_opt_engine::vision_language::qwen3_asr::{self as engine, Embedded, Frames, Times};
     use furiosa_opt_models::models::vision_language::qwen3_asr::audio::{Eight, Frontend, Width};
@@ -338,7 +339,6 @@ fn mel_frames(inputs: &SafeTensors<'_>) -> Vec<u8> {
 /// into audio rows within a cosine of 0.998 of Transformers', and the text model fed them
 /// transcribes the clip as Transformers does: the whole of Qwen3-ASR on the device.
 #[test]
-#[ignore = "opens a device"]
 fn transcribes_the_clip_from_its_mel_frames() {
     use furiosa_opt_engine::registry::Model;
     use furiosa_opt_engine::vision_language::Audio;

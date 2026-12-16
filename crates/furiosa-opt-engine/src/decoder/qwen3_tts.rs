@@ -91,7 +91,7 @@ impl Module<&HbmTensor<bf16, Chip, m![Picks, Spoken]>, (), &mut ()> for SumCodeb
             .vector_final()
             .cast::<bf16, m![Spoken % 8 # 16]>()
             .commit_trim::<m![Spoken % 8]>()
-            .commit();
+            .commit::<m![Block, Spoken]>();
         let mut output = HbmTensor::<bf16, Chip, m![Block, Spoken]>::new();
         reduced
             .view()

@@ -345,38 +345,29 @@ def capture_talker(
         )
     rest = rest[: frame_count * 15].reshape(frame_count, 15, -1)
 
-    save(
-        destination / "inputs.safetensors",
-        {
-            **(
-                {"prefill": torch.tensor([prefill_text.shape[1]], dtype=torch.int32)}
-                if not suffix
-                else {}
-            ),
-            f"talker_inputs{suffix}": talker_inputs.to(torch.bfloat16),
-        },
-        merge=bool(suffix),
-    )
-    save(
-        destination / "outputs.safetensors",
-        {
-            f"codes{suffix}": codes.to(torch.int32),
-            f"first_scores{suffix}": first.to(torch.bfloat16),
-            f"rest_scores{suffix}": rest.to(torch.bfloat16),
-            f"talker_hidden{suffix}": hidden.to(torch.bfloat16),
-        },
-        merge=bool(suffix),
-    )
-    save(
-        destination / "text.safetensors",
-        {
-            **({"text_ids": ids.squeeze(0).to(torch.int32)} if not suffix else {}),
-            f"trailing{suffix}": trailing.squeeze(0).to(torch.bfloat16),
-            f"tts_bos{suffix}": tts_bos.squeeze(0).squeeze(0).to(torch.bfloat16),
-            f"tts_pad{suffix}": tts_pad.squeeze(0).squeeze(0).to(torch.bfloat16),
-        },
-        merge=bool(suffix),
-    )
+    if suffix:
+        input_tensors = {"talker_inputs_bf16": talker_inputs.to(torch.bfloat16)}
+        output_tensors = {
+            "codes_bf16": codes.to(torch.int32),
+            "first_scores_bf16": first.to(torch.bfloat16),
+            "rest_scores_bf16": rest.to(torch.bfloat16),
+            "talker_hidden_bf16": hidden.to(torch.bfloat16),
+        }
+        text_tensors = {
+            "trailing_bf16": trailing.squeeze(0).to(torch.bfloat16),
+            "tts_bos_bf16": tts_bos.squeeze(0).squeeze(0).to(torch.bfloat16),
+            "tts_pad_bf16": tts_pad.squeeze(0).squeeze(0).to(torch.bfloat16),
+        }
+    else:
+        input_tensors = {"prefill": torch.tensor([prefill_text.shape[1]], dtype=torch.int32)}
+        output_tensors = {
+            "codes": codes.to(torch.int32),
+            "first_scores": first.to(torch.bfloat16),
+        }
+        text_tensors = {"text_ids": ids.squeeze(0).to(torch.int32)}
+    save(destination / "inputs.safetensors", input_tensors, merge=bool(suffix))
+    save(destination / "outputs.safetensors", output_tensors, merge=bool(suffix))
+    save(destination / "text.safetensors", text_tensors, merge=bool(suffix))
     return codes
 
 
@@ -412,8 +403,11 @@ def main() -> None:
     # The qwen-tts tokenizer is a plain wrapper, so its AutoModel is not covered by eval() above.
     model.model.speech_tokenizer.model.eval()
 
-    voice = waveform(8.5)
-    source = waveform(5.0)
+    # Keep every intermediate stage comparison while keeping checked-in test data compact. The
+    # speaker encoder still sees dozens of frames, and the speech tokenizer still sees multiple
+    # codec frames, which exercises their temporal paths without storing minutes of activations.
+    voice = waveform(0.5)
+    source = waveform(0.5)
     codes = capture_talker(model, voice, args.output)
     capture_codec(model, codes, args.output)
     capture_speaker(model, voice, args.output)
@@ -443,7 +437,12 @@ def main() -> None:
         "tag": f"references/{REFERENCE_TAG}",
         "model": REPOSITORY,
         "revision": REVISION,
-        "waveform": "float32 chirp: 135 Hz + 18 Hz/s sweep and second harmonic; 24 kHz",
+        "waveform": {
+            "kind": "float32 chirp: 135 Hz + 18 Hz/s sweep and second harmonic",
+            "sample_rate": SAMPLE_RATE,
+            "speaker_seconds": 0.5,
+            "speech_tokenizer_seconds": 0.5,
+        },
         "capture_command": " ".join([sys.executable, *sys.argv]),
         "software": {
             name: importlib.metadata.version(name)
