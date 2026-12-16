@@ -16,6 +16,7 @@ mod normalization;
 pub mod positions;
 mod readout;
 mod residual;
+pub mod sampling;
 pub mod stages;
 
 /// The complete 14B transformer, including each block's learned modulation.

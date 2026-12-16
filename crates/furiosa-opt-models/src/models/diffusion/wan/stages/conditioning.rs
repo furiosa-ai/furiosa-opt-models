@@ -1,6 +1,7 @@
 use super::super::attention::{PromptRows, Rows};
 use super::super::modulation::{FeaturePart, Table};
 use super::super::residual::{ShiftScale, Shifts};
+use super::super::sampling::Steps;
 use super::super::{Chips, FREQUENCY, Hidden, TEXT};
 use super::Bf16Projection;
 use crate::load::{Context, Load, LoadError, Named};
@@ -11,6 +12,7 @@ use crate::ops::pointwise::{
     cast::convert,
 };
 use crate::tensor::form::split::{Sides, Stacked};
+use crate::tensor::memory::alias;
 use crate::{Module, Op};
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -199,6 +201,20 @@ impl Op<&StepInput> for Conditioning {
 }
 
 impl Timestep {
+    /// Split the schedule storage without copying device data.
+    pub fn rows(schedule: Schedule, steps: Steps) -> impl Iterator<Item = io::Result<Self>> {
+        let embedding = schedule.0.into_buffer();
+        let projected = schedule.1.into_buffer();
+        let width = Hidden::SIZE * size_of::<bf16>();
+        let terms = BlockTerms::SIZE * width;
+        (0..steps.count()).map(move |row| {
+            Ok(Self {
+                embedding: alias(&embedding, row * width..(row + 1) * width)?,
+                projected: alias(&projected, row * terms..(row + 1) * terms)?,
+            })
+        })
+    }
+
     fn block_term(&self, device: &mut Device, term: usize) -> FeaturePart<bf16> {
         self.projected
             .view()
