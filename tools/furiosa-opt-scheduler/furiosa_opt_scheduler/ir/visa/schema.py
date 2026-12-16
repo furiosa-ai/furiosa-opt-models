@@ -12,7 +12,7 @@ from ..mapping import Mapping, Scalar
 from ..schema import InputModel
 from .broadcast import RawBroadcastSpec as BcastSpec
 from .broadcast import RawContractionArgs, RawTransposeArgs, RawVeArgs, RawVeSignature
-from .span import RawStatementMeta
+from .span import RawOperatorMeta, RawStatementMeta
 from .ve import (
     RawAlias,
     RawLaunchConfig,
@@ -27,7 +27,7 @@ from .ve import (
 __all__ = [
     "IN_SLICE_AXES", "SLICE_AXES", "RawAlias", "RawBranch", "RawContractionArgs", "RawDecl",
     "RawFetchArgs", "RawFor", "RawForBound", "RawIntConst", "RawLaunchConfig", "RawOpArgs",
-    "RawOutputSpec", "RawPhi", "RawRedistSource", "RawResultRef", "RawReturn",
+    "RawOperatorMeta", "RawOutputSpec", "RawPhi", "RawRedistSource", "RawResultRef", "RawReturn",
     "RawScalarFromTensor", "RawStatement", "RawStatementKind", "RawTensorOp", "RawTransposeArgs",
     "RawVeArgs", "RawVeSignature", "RawVisaDocument", "RawVisaFunction", "RawVisaShape",
     "RawWriteView", "VisaAxisLevel", "VisaBroadcast", "VisaOpKind", "VisaRegion",

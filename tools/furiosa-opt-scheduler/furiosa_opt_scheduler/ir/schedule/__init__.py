@@ -1,6 +1,7 @@
 """Schedule AST schema, tensor layouts, and Rust `forward<S>` unquoter."""
 
-from . import format, layout, method, rewrite
+from . import bridge, format, layout, method, rewrite, ssa
+from .bridge import to_schedule_ir
 from .format import render_tensor_type
 from .layout import SwitchConfig, Tensor
 from .method import (
@@ -19,6 +20,27 @@ from .method import (
     legal_op_units,
     method_tu,
     to_contract_method,
+)
+from .ssa import (
+    BranchStep,
+    CarryEdge,
+    End,
+    FoldStep,
+    IndexRef,
+    Loop,
+    LoopIndex,
+    MergeEdge,
+    OpStep,
+    ScaledTensor,
+    SsaSchedule,
+    SsaStep,
+    SsaTensor,
+    Start,
+    StepId,
+    StepOperand,
+    TensorRef,
+    ValId,
+    export_schema,
 )
 from .terms import (
     Access,
@@ -44,52 +66,15 @@ from .tree import Branch, Each, Run, ScheduleIr, Step, Tu
 from .unquote import unquote
 
 __all__ = [
-    "Access",
-    "At",
-    "AxisBinding",
-    "Branch",
-    "BranchGuard",
-    "BranchReason",
-    "CapacityReason",
-    "ClusterSwapMethod",
-    "ContractDirect",
-    "ContractMethod",
-    "ContractSwitch",
-    "CountDecl",
-    "CountLe",
-    "CrossoverReason",
-    "DirectMethod",
-    "Dma",
-    "Each",
-    "ExecMethod",
-    "HbmMulticastMethod",
-    "Index",
-    "IndexEq",
-    "IteratorKind",
-    "OpKind",
-    "OpRole",
-    "Operand",
-    "PdmaMethod",
-    "Position",
-    "Run",
-    "ScheduleIr",
-    "SlotReason",
-    "Step",
-    "SwitchConfig",
-    "SwitchMethod",
-    "TdmaMethod",
-    "Tensor",
-    "Tu",
-    "format",
-    "is_dma_method",
-    "layout",
-    "legal_op_units",
-    "method",
-    "method_tu",
-    "render_tensor_type",
-    "resolve_tile_axis",
-    "rewrite",
-    "tile_axis_keys",
-    "to_contract_method",
-    "unquote",
-]
+    "Access", "At", "AxisBinding", "Branch", "BranchGuard", "BranchReason", "BranchStep",
+    "CapacityReason", "CarryEdge", "ClusterSwapMethod", "ContractDirect", "ContractMethod",
+    "ContractSwitch", "CountDecl", "CountLe", "CrossoverReason", "DirectMethod", "Dma", "Each",
+    "End", "ExecMethod", "FoldStep", "HbmMulticastMethod", "Index", "IndexEq", "IndexRef",
+    "IteratorKind", "Loop", "LoopIndex", "MergeEdge", "OpKind", "OpRole", "OpStep", "Operand",
+    "PdmaMethod", "Position", "Run", "ScaledTensor", "ScheduleIr", "SlotReason", "SsaSchedule",
+    "SsaStep", "SsaTensor", "Start", "Step", "StepId", "StepOperand", "SwitchConfig",
+    "SwitchMethod", "TdmaMethod", "Tensor", "TensorRef", "Tu", "ValId", "bridge",
+    "export_schema", "format", "is_dma_method", "layout", "legal_op_units", "method", "method_tu",
+    "render_tensor_type", "resolve_tile_axis", "rewrite", "ssa", "tile_axis_keys",
+    "to_contract_method", "to_schedule_ir", "unquote",
+]  # fmt: skip

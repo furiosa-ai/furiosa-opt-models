@@ -14,6 +14,7 @@ from ...structures import break_cycles
 from ..schema import ParseError
 from ..work import Allocation, Edge, Graph, Item, MemorySpace
 from .liveness import DmLive
+from .profile import LeafWork, Profile
 from .schema import RawVisaDocument
 from .span import CallerSpan, OriginKey, lookup_origin, match_run_origins, pick_callsite
 from .walk import WalkState, lookup_axis_size
@@ -21,7 +22,7 @@ from .walk import WalkState, lookup_axis_size
 if TYPE_CHECKING:
     from ..schedule.tree import Run
 
-__all__ = ["VisaIr", "acyclic_edges", "load"]
+__all__ = ["LeafWork", "Profile", "VisaIr", "acyclic_edges", "load"]
 
 
 def acyclic_edges(edges: Sequence[Edge]) -> tuple[Edge, ...]:

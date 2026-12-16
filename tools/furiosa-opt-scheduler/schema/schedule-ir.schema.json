@@ -1,0 +1,2920 @@
+{
+  "$defs": {
+    "At": {
+      "additionalProperties": false,
+      "properties": {
+        "index": {
+          "title": "Index",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "At",
+          "default": "At",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "index"
+      ],
+      "title": "At",
+      "type": "object"
+    },
+    "BranchStep": {
+      "additionalProperties": false,
+      "description": "Runtime threshold branch with typed `inputs` and SSA `merges`.",
+      "properties": {
+        "axis": {
+          "minLength": 1,
+          "title": "Axis",
+          "type": "string"
+        },
+        "else_body": {
+          "default": [],
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "Branch": "#/$defs/BranchStep",
+                "Fold": "#/$defs/FoldStep",
+                "Op": "#/$defs/OpStep"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/OpStep"
+              },
+              {
+                "$ref": "#/$defs/FoldStep"
+              },
+              {
+                "$ref": "#/$defs/BranchStep"
+              }
+            ]
+          },
+          "title": "Else Body",
+          "type": "array"
+        },
+        "inputs": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Inputs",
+          "type": "array"
+        },
+        "kind": {
+          "const": "Branch",
+          "default": "Branch",
+          "title": "Kind",
+          "type": "string"
+        },
+        "merges": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/MergeEdge"
+          },
+          "title": "Merges",
+          "type": "array"
+        },
+        "then_body": {
+          "default": [],
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "Branch": "#/$defs/BranchStep",
+                "Fold": "#/$defs/FoldStep",
+                "Op": "#/$defs/OpStep"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/OpStep"
+              },
+              {
+                "$ref": "#/$defs/FoldStep"
+              },
+              {
+                "$ref": "#/$defs/BranchStep"
+              }
+            ]
+          },
+          "title": "Then Body",
+          "type": "array"
+        },
+        "threshold": {
+          "minimum": 0,
+          "title": "Threshold",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "axis",
+        "threshold"
+      ],
+      "title": "BranchStep",
+      "type": "object"
+    },
+    "Broadcast": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Broadcast",
+          "default": "Broadcast",
+          "title": "Kind",
+          "type": "string"
+        },
+        "size": {
+          "minimum": 1,
+          "title": "Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "size"
+      ],
+      "title": "Broadcast",
+      "type": "object"
+    },
+    "Broadcast01": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Broadcast01",
+          "default": "Broadcast01",
+          "title": "Kind",
+          "type": "string"
+        },
+        "slice0": {
+          "minimum": 1,
+          "title": "Slice0",
+          "type": "integer"
+        },
+        "slice1": {
+          "minimum": 1,
+          "title": "Slice1",
+          "type": "integer"
+        },
+        "time0": {
+          "minimum": 1,
+          "title": "Time0",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slice1",
+        "slice0",
+        "time0"
+      ],
+      "title": "Broadcast01",
+      "type": "object"
+    },
+    "Broadcast1": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Broadcast1",
+          "default": "Broadcast1",
+          "title": "Kind",
+          "type": "string"
+        },
+        "slice0": {
+          "minimum": 1,
+          "title": "Slice0",
+          "type": "integer"
+        },
+        "slice1": {
+          "minimum": 1,
+          "title": "Slice1",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slice1",
+        "slice0"
+      ],
+      "title": "Broadcast1",
+      "type": "object"
+    },
+    "CarryEdge": {
+      "additionalProperties": false,
+      "description": "Loop-carried SSA edge threading `init -> param -> result -> out`.",
+      "properties": {
+        "init": {
+          "minimum": 0,
+          "title": "Init",
+          "type": "integer"
+        },
+        "out": {
+          "minimum": 0,
+          "title": "Out",
+          "type": "integer"
+        },
+        "param": {
+          "minimum": 0,
+          "title": "Param",
+          "type": "integer"
+        },
+        "result": {
+          "minimum": 0,
+          "title": "Result",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "init",
+        "param",
+        "result",
+        "out"
+      ],
+      "title": "CarryEdge",
+      "type": "object"
+    },
+    "ClusterSwapMethod": {
+      "additionalProperties": false,
+      "description": "Cross-cluster exchange via cluster ring switch and TDMA.",
+      "properties": {
+        "kind": {
+          "const": "ClusterSwap",
+          "default": "ClusterSwap",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "title": "ClusterSwapMethod",
+      "type": "object"
+    },
+    "ComputeUnit": {
+      "enum": [
+        "Main",
+        "Sub"
+      ],
+      "title": "ComputeUnit",
+      "type": "string"
+    },
+    "CustomBroadcast": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "CustomBroadcast",
+          "default": "CustomBroadcast",
+          "title": "Kind",
+          "type": "string"
+        },
+        "ring_size": {
+          "minimum": 2,
+          "title": "Ring Size",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "ring_size"
+      ],
+      "title": "CustomBroadcast",
+      "type": "object"
+    },
+    "DirectMethod": {
+      "additionalProperties": false,
+      "description": "Compute execution on a tensor unit (`Main` or `Sub`) with direct operand reads.",
+      "properties": {
+        "kind": {
+          "const": "Direct",
+          "default": "Direct",
+          "title": "Kind",
+          "type": "string"
+        },
+        "tu": {
+          "$ref": "#/$defs/ComputeUnit"
+        }
+      },
+      "required": [
+        "tu"
+      ],
+      "title": "DirectMethod",
+      "type": "object"
+    },
+    "DmTensor": {
+      "additionalProperties": false,
+      "description": "Exact mirror of `DmTensor<D, Chip, Cluster, Slice, Element>`.",
+      "properties": {
+        "chip": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Chip"
+        },
+        "cluster": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Cluster"
+        },
+        "element": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Element"
+        },
+        "kind": {
+          "const": "Dm",
+          "default": "Dm",
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "scalar": {
+          "$ref": "#/$defs/Scalar"
+        },
+        "slice": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Slice"
+        }
+      },
+      "required": [
+        "name",
+        "scalar",
+        "chip",
+        "cluster",
+        "slice",
+        "element"
+      ],
+      "title": "DmTensor",
+      "type": "object"
+    },
+    "DpeTensor": {
+      "additionalProperties": false,
+      "description": "Exact mirror of `DpeTensor<D, Chip, Cluster, Slice, Time, Lane, Packet>`.",
+      "properties": {
+        "chip": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Chip"
+        },
+        "cluster": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Cluster"
+        },
+        "kind": {
+          "const": "Dpe",
+          "default": "Dpe",
+          "title": "Kind",
+          "type": "string"
+        },
+        "lane": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Lane"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "packet": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Packet"
+        },
+        "scalar": {
+          "$ref": "#/$defs/Scalar"
+        },
+        "slice": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Slice"
+        },
+        "time": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Time"
+        }
+      },
+      "required": [
+        "name",
+        "scalar",
+        "chip",
+        "cluster",
+        "slice",
+        "time",
+        "lane",
+        "packet"
+      ],
+      "title": "DpeTensor",
+      "type": "object"
+    },
+    "End": {
+      "additionalProperties": false,
+      "properties": {
+        "axis": {
+          "minLength": 1,
+          "title": "Axis",
+          "type": "string"
+        },
+        "kind": {
+          "const": "End",
+          "default": "End",
+          "title": "Kind",
+          "type": "string"
+        },
+        "off": {
+          "default": 0,
+          "title": "Off",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "axis"
+      ],
+      "title": "End",
+      "type": "object"
+    },
+    "FoldStep": {
+      "additionalProperties": false,
+      "description": "Structured loop over `axis` from `start` to `end` with typed SSA `carries`.",
+      "properties": {
+        "axis": {
+          "minLength": 1,
+          "title": "Axis",
+          "type": "string"
+        },
+        "body": {
+          "default": [],
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "Branch": "#/$defs/BranchStep",
+                "Fold": "#/$defs/FoldStep",
+                "Op": "#/$defs/OpStep"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/OpStep"
+              },
+              {
+                "$ref": "#/$defs/FoldStep"
+              },
+              {
+                "$ref": "#/$defs/BranchStep"
+              }
+            ]
+          },
+          "title": "Body",
+          "type": "array"
+        },
+        "carries": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/CarryEdge"
+          },
+          "title": "Carries",
+          "type": "array"
+        },
+        "end": {
+          "discriminator": {
+            "mapping": {
+              "End": "#/$defs/End",
+              "Loop": "#/$defs/Loop",
+              "Start": "#/$defs/Start"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Start"
+            },
+            {
+              "$ref": "#/$defs/Loop"
+            },
+            {
+              "$ref": "#/$defs/End"
+            }
+          ],
+          "title": "End"
+        },
+        "kind": {
+          "const": "Fold",
+          "default": "Fold",
+          "title": "Kind",
+          "type": "string"
+        },
+        "start": {
+          "discriminator": {
+            "mapping": {
+              "End": "#/$defs/End",
+              "Loop": "#/$defs/Loop",
+              "Start": "#/$defs/Start"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Start"
+            },
+            {
+              "$ref": "#/$defs/Loop"
+            },
+            {
+              "$ref": "#/$defs/End"
+            }
+          ],
+          "title": "Start"
+        },
+        "tile": {
+          "anyOf": [
+            {
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Tile"
+        },
+        "var": {
+          "minLength": 1,
+          "title": "Var",
+          "type": "string"
+        }
+      },
+      "required": [
+        "axis",
+        "start",
+        "end",
+        "var"
+      ],
+      "title": "FoldStep",
+      "type": "object"
+    },
+    "Forwarding": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Forwarding",
+          "default": "Forwarding",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "title": "Forwarding",
+      "type": "object"
+    },
+    "HbmMulticastMethod": {
+      "additionalProperties": false,
+      "description": "DM -> HBM -> replicated DM multicast via TDMA.",
+      "properties": {
+        "kind": {
+          "const": "HbmMulticast",
+          "default": "HbmMulticast",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "title": "HbmMulticastMethod",
+      "type": "object"
+    },
+    "HbmTensor": {
+      "additionalProperties": false,
+      "description": "Exact mirror of `HbmTensor<D, Chip, Element>`.",
+      "properties": {
+        "chip": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Chip"
+        },
+        "element": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Element"
+        },
+        "kind": {
+          "const": "Hbm",
+          "default": "Hbm",
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "scalar": {
+          "$ref": "#/$defs/Scalar"
+        }
+      },
+      "required": [
+        "name",
+        "scalar",
+        "chip",
+        "element"
+      ],
+      "title": "HbmTensor",
+      "type": "object"
+    },
+    "IndexRef": {
+      "additionalProperties": false,
+      "properties": {
+        "index": {
+          "discriminator": {
+            "mapping": {
+              "End": "#/$defs/End",
+              "Loop": "#/$defs/Loop",
+              "Start": "#/$defs/Start"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Start"
+            },
+            {
+              "$ref": "#/$defs/Loop"
+            },
+            {
+              "$ref": "#/$defs/End"
+            }
+          ],
+          "title": "Index"
+        },
+        "kind": {
+          "const": "Index",
+          "default": "Index",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "required": [
+        "index"
+      ],
+      "title": "IndexRef",
+      "type": "object"
+    },
+    "InterTranspose": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "InterTranspose",
+          "default": "InterTranspose",
+          "title": "Kind",
+          "type": "string"
+        },
+        "slice0": {
+          "minimum": 1,
+          "title": "Slice0",
+          "type": "integer"
+        },
+        "slice1": {
+          "minimum": 1,
+          "title": "Slice1",
+          "type": "integer"
+        },
+        "time0": {
+          "minimum": 1,
+          "title": "Time0",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slice1",
+        "slice0",
+        "time0"
+      ],
+      "title": "InterTranspose",
+      "type": "object"
+    },
+    "Loop": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Loop",
+          "default": "Loop",
+          "title": "Kind",
+          "type": "string"
+        },
+        "off": {
+          "default": 0,
+          "title": "Off",
+          "type": "integer"
+        },
+        "var": {
+          "minLength": 1,
+          "title": "Var",
+          "type": "string"
+        }
+      },
+      "required": [
+        "var"
+      ],
+      "title": "Loop",
+      "type": "object"
+    },
+    "MergeEdge": {
+      "additionalProperties": false,
+      "description": "Branch phi edge merging `then_val` and `else_val` into `out`.",
+      "properties": {
+        "else_val": {
+          "minimum": 0,
+          "title": "Else Val",
+          "type": "integer"
+        },
+        "out": {
+          "minimum": 0,
+          "title": "Out",
+          "type": "integer"
+        },
+        "then_val": {
+          "minimum": 0,
+          "title": "Then Val",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "then_val",
+        "else_val",
+        "out"
+      ],
+      "title": "MergeEdge",
+      "type": "object"
+    },
+    "Modulo": {
+      "additionalProperties": false,
+      "properties": {
+        "inner": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Inner"
+        },
+        "kind": {
+          "const": "Modulo",
+          "default": "Modulo",
+          "title": "Kind",
+          "type": "string"
+        },
+        "modulo": {
+          "minimum": 1,
+          "title": "Modulo",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "inner",
+        "modulo"
+      ],
+      "title": "Modulo",
+      "type": "object"
+    },
+    "OpStep": {
+      "additionalProperties": false,
+      "description": "Atomic leaf operation keyed by monotonic `StepId` with open `op: str`.",
+      "properties": {
+        "args": {
+          "default": [],
+          "items": {
+            "discriminator": {
+              "mapping": {
+                "Index": "#/$defs/IndexRef",
+                "Tensor": "#/$defs/TensorRef"
+              },
+              "propertyName": "kind"
+            },
+            "oneOf": [
+              {
+                "$ref": "#/$defs/TensorRef"
+              },
+              {
+                "$ref": "#/$defs/IndexRef"
+              }
+            ]
+          },
+          "title": "Args",
+          "type": "array"
+        },
+        "const_args": {
+          "default": [],
+          "items": {
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ],
+            "type": "array"
+          },
+          "title": "Const Args",
+          "type": "array"
+        },
+        "id": {
+          "minimum": 0,
+          "title": "Id",
+          "type": "integer"
+        },
+        "kind": {
+          "const": "Op",
+          "default": "Op",
+          "title": "Kind",
+          "type": "string"
+        },
+        "method": {
+          "discriminator": {
+            "mapping": {
+              "ClusterSwap": "#/$defs/ClusterSwapMethod",
+              "Direct": "#/$defs/DirectMethod",
+              "HbmMulticast": "#/$defs/HbmMulticastMethod",
+              "Pdma": "#/$defs/PdmaMethod",
+              "Switch": "#/$defs/SwitchMethod",
+              "Tdma": "#/$defs/TdmaMethod"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/DirectMethod"
+            },
+            {
+              "$ref": "#/$defs/SwitchMethod"
+            },
+            {
+              "$ref": "#/$defs/TdmaMethod"
+            },
+            {
+              "$ref": "#/$defs/PdmaMethod"
+            },
+            {
+              "$ref": "#/$defs/HbmMulticastMethod"
+            },
+            {
+              "$ref": "#/$defs/ClusterSwapMethod"
+            }
+          ],
+          "title": "Method"
+        },
+        "op": {
+          "minLength": 1,
+          "title": "Op",
+          "type": "string"
+        },
+        "outs": {
+          "default": [],
+          "items": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "title": "Outs",
+          "type": "array"
+        }
+      },
+      "required": [
+        "id",
+        "op",
+        "method"
+      ],
+      "title": "OpStep",
+      "type": "object"
+    },
+    "Padding": {
+      "additionalProperties": false,
+      "properties": {
+        "inner": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Inner"
+        },
+        "kind": {
+          "const": "Padding",
+          "default": "Padding",
+          "title": "Kind",
+          "type": "string"
+        },
+        "padding": {
+          "minimum": 1,
+          "title": "Padding",
+          "type": "integer"
+        },
+        "padding_kind": {
+          "$ref": "#/$defs/PaddingKind",
+          "default": "Top"
+        }
+      },
+      "required": [
+        "inner",
+        "padding"
+      ],
+      "title": "Padding",
+      "type": "object"
+    },
+    "PaddingKind": {
+      "enum": [
+        "Bottom",
+        "Zero",
+        "Top"
+      ],
+      "title": "PaddingKind",
+      "type": "string"
+    },
+    "Pair": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Pair",
+          "default": "Pair",
+          "title": "Kind",
+          "type": "string"
+        },
+        "left": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Left"
+        },
+        "right": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Right"
+        }
+      },
+      "required": [
+        "left",
+        "right"
+      ],
+      "title": "Pair",
+      "type": "object"
+    },
+    "PdmaMethod": {
+      "additionalProperties": false,
+      "description": "Inter-chip PCIe DMA transfer.",
+      "properties": {
+        "kind": {
+          "const": "Pdma",
+          "default": "Pdma",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "title": "PdmaMethod",
+      "type": "object"
+    },
+    "Resize": {
+      "additionalProperties": false,
+      "properties": {
+        "inner": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Inner"
+        },
+        "kind": {
+          "const": "Resize",
+          "default": "Resize",
+          "title": "Kind",
+          "type": "string"
+        },
+        "resize": {
+          "minimum": 1,
+          "title": "Resize",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "inner",
+        "resize"
+      ],
+      "title": "Resize",
+      "type": "object"
+    },
+    "Scalar": {
+      "description": "Device tensor scalar element types.",
+      "enum": [
+        "i4",
+        "i5",
+        "i8",
+        "u8",
+        "i9",
+        "i16",
+        "i32",
+        "f4e2m1",
+        "f8e4m3",
+        "f8e5m2",
+        "bf16",
+        "f32"
+      ],
+      "title": "Scalar",
+      "type": "string"
+    },
+    "ScaledTensor": {
+      "additionalProperties": false,
+      "description": "Quantized tensor pairing structured `data` and `scale` device layouts.",
+      "properties": {
+        "data": {
+          "discriminator": {
+            "mapping": {
+              "Dm": "#/$defs/DmTensor",
+              "Dpe": "#/$defs/DpeTensor",
+              "Hbm": "#/$defs/HbmTensor",
+              "Spm": "#/$defs/SpmTensor",
+              "Trf": "#/$defs/TrfTensor",
+              "Vrf": "#/$defs/VrfTensor"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HbmTensor"
+            },
+            {
+              "$ref": "#/$defs/DmTensor"
+            },
+            {
+              "$ref": "#/$defs/SpmTensor"
+            },
+            {
+              "$ref": "#/$defs/TrfTensor"
+            },
+            {
+              "$ref": "#/$defs/VrfTensor"
+            },
+            {
+              "$ref": "#/$defs/DpeTensor"
+            }
+          ],
+          "title": "Data"
+        },
+        "kind": {
+          "const": "Scaled",
+          "default": "Scaled",
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "scale": {
+          "discriminator": {
+            "mapping": {
+              "Dm": "#/$defs/DmTensor",
+              "Dpe": "#/$defs/DpeTensor",
+              "Hbm": "#/$defs/HbmTensor",
+              "Spm": "#/$defs/SpmTensor",
+              "Trf": "#/$defs/TrfTensor",
+              "Vrf": "#/$defs/VrfTensor"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/HbmTensor"
+            },
+            {
+              "$ref": "#/$defs/DmTensor"
+            },
+            {
+              "$ref": "#/$defs/SpmTensor"
+            },
+            {
+              "$ref": "#/$defs/TrfTensor"
+            },
+            {
+              "$ref": "#/$defs/VrfTensor"
+            },
+            {
+              "$ref": "#/$defs/DpeTensor"
+            }
+          ],
+          "title": "Scale"
+        }
+      },
+      "required": [
+        "name",
+        "data",
+        "scale"
+      ],
+      "title": "ScaledTensor",
+      "type": "object"
+    },
+    "Shift": {
+      "additionalProperties": false,
+      "properties": {
+        "axis": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Axis"
+        },
+        "kind": {
+          "const": "Shift",
+          "default": "Shift",
+          "title": "Kind",
+          "type": "string"
+        },
+        "offset": {
+          "title": "Offset",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "axis",
+        "offset"
+      ],
+      "title": "Shift",
+      "type": "object"
+    },
+    "SpmTensor": {
+      "additionalProperties": false,
+      "description": "Exact mirror of `SpmTensor<D, Chip, Cluster, Pe, Element>`.",
+      "properties": {
+        "chip": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Chip"
+        },
+        "cluster": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Cluster"
+        },
+        "element": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Element"
+        },
+        "kind": {
+          "const": "Spm",
+          "default": "Spm",
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "pe": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Pe"
+        },
+        "scalar": {
+          "$ref": "#/$defs/Scalar"
+        }
+      },
+      "required": [
+        "name",
+        "scalar",
+        "chip",
+        "cluster",
+        "pe",
+        "element"
+      ],
+      "title": "SpmTensor",
+      "type": "object"
+    },
+    "Start": {
+      "additionalProperties": false,
+      "properties": {
+        "axis": {
+          "minLength": 1,
+          "title": "Axis",
+          "type": "string"
+        },
+        "kind": {
+          "const": "Start",
+          "default": "Start",
+          "title": "Kind",
+          "type": "string"
+        },
+        "off": {
+          "default": 0,
+          "title": "Off",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "axis"
+      ],
+      "title": "Start",
+      "type": "object"
+    },
+    "Stride": {
+      "additionalProperties": false,
+      "properties": {
+        "inner": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Inner"
+        },
+        "kind": {
+          "const": "Stride",
+          "default": "Stride",
+          "title": "Kind",
+          "type": "string"
+        },
+        "stride": {
+          "minimum": 1,
+          "title": "Stride",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "inner",
+        "stride"
+      ],
+      "title": "Stride",
+      "type": "object"
+    },
+    "SwitchMethod": {
+      "additionalProperties": false,
+      "description": "Compute execution on a tensor unit paired with an intra-cluster switch fabric config.",
+      "properties": {
+        "kind": {
+          "const": "Switch",
+          "default": "Switch",
+          "title": "Kind",
+          "type": "string"
+        },
+        "switch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Forwarding"
+            },
+            {
+              "$ref": "#/$defs/Broadcast01"
+            },
+            {
+              "$ref": "#/$defs/Broadcast1"
+            },
+            {
+              "$ref": "#/$defs/Transpose"
+            },
+            {
+              "$ref": "#/$defs/InterTranspose"
+            },
+            {
+              "$ref": "#/$defs/CustomBroadcast"
+            },
+            {
+              "$ref": "#/$defs/TransposedBroadcast1"
+            }
+          ],
+          "title": "Switch"
+        },
+        "tu": {
+          "$ref": "#/$defs/ComputeUnit"
+        }
+      },
+      "required": [
+        "tu",
+        "switch"
+      ],
+      "title": "SwitchMethod",
+      "type": "object"
+    },
+    "Symbol": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Symbol",
+          "default": "Symbol",
+          "title": "Kind",
+          "type": "string"
+        },
+        "size": {
+          "default": 0,
+          "minimum": 0,
+          "title": "Size",
+          "type": "integer"
+        },
+        "symbol": {
+          "title": "Symbol",
+          "type": "string"
+        }
+      },
+      "required": [
+        "symbol"
+      ],
+      "title": "Symbol",
+      "type": "object"
+    },
+    "TdmaMethod": {
+      "additionalProperties": false,
+      "description": "Tensor DMA transfer (`HBM <-> DM` or `DM <-> DM`).",
+      "properties": {
+        "kind": {
+          "const": "Tdma",
+          "default": "Tdma",
+          "title": "Kind",
+          "type": "string"
+        }
+      },
+      "title": "TdmaMethod",
+      "type": "object"
+    },
+    "TensorRef": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Tensor",
+          "default": "Tensor",
+          "title": "Kind",
+          "type": "string"
+        },
+        "val": {
+          "minimum": 0,
+          "title": "Val",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "val"
+      ],
+      "title": "TensorRef",
+      "type": "object"
+    },
+    "Transpose": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "Transpose",
+          "default": "Transpose",
+          "title": "Kind",
+          "type": "string"
+        },
+        "slice0": {
+          "minimum": 1,
+          "title": "Slice0",
+          "type": "integer"
+        },
+        "slice1": {
+          "minimum": 1,
+          "title": "Slice1",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slice1",
+        "slice0"
+      ],
+      "title": "Transpose",
+      "type": "object"
+    },
+    "TransposedBroadcast1": {
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "TransposedBroadcast1",
+          "default": "TransposedBroadcast1",
+          "title": "Kind",
+          "type": "string"
+        },
+        "slice0": {
+          "minimum": 1,
+          "title": "Slice0",
+          "type": "integer"
+        },
+        "slice1": {
+          "minimum": 1,
+          "title": "Slice1",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "slice1",
+        "slice0"
+      ],
+      "title": "TransposedBroadcast1",
+      "type": "object"
+    },
+    "TrfTensor": {
+      "additionalProperties": false,
+      "description": "Exact mirror of `TrfTensor<D, Chip, Cluster, Slice, Lane, Element>`.",
+      "properties": {
+        "chip": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Chip"
+        },
+        "cluster": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Cluster"
+        },
+        "element": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Element"
+        },
+        "kind": {
+          "const": "Trf",
+          "default": "Trf",
+          "title": "Kind",
+          "type": "string"
+        },
+        "lane": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Lane"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "scalar": {
+          "$ref": "#/$defs/Scalar"
+        },
+        "slice": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Slice"
+        }
+      },
+      "required": [
+        "name",
+        "scalar",
+        "chip",
+        "cluster",
+        "slice",
+        "lane",
+        "element"
+      ],
+      "title": "TrfTensor",
+      "type": "object"
+    },
+    "VrfTensor": {
+      "additionalProperties": false,
+      "description": "Exact mirror of `VrfTensor<D, Chip, Cluster, Slice, Element>`.",
+      "properties": {
+        "chip": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Chip"
+        },
+        "cluster": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Cluster"
+        },
+        "element": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Element"
+        },
+        "kind": {
+          "const": "Vrf",
+          "default": "Vrf",
+          "title": "Kind",
+          "type": "string"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "scalar": {
+          "$ref": "#/$defs/Scalar"
+        },
+        "slice": {
+          "discriminator": {
+            "mapping": {
+              "At": "#/$defs/At",
+              "Broadcast": "#/$defs/Broadcast",
+              "Modulo": "#/$defs/Modulo",
+              "Padding": "#/$defs/Padding",
+              "Pair": "#/$defs/Pair",
+              "Resize": "#/$defs/Resize",
+              "Shift": "#/$defs/Shift",
+              "Stride": "#/$defs/Stride",
+              "Symbol": "#/$defs/Symbol"
+            },
+            "propertyName": "kind"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/Symbol"
+            },
+            {
+              "$ref": "#/$defs/Stride"
+            },
+            {
+              "$ref": "#/$defs/Modulo"
+            },
+            {
+              "$ref": "#/$defs/Resize"
+            },
+            {
+              "$ref": "#/$defs/Padding"
+            },
+            {
+              "$ref": "#/$defs/Pair"
+            },
+            {
+              "$ref": "#/$defs/Broadcast"
+            },
+            {
+              "$ref": "#/$defs/At"
+            },
+            {
+              "$ref": "#/$defs/Shift"
+            }
+          ],
+          "title": "Slice"
+        }
+      },
+      "required": [
+        "name",
+        "scalar",
+        "chip",
+        "cluster",
+        "slice",
+        "element"
+      ],
+      "title": "VrfTensor",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Canonical v1 Typed SSA `ScheduleIr` document (SoT: `schema/schedule-ir.schema.json`).",
+  "properties": {
+    "body": {
+      "items": {
+        "discriminator": {
+          "mapping": {
+            "Branch": "#/$defs/BranchStep",
+            "Fold": "#/$defs/FoldStep",
+            "Op": "#/$defs/OpStep"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/OpStep"
+          },
+          {
+            "$ref": "#/$defs/FoldStep"
+          },
+          {
+            "$ref": "#/$defs/BranchStep"
+          }
+        ]
+      },
+      "title": "Body",
+      "type": "array"
+    },
+    "chips": {
+      "minimum": 1,
+      "title": "Chips",
+      "type": "integer"
+    },
+    "family": {
+      "minLength": 1,
+      "title": "Family",
+      "type": "string"
+    },
+    "inputs": {
+      "default": [],
+      "items": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "title": "Inputs",
+      "type": "array"
+    },
+    "outputs": {
+      "default": [],
+      "items": {
+        "minimum": 0,
+        "type": "integer"
+      },
+      "title": "Outputs",
+      "type": "array"
+    },
+    "schema_version": {
+      "const": 1,
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "tensors": {
+      "additionalProperties": {
+        "discriminator": {
+          "mapping": {
+            "Dm": "#/$defs/DmTensor",
+            "Dpe": "#/$defs/DpeTensor",
+            "Hbm": "#/$defs/HbmTensor",
+            "Scaled": "#/$defs/ScaledTensor",
+            "Spm": "#/$defs/SpmTensor",
+            "Trf": "#/$defs/TrfTensor",
+            "Vrf": "#/$defs/VrfTensor"
+          },
+          "propertyName": "kind"
+        },
+        "oneOf": [
+          {
+            "$ref": "#/$defs/HbmTensor"
+          },
+          {
+            "$ref": "#/$defs/DmTensor"
+          },
+          {
+            "$ref": "#/$defs/SpmTensor"
+          },
+          {
+            "$ref": "#/$defs/TrfTensor"
+          },
+          {
+            "$ref": "#/$defs/VrfTensor"
+          },
+          {
+            "$ref": "#/$defs/DpeTensor"
+          },
+          {
+            "$ref": "#/$defs/ScaledTensor"
+          }
+        ]
+      },
+      "title": "Tensors",
+      "type": "object"
+    }
+  },
+  "required": [
+    "family",
+    "chips",
+    "tensors",
+    "body"
+  ],
+  "title": "SsaSchedule",
+  "type": "object"
+}

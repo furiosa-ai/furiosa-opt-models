@@ -86,6 +86,7 @@ class RawSpan(InputModel):
 class RawOperatorMeta(InputModel):
     source: str | RawSpan | None = None
     caller_spans: tuple[str | RawSpan, ...] = ()
+    scopes: tuple[str, ...] = ()
 
 
 class RawStatementMeta(InputModel):
@@ -96,11 +97,11 @@ class RawStatementMeta(InputModel):
         """Extracts ordered outermost-to-innermost `caller_spans` from statement metadata."""
         if self.operator is None:
             return ()
-        return tuple(
-            sp
-            for entry in self.operator.caller_spans
-            if (sp := CallerSpan.parse(entry)) is not None
-        )
+        return tuple(sp for e in self.operator.caller_spans if (sp := CallerSpan.parse(e)))
+
+    def scope_origin(self) -> str | None:
+        scopes = self.operator.scopes if self.operator is not None else ()
+        return next((s for s in reversed(scopes) if s.startswith("op:") and s[3:].isdigit()), None)
 
 
 def extract_origin(
@@ -112,6 +113,8 @@ def extract_origin(
     if meta is None:
         return (fallback, ())
     spans = meta.spans()
+    if (scoped := meta.scope_origin()) is not None:
+        return (origin_map.get(scoped, scoped) if origin_map else scoped, spans)
     if meta.origin:
         mapped = lookup_origin(meta.origin, spans, origin_map) if origin_map else None
         return (mapped or meta.origin, spans)
