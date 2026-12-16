@@ -382,7 +382,7 @@ def _assemble_logits(
     rows: int,
     vocabulary: int,
 ) -> torch.Tensor:
-    """Assemble dense rows in one batch operation and zero only missing rows."""
+    """Select each request's last input row and zero only missing requests."""
     groups: list[tuple[list[tuple[int, int]], torch.Tensor]] = []
     dense_rows: list[torch.Tensor] = []
     next_row = 0
@@ -407,14 +407,18 @@ def _assemble_logits(
             return torch.empty((rows, vocabulary), dtype=torch.float32)
         return dense_rows[0] if len(dense_rows) == 1 else torch.cat(dense_rows)
 
-    logits = torch.empty((rows, vocabulary), dtype=torch.float32)
-    copied_rows = torch.zeros(rows, dtype=torch.bool)
+    # Logprob prefill keeps every input row. Duplicate indices in index_copy_ race under
+    # parallel CPU copies, so choose one final row before writing each request's scores.
+    final_rows: dict[int, tuple[int, torch.Tensor]] = {}
     for kept, host in groups:
-        if kept:
-            request_rows = torch.tensor([request for request, _ in kept], dtype=torch.int64)
-            logits.index_copy_(0, request_rows, host[:, :vocabulary])
-            copied_rows.index_fill_(0, request_rows, True)
-    logits[~copied_rows] = 0.0
+        for index, (request, position) in enumerate(kept):
+            previous = final_rows.get(request)
+            if previous is None or position >= previous[0]:
+                final_rows[request] = (position, host[index, :vocabulary])
+
+    logits = torch.zeros((rows, vocabulary), dtype=torch.float32)
+    for request, (_, scores) in final_rows.items():
+        logits[request].copy_(scores)
     return logits
 
 

@@ -217,6 +217,14 @@ def test_score_assembly_preserves_rows_and_zeroes_missing_requests() -> None:
             4,
             [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]],
         ),
+        (
+            [
+                ([(0, 2), (1, 0)], Scores([[5.0, 6.0], [3.0, 4.0]])),  # type: ignore[arg-type]
+                ([(0, 1)], Scores([[1.0, 2.0]])),  # type: ignore[arg-type]
+            ],
+            3,
+            [[5.0, 6.0], [3.0, 4.0], [0.0, 0.0]],
+        ),
         ([], 2, [[0.0, 0.0], [0.0, 0.0]]),
     ]
     for outputs, rows, expected in cases:
@@ -229,6 +237,33 @@ def test_score_assembly_preserves_rows_and_zeroes_missing_requests() -> None:
         )
         assert actual.shape == (rows, 2)
         assert actual.dtype == torch.float32
+
+
+def test_prefill_score_assembly_selects_the_last_row_without_parallel_writes() -> None:
+    """All kept prefill rows map to one request; only its final row selects the next token."""
+    vocabulary = 152064
+    values = np.broadcast_to(np.arange(64, dtype=np.float32)[:, None], (64, vocabulary))
+
+    class Scores:
+        def to_host(self) -> "Scores":
+            return self
+
+        def numpy(self) -> NDArray[np.float32]:
+            return values.copy()
+
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(8)
+        actual = _assemble_logits(
+            [([(0, row) for row in range(64)], Scores())],  # type: ignore[list-item]
+            rows=1,
+            vocabulary=vocabulary,
+        )
+    finally:
+        torch.set_num_threads(threads)
+
+    assert actual.shape == (1, vocabulary)
+    assert torch.equal(actual, torch.full_like(actual, 63.0))
 
 
 def test_dense_score_assembly_converts_projection_dtype_to_float32() -> None:
