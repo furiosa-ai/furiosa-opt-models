@@ -78,6 +78,39 @@ def test_cached_logits_scores_each_complete_prefix() -> None:
     assert torch.equal(actual, torch.tensor([[1, 1], [3, 2], [6, 3], [13, 4]], dtype=torch.float32))
 
 
+def test_cached_logits_prefills_the_prompt_before_decoding() -> None:
+    """The first decode consumes token 7 at cached position 3 after one complete prompt call."""
+
+    class Step(NamedTuple):
+        logits: torch.Tensor
+        past_key_values: object
+
+    class Incremental:
+        def __init__(self) -> None:
+            self.calls: list[tuple[list[int], object, bool, int]] = []
+
+        def __call__(
+            self,
+            input_ids: torch.Tensor,
+            *,
+            past_key_values: object = None,
+            use_cache: bool = False,
+            logits_to_keep: int = 0,
+        ) -> Step:
+            tokens = input_ids[0].tolist()
+            self.calls.append((tokens, past_key_values, use_cache, logits_to_keep))
+            prefix = list(past_key_values) if isinstance(past_key_values, tuple) else []
+            prefix.extend(tokens)
+            return Step(torch.tensor([[[sum(prefix), len(prefix)]]]), tuple(prefix))
+
+    reference = Incremental()
+
+    actual = Reference.cached_logits(reference, [1, 2, 3, 7], prefill=3)
+
+    assert reference.calls == [([1, 2, 3], None, True, 1), ([7], (1, 2, 3), True, 1)]
+    assert torch.equal(actual, torch.tensor([[6, 3], [13, 4]], dtype=torch.float32))
+
+
 @pytest.mark.parametrize("scale_name", ["weight_scale", "weight_scale_inv"])
 def test_loads_block_fp8_dequantization_scales(scale_name: str) -> None:
     """Checkpoint block coefficients multiply FP8 codes under either supported tensor name."""

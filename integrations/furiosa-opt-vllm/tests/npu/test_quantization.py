@@ -34,8 +34,7 @@ def checkpoint(request: pytest.FixtureRequest) -> str:
 
 @pytest.fixture(scope="module")
 def llm(checkpoint: str) -> Generator[LLM]:
-    # The numerical oracle uses one-token cache steps; fixed tiling preserves those row values
-    # when the engine prefills several prompts together.
+    # Fixed tiling keeps each request's row values when the two prompts share a call.
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("VLLM_BATCH_INVARIANT", "1")
         with leased_llm(
@@ -112,8 +111,10 @@ def test_generates_as_the_checkpoint_quantized_by_vllm(
         generated = actual.outputs[0].token_ids
         assert len(generated) > 0
         assert actual.outputs[0].logprobs is not None
-        logits = Reference.cached_logits(reference, [*tokens[0].tolist(), *generated])
-        expected = logits[tokens.shape[1] - 1 : -1].log_softmax(-1)
+        logits = Reference.cached_logits(
+            reference, [*tokens[0].tolist(), *generated], prefill=tokens.shape[1]
+        )
+        expected = logits[:-1].log_softmax(-1)
         measured = torch.tensor(
             [
                 [step[token].logprob for token in range(expected.shape[1])]
@@ -158,27 +159,30 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
 
     chip = int(os.environ.get("FURIOSA_VISIBLE_CHIPS", "0").split(",")[0])
     device = engine.Device(engine.Placement([chip], range(8)))
-    decoder = (
-        engine.LoadOptions()
-        .quantization("fp8_per_channel")
-        .batch_invariant()
-        .load(engine.Checkpoint(checkpoint), device)
-    )
-    assert isinstance(decoder, engine.Decoder)
-    block_tokens = decoder.cache.pools[0].block
-    block_count = (tokens.shape[1] + block_tokens - 1) // block_tokens
-    cache = engine.decoder.Cache(decoder.cache, block_count)
-    request = engine.decoder.Request(
-        [list(range(block_count))],
-        0,
-        engine.HostTensor(tokens[0].tolist(), dtype="int32").to_hbm(device),
-        engine.decoder.Keep.ALL,
-    )
-    logits = decoder.logits([request], cache)
-    shape, dtype = logits.shape, logits.dtype
-    host_logits = logits.to_host().numpy()
-    # A failed CPU comparison must release the chip before pytest retains its traceback frame.
-    del logits, request, cache, decoder, device
+    decoder = cache = request = logits = None
+    try:
+        # Fixed tiling holds one compiled work item; the 33-row call uses adaptive tiling.
+        decoder = (
+            engine.LoadOptions()
+            .quantization("fp8_per_channel")
+            .load(engine.Checkpoint(checkpoint), device)
+        )
+        assert isinstance(decoder, engine.Decoder)
+        block_tokens = decoder.cache.pools[0].block
+        block_count = (tokens.shape[1] + block_tokens - 1) // block_tokens
+        cache = engine.decoder.Cache(decoder.cache, block_count)
+        request = engine.decoder.Request(
+            [list(range(block_count))],
+            0,
+            engine.HostTensor(tokens[0].tolist(), dtype="int32").to_hbm(device),
+            engine.decoder.Keep.ALL,
+        )
+        logits = decoder.logits([request], cache)
+        shape, dtype = logits.shape, logits.dtype
+        host_logits = logits.to_host().numpy()
+    finally:
+        # A failed launch must release the chip before pytest retains its traceback frame.
+        del logits, request, cache, decoder, device
     assert shape[0] == 33
     assert dtype == "bfloat16"
     assert str(host_logits.dtype) == "float32"

@@ -295,18 +295,26 @@ class Reference:
                 model.set_submodule(name, cls.rms_norm(module.weight, module.variance_epsilon))
 
     @staticmethod
-    def cached_logits(reference: CausalReference, input_ids: Sequence[int]) -> torch.Tensor:
-        """Score every causal prefix in the fixed one-token layout, carrying its KV cache."""
+    def cached_logits(
+        reference: CausalReference, input_ids: Sequence[int], *, prefill: int = 1
+    ) -> torch.Tensor:
+        """Score the complete prefill once, then each continuation token with its KV cache.
+
+        The first row scores the prefill's last token; prefill=1 scores every causal prefix.
+        """
         import torch
 
         if not input_ids:
             raise ValueError("cached logits require at least one input token")
+        if not 1 <= prefill <= len(input_ids):
+            raise ValueError("prefill must select a nonempty input prefix")
         rows: list[torch.Tensor] = []
         state: object = None
+        calls = [list(input_ids[:prefill]), *([token] for token in input_ids[prefill:])]
         with torch.inference_mode():
-            for token in input_ids:
+            for tokens in calls:
                 step = reference(
-                    torch.tensor([[token]]),
+                    torch.tensor([tokens]),
                     past_key_values=state,
                     use_cache=True,
                     logits_to_keep=1,
