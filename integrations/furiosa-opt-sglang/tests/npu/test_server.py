@@ -1128,10 +1128,10 @@ def test_repetition_penalty_changes_greedy_continuation(
 ) -> None:
     """The native repetition penalty changes the greedy continuation of a repeated-word prompt."""
     prompt = "Repeat the word hello ten times."
-    # This checkpoint's first eight tokens are an unrepeated preamble; the penalty cannot
-    # change its greedy choice until a generated token repeats.
+    with server("/v1/tokenize", {"prompt": prompt}) as response:
+        prompt_ids: list[int] = json.load(response)["tokens"]
     params = {"temperature": 0, "max_new_tokens": 32, "ignore_eos": True}
-    body = {"text": prompt, "sampling_params": params, "return_logprob": True}
+    body = {"input_ids": prompt_ids, "sampling_params": params, "return_logprob": True}
     # Both requests use dense scores, so a device-argmax tie cannot masquerade as a penalty.
     with server("/generate", body) as response:
         free = json.load(response)["output_ids"]
@@ -1149,7 +1149,15 @@ def test_repetition_penalty_changes_greedy_continuation(
         for i, (plain, controlled) in enumerate(zip(free, penalized, strict=True))
         if plain != controlled
     )
-    assert free[changed] in free[:changed]
+    # SGLang seeds its native output-token accumulator with the last prompt token when
+    # no output has committed yet. A repeated prompt token can therefore change the choice
+    # before that token occurs in the generated prefix (here the prompt ends with '.').
+    assert free[changed] in prompt_ids + free[:changed], {
+        "prompt_ids": prompt_ids,
+        "free": free,
+        "penalized": penalized,
+        "changed": changed,
+    }
 
 
 def test_abort_releases(server: Callable[..., HTTPResponse]) -> None:

@@ -12,6 +12,8 @@ from sglang.srt.constrained.base_grammar_backend import GrammarMask as NativeGra
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.sampling.penaltylib.orchestrator import BatchedPenalizerOrchestrator
+from sglang.srt.sampling.penaltylib.repetition_penalty import BatchedRepetitionPenalizer
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.sampling.watermarking.core import force_watermark_tokens
 
@@ -356,6 +358,34 @@ def test_overlap_sampling_waits_for_the_previous_grammar_transition(
     assert calls == 1
     torch.testing.assert_close(result.next_token_ids, torch.tensor([2]), atol=0, rtol=0)
     assert runner.selected == {}
+
+
+def test_native_repetition_penalty_includes_seed_and_generated_tokens() -> None:
+    """The native seed is eligible before it repeats in the generated output."""
+
+    class Batch:
+        device = "cpu"
+        reqs = [SimpleNamespace(sampling_params=SimpleNamespace(repetition_penalty=2.0))]
+
+    batch = Batch()
+    orchestrator = BatchedPenalizerOrchestrator(
+        4, cast("ScheduleBatch", cast(object, batch)), {BatchedRepetitionPenalizer}
+    )
+    # ScheduleBatch.cumulate_penalty_output_tokens seeds the first decode with the prompt
+    # tail; subsequent calls accumulate committed output tokens.
+    orchestrator.cumulate_output_tokens(torch.tensor([1]))
+    seeded = orchestrator.accumulate_scaling_penalties()
+    assert seeded is not None
+    torch.testing.assert_close(seeded, torch.tensor([[1.0, 2.0, 1.0, 1.0]]), atol=0, rtol=0)
+    orchestrator.cumulate_output_tokens(torch.tensor([2]))
+    scales = orchestrator.accumulate_scaling_penalties()
+    assert scales is not None
+    torch.testing.assert_close(scales, torch.tensor([[1.0, 2.0, 2.0, 1.0]]), atol=0, rtol=0)
+    # Positive logits divide, negative logits multiply, and unseen tokens stay unchanged.
+    logits = torch.tensor([[0.0, 4.0, -3.0, 3.0]])
+    orchestrator.apply(logits)
+    torch.testing.assert_close(logits, torch.tensor([[0.0, 2.0, -6.0, 3.0]]), atol=0, rtol=0)
+    assert logits.argmax(dim=-1).tolist() == [3]
 
 
 def test_native_sampling_order_and_greedy_mask_result_are_forwarded(
