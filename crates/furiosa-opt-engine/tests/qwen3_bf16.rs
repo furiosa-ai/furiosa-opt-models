@@ -578,6 +578,16 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
         let token_count = *observation_ends.last().unwrap();
         let tokens: Vec<i32> = (0..token_count).map(|at| QWEN[at % QWEN.len()]).collect();
         let chunk_rows = cache_spec.pools[0].block.min(model.limits().rows);
+        if panel_boundaries.contains(&16) {
+            assert_eq!(
+                cache_spec.pools[0].block, 16,
+                "first-reuse probe expects a 16-row cache block"
+            );
+            assert_eq!(
+                chunk_rows, 16,
+                "token 15 must finish the first cache-fill request"
+            );
+        }
         let blocks_needed = tokens.len().div_ceil(cache_spec.pools[0].block);
         let blocks: Vec<u32> = (0..blocks_needed as u32).collect();
         let cache = Cache::new(&mut device, cache_spec, blocks.len()).unwrap();
@@ -715,7 +725,8 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
         assert_eq!(
             actual.len(),
             reference.len(),
-            "hidden row after panel boundary {boundary}, decode step {decode_step} width"
+            "hidden row for token {}, boundary {boundary}, decode step {decode_step} width",
+            boundary + decode_step - 1
         );
         let non_finite = |values: &[f32]| {
             values
@@ -754,9 +765,14 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
             .sum::<f64>();
         let cosine = dot(actual, reference) / (actual_norm_squared * reference_norm_squared).sqrt();
         let relative_l2 = (error / reference_norm_squared).sqrt();
+        eprintln!(
+            "FP8/BF16 hidden comparison: boundary={boundary}, decode_step={decode_step}, token={}, cosine={cosine}, relative_l2={relative_l2}",
+            boundary + decode_step - 1
+        );
         assert!(
             cosine.is_finite() && relative_l2.is_finite() && cosine >= 0.999 && relative_l2 <= 0.05,
-            "panel boundary {boundary}, decode step {decode_step}: cosine {cosine}, relative L2 {relative_l2}, FP8 sample {:?}, BF16 sample {:?}",
+            "token {}, panel boundary {boundary}, decode step {decode_step}: cosine {cosine}, relative L2 {relative_l2}, FP8 sample {:?}, BF16 sample {:?}",
+            boundary + decode_step - 1,
             &actual[..actual.len().min(8)],
             &reference[..reference.len().min(8)]
         );
@@ -769,11 +785,11 @@ fn qwen3_8b_fp8_kv_matches_bf16_kv() {
     compare_fp8_and_bf16_kv(&[1], &[1]);
 }
 
-/// Compare FP8 and BF16 hidden rows around the first two 128-key history panels.
+/// Compare token 15 before cache reuse, token 16 at first cache reuse, and two later panel edges.
 #[test]
 #[ignore = "opens a device"]
 fn qwen3_8b_fp8_kv_matches_bf16_at_panel_boundaries() {
-    compare_fp8_and_bf16_kv(&[128, 256], &[0, 1, 2]);
+    compare_fp8_and_bf16_kv(&[16, 128, 256], &[0, 1, 2]);
 }
 
 /// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict

@@ -296,15 +296,22 @@ pub(crate) mod tests {
         codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
     ) -> HbmTensor<bf16, Chip, m![LookupRows, Head]> {
         let codes = codes.to_dm(&mut device.tdma);
-        device
+        let fetched = device
             .main
             .begin(codes.view())
-            .fetch::<m![LookupRows, Head / 16], m![Head % 16]>()
-            .fetch_table_lookup::<bf16>()
-            .collect::<m![LookupRows, Head / 16], m![Head % 16]>()
-            .commit_trim::<m![Head % 16]>()
-            .commit()
-            .to_hbm(&mut device.tdma)
+            .fetch::<m![LookupRows, Head / 16], m![Head % 16]>();
+        <f8e4m3 as CacheFetch>::collect_bf16::<
+            m![LookupRows, Head / 16],
+            m![Head % 16],
+            _,
+            _,
+            _,
+            _,
+            _,
+        >(fetched)
+        .commit_trim::<m![Head % 16]>()
+        .commit()
+        .to_hbm(&mut device.tdma)
     }
 
     /// The E4M3 lookup used by paged attention decodes every finite cache byte exactly to BF16.
@@ -312,12 +319,14 @@ pub(crate) mod tests {
     async fn fp8_cache_lookup_matches_scalar_bf16_decode() {
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(decode_cache_codes.topology());
+        // E4M3 has 256 byte patterns; only 0x7f and 0xff encode NaNs.
+        let finite_codes: Vec<u8> = (0..=u8::MAX)
+            .filter(|code| (*code & 0x7f) != 0x7f)
+            .collect();
+        assert_eq!(finite_codes.len(), 254);
         let codes: Vec<f8e4m3> = (0..LookupRows::SIZE * Head::SIZE)
             .map(|index| {
-                let mut code = (index % 254) as u8;
-                if code >= 0x7f {
-                    code += 1;
-                }
+                let code = finite_codes[index % finite_codes.len()];
                 <f8e4m3 as ScalarBytes>::from_le_bytes(&[code])
             })
             .collect();
