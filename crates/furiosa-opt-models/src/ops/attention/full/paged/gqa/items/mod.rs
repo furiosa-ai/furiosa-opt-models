@@ -687,6 +687,243 @@ pub(crate) mod tests {
     /// [`HISTORY_WAVES`], 64 rows of the whole history fill every wide wave, an odd count of them
     /// leaves a last wave alone, and a long row beside short ones and every other row long take
     /// their own items.
+    #[device(chip = 1)]
+    fn attend_fp8_cache_boundaries(
+        device: &mut Device,
+        query: &Queries<KvHeads, Groups>,
+        items: &Items<KvHeads, Groups, Head, Waves<WAVES>>,
+        layers: &Value,
+        pool: &mut Blocks<KvHeads, Head, f8e4m3>,
+        attended: &mut Queries<KvHeads, Groups>,
+    ) {
+        let attention: Attention<KvHeads, Groups, Head> = attention::Attention {
+            heads: PhantomData,
+            scale: SCALE,
+        };
+        let shape = items.shape();
+        for _ in 0..layers.extent::<m![Layers]>() {
+            let layer = Layer {
+                blocks: &*pool,
+                entry: 0,
+            };
+            Module::forward(
+                &attention,
+                &mut *device,
+                (),
+                &mut (),
+                (
+                    query,
+                    (items, shape, (&Gather, layer)),
+                    &mut *attended,
+                    (&(), &mut ()),
+                ),
+            );
+        }
+    }
+
+    /// The real paged FP8 attention path sees the same E4M3 values as a BF16 cache decoded on
+    /// the host, across cache-block edges and the 256-key packed/wide boundary. Its output also
+    /// agrees with an independent f64 softmax over those quantized keys and values.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fp8_cache_attention_matches_quantized_reference_at_panel_boundaries() {
+        async fn coded_pool<D: MaterializableScalar>(
+            device: &mut Device,
+            values: &[D],
+        ) -> Blocks<KvHeads, Head, D> {
+            let width = Block::SIZE * KeyValue::SIZE * KvHeads::SIZE * Head::SIZE;
+            assert!(values.len().is_multiple_of(width));
+            let buffer = HbmBuffer::alloc(device, values.len() * D::BITS / 8).unwrap();
+            let mut pool = Blocks::<KvHeads, Head, D>::from_buffers([buffer]).unwrap();
+            for (block, values) in values.chunks_exact(width).enumerate() {
+                HostTensor::<D, m![Block, KeyValue, KvHeads, Head]>::from_vec(
+                    values.iter().copied(),
+                )
+                .to_hbm(&mut device.pdma)
+                .output(&mut pool.tokens[block])
+                .await
+                .unwrap();
+            }
+            pool
+        }
+
+        async fn prepared<D: Scalar>(
+            device: &mut Device,
+            lengths: &[usize],
+        ) -> Items<KvHeads, Groups, Head, Waves<WAVES>> {
+            let (mut segments, mut ids) = (Vec::new(), Vec::new());
+            for (row, &length) in lengths.iter().enumerate() {
+                let used = length.div_ceil(Block::SIZE);
+                segments.push([
+                    row as i32,
+                    1,
+                    length as i32 - 1,
+                    ids.len() as i32,
+                    used as i32,
+                ]);
+                ids.extend((0..used.next_multiple_of(16)).map(|block| block.min(used - 1) as i32));
+            }
+            let plan = Plan::new::<KvHeads, Groups, Head, Waves<WAVES>, Reach, D>(
+                &segments,
+                &ids,
+                Tiling::Fixed,
+            );
+            let mut buffers = place(device, plan.reads()).await;
+            Items::bind(|| Ok(buffers.next().unwrap())).unwrap()
+        }
+
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(attend_fp8_cache_boundaries.topology());
+        let lengths: [usize; 6] = [128, 129, 130, 256, 257, 258];
+        let rows = lengths
+            .iter()
+            .copied()
+            .max()
+            .unwrap()
+            .next_multiple_of(Block::SIZE);
+        let width = KeyValue::SIZE * KvHeads::SIZE * Head::SIZE;
+        // The extra dyadic offset makes quantization observable even for the fixture's small
+        // values, rather than comparing two caches whose source values already fit E4M3.
+        let source = |token, kind, head, channel| {
+            bf16::from_f32(
+                (key_value(0, token, (kind, head)) + 0.013671875)
+                    / (1 << (kind * (channel % 4))) as f32,
+            )
+        };
+        let code = |token, kind, head, channel| {
+            f8e4m3::from_f32(source(token, kind, head, channel).to_f32())
+        };
+        let encoded: Vec<_> = (0..rows * width)
+            .map(|at| {
+                code(
+                    at / width,
+                    at / (width / 2) % 2,
+                    at / Head::SIZE % KvHeads::SIZE,
+                    at % Head::SIZE,
+                )
+            })
+            .collect();
+        let decoded: Vec<_> = encoded
+            .iter()
+            .map(|value| bf16::from_f32(value.to_f32()))
+            .collect();
+        assert!((0..rows * width).any(|at| decoded[at]
+            != source(
+                at / width,
+                at / (width / 2) % 2,
+                at / Head::SIZE % KvHeads::SIZE,
+                at % Head::SIZE,
+            )));
+        let mut fp8_pool = coded_pool(&mut device, &encoded).await;
+        let mut bf16_pool = coded_pool(&mut device, &decoded).await;
+        let fp8_items = prepared::<f8e4m3>(&mut device, &lengths).await;
+        let bf16_items = prepared::<bf16>(&mut device, &lengths).await;
+        let queries: Queries<KvHeads, Groups> =
+            HostTensor::<bf16, Layout<KvHeads, Groups>>::from_vec(queries::<KvHeads, Groups>(
+                Reach::SIZE,
+            ))
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
+        let layers = count(1).to_hbm(&mut device.pdma).await.unwrap();
+        let unwritten = bf16::from_f32(UNWRITTEN);
+        let output = vec![unwritten; Reach::SIZE * stride::<KvHeads, Groups>()];
+        let mut fp8: Queries<KvHeads, Groups> =
+            HostTensor::<bf16, Layout<KvHeads, Groups>>::from_vec(output.clone())
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        let mut bf16: Queries<KvHeads, Groups> =
+            HostTensor::<bf16, Layout<KvHeads, Groups>>::from_vec(output)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap();
+        launch(
+            attend_fp8_cache_boundaries,
+            (
+                &mut device,
+                &queries,
+                &fp8_items,
+                &layers,
+                &mut fp8_pool,
+                &mut fp8,
+            ),
+        )
+        .await
+        .unwrap();
+        launch(
+            attend_items,
+            (
+                &mut device,
+                &queries,
+                &bf16_items,
+                &layers,
+                &mut bf16_pool,
+                &mut bf16,
+            ),
+        )
+        .await
+        .unwrap();
+        let actual = fp8
+            .to_host::<Layout<KvHeads, Groups>>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let reference = bf16
+            .to_host::<Layout<KvHeads, Groups>>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        let valid = (Reach::SIZE - SINKS) * stride::<KvHeads, Groups>();
+        assert_eq!(
+            actual[..valid],
+            reference[..valid],
+            "FP8 reads must equal the same host-decoded E4M3 cache"
+        );
+        for (row, &length) in lengths.iter().enumerate() {
+            for head in 0..KvHeads::SIZE {
+                for group in 0..Groups::SIZE {
+                    let score = |token| {
+                        f64::from(query(row, (head, group)))
+                            * f64::from(code(token, 0, head, 0).to_f32())
+                            * Head::SIZE as f64
+                            * f64::from(SCALE)
+                    };
+                    let top = (0..length).map(score).fold(f64::NEG_INFINITY, f64::max);
+                    let weights: Vec<_> = (0..length)
+                        .map(|token| (score(token) - top).exp())
+                        .collect();
+                    let mass = weights.iter().sum::<f64>();
+                    for channel in 0..Head::SIZE {
+                        let expected = weights
+                            .iter()
+                            .enumerate()
+                            .map(|(token, &weight)| {
+                                weight * f64::from(code(token, 1, head, channel).to_f32())
+                            })
+                            .sum::<f64>()
+                            / mass;
+                        let at = ((row * KvHeads::SIZE + head) * Groups::SIZE + group) * Head::SIZE
+                            + channel;
+                        let got = f64::from(actual[at].to_f32());
+                        assert!(
+                            got.is_finite() && (got - expected).abs() <= 1.0 / 128.0,
+                            "{length} keys, row {row}, head {head}, group {group}, channel {channel}: {got} != {expected}"
+                        );
+                    }
+                }
+            }
+        }
+        for row in lengths.len()..Reach::SIZE - SINKS {
+            let start = row * stride::<KvHeads, Groups>();
+            assert!(
+                actual[start..start + stride::<KvHeads, Groups>()]
+                    .iter()
+                    .all(|&value| value == unwritten),
+                "row {row} past the live rows was written"
+            );
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn attends_each_live_row_once_derived() {
         let _lease = DEVICE.lock().await;
