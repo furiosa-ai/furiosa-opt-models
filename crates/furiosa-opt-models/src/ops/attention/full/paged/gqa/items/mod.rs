@@ -286,7 +286,7 @@ pub(crate) mod tests {
         Single = 1,
         Eights = 8,
         Sixteens = 16,
-        LookupRows = 8,
+        LookupRows = 32,
         Head = 128,
         Layers = 16
     ];
@@ -296,9 +296,10 @@ pub(crate) mod tests {
         device: &mut Device,
         codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
     ) -> HbmTensor<bf16, Chip, m![LookupRows, Head]> {
-        let codes = codes.to_dm::<m![LookupRows / 4], m![LookupRows % 4, Head / 8], m![Head % 8]>(
-            &mut device.tdma,
-        );
+        let codes = codes
+            .to_dm::<m![LookupRows / 16], m![LookupRows % 16, Head / 8], m![Head % 8]>(
+                &mut device.tdma,
+            );
         let fetched = device
             .main
             .begin(codes.view())
@@ -322,9 +323,10 @@ pub(crate) mod tests {
         device: &mut Device,
         codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
     ) -> HbmTensor<f32, Chip, m![LookupRows, Head]> {
-        let codes = codes.to_dm::<m![LookupRows / 4], m![LookupRows % 4, Head / 8], m![Head % 8]>(
-            &mut device.tdma,
-        );
+        let codes = codes
+            .to_dm::<m![LookupRows / 16], m![LookupRows % 16, Head / 8], m![Head % 8]>(
+                &mut device.tdma,
+            );
         device
             .main
             .begin(codes.view())
@@ -346,8 +348,8 @@ pub(crate) mod tests {
             f8e4m3,
             Chip,
             m![KvHeads / 4],
-            m![Block, KeyValue, KvHeads % 4, Head / 8],
-            m![Head % 8],
+            m![Block % 2, KeyValue, KvHeads % 4, Head / 8],
+            m![Block / 2, Head % 8],
         >;
         let codes: Codes = Op::forward(
             &Gather,

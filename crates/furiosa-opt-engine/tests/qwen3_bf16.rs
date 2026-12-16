@@ -523,8 +523,7 @@ fn qwen3_model_returns_the_body_rows() {
 
 /// Compare FP8 and BF16 hidden rows at selected history-panel boundaries.
 fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[usize]) {
-    let capture_after_first_layer =
-        std::env::var_os("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some();
+    let capture_after_first_layer = option_env!("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some();
     let observation_labels: Vec<_> = panel_boundaries
         .iter()
         .flat_map(|&boundary| {
@@ -625,8 +624,8 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
             let bytes = complete_blocks * pool.bytes + partial_rows * pool.format.strides[0];
             let mut pages = Vec::with_capacity(cache.layers().len());
             let capture_after_first_layer =
-                std::env::var_os("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some();
-            for (index, layer) in cache.layers().enumerate() {
+                option_env!("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some();
+            for (index, layer) in cache.layers().iter().enumerate() {
                 if capture_after_first_layer && index > 0 {
                     break;
                 }
@@ -811,7 +810,11 @@ fn qwen3_8b_fp8_kv_matches_bf16_kv() {
 #[test]
 #[ignore = "opens a device"]
 fn qwen3_8b_fp8_kv_matches_bf16_at_panel_boundaries() {
-    compare_fp8_and_bf16_kv(&[16, 128, 256], &[0, 1, 2]);
+    if option_env!("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some() {
+        compare_fp8_and_bf16_kv(&[16], &[0, 1]);
+    } else {
+        compare_fp8_and_bf16_kv(&[16, 128, 256], &[0, 1, 2]);
+    }
 }
 
 /// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict

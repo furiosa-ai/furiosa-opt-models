@@ -878,8 +878,8 @@ where
     ) -> Self::Output {
         // Diagnostic mode exposes the first layer's output through the base-model result so a
         // device test can compare the prefill path before any cached-history read occurs.
-        let capture_after_first_layer =
-            std::env::var_os("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some();
+        const CAPTURE_AFTER_FIRST_LAYER: bool =
+            option_env!("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some();
         let model = self.0;
         let live = Live::<(), Capacity<Z>>::read(&input.count);
         let context =
@@ -976,7 +976,7 @@ where
                 let state = (&mut places.stored, (&mut adapters, &mut following), ahead);
                 tokenwise.forward(&mut *device, call, state, output);
             }
-            if index == 0 && capture_after_first_layer {
+            if index == 0 && CAPTURE_AFTER_FIRST_LAYER {
                 return (places.stored.rows, call.context.1);
             }
         }
