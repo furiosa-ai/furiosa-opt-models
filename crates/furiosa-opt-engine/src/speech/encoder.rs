@@ -15,7 +15,7 @@ use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
     Heads, Hidden, HiddenOut, Input, LEAD, Layer, Long, SAMPLES,
     SAMPLES_A_FRAME as ENCODER_SAMPLES_A_FRAME, Short, Span, Stage, Wide1,
 };
-use furiosa_opt_models::modules::language::Greedy;
+use furiosa_opt_models::modules::language::{DenseGreedy, Greedy};
 use furiosa_opt_models::ops::index::copy;
 use furiosa_opt_models::ops::index::gather::Gather;
 use furiosa_opt_models::ops::linear::{Affine, Linear, Unrounded};
@@ -601,16 +601,16 @@ async fn pick<S: Span>(
     rows: Signal<S::Coded, Code>,
     ranks: &HbmTensor<i32, Chip, m![Entries]>,
 ) -> io::Result<Vec<i32>> {
-    let input: Spread<Code, Symbol<S::Coded>> = rows.to_dm(&mut device.tdma);
-    let head = Greedy::new(
+    let input: Spread<Code, S::Coded> = rows.to_dm(&mut device.tdma);
+    let head = DenseGreedy::new(Greedy::new(
         Affine::new(&codebook.weight, &codebook.bias),
         Argmax::<Entries, Chip, _>::new(ranks),
-    );
+    ));
     let selected = Function::new(&head, forward)
         .forward(device, (), &mut (), &input)
         .await?;
     selected
-        .to_host::<m![{ Symbol<S::Coded> }]>(&mut device.pdma)
+        .to_host::<m![S::Coded]>(&mut device.pdma)
         .await
         .map(|indices| indices.into_vec())
         .map_err(io::Error::other)
