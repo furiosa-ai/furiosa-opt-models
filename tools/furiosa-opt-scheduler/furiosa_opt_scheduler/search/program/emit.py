@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator, Sequence
 from ...ir.visa import VisaIr
 from ...ir.work import ComputeUnit, MemorySpace
 from ...machine import Compiler
-from . import law
+from . import boundary, law
 from .assignment import Choice, ShapeCost
 from .law import AllowedKind, ResourceId
 from .loops import HoistKind, RunSite
@@ -166,9 +166,10 @@ def capacity_laws(
             for i, row in enumerate(chs) for ch in row if (a := pick(ch.costs[s])) > 0
         )  # fmt: skip
 
+    edge_rids = boundary.edge_fixed_resources(params)
     for s in range(len(params.shapes)):
         for rid, eops in fixed.items():
-            if len(eops) >= 2:
+            if len(eops) >= 2 or (len(eops) == 1 and rid in edge_rids):
                 dems = tuple(law.Demand(o, (o,), 1) for o in eops)
                 yield law.Capacity(f"cap_r{int(rid)}_s{s}", rid, s, 1, dems)
         dm_d, sl_d = list[law.Demand](), list[law.Demand]()

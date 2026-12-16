@@ -14,12 +14,16 @@ __all__ = ["BarrierSplit", "FissionSplit", "is_barrier", "split_barrier", "split
 
 @dataclass(frozen=True, slots=True)
 class FissionSplit:
-    """Verified two-phase partition of a tiled loop body across a single DM tensor cut."""
+    """Verified two-phase partition of a tiled loop body across 1..2 DM tensor cuts."""
 
     phase1: frozenset[int]
     phase2: frozenset[int]
     load_op: Run
     store_op: Run
+    spills: tuple[str, ...] = ()
+    reload_carry: bool = False
+    reloads: tuple[int, ...] = ()
+    needs_spill_buf: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,7 +93,7 @@ def analyze_body(
 
 
 def split_steps(each: Each, cut: str, layouts: Mapping[str, ly.Tensor]) -> FissionSplit | None:
-    """Computes backward slice of `cut` and verifies single-tensor cross-phase cut legality."""
+    """Computes backward slice of `cut` and verifies 1..2-spill residual cut legality."""
     if not each.body or not all(isinstance(s, Run | Each) for s in each.body):
         return None
     prod, uses_by_idx, load_pair, store_pair = analyze_body(each, layouts)
@@ -108,18 +112,48 @@ def split_steps(each: Each, cut: str, layouts: Mapping[str, ly.Tensor]) -> Fissi
             p1.add(u)
             stack.extend(prod[nm] for nm in uses_by_idx[u] if nm in prod)
     p2 = set(range(len(each.body))) - p1
-    if (
-        load_idx not in p1 or store_idx not in p2 or not p2
-        or {nm for u in p2 for nm in uses_by_idx[u] if prod.get(nm, -1) in p1} != {cut}
-    ):  # fmt: skip
+    if load_idx not in p1 or store_idx not in p2 or not p2:
         return None
+    cross = {nm for u in p2 for nm in uses_by_idx[u] if prod.get(nm, -1) in p1}
+    reload_carry = False
+    reloads_set: set[int] = set()
+    spill_by_idx: dict[int, str] = {}
+    for nm in sorted(cross):
+        p_i = prod[nm]
+        if p_i == load_idx:
+            reload_carry = True
+        elif (
+            isinstance(st := each.body[p_i], Run)
+            and len(st.operands) == 1
+            and st.operands[0].name not in prod
+            and loops.is_load(st, layouts)
+        ):
+            reloads_set.add(p_i)
+        else:
+            st_i = each.body[p_i]
+            canon = cut if p_i == cut_idx else (st_i.output if isinstance(st_i, Run) else nm)
+            spill_by_idx[p_i] = canon
+    if cut_idx not in spill_by_idx or not (1 <= len(spill_by_idx) <= 2):
+        return None
+    spills = tuple(spill_by_idx[i] for i in sorted(spill_by_idx))
+    for s_nm in spills:
+        if (s_t := layouts.get(s_nm)) is not None and not isinstance(s_t, ly.DmTensor):
+            return None
     cut_t, in_t = layouts.get(cut), layouts.get(load_op.output)
-    if cut_t is not None and in_t is not None and (
-        not isinstance(cut_t, ly.DmTensor) or not isinstance(in_t, ly.DmTensor)
-        or cut_t.scalar != in_t.scalar or cut_t.element != in_t.element
-    ):  # fmt: skip
-        return None
-    return FissionSplit(frozenset(p1), frozenset(p2), load_op, store_op)
+    shape_diff = (
+        isinstance(cut_t, ly.DmTensor)
+        and in_t is not None
+        and (
+            not isinstance(in_t, ly.DmTensor)
+            or cut_t.scalar != in_t.scalar
+            or cut_t.element != in_t.element
+        )
+    )
+    needs_spill_buf = reload_carry or bool(reloads_set) or len(spills) != 1 or shape_diff
+    return FissionSplit(
+        frozenset(p1), frozenset(p2), load_op, store_op,
+        spills, reload_carry, tuple(sorted(reloads_set)), needs_spill_buf,
+    )  # fmt: skip
 
 
 def split_barrier(each: Each, cut: str, layouts: Mapping[str, ly.Tensor]) -> BarrierSplit | None:

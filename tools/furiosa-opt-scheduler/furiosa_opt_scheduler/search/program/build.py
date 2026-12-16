@@ -12,7 +12,7 @@ from ...ir.schedule import layout as ly
 from ...ir.schedule import method as sm
 from ...ir.visa import VisaIr
 from ...machine import Machine
-from . import branch, emit, loops, tiling
+from . import boundary, branch, emit, loops, tiling
 from . import choices as ch_mod
 from .law import RESOURCE_LABELS
 from .model import (
@@ -201,6 +201,8 @@ def build(
         operations, tensors, axes, RESOURCE_LABELS, op_choices, shapes,
         resolved.machine, resolved.compiler,
     )  # fmt: skip
+    if edge_xfers := boundary.build_edge_transfers(params, layouts):
+        params = replace(params, edge_transfers=edge_xfers)
     laws = tuple(
         chain(
             emit.allowed_laws(sites, op_choices, tile_opts),

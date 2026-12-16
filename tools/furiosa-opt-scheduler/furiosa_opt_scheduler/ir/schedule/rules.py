@@ -14,27 +14,11 @@ from .terms import BranchReason
 from .tree import ScheduleIr
 
 __all__ = [
-    "CaseSplit",
-    "Elide",
-    "Fission",
-    "Fuse",
-    "HbmLayout",
-    "Hoist",
-    "Interchange",
-    "ModuloShift",
-    "PingPong",
-    "Reorder",
-    "Residency",
-    "Rewrite",
-    "Route",
-    "SliceFactor",
-    "SplitAxis",
-    "SubTile",
-    "Tile",
-    "Violation",
-    "check_capacity",
-    "residency",
-]
+    "CaseSplit", "Elide", "Fission", "Fuse", "HbmLayout", "Hoist", "InsertTransfer",
+    "Interchange", "ModuloShift", "PingPong", "RemoveTransfer", "Reorder", "Residency",
+    "Rewrite", "Route", "SliceFactor", "SplitAxis", "SubTile", "Tile", "Violation",
+    "check_capacity", "residency",
+]  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +96,20 @@ class Route:
 
 
 @dataclass(frozen=True, slots=True)
+class InsertTransfer:
+    producer: str
+    consumer: str
+    tensor: str
+    dst: ly.Tensor
+    method: ExecMethod
+
+
+@dataclass(frozen=True, slots=True)
+class RemoveTransfer:
+    bind: str
+
+
+@dataclass(frozen=True, slots=True)
 class Reorder:
     scope: str
     order: tuple[str, ...]
@@ -154,6 +152,8 @@ Rewrite = (
     | SliceFactor
     | HbmLayout
     | Route
+    | InsertTransfer
+    | RemoveTransfer
     | Reorder
     | Hoist
     | ModuloShift

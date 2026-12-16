@@ -59,12 +59,12 @@ def choice(a: Choice, b: Choice) -> bool:
     ):
         return False
     a_key = (
-        (a.mapping.cluster, a.mapping.trf_operand, a.mapping.output)
+        (a.mapping.cluster, a.mapping.trf_operand, a.mapping.output, a.mapping.input_layouts)
         if a.mapping is not None
         else None
     )
     b_key = (
-        (b.mapping.cluster, b.mapping.trf_operand, b.mapping.output)
+        (b.mapping.cluster, b.mapping.trf_operand, b.mapping.output, b.mapping.input_layouts)
         if b.mapping is not None
         else None
     )

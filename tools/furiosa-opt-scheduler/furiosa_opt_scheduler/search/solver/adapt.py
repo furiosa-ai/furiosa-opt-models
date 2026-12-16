@@ -6,9 +6,11 @@ import math
 from dataclasses import dataclass
 
 from ... import optimization as opt
+from ...ir import work
 from ...machine import Duration
 from .. import program as pg
 from ..program.assignment import modulo_bounds
+from ..space.transfer import TransferKind
 from .hints import choose_hints
 
 __all__ = [
@@ -130,6 +132,43 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
             case pg.law.Allowed():
                 allowed.append(to_csp_allowed(entry))
 
+    edge_xfers: list[opt.CspEdgeTransfer] = []
+    if params.edge_transfers:
+        m, comp, sram = params.machine, params.compiler, params.machine.chip.cluster.pe.sram
+        dm_lim, sl_lim, ppn_lim = comp.dm_limit(m), comp.slice_dm_limit(m), comp.ppn_limit(m)
+        prec_map = {(p.producer, p.consumer): (p.distance, p.shift_scope) for p in precedences}
+        tdma_k = (TransferKind.DMA_COPY, TransferKind.HBM_MULTICAST)
+        for idx, bt in enumerate(params.edge_transfers):
+            u, v = int(bt.producer), int(bt.consumer)
+            dist, scope = prec_map.get((u, v), (0, opt.ShiftScope.BOTH))
+            durs = tuple(math.ceil(c.duration.upper.nanoseconds) for c in bt.costs)
+            edge_dems: list[opt.CspEdgeDemand] = []
+            tdma = bt.plan.kind in tdma_k or any(isinstance(it, work.Hbm) for it in bt.plan.items)
+            pcie = bt.plan.kind is TransferKind.INTER_CHIP or any(
+                isinstance(it, work.Link) for it in bt.plan.items
+            )
+            for s, c in enumerate(bt.costs):
+                rows = (
+                    (f"cap_r{int(pg.ResourceId.TDMA)}_s{s}", 1, int(tdma)),
+                    (f"cap_r{int(pg.ResourceId.PCIE)}_s{s}", 1, int(pcie)),
+                    (f"cap_switch_s{s}", 1, c.switch),
+                    (f"cap_hbm_s{s}", 2, c.hbm_bus),
+                    (f"cap_dma_fifo_s{s}", m.chip.dma.fifo_depth, c.dma_fifo),
+                    (f"cap_dm_port_s{s}", 3, c.dm_port),
+                    (f"cap_dm_s{s}", dm_lim, c.out_dm),
+                    (f"cap_sl_s{s}", sl_lim, c.out_slice_dm),
+                    (f"cap_dm_ppn_s{s}", ppn_lim, c.out_ppn if comp.enforce_ppn else 0),
+                    (f"cap_trf_s{s}", sram.trf, c.trf),
+                    (f"cap_vrf_s{s}", sram.vrf_usable, c.vrf),
+                )
+                edge_dems.extend(opt.CspEdgeDemand(nm, s, lm, a) for nm, lm, a in rows if a > 0)
+            edge_xfers.append(
+                opt.CspEdgeTransfer(
+                    f"et_{idx}_{u}_{v}", u, v, int(bt.producer_choice), int(bt.consumer_choice),
+                    durs, tuple(edge_dems), dist, scope,
+                )
+            )  # fmt: skip
+
     spec = opt.CspSpec(
         num_ops=n_ops,
         num_shapes=n_shapes,
@@ -139,6 +178,7 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
         precedences=tuple(precedences),
         capacities=tuple(capacities),
         allowed=tuple(allowed),
+        edge_transfers=tuple(edge_xfers),
         budget_seconds=max(0.05, budget.microseconds * 1e-6),
         scale=program.objective.scale,
         hint_choices=choose_hints(program),

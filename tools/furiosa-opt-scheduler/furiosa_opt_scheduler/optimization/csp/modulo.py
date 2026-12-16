@@ -4,17 +4,34 @@ from __future__ import annotations
 
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Protocol
 
 from ortools.sat.python import cp_model, cp_model_helper
 
 __all__ = [
-    "Enforceable", "ModelVars", "ObjectiveMetric", "SpanKey", "SpanVars", "WrapKey",
-    "add_eq_if", "choice_demand", "configure_solver", "demand_table", "enforce_if",
-    "span_start", "span_vars",
+    "Enforceable", "ModelVars", "ObjectiveMetric", "ShiftBounds", "ShiftScope", "SpanKey",
+    "SpanVars", "WrapKey", "add_eq_if", "choice_demand", "configure_solver", "demand_table",
+    "enforce_if", "span_start", "span_vars",
 ]  # fmt: skip
+
+
+class ShiftScope(StrEnum):
+    """Which endpoints' modulo shifts participate in a precedence inequality."""
+
+    BOTH = "both"
+    PRODUCER = "producer"
+    CONSUMER = "consumer"
+    NONE = "none"
+
+
+@dataclass(frozen=True, slots=True)
+class ShiftBounds:
+    """Global shift ceiling and set of operations fixed to zero shift."""
+
+    max_shift: int
+    zero_shift: frozenset[int]
 
 
 class Enforceable(Protocol):
@@ -94,6 +111,8 @@ class ModelVars:
     periods: list[cp_model.IntVar]
     horizons: list[int]
     spans: dict[SpanKey, SpanVars]
+    edge_caps: dict[str, list[tuple[cp_model.IntervalVar, int]]] = field(default_factory=dict)
+    edge_cap_limits: dict[str, int] = field(default_factory=dict)
 
 
 def span_start(

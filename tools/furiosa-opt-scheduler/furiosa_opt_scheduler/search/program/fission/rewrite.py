@@ -1,32 +1,17 @@
-"""AST rewriting (`apply_fission`) for multi-phase and untiled-barrier loop fission."""
+"""AST rewriting (`apply_fission`) for multi-phase, residual, and untiled-barrier loop fission."""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-
 from ....ir.schedule import Each, Index, Operand, Run, ScheduleIr, Step
 from ....ir.schedule import layout as ly
+from .spill import build_spill_phases, rename_step
 from .splits import split_barrier, split_steps
 
 __all__ = ["apply_fission"]
 
 
 def apply_fission(schedule: ScheduleIr, cuts: tuple[str, ...]) -> ScheduleIr | None:
-    """Applies verified 2-phase and 3-phase untiled-barrier loop fission cuts in order."""
-
-    def rename_step(step: Step, subs: Mapping[str, str]) -> Step:
-        if isinstance(step, Run):
-            ops = tuple(
-                o.model_copy(update={"name": subs.get(o.name, o.name)}) for o in step.operands
-            )
-            mvs = tuple(subs.get(m, m) for m in step.move_operands)
-            return step.model_copy(update={"operands": ops, "move_operands": mvs})
-        if isinstance(step, Each):
-            inner = {k: v for k, v in subs.items() if k != step.carry}
-            ni = subs.get(step.init, step.init) if step.init is not None else None
-            nb = tuple(rename_step(c, inner) for c in step.body)
-            return step.model_copy(update={"init": ni, "body": nb})
-        return step
+    """Applies verified 2-phase, multi-tensor residual, and 3-phase barrier fission cuts."""
 
     def collect_binds(steps: tuple[Step, ...]) -> set[str]:
         found: set[str] = set()
@@ -56,8 +41,8 @@ def apply_fission(schedule: ScheduleIr, cuts: tuple[str, ...]) -> ScheduleIr | N
             return cand
 
         def fission_each(each: Each) -> tuple[Step, ...] | None:
-            p1_bind = fresh_bind(each.bind or "phase")
             if (bs := split_barrier(each, cut, layouts)) is not None:
+                p1_bind = fresh_bind(each.bind or "phase")
                 pre_hbm, mid_out, p2_load = f"{bs.pre_cut}_hbm", f"{cut}_hbm", f"{cut}_p2"
                 st_ops = (Operand(name=bs.pre_cut), Operand(name=each.carry))
                 st = bs.store_op.model_copy(
@@ -65,15 +50,11 @@ def apply_fission(schedule: ScheduleIr, cuts: tuple[str, ...]) -> ScheduleIr | N
                 )
                 p1_body = (*(s for i, s in enumerate(each.body) if i in bs.phase1), st)
                 m_subs = {bs.pre_cut: p1_bind, each.carry: p1_bind}
-                mid_runs: list[Run] = []
-                last_mid = max(bs.middle)
-                mid_src_bind = cut
+                mid_runs, last_mid, mid_src_bind = list[Run](), max(bs.middle), cut
                 for i in sorted(bs.middle):
-                    raw = each.body[i]
-                    if not isinstance(raw, Run):
+                    if not isinstance(raw := each.body[i], Run):
                         return None
-                    nr = rename_step(raw, m_subs)
-                    if not isinstance(nr, Run):
+                    if not isinstance(nr := rename_step(raw, m_subs), Run):
                         return None
                     pos = tuple(
                         p for p in nr.position if not (isinstance(p, Index) and p.var == each.var)
@@ -106,11 +87,9 @@ def apply_fission(schedule: ScheduleIr, cuts: tuple[str, ...]) -> ScheduleIr | N
                 )
                 dm_src = cut if isinstance(layouts.get(cut), ly.DmTensor) else bs.load_op.output
                 for src, nm in (
-                    (dm_src, p2_load),
-                    (bs.store_op.output, pre_hbm),
-                    (bs.store_op.output, p1_bind),
-                    (bs.store_op.output, mid_out),
-                ):
+                    (dm_src, p2_load), (bs.store_op.output, pre_hbm),
+                    (bs.store_op.output, p1_bind), (bs.store_op.output, mid_out),
+                ):  # fmt: skip
                     if (t := layouts.get(src)) is not None:
                         added.append(t.model_copy(update={"name": nm}))
                 return (
@@ -120,25 +99,29 @@ def apply_fission(schedule: ScheduleIr, cuts: tuple[str, ...]) -> ScheduleIr | N
                 )
             if (sp := split_steps(each, cut, layouts)) is None:
                 return None
+            if sp.needs_spill_buf:
+                parts, extra = build_spill_phases(each, sp, layouts, used, fresh_bind)
+                added.extend(extra)
+                return parts
+            p1_bind = fresh_bind(each.bind or "phase")
             p1_hbm, p2_load = f"{cut}_hbm", f"{cut}_p2"
-            st_ops = (Operand(name=cut), Operand(name=each.carry))
             st = sp.store_op.model_copy(
-                update={"bind": p1_hbm, "output": p1_hbm, "operands": st_ops}
-            )
+                update={
+                    "bind": p1_hbm, "output": p1_hbm,
+                    "operands": (Operand(name=cut), Operand(name=each.carry)),
+                }
+            )  # fmt: skip
             ld = sp.load_op.model_copy(
                 update={"bind": p2_load, "output": p2_load, "operands": (Operand(name=p1_bind),)}
             )
             p1_body = (*(s for i, s in enumerate(each.body) if i in sp.phase1), st)
             p2_subs = {cut: p2_load, each.carry: p1_bind}
             p2_body = (
-                ld,
-                *(rename_step(s, p2_subs) for i, s in enumerate(each.body) if i in sp.phase2),
-            )
+                ld, *(rename_step(s, p2_subs) for i, s in enumerate(each.body) if i in sp.phase2),
+            )  # fmt: skip
             for src, nm in (
-                (cut, p2_load),
-                (sp.store_op.output, p1_hbm),
-                (sp.store_op.output, p1_bind),
-            ):
+                (cut, p2_load), (sp.store_op.output, p1_hbm), (sp.store_op.output, p1_bind),
+            ):  # fmt: skip
                 if (t := layouts.get(src)) is not None:
                     added.append(t.model_copy(update={"name": nm}))
             return (
@@ -174,8 +157,7 @@ def apply_fission(schedule: ScheduleIr, cuts: tuple[str, ...]) -> ScheduleIr | N
 
         if (new_body := rewrite(cur.body)) is None or not changed:
             return None
-        seen_nm = set(layouts)
-        dedup: list[ly.Tensor] = []
+        seen_nm, dedup = set(layouts), list[ly.Tensor]()
         for t in added:
             if t.name not in seen_nm:
                 seen_nm.add(t.name)
@@ -184,8 +166,7 @@ def apply_fission(schedule: ScheduleIr, cuts: tuple[str, ...]) -> ScheduleIr | N
 
     cur = schedule
     for cut in cuts:
-        nxt = apply_one(cur, cut)
-        if nxt is None:
+        if (nxt := apply_one(cur, cut)) is None:
             return None
         cur = nxt
     return cur

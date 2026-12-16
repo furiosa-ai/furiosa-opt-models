@@ -244,6 +244,7 @@ def check_assignment(prog: pg.Program, assign: pg.Assignment) -> Violation | Non
 
     match collect((check_law(entry) for entry in prog.laws), Violations()):
         case Ok():
-            return None
+            et = pg.boundary.check_edge_transfers(prog, assign)
+            return Violation(et[0], et[1]) if et is not None else None
         case Err(viols):
             return viols.items[0]

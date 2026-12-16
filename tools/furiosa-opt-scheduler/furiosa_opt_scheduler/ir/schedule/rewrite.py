@@ -9,6 +9,7 @@ from ...result import Err, Ok, Result, fold
 from . import rules as rw
 from . import space_rules as sp
 from . import temporal as tp
+from . import transfer_rules as tr
 from .rules import (
     CaseSplit,
     Elide,
@@ -16,9 +17,11 @@ from .rules import (
     Fuse,
     HbmLayout,
     Hoist,
+    InsertTransfer,
     Interchange,
     ModuloShift,
     PingPong,
+    RemoveTransfer,
     Reorder,
     Residency,
     Rewrite,
@@ -31,12 +34,13 @@ from .rules import (
 )
 from .terms import At, Index, IteratorKind
 from .tile import rewrite_tile_steps
-from .tree import Branch, Each, Run, ScheduleIr, Step
+from .tree import Each, Run, ScheduleIr, Step
 
 __all__ = [
-    "CaseSplit", "Elide", "Fission", "Fuse", "HbmLayout", "Hoist", "Interchange", "ModuloShift",
-    "PingPong", "Reorder", "Residency", "Rewrite", "Route", "SliceFactor", "SplitAxis", "SubTile",
-    "Tile", "Violation", "apply", "replay",
+    "CaseSplit", "Elide", "Fission", "Fuse", "HbmLayout", "Hoist", "InsertTransfer",
+    "Interchange", "ModuloShift", "PingPong", "RemoveTransfer", "Reorder", "Residency",
+    "Rewrite", "Route", "SliceFactor", "SplitAxis", "SubTile", "Tile", "Violation", "apply",
+    "replay",
 ]  # fmt: skip
 
 
@@ -62,29 +66,12 @@ def apply(
             }) for s in steps
         )  # fmt: skip
 
-    def edit_block(
-        steps: tuple[Step, ...], on_seq: Callable[[tuple[Step, ...]], tuple[Step, ...] | None]
-    ) -> tuple[Step, ...]:
-        if (hit := on_seq(steps)) is not None:
-            return hit
-        return tuple(
-            s.model_copy(update={"body": edit_block(s.body, on_seq)}) if isinstance(s, Each)
-            else s.model_copy(update={
-                "then_body": edit_block(s.then_body, on_seq),
-                "else_body": edit_block(s.else_body, on_seq),
-            }) if isinstance(s, Branch) else s for s in steps
-        )  # fmt: skip
-
     def finish(
         body: tuple[Step, ...], done: bool, err: list[Violation], rname: str, miss: str
     ) -> Result[ScheduleIr, Violation]:
-        return (
-            Err(err[0])
-            if err
-            else Ok(ir.model_copy(update={"body": body}))
-            if done
-            else Err(Violation(rname, miss))
-        )
+        if err:
+            return Err(err[0])
+        return Ok(ir.model_copy(update={"body": body})) if done else Err(Violation(rname, miss))
 
     match rule:
         case Tile(axis=ax, factor=fac):
@@ -118,7 +105,9 @@ def apply(
                         )  # fmt: skip
                 return None
 
-            return finish(edit_block(ir.body, on_fis), done[0], err, "Fission", f"no Each {ax!r}")
+            return finish(
+                sp.map_blocks(ir.body, on_fis), done[0], err, "Fission", f"no Each {ax!r}"
+            )
 
         case Fuse(axis=ax, index=idx):
             seen, done = [0], [False]
@@ -145,7 +134,7 @@ def apply(
                         seen[0] += 1
                 return None
 
-            return finish(edit_block(ir.body, on_fuse), done[0], [], "Fuse", f"no pair #{idx}")
+            return finish(sp.map_blocks(ir.body, on_fuse), done[0], [], "Fuse", f"no pair #{idx}")
 
         case Interchange(outer=o_ax, inner=i_ax):
             if o_ax == i_ax:
@@ -184,7 +173,7 @@ def apply(
                 return None
 
             return finish(
-                edit_block(ir.body, on_swap), done[0], err, "Interchange", f"no ({o_ax!r},{i_ax!r})"
+                sp.map_blocks(ir.body, on_swap), done[0], err, "Interchange", f"no ({o_ax},{i_ax})"
             )
         case Elide(axis=ax):
             bmap = {k: c.bound for c in ir.counts if c.bound is not None for k in (c.name, c.axis)}
@@ -216,7 +205,9 @@ def apply(
                         return (*seq[:i], *nb, *seq[i + 1 :])
                 return None
 
-            return finish(edit_block(ir.body, on_elide), done[0], err, "Elide", f"no Each {ax!r}")
+            return finish(
+                sp.map_blocks(ir.body, on_elide), done[0], err, "Elide", f"no Each {ax!r}"
+            )
         case SplitAxis():
             return sp.split_axis(ir, rule)
         case SubTile():
@@ -229,6 +220,10 @@ def apply(
             return sp.hbm_layout(ir, rule)
         case Route():
             return tp.route(ir, rule)
+        case InsertTransfer():
+            return tr.insert_transfer(ir, rule, target)
+        case RemoveTransfer():
+            return tr.remove_transfer(ir, rule)
         case Reorder():
             return tp.reorder(ir, rule)
         case Hoist():

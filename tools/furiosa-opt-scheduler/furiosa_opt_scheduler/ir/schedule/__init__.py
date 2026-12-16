@@ -21,6 +21,7 @@ from .method import (
     method_tu,
     to_contract_method,
 )
+from .rules import InsertTransfer, RemoveTransfer
 from .ssa import (
     BranchStep,
     CarryEdge,
@@ -70,11 +71,11 @@ __all__ = [
     "CapacityReason", "CarryEdge", "ClusterSwapMethod", "ContractDirect", "ContractMethod",
     "ContractSwitch", "CountDecl", "CountLe", "CrossoverReason", "DirectMethod", "Dma", "Each",
     "End", "ExecMethod", "FoldStep", "HbmMulticastMethod", "Index", "IndexEq", "IndexRef",
-    "IteratorKind", "Loop", "LoopIndex", "MergeEdge", "OpKind", "OpRole", "OpStep", "Operand",
-    "PdmaMethod", "Position", "Run", "ScaledTensor", "ScheduleIr", "SlotReason", "SsaSchedule",
-    "SsaStep", "SsaTensor", "Start", "Step", "StepId", "StepOperand", "SwitchConfig",
-    "SwitchMethod", "TdmaMethod", "Tensor", "TensorRef", "Tu", "ValId", "bridge",
-    "export_schema", "format", "is_dma_method", "layout", "legal_op_units", "method", "method_tu",
-    "render_tensor_type", "resolve_tile_axis", "rewrite", "ssa", "tile_axis_keys",
-    "to_contract_method", "to_schedule_ir", "unquote",
+    "InsertTransfer", "IteratorKind", "Loop", "LoopIndex", "MergeEdge", "OpKind", "OpRole",
+    "OpStep", "Operand", "PdmaMethod", "Position", "RemoveTransfer", "Run", "ScaledTensor",
+    "ScheduleIr", "SlotReason", "SsaSchedule", "SsaStep", "SsaTensor", "Start", "Step", "StepId",
+    "StepOperand", "SwitchConfig", "SwitchMethod", "TdmaMethod", "Tensor", "TensorRef", "Tu",
+    "ValId", "bridge", "export_schema", "format", "is_dma_method", "layout", "legal_op_units",
+    "method", "method_tu", "render_tensor_type", "resolve_tile_axis", "rewrite", "ssa",
+    "tile_axis_keys", "to_contract_method", "to_schedule_ir", "unquote",
 ]  # fmt: skip

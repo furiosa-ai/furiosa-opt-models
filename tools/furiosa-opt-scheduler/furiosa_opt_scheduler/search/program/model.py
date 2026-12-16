@@ -12,30 +12,15 @@ from ...ir.schedule import Access, IteratorKind, OpRole, ScheduleIr
 from ...ir.work import ComputeUnit
 from ...machine import Compiler, Duration, Machine, MemoryContention
 from ...optimization import ObjectiveMetric
-from .assignment import Choice
+from ..space.transfer import TransferPlan
+from .assignment import Choice, ChoiceId, ShapeCost
 from .law import Law
 
 __all__ = [
-    "Axis",
-    "AxisRange",
-    "AxisSplit",
-    "AxisSwap",
-    "BuildOptions",
-    "Envelope",
-    "Objective",
-    "ObjectiveMetric",
-    "Operation",
-    "OperationId",
-    "Parameters",
-    "Program",
-    "ShapeId",
-    "Target",
-    "Tensor",
-    "TensorId",
-    "TensorUse",
-    "Variables",
-    "resolve_target",
-]
+    "Axis", "AxisRange", "AxisSplit", "AxisSwap", "BoundaryTransfer", "BuildOptions", "Envelope",
+    "Objective", "ObjectiveMetric", "Operation", "OperationId", "Parameters", "Program",
+    "ShapeId", "Target", "Tensor", "TensorId", "TensorUse", "Variables", "resolve_target",
+]  # fmt: skip
 
 OperationId = NewType("OperationId", int)
 TensorId = NewType("TensorId", int)
@@ -122,6 +107,18 @@ class BuildOptions:
 
 
 @dataclass(frozen=True, slots=True)
+class BoundaryTransfer:
+    """Priced SSA-edge transfer required when producer and consumer choices differ."""
+
+    producer: OperationId
+    consumer: OperationId
+    producer_choice: ChoiceId
+    consumer_choice: ChoiceId
+    plan: TransferPlan
+    costs: tuple[ShapeCost, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class Program:
     """Complete scheduling program assembled by `build`, solved, and independently verified."""
 
@@ -129,6 +126,11 @@ class Program:
     variables: Variables
     laws: tuple[Law, ...]
     objective: Objective
+
+    @property
+    def constraints(self) -> tuple[Law, ...]:
+        """Canonical constraint set over `parameters` and `variables`."""
+        return self.laws
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +145,7 @@ class Parameters:
     shapes: tuple[tuple[Shape, Floor], ...]
     machine: Machine
     compiler: Compiler = field(default_factory=Compiler)
+    edge_transfers: tuple[BoundaryTransfer, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

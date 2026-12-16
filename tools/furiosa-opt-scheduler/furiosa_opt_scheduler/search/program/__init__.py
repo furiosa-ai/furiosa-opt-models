@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import assignment, choices, emit, fission, law, loops, spacetime
+from . import assignment, boundary, choices, emit, fission, law, loops, spacetime
 from .assignment import (
     Assignment,
     Choice,
@@ -20,6 +20,7 @@ from .model import (
     AxisRange,
     AxisSplit,
     AxisSwap,
+    BoundaryTransfer,
     BuildOptions,
     Envelope,
     Objective,
@@ -51,6 +52,7 @@ __all__ = [
     "AxisRange",
     "AxisSplit",
     "AxisSwap",
+    "BoundaryTransfer",
     "BuildOptions",
     "Choice",
     "ChoiceId",
@@ -79,6 +81,7 @@ __all__ = [
     "TensorUse",
     "Variables",
     "assignment",
+    "boundary",
     "build",
     "choices",
     "emit",

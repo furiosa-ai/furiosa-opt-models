@@ -2,37 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from enum import StrEnum
 from operator import itemgetter
 from typing import TYPE_CHECKING
 
 from ortools.sat.python import cp_model
 
 from .capacity import add_capacity
-from .modulo import ModelVars, enforce_if
+from .edges import add_edge_transfers, add_unmatched_edge_caps, edge_horizon_bonus
+from .modulo import ModelVars, ShiftBounds, ShiftScope, enforce_if
 
 if TYPE_CHECKING:
     from . import CspAllowed, CspPrecedence, CspSpec
 
 __all__ = ["ShiftBounds", "ShiftScope", "add_rules", "build_vars"]
-
-
-class ShiftScope(StrEnum):
-    """Which endpoints' modulo shifts participate in a precedence inequality."""
-
-    BOTH = "both"
-    PRODUCER = "producer"
-    CONSUMER = "consumer"
-    NONE = "none"
-
-
-@dataclass(frozen=True, slots=True)
-class ShiftBounds:
-    """Global shift ceiling and set of operations fixed to zero shift."""
-
-    max_shift: int
-    zero_shift: frozenset[int]
 
 
 def build_vars(model: cp_model.CpModel, spec: CspSpec) -> ModelVars:
@@ -57,7 +39,7 @@ def build_vars(model: cp_model.CpModel, spec: CspSpec) -> ModelVars:
             model.add_exactly_one(op_lits)
             model.add(choices[i] == sum(cid * lit for cid, lit in enumerate(op_lits)))
 
-    totals = [0] * spec.num_shapes
+    totals = edge_horizon_bonus(spec)
     for dur in spec.durations:
         if dur.table:
             totals[dur.shape] += max(map(itemgetter(1), dur.table))
@@ -196,5 +178,7 @@ def add_rules(model: cp_model.CpModel, spec: CspSpec, mv: ModelVars) -> None:
         add_allowed(allowed)
     for idx, prec in enumerate(spec.precedences):
         add_precedence(prec, idx)
+    add_edge_transfers(model, spec, mv, shift_bounds)
     for idx, cap in enumerate(spec.capacities):
         add_capacity(model, spec, cap, idx, mv)
+    add_unmatched_edge_caps(model, mv)

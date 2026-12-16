@@ -6,6 +6,7 @@ from dataclasses import dataclass
 
 from ortools.sat.python import cp_model
 
+from .edges import CspEdgeDemand, CspEdgeTransfer
 from .modulo import ObjectiveMetric as ObjectiveMetric
 from .modulo import configure_solver
 from .objective import SolveBounds, add_objective, compact_asap, extract_shapes
@@ -14,10 +15,10 @@ from .rules import add_rules, build_vars
 from .warmstart import add_warmstart_hint
 
 __all__ = [
-    "CspAllowed", "CspCapacity", "CspDemand", "CspDuration", "CspFeasible",
-    "CspLinearEquality", "CspModelInvalid", "CspOptimal", "CspOutcome", "CspPrecedence",
-    "CspProvenInfeasible", "CspShapeResult", "CspSpec", "CspUnknown", "ObjectiveMetric",
-    "ShiftScope", "solve_csp",
+    "CspAllowed", "CspCapacity", "CspDemand", "CspDuration", "CspEdgeDemand", "CspEdgeTransfer",
+    "CspFeasible", "CspLinearEquality", "CspModelInvalid", "CspOptimal", "CspOutcome",
+    "CspPrecedence", "CspProvenInfeasible", "CspShapeResult", "CspSpec", "CspUnknown",
+    "ObjectiveMetric", "ShiftScope", "solve_csp",
 ]  # fmt: skip
 
 
@@ -118,6 +119,7 @@ class CspSpec:
     precedences: tuple[CspPrecedence, ...] = ()
     capacities: tuple[CspCapacity, ...] = ()
     allowed: tuple[CspAllowed, ...] = ()
+    edge_transfers: tuple[CspEdgeTransfer, ...] = ()
     budget_seconds: float = 5.0
     scale: int = 1000
     hint_choices: tuple[int, ...] = ()

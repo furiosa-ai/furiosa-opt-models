@@ -138,13 +138,15 @@ def collect_sites(
                     nxt_ids, nxt_enc = (*fr.enclosing_ids, lid), (*fr.enclosing, step)
                     if step.tile is not None and step.tile > 0:
                         tiled.append(step)
-                        nxt_end = step.result or edge_run_bind(step.body, last=True)
+                        res_tok = step.result if (step.result and "(" not in step.result) else None
+                        nxt_end = res_tok or edge_run_bind(step.body, last=True)
                         nxt_start = edge_run_bind(step.body, last=False) if last_end else None
                         enc = fr.enclosing
                         outer = enc[0] if len(enc) == 1 and enc[0].tile is None else None
                         nxt_pair = (
                             direct_carry_pair(step)
-                            if outer is not None and (step.init or step.carry) == outer.carry
+                            if last_end is None and outer is not None
+                            and (step.init or step.carry) == outer.carry
                             and outer.result == step.bind else None
                         )  # fmt: skip
                         nxt_fr = WalkFrame(

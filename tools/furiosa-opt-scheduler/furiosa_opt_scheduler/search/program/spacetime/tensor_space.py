@@ -50,13 +50,13 @@ class TensorRealization:
     trf_slice_bytes: int
     transfers: tuple[TransferPlan, ...]
     replaces_base: bool = False
+    input_layouts: tuple[tuple[str, Tensor], ...] = ()
 
     def __post_init__(self) -> None:
         if self.trf_slice_bytes < 0:
             raise ValueError(f"invalid trf_slice_bytes={self.trf_slice_bytes}")
 
     def key(self) -> tuple[str, str]:
-        """Returns compact `(cluster, trf_operand:transfer_kinds)` signature."""
         return (self.cluster, f"{self.trf_operand}:{','.join(tp.kind for tp in self.transfers)}")
 
     def count_kind(self, kind: TransferKind) -> int:
