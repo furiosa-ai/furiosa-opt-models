@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from . import terms as tm
-from .layout import HbmTensor, Tensor
+from .layout import HbmTensor
 from .method import is_dma_method
 from .ssa import (
     BranchStep,
@@ -20,38 +20,17 @@ from .ssa import (
     TensorRef,
     ValId,
 )
+from .ssa_emit import to_ssa
+from .ssa_index import SourceIndex
 from .tree import UNIT_CARRY, Branch, Each, Run, ScheduleIr, Step
 
-__all__ = ["to_schedule_ir"]
+__all__ = ["to_schedule_ir", "to_ssa"]
 
 
 def to_schedule_ir(ssa: SsaSchedule) -> ScheduleIr:
     """Converts a canonical v1 `SsaSchedule` into a valid legacy `ScheduleIr`."""
-    used_names: set[str] = set()
-    val_name: dict[ValId, str] = {}
-    tensors: list[Tensor] = []
-    axis_bounds: dict[str, int] = {}
-
-    def claim(base: str, fallback_suffix: str) -> str:
-        name = base if base not in used_names else f"{base}_{fallback_suffix}"
-        used_names.add(name)
-        return name
-
-    for vid, tensor in sorted(ssa.tensors.items()):
-        for sym, sz in tensor.axis_sizes().items():
-            axis_bounds[sym] = max(axis_bounds.get(sym, 0), sz)
-        name = claim(tensor.name, str(vid))
-        val_name[vid] = name
-        if isinstance(tensor, ScaledTensor):
-            tensors.append(tensor.data.model_copy(update={"name": name}))
-            scale_base = tensor.scale.name if tensor.scale.name != name else f"{name}_scale"
-            scale_name = claim(scale_base, f"scale_{vid}")
-            tensors.append(tensor.scale.model_copy(update={"name": scale_name}))
-        else:
-            tensors.append(
-                tensor if tensor.name == name else tensor.model_copy(update={"name": name})
-            )
-
+    index = SourceIndex.of(ssa)
+    val_name, axis_bounds = index.val_name, index.axis_bounds
     axis_order: list[str] = []
 
     def note_axis(axis: str) -> None:
@@ -180,6 +159,6 @@ def to_schedule_ir(ssa: SsaSchedule) -> ScheduleIr:
         family=ssa.family,
         chips=ssa.chips,
         counts=counts,
-        tensors=tuple(tensors),
+        tensors=index.tensors,
         body=tuple(convert_step(s) for s in ssa.body),
     )

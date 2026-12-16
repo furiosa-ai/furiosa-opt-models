@@ -13,6 +13,7 @@ from furiosa_opt_scheduler.ir.mapping import Broadcast, Pair, Scalar, Stride, Sy
 from furiosa_opt_scheduler.ir.schedule import (
     At,
     Branch,
+    CrossoverReason,
     DirectMethod,
     Each,
     Index,
@@ -20,8 +21,10 @@ from furiosa_opt_scheduler.ir.schedule import (
     ScheduleIr,
     TdmaMethod,
     Tu,
+    unquote_ssa,
 )
-from furiosa_opt_scheduler.ir.schedule.bridge import to_schedule_ir
+from furiosa_opt_scheduler.ir.schedule import rewrite as rw
+from furiosa_opt_scheduler.ir.schedule.bridge import to_schedule_ir, to_ssa
 from furiosa_opt_scheduler.ir.schedule.layout import (
     DmTensor,
     DpeTensor,
@@ -610,3 +613,144 @@ def test_visa_scopes_nested_innermost_and_backward_compat(tmp_path: Path) -> Non
 
     missing = visa.Profile.load(tmp_path / "does_not_exist.visa.json")
     assert isinstance(missing, Err)
+
+
+def test_to_ssa_round_trips_interleaved_args_scaled_layouts_and_rewrites() -> None:
+    """`to_ssa` preserves layouts, interleaved args, `const_args`, and lowers all rewrites."""
+    chip = Broadcast(size=1)
+    cl = Broadcast(size=2)
+    sl = Broadcast(size=8)
+    row = Symbol(symbol="RowTile", size=64)
+    hidden = Symbol(symbol="Hidden", size=128)
+    tensors: dict[ValId, SsaTensor] = {
+        ValId(0): HbmTensor(name="x_hbm", scalar=Scalar.BF16, chip=chip, element=row),
+        ValId(1): ScaledTensor(
+            name="w_fp8",
+            data=HbmTensor(
+                name="w_data",
+                scalar=Scalar.F8E4M3,
+                chip=chip,
+                element=Pair(left=row, right=hidden),
+            ),
+            scale=HbmTensor(
+                name="w_scale",
+                scalar=Scalar.BF16,
+                chip=chip,
+                element=Stride(inner=hidden, stride=16),
+            ),
+        ),
+        ValId(2): HbmTensor(name="empty_acc", scalar=Scalar.BF16, chip=chip, element=row),
+        ValId(3): HbmTensor(name="acc_p", scalar=Scalar.BF16, chip=chip, element=row),
+        ValId(4): DmTensor(
+            name="x_dm", scalar=Scalar.BF16, chip=chip, cluster=cl, slice=sl, element=row
+        ),
+        ValId(5): DmTensor(
+            name="y_dm", scalar=Scalar.BF16, chip=chip, cluster=cl, slice=sl, element=row
+        ),
+        ValId(6): HbmTensor(name="acc_next", scalar=Scalar.BF16, chip=chip, element=row),
+        ValId(7): HbmTensor(name="acc_out", scalar=Scalar.BF16, chip=chip, element=row),
+    }
+    fold = FoldStep(
+        axis="Row",
+        tile=64,
+        start=Start(axis="Row", off=0),
+        end=End(axis="Row", off=0),
+        var="t",
+        carries=(CarryEdge(init=ValId(2), param=ValId(3), result=ValId(6), out=ValId(7)),),
+        body=(
+            OpStep(
+                id=StepId(0),
+                op="TileLoad",
+                const_args=(("Cap", "RowCap"), ("Tile", "RowTile")),
+                method=TdmaMethod(),
+                args=(TensorRef(val=ValId(0)), IndexRef(index=Loop(var="t", off=0))),
+                outs=(ValId(4),),
+            ),
+            OpStep(
+                id=StepId(1),
+                op="Normalize",
+                const_args=(("K", "Hidden"),),
+                method=DirectMethod(tu=Tu.MAIN),
+                args=(TensorRef(val=ValId(4)), TensorRef(val=ValId(1))),
+                outs=(ValId(5),),
+            ),
+            OpStep(
+                id=StepId(2),
+                op="TileStore",
+                const_args=(("Cap", "RowCap"), ("Tile", "RowTile")),
+                method=TdmaMethod(),
+                args=(
+                    TensorRef(val=ValId(3)),
+                    IndexRef(index=Loop(var="t", off=0)),
+                    TensorRef(val=ValId(5)),
+                ),
+                outs=(ValId(6),),
+            ),
+        ),
+    )
+    source = SsaSchedule(
+        family="unit::block",
+        chips=1,
+        inputs=(ValId(0), ValId(1)),
+        outputs=(ValId(7),),
+        tensors=tensors,
+        body=(fold,),
+    )
+    legacy = to_schedule_ir(source)
+
+    rt = to_ssa(legacy, source)
+    assert isinstance(rt.tensors[ValId(1)], ScaledTensor)
+    assert rt.inputs == source.inputs
+    assert rt.outputs == source.outputs
+    rt_fold = rt.body[0]
+    assert isinstance(rt_fold, FoldStep)
+    store_op = rt_fold.body[2]
+    assert isinstance(store_op, OpStep)
+    assert store_op.const_args == (("Cap", "RowCap"), ("Tile", "RowTile"))
+    assert [type(a) for a in store_op.args] == [TensorRef, IndexRef, TensorRef]
+
+    shifted = rw.apply(legacy, rw.ModuloShift(bind="x_dm", offset=1, axis="Row", require_exit=True))
+    assert isinstance(shifted, Ok)
+    routed = rw.apply(shifted.value, rw.Route(bind="y_dm", method=DirectMethod(tu=Tu.SUB)))
+    assert isinstance(routed, Ok)
+    tiled = rw.apply(routed.value, rw.Tile(axis="Row", factor=128))
+    assert isinstance(tiled, Ok)
+    res_upd = rw.apply(tiled.value, rw.Residency(tensor="y_dm", memory=work.MemorySpace.HBM))
+    assert isinstance(res_upd, Ok)
+
+    out_ssa = to_ssa(res_upd.value, source)
+    revalidated = SsaSchedule.model_validate_json(out_ssa.model_dump_json())
+    assert revalidated == out_ssa
+    assert isinstance(out_ssa.body[0], OpStep)
+    assert out_ssa.body[0].args[-1] == IndexRef(index=Start(axis="Row", off=0))
+    assert isinstance(out_ssa.body[1], FoldStep)
+    assert out_ssa.body[1].tile == 128
+    assert out_ssa.body[1].end == End(axis="Row", off=-1)
+    assert len(out_ssa.body[1].carries) == 2
+    assert isinstance(out_ssa.body[-1], OpStep)
+    assert out_ssa.body[-1].args[1] == IndexRef(index=End(axis="Row", off=-1))
+    assert isinstance(out_ssa.tensors[ValId(5)], HbmTensor)
+
+    rs = unquote_ssa(out_ssa)
+    assert "pub fn forward<S: Sequencer>(" in rs
+    assert "s.empty::<mapping::" in rs
+    assert "s.fold::<Tile<Row, 128>>(rows.start..rows.end - 1," in rs
+    assert "rows.start" in rs and "t + 1" in rs and "rows.end - 1" in rs
+    assert "(&x_dm, &w_fp8)" in rs
+    assert "Direct<Sub>" in rs
+    assert "Scaled<" in rs
+
+    split = rw.apply(
+        legacy,
+        rw.CaseSplit(
+            axis="Row",
+            threshold=64,
+            reason=CrossoverReason(low_label="small", high_label="large"),
+        ),
+    )
+    assert isinstance(split, Ok)
+    branch_ssa = to_ssa(split.value, source)
+    assert isinstance(branch_ssa.body[0], BranchStep)
+    assert len(branch_ssa.body[0].merges) == 1
+    assert branch_ssa.outputs == (branch_ssa.body[0].merges[0].out,)
+    assert "s.branch::<Row>(" in unquote_ssa(branch_ssa)

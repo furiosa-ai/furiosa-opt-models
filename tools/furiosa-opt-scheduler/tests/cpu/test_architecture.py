@@ -378,11 +378,12 @@ def test_zero_tile_prefix_or_compat_shims() -> None:
 
 
 def test_design_lock_invariants() -> None:
-    """Enforces locked 5-layer architecture: zero realize/synthesize, solver-free Certify."""
+    """Enforces locked 5-layer architecture: zero realize/synthesize/span, solver-free Certify."""
     assert not (PKG_DIR / "search/realize").exists(), "legacy search/realize/ must stay deleted"
     assert not (PKG_DIR / "search/solver/synthesize").exists(), (
         "legacy search/solver/synthesize/ must stay deleted"
     )
+    assert not (PKG_DIR / "ir/visa/span.py").exists(), "legacy ir/visa/span.py must stay deleted"
     rewrite_tree = parse_ast(PKG_DIR / "ir/schedule/rewrite.py")
     wildcards = [
         node.lineno
@@ -449,12 +450,19 @@ def test_design_lock_invariants() -> None:
         for node in ast.walk(tree):
             if (
                 rel.startswith("ir/visa/")
-                and rel != "ir/visa/span.py"
+                and rel != "ir/visa/__init__.py"
                 and isinstance(node, ast.Attribute)
                 and node.attr == "read_text"
-                and rel != "ir/visa/__init__.py"
             ):
                 offenders.append((rel, f"line {node.lineno}: forbidden .rs read_text in ir/visa/"))
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and ("sequencer.rs" in node.value or "eval.rs" in node.value)
+            ):
+                offenders.append(
+                    (rel, f"line {node.lineno}: hardcoded source heuristic {node.value!r}")
+                )
             if (
                 rel not in suffix_allow
                 and isinstance(node, ast.Call)

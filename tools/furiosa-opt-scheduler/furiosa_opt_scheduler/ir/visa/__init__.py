@@ -14,9 +14,9 @@ from ...structures import break_cycles
 from ..schema import ParseError
 from ..work import Allocation, Edge, Graph, Item, MemorySpace
 from .liveness import DmLive
+from .meta import CallerSpan, OriginKey, lookup_origin
 from .profile import LeafWork, Profile
 from .schema import RawVisaDocument
-from .span import CallerSpan, OriginKey, lookup_origin, match_run_origins, pick_callsite
 from .walk import WalkState, lookup_axis_size
 
 if TYPE_CHECKING:
@@ -177,35 +177,14 @@ class VisaIr:
         )  # fmt: skip
 
     def join(
-        self, runs: Sequence[Run], *, origin_map: Mapping[OriginKey, str] | None = None,
-        allow_positional: bool = True,
-    ) -> VisaIr:  # fmt: skip
-        """Joins commands onto `runs` by stripped name/source binding, or ordered fallback."""
-        base = self.rebind(origin_map) if origin_map else self
-        if not runs:
-            return base
-        uniq: dict[str, tuple[CallerSpan, ...]] = {}
-        for idx, item in enumerate(base.graph.items):
-            if item.origin not in uniq:
-                uniq[item.origin] = base.caller_spans[idx] if idx < len(base.caller_spans) else ()
-        matched, dropped = match_run_origins(
-            tuple(uniq.items()), tuple((r.named, r.bind) for r in runs)
-        )
-        if matched:
-            if not dropped and all(matched[k] == k for k in matched):
-                return base
-            return base.rebind(matched, drop_origins=dropped)
-        if not allow_positional:
-            return base
-        has_span = any(base.caller_spans)
-        seq_seen = tuple(
-            orig for orig, sp in uniq.items()
-            if (picked := pick_callsite(sp)) is not None and picked.via_sequencer
-        )  # fmt: skip
-        seen = seq_seen or tuple(o for o in uniq if has_span or ":" in o)
-        if not seen or len(seen) != len(runs):
-            return base
-        return base.rebind({orig: run.named for orig, run in zip(seen, runs, strict=True)})
+        self,
+        runs: Sequence[Run] = (),
+        *,
+        origin_map: Mapping[OriginKey, str] | None = None,
+    ) -> VisaIr:
+        """Rebinds VISA origins exclusively via an explicit `origin_map` (zero heuristics)."""
+        del runs
+        return self.rebind(origin_map) if origin_map else self
 
 
 def load(

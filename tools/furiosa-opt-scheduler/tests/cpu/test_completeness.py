@@ -11,7 +11,7 @@ import pytest
 
 from furiosa_opt_scheduler import cli
 from furiosa_opt_scheduler.cost import Shape
-from furiosa_opt_scheduler.ir import RlIr, ScheduleIr, VisaIr, rl, schedule, work
+from furiosa_opt_scheduler.ir import RlIr, ScheduleIr, VisaIr, rl, schedule, visa, work
 from furiosa_opt_scheduler.ir.mapping import Broadcast, Modulo, Pair, Scalar, Stride, Symbol
 from furiosa_opt_scheduler.ir.rl import SingleLoop, UnsupportedLoop
 from furiosa_opt_scheduler.ir.rl.schema import RlSchema
@@ -32,7 +32,13 @@ from furiosa_opt_scheduler.ir.schedule import (
 )
 from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor, TrfTensor
 from furiosa_opt_scheduler.ir.schedule.lower import peel_shift
-from furiosa_opt_scheduler.ir.visa.span import CallerSpan, pick_callsite
+from furiosa_opt_scheduler.ir.schedule.ssa import StepId
+from furiosa_opt_scheduler.ir.visa.meta import (
+    CallerSpan,
+    RawOperatorMeta,
+    RawStatementMeta,
+    extract_origin,
+)
 from furiosa_opt_scheduler.machine import Compiler, Duration, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import fit, measure
 from furiosa_opt_scheduler.result import Err, Ok
@@ -806,36 +812,68 @@ def test_rl_ambiguous_outer_loops_refused_by_fit(tmp_path: Path) -> None:
     assert "non-positive static loop limit" in zero_loaded.value.loop_structure.reason
 
 
-def test_nested_callsite_origins() -> None:
-    """`pick_callsite` preserves nested call chains and ignores internal `sequencer.rs` loops."""
-    base_a = (
-        CallerSpan("entry.rs", 10),
-        CallerSpan("sequencer.rs", 298),
-        CallerSpan("recipe.rs", 40),
-        CallerSpan("sequencer.rs", 298),
-        CallerSpan("recipe.rs", 70),
-        CallerSpan("helper.rs", 20),
-        CallerSpan("sequencer.rs", 298),
-        CallerSpan("helper.rs", 25),
-        CallerSpan("sequencer.rs", 161),
+def test_nested_callsite_origins(tmp_path: Path) -> None:
+    """`extract_origin` and `visa.Profile.load` resolve innermost `op:{id}` without `.rs` reads."""
+    meta_a = RawStatementMeta(
+        origin="legacy_a",
+        operator=RawOperatorMeta(
+            caller_spans=(f"{tmp_path / 'missing.rs'}:10:1",),
+            scopes=("layer:0", "op:3", "op:7", "helper"),
+        ),
     )
-    base_b = (
-        CallerSpan("entry.rs", 10),
-        CallerSpan("sequencer.rs", 298),
-        CallerSpan("recipe.rs", 40),
-        CallerSpan("sequencer.rs", 298),
-        CallerSpan("recipe.rs", 80),
-        CallerSpan("helper.rs", 20),
-        CallerSpan("sequencer.rs", 298),
-        CallerSpan("helper.rs", 25),
-        CallerSpan("sequencer.rs", 161),
+    meta_b = RawStatementMeta(
+        origin="explicit_b",
+        operator=RawOperatorMeta(caller_spans=(f"{tmp_path / 'missing.rs'}:20:1",)),
     )
-    with_inner_loop = (*base_a, CallerSpan("eval.rs", 90), CallerSpan("sequencer.rs", 298))
-    pa, pb, pi = pick_callsite(base_a), pick_callsite(base_b), pick_callsite(with_inner_loop)
-    assert pa is not None and pb is not None and pi is not None
-    assert pa.via_sequencer and pb.via_sequencer and pi.via_sequencer
-    assert pa.label != pb.label
-    assert pi.label == pa.label
+    orig_a, spans_a = extract_origin(meta_a, "fallback")
+    orig_b, spans_b = extract_origin(meta_b, "fallback")
+    assert orig_a == "op:7" and len(spans_a) == 1
+    assert orig_b == "explicit_b" and spans_b == (CallerSpan(str(tmp_path / "missing.rs"), 20, 1),)
+
+    dram = {
+        "region": "Dram",
+        "mappings": {
+            "Chip": {"Broadcast": {"size": 1}},
+            "Element": {"Symbol": {"symbol": "Row", "size": 16}},
+        },
+    }
+    doc = {
+        "functions": {
+            "entry": {
+                "body": [
+                    {
+                        "metadata": {
+                            "operator": {
+                                "scopes": ["layer:0", "op:7"],
+                                "caller_spans": [f"{tmp_path / 'missing.rs'}:10:1"],
+                            }
+                        },
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Dram",
+                                        "output_buffer_type": "Dram",
+                                        "input_shape": dram,
+                                        "input_element_type": "Bfloat16",
+                                        "output_shape": dram,
+                                        "output_element_type": "Bfloat16",
+                                    },
+                                    "input": 1,
+                                    "output": 2,
+                                }
+                            }
+                        },
+                    }
+                ]
+            }
+        }
+    }
+    p = tmp_path / "scoped.visa.json"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    prof = visa.Profile.load(p)
+    assert isinstance(prof, Ok)
+    assert set(prof.value.steps) == {StepId(7)}
 
 
 def test_multitrip_forbids_carry_hoist() -> None:

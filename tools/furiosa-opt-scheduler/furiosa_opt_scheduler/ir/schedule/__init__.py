@@ -1,7 +1,7 @@
 """Schedule AST schema, tensor layouts, and Rust `forward<S>` unquoter."""
 
 from . import bridge, format, layout, lower, method, rewrite, ssa
-from .bridge import to_schedule_ir
+from .bridge import to_schedule_ir, to_ssa
 from .format import render_tensor_type
 from .layout import SwitchConfig, Tensor
 from .method import (
@@ -78,5 +78,5 @@ __all__ = [
     "StepOperand", "SwitchConfig", "SwitchMethod", "TdmaMethod", "Tensor", "TensorRef", "Tu",
     "ValId", "bridge", "export_schema", "format", "is_dma_method", "layout", "legal_op_units",
     "lower", "method", "method_tu", "render_tensor_type", "resolve_tile_axis", "rewrite", "ssa",
-    "tile_axis_keys", "to_contract_method", "to_schedule_ir", "unquote", "unquote_ssa",
+    "tile_axis_keys", "to_contract_method", "to_schedule_ir", "to_ssa", "unquote", "unquote_ssa",
 ]  # fmt: skip

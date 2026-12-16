@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from ...structures.interval import DemandSpan, peak_load
 from ..work import Allocation, MemorySpace, scale_count
 from .arms import AltOrigin, ArmBacking, JoinArms, axis_scale, scale_dm_alloc
-from .span import OriginKey, lookup_origin
+from .meta import OriginKey, lookup_origin
 
 if TYPE_CHECKING:
     from . import VisaIr

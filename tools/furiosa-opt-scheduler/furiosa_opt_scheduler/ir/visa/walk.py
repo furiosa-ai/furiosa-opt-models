@@ -9,8 +9,8 @@ from ..work import Allocation, Dpe, Edge, Item, MemorySpace, Ve
 from .arms import for_static_trips
 from .liveness import RETURN_ORIGIN
 from .lower import lower_op, sram_alloc
+from .meta import CallerSpan, OriginKey, extract_origin
 from .schema import RawBranch, RawFor, RawStatement, RawTensorOp, VisaOpKind
-from .span import CallerSpan, OriginKey, extract_origin
 from .tracker import LiveTracker
 
 __all__ = ["WalkState", "lookup_axis_size"]

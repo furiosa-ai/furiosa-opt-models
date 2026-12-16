@@ -62,17 +62,6 @@ def expand(
     """Expands `schedule` at `shape` into an exact coordinate-indexed `EventGraph`."""
     extents, ax_cnt = dict(shape.axes), {ax: nm for ax, nm, _ in schedule.counts}
 
-    def all_runs(steps: tuple[Step, ...]) -> list[Run]:
-        return [
-            r for s in steps for r in (
-                (s,) if isinstance(s, Run) else all_runs(s.body) if isinstance(s, Each)
-                else (*all_runs(s.then_body), *all_runs(s.else_body))
-            )
-        ]  # fmt: skip
-
-    runs = all_runs(schedule.body)
-    origins = {item.origin for item in visa.graph.items}
-    visa = visa.join(runs, allow_positional=len(runs) == 1 and len(origins) == 1)
     scales = tile_scales(schedule, visa, extents)
 
     def has_high_slot(steps: tuple[Step, ...], var: str) -> bool:

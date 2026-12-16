@@ -12,7 +12,7 @@ from ..mapping import Mapping, Scalar
 from ..schema import InputModel
 from .broadcast import RawBroadcastSpec as BcastSpec
 from .broadcast import RawContractionArgs, RawTransposeArgs, RawVeArgs, RawVeSignature
-from .span import RawOperatorMeta, RawStatementMeta
+from .meta import RawOperatorMeta, RawStatementMeta
 from .ve import (
     RawAlias,
     RawLaunchConfig,

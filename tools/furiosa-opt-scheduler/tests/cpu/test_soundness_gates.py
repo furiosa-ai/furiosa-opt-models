@@ -24,8 +24,13 @@ from furiosa_opt_scheduler.ir.schedule import method as sm
 from furiosa_opt_scheduler.ir.schedule import rewrite as rw
 from furiosa_opt_scheduler.ir.visa.arms import write_burst
 from furiosa_opt_scheduler.ir.visa.liveness import DmLive, DmScale
+from furiosa_opt_scheduler.ir.visa.meta import (
+    CallerSpan,
+    RawOperatorMeta,
+    RawStatementMeta,
+    extract_origin,
+)
 from furiosa_opt_scheduler.ir.visa.schema import RawVisaShape
-from furiosa_opt_scheduler.ir.visa.span import CallerSpan, match_run_origins
 from furiosa_opt_scheduler.machine import Compiler, Duration, Machine, MemoryContention
 from furiosa_opt_scheduler.optimization.csp.modulo import configure_solver
 from furiosa_opt_scheduler.optimization.csp.objective import compact_asap
@@ -3839,47 +3844,30 @@ def test_legal_units_restricts_dual_unit_to_unscaled_switch_dm_trf_transfer() ->
     assert units["sw_trf_op"] == (MAIN, SUB)
 
 
-def test_visa_join_matches_stripped_names_dedups_pipeline_stages_and_is_idempotent(
+def test_visa_join_rebinds_explicit_origin_map_and_loads_scoped_profile(
     tmp_path: Path,
 ) -> None:
-    """`VisaIr.join` aligns pipelined dumps with no-ops, dedups stages, and is idempotent."""
-    rs_src = tmp_path / "gen_sched.rs"
-    rs_src.write_text(
-        "\n".join(
-            (
-                "// header",
-                "let load_w_init = scope.run_at((l, First), Load::new());",
-                "let comp_y = scope.run((l,), Comp::new(), &load_w);",
-                "let load_w_next = scope.run_at((l, t + Shift::<1>), Load::new());",
-            )
-        ),
-        encoding="utf-8",
-    )
-    seq_sp = CallerSpan("src/sequencer.rs", 40, 8)
-    sp_init = (CallerSpan(str(rs_src), 2, 4), seq_sp)
-    sp_comp = (CallerSpan(str(rs_src), 3, 4), seq_sp)
-    sp_next = (CallerSpan(str(rs_src), 4, 4), seq_sp)
-    o_init, o_comp, o_next = f"{rs_src}:2", f"{rs_src}:3", f"{rs_src}:4"
+    """`VisaIr.join` only rebinds via explicit `origin_map` and `Profile.load` reads `op:{id}`."""
+    sp_a = (CallerSpan("unit.rs", 2, 4),)
+    sp_b = (CallerSpan("unit.rs", 3, 4),)
     items = (
-        mk_hbm(o_init, 65536),
-        wk.Dpe(o_comp, 10**8, FP8, MAIN),
-        mk_hbm(o_next, 65536),
+        mk_hbm("raw_w", 65536),
+        wk.Dpe("raw_y", 10**8, FP8, MAIN),
     )
-    edges = (wk.Edge(o_init, o_comp, "data"),)
+    edges = (wk.Edge("raw_w", "raw_y", "data"),)
     allocs = (
-        wk.Allocation(o_init, wk.MemorySpace.DM, 65536, 65536),
-        wk.Allocation(o_comp, wk.MemorySpace.DM, 4096, 4096),
-        wk.Allocation(o_next, wk.MemorySpace.DM, 65536, 65536),
+        wk.Allocation("raw_w", wk.MemorySpace.DM, 65536, 65536),
+        wk.Allocation("raw_y", wk.MemorySpace.DM, 4096, 4096),
     )
-    raw = visa.VisaIr(
-        "piped", 1, wk.Graph(items, edges, allocs), caller_spans=(sp_init, sp_comp, sp_next)
-    )
+    raw = visa.VisaIr("piped", 1, wk.Graph(items, edges, allocs), caller_spans=(sp_a, sp_b))
     runs = (
         mk_run("noop_0", "noop_0"),
         mk_run("load_w", "load_w", dma=sc.Dma.TENSOR),
         mk_run("comp_y", "comp_y", ("load_w",), tu=sc.Tu.MAIN),
     )
-    joined = raw.join(runs)
+    assert raw.join(runs) == raw
+    omap: dict[tuple[str, int] | str, str] = {"raw_w": "load_w", "raw_y": "comp_y"}
+    joined = raw.join(runs, origin_map=omap)
     assert len(joined.by_origin("load_w")) == 1
     assert len(joined.by_origin("comp_y")) == 1
     assert len(joined.by_origin("noop_0")) == 0
@@ -3887,17 +3875,45 @@ def test_visa_join_matches_stripped_names_dedups_pipeline_stages_and_is_idempote
     assert len([a for a in joined.graph.allocations if a.origin == "load_w"]) == 1
     assert joined.join(runs) == joined
 
-    direct = visa.VisaIr(
-        "direct",
-        1,
-        wk.Graph(
-            (mk_hbm("load_w_init", 4096), mk_hbm("load_w_next", 4096), mk_hbm("load_w_b", 4096)),
-            (),
-        ),
-    )
-    dj = direct.join((runs[1],))
-    assert len(dj.by_origin("load_w")) == 1
-    assert dj.join((runs[1],)) == dj
+    dram = {
+        "region": "Dram",
+        "mappings": {
+            "Chip": {"Broadcast": {"size": 1}},
+            "Element": {"Symbol": {"symbol": "Row", "size": 16}},
+        },
+    }
+    doc = {
+        "functions": {
+            "f": {
+                "body": [
+                    {
+                        "metadata": {"operator": {"scopes": ["op:0"]}},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Dram",
+                                        "output_buffer_type": "Dram",
+                                        "input_shape": dram,
+                                        "input_element_type": "Bfloat16",
+                                        "output_shape": dram,
+                                        "output_element_type": "Bfloat16",
+                                    },
+                                    "input": 1,
+                                    "output": 2,
+                                }
+                            }
+                        },
+                    }
+                ]
+            }
+        }
+    }
+    p = tmp_path / "scoped.visa.json"
+    p.write_text(json.dumps(doc), encoding="utf-8")
+    prof = visa.Profile.load(p)
+    assert isinstance(prof, Ok)
+    assert set(prof.value.steps) == {sc.StepId(0)}
 
 
 def test_vrf_slice_allocated_and_scaled_scratch_prunes_upward_tiles(tmp_path: Path) -> None:
@@ -4027,18 +4043,16 @@ def test_cost_subtile_guard_auto_join_cm3_cm1_cm5_and_cm7(tmp_path: Path) -> Non
         family="u::subtile", chips=1, counts=(("Row", "rows", 256), ("OutTile", "ots", 4)),
         tensors=(dm64,), body=(e_row,),
     )  # fmt: skip
-    sp_raw = (CallerSpan("sched.rs", 10, 4), CallerSpan("sequencer.rs", 40, 8))
     v_raw = visa.VisaIr(
         "sub",
         1,
-        wk.Graph((wk.Dpe("sched.rs:10", 10**9, FP8, MAIN),), ()),
-        caller_spans=(sp_raw,),
-        origin_axes={"sched.rs:10": {"Tile64": 64}},
+        wk.Graph((wk.Dpe("mm_sub", 10**9, FP8, MAIN),), ()),
+        origin_axes={"mm_sub": {"Tile64": 64}},
     )
     sh256 = cost.Shape((("Row", 256), ("OutTile", 4)))
     tl = cost.estimate(s_sub, sh256, m, visa=v_raw)
     assert len(tl.spans) == 4
-    assert tile_ratios(s_sub, v_raw.join((r_sub,)), {"Row": 256, "OutTile": 4}) == {}
+    assert tile_ratios(s_sub, v_raw, {"Row": 256, "OutTile": 4}) == {}
     one_dpe = cost.duration(wk.Dpe("x", 10**9, FP8, MAIN), MemoryContention.UNCONTENDED, m)
     assert tl.total.midpoint.microseconds == pytest.approx(
         4 * one_dpe.midpoint.microseconds, rel=0.05
@@ -4650,9 +4664,8 @@ def test_cost_estimate_preserves_origin_attribution_on_reordered_schedule() -> N
         body=(r_a, r_b),
     )
     reordered_sched = orig_sched.model_copy(update={"body": (r_b, r_a)})
-    seq_sp = CallerSpan("src/sequencer.rs", 40, 8)
-    sp_a = (CallerSpan("missing_sched.rs", 10, 4), seq_sp)
-    sp_b = (CallerSpan("missing_sched.rs", 20, 4), seq_sp)
+    sp_a = (CallerSpan("missing_sched.rs", 10, 4),)
+    sp_b = (CallerSpan("missing_sched.rs", 20, 4),)
     raw_visa = visa.VisaIr(
         "reord",
         1,
@@ -4666,7 +4679,10 @@ def test_cost_estimate_preserves_origin_attribution_on_reordered_schedule() -> N
         ),
         caller_spans=(sp_a, sp_b, sp_b),
     )
-    joined_visa = raw_visa.join((r_a, r_b))
+    joined_visa = raw_visa.join(
+        (r_a, r_b),
+        origin_map={"missing_sched.rs:10": "op_a", "missing_sched.rs:20": "op_b"},
+    )
     sh = cost.Shape(())
     tl_orig = cost.estimate(orig_sched, sh, m, visa=joined_visa)
     tl_reord = cost.estimate(reordered_sched, sh, m, visa=joined_visa)
@@ -5076,9 +5092,10 @@ def test_precedence_alias_dist0_span_oserror_and_unquote_certify_naming() -> Non
     assert edge_dists and all(d == 0 for d in edge_dists)
 
     bad_path = "x" * 500 + ".rs"
-    sp = (CallerSpan(bad_path, 12, 0), CallerSpan("sequencer.rs", 1, 0))
-    matched, dropped = match_run_origins((("raw_0", sp),), (("store_o", "o"),))
-    assert matched == {} and dropped == frozenset()
+    meta_bad = RawStatementMeta(
+        operator=RawOperatorMeta(caller_spans=(f"{bad_path}:12:0",), scopes=("op:0",))
+    )
+    assert extract_origin(meta_bad, "fallback")[0] == "op:0"
 
     src = sc.unquote(sched)
     assert src == sc.unquote(sched)
@@ -5916,18 +5933,18 @@ def test_monad_primitives_space_pipeline_and_rewrite_roundtrip() -> None:
 def test_step2_join_o1_fold_pair_parens_broadcast_local_pdma_barrier_det_and_ssa_ids() -> None:
     """Locks fail-closed join, O(1) 100k fold, right-assoc Pair, local proj, PDMA, det, SSA IDs."""
     m = Machine()
-    seq_sp = CallerSpan("src/sequencer.rs", 10, 4)
     raw = visa.VisaIr(
         "f",
         1,
         wk.Graph((wk.Dpe("m.rs:1", 10**6, FP8, MAIN), wk.Dpe("m.rs:2", 10**6, FP8, MAIN)), ()),
-        caller_spans=((CallerSpan("m.rs", 1, 0), seq_sp), (CallerSpan("m.rs", 2, 0), seq_sp)),
+        caller_spans=((CallerSpan("m.rs", 1, 0),), (CallerSpan("m.rs", 2, 0),)),
     )
     r0, r1, r2 = mk_run("a", "op_a"), mk_run("b", "op_b"), mk_run("c", "op_c")
     unjoined = raw.join((r0, r1, r2))
     assert {it.origin for it in unjoined.graph.items} == {"m.rs:1", "m.rs:2"}
-    exact = raw.join((r1, r2))
-    assert {it.origin for it in exact.graph.items} == {"op_b", "op_c"}
+    assert {it.origin for it in raw.join((r1, r2)).graph.items} == {"m.rs:1", "m.rs:2"}
+    explicit = raw.join((r1, r2), origin_map={"m.rs:1": "op_b", "m.rs:2": "op_c"})
+    assert {it.origin for it in explicit.graph.items} == {"op_b", "op_c"}
 
     loop_100k = mk_each(
         "Outer",
