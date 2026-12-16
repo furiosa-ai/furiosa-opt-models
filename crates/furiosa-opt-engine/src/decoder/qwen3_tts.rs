@@ -48,8 +48,8 @@ type TalkerHidden = <Talker as Geometry>::Hidden;
 type TalkerVocabulary = <Talker as Geometry>::Vocabulary;
 type Picks = axis::Rows<{ Block::SIZE * Sixteen::SIZE }>;
 type Spoken = qwen3_tts::Text;
-type FeatureTile = axis::Tile<Spoken, 32>;
-type FeatureTiles = m![Spoken / ({ Symbol<FeatureTile> })];
+type FeatureTile = axis::Rows<32>;
+type FeatureTiles = m![Spoken / FeatureTile];
 type TtsTextWidth = qwen3_tts::TextWidth;
 type TtsTextInner = qwen3_tts::TextInner;
 type TtsTextVocabulary = qwen3_tts::TextVocabulary;
@@ -78,34 +78,50 @@ impl Module<&HbmTensor<bf16, Chip, m![Picks, Spoken]>, (), &mut ()> for SumCodeb
             let rows = source.tile::<FeatureTiles, 1, m![
                 Block,
                 Sixteen,
-                { FeatureTiles } = 1 #{!} ({ FeatureTiles }),
-                FeatureTile
+                Spoken / FeatureTile = 1 #{!} (Spoken / FeatureTile),
+                Spoken % FeatureTile
             ]>(tile);
             let rows = rows
-                .to_dm::<m![1 # 2], m![1 # 256], m![Block, Sixteen, FeatureTile]>(&mut device.tdma);
+                .to_dm::<m![1 # 2], m![1 # 256], m![Block, Sixteen, Spoken % FeatureTile]>(
+                    &mut device.tdma,
+                );
             let reduced = device
                 .main
                 .begin(rows.view())
-                .fetch::<m![Block, Sixteen, FeatureTile / 8], m![FeatureTile % 8]>()
+                .fetch::<
+                    m![Block, Sixteen, (Spoken % FeatureTile) / 8],
+                    m![(Spoken % FeatureTile) % 8],
+                >()
                 .fetch_cast::<f32>()
-                .collect::<m![Block, Sixteen, FeatureTile / 8], m![FeatureTile % 8]>()
+                .collect::<
+                    m![Block, Sixteen, (Spoken % FeatureTile) / 8],
+                    m![(Spoken % FeatureTile) % 8],
+                >()
                 .vector_init()
                 .vector_intra_slice_tag(TagMode::Zero)
-                .vector_narrow_split::<m![Block, Sixteen, FeatureTile / 4], m![FeatureTile % 4]>()
-                .vector_intra_slice_reduce::<Sixteen, m![Block, FeatureTile / 4], m![FeatureTile % 4]>(
-                    IntraSliceReduceOpF32::Add,
-                )
-                .vector_widen_concat::<m![Block, FeatureTile / 8], m![FeatureTile % 8]>()
+                .vector_narrow_split::<
+                    m![Block, Sixteen, (Spoken % FeatureTile) / 4],
+                    m![(Spoken % FeatureTile) % 4],
+                >()
+                .vector_intra_slice_reduce::<
+                    Sixteen,
+                    m![Block, (Spoken % FeatureTile) / 4],
+                    m![(Spoken % FeatureTile) % 4],
+                >(IntraSliceReduceOpF32::Add)
+                .vector_widen_concat::<
+                    m![Block, (Spoken % FeatureTile) / 8],
+                    m![(Spoken % FeatureTile) % 8],
+                >()
                 .vector_final()
-                .cast::<bf16, m![FeatureTile % 8 # 16]>()
-                .commit_trim::<m![FeatureTile % 8]>()
-                .commit::<m![Block, FeatureTile]>();
+                .cast::<bf16, m![(Spoken % FeatureTile) % 8 # 16]>()
+                .commit_trim::<m![(Spoken % FeatureTile) % 8]>()
+                .commit::<m![Block, Spoken % FeatureTile]>();
             reduced.view().to_hbm_view(
                 &mut device.tdma,
                 output.view_mut().tile::<FeatureTiles, 1, m![
                     Block,
-                    { FeatureTiles } = 1 #{!} ({ FeatureTiles }),
-                    FeatureTile
+                    Spoken / FeatureTile = 1 #{!} (Spoken / FeatureTile),
+                    Spoken % FeatureTile
                 ]>(tile),
             );
         }

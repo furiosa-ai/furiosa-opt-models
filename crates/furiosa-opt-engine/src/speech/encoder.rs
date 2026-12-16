@@ -15,11 +15,10 @@ use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
     Heads, Hidden, HiddenOut, Input, LEAD, Layer, Long, SAMPLES,
     SAMPLES_A_FRAME as ENCODER_SAMPLES_A_FRAME, Short, Span, Stage, Wide1,
 };
-use furiosa_opt_models::modules::language::{DenseGreedy, Greedy};
+use furiosa_opt_models::modules::language::Greedy;
 use furiosa_opt_models::ops::index::copy;
 use furiosa_opt_models::ops::index::gather::Gather;
 use furiosa_opt_models::ops::linear::{Affine, Linear, Unrounded};
-use furiosa_opt_models::ops::normalization::{Cluster, Element, FeatureSlices, Spread};
 use furiosa_opt_models::ops::pointwise::activation::{Exp, ExpBelow, Gelu, Relu};
 use furiosa_opt_models::ops::pointwise::cast::Cast;
 use furiosa_opt_models::ops::pointwise::multiply::{Divide, Multiply, Subtract};
@@ -612,16 +611,23 @@ async fn pick<S: Span>(
         rows.into_buffer(),
         CodeRows::SIZE * Code::SIZE * size_of::<bf16>(),
     )?;
-    let head = DenseGreedy::new(Greedy::new(
+    let head = Greedy::new(
         Affine::new(&codebook.weight, &codebook.bias),
         Argmax::<Entries, Chip, _>::new(ranks),
-    ));
+    );
     let mut selected = Vec::with_capacity(S::Coded::SIZE);
     for rows in rows {
-        let input: Spread<Code, CodeRows> =
-            rows.to_dm::<Cluster, FeatureSlices<Code>, Element<Code, CodeRows>>(&mut device.tdma);
+        let buffer = rows.into_buffer();
+        let bytes_per_row = Code::SIZE * size_of::<bf16>();
+        let storage: furiosa_opt_models::ops::index::gather::RowStorage<Code> = (0..CodeRows::SIZE)
+            .map(|row| alias(&buffer, row * bytes_per_row..(row + 1) * bytes_per_row))
+            .collect::<io::Result<_>>()?;
+        let mut input = furiosa_opt_models::ops::index::gather::Rows::<bf16, Code, CodeRows>::new(
+            device, &storage,
+        )
+        .await?;
         let indices = Function::new(&head, forward)
-            .forward(device, (), &mut (), &input)
+            .forward(device, (), &mut (), &mut input)
             .await?;
         selected.extend(
             indices
