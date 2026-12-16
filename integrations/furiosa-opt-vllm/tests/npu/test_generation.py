@@ -149,7 +149,9 @@ def test_next_token_matches_transformers(
             tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
 
 
-def test_block_fp8_logits_match_dequantized_transformers_reference() -> None:
+def test_block_fp8_logits_match_dequantized_transformers_reference(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """One partial-tile row returns the block-FP8 checkpoint's full numerical logits."""
     import torch
     from huggingface_hub import snapshot_download
@@ -160,6 +162,9 @@ def test_block_fp8_logits_match_dequantized_transformers_reference() -> None:
     config = AutoConfig.from_pretrained(checkpoint)
     tokenizer = AutoTokenizer.from_pretrained(checkpoint)
     reference = Reference.load(checkpoint, config)
+    # The oracle scores one-token cache steps; fixed loading keeps those rows independent
+    # of the prompt's larger prefill call.
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     llm = LLM(
         checkpoint,
         dtype="bfloat16",
@@ -177,16 +182,12 @@ def test_block_fp8_logits_match_dequantized_transformers_reference() -> None:
         )[0].outputs[0]
         assert actual.token_ids
         assert actual.logprobs is not None and len(actual.logprobs) == len(actual.token_ids)
-        tokens = prompt
-        with torch.inference_mode():
-            for token, scores in zip(actual.token_ids, actual.logprobs, strict=True):
-                assert scores is not None
-                expected = reference(tokens).logits[0, -1].float().softmax(-1)
-                measured = torch.tensor(
-                    [scores[index].logprob for index in range(expected.numel())]
-                )
-                assert (measured.exp() - expected).abs().sum() / 2 < 0.02
-                tokens = torch.cat([tokens, torch.tensor([[token]])], dim=-1)
+        rows = Reference.cached_logits(reference, [*prompt[0].tolist(), *actual.token_ids])
+        expected_rows = rows[prompt.shape[1] - 1 : -1].softmax(-1)
+        for scores, expected in zip(actual.logprobs, expected_rows, strict=True):
+            assert scores is not None
+            measured = torch.tensor([scores[index].logprob for index in range(expected.numel())])
+            assert (measured.exp() - expected).abs().sum() / 2 < 0.02
     finally:
         llm.llm_engine.engine_core.shutdown()
 

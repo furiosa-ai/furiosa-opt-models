@@ -294,6 +294,27 @@ class Reference:
             if isinstance(module, Qwen3RMSNorm):
                 model.set_submodule(name, cls.rms_norm(module.weight, module.variance_epsilon))
 
+    @staticmethod
+    def cached_logits(reference: CausalReference, input_ids: Sequence[int]) -> torch.Tensor:
+        """Score every causal prefix in the fixed one-token layout, carrying its KV cache."""
+        import torch
+
+        if not input_ids:
+            raise ValueError("cached logits require at least one input token")
+        rows: list[torch.Tensor] = []
+        state: object = None
+        with torch.inference_mode():
+            for token in input_ids:
+                step = reference(
+                    torch.tensor([[token]]),
+                    past_key_values=state,
+                    use_cache=True,
+                    logits_to_keep=1,
+                )
+                rows.append(step.logits[0, -1].float())
+                state = step.past_key_values
+        return torch.stack(rows)
+
     @classmethod
     def nvfp4_linear(
         cls,

@@ -34,16 +34,20 @@ def checkpoint(request: pytest.FixtureRequest) -> str:
 
 @pytest.fixture(scope="module")
 def llm(checkpoint: str) -> Generator[LLM]:
-    with leased_llm(
-        checkpoint,
-        revision=INVENTORY.revisions[checkpoint],
-        dtype="bfloat16",
-        generation_config="vllm",
-        max_model_len=256,
-        max_logprobs=-1,
-        quantization="fp8_per_tensor",
-    ) as llm:
-        yield llm
+    # The numerical oracle uses one-token cache steps; fixed tiling preserves those row values
+    # when the engine prefills several prompts together.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_BATCH_INVARIANT", "1")
+        with leased_llm(
+            checkpoint,
+            revision=INVENTORY.revisions[checkpoint],
+            dtype="bfloat16",
+            generation_config="vllm",
+            max_model_len=256,
+            max_logprobs=-1,
+            quantization="fp8_per_tensor",
+        ) as llm:
+            yield llm
 
 
 def quantized(weight: torch.Tensor, amax: torch.Tensor) -> torch.Tensor:
@@ -108,9 +112,8 @@ def test_generates_as_the_checkpoint_quantized_by_vllm(
         generated = actual.outputs[0].token_ids
         assert len(generated) > 0
         assert actual.outputs[0].logprobs is not None
-        with torch.inference_mode():
-            logits = reference(torch.cat([tokens, torch.tensor([generated])], dim=-1)).logits[0]
-        expected = logits[tokens.shape[1] - 1 : -1].float().log_softmax(-1)
+        logits = Reference.cached_logits(reference, [*tokens[0].tolist(), *generated])
+        expected = logits[tokens.shape[1] - 1 : -1].log_softmax(-1)
         measured = torch.tensor(
             [
                 [step[token].logprob for token in range(expected.shape[1])]
@@ -158,6 +161,7 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     decoder = (
         engine.LoadOptions()
         .quantization("fp8_per_channel")
+        .batch_invariant()
         .load(engine.Checkpoint(checkpoint), device)
     )
     assert isinstance(decoder, engine.Decoder)
@@ -179,8 +183,7 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
     assert dtype == "bfloat16"
     assert str(host_logits.dtype) == "float32"
     actual = torch.from_numpy(host_logits)
-    with torch.inference_mode():
-        expected = reference(tokens).logits[0].float()
+    expected = Reference.cached_logits(reference, tokens[0].tolist())
     # The engine transports the compiled vocabulary, whose unused token rows are masked.
     # vLLM reads only the checkpoint's vocabulary from those rows.
     assert actual.shape == (33, 152064)

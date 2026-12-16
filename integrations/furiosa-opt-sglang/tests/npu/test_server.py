@@ -1128,16 +1128,28 @@ def test_repetition_penalty_changes_greedy_continuation(
 ) -> None:
     """The native repetition penalty changes the greedy continuation of a repeated-word prompt."""
     prompt = "Repeat the word hello ten times."
-    params = {"temperature": 0, "max_new_tokens": 8, "ignore_eos": True}
-    with server("/generate", {"text": prompt, "sampling_params": params}) as response:
+    # This checkpoint's first eight tokens are an unrepeated preamble; the penalty cannot
+    # change its greedy choice until a generated token repeats.
+    params = {"temperature": 0, "max_new_tokens": 32, "ignore_eos": True}
+    body = {"text": prompt, "sampling_params": params, "return_logprob": True}
+    # Both requests use dense scores, so a device-argmax tie cannot masquerade as a penalty.
+    with server("/generate", body) as response:
         free = json.load(response)["output_ids"]
     with server(
         "/generate",
-        {"text": prompt, "sampling_params": params | {"repetition_penalty": 2.0}},
+        body | {"sampling_params": params | {"repetition_penalty": 2.0}},
     ) as response:
         penalized = json.load(response)["output_ids"]
 
+    assert len(free) == len(penalized) == 32
+    assert len(set(free)) < len(free)
     assert penalized != free
+    changed = next(
+        i
+        for i, (plain, controlled) in enumerate(zip(free, penalized, strict=True))
+        if plain != controlled
+    )
+    assert free[changed] in free[:changed]
 
 
 def test_abort_releases(server: Callable[..., HTTPResponse]) -> None:

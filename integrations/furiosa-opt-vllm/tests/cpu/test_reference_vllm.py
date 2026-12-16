@@ -49,6 +49,35 @@ def test_qwen3_reference_keeps_the_gain_in_fp32() -> None:
         assert model.model.norm(values)[0, 2].item() == 1.125
 
 
+def test_cached_logits_scores_each_complete_prefix() -> None:
+    """Each score row includes earlier tokens through the cache and ends at its own token."""
+
+    class Step(NamedTuple):
+        logits: torch.Tensor
+        past_key_values: object
+
+    class Incremental:
+        def __call__(
+            self,
+            input_ids: torch.Tensor,
+            *,
+            past_key_values: object = None,
+            use_cache: bool = False,
+            logits_to_keep: int = 0,
+        ) -> Step:
+            del logits_to_keep
+            prefix = list(past_key_values) if isinstance(past_key_values, tuple) else []
+            prefix.extend(input_ids[0].tolist())
+            return Step(
+                torch.tensor([[[sum(prefix), len(prefix)]]], dtype=torch.bfloat16),
+                tuple(prefix) if use_cache else None,
+            )
+
+    actual = Reference.cached_logits(Incremental(), [1, 2, 3, 7])
+
+    assert torch.equal(actual, torch.tensor([[1, 1], [3, 2], [6, 3], [13, 4]], dtype=torch.float32))
+
+
 @pytest.mark.parametrize("scale_name", ["weight_scale", "weight_scale_inv"])
 def test_loads_block_fp8_dequantization_scales(scale_name: str) -> None:
     """Checkpoint block coefficients multiply FP8 codes under either supported tensor name."""
