@@ -20,7 +20,8 @@ pub struct Selected<Capacity: AxisName> {
 }
 
 /// Typed eight-row score blocks backed by one compact host allocation.
-type ScoreBlocks<V> = Slice<HbmTensor<bf16, Chip, m![Rows<8>, V]>>;
+type ScoreBlockRows = Rows<8>;
+type ScoreBlocks<V> = Slice<HbmTensor<bf16, Chip, m![ScoreBlockRows, V]>>;
 
 /// A compact BF16 score buffer validated for the selected projection tiles before launch.
 pub struct LogitsOutput<Capacity: AxisName, Vocabulary: AxisName> {
@@ -347,7 +348,7 @@ fn store_score_tile<R: AxisName, V: AxisName>(
     for block in 0..R::SIZE / 8 {
         let source = scores.view().tile::<m![R], 8, m![R = 8 # R, V]>(block * 8);
         // SAFETY: this row-major tile contains exactly eight consecutive rows of V scores.
-        let source = unsafe { source.reshape::<Chip, m![Rows<8>, V]>() };
+        let source = unsafe { source.reshape::<Chip, m![ScoreBlockRows, V]>() };
         source.to_hbm_view(&mut device.tdma, output[row / 8 + block].view_mut());
     }
 }
