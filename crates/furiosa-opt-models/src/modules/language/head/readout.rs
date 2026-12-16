@@ -448,6 +448,39 @@ mod tests {
         Argmax<Padded, Chip, &'w HbmTensor<i32, Chip, m![Padded]>>,
     >;
 
+    #[derive(DeviceSend)]
+    struct ReadScores;
+
+    impl<'h, 'w, 's>
+        Module<
+            (
+                &'h Head<'w>,
+                &'h Selected<Capacity>,
+                &'h Place,
+                &'s mut Scores,
+            ),
+            (),
+            &mut (),
+        > for ReadScores
+    {
+        type Output = ();
+
+        fn forward(
+            &self,
+            device: &mut Device,
+            (): (),
+            _: &mut (),
+            (head, selected, input, output): (
+                &'h Head<'w>,
+                &'h Selected<Capacity>,
+                &'h Place,
+                &'s mut Scores,
+            ),
+        ) {
+            head.read_into(device, input, selected, output, ());
+        }
+    }
+
     /// The checkpoint's tokens; the compiled vocabulary pads them.
     const LIVE: usize = 151_936 - 256;
     /// Tokens of the rows' cases: the first and second features' own, two tied on the third.
@@ -719,9 +752,21 @@ mod tests {
                 .unwrap()
                 .into_buffer();
                 let mut output = Scores::new(buffer, selection.len()).unwrap();
-                // `read_into` dispatches several streamed NPU tasks; exercise it through the same
-                // host orchestration used by the decoder rather than one `#[device]` image.
-                head.read_into(&mut device, &input_rows, &selected, &mut output, ());
+                // `read_into` consumes the selected-row count inside the decoder's launch
+                // context, so exercise it through the same module boundary as the decoder.
+                let module = ReadScores;
+                launch(
+                    crate::tests::forward,
+                    (
+                        &mut device,
+                        &module,
+                        (),
+                        &mut (),
+                        (&head, &selected, &input_rows, &mut output),
+                    ),
+                )
+                .await
+                .unwrap();
                 let (buffer, live_rows) = output.finish_after_launch().unwrap();
                 assert_eq!(live_rows, selection.len());
                 let mut first_read = vec![0; buffer.size()];

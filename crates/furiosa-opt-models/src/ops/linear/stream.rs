@@ -573,11 +573,19 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn scores_each_row_at_any_hidden_width() {
         let _lease = DEVICE.lock().await;
-        scores_each_row::<Hidden<1024>, Rows<16>>().await;
-        scores_each_row::<Hidden<4096>, Rows<8>>().await;
-        scores_each_row::<Hidden<4096>, Rows<16>>().await;
-        scores_each_row::<Hidden<4096>, Rows<32>>().await;
-        scores_each_row::<Hidden<5120>, Rows<16>>().await;
+        scores_each_row::<Hidden<1024>, Rows<16>, Vocabulary>().await;
+        scores_each_row::<Hidden<4096>, Rows<8>, Vocabulary>().await;
+        scores_each_row::<Hidden<4096>, Rows<16>, Vocabulary>().await;
+        scores_each_row::<Hidden<4096>, Rows<32>, Vocabulary>().await;
+        scores_each_row::<Hidden<5120>, Rows<16>, Vocabulary>().await;
+    }
+
+    /// The production padded vocabulary takes 18 streamed projection passes, unlike `Vocabulary`
+    /// above. Compare every BF16 score on the shared 1024-wide Qwen path across those passes.
+    #[tokio::test(flavor = "current_thread")]
+    async fn scores_each_row_across_padded_vocabulary_passes() {
+        let _lease = DEVICE.lock().await;
+        scores_each_row::<Hidden<1024>, Rows<8>, PaddedVocabulary>().await;
     }
 
     /// A non-power-of-two pass geometry publishes every padded-vocabulary score to caller storage,
@@ -641,7 +649,7 @@ mod tests {
 
     /// Row `r` holds 1 at the last feature of slice `r` and 2 near the row's end. The oracle
     /// compares the FP32 projection rounded once to BF16.
-    async fn scores_each_row<H: AxisName, R: AxisName>() {
+    async fn scores_each_row<H: AxisName, R: AxisName, V: AxisName>() {
         let slice = <Symbol<normalization::Chunk<H>> as M>::SIZE;
         let features = |row: usize| [row * slice + slice - 1, H::SIZE - 1 - row * (slice + 1)];
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -651,10 +659,10 @@ mod tests {
             state ^= state << 17;
             state
         };
-        let weight: Vec<bf16> = (0..Vocabulary::SIZE * H::SIZE)
+        let weight: Vec<bf16> = (0..V::SIZE * H::SIZE)
             .map(|_| bf16::from_f32((next() >> 60) as f32 / 16.0 - 0.5))
             .collect();
-        let bias: Vec<f32> = (0..Vocabulary::SIZE)
+        let bias: Vec<f32> = (0..V::SIZE)
             .map(|_| (next() >> 54) as f32 / 1024.0 - 0.5)
             .collect();
         let mut input = vec![bf16::from_f32(0.0); R::SIZE * H::SIZE];
@@ -664,12 +672,12 @@ mod tests {
             input[row * H::SIZE + second] = bf16::from_f32(2.0);
         }
         let mut device = crate::tests::open(Topology { chips: 1, pes: 8 });
-        let head = Biased::<H, Vocabulary>::new(
-            HostTensor::<bf16, m![Vocabulary, H]>::from_vec(weight.clone())
+        let head = Biased::<H, V>::new(
+            HostTensor::<bf16, m![V, H]>::from_vec(weight.clone())
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
-            HostTensor::<f32, m![Vocabulary]>::from_vec(bias.clone())
+            HostTensor::<f32, m![V]>::from_vec(bias.clone())
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap(),
@@ -679,24 +687,21 @@ mod tests {
             .await
             .unwrap();
         let sentinel = bf16::from_f32(-1000.0);
-        let mut direct = HostTensor::<bf16, m![R, Vocabulary]>::from_vec(vec![
-            sentinel;
-            R::SIZE * Vocabulary::SIZE
-        ])
-        .to_hbm::<Chip, m![R, Vocabulary]>(&mut device.pdma)
-        .await
-        .unwrap()
-        .into_buffer();
+        let mut direct = HostTensor::<bf16, m![R, V]>::from_vec(vec![sentinel; R::SIZE * V::SIZE])
+            .to_hbm::<Chip, m![R, V]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_buffer();
         let mut previous: Option<Vec<bf16>> = None;
         for repetition in 0..2 {
             let owned = launch(scored_tile_write, (&mut device, &head, &input, &mut direct))
                 .await
                 .unwrap()
-                .to_host::<m![R, Vocabulary]>(&mut device.pdma)
+                .to_host::<m![R, V]>(&mut device.pdma)
                 .await
                 .unwrap()
                 .into_vec();
-            let direct_scores = HostTensor::<bf16, m![R, Vocabulary]>::try_from(
+            let direct_scores = HostTensor::<bf16, m![R, V]>::try_from(
                 direct.to_host(&mut device.pdma).await.unwrap(),
             )
             .unwrap()
@@ -710,7 +715,7 @@ mod tests {
 
             for row in 0..R::SIZE {
                 let [first, second] = features(row);
-                for token in 0..Vocabulary::SIZE {
+                for token in 0..V::SIZE {
                     let coefficient = |feature: usize| weight[token * H::SIZE + feature].to_f32();
                     let expected = bf16::from_f32(
                         coefficient(first) + 2.0 * coefficient(second) + bias[token],
@@ -719,14 +724,16 @@ mod tests {
                     assert_eq!(
                         owned[index],
                         expected,
-                        "owned width {}, row {row}, token {token}",
+                        "owned width {}, vocabulary {}, row {row}, token {token}",
                         H::SIZE,
+                        V::SIZE,
                     );
                     assert_eq!(
                         direct_scores[index],
                         expected,
-                        "direct width {}, row {row}, token {token}, repetition {repetition}",
+                        "direct width {}, vocabulary {}, row {row}, token {token}, repetition {repetition}",
                         H::SIZE,
+                        V::SIZE,
                     );
                 }
             }
