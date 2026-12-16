@@ -468,6 +468,37 @@ def test_qwen3_tts_returns_audio(tmp_path_factory: pytest.TempPathFactory, chips
     assert max(abs(sample) for sample in samples) > 32
 
 
+@pytest.mark.feature("Speech generation")
+def test_qwen3_tts_clones_with_reference_transcript(
+    tmp_path_factory: pytest.TempPathFactory, chips: Chips
+) -> None:
+    """The pinned reference speech and its transcript produce a complete in-context clone."""
+    row = _local_test_checkpoint(QWEN3_TTS)
+    row["flags"] = [*row.get("flags", []), "--context-length", "1024"]
+    clip, transcript = qwen3_asr_clip()
+    body = {
+        "model": row["id"],
+        "input": "A short test sentence.",
+        "voice": "Base",
+        "ref_audio": "data:audio/wav;base64," + base64.b64encode(clip).decode("ascii"),
+        "ref_text": transcript,
+        "language": "English",
+        "response_format": "wav",
+        "temperature": 0,
+        "max_new_tokens": 512,
+        "seed": 17,
+    }
+    with chips.serve(tmp_path_factory, row) as send:
+        with send("/v1/audio/speech", body, 300) as response:
+            payload = response.read()
+    with wave.open(io.BytesIO(payload), "rb") as output:
+        assert output.getframerate() == 24_000
+        assert output.getnframes() > 0
+        samples = array("h")
+        samples.frombytes(output.readframes(output.getnframes()))
+    assert max(abs(sample) for sample in samples) > 32
+
+
 def _local_test_checkpoint(row: dict[str, Any]) -> dict[str, Any]:
     """Resolve one test-only pin before acquiring chips, reusing the ordinary Hugging Face cache."""
     snapshot = INVENTORY.test_snapshot(row["id"])

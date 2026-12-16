@@ -46,8 +46,12 @@ The engine-level contract and pinned reference capture are documented in
 The `Qwen/Qwen3-TTS-12Hz-1.7B-Base` checkpoint turns text and a reference clip into speech.
 The `/v1/audio/speech` endpoint accepts a Base voice clone with a base64 WAV `ref_audio` data URI,
 then returns WAV audio. SGLang schedules one talker frame at a time; the plugin uses the engine's
-Speaker and Vocoder and sends the final waveform as request metadata to its HTTP route. This SGLang
-path uses x-vector cloning and automatic language selection; it does not accept `ref_text`.
+Speaker and Vocoder and sends the final waveform as request metadata to its HTTP route. Both
+adapters support an optional `ref_text` containing the reference clip's transcript: a nonempty
+transcript adds the clip's codec frames and transcript rows to the talker prompt. The vocoder uses
+those frames as context and excludes their samples from the response. Omitting `ref_text`, passing
+`null`, or passing an empty/whitespace string preserves Base x-vector cloning from `ref_audio` alone.
+SGLang accepts `ref_text` as a string or `null`; reference audio remains required in both modes.
 
 Install the [SGLang plugin](../getting-started/installation.md#sglang) and start the server:
 
@@ -67,8 +71,10 @@ curl http://127.0.0.1:30000/v1/audio/speech \
 ```
 
 SGLang disables prefix reuse and prefill chunking for these requests because prompt rows depend on
-the reference voice. Its generated audio is returned only when the request completes. The vLLM-Omni
-profile below also supports in-context reference-text cloning.
+the reference voice. Its generated audio is returned only when the request completes. To use
+in-context cloning, add `"ref_text":"Reference transcript."` to the same request. The server
+reserves the reference's codec rows before native context-length admission; choose a context length
+that holds those rows and the completion budget. CustomVoice and VoiceDesign are not supported.
 
 ### Qwen3-TTS on vLLM-Omni
 

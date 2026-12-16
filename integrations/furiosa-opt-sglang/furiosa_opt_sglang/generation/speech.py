@@ -224,7 +224,11 @@ def _publish_frames(
             token_ids[work.index] = _next_token(speech, work.state)
         if work.state.finished:
             audio[work.index] = {
-                "samples": speech.audio(work.state.frames),
+                "samples": (
+                    speech.audio(work.state.frames, reference=work.state.reference)
+                    if work.state.reference
+                    else speech.audio(work.state.frames)
+                ),
                 "rate": speech.rate,
             }
 

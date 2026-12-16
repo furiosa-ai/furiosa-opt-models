@@ -24,12 +24,14 @@ if TYPE_CHECKING:
 PAD = 2148
 MEL_HOP = 256
 MAX_MEL_FRAMES = 2048
+CODEC_HOP = 1920
 
 
 @dataclass(frozen=True, slots=True)
 class Prompt:
     rows: engine.HbmTensor
     texts: list[engine.HbmTensor]
+    reference: list[list[int]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -42,6 +44,7 @@ class RequestState:
     top_p: float
     repetition_penalty: float
     max_frames: int
+    reference: list[list[int]] = field(default_factory=list)
     computed: int = 0
     frames: list[list[int]] = field(default_factory=list)
     firsts: list[int] = field(default_factory=list)
@@ -67,6 +70,8 @@ class Speech:
         self.config = config
         self.talker = config.talker_config
         self.device = device
+        self.directory = directory
+        self.speech_encoder: engine.qwen3_tts.SpeechEncoder | None = None
         self.tokenizer = AutoTokenizer.from_pretrained(
             directory, trust_remote_code=True, use_fast=True
         )
@@ -109,10 +114,10 @@ class Speech:
         )
 
     def build(self, info: dict[str, Any], token_count: int) -> Prompt:
-        """Build a Base x-vector voice-clone prompt for one request."""
+        """Build a Base clone, adding codec context when the reference has a transcript."""
         ref_text = info.get("ref_text")
-        if ref_text is not None:
-            raise ValueError("SGLang Qwen3-TTS supports Base x-vector cloning without ref_text")
+        if ref_text is not None and not isinstance(ref_text, str):
+            raise ValueError("ref_text must be a string or null")
         text = info.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Qwen3-TTS requires nonempty text")
@@ -121,6 +126,15 @@ class Speech:
         body = encoded[3:-5]
         reference_wave = _reference_wave(info.get("ref_audio"), self.rate)
         voice = self._voice(reference_wave)
+        reference_ids: list[int] = []
+        reference: list[list[int]] = []
+        if isinstance(ref_text, str) and ref_text.strip():
+            reference_ids = self.tokenizer(_reference_text(ref_text))["input_ids"][3:-2]
+            if self.speech_encoder is None:
+                self.speech_encoder = engine.qwen3_tts.SpeechEncoder(
+                    engine.Checkpoint(self.directory), self.device
+                )
+            reference = self.speech_encoder.encode(reference_wave).tolist()
         language = info.get("language", "Auto")
         language_id = (
             self.talker.codec_language_id.get(language.lower())
@@ -142,7 +156,7 @@ class Speech:
             ]
         )
         role_ids = [int(token) for token in encoded[:3]]
-        projected = self.speaker.text([*role_ids, *body])
+        projected = self.speaker.text([*role_ids, *reference_ids, *body])
         role_rows = projected[: len(role_ids)]
         codec_prefill = self.speaker.codec([*prefill, PAD, int(self.talker.codec_bos_id)])
         codec_pad = codec_prefill[len(prefill) : len(prefill) + 1]
@@ -153,14 +167,27 @@ class Speech:
         pairs.extend((self.pad, codec_prefill[index : index + 1]) for index in range(len(prefill)))
         pairs.extend(((self.pad, voice), (self.bos, codec_pad)))
         text_start = len(role_ids)
-        text_count = len(body)
+        text_count = len(reference_ids) + len(body)
         texts = [
             projected[text_start + index : text_start + index + 1] for index in range(text_count)
         ]
         texts.append(self.text_eos)
         if not texts:
             raise ValueError("Qwen3-TTS text must produce at least one tokenizer row")
-        pairs.append((texts.pop(0), codec_bos))
+        if reference:
+            # Match vLLM-Omni's streaming ICL prompt: codec BOS, then each reference frame,
+            # over the transcript and target text rows, followed by padding when text ends.
+            count = len(reference) + 1
+            over = texts[:count] + [self.pad] * max(count - len(texts), 0)
+            pairs.append((over[0], codec_bos))
+            for start in range(0, len(reference), 128):
+                block = self.speaker.frame_rows(
+                    reference[start : start + 128], over[start + 1 : start + 129]
+                )
+                pairs.extend((block[index : index + 1], None) for index in range(block.shape[0]))
+            texts = texts[count:]
+        else:
+            pairs.append((texts.pop(0), codec_bos))
         rows = self.speaker.add(pairs)
         if rows.shape[0] > token_count:
             raise ValueError(
@@ -172,7 +199,7 @@ class Speech:
                 + [(self.pad, None)] * (token_count - rows.shape[0])
             )
             rows = padding
-        return Prompt(rows, texts)
+        return Prompt(rows, texts, reference)
 
     def next_rows(self, frames: list[list[int]], texts: list[engine.HbmTensor]) -> engine.HbmTensor:
         """The talker inputs after each frame, with the next text row or text padding."""
@@ -187,9 +214,15 @@ class Speech:
             self.device
         )
 
-    def audio(self, frames: list[list[int]]) -> np.ndarray:
-        """Decode generated codec frames into the response waveform."""
-        return self.vocoder.decode(frames) if frames else np.zeros(0, dtype=np.float32)
+    def audio(
+        self, frames: list[list[int]], *, reference: list[list[int]] | None = None
+    ) -> np.ndarray:
+        """Decode with reference context and return only the generated waveform."""
+        if not frames:
+            return np.zeros(0, dtype=np.float32)
+        context = reference or []
+        wave = self.vocoder.decode([*context, *frames])
+        return wave[len(context) * self.vocoder.samples :].copy() if context else wave
 
     def _voice(self, wave: np.ndarray) -> engine.HbmTensor:
         audio = torch.from_numpy(wave).unsqueeze(0)
@@ -220,6 +253,7 @@ class Speech:
             top_p,
             repetition_penalty,
             max_frames,
+            reference=prompt.reference,
         )
 
     def first_row(self, scores: np.ndarray, state: RequestState) -> int:
@@ -266,6 +300,16 @@ class Speech:
 
 def _assistant_text(text: str) -> str:
     return f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
+
+
+def _reference_text(text: str) -> str:
+    return f"<|im_start|>assistant\n{text}<|im_end|>\n"
+
+
+def reference_frame_count(value: object, rate: int) -> int:
+    """Count the codec rows the worker will add before native token admission."""
+    samples = _reference_wave(value, rate)
+    return (len(samples) + CODEC_HOP - 1) // CODEC_HOP
 
 
 def _reference_wave(value: object, rate: int) -> np.ndarray:

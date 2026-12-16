@@ -95,8 +95,8 @@ def test_completion_rows_publish_to_original_request_indices() -> None:
             return list(frames)
 
     speech = FakeSpeech()
-    terminal = SimpleNamespace(frames=[], max_frames=1, finished=False)
-    continuing = SimpleNamespace(frames=[], max_frames=4, finished=False)
+    terminal = SimpleNamespace(frames=[], reference=[], max_frames=1, finished=False)
+    continuing = SimpleNamespace(frames=[], reference=[], max_frames=4, finished=False)
     # Completion order differs from request-batch order, as it can after chunked scheduling.
     works = [
         _Pending(2, 12, cast("RequestState", terminal), 4, 5, True),

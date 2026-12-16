@@ -130,7 +130,8 @@ def test_refuses_audio_for_other_architectures(manager: TokenizerManager) -> Non
 
 
 @pytest.mark.feature("Speech generation")
-def test_admits_qwen3_tts_base_request(manager: TokenizerManager) -> None:
+@pytest.mark.parametrize("ref_text", [None, "", "   ", "reference words"])
+def test_admits_qwen3_tts_base_request(manager: TokenizerManager, ref_text: str | None) -> None:
     """The speech route admits Base voice cloning only for the Qwen3-TTS architecture."""
     manager.model_config.hf_config.architectures = ["Qwen3TTSForConditionalGeneration"]
     request = GenerateReqInput(
@@ -142,7 +143,7 @@ def test_admits_qwen3_tts_base_request(manager: TokenizerManager) -> None:
                 "furiosa_tts": {
                     "text": "A test sentence.",
                     "ref_audio": "data:audio/wav;base64,AAAA",
-                    "ref_text": None,
+                    "ref_text": ref_text,
                     "language": "Auto",
                 }
             },
@@ -153,8 +154,11 @@ def test_admits_qwen3_tts_base_request(manager: TokenizerManager) -> None:
 
 
 @pytest.mark.feature("Speech generation")
-def test_refuses_qwen3_tts_outside_base_x_vector_contract(manager: TokenizerManager) -> None:
-    """The TTS worker refuses in-context reference text until variable prompts are supported."""
+@pytest.mark.parametrize("ref_text", [17, {}, []])
+def test_refuses_qwen3_tts_invalid_reference_text(
+    manager: TokenizerManager, ref_text: object
+) -> None:
+    """A reference transcript is a string or null in the public Base contract."""
     manager.model_config.hf_config.architectures = ["Qwen3TTSForConditionalGeneration"]
     request = GenerateReqInput(
         input_ids=[0] * 9,
@@ -165,13 +169,13 @@ def test_refuses_qwen3_tts_outside_base_x_vector_contract(manager: TokenizerMana
                 "furiosa_tts": {
                     "text": "A test sentence.",
                     "ref_audio": "data:audio/wav;base64,AAAA",
-                    "ref_text": "reference words",
+                    "ref_text": ref_text,
                 }
             },
         },
     )
 
-    with pytest.raises(ValueError, match="without ref_text"):
+    with pytest.raises(ValueError, match="ref_text must be a string or null"):
         validate_request(manager, request, [0] * 9)
 
 

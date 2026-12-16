@@ -26,7 +26,10 @@ from furiosa_opt_sglang.tts import PAD, Speech
 pytestmark = pytest.mark.cpu
 
 
-def test_speech_endpoint_runs_prefill_decode_and_codec_eos(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("ref_text", [None, "", "   ", "reference words"])
+def test_speech_endpoint_runs_prefill_decode_and_codec_eos(
+    monkeypatch: pytest.MonkeyPatch, ref_text: str | None
+) -> None:
     """Only device transfers/forwards are replaced; the endpoint and speech worker run normally."""
     uploads: list[torch.Tensor] = []
     calls: list[Any] = []
@@ -112,7 +115,19 @@ def test_speech_endpoint_runs_prefill_decode_and_codec_eos(monkeypatch: pytest.M
     model.eos, model.rate = 3, 24000
     model.subtalker_temperature, model.subtalker_top_k, model.subtalker_top_p = 0.9, 50, 1.0
     model.speaker_encoder = SimpleNamespace(embed=lambda mels: torch.ones(1, 2))
-    model.vocoder = SimpleNamespace(decode=lambda frames: np.array([0, 0.25, -0.25], np.float32))
+    reference_calls: list[np.ndarray] = []
+    decoded: list[list[list[int]]] = []
+
+    def codes(samples: np.ndarray) -> np.ndarray:
+        reference_calls.append(samples)
+        return np.full(((len(samples) + 1919) // 1920, 16), 7, dtype=np.int32)
+
+    def decode(frames: list[list[int]]) -> np.ndarray:
+        decoded.append(frames)
+        return np.full(len(frames) * 2, 0.25, np.float32)
+
+    model.speech_encoder = SimpleNamespace(encode=codes)
+    model.vocoder = SimpleNamespace(decode=decode, samples=2)
     manager = native.TokenizerManager.__new__(native.TokenizerManager)
     manager.model_config = SimpleNamespace(
         vocab_size=3072,
@@ -186,8 +201,18 @@ def test_speech_endpoint_runs_prefill_decode_and_codec_eos(monkeypatch: pytest.M
         clip.setframerate(24000)
         clip.writeframes(bytes(48000))
     reference = "data:audio/wav;base64," + base64.b64encode(buffer.getvalue()).decode()
-    response = asyncio.run(speech(SpeechRequest(input="hello", ref_audio=reference), raw))
+    response = asyncio.run(
+        speech(SpeechRequest(input="hello", ref_audio=reference, ref_text=ref_text), raw)
+    )
     assert response.media_type == "audio/wav" and response.body[:4] == b"RIFF"
-    assert [call.cached for call in calls] == [0, 9, 10]
-    assert [len(value) for value in uploads] == [9, 1, 1]
+    context_frames = 13 if ref_text and ref_text.strip() else 0
+    prompt_rows = 9 + context_frames
+    assert [call.cached for call in calls] == [0, prompt_rows, prompt_rows + 1]
+    assert [len(value) for value in uploads] == [prompt_rows, 1, 1]
     assert len(runner.speech_requests[0].frames) == 2
+    assert len(runner.speech_requests[0].reference) == context_frames
+    assert len(reference_calls) == int(context_frames != 0)
+    assert len(decoded[0]) == context_frames + 2
+    assert all(frame == [7] * 16 for frame in decoded[0][:context_frames])
+    with wave.open(io.BytesIO(response.body), "rb") as wav:
+        assert wav.getnframes() == 4, "reference context samples are excluded from the response"

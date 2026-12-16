@@ -151,10 +151,8 @@ def _validate_tts(manager: TokenizerManager, params: SamplingParams, speech: obj
         raise ValueError("Qwen3-TTS requires nonempty text")
     if not isinstance(reference, str) or not reference:
         raise ValueError("Qwen3-TTS Base requires ref_audio")
-    if speech.get("ref_text") is not None:
-        raise ValueError(
-            "SGLang Qwen3-TTS Base currently requires x-vector cloning without ref_text"
-        )
+    if speech.get("ref_text") is not None and not isinstance(speech.get("ref_text"), str):
+        raise ValueError("ref_text must be a string or null")
     if params.temperature < 0 or params.top_p <= 0 or params.top_p > 1:
         raise ValueError("Qwen3-TTS temperature and top_p are outside their supported range")
     if params.top_k < 0 or params.repetition_penalty < 1:

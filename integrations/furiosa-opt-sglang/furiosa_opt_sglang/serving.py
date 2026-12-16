@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from sglang.srt.managers.io_struct import GenerateReqInput
 
 from furiosa_opt_sglang.request import TTS
+from furiosa_opt_sglang.tts import reference_frame_count
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -75,13 +76,13 @@ def respond_to_speech_health(scheduler: Scheduler, requests: list[object]) -> No
 
 
 class SpeechRequest(BaseModel):
-    """A Qwen3-TTS Base x-vector clone; reference audio is a base64 WAV data URI."""
+    """A Base clone with optional reference transcript; audio is a base64 WAV data URI."""
 
     model: str = "default"
     input: str
     voice: Literal["Base"] = "Base"
     ref_audio: str
-    ref_text: None = None
+    ref_text: str | None = None
     language: str = "Auto"
     response_format: Literal["wav"] = "wav"
     temperature: float = 0.0
@@ -108,6 +109,12 @@ async def speech(request: SpeechRequest, raw_request: Request) -> Response:
     language = request.language.lower()
     control_rows = 4 if language in languages else 3
     placeholder_count = 3 + control_rows + 2 + 1
+    if request.ref_text and request.ref_text.strip():
+        rate = int(getattr(getattr(config, "speaker_encoder_config", None), "sample_rate", 24000))
+        try:
+            placeholder_count += reference_frame_count(request.ref_audio, rate)
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
     params: dict[str, Any] = {
         "temperature": request.temperature,
         "top_p": request.top_p,
@@ -122,7 +129,7 @@ async def speech(request: SpeechRequest, raw_request: Request) -> Response:
             TTS: {
                 "text": request.input,
                 "ref_audio": request.ref_audio,
-                "ref_text": None,
+                "ref_text": request.ref_text,
                 "language": request.language,
             }
         },

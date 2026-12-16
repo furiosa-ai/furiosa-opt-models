@@ -110,13 +110,13 @@ def test_speech_route_uses_the_tokenizer_eos_for_the_scheduled_response() -> Non
 
 
 @pytest.mark.feature("Speech generation")
-def test_refuses_reference_text_before_tokenization_or_audio_decode() -> None:
-    """Unsupported reference-text cloning fails before expensive request preparation."""
+def test_refuses_invalid_reference_text_before_tokenization_or_audio_decode() -> None:
+    """Malformed reference text fails before expensive request preparation."""
     model = object.__new__(Speech)
 
-    with pytest.raises(ValueError, match="without ref_text"):
+    with pytest.raises(ValueError, match="ref_text must be a string or null"):
         model.build(
-            {"text": "hello", "ref_text": "transcript", "ref_audio": "not-base64"},
+            {"text": "hello", "ref_text": {}, "ref_audio": "not-base64"},
             16,
         )
 
