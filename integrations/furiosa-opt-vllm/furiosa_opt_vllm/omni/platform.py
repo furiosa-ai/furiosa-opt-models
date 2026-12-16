@@ -24,6 +24,9 @@ class Platform(OmniPlatform, CpuPlatform):
         # platform here. This worker draws from scores on the host, so publish that capability
         # when it is selected, before the API validates its sampling parameters.
         FuriosaPlatform.host_sampled = True
+        from furiosa_opt_vllm.omni.speech import register
+
+        register()
         return "furiosa_opt_vllm.omni.talker.Worker"
 
     @classmethod

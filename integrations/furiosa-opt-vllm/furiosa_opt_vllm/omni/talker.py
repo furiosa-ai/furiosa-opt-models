@@ -47,6 +47,7 @@ from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine._speech_request import FRAME_BLOCK
 from furiosa_opt_vllm import checkpoint
 from furiosa_opt_vllm.omni import stage
 
@@ -420,6 +421,10 @@ class Prompts:
         device: engine.Device,
     ) -> None:
         config = model_config.hf_config
+        if getattr(config, "tts_model_type", "base") != "base":
+            raise NotImplementedError(
+                "Qwen3-TTS supports only Base; CustomVoice and VoiceDesign are unsupported"
+            )
         self.config, self.talker = config, config.talker_config
         self.speaker, self.device = speaker, device
         self.eos = int(self.talker.codec_eos_token_id)
@@ -534,8 +539,10 @@ class Prompts:
         """Each frame's sixteen codebook rows summed, over its text row; a block of frames a
         call."""
         rows: list[engine.HbmTensor] = []
-        for at in range(0, len(frames), 128):
-            block = self.speaker.frame_rows(frames[at : at + 128], texts[at : at + 128])
+        for at in range(0, len(frames), FRAME_BLOCK):
+            block = self.speaker.frame_rows(
+                frames[at : at + FRAME_BLOCK], texts[at : at + FRAME_BLOCK]
+            )
             rows += [block[row : row + 1] for row in range(block.shape[0])]
         return rows
 

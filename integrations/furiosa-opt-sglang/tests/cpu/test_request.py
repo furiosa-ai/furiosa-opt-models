@@ -182,6 +182,25 @@ def test_refuses_qwen3_tts_invalid_reference_text(
 REFUSED = "serves only greedy decoding, without logprobs or logit changes"
 
 
+@pytest.mark.parametrize("task", ["CustomVoice", "VoiceDesign"])
+def test_native_speech_request_refuses_unsupported_tasks(
+    manager: TokenizerManager, task: str
+) -> None:
+    """Direct custom speech parameters obey the same Base-only task contract as HTTP."""
+    manager.model_config.hf_config.architectures = ["Qwen3TTSForConditionalGeneration"]
+    request = GenerateReqInput(
+        input_ids=[0] * 9,
+        sampling_params={
+            "temperature": 0,
+            "custom_params": {
+                "furiosa_tts": {"task_type": task, "text": "hello", "ref_audio": "clip"}
+            },
+        },
+    )
+    with pytest.raises(ValueError, match="supports only Base"):
+        validate_request(manager, request, [0] * 9)
+
+
 @pytest.mark.parametrize(
     ("sampling", "option", "requirement"),
     [

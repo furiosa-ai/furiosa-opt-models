@@ -145,6 +145,10 @@ def _validate_tts(manager: TokenizerManager, params: SamplingParams, speech: obj
         raise ValueError("furiosa_tts requests require Qwen3TTSForConditionalGeneration")
     if not isinstance(speech, dict):
         raise ValueError("furiosa_tts parameters must be an object")
+    if speech.get("task_type", "Base") != "Base" or speech.get("voice", "Base") != "Base":
+        raise ValueError(
+            "Qwen3-TTS supports only Base; CustomVoice and VoiceDesign are unsupported"
+        )
     text = speech.get("text")
     reference = speech.get("ref_audio")
     if not isinstance(text, str) or not text.strip():
@@ -153,12 +157,30 @@ def _validate_tts(manager: TokenizerManager, params: SamplingParams, speech: obj
         raise ValueError("Qwen3-TTS Base requires ref_audio")
     if speech.get("ref_text") is not None and not isinstance(speech.get("ref_text"), str):
         raise ValueError("ref_text must be a string or null")
-    if params.temperature < 0 or params.top_p <= 0 or params.top_p > 1:
+    language = speech.get("language", "Auto")
+    if not isinstance(language, str) or (
+        language.lower() != "auto"
+        and language.lower() not in manager.model_config.hf_config.talker_config.codec_language_id
+    ):
+        raise ValueError(f"unsupported language: {language}")
+    x_vector = speech.get("x_vector_only_mode")
+    if x_vector is not None and not isinstance(x_vector, bool):
+        raise ValueError("x_vector_only_mode must be a boolean or null")
+    if x_vector is False and (
+        not isinstance(speech.get("ref_text"), str) or not speech["ref_text"].strip()
+    ):
+        raise ValueError("in-context cloning requires nonempty ref_text")
+    if params.temperature < 0 or params.temperature > 2 or params.top_p <= 0 or params.top_p > 1:
         raise ValueError("Qwen3-TTS temperature and top_p are outside their supported range")
-    if params.top_k < 0 or params.repetition_penalty < 1:
+    if (
+        params.top_k < -1
+        or params.top_k > 3072
+        or params.repetition_penalty <= 0
+        or params.repetition_penalty > 2
+    ):
         raise ValueError("Qwen3-TTS top_k or repetition_penalty is outside its supported range")
-    if params.max_new_tokens is not None and params.max_new_tokens < 2:
-        raise ValueError("Qwen3-TTS needs at least two generated frames")
+    if params.max_new_tokens is not None and not 3 <= params.max_new_tokens <= 2048:
+        raise ValueError("Qwen3-TTS needs a budget of 3 to 2048 tokens including codec EOS")
 
 
 def render(

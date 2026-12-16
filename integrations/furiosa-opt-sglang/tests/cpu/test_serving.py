@@ -23,6 +23,20 @@ if TYPE_CHECKING:
 pytestmark = pytest.mark.cpu
 
 
+@pytest.mark.parametrize("task", ["CustomVoice", "VoiceDesign"])
+def test_speech_request_refuses_unsupported_tasks(task: str) -> None:
+    """A vLLM-style unsupported task field must not be ignored and served as Base."""
+    with pytest.raises(ValueError, match="Base"):
+        SpeechRequest(input="hello", ref_audio="clip", task_type=task)
+
+
+@pytest.mark.parametrize("model_type", ["custom_voice", "voice_design"])
+def test_speech_load_refuses_unsupported_checkpoint_modes(model_type: str) -> None:
+    """Reject other TTS modes before accessing or loading their device stages."""
+    with pytest.raises(ValueError, match="supports only Base"):
+        Speech.load(object(), SimpleNamespace(tts_model_type=model_type))
+
+
 @pytest.mark.feature("Speech generation")
 @pytest.mark.filterwarnings(
     "ignore:Triton is not supported on current platform, roll back to CPU.:UserWarning"
@@ -101,12 +115,22 @@ def test_speech_route_uses_the_tokenizer_eos_for_the_scheduled_response() -> Non
         )
     )
     response = asyncio.run(
-        speech(SpeechRequest(input="hello", ref_audio="data:audio/wav;base64,AAAA"), raw_request)
+        speech(SpeechRequest(input="hello", ref_audio=_valid_reference()), raw_request)
     )
     assert response.media_type == "audio/wav"
     assert response.body[:4] == b"RIFF"
     assert submitted[0].sampling_params["stop_token_ids"] == [151645]
     assert submitted[0].sampling_params["max_new_tokens"] == 512
+
+
+def _valid_reference() -> str:
+    output = io.BytesIO()
+    with wave.open(output, "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(24000)
+        clip.writeframes(bytes(4800))
+    return "data:audio/wav;base64," + base64.b64encode(output.getvalue()).decode()
 
 
 @pytest.mark.feature("Speech generation")

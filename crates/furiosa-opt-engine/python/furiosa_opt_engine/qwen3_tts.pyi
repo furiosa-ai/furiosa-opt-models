@@ -65,10 +65,10 @@ class Speaker(engine.Decoder):
         r"""
         The talker's input rows after `frames`, one a frame: its sixteen entries' table rows summed
         in FP32 and rounded once to BF16, then the BF16 text row of `texts` at its index added, as
-        Transformers sums them; `[rows, 2048]` BF16. At most 128 frames.
+        Transformers sums them; `[rows, 2048]` BF16. At most 16 frames.
 
         Raises:
-            ValueError: The counts differ or exceed 128, an entry lies outside its codebook, or a
+            ValueError: The counts differ or exceed 16, an entry lies outside its codebook, or a
                 text row is not one BF16 row of 2048 on this device.
             RuntimeError: The device fails.
         """

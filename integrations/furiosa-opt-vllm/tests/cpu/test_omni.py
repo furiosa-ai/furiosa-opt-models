@@ -13,6 +13,50 @@ from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
 
 
 @pytest.mark.feature("Speech generation")
+@pytest.mark.parametrize("task", ["CustomVoice", "VoiceDesign"])
+def test_talker_prompt_refuses_unsupported_tasks_before_preparation(task: str) -> None:
+    from furiosa_opt_vllm.omni.talker import Prompts
+
+    prompts = Prompts.__new__(Prompts)
+    with pytest.raises(NotImplementedError, match="Base"):
+        prompts.build({"task_type": task})
+
+
+@pytest.mark.feature("Speech generation")
+@pytest.mark.parametrize("model_type", ["custom_voice", "voice_design"])
+def test_talker_prompt_refuses_unsupported_checkpoint_modes(model_type: str) -> None:
+    from furiosa_opt_vllm.omni.talker import Prompts
+
+    config = SimpleNamespace(hf_config=SimpleNamespace(tts_model_type=model_type))
+    with pytest.raises(NotImplementedError, match="supports only Base"):
+        Prompts(config, "", object(), object())
+
+
+@pytest.mark.feature("Speech generation")
+def test_reference_codec_rows_respect_the_native_frame_block() -> None:
+    """The engine's frame_rows contract accepts at most sixteen frames per call."""
+    import torch
+
+    from furiosa_opt_vllm.omni.talker import Prompts
+
+    batches: list[int] = []
+
+    def frame_rows(frames: list[list[int]], texts: list[torch.Tensor]) -> torch.Tensor:
+        assert len(frames) == len(texts) <= 16
+        batches.append(len(frames))
+        return torch.cat([text + sum(frame) for frame, text in zip(frames, texts, strict=True)])
+
+    prompts = Prompts.__new__(Prompts)
+    prompts.speaker = SimpleNamespace(frame_rows=frame_rows)
+    frames = [[index] * 16 for index in range(74)]
+    texts = [torch.tensor([[float(index)]]) for index in range(74)]
+    rows = prompts._summed(frames, texts)
+
+    assert batches == [16, 16, 16, 16, 10]
+    assert [row.item() for row in rows] == [17 * index for index in range(74)]
+
+
+@pytest.mark.feature("Speech generation")
 @pytest.mark.filterwarnings(
     "ignore:`vllm.entrypoints.openai.api_server` is deprecated.*:DeprecationWarning"
 )

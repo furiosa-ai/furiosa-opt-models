@@ -95,21 +95,25 @@ def test_completion_rows_publish_to_original_request_indices() -> None:
             return list(frames)
 
     speech = FakeSpeech()
-    terminal = SimpleNamespace(frames=[], reference=[], max_frames=1, finished=False)
-    continuing = SimpleNamespace(frames=[], reference=[], max_frames=4, finished=False)
+    terminal = SimpleNamespace(
+        frames=[(1, 11), (2, 22)], reference=[], max_frames=4, finished=False, exhausted=False
+    )
+    continuing = SimpleNamespace(
+        frames=[], reference=[], max_frames=4, finished=False, exhausted=False
+    )
     # Completion order differs from request-batch order, as it can after chunked scheduling.
     works = [
         _Pending(2, 12, cast("RequestState", terminal), 4, 5, True),
         _Pending(0, 10, cast("RequestState", continuing), 4, 5, True),
     ]
 
-    firsts = _first_codes(speech, works, [[22], [10]])
+    firsts = _first_codes(speech, works, [[99], [10]])
     token_ids = [0, 0, 0]
     audio: list[dict[str, object] | None] = [None, None, None]
     _publish_frames(speech, works, firsts, [[220], [100]], token_ids, audio)
 
-    assert firsts == [22, 10]
-    assert terminal.frames == [(22, 220)]
+    assert firsts == [99, 10]
+    assert terminal.frames == [(1, 11), (2, 22)]
     assert continuing.frames == [(10, 100)]
     assert token_ids == [0, 0, speech.eos]
-    assert audio == [None, None, {"samples": [(22, 220)], "rate": 24_000}]
+    assert audio == [None, None, {"samples": [(1, 11), (2, 22)], "rate": 24_000}]

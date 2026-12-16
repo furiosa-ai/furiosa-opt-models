@@ -16,6 +16,7 @@ import torchaudio.functional
 from transformers import AutoTokenizer
 
 import furiosa_opt_engine as engine
+from furiosa_opt_engine._speech_request import CODEC_VOCAB, FRAME_BLOCK
 
 if TYPE_CHECKING:
     from transformers import PretrainedConfig
@@ -50,6 +51,7 @@ class RequestState:
     firsts: list[int] = field(default_factory=list)
     next_row: engine.HbmTensor | None = None
     finished: bool = False
+    exhausted: bool = False
 
 
 class Speech:
@@ -96,6 +98,10 @@ class Speech:
     @classmethod
     def load(cls, decoder: Any, config: PretrainedConfig) -> Speech:
         """Load the checkpoint's speaker-adjacent TTS stages onto the decoder's device."""
+        if getattr(config, "tts_model_type", "base") != "base":
+            raise ValueError(
+                "Qwen3-TTS supports only Base; CustomVoice and VoiceDesign are unsupported"
+            )
         speaker = decoder.model
         if not isinstance(speaker, engine.qwen3_tts.Speaker):
             raise TypeError(f"Qwen3-TTS loads {type(speaker).__name__}, not a speaker")
@@ -115,20 +121,38 @@ class Speech:
 
     def build(self, info: dict[str, Any], token_count: int) -> Prompt:
         """Build a Base clone, adding codec context when the reference has a transcript."""
+        if info.get("task_type", "Base") != "Base" or info.get("voice", "Base") != "Base":
+            raise ValueError(
+                "Qwen3-TTS supports only Base; CustomVoice and VoiceDesign are unsupported"
+            )
         ref_text = info.get("ref_text")
         if ref_text is not None and not isinstance(ref_text, str):
             raise ValueError("ref_text must be a string or null")
+        x_vector = info.get("x_vector_only_mode")
+        if x_vector is not None and not isinstance(x_vector, bool):
+            raise ValueError("x_vector_only_mode must be a boolean or null")
+        if x_vector is False and (not isinstance(ref_text, str) or not ref_text.strip()):
+            raise ValueError("in-context cloning requires nonempty ref_text")
+        non_streaming = bool(info.get("non_streaming_mode", False))
+        instruct = info.get("instruct")
+        if instruct is not None and not isinstance(instruct, str):
+            raise ValueError("instructions must be a string or null")
         text = info.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Qwen3-TTS requires nonempty text")
         encoded = self.tokenizer(_assistant_text(text))["input_ids"]
+        heading = (
+            self.tokenizer(_instruct_text(instruct))["input_ids"]
+            if instruct and instruct.strip()
+            else []
+        )
         # The boundary tokens and body layout follow the Qwen3-TTS Base prompt contract.
         body = encoded[3:-5]
         reference_wave = _reference_wave(info.get("ref_audio"), self.rate)
         voice = self._voice(reference_wave)
         reference_ids: list[int] = []
         reference: list[list[int]] = []
-        if isinstance(ref_text, str) and ref_text.strip():
+        if x_vector is not True and isinstance(ref_text, str) and ref_text.strip():
             reference_ids = self.tokenizer(_reference_text(ref_text))["input_ids"][3:-2]
             if self.speech_encoder is None:
                 self.speech_encoder = engine.qwen3_tts.SpeechEncoder(
@@ -136,6 +160,10 @@ class Speech:
                 )
             reference = self.speech_encoder.encode(reference_wave).tolist()
         language = info.get("language", "Auto")
+        if not isinstance(language, str) or (
+            language.lower() != "auto" and language.lower() not in self.talker.codec_language_id
+        ):
+            raise ValueError(f"unsupported language: {language}")
         language_id = (
             self.talker.codec_language_id.get(language.lower())
             if isinstance(language, str) and language.lower() != "auto"
@@ -156,17 +184,17 @@ class Speech:
             ]
         )
         role_ids = [int(token) for token in encoded[:3]]
-        projected = self.speaker.text([*role_ids, *reference_ids, *body])
-        role_rows = projected[: len(role_ids)]
+        projected = self.speaker.text([*heading, *role_ids, *reference_ids, *body])
+        role_rows = projected[len(heading) : len(heading) + len(role_ids)]
         codec_prefill = self.speaker.codec([*prefill, PAD, int(self.talker.codec_bos_id)])
         codec_pad = codec_prefill[len(prefill) : len(prefill) + 1]
         codec_bos = codec_prefill[len(prefill) + 1 : len(prefill) + 2]
         pairs: list[tuple[engine.HbmTensor | None, engine.HbmTensor | None]] = [
-            (role_rows[index : index + 1], None) for index in range(role_rows.shape[0])
-        ]
+            (projected[index : index + 1], None) for index in range(len(heading))
+        ] + [(role_rows[index : index + 1], None) for index in range(role_rows.shape[0])]
         pairs.extend((self.pad, codec_prefill[index : index + 1]) for index in range(len(prefill)))
         pairs.extend(((self.pad, voice), (self.bos, codec_pad)))
-        text_start = len(role_ids)
+        text_start = len(heading) + len(role_ids)
         text_count = len(reference_ids) + len(body)
         texts = [
             projected[text_start + index : text_start + index + 1] for index in range(text_count)
@@ -178,14 +206,24 @@ class Speech:
             # Match vLLM-Omni's streaming ICL prompt: codec BOS, then each reference frame,
             # over the transcript and target text rows, followed by padding when text ends.
             count = len(reference) + 1
-            over = texts[:count] + [self.pad] * max(count - len(texts), 0)
-            pairs.append((over[0], codec_bos))
-            for start in range(0, len(reference), 128):
+            if non_streaming:
+                pairs.extend((row, codec_pad) for row in texts)
+                pairs.append((self.pad, codec_bos))
+                over = [self.pad] * count
+            else:
+                over = texts[:count] + [self.pad] * max(count - len(texts), 0)
+                pairs.append((over[0], codec_bos))
+            for start in range(0, len(reference), FRAME_BLOCK):
                 block = self.speaker.frame_rows(
-                    reference[start : start + 128], over[start + 1 : start + 129]
+                    reference[start : start + FRAME_BLOCK],
+                    over[start + 1 : start + FRAME_BLOCK + 1],
                 )
                 pairs.extend((block[index : index + 1], None) for index in range(block.shape[0]))
-            texts = texts[count:]
+            texts = [] if non_streaming else texts[count:]
+        elif non_streaming:
+            pairs.extend((row, codec_pad) for row in texts)
+            pairs.append((self.pad, codec_bos))
+            texts = []
         else:
             pairs.append((texts.pop(0), codec_bos))
         rows = self.speaker.add(pairs)
@@ -258,7 +296,9 @@ class Speech:
 
     def first_row(self, scores: np.ndarray, state: RequestState) -> int:
         """Draw one frame's first code from this request's parameters and history."""
-        row = torch.from_numpy(np.asarray(scores)).to(torch.float64)
+        # Match the Omni sampler's live vocabulary so padded zero-probability entries do not
+        # consume a different RNG sequence under the same public request seed.
+        row = torch.from_numpy(np.asarray(scores)[:CODEC_VOCAB]).to(torch.float64)
         if len(state.frames) < 2:
             row[self.eos] = float("-inf")
         if state.repetition_penalty != 1 and state.firsts:
@@ -290,7 +330,8 @@ class Speech:
         """Record a sampled frame and prepare its next talker input when generation continues."""
         state.firsts.append(first)
         state.frames.append(frame)
-        state.finished = len(state.frames) >= state.max_frames
+        state.exhausted = len(state.frames) >= state.max_frames
+        state.finished = state.exhausted
         if not state.finished:
             next_row = self.next_rows([frame], state.texts)
             state.next_row = next_row[:1]
@@ -304,6 +345,10 @@ def _assistant_text(text: str) -> str:
 
 def _reference_text(text: str) -> str:
     return f"<|im_start|>assistant\n{text}<|im_end|>\n"
+
+
+def _instruct_text(text: str) -> str:
+    return f"<|im_start|>user\n{text}<|im_end|>\n"
 
 
 def reference_frame_count(value: object, rate: int) -> int:

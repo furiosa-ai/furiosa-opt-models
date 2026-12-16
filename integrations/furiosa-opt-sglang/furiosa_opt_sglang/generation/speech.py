@@ -223,6 +223,13 @@ def _publish_frames(
             speech.accept_frame(work.state, first, frame)
             token_ids[work.index] = _next_token(speech, work.state)
         if work.state.finished:
+            if work.state.exhausted:
+                audio[work.index] = {
+                    "error": (
+                        "Qwen3-TTS exhausted its codec budget without EOS; increase max_new_tokens"
+                    )
+                }
+                continue
             audio[work.index] = {
                 "samples": (
                     speech.audio(work.state.frames, reference=work.state.reference)

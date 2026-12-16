@@ -100,22 +100,43 @@ def test_qwen3_asr_transcribes_wav_over_vllm() -> None:
 @pytest.mark.feature("Speech generation")
 def test_qwen3_tts_returns_wav_over_vllm_omni() -> None:
     """The two-stage vLLM-Omni speech route returns a non-silent WAV voice clone."""
+    _tts_wav(_tone_wav(), "A short reference sentence.")
+
+
+@pytest.mark.feature("Speech generation")
+def test_qwen3_tts_clones_pinned_reference_over_vllm_omni() -> None:
+    """The pinned 74-frame reference and transcript exercise native codec-row blocks."""
+    clip, transcript = qwen3_asr_clip()
+    _tts_wav(clip, transcript, instructions="Speak calmly and clearly.", sampling=True)
+
+
+@pytest.mark.feature("Speech generation")
+def test_qwen3_tts_returns_wav_without_reference_text() -> None:
+    """Omitting the transcript preserves Base x-vector cloning in vLLM-Omni."""
+    _tts_wav(_tone_wav(), None)
+
+
+def _tts_wav(
+    clip: bytes, transcript: str | None, *, instructions: str | None = None, sampling: bool = False
+) -> None:
     directory = INVENTORY.test_snapshot(TTS)
-    reference = "data:audio/wav;base64," + base64.b64encode(_tone_wav()).decode("ascii")
-    body = json.dumps(
-        {
-            "model": TTS,
-            "input": "A short test sentence.",
-            "task_type": "Base",
-            "ref_audio": reference,
-            "ref_text": "A short reference sentence.",
-            "language": "English",
-            "response_format": "wav",
-            # The 12 Hz codec needs room to finish the sentence and emit codec EOS.
-            "max_new_tokens": 512,
-            "seed": 17,
-        }
-    ).encode()
+    reference = "data:audio/wav;base64," + base64.b64encode(clip).decode("ascii")
+    fields = {
+        "model": TTS,
+        "input": "A short test sentence.",
+        "task_type": "Base",
+        "ref_audio": reference,
+        "ref_text": transcript,
+        "instructions": instructions,
+        "language": "English",
+        "response_format": "wav",
+        # The 12 Hz codec needs room to finish the sentence and emit codec EOS.
+        "max_new_tokens": 512,
+        "seed": 17,
+    }
+    if sampling:
+        fields.update(temperature=0, top_k=0, top_p=1, repetition_penalty=1)
+    body = json.dumps(fields).encode()
     with serve(
         [
             directory,

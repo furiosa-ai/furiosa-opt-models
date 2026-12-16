@@ -43,15 +43,31 @@ The engine-level contract and pinned reference capture are documented in
 
 ## Qwen3-TTS Base voice cloning
 
+Both integrations support only `Qwen/Qwen3-TTS-12Hz-1.7B-Base`; neither supports CustomVoice or
+VoiceDesign.
+
 The `Qwen/Qwen3-TTS-12Hz-1.7B-Base` checkpoint turns text and a reference clip into speech.
 The `/v1/audio/speech` endpoint accepts a Base voice clone with a base64 WAV `ref_audio` data URI,
 then returns WAV audio. SGLang schedules one talker frame at a time; the plugin uses the engine's
 Speaker and Vocoder and sends the final waveform as request metadata to its HTTP route. Both
-adapters support an optional `ref_text` containing the reference clip's transcript: a nonempty
-transcript adds the clip's codec frames and transcript rows to the talker prompt. The vocoder uses
-those frames as context and excludes their samples from the response. Omitting `ref_text`, passing
-`null`, or passing an empty/whitespace string preserves Base x-vector cloning from `ref_audio` alone.
-SGLang accepts `ref_text` as a string or `null`; reference audio remains required in both modes.
+adapters apply the same public Base request contract:
+
+| Field | Shared behavior |
+| --- | --- |
+| `voice` / `task_type` | Base only. Omitted voice, `Base`, and the OpenAI default `alloy` select the reference voice. Named/precomputed voices, CustomVoice and VoiceDesign are refused. |
+| `ref_audio` | One base64 clip/data URI, HTTP(S) URL or local file; at most 10 MiB. Audio is decoded, mixed to mono and resampled to 24 kHz before either model worker reads it. The reference must yield 5–2048 mel frames (up to about 21.8 s). |
+| `ref_text` / `x_vector_only_mode` | Omitted/null/blank transcript automatically selects x-vector cloning. A nonempty transcript selects in-context cloning. Explicit `true` selects x-vector; explicit `false` requires a nonempty transcript. |
+| `instructions` (alias `instruct`) | Optional style/emotion text, up to 512 characters, projected before the Base prompt. |
+| `language` | `Auto` or a language in the checkpoint's codec-language map, case-insensitive; unknown languages are refused. |
+| Sampling | Defaults: temperature 0.9, top-k 50, top-p 1.0 and repetition penalty 1.05. These fields work directly or in `extra_params`; conflicting/unsupported controls are refused. Top-k 0/-1 disables the filter. Temperature is 0–2, top-p is (0,1], repetition penalty is (0,2]. |
+| `seed` / budget | Optional signed 64-bit seed. `max_new_tokens` defaults to 512 and accepts 3–2048 tokens including codec EOS. Exhausting the budget without EOS is an error rather than a partial successful waveform. |
+| Output / transport | Complete mono 24 kHz WAV. HTTP streaming, output transcoding, speed changes and word timestamps are outside this shared deployment contract and are refused. |
+
+In-context cloning adds the reference codec frames and transcript rows to the talker prompt. The
+vocoder uses those frames as context and excludes their samples from the response. `non_streaming_mode`
+optionally places the complete text in the prompt; it controls the model prompt and does not enable
+HTTP streaming. Input text and reference transcript are each limited to 4096 characters. Reference
+audio is required in both cloning modes.
 
 Install the [SGLang plugin](../getting-started/installation.md#sglang) and start the server:
 
@@ -74,7 +90,8 @@ SGLang disables prefix reuse and prefill chunking for these requests because pro
 the reference voice. Its generated audio is returned only when the request completes. To use
 in-context cloning, add `"ref_text":"Reference transcript."` to the same request. The server
 reserves the reference's codec rows before native context-length admission; choose a context length
-that holds those rows and the completion budget. CustomVoice and VoiceDesign are not supported.
+that holds instruction/reference rows and the completion budget. Both routes refuse unsupported
+task types instead of treating CustomVoice or VoiceDesign requests as Base.
 
 ### Qwen3-TTS on vLLM-Omni
 

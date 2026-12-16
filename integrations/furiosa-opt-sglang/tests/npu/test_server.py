@@ -482,9 +482,13 @@ def test_qwen3_tts_clones_with_reference_transcript(
         "voice": "Base",
         "ref_audio": "data:audio/wav;base64," + base64.b64encode(clip).decode("ascii"),
         "ref_text": transcript,
+        "instructions": "Speak calmly and clearly.",
         "language": "English",
         "response_format": "wav",
         "temperature": 0,
+        "top_k": 0,
+        "top_p": 1,
+        "repetition_penalty": 1,
         "max_new_tokens": 512,
         "seed": 17,
     }

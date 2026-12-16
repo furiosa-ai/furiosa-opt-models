@@ -57,6 +57,12 @@ class FuriosaPlatform(Platform):
     @classmethod
     @override
     def pre_register_and_update(cls, parser: FlexibleArgumentParser | None = None) -> None:
+        import sys
+
+        if "--omni" in sys.argv:
+            from furiosa_opt_vllm.omni.speech import register
+
+            register()
         from vllm.model_executor.models import ModelRegistry
 
         ModelRegistry.register_model("BambaForCausalLM", "furiosa_opt_vllm.recurrent:Bamba")

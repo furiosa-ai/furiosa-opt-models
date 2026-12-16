@@ -27,8 +27,9 @@ pytestmark = pytest.mark.cpu
 
 
 @pytest.mark.parametrize("ref_text", [None, "", "   ", "reference words"])
+@pytest.mark.parametrize("exhausted", [False, True])
 def test_speech_endpoint_runs_prefill_decode_and_codec_eos(
-    monkeypatch: pytest.MonkeyPatch, ref_text: str | None
+    monkeypatch: pytest.MonkeyPatch, ref_text: str | None, exhausted: bool
 ) -> None:
     """Only device transfers/forwards are replaced; the endpoint and speech worker run normally."""
     uploads: list[torch.Tensor] = []
@@ -73,7 +74,7 @@ def test_speech_endpoint_runs_prefill_decode_and_codec_eos(
         def forward(self, requests: list[Any], storage: object) -> SimpleNamespace:
             calls.extend(requests)
             scores = np.zeros((len(requests), 8), dtype=np.float32)
-            scores[:, 3 if len(calls) == 3 else 0] = 10
+            scores[:, 3 if len(calls) == 3 and not exhausted else 0] = 10
             return SimpleNamespace(to_host=lambda: SimpleNamespace(numpy=lambda: scores))
 
         @staticmethod
@@ -201,9 +202,24 @@ def test_speech_endpoint_runs_prefill_decode_and_codec_eos(
         clip.setframerate(24000)
         clip.writeframes(bytes(48000))
     reference = "data:audio/wav;base64," + base64.b64encode(buffer.getvalue()).decode()
-    response = asyncio.run(
-        speech(SpeechRequest(input="hello", ref_audio=reference, ref_text=ref_text), raw)
+    submitted = SpeechRequest(
+        input="hello",
+        ref_audio=reference,
+        ref_text=ref_text,
+        temperature=0,
+        top_k=0,
+        repetition_penalty=1,
+        max_new_tokens=3 if exhausted else 512,
     )
+    if exhausted:
+        from fastapi import HTTPException
+
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(speech(submitted, raw))
+        assert error.value.status_code == 503 and "without EOS" in error.value.detail
+        assert decoded == [], "a length-limited request must not return partial audio"
+        return
+    response = asyncio.run(speech(submitted, raw))
     assert response.media_type == "audio/wav" and response.body[:4] == b"RIFF"
     context_frames = 13 if ref_text and ref_text.strip() else 0
     prompt_rows = 9 + context_frames

@@ -30,7 +30,7 @@ class Speaker:
         return torch.cat([sum(row for row in pair if row is not None) for pair in pairs])
 
     def frame_rows(self, frames: list[list[int]], texts: list[torch.Tensor]) -> torch.Tensor:
-        assert len(frames) == len(texts) <= 128
+        assert len(frames) == len(texts) <= 16
         self.frame_batches.append(len(frames))
         return torch.cat([text + sum(frame) for frame, text in zip(frames, texts, strict=True)])
 
@@ -50,6 +50,8 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Speech:
     result.rate, result.directory, result.device = 24000, "/checkpoint", object()
 
     def tokenize(text: str) -> dict[str, list[int]]:
+        if text == "<|im_start|>user\ncalm<|im_end|>\n":
+            return {"input_ids": [41, 42, 43, 44, 45]}
         if text == "<|im_start|>assistant\nreference words<|im_end|>\n":
             return {"input_ids": [10, 11, 12, 21, 22, 23, 24, 97, 98]}
         assert text == "<|im_start|>assistant\ntarget words<|im_end|>\n<|im_start|>assistant\n"
@@ -61,6 +63,39 @@ def model(monkeypatch: pytest.MonkeyPatch) -> Speech:
     )
     monkeypatch.setattr(Speech, "_voice", lambda self, samples: torch.tensor([[903.0]]))
     return result
+
+
+def test_instructions_and_non_streaming_text_rows_follow_the_shared_prompt(model: Speech) -> None:
+    prompt = model.build(
+        {
+            "text": "target words",
+            "ref_audio": "clip",
+            "instruct": "calm",
+            "non_streaming_mode": True,
+        },
+        18,
+    )
+    assert prompt.rows.flatten().tolist() == [
+        41,
+        42,
+        43,
+        44,
+        45,
+        10,
+        11,
+        12,
+        1940,
+        1941,
+        1942,
+        1803,
+        4049,
+        3179,
+        3180,
+        3181,
+        4050,
+        1943,
+    ]
+    assert prompt.texts == [] and prompt.reference == []
 
 
 @pytest.mark.parametrize("ref_text", [None, "", " \n"])
@@ -111,7 +146,7 @@ def test_long_reference_frames_use_bounded_frame_batches_and_text_padding(model:
         {"text": "target words", "ref_audio": "clip", "ref_text": "reference words"}, 139
     )
 
-    assert model.speaker.frame_batches == [128, 2]
+    assert model.speaker.frame_batches == [16] * 8 + [2]
     assert prompt.rows.shape[0] == 139
     assert prompt.rows[-1].item() == 16 * 130 + 900
     assert prompt.texts == []

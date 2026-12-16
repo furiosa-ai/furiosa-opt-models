@@ -9,11 +9,17 @@ import numpy as np
 import soundfile as sf
 from fastapi import HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 from sglang.srt.managers.io_struct import GenerateReqInput
 
+from furiosa_opt_engine._speech_request import normalize
 from furiosa_opt_sglang.request import TTS
-from furiosa_opt_sglang.tts import reference_frame_count
+from furiosa_opt_sglang.tts import (
+    _assistant_text,
+    _instruct_text,
+    _reference_text,
+    reference_frame_count,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -76,20 +82,28 @@ def respond_to_speech_health(scheduler: Scheduler, requests: list[object]) -> No
 
 
 class SpeechRequest(BaseModel):
-    """A Base clone with optional reference transcript; audio is a base64 WAV data URI."""
+    """A Base clone with optional transcript and one URL, file or base64 reference clip."""
 
+    model_config = ConfigDict(extra="allow")
     model: str = "default"
     input: str
-    voice: Literal["Base"] = "Base"
-    ref_audio: str
+    voice: str | dict[str, str] | None = Field(
+        default="Base", validation_alias=AliasChoices("voice", "speaker")
+    )
+    task_type: Literal["Base"] | None = None
+    ref_audio: str | list[str]
     ref_text: str | None = None
-    language: str = "Auto"
+    instructions: str | None = None
+    x_vector_only_mode: bool | None = None
+    non_streaming_mode: bool | None = None
+    language: str | None = "Auto"
     response_format: Literal["wav"] = "wav"
-    temperature: float = 0.0
-    top_p: float = 1.0
-    top_k: int = 0
-    repetition_penalty: float = 1.0
-    max_new_tokens: int = Field(default=512, ge=2, le=2048)
+    temperature: float | None = Field(default=None, strict=True)
+    top_p: float | None = Field(default=None, strict=True)
+    top_k: int | None = Field(default=None, strict=True)
+    repetition_penalty: float | None = Field(default=None, strict=True)
+    extra_params: dict[str, Any] | None = None
+    max_new_tokens: int = Field(default=512, ge=3, le=2048)
     seed: int | None = None
 
 
@@ -106,36 +120,57 @@ async def speech(request: SpeechRequest, raw_request: Request) -> Response:
             detail="/v1/audio/speech requires Qwen3TTSForConditionalGeneration",
         )
     languages = cast("dict[str, int]", config.talker_config.codec_language_id)
-    language = request.language.lower()
+    try:
+        values = normalize(request.model_dump(exclude_unset=True), languages)
+    except (ValueError, OSError) as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    language = values["language"].lower()
     control_rows = 4 if language in languages else 3
     placeholder_count = 3 + control_rows + 2 + 1
-    if request.ref_text and request.ref_text.strip():
+    context = not values["x_vector_only_mode"]
+    if context:
         rate = int(getattr(getattr(config, "speaker_encoder_config", None), "sample_rate", 24000))
         try:
-            placeholder_count += reference_frame_count(request.ref_audio, rate)
+            placeholder_count += reference_frame_count(values["ref_audio"], rate)
         except ValueError as error:
             raise HTTPException(status_code=400, detail=str(error)) from error
+    if values["instructions"]:
+        placeholder_count += len(
+            manager.tokenizer(_instruct_text(values["instructions"]))["input_ids"]
+        )
+    if values["non_streaming_mode"]:
+        text_rows = len(manager.tokenizer(_assistant_text(values["input"]))["input_ids"][3:-5]) + 1
+        if context:
+            text_rows += len(
+                manager.tokenizer(_reference_text(values["ref_text"]))["input_ids"][3:-2]
+            )
+        placeholder_count += text_rows
     params: dict[str, Any] = {
-        "temperature": request.temperature,
-        "top_p": request.top_p,
-        "top_k": request.top_k,
-        "repetition_penalty": request.repetition_penalty,
+        "temperature": values["temperature"],
+        "top_p": values["top_p"],
+        "top_k": values["top_k"],
+        "repetition_penalty": values["repetition_penalty"],
         # The worker enforces the TTS two-frame minimum before it accepts codec EOS.
         "min_new_tokens": 0,
-        "max_new_tokens": request.max_new_tokens,
+        "max_new_tokens": values["max_new_tokens"],
         # The outer speech config has no text EOS; the worker emits the tokenizer's EOS.
         "stop_token_ids": _eos_ids(manager.tokenizer.eos_token_id),
         "custom_params": {
             TTS: {
-                "text": request.input,
-                "ref_audio": request.ref_audio,
-                "ref_text": request.ref_text,
-                "language": request.language,
+                "text": values["input"],
+                "ref_audio": values["ref_audio"],
+                "ref_text": values["ref_text"],
+                "task_type": values["task_type"],
+                "voice": values["voice"],
+                "language": values["language"],
+                "instruct": values["instructions"],
+                "x_vector_only_mode": values["x_vector_only_mode"],
+                "non_streaming_mode": values["non_streaming_mode"],
             }
         },
     }
-    if request.seed is not None:
-        params["sampling_seed"] = request.seed
+    if values["seed"] is not None:
+        params["sampling_seed"] = values["seed"]
     generated = GenerateReqInput(
         input_ids=[0] * placeholder_count,
         sampling_params=params,
@@ -145,6 +180,9 @@ async def speech(request: SpeechRequest, raw_request: Request) -> Response:
     async for result in manager.generate_request(generated, raw_request):
         metadata = result.get("meta_info", {})
         if TTS_AUDIO := metadata.get("furiosa_audio"):
+            error = _audio_error(TTS_AUDIO)
+            if error:
+                raise HTTPException(status_code=503, detail=error)
             encoded = _last_audio(TTS_AUDIO)
     if encoded is None:
         raise HTTPException(status_code=500, detail="Qwen3-TTS returned no waveform")
@@ -161,6 +199,16 @@ def _last_audio(value: Any) -> tuple[np.ndarray, int] | None:
         for item in reversed(value):
             found = _last_audio(item)
             if found is not None:
+                return found
+    return None
+
+
+def _audio_error(value: Any) -> str | None:
+    if isinstance(value, dict) and "error" in value:
+        return str(value["error"])
+    if isinstance(value, (list, tuple)):
+        for item in reversed(value):
+            if found := _audio_error(item):
                 return found
     return None
 
