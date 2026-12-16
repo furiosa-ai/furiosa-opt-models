@@ -190,7 +190,7 @@ async fn spanned<S: Span>(
     let ranks = HostTensor::<i32, m![Entries]>::from_vec(
         (0..Entries::SIZE)
             .map(|index| (Entries::SIZE - 1 - index) as i32)
-            .collect(),
+            .collect::<Vec<_>>(),
     )
     .to_hbm(&mut device.pdma)
     .await
@@ -601,7 +601,7 @@ async fn pick<S: Span>(
     rows: &Signal<S::Coded, Code>,
     ranks: &HbmTensor<i32, Chip, m![Entries]>,
 ) -> io::Result<Vec<i32>> {
-    let input: Spread<Code, Symbol<S::Coded>> = rows.to_dm(&mut device.tdma);
+    let input: Spread<Code, S::Coded> = rows.to_dm(&mut device.tdma);
     let head = DenseGreedy::new(Greedy::new(
         Affine::new(&codebook.weight, &codebook.bias),
         Argmax::<Entries, Chip, _>::new(ranks),
@@ -610,7 +610,7 @@ async fn pick<S: Span>(
         .forward(device, (), &mut (), &input)
         .await?;
     selected
-        .to_host::<m![{ Symbol<S::Coded> }]>(&mut device.pdma)
+        .to_host::<m![S::Coded]>(&mut device.pdma)
         .await
         .map(|indices| indices.into_vec())
         .map_err(io::Error::other)

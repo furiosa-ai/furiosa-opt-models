@@ -87,7 +87,7 @@ impl Module<&HbmTensor<bf16, Chip, m![Picks, Spoken]>, (), &mut ()> for SumCodeb
             .vector_intra_slice_reduce::<Sixteen, m![Block, Spoken / 4], m![Spoken % 4]>(
                 IntraSliceReduceOpF32::Add,
             )
-            .vector_widen_concat::<m![Spoken % 8]>()
+            .vector_widen_concat::<m![Block, Spoken / 8], m![Spoken % 8]>()
             .vector_final()
             .cast::<bf16, m![Spoken % 8 # 16]>()
             .commit_trim::<m![Spoken % 8]>()
@@ -544,6 +544,7 @@ impl Listed for SpeakerModel {
         let predictor = CodePredictor {
             model: predictor,
             table: predictor_table,
+            last: Mutex::new(None),
         };
         let speaking = Speaking {
             talker: talker_model,
@@ -659,7 +660,7 @@ impl Speaking {
         if !Arc::ptr_eq(&self.identity, &prepared.owner) {
             return Err(invalid("frames belong to another speaker"));
         }
-        let hidden = prepared
+        let mut hidden = prepared
             .hidden
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
