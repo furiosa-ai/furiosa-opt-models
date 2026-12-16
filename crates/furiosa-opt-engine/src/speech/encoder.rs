@@ -610,7 +610,7 @@ async fn pick<S: Span>(
         .forward(device, (), &mut (), &input)
         .await?;
     selected
-        .to_host::<m![S::Coded]>(&mut device.pdma)
+        .to_host::<m![{ Symbol<S::Coded> }]>(&mut device.pdma)
         .await
         .map(|indices| indices.into_vec())
         .map_err(io::Error::other)
