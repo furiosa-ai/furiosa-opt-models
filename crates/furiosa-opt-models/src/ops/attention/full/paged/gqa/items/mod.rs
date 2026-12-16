@@ -331,7 +331,8 @@ pub(crate) mod tests {
             .fetch::<m![LookupRows, Head / 2], m![Head % 2]>()
             .fetch_cast::<f32>()
             .collect::<m![LookupRows, Head / 2], m![Head % 2]>()
-            .commit()
+            .commit_trim::<m![Head % 2]>()
+            .commit::<m![Head % 2]>()
             .to_hbm(&mut device.tdma)
     }
 
