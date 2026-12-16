@@ -181,6 +181,12 @@ class Speech:
         ]
         return self.speaker.frame_rows(frames, selected)
 
+    def pads(self, count: int) -> engine.HbmTensor:
+        """Upload codec pad token IDs; the scheduled rows override their embeddings."""
+        return engine.HostTensor.from_dlpack(torch.full((count,), PAD, dtype=torch.int32)).to_hbm(
+            self.device
+        )
+
     def audio(self, frames: list[list[int]]) -> np.ndarray:
         """Decode generated codec frames into the response waveform."""
         return self.vocoder.decode(frames) if frames else np.zeros(0, dtype=np.float32)
