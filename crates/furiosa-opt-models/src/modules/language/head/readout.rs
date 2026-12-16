@@ -1,6 +1,6 @@
 //! A greedy head over a body's normalized rows: it reads the tokens of the rows a launch selects.
 
-use super::{InDm, InDmProjection, Tree};
+use super::{InDm, InDmProjection, Tree, lowest_padded_score};
 use crate::Module;
 use crate::ops::index::scatter::Store;
 use crate::ops::linear::stream::{ScoreDestination, ScoreTile};
