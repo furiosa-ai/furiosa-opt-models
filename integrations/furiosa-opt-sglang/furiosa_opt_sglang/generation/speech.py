@@ -80,8 +80,9 @@ def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
     # A call has one chunk per request, in request order. Revisit longer prompt extensions in
     # later calls so their own previous chunks are already in KV cache; compatible requests share
     # each call instead of launching one speaker forward apiece.
+    cursor: int | None = None
     while pending:
-        selected = _select_round(pending, decoder.rows)
+        selected, cursor = _select_round(pending, decoder.rows, cursor)
         requests: list[engine.decoder.Request] = []
         completed: list[tuple[_Pending, int, bool]] = []
         for work, count in selected:
@@ -170,11 +171,18 @@ class _Pending:
     decode: bool
 
 
-def _select_round(pending: list[_Pending], capacity: int) -> list[tuple[_Pending, int]]:
-    """Take one sequential chunk per slot, sharing the compiled row budget fairly."""
+def _select_round(
+    pending: list[_Pending], capacity: int, cursor: int | None
+) -> tuple[list[tuple[_Pending, int]], int | None]:
+    """Take one chunk per slot in round-robin order within the compiled row budget."""
     active = [work for work in pending if work.position < work.stop]
     if len({work.slot for work in active}) != len(active):
         raise ValueError("SGLang scheduled a Qwen3-TTS slot more than once")
+    if cursor is not None:
+        previous = next((at for at, work in enumerate(active) if work.slot == cursor), None)
+        if previous is not None:
+            start = (previous + 1) % len(active)
+            active = active[start:] + active[:start]
     selected: list[tuple[_Pending, int]] = []
     for at, work in enumerate(active):
         if capacity == 0:
@@ -184,7 +192,7 @@ def _select_round(pending: list[_Pending], capacity: int) -> list[tuple[_Pending
         capacity -= count
     if active and not selected:
         raise RuntimeError("Qwen3-TTS could not schedule a pending request")
-    return selected
+    return selected, selected[-1][0].slot if selected else cursor
 
 
 def _next_token(speech: Speech, state: RequestState) -> int:
