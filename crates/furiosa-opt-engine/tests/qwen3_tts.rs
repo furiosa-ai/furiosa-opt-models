@@ -322,7 +322,7 @@ fn picks_each_frame_as_transformers() {
 
     let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = LoadOptions::new()
         .load(&mut device, &checkpoint)
         .unwrap()
@@ -430,7 +430,7 @@ fn predicts_each_codebook_as_transformers() {
 
     let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     type Loaded = qwen3_tts::CodePredictor<qwen3_tts::Predictor<"1.7B">, form::Affine>;
     let loaded: Loaded = Context::new(&mut device)
         .field("", "talker", |cx| Load::load(cx, &checkpoint))
@@ -510,7 +510,7 @@ fn projects_text_and_frame_rows_as_transformers() {
     assert_eq!(trailing.shape()[1], width);
     let frame_text = trailing.data().get(..row_bytes).unwrap();
 
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = speaker(&mut device);
     let speaker = speaking(&*model);
     let runtime = runtime();
@@ -537,7 +537,7 @@ fn projects_text_and_frame_rows_as_transformers() {
 fn embeds_a_short_clip_as_one_speaker_row() {
     let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let encoder: qwen3_tts::speaker::SpeakerEncoder =
         Load::load(&mut Context::new(&mut device), &checkpoint).unwrap();
     let mels = vec![0.0; 5 * 128];
@@ -567,7 +567,7 @@ fn decodes_a_fixture_frame_to_one_finite_waveform_frame() {
     );
     let checkpoint = Checkpoint::new(directory, None).unwrap();
     let options = LoadOptions::new().architecture("Qwen3TTSCode2Wav").unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let Model::Vocoder(vocoder) = options.load(&mut device, &checkpoint).unwrap() else {
         panic!("Qwen3TTSCode2Wav loads as a vocoder");
     };
@@ -649,7 +649,7 @@ fn speaks_each_frame_as_transformers() {
     assert_eq!(fp32_first_scores.dtype(), Dtype::F32);
     assert_eq!(first_scores.dtype(), Dtype::BF16);
 
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = speaker(&mut device);
     let speaking = speaking(&*model);
     let blocks: [u32; 3] = [2, 0, 1];
@@ -836,7 +836,7 @@ fn builds_the_rows_as_transformers() {
     let (think, think_bos, english, think_eos, codec_pad, codec_bos) =
         (2154, 2156, 2050, 2157, 2148, 2149);
 
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = speaker(&mut device);
     let speaking = speaking(&*model);
     runtime().block_on(async {
@@ -956,7 +956,7 @@ fn encodes_the_speaker_as_transformers() {
     let (mels, shape) = stage(&file, "mels");
     let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["*.json", "model.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let encoder: SpeakerEncoder = checkpoint.load(&mut device).unwrap();
     let bf16s = |bytes: Vec<u8>| -> Vec<f32> {
         (bytes.as_chunks::<2>().0.iter())
@@ -1008,7 +1008,7 @@ fn encodes_the_reference_as_transformers() {
     let (audio, _) = stage(&file, "audio");
     let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["speech_tokenizer/*"]);
     let checkpoint = Checkpoint::new(directory.join("speech_tokenizer"), None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let speech: Encoder = checkpoint.load(&mut device).unwrap();
     let bf16s = |bytes: Vec<u8>| -> Vec<f32> {
         (bytes.as_chunks::<2>().0.iter())
@@ -1113,7 +1113,7 @@ fn decodes_the_latents_as_transformers() {
     let codec = SafeTensors::deserialize(&codec).unwrap();
     let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["speech_tokenizer/*"]);
     let checkpoint = Checkpoint::new(directory.join("speech_tokenizer"), None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let waveform: Waveform = checkpoint.load(&mut device).unwrap();
     let (latent, shape) = stage(&codec, "pre_transformer_bf16");
     assert!(shape[0] <= FRAMES && shape[1] == Latent::SIZE);
@@ -1271,7 +1271,7 @@ fn decodes_the_codes_as_transformers() {
         .collect();
     let directory = snapshot(QWEN3_TTS_1_7B.hub(), &["speech_tokenizer/*"]);
     let checkpoint = Checkpoint::new(directory.join("speech_tokenizer"), None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let codec: Codec = checkpoint.load(&mut device).unwrap();
     async fn host<R: AxisName, W: AxisName>(device: &mut Device, signal: &Signal<R, W>) -> Vec<bf16>
     where

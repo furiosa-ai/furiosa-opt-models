@@ -180,7 +180,7 @@ fn transcribes_the_clip_as_transformers() {
 
     let directory = snapshot(QWEN3_ASR_1_7B.hub(), &["*.json", "*.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let model = LoadOptions::new()
         .load(&mut device, &checkpoint)
         .unwrap()
@@ -277,7 +277,7 @@ fn embeds_the_clip_as_transformers() {
     let rows = mel_frames(&inputs);
     let directory = snapshot(QWEN3_ASR_1_7B.hub(), &["*.json", "*.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let frontend: Frontend = Context::new(&mut device)
         .field("", "model.audio_tower", |cx| Load::load(cx, &checkpoint))
         .unwrap();
@@ -358,7 +358,7 @@ fn transcribes_the_clip_from_its_mel_frames() {
     let first = prompt.iter().position(|&token| token == AUDIO).unwrap();
     let directory = snapshot(QWEN3_ASR_1_7B.hub(), &["*.json", "*.safetensors"]);
     let checkpoint = Checkpoint::new(directory, None).unwrap();
-    let mut device = Device::new(Topology { chips: 1, pes: 8 }).unwrap();
+    let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
     let encoder = match LoadOptions::new()
         .encoder()
         .load(&mut device, &checkpoint)
