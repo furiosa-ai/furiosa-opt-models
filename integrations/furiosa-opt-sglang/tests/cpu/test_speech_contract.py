@@ -193,4 +193,16 @@ def test_shared_reference_forms_resolve_one_clip(
     normalized = [
         normalize({"input": "hello", "ref_audio": form}, ["English"])["ref_audio"] for form in forms
     ]
-    assert len(set(normalized)) == 1
+    expected, input_rate = sf.read(io.BytesIO(payload), dtype="float32", always_2d=True)
+    assert input_rate == 24000
+    # FLOAT WAV includes a PEAK timestamp; the model consumes its decoded samples.
+    for value in normalized:
+        samples, rate = sf.read(
+            io.BytesIO(base64.b64decode(value.partition(",")[2])),
+            dtype="float32",
+            always_2d=True,
+        )
+        assert rate == 24000
+        assert samples.shape == expected.shape == (2400, 1)
+        assert samples.dtype == expected.dtype == np.dtype("float32")
+        np.testing.assert_array_equal(samples, expected)
