@@ -306,7 +306,7 @@ def test_inherits_settings(
 
 
 @pytest.mark.usefixtures("platform_env")
-@pytest.mark.feature("FP8 KV cache", when="unsupported")
+@pytest.mark.feature("FP8 KV cache", when="always")
 @pytest.mark.parametrize("dtype", ["fp8", "fp8_e4m3"])
 def test_refuses_unserved_cache(dtype: CacheDType, served: Path) -> None:
     """Startup refuses a cache dtype the engine does not cache the model in, with the engine's

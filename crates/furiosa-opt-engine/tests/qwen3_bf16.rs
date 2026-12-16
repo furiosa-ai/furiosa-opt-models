@@ -798,13 +798,13 @@ fn qwen3_8b_fp8_kv_matches_bf16_kv() {
     compare_fp8_and_bf16_kv(&[1], &[1], true);
 }
 
-/// Both cache formats cross the original history panels with finite hidden rows and exact
+/// Always-on cache-integrity guard at the original history panels: finite hidden rows and exact
 /// first-layer E4M3 storage. Deep-layer quantization drift is expected: an independent Qwen3-8B
 /// CPU oracle also exceeds the short-context BF16 parity bound for this exact 258-token input.
 /// The paged attention test `fp8_cache_attention_matches_quantized_reference_at_panel_boundaries`
 /// compares FP8 to the same host-decoded cache and an f64 softmax at these boundaries.
 #[test]
-fn qwen3_8b_fp8_kv_matches_bf16_at_panel_boundaries() {
+fn qwen3_8b_fp8_kv_preserves_cache_integrity_at_panel_boundaries() {
     compare_fp8_and_bf16_kv(&[128, 256], &[1, 2], false);
 }
 

@@ -124,7 +124,7 @@ def test_refuses_unsupported_option(flags: list[str], option: str) -> None:
     assert error.value.option == option
 
 
-@pytest.mark.feature("FP8 KV cache", when="unsupported")
+@pytest.mark.feature("FP8 KV cache", when="always")
 @pytest.mark.parametrize("dtype", ["fp8_e4m3"])
 def test_refuses_unserved_cache(dtype: str) -> None:
     """Startup refuses a cache dtype the engine does not cache the model in, with the engine's
