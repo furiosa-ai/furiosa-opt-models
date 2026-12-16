@@ -12,6 +12,7 @@ use crate::tensor::memory::Memory;
 use crate::tensor::memory::residency::Residency;
 use crate::tensor::parallel::Chip;
 
+pub mod exaone;
 pub mod fp8;
 pub mod grouped;
 pub mod nvfp4;

@@ -3,7 +3,7 @@
 
 use super::{Batch, Rows, compact::Table};
 use furiosa_opt_models::modules::attention::key_value::History;
-use furiosa_opt_models::ops::index::{copy, table::FIELDS};
+use furiosa_opt_models::ops::index::{copy, copy_four, table::FIELDS};
 use furiosa_opt_models::tensor::{memory::alias, scalar::Value};
 use furiosa_opt_std::prelude::*;
 use std::{borrow::Cow, io, ops::Range};
@@ -58,8 +58,8 @@ impl<A> Batch<'_, A> {
             }
             _ => None,
         };
-        // The copy launch that places several requests' rows runs on one chip.
-        if lone.is_none() && Chips::SIZE > 1 {
+        // The copy launches that place several requests' rows run on one or four chips.
+        if lone.is_none() && !matches!(Chips::SIZE, 1 | 4) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "a call on several chips reads one request of the compiled rows in place",
@@ -93,7 +93,11 @@ impl<A> Batch<'_, A> {
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(io::Error::other)?;
                 let sources = self.tokens.iter().map(|(tokens, _)| tokens.buffer());
-                copy(&mut *device, sources.zip(&mut targets))?;
+                let pairs = sources.zip(&mut targets);
+                match Chips::SIZE {
+                    4 => copy_four(device, pairs)?,
+                    _ => copy(device, pairs)?,
+                }
                 target
             }
             None => {
@@ -185,7 +189,12 @@ impl Staging {
             .map(|range| buffer.alias(range.clone()))
             .collect::<Result<Vec<_>, _>>()
             .map_err(io::Error::other)?;
-        let zeros = vec![0; zeroed.as_ref().map_or(0, |target| target.size())];
+        let zeros = vec![
+            0;
+            zeroed
+                .as_ref()
+                .map_or(0, |target| target.size() * Chips::SIZE)
+        ];
         // A transfer to every chip of a buffer reads one copy of the bytes for each chip in turn.
         let copies: Vec<Cow<'_, [u8]>> = (self.filled.iter())
             .scan(&self.host[..], |host, range| {

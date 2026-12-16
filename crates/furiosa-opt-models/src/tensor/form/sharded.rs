@@ -4,6 +4,7 @@ use crate::load::{Checkpoint, Context, Load, LoadError};
 use crate::tensor::memory::residency::Residency;
 use core::{borrow::Borrow, marker::PhantomData};
 use furiosa_opt_std::prelude::*;
+use furiosa_opt_std::runtime::HostBuffer;
 
 /// A chip-local numerical projection loaded from a whole `[WholeOut, WholeIn]` matrix.
 /// Exactly one axis may be partitioned, into one equal consecutive share per chip.
@@ -74,16 +75,23 @@ fn image<In: AxisName, Out: AxisName, WI: AxisName, WO: AxisName, C: M>(
         );
     }
     context.compare(source)?;
+    // Input sharding only splits each row into contiguous runs. Convert the whole tensor
+    // once and copy those runs, avoiding an index mapping operation per coefficient.
+    let matrix = source
+        .host::<bf16, m![WO, WI], m![WO, WI]>(context)?
+        .into_buffer();
     let bytes = if const { WI::SIZE == In::SIZE } {
-        type ByOutput<WO, Out, WI> = m![WO / ({ Symbol<Out> }), WO % ({ Symbol<Out> }), WI];
-        source
-            .host::<bf16, m![WO, WI], ByOutput<WO, Out, WI>>(context)?
-            .into_buffer()
+        matrix
     } else {
-        type ByInput<WI, In, WO> = m![WI / ({ Symbol<In> }), WO, WI % ({ Symbol<In> })];
-        source
-            .host::<bf16, m![WO, WI], ByInput<WI, In, WO>>(context)?
-            .into_buffer()
+        let width = In::SIZE * size_of::<bf16>();
+        let mut image = vec![0; matrix.len()];
+        for (chip, part) in image.chunks_exact_mut(Out::SIZE * width).enumerate() {
+            let rows = matrix.chunks_exact(C::SIZE * width);
+            for (to, row) in part.chunks_exact_mut(width).zip(rows) {
+                to.copy_from_slice(&row[chip * width..][..width]);
+            }
+        }
+        HostBuffer::from_vec(image)
     };
     HostTensor::try_from(bytes).map_err(|error| LoadError::InvalidData {
         name: context.name(),

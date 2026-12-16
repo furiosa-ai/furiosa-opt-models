@@ -16,7 +16,7 @@ use crate::diffusion::minimax_h3;
 use crate::load::Quantization;
 use crate::vision_language::Encoder;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError, Part};
-use furiosa_opt_models::models::decoder::attention::{llama, qwen3};
+use furiosa_opt_models::models::decoder::attention::{exaone_moe, llama, qwen3};
 use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::models::decoder::launch;
 use furiosa_opt_models::models::vision_language::gemma4_unified;
@@ -98,7 +98,10 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Exaone4ForCausalLM", &[]),
     ("Exaone4_5_MTP", &[]),
     ("ExaoneForCausalLM", &[]),
-    ("ExaoneMoEForCausalLM", &[]),
+    (
+        "ExaoneMoEForCausalLM",
+        &[Implementation::of::<exaone_moe::ForCausalLM>()],
+    ),
     ("ExaoneMoEForCausalLMMTP", &[]),
     ("ExaoneMoeForCausalLM", &[]),
     ("ExaoneMoeMTP", &[]),
@@ -815,6 +818,8 @@ pub struct Implementation {
     class: Class,
     scope: fn(&Checkpoint) -> Result<&'static str, LoadError>,
     adapters: usize,
+    chips: usize,
+    batch_invariant: bool,
     load: Loader,
 }
 
@@ -823,7 +828,6 @@ pub struct Implementation {
 enum Loader {
     Model(fn(&mut Context<'_>, &Checkpoint, Tiling) -> Result<Model, LoadError>),
     Pipeline {
-        chips: usize,
         check: fn(&Checkpoint) -> Result<(), LoadError>,
         options: PipelineOptions,
         type_id: fn() -> TypeId,
@@ -853,6 +857,10 @@ impl Model {
 
 /// A type `ARCHITECTURES` lists: the part of a model a load of it reads, and the model it serves.
 pub trait Listed: Implements + for<'a> Load<&'a Checkpoint> + Sized + 'static {
+    /// Required device topology and support for fixed tiling.
+    const CHIPS: usize = 1;
+    const BATCH_INVARIANT: bool = true;
+
     /// Adapters a call of the model runs at most: none for a model whose projections take none.
     const ADAPTERS: usize = 0;
 
@@ -899,6 +907,8 @@ pub trait Pipeline: Implements + 'static {
 /// A decoder reads a whole model and serves requests as an instance of the load's tiling.
 impl<D: Implements + for<'a> Load<&'a Checkpoint> + Decoder + 'static> Listed for D {
     const ADAPTERS: usize = <D as Decoder>::ADAPTERS;
+    const CHIPS: usize = <D as Decoder>::CHIPS;
+    const BATCH_INVARIANT: bool = <D as Decoder>::BATCH_INVARIANT;
 
     fn reads(part: Part) -> Result<(), LoadError> {
         match part {
@@ -925,6 +935,7 @@ impl Implementation {
     const fn tiled<A: Listed, F: Listed>() -> Self {
         const {
             assert!(A::ADAPTERS == F::ADAPTERS);
+            assert!(A::CHIPS == F::CHIPS);
         }
         Self {
             size: A::SIZE,
@@ -934,6 +945,8 @@ impl Implementation {
                 A::scope(source)
             },
             adapters: A::ADAPTERS,
+            chips: A::CHIPS,
+            batch_invariant: F::BATCH_INVARIANT,
             load: Loader::Model(|context, source, tiling| match tiling {
                 Tiling::Adaptive => Ok(A::load(context, source)?.served(tiling)),
                 Tiling::Fixed => Ok(F::load(context, source)?.served(tiling)),
@@ -951,8 +964,9 @@ impl Implementation {
                 P::scope(source)
             },
             adapters: 0,
+            chips: P::CHIPS,
+            batch_invariant: false,
             load: Loader::Pipeline {
-                chips: P::CHIPS,
                 check: |source| P::inputs(source).map(|_| ()),
                 options: P::options,
                 type_id: TypeId::of::<P>,
@@ -962,10 +976,7 @@ impl Implementation {
 
     /// The chip count of this implementation; it is not a global parallelism choice.
     pub fn chips(&self) -> usize {
-        match self.load {
-            Loader::Model(_) => 1,
-            Loader::Pipeline { chips, .. } => chips,
-        }
+        self.chips
     }
 
     pub(crate) fn is_pipeline(&self) -> bool {
@@ -1000,7 +1011,16 @@ impl Implementation {
             Loader::Model(_) if chips.is_some_and(|chosen| chosen != self.chips()) => {
                 Err(LoadError::Unsupported {
                     name: "chips".into(),
-                    reason: "every implementation runs on one chip".into(),
+                    reason: match self.chips {
+                        1 => "every implementation runs on one chip".into(),
+                        chips => format!("this implementation requires {chips} chips"),
+                    },
+                })
+            }
+            Loader::Model(_) if tiling == Tiling::Fixed && !self.batch_invariant => {
+                Err(LoadError::Unsupported {
+                    name: "batch_invariant".into(),
+                    reason: "this implementation only serves adaptive tiling".into(),
                 })
             }
             Loader::Model(_) => Ok(()),
@@ -1068,7 +1088,9 @@ impl Implementation {
     ) -> Result<Model, LoadError> {
         let scope = (self.scope)(source)?;
         match self.load {
-            Loader::Model(load) => context.field("", scope, |cx| load(cx, source, tiling)),
+            Loader::Model(load) => {
+                context.field("", scope, |cx| load(cx, source, tiling))
+            }
             Loader::Pipeline { .. } => Err(LoadError::Unsupported {
                 name: "device".into(),
                 reason: "pipeline placement requires a retained SharedDevice; use LoadOptions::prepare_pipeline and the family's placement method".into(),

@@ -22,6 +22,23 @@ pub(crate) const TRF: usize = 65_536;
 /// The plan of a pairwise all-reduce: one round for each bit of a chip's index, each adding a
 /// chip's partial sum to the partial of the chip whose index differs in that bit.
 pub(crate) mod collective {
+    /// One 64-feature FP32 operand per row fits 32 rows in the VRF. A
+    /// quarter owner adds only a quarter of its cluster's rows. When both
+    /// clusters are active the complete tile can therefore hold 256 rows.
+    pub(crate) const fn residual_rows(rows: usize, split: bool) -> usize {
+        let full = super::VRF / (64 * size_of::<f32>());
+        let clusters = if split && rows.is_multiple_of(2) {
+            2
+        } else {
+            1
+        };
+        let mut tile = if split { 4 * full * clusters } else { full };
+        while !rows.is_multiple_of(tile) {
+            tile -= clusters;
+        }
+        tile
+    }
+
     /// Rounds of an all-reduce over `chips` chips, a power of two.
     pub(crate) const fn rounds(chips: usize) -> usize {
         assert!(

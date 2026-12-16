@@ -77,7 +77,7 @@ pub struct Argmax<V: AxisName, Chips: M = Chip, Indices = HbmTensor<i32, Chips, 
 }
 
 impl<V: AxisName, Chips: M, Indices> Argmax<V, Chips, Indices> {
-    const fn new(indices: Indices) -> Self {
+    pub(crate) const fn new(indices: Indices) -> Self {
         Self {
             indices,
             vocabulary: PhantomData,
@@ -389,16 +389,25 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
         context: &mut Device,
         candidates: Candidates<'_, Hidden, V, Rows, Chips>,
     ) -> Self::Output {
+        let (_, rank) = candidates.winner(context);
+        Self::token::<V, Rows>(context, rank)
+    }
+}
+
+impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
+    Candidates<'_, Hidden, V, Rows, Chips>
+{
+    fn winner(
+        &self,
+        context: &mut Device,
+    ) -> (Global<Chips, f32, V, Rows>, Global<Chips, i32, V, Rows>) {
         // Tensor-unit operations run on one live slice per vocabulary group, where each group
         // settles its maximum and rank; tensor DMA gathers the summaries to fold per cluster.
         let local: Summary<Chips, f32, V, stream::Reduced<Hidden, V>, Rows> =
-            Maximum::<V, Index<Hidden, V>, Rows>::of(&mut context.main, candidates.maximum.view())
+            Maximum::<V, Index<Hidden, V>, Rows>::of(&mut context.main, self.maximum.view())
                 .commit();
         let rank = Ranks::<V, Index<Hidden, V>, stream::Reduced<Hidden, V>, Rows>(PhantomData)
-            .forward(
-                &mut *context,
-                (&candidates.rank, &candidates.maximum, &local),
-            );
+            .forward(&mut *context, (&self.rank, &self.maximum, &local));
         // The groups' maxima and ranks move to one slice of each cluster.
         let mut maxima: Gathered<Chips, f32, Hidden, V, Rows> = DmTensor::new();
         local
@@ -460,6 +469,43 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
             .vector_final()
             .commit_trim::<Lanes<Rows>>()
             .commit();
+        (maximum, rank)
+    }
+}
+
+type ChipMap<const N: usize> = m![{ Symbol<crate::tensor::parallel::Shard<N>> }];
+type Across<V, const N: usize> = m![V % (V / 2) / (V / 2 / { N })];
+
+impl<Hidden: AxisName, V: AxisName, Rows: AxisName, const N: usize>
+    Candidates<'_, Hidden, V, Rows, ChipMap<N>>
+{
+    /// All shards use globally numbered reverse ranks, so ties across chips also
+    /// select the lowest token ID.
+    pub(crate) fn sharded<Whole: AxisName>(
+        &self,
+        device: &mut Device,
+    ) -> Selected<Rows, ChipMap<N>> {
+        const {
+            assert!(Whole::SIZE == V::SIZE * N && V::SIZE.is_multiple_of(2 * N));
+        }
+        let (maximum, rank) = self.winner(device);
+        let maxima = winners::<_, V, Rows, N>(device, maximum);
+        let ranks = winners::<_, V, Rows, N>(device, rank);
+        let maximum =
+            Maximum::<V, Across<V, N>, Rows>::of(&mut device.main, maxima.view()).commit();
+        let rank = Ranks::<V, Across<V, N>, m![1 # 256], Rows>(PhantomData)
+            .forward(device, (&ranks, &maxima, &maximum));
+        Argmax::<V, ChipMap<N>, Columns<Hidden, V, i32, ChipMap<N>>>::token::<Whole, Rows>(
+            device, rank,
+        )
+    }
+}
+
+impl<V: AxisName, Chips: M + 'static, Indices> Argmax<V, Chips, Indices> {
+    fn token<Whole: AxisName, Rows: AxisName>(
+        context: &mut Device,
+        rank: Global<Chips, i32, V, Rows>,
+    ) -> Selected<Rows, Chips> {
         let token: Global<Chips, i32, V, Rows> = context
             .main
             .begin(rank.view())
@@ -470,7 +516,7 @@ impl<Hidden: AxisName, V: AxisName, Rows: AxisName, Chips: M + 'static>
             .vector_fxp_with_mode(
                 FxpBinaryOp::SubFxp,
                 BinaryArgMode::Mode10,
-                V::SIZE as i32 - 1,
+                Whole::SIZE as i32 - 1,
             )
             .vector_final()
             .commit_trim::<Lanes<Rows>>()
@@ -701,27 +747,6 @@ impl<V: AxisName> AxisName for Extent<V> {
     };
 }
 
-/// `V - 1 - index` for every index of `V` on every chip, the ranks that let an integer maximum
-/// choose the lowest of tied indices; a load computes them, as no checkpoint stores them.
-pub(crate) fn ranks<V: AxisName, Chips: M, T>(
-    _: &Checkpoint,
-    context: &mut Context<'_>,
-) -> Result<T, LoadError>
-where
-    T: Load<HostTensor<i32, m![{ Chips }, { m![V] }]>>,
-{
-    let ranks = (0..V::SIZE).map(|index| (V::SIZE - 1 - index) as i32);
-    let ranks = ranks.collect::<Vec<_>>().repeat(Chips::SIZE);
-    let host =
-        HostTensor::try_from(HostBuffer::from_vec(i32::to_buf(&ranks))).map_err(|error| {
-            LoadError::InvalidData {
-                name: context.path(),
-                reason: error.to_string(),
-            }
-        })?;
-    Load::load(context, host)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -782,4 +807,36 @@ mod tests {
             );
         }
     }
+}
+
+/// Exchange a single score or rank per row. Each cluster has the same winners.
+fn winners<D: MaterializableScalar, V: AxisName, R: AxisName, const N: usize>(
+    device: &mut Device,
+    values: Global<ChipMap<N>, D, V, R>,
+) -> Summaries<ChipMap<N>, D, V, Across<V, N>, m![1 # 256], R> {
+    let gathered = values.to_dm::<Broadcast<N>, stream::Cluster<V>, m![1 # 256], m![{ ChipMap<N> }, { Groups<R> }, { Lanes<R> }]>(&mut device.tdma);
+    // SAFETY: each chip has identical copies of the N summaries in chip order.
+    // Name their N positions as a vocabulary axis for the final reduction.
+    unsafe { gathered.reshape() }
+}
+
+/// `V - 1 - index` for every index of `V` on every chip, the ranks that let an integer maximum
+/// choose the lowest of tied indices; a load computes them, as no checkpoint stores them.
+pub(crate) fn ranks<V: AxisName, Chips: M, T>(
+    _: &Checkpoint,
+    context: &mut Context<'_>,
+) -> Result<T, LoadError>
+where
+    T: Load<HostTensor<i32, m![{ Chips }, { m![V] }]>>,
+{
+    let ranks = (0..V::SIZE).map(|index| (V::SIZE - 1 - index) as i32);
+    let ranks = ranks.collect::<Vec<_>>().repeat(Chips::SIZE);
+    let host =
+        HostTensor::try_from(HostBuffer::from_vec(i32::to_buf(&ranks))).map_err(|error| {
+            LoadError::InvalidData {
+                name: context.path(),
+                reason: error.to_string(),
+            }
+        })?;
+    Load::load(context, host)
 }

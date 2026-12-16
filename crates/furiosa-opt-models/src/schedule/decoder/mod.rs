@@ -64,6 +64,7 @@ use core::marker::PhantomData;
 use furiosa_opt_std::prelude::*;
 
 mod channel;
+pub mod exaone_moe;
 pub(crate) mod nvfp4;
 mod rows;
 

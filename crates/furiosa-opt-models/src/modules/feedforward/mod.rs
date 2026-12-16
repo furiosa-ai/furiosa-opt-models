@@ -6,6 +6,7 @@ use crate::load::Load;
 use crate::{Fork, Module, Then};
 use furiosa_opt_std::prelude::{Device, DeviceSend};
 
+pub mod exaone;
 pub mod glu;
 pub mod moe;
 
