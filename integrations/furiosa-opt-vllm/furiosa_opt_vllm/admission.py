@@ -662,7 +662,9 @@ def speculative(config: VllmConfig, section: Section) -> Speculative | None:
 
 
 # Imported here, not with the samplers, so a request's check imports no proposer.
-def _common_sampling_options(params: SamplingParams) -> bool:
+def _common_sampling_options(
+    params: SamplingParams, *, metadata: Mapping[str, object] | None = None
+) -> bool:
     """Whether `params` avoid logprobs and logit changes neither host sampler can implement."""
     return (
         params.logprobs is None
@@ -677,14 +679,17 @@ def _common_sampling_options(params: SamplingParams) -> bool:
         and not params.bad_words
         and params.structured_outputs is None
         and params.trace_decode_token_ids is None
-        and not params.extra_args
+        and (not params.extra_args or params.extra_args == metadata)
     )
 
 
 def sampled(params: SamplingParams) -> bool:
     """Whether `params` ask only for the supported temperature/top-k/top-p sampler, repetition
     penalty, minimum tokens and seed, without logprobs or other logit changes."""
-    return _common_sampling_options(params) and params.min_p == 0
+    # Omni copies a speech request's seed into its stage metadata. The talker already reads
+    # SamplingParams.seed; admit only that same seed, without allowing any extra logit controls.
+    metadata = {"tts_local_seed": params.seed} if params.seed is not None else None
+    return _common_sampling_options(params, metadata=metadata) and params.min_p == 0
 
 
 def greedy(params: SamplingParams) -> bool:

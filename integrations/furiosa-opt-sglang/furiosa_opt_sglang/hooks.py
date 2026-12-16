@@ -30,6 +30,7 @@ def register() -> None:
     from transformers import AutoConfig
 
     from furiosa_opt_sglang import speculative
+    from furiosa_opt_sglang.configuration import ASRConfig, TTSConfig
     from furiosa_opt_sglang.generation import Sampled
     from furiosa_opt_sglang.offload import Strategy
     from furiosa_opt_sglang.paging import assign
@@ -74,6 +75,8 @@ def register() -> None:
     # Transformers and SGLang leave their registries' entry parameters untyped.
     configure = cast("Callable[..., None]", AutoConfig.register)
     install = cast("Callable[..., None]", HookRegistry.register)
+    for config in (ASRConfig, TTSConfig):
+        configure(config.model_type, config, exist_ok=True)
 
     # ModelConfig needs a registry entry, while the replacement worker loads this architecture
     # directly with the engine and never instantiates SGLang's marker module.

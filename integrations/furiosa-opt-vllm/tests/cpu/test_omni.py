@@ -1,13 +1,94 @@
+import asyncio
 import json
 from fnmatch import fnmatchcase
 from pathlib import Path
 from shutil import copyfile
+from types import SimpleNamespace
 
 import pytest
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 from furiosa_opt_vllm.omni.components import construct
 from furiosa_opt_vllm.omni.pipeline import build, directory, fetch
+
+
+@pytest.mark.feature("Speech generation")
+@pytest.mark.filterwarnings(
+    "ignore:`vllm.entrypoints.openai.api_server` is deprecated.*:DeprecationWarning"
+)
+@pytest.mark.filterwarnings("ignore:'audioop' is deprecated.*:DeprecationWarning")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning:vllm_omni\\..*")
+def test_speech_endpoint_admits_its_local_seed_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Omni's actual speech preparation adds seed metadata before platform admission."""
+    from vllm.sampling_params import SamplingParams
+    from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+    from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
+
+    from furiosa_opt_vllm.admission import Refused
+    from furiosa_opt_vllm.omni.platform import Platform
+    from furiosa_opt_vllm.omni.talker import Sampler
+    from furiosa_opt_vllm.platform import FuriosaPlatform
+
+    captured: list[SamplingParams] = []
+
+    def generate(*, sampling_params_list: list[SamplingParams], **arguments: object) -> None:
+        captured.extend(sampling_params_list)
+
+    async def prepare(*arguments: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            prompt={"prompt": "A short test sentence."},
+            tts_params={"task_type": ["Base"]},
+            model_type="Base",
+            warmup_artifact_key=None,
+            output_policy=None,
+        )
+
+    adapter = SimpleNamespace(
+        normalize=lambda request: None,
+        validate=lambda request: None,
+        build=prepare,
+        apply_sampling_overrides=lambda params, *arguments: params,
+    )
+    serving = SimpleNamespace(
+        engine_client=SimpleNamespace(
+            errored=False,
+            default_sampling_params_list=[
+                SamplingParams(temperature=0.9, top_k=50, repetition_penalty=1.05)
+            ],
+            generate=generate,
+        ),
+        model_config=SimpleNamespace(async_chunk=False),
+        _tts_model_type="qwen3_tts",
+        _is_tts=True,
+        _get_tts_adapter=lambda: adapter,
+        _validate_speech_sample_rate=lambda request: None,
+        _track_ref_audio_artifact_warmup=lambda *arguments, **keywords: None,
+        _tts_x_vector_only=lambda params: False,
+        _speech_output_policies={},
+    )
+    request = OpenAICreateSpeechRequest(
+        model="Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        input="A short test sentence.",
+        task_type="Base",
+        seed=17,
+    )
+    asyncio.run(OmniOpenAIServingSpeech._prepare_speech_generation(serving, request))
+    (params,) = captured
+    assert params.seed == 17 and params.extra_args == {"tts_local_seed": 17}
+    assert (params.temperature, params.top_k, params.repetition_penalty) == (0.9, 50, 1.05)
+    assert Sampler.of(params, eos=2150).generator.initial_seed() == 17
+    monkeypatch.setattr(FuriosaPlatform, "host_sampled", False)
+    inputs = {"type": "tokens", "prompt_token_ids": [1]}
+    with pytest.raises(Refused, match="greedy decoding"):
+        FuriosaPlatform.validate_request(inputs, params)
+    Platform.get_omni_ar_worker_cls()
+    FuriosaPlatform.validate_request(inputs, params)
+    params.extra_args["tts_local_seed"] = 18
+    with pytest.raises(Refused, match="greedy decoding"):
+        FuriosaPlatform.validate_request(inputs, params)
+    params.extra_args = {"unknown_logit_control": 1}
+    with pytest.raises(Refused, match="greedy decoding"):
+        FuriosaPlatform.validate_request(inputs, params)
 
 
 @pytest.mark.feature("Speech generation")
