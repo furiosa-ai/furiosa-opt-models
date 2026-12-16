@@ -846,7 +846,7 @@ mod tests {
                         lowest_padded_score()
                     }
                 })
-                .collect(),
+                .collect::<Vec<_>>(),
         )
         .to_hbm::<Chip, m![Padded]>(&mut device.pdma)
         .await
