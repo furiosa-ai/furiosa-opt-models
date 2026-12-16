@@ -575,6 +575,51 @@ mod tests {
         tokens
     }
 
+    /// A single production score tile is one NPU task. The enclosing dynamic tile schedule
+    /// cannot be wrapped in one device image, and gathering must never run on the host.
+    #[device(chip = 1)]
+    fn read_selected_score_tile<Width: AxisName, R: AxisName>(
+        device: &mut Device,
+        head: &WidthHead<'_, Width>,
+        selected: &Selected<Capacity>,
+        input: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+        output: &mut Scores,
+    ) {
+        let selection = Selection {
+            hidden: input,
+            rows: &selected.rows,
+        };
+        let head = head.to_dm_projection(device);
+        let mut tile = ScoreRows {
+            selection: &selection,
+            prepare: &(),
+            head: &head,
+            output: &mut output.buffer,
+            tile: Live::<(), Capacity>::read(&selected.live),
+        };
+        <ScoreRows<'_, Width, Padded, Capacity, ()> as OnTile<Device, R>>::run(
+            &mut tile, device, 0,
+        );
+    }
+
+    #[device(chip = 1)]
+    fn project_selected_scores<Width: AxisName>(
+        device: &mut Device,
+        head: &WidthHead<'_, Width>,
+        selected: &Selected<Capacity>,
+        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+    ) -> HbmTensor<bf16, Chip, m![ProjectionRows, Padded]> {
+        let input = Selection {
+            hidden,
+            rows: &selected.rows,
+        }
+        .gather::<ProjectionRows>(device, Live::<(), Capacity>::read(&selected.live), 0);
+        let projection = head.to_dm_projection(device);
+        let mut scores = HbmTensor::new();
+        crate::Op::forward(&projection, device, (&input, &mut scores));
+        scores
+    }
+
     /// Copies the first score tile through the output wrapper.
     #[device(chip = 1)]
     fn write_first_score_tile(
@@ -740,16 +785,22 @@ mod tests {
                 .unwrap()
                 .into_buffer();
                 let mut output = Scores::new(buffer, selection.len()).unwrap();
-                // Use the test's host-known row count to exercise the same streamed readout core
-                // without wrapping its multiple NPU tasks in a single `#[device]` image.
-                head.read_scores_with_live(
-                    &mut device,
-                    &input_rows,
-                    &selected,
-                    &mut output,
-                    (),
-                    Live::<(), Capacity>::over(selection.len()),
-                );
+                macro_rules! read_tile {
+                    ($rows:ty) => {
+                        launch(
+                            read_selected_score_tile::<Hidden, $rows>,
+                            (&mut device, &head, &selected, &input_rows, &mut output),
+                        )
+                        .await
+                        .unwrap()
+                    };
+                }
+                match selection.len() {
+                    5 => read_tile!(ScoreTestRows8),
+                    9 => read_tile!(ScoreTestRows16),
+                    17 => read_tile!(ScoreTestRows32),
+                    _ => unreachable!(),
+                }
                 let (buffer, live_rows) = output.finish_after_launch().unwrap();
                 assert_eq!(live_rows, selection.len());
                 let mut first_read = vec![0; buffer.size()];
@@ -880,19 +931,16 @@ mod tests {
                 .unwrap(),
         };
 
-        let input = Selection {
-            hidden: &hidden,
-            rows: &selected.rows,
-        }
-        .gather::<Rows<8>>(&mut device, Live::<(), Capacity>::over(1), 0);
-        let projection = head.to_dm_projection(&mut device);
-        let mut owned = HbmTensor::<bf16, Chip, m![ProjectionRows, Padded]>::new();
-        crate::Op::forward(&projection, &mut device, (&input, &mut owned));
-        let owned = owned
-            .to_host::<m![ProjectionRows, Padded]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
+        let owned = launch(
+            project_selected_scores::<Width>,
+            (&mut device, &head, &selected, &hidden),
+        )
+        .await
+        .unwrap()
+        .to_host::<m![ProjectionRows, Padded]>(&mut device.pdma)
+        .await
+        .unwrap()
+        .into_vec();
 
         let buffer = HostTensor::<bf16, m![ProjectionRows, Padded]>::from_vec(vec![
             bf16::from_f32(-1000.0);
@@ -904,14 +952,12 @@ mod tests {
         .into_buffer();
         let mut output = Scores::new(buffer, 1).unwrap();
         for _ in 0..2 {
-            head.read_scores_with_live(
-                &mut device,
-                &hidden,
-                &selected,
-                &mut output,
-                (),
-                Live::<(), Capacity>::over(1),
-            );
+            launch(
+                read_selected_score_tile::<Width, ProjectionRows>,
+                (&mut device, &head, &selected, &hidden, &mut output),
+            )
+            .await
+            .unwrap();
         }
         let (buffer, live_rows) = output.finish_after_launch().unwrap();
         assert_eq!(live_rows, 1);
