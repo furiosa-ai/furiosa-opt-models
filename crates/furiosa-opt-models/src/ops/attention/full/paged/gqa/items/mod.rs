@@ -296,7 +296,7 @@ pub(crate) mod tests {
         codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
     ) -> HbmTensor<bf16, Chip, m![LookupRows, Head]> {
         let codes =
-            codes.to_dm::<m![1], m![LookupRows, Head / 16], m![Head % 16]>(&mut device.tdma);
+            codes.to_dm::<m![2], m![LookupRows, Head / 32], m![Head % 16]>(&mut device.tdma);
         let fetched = device
             .main
             .begin(codes.view())
@@ -313,40 +313,6 @@ pub(crate) mod tests {
         .commit_trim::<m![Head % 16]>()
         .commit::<m![Head % 16]>()
         .to_hbm(&mut device.tdma)
-    }
-
-    /// The E4M3 lookup used by paged attention decodes every finite cache byte exactly to BF16.
-    #[tokio::test(flavor = "current_thread")]
-    async fn fp8_cache_lookup_matches_scalar_bf16_decode() {
-        let _lease = DEVICE.lock().await;
-        let mut device = crate::tests::open(decode_cache_codes.topology());
-        // E4M3 has 256 byte patterns; only 0x7f and 0xff encode NaNs.
-        let finite_codes: Vec<u8> = (0..=u8::MAX)
-            .filter(|code| (*code & 0x7f) != 0x7f)
-            .collect();
-        assert_eq!(finite_codes.len(), 254);
-        let codes: Vec<f8e4m3> = (0..LookupRows::SIZE * Head::SIZE)
-            .map(|index| {
-                let code = finite_codes[index % finite_codes.len()];
-                <f8e4m3 as ScalarBytes>::from_le_bytes(&[code])
-            })
-            .collect();
-        let expected: Vec<bf16> = codes
-            .iter()
-            .map(|value| bf16::from_f32(value.to_f32()))
-            .collect();
-        let input = HostTensor::<f8e4m3, m![LookupRows, Head]>::from_vec(codes)
-            .to_hbm::<m![1], m![LookupRows, Head]>(&mut device.pdma)
-            .await
-            .unwrap();
-        let actual = launch(decode_cache_codes, (&mut device, &input))
-            .await
-            .unwrap()
-            .to_host::<m![LookupRows, Head]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        assert_eq!(actual, expected);
     }
 
     /// The attended rows: the decode rows, rows past them, and the columns' sinks last.
@@ -571,6 +537,40 @@ pub(crate) mod tests {
                  {channel}: {found} != {want}",
             );
         }
+    }
+
+    /// The E4M3 lookup used by paged attention decodes every finite cache byte exactly to BF16.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fp8_cache_lookup_matches_scalar_bf16_decode() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(decode_cache_codes.topology());
+        // E4M3 has 256 byte patterns; only 0x7f and 0xff encode NaNs.
+        let finite_codes: Vec<u8> = (0..=u8::MAX)
+            .filter(|code| (*code & 0x7f) != 0x7f)
+            .collect();
+        assert_eq!(finite_codes.len(), 254);
+        let codes: Vec<f8e4m3> = (0..LookupRows::SIZE * Head::SIZE)
+            .map(|index| {
+                let code = finite_codes[index % finite_codes.len()];
+                <f8e4m3 as ScalarBytes>::from_le_bytes(&[code])
+            })
+            .collect();
+        let expected: Vec<bf16> = codes
+            .iter()
+            .map(|value| bf16::from_f32(value.to_f32()))
+            .collect();
+        let input = HostTensor::<f8e4m3, m![LookupRows, Head]>::from_vec(codes)
+            .to_hbm::<m![1], m![LookupRows, Head]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let actual = launch(decode_cache_codes, (&mut device, &input))
+            .await
+            .unwrap()
+            .to_host::<m![LookupRows, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(actual, expected);
     }
 
     /// Any number of live rows of eight or four KV heads and one to sixteen query groups a head,
