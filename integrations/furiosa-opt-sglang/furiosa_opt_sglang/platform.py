@@ -358,10 +358,7 @@ class Platform(SRTPlatform):
                 "requires memory saver disabled for Qwen3-TTS's speaker and vocoder stages",
             )
         if speech_generation:
-            # TTS overrides fixed placeholder IDs with voice-specific prompt rows; those rows may
-            # never share a radix prefix or be split across independently scheduled prefills.
-            server_args.disable_radix_cache = True
-            server_args.chunked_prefill_size = -1
+            _speech_defaults(server_args)
         quantization_config = getattr(hf_config, "quantization_config", None) or {}
         if (
             model_type == "llama"
@@ -395,6 +392,17 @@ class Platform(SRTPlatform):
         server_args.disable_cuda_graph = True
         server_args.disable_piecewise_cuda_graph = True
         server_args.sampling_backend = "pytorch"
+
+
+def _speech_defaults(server_args: ServerArgs) -> None:
+    """Keep TTS voice processing in its speech worker and schedule its placeholder rows."""
+    # Speech builds voice-specific rows; every request needs its own complete prompt.
+    server_args.disable_radix_cache = True
+    server_args.chunked_prefill_size = -1
+    # The speech worker decodes reference audio. TokenizerManager schedules only placeholder IDs.
+    server_args.language_model_only = True
+    # Generic image/text warmup requests carry no Base voice reference.
+    server_args.skip_server_warmup = True
 
 
 def requested(server_args: ServerArgs) -> dict[str, object]:
