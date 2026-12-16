@@ -24,8 +24,9 @@ use furiosa_opt_models::ops::pointwise::activation::{Exp, ExpBelow, Gelu, Relu};
 use furiosa_opt_models::ops::pointwise::cast::Cast;
 use furiosa_opt_models::ops::pointwise::multiply::{Divide, Multiply, Subtract};
 use furiosa_opt_models::ops::reduction::Argmax;
+use furiosa_opt_models::tensor::axis;
 use furiosa_opt_models::tensor::form::Weight;
-use furiosa_opt_models::tensor::memory::alias;
+use furiosa_opt_models::tensor::memory::{alias, blocks};
 use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -34,6 +35,9 @@ use std::ops::Range;
 
 /// FP32 rows of `W` channels.
 type Wide<R, W> = HbmTensor<f32, Chip, m![R, W]>;
+
+/// Eight codec rows share the streamed Greedy projection's packet geometry.
+type CodeRows = axis::Rows<8>;
 
 #[derive(Debug)]
 struct StepFailure {
@@ -601,19 +605,32 @@ async fn pick<S: Span>(
     rows: Signal<S::Coded, Code>,
     ranks: &HbmTensor<i32, Chip, m![Entries]>,
 ) -> io::Result<Vec<i32>> {
-    let input: Spread<Code, S::Coded> = rows.to_dm(&mut device.tdma);
+    const {
+        assert!(S::Coded::SIZE.is_multiple_of(CodeRows::SIZE));
+    }
+    let rows = blocks::<Signal<CodeRows, Code>>(
+        rows.into_buffer(),
+        CodeRows::SIZE * Code::SIZE * size_of::<bf16>(),
+    )?;
     let head = DenseGreedy::new(Greedy::new(
         Affine::new(&codebook.weight, &codebook.bias),
         Argmax::<Entries, Chip, _>::new(ranks),
     ));
-    let selected = Function::new(&head, forward)
-        .forward(device, (), &mut (), &input)
-        .await?;
-    selected
-        .to_host::<m![{ Symbol<S::Coded> }]>(&mut device.pdma)
-        .await
-        .map(|indices| indices.into_vec())
-        .map_err(io::Error::other)
+    let mut selected = Vec::with_capacity(S::Coded::SIZE);
+    for rows in rows {
+        let input: Spread<Code, CodeRows> = rows.to_dm(&mut device.tdma);
+        let indices = Function::new(&head, forward)
+            .forward(device, (), &mut (), &input)
+            .await?;
+        selected.extend(
+            indices
+                .to_host::<m![CodeRows]>(&mut device.pdma)
+                .await
+                .map_err(io::Error::other)?
+                .into_vec(),
+        );
+    }
+    Ok(selected)
 }
 
 async fn upload(device: &mut Device, bytes: &[u8]) -> io::Result<HbmBuffer> {
