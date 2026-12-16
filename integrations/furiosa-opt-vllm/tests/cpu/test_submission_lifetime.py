@@ -28,6 +28,7 @@ def test_retain_many_keeps_new_submission_when_older_completion_fails(
         SimpleNamespace(decoder=SimpleNamespace(prune_submissions=fail)),
     )
     owner = owner_type.__new__(owner_type)
+    owner.init_submissions(module.engine.decoder)
     owner.inflight = [old]
 
     with pytest.raises(RuntimeError, match="older completion failed"):

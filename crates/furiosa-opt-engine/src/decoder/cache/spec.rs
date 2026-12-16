@@ -198,11 +198,10 @@ impl CacheSpec {
         let mut bytes_per_block = 0usize;
         let mut offset_limit = usize::MAX;
         for spec in std::iter::once(self).chain(others.iter().copied()) {
-            let sizes = spec.sizes(1)?;
-            for (group, bytes) in spec.groups.iter().zip(sizes) {
-                bytes_per_block = bytes_per_block
-                    .checked_add(bytes)
-                    .ok_or_else(|| invalid("cache block allocation size overflows"))?;
+            bytes_per_block = bytes_per_block
+                .checked_add(spec.allocation_bytes(1, 1)?)
+                .ok_or_else(|| invalid("cache block allocation size overflows"))?;
+            for group in &spec.groups {
                 let pool = &spec.pools[group.pool];
                 offset_limit = offset_limit.min((1usize << 31) / pool.bytes);
             }

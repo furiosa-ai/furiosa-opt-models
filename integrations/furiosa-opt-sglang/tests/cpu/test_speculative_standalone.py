@@ -92,7 +92,7 @@ def test_model_drafts_batch_requests_and_dependent_steps(monkeypatch) -> None:
     draft.model = Model()
     draft.cache = object()
     draft.held = {}
-    draft.inflight = []
+    draft.init_submissions(engine.decoder)
 
     result = draft.propose(
         (
@@ -129,6 +129,7 @@ def test_retain_many_keeps_new_work_when_old_completion_fails(monkeypatch) -> No
         SimpleNamespace(decoder=SimpleNamespace(prune_submissions=fail)),
     )
     draft = object.__new__(standalone.Draft)
+    draft.init_submissions(standalone.engine.decoder)
     draft.inflight = [old]
 
     with pytest.raises(RuntimeError, match="old completion failed"):
