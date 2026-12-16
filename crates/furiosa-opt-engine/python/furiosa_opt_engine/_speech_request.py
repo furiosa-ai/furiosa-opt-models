@@ -7,6 +7,7 @@ import binascii
 import io
 import math
 from collections.abc import Iterable, Mapping
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
@@ -48,8 +49,10 @@ def _integer(value: object, name: str, lower: int, upper: int) -> int:
 def reference_audio(value: object) -> str:
     """Resolve one reference once, validate its duration and return mono 24 kHz float WAV."""
     import numpy as np
-    import soundfile as sf
-    from scipy.signal import resample_poly
+
+    # Speech extras come from the adapter wheels; the native engine also works on its own.
+    sf = import_module("soundfile")
+    resample_poly = import_module("scipy.signal").resample_poly
 
     if isinstance(value, list) and len(value) == 1:
         value = value[0]
