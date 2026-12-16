@@ -17,6 +17,7 @@ from furiosa_opt_sglang.request import TTS
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from sglang.srt.managers.scheduler import Scheduler
     from sglang.srt.managers.tokenizer_manager import TokenizerManager
 
 
@@ -53,6 +54,24 @@ def initialize_speech_tokenizer(
         if serving.enable_dynamic_batch_tokenizer and not serving.skip_tokenizer_init
         else None
     )
+
+
+def respond_to_speech_health(scheduler: Scheduler, requests: list[object]) -> None:
+    """Use SGLang's scheduler heartbeat for TTS probes that cannot supply a reference voice."""
+    if "Qwen3TTSForConditionalGeneration" not in (
+        scheduler.model_config.hf_config.architectures or []
+    ):
+        return
+    from sglang.srt.managers.utils import is_health_check_generate_req
+
+    ordinary = []
+    for request in requests:
+        if is_health_check_generate_req(request):
+            scheduler.return_health_check_ipcs.append(getattr(request, "http_worker_ipc", None))
+            scheduler.maybe_send_health_check_signal()
+        else:
+            ordinary.append(request)
+    requests[:] = ordinary
 
 
 class SpeechRequest(BaseModel):

@@ -1,5 +1,6 @@
 """Speech startup dispatches reference audio to the worker and ASR audio to its processor."""
 
+from collections import deque
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
@@ -74,3 +75,54 @@ def test_tokenizer_startup_preserves_speech_dispatch(
     assert manager.model_config.is_multimodal
     assert not args.language_model_only
     assert args.skip_server_warmup is tts
+
+
+def test_tts_health_checks_reach_the_scheduler_without_a_reference_voice() -> None:
+    """Native health probes test scheduler transport; they do not synthesize a codec frame."""
+    from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
+    from sglang.srt.managers.io_struct import GenerateReqInput, HealthCheckOutput
+    from sglang.srt.managers.scheduler import Scheduler
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+    from furiosa_opt_sglang.request import validate_request
+
+    config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["Qwen3TTSForConditionalGeneration"]),
+        vocab_size=32,
+    )
+    manager = TokenizerManager.__new__(TokenizerManager)
+    manager.model_config = config
+    manager.preferred_sampling_params = {"repetition_penalty": 1.05, "temperature": 0.9}
+    probe = GenerateReqInput(
+        rid=f"{HEALTH_CHECK_RID_PREFIX}_probe",
+        input_ids=[0],
+        sampling_params={"max_new_tokens": 1, "temperature": 0.0},
+        log_metrics=False,
+    )
+    validate_request(manager, probe, [0])
+    from furiosa_opt_sglang.serving import respond_to_speech_health
+
+    # A client generation request still needs the complete Base voice-cloning contract.
+    ordinary = GenerateReqInput(input_ids=[0], sampling_params={"temperature": 0})
+    with pytest.raises(ValueError, match="requires the /v1/audio/speech request contract"):
+        validate_request(manager, ordinary, [0])
+
+    outputs: list[HealthCheckOutput] = []
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.model_config = config
+    scheduler.return_health_check_ipcs = deque()
+    scheduler.ipc_channels = SimpleNamespace(
+        send_to_tokenizer=SimpleNamespace(send_output=outputs.append)
+    )
+    requests = [probe, ordinary]
+    respond_to_speech_health(scheduler, requests)
+    assert requests == [ordinary]
+    assert len(outputs) == 1 and isinstance(outputs[0], HealthCheckOutput)
+    assert not scheduler.return_health_check_ipcs
+
+    # ASR keeps the native inference health check and its multimodal request handling.
+    config.hf_config.architectures = ["Qwen3ASRForConditionalGeneration"]
+    requests = [probe, ordinary]
+    respond_to_speech_health(scheduler, requests)
+    assert requests == [probe, ordinary]
+    assert len(outputs) == 1

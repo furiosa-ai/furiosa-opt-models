@@ -9,6 +9,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import Field
 from sglang.srt.entrypoints.openai.protocol import RerankContent
 from sglang.srt.managers.io_struct import EmbeddingReqInput, GenerateReqInput
+from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.sampling.sampling_params import SamplingParams
 
 from furiosa_opt_sglang.batch import admit
@@ -99,9 +100,14 @@ def validate_request(
                 cast("PretrainedConfig", manager.model_config.hf_config).architectures or []
             )
             is_tts = "Qwen3TTSForConditionalGeneration" in architectures
-            if is_tts and speech is None:
+            health = is_tts and is_health_check_generate_req(obj)
+            if is_tts and speech is None and not health:
                 raise ValueError("Qwen3-TTS requires the /v1/audio/speech request contract")
-            if speech is None:
+            if health:
+                # Native health probes carry no reference voice. The scheduler responds with
+                # its heartbeat signal rather than executing the model's codec-frame path.
+                _ = Greedy.parse(sampling(**generation.sampling_params))
+            elif speech is None:
                 if audio and "Qwen3ASRForConditionalGeneration" in architectures:
                     # SGLang's Qwen3-ASR adapter uses temperature 0.01 by default. The engine
                     # returns device argmax rather than scores, so express that near-greedy

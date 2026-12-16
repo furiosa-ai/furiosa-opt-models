@@ -37,7 +37,11 @@ def register() -> None:
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
     from furiosa_opt_sglang.request import render, validate_request
     from furiosa_opt_sglang.residency import Adapter
-    from furiosa_opt_sglang.serving import initialize_speech_tokenizer, speech
+    from furiosa_opt_sglang.serving import (
+        initialize_speech_tokenizer,
+        respond_to_speech_health,
+        speech,
+    )
     from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
 
@@ -147,6 +151,12 @@ def register() -> None:
             "sglang.srt.managers.tokenizer_manager.TokenizerManager.init_tokenizer_and_processor",
             HookType.AROUND,
             initialize_speech_tokenizer,
+        ),
+        # A TTS health probe has no reference voice; require a live scheduler heartbeat instead.
+        (
+            "sglang.srt.managers.scheduler.Scheduler.process_input_requests",
+            HookType.BEFORE,
+            respond_to_speech_health,
         ),
         # A rerank query and document render through the checkpoint's chat template.
         (
