@@ -1,7 +1,7 @@
 """Unsupported serving features stop configuration or loading before device execution."""
 
 from pathlib import Path
-from typing import Final
+from typing import Final, cast
 
 import pytest
 from conftest import refusal
@@ -12,9 +12,69 @@ from vllm.engine.arg_utils import EngineArgs
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.admission import Refused
+from furiosa_opt_vllm.decoder import encoder
 
 MODEL: Final = "Qwen/Qwen3-0.6B"
 NO_ADAPTER: Final = "adapters: unsupported, the Qwen3ForCausalLM {} implementation takes no adapter"
+
+
+class _EncoderLoads:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def parse(self, _checkpoint: object) -> None:
+        raise self.error
+
+
+class _EncoderOptions:
+    def __init__(self, error: Exception) -> None:
+        self.loads = _EncoderLoads(error)
+
+    def encoder(self) -> _EncoderLoads:
+        return self.loads
+
+
+def test_decoder_without_a_media_encoder_returns_none() -> None:
+    error = engine.NoMediaEncoderError("the checkpoint has no media encoder")
+
+    assert (
+        encoder(
+            cast(engine.LoadOptions, _EncoderOptions(error)),
+            cast(engine.Checkpoint, object()),
+            cast(engine.Device, object()),
+        )
+        is None
+    )
+
+
+def test_invalid_encoder_configuration_value_error_propagates() -> None:
+    error = ValueError(
+        "Qwen3ForCausalLM: no implementation serves the checkpoint: "
+        "encoder: unsupported, a decoder holds no media encoder that loads alone; "
+        "config: invalid, rope_theta is missing"
+    )
+
+    with pytest.raises(ValueError) as raised:
+        encoder(
+            cast(engine.LoadOptions, _EncoderOptions(error)),
+            cast(engine.Checkpoint, object()),
+            cast(engine.Device, object()),
+        )
+
+    assert raised.value is error
+
+
+def test_other_unsupported_encoder_value_error_propagates() -> None:
+    error = NotImplementedError("the encoder configuration is unsupported")
+
+    with pytest.raises(NotImplementedError) as raised:
+        encoder(
+            cast(engine.LoadOptions, _EncoderOptions(error)),
+            cast(engine.Checkpoint, object()),
+            cast(engine.Device, object()),
+        )
+
+    assert raised.value is error
 
 
 @pytest.mark.usefixtures("platform_env")
@@ -32,7 +92,7 @@ def test_refuses_extension(served: Path) -> None:
     assert refusal(arguments) == "model"
 
 
-@pytest.mark.feature("Multimodal inputs (images, video, audio)", when="unsupported")
+@pytest.mark.feature("Generic multimodal decoder inputs (images, video, audio)", when="unsupported")
 def test_refuses_multimodal(tmp_path: Path) -> None:
     """A load of a vision-language checkpoint whole is refused before any weight is read, since the
     engine lists only its media encoder; a load of the media encoder alone is admitted."""

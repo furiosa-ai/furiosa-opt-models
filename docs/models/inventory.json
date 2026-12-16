@@ -175,5 +175,23 @@
       "revision": "4cba700bd771f44d72b549253da025c32e944d42",
       "download": ["sample_demo_1.mp4"]
     }
+  ],
+  "test_checkpoints": [
+    {
+      "id": "Qwen/Qwen3-ASR-1.7B-hf",
+      "revision": "bcd2b5b7f32b480ab5790554cfa8347f246a14f3"
+    },
+    {
+      "id": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+      "revision": "fd4b254389122332181a7c3db7f27e918eec64e3"
+    },
+    {
+      "id": "bezzam/audio_samples",
+      "type": "dataset",
+      "revision": "6f4e095fb1a346c4b4f58a5b2d331ebee8ce4d46",
+      "download": ["librispeech_mr_quilter.wav"],
+      "sha256": "799f78ed4beb4de7ceae3a809262d4ce242394342ccd1d58cef7d49dbc2def46",
+      "expected_text": "Mr. Quilter is the apostle of the middle classes, and we are glad to welcome his gospel."
+    }
   ]
 }

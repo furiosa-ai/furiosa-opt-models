@@ -74,6 +74,7 @@ pub(super) fn forward(
         shape: rows.shape,
         dtype: rows.dtype,
         context: context.clone(),
+        opaque: rows.opaque,
     })
 }
 

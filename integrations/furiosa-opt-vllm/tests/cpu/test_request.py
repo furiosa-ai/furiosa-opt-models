@@ -10,6 +10,7 @@ from vllm.v1.core.sched.output import CachedRequestData, NewRequestData, Schedul
 from vllm.v1.sample.sampler import Sampler
 from vllm.v1.worker.gpu_input_batch import InputBatch
 
+from furiosa_opt_vllm import request
 from furiosa_opt_vllm.generation import draw, record, report
 from furiosa_opt_vllm.generation.sequence import prompt_prefix
 from furiosa_opt_vllm.request import update
@@ -97,6 +98,52 @@ def test_refills_emptied_batch(runner: Runner) -> None:
 
     assert runner.input_batch.req_ids == ["new"]
     assert set(runner.requests) == {"new"}
+
+
+def test_embedded_rows_evict_only_unreferenced_lru(
+    runner: Runner, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The cache remains bounded without freeing HBM rows held by a live request."""
+
+    class Rows:
+        def __init__(self, size: int) -> None:
+            self.buffer = bytearray(size)
+
+    monkeypatch.setattr(request, "MAX_EMBEDDED_BYTES", 8)
+    runner.embedded["pinned"] = Rows(6)  # type: ignore[assignment]
+    runner.embedded["old"] = Rows(4)  # type: ignore[assignment]
+    runner.embedded_bytes = 10
+    runner.embedded_references["pinned"] = 1
+
+    request._evict_embedded(runner)
+
+    assert list(runner.embedded) == ["pinned"]
+    assert runner.embedded_bytes == 6
+
+
+def test_retiring_last_reader_releases_scheduler_freed_media(runner: Runner) -> None:
+    """A scheduler free-hash signal waits until the active request drops its last reference."""
+
+    class Rows:
+        buffer = bytearray(8)
+
+    runner.embedded["media"] = Rows()  # type: ignore[assignment]
+    runner.embedded_bytes = 8
+    runner.embedded_references["media"] = 1
+    runner.media_ids["request"] = ["media"]
+
+    update(
+        runner,
+        replace(schedule(runner, {}, {}, {}), free_encoder_mm_hashes=["media"]),
+    )
+
+    assert "media" in runner.embedded
+    assert "media" in runner.embedded_pending_free
+
+    request.retire(runner, "request")
+
+    assert "media" not in runner.embedded
+    assert runner.embedded_bytes == 0
 
 
 def test_keeps_tokens(runner: Runner) -> None:

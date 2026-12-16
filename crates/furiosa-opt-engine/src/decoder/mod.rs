@@ -16,14 +16,20 @@
 //! - A `Root` of the decoder family's catalog is a decoder of one launch a call: the host plans
 //!   the rows' positions, cache slots, attention work and selected rows, and the launch writes the
 //!   selected rows' outputs in kept order.
+//! - A conditional decoder's request may replace its rows' embeddings with rows of its own
+//!   (`overrides`), as media rows replace their placeholder tokens: the call copies each into a row
+//!   of the token table that no token reads, and the row's token ID names that row.
 
 mod adapters;
 mod batch;
 mod cache;
+mod qwen3_tts;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
-pub use batch::{Batch, Rows, Staged, Table};
+pub use batch::{Batch, RowBytes, Rows, Staged, Table, TablePlacement, TableRow};
 pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
+pub(crate) use qwen3_tts::SpeakerModel;
+pub use qwen3_tts::{PreparedFrames, Sampling, Speaking};
 
 use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
 use furiosa_opt_models::Module;
@@ -49,6 +55,7 @@ use std::convert::Infallible;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::sync::Arc;
 
 /// One sequence chunk: `tokens` appended after the `cached` positions already in the cache.
 pub struct Request {
@@ -70,7 +77,7 @@ pub struct Request {
     /// the cached positions. `None` is causal.
     pub mask: Option<HbmBuffer>,
     /// BF16 rows of the body's width that replace the embedding of the appended rows from each
-    /// offset on.
+    /// offset on; the spans of one request do not overlap.
     pub overrides: Vec<(usize, HbmBuffer)>,
 }
 
@@ -120,6 +127,9 @@ pub struct Limits {
     pub cache: CacheSpec,
     /// Adapters a call runs at most; none for a decoder whose projections take no adapter terms.
     pub adapters: usize,
+    /// Features of the BF16 rows a request's overrides replace its rows' embeddings with; zero for
+    /// a decoder that takes none.
+    pub overrides: usize,
 }
 
 /// What a call returns of each kept row.
@@ -139,6 +149,8 @@ pub struct HbmTensor {
     pub buffer: HbmBuffer,
     pub shape: Vec<usize>,
     pub dtype: Dtype,
+    /// Optional per-call state whose lifetime follows the returned tensor.
+    pub opaque: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
@@ -154,6 +166,7 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
             buffer: rows.into_buffer(),
             shape,
             dtype: dtype::<T>()?,
+            opaque: None,
         })
     }
 }
@@ -206,6 +219,76 @@ pub trait Decoder: Send + Sync {
 pub struct Instance<D> {
     decoder: D,
     tiling: Tiling,
+}
+
+/// A decoder whose requests may replace token embeddings with rows in the unused end of its table.
+pub(crate) struct Overriding<D> {
+    decoder: D,
+    table: HbmBuffer,
+    first: usize,
+    width: usize,
+}
+
+impl<D> Overriding<D> {
+    pub(crate) fn new(decoder: D, table: HbmBuffer, first: usize, width: usize) -> Self {
+        Self {
+            decoder,
+            table,
+            first,
+            width,
+        }
+    }
+}
+
+impl<D: Decoder> Decoder for Overriding<D> {
+    const OUTPUT: Output = D::OUTPUT;
+    const ADAPTERS: usize = D::ADAPTERS;
+    type Output = D::Output;
+    type Layers = D::Layers;
+    type Adapter = D::Adapter;
+
+    fn limits(&self, tiling: Tiling) -> Limits {
+        let mut limits = self.decoder.limits(tiling);
+        limits.overrides = self.width;
+        // A call row names a slot in the unused table suffix, including rows before an override.
+        let bytes = Rows::<bf16, m![1]>::bytes() * self.width;
+        let slots = (self.table.size() / bytes).saturating_sub(self.first);
+        limits.rows = limits.rows.min(slots);
+        limits
+    }
+
+    fn layers(storage: &[HbmBuffer]) -> io::Result<Self::Layers> {
+        D::layers(storage)
+    }
+
+    fn adapter(checkpoint: &Checkpoint, device: &mut Device) -> Result<Self::Adapter, LoadError> {
+        D::adapter(checkpoint, device)
+    }
+
+    fn call(
+        &self,
+        device: &mut Device,
+        layers: &mut Self::Layers,
+        batch: Batch<'_, Self::Adapter>,
+        tiling: Tiling,
+    ) -> impl Future<Output = io::Result<Self::Output>> + Send {
+        let decoder = &self.decoder;
+        let table = &self.table;
+        let (first, width) = (self.first, self.width);
+        async move {
+            let batch = batch
+                .place(
+                    device,
+                    table,
+                    TablePlacement {
+                        first: TableRow(first),
+                        row_bytes: RowBytes(Rows::<bf16, m![1]>::bytes() * width),
+                    },
+                )
+                .await?;
+            decoder.call(device, layers, batch, tiling).await
+        }
+    }
 }
 
 impl<D> Instance<D> {
@@ -264,6 +347,9 @@ impl<'r, 'c, 'l, 'a, D: Decoder>
 pub trait Served: Send + Sync {
     fn limits(&self) -> Limits;
 
+    /// The served instance itself, for a framework that calls its model's own methods.
+    fn as_any(&self) -> &dyn std::any::Any;
+
     /// What a call returns of each kept row.
     fn output(&self) -> Output;
 
@@ -285,9 +371,13 @@ pub trait Served: Send + Sync {
 
 /// An instance serves as itself, its call's rows erased to their dtype and its adapters to
 /// `Adapter`s.
-impl<D: Decoder> Served for Instance<D> {
+impl<D: Decoder + 'static> Served for Instance<D> {
     fn limits(&self) -> Limits {
         Decoder::limits(&self.decoder, self.tiling)
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
     }
 
     fn output(&self) -> Output {
@@ -306,14 +396,16 @@ impl<D: Decoder> Served for Instance<D> {
         requests: &'a [Request],
         adapters: &'a [Option<&'a Adapter>],
     ) -> Pin<Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a>> {
-        Box::pin(async move {
-            let adapters = (adapters.iter())
-                .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
-                .collect::<io::Result<Vec<_>>>()?;
-            let call = (cache, &adapters[..]);
-            let rows = AsyncModule::forward(self, device, (), call, requests).await?;
-            rows.try_into()
-        })
+        let future: Box<dyn Future<Output = io::Result<HbmTensor>> + Send + 'a> =
+            Box::new(async move {
+                let adapters = (adapters.iter())
+                    .map(|adapter| adapter.map(Adapter::of::<D::Adapter>).transpose())
+                    .collect::<io::Result<Vec<_>>>()?;
+                let call = (cache, &adapters[..]);
+                let rows = AsyncModule::forward(self, device, (), call, requests).await?;
+                rows.try_into()
+            });
+        Box::into_pin(future)
     }
 }
 
@@ -687,6 +779,7 @@ fn limits<S: Geometry + Decode + 'static>(adapters: usize, tiling: Tiling) -> Li
             }],
         },
         adapters,
+        overrides: 0,
     }
 }
 

@@ -346,6 +346,19 @@ class Platform(SRTPlatform):
         # SGLang leaves the checkpoint's Transformers config untyped.
         hf_config = cast("PretrainedConfig", model_config.hf_config)
         model_type = hf_config.model_type
+        speech_generation = "Qwen3TTSForConditionalGeneration" in (hf_config.architectures or [])
+        if speech_generation and speculative:
+            raise Refused(
+                "speculative_algorithm",
+                "Qwen3-TTS speech generation does not use speculative decoding",
+            )
+        if speech_generation and server_args.enable_memory_saver:
+            raise Refused(
+                "enable_memory_saver",
+                "requires memory saver disabled for Qwen3-TTS's speaker and vocoder stages",
+            )
+        if speech_generation:
+            _speech_defaults(server_args)
         quantization_config = getattr(hf_config, "quantization_config", None) or {}
         if (
             model_type == "llama"
@@ -369,15 +382,25 @@ class Platform(SRTPlatform):
             or speculative
             or state
             or not model_config.is_generation
+            or speech_generation
         )
         # Prompt chunks share a step with decode rows, so long prompts neither stall them nor wait
         # for a prefill wave; a speculative step verifies decode rows only.
         server_args.enable_mixed_chunk = (
-            model_config.is_generation and not state and not speculative
+            model_config.is_generation and not state and not speculative and not speech_generation
         )
         server_args.disable_cuda_graph = True
         server_args.disable_piecewise_cuda_graph = True
         server_args.sampling_backend = "pytorch"
+
+
+def _speech_defaults(server_args: ServerArgs) -> None:
+    """Keep TTS voice processing in its speech worker and schedule its placeholder rows."""
+    # Speech builds voice-specific rows; every request needs its own complete prompt.
+    server_args.disable_radix_cache = True
+    server_args.chunked_prefill_size = -1
+    # Generic image/text warmup requests carry no Base voice reference.
+    server_args.skip_server_warmup = True
 
 
 def requested(server_args: ServerArgs) -> dict[str, object]:

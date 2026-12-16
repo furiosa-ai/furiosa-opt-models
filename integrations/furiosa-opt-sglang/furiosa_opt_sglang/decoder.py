@@ -57,6 +57,9 @@ class Decoder:
     vocabulary: int
     pool: engine.decoder.Pool
     layers: range
+    # Qwen3-ASR's audio tower on the decoder's device; reloaded with its weights.
+    media: engine.Encoder | None = None
+    has_media: bool = False
 
     @classmethod
     def load(
@@ -67,6 +70,7 @@ class Decoder:
         vocabulary: int,
         *,
         backup: bool = False,
+        media: bool = False,
     ) -> Decoder:
         """`checkpoint` loaded with `options` onto `device`, whose token IDs lie below `vocabulary`;
         with `backup`, loaded from a copy of its tensors in host memory, which the decoder keeps.
@@ -76,6 +80,8 @@ class Decoder:
         copy = mapped.read() if backup else None
         loaded = options.load(mapped if copy is None else copy, device)
         match loaded:
+            case engine.qwen3_tts.Speaker():
+                pass
             case engine.Decoder(output=engine.decoder.Output.TOKENS | engine.decoder.Output.HIDDEN):
                 pass
             case _:
@@ -84,7 +90,16 @@ class Decoder:
             case [engine.decoder.Group(kind=engine.decoder.Kind.Paged(), window=None) as group]:
                 pool = loaded.cache.pools[group.pool]
                 return cls(
-                    loaded, copy, checkpoint, options, device, vocabulary, pool, group.layers
+                    loaded,
+                    copy,
+                    checkpoint,
+                    options,
+                    device,
+                    vocabulary,
+                    pool,
+                    group.layers,
+                    encoder(options, mapped, device) if media else None,
+                    media,
                 )
             case _:
                 raise NotImplementedError("the plugin pages only one full-history attention group")
@@ -92,7 +107,11 @@ class Decoder:
     def loaded(self, checkpoint: engine.Checkpoint) -> Decoder:
         """This decoder with the weights of `checkpoint` loaded onto its device by its options: the
         line of its first load, whose cache format it keeps."""
-        return replace(self, model=self.options.load(checkpoint, self.device))
+        return replace(
+            self,
+            model=self.options.load(checkpoint, self.device),
+            media=encoder(self.options, checkpoint, self.device) if self.has_media else None,
+        )
 
     @property
     def rows(self) -> int:
@@ -107,3 +126,19 @@ class Decoder:
         decoders = (self, *others)
         page = sum(decoder.pool.bytes * len(decoder.layers) for decoder in decoders)
         return min(max(0, memory) // page, *(2**31 // decoder.pool.bytes for decoder in decoders))
+
+
+def encoder(
+    options: engine.LoadOptions, checkpoint: engine.Checkpoint, device: engine.Device
+) -> engine.Encoder | None:
+    """The checkpoint's media encoder, or None when its architecture has none."""
+    loads = options.encoder()
+    try:
+        loads.parse(checkpoint)
+    except engine.NoMediaEncoderError:
+        return None
+    match loads.load(checkpoint, device):
+        case engine.Encoder() as media:
+            return media
+        case loaded:
+            raise NotImplementedError(f"{type(loaded).__name__} is no media encoder")

@@ -68,6 +68,9 @@ where
                 self.received.tensors.remove(name);
                 return Err(Failed::Refused(self, pass.unwrap_err()));
             }
+            Err(LoadError::NoMediaEncoder) => {
+                return Err(Failed::Refused(self, pass.unwrap_err()));
+            }
             Err(
                 LoadError::Device {
                     source: furiosa_opt_std::Error::Invalid(_),

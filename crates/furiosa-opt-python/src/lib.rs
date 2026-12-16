@@ -29,6 +29,13 @@ use std::io::{self, ErrorKind};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use tokio::runtime::Runtime;
 
+pyo3_stub_gen::create_exception!(
+    engine,
+    NoMediaEncoderError,
+    PyNotImplementedError,
+    "The checkpoint has no component that can load as a media encoder."
+);
+
 mod decoder;
 mod model;
 mod stub;
@@ -41,11 +48,16 @@ pub use stub::stub_info;
 #[pymodule(name = "_native")]
 fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     let _ = pyo3_log::try_init();
+    module.add(
+        "NoMediaEncoderError",
+        module.py().get_type::<NoMediaEncoderError>(),
+    )?;
     // Load
     module.add_class::<model::Checkpoint>()?;
     module.add_class::<model::LoadOptions>()?;
     module.add_class::<model::Decoder>()?;
     module.add_class::<model::Encoder>()?;
+    module.add_class::<model::Vocoder>()?;
     module.add_class::<tensor::Placement>()?;
     // Memory
     module.add_class::<tensor::Device>()?;
@@ -168,6 +180,7 @@ impl From<Error> for PyErr {
                 LoadError::Missing(_)
                 | LoadError::Unexpected(_)
                 | LoadError::InvalidData { .. } => PyValueError::new_err(message),
+                LoadError::NoMediaEncoder => NoMediaEncoderError::new_err(message),
                 LoadError::Unsupported { .. } => PyNotImplementedError::new_err(message),
                 LoadError::Device { .. } => PyRuntimeError::new_err(message),
             };
@@ -225,7 +238,7 @@ mod tests {
                 reason: "b".into(),
             };
             let other = |source: Runtime| io::Error::new(ErrorKind::Other, source);
-            let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 14] = [
+            let cases: [(Error, fn(Python<'_>, &PyErr) -> bool, &str); 15] = [
                 (
                     LoadError::missing(["a".to_owned()]).into(),
                     |py, error| error.is_instance_of::<PyValueError>(py),
@@ -249,6 +262,11 @@ mod tests {
                     .into(),
                     |py, error| error.is_instance_of::<PyNotImplementedError>(py),
                     "a: unsupported, b",
+                ),
+                (
+                    LoadError::NoMediaEncoder.into(),
+                    |py, error| error.is_instance_of::<NoMediaEncoderError>(py),
+                    "the checkpoint has no media encoder",
                 ),
                 (
                     LoadError::Device {

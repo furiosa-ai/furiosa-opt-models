@@ -82,6 +82,12 @@ impl Checkpoint {
         })
     }
 
+    /// The checkpoint of the folder `name` in this one's directory, with its own config: a model's
+    /// component stored beside its weights, as Qwen3-TTS's `speech_tokenizer`.
+    pub fn folder(&self, name: &str) -> io::Result<Self> {
+        Self::new(self.directory.join(name), None)
+    }
+
     /// This checkpoint with every tensor's bytes copied into host memory, where neither the page
     /// cache's eviction nor a later change to its files reaches them.
     pub fn read(&self) -> Self {
@@ -347,6 +353,26 @@ impl Checkpoint {
         };
         self.tensors.insert(name.into(), stored);
         Ok(())
+    }
+
+    /// The same tensors and config with the tensor `name` added, as `insert` adds it: a load of a
+    /// tree that names a tensor its checkpoint does not store reads the added one.
+    pub fn with(
+        &self,
+        name: &str,
+        dtype: Dtype,
+        shape: &[usize],
+        data: Vec<u8>,
+    ) -> Result<Self, LoadError> {
+        let mut extended = Self {
+            config: self.config.clone(),
+            tensors: self.tensors.clone(),
+            directory: self.directory.clone(),
+            quantization: self.quantization,
+            part: self.part,
+        };
+        extended.insert(name, dtype, shape, data)?;
+        Ok(extended)
     }
 
     /// Removes the tensor `name`; whether the checkpoint held it.

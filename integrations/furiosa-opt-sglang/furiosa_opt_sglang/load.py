@@ -36,6 +36,8 @@ def options(
 
     hf_config = cast("PretrainedConfig", model_config.hf_config)
     loads = engine.LoadOptions().chips(tensor)
+    if "Qwen3TTSForConditionalGeneration" in (hf_config.architectures or []):
+        loads = loads.architecture("Qwen3TTSTalkerForConditionalGeneration")
     if (cache_dtype := CACHE_DTYPES[dtype]) is not None:
         loads = loads.kv_cache(cache_dtype)
     if deterministic:
@@ -63,6 +65,7 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     settings, features = get_model(), get_exec().features
     # SGLang's namespace bags and model overrides do not preserve their field types.
     revision = cast("str | None", settings.revision)
+    hf_config = cast("PretrainedConfig", model_config.hf_config)
     # The platform admitted only cache dtypes it spells for the engine.
     dtype = cast("CacheDtype", settings.kv_cache_dtype)
     deterministic = cast("bool", get_exec().deterministic.enable_deterministic_inference)
@@ -88,7 +91,15 @@ def bind(model_config: ModelConfig, first: int) -> Model:
     # Only the memory saver releases the weights, so only it keeps the backup they resume from.
     backup = cast("bool", features.enable_memory_saver and features.enable_weights_cpu_backup)
     try:
-        decoder = Decoder.load(checkpoint, loads, device, model_config.vocab_size, backup=backup)
+        architectures = cast("list[str]", hf_config.architectures or [])
+        decoder = Decoder.load(
+            checkpoint,
+            loads,
+            device,
+            model_config.vocab_size,
+            backup=backup,
+            media="Qwen3ASRForConditionalGeneration" in architectures,
+        )
     except NotImplementedError as error:
         raise Refused("model_path", str(error)) from None
     match decoder.model:

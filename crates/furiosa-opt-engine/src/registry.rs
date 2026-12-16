@@ -1,8 +1,9 @@
-//! The registry: every upstream architecture name once, by family level, with the decoders,
-//! media encoders and pipelines that implement it, or none when the name is refused.
+//! The registry: every upstream architecture name once, by family level, with the decoders, media
+//! encoders, speech decoders and pipelines that implement it, or none when the name is refused.
 //!
 //! - `ARCHITECTURES` lists each name, and each alias as a name of its own, with its
-//!   implementations: a decoder, media encoder or pipeline type at one size each.
+//!   implementations: a decoder, media encoder, speech decoder or pipeline type at one size each.
+//! - `Role` identifies the model type a framework serves before a load reads a weight.
 //! - `Implementation::listed` finds the first of some architecture names that the list holds, with
 //!   its implementations, and `choose` picks the one whose scope serves a checkpoint, from its
 //!   config and names alone; its `load` then reads the checkpoint strictly at that scope into HBM,
@@ -11,19 +12,26 @@
 //!   a checkpoint read for the other part.
 //! - A refused name is `Unsupported`, an unknown one `InvalidData`.
 
-use crate::decoder::{Decoder, Instance, Served};
+use crate::decoder::{Decoder, Instance, Overriding, Served};
 use crate::diffusion::minimax_h3;
 use crate::load::Quantization;
+use crate::speech::Vocoder;
 use crate::vision_language::Encoder;
+use furiosa_opt_models::Then;
+use furiosa_opt_models::load::Named;
 use furiosa_opt_models::load::{Checkpoint, Context, Load, LoadError, Part};
-use furiosa_opt_models::models::decoder::attention::{llama, qwen3};
+use furiosa_opt_models::models::decoder::attention::{
+    self as attention, Geometry, llama, qwen3, qwen3_tts,
+};
 use furiosa_opt_models::models::decoder::form;
 use furiosa_opt_models::models::decoder::launch;
-use furiosa_opt_models::models::vision_language::gemma4_unified;
+use furiosa_opt_models::models::vision_language::{gemma4_unified, qwen3_asr};
 use furiosa_opt_models::models::{Class, Implements};
+use furiosa_opt_models::modules::language::Backbone;
 use furiosa_opt_models::ops::attention::full::paged::Tiling;
+use furiosa_opt_models::specialize::attention::Decode;
 use furiosa_opt_models::tensor::memory::Hbm;
-use furiosa_opt_std::prelude::Placement;
+use furiosa_opt_std::prelude::{AxisName, HbmBuffer, Placement};
 use safetensors::Dtype;
 use std::any::TypeId;
 
@@ -333,8 +341,16 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     ("Qwen3NextMTP", &[]),
     ("Qwen3OmniDSparkModel", &[]),
     ("Qwen3OmniMoeTalkerForConditionalGeneration", &[]),
-    ("Qwen3TTSForConditionalGeneration", &[]),
-    ("Qwen3TTSTalkerForConditionalGeneration", &[]),
+    (
+        "Qwen3TTSForConditionalGeneration",
+        &[Implementation::of::<
+            qwen3_tts::ForConditionalGeneration<qwen3_tts::Talker<"1.7B">, form::Affine>,
+        >()],
+    ),
+    (
+        "Qwen3TTSTalkerForConditionalGeneration",
+        &[Implementation::of::<crate::decoder::SpeakerModel>()],
+    ),
     ("Qwen3_5ForCausalLM", &[]),
     ("Qwen3_5ForCausalLMMTP", &[]),
     ("Qwen3_5MTP", &[]),
@@ -600,7 +616,15 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     // Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/qwen2_5_omni/qwen2_5_omni_thinker.py>.
     ("Qwen2_5OmniThinkerModel", &[]),
     ("Qwen2_5_VLForConditionalGeneration", &[]),
-    ("Qwen3ASRForConditionalGeneration", &[]),
+    (
+        "Qwen3ASRForConditionalGeneration",
+        &[
+            Implementation::of::<
+                qwen3_asr::ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine>,
+            >(),
+            Implementation::of::<qwen3_asr::audio::Tower>(),
+        ],
+    ),
     ("Qwen3ASRForcedAlignerForTokenClassification", &[]),
     ("Qwen3ASRRealtimeGeneration", &[]),
     ("Qwen3OmniMoeForConditionalGeneration", &[]),
@@ -762,7 +786,12 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
     // Source: <https://github.com/vllm-project/vllm-omni/blob/6daf5b30f07cc0b3db87766d22fdf433f8a1a7c9/vllm_omni/model_executor/models/qwen3_omni/qwen3_omni_code2wav.py>.
     ("Qwen3OmniMoeCode2Wav", &[]),
     ("Qwen3OmniPipeline", &[]),
-    ("Qwen3TTSCode2Wav", &[]),
+    // Source: vLLM-Omni's `Qwen3TTSCode2Wav`, the 12 Hz speech tokenizer's decoder of a Qwen3-TTS
+    // checkpoint.
+    (
+        "Qwen3TTSCode2Wav",
+        &[Implementation::of::<qwen3_tts::codec::Code2Wav>()],
+    ),
     ("QwenImage21Transformer2DModel", &[]),
     ("QwenImageDMD2Pipeline", &[]),
     ("QwenImageEditPipeline", &[]),
@@ -813,6 +842,7 @@ pub const ARCHITECTURES: &[(&str, &[Implementation])] = &[
 pub struct Implementation {
     size: &'static str,
     class: Class,
+    role: Role,
     scope: fn(&Checkpoint) -> Result<&'static str, LoadError>,
     adapters: usize,
     load: Loader,
@@ -839,6 +869,16 @@ pub enum Model {
     Decoder(Box<dyn Served>),
     /// A media encoder of images, video frames and audio.
     Encoder(Box<dyn Encoder>),
+    /// A speech decoder of codec frames into waveform samples.
+    Vocoder(Box<dyn Vocoder>),
+}
+
+/// What a listed model serves a framework as, known before a load reads a weight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Role {
+    Decoder,
+    Encoder,
+    Vocoder,
 }
 
 impl Model {
@@ -846,7 +886,15 @@ impl Model {
     pub fn decoder(self) -> Option<Box<dyn Served>> {
         match self {
             Self::Decoder(decoder) => Some(decoder),
-            Self::Encoder(_) => None,
+            Self::Encoder(_) | Self::Vocoder(_) => None,
+        }
+    }
+
+    /// The speech decoder the model is, if it is one.
+    pub fn vocoder(self) -> Option<Box<dyn Vocoder>> {
+        match self {
+            Self::Vocoder(vocoder) => Some(vocoder),
+            Self::Decoder(_) | Self::Encoder(_) => None,
         }
     }
 }
@@ -855,6 +903,9 @@ impl Model {
 pub trait Listed: Implements + for<'a> Load<&'a Checkpoint> + Sized + 'static {
     /// Adapters a call of the model runs at most: none for a model whose projections take none.
     const ADAPTERS: usize = 0;
+
+    /// What the model serves as: a decoder unless the type says otherwise.
+    const ROLE: Role = Role::Decoder;
 
     /// Refuses a load of `part`, which the type does not read.
     fn reads(part: Part) -> Result<(), LoadError>;
@@ -903,15 +954,153 @@ impl<D: Implements + for<'a> Load<&'a Checkpoint> + Decoder + 'static> Listed fo
     fn reads(part: Part) -> Result<(), LoadError> {
         match part {
             Part::Whole => Ok(()),
-            Part::Encoder => Err(LoadError::Unsupported {
-                name: "encoder".into(),
-                reason: "a decoder holds no media encoder that loads alone".into(),
-            }),
+            Part::Encoder => Err(LoadError::NoMediaEncoder),
         }
     }
 
     fn served(self, tiling: Tiling) -> Model {
         Model::Decoder(Box::new(Instance::new(self, tiling)))
+    }
+}
+
+/// Share Qwen3-1.7B's token table with a caller that places rows in its unused suffix.
+fn shared_asr_table(
+    model: launch::Base<qwen3::Size<"1.7B">, form::Affine>,
+) -> (launch::Base<qwen3::Size<"1.7B">, form::Affine>, HbmBuffer) {
+    let attention::Model {
+        size,
+        form,
+        body:
+            Then(
+                Backbone {
+                    embedding: Named(table),
+                    body,
+                },
+                norm,
+            ),
+        rotary_emb,
+    } = model;
+    let (table, storage) = table
+        .shared()
+        .unwrap_or_else(|_| unreachable!("a buffer aliases itself"));
+    let model = attention::Model {
+        size,
+        form,
+        body: Then(
+            Backbone {
+                embedding: Named(table),
+                body,
+            },
+            norm,
+        ),
+        rotary_emb,
+    };
+    (model, storage)
+}
+
+/// Share the Qwen3-TTS talker's codec table with its request overrides.
+fn shared_tts_table(
+    model: launch::Base<qwen3_tts::Talker<"1.7B">, form::Affine>,
+) -> (
+    launch::Base<qwen3_tts::Talker<"1.7B">, form::Affine>,
+    HbmBuffer,
+) {
+    let attention::Model {
+        size,
+        form,
+        body:
+            Then(
+                Backbone {
+                    embedding: Named(table),
+                    body,
+                },
+                norm,
+            ),
+        rotary_emb,
+    } = model;
+    let (table, storage) = table
+        .shared()
+        .unwrap_or_else(|_| unreachable!("a buffer aliases itself"));
+    let model = attention::Model {
+        size,
+        form,
+        body: Then(
+            Backbone {
+                embedding: Named(table),
+                body,
+            },
+            norm,
+        ),
+        rotary_emb,
+    };
+    (model, storage)
+}
+
+/// Qwen3-ASR text requests can place their audio rows into the token table's unused suffix.
+impl Listed for qwen3_asr::ForConditionalGeneration<qwen3::Size<"1.7B">, form::Affine> {
+    fn reads(part: Part) -> Result<(), LoadError> {
+        match part {
+            Part::Whole => Ok(()),
+            Part::Encoder => Err(LoadError::NoMediaEncoder),
+        }
+    }
+
+    fn served(self, tiling: Tiling) -> Model {
+        let qwen3_asr::Conditional {
+            language_model,
+            lm_head,
+            ..
+        } = self;
+        let (model, table) = shared_asr_table(language_model);
+        let decoder = launch::Model {
+            size: std::marker::PhantomData,
+            form: std::marker::PhantomData,
+            model,
+            lm_head,
+        };
+        let first = <qwen3::Size<"1.7B"> as Geometry>::Vocabulary::SIZE
+            - <qwen3::Size<"1.7B"> as Decode>::Rows::SIZE;
+        let decoder = Overriding::new(
+            decoder,
+            table,
+            first,
+            <qwen3::Size<"1.7B"> as Geometry>::Hidden::SIZE,
+        );
+        Model::Decoder(Box::new(Instance::new(decoder, tiling)))
+    }
+}
+
+/// Qwen3-TTS talker requests can place their embedding rows into the token table's unused suffix.
+impl Listed for qwen3_tts::ForConditionalGeneration<qwen3_tts::Talker<"1.7B">, form::Affine> {
+    fn reads(part: Part) -> Result<(), LoadError> {
+        match part {
+            Part::Whole => Ok(()),
+            Part::Encoder => Err(LoadError::NoMediaEncoder),
+        }
+    }
+
+    fn served(self, tiling: Tiling) -> Model {
+        let qwen3_tts::Conditional {
+            model: language_model,
+            codec_head,
+            ..
+        } = self;
+        let (model, table) = shared_tts_table(language_model);
+        let decoder = launch::Model {
+            size: std::marker::PhantomData,
+            form: std::marker::PhantomData,
+            model,
+            lm_head: codec_head,
+        };
+        let first = <qwen3_tts::Talker<"1.7B"> as Geometry>::Vocabulary::SIZE
+            - <qwen3_tts::Talker<"1.7B"> as Decode>::Rows::SIZE;
+        let decoder = Overriding::new(
+            decoder,
+            table,
+            first,
+            <qwen3_tts::Talker<"1.7B"> as Geometry>::Hidden::SIZE,
+        );
+        Model::Decoder(Box::new(Instance::new(decoder, tiling)))
     }
 }
 
@@ -929,6 +1118,7 @@ impl Implementation {
         Self {
             size: A::SIZE,
             class: A::CLASS,
+            role: A::ROLE,
             scope: |source| {
                 A::reads(source.part())?;
                 A::scope(source)
@@ -946,6 +1136,7 @@ impl Implementation {
         Self {
             size: P::SIZE,
             class: P::CLASS,
+            role: Role::Decoder,
             scope: |source| {
                 P::reads(source.part())?;
                 P::scope(source)
@@ -1046,6 +1237,12 @@ impl Implementation {
         let joined = |parts: Vec<String>| parts.join("; ");
         match served.as_slice() {
             [implementation] => Ok(implementation),
+            [] if refused
+                .iter()
+                .all(|refusal| matches!(refusal, LoadError::NoMediaEncoder)) =>
+            {
+                Err(LoadError::NoMediaEncoder)
+            }
             [] if refused.len() == 1 => Err(refused.remove(0)),
             [] => Err(invalid(format!(
                 "no implementation serves the checkpoint: {}",
@@ -1084,6 +1281,11 @@ impl Implementation {
     /// The class of the type.
     pub fn class(&self) -> Class {
         self.class
+    }
+
+    /// What the type serves as.
+    pub fn role(&self) -> Role {
+        self.role
     }
 
     /// Adapters a call of the decoder runs at most: none when its projections take none.
@@ -1258,15 +1460,16 @@ mod tests {
                 .size(),
             "small"
         );
-        for refused in [
-            Implementation::choose(name, encoders, &media),
-            Implementation::choose("Causal", &SIZES[..1], &small.encoder()),
-        ] {
-            assert!(
-                matches!(&refused, Err(LoadError::Unsupported { name, .. }) if name == "encoder"),
-                "{refused:?}"
-            );
-        }
+        let refused = Implementation::choose(name, encoders, &media);
+        assert!(
+            matches!(&refused, Err(LoadError::Unsupported { name, .. }) if name == "encoder"),
+            "{refused:?}"
+        );
+        let refused = Implementation::choose("Causal", &SIZES[..1], &small.encoder());
+        assert!(
+            matches!(&refused, Err(LoadError::NoMediaEncoder)),
+            "{refused:?}"
+        );
     }
 
     /// A tiled implementation loads its adaptive type under adaptive tiling and its fixed type

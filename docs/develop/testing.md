@@ -2,7 +2,7 @@
 {%- set served = inventory.models | selectattr("task", "equalto", "text") | first -%}
 # Testing and benchmarking
 
-Test a model and run the framework tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md).
+Test a model and run the framework tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md). Speech integration cases fetch their pinned `test_checkpoints` on demand through Hugging Face Hub, reusing `$HF_HOME`; a missing checkpoint fails the test instead of being skipped.
 
 ## Test a model
 
@@ -18,6 +18,7 @@ To test one numerical operation, run a models test such as `adds_elementwise` wi
 A test that opens several chips needs that many free RNGD chips; Rust tests open devices through `furiosa_opt_models::tests::open` and `.config/nextest.toml` caps default nextest concurrency to 10 workers, matching CI's single-pass [dynamic chip leasing](../design/ci.md#2-cost).
 
 The engine's tests of a published checkpoint's config and strict load fetch no weights: the first run reads each checkpoint's `config.json` and safetensors headers from the Hugging Face hub, at the revision the test names, into the hub's cache (`$HF_HOME`, else `~/.cache/huggingface`).
+The Qwen3-ASR/TTS Rust device tests also run in the normal NPU test suite. They fetch their pinned model weights on demand; their compact generated reference tensors are embedded in the test binaries.
 Later runs read the cache and need no network.
 A gated checkpoint needs the token that `hf auth login` stores there.
 
@@ -38,6 +39,7 @@ python -m pytest integrations/furiosa-opt-sglang/tests/npu
 On a multi-chip host, pass `-n <workers> --dist loadgroup` to run NPU tests concurrently; `Device.open` coordinates single- and multi-chip tests in one pass.
 By default, inventory-parametrized tests run representative witnesses; pass `--all-models` to run every inventory checkpoint as nightly CI does.
 A test that compares with [reference outputs](#reference-outputs) reads them from `${XDG_CACHE_HOME:-~/.cache}/furiosa-opt-models/references`, or from the directory passed to `--references <dir>`.
+The SGLang NPU suite also tests Qwen3-ASR transcription and Qwen3-TTS audio generation; their pinned checkpoints are fetched only when those serving tests run and reused from the Hugging Face cache.
 
 ## Test MiniMax H3
 
@@ -85,6 +87,7 @@ It is never our own output, which would only pin today's behavior ([Assert again
 
 The [H3 reference tests](#h3-reference-tests) use the same tag layout with private files supplied locally.
 The following workflow applies to checkpoints with a published inventory reference.
+Qwen3-ASR and Qwen3-TTS Rust device tests embed their generated oracle tensors in the test binaries. They do not need a reference release or `--references` directory.
 
 Each reference is a release of this repository, tagged `references/<org>--<name>@<revision>` with the first seven characters of the checkpoint revision.
 An inventory row names it in `reference`.
