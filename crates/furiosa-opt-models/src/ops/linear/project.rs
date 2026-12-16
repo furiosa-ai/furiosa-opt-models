@@ -72,6 +72,7 @@ impl<R: AxisName, W: AxisName> Rows for HbmTensor<bf16, Chip, m![R / 8, W / 16, 
 
 /// A weight's live-row projection. Dense and row-scaled forms retain their existing band
 /// contraction; native block FP8 uses the existing block contraction for each live row.
+/// Callers select a live period or span no wider than the output row envelope.
 pub(crate) trait Project {
     type In: AxisName;
     type Out: AxisName;
@@ -120,7 +121,9 @@ where
         S: Rows<Rows = R, Width = I>,
         T: Rows<Rows = W, Width = O>,
     {
-        assert!(live.rows() <= W::SIZE);
+        // Period::lines bounds the range by its period; output::span and swiglu use their
+        // bounded span. This is the same caller contract as project_matrix: a dynamic
+        // assertion here would become an unsupported device panic, not a host validation.
         if live.rows() == 0 {
             return;
         }
