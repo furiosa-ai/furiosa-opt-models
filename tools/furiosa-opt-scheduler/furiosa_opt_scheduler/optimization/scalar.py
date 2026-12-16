@@ -84,7 +84,12 @@ def minimize_box(
 
     def sweep_axis(vec: tuple[float, ...], axis: int) -> tuple[float, ...]:
         lo, hi = bounds[axis]
-        best_x, _ = minimize(lambda x: objective((*vec[:axis], x, *vec[axis + 1 :])), lo, hi, tol)
+        cur_val = objective(vec)
+        best_x, best_val = minimize(
+            lambda x: objective((*vec[:axis], x, *vec[axis + 1 :])), lo, hi, tol
+        )
+        if best_val >= cur_val:
+            return vec
         return (*vec[:axis], best_x, *vec[axis + 1 :])
 
     indices = tuple(range(len(bounds))) * max(0, rounds)

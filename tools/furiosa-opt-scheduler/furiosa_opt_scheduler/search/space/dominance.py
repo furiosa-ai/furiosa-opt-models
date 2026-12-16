@@ -70,17 +70,18 @@ def choice(a: Choice, b: Choice) -> bool:
     )
     if a_key != b_key:
         return False
-    if a.code > b.code or a.shift_max < b.shift_max:
+    if a.shift_max < b.shift_max:
         return False
 
     def shape_vec(
         sc: ShapeCost,
-    ) -> tuple[float, int, int, int, int, int, int, int, int, int, int, int]:
+    ) -> tuple[float, int, int, int, int, int, int, int, int, int, int, int, int, int]:
         return (
             sc.duration.upper.nanoseconds,
             sc.out_dm,
             sc.scratch_dm,
-            sc.slice_dm,
+            sc.out_slice_dm,
+            sc.scratch_slice_dm,
             sc.out_ppn,
             sc.scratch_ppn,
             sc.trf,
@@ -89,9 +90,10 @@ def choice(a: Choice, b: Choice) -> bool:
             sc.dma_fifo,
             sc.dm_port,
             sc.switch,
+            sc.ve,
         )
 
-    strict = a.code < b.code or a.shift_max > b.shift_max
+    strict = a.shift_max > b.shift_max
     for sa, sb in zip(a.costs, b.costs, strict=True):
         va, vb = shape_vec(sa), shape_vec(sb)
         if any(x > y for x, y in zip(va, vb, strict=True)):

@@ -120,16 +120,15 @@ def shift_nested_each(
     each: Each, lshift: LoopShift, pre_steps: Sequence[Step] = ()
 ) -> tuple[Each, list[Step]]:
     """Projects outer `lshift` onto a nested `Each` (and its inner prologues) as an atomic unit."""
+    outer_subs = dict(lshift.shifted_names)
+    if lshift.carry and lshift.result and not lshift.tiled:
+        outer_subs[lshift.carry] = lshift.result
     local_defs = set(unpack_names(each.carry))
     for s in each.body:
         if isinstance(s, Run):
             local_defs.update((s.bind, *s.all_outputs()))
         elif isinstance(s, Each) and s.bind:
             local_defs.update(unpack_names(s.bind))
-    outer_subs = dict(lshift.shifted_names)
-    if lshift.carry and lshift.result and not lshift.tiled:
-        outer_subs[lshift.carry] = lshift.result
-    subs = {k: v for k, v in outer_subs.items() if k not in local_defs}
 
     def patch_run(s: Run, ren: Mapping[str, str], suffix: bool) -> Run:
         pos = tuple(
@@ -154,13 +153,17 @@ def shift_nested_each(
         return s.model_copy(update={"position": pos, "operands": ops, "move_operands": moves})
 
     new_pre: list[Step] = []
-    pre_subs, init_subs = dict(subs), dict(outer_subs)
+    init_subs = dict(outer_subs)
+    body_subs = {k: v for k, v in outer_subs.items() if k not in local_defs}
     for st in pre_steps:
         if isinstance(st, Run):
-            patched = patch_run(st, pre_subs, suffix=True)
+            patched = patch_run(st, init_subs, suffix=True)
             new_pre.append(patched)
-            pre_subs[st.bind], pre_subs[st.output] = patched.bind, patched.output
             init_subs[st.bind], init_subs[st.output] = patched.bind, patched.output
+            if st.bind not in local_defs:
+                body_subs[st.bind] = patched.bind
+            if st.output not in local_defs:
+                body_subs[st.output] = patched.output
         else:
             new_pre.append(st)
 
@@ -168,11 +171,11 @@ def shift_nested_each(
         out: list[Step] = []
         for s in steps:
             if isinstance(s, Run):
-                out.append(patch_run(s, pre_subs, suffix=False))
+                out.append(patch_run(s, body_subs, suffix=False))
             elif isinstance(s, Each):
                 out.append(
                     s.model_copy(
-                        update={"init": sub_packed(s.init, pre_subs), "body": patch_body(s.body)}
+                        update={"init": sub_packed(s.init, body_subs), "body": patch_body(s.body)}
                     )
                 )
             else:

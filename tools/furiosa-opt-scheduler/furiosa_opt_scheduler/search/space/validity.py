@@ -54,8 +54,8 @@ def check(
                 return Err(Infeasible(f"trf_limit:{tensor.name}:{trf_b}>{sram.trf}"))
         elif isinstance(tensor, ly.VrfTensor):
             vrf_b = min((tensor.slice_size(e) for e in ext_list), default=tensor.slice_size())
-            if vrf_b > sram.vrf:
-                return Err(Infeasible(f"vrf_limit:{tensor.name}:{vrf_b}>{sram.vrf}"))
+            if vrf_b > sram.vrf_usable:
+                return Err(Infeasible(f"vrf_limit:{tensor.name}:{vrf_b}>{sram.vrf_usable}"))
 
     for site in sites:
         run = site.run
@@ -88,7 +88,9 @@ def check(
         each = tiled[site.tiled_id] if site.tiled_id is not None else None
         base_tile = each.tile if each is not None and each.tile else 1
         min_tile = min(tile_opts[site.tiled_id]) if site.tiled_id is not None else 1
-        is_inv = site.hoist_kind == loops.HoistKind.INVARIANT
+        is_inv = site.hoist_kind == loops.HoistKind.INVARIANT or loops.is_axis_invariant(
+            run, each, layout
+        )
         scale = loops.tile_scale(base_tile, min_tile, is_inv, narrow)
         al = dm_allocs.get(run.named) or dm_allocs.get(run.bind) or ()
         fb = max((a.live for a in al), default=0)

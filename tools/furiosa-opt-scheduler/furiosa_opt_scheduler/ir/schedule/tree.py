@@ -4,44 +4,19 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping as PyMapping
-from enum import StrEnum
 from functools import reduce
-from typing import TYPE_CHECKING, Annotated, Literal, NamedTuple
+from typing import TYPE_CHECKING, Annotated, Literal
 
-from pydantic import AfterValidator, Field, model_validator
+from pydantic import Field, model_validator
 
-from ..schema import STRICT, StrictModel
+from ..schema import StrictModel
 from ..work import ComputeUnit
 from . import method as sm
+from . import terms as tm
 from .layout import SwitchConfig, Tensor, rewrite_tile
-from .method import (
-    ClusterSwapMethod,
-    DirectMethod,
-    Dma,
-    ExecMethod,
-    HbmMulticastMethod,
-    PdmaMethod,
-    SwitchMethod,
-    TdmaMethod,
-)
-from .terms import (
-    Access,
-    At,
-    BranchReason,
-    CapacityReason,
-    CrossoverReason,
-    Index,
-    Operand,
-    Position,
-)
+from .method import DirectMethod, Dma, ExecMethod, TdmaMethod  # fmt: skip
 
-__all__ = [
-    "STRICT", "Access", "At", "AxisBinding", "Branch", "BranchReason", "CapacityReason",
-    "ClusterSwapMethod", "CountDecl", "CrossoverReason", "DirectMethod", "Dma", "Each",
-    "ExecMethod", "HbmMulticastMethod", "Index", "IteratorKind", "OpRole", "Operand", "PdmaMethod",
-    "Position", "Run", "ScheduleIr", "Step", "StrictModel", "SwitchConfig", "SwitchMethod",
-    "TdmaMethod", "Tu",
-]  # fmt: skip
+__all__ = ["UNIT_CARRY", "Branch", "Each", "Run", "ScheduleIr", "Step", "Tu"]
 
 
 class ScheduleIr(StrictModel):
@@ -49,7 +24,7 @@ class ScheduleIr(StrictModel):
 
     family: str
     chips: int = Field(ge=1)
-    counts: tuple[CountDecl, ...]
+    counts: tuple[tm.CountDecl, ...]
     tensors: tuple[Tensor, ...]
     body: tuple[Step, ...]
 
@@ -57,12 +32,14 @@ class ScheduleIr(StrictModel):
 
         def __init__(
             self, *, family: str, chips: int,
-            counts: tuple[CountDecl | tuple[str, str, int | None], ...],
+            counts: tuple[tm.CountDecl | tuple[str, str, int | None], ...],
             tensors: tuple[Tensor, ...], body: tuple[Step, ...],
         ) -> None: ...  # fmt: skip
 
-    def trip_counts(self, extents: PyMapping[str, int]) -> dict[str, int]:
-        """Computes effective execution counts per step name and binding at `extents`."""
+    def trip_counts_split(
+        self, extents: PyMapping[str, int], *, single_period: bool = False
+    ) -> tuple[dict[str, int], dict[str, int]]:
+        """Computes `(outside_outer, inside_outer)` execution counts per step name and binding."""
 
         def tiled(steps: tuple[Step, ...]) -> int:
             return sum(
@@ -72,58 +49,77 @@ class ScheduleIr(StrictModel):
             )  # fmt: skip
 
         solo = next(iter(extents.values())) if tiled(self.body) == 1 and len(extents) == 1 else 1
+        ax_cnt = {ax: nm for ax, nm, _ in self.counts}
         cb = {k: max(1, b) for ax, nm, b in self.counts if b is not None for k in (ax, nm)}
+        out_c, in_c = Counter[str](), Counter[str]()
+
+        def resolve_ext(ax: str, cnt: str | None, default: int) -> int:
+            if cnt is not None and cnt in extents:
+                return extents[cnt]
+            return extents.get(ax, extents.get(cnt or ax_cnt.get(ax) or "", default))
 
         def walk(
-            body: tuple[Step, ...], factor: int, enc: tuple[tuple[str, int], ...]
-        ) -> Counter[str]:
-            def one(step: Step) -> Counter[str]:
+            body: tuple[Step, ...], factor: int, enc: tuple[tuple[str, str], ...],
+            dom: PyMapping[str, tuple[int, int | None, frozenset[int]]], flags: tuple[bool, bool],
+        ) -> None:  # fmt: skip
+            in_loop, in_outer = flags
+            for step in body:
                 match step:
                     case Run():
                         axes = {ax for ax, _ in step.axes}
-                        divs = (t for ax, t in reversed(enc) if ax not in axes and t > 1)
+                        divs = (
+                            act for ax, v in reversed(enc)
+                            if ax not in axes and (d := dom.get(v)) is not None
+                            and d[1] is None and (act := d[0] - len(d[2])) > 1
+                        )  # fmt: skip
                         eff = factor if step.operands else reduce(lambda a, b: a // b, divs, factor)
-                        keys = (step.named,) if step.bind == step.named else (step.named, step.bind)
-                        return Counter(dict.fromkeys(keys, eff))
+                        bucket = in_c if in_outer else out_c
+                        for k in dict.fromkeys((step.named, step.bind)):
+                            bucket[k] += eff
                     case Each():
-                        fb = cb.get(step.axis, cb.get(step.count, solo)) if step.tile else 1
-                        ext = extents.get(step.axis, extents.get(step.count, fb))
                         t = step.tile
-                        trips = (ext + t - 1) // t if t and t > 0 else ext
-                        trips = max(0, trips + step.trip_offset)
-                        if trips <= 0:
-                            return Counter()
-                        nxt = (*enc, (step.axis, trips)) if t is not None else enc
-                        return walk(step.body, factor * trips, nxt)
+                        fb = cb.get(step.count, cb.get(step.axis, solo)) if t else 1
+                        ext = resolve_ext(step.axis, step.count, fb)
+                        raw = (ext + t - 1) // t if t and t > 0 else ext
+                        trips = max(0, raw + step.trip_offset)
+                        if single_period and not in_loop and t is None and trips > 0:
+                            trips = 1
+                        if trips > 0:
+                            nxt = (*enc, (step.axis, step.var)) if t is not None else enc
+                            nd = {**dom, step.var: (trips, None, frozenset[int]())}
+                            walk(step.body, factor * trips, nxt, nd, (True, in_outer or t is None))
                     case Branch():
-                        take = extents.get(step.axis, 0) <= step.threshold
-                        return walk(step.then_body if take else step.else_body, factor, enc)
+                        match guard := step.effective_guard:
+                            case tm.IndexEq(var=var, slot=slot):
+                                f1, r1, td, ed = 0, factor, dom, dom
+                                if (entry := dom.get(var)) is not None:
+                                    tr, pin, exc = entry
+                                    if pin is not None:
+                                        f1, r1 = (factor, 0) if pin == slot else (0, factor)
+                                    elif 0 <= slot < tr and slot not in exc:
+                                        f1 = factor // max(1, tr - len(exc))
+                                        r1 = factor - f1
+                                        td = {**dom, var: (tr, slot, exc)}
+                                        ed = {**dom, var: (tr, None, exc | {slot})}
+                                if f1:
+                                    walk(step.then_body, f1, enc, td, flags)
+                                if r1 and step.else_body:
+                                    walk(step.else_body, r1, enc, ed, flags)
+                            case tm.CountLe(axis=ax, count=cnt):
+                                arm = (
+                                    step.then_body if guard.holds(resolve_ext(ax, cnt, 0))
+                                    else step.else_body
+                                )  # fmt: skip
+                                walk(arm, factor, enc, dom, flags)
 
-            return sum((one(step) for step in body), Counter[str]())
+        walk(self.body, 1, (), {}, (False, False))
+        return dict(out_c), dict(in_c)
 
-        return dict(walk(self.body, 1, ()))
-
-
-class CountDecl(NamedTuple):
-    axis: str
-    name: str
-    bound: int | None = None
-
-
-class IteratorKind(StrEnum):
-    PARALLEL, REDUCTION = "Parallel", "Reduction"
-
-
-class AxisBinding(NamedTuple):
-    axis: str
-    kind: IteratorKind
-
-
-AxisEntry = Annotated[AxisBinding | tuple[str, IteratorKind], AfterValidator(AxisBinding._make)]
-
-
-class OpRole(StrEnum):
-    COMPUTE, LOAD, STORE, STAGE = "Compute", "Load", "Store", "Stage"
+    def trip_counts(
+        self, extents: PyMapping[str, int], *, single_period: bool = False
+    ) -> dict[str, int]:
+        oc, ic = self.trip_counts_split(extents, single_period=single_period)
+        return dict(Counter(oc) + Counter(ic))
 
 
 class Run(StrictModel):
@@ -133,76 +129,78 @@ class Run(StrictModel):
     bind: str
     op: str
     named: str
-    position: tuple[Position, ...]
-    operands: tuple[Operand, ...]
+    position: tuple[tm.Position, ...]
+    operands: tuple[tm.Operand, ...]
     output: str
     outputs: tuple[str, ...] = ()
-    role: OpRole = OpRole.COMPUTE
+    role: tm.OpRole = tm.OpRole.COMPUTE
     call: str | None = None
     type_args: tuple[str, ...] = ()
     leaf: str | None = None
     move_operands: tuple[str, ...] = ()
-    axes: tuple[AxisEntry, ...] = ()
+    axes: tuple[tm.AxisEntry, ...] = ()
     tu: Tu | None = None
     dma: Dma | None = None
     switch: SwitchConfig | None = None
     exec_method: ExecMethod | None = None
+    synthesized_dst: bool = False
+    dst_tensor: str | None = None
 
     @model_validator(mode="after")
     def validate_method(self) -> Run:
         derived = sm.resolve_method(self.tu, self.dma, self.switch)
         if self.exec_method is not None and derived is not None and derived != self.exec_method:
             raise ValueError(f"conflicting Run exec_method {self.exec_method} vs wire fields")
+        if (eff := self.exec_method or derived) and self.op.split("<", 1)[0] == "Contract":
+            sm.to_contract_method(eff)
         return self
 
     @property
     def method(self) -> ExecMethod:
-        if self.exec_method is not None:
-            return self.exec_method
-        if (derived := sm.resolve_method(self.tu, self.dma, self.switch)) is not None:
-            return derived
-        is_io = self.role in (OpRole.LOAD, OpRole.STORE)
-        return TdmaMethod() if is_io else DirectMethod(tu=Tu.MAIN)
+        if eff := self.exec_method or sm.resolve_method(self.tu, self.dma, self.switch):
+            return eff
+        io = self.role in (tm.OpRole.LOAD, tm.OpRole.STORE)
+        return TdmaMethod() if io else DirectMethod(tu=Tu.MAIN)
 
     def all_outputs(self) -> tuple[str, ...]:
-        """Returns all unique output tensor names produced by this invocation."""
         return tuple(dict.fromkeys((self.output, *self.outputs)))
 
     def format_op(self, tile: int | None, base_tile: int | None = None) -> str:
         op = rewrite_tile(self.op, tile, base_tile) if tile else self.op
         if "<" in op or not self.type_args:
             return op
-        args = [rewrite_tile(a, tile, base_tile) if tile else a for a in self.type_args]
+        args = (rewrite_tile(a, tile, base_tile) if tile else a for a in self.type_args)
         return f"{op}<{', '.join(args)}>"
 
     def format_ctor(self, tile: int | None, base_tile: int | None = None) -> str:
         op = rewrite_tile(self.op, tile, base_tile) if tile else self.op
         if "<" in op:
-            head, tail = op.split("<", 1)
-            return f"{head}::<{tail}::new()"
-        if not self.type_args:
-            return f"{op}::new()"
+            return f"{op.split('<', 1)[0]}::<{op.split('<', 1)[1]}::new()"
         args = [rewrite_tile(a, tile, base_tile) if tile else a for a in self.type_args]
-        return f"{op}::<{', '.join(args)}>::new()"
+        return f"{op}::<{', '.join(args)}>::new()" if args else f"{op}::new()"
 
-    def format_lhs(self) -> str:
+    def lhs_names(self) -> tuple[str, ...]:
+        if self.call in ("write_at", "write2_at") and self.operands:
+            return ()
         outs = self.outputs
         if len(outs) <= 1:
-            return outs[0] if outs else self.bind
-        if len(outs) == 2:
-            b, s = outs
-            if s == f"{b}_scales" or any(
-                b.endswith(x) and s == f"{b.removesuffix(x)}_scales{x}"
-                for x in ("_init", "_next", "_last")
-            ):
-                return b
-        return f"({', '.join(outs)})"
+            return (nm,) if (nm := outs[0] if outs else self.bind) else ()
+        o0, o1 = outs[0], outs[1]
+        is_sc = len(outs) == 2 and any(
+            o0.endswith(x) and o1 == f"{o0.removesuffix(x)}_scales{x}"
+            for x in ("", "_init", "_next", "_last")
+        )
+        return (o0,) if is_sc else outs
+
+    def format_lhs(self) -> str:
+        lhs = self.lhs_names()
+        return lhs[0] if len(lhs) == 1 else f"({', '.join(lhs)})"
 
     def format_args(self) -> str:
-        moves = frozenset(self.move_operands)
-        ops = tuple(o.name if o.name in moves else f"&{o.name}" for o in self.operands)
-        parts = (*ops, f'Leaf::<"{self.leaf}">') if self.leaf is not None else ops
-        return "()" if not parts else parts[0] if len(parts) == 1 else f"({', '.join(parts)})"
+        mv = frozenset(self.move_operands)
+        ops = tuple(o.name if o.name in mv else f"&{o.name}" for o in self.operands)
+        ps = (*ops, f'Leaf::<"{self.leaf}">') if self.leaf is not None else ops
+        return "()" if not ps else ps[0] if len(ps) == 1 else f"({', '.join(ps)})"
 
 
 class Each(StrictModel):
@@ -230,20 +228,23 @@ class Each(StrictModel):
 
 
 class Branch(StrictModel):
-    """Hardware-derived runtime regime branch inside one bucket-free function."""
+    """Hardware-derived runtime regime or slot branch inside one bucket-free function."""
 
     kind: Literal["Branch"] = "Branch"
     axis: str
-    threshold: int
-    reason: BranchReason
+    threshold: int = Field(ge=0)
+    reason: tm.BranchReason
     then_body: tuple[Step, ...]
     else_body: tuple[Step, ...]
+    guard: tm.BranchGuard | None = None
+
+    @property
+    def effective_guard(self) -> tm.BranchGuard:
+        return self.guard or tm.CountLe(axis=self.axis, threshold=self.threshold)
 
 
 Step = Run | Each | Branch
-
 UNIT_CARRY = "()"
 Tu = ComputeUnit
-
-for model in (ScheduleIr, Run, Each, Branch, Operand):
+for model in (ScheduleIr, Run, Each, Branch, tm.Operand):
     model.model_rebuild()

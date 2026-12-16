@@ -55,15 +55,15 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
     """Solves a single-regime `Program` via `optimization.solve_csp`."""
     params = program.parameters
     if not params.operations:
+        for entry in program.laws:
+            if isinstance(entry, pg.law.Capacity):
+                load = sum(d.amount for d in entry.demands if d.amount > 0 and d.choice is None)
+                if load > entry.limit:
+                    return ProvenInfeasible(constraints=(entry.name,))
         empty = pg.Assignment(
-            tiles=tuple((a.name, 1) for a in params.axes),
-            loop_order=tuple(a.name for a in params.axes),
-            operations=(),
-            tensors=(),
-            shapes=tuple(
-                pg.ShapeTiming(s, Duration.ZERO, (), ()) for s in range(len(params.shapes))
-            ),
-        )
+            tuple((a.name, 1) for a in params.axes), tuple(a.name for a in params.axes), (), (),
+            tuple(pg.ShapeTiming(s, Duration.ZERO, (), ()) for s in range(len(params.shapes))),
+        )  # fmt: skip
         return RegionSolution(empty, 1.0, 1.0, True)
 
     def to_csp_allowed(entry: pg.law.Allowed) -> opt.CspAllowed:
@@ -109,23 +109,24 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
             case pg.law.Precedence():
                 precedences.append(
                     opt.CspPrecedence(
-                        entry.name,
-                        entry.producer,
-                        entry.consumer,
-                        entry.shape,
-                        entry.distance,
-                        entry.shift_scope,
+                        entry.name, entry.producer, entry.consumer,
+                        entry.shape, entry.distance, entry.shift_scope,
                     )
-                )
+                )  # fmt: skip
             case pg.law.Capacity():
                 dems = tuple(
                     opt.CspDemand(
                         begin=d.begin, ends=d.ends, amount=d.amount, choice=d.choice,
-                        wrap=d.wrap, operation=d.operation, distance=d.distance,
+                        wrap=d.wrap, operation=d.operation, distance=d.distance, begins=d.begins,
                     )
                     for d in entry.demands
                 )  # fmt: skip
-                capacities.append(opt.CspCapacity(entry.name, entry.shape, entry.limit, dems))
+                capacities.append(
+                    opt.CspCapacity(
+                        entry.name, entry.shape, entry.limit, dems,
+                        pg.ResourceId(entry.resource).is_memory,
+                    )
+                )  # fmt: skip
             case pg.law.Allowed():
                 allowed.append(to_csp_allowed(entry))
 
@@ -167,21 +168,14 @@ def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:
                         Duration.from_ticks(pro), Duration.from_ticks(epi),
                     )
                 )  # fmt: skip
-            chosen_tiles = sorted(
-                {
-                    params.choices[c.operation][int(c.choice)].tile
-                    for c in op_choices
-                    if params.choices[c.operation][int(c.choice)].tile > 0
-                }
-            ) or [1]
+            tid_tile: dict[int, int] = {}
+            for c in op_choices:
+                if (tid := params.operations[c.operation].tiled_id) is not None:
+                    t_val = params.choices[c.operation][int(c.choice)].tile
+                    tid_tile[tid] = max(tid_tile.get(tid, 1), t_val)
             axes_t = tuple(
-                (ax, t)
-                for ax, dom in program.variables.tile_domains
-                for t in (
-                    [t for t in chosen_tiles if t in dom] or [chosen_tiles[-1]]
-                    if len(dom) > 1
-                    else [dom[0] if dom else 1]
-                )
+                (ax, tid_tile.get(tid, dom[0] if dom else 1))
+                for tid, (ax, dom) in enumerate(program.variables.tile_domains)
             ) or tuple((axis.name, 1) for axis in params.axes)
             t_choices = tuple(
                 pg.TensorChoice(int(params.operations[c.operation].output), m.output)

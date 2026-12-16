@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from ...space import Space
-from . import dominance, ops, proof, switch, transfer
+from . import dominance, layout_space, ops, proof, switch, transfer
+from .layout_space import (
+    LayoutSpec,
+    TensorLayoutChoice,
+    scored_slice_layouts,
+    slice_factor_space,
+)
 from .proof import (
     Bounded,
     Dominated,
@@ -22,7 +28,8 @@ from .transfer import Storage, Transfer, TransferKind, TransferPlan, alternative
 
 __all__ = [
     "Bounded", "Dominated", "FoldResult", "Funnel", "HasLive", "Infeasible", "Invalid",
-    "Nogood", "Proof", "Pruned", "Solved", "Space", "StepOutcome", "Storage", "Transfer",
-    "TransferKind", "TransferPlan", "alternatives", "derive_transfer", "dominance",
-    "ops", "proof", "switch", "transfer",
+    "LayoutSpec", "Nogood", "Proof", "Pruned", "Solved", "Space", "StepOutcome",
+    "Storage", "TensorLayoutChoice", "Transfer", "TransferKind", "TransferPlan",
+    "alternatives", "derive_transfer", "dominance", "layout_space", "ops", "proof",
+    "scored_slice_layouts", "slice_factor_space", "switch", "transfer",
 ]  # fmt: skip

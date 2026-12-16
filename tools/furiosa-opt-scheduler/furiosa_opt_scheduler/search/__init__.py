@@ -1,4 +1,4 @@
-"""Global schedule search (`solve`), independent proof checking (`verify`), and analysis."""
+"""Global schedule search (`solve`), independent proof checking (`certify`), and analysis."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from .analyze import (
     hierarchy,
     relax,
 )
+from .certify import Certified, Violation, certify
 from .program import (
     AxisRange,
     AxisSplit,
@@ -42,7 +43,7 @@ from .solver import (
     solve,
     solve_region,
 )
-from .verify import Certified, Violation, verify
+from .verify import verify
 
 __all__ = [
     "AxisRange",
@@ -77,6 +78,7 @@ __all__ = [
     "Violation",
     "ViolationKind",
     "analyze",
+    "certify",
     "cover",
     "hierarchy",
     "program",

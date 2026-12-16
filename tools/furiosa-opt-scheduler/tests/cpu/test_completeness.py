@@ -11,17 +11,8 @@ import pytest
 
 from furiosa_opt_scheduler import cli
 from furiosa_opt_scheduler.cost import Shape
-from furiosa_opt_scheduler.ir import RlIr, ScheduleIr, VisaIr, rl, schedule, visa, work
-from furiosa_opt_scheduler.ir.mapping import (
-    Broadcast,
-    Modulo,
-    Padding,
-    PaddingKind,
-    Pair,
-    Scalar,
-    Stride,
-    Symbol,
-)
+from furiosa_opt_scheduler.ir import RlIr, ScheduleIr, VisaIr, rl, schedule, work
+from furiosa_opt_scheduler.ir.mapping import Broadcast, Modulo, Pair, Scalar, Stride, Symbol
 from furiosa_opt_scheduler.ir.rl import SingleLoop, UnsupportedLoop
 from furiosa_opt_scheduler.ir.rl.schema import RlSchema
 from furiosa_opt_scheduler.ir.schedule import (
@@ -29,7 +20,6 @@ from furiosa_opt_scheduler.ir.schedule import (
     At,
     Branch,
     CapacityReason,
-    ClusterSwapMethod,
     CrossoverReason,
     Dma,
     Each,
@@ -38,13 +28,11 @@ from furiosa_opt_scheduler.ir.schedule import (
     Operand,
     OpRole,
     Run,
-    SwitchMethod,
     Tu,
 )
-from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, Forwarding, HbmTensor, TrfTensor
-from furiosa_opt_scheduler.ir.visa.liveness import DmLive
+from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor, TrfTensor
 from furiosa_opt_scheduler.ir.visa.span import CallerSpan, pick_callsite
-from furiosa_opt_scheduler.machine import Compiler, Duration, Interval, Machine, MemoryContention
+from furiosa_opt_scheduler.machine import Compiler, Duration, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import fit, measure
 from furiosa_opt_scheduler.result import Err, Ok
 from furiosa_opt_scheduler.search import (
@@ -66,7 +54,6 @@ from furiosa_opt_scheduler.search.program import (
     BuildOptions,
     Choice,
     ChoiceId,
-    ShapeCost,
     build,
     fission,
     law,
@@ -80,7 +67,7 @@ from furiosa_opt_scheduler.search.program.assignment import (
 )
 from furiosa_opt_scheduler.search.program.loops import tile_candidates, tile_scale
 from furiosa_opt_scheduler.search.solver.synthesize import apply_assignment
-from furiosa_opt_scheduler.search.solver.synthesize.order import RunPlan, order_bundles
+from furiosa_opt_scheduler.search.solver.synthesize.order import RunPlan
 from furiosa_opt_scheduler.search.solver.synthesize.pipeline import ShiftedRun, pipeline_each
 from furiosa_opt_scheduler.search.solver.synthesize.shift import collect_shifted, is_shifted_each
 from furiosa_opt_scheduler.search.verify import check_assignment, check_scope
@@ -90,12 +77,17 @@ READ = work.HbmDirection.READ
 
 
 def dm_tensor(name: str, elems: int, axis: str | None = None, size: int = 1) -> DmTensor:
-    el = (
-        Pair(left=Symbol(symbol=axis, size=size), right=Broadcast(size=elems))
-        if axis is not None
-        else Broadcast(size=elems)
+    cl, sl, rem = (
+        (Broadcast(size=2), Broadcast(size=256), elems // 512)
+        if elems >= 262_144 and elems % 512 == 0
+        else (ONE, ONE, elems)
     )
-    return DmTensor(name=name, scalar=Scalar.BF16, chip=ONE, cluster=ONE, slice=ONE, element=el)
+    el = (
+        Pair(left=Symbol(symbol=axis, size=size), right=Broadcast(size=rem))
+        if axis is not None
+        else Broadcast(size=rem)
+    )
+    return DmTensor(name=name, scalar=Scalar.BF16, chip=ONE, cluster=cl, slice=sl, element=el)
 
 
 def test_multi_output_render() -> None:
@@ -976,8 +968,8 @@ def test_invariant_weight_hoists_out() -> None:
     out = solve(sched, v_ir, env, Machine(), Duration.parse("3s"))
     assert isinstance(out, Optimal | Bounded)
     assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
-    src = schedule.render(out.schedule)
-    assert "row_scope.run::<LoadWt" not in src
+    src = schedule.unquote(out.schedule)
+    assert "row.run::<LoadWt" not in src
     assert "LoadWt" in src
 
 
@@ -1167,11 +1159,11 @@ def test_weight_load_hoists_across_sibling_each() -> None:
                 work.Hbm("load_w0", 8 * 1024 * 1024, 256, READ, work.Engine.TDMA),
                 work.Sram("trf_w0", 0, 8, False),
                 work.Dpe("part_0", 4 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
-                work.Ve("red_0", 4 * 10**7, 2, work.ComputeUnit.MAIN),
+                work.Ve("red_0", 4 * 10**6, 2, work.ComputeUnit.MAIN),
                 work.Hbm("load_w1", 8 * 1024 * 1024, 256, READ, work.Engine.TDMA),
                 work.Sram("trf_w1", 0, 8, False),
                 work.Dpe("part_1", 4 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
-                work.Ve("red_1", 4 * 10**7, 2, work.ComputeUnit.MAIN),
+                work.Ve("red_1", 4 * 10**6, 2, work.ComputeUnit.MAIN),
             ),
             (),
         ),
@@ -1295,19 +1287,18 @@ def test_inner_each_modulo_pipelining() -> None:
     reg = out.certificate.regimes[0]
     assert reg.assignment.operations[trf_idx].shift == 1
 
-    src = schedule.render(out.schedule)
-    assert "let w_trf_init = layer_scope.run::<LoadTrf, _, _>((l, First), &w);" in src
-    assert "let (tile_out, _) = layer_scope.each::<Tile<OutTile, 2>, _, _>(" in src
+    src = schedule.unquote(out.schedule)
+    assert "let w_trf_init = layer.run::<LoadTrf, _, _>((l, First), &w);" in src
+    assert "let (tile_out, _) = layer.each::<Tile<OutTile, 2>, _, _>(" in src
     assert "(Carry::zero(), w_trf_init)" in src
-    assert "|outtile_scope, ot, (acc, w_trf)|" in src
-    assert "let part_a = outtile_scope.run::<Contract, _, _>((l, ot), (&w_trf, &w, acc));" in src
-    assert "let w_trf_b = outtile_scope.run::<LoadTrf, _, _>((l, ot + Shift::<1>), &w);" in src
+    assert "|outtile, ot, (acc, w_trf)|" in src
+    assert "let part_a = outtile.run::<Contract, _, _>((l, ot), (&w_trf, &w, acc));" in src
+    assert "let w_trf_b = outtile.run::<LoadTrf, _, _>((l, ot + Shift::<1>), &w);" in src
     part_b_line = (
-        "let part_b = outtile_scope.run::<Contract, _, _>"
-        "((l, ot + Shift::<1>), (&w_trf_b, &w, part_a));"
+        "let part_b = outtile.run::<Contract, _, _>((l, ot + Shift::<1>), (&w_trf_b, &w, part_a));"
     )
     assert part_b_line in src
-    assert "let w_trf_next = outtile_scope.run::<LoadTrf, _, _>((l, ot + Shift::<2>), &w);" in src
+    assert "let w_trf_next = outtile.run::<LoadTrf, _, _>((l, ot + Shift::<2>), &w);" in src
     assert "(part_b, w_trf_next)" in src
     assert (
         src.index("let part_a")
@@ -1491,9 +1482,9 @@ def test_elides_single_trip_tiled_each() -> None:
     out_full = solve(sched, v_ir, env_full, Machine(), Duration.parse("4s"))
     assert isinstance(out_full, Optimal | Bounded)
     assert isinstance(verify(out_full, sched, v_ir, env_full, Machine()), Ok)
-    src_full = schedule.render(out_full.schedule)
-    if "|else_scope" in src_full:
-        then_src, else_src = src_full.split("|else_scope", 1)
+    src_full = schedule.unquote(out_full.schedule)
+    if "|else_branch" in src_full:
+        then_src, else_src = src_full.split("|else_branch", 1)
         assert "Tile<Row, 64>" not in then_src
         assert "Tile<Row, 64>" in else_src
 
@@ -1779,263 +1770,6 @@ def test_single_group_crossover_branch() -> None:
     assert f'low_label: "Row<={narrow}", high_label: "Row>{narrow}"' in src256
     assert 'low_label: "Row<=64", high_label: "Row>64"' in src256
     assert src256.count("Tile<Row, 64>") == 1
-
-
-def test_order_bundles_interleaves_dma_per_each() -> None:
-    """`order_bundles` interleaves independent DMAs 1-per-`Each` instead of stacking them."""
-    pos = (Index(var="l"),)
-    ot_pos = (Index(var="l"), Index(var="ot"))
-    ch = Choice(
-        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
-    )
-    w_a = Run(
-        bind="w_a", op="Load", named="lw_a", position=pos, operands=(), output="w_a", dma=Dma.TENSOR
-    )
-    w_b = Run(
-        bind="w_b", op="Load", named="lw_b", position=pos, operands=(), output="w_b", dma=Dma.TENSOR
-    )
-    w_c = Run(
-        bind="w_c", op="Load", named="lw_c", position=pos, operands=(), output="w_c", dma=Dma.TENSOR
-    )
-
-    def make_each(idx: int, dep: str | None) -> Each:
-        acc = Operand(name=f"acc_{idx}")
-        ops = (Operand(name=dep), acc) if dep else (acc,)
-        body_r = Run(
-            bind=f"p_{idx}",
-            op="Contract",
-            named=f"mm_{idx}",
-            position=ot_pos,
-            operands=ops,
-            output=f"p_{idx}",
-            move_operands=(f"acc_{idx}",),
-            tu=Tu.MAIN,
-        )
-        return Each(
-            axis="OutTile",
-            tile=2,
-            count="ots",
-            var="ot",
-            carry=f"acc_{idx}",
-            bind=f"e_{idx}",
-            init="Carry::zero()",
-            result=f"p_{idx}",
-            body=(body_r,),
-        )
-
-    e1, e2, e3 = make_each(1, None), make_each(2, "w_a"), make_each(3, "w_b")
-    plans = {
-        ("lw_a", "w_a"): RunPlan(ch, shift=0, start=10, dual_unit=False, end=50),
-        ("lw_b", "w_b"): RunPlan(ch, shift=0, start=50, dual_unit=False, end=90),
-        ("lw_c", "w_c"): RunPlan(ch, shift=1, start=90, dual_unit=False, end=105),
-        ("mm_1", "p_1"): RunPlan(ch, shift=0, start=10, dual_unit=True, end=100),
-        ("mm_2", "p_2"): RunPlan(ch, shift=0, start=100, dual_unit=True, end=190),
-        ("mm_3", "p_3"): RunPlan(ch, shift=0, start=190, dual_unit=True, end=270),
-    }
-    ordered = order_bundles(((w_a,), (w_b,), (w_c,), (e1,), (e2,), (e3,)), plans)
-    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
-    assert binds == ["w_a", "e_1", "w_b", "e_2", "w_c", "e_3"]
-
-    e1_dep, e2_dep, e3_dep = make_each(1, "w_a"), make_each(2, "w_b"), make_each(3, "w_c")
-    dep_ordered = order_bundles(((w_a,), (w_b,), (w_c,), (e1_dep,), (e2_dep,), (e3_dep,)), plans)
-    dep_binds = [st.bind for st in dep_ordered if isinstance(st, Run | Each)]
-    assert dep_binds == ["w_a", "w_b", "e_1", "w_c", "e_2", "e_3"]
-
-    tail_plans = {
-        ("lw_a", "w_a"): RunPlan(ch, shift=0, start=10, dual_unit=False, end=40),
-        ("lw_c", "w_c"): RunPlan(ch, shift=1, start=40, dual_unit=False, end=70),
-        ("mm_1", "p_1"): RunPlan(ch, shift=0, start=10, dual_unit=True, end=100),
-    }
-    ordered_tail = order_bundles(((w_a,), (w_c,), (e1,)), tail_plans)
-    tail_binds = [st.bind for st in ordered_tail if isinstance(st, Run | Each)]
-    assert tail_binds[-1] == "e_1"
-
-
-def test_order_bundles_never_pulls_dma_past_solved_start() -> None:
-    """`order_bundles` never pulls a ready DMA ahead of an `Each` when `d.start > e.end`."""
-    pos = (Index(var="l"),)
-    ot_pos = (Index(var="l"), Index(var="ot"))
-    ch = Choice(
-        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
-    )
-    w_next = Run(
-        bind="w_next",
-        op="Load",
-        named="lw_next",
-        position=pos,
-        operands=(),
-        output="w_next",
-        dma=Dma.TENSOR,
-    )
-    w_late = Run(
-        bind="w_late",
-        op="Load",
-        named="lw_late",
-        position=pos,
-        operands=(),
-        output="w_late",
-        dma=Dma.TENSOR,
-    )
-    e1 = Each(
-        axis="OutTile",
-        tile=2,
-        count="ots",
-        var="ot",
-        carry="acc_1",
-        bind="e_1",
-        init="Carry::zero()",
-        result="p_1",
-        body=(
-            Run(
-                bind="p_1",
-                op="Contract",
-                named="mm_1",
-                position=ot_pos,
-                operands=(Operand(name="acc_1"),),
-                output="p_1",
-                move_operands=("acc_1",),
-                tu=Tu.MAIN,
-            ),
-        ),
-    )
-    mid = Run(
-        bind="mid",
-        op="Attention",
-        named="mid_peak",
-        position=pos,
-        operands=(Operand(name="e_1"),),
-        output="mid",
-        tu=Tu.MAIN,
-    )
-    e2 = Each(
-        axis="OutTile",
-        tile=2,
-        count="ots",
-        var="ot",
-        carry="acc_2",
-        bind="e_2",
-        init="Carry::zero()",
-        result="p_2",
-        body=(
-            Run(
-                bind="p_2",
-                op="Contract",
-                named="mm_2",
-                position=ot_pos,
-                operands=(Operand(name="mid"), Operand(name="w_late"), Operand(name="acc_2")),
-                output="p_2",
-                move_operands=("acc_2",),
-                tu=Tu.MAIN,
-            ),
-        ),
-    )
-    plans = {
-        ("mm_1", "p_1"): RunPlan(ch, shift=0, start=10, dual_unit=True, end=100),
-        ("mid_peak", "mid"): RunPlan(ch, shift=0, start=110, dual_unit=False, end=500),
-        ("lw_late", "w_late"): RunPlan(ch, shift=0, start=510, dual_unit=False, end=540),
-        ("lw_next", "w"): RunPlan(ch, shift=1, start=520, dual_unit=False, end=550),
-        ("mm_2", "p_2"): RunPlan(ch, shift=0, start=510, dual_unit=True, end=600),
-    }
-    ordered = order_bundles(((e1,), (mid,), (w_late,), (w_next,), (e2,)), plans)
-    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
-    assert binds.index("e_1") < binds.index("mid") < binds.index("w_late") < binds.index("e_2")
-    assert binds.index("mid") < binds.index("w_next") < binds.index("e_2")
-
-    ordered_unshifted = order_bundles(((e1,), (mid,), (w_late,), (e2,)), plans)
-    u_binds = [st.bind for st in ordered_unshifted if isinstance(st, Run | Each)]
-    assert u_binds == ["e_1", "mid", "w_late", "e_2"]
-
-
-def test_order_bundles_spaces_consecutive_dmas_around_ready_run() -> None:
-    """`order_bundles` interleaves ready non-DMA `Run`s between consecutive DMAs without tails."""
-    pos = (Index(var="l"),)
-    ot_pos = (Index(var="l"), Index(var="ot"))
-    ch = Choice(
-        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
-    )
-    w_5 = Run(
-        bind="w_5", op="Load", named="lw_5", position=pos, operands=(), output="w_5", dma=Dma.TENSOR
-    )
-    w_6 = Run(
-        bind="w_6", op="Load", named="lw_6", position=pos, operands=(), output="w_6", dma=Dma.TENSOR
-    )
-    swap = Run(
-        bind="swap", op="Swap", named="sw_4", position=pos, operands=(), output="swap", tu=Tu.MAIN
-    )
-
-    def make_each(idx: int, dep: str | None) -> Each:
-        acc = Operand(name=f"acc_{idx}")
-        ops = (Operand(name=dep), acc) if dep else (acc,)
-        body_r = Run(
-            bind=f"p_{idx}",
-            op="Contract",
-            named=f"mm_{idx}",
-            position=ot_pos,
-            operands=ops,
-            output=f"p_{idx}",
-            move_operands=(f"acc_{idx}",),
-            tu=Tu.MAIN,
-        )
-        return Each(
-            axis="OutTile",
-            tile=2,
-            count="ots",
-            var="ot",
-            carry=f"acc_{idx}",
-            bind=f"e_{idx}",
-            init="Carry::zero()",
-            result=f"p_{idx}",
-            body=(body_r,),
-        )
-
-    e_5, e_6 = make_each(5, "w_5"), make_each(6, "w_6")
-    plans = {
-        ("lw_5", "w_5"): RunPlan(ch, shift=0, start=10, dual_unit=False, end=50),
-        ("lw_6", "w_6"): RunPlan(ch, shift=0, start=50, dual_unit=False, end=90),
-        ("sw_4", "swap"): RunPlan(ch, shift=0, start=120, dual_unit=False, end=125),
-        ("mm_5", "p_5"): RunPlan(ch, shift=0, start=100, dual_unit=True, end=190),
-        ("mm_6", "p_6"): RunPlan(ch, shift=0, start=200, dual_unit=True, end=290),
-    }
-    ordered = order_bundles(((w_5,), (w_6,), (swap,), (e_5,), (e_6,)), plans)
-    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
-    assert binds == ["w_5", "swap", "w_6", "e_5", "e_6"]
-
-    dmas = tuple(
-        Run(
-            bind=f"d_{k}",
-            op="Load",
-            named=f"ld_{k}",
-            position=pos,
-            operands=(),
-            output=f"d_{k}",
-            dma=Dma.TENSOR,
-        )
-        for k in range(1, 6)
-    )
-    eaches = tuple(make_each(k, None) for k in range(1, 4))
-    spread_plans = {
-        **{
-            (f"ld_{k}", f"d_{k}"): RunPlan(
-                ch, shift=0, start=10 * k, dual_unit=False, end=10 * k + 5
-            )
-            for k in range(1, 6)
-        },
-        **{
-            (f"mm_{k}", f"p_{k}"): RunPlan(
-                ch, shift=0, start=100 * k - 90, dual_unit=True, end=100 * k
-            )
-            for k in range(1, 4)
-        },
-    }
-    spread = order_bundles((*((d,) for d in dmas), *((e,) for e in eaches)), spread_plans)
-    s_binds = [st.bind for st in spread if isinstance(st, Run | Each)]
-    assert s_binds[-1] == "e_3"
-    max_run = 0
-    cur_run = 0
-    for nm in s_binds:
-        cur_run = cur_run + 1 if nm is not None and nm.startswith("d_") else 0
-        max_run = max(max_run, cur_run)
-    assert max_run <= 2
 
 
 def test_cli_sram_reserve_tightens_dm_without_altering_floor(
@@ -2331,266 +2065,6 @@ def test_shift_carry_dm_wrap_enforces_peak_with_origin_dm() -> None:
     assert isinstance(verify(bad_out, sched, v_ir, Envelope(()), m), Err)
 
 
-def test_order_bundles_spaces_tensor_dmas_around_non_each_runs_and_post_each() -> None:
-    """`order_bundles` spaces tensor DMAs around ready runs and keeps post-`Each` DMAs after it."""
-    ch = Choice(
-        ChoiceId(0),
-        work.ComputeUnit.MAIN,
-        MemoryContention.UNCONTENDED,
-        work.MemorySpace.DM,
-        1,
-        False,
-        1,
-        (ShapeCost(Interval.ZERO),),
-    )
-    pos = (Index(var="l"),)
-    inter = Run(
-        bind="inter",
-        op="Inter",
-        named="inter",
-        position=pos,
-        operands=(),
-        output="inter",
-        dma=Dma.PCIE,
-    )
-    w0_next = Run(
-        bind="w0_next",
-        op="Load0",
-        named="w0",
-        position=(Index(var="l", shift=1),),
-        operands=(),
-        output="w0_next",
-        dma=Dma.TENSOR,
-    )
-    w1_dep = Run(
-        bind="w1",
-        op="Load1",
-        named="w1",
-        position=pos,
-        operands=(Operand(name="inter"),),
-        output="w1",
-        dma=Dma.TENSOR,
-    )
-    pre = Run(
-        bind="pre",
-        op="Pre",
-        named="pre",
-        position=pos,
-        operands=(Operand(name="inter"),),
-        output="pre",
-        tu=Tu.MAIN,
-    )
-    plans_dep = {
-        ("inter", "inter"): RunPlan(ch, shift=0, start=10, dual_unit=False, end=100),
-        ("w0", "w0"): RunPlan(ch, shift=1, start=100, dual_unit=False, end=120),
-        ("w1", "w1"): RunPlan(ch, shift=0, start=100, dual_unit=False, end=120),
-        ("pre", "pre"): RunPlan(ch, shift=0, start=100, dual_unit=False, end=150),
-    }
-    ordered_dep = order_bundles(((inter,), (w0_next,), (w1_dep,), (pre,)), plans_dep)
-    assert [st.bind for st in ordered_dep if isinstance(st, Run)] == [
-        "inter",
-        "w0_next",
-        "pre",
-        "w1",
-    ]
-
-    w1_indep = w1_dep.model_copy(update={"operands": ()})
-    plans_pcie = {
-        ("w0", "w0"): RunPlan(ch, shift=1, start=10, dual_unit=False, end=30),
-        ("w1", "w1"): RunPlan(ch, shift=0, start=15, dual_unit=False, end=35),
-        ("inter", "inter"): RunPlan(ch, shift=0, start=20, dual_unit=False, end=100),
-        ("pre", "pre"): RunPlan(ch, shift=0, start=100, dual_unit=False, end=150),
-    }
-    ordered_pcie = order_bundles(((w0_next,), (w1_indep,), (inter,), (pre,)), plans_pcie)
-    assert [st.bind for st in ordered_pcie if isinstance(st, Run)] == [
-        "w0_next",
-        "inter",
-        "w1",
-        "pre",
-    ]
-
-    att = Run(
-        bind="att",
-        op="Attn",
-        named="att",
-        position=(Index(var="l"), Index(var="h")),
-        operands=(),
-        output="att",
-        tu=Tu.MAIN,
-    )
-    e_att = Each(
-        axis="Head",
-        tile=None,
-        count="heads",
-        var="h",
-        carry="acc",
-        bind="att_out",
-        init="Carry::zero()",
-        result="att",
-        body=(att,),
-    )
-    plans_post = {
-        ("att", "att"): RunPlan(ch, shift=0, start=0, dual_unit=False, end=100),
-        ("w0", "w0"): RunPlan(ch, shift=1, start=100, dual_unit=False, end=120),
-    }
-    ordered_post = order_bundles(((e_att,), (w0_next,)), plans_post)
-    assert [st.bind for st in ordered_post if isinstance(st, Run | Each)] == ["att_out", "w0_next"]
-
-
-def test_order_bundles_pairs_async_dma_with_ready_each_before_swap() -> None:
-    """`order_bundles` pairs an async DMA with a ready independent `Each` ahead of a `Run`."""
-    pos = (Index(var="l"),)
-    ot_pos = (Index(var="l"), Index(var="ot"))
-    ch = Choice(
-        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
-    )
-    w_6 = Run(
-        bind="w_6", op="Load", named="lw_6", position=pos, operands=(), output="w_6", dma=Dma.TENSOR
-    )
-    w_next = Run(
-        bind="w_next",
-        op="Load",
-        named="lw_next",
-        position=(Index(var="l", shift=1),),
-        operands=(),
-        output="w_next",
-        dma=Dma.TENSOR,
-    )
-    swap = Run(
-        bind="gate_swap",
-        op="Swap",
-        named="sw_gate",
-        position=pos,
-        operands=(),
-        output="gate_swap",
-        tu=Tu.MAIN,
-    )
-
-    def make_each(idx: int, deps: tuple[str, ...]) -> Each:
-        acc = Operand(name=f"acc_{idx}")
-        ops = (*(Operand(name=d) for d in deps), acc)
-        body_r = Run(
-            bind=f"p_{idx}",
-            op="Contract",
-            named=f"mm_{idx}",
-            position=ot_pos,
-            operands=ops,
-            output=f"p_{idx}",
-            move_operands=(f"acc_{idx}",),
-            tu=Tu.MAIN,
-        )
-        return Each(
-            axis="OutTile",
-            tile=2,
-            count="ots",
-            var="ot",
-            carry=f"acc_{idx}",
-            bind=f"e_{idx}",
-            init="Carry::zero()",
-            result=f"p_{idx}",
-            body=(body_r,),
-        )
-
-    e_up = make_each(5, ())
-    e_down = make_each(6, ("gate_swap", "w_6"))
-    plans = {
-        ("lw_next", "w"): RunPlan(ch, shift=1, start=48, dual_unit=False, end=63),
-        ("lw_6", "w_6"): RunPlan(ch, shift=0, start=1168, dual_unit=False, end=1208),
-        ("sw_gate", "gate_swap"): RunPlan(ch, shift=0, start=1297, dual_unit=False, end=1301),
-        ("mm_5", "p_5"): RunPlan(ch, shift=0, start=1301, dual_unit=True, end=1430),
-        ("mm_6", "p_6"): RunPlan(ch, shift=0, start=1500, dual_unit=True, end=1620),
-    }
-    ordered = order_bundles(((w_6,), (swap,), (e_up,), (e_down,)), plans)
-    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
-    assert binds == ["w_6", "e_5", "gate_swap", "e_6"]
-
-    ordered_sh = order_bundles(((w_next,), (w_6,), (swap,), (e_up,), (e_down,)), plans)
-    sh_binds = [st.bind for st in ordered_sh if isinstance(st, Run | Each)]
-    assert sh_binds == ["w_6", "e_5", "gate_swap", "w_next", "e_6"]
-
-
-def test_order_bundles_defers_shifted_dma_past_tdma_run_to_overlap_each() -> None:
-    """`order_bundles` defers `shift>0` DMAs off TDMA `Run`s and onto an unshared `Each`."""
-    pos = (Index(var="l"),)
-    ot_pos = (Index(var="l"), Index(var="ot"))
-    ch = Choice(
-        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
-    )
-    w_next = Run(
-        bind="w_next",
-        op="Load",
-        named="lw_q",
-        position=(Index(var="l", shift=1),),
-        operands=(),
-        output="w_next",
-        dma=Dma.TENSOR,
-    )
-    kv = Run(
-        bind="kv",
-        op="KvWrite",
-        named="kv_wr",
-        position=pos,
-        operands=(Operand(name="k_in"),),
-        output="kv",
-        dma=Dma.TENSOR,
-    )
-    attn = Run(
-        bind="attn",
-        op="Attn",
-        named="attn",
-        position=pos,
-        operands=(Operand(name="kv"),),
-        output="attn",
-        tu=Tu.MAIN,
-    )
-    w_4 = Run(
-        bind="w_4", op="Load", named="lw_4", position=pos, operands=(), output="w_4", dma=Dma.TENSOR
-    )
-
-    def make_each(idx: int, deps: tuple[str, ...]) -> Each:
-        acc = Operand(name=f"acc_{idx}")
-        ops = (*(Operand(name=d) for d in deps), acc)
-        body_r = Run(
-            bind=f"p_{idx}",
-            op="Contract",
-            named=f"mm_{idx}",
-            position=ot_pos,
-            operands=ops,
-            output=f"p_{idx}",
-            move_operands=(f"acc_{idx}",),
-            tu=Tu.MAIN,
-        )
-        return Each(
-            axis="OutTile",
-            tile=2,
-            count="ots",
-            var="ot",
-            carry=f"acc_{idx}",
-            bind=f"e_{idx}",
-            init="Carry::zero()",
-            result=f"p_{idx}",
-            body=(body_r,),
-        )
-
-    e_o = make_each(3, ("attn",))
-    e_g = make_each(4, ("e_3", "w_4"))
-    plans = {
-        ("lw_q", "w"): RunPlan(ch, shift=1, start=15, dual_unit=False, end=30),
-        ("kv_wr", "kv"): RunPlan(ch, shift=0, start=196, dual_unit=False, end=201),
-        ("attn", "attn"): RunPlan(ch, shift=0, start=201, dual_unit=False, end=1032),
-        ("lw_4", "w_4"): RunPlan(ch, shift=0, start=1041, dual_unit=False, end=1081),
-        ("mm_3", "p_3"): RunPlan(ch, shift=0, start=1071, dual_unit=True, end=1114),
-        ("mm_4", "p_4"): RunPlan(ch, shift=0, start=1150, dual_unit=True, end=1280),
-    }
-    ordered = order_bundles(((w_next,), (kv,), (attn,), (w_4,), (e_o,), (e_g,)), plans)
-    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
-    assert binds == ["kv", "attn", "w_4", "e_3", "w_next", "e_4"]
-
-    ordered_no_each = order_bundles(((w_next,), (kv,), (attn,)), plans)
-    ne_binds = [st.bind for st in ordered_no_each if isinstance(st, Run | Each)]
-    assert ne_binds == ["kv", "attn", "w_next"]
-
-
 def test_solve_discovers_parallel_and_reduction_axis_splits() -> None:
     """`solve_best` discovers `split_axis` for parallel pipelining and reduction carry panels."""
     m = Machine()
@@ -2600,9 +2074,9 @@ def test_solve_discovers_parallel_and_reduction_axis_splits() -> None:
         name="w",
         scalar=Scalar.I8,
         chip=ONE,
-        cluster=ONE,
-        slice=ONE,
-        element=Pair(left=Symbol(symbol="Cols", size=4096), right=Broadcast(size=40 * 1024)),
+        cluster=Broadcast(size=2),
+        slice=Broadcast(size=256),
+        element=Pair(left=Symbol(symbol="Cols", size=4096), right=Broadcast(size=80)),
     )
     y_par = DmTensor(
         name="y",
@@ -2659,9 +2133,9 @@ def test_solve_discovers_parallel_and_reduction_axis_splits() -> None:
         name="w",
         scalar=Scalar.I8,
         chip=ONE,
-        cluster=ONE,
-        slice=ONE,
-        element=Pair(left=Symbol(symbol="K", size=4096), right=Broadcast(size=70 * 1024)),
+        cluster=Broadcast(size=2),
+        slice=Broadcast(size=256),
+        element=Pair(left=Symbol(symbol="K", size=4096), right=Broadcast(size=140)),
     )
     r_wk = Run(
         bind="w", op="LoadWt", named="lw", position=l_pos, operands=(), output="w",
@@ -2869,9 +2343,9 @@ def test_multiphase_and_untiled_barrier_fission() -> None:
     assert out_b.certificate.regimes[0].fission == ("att",)
     assert isinstance(verify(out_b, sched_b, v_b, env, m), Ok)
     assert ScheduleIr.model_validate_json(out_b.schedule.model_dump_json()) == out_b.schedule
-    src_b = schedule.render(out_b.schedule)
+    src_b = schedule.unquote(out_b.schedule)
     assert src_b.count("Tile<Row, 64>") == 2
-    assert "let att_hbm = layer_scope.run::<CrossAttn, _, _>((l,), (&row_out_p1, &kv));" in src_b
+    assert "let att_hbm = layer.run::<CrossAttn, _, _>((l,), (&row_out_p1, &kv));" in src_b
     assert "att_p2" in src_b and "m1_hbm" in src_b
 
 
@@ -2958,7 +2432,7 @@ def test_bidirectional_tile_candidates_scaling_and_render() -> None:
     }
     d8 = mm_chs[8].costs[0].duration.upper.microseconds / 8.0
     d16 = mm_chs[16].costs[0].duration.upper.microseconds / 4.0
-    assert d8 >= d16 * 0.95
+    assert d16 * 0.5 < d8 < d16
 
     for rows_pt, exp_tile in ((1, 8), (8, 8), (32, 32), (64, 64), (256, 256)):
         pt_env = Envelope((AxisRange("Row", range(rows_pt, rows_pt + 1)),))
@@ -3183,20 +2657,26 @@ def test_attention_to_attention_shift_cut_verify_solve_and_codegen() -> None:
     assert "let q_init = scope.run::<Rotary, _, _>((First,), &qkv_init);" in src
     assert (
         "let (layer_out, q_last) = scope.each::<Layer, _, _>("
-        "ValidCount::new(layers.get().saturating_sub(1), layers.name()), (h, q_init), " in src
+        "ValidCount::new({ let n = layers.get().div_ceil(1); "
+        "if n > 1 { n - 1 } else { 0 } }, layers.name()), (h, q_init), " in src
     )
-    assert "|layer_scope, l, (h, q)|" in src
-    assert "let xn_next = layer_scope.run::<RmsNorm, _, _>((l + Shift::<1>,), &h_next);" in src
+    assert "|layer, l, (h, q)|" in src
+    assert "let xn_next = layer.run::<RmsNorm, _, _>((l + Shift::<1>,), &h_next);" in src
     assert (
-        "let qkv_next = layer_scope.run::<QkvProj, _, _>((l + Shift::<1>,), (&xn_next, &wq_next));"
+        "let qkv_next = layer.run::<QkvProj, _, _>((l + Shift::<1>,), (&xn_next, &wq_next));" in src
+    )
+    assert "let q_next = layer.run::<Rotary, _, _>((l + Shift::<1>,), &qkv_next);" in src
+    assert "(h_next, q_next)" in src
+    last_l = (
+        "Index::<Layer, 0>::new({ let n = layers.get().div_ceil(1); "
+        "if n > 1 { n - 1 } else { 0 } })"
+    )
+    assert f"let a_last = scope.run::<Attention, _, _>(({last_l},), &q_last);" in src
+    assert (
+        f"let h_next_last = scope.run::<Mlp, _, _>(({last_l},), (&o_last, &wm_last, &layer_out));"
         in src
     )
-    assert "let q_next = layer_scope.run::<Rotary, _, _>((l + Shift::<1>,), &qkv_next);" in src
-    assert "(h_next, q_next)" in src
-    assert "let a_last = scope.run::<Attention, _, _>((Last,), &q_last);" in src
-    assert (
-        "let h_next_last = scope.run::<Mlp, _, _>((Last,), (&o_last, &wm_last, &layer_out));" in src
-    )
+    assert "saturating_sub" not in src and "(Last,)" not in src
     assert "let out_f = scope.run::<FinalNorm, _, _>((First,), &h_next_last);" in src
     assert "xn_last" not in src and "qkv_last" not in src and "wq_last" not in src
     assert ScheduleIr.model_validate_json(a2a_sched.model_dump_json()) == a2a_sched
@@ -3273,91 +2753,12 @@ def test_tiled_panel_shift_with_operands_pipelines_and_verifies() -> None:
     src = schedule.render(out.schedule)
     assert "let x_init = scope.run::<LoadPanel, _, _>((First,), &inp);" in src
     assert "t + Shift::<1>" in src
-    assert "let out_last = scope.run::<StorePanel, _, _>((Last,), (&y_last, &row_out));" in src
-    assert ScheduleIr.model_validate_json(out.schedule.model_dump_json()) == out.schedule
-
-
-def test_order_bundles_prevents_tdma_fifo_hol_blocking() -> None:
-    """Critical-path TDMA exchanges/activations preempt downstream weight prefetches on TDMA."""
-    pos = (Index(var="l"),)
-    ot_pos = (Index(var="l"), Index(var="ot"))
-    ch = Choice(
-        ChoiceId(0), work.ComputeUnit.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM
+    last_r = (
+        "Index::<Row, 0>::new({ let n = rows.get().div_ceil(16); if n > 1 { n - 1 } else { 0 } })"
     )
-
-    def make_each(idx: int, deps: tuple[str, ...]) -> Each:
-        acc = Operand(name=f"acc_{idx}")
-        ops = (*(Operand(name=d) for d in deps), acc)
-        body_r = Run(
-            bind=f"p_{idx}",
-            op="Contract",
-            named=f"mm_{idx}",
-            position=ot_pos,
-            operands=ops,
-            output=f"p_{idx}",
-            move_operands=(f"acc_{idx}",),
-            tu=Tu.MAIN,
-        )
-        return Each(
-            axis="OutTile",
-            tile=2,
-            count="ots",
-            var="ot",
-            carry=f"acc_{idx}",
-            bind=f"e_{idx}",
-            init="Carry::zero()",
-            result=f"p_{idx}",
-            body=(body_r,),
-        )
-
-    w_gate = Run(
-        bind="w_gate", op="Load", named="lw_g", position=pos, operands=(), output="w_gate",
-        dma=Dma.TENSOR,
-    )  # fmt: skip
-    o_swap = Run(
-        bind="o_swap", op="Swap", named="sw_o", position=pos,
-        operands=(Operand(name="o_tile"),), output="o_swap", exec_method=ClusterSwapMethod(),
-    )  # fmt: skip
-    resid = Run(
-        bind="resid", op="Add", named="add", position=pos,
-        operands=(Operand(name="o_swap"),), output="resid", tu=Tu.MAIN,
-    )  # fmt: skip
-    act_mlp = Run(
-        bind="act_mlp", op="Multicast", named="mc_mlp", position=pos,
-        operands=(Operand(name="resid"),), output="act_mlp", dma=Dma.TENSOR,
-    )  # fmt: skip
-    e_gate = make_each(4, ("act_mlp", "w_gate"))
-    plans_swap = {
-        ("lw_g", "w_gate"): RunPlan(ch, shift=0, start=300, dual_unit=False, end=343),
-        ("sw_o", "o_swap"): RunPlan(ch, shift=0, start=305, dual_unit=False, end=315),
-        ("add", "resid"): RunPlan(ch, shift=0, start=315, dual_unit=False, end=325),
-        ("mc_mlp", "act_mlp"): RunPlan(ch, shift=0, start=325, dual_unit=False, end=335),
-        ("mm_4", "p_4"): RunPlan(ch, shift=0, start=350, dual_unit=True, end=380),
-    }
-    ordered = order_bundles(((w_gate,), (o_swap,), (resid,), (act_mlp,), (e_gate,)), plans_swap)
-    binds = [st.bind for st in ordered if isinstance(st, Run | Each)]
-    assert binds.index("o_swap") < binds.index("w_gate")
-    assert binds == ["o_swap", "w_gate", "resid", "act_mlp", "e_4"]
-
-    w_q = Run(
-        bind="w_q", op="Load", named="lw_q", position=pos, operands=(), output="w_q",
-        dma=Dma.TENSOR,
-    )  # fmt: skip
-    act_qkv = Run(
-        bind="act_qkv", op="Multicast", named="mc_qkv", position=pos,
-        operands=(Operand(name="q_in"),), output="act_qkv", dma=Dma.TENSOR,
-    )  # fmt: skip
-    e_k = make_each(1, ("act_qkv",))
-    e_q = make_each(2, ("act_qkv", "w_q"))
-    plans_act = {
-        ("lw_q", "w_q"): RunPlan(ch, shift=0, start=10, dual_unit=False, end=25),
-        ("mc_qkv", "act_qkv"): RunPlan(ch, shift=0, start=12, dual_unit=False, end=18),
-        ("mm_1", "p_1"): RunPlan(ch, shift=0, start=20, dual_unit=True, end=30),
-        ("mm_2", "p_2"): RunPlan(ch, shift=0, start=35, dual_unit=True, end=50),
-    }
-    ordered_act = order_bundles(((w_q,), (act_qkv,), (e_k,), (e_q,)), plans_act)
-    act_binds = [st.bind for st in ordered_act if isinstance(st, Run | Each)]
-    assert act_binds == ["act_qkv", "w_q", "e_1", "e_2"]
+    assert f"let out_last = scope.run::<StorePanel, _, _>(({last_r},), (&y_last, &row_out));" in src
+    assert "saturating_sub" not in src and "(Last,)" not in src
+    assert ScheduleIr.model_validate_json(out.schedule.model_dump_json()) == out.schedule
 
 
 def test_cpsat_chooses_outcluster_act_in_trf_and_clusterswap_only_on_k_split() -> None:
@@ -3568,7 +2969,7 @@ def test_nested_each_len3_outer_shift_attention_cut() -> None:
         output="qt",
         move_operands=("q_acc",),
         axes=(("Row", IteratorKind.PARALLEL), ("OutTile", IteratorKind.PARALLEL)),
-        tu=Tu.MAIN,
+        tu=Tu.SUB,
     )
     e_ot = Each(
         axis="OutTile",
@@ -3642,7 +3043,7 @@ def test_nested_each_len3_outer_shift_attention_cut() -> None:
         work.Graph(
             (
                 work.Hbm("lw_q", 16 * 1024 * 1024, 256, READ, work.Engine.TDMA),
-                work.Dpe("q_mm", 20 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Ve("q_mm", 3 * 10**8, 2, work.ComputeUnit.MAIN),
                 work.Dpe("attn", 20 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
                 work.Dpe("mlp", 20 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN),
             ),
@@ -3666,131 +3067,6 @@ def test_nested_each_len3_outer_shift_attention_cut() -> None:
     assert "q_out_init" in src and "q_out_next" in src and "l + Shift::<1>" in src
     assert "ao_last" in src and "ho_last" in src
     assert ScheduleIr.model_validate_json(out.schedule.model_dump_json()) == out.schedule
-
-
-def test_order_bundles_pcie_window_largest_dma_and_shifted_drain() -> None:
-    """`Dma.PCIE` windows prioritize largest ready `Dma.TENSOR` loads and drain `shift=1` tails."""
-    pos = (Index(var="l"),)
-    shift_pos = (Index(var="l", shift=1),)
-
-    def make_choice(dm_bytes: int) -> Choice:
-        return Choice(
-            ChoiceId(0),
-            work.ComputeUnit.MAIN,
-            MemoryContention.UNCONTENDED,
-            work.MemorySpace.DM,
-            1,
-            False,
-            1,
-            (ShapeCost(Interval.ZERO, out_dm=dm_bytes),),
-        )
-
-    ch0 = make_choice(0)
-    pcie_a = Run(
-        bind="pcie_a", op="LinkA", named="pcie_a", position=pos, operands=(),
-        output="pcie_a", dma=Dma.PCIE,
-    )  # fmt: skip
-    w_loc = Run(
-        bind="w_loc", op="Load", named="w_loc", position=pos, operands=(),
-        output="w_loc", dma=Dma.TENSOR,
-    )  # fmt: skip
-    sh_a = Run(
-        bind="sh_a", op="SharedA", named="sh_a", position=pos, operands=(Operand(name="w_loc"),),
-        output="sh_a", tu=Tu.MAIN,
-    )  # fmt: skip
-    w_small = Run(
-        bind="w_small", op="Load", named="w_small", position=pos, operands=(),
-        output="w_small", dma=Dma.TENSOR,
-    )  # fmt: skip
-    w_med = Run(
-        bind="w_med", op="Load", named="w_med", position=pos, operands=(),
-        output="w_med", dma=Dma.TENSOR,
-    )  # fmt: skip
-    w_big = Run(
-        bind="w_big", op="Load", named="w_big", position=pos, operands=(),
-        output="w_big", dma=Dma.TENSOR,
-    )  # fmt: skip
-    write_a = Run(
-        bind="write_a", op="WriteA", named="write_a", position=pos,
-        operands=(Operand(name="pcie_a"), Operand(name="sh_a")), output="write_a", tu=Tu.MAIN,
-    )  # fmt: skip
-    post_a = Run(
-        bind="post_a", op="PostA", named="post_a", position=pos, operands=(),
-        output="post_a", tu=Tu.MAIN,
-    )  # fmt: skip
-    plans_a = {
-        ("pcie_a", "pcie_a"): RunPlan(ch0, shift=0, start=0, dual_unit=False, end=120),
-        ("w_loc", "w_loc"): RunPlan(
-            make_choice(8 << 20), shift=0, start=2, dual_unit=False, end=10
-        ),
-        ("sh_a", "sh_a"): RunPlan(ch0, shift=0, start=10, dual_unit=False, end=25),
-        ("w_small", "w_small"): RunPlan(
-            make_choice(512 << 10), shift=0, start=1, dual_unit=False, end=3
-        ),
-        ("w_med", "w_med"): RunPlan(
-            make_choice(8 << 20), shift=0, start=30, dual_unit=False, end=38
-        ),
-        ("w_big", "w_big"): RunPlan(
-            make_choice(32 << 20), shift=0, start=40, dual_unit=False, end=70
-        ),
-        ("write_a", "write_a"): RunPlan(ch0, shift=0, start=120, dual_unit=False, end=125),
-        ("post_a", "post_a"): RunPlan(ch0, shift=0, start=200, dual_unit=False, end=240),
-    }
-    ordered_a = order_bundles(
-        ((pcie_a,), (w_small,), (w_loc,), (sh_a,), (w_med,), (w_big,), (write_a,), (post_a,)),
-        plans_a,
-    )
-    binds_a = [st.bind for st in ordered_a if isinstance(st, Run)]
-    assert binds_a.index("pcie_a") < binds_a.index("w_big") < binds_a.index("write_a")
-    assert binds_a.index("w_big") < binds_a.index("w_med") < binds_a.index("w_small")
-    assert binds_a.index("sh_a") < binds_a.index("write_a") < binds_a.index("post_a")
-
-    pcie_b = Run(
-        bind="pcie_b", op="LinkB", named="pcie_b", position=pos, operands=(),
-        output="pcie_b", dma=Dma.PCIE,
-    )  # fmt: skip
-    sh_b = Run(
-        bind="sh_b", op="SharedB", named="sh_b", position=pos, operands=(),
-        output="sh_b", tu=Tu.MAIN,
-    )  # fmt: skip
-    write_b = Run(
-        bind="write_b", op="WriteB", named="write_b", position=pos,
-        operands=(Operand(name="pcie_b"), Operand(name="sh_b")), output="write_b", tu=Tu.MAIN,
-    )  # fmt: skip
-    w_next_big = Run(
-        bind="w_next_big", op="Load", named="w_nb", position=shift_pos, operands=(),
-        output="w_next_big", dma=Dma.TENSOR,
-    )  # fmt: skip
-    w_next_small = Run(
-        bind="w_next_small", op="Load", named="w_ns", position=shift_pos, operands=(),
-        output="w_next_small", dma=Dma.TENSOR,
-    )  # fmt: skip
-    w_next_late = Run(
-        bind="w_next_late", op="Load", named="w_nl", position=shift_pos, operands=(),
-        output="w_next_late", dma=Dma.TENSOR,
-    )  # fmt: skip
-    plans_b = {
-        ("pcie_b", "pcie_b"): RunPlan(ch0, shift=0, start=0, dual_unit=False, end=120),
-        ("sh_b", "sh_b"): RunPlan(ch0, shift=0, start=5, dual_unit=False, end=20),
-        ("w_nb", "w_next_big"): RunPlan(
-            make_choice(32 << 20), shift=1, start=30, dual_unit=False, end=60
-        ),
-        ("w_ns", "w_next_small"): RunPlan(
-            make_choice(4 << 20), shift=1, start=121, dual_unit=False, end=124
-        ),
-        ("w_nl", "w_next_late"): RunPlan(
-            make_choice(4 << 20), shift=1, start=125, dual_unit=False, end=130
-        ),
-        ("write_b", "write_b"): RunPlan(ch0, shift=0, start=120, dual_unit=False, end=125),
-    }
-    ordered_b = order_bundles(
-        ((pcie_b,), (sh_b,), (w_next_big,), (w_next_small,), (w_next_late,), (write_b,)),
-        plans_b,
-    )
-    binds_b = [st.bind for st in ordered_b if isinstance(st, Run)]
-    assert binds_b.index("pcie_b") < binds_b.index("w_next_big") < binds_b.index("write_b")
-    assert binds_b.index("w_next_big") < binds_b.index("w_next_small") < binds_b.index("write_b")
-    assert binds_b.index("write_b") < binds_b.index("w_next_late")
 
 
 def test_nested_hybrid_each_shift_and_hoisted_weight_scope() -> None:
@@ -4035,7 +3311,7 @@ def test_branch_else_body_preserved_in_loops_and_shift() -> None:
         bind="sub_out", init="()", result="()", body=(branch,),
     )  # fmt: skip
     choice_zero = Choice(
-        ChoiceId(0), Tu.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM, 1, False, 1, (), 64
+        ChoiceId(0), Tu.MAIN, MemoryContention.UNCONTENDED, work.MemorySpace.DM, 1, False, 1, ()
     )
     plans_both = {
         ("op_a", "a"): RunPlan(choice_zero, shift=1, start=0, dual_unit=False, end=10),
@@ -4047,63 +3323,6 @@ def test_branch_else_body_preserved_in_loops_and_shift() -> None:
         ("op_b", "b"): RunPlan(choice_zero, shift=1, start=0, dual_unit=False, end=10),
     }
     assert is_shifted_each(inner, plans_all)
-
-
-def test_order_bundles_pcie_preempts_shifted_compute_and_dma() -> None:
-    """`PdmaMethod` launches ahead of ready `shift=1` compute and `shift=1` TDMA loads."""
-    pos1 = (Index(var="l", shift=1),)
-    ch0 = Choice(
-        ChoiceId(0),
-        work.ComputeUnit.MAIN,
-        MemoryContention.UNCONTENDED,
-        work.MemorySpace.DM,
-        1,
-        False,
-        1,
-        (ShapeCost(Interval.ZERO),),
-    )
-    w_hc = Run(
-        bind="w_hc_next", op="LoadHc", named="w_hc", position=pos1, operands=(),
-        output="w_hc_next", dma=Dma.TENSOR,
-    )  # fmt: skip
-    prod = Run(
-        bind="prod_next", op="ProdOp", named="prod", position=pos1, operands=(),
-        output="prod_next", tu=Tu.MAIN,
-    )  # fmt: skip
-    sib = Run(
-        bind="sib_next", op="SiblingComp", named="sib", position=pos1, operands=(),
-        output="sib_next", tu=Tu.MAIN,
-    )  # fmt: skip
-    pcie = Run(
-        bind="pcie_next", op="PcieLink", named="pcie", position=pos1,
-        operands=(Operand(name="prod_next"),), output="pcie_next", dma=Dma.PCIE,
-    )  # fmt: skip
-    bar = Run(
-        bind="bar_next", op="Barrier", named="bar", position=pos1,
-        operands=(Operand(name="pcie_next"), Operand(name="sib_next")),
-        output="bar_next", tu=Tu.MAIN,
-    )  # fmt: skip
-    plans_eq = {
-        ("w_hc", "w_hc"): RunPlan(ch0, shift=1, start=100, dual_unit=False, end=105),
-        ("prod", "prod"): RunPlan(ch0, shift=1, start=0, dual_unit=False, end=100),
-        ("sib", "sib"): RunPlan(ch0, shift=1, start=100, dual_unit=False, end=120),
-        ("pcie", "pcie"): RunPlan(ch0, shift=1, start=100, dual_unit=False, end=210),
-        ("bar", "bar"): RunPlan(ch0, shift=1, start=210, dual_unit=False, end=215),
-    }
-    ordered_eq = order_bundles(((w_hc,), (prod,), (sib,), (pcie,), (bar,)), plans_eq)
-    binds_eq = [s.bind for s in ordered_eq if isinstance(s, Run)]
-    assert binds_eq.index("pcie_next") < binds_eq.index("sib_next") < binds_eq.index("bar_next")
-    assert binds_eq.index("pcie_next") < binds_eq.index("w_hc_next")
-
-    plans_early = {
-        **plans_eq,
-        ("sib", "sib"): RunPlan(ch0, shift=1, start=95, dual_unit=False, end=115),
-        ("w_hc", "w_hc"): RunPlan(ch0, shift=1, start=98, dual_unit=False, end=102),
-    }
-    ordered_early = order_bundles(((w_hc,), (prod,), (sib,), (pcie,), (bar,)), plans_early)
-    binds_early = [s.bind for s in ordered_early if isinstance(s, Run)]
-    assert binds_early.index("pcie_next") < binds_early.index("sib_next")
-    assert binds_early.index("pcie_next") < binds_early.index("w_hc_next")
 
 
 def test_pipelined_each_count_decrement_and_tie_breaker() -> None:
@@ -4182,189 +3401,12 @@ def test_pipelined_each_count_decrement_and_tie_breaker() -> None:
         body=(tiled_cut,),
     )
     tiled_src = schedule.render(tiled_sched)
-    assert "ValidCount::new(rows.get().saturating_sub(16), rows.name())" in tiled_src
+    assert (
+        "ValidCount::new({ let n = rows.get().div_ceil(1); "
+        "if n > 16 { n - 16 } else { 0 } }, rows.name())" in tiled_src
+    )
+    assert "saturating_sub" not in tiled_src
     assert ScheduleIr.model_validate_json(tiled_sched.model_dump_json()) == tiled_sched
-
-
-def test_order_bundles_pcie_window_tdma_before_sibling_and_sub_after_tdma() -> None:
-    """Open `PdmaMethod` windows emit ready `TdmaMethod` before sibling `MAIN` and `SUB`."""
-    position = (Index(var="l"),)
-    shifted_position = (Index(var="l", shift=1),)
-
-    def make_choice(dm_bytes: int, unit: work.ComputeUnit = work.ComputeUnit.MAIN) -> Choice:
-        return Choice(
-            ChoiceId(0),
-            unit,
-            MemoryContention.UNCONTENDED,
-            work.MemorySpace.DM,
-            1,
-            False,
-            1,
-            (ShapeCost(Interval.ZERO, out_dm=dm_bytes),),
-        )
-
-    zero_choice = make_choice(0)
-    pcie_run = Run(
-        bind="pcie_run", op="LinkPcie", named="pcie_run", position=position, operands=(),
-        output="pcie_run", dma=Dma.PCIE,
-    )  # fmt: skip
-    local_load = Run(
-        bind="local_load", op="LoadLocal", named="local_load", position=position, operands=(),
-        output="local_load", dma=Dma.TENSOR,
-    )  # fmt: skip
-    sibling_main = Run(
-        bind="sibling_main", op="SiblingMain", named="sibling_main", position=position,
-        operands=(Operand(name="local_load"),), output="sibling_main", tu=Tu.MAIN,
-    )  # fmt: skip
-    large_load = Run(
-        bind="large_load", op="LoadLarge", named="large_load", position=position, operands=(),
-        output="large_load", dma=Dma.TENSOR,
-    )  # fmt: skip
-    medium_load = Run(
-        bind="medium_load", op="LoadMedium", named="medium_load", position=position, operands=(),
-        output="medium_load", dma=Dma.TENSOR,
-    )  # fmt: skip
-    shifted_load = Run(
-        bind="shifted_load_next", op="LoadShifted", named="shifted_load",
-        position=shifted_position, operands=(), output="shifted_load_next", dma=Dma.TENSOR,
-    )  # fmt: skip
-    barrier_run = Run(
-        bind="barrier_run", op="WriteBarrier", named="barrier_run", position=position,
-        operands=(Operand(name="pcie_run"), Operand(name="sibling_main")),
-        output="barrier_run", tu=Tu.MAIN,
-    )  # fmt: skip
-    window_plans = {
-        ("pcie_run", "pcie_run"): RunPlan(zero_choice, shift=0, start=0, dual_unit=False, end=160),
-        ("local_load", "local_load"): RunPlan(
-            make_choice(8 << 20), shift=0, start=0, dual_unit=False, end=8
-        ),
-        ("sibling_main", "sibling_main"): RunPlan(
-            zero_choice, shift=0, start=8, dual_unit=False, end=108
-        ),
-        ("large_load", "large_load"): RunPlan(
-            make_choice(32 << 20), shift=0, start=20, dual_unit=False, end=50
-        ),
-        ("medium_load", "medium_load"): RunPlan(
-            make_choice(8 << 20), shift=0, start=12, dual_unit=False, end=20
-        ),
-        ("shifted_load", "shifted_load"): RunPlan(
-            make_choice(16 << 20), shift=1, start=50, dual_unit=False, end=65
-        ),
-        ("barrier_run", "barrier_run"): RunPlan(
-            zero_choice, shift=0, start=160, dual_unit=False, end=165
-        ),
-    }
-    ordered_window = order_bundles(
-        (
-            (pcie_run,),
-            (local_load,),
-            (sibling_main,),
-            (medium_load,),
-            (large_load,),
-            (shifted_load,),
-            (barrier_run,),
-        ),
-        window_plans,
-    )
-    window_binds = [step.bind for step in ordered_window if isinstance(step, Run)]
-    assert window_binds == [
-        "pcie_run",
-        "local_load",
-        "large_load",
-        "shifted_load_next",
-        "medium_load",
-        "sibling_main",
-        "barrier_run",
-    ]
-
-    early_sibling = sibling_main.model_copy(update={"operands": ()})
-    early_plans = {
-        ("pcie_run", "pcie_run"): RunPlan(
-            zero_choice, shift=0, start=100, dual_unit=False, end=220
-        ),
-        ("sibling_main", "sibling_main"): RunPlan(
-            zero_choice, shift=0, start=10, dual_unit=False, end=30
-        ),
-        ("shifted_load", "shifted_load"): RunPlan(
-            make_choice(32 << 20), shift=1, start=130, dual_unit=False, end=160
-        ),
-        ("barrier_run", "barrier_run"): RunPlan(
-            zero_choice, shift=0, start=220, dual_unit=False, end=225
-        ),
-    }
-    ordered_early = order_bundles(
-        ((early_sibling,), (pcie_run,), (shifted_load,), (barrier_run,)), early_plans
-    )
-    early_binds = [step.bind for step in ordered_early if isinstance(step, Run)]
-    assert early_binds == ["pcie_run", "shifted_load_next", "sibling_main", "barrier_run"]
-
-    sub_choice = make_choice(0, work.ComputeUnit.SUB)
-    sub_direct = Run(
-        bind="sub_stage", op="StageSub", named="sub_stage", position=position, operands=(),
-        output="sub_stage", tu=Tu.SUB,
-    )  # fmt: skip
-    sub_switch = Run(
-        bind="sub_switch", op="StageSwitch", named="sub_switch", position=position, operands=(),
-        output="sub_switch", exec_method=SwitchMethod(tu=Tu.SUB, switch=Forwarding()),
-    )  # fmt: skip
-    tdma_load = Run(
-        bind="tdma_load", op="LoadAct", named="tdma_load", position=position, operands=(),
-        output="tdma_load", dma=Dma.TENSOR,
-    )  # fmt: skip
-    tdma_late = Run(
-        bind="tdma_late", op="LoadLate", named="tdma_late", position=position, operands=(),
-        output="tdma_late", dma=Dma.TENSOR,
-    )  # fmt: skip
-    consumer_main = Run(
-        bind="consumer_main", op="Consume", named="consumer_main", position=position,
-        operands=(Operand(name="sub_stage"), Operand(name="tdma_load")),
-        output="consumer_main", tu=Tu.MAIN,
-    )  # fmt: skip
-    late_consumer = Run(
-        bind="late_consumer", op="ConsumeLate", named="late_consumer", position=position,
-        operands=(Operand(name="consumer_main"), Operand(name="tdma_late")),
-        output="late_consumer", tu=Tu.MAIN,
-    )  # fmt: skip
-    sub_plans = {
-        ("sub_stage", "sub_stage"): RunPlan(sub_choice, shift=0, start=0, dual_unit=False, end=10),
-        ("tdma_load", "tdma_load"): RunPlan(
-            make_choice(8 << 20), shift=0, start=5, dual_unit=False, end=25
-        ),
-        ("tdma_late", "tdma_late"): RunPlan(
-            make_choice(8 << 20), shift=0, start=8, dual_unit=False, end=16
-        ),
-        ("consumer_main", "consumer_main"): RunPlan(
-            zero_choice, shift=0, start=50, dual_unit=False, end=80
-        ),
-        ("late_consumer", "late_consumer"): RunPlan(
-            zero_choice, shift=0, start=120, dual_unit=False, end=140
-        ),
-    }
-    ordered_sub = order_bundles(
-        ((sub_direct,), (tdma_load,), (tdma_late,), (consumer_main,), (late_consumer,)),
-        sub_plans,
-    )
-    sub_binds = [step.bind for step in ordered_sub if isinstance(step, Run)]
-    assert sub_binds.index("tdma_load") < sub_binds.index("sub_stage")
-    assert sub_binds.index("sub_stage") < sub_binds.index("tdma_late")
-
-    switch_consumer = consumer_main.model_copy(
-        update={"operands": (Operand(name="sub_switch"), Operand(name="tdma_load"))}
-    )
-    switch_plans = {
-        ("sub_switch", "sub_switch"): RunPlan(
-            sub_choice, shift=0, start=0, dual_unit=False, end=10
-        ),
-        ("tdma_load", "tdma_load"): RunPlan(
-            make_choice(8 << 20), shift=0, start=5, dual_unit=False, end=25
-        ),
-        ("consumer_main", "consumer_main"): RunPlan(
-            zero_choice, shift=0, start=50, dual_unit=False, end=80
-        ),
-    }
-    ordered_switch = order_bundles(((sub_switch,), (tdma_load,), (switch_consumer,)), switch_plans)
-    switch_binds = [step.bind for step in ordered_switch if isinstance(step, Run)]
-    assert switch_binds == ["tdma_load", "sub_switch", "consumer_main"]
 
 
 def test_render_shift_carry_scaled_and_sequencer_calls() -> None:
@@ -4437,12 +3479,12 @@ def test_render_shift_carry_scaled_and_sequencer_calls() -> None:
     assert "x: S::Handle<mapping::OutputHbm>" in sig
     assert "state: S::Handle<mapping::StateHbm>" in sig
     assert 'let w_init = scope.load::<"wt", _, WtDm, _>((First,));' in src
-    assert 'let w_next = block_scope.load::<"wt", _, WtDm, _>((b + Shift::<1>,));' in src
+    assert 'let w_next = block.load::<"wt", _, WtDm, _>((b + Shift::<1>,));' in src
     assert "(w_init, w_scales_init)" not in src
     assert "(w_next, w_scales_next)" not in src
-    assert "block_scope.run_at((b,), LoadRow::<Tile64>::new(), &x)" in src
-    assert "block_scope.run2((b,), Contract::<OutDm<Tile64>>::new(), &h, &w)" in src
-    assert "block_scope.run2_at((b,), StoreRow::<Tile64>::new(), &z, &x)" in src
+    assert "block.run_at((b,), LoadRow::<Tile64>::new(), &x)" in src
+    assert "block.run2((b,), Contract::<OutDm<Tile64>>::new(), &h, &w)" in src
+    assert "block.run2_at((b,), StoreRow::<Tile64>::new(), &z, &x)" in src
 
 
 def test_multiblock_envelope_verify_and_hierarchy_period_floor() -> None:
@@ -4581,608 +3623,3 @@ def test_dead_branch_pruning_and_inner_index_hoist_guard() -> None:
     sites, _, _ = loops.collect_sites((e_row,), (("Row", "rows", 512), ("PairGroup", "pgs", 16)))
     pg_site = next(s for s in sites if s.run.named == "lg")
     assert pg_site.hoist_kind == loops.HoistKind.NONE
-
-
-def test_one_trip_tile_elision_preserves_first_coord_for_indexed_calls() -> None:
-    """Eliding a 1-trip tiled `Each` replaces `t` with `First` (`At<0>`) only on `*_at` calls."""
-    el_hbm = Pair(left=Symbol(symbol="Row", size=8), right=Broadcast(size=64))
-    x_hbm = HbmTensor(name="x", scalar=Scalar.BF16, chip=ONE, element=el_hbm)
-    st_hbm = HbmTensor(name="kv", scalar=Scalar.BF16, chip=ONE, element=Broadcast(size=64))
-    ar = (("Row", IteratorKind.PARALLEL),)
-    pos3 = (Index(var="b"), Index(var="g"), Index(var="t"))
-    r_ld = Run(
-        bind="ld_row", op="LoadRow<Tile8>", named="ld_row", position=pos3,
-        operands=(Operand(name="x"),), output="ld_row", axes=ar, dma=Dma.TENSOR, call="run_at",
-    )  # fmt: skip
-    r_wt = Run(
-        bind="wt_0", op="LoadWt", named="wt_0", position=(Index(var="b"), Index(var="g")),
-        operands=(), output="wt_0", dma=Dma.TENSOR, call="load", leaf="wt", type_args=("WtDm",),
-    )  # fmt: skip
-    r_nm = Run(
-        bind="norm_1", op="Norm", named="norm_1", position=pos3,
-        operands=(Operand(name="ld_row"), Operand(name="wt_0")), output="norm_1", axes=ar,
-        tu=Tu.MAIN, call="run2",
-    )  # fmt: skip
-    r_at = Run(
-        bind="attn_2", op="Attn<Tile8>", named="attn_2", position=pos3,
-        operands=(Operand(name="norm_1"), Operand(name="kv")), output="attn_2", axes=ar,
-        tu=Tu.MAIN, call="run4_at",
-    )  # fmt: skip
-    r_st = Run(
-        bind="st_row", op="StoreRow<Tile8>", named="st_row", position=pos3,
-        operands=(Operand(name="attn_2"), Operand(name="x")), output="st_row", axes=ar,
-        dma=Dma.TENSOR, call="run2_at",
-    )  # fmt: skip
-    e_row = Each(
-        axis="Row", tile=8, count="rows", var="t", carry="x", bind="t_out", init="x",
-        result="st_row", body=(r_ld, r_wt, r_nm, r_at, r_st),
-    )  # fmt: skip
-    e_sub = Each(
-        axis="Sub", tile=None, count="subs", var="g", carry="x", bind="g_out", init="x",
-        result="t_out", body=(e_row,),
-    )  # fmt: skip
-    e_blk = Each(
-        axis="Block", tile=None, count="blocks", var="b", carry="x", bind="b_out", init="x",
-        result="g_out", body=(e_sub,),
-    )  # fmt: skip
-    sched = ScheduleIr(
-        family="unit::indexed_elide",
-        chips=1,
-        counts=(("Block", "blocks", 2), ("Sub", "subs", 3), ("Row", "rows", 8)),
-        tensors=(
-            x_hbm,
-            st_hbm,
-            dm_tensor("ld_row", 512),
-            dm_tensor("wt_0", 512),
-            dm_tensor("norm_1", 512),
-            dm_tensor("attn_2", 512),
-            x_hbm.model_copy(update={"name": "st_row"}),
-        ),  # fmt: skip
-        body=(e_blk,),
-    )
-    v_ir = VisaIr(
-        "indexed_elide",
-        1,
-        work.Graph(
-            (
-                work.Hbm("ld_row", 1024, 256, READ, work.Engine.TDMA),
-                work.Hbm("wt_0", 4096, 256, READ, work.Engine.TDMA),
-                work.Dpe("norm_1", 10**7, Scalar.BF16, work.ComputeUnit.MAIN),
-                work.Dpe("attn_2", 10**7, Scalar.BF16, work.ComputeUnit.MAIN),
-                work.Hbm("st_row", 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
-            ),
-            (),
-        ),
-    )
-    env = Envelope((AxisRange("Row", range(1, 9)),))
-    out = solve(sched, v_ir, env, Machine(), Duration.parse("3s"))
-    assert isinstance(out, Optimal | Bounded)
-    assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
-    src = schedule.render(out.schedule)
-    assert "run_at((b, g, First), LoadRow::<Tile8>::new(), &x)" in src
-    assert "run4_at((b, g, First), Attn::<Tile8>::new(), &norm_1, &kv)" in src
-    assert "run2_at((b, g, First), StoreRow::<Tile8>::new(), &attn_2, &x)" in src
-    assert "run2((b, g), Norm::new(), &ld_row, &wt_0)" in src
-    assert 'load::<"wt", _, WtDm, _>((b, g))' in src
-
-
-def test_fission_with_one_trip_collapse_omits_unused_split_params() -> None:
-    """Collapsing 1-trip fissioned loops never leaks synthetic `*_p1` HBM handles into `forward`."""
-    el_hbm = Pair(left=Symbol(symbol="Row", size=8), right=Broadcast(size=64))
-    x_hbm = HbmTensor(name="x", scalar=Scalar.BF16, chip=ONE, element=el_hbm)
-    ar = (("Row", IteratorKind.PARALLEL),)
-    pos = (Index(var="t"),)
-    r_ld = Run(
-        bind="ld_0", op="LoadRow::<Tile8>", named="ld_0", position=pos,
-        operands=(Operand(name="x"),), output="ld_0", axes=ar, dma=Dma.TENSOR,
-        role=OpRole.LOAD, call="run_at",
-    )  # fmt: skip
-    r_mid = Run(
-        bind="mid_1", op="PhaseOne::<Tile8>", named="mid_1", position=pos,
-        operands=(Operand(name="ld_0"),), output="mid_1", axes=ar, tu=Tu.MAIN, call="run",
-    )  # fmt: skip
-    r_end = Run(
-        bind="end_2", op="PhaseTwo::<Tile8>", named="end_2", position=pos,
-        operands=(Operand(name="mid_1"),), output="end_2", axes=ar, tu=Tu.MAIN, call="run",
-    )  # fmt: skip
-    r_st = Run(
-        bind="st_3", op="StoreRow::<Tile8>", named="st_3", position=pos,
-        operands=(Operand(name="end_2"), Operand(name="x")), output="st_3", axes=ar,
-        dma=Dma.TENSOR, role=OpRole.STORE, call="run2_at",
-    )  # fmt: skip
-    loop = Each(
-        axis="Row", tile=8, count="rows", var="t", carry="x", bind="t_out", init="x",
-        result="st_3", body=(r_ld, r_mid, r_end, r_st),
-    )  # fmt: skip
-    sched = ScheduleIr(
-        family="unit::fission_collapse",
-        chips=1,
-        counts=(("Row", "rows", 8),),
-        tensors=(
-            x_hbm,
-            dm_tensor("ld_0", 512),
-            dm_tensor("mid_1", 512),
-            dm_tensor("end_2", 512),
-            x_hbm.model_copy(update={"name": "st_3"}),
-        ),  # fmt: skip
-        body=(loop,),
-    )
-    fiss = fission.apply_fission(sched, ("mid_1",))
-    assert fiss is not None
-    assert any(t.name == "t_out_p1" for t in fiss.tensors)
-    v_ir = VisaIr(
-        "fission_collapse",
-        1,
-        work.Graph(
-            (
-                work.Hbm("ld_0", 1024, 256, READ, work.Engine.TDMA),
-                work.Dpe("mid_1", 10**7, Scalar.BF16, work.ComputeUnit.MAIN),
-                work.Dpe("end_2", 10**7, Scalar.BF16, work.ComputeUnit.MAIN),
-                work.Hbm("st_3", 1024, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
-            ),
-            (),
-        ),
-    )
-    env = Envelope((AxisRange("Row", range(1, 9)),))
-    prog = build(fiss, v_ir, env, Machine(), BuildOptions(floor_schedule=sched))
-    sol = solve_region(prog, Duration.parse("3s"))
-    assert isinstance(sol, RegionSolution)
-    emitted = apply_assignment(fiss, prog, sol.assignment)
-    assert all(t.name != "t_out_p1" for t in emitted.tensors)
-    src = schedule.render(emitted)
-    sig = src.split("-> S::Handle<mapping::OutputHbm>", 1)[0]
-    assert "t_out_p1" not in sig
-    assert "x: S::Handle<mapping::OutputHbm>" in sig
-
-
-def test_empty_visa_hoist_enforces_dm_limit_and_per_slice_sram() -> None:
-    """Empty-`VisaIr` weight hoisting enforces per-chip `dm_limit` and per-slice SRAM ceiling."""
-    ch2 = Symbol(symbol="ChipAxis", size=2)
-    cl2 = Symbol(symbol="Cl", size=2)
-    sl256 = Broadcast(size=256)
-    el_hbm = Pair(left=Symbol(symbol="Row", size=128), right=Broadcast(size=64))
-    x_hbm = HbmTensor(name="x", scalar=Scalar.BF16, chip=ch2, element=el_hbm)
-    ar = (("Row", IteratorKind.PARALLEL),)
-    wt_specs = (
-        ("w_a", 98304, 3072),
-        ("w_b", 65536, 2048),
-        ("w_c", 139264, 4352),
-        ("w_d", 139264, 4352),
-        ("w_e", 163840, 5120),
-    )
-    tensors: list[DmTensor | HbmTensor] = [x_hbm]
-    body_runs: list[Run] = []
-    prev = "x"
-    for name, el_b, sc_b in wt_specs:
-        tensors.append(
-            DmTensor(
-                name=name,
-                scalar=Scalar.F8E4M3,
-                chip=ch2,
-                cluster=cl2,
-                slice=sl256,
-                element=Broadcast(size=el_b),
-            )  # fmt: skip
-        )
-        tensors.append(
-            DmTensor(
-                name=f"{name}_scales",
-                scalar=Scalar.F32,
-                chip=ch2,
-                cluster=cl2,
-                slice=sl256,
-                element=Broadcast(size=sc_b // 4),
-            )  # fmt: skip
-        )
-        body_runs.append(
-            Run(
-                bind=name,
-                op=f"Load_{name}",
-                named=name,
-                position=(Index(var="b"),),
-                operands=(),
-                output=name,
-                dma=Dma.TENSOR,
-            )  # fmt: skip
-        )
-        act_nm = f"act_{name}"
-        tensors.append(
-            DmTensor(
-                name=act_nm,
-                scalar=Scalar.BF16,
-                chip=ch2,
-                cluster=cl2,
-                slice=sl256,
-                element=Pair(left=Symbol(symbol="Tile64", size=64), right=Broadcast(size=16)),
-            )
-        )
-        body_runs.append(
-            Run(
-                bind=act_nm,
-                op="Compute<Tile64>",
-                named=act_nm,
-                position=(Index(var="b"), Index(var="t")),
-                operands=(Operand(name=prev), Operand(name=name)),
-                output=act_nm,
-                axes=ar,
-                tu=Tu.MAIN,
-            )  # fmt: skip
-        )
-        prev = act_nm
-    loop = Each(
-        axis="Row", tile=64, count="rows", var="t", carry="x", bind="t_out", init="x",
-        result=prev, body=tuple(body_runs),
-    )  # fmt: skip
-    outer = Each(
-        axis="Block", tile=None, count="blocks", var="b", carry="x", bind="b_out", init="x",
-        result="t_out", body=(loop,),
-    )  # fmt: skip
-    sched = ScheduleIr(
-        family="unit::empty_hoist",
-        chips=2,
-        counts=(("Block", "blocks", 4), ("Row", "rows", 128)),
-        tensors=tuple(tensors),
-        body=(outer,),
-    )
-    empty_v = VisaIr("empty", 2, work.Graph((), (), ()))
-    target = Target(Machine(), Compiler(sram_reserve=0.5))
-    env = Envelope((AxisRange("Row", range(1, 129)),))
-    out = solve(sched, empty_v, env, target, Duration.parse("3s"))
-    assert isinstance(out, Optimal | Bounded)
-    assert isinstance(verify(out, sched, empty_v, env, target), Ok)
-    dm_lim = target.compiler.dm_limit(target.machine)
-    sl_lim = target.compiler.slice_dm_limit(target.machine)
-    for reg in out.certificate.regimes:
-        prog = build(
-            loops.prune_branches(sched, reg.envelope), empty_v, reg.envelope, target,
-            BuildOptions(floor_schedule=sched),
-        )  # fmt: skip
-        hoisted_dm = sum(
-            prog.parameters.choices[d.operation][int(d.choice)].costs[-1].out_dm
-            for d in reg.assignment.operations
-            if prog.parameters.choices[d.operation][int(d.choice)].hoisted
-        )
-        hoisted_sl = sum(
-            prog.parameters.choices[d.operation][int(d.choice)].costs[-1].slice_dm
-            for d in reg.assignment.operations
-            if prog.parameters.choices[d.operation][int(d.choice)].hoisted
-        )
-        assert hoisted_dm <= dm_lim
-        assert hoisted_sl <= sl_lim
-
-
-def test_visa_join_resolves_reordered_and_branched_source_bindings(tmp_path: Path) -> None:
-    """`VisaIr.join(runs)` resolves reordered multi-branch `.rs` bindings without positional zip."""
-    rs_file = tmp_path / "gen_sched.rs"
-    rs_file.write_text(
-        "\n".join(
-            (
-                "pub fn forward() {",
-                "    // arm 1 (small tile, reordered)",
-                "    let act_ld = scope.run_at((b, First), LoadAct::<Tile8>::new(), &x);",
-                '    let wt_ld = scope.load::<"wt", _, WtDm, _>((b,));',
-                "    let mm_op = scope.run2((b,), Contract::<Tile8>::new(), &act_ld, &wt_ld);",
-                "    // arm 2 (large tile, reordered)",
-                "    let act_ld = scope.run_at((b, First), LoadAct::<Tile32>::new(), &x);",
-                '    let wt_ld = scope.load::<"wt", _, WtDm, _>((b,));',
-                "    let mm_op = scope.run2((b,), Contract::<Tile32>::new(), &act_ld, &wt_ld);",
-                "}",
-            )
-        )
-        + "\n",
-        encoding="utf-8",
-    )
-    o_a1, o_w1, o_m1 = f"{rs_file}:3", f"{rs_file}:4", f"{rs_file}:5"
-    o_a2, o_w2, o_m2 = f"{rs_file}:7", f"{rs_file}:8", f"{rs_file}:9"
-    items = (
-        work.Hbm(o_a1, 163_840, 256, READ, work.Engine.TDMA),
-        work.Hbm(o_w1, 32_440_320, 256, READ, work.Engine.TDMA),
-        work.Dpe(o_m1, 10**8, Scalar.F8E4M3, work.ComputeUnit.MAIN),
-        work.Hbm(o_a2, 655_360, 256, READ, work.Engine.TDMA),
-        work.Hbm(o_w2, 32_440_320, 256, READ, work.Engine.TDMA),
-        work.Dpe(o_m2, 4 * 10**8, Scalar.F8E4M3, work.ComputeUnit.MAIN),
-    )
-    spans = tuple((CallerSpan(str(rs_file), int(it.origin.rsplit(":", 1)[1])),) for it in items)
-    lives = (
-        DmLive(o_a2, 655_360, 655_360, 1, 3, (o_m2,), ("Tile32",)),
-        DmLive(o_w2, 32_440_320, 32_440_320, 2, 3, (o_m2,), ("Hidden",)),
-        DmLive(o_m2, 45_957_120, 45_957_120, 3, 3, (o_m2,), ("Tile32",)),
-    )
-    raw_v = VisaIr(
-        "gen_sched",
-        2,
-        work.Graph(items, ()),
-        spans,
-        {o_a2: 655_360, o_w2: 32_440_320, o_m2: 45_957_120},
-        {o_a2: 655_360, o_w2: 32_440_320, o_m2: 0},
-        lives,
-    )
-    runs = (
-        Run(bind="wt_ld", op="LoadWt", named="wt_ld", position=(), operands=(), output="wt_ld",
-            dma=Dma.TENSOR, call="load", leaf="wt"),
-        Run(bind="act_ld", op="LoadAct", named="act_ld", position=(), operands=(), output="act_ld",
-            dma=Dma.TENSOR, call="run_at"),
-        Run(bind="mm_op", op="Contract", named="mm_op", position=(),
-            operands=(Operand(name="act_ld"), Operand(name="wt_ld")), output="mm_op", tu=Tu.MAIN),
-    )  # fmt: skip
-    joined = raw_v.join(runs)
-    assert joined.origin_peak_dm["wt_ld"] == 32_440_320
-    assert joined.origin_peak_dm["act_ld"] == 655_360
-    assert joined.origin_peak_dm["mm_op"] == 45_957_120
-    assert len(joined.by_origin("wt_ld")) == 1
-    assert len(joined.by_origin("act_ld")) == 1
-    assert len(joined.by_origin("mm_op")) == 1
-
-
-def test_contract_padded_slice_reduce_scratchpad_rejects_tile128_oom(tmp_path: Path) -> None:
-    """Inter-slice `Tu` reduction scratchpad scales by tile ratio and rejects `Tile128` OOM."""
-    ca_part = {
-        "Pair": {
-            "left": {
-                "Stride": {"inner": {"Symbol": {"symbol": "OutDim", "size": 4352}}, "stride": 1088}
-            },
-            "right": {
-                "Padding": {
-                    "inner": {
-                        "Stride": {
-                            "inner": {"Symbol": {"symbol": "RedDim", "size": 5120}},
-                            "stride": 128,
-                        }
-                    },
-                    "padding": 64,
-                    "kind": "Top",
-                }
-            },
-        }
-    }
-    out_part = {
-        "Pair": {
-            "left": {
-                "Stride": {"inner": {"Symbol": {"symbol": "OutDim", "size": 4352}}, "stride": 1088}
-            },
-            "right": {
-                "Padding": {"inner": {"Broadcast": {"size": 1}}, "padding": 64, "kind": "Top"}
-            },
-        }
-    }
-    out_in_slice = {
-        "Pair": {
-            "left": {"Symbol": {"symbol": "Tile8", "size": 8}},
-            "right": {
-                "Modulo": {"inner": {"Symbol": {"symbol": "OutDim", "size": 4352}}, "modulo": 1088}
-            },
-        }
-    }
-    visa_doc = {
-        "functions": {
-            "contract_oom": {
-                "body": [
-                    {
-                        "metadata": {"origin": "mm_gate"},
-                        "kind": {
-                            "TensorOp": {
-                                "Tu": {
-                                    "args": {
-                                        "is_main_context": True,
-                                        "output_element_type": "Bfloat16",
-                                        "output_shape": {
-                                            "region": "Sram",
-                                            "mappings": {
-                                                "Chip": {
-                                                    "Symbol": {"symbol": "ChipAxis", "size": 2}
-                                                },
-                                                "Cluster": {"Symbol": {"symbol": "Cl", "size": 2}},
-                                                "Partitioning": out_part,
-                                                "InSlice": out_in_slice,
-                                            },
-                                        },
-                                        "contraction_args": {
-                                            "input_element_type": "Float8e4m3",
-                                            "computation_shape": {
-                                                "region": "Trf",
-                                                "mappings": {
-                                                    "Chip": {
-                                                        "Symbol": {"symbol": "ChipAxis", "size": 2}
-                                                    },
-                                                    "Cluster": {
-                                                        "Symbol": {"symbol": "Cl", "size": 2}
-                                                    },
-                                                    "Partitioning": ca_part,
-                                                    "InSlice": {
-                                                        "Pair": {
-                                                            "left": {
-                                                                "Symbol": {
-                                                                    "symbol": "Tile8",
-                                                                    "size": 8,
-                                                                }
-                                                            },
-                                                            "right": {
-                                                                "Broadcast": {"size": 139264}
-                                                            },
-                                                        }
-                                                    },
-                                                },
-                                            },
-                                            "output_shape": {
-                                                "region": "Sram",
-                                                "mappings": {
-                                                    "Chip": {
-                                                        "Symbol": {"symbol": "ChipAxis", "size": 2}
-                                                    },
-                                                    "Cluster": {
-                                                        "Symbol": {"symbol": "Cl", "size": 2}
-                                                    },
-                                                    "Partitioning": ca_part,
-                                                    "InSlice": out_in_slice,
-                                                },
-                                            },
-                                        },
-                                    },
-                                    "inputs": {},
-                                    "output": 1,
-                                }
-                            }
-                        },
-                    }
-                ]
-            }
-        },
-        "launches": [["contract_oom", {"chip": 2}]],
-    }
-    v_path = tmp_path / "contract_oom.visa.json"
-    v_path.write_text(json.dumps(visa_doc), encoding="utf-8")
-    loaded = visa.load(v_path)
-    assert isinstance(loaded, Ok)
-    v_ir = loaded.value
-    assert v_ir.origin_peak_dm["mm_gate"] >= 8 * 1088 * 4 * 512
-
-    ch2, cl2 = Symbol(symbol="ChipAxis", size=2), Symbol(symbol="Cl", size=2)
-    sl_out = Padding(
-        inner=Stride(inner=Symbol(symbol="OutDim", size=4352), stride=32),
-        padding=256,
-        padding_kind=PaddingKind.TOP,
-    )
-    out_dm = DmTensor(
-        name="mm_gate",
-        scalar=Scalar.BF16,
-        chip=ch2,
-        cluster=cl2,
-        slice=sl_out,
-        element=Pair(
-            left=Symbol(symbol="Tile64", size=64),
-            right=Modulo(inner=Symbol(symbol="OutDim", size=4352), modulo=32),
-        ),
-    )
-    r_mm = Run(
-        bind="mm_gate", op="Contract::<Tile64>", named="mm_gate", position=(Index(var="t"),),
-        operands=(), output="mm_gate", axes=(("Row", IteratorKind.PARALLEL),), tu=Tu.MAIN,
-    )  # fmt: skip
-    sched = ScheduleIr(
-        family="unit::contract_oom",
-        chips=2,
-        counts=(("Row", "rows", 128),),
-        tensors=(out_dm,),
-        body=(Each(axis="Row", tile=64, count="rows", var="t", carry="()", body=(r_mm,)),),
-    )
-    env = Envelope((AxisRange("Row", range(1, 129)),))
-    target = Target(Machine(), Compiler(sram_reserve=0.125))
-    prog = build(sched, v_ir, env, target)
-    dm_lim = target.compiler.dm_limit(target.machine)
-    t128_dm = [
-        c.costs[-1].out_dm + c.costs[-1].scratch_dm
-        for c in prog.parameters.choices[0]
-        if c.tile == 128
-    ]
-    assert t128_dm and min(t128_dm) >= 285_212_672 > dm_lim
-    out = solve(sched, v_ir, env, target, Duration.parse("3s"))
-    assert isinstance(out, Optimal | Bounded)
-    assert isinstance(verify(out, sched, v_ir, env, target), Ok)
-    for reg in out.certificate.regimes:
-        assert all(tile < 128 for _, tile in reg.assignment.tiles)
-
-
-def test_hybrid_warmstart_unlocks_large_tile_and_hoist_under_dm_cap() -> None:
-    """Multi-loop hybrid DAG with DM-tight weights unlocks `Tile32`/`Tile64` + hoist in budget."""
-    one, ch2, cl2 = Broadcast(size=1), Symbol(symbol="ChipAxis", size=2), Broadcast(size=2)
-    sl256 = Broadcast(size=256)
-    x_hbm = HbmTensor(
-        name="x", scalar=Scalar.BF16, chip=ch2,
-        element=Pair(left=Symbol(symbol="Row", size=512), right=Broadcast(size=5120)),
-    )  # fmt: skip
-    w_a = DmTensor(
-        name="w_a", scalar=Scalar.F8E4M3, chip=ch2, cluster=cl2, slice=sl256,
-        element=Broadcast(size=32768),
-    )  # fmt: skip
-    w_b = DmTensor(
-        name="w_b", scalar=Scalar.F8E4M3, chip=ch2, cluster=cl2, slice=sl256,
-        element=Broadcast(size=131072),
-    )  # fmt: skip
-    act_a = DmTensor(
-        name="act_a", scalar=Scalar.BF16, chip=ch2, cluster=cl2, slice=sl256,
-        element=Pair(left=Symbol(symbol="Tile64", size=64), right=Broadcast(size=64)),
-    )  # fmt: skip
-    act_b = DmTensor(
-        name="act_b", scalar=Scalar.BF16, chip=ch2, cluster=cl2, slice=sl256,
-        element=Pair(left=Symbol(symbol="Tile64", size=64), right=Broadcast(size=64)),
-    )  # fmt: skip
-    ar = (("Row", IteratorKind.PARALLEL),)
-    r_wa = Run(
-        bind="w_a", op="LoadA", named="w_a", position=(Index(var="b"), Index(var="g")),
-        operands=(), output="w_a", dma=Dma.TENSOR,
-    )  # fmt: skip
-    r_ca = Run(
-        bind="act_a", op="ProjA::<Tile64>", named="proj_a",
-        position=(Index(var="b"), Index(var="g"), Index(var="t")),
-        operands=(Operand(name="x"), Operand(name="w_a")), output="act_a", axes=ar, tu=Tu.MAIN,
-    )  # fmt: skip
-    r_sa = Run(
-        bind="s_a", op="StoreA::<Tile64>", named="store_a",
-        position=(Index(var="b"), Index(var="g"), Index(var="t")),
-        operands=(Operand(name="act_a"), Operand(name="x")), output="x", axes=ar, dma=Dma.TENSOR,
-    )  # fmt: skip
-    r_wb = Run(
-        bind="w_b", op="LoadB", named="w_b", position=(Index(var="b"),),
-        operands=(), output="w_b", dma=Dma.TENSOR,
-    )  # fmt: skip
-    r_cb = Run(
-        bind="act_b", op="ProjB::<Tile64>", named="proj_b",
-        position=(Index(var="b"), Index(var="t")),
-        operands=(Operand(name="g_out"), Operand(name="w_b")), output="act_b", axes=ar, tu=Tu.MAIN,
-    )  # fmt: skip
-    r_sb = Run(
-        bind="s_b", op="StoreB::<Tile64>", named="store_b",
-        position=(Index(var="b"), Index(var="t")),
-        operands=(Operand(name="act_b"), Operand(name="g_out")),
-        output="x", axes=ar, dma=Dma.TENSOR,
-    )  # fmt: skip
-    loop_a = Each(
-        axis="Row", tile=64, count="rows", var="t", carry="x", result="s_a",
-        bind="t_a", init="x", body=(r_wa, r_ca, r_sa),
-    )  # fmt: skip
-    loop_g = Each(
-        axis="Sub", tile=None, count="subs", var="g", carry="x", result="t_a",
-        bind="g_out", init="x", body=(loop_a,),
-    )  # fmt: skip
-    loop_b = Each(
-        axis="Row", tile=64, count="rows", var="t", carry="g_out", result="s_b",
-        bind="t_b", init="g_out", body=(r_wb, r_cb, r_sb),
-    )  # fmt: skip
-    top = Each(
-        axis="Block", tile=None, count="blocks", var="b", carry="x", result="t_b",
-        bind="b_out", init="x", body=(loop_g, loop_b),
-    )  # fmt: skip
-    sched = ScheduleIr(
-        family="unit::hybrid_warmstart", chips=2,
-        counts=(("Block", "blocks", 4), ("Sub", "subs", 3), ("Row", "rows", 512)),
-        tensors=(x_hbm, w_a, w_b, act_a, act_b), body=(top,),
-    )  # fmt: skip
-    v_ir = VisaIr(
-        "hybrid_ws", 2,
-        work.Graph(
-            (
-                work.Hbm("w_a", 16 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.TDMA),
-                work.Dpe("proj_a", 2 * 10**8, Scalar.F8E4M3, work.ComputeUnit.MAIN),
-                work.Hbm("store_a", 163840, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
-                work.Hbm("w_b", 64 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.TDMA),
-                work.Dpe("proj_b", 4 * 10**8, Scalar.F8E4M3, work.ComputeUnit.MAIN),
-                work.Hbm("store_b", 163840, 256, work.HbmDirection.WRITE, work.Engine.TDMA),
-            ),
-            (),
-        ),
-        origin_peak_dm={"proj_a": 140 * 1024 * 1024, "proj_b": 140 * 1024 * 1024},
-    )  # fmt: skip
-    env = Envelope(
-        (
-            AxisRange("Block", range(1, 2)),
-            AxisRange("Sub", range(3, 4)),
-            AxisRange("Row", range(1, 513)),
-        )
-    )
-    target = Target(Machine(chips=2), Compiler(sram_reserve=0.125))
-    out = solve(sched, v_ir, env, target, Duration.parse("6s"))
-    assert isinstance(out, Optimal | Bounded)
-    assert isinstance(verify(out, sched, v_ir, env, target), Ok)
-    hi_reg = out.certificate.regimes[-1]
-    max_tile = max(tile for ax, tile in hi_reg.assignment.tiles if ax == "Row")
-    assert max_tile >= 32
-    assert one.size == 1

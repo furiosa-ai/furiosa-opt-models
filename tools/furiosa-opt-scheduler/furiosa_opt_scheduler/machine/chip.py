@@ -27,11 +27,17 @@ __all__ = [
 class Chip:
     """One RNGD chip composed from HBM, DMA, and clusters."""
 
-    clock: float = 2.0e9
+    core_clock: float = 2.0e9
+    tcp_clock: float = 1.0e9
+    clock_tolerance: float = 0.03
     hbm: Hbm = field(default_factory=lambda: Hbm())
     dma: Dma = field(default_factory=lambda: Dma())
     clusters: int = 2
     cluster: Cluster = field(default_factory=lambda: Cluster())
+
+    @property
+    def clock(self) -> float:
+        return self.tcp_clock
 
     @property
     def slices(self) -> int:
@@ -53,10 +59,9 @@ class Cluster:
 
 @dataclass(frozen=True, slots=True)
 class Pe:
-    """One processing element owning slices, code SRAM, data SRAM, and tensor units."""
+    """One processing element owning slices, data SRAM, and tensor units."""
 
     slices: int = 64
-    code: int = 34 * 1024 * 1024
     instruction_size: int = 64
     sram: Sram = field(default_factory=lambda: Sram())
     tu: TensorUnit = field(default_factory=lambda: TensorUnit())
@@ -80,29 +85,59 @@ class Dpe:
     peak_fp8: float = 256e12
     peak_bf16: float = 128e12
     launch: Overhead = field(default_factory=lambda: Overhead(Duration(0.6), Duration(0.05)))
-    array_rows: int = 16
-    array_cols: int = 32
+    mac_rows: int = 8
+    fp8_cols: int = 64
+    bf16_cols: int = 32
+
+    @property
+    def array_rows(self) -> int:
+        return self.mac_rows
+
+    @property
+    def array_cols(self) -> int:
+        return self.bf16_cols
 
 
 @dataclass(frozen=True, slots=True)
 class Ve:
-    """Vector engine throughput, VRF slot cap, and reduction latency."""
+    """Vector engine lane widths (`ways` int8/bf16, `fp_ways` fp32), VRF slots, and latency."""
 
-    ops_per_cycle: int = 64
+    ways: int = 8
+    fp_ways: int = 4
+    sfu_ops_per_cycle: float = 2.0
+    reduce_ops_per_cycle: float = 16.0
     vrf_slots: int = 2
     reduce_width: int = 4
     reduction_latency: Overhead = field(
         default_factory=lambda: Overhead(Duration(0.8), Duration(0.1))
     )
+    sfu_overhead: Overhead = field(default_factory=lambda: Overhead(Duration(2.5), Duration(0.25)))
+    local_reduce_overhead: Overhead = field(
+        default_factory=lambda: Overhead(Duration(2.0), Duration(0.2))
+    )
+    inter_slice_overhead: Overhead = field(
+        default_factory=lambda: Overhead(Duration(6.0), Duration(0.6))
+    )
+
+    def ways_for(self, elem_bits: int) -> int:
+        """Returns per-slice SIMD lane count for element bit-width `elem_bits`."""
+        return self.fp_ways if elem_bits >= 32 else self.ways
 
 
 @dataclass(frozen=True, slots=True)
 class Te:
-    """Transpose engine throughput and input-row capacity by element bit-width."""
+    """Transpose engine throughput, fill overhead, and input-row cap by element bit-width."""
 
     bytes_per_cycle: int = 8
     narrow_rows: int = 8
     wide_rows: int = 2
+    reduce_rows: int = 64
+    fill_overhead: Overhead = field(
+        default_factory=lambda: Overhead(Duration(0.131), Duration(0.01))
+    )
+    commit_overhead: Overhead = field(
+        default_factory=lambda: Overhead(Duration(2.5), Duration(0.25))
+    )
 
     def max_rows(self, elem_bits: int) -> int:
         """Returns input-row cap for one transpose pass at element bit-width `elem_bits`."""
@@ -111,12 +146,18 @@ class Te:
 
 @dataclass(frozen=True, slots=True)
 class Sram:
-    """Per-slice physical on-chip memory capacities."""
+    """Per-slice physical on-chip memory capacities and aggregate port bandwidth."""
 
     dm: int = 512 * 1024
     trf: int = 64 * 1024
-    vrf: int = 16 * 1024
+    vrf: int = 8 * 1024
+    vrf_cache: int = 1024
     page: int = 32 * 1024
+    slice_bw_bytes_per_cycle: int = 32
+
+    @property
+    def vrf_usable(self) -> int:
+        return max(0, self.vrf - self.vrf_cache)
 
 
 class MemoryContention(StrEnum):
@@ -130,12 +171,16 @@ class MemoryContention(StrEnum):
 class Hbm:
     """Off-chip HBM3 subsystem; peak pin bandwidth derives from physical clock, width, refresh."""
 
-    clock: float = 2.6e9
-    bus_width: int = 640
+    clock: float = 5.2e9
+    bus_width: int = 256
     refresh_fraction: float = 0.05
-    sequential: Rate = field(default_factory=lambda: Rate(1.40e12, 0.05))
+    read_sector: int = 256
+    write_sector: int = 256
+    sequential: Rate = field(default_factory=lambda: Rate(1.24e12, 0.05))
     gather: Rate = field(default_factory=lambda: Rate(1.18e12, 0.05))
     read_write: Rate = field(default_factory=lambda: Rate(0.67e12, 0.05))
+    sub256_read_rate: Rate = field(default_factory=lambda: Rate(450e9, 0.05))
+    sub256_write_rate: Rate = field(default_factory=lambda: Rate(19e9, 0.05))
     partial_burst_penalty: Overhead = field(
         default_factory=lambda: Overhead(Duration(17.5), Duration(2.0))
     )
@@ -151,6 +196,10 @@ class Dma:
 
     launch: Overhead = field(default_factory=lambda: Overhead(Duration(0.9), Duration(0.1)))
     sync: Overhead = field(default_factory=lambda: Overhead(Duration(1.2), Duration(0.1)))
+    gather_base: Overhead = field(default_factory=lambda: Overhead(Duration(1.4), Duration(0.1)))
+    gather_per_req: Overhead = field(
+        default_factory=lambda: Overhead(Duration(0.00215), Duration(0.00015))
+    )
     fifo_depth: int = 4
 
 
@@ -159,6 +208,9 @@ class Switch:
     """Intra-cluster on-chip switch fabric."""
 
     rate: Rate = field(default_factory=lambda: Rate(0.81e12, 0.05))
+    packet_bytes: int = 32
+    cross_pe_remap_rate: Rate = field(default_factory=lambda: Rate(0.38e12, 0.05))
+    single_slice_fanout_rate: Rate = field(default_factory=lambda: Rate(70e9, 0.05))
     hop_latency: Overhead = field(
         default_factory=lambda: Overhead(Duration(0.00404), Duration(0.0005))
     )

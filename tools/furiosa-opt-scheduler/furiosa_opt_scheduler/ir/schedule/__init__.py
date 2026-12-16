@@ -1,9 +1,13 @@
-"""Schedule AST schema, tensor layouts, and Rust `forward<S>` renderer."""
+"""Schedule AST schema, tensor layouts, and Rust `forward<S>` unquoter."""
 
-from . import layout, method
-from .layout import Tensor
+from . import format, layout, method, rewrite
+from .format import render_tensor_type
+from .layout import SwitchConfig, Tensor
 from .method import (
     ClusterSwapMethod,
+    ContractDirect,
+    ContractMethod,
+    ContractSwitch,
     DirectMethod,
     Dma,
     ExecMethod,
@@ -12,40 +16,46 @@ from .method import (
     SwitchMethod,
     TdmaMethod,
     is_dma_method,
+    legal_op_units,
     method_tu,
+    to_contract_method,
 )
 from .render import render
-from .tree import (
+from .terms import (
     Access,
     At,
     AxisBinding,
-    Branch,
+    BranchGuard,
     BranchReason,
     CapacityReason,
     CountDecl,
+    CountLe,
     CrossoverReason,
-    Each,
     Index,
+    IndexEq,
     IteratorKind,
     Operand,
     OpRole,
     Position,
-    Run,
-    ScheduleIr,
-    Step,
-    SwitchConfig,
-    Tu,
+    SlotReason,
 )
+from .tree import Branch, Each, Run, ScheduleIr, Step, Tu
+from .unquote import unquote
 
 __all__ = [
     "Access",
     "At",
     "AxisBinding",
     "Branch",
+    "BranchGuard",
     "BranchReason",
     "CapacityReason",
     "ClusterSwapMethod",
+    "ContractDirect",
+    "ContractMethod",
+    "ContractSwitch",
     "CountDecl",
+    "CountLe",
     "CrossoverReason",
     "DirectMethod",
     "Dma",
@@ -53,6 +63,7 @@ __all__ = [
     "ExecMethod",
     "HbmMulticastMethod",
     "Index",
+    "IndexEq",
     "IteratorKind",
     "OpRole",
     "Operand",
@@ -60,15 +71,22 @@ __all__ = [
     "Position",
     "Run",
     "ScheduleIr",
+    "SlotReason",
     "Step",
     "SwitchConfig",
     "SwitchMethod",
     "TdmaMethod",
     "Tensor",
     "Tu",
+    "format",
     "is_dma_method",
     "layout",
+    "legal_op_units",
     "method",
     "method_tu",
     "render",
+    "render_tensor_type",
+    "rewrite",
+    "to_contract_method",
+    "unquote",
 ]

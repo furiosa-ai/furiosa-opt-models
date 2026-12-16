@@ -582,10 +582,10 @@ def test_physics_floor_soundness() -> None:
     m = Machine()
     uncont = MemoryContention.UNCONTENDED
     d_full = cost.duration(
-        work.Dpe("d", 16 * 2048 * 512, Scalar.F8E4M3, work.ComputeUnit.MAIN, rows=16), uncont, m
+        work.Dpe("d", 8 * 2048 * 512, Scalar.F8E4M3, work.ComputeUnit.MAIN, rows=8), uncont, m
     )
     d_pad = cost.duration(
-        work.Dpe("d", 16 * 2048 * 512, Scalar.F8E4M3, work.ComputeUnit.MAIN, rows=8), uncont, m
+        work.Dpe("d", 8 * 2048 * 512, Scalar.F8E4M3, work.ComputeUnit.MAIN, rows=4), uncont, m
     )
     assert d_pad.lower > d_full.lower
 
@@ -714,3 +714,28 @@ def test_dm_port_contention_stretches_overlapped_dpe_sram() -> None:
     out = solve(sched, both_v, partition.pg.Envelope(()), m, Duration.parse("3s"))
     assert isinstance(out, Optimal | Bounded)
     assert isinstance(verify(out, sched, both_v, partition.pg.Envelope(()), m), Ok)
+
+
+def test_hbm_multicast_hardware_fanout_and_chip_write_rate() -> None:
+    """Hardware HBM multicast scales logarithmically in launch and writes at chip-wide TDMA rate."""
+    m = Machine()
+    uncont = MemoryContention.UNCONTENDED
+    read = work.HbmDirection.READ
+    b512 = cost.duration(
+        work.Hbm("b512", 512, 512, read, work.Engine.TDMA, 2, 8, 512, replicas=512), uncont, m
+    )
+    assert b512.upper < Duration(10.0)
+    b1 = cost.duration(
+        work.Hbm("b1", 512, 512, read, work.Engine.TDMA, 2, 8, 512, replicas=1), uncont, m
+    )
+    b8 = cost.duration(
+        work.Hbm("b8", 512, 512, read, work.Engine.TDMA, 2, 8, 512, replicas=8), uncont, m
+    )
+    b64 = cost.duration(
+        work.Hbm("b64", 512, 512, read, work.Engine.TDMA, 2, 8, 512, replicas=64), uncont, m
+    )
+    assert b1.midpoint < b8.midpoint < b64.midpoint < b512.midpoint
+    stage16 = cost.duration(
+        work.Hbm("s16", 786432, 786432, read, work.Engine.TDMA, 2, 8, 512, replicas=16), uncont, m
+    )
+    assert Duration(8.0) < stage16.midpoint < Duration(16.0)

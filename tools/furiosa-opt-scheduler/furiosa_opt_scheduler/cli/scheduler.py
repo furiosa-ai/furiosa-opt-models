@@ -71,9 +71,9 @@ def solve(
             case search.ModelInvalid(reason=reason):
                 return Err(CliError(ExitCode.MODEL_INVALID, f"model invalid: {reason}"))
             case (search.Optimal() | search.Bounded()) as outcome:
-                match search.verify(outcome, sched_ir, visa, envelope, target).map(
+                match search.certify(outcome, sched_ir, visa, envelope, target).map(
                     lambda certified: RenderedSchedule(
-                        text=schedule.render(certified.schedule),
+                        text=schedule.unquote(certified.schedule),
                         floor_scope=certified.floor_scope,
                         floor_ratio=certified.floor_ratio,
                     )

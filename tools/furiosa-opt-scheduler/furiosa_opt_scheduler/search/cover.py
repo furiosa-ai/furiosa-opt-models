@@ -6,12 +6,15 @@ import math
 from collections.abc import Mapping, Sequence
 from itertools import product
 
-from ..ir.schedule import Branch, ScheduleIr, Step
+from ..ir.schedule import Branch, CountLe, ScheduleIr, Step
 from .program import AxisRange, Envelope
 from .realize import Violation, Violations, check_realization
 from .solver import RegimeProof
 
-__all__ = ["Violation", "Violations", "check_realization", "regime_bodies", "verify_cover"]
+__all__ = [
+    "Violation", "Violations", "check_realization", "regime_bodies", "regime_narrowed",
+    "verify_cover",
+]  # fmt: skip
 
 
 def regime_bodies(steps: tuple[Step, ...]) -> tuple[tuple[Step, ...], ...]:
@@ -21,11 +24,27 @@ def regime_bodies(steps: tuple[Step, ...]) -> tuple[tuple[Step, ...], ...]:
     return (steps,)
 
 
+def regime_narrowed(
+    steps: tuple[Step, ...], cur: Mapping[str, str | None] | None = None
+) -> tuple[dict[str, str | None], ...]:
+    """Returns per-leaf `{axis: count}` branch-narrowing maps matching `regime_bodies` order."""
+    base = dict(cur) if cur is not None else {}
+    if len(steps) == 1 and isinstance(steps[0], Branch):
+        gd = steps[0].effective_guard
+        nxt = {**base, gd.axis: gd.count} if isinstance(gd, CountLe) else base
+        return (
+            *regime_narrowed(steps[0].then_body, nxt),
+            *regime_narrowed(steps[0].else_body, nxt),
+        )
+    return (base,)
+
+
 def verify_cover(
     emitted: ScheduleIr,
     envelope: Envelope,
     regimes: tuple[RegimeProof, ...],
     extra_points: Mapping[str, Sequence[int]] | None = None,
+    source: ScheduleIr | None = None,
 ) -> Violation | None:
     """Verifies partition legality plus exact corner/breakpoint dispatch across all axes."""
     if not regimes:
@@ -52,27 +71,67 @@ def verify_cover(
     if volume != math.prod(len(entry.span) for entry in parent):
         return Violation("regimes do not cover full envelope", "certificate.regimes")
 
+    count_axes: dict[str, set[str]] = {}
+    axis_counts: dict[str, set[str]] = {}
+    for axis, name, _ in emitted.counts:
+        count_axes.setdefault(name, set()).add(axis)
+        axis_counts.setdefault(axis, set()).add(name)
+
+    src_counts: dict[tuple[str, int], set[str]] = {}
+
+    def scan_source(steps: tuple[Step, ...]) -> None:
+        if len(steps) != 1 or not isinstance(steps[0], Branch):
+            return
+        g = steps[0].effective_guard
+        if isinstance(g, CountLe) and g.tile is None and g.trip_offset == 0 and g.count is not None:
+            src_counts.setdefault((g.axis, g.threshold), set()).add(g.count)
+        scan_source(steps[0].then_body)
+        scan_source(steps[0].else_body)
+
+    if source is not None:
+        scan_source(source.body)
+
+    def guard_err(branch: Branch) -> Violation | None:
+        guard = branch.effective_guard
+        if not isinstance(guard, CountLe) or guard.tile is not None or guard.trip_offset != 0:
+            return Violation(f"unsupported regime branch guard {guard!r}", f"branch.{branch.axis}")
+        if guard.count is None and len(axis_counts.get(guard.axis, ())) > 1:
+            msg = f"ambiguous regime branch on multi-count axis {guard.axis!r} without count"
+            return Violation(msg, f"branch.{guard.axis}")
+        if guard.count is not None and count_axes.get(guard.count) != {guard.axis}:
+            msg = f"branch count {guard.count!r} not uniquely bound to axis {guard.axis!r}"
+            return Violation(msg, f"branch.{guard.axis}")
+        expected = src_counts.get((guard.axis, guard.threshold))
+        if expected is not None and guard.count not in expected:
+            msg = f"branch count {guard.count!r} mismatches source {sorted(expected)}"
+            return Violation(msg, f"branch.{guard.axis}")
+        return None
+
     def branch_envelopes(steps: tuple[Step, ...], env: Envelope) -> list[Envelope] | Violation:
         if len(steps) != 1 or not isinstance(steps[0], Branch):
             return [env]
         branch, axes = steps[0], env.axes
+        if (err := guard_err(branch)) is not None:
+            return err
+        guard = branch.effective_guard
+        assert isinstance(guard, CountLe)
         for idx, entry in enumerate(axes):
-            if entry.axis != branch.axis:
+            if entry.axis != guard.axis:
                 continue
             span = entry.span
-            if not (span.start <= branch.threshold < span.stop - 1):
-                return Violation("branch threshold outside envelope", f"branch.{branch.axis}")
+            if not (span.start <= guard.threshold < span.stop - 1):
+                return Violation("branch threshold outside envelope", f"branch.{guard.axis}")
             lower = Envelope(
                 (
                     *axes[:idx],
-                    AxisRange(entry.axis, range(span.start, branch.threshold + 1)),
+                    AxisRange(entry.axis, range(span.start, guard.threshold + 1)),
                     *axes[idx + 1 :],
                 )
             )
             upper = Envelope(
                 (
                     *axes[:idx],
-                    AxisRange(entry.axis, range(branch.threshold + 1, span.stop)),
+                    AxisRange(entry.axis, range(guard.threshold + 1, span.stop)),
                     *axes[idx + 1 :],
                 )
             )
@@ -81,9 +140,7 @@ def verify_cover(
                 return left
             right = branch_envelopes(branch.else_body, upper)
             return right if isinstance(right, Violation) else left + right
-        return Violation(
-            f"branch axis {branch.axis} missing from envelope", f"branch.{branch.axis}"
-        )
+        return Violation(f"branch axis {guard.axis} missing from envelope", f"branch.{guard.axis}")
 
     branch_envs = branch_envelopes(emitted.body, envelope)
     if isinstance(branch_envs, Violation):
@@ -117,11 +174,13 @@ def verify_cover(
         if len(steps) != 1 or not isinstance(steps[0], Branch):
             return 0
         branch = steps[0]
-        if branch.axis not in point:
-            return Violation(
-                f"branch axis {branch.axis} missing from point", f"branch.{branch.axis}"
-            )
-        if point[branch.axis] <= branch.threshold:
+        if (err := guard_err(branch)) is not None:
+            return err
+        guard = branch.effective_guard
+        assert isinstance(guard, CountLe)
+        if guard.axis not in point:
+            return Violation(f"branch axis {guard.axis} missing from point", f"branch.{guard.axis}")
+        if guard.holds(point[guard.axis]):
             return dispatch_leaf(branch.then_body, point)
         offset = count_leaves(branch.then_body)
         right = dispatch_leaf(branch.else_body, point)

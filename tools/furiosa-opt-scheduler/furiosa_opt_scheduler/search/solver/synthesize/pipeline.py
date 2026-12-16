@@ -28,8 +28,8 @@ __all__ = [
 
 
 def pipeline_each(
-    each: Each, shifted: Sequence[ShiftedRun], pingpong: bool = False
-) -> tuple[Each, tuple[Step, ...], tuple[Step, ...], str | None]:
+    each: Each, shifted: Sequence[ShiftedRun], pingpong: bool = False, require_exit: bool = False,
+) -> tuple[Each, tuple[Step, ...], tuple[Step, ...], str | None]:  # fmt: skip
     """Synthesizes `1+n+1` prologues, carry tuples, epilogues, or 2-step TRF ping-pong."""
     body_locals = collect_locals(each.body)
     local_scope = body_locals | frozenset(unpack_names(each.carry))
@@ -37,7 +37,12 @@ def pipeline_each(
         pingpong
         and each.tile is None
         and any(item.in_trf for item in shifted)
-        and all(item.is_pure_prefetch(local_scope) for item in shifted)
+        and all(
+            isinstance(item.run, Run)
+            and len(item.run.all_outputs()) <= 1
+            and item.is_pure_prefetch(local_scope)
+            for item in shifted
+        )
     ):
         pp_runs = [item.run for item in shifted if isinstance(item.run, Run)]
         pp_each, pro_runs = pingpong_each(each, pp_runs)
@@ -120,11 +125,22 @@ def pipeline_each(
                 pro_subs[old_o] = new_o
                 pro_subs[old_o.removesuffix("_next")] = new_o
             if item.run.bind in carried_binds:
-                init_slots.append(p_bind)
-                carry_slots.append(base)
-                result_slots.append(item.run.bind)
-                exit_by_base[base] = (f"{base}_last",)
+                if "(" in item.run.format_lhs() and len(item.run.outputs) > 1:
+                    b_outs = tuple(o.removesuffix("_next") for o in item.run.outputs)
+                    init_slots.extend(p_outs)
+                    carry_slots.extend(b_outs)
+                    result_slots.extend(item.run.outputs)
+                    exit_by_base[base] = tuple(f"{o}_last" for o in b_outs)
+                else:
+                    init_slots.append(p_bind)
+                    carry_slots.append(base)
+                    result_slots.append(item.run.bind)
+                    exit_by_base[base] = (f"{base}_last",)
         elif isinstance(item.run, Run):
+            if any(o.name in local_scope for o in item.run.operands):
+                raise ValueError(
+                    f"cannot pipeline shift={shift} run {item.run.bind!r} with loop-local operand"
+                )
             p_binds = [f"{base}_init_{k}" for k in range(shift)]
             for k, p_bind in enumerate(p_binds):
                 pos = replace_loop_pos(item.run.position, each.var, At(step=k))
@@ -139,7 +155,9 @@ def pipeline_each(
             result_slots.extend([*pipe_names[1:], item.run.bind])
             exit_by_base[base] = tuple(f"{base}_last_{k}" for k in range(shift))
 
-    drain_shifted = tuple(item for item in shifted if not item.is_pure_prefetch(local_scope))
+    drain_shifted = tuple(
+        item for item in shifted if require_exit or not item.is_pure_prefetch(local_scope)
+    )
     is_cut = bool(drain_shifted) and max(item.shift for item in shifted) == 1
     drain_carried = carried_items if is_cut else drain_shifted
     drain_set = frozenset(item.base_bind for item in drain_carried)

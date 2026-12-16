@@ -115,30 +115,24 @@ class BaseTensor(StrictModel):
             case _:
                 return 0
 
-    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        """Evaluates total byte footprint across chip, cluster, and slice dimensions."""
+    def per_chip_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        """Evaluates single-chip byte footprint across cluster and slice/PE dimensions."""
         match self:
             case HbmTensor():
-                spatial = self.chip.allocated(sizes)
-            case DmTensor() | TrfTensor() | VrfTensor() | DpeTensor():
-                spatial = (
-                    self.chip.allocated(sizes)
-                    * self.cluster.allocated(sizes)
-                    * self.slice.logical(sizes)
-                )
+                spatial = 1
+            case DmTensor():
+                spatial = self.cluster.logical(sizes) * self.slice.logical(sizes)
+            case TrfTensor() | VrfTensor() | DpeTensor():
+                spatial = self.cluster.allocated(sizes) * self.slice.allocated(sizes)
             case SpmTensor():
-                spatial = (
-                    self.chip.allocated(sizes)
-                    * self.cluster.allocated(sizes)
-                    * self.pe.allocated(sizes)
-                )
+                spatial = self.cluster.allocated(sizes) * self.pe.allocated(sizes)
             case _:
                 spatial = 1
         return spatial * self.slice_size(sizes)
 
-    def chip_size(self, sizes: PyMapping[str, int] | None = None) -> int:
-        """Evaluates per-chip byte footprint across cluster and slice dimensions."""
-        return self.total_size(sizes) // max(1, self.chip.allocated(sizes))
+    def total_size(self, sizes: PyMapping[str, int] | None = None) -> int:
+        """Evaluates total byte footprint across chip, cluster, and slice dimensions."""
+        return self.chip.allocated(sizes) * self.per_chip_size(sizes)
 
     def legal_memories(
         self, *, dma_only: bool = False, indirect: bool = False, pure_io: bool = False

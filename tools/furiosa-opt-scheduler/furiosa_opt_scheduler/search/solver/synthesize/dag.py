@@ -7,7 +7,6 @@ from dataclasses import dataclass
 
 from ....ir.schedule import Each, Run, Step
 from ....ir.schedule import method as sm
-from ....ir.work import ComputeUnit
 from ...program import Choice
 
 __all__ = ["BundleGraph", "PlanMap", "RunPlan", "build_dag", "lookup_plan"]
@@ -30,27 +29,13 @@ PlanMap = Mapping[tuple[str, str], RunPlan]
 
 @dataclass(frozen=True, slots=True)
 class BundleGraph:
-    """Immutable SSA dependency DAG and per-bundle scheduling metadata."""
+    """Immutable SSA dependency DAG and CP-SAT `(start_tick, kind, idx)` priorities."""
 
     defs_list: tuple[frozenset[str], ...]
     uses_list: tuple[frozenset[str], ...]
-    shifts: tuple[int, ...]
-    durs: tuple[int, ...]
-    starts: tuple[int, ...]
-    ends: tuple[int, ...]
-    dma_weights: tuple[tuple[int, int], ...]
     priorities: tuple[tuple[int, int, int], ...]
     indeg: tuple[int, ...]
     adj: tuple[tuple[int, ...], ...]
-    is_tdma: tuple[bool, ...]
-    is_dma: tuple[bool, ...]
-    is_pcie: tuple[bool, ...]
-    is_comp: tuple[bool, ...]
-    is_sub: tuple[bool, ...]
-    crit_tdma: tuple[bool, ...]
-    cons_start: tuple[int, ...]
-    is_shifted_dma: tuple[bool, ...]
-    is_each: tuple[bool, ...]
 
 
 def lookup_plan(plans: PlanMap, run: Run) -> RunPlan | None:
@@ -59,22 +44,30 @@ def lookup_plan(plans: PlanMap, run: Run) -> RunPlan | None:
     return plans.get((run.named, base_out)) or plans.get((run.named, ""))
 
 
-def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGraph:
-    """Builds the SSA dependency DAG and timing/classification arrays for `bundles`."""
+def build_dag(
+    bundles: Sequence[tuple[Step, ...]], plans: PlanMap, *, pdma_forward_barrier: bool = False
+) -> BundleGraph:
+    """Builds the SSA dependency DAG and `(start_tick, kind, index)` priorities for `bundles`."""
 
     def unpack_names(text: str | None) -> tuple[str, ...]:
         skip = ("_", "Default::default", "Default::default()", "Carry::zero", "Carry::zero()")
         cleaned = (text or "").replace("(", " ").replace(")", " ").replace(",", " ")
         return tuple(tok for tok in cleaned.split() if tok not in skip)
 
-    def bundle_defs_uses(steps: tuple[Step, ...]) -> tuple[frozenset[str], frozenset[str]]:
-        defs, uses = set[str](), set[str]()
+    def bundle_defs_uses(
+        steps: tuple[Step, ...],
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[str]]:
+        defs, uses, writes = set[str](), set[str](), set[str]()
 
         def walk_uses(body: tuple[Step, ...], bound: set[str], top: bool = False) -> None:
             for s in body:
                 if isinstance(s, Run):
                     uses.update(opnd.name for opnd in s.operands if opnd.name not in bound)
-                    names = (s.bind, *s.all_outputs())
+                    if s.call in ("write_at", "write2_at") and s.operands:
+                        tgt = s.operands[0].name
+                        if tgt not in bound:
+                            writes.add(tgt)
+                    names = s.lhs_names()
                     if top:
                         defs.update(names)
                     bound.update(names)
@@ -90,7 +83,7 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
                     walk_uses(s.else_body, set(bound))
 
         walk_uses(steps, set(), top=True)
-        return frozenset(defs), frozenset(uses)
+        return frozenset(defs), frozenset(uses), frozenset(writes)
 
     def bundle_runs(steps: tuple[Step, ...]) -> list[Run]:
         return [
@@ -107,42 +100,44 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
 
     n = len(bundles)
     prod: dict[str, int] = {}
-    defs_list, uses_list = list[frozenset[str]](), list[frozenset[str]]()
-    shifts, durs, starts, ends = list[int](), list[int](), list[int](), list[int]()
-    dma_weights: list[tuple[int, int]] = []
+    defs_list, uses_list, writes_list = (
+        list[frozenset[str]](), list[frozenset[str]](), list[frozenset[str]](),
+    )  # fmt: skip
+    shifts: list[int] = []
     priorities: list[tuple[int, int, int]] = []
+    pcie_runs: list[tuple[int, int, int]] = []
+    comp_runs: list[tuple[int, int, int]] = []
     for i, bundle in enumerate(bundles):
-        defs, uses = bundle_defs_uses(bundle)
+        defs, uses, writes = bundle_defs_uses(bundle)
         for nm in defs:
             prod[nm] = i
         defs_list.append(defs)
         uses_list.append(uses)
+        writes_list.append(writes)
         if len(bundle) == 1 and isinstance(bundle[0], Run):
             run, plan = bundle[0], lookup_plan(plans, bundle[0])
             st = plan.start if plan is not None else i
-            dur = max(0, plan.end - plan.start) if plan is not None else 0
-            out_dm = plan.choice.costs[-1].out_dm if plan is not None and plan.choice.costs else 0
+            en = plan.end if plan is not None else st
             shifts.append(plan.shift if plan is not None else 0)
-            durs.append(dur)
-            starts.append(st)
-            ends.append(st + dur)
-            dma_weights.append((out_dm, dur))
             is_pcie_run = isinstance(run.method, sm.PdmaMethod)
             is_comp_run = not isinstance(
                 run.method, sm.TdmaMethod | sm.PdmaMethod | sm.HbmMulticastMethod
             )
-            rank = 0 if is_pcie_run else (2 if is_comp_run else 1)
+            if is_pcie_run:
+                pcie_runs.append((i, st, en))
+            elif is_comp_run:
+                comp_runs.append((i, st, en))
+            rank = (
+                (0 if is_comp_run else (2 if is_pcie_run else 1))
+                if pdma_forward_barrier
+                else (0 if is_pcie_run else (2 if is_comp_run else 1))
+            )
             priorities.append((st, rank, i))
         else:
             r_plans = [p for r in bundle_runs(bundle) if (p := lookup_plan(plans, r)) is not None]
             st = min((p.start for p in r_plans), default=i)
-            en = max((max(p.end, p.start) for p in r_plans), default=i)
             shifts.append(0)
-            durs.append(0)
-            starts.append(st)
-            ends.append(en)
-            dma_weights.append((0, 0))
-            priorities.append((en, -1, i))
+            priorities.append((st, 3, i))
 
     indeg, adj, seen = [0] * n, [list[int]() for _ in range(n)], set[tuple[int, int]]()
 
@@ -156,6 +151,20 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
         for nm in uses:
             if (s := prod.get(nm)) is not None:
                 add_edge(s, dst)
+    last_writer: dict[str, int] = {}
+    readers_since: dict[str, list[int]] = {}
+    for i in range(n):
+        for nm in uses_list[i]:
+            if (w := last_writer.get(nm)) is not None:
+                add_edge(w, i)
+            readers_since.setdefault(nm, []).append(i)
+        for nm in writes_list[i]:
+            if (w := last_writer.get(nm)) is not None:
+                add_edge(w, i)
+            for r in readers_since.get(nm, ()):
+                add_edge(r, i)
+            readers_since[nm] = []
+            last_writer[nm] = i
     for dst, bundle in enumerate(bundles):
         if len(bundle) == 1 and isinstance(bundle[0], Run) and shifts[dst] > 0:
             base_b = bundle[0].bind.removesuffix("_next")
@@ -170,48 +179,33 @@ def build_dag(bundles: Sequence[tuple[Step, ...]], plans: PlanMap) -> BundleGrap
             if last_effect is not None:
                 add_edge(last_effect, i)
             last_effect = i
+    if pdma_forward_barrier and pcie_runs and comp_runs:
 
-    single = [b[0] if len(b) == 1 and isinstance(b[0], Run) else None for b in bundles]
-    is_tdma = tuple(r is not None and isinstance(r.method, sm.TdmaMethod) for r in single)
-    is_dma = tuple(is_tdma[i] and r is not None and not r.operands for i, r in enumerate(single))
-    is_pcie = tuple(r is not None and isinstance(r.method, sm.PdmaMethod) for r in single)
-    is_comp = tuple(
-        r is not None
-        and not isinstance(r.method, sm.TdmaMethod | sm.PdmaMethod | sm.HbmMulticastMethod)
-        for r in single
-    )
-    is_sub = tuple(r is not None and sm.method_tu(r.method) is ComputeUnit.SUB for r in single)
-    crit_tdma = tuple(
-        r is not None
-        and isinstance(r.method, sm.TdmaMethod | sm.HbmMulticastMethod | sm.ClusterSwapMethod)
-        and bool(r.operands)
-        and bool(adj[i])
-        for i, r in enumerate(single)
-    )
-    cons_start = tuple(
-        min(starts[c] for c in adj[i]) if adj[i] else (10**18 if shifts[i] > 0 else starts[i])
-        for i in range(n)
-    )
-    is_shifted_dma = tuple(is_dma[i] and shifts[i] > 0 and not adj[i] for i in range(n))
-    is_each = tuple(any(isinstance(st, Each) for st in b) for b in bundles)
+        def reaches(src: int, target: int) -> bool:
+            stack, seen_r = [src], {src}
+            while stack:
+                cur = stack.pop()
+                for nxt in adj[cur]:
+                    if nxt == target:
+                        return True
+                    if nxt not in seen_r:
+                        seen_r.add(nxt)
+                        stack.append(nxt)
+            return False
+
+        for p, ps, pe in sorted(pcie_runs, key=lambda x: (x[1], x[0])):
+            for c, cs, ce in comp_runs:
+                if (
+                    shifts[c] == shifts[p]
+                    and ((cs < pe and ps < ce) or cs == ps)
+                    and not reaches(p, c)
+                ):
+                    add_edge(c, p)
+
     return BundleGraph(
         defs_list=tuple(defs_list),
         uses_list=tuple(uses_list),
-        shifts=tuple(shifts),
-        durs=tuple(durs),
-        starts=tuple(starts),
-        ends=tuple(ends),
-        dma_weights=tuple(dma_weights),
         priorities=tuple(priorities),
         indeg=tuple(indeg),
         adj=tuple(tuple(row) for row in adj),
-        is_tdma=is_tdma,
-        is_dma=is_dma,
-        is_pcie=is_pcie,
-        is_comp=is_comp,
-        is_sub=is_sub,
-        crit_tdma=crit_tdma,
-        cons_start=cons_start,
-        is_shifted_dma=is_shifted_dma,
-        is_each=is_each,
     )

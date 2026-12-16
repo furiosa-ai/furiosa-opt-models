@@ -6,7 +6,7 @@ import time
 from dataclasses import replace
 
 from ....cost import Shape
-from ....ir.schedule import Branch, BranchReason, CapacityReason, CrossoverReason, ScheduleIr
+from ....ir import schedule as sc
 from ....ir.visa import VisaIr
 from ....ir.work import MemorySpace
 from ....machine import Duration, Machine
@@ -28,7 +28,7 @@ from .validate import (
     SplitMark,
     corner_targets_of,
     full_covers_all,
-)
+)  # fmt: skip
 
 __all__ = [
     "CornerTargets", "PartitionOutcome", "Regime", "RegionQuery", "Side", "SolveBestOutcome",
@@ -39,25 +39,15 @@ __all__ = [
 
 
 def partition(
-    schedule: ScheduleIr,
-    visa: VisaIr,
-    envelope: pg.Envelope,
-    target: Machine | pg.Target,
-    budget: Duration,
-) -> PartitionOutcome:
+    schedule: sc.ScheduleIr, visa: VisaIr, envelope: pg.Envelope,
+    target: Machine | pg.Target, budget: Duration,
+) -> PartitionOutcome:  # fmt: skip
     """Covers `envelope` with minimal regimes via endpoint splitting + interior CEGIS refinement."""
     resolved = pg.resolve_target(target)
-    layouts = {t.name: t for t in schedule.tensors}
-    orig_sites, _, tiled = pg.loops.collect_sites(schedule.body, schedule.counts, layouts)
-    joined = visa.join([site.run for site in orig_sites])
-    narrow = resolved.machine.chip.cluster.pe.tu.te.narrow_rows
-    cands = (len(pg.loops.tile_candidates(e, envelope, len(tiled), narrow, layouts)) for e in tiled)
-    var_n = sum(len(e.span) > 1 for e in envelope.axes)
-    max_depth = max(2, min(6, max(cands, default=1) - 1), var_n)
+    joined, max_depth = topology.max_partition_depth(schedule, visa, envelope, resolved)
     deadline = time.monotonic() + max(0.2, budget.microseconds * 1e-6)
-    query = RegionQuery(envelope, resolved, budget, deadline=deadline)
-    cache: dict[tuple[tuple[str, int, int], ...], SolvedRegion] = {}
-    initial = partition_region(schedule, joined, query, max_depth, cache)
+    query = RegionQuery(envelope, resolved, budget, deadline=deadline, floor_schedule=schedule)
+    initial = partition_region(schedule, joined, query, max_depth, {})
     if (
         not isinstance(initial, tuple) or query.expired(0.5)
         or not any(len(e.span) >= 3 for r in initial for e in r.envelope.axes)
@@ -69,21 +59,31 @@ def partition(
 
 
 def partition_region(
-    schedule: ScheduleIr,
-    visa: VisaIr,
-    query: RegionQuery,
-    depth: int,
+    schedule: sc.ScheduleIr, visa: VisaIr, query: RegionQuery, depth: int,
     cache: dict[tuple[tuple[str, int, int], ...], SolvedRegion] | None = None,
-) -> PartitionOutcome:
+) -> PartitionOutcome:  # fmt: skip
     """Recursively splits `query.envelope` only along axes where hardware regret exceeds tol."""
     env, resolved = query.envelope, query.target
-    schedule = pg.loops.prune_branches(schedule, env)
-    if len(schedule.body) == 1 and isinstance(br := schedule.body[0], Branch):
+    if (mc := pg.loops.branch_count_error(schedule, env)) is not None:
+        return ModelInvalid(mc[0])
+    narrowed = dict(query.narrowed_counts)
+    schedule = pg.loops.prune_branches(schedule, env, narrowed or None)
+    ax_cnts: dict[str, set[str]] = {}
+    for a, n, _ in schedule.counts:
+        ax_cnts.setdefault(a, set()).add(n)
+    if isinstance(br_chk := validate.branch_split_guard(schedule, ax_cnts), ModelInvalid):
+        return br_chk
+    if br_chk is not None:
+        br, gd = br_chk
         for ax_i, e in enumerate(env.axes):
-            if e.axis == br.axis and e.span.start <= br.threshold < e.span.stop - 1:
-                s_lo = sw.slice_envelope(env, ax_i, range(e.span.start, br.threshold + 1))
-                s_hi = sw.slice_envelope(env, ax_i, range(br.threshold + 1, e.span.stop))
-                q_lo, q_hi = query.slice_query(s_lo, 0.5), query.slice_query(s_hi, 0.95)
+            if e.axis == gd.axis and e.span.start <= gd.threshold < e.span.stop - 1:
+                s_lo = sw.slice_envelope(env, ax_i, range(e.span.start, gd.threshold + 1))
+                s_hi = sw.slice_envelope(env, ax_i, range(gd.threshold + 1, e.span.stop))
+                nc = tuple({**narrowed, gd.axis: gd.count}.items())
+                q_lo, q_hi = (
+                    query.slice_query(s_lo, 0.5, narrowed=nc),
+                    query.slice_query(s_hi, 0.95, narrowed=nc),
+                )
                 l_res = partition_region(schedule, visa, q_lo, depth, cache)
                 if isinstance(l_res, ModelInvalid):
                     return l_res
@@ -91,13 +91,16 @@ def partition_region(
                 if isinstance(r_res, ModelInvalid):
                     return r_res
                 if isinstance(l_res, tuple) and isinstance(r_res, tuple):
-                    mark = (br.axis, br.threshold, br.reason)
+                    mark: SplitMark = (gd.axis, gd.threshold, br.reason, gd.count)
                     hd = replace(
                         l_res[0], boundary=l_res[0].boundary or br.reason,
                         boundaries=(mark, *l_res[0].boundaries),
                     )  # fmt: skip
                     return (hd, *l_res[1:], *r_res)
-    var_axes = [(i, e) for i, e in enumerate(env.axes) if len(e.span) > 1]
+    var_axes = [
+        (i, e) for i, e in enumerate(env.axes)
+        if len(e.span) > 1 and len(ax_cnts.get(e.axis, ())) <= 1
+    ]  # fmt: skip
     if not var_axes or depth <= 0 or query.expired(0.4):
         return single_regime(schedule, visa, query)
 
@@ -105,12 +108,12 @@ def partition_region(
 
     def solve_anchor(sub_env: pg.Envelope, share: float) -> SolveBestOutcome:
         key = tuple((a.axis, a.span.start, a.span.stop) for a in sub_env.axes)
-        if key in pts_cache:
-            return pts_cache[key]
-        res = solve_best(schedule, visa, query.slice_query(sub_env, share))
-        if isinstance(res, SolvedRegion):
-            pts_cache[key] = res
-        return res
+        if key not in pts_cache:
+            res = solve_best(schedule, visa, query.slice_query(sub_env, share))
+            if isinstance(res, SolvedRegion):
+                pts_cache[key] = res
+            return res
+        return pts_cache[key]
 
     anchor_share = 1.0 / max(6, 3 * len(var_axes))
     scored: list[tuple[sw.AxisEvaluation, CornerTargets, CornerTargets]] = []
@@ -120,22 +123,24 @@ def partition_region(
         lo, hi = entry.span.start, entry.span.stop - 1
         lower = solve_anchor(sw.slice_envelope(env, ax_idx, lo), anchor_share)
         upper = solve_anchor(sw.slice_envelope(env, ax_idx, hi), anchor_share)
-        for res in (lower, upper):
-            if isinstance(res, ModelInvalid):
-                return res
+        if isinstance(lower, ModelInvalid):
+            return lower
+        if isinstance(upper, ModelInvalid):
+            return upper
         if not isinstance(lower, SolvedRegion) or not isinstance(upper, SolvedRegion):
             continue
-        ctx = sw.SweepContext(schedule, visa, env, resolved, ax_idx, query.tolerance)
-        evaluation = sw.evaluate_axis(
-            ctx,
-            (lower.schedule, lower.program, lower.solution.assignment),
-            (upper.schedule, upper.program, upper.solution.assignment),
-            lower.fission != upper.fission or lower.splits != upper.splits,
-            query.tolerance,
+        ctx = sw.SweepContext(
+            schedule, visa, env, resolved, ax_idx, query.tolerance, query.floor_schedule
         )
-        lower_targets = corner_targets_of(lower.program, lower.solution.assignment)
-        upper_targets = corner_targets_of(upper.program, upper.solution.assignment)
-        scored.append((evaluation, lower_targets, upper_targets))
+        evaluation = sw.evaluate_axis(
+            ctx, (lower.schedule, lower.program, lower.solution.assignment),
+            (upper.schedule, upper.program, upper.solution.assignment),
+            lower.fission != upper.fission or lower.splits != upper.splits, query.tolerance,
+        )  # fmt: skip
+        scored.append((
+            evaluation, corner_targets_of(lower.program, lower.solution.assignment),
+            corner_targets_of(upper.program, upper.solution.assignment),
+        ))  # fmt: skip
     if not scored:
         return single_regime(schedule, visa, query)
 
@@ -145,72 +150,74 @@ def partition_region(
         for shape, dur in (*lower_targets, *upper_targets):
             if shape not in best_targets or dur < best_targets[shape]:
                 best_targets[shape] = dur
-    full_solved: SolvedRegion | None = None
     if (
-        not query.expired(0.5)
-        and all(not ev.is_cap and not ev.has_fission for ev, _, _ in scored)
+        not query.expired(0.5) and all(not ev.is_cap and not ev.has_fission for ev, _, _ in scored)
         and (not forcing or max(ev.regret for ev, _, _ in forcing) <= 1.5)
-    ):
-        full_q = query.slice_query(env, 0.25 if forcing else 0.75, tuple(best_targets.items()))
-        full = solve_best(schedule, visa, full_q)
+    ):  # fmt: skip
+        full = solve_best(
+            schedule,
+            visa,
+            query.slice_query(env, 0.25 if forcing else 0.75, tuple(best_targets.items())),
+        )
         if isinstance(full, ModelInvalid):
             return full
         evs = tuple(ev for ev, _, _ in scored)
-        if isinstance(full, SolvedRegion):
-            full_solved = full
-            if not forcing or full_covers_all(full, evs, query.tolerance, query.deadline):
-                return (Regime.from_solved(full, env),)
+        if isinstance(full, SolvedRegion) and (
+            not forcing or full_covers_all(full, evs, query.tolerance, query.deadline)
+        ):
+            return (Regime.from_solved(full, env),)
 
-    fallback = (Regime.from_solved(full_solved, env),) if full_solved is not None else None
     if not forcing:
-        return fallback or single_regime(
+        return single_regime(
             schedule, visa, replace(query, corner_targets=tuple(best_targets.items()))
         )
-
-    win, lower_targets, upper_targets = max(
-        forcing, key=lambda item: (int(item[0].is_cap), item[0].regret)
-    )
-    lo, hi = win.bounds
-    th = win.cover.threshold
-    reason: BranchReason = (
-        CapacityReason(resource=MemorySpace.DM, limit=resolved.compiler.dm_limit(resolved.machine))
+    win, lower_targets, upper_targets = max(forcing, key=lambda x: (int(x[0].is_cap), x[0].regret))
+    lo, hi, th = *win.bounds, win.cover.threshold
+    lim = resolved.compiler.dm_limit(resolved.machine)
+    reason: sc.BranchReason = (
+        sc.CapacityReason(resource=MemorySpace.DM, limit=lim)
         if win.is_cap
-        else CrossoverReason(low_label=f"{win.axis}<={th}", high_label=f"{win.axis}>{th}")
+        else sc.CrossoverReason(low_label=f"{win.axis}<={th}", high_label=f"{win.axis}>{th}")
     )
     sub_lo = sw.slice_envelope(env, win.ctx.axis_idx, range(lo, th + 1))
     sub_hi = sw.slice_envelope(env, win.ctx.axis_idx, range(th + 1, hi + 1))
+    lo_b, hi_b = query.slice_query(sub_lo, 0.12).budget, query.slice_query(sub_hi, 0.12).budget
     if depth <= 1:
         use_ct = query.remaining().microseconds > 6_000_000.0
-        lower_budget = query.slice_query(sub_lo, 0.12).budget
-        upper_budget = query.slice_query(sub_hi, 0.12).budget
         lo_ct = (
-            sub_targets(win.ctx, (lo, th), lower_targets, lower_budget, known_side=Side.LOWER)
+            sub_targets(win.ctx, (lo, th), lower_targets, lo_b, known_side=Side.LOWER)
             if use_ct else lower_targets
         )  # fmt: skip
         hi_ct = (
-            sub_targets(win.ctx, (th + 1, hi), upper_targets, upper_budget, known_side=Side.UPPER)
+            sub_targets(win.ctx, (th + 1, hi), upper_targets, hi_b, known_side=Side.UPPER)
             if use_ct and query.remaining().microseconds > 4_000_000.0 else upper_targets
         )  # fmt: skip
         r_lo = solve_best(schedule, visa, query.slice_query(sub_lo, 0.48, lo_ct, 350_000.0))
         r_hi = solve_best(schedule, visa, query.slice_query(sub_hi, 0.90, hi_ct, 350_000.0))
-        for res in (r_lo, r_hi):
-            if isinstance(res, ModelInvalid):
-                return res
+        if isinstance(r_lo, ModelInvalid):
+            return r_lo
+        if isinstance(r_hi, ModelInvalid):
+            return r_hi
         if not isinstance(r_lo, SolvedRegion) or not isinstance(r_hi, SolvedRegion):
-            return fallback if fallback is not None else single_regime(schedule, visa, query)
-        lo_reg = Regime.from_solved(r_lo, sub_lo, reason, ((win.axis, th, reason),))
-        return (lo_reg, Regime.from_solved(r_hi, sub_hi))
-
-    q_lo = query.slice_query(sub_lo, 0.5, lower_targets)
-    left = partition_region(schedule, visa, q_lo, depth - 1, pts_cache)
+            return single_regime(schedule, visa, query)
+        if r_lo.schedule.body == r_hi.schedule.body and sw.choice_sig(
+            r_lo.program, r_lo.solution.assignment
+        ) == sw.choice_sig(r_hi.program, r_hi.solution.assignment):
+            return single_regime(schedule, visa, query)
+        return (
+            Regime.from_solved(r_lo, sub_lo, reason, ((win.axis, th, reason),)),
+            Regime.from_solved(r_hi, sub_hi),
+        )
+    q_l = query.slice_query(sub_lo, 0.5, lower_targets)
+    q_r = query.slice_query(sub_hi, 0.95, upper_targets)
+    left = partition_region(schedule, visa, q_l, depth - 1, pts_cache)
     if isinstance(left, ModelInvalid):
         return left
-    q_hi = query.slice_query(sub_hi, 0.95, upper_targets)
-    right = partition_region(schedule, visa, q_hi, depth - 1, pts_cache)
+    right = partition_region(schedule, visa, q_r, depth - 1, pts_cache)
     if isinstance(right, ModelInvalid):
         return right
     if not isinstance(left, tuple) or not isinstance(right, tuple):
-        return fallback if fallback is not None else single_regime(schedule, visa, query)
+        return single_regime(schedule, visa, query)
     head = replace(
         left[0], boundary=left[0].boundary or reason,
         boundaries=((win.axis, th, reason), *left[0].boundaries),
@@ -218,18 +225,17 @@ def partition_region(
     return (head, *left[1:], *right)
 
 
-def single_regime(schedule: ScheduleIr, visa: VisaIr, query: RegionQuery) -> PartitionOutcome:
+def solve_best(schedule: sc.ScheduleIr, visa: VisaIr, query: RegionQuery) -> SolveBestOutcome:
+    """Solves all topologies with sound `Space[Topology, Proof]` Branch-and-Bound pruning."""
+    return space_bound.solve_best(
+        pg.loops.prune_branches(schedule, query.envelope), visa, query, solver=solve_region
+    )
+
+
+def single_regime(schedule: sc.ScheduleIr, visa: VisaIr, query: RegionQuery) -> PartitionOutcome:
     """Solves `query.envelope` as one undivided `Regime`, preserving exact non-feasible status."""
     best = solve_best(schedule, visa, query)
-    if isinstance(best, SolvedRegion):
-        return (Regime.from_solved(best, query.envelope),)
-    return best
-
-
-def solve_best(schedule: ScheduleIr, visa: VisaIr, query: RegionQuery) -> SolveBestOutcome:
-    """Solves all topologies with sound `Space[Topology, Proof]` Branch-and-Bound pruning."""
-    pruned = pg.loops.prune_branches(schedule, query.envelope)
-    return space_bound.solve_best(pruned, visa, query, solver=solve_region)
+    return (Regime.from_solved(best, query.envelope),) if isinstance(best, SolvedRegion) else best
 
 
 def sub_targets(
@@ -237,12 +243,5 @@ def sub_targets(
     budget: Duration, *, known_side: Side,
 ) -> CornerTargets:  # fmt: skip
     """Solves the missing split-point corner target to calibrate sub-regime relative regret."""
-    if bounds[0] == bounds[1]:
-        return ()
-    other = bounds[1] if known_side == Side.LOWER else bounds[0]
-    other_env = sw.slice_envelope(ctx.envelope, ctx.axis_idx, other)
-    sol = solve_best(ctx.base_schedule, ctx.visa, RegionQuery(other_env, ctx.target, budget))
-    if not isinstance(sol, SolvedRegion):
-        return ()
-    other_t = corner_targets_of(sol.program, sol.solution.assignment)
-    return (known + other_t) if known_side == Side.LOWER else (other_t + known)
+    raw = (ctx.base_schedule, ctx.visa, ctx.envelope, ctx.target, ctx.axis_idx, ctx.floor_schedule)
+    return topology.sub_targets(raw, bounds, known, (budget, known_side), solve_best)

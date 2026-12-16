@@ -37,13 +37,15 @@ RESOURCE_LABELS: tuple[str, ...] = (
     "Pcie",
     "HbmBus",
     "Dm",
-    "Code",
     "DmaFifo",
     "Trf",
     "Vrf",
     "DmPort",
     "Switch",
     "DmPpn",
+    "Ve",
+    "Dpe",
+    "SliceDm",
 )
 
 
@@ -57,13 +59,15 @@ class ResourceId(IntEnum):
     PCIE = 4
     HBM_BUS = 5
     DM = 6
-    CODE = 7
-    DMA_FIFO = 8
-    TRF = 9
-    VRF = 10
-    DM_PORT = 11
-    SWITCH = 12
-    DM_PPN = 13
+    DMA_FIFO = 7
+    TRF = 8
+    VRF = 9
+    DM_PORT = 10
+    SWITCH = 11
+    DM_PPN = 12
+    VE = 13
+    DPE = 14
+    SLICE_DM = 15
 
     @property
     def label(self) -> str:
@@ -79,7 +83,7 @@ class ResourceId(IntEnum):
 
     @property
     def is_dm(self) -> bool:
-        return self in (ResourceId.DM, ResourceId.DM_PPN)
+        return self in (ResourceId.DM, ResourceId.DM_PPN, ResourceId.SLICE_DM)
 
 
 ENGINE_RESOURCES: frozenset[ResourceId] = frozenset(
@@ -93,13 +97,15 @@ ENGINE_RESOURCES: frozenset[ResourceId] = frozenset(
         ResourceId.DMA_FIFO,
         ResourceId.DM_PORT,
         ResourceId.SWITCH,
+        ResourceId.VE,
+        ResourceId.DPE,
     }
 )
 MEMORY_RESOURCES: frozenset[ResourceId] = frozenset(
     {
         ResourceId.DM,
         ResourceId.DM_PPN,
-        ResourceId.CODE,
+        ResourceId.SLICE_DM,
         ResourceId.TRF,
         ResourceId.VRF,
     }
@@ -136,6 +142,11 @@ class Demand:
     wrap: bool = False
     operation: int | None = None
     distance: int = 0
+    begins: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.choice is not None and self.owner is None:
+            raise ValueError("choice-conditioned demand requires an owner")
 
     @property
     def owner(self) -> int | None:

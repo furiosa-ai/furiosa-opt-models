@@ -5,19 +5,16 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from ..schema import InputModel
 
-if TYPE_CHECKING:
-    from ..schedule.tree import Run
-
 __all__ = [
     "CallerSpan", "Callsite", "OriginKey", "RawOperatorMeta", "RawSpan", "RawStatementMeta",
-    "SpanPos", "extract_origin", "lookup_origin", "pick_callsite", "resolve_source_origins",
+    "SpanPos", "extract_origin", "lookup_origin", "match_run_origins", "pick_callsite",
 ]  # fmt: skip
 
 OriginKey = tuple[str, int] | str
+STAGE_RANK: dict[str, int] = {"": 0, "next": 1, "a": 2, "b": 3, "init": 4, "last": 5}
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,58 +182,65 @@ def pick_callsite(spans: tuple[CallerSpan, ...]) -> Callsite | None:
     return Callsite(same_file[-1], False)
 
 
-def resolve_source_origins(origins: Sequence[str], runs: Sequence[Run]) -> dict[str, str]:
-    """Resolves readable `file:line` origins onto logical `Run.named` via source bindings."""
-    by_name = {k: r.named for r in runs for k in (r.named, r.bind, *r.all_outputs())}
-    leaf_n: dict[str, int] = {}
-    write_n: dict[tuple[str, str], int] = {}
-    for r in runs:
-        if r.leaf:
-            leaf_n[r.leaf] = leaf_n.get(r.leaf, 0) + 1
-        if r.call in ("write_at", "write2_at"):
-            wk = (r.call, r.op.split("<", 1)[0])
-            write_n[wk] = write_n.get(wk, 0) + 1
-    by_leaf = {r.leaf: r.named for r in runs if r.leaf and leaf_n[r.leaf] == 1}
-    by_write = {
-        (r.call, r.op.split("<", 1)[0]): r.named
-        for r in runs
-        if r.call in ("write_at", "write2_at") and write_n[(r.call, r.op.split("<", 1)[0])] == 1
-    }
+def match_run_origins(
+    origins: Sequence[tuple[str, tuple[CallerSpan, ...]]],
+    runs: Sequence[tuple[str, str]],
+) -> tuple[dict[OriginKey, str], frozenset[str]]:
+    """Matches raw VISA origins onto `(named, bind)` runs by stripped name or source binding."""
+    by_name, by_bind = dict[str, str](), dict[str, str]()
+    for nm, bd in runs:
+        by_name.setdefault(nm, nm)
+        by_bind.setdefault(bd, nm)
+    files: dict[Path, tuple[str, ...]] = {}
 
-    def match_tok(tok: str) -> str | None:
-        if tok in by_name:
-            return by_name[tok]
-        for suf in ("_next", "_init", "_last"):
-            if tok.endswith(suf) and (b := tok.removesuffix(suf)) in by_name:
-                return by_name[b]
+    def strip_stage(name: str) -> tuple[str, int]:
+        parts, tag = name.split("_"), ""
+        while len(parts) > 1 and parts[-1] in STAGE_RANK and parts[-1]:
+            tag = parts.pop()
+        return "_".join(parts), STAGE_RANK.get(tag, 6)
+
+    def resolve_name(raw: str) -> tuple[str, int] | None:
+        if raw in by_name or raw in by_bind:
+            return (by_name.get(raw) or by_bind[raw], 0)
+        base, rank = strip_stage(raw)
+        if base in by_name or base in by_bind:
+            return (by_name.get(base) or by_bind[base], rank)
         return None
 
-    cache: dict[str, tuple[str, ...] | None] = {}
-    resolved: dict[str, str] = {}
-    for orig in origins:
-        sp = CallerSpan.parse(orig.rsplit(">", 1)[-1])
-        if sp is None or sp.line <= 0:
-            continue
-        if sp.file not in cache:
-            p = Path(sp.file)
-            cache[sp.file] = (
-                tuple(p.read_text(encoding="utf-8").splitlines()) if p.is_file() else None
-            )
-        if (lines := cache[sp.file]) is None or sp.line > len(lines):
-            continue
-        stmt, hit = lines[sp.line - 1].strip(), None
-        if stmt.startswith("let ") and "=" in stmt:
-            lhs = stmt[4:].split("=", 1)[0].split(":", 1)[0]
-            toks = lhs.translate(str.maketrans("(),", "   ")).split()
-            hit = next((m for t in toks if t != "mut" and (m := match_tok(t)) is not None), None)
-        if hit is None:
-            for mk in ('::load::<"', '::apply::<"'):
-                if mk in stmt and (hit := by_leaf.get(stmt.split(mk, 1)[1].split('"', 1)[0])):
-                    break
-        if hit is None:
-            hit = next(
-                (t for (c, ct), t in by_write.items() if f".{c}(" in stmt and ct in stmt), None
-            )
+    def source_bind(spans: tuple[CallerSpan, ...]) -> str | None:
+        picked = pick_callsite(spans)
+        if picked is None or picked.span.line <= 0:
+            return None
+        path = Path(picked.span.file)
+        if path not in files:
+            try:
+                files[path] = tuple(path.read_text(encoding="utf-8", errors="ignore").splitlines())
+            except OSError:
+                files[path] = ()
+        lines = files[path]
+        if picked.span.line > len(lines):
+            return None
+        txt = lines[picked.span.line - 1].strip()
+        if not (txt.startswith("let ") and "=" in txt):
+            return None
+        lhs = txt[4 : txt.index("=")].strip().removeprefix("mut ").strip().strip("()")
+        return next((tok for tok in lhs.replace(",", " ").split() if tok and tok != "_"), None)
+
+    groups: dict[str, list[tuple[int, int, str]]] = {}
+    for idx, (orig, spans) in enumerate(origins):
+        hit = resolve_name(orig)
+        if hit is None and (bound := source_bind(spans)) is not None:
+            hit = resolve_name(bound)
         if hit is not None:
-            resolved[orig] = hit
-    return resolved
+            groups.setdefault(hit[0], []).append((hit[1], idx, orig))
+    if not groups:
+        return {}, frozenset()
+    origin_map: dict[OriginKey, str] = {}
+    dropped: set[str] = set()
+    for target, entries in groups.items():
+        winner = min(entries, key=lambda e: (e[0], e[1]))[2]
+        for _, _, orig in entries:
+            origin_map[orig] = target
+            if orig != winner:
+                dropped.add(orig)
+    return origin_map, frozenset(dropped)

@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 
 from ....cost import Shape
-from ....ir.schedule import BranchReason, ScheduleIr
+from ....ir.schedule import Branch, BranchReason, CountLe, ScheduleIr
 from ....machine import Duration
 from ....optimization import covers_within
 from ... import program as pg
@@ -17,21 +17,13 @@ from ..synthesize import apply_assignment
 from . import sweep as sw
 
 __all__ = [
-    "CornerTargets",
-    "PartitionOutcome",
-    "Regime",
-    "RegionQuery",
-    "Side",
-    "SolveBestOutcome",
-    "SolvedRegion",
-    "SplitMark",
-    "corner_targets_of",
-    "exact_candidate_cost",
-    "full_covers_all",
-]
+    "CornerTargets", "PartitionOutcome", "Regime", "RegionQuery", "Side", "SolveBestOutcome",
+    "SolvedRegion", "SplitMark", "branch_split_guard", "corner_targets_of", "full_covers_all",
+]  # fmt: skip
+
 
 CornerTargets = tuple[tuple[Shape, Duration], ...]
-SplitMark = tuple[str, int, BranchReason]
+SplitMark = tuple[str, int, BranchReason] | tuple[str, int, BranchReason, str | None]
 
 
 class Side(StrEnum):
@@ -44,6 +36,22 @@ class Side(StrEnum):
 def corner_targets_of(prog: pg.Program, assign: pg.Assignment) -> CornerTargets:
     """Extracts `(shape, period)` corner targets from a solved `Assignment`."""
     return tuple((prog.parameters.shapes[s][0], st.period) for s, st in enumerate(assign.shapes))
+
+
+def branch_split_guard(
+    schedule: ScheduleIr, ax_cnts: dict[str, set[str]]
+) -> tuple[Branch, CountLe] | ModelInvalid | None:
+    """Validates a top-level `CountLe` regime branch for splitting, or returns `ModelInvalid`."""
+    if not (len(schedule.body) == 1 and isinstance(br := schedule.body[0], Branch)):
+        return None
+    gd = br.effective_guard
+    if not isinstance(gd, CountLe) or gd.tile is not None or gd.trip_offset != 0:
+        return ModelInvalid(f"unsupported regime branch guard {gd!r}")
+    if gd.count is None and len(ax_cnts.get(gd.axis, ())) > 1:
+        return ModelInvalid(f"ambiguous branch on multi-count axis {gd.axis!r} without count")
+    if gd.count is not None and {a for a, n, _ in schedule.counts if n == gd.count} != {gd.axis}:
+        return ModelInvalid(f"branch count {gd.count!r} not bound to axis {gd.axis!r}")
+    return br, gd
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +99,8 @@ class RegionQuery:
     corner_targets: CornerTargets = ()
     tolerance: float = 0.03
     deadline: float | None = None
+    floor_schedule: ScheduleIr | None = None
+    narrowed_counts: tuple[tuple[str, str | None], ...] = ()
 
     def remaining(self) -> Duration:
         """Returns remaining budget capped by wall-clock `deadline` when present."""
@@ -104,12 +114,9 @@ class RegionQuery:
         return self.deadline is not None and time.monotonic() + reserve_s >= self.deadline
 
     def slice_query(
-        self,
-        envelope: pg.Envelope,
-        share: float,
-        corner_targets: CornerTargets = (),
-        floor_us: float = 150_000.0,
-    ) -> RegionQuery:
+        self, envelope: pg.Envelope, share: float, corner_targets: CornerTargets = (),
+        floor_us: float = 150_000.0, narrowed: tuple[tuple[str, str | None], ...] | None = None,
+    ) -> RegionQuery:  # fmt: skip
         """Builds a child `RegionQuery` sharing `deadline` with `share` of remaining budget."""
         rem = self.remaining().microseconds
         sub = (
@@ -120,9 +127,11 @@ class RegionQuery:
         sub_dl = (
             None if self.deadline is None else min(self.deadline, time.monotonic() + sub * 1e-6)
         )
+        nc = self.narrowed_counts if narrowed is None else narrowed
         return RegionQuery(
-            envelope, self.target, Duration(sub), corner_targets, self.tolerance, sub_dl
-        )
+            envelope, self.target, Duration(sub), corner_targets,
+            self.tolerance, sub_dl, self.floor_schedule, nc,
+        )  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)

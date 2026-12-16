@@ -9,10 +9,10 @@ from ...ir.work import ComputeUnit, MemorySpace
 from ...machine import Compiler
 from . import law
 from .assignment import Choice, ShapeCost
-from .law import AllowedKind, ResourceId, ShiftScope
-from .loops import HoistKind, RunSite, carry_edges
+from .law import AllowedKind, ResourceId
+from .loops import HoistKind, RunSite
 from .model import Parameters
-from .pricing import static_dm_laws
+from .precedence import op_consumers, precedence_laws
 
 __all__ = ["allowed_laws", "capacity_laws", "duration_laws", "precedence_laws"]
 
@@ -65,80 +65,16 @@ def duration_laws(
             yield law.Duration(f"dur_op{i}_s{s}", i, s, table)
 
 
-def precedence_laws(
-    params: Parameters, sites: Sequence[RunSite], visa: VisaIr
-) -> Iterator[law.Precedence]:
-    """Yields dataflow, loop-phase, phase-close, and VISA-edge `Precedence` laws across shapes."""
-    ops, tensors = params.operations, params.tensors
-    by_name: dict[str, int] = {}
-    for i, op in enumerate(ops):
-        by_name.setdefault(op.named, i)
-    by_bind = {site.run.bind: i for i, site in enumerate(sites)}
-    seen: set[tuple[int, int]] = set()
-    edges: list[tuple[str, int, int, int, ShiftScope]] = []
-
-    def edge_scope(src: int, dst: int) -> ShiftScope:
-        if ops[src].inner_shift and sites[src].enclosing[-1] not in sites[dst].enclosing:
-            return ShiftScope.NONE
-        if ops[dst].inner_shift and sites[dst].enclosing[-1] not in sites[src].enclosing:
-            return ShiftScope.PRODUCER
-        return ShiftScope.BOTH
-
-    def add(tag: str, src: int, dst: int, dist: int = 0) -> None:
-        if (src, dst) not in seen:
-            seen.add((src, dst))
-            edges.append((tag, src, dst, dist, edge_scope(src, dst)))
-
-    for dst, op in enumerate(ops):
-        for use in op.inputs:
-            t = tensors[int(use.tensor)]
-            src = int(t.producer)
-            if src >= 0 and (src != dst or t.recurrent):
-                add("dep", src, dst, int(t.recurrent))
-    for src, dst, dist in carry_edges(sites, by_bind):
-        add("carry" if dist else "init", src, dst, dist)
-    for i, op in enumerate(ops):
-        if not op.inner_shift:
-            continue
-        loop = sites[i].enclosing[-1]
-        for m in (m for m, st in enumerate(sites) if loop in st.enclosing):
-            for use in ops[m].inputs:
-                p = int(tensors[int(use.tensor)].producer)
-                if p >= 0 and loop not in sites[p].enclosing:
-                    add("ientry", p, i)
-            for after in op_consumers(params, m):
-                if loop not in sites[after].enclosing:
-                    add("iexit", i, after)
-    for dst, site in enumerate(sites):
-        prev = by_bind.get(site.prev_end_bind) if site.prev_end_bind else None
-        if prev is not None and prev != dst:
-            add("phase", prev, dst)
-    prev_ends = {site.prev_end_bind for site in sites if site.prev_end_bind}
-    for src, site in enumerate(sites):
-        end_i = by_bind.get(site.loop_end_bind) if site.loop_end_bind in prev_ends else None
-        if end_i is not None and src != end_i and not op_consumers(params, src):
-            add("pclose", src, end_i)
-    for edge in visa.graph.edges:
-        src, dst = by_name.get(edge.source, -1), by_name.get(edge.target, -1)
-        if src >= 0 and dst >= 0 and src != dst and sites[src].tiled_id == sites[dst].tiled_id:
-            add("edge", src, dst)
-    for s in range(len(params.shapes)):
-        for tag, src, dst, dist, scope in edges:
-            yield law.Precedence(f"{tag}_{src}_{dst}_s{s}", src, dst, s, dist, scope)
-
-
 def capacity_laws(
     params: Parameters, sites: Sequence[RunSite],
     compiler: Compiler | None = None, visa: VisaIr | None = None,
 ) -> Iterator[law.Capacity]:  # fmt: skip
-    """Yields engine, bus, FIFO, DM, DM-PPN, code, TRF, and VRF `Capacity` laws across shapes."""
+    """Yields engine, bus, FIFO, DM, DM-PPN, TRF, and VRF `Capacity` laws across shapes."""
     resolved = compiler or Compiler()
     by_bind = {site.run.bind: i for i, site in enumerate(sites)}
     chs, m, sram = params.choices, params.machine, params.machine.chip.cluster.pe.sram
     pinned_ppns = visa.pinned_outer_ppns if visa is not None else 0
-    ppn_lim = resolved.ppn_limit(m)
-    has_ppn = visa is not None and (bool(visa.origin_peak_ppns) or pinned_ppns > 0)
-    ppn_on = ppn_lim > 0 and (resolved.enforce_ppn or has_ppn)
+    ppn_lim, ppn_on = resolved.ppn_limit(m), resolved.enforce_ppn
 
     def unit_demands(unit: ComputeUnit) -> tuple[law.Demand, ...]:
         out: list[law.Demand] = []
@@ -155,11 +91,51 @@ def capacity_laws(
                     out.append(law.Demand(i, (i,), 1, int(ch.id)))
         return tuple(out)
 
-    def choice_demands(
-        s: int,
-        pick: Callable[[ShapeCost], int],
-        live_fn: Callable[[Choice], bool] | None = None,
+    loop_members: dict[int, tuple[int, ...]] = {}
+    for st in sites:
+        for lid in st.enclosing_ids:
+            if lid not in loop_members:
+                loop_members[lid] = tuple(
+                    m for m, s2 in enumerate(sites) if lid in s2.enclosing_ids
+                )
+    inner_members = {
+        i: loop_members[site.enclosing_ids[-1]]
+        for i, site in enumerate(sites)
+        if params.operations[i].inner_shift and site.enclosing_ids
+    }
+
+    def reg_demands(
+        s: int, pick: Callable[[ShapeCost], int], live_fn: Callable[[Choice], bool]
     ) -> tuple[law.Demand, ...]:
+        out: list[law.Demand] = []
+        for i, row in enumerate(chs):
+            if not row:
+                continue
+            cons = op_consumers(params, i)
+            in_sh = params.operations[i].inner_shift
+            members = inner_members.get(i, ())
+            for ch in row:
+                val = pick(ch.costs[s])
+                if val <= 0:
+                    continue
+                cid, live = int(ch.id), live_fn(ch)
+                if not live:
+                    out.append(law.Demand(i, (i,), val, cid, False, i))
+                elif in_sh and ch.shift_max > 0 and members:
+                    carry = val // 2
+                    extra = val - carry
+                    if carry > 0:
+                        out.append(law.Demand(None, members, carry, cid, False, i, begins=members))
+                    if extra > 0:
+                        out.append(law.Demand(i, (i, *cons), extra, cid, False, i))
+                else:
+                    wrap = ch.shift_max > 0 and not in_sh
+                    out.append(law.Demand(i, (i, *cons), val, cid, wrap, i))
+        return tuple(out)
+
+    def choice_demands(
+        s: int, pick: Callable[[ShapeCost], int], live_fn: Callable[[Choice], bool] | None = None
+    ) -> tuple[law.Demand, ...]:  # fmt: skip
         out: list[law.Demand] = []
         for i, row in enumerate(chs):
             if not row:
@@ -177,7 +153,6 @@ def capacity_laws(
         return tuple(out)
 
     main_d, sub_d = unit_demands(ComputeUnit.MAIN), unit_demands(ComputeUnit.SUB)
-    code_d = tuple(law.Demand(None, (), row[0].code) for row in chs if row and row[0].code > 0)
     fixed: dict[ResourceId, list[int]] = {
         ResourceId.TDMA: [], ResourceId.PDMA: [], ResourceId.PCIE: [],
     }  # fmt: skip
@@ -196,7 +171,7 @@ def capacity_laws(
             if len(eops) >= 2:
                 dems = tuple(law.Demand(o, (o,), 1) for o in eops)
                 yield law.Capacity(f"cap_r{int(rid)}_s{s}", rid, s, 1, dems)
-        dm_d: list[law.Demand] = []
+        dm_d, sl_d = list[law.Demand](), list[law.Demand]()
         ppn_d: list[law.Demand] = (
             [law.Demand(None, (), pinned_ppns)] if ppn_on and pinned_ppns > 0 else []
         )
@@ -204,6 +179,15 @@ def capacity_laws(
             start_op = by_bind.get(site.loop_start_bind) if site.loop_start_bind else None
             end_op = by_bind.get(site.loop_end_bind) if site.loop_end_bind else None
             cons = op_consumers(params, i)
+            e_i = frozenset(site.enclosing_ids)
+            lids = tuple(
+                dict.fromkeys(lid for c in cons for lid in sites[c].enclosing_ids if lid not in e_i)
+            )
+            full_cons = (
+                tuple(dict.fromkeys((*cons, *(m for lid in lids for m in loop_members[lid]))))
+                if lids
+                else cons
+            )
             for ch in chs[i]:
                 cost, cid = ch.costs[s], int(ch.id)
                 wrap = ch.shift_max > 0 and not params.operations[i].inner_shift
@@ -214,37 +198,36 @@ def capacity_laws(
                             (i, start_op, end_op) if start_op is not None else (i, end_op)
                         )
                     else:
-                        start, owner, ends = i, None, (i, *cons)
+                        start, owner, ends = i, None, (i, *full_cons)
                     if cost.out_dm > 0:
                         dm_d.append(law.Demand(start, ends, cost.out_dm, cid, wrap, owner))
+                    if cost.out_slice_dm > 0:
+                        sl_d.append(law.Demand(start, ends, cost.out_slice_dm, cid, wrap, owner))
                     if ppn_on and cost.out_ppn > 0:
                         ppn_d.append(law.Demand(start, ends, cost.out_ppn, cid, wrap, owner))
                 if cost.scratch_dm > 0:
                     dm_d.append(law.Demand(i, (i,), cost.scratch_dm, cid))
+                if cost.scratch_slice_dm > 0:
+                    sl_d.append(law.Demand(i, (i,), cost.scratch_slice_dm, cid))
                 if ppn_on and cost.scratch_ppn > 0:
                     ppn_d.append(law.Demand(i, (i,), cost.scratch_ppn, cid))
-        trf_d = choice_demands(s, lambda c: c.trf, lambda c: c.trf_live_to_consumers)
-        vrf_d = choice_demands(s, lambda c: c.vrf, lambda c: c.vrf_live_to_consumers)
+        trf_d = reg_demands(s, lambda c: c.trf, lambda c: c.trf_live_to_consumers)
+        vrf_d = reg_demands(s, lambda c: c.vrf, lambda c: c.vrf_live_to_consumers)
         fifo_d = choice_demands(s, lambda c: c.dma_fifo)
         for rid, name, limit, demands in (
             (ResourceId.MAIN, f"cap_main_s{s}", 1, main_d),
             (ResourceId.SUB, f"cap_sub_s{s}", 1, sub_d),
+            (ResourceId.DPE, f"cap_dpe_s{s}", 1, cost_demands(s, lambda c: c.dpe)),
+            (ResourceId.VE, f"cap_ve_s{s}", 1, cost_demands(s, lambda c: c.ve)),
             (ResourceId.HBM_BUS, f"cap_hbm_s{s}", 2, cost_demands(s, lambda c: c.hbm_bus)),
             (ResourceId.DM, f"cap_dm_s{s}", resolved.dm_limit(m), tuple(dm_d)),
+            (ResourceId.SLICE_DM, f"cap_sl_s{s}", resolved.slice_dm_limit(m), tuple(sl_d)),
             (ResourceId.DM_PPN, f"cap_dm_ppn_s{s}", ppn_lim, tuple(ppn_d)),
-            (ResourceId.CODE, f"cap_code_s{s}", resolved.code_budget(m), code_d),
             (ResourceId.DMA_FIFO, f"cap_dma_fifo_s{s}", m.chip.dma.fifo_depth, fifo_d),
             (ResourceId.TRF, f"cap_trf_s{s}", sram.trf, trf_d),
-            (ResourceId.VRF, f"cap_vrf_s{s}", sram.vrf, vrf_d),
+            (ResourceId.VRF, f"cap_vrf_s{s}", sram.vrf_usable, vrf_d),
             (ResourceId.DM_PORT, f"cap_dm_port_s{s}", 3, cost_demands(s, lambda c: c.dm_port)),
             (ResourceId.SWITCH, f"cap_switch_s{s}", 1, cost_demands(s, lambda c: c.switch)),
         ):
             if demands:
                 yield law.Capacity(name, rid, s, limit, demands)
-        yield from static_dm_laws(params, sites, resolved, s)
-
-
-def op_consumers(params: Parameters, op_idx: int) -> tuple[int, ...]:
-    """Returns distinct consumer operation indices across every output of `op_idx`."""
-    c = (int(x) for t in params.tensors if int(t.producer) == op_idx for x in t.consumers)
-    return tuple(dict.fromkeys(c))

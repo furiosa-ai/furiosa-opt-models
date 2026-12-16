@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .nodes import Mapping, MappingNode
 
-__all__ = ["allocated", "logical", "rescale", "trips"]
+__all__ = ["allocated", "coalesced_run", "contiguous_run", "logical", "rescale", "trips"]
 
 
 def allocated(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:
@@ -137,3 +137,97 @@ def rescale(node: MappingNode, axis: str, old: int, new: int) -> Mapping:
             return node
         case _:
             raise TypeError(f"unsupported mapping node: {type(node).__name__}")
+
+
+def contiguous_run(src: Mapping, dst: Mapping | None = None) -> int:
+    """Returns innermost contiguous element count of `src` within `dst`'s linear layout."""
+    from .nodes import Modulo, Padding, Pair, Resize, Shift, Stride, Symbol
+
+    def flatten(node: Mapping) -> list[Mapping]:
+        if isinstance(node, Pair):
+            return [*flatten(node.left), *flatten(node.right)]
+        if isinstance(node, Padding):
+            return flatten(node.inner)
+        return [node]
+
+    def radix(node: Mapping) -> tuple[str, int, int] | None:
+        match node:
+            case Symbol(symbol=sym, size=sz):
+                return (sym, 1, sz) if sz > 0 else None
+            case Modulo(inner=inner, modulo=m):
+                r = radix(inner)
+                return (r[0], r[1], min(r[2], m) if r[2] > 0 else m) if r is not None else None
+            case Stride(inner=inner, stride=s):
+                r = radix(inner)
+                return (r[0], r[1] * s, (r[2] + s - 1) // s) if r is not None else None
+            case Padding(inner=inner) | Shift(axis=inner):
+                return radix(inner)
+            case Resize(inner=inner, resize=n):
+                r = radix(inner)
+                return (r[0], r[1], n) if r is not None else None
+            case _:
+                return None
+
+    def normalize(node: Mapping) -> list[tuple[Mapping, tuple[str, int, int] | None]]:
+        out: list[tuple[Mapping, tuple[str, int, int] | None]] = []
+        for fac in flatten(node):
+            if fac.active_size() <= 1:
+                continue
+            r = radix(fac)
+            if (
+                out
+                and r is not None
+                and (prev := out[-1][1]) is not None
+                and prev[0] == r[0]
+                and prev[1] == r[1] * r[2]
+            ):
+                out[-1] = (fac, (r[0], r[1], r[2] * prev[2]))
+            else:
+                out.append((fac, r))
+        return out
+
+    src_f = normalize(src)
+    if dst is None:
+        run = 1
+        for fac, _ in reversed(src_f):
+            if isinstance(fac, Stride):
+                break
+            run *= fac.active_size()
+            if isinstance(fac, Modulo):
+                break
+        return run
+
+    dst_f = normalize(dst)
+    run = 1
+    for idx, (fac, sr) in enumerate(reversed(src_f)):
+        if idx >= len(dst_f):
+            break
+        dfac, dr = dst_f[-(idx + 1)]
+        if sr is not None and dr is not None:
+            if sr == dr:
+                run *= sr[2]
+                continue
+            if sr[0] == dr[0] and sr[1] == dr[1]:
+                run *= min(sr[2], dr[2])
+            break
+        if fac == dfac:
+            run *= fac.active_size()
+            continue
+        break
+    return run
+
+
+def coalesced_run(part: Mapping, src: Mapping, dst: Mapping) -> int:
+    """Returns contiguous elements when `part`'s inner slice axis extends `src` in `dst`."""
+    from .nodes import Padding, Pair
+
+    p_cur, s_cur = part, src
+    while isinstance(p_cur, Pair):
+        p_cur = p_cur.right
+    if isinstance(p_cur, Padding):
+        p_cur = p_cur.inner
+    while isinstance(s_cur, Pair):
+        s_cur = s_cur.right
+    if p_cur.active_size() <= 1 or not (p_cur.axes() & s_cur.axes()):
+        return 0
+    return contiguous_run(Pair(left=p_cur, right=s_cur), dst)

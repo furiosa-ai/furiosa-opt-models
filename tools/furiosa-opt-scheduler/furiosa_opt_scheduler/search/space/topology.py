@@ -35,7 +35,10 @@ def canonical(cand: Topology) -> tuple[tuple[str, str, str], ...]:
     runs: list[Run] = []
 
     def walk(steps: tuple[Step, ...]) -> None:
-        for step in steps:
+        _, fallbacks = spacetime.canonical_slot_pairs(steps, cand.schedule.counts)
+        for idx, step in enumerate(steps):
+            if idx in fallbacks:
+                continue
             if isinstance(step, Run):
                 runs.append(step)
             elif isinstance(step, Each):

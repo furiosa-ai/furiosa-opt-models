@@ -2,30 +2,14 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 
 from ..ir import work
 from ..ir.mapping import DpePrecision
-from ..machine import Duration, Interval, Machine, MemoryContention, Overhead, Rate
+from ..machine import Compiler, Interval, Machine, MemoryContention, Rate
 
 __all__ = ["Pricing", "duration"]
-
-HBM_READ_SECTOR = 128
-HBM_WRITE_SECTOR = 256
-HBM_SUB256_READ_RATE = 450e9
-HBM_SUB256_WRITE_RATE = 19e9
-SWITCH_PACKET_BYTES = 32
-CROSS_PE_REMAP_RATE = 0.38e12
-SINGLE_SLICE_FANOUT_RATE = 70e9
-SRAM_FILL_OVERHEAD = Overhead(Duration(0.131), Duration(0.01))
-GATHER_BASE_OVERHEAD = Overhead(Duration(1.4), Duration(0.1))
-GATHER_REQ_OVERHEAD = Overhead(Duration(0.00215), Duration(0.00015))
-VE_SFU_OPS_PER_CYCLE = 2.0
-VE_REDUCE_OPS_PER_CYCLE = 16.0
-VE_SFU_OVERHEAD = Overhead(Duration(2.5), Duration(0.25))
-VE_LOCAL_REDUCE_OVERHEAD = Overhead(Duration(2.0), Duration(0.2))
-VE_INTER_SLICE_OVERHEAD = Overhead(Duration(6.0), Duration(0.6))
-TE_COMMIT_OVERHEAD = Overhead(Duration(2.5), Duration(0.25))
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +18,7 @@ class Pricing:
 
     machine: Machine
     contention: MemoryContention
+    compiler: Compiler | None = None
 
     @staticmethod
     def pad(size: int, quantum: int) -> float:
@@ -56,14 +41,14 @@ class Pricing:
         return (
             (clusters / chip.clusters)
             * self.saturate(pes_per_cluster, chip.cluster.pes, chip.cluster.pes)
-            * self.saturate(slices_per_pe, pe.slices, pe.slices * 0.25)
+            * self.saturate(slices_per_pe, pe.slices, pe.slices / 4)
         )
 
     def stretch(self) -> float:
         if self.contention != MemoryContention.CONTENDED:
             return 1.0
         chip = self.machine.chip
-        dm_bw = chip.slices * chip.cluster.pe.tu.dpe.array_rows * chip.clock
+        dm_bw = chip.slices * chip.cluster.pe.sram.slice_bw_bytes_per_cycle * chip.tcp_clock
         return 1.0 / max(0.5, 1.0 - chip.hbm.sequential.nominal / dm_bw)
 
     def fabric(self) -> float:
@@ -79,117 +64,126 @@ class Pricing:
         rate = (dpe.fp8 if is_fp8 else dpe.bf16).capped(dpe.peak_fp8 if is_fp8 else dpe.peak_bf16)
         if item.active_slices is not None and 0 < item.active_slices < chip.slices:
             rate = rate * (item.active_slices / chip.slices)
-        padding = self.pad(item.rows, dpe.array_rows) if item.rows and item.rows > 0 else 1.0
+        padding = self.pad(item.rows, dpe.mac_rows) if item.rows and item.rows > 0 else 1.0
         return ((item.macs * padding) / rate + dpe.launch.interval) * self.stretch()
 
     def ve(self, item: work.Ve) -> Interval:
-        chip, clk = self.machine.chip, self.machine.chip.clock
-        ve = chip.cluster.pe.tu.ve
+        chip, clk = self.machine.chip, self.machine.chip.tcp_clock
+        ve, tol = chip.cluster.pe.tu.ve, chip.clock_tolerance
         passes = max(1, (item.vrf_slots + ve.vrf_slots - 1) // ve.vrf_slots)
-        inter = VE_INTER_SLICE_OVERHEAD.interval if item.inter_slice else Interval.ZERO
+        inter = ve.inter_slice_overhead.interval if item.inter_slice else Interval.ZERO
         if item.slice_ops is None and item.sfu_ops == 0 and item.reduce_stages == 0:
-            peak = chip.slices * ve.ops_per_cycle * clk
-            return item.ops / Rate(peak, 0.03, peak) + ve.reduction_latency * passes + inter
+            peak = chip.slices * ve.ways_for(item.dtype.bits) * clk
+            return item.ops / Rate(peak, tol, peak) + ve.reduction_latency * passes + inter
         sl_ops = item.slice_ops if item.slice_ops is not None else max(1, item.ops // chip.slices)
         sr, sf, rr = (
-            ve.ops_per_cycle * clk, VE_SFU_OPS_PER_CYCLE * clk, VE_REDUCE_OPS_PER_CYCLE * clk,
+            ve.ways_for(item.dtype.bits) * clk, ve.sfu_ops_per_cycle * clk,
+            ve.reduce_ops_per_cycle * clk,
         )  # fmt: skip
-        total = (sl_ops * item.linear_stages) / Rate(sr, 0.03, sr) + ve.reduction_latency * passes
+        total = (sl_ops * item.linear_stages) / Rate(sr, tol, sr) + ve.reduction_latency * passes
         if item.sfu_ops > 0:
-            sfu_iv = (sl_ops * item.sfu_ops) / Rate(sf, 0.05, sf) + VE_SFU_OVERHEAD * item.sfu_ops
-            total = total + sfu_iv
+            sfu_iv = (sl_ops * item.sfu_ops) / Rate(sf, 0.05, sf)
+            total = total + sfu_iv + ve.sfu_overhead * item.sfu_ops
         if item.reduce_stages > 0:
-            red_iv = (sl_ops * item.reduce_stages) / Rate(
-                rr, 0.05, rr
-            ) + VE_LOCAL_REDUCE_OVERHEAD * item.reduce_stages
-            total = total + red_iv
+            red_iv = (sl_ops * item.reduce_stages) / Rate(rr, 0.05, rr)
+            total = total + red_iv + ve.local_reduce_overhead * item.reduce_stages
         return total + inter
 
     def te(self, item: work.Te) -> Interval:
         chip, tu = self.machine.chip, self.machine.chip.cluster.pe.tu
         max_rows = tu.te.max_rows(item.dtype.bits)
         passes = max(1, (item.in_rows + max_rows - 1) // max_rows)
-        lat = tu.ve.reduction_latency * (passes - 1)
+        lat, tol = tu.ve.reduction_latency * (passes - 1), chip.clock_tolerance
         if item.slice_bytes is not None:
-            sr = tu.te.bytes_per_cycle * chip.clock
-            return item.slice_bytes / Rate(sr, 0.03, sr) + TE_COMMIT_OVERHEAD.interval + lat
-        peak = chip.slices * tu.te.bytes_per_cycle * chip.clock
-        return item.bytes_count / Rate(peak, 0.03, peak) + lat
+            sr = tu.te.bytes_per_cycle * chip.tcp_clock
+            return item.slice_bytes / Rate(sr, tol, sr) + tu.te.commit_overhead.interval + lat
+        peak = chip.slices * tu.te.bytes_per_cycle * chip.tcp_clock
+        return item.bytes_count / Rate(peak, tol, peak) + lat
 
     def hbm(self, item: work.Hbm) -> Interval:
         chip = self.machine.chip
-        pe, switch, hbm, dma = chip.cluster.pe, chip.cluster.switch, chip.hbm, chip.dma
+        pe, hbm, dma = chip.cluster.pe, chip.hbm, chip.dma
         burst = max(1, item.burst)
-        sector = HBM_WRITE_SECTOR if item.direction.is_write else HBM_READ_SECTOR
+        read_quantum = max(1, hbm.read_sector // 2)
+        sector = hbm.write_sector if item.direction.is_write else read_quantum
         amplification = self.pad(burst, sector)
         unaligned_stride = item.stride is not None and item.stride % pe.sram.page != 0
-        unaligned_burst = burst % HBM_WRITE_SECTOR != 0
-        channel_rate = (
+        unaligned_burst = burst % hbm.write_sector != 0
+        seq_cap = min(hbm.peak, hbm.sequential.nominal)
+        raw_rate = (
             hbm.read_write
             if self.contention == MemoryContention.CONTENDED
             else hbm.gather
             if (item.direction is work.HbmDirection.GATHER or unaligned_burst or unaligned_stride)
             else hbm.sequential
-        ).capped(hbm.peak)
+        )
+        cap_lim = hbm.peak if raw_rate is hbm.sequential else seq_cap
+        channel_rate = Rate(min(raw_rate.nominal, cap_lim), raw_rate.tolerance, hbm.peak)
         occ = self.occupancy(item)
-        if not item.direction.is_write and unaligned_burst and HBM_READ_SECTOR < burst < 512:
-            cap = min(channel_rate.nominal, HBM_SUB256_READ_RATE)
+        if (
+            not item.direction.is_write
+            and unaligned_burst
+            and (read_quantum < burst < 2 * hbm.read_sector)
+        ):
+            cap = min(channel_rate.nominal, hbm.sub256_read_rate.nominal)
             channel_rate = Rate(cap, channel_rate.tolerance, hbm.peak)
         transfer = (item.bytes_count * amplification) / (channel_rate * occ)
-        if item.direction.is_write and burst < HBM_WRITE_SECTOR:
-            rmw_rate = Rate(HBM_SUB256_WRITE_RATE, hbm.gather.tolerance)
-            transfer = transfer.max(item.bytes_count / (rmw_rate * occ))
+        if item.direction.is_write and burst < hbm.write_sector:
+            transfer = transfer.max(item.bytes_count / (hbm.sub256_write_rate * occ))
         if item.replicas > 1:
-            write_bytes = item.bytes_count * item.replicas * self.pad(burst, HBM_WRITE_SECTOR)
-            transfer = transfer.max(write_bytes / (switch.rate * occ))
-        issue = dma.launch * (1.0 + max(0, item.replicas - 1) / dma.fifo_depth)
+            write_bytes = item.bytes_count * item.replicas * self.pad(burst, hbm.write_sector)
+            transfer = transfer.max(write_bytes / (hbm.sequential * occ))
+        issue = dma.launch * (1.0 + math.log2(item.replicas) / chip.clusters)
         base = transfer + issue
         if item.direction is work.HbmDirection.GATHER and item.requests and item.requests > 0:
             clusters = min(chip.clusters, max(1, item.active_clusters or chip.clusters))
             reqs_per_cl = item.requests / clusters
-            gather_floor = GATHER_BASE_OVERHEAD.interval + GATHER_REQ_OVERHEAD * reqs_per_cl
+            gather_floor = dma.gather_base.interval + dma.gather_per_req * reqs_per_cl
             base = base.max(gather_floor)
         bursts = (item.bytes_count + burst - 1) // burst
         wave = chip.slices * dma.fifo_depth
+        if item.direction.is_write and unaligned_burst:
+            pen = hbm.partial_burst_penalty * ((bursts / wave) * (amplification**0.5))
+            return (transfer.max(pen) + issue) if burst < hbm.write_sector else (base + pen)
         penalty = (
-            hbm.partial_burst_penalty * ((bursts / wave) * (amplification**0.5))
-            if item.direction.is_write and unaligned_burst
-            else dma.launch * min(max(0, bursts - 1), HBM_READ_SECTOR / burst - 1.0)
-            if burst < HBM_READ_SECTOR
+            dma.launch * min(max(0, bursts - 1), read_quantum / burst - 1.0)
+            if burst < read_quantum
             else Interval.ZERO
         )
         return base + penalty
 
     def sram(self, item: work.Sram) -> Interval:
         chip = self.machine.chip
-        pe, switch = chip.cluster.pe, chip.cluster.switch
+        pe, switch, hbm = chip.cluster.pe, chip.cluster.switch, chip.hbm
         single_fanout = (
             item.active_slices == 1
             and item.slice_bytes is not None
             and item.bytes_count > item.slice_bytes
         )
         if item.slice_bytes is not None and not single_fanout:
-            # Local DM->TRF/VRF fills stream per slice in parallel at 8 B/cy.
-            slice_rate = pe.tu.te.bytes_per_cycle * chip.clock
-            transfer = item.slice_bytes / Rate(slice_rate, 0.03, slice_rate)
-            return (transfer + SRAM_FILL_OVERHEAD.interval) * self.stretch()
+            # Local DM->TRF/VRF fills stream per slice in parallel at `te.bytes_per_cycle`.
+            comp = self.compiler if self.compiler is not None else Compiler()
+            scale = comp.sub_trf_scale if item.unit is work.ComputeUnit.SUB else 1.0
+            slice_rate = (pe.tu.te.bytes_per_cycle / scale) * chip.tcp_clock
+            transfer = item.slice_bytes / Rate(slice_rate, chip.clock_tolerance, slice_rate)
+            return (transfer + pe.tu.te.fill_overhead.interval) * self.stretch()
         source_slices = min(
             chip.slices,
             max(1, item.active_slices)
             if item.active_slices is not None
             else max(1, item.active_pes) * pe.slices,
         )
-        volume = item.bytes_count * self.pad(max(1, item.burst), HBM_WRITE_SECTOR)
+        volume = item.bytes_count * self.pad(max(1, item.burst), hbm.write_sector)
         sync = chip.dma.sync.interval if item.cross_cluster else Interval.ZERO
         if single_fanout or (source_slices == 1 and item.bytes_count > max(1, item.burst)):
-            fanout_rate = Rate(SINGLE_SLICE_FANOUT_RATE, switch.rate.tolerance)
-            return (volume / fanout_rate + chip.dma.launch.interval + sync) * self.fabric()
-        fabric_scale = min(source_slices / chip.slices, 0.5 if item.cross_cluster else 1.0)
-        base_rate = (
-            Rate(CROSS_PE_REMAP_RATE, switch.rate.tolerance)
-            if item.cross_pe and not item.cross_cluster
-            else switch.rate
-        )
+            return (
+                volume / switch.single_slice_fanout_rate + chip.dma.launch.interval + sync
+            ) * self.fabric()
+        if item.cross_pe and not item.cross_cluster:
+            base_rate, fabric_scale = switch.cross_pe_remap_rate, 1.0
+        else:
+            base_rate = switch.rate
+            fabric_scale = min(source_slices / chip.slices, 0.5 if item.cross_cluster else 1.0)
         base = volume / (base_rate * fabric_scale) + chip.dma.launch.interval + sync
         return base * self.fabric()
 
@@ -197,22 +191,30 @@ class Pricing:
         chip = self.machine.chip
         switch = chip.cluster.switch
         if item.slice0 is not None:
+            pkt_bytes = switch.packet_bytes
             per_slice = (
                 item.slice_bytes
                 if item.slice_bytes is not None
-                else max(SWITCH_PACKET_BYTES, item.bytes_count // max(1, chip.slices))
+                else max(pkt_bytes, item.bytes_count // max(1, chip.slices))
             )
-            pkts = max(1, (per_slice + SWITCH_PACKET_BYTES - 1) // SWITCH_PACKET_BYTES)
-            pkt_rate = chip.clock / (2 * item.slice0 + 3)
-            return pkts / Rate(pkt_rate, 0.03, pkt_rate) + chip.dma.launch.interval
-        hops = max(0, item.ring_size - 1)
-        lanes = 2 * chip.clusters * chip.cluster.pes
-        ring_scale = 1.0 + min(hops, lanes)
-        return (
-            (item.bytes_count * ring_scale) / switch.rate
-            + switch.hop_latency * hops
-            + chip.dma.sync.interval
-        )
+            pkts = max(1, (per_slice + pkt_bytes - 1) // pkt_bytes)
+            pkt_rate = chip.tcp_clock / (2 * item.slice0 + 3)
+            base = pkts / Rate(pkt_rate, chip.clock_tolerance, pkt_rate) + chip.dma.launch.interval
+        else:
+            hops = max(0, item.ring_size - 1)
+            lanes = 2 * chip.clusters * chip.cluster.pes
+            ring_scale = 1.0 + min(hops, lanes)
+            base = (
+                (item.bytes_count * ring_scale) / switch.rate
+                + switch.hop_latency * hops
+                + chip.dma.sync.interval
+            )
+        comp = self.compiler if self.compiler is not None else Compiler()
+        if item.config == "TransposedBroadcast1" and item.unit is work.ComputeUnit.MAIN:
+            return base * comp.main_transposed_bcast_scale
+        if item.unit is work.ComputeUnit.SUB and comp.sub_switch_scale != 1.0:
+            return base * comp.sub_switch_scale
+        return base
 
     def link(self, item: work.Link) -> Interval:
         link = self.machine.interconnect
@@ -238,6 +240,11 @@ class Pricing:
                 return self.link(item)
 
 
-def duration(item: work.Item, contention: MemoryContention, machine: Machine) -> Interval:
+def duration(
+    item: work.Item,
+    contention: MemoryContention,
+    machine: Machine,
+    compiler: Compiler | None = None,
+) -> Interval:
     """Computes the physical `[lower, upper]` duration of one hardware-block `item`."""
-    return Pricing(machine, contention).price(item)
+    return Pricing(machine, contention, compiler).price(item)

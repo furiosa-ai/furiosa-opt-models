@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping as PyMapping
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from ....ir import work
 from ....ir.mapping import At, Mapping, Shift, Stride, Symbol
-from ....ir.schedule import Branch, Each, Index, Run, ScheduleIr, Step
+from ....ir.schedule import Branch, Each, Index, IndexEq, Run, ScheduleIr, Step
 from ....ir.schedule.layout import Tensor
+from ....machine import Machine
+from ...space import layout_space
 from ..model import AxisSwap
 from .delta import Storage, Transfer, TransferKind, TransferPlan, alternatives, derive_transfer
 from .plans import apply_splits, split_plans
@@ -21,6 +25,7 @@ from .sequence import (
 from .split import SplitSpec, split_axis
 from .swap import (
     can_swap,
+    canonical_slot_pairs,
     map_runs,
     swap_once,
     swap_pair,
@@ -32,16 +37,17 @@ from .tensor_space import (
     TrfOperand,
     contraction_realizations,
     realization_delta,
+    transfer_realizations,
 )
 
 __all__ = [
     "ClusterSharding", "ScheduleMapping", "SequenceMapping", "SplitSpec", "Storage",
     "TensorMapping", "TensorRealization", "Transfer", "TransferKind", "TransferPlan", "TrfOperand",
-    "alternatives", "apply_interchange", "apply_splits", "can_swap", "contraction_realizations",
-    "decode_loop", "derive_transfer", "flatten_sequence", "from_schedule", "interchange",
-    "interchange_plans", "map_runs", "pack_sequence", "project_steps", "realization_delta",
-    "sequence_axes", "split_axis", "split_plans", "swap_once", "swap_pair", "swappable_pairs",
-    "to_schedule",
+    "alternatives", "apply_interchange", "apply_splits", "can_swap", "canonical_slot_pairs",
+    "contraction_realizations", "decode_loop", "derive_transfer", "flatten_sequence",
+    "from_schedule", "interchange", "interchange_plans", "map_runs", "op_realizations",
+    "pack_sequence", "project_steps", "realization_delta", "sequence_axes", "split_axis",
+    "split_plans", "swap_once", "swap_pair", "swappable_pairs", "to_schedule",
 ]  # fmt: skip
 
 SequenceMapping = Mapping
@@ -66,8 +72,15 @@ def from_schedule(schedule: ScheduleIr) -> tuple[ScheduleMapping, ...]:
     layouts = {t.name: t for t in schedule.tensors}
     out: list[ScheduleMapping] = []
 
-    def walk(steps: tuple[Step, ...], path: tuple[Mapping | Each, ...]) -> None:
+    def walk(
+        steps: tuple[Step, ...],
+        path: tuple[Mapping | Each, ...],
+        collapsed_subs: frozenset[int] = frozenset(),
+    ) -> None:
+        collapsed, fallbacks = canonical_slot_pairs(steps, schedule.counts)
         for idx, step in enumerate(steps):
+            if idx in fallbacks:
+                continue
             at = At(index=idx)
             match step:
                 case Run():
@@ -85,10 +98,14 @@ def from_schedule(schedule: ScheduleIr) -> tuple[ScheduleMapping, ...]:
                     coords.append(at)
                     out.append(ScheduleMapping(pack_sequence(coords), layouts.get(step.output)))
                 case Each():
-                    walk(step.body, (*path, at, step))
+                    walk(step.body, (*path, at, step), collapsed.get(idx, frozenset()))
                 case Branch():
-                    walk(step.then_body, (*path, at, At(index=0)))
-                    walk(step.else_body, (*path, at, At(index=1)))
+                    if idx in collapsed_subs and isinstance(step.effective_guard, IndexEq):
+                        slot_path = (*path[:-1], At(index=step.effective_guard.slot))
+                        walk(step.then_body, slot_path)
+                    else:
+                        walk(step.then_body, (*path, at, At(index=0)))
+                        walk(step.else_body, (*path, at, At(index=1)))
 
     walk(schedule.body, ())
     return tuple(out)
@@ -111,7 +128,7 @@ def to_schedule(schedule: ScheduleIr, mappings: tuple[ScheduleMapping, ...]) -> 
             cur = apply_interchange(cur, (swap,)) or cur
     upd = {m.tensor.name: m.tensor for m in mappings if m.tensor is not None}
     tensors = tuple(upd.get(t.name, t) for t in cur.tensors)
-    body = project_steps(cur.body, mappings)
+    body = project_steps(cur.body, mappings, cur.counts)
     return cur.model_copy(update={"tensors": tensors, "body": body})
 
 
@@ -147,3 +164,32 @@ def apply_interchange(
             return None
         schedule = schedule.model_copy(update={"body": body})
     return schedule
+
+
+def op_realizations(
+    run: Run,
+    layouts: PyMapping[str, Tensor],
+    ext_list: tuple[dict[str, int], ...],
+    machine: Machine,
+    items: tuple[work.Item, ...],
+) -> tuple[tuple[TensorRealization, ...] | None, ...]:
+    """Enumerates contraction, transfer, or scatter realizations for one `Run` across shapes."""
+    has_dpe = any(isinstance(it, work.Dpe) for it in items)
+    has_comp = has_dpe or any(isinstance(it, work.Ve | work.Te) for it in items)
+    has_xfer = any(isinstance(it, work.Hbm | work.Switch | work.Sram) for it in items)
+    reals = (
+        contraction_realizations(run, layouts, ext_list, machine, has_dpe)
+        if has_dpe
+        else transfer_realizations(run, layouts, ext_list, machine)
+        if not has_comp
+        else ()
+    )
+    if has_dpe:
+        return (None, *reals) if (reals and has_xfer) else (reals or (None,))
+    if not reals and not has_comp:
+        sp = layout_space.scatter_plans(run, layouts, ext_list, machine)
+        c_o, t_a = ClusterSharding.OUT_CLUSTER, TrfOperand.ACTIVATION
+        reals = tuple(
+            tuple(TensorRealization(c_o, t_a, t, 0, (p,), True) for t, p in r) for r in sp
+        )
+    return reals or (None,)

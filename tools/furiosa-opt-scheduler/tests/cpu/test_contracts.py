@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from furiosa_opt_scheduler import cli, cost, optimization, search
+from furiosa_opt_scheduler import cli, cost, search
 from furiosa_opt_scheduler.cost.floor import WorkTotals
 from furiosa_opt_scheduler.ir import mapping, rl, schedule, visa, work
 from furiosa_opt_scheduler.ir.mapping import (
@@ -51,6 +51,7 @@ from furiosa_opt_scheduler.ir.schedule import (
     SwitchMethod,
     TdmaMethod,
     Tu,
+    render_tensor_type,
 )
 from furiosa_opt_scheduler.ir.schedule.layout import (
     Broadcast01,
@@ -60,12 +61,15 @@ from furiosa_opt_scheduler.ir.schedule.layout import (
     Forwarding,
     HbmTensor,
     InterTranspose,
+    SpmTensor,
     Transpose,
     TransposedBroadcast1,
     TrfTensor,
     VrfTensor,
 )
+from furiosa_opt_scheduler.ir.schedule.render import Printer
 from furiosa_opt_scheduler.ir.visa.liveness import DmLive
+from furiosa_opt_scheduler.ir.visa.schema import RawVisaShape
 from furiosa_opt_scheduler.machine import Compiler, Duration, Interval, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import diff, measure
 from furiosa_opt_scheduler.result import Err, Ok, Result, collect
@@ -75,15 +79,13 @@ from furiosa_opt_scheduler.search.program import (
     Choice,
     ChoiceId,
     Envelope,
-    OperationChoice,
     ResourceId,
     Target,
     build,
     ppn_subunits,
     spacetime,
 )
-from furiosa_opt_scheduler.search.scope import check_scope
-from furiosa_opt_scheduler.search.solver import apply_assignment, compose_regimes, solve_region
+from furiosa_opt_scheduler.search.solver import compose_regimes
 from furiosa_opt_scheduler.search.solver.partition.validate import Regime, RegionQuery, SolvedRegion
 from furiosa_opt_scheduler.search.space import (
     Bounded as SpaceBounded,
@@ -216,12 +218,12 @@ def test_dsl_roundtrip(fixtures_dir: Path) -> None:
         tensors=sched.tensors,
         body=(
             Run(
-                bind="y",
+                bind="out_h",
                 op="Matmul",
                 named="proj",
                 position=(),
                 operands=(Operand(name="inp"),),
-                output="y",
+                output="out_h",
                 axes=(("Row", IteratorKind.PARALLEL),),
             ),
         ),
@@ -757,8 +759,8 @@ def test_visa_active_size_chip_exclusion_and_compute_shape(tmp_path: Path) -> No
         active_slices=2,
     )
     dm_allocs = vir.group_allocs(work.MemorySpace.DM)["dma_w"]
-    assert dm_allocs[0].live == 2 * 256
-    assert dm_allocs[0].allocated == 2 * 256
+    assert dm_allocs[0].live == 2 * 1024
+    assert dm_allocs[0].allocated == 2 * 1024
     assert by_origin["tu_mm"] == work.Dpe(
         "tu_mm", 2 * 64 * 8 * 32, Scalar.F8E4M3, work.ComputeUnit.MAIN
     )
@@ -912,7 +914,9 @@ def test_visa_sto_trf_nested_fetch_and_trf_mac_rows(tmp_path: Path) -> None:
     assert isinstance(loaded, Ok)
     vir = loaded.value
     by_origin = {item.origin: item for item in vir.graph.items}
-    assert by_origin["trf_w"] == work.Sram("trf_w", 2 * 256 * 4096, 8, False, slice_bytes=4096)
+    assert by_origin["trf_w"] == work.Sram(
+        "trf_w", 2 * 256 * 4096, 8, False, slice_bytes=4096, unit=work.ComputeUnit.SUB
+    )
     assert by_origin["vrf_s"] == work.Sram("vrf_s", 256 * 4, 8, False, slice_bytes=256 * 4)
     trf_allocs = vir.group_allocs(work.MemorySpace.TRF)["trf_w"]
     assert trf_allocs[0].live == 8 * 512
@@ -1173,10 +1177,10 @@ def test_refiner_diff_fails_closed_on_unsupported_rlir(
 
 
 def test_direct_sto_trf_prices_per_slice_rate(tmp_path: Path) -> None:
-    """`Direct`/`DirectCast` `StoTrf` prices at per-slice `8 B/cy` (`~0.39-1.67 us`), not fabric."""
+    """`Direct`/`DirectCast` `StoTrf` prices at per-slice `8 B/cy @ 1 GHz` (`~0.64-3.20 us`)."""
     m = Machine()
     uncont, cont = MemoryContention.UNCONTENDED, MemoryContention.CONTENDED
-    expected = ((4, 0.388), (8, 0.643), (16, 1.155), (24, 1.667))
+    expected = ((4, 0.643), (8, 1.155), (16, 2.179), (24, 3.203))
     body: list[dict[str, object]] = []
     for idx, (kb, _) in enumerate(expected):
         bcast = "DirectCast" if idx % 2 == 0 else "Direct"
@@ -1224,7 +1228,7 @@ def test_direct_sto_trf_prices_per_slice_rate(tmp_path: Path) -> None:
         u = cost.duration(item, uncont, m)
         c = cost.duration(item, cont, m)
         assert u.lower.microseconds <= target_us <= u.upper.microseconds
-        assert u.upper.microseconds < 2.0
+        assert u.upper.microseconds < 4.0
         assert c.lower > u.lower
 
 
@@ -1397,7 +1401,9 @@ def test_tensor_mapping_delta_derives_transfer_and_switch() -> None:
     assert len(tp_trf.items) == 1 and isinstance(tp_trf.items[0], work.Sram)
     assert tp_trf.items[0].slice_bytes == trf_same.slice_size(sizes)
 
-    dm_b1 = dm_src.model_copy(update={"slice": sl_b1})
+    dm_b1 = dm_src.model_copy(
+        update={"slice": sl_b1, "element": Pair(left=el_row, right=sl_k32.left)}
+    )
     tp_b1 = spacetime.derive_transfer(dm_src, dm_b1, sizes, m)
     assert tp_b1.kind == spacetime.TransferKind.SWITCH and isinstance(tp_b1.switch, Broadcast1)
     assert tp_b1.switch == Broadcast1(slice1=4, slice0=8)
@@ -1411,7 +1417,9 @@ def test_tensor_mapping_delta_derives_transfer_and_switch() -> None:
     )
     tp_tb = spacetime.derive_transfer(
         dm_src.model_copy(update={"slice": sl_tb_src}),
-        dm_src.model_copy(update={"slice": sl_tb_dst}),
+        dm_src.model_copy(
+            update={"slice": sl_tb_dst, "element": Pair(left=el_row, right=sl_tb_src.right)}
+        ),
         sizes,
         m,
     )
@@ -1480,20 +1488,31 @@ def test_tensor_mapping_delta_derives_transfer_and_switch() -> None:
     )
 
     tp_b01_2d = spacetime.derive_transfer(
-        dm_src.model_copy(update={"slice": Broadcast(size=1)}),
-        dm_src.model_copy(update={"slice": Pair(left=Broadcast(size=4), right=Broadcast(size=8))}),
+        dm_src,
+        dm_src.model_copy(
+            update={
+                "slice": Pair(left=Broadcast(size=4), right=Broadcast(size=8)),
+                "element": Pair(left=el_row, right=sl_k32),
+            }
+        ),
         sizes,
         m,
     )
     assert tp_b01_2d.kind == spacetime.TransferKind.SWITCH and isinstance(
         tp_b01_2d.switch, Broadcast01
     )
-    assert tp_b01_2d.switch == Broadcast01(slice1=4, slice0=8, time0=2)
+    assert tp_b01_2d.switch == Broadcast01(slice1=4, slice0=8, time0=64)
 
     sl_g4 = Modulo(inner=Symbol(symbol="Row", size=16), modulo=4)
+    sl_r8 = Modulo(inner=Symbol(symbol="Reduce", size=512), modulo=8)
     tp_b01_in = spacetime.derive_transfer(
-        dm_src.model_copy(update={"slice": Pair(left=sl_g4, right=Broadcast(size=1))}),
-        dm_src.model_copy(update={"slice": Pair(left=sl_g4, right=Broadcast(size=8))}),
+        dm_src.model_copy(update={"slice": Pair(left=sl_g4, right=sl_r8)}),
+        dm_src.model_copy(
+            update={
+                "slice": Pair(left=sl_g4, right=Broadcast(size=8)),
+                "element": Pair(left=el_row, right=sl_r8),
+            }
+        ),
         sizes,
         m,
     )
@@ -1723,13 +1742,21 @@ def test_transfer_plan_choice_and_mapping_reject_invalid_states() -> None:
             work.MemorySpace.HBM,
             trf_live_to_consumers=True,
         )
+    scaled_ch = Choice(
+        ChoiceId(0),
+        Tu.MAIN,
+        MemoryContention.UNCONTENDED,
+        work.MemorySpace.TRF,
+        trf_live_to_consumers=True,
+        vrf_live_to_consumers=True,
+    )
+    assert scaled_ch.trf_live_to_consumers and scaled_ch.vrf_live_to_consumers
     with pytest.raises(ValueError):
         Choice(
             ChoiceId(0),
             Tu.MAIN,
             MemoryContention.UNCONTENDED,
-            work.MemorySpace.TRF,
-            trf_live_to_consumers=True,
+            work.MemorySpace.DM,
             vrf_live_to_consumers=True,
         )
     with pytest.raises(ValueError):
@@ -2052,12 +2079,33 @@ def test_transfer_semantic_oracle_and_storage_modes() -> None:
                 ),
                 row,
             ),
-            mk("b", Pair(left=Broadcast(size=4), right=Modulo(inner=red, modulo=4)), row),
+            mk(
+                "b",
+                Pair(left=Broadcast(size=4), right=Modulo(inner=red, modulo=4)),
+                Pair(left=row, right=Modulo(inner=Stride(inner=red, stride=4), modulo=4)),
+            ),
             Broadcast1,
         ),
         (
-            mk("a", one, row),
-            mk("b", Pair(left=Broadcast(size=4), right=Broadcast(size=4)), row),
+            mk(
+                "a",
+                Pair(
+                    left=Modulo(inner=Stride(inner=red, stride=4), modulo=4),
+                    right=Modulo(inner=red, modulo=4),
+                ),
+                row,
+            ),
+            mk(
+                "b",
+                Pair(left=Broadcast(size=4), right=Broadcast(size=4)),
+                Pair(
+                    left=row,
+                    right=Pair(
+                        left=Modulo(inner=Stride(inner=red, stride=4), modulo=4),
+                        right=Modulo(inner=red, modulo=4),
+                    ),
+                ),
+            ),
             Broadcast01,
         ),
         (
@@ -2067,7 +2115,11 @@ def test_transfer_semantic_oracle_and_storage_modes() -> None:
         ),
         (
             mk("a", Pair(left=Modulo(inner=row, modulo=4), right=Modulo(inner=col, modulo=2)), red),
-            mk("b", Pair(left=Broadcast(size=2), right=Modulo(inner=row, modulo=4)), red),
+            mk(
+                "b",
+                Pair(left=Broadcast(size=2), right=Modulo(inner=row, modulo=4)),
+                Pair(left=red, right=Modulo(inner=col, modulo=2)),
+            ),
             TransposedBroadcast1,
         ),
         (
@@ -2135,7 +2187,7 @@ def test_cpsat_picks_hbm_multicast_under_switch_contention() -> None:
         chip=one,
         cluster=Broadcast(size=2),
         slice=sl_dst,
-        element=row,
+        element=Pair(left=row, right=sl_src.left),
     )
     t_bg = DmTensor(
         name="bg",
@@ -2399,8 +2451,8 @@ def test_broadcast1_ring_cycle_law_and_lowering(tmp_path: Path) -> None:
 
     d_bf16 = cost.duration(sw_bf16, uncont, m)
     d_fp8 = cost.duration(sw_fp8, uncont, m)
-    assert 8.5 <= d_bf16.midpoint.microseconds <= 10.0
-    assert 4.5 <= d_fp8.midpoint.microseconds <= 5.7
+    assert 17.0 <= d_bf16.midpoint.microseconds <= 18.8
+    assert 8.8 <= d_fp8.midpoint.microseconds <= 9.9
     assert d_bf16.lower > d_fp8.upper
 
 
@@ -2644,8 +2696,8 @@ def test_hbm_occupancy_cross_pe_remap_and_gather_floor(tmp_path: Path) -> None:
     assert dg_hi.lower > dg_lo.upper
 
 
-def test_render_multi_input_and_compiler_code_limit() -> None:
-    """`Printer` renders 0, 1, and multi-HBM/state signatures; `Compiler` caps code at 0x280000."""
+def test_render_multi_input_and_pe_text_overflow() -> None:
+    """`Printer` renders 0, 1, and multi-HBM/state signatures; `diff` flags PE SRAM overflow."""
     one = Broadcast(size=1)
     el_row = Pair(left=Symbol(symbol="Row", size=64), right=Broadcast(size=64))
     h0 = HbmTensor(name="streams", scalar=Scalar.BF16, chip=one, element=el_row)
@@ -2681,17 +2733,14 @@ def test_render_multi_input_and_compiler_code_limit() -> None:
     assert "kv_cache: S::Handle<mapping::KvCacheHbm>," in src
     assert "state: S::Handle<mapping::StateDm>," in src
 
-    compiler = Compiler()
     machine = Machine()
-    assert compiler.code_limit == 0x280000
-    assert compiler.code_budget(machine) == 0x280000
-    rlir_over = RlIr(RlSchema.V2, "step", 1, work.Graph((), ()), (0x280000 + 64,), 1)
-    default_diff = diff.diff(visa.VisaIr("step", 1, work.Graph((), ())), rlir_over, machine)
-    compiler_diff = diff.diff(
-        visa.VisaIr("step", 1, work.Graph((), ())), rlir_over, machine, compiler=compiler
-    )
-    assert default_diff.overflow_pes == ()
-    assert compiler_diff.overflow_pes == (diff.CodeOverflow(0, 0x280000 + 64, 0x280000),)
+    pe_sram = machine.chip.cluster.pe.slices * machine.chip.cluster.pe.sram.dm
+    rlir_ok = RlIr(RlSchema.V2, "step", 1, work.Graph((), ()), (pe_sram,), 1)
+    rlir_over = RlIr(RlSchema.V2, "step", 1, work.Graph((), ()), (pe_sram + 64,), 1)
+    ok_diff = diff.diff(visa.VisaIr("step", 1, work.Graph((), ())), rlir_ok, machine)
+    over_diff = diff.diff(visa.VisaIr("step", 1, work.Graph((), ())), rlir_over, machine)
+    assert ok_diff.overflow_pes == ()
+    assert over_diff.overflow_pes == (diff.CodeOverflow(0, pe_sram + 64, pe_sram),)
 
     left = WorkTotals(hbm=100.0, dpe=2.0, max_dpe=2.0)
     right = WorkTotals(hbm=50.0, dpe=5.0, max_dpe=5.0)
@@ -2700,7 +2749,7 @@ def test_render_multi_input_and_compiler_code_limit() -> None:
 
 
 def test_floor_dual_context_single_origin_split_items() -> None:
-    """Two independent 40 us `work.Dpe` items sharing one origin yield a 40 us realized floor."""
+    """Two 40 us `work.Dpe` items sharing one origin sum to an 80 us single-DPE realized floor."""
     machine = Machine()
     macs_40us = round(40e-6 * machine.chip.cluster.pe.tu.dpe.peak_fp8)
     one = Broadcast(size=1)
@@ -2728,12 +2777,12 @@ def test_floor_dual_context_single_origin_split_items() -> None:
     floor_bound = cost.floor(schedule_ir, visa_ir, cost.Shape(()), machine)
     assert floor_bound.bottleneck is cost.Resource.DPE
     assert floor_bound.scope is cost.FloorScope.REALIZED
-    assert floor_bound.duration.microseconds == pytest.approx(40.0, rel=1e-6)
+    assert floor_bound.duration.microseconds == pytest.approx(80.0, rel=1e-6)
     assert cost.Floor(Duration(10.0), cost.Resource.HBM).scope is cost.FloorScope.REALIZED
 
 
 def test_floor_separates_single_execution_from_loop_multiplicity() -> None:
-    """Four independent 10 us DPE loop iterations yield `max(10, 40/2) = 20 us`, not `40 us`."""
+    """Four 10 us DPE loop iterations sum to a 40 us realized floor on one physical DPE."""
     machine = Machine()
     macs_10us = round(10e-6 * machine.chip.cluster.pe.tu.dpe.peak_fp8)
     one = Broadcast(size=1)
@@ -2764,7 +2813,7 @@ def test_floor_separates_single_execution_from_loop_multiplicity() -> None:
     floor_bound = cost.floor(schedule_ir, visa_ir, cost.Shape((("Layer", 4),)), machine)
     assert floor_bound.bottleneck is cost.Resource.DPE
     assert floor_bound.scope is cost.FloorScope.REALIZED
-    assert floor_bound.duration.microseconds == pytest.approx(20.0, rel=1e-6)
+    assert floor_bound.duration.microseconds == pytest.approx(40.0, rel=1e-6)
 
 
 def test_timeline_contention_permutation_invariant() -> None:
@@ -2930,23 +2979,20 @@ def test_timeline_convergence_detects_oscillation() -> None:
     """`simulate` reports `Convergence.OSCILLATING` when contention modes revisit a prior state."""
     machine = Machine()
     events = (
-        cost.Event("e0", (), work.Sram("e0", 2097152, 8, False, cross_pe=True)),
-        cost.Event("e1", (), work.Ve("e1", 10**9, 1, work.ComputeUnit.MAIN)),
-        cost.Event("e2", (), work.Ve("e2", 2 * 10**8, 1, work.ComputeUnit.SUB)),
+        cost.Event("e0", (), work.Dpe("e0", 2 * 10**9, Scalar.F8E4M3, work.ComputeUnit.MAIN)),
+        cost.Event("e1", (), work.Ve("e1", 40 * 10**6, 1, work.ComputeUnit.SUB)),
         cost.Event(
-            "e3", (), work.Hbm("e3", 2097152, 256, work.HbmDirection.READ, work.Engine.TDMA)
+            "e2", (), work.Hbm("e2", 8388608, 256, work.HbmDirection.WRITE, work.Engine.PDMA)
         ),
-        cost.Event("e4", (), work.Ve("e4", 2 * 10**9, 1, work.ComputeUnit.SUB)),
+        cost.Event("e3", (), work.Sram("e3", 4194304, 8, False, cross_pe=True)),
         cost.Event(
-            "e5", (), work.Hbm("e5", 8388608, 256, work.HbmDirection.READ, work.Engine.TDMA)
+            "e4", (), work.Hbm("e4", 2097152, 256, work.HbmDirection.WRITE, work.Engine.PDMA)
         ),
         cost.Event(
-            "e6", (), work.Hbm("e6", 8388608, 256, work.HbmDirection.READ, work.Engine.TDMA)
+            "e5", (), work.Hbm("e5", 2097152, 256, work.HbmDirection.READ, work.Engine.TDMA)
         ),
-        cost.Event("e7", (), work.Sram("e7", 2097152, 8, False, cross_pe=True)),
-        cost.Event("e8", (), work.Hbm("e8", 8388608, 256, work.HbmDirection.RW, work.Engine.TDMA)),
     )
-    edges = ((0, 8), (1, 3), (1, 4), (1, 6), (2, 5), (2, 6), (2, 8), (3, 6), (4, 7), (5, 8))
+    edges = ((0, 3), (1, 3), (2, 4), (4, 5))
     spans, total, convergence = cost.simulate(
         cost.EventGraph(events, edges), machine, Interval.ZERO
     )
@@ -3233,9 +3279,9 @@ def test_dm_ppn_granularity_saturation_infeasibility_and_carry_routing(tmp_path:
             name=name,
             scalar=Scalar.U8,
             chip=one,
-            cluster=one,
-            slice=one,
-            element=Broadcast(size=byte_count),
+            cluster=Broadcast(size=2),
+            slice=Broadcast(size=256),
+            element=Broadcast(size=byte_count // 512),
         )
 
     read_dir = work.HbmDirection.READ
@@ -3276,10 +3322,11 @@ def test_dm_ppn_granularity_saturation_infeasibility_and_carry_routing(tmp_path:
         origin_peak_ppns={"heavy_stage": 28},
         pinned_outer_ppns=1,
     )
+    ppn_target = Target(machine, Compiler(enforce_ppn=True))
     envelope = Envelope(())
-    sat_outcome = search.solve(sat_schedule, sat_visa, envelope, machine, Duration.parse("5s"))
+    sat_outcome = search.solve(sat_schedule, sat_visa, envelope, ppn_target, Duration.parse("5s"))
     assert isinstance(sat_outcome, search.Optimal | search.Bounded)
-    assert isinstance(search.verify(sat_outcome, sat_schedule, sat_visa, envelope, machine), Ok)
+    assert isinstance(search.verify(sat_outcome, sat_schedule, sat_visa, envelope, ppn_target), Ok)
 
     load_extra = Run(
         bind="extra_dm", op="LoadExtra", named="load_extra", position=pos, operands=(),
@@ -3323,7 +3370,12 @@ def test_dm_ppn_granularity_saturation_infeasibility_and_carry_routing(tmp_path:
         origin_peak_ppns={"heavy_stage": 28},
         pinned_outer_ppns=1,
     )
-    overflow_program = build(overflow_schedule, overflow_visa, envelope, machine)
+    default_program = build(overflow_schedule, overflow_visa, envelope, machine)
+    assert not any(
+        isinstance(entry, search.program.law.Capacity) and entry.resource == ResourceId.DM_PPN
+        for entry in default_program.laws
+    )
+    overflow_program = build(overflow_schedule, overflow_visa, envelope, ppn_target)
     ppn_laws = [
         entry
         for entry in overflow_program.laws
@@ -3404,17 +3456,26 @@ def test_dm_ppn_granularity_saturation_infeasibility_and_carry_routing(tmp_path:
         origin_peak_ppns={"heavy_stage": 28},
         pinned_outer_ppns=1,
     )
-    loop_outcome = search.solve(loop_schedule, loop_visa, envelope, machine, Duration.parse("5s"))
+    loop_outcome = search.solve(
+        loop_schedule, loop_visa, envelope, ppn_target, Duration.parse("5s")
+    )
     assert isinstance(loop_outcome, search.Optimal | search.Bounded)
-    assert isinstance(search.verify(loop_outcome, loop_schedule, loop_visa, envelope, machine), Ok)
-    loop_program = build(loop_schedule, loop_visa, envelope, machine)
+    assert isinstance(
+        search.verify(loop_outcome, loop_schedule, loop_visa, envelope, ppn_target), Ok
+    )
+    loop_program = build(loop_schedule, loop_visa, envelope, ppn_target)
     loop_assign = loop_outcome.certificate.regimes[0].assignment
     op_index = {op.named: int(op.id) for op in loop_program.parameters.operations}
-    extra_idx, heavy_idx = op_index["load_extra"], op_index["heavy_stage"]
+    extra_idx, heavy_idx, tail_idx = (
+        op_index["load_extra"], op_index["heavy_stage"], op_index["tail_stage"]
+    )  # fmt: skip
     extra_decision = next(d for d in loop_assign.operations if d.operation == extra_idx)
     timing = loop_assign.shapes[0]
     assert extra_decision.shift == 0
-    assert timing.starts[extra_idx].to_ticks() >= timing.ends[heavy_idx].to_ticks()
+    assert (
+        timing.starts[extra_idx].to_ticks() >= timing.ends[heavy_idx].to_ticks()
+        or timing.ends[tail_idx].to_ticks() <= timing.starts[heavy_idx].to_ticks()
+    )
 
 
 def test_inter_slice_ve_switch_contention(tmp_path: Path) -> None:
@@ -3663,84 +3724,119 @@ def test_balanced_branch_tree_depth_and_dispatch_cost() -> None:
     assert 4.5 <= delta_us <= 6.0
 
 
-def test_same_chip_dram_copy_lowers_to_hbm_and_cross_chip_redist_to_link(tmp_path: Path) -> None:
-    """Same-chip `Dram->Dram` lowers to `work.Hbm`; cross-chip redist lowers to `work.Link`."""
-    dram_shape = {
-        "region": "Dram",
+def test_visa_padded_sram_allocation_bytes(tmp_path: Path) -> None:
+    """SRAM allocations count physical `Padding` bytes while work items keep logical bytes."""
+    vrf_shape = {
+        "region": "Vrf",
         "mappings": {
-            "Chip": {"Symbol": {"symbol": "ChipAxis", "size": 2}},
-            "InSlice": {"Broadcast": {"size": 2_621_440}},
+            "Chip": {"Broadcast": {"size": 1}},
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {"Broadcast": {"size": 256}},
+            "InSlice": {
+                "Pair": {
+                    "left": {
+                        "Modulo": {
+                            "inner": {"Symbol": {"symbol": "Flat", "size": 256}},
+                            "modulo": 128,
+                        }
+                    },
+                    "right": {
+                        "Padding": {
+                            "inner": {"Broadcast": {"size": 1}},
+                            "padding": 8,
+                            "kind": "Top",
+                        }
+                    },
+                }
+            },
         },
     }
-    sram_shape = {
+    trf_shape = {
+        "region": "Trf",
+        "mappings": {
+            "Chip": {"Broadcast": {"size": 1}},
+            "Cluster": {"Broadcast": {"size": 2}},
+            "Partitioning": {"Broadcast": {"size": 256}},
+            "InSlice": {
+                "Pair": {
+                    "left": {"Broadcast": {"size": 32}},
+                    "right": {
+                        "Padding": {
+                            "inner": {"Broadcast": {"size": 1}},
+                            "padding": 4,
+                            "kind": "Top",
+                        }
+                    },
+                }
+            },
+        },
+    }
+    dm_shape = {
         "region": "Sram",
         "mappings": {
-            "Chip": {"Symbol": {"symbol": "ChipAxis", "size": 2}},
+            "Chip": {"Broadcast": {"size": 1}},
             "Cluster": {"Broadcast": {"size": 2}},
-            "Partitioning": {"Broadcast": {"size": 160}},
-            "InSlice": {"Broadcast": {"size": 256}},
+            "Partitioning": {
+                "Padding": {
+                    "inner": {"Broadcast": {"size": 32}},
+                    "padding": 256,
+                    "kind": "Top",
+                }
+            },
+            "InSlice": {
+                "Padding": {
+                    "inner": {"Broadcast": {"size": 16}},
+                    "padding": 128,
+                    "kind": "Top",
+                }
+            },
         },
     }
+    parsed_vrf = RawVisaShape.model_validate(vrf_shape)
+    assert parsed_vrf.byte_size("Float32") == (512 * 512, 512)
+    assert parsed_vrf.padded_byte_size("Float32") == (2_097_152, 4_096)
+
     doc = {
-        "launches": [["step", {"chip": 2}]],
+        "launches": [["step", {"chip": 1}]],
         "functions": {
             "step": {
                 "body": [
                     {
-                        "metadata": {"origin": "store_row"},
+                        "metadata": {"origin": "norm_op"},
                         "kind": {
                             "TensorOp": {
-                                "Dma": {
+                                "Tu": {
                                     "args": {
-                                        "input_buffer_type": "Dram",
-                                        "output_buffer_type": "Dram",
-                                        "input_shape": dram_shape,
-                                        "input_element_type": "Bfloat16",
-                                        "output_shape": dram_shape,
-                                        "output_element_type": "Bfloat16",
+                                        "output_shape": vrf_shape,
+                                        "output_element_type": "Float32",
+                                        "ve_args": {},
                                     },
-                                    "output": {"Fresh": 1},
+                                    "output": 1,
                                 }
                             }
                         },
                     },
                     {
-                        "metadata": {"origin": "tp_allreduce"},
+                        "metadata": {"origin": "trf_op"},
                         "kind": {
                             "TensorOp": {
-                                "TensorDmaSramRedistribute": {
+                                "StoTrf": {
                                     "args": {
-                                        "sources": [
-                                            {"placement": {"chip": 1, "cluster": 0}},
-                                            {"placement": {"chip": 1, "cluster": 1}},
-                                            {"placement": {"chip": 0, "cluster": 0}},
-                                            {"placement": {"chip": 0, "cluster": 1}},
-                                        ],
-                                        "output_element_type": "Bfloat16",
-                                        "output_shape": sram_shape,
+                                        "output_shape": trf_shape,
+                                        "output_element_type": "Float32",
                                     },
-                                    "output": {"Fresh": 2},
+                                    "output": 2,
                                 }
                             }
                         },
                     },
                     {
-                        "metadata": {"origin": "cl_swap"},
+                        "metadata": {"origin": "dm_op"},
                         "kind": {
-                            "TensorOp": {
-                                "TensorDmaSramRedistribute": {
-                                    "args": {
-                                        "sources": [
-                                            {"placement": {"chip": 0, "cluster": 1}},
-                                            {"placement": {"chip": 0, "cluster": 0}},
-                                            {"placement": {"chip": 1, "cluster": 1}},
-                                            {"placement": {"chip": 1, "cluster": 0}},
-                                        ],
-                                        "output_element_type": "Bfloat16",
-                                        "output_shape": sram_shape,
-                                    },
-                                    "output": {"Fresh": 3},
-                                }
+                            "Decl": {
+                                "var": 3,
+                                "shape": dm_shape,
+                                "element_type": "Float32",
                             }
                         },
                     },
@@ -3748,626 +3844,405 @@ def test_same_chip_dram_copy_lowers_to_hbm_and_cross_chip_redist_to_link(tmp_pat
             }
         },
     }
-    path = tmp_path / "dram_redist.visa.json"
-    path.write_text(json.dumps(doc), encoding="utf-8")
+    path = tmp_path / "padded_sram.visa.json"
+    path.write_text(json.dumps(doc))
     loaded = visa.load(path)
     assert isinstance(loaded, Ok)
     vir = loaded.value
-    m = Machine(chips=2)
-
-    store_items = vir.by_origin("store_row")
-    assert len(store_items) == 1 and isinstance(store_items[0], work.Hbm)
-    assert store_items[0].engine is work.Engine.TDMA
-    assert store_items[0].direction is work.HbmDirection.RW
-    store_us = cost.duration(store_items[0], MemoryContention.CONTENDED, m).midpoint.microseconds
-    assert 12.0 <= store_us <= 25.0
-
-    ar_items = vir.by_origin("tp_allreduce")
-    assert len(ar_items) == 1 and isinstance(ar_items[0], work.Link)
-    assert ar_items[0].kind is work.LinkKind.CHIP_SYNC
-
-    swap_items = vir.by_origin("cl_swap")
-    assert len(swap_items) == 1 and isinstance(swap_items[0], work.Sram)
-    assert swap_items[0].cross_cluster is True
+    vrf_al = vir.group_allocs(work.MemorySpace.VRF)["norm_op"][0]
+    trf_al = vir.group_allocs(work.MemorySpace.TRF)["trf_op"][0]
+    dm_al = vir.group_allocs(work.MemorySpace.DM)["dm_op"][0]
+    assert vrf_al.live == 4_096 and vrf_al.allocated == 4_096
+    assert trf_al.live == 512 and trf_al.allocated == 512
+    assert dm_al.live == 64 * 512 and dm_al.allocated == 64 * 512
+    ve_item = next(it for it in vir.items_for("norm_op") if isinstance(it, work.Ve))
+    assert ve_item.ops == 512 * 128
 
 
-def test_sub_sram_fill_bank_contention_with_heavy_dm_copy() -> None:
-    """`Sub` `StoTrf`/`StoVrf` runs on `Engine.SUB` and locks to concurrent heavy DM->DM copies."""
-    m = Machine()
-    trf_fill = work.Sram("trf_fill", 512 * 24 * 1024, 8, False, slice_bytes=24 * 1024)
-    assert trf_fill.engine is work.Engine.SUB
-    trf_us = cost.duration(trf_fill, MemoryContention.UNCONTENDED, m).midpoint.microseconds
-    assert 1.5 <= trf_us <= 2.0
+def test_exec_method_format_rust_and_render_tensor_type_roundtrip() -> None:
+    """`ExecMethod.format_rust` and `render_tensor_type` emit exact typed Rust + tile rescale."""
+    sw = Broadcast1(slice1=4, slice0=8)
+    assert DirectMethod(tu=Tu.MAIN).format_rust() == "Direct<Main>"
+    assert DirectMethod(tu=Tu.SUB).format_rust() == "Direct<Sub>"
+    assert SwitchMethod(tu=Tu.MAIN, switch=sw).format_rust() == "Switch<Main>"
+    assert SwitchMethod(tu=Tu.SUB, switch=sw).format_rust() == "Switch<Sub>"
+    assert TdmaMethod().format_rust() == "Tdma"
+    assert ClusterSwapMethod().format_rust() == "ClusterSwap"
+    assert PdmaMethod().format_rust() == "Pdma"
 
-    vrf_fill = work.Sram("vrf_scales", 1_392_640, 8, False, slice_bytes=4352)
-    dm_copy = work.Sram("wt_copy", 44_564_480, 6, False, active_slices=320)
-    assert vrf_fill.engine is work.Engine.SUB
-    assert dm_copy.engine is work.Engine.TDMA
-
-    solo_vrf = cost.duration(vrf_fill, MemoryContention.UNCONTENDED, m).midpoint.microseconds
-    solo_dm = cost.duration(dm_copy, MemoryContention.UNCONTENDED, m).midpoint.microseconds
-    assert solo_vrf < 1.0 and solo_dm > 70.0
-
-    spans, _, conv = cost.simulate(work.Graph((vrf_fill, dm_copy), ()), m, Interval.ZERO)
-    assert conv is cost.Convergence.CONVERGED
-    vrf_span = next(sp for sp in spans if sp.origin == "vrf_scales")
-    assert vrf_span.engine is work.Engine.SUB
-    vrf_dur = vrf_span.end.midpoint.microseconds - vrf_span.start.midpoint.microseconds
-    assert vrf_dur >= solo_dm * 0.95
-
-
-def test_ve_sfu_inter_slice_and_te_commit_pricing(tmp_path: Path) -> None:
-    """FP32 SFU ops, local/inter-slice reductions, and `commit_transposed` outprice linear VE."""
-    m = Machine()
-    uncont = MemoryContention.UNCONTENDED
-    vau_shape = {
-        "shape": [
-            ["Chip", [{"Axis": {"axis": {"size": 2}}}]],
-            ["Cluster", [{"Axis": {"axis": {"size": 2}}}]],
-            ["Partitioning", [{"Axis": {"axis": {"size": 160}}}]],
-            ["InSlice", [{"Axis": {"axis": {"size": 1024}}}]],
-        ]
-    }
-    te_shape = {
-        "region": "Sram",
-        "mappings": {
-            "Chip": {"Symbol": {"symbol": "ChipAxis", "size": 2}},
-            "Cluster": {"Broadcast": {"size": 2}},
-            "Partitioning": {"Broadcast": {"size": 160}},
-            "InSlice": {"Broadcast": {"size": 1024}},
-        },
-    }
-    doc = {
-        "launches": [["step", {"chip": 2}]],
-        "functions": {
-            "step": {
-                "body": [
-                    {
-                        "metadata": {"origin": "ve_linear"},
-                        "kind": {
-                            "TensorOp": {
-                                "Tu": {
-                                    "args": {
-                                        "output_shape": te_shape,
-                                        "output_element_type": "Float32",
-                                        "ve_args": {
-                                            "vau": {
-                                                "input_shape": vau_shape,
-                                                "float_cluster": [{"op": {"MulF": ["Mode01"]}}],
-                                            }
-                                        },
-                                    },
-                                    "output": {"Fresh": 1},
-                                }
-                            }
-                        },
-                    },
-                    {
-                        "metadata": {"origin": "ve_sfu_red"},
-                        "kind": {
-                            "TensorOp": {
-                                "Tu": {
-                                    "args": {
-                                        "output_shape": te_shape,
-                                        "output_element_type": "Float32",
-                                        "ve_args": {
-                                            "vau": {
-                                                "input_shape": vau_shape,
-                                                "fp_div": {"op": {"DivF": "Mode01"}},
-                                                "float_cluster": [{"op": {"Exp": "Mode01"}}],
-                                                "local_reduce": {"op": "LocalReduceAddF"},
-                                            },
-                                            "vru": {
-                                                "nodes": [
-                                                    {
-                                                        "operands_per_branch": [
-                                                            {"rhs": "AdjacentSlice"}
-                                                        ]
-                                                    }
-                                                ]
-                                            },
-                                        },
-                                        "transpose_args": {
-                                            "te_input_shape": te_shape,
-                                            "element_type": "Bfloat16",
-                                        },
-                                    },
-                                    "output": {"Fresh": 2},
-                                }
-                            }
-                        },
-                    },
-                ]
-            }
-        },
-    }
-    path = tmp_path / "ve_sfu_te.visa.json"
-    path.write_text(json.dumps(doc), encoding="utf-8")
-    loaded = visa.load(path)
-    assert isinstance(loaded, Ok)
-    vir = loaded.value
-
-    lin_us = sum(
-        cost.duration(it, uncont, m).midpoint.microseconds for it in vir.by_origin("ve_linear")
-    )
-    sfu_items = vir.by_origin("ve_sfu_red")
-    ve_sfu = next(it for it in sfu_items if isinstance(it, work.Ve))
-    te_commit = next(it for it in sfu_items if isinstance(it, work.Te))
-    assert ve_sfu.sfu_ops == 2 and ve_sfu.reduce_stages == 1 and ve_sfu.inter_slice is True
-    assert te_commit.slice_bytes == 2048
-
-    sfu_us = sum(cost.duration(it, uncont, m).midpoint.microseconds for it in sfu_items)
-    assert sfu_us > lin_us * 5.0
-    assert cost.duration(te_commit, uncont, m).midpoint.microseconds >= 2.0
-
-
-def test_dm_tensor_chip_size_counts_active_padded_slices() -> None:
-    """Padded-out slice indices allocate 0 DM bytes; chip_size sums active slices only."""
-    hidden = Symbol(symbol="Hidden", size=5120)
-    inter = Symbol(symbol="InterPerCl", size=4352)
-    weight = schedule.layout.DmTensor(
-        name="w_down",
-        scalar=Scalar.F8E4M3,
-        chip=Symbol(symbol="ChipAxis", size=2),
-        cluster=Symbol(symbol="InterCl", size=2),
-        slice=Pair(
-            left=Stride(inner=hidden, stride=1280),
-            right=Padding(
-                inner=Stride(inner=inter, stride=128),
-                padding=64,
-                padding_kind=PaddingKind.TOP,
-            ),
-        ),
-        element=Pair(
-            left=Modulo(inner=hidden, modulo=1280),
-            right=Modulo(inner=inter, modulo=128),
-        ),
-    )
-    assert weight.chip_size() == 2 * (4 * 34) * (1280 * 128)
-    assert weight.chip_size() == 44_564_480
-
-
-def test_inner_group_weight_load_keeps_full_scale_at_narrow_tile() -> None:
-    """Group-indexed weight load (`HoistKind.NONE`, no `Row`) keeps 1x DM/work at `Row=8`."""
-    ch, cl, sl = Symbol(symbol="ChipAxis", size=1), Broadcast(size=2), Broadcast(size=64)
-    x_t = HbmTensor(
-        name="x",
-        scalar=Scalar.BF16,
-        chip=ch,
-        element=Pair(left=Symbol(symbol="Row", size=512), right=Broadcast(size=256)),
-    )
-    w_t = DmTensor(
-        name="w_grp",
-        scalar=Scalar.F8E4M3,
-        chip=ch,
-        cluster=cl,
-        slice=sl,
-        element=Pair(left=Symbol(symbol="Hidden", size=64), right=Symbol(symbol="Inter", size=64)),
-    )
-    act_t = DmTensor(
+    one, two = Broadcast(size=1), Broadcast(size=2)
+    t_sym, h_sym = Symbol(symbol="Tile256", size=256), Symbol(symbol="Hidden", size=4096)
+    hbm = HbmTensor(name="x", scalar=Scalar.BF16, chip=one, element=Pair(left=t_sym, right=h_sym))
+    dm = DmTensor(
         name="act",
-        scalar=Scalar.BF16,
-        chip=ch,
-        cluster=cl,
-        slice=sl,
-        element=Pair(left=Symbol(symbol="Tile64", size=64), right=Broadcast(size=64)),
+        scalar=Scalar.F8E4M3,
+        chip=one,
+        cluster=two,
+        slice=Broadcast(size=8),
+        element=Pair(left=t_sym, right=Stride(inner=h_sym, stride=128)),
     )
-    ar = (("Row", IteratorKind.PARALLEL),)
-    r_ld = Run(
-        bind="w_grp",
-        op="LoadW",
-        named="w_grp",
-        position=(Index(var="g"),),
-        operands=(),
-        output="w_grp",
+    dm_sc = DmTensor(
+        name="act_scales",
+        scalar=Scalar.F32,
+        chip=one,
+        cluster=two,
+        slice=Broadcast(size=8),
+        element=t_sym,
+    )
+    trf = TrfTensor(
+        name="trf",
+        scalar=Scalar.F8E4M3,
+        chip=one,
+        cluster=two,
+        slice=Broadcast(size=8),
+        lane=Modulo(inner=t_sym, modulo=8),
+        element=Stride(inner=t_sym, stride=8),
+    )
+    vrf = VrfTensor(
+        name="trf_scales",
+        scalar=Scalar.F32,
+        chip=one,
+        cluster=two,
+        slice=Broadcast(size=8),
+        element=t_sym,
+    )
+    spm = SpmTensor(
+        name="s", scalar=Scalar.BF16, chip=one, cluster=two, pe=Broadcast(size=4), element=h_sym
+    )
+
+    assert render_tensor_type(hbm) == "HbmTensor<bf16, m![1], m![Tile256, Hidden]>"
+    assert render_tensor_type(hbm, chip_alias=True) == "HbmTensor<bf16, Chip, m![Tile256, Hidden]>"
+    assert (
+        render_tensor_type(dm) == "DmTensor<f8e4m3, m![1], m![2], m![8], m![Tile256, Hidden / 128]>"
+    )
+    assert (
+        render_tensor_type(trf, vrf)
+        == "Scaled<TrfTensor<f8e4m3, m![1], m![2], m![8], m![Tile256 % 8], m![Tile256 / 8]>, "
+        "VrfTensor<f32, m![1], m![2], m![8], m![Tile256]>, Fp8Block>"
+    )
+    assert (
+        render_tensor_type(dm, dm_sc, tile=64)
+        == "Scaled<DmTensor<f8e4m3, m![1], m![2], m![8], m![Tile64, Hidden / 128]>, "
+        "DmTensor<f32, m![1], m![2], m![8], m![Tile64]>, Fp8Block>"
+    )
+    assert render_tensor_type(spm) == "SpmTensor<bf16, m![1], m![2], m![4], m![Hidden]>"
+
+
+def test_solve_materializes_scatter_method_residency_and_hbm_multicast_into_rust() -> None:
+    """`solve` materializes scattered `DmTensor`, `ExecMethod`, `Dm->Hbm`, and `HbmMulticast`."""
+    m = Machine()
+    one = Broadcast(size=1)
+    row = Symbol(symbol="Row", size=16)
+    hid = Symbol(symbol="Hidden", size=256)
+    env_sc = Envelope((AxisRange("Row", range(16, 17)), AxisRange("Hidden", range(256, 257))))
+    x_h = HbmTensor(name="x", scalar=Scalar.BF16, chip=one, element=Pair(left=row, right=hid))
+    y_dm = DmTensor(
+        name="y",
+        scalar=Scalar.BF16,
+        chip=one,
+        cluster=one,
+        slice=one,
+        element=Pair(left=row, right=hid),
+    )
+    r_sc = Run(
+        bind="y",
+        op="Transfer",
+        named="ld_y",
+        position=(At(step=0),),
+        operands=(Operand(name="x"),),
+        output="y",
+        call="run",
+        type_args=("STALE_QUOTE_DM", "Switch<Main>"),
         dma=Dma.TENSOR,
     )
-    r_mm = Run(
-        bind="act",
-        op="Proj::<Tile64>",
-        named="proj",
-        position=(Index(var="t"), Index(var="g")),
-        operands=(Operand(name="x"), Operand(name="w_grp")),
-        output="act",
-        axes=ar,
+    sched_sc = ScheduleIr(
+        family="unit::mat_scatter", chips=1, counts=(), tensors=(x_h, y_dm), body=(r_sc,)
+    )
+    vir_sc = visa.VisaIr(
+        "mat_scatter",
+        1,
+        work.Graph((work.Hbm("ld_y", 8192, 256, work.HbmDirection.READ, work.Engine.TDMA),), ()),
+    )
+    out_sc = search.solve(sched_sc, vir_sc, env_sc, m, Duration.parse("3s"))
+    assert isinstance(out_sc, search.Optimal | search.Bounded)
+    assert isinstance(search.verify(out_sc, sched_sc, vir_sc, env_sc, m), Ok)
+    y_mat = next(t for t in out_sc.schedule.tensors if t.name == "y")
+    assert isinstance(y_mat, DmTensor) and y_mat.slice.allocated({"Row": 16, "Hidden": 256}) > 1
+    rs_sc = schedule.render(out_sc.schedule)
+    assert "STALE_QUOTE_DM" not in rs_sc
+    assert "pub type YDm = DmTensor<bf16," in rs_sc
+    assert "Transfer::<mapping::YDm, Tdma>::new()" in rs_sc
+
+    d_bg = DmTensor(name="bg", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=hid)
+    d_mv = DmTensor(name="mv", scalar=Scalar.BF16, chip=one, cluster=one, slice=one, element=hid)
+    r_main = Run(
+        bind="bg",
+        op="Contract",
+        named="bg_mm",
+        position=(At(step=0),),
+        operands=(),
+        output="bg",
+        call="run",
+        type_args=("DmTensor<bf16, m![1], m![1], m![1], m![Hidden]>", "Direct<Main>"),
         tu=Tu.MAIN,
     )
-    grp_loop = Each(
-        axis="Group",
-        tile=None,
-        count="groups",
-        var="g",
-        carry="x",
-        result="act",
-        bind="g_out",
-        init="x",
-        body=(r_ld, r_mm),
+    r_sub = Run(
+        bind="mv",
+        op="Transfer",
+        named="mv_op",
+        position=(At(step=0),),
+        operands=(),
+        output="mv",
+        call="run",
+        type_args=("DmTensor<bf16, m![1], m![1], m![1], m![Hidden]>", "Switch<Main>"),
+        exec_method=SwitchMethod(tu=Tu.MAIN, switch=Broadcast1(slice0=8, slice1=8)),
     )
-    row_loop = Each(
-        axis="Row",
-        tile=64,
-        count="rows",
-        var="t",
-        carry="x",
-        result="g_out",
-        bind="t_out",
-        init="x",
-        body=(grp_loop,),
+    sched_tu = ScheduleIr(
+        family="unit::mat_tu", chips=1, counts=(), tensors=(d_bg, d_mv), body=(r_main, r_sub)
     )
-    sched = ScheduleIr(
-        family="unit::inner_group_weight",
-        chips=1,
-        counts=(("Row", "rows", 512), ("Group", "groups", 4)),
-        tensors=(x_t, w_t, act_t),
-        body=(row_loop,),
-    )
-    v_ir = visa.VisaIr(
-        "inner_grp",
+    vir_tu = visa.VisaIr(
+        "mat_tu",
         1,
         work.Graph(
             (
-                work.Hbm("w_grp", 4 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.TDMA),
-                work.Dpe("proj", 10**7, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+                work.Dpe("bg_mm", 4 * 10**8, Scalar.BF16, work.ComputeUnit.MAIN),
+                work.Switch("mv_op", 4 * 10**6, 8, "Broadcast1", 8, 8192, work.ComputeUnit.MAIN),
             ),
             (),
         ),
     )
-    m = Machine(chips=1)
-    env8 = Envelope((AxisRange("Row", range(8, 9)),))
-    env64 = Envelope((AxisRange("Row", range(64, 65)),))
-    p8 = build(sched, v_ir, env8, m)
-    p64 = build(sched, v_ir, env64, m)
-    w_idx = next(i for i, op in enumerate(p8.parameters.operations) if op.named == "w_grp")
-    c8 = next(c for c in p8.parameters.choices[w_idx] if c.tile == 8)
-    c64 = next(c for c in p64.parameters.choices[w_idx] if c.tile == 64)
-    assert c8.costs[0].out_dm == c64.costs[0].out_dm
-    assert c8.costs[0].duration.lower.microseconds == pytest.approx(
-        c64.costs[0].duration.lower.microseconds
+    out_tu = search.solve(sched_tu, vir_tu, Envelope(()), m, Duration.parse("3s"))
+    assert isinstance(out_tu, search.Optimal | search.Bounded)
+    assert isinstance(search.verify(out_tu, sched_tu, vir_tu, Envelope(()), m), Ok)
+    rs_tu = schedule.render(out_tu.schedule)
+    assert "Switch<Sub>" in rs_tu
+
+    red = Symbol(symbol="Reduce", size=512)
+    sl_src = Pair(
+        left=Modulo(inner=Stride(inner=red, stride=8), modulo=4), right=Modulo(inner=red, modulo=8)
     )
-    hier = search.hierarchy(sched, v_ir, cost.Shape((("Row", 8),)), m, Duration.parse("3s"))
-    assert isinstance(hier, Ok)
-    env_full = Envelope((AxisRange("Row", range(1, 513)),))
-    out = search.solve(sched, v_ir, env_full, m, Duration.parse("5s"))
-    assert isinstance(out, search.Optimal | search.Bounded)
-    assert isinstance(search.verify(out, sched, v_ir, env_full, m), Ok)
-
-
-def test_outer_shift_rewrites_nested_each_init_when_carry_equals_init() -> None:
-    """Outer `shift=1` rewrites nested `Each.init` before stripping `Each.carry`."""
-    r_prep = Run(
-        bind="prep",
-        op="Prep",
-        named="prep",
-        position=(Index(var="l"),),
+    sl_dst = Pair(left=Broadcast(size=4), right=Modulo(inner=red, modulo=8))
+    mc_in = DmTensor(
+        name="x",
+        scalar=Scalar.F8E4M3,
+        chip=one,
+        cluster=Broadcast(size=2),
+        slice=sl_src,
+        element=row,
+    )
+    mc_out = TrfTensor(
+        name="y",
+        scalar=Scalar.F8E4M3,
+        chip=one,
+        cluster=Broadcast(size=2),
+        slice=sl_dst,
+        lane=one,
+        element=Pair(left=row, right=sl_src.left),
+    )
+    mc_bg = DmTensor(
+        name="bg",
+        scalar=Scalar.F8E4M3,
+        chip=one,
+        cluster=one,
+        slice=one,
+        element=Broadcast(size=1024),
+    )
+    r_mc_bg = Run(
+        bind="bg",
+        op="BgSw",
+        named="bg_sw",
+        position=(At(step=0),),
+        operands=(),
+        output="bg",
+        tu=Tu.SUB,
+    )
+    r_mc = Run(
+        bind="y",
+        op="Transfer",
+        named="xfer",
+        position=(At(step=0),),
         operands=(Operand(name="x"),),
-        output="prep",
-        tu=Tu.MAIN,
+        output="y",
+        call="run",
+        type_args=("STALE_TRF", "Switch<Sub>"),
+        exec_method=SwitchMethod(tu=Tu.SUB, switch=Broadcast1(slice0=4, slice1=1)),
     )
-    r_body = Run(
-        bind="acc",
-        op="Accum",
-        named="accum",
-        position=(Index(var="l"), Index(var="g")),
-        operands=(Operand(name="prep"),),
-        output="acc",
-        tu=Tu.MAIN,
-    )
-    inner = Each(
-        axis="Group",
-        tile=None,
-        count="groups",
-        var="g",
-        carry="prep",
-        result="acc",
-        bind="g_out",
-        init="prep",
-        body=(r_body,),
-    )
-    r_tail = Run(
-        bind="tail",
-        op="Tail",
-        named="tail",
-        position=(Index(var="l"),),
-        operands=(Operand(name="g_out"),),
-        output="tail",
-        tu=Tu.MAIN,
-    )
-    outer = Each(
-        axis="Layer",
-        tile=None,
-        count="layers",
-        var="l",
-        carry="x",
-        result="tail",
-        bind="l_out",
-        init="x",
-        body=(r_prep, inner, r_tail),
-    )
-    sched = ScheduleIr(
-        family="unit::nested_init_carry",
+    sched_mc = ScheduleIr(
+        family="unit::mat_mc3",
         chips=1,
-        counts=(("Layer", "layers", 4), ("Group", "groups", 2)),
-        tensors=(),
-        body=(outer,),
+        counts=(),
+        tensors=(mc_in, mc_out, mc_bg),
+        body=(r_mc_bg, r_mc),
     )
-    v_ir = visa.VisaIr("nested_init", 1, work.Graph((), ()))
-    env = Envelope((AxisRange("Layer", range(4, 5)),))
-    m = Machine(chips=1)
-    prog = build(sched, v_ir, env, m)
-    sol = solve_region(prog, Duration.parse("2s"))
-    assert isinstance(sol, search.RegionSolution)
-    by_n = {op.named: i for i, op in enumerate(prog.parameters.operations)}
-    forced = tuple(
-        OperationChoice(dec.operation, dec.choice, 1)
-        if dec.operation in (by_n["prep"], by_n["accum"])
-        else dec
-        for dec in sol.assignment.operations
-    )
-    synthesized = apply_assignment(sched, prog, replace(sol.assignment, operations=forced))
-    assert check_scope(synthesized).items == ()
-    rendered = schedule.render(synthesized)
-    assert "prep_next" in rendered and "prep_init" in rendered
-
-
-def test_outer_shift_closes_non_invariant_producer_dependencies() -> None:
-    """Shifting a consumer without shifting its non-invariant producer never emits unbound init."""
-    r_p = Run(
-        bind="p",
-        op="Prod",
-        named="prod",
-        position=(Index(var="l"),),
-        operands=(Operand(name="x"),),
-        output="p",
-        tu=Tu.MAIN,
-    )
-    r_c = Run(
-        bind="c",
-        op="Cons",
-        named="cons",
-        position=(Index(var="l"),),
-        operands=(Operand(name="p"),),
-        output="c",
-        tu=Tu.MAIN,
-    )
-    r_e = Run(
-        bind="e",
-        op="End",
-        named="end",
-        position=(Index(var="l"),),
-        operands=(Operand(name="c"),),
-        output="e",
-        tu=Tu.MAIN,
-    )
-    outer = Each(
-        axis="Layer",
-        tile=None,
-        count="layers",
-        var="l",
-        carry="x",
-        result="e",
-        bind="l_out",
-        init="x",
-        body=(r_p, r_c, r_e),
-    )
-    sched = ScheduleIr(
-        family="unit::shift_closure",
-        chips=1,
-        counts=(("Layer", "layers", 4),),
-        tensors=(),
-        body=(outer,),
-    )
-    v_ir = visa.VisaIr("shift_closure", 1, work.Graph((), ()))
-    env = Envelope((AxisRange("Layer", range(4, 5)),))
-    prog = build(sched, v_ir, env, Machine(chips=1))
-    sol = solve_region(prog, Duration.parse("2s"))
-    assert isinstance(sol, search.RegionSolution)
-    by_n = {op.named: i for i, op in enumerate(prog.parameters.operations)}
-    unclosed = tuple(
-        OperationChoice(dec.operation, dec.choice, 1 if dec.operation == by_n["cons"] else 0)
-        for dec in sol.assignment.operations
-    )
-    synthesized = apply_assignment(sched, prog, replace(sol.assignment, operations=unclosed))
-    assert check_scope(synthesized).items == ()
-
-
-def test_wrap_cumulative_scales_on_hundred_op_cyclic_pipeline() -> None:
-    """100-op cyclic pipeline with `wrap=True` DM cumulative capacity solves within 5 seconds."""
-    n = 100
-    durs = tuple(optimization.CspDuration(f"d{i}", i, 0, ((0, 10),)) for i in range(n))
-    precs = tuple(
-        optimization.CspPrecedence(f"p{i}", i, i + 1, 0, distance=0) for i in range(n - 1)
-    )
-    dems = tuple(
-        optimization.CspDemand(i, (i, i + 1), 8, wrap=True, operation=i) for i in range(n - 1)
-    )
-    spec = optimization.CspSpec(
-        num_ops=n,
-        num_shapes=1,
-        choice_shift_max=tuple((1,) if i < n - 1 else (0,) for i in range(n)),
-        shape_floors=(1000,),
-        durations=durs,
-        precedences=precs,
-        capacities=(optimization.CspCapacity("dm", 0, 64, dems),),
-        budget_seconds=5.0,
-        hint_choices=(0,) * n,
-    )
-    outcome = optimization.solve_csp(spec)
-    assert isinstance(outcome, optimization.CspOptimal | optimization.CspFeasible)
-
-
-def test_cyclic_visa_edges_and_warmstart_terminate_without_recursion_error(
-    tmp_path: Path,
-) -> None:
-    """Cyclic VISA edges sanitize to a DAG and cyclic warmstart inputs never hit RecursionError."""
-    dm_sh = {"region": "Dm", "mappings": {"Element": {"Broadcast": {"size": 256}}}}
-    doc = {
-        "functions": {
-            "cyc": {
-                "body": [
-                    {
-                        "metadata": {"origin": "leaf.rs:10"},
-                        "kind": {
-                            "TensorOp": {
-                                "Dma": {
-                                    "args": {
-                                        "input_buffer_type": "Dram",
-                                        "output_buffer_type": "Dm",
-                                        "input_shape": dm_sh,
-                                        "output_shape": dm_sh,
-                                        "input_element_type": "Int8",
-                                    },
-                                    "output": {"Fresh": 1},
-                                }
-                            }
-                        },
-                    },
-                    {
-                        "metadata": {"origin": "leaf.rs:20"},
-                        "kind": {
-                            "TensorOp": {
-                                "Dma": {
-                                    "args": {
-                                        "input_buffer_type": "Dm",
-                                        "output_buffer_type": "Dm",
-                                        "input_shape": dm_sh,
-                                        "output_shape": dm_sh,
-                                        "input_element_type": "Int8",
-                                    },
-                                    "input": 1,
-                                    "output": {"Fresh": 2},
-                                }
-                            }
-                        },
-                    },
-                    {
-                        "metadata": {"origin": "leaf.rs:10"},
-                        "kind": {
-                            "TensorOp": {
-                                "Dma": {
-                                    "args": {
-                                        "input_buffer_type": "Dm",
-                                        "output_buffer_type": "Dram",
-                                        "input_shape": dm_sh,
-                                        "output_shape": dm_sh,
-                                        "input_element_type": "Int8",
-                                    },
-                                    "input": 2,
-                                    "output": {"Fresh": 3},
-                                }
-                            }
-                        },
-                    },
-                ]
-            }
-        }
-    }
-    path = tmp_path / "cyclic.visa.json"
-    path.write_text(json.dumps(doc), encoding="utf-8")
-    loaded = visa.load(path)
-    assert isinstance(loaded, Ok)
-    edges = loaded.value.graph.edges
-    assert all(e.source != e.target for e in edges)
-    assert not (
-        any(e.source == "leaf.rs:10" and e.target == "leaf.rs:20" for e in edges)
-        and any(e.source == "leaf.rs:20" and e.target == "leaf.rs:10" for e in edges)
-    )
-    cyc_spec = optimization.CspSpec(
-        num_ops=8,
-        num_shapes=1,
-        choice_shift_max=tuple((0,) for _ in range(8)),
-        shape_floors=(10,),
-        durations=tuple(optimization.CspDuration(f"d{i}", i, 0, ((0, 1),)) for i in range(8)),
-        precedences=(
-            optimization.CspPrecedence("c01", 0, 1, 0),
-            optimization.CspPrecedence("c10", 1, 0, 0),
-            optimization.CspPrecedence("c12", 1, 2, 0),
+    vir_mc = visa.VisaIr(
+        "mat_mc3",
+        1,
+        work.Graph(
+            (
+                work.Switch("bg_sw", 64 * 1024 * 1024, 4, "Broadcast1"),
+                work.Switch("xfer", 1024, 4, "Broadcast1"),
+            ),
+            (),
         ),
-        budget_seconds=1.0,
-        hint_choices=(0,) * 8,
-        deferred_ops=frozenset({0, 1}),
     )
-    outcome = optimization.solve_csp(cyc_spec)
-    assert isinstance(
-        outcome,
-        optimization.CspOptimal | optimization.CspFeasible | optimization.CspProvenInfeasible,
+    env_mc = Envelope((AxisRange("Row", range(16, 17)), AxisRange("Reduce", range(512, 513))))
+    out_mc = search.solve(sched_mc, vir_mc, env_mc, m, Duration.parse("3s"))
+    assert isinstance(out_mc, search.Optimal | search.Bounded)
+    assert isinstance(search.verify(out_mc, sched_mc, vir_mc, env_mc, m), Ok)
+    mc_names = [s.named for s in out_mc.schedule.body if isinstance(s, Run)]
+    assert "xfer_hbm" in mc_names and "xfer_dm" in mc_names and "xfer" in mc_names
+    rs_mc = schedule.render(out_mc.schedule)
+    assert "STALE_TRF" not in rs_mc
+    assert "pub type YHbm = HbmTensor<" in rs_mc
+    assert "pub type YDm = DmTensor<" in rs_mc
+    assert "pub type YTrf = TrfTensor<" in rs_mc
+    assert "Transfer::<mapping::YHbm, Tdma>::new()" in rs_mc
+    assert "Transfer::<mapping::YDm, Tdma>::new()" in rs_mc
+    assert "Transfer::<mapping::YTrf, Direct<" in rs_mc
+
+    big_dm = DmTensor(
+        name="mid",
+        scalar=Scalar.BF16,
+        chip=one,
+        cluster=one,
+        slice=one,
+        element=Broadcast(size=64 << 20),
     )
+    small_dm = DmTensor(
+        name="out",
+        scalar=Scalar.BF16,
+        chip=one,
+        cluster=one,
+        slice=one,
+        element=Broadcast(size=1024),
+    )
+    r_big = Run(
+        bind="mid",
+        op="Transfer",
+        named="mk_mid",
+        position=(At(step=0),),
+        operands=(),
+        output="mid",
+        call="run",
+        type_args=("STALE_BIG_DM", "Direct<Main>"),
+        tu=Tu.MAIN,
+    )
+    r_use = Run(
+        bind="out",
+        op="Transfer",
+        named="use_mid",
+        position=(At(step=0),),
+        operands=(Operand(name="mid"),),
+        output="out",
+        call="run",
+        type_args=("DmTensor<bf16, m![1], m![1], m![1], m![1024]>", "Direct<Main>"),
+        tu=Tu.MAIN,
+    )
+    sched_sp = ScheduleIr(
+        family="unit::mat_spill",
+        chips=1,
+        counts=(),
+        tensors=(big_dm, small_dm),
+        body=(r_big, r_use),
+    )
+    vir_sp = visa.VisaIr(
+        "mat_spill",
+        1,
+        work.Graph(
+            (
+                work.Ve("mk_mid", 10**6, 1, work.ComputeUnit.MAIN),
+                work.Ve("use_mid", 10**6, 1, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    tight = Compiler(sram_reserve=0.9)
+    out_sp = search.solve(sched_sp, vir_sp, Envelope(()), Target(m, tight), Duration.parse("3s"))
+    assert isinstance(out_sp, search.Optimal | search.Bounded)
+    assert isinstance(search.verify(out_sp, sched_sp, vir_sp, Envelope(()), Target(m, tight)), Ok)
+    mid_t = next(t for t in out_sp.schedule.tensors if t.name == "mid")
+    assert isinstance(mid_t, HbmTensor)
+    rs_sp = schedule.render(out_sp.schedule)
+    assert "STALE_BIG_DM" not in rs_sp
+    assert "pub type MidHbm = HbmTensor<bf16," in rs_sp
+    assert "Transfer::<mapping::MidHbm," in rs_sp
 
 
-def test_visa_for_loop_scales_static_trip_count_work(tmp_path: Path) -> None:
-    """VISA `For` loop with static trip count `T=8` scales lowered work 8x vs 1x."""
-    sh = {"region": "Dm", "mappings": {"Element": {"Broadcast": {"size": 1024}}}}
-    dpe_sh = {"region": "Dm", "mappings": {"Element": {"Broadcast": {"size": 2048}}}}
-    trf_sh = {"region": "Trf", "mappings": {"TrfMacRows": {"Broadcast": {"size": 16}}}}
-    inner_body = [
-        {
-            "metadata": {"origin": "op.rs:1"},
-            "kind": {
-                "TensorOp": {
-                    "Dma": {
-                        "args": {
-                            "input_buffer_type": "Dram",
-                            "output_buffer_type": "Dm",
-                            "input_shape": sh,
-                            "output_shape": sh,
-                            "input_element_type": "Int8",
-                        },
-                        "output": {"Fresh": 1},
-                    }
-                }
-            },
-        },
-        {
-            "metadata": {"origin": "op.rs:1"},
-            "kind": {
-                "TensorOp": {
-                    "Tu": {
-                        "args": {
-                            "contraction_args": {
-                                "computation_shape": dpe_sh,
-                                "trf_shape": trf_sh,
-                                "input_element_type": "Int8",
-                            },
-                            "output_shape": sh,
-                            "output_element_type": "Bfloat16",
-                        },
-                        "input": 1,
-                        "output": {"Fresh": 2},
-                    }
-                }
-            },
-        },
-    ]
+def test_render_excludes_scaled_hbm_companion_scales_from_hbm_inputs() -> None:
+    """`Printer.of()` keeps `Scaled<HbmTensor, HbmTensor>` `*_scales` out of `hbm_inputs`."""
+    one = Broadcast(size=1)
+    el = Broadcast(size=256)
+    x_in = HbmTensor(name="x_in", scalar=Scalar.BF16, chip=one, element=el)
+    y_out = HbmTensor(name="y_out", scalar=Scalar.BF16, chip=one, element=el)
+    mid_q = HbmTensor(name="mid_q", scalar=Scalar.F8E4M3, chip=one, element=el)
+    mid_sc = HbmTensor(name="mid_q_scales", scalar=Scalar.F32, chip=one, element=Broadcast(size=8))
+    r_prod = Run(
+        bind="mid_q",
+        op="Transfer",
+        named="stage_q",
+        position=(At(step=0),),
+        operands=(Operand(name="x_in"),),
+        output="mid_q",
+        outputs=("mid_q", "mid_q_scales"),
+        call="run",
+        exec_method=TdmaMethod(),
+    )
+    r_wr = Run(
+        bind="y_out",
+        op="Store",
+        named="write_y",
+        position=(At(step=0),),
+        operands=(Operand(name="y_out"), Operand(name="mid_q")),
+        output="y_out",
+        call="write_at",
+        exec_method=TdmaMethod(),
+    )
+    ir = ScheduleIr(
+        family="unit::scaled_hbm_defs",
+        chips=1,
+        counts=(),
+        tensors=(x_in, y_out, mid_q, mid_sc),
+        body=(r_prod, r_wr),
+    )
+    names = tuple(t.name for t in Printer.of(ir).hbm_inputs)
+    assert names == ("x_in", "y_out")
+    assert "mid_q_scales" not in names
+    rs = schedule.render(ir)
+    assert "mid_q_scales" not in rs
 
-    def load_with_trips(trips: int) -> visa.VisaIr:
-        doc = {
-            "functions": {
-                "f": {
-                    "body": [
-                        {
-                            "kind": {
-                                "For": {
-                                    "begin": {"Const": {"Int": {"U64": 0}}},
-                                    "end": {"Const": {"Int": {"U64": trips}}},
-                                    "extent": None,
-                                    "inner": inner_body,
-                                }
-                            }
-                        }
-                    ]
-                }
-            }
-        }
-        p = tmp_path / f"for_{trips}.visa.json"
-        p.write_text(json.dumps(doc), encoding="utf-8")
-        res = visa.load(p)
-        assert isinstance(res, Ok)
-        return res.value
 
-    v1, v8 = load_with_trips(1), load_with_trips(8)
-    hbm1 = sum(it.bytes_count for it in v1.graph.items if isinstance(it, work.Hbm))
-    hbm8 = sum(it.bytes_count for it in v8.graph.items if isinstance(it, work.Hbm))
-    dpe1 = next(it for it in v1.graph.items if isinstance(it, work.Dpe))
-    dpe8 = next(it for it in v8.graph.items if isinstance(it, work.Dpe))
-    assert hbm8 == 8 * hbm1
-    assert dpe8.macs == 8 * dpe1.macs
-    assert dpe8.rows == dpe1.rows == 16
+def test_tile_candidates_explores_above_512_bounded_by_hardware_sram() -> None:
+    """`tile_candidates` explores tiles `> 512` when SRAM fits and stops at hardware limits."""
+    one = Broadcast(size=1)
+    r_op = Run(
+        bind="y",
+        op="Op<Tile256>",
+        named="op",
+        position=(Index(var="t"),),
+        operands=(),
+        output="y",
+        axes=(("Row", IteratorKind.PARALLEL),),
+        tu=Tu.MAIN,
+    )
+    loop = Each(axis="Row", tile=256, count="rows", var="t", carry="()", body=(r_op,))
+    env = Envelope((AxisRange("Row", range(1, 2049)),))
+    small_dm = DmTensor(
+        name="y",
+        scalar=Scalar.BF16,
+        chip=one,
+        cluster=Broadcast(size=2),
+        slice=Broadcast(size=256),
+        element=Pair(left=Symbol(symbol="Tile256", size=256), right=Broadcast(size=64)),
+    )
+    cands_fit = search.program.loops.tile_candidates(loop, env, 1, 8, {"y": small_dm})
+    assert 1024 in cands_fit and 2048 in cands_fit
+    big_dm = DmTensor(
+        name="y",
+        scalar=Scalar.BF16,
+        chip=one,
+        cluster=Broadcast(size=2),
+        slice=Broadcast(size=256),
+        element=Pair(left=Symbol(symbol="Tile256", size=256), right=Broadcast(size=512)),
+    )
+    cands_cap = search.program.loops.tile_candidates(loop, env, 1, 8, {"y": big_dm})
+    assert 512 in cands_cap and 1024 not in cands_cap

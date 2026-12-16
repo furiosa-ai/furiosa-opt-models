@@ -11,19 +11,10 @@ from typing import Protocol
 from ortools.sat.python import cp_model, cp_model_helper
 
 __all__ = [
-    "Enforceable",
-    "ModelVars",
-    "ObjectiveMetric",
-    "SpanKey",
-    "SpanVars",
-    "WrapKey",
-    "add_eq_if",
-    "choice_demand",
-    "configure_solver",
-    "demand_table",
-    "enforce_if",
-    "span_vars",
-]
+    "Enforceable", "ModelVars", "ObjectiveMetric", "SpanKey", "SpanVars", "WrapKey",
+    "add_eq_if", "choice_demand", "configure_solver", "demand_table", "enforce_if",
+    "span_start", "span_vars",
+]  # fmt: skip
 
 
 class Enforceable(Protocol):
@@ -45,9 +36,10 @@ class ObjectiveMetric(StrEnum):
 
 
 def configure_solver(num_ops: int, seconds: float) -> cp_model.CpSolver:
-    """Configures CP-SAT worker count, probing level, and wall-clock time budget."""
+    """Configures CP-SAT worker count, deterministic seed, probing level, and time budget."""
     solver = cp_model.CpSolver()
     solver.parameters.max_time_in_seconds = seconds
+    solver.parameters.random_seed = 0
     solver.parameters.num_workers = 1 if num_ops <= 6 else min(8, os.cpu_count() or 1)
     if num_ops > 6:
         solver.parameters.cp_model_probing_level = 0
@@ -61,6 +53,7 @@ class SpanKey:
     begin: int | None
     ends: tuple[int, ...]
     shape: int
+    begins: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,6 +76,7 @@ class WrapKey:
     consumers: tuple[int, ...]
     distance: int
     shape: int
+    begins: tuple[int, ...] = ()
 
 
 @dataclass(slots=True)
@@ -101,15 +95,29 @@ class ModelVars:
     spans: dict[SpanKey, SpanVars]
 
 
-def span_vars(model: cp_model.CpModel, key: SpanKey, mv: ModelVars) -> SpanVars:
+def span_start(
+    model: cp_model.CpModel, key: SpanKey | WrapKey, mv: ModelVars, tag: str
+) -> cp_model.IntVar:
+    """Returns CP-SAT start variable for `key` (`min(starts[begins])`, `starts[begin]`, or `0`)."""
+    if key.begins:
+        if len(key.begins) == 1:
+            return mv.starts[(key.begins[0], key.shape)]
+        s_v = model.new_int_var(0, mv.horizons[key.shape], tag)
+        model.add_min_equality(s_v, [mv.starts[(k, key.shape)] for k in key.begins])
+        return s_v
+    return mv.starts[(key.begin, key.shape)] if key.begin is not None else model.new_constant(0)
+
+
+def span_vars(
+    model: cp_model.CpModel, key: SpanKey, mv: ModelVars, active: cp_model.IntVar | None = None
+) -> SpanVars:
     """Returns cached or newly built CP-SAT span variables for `[begin, max(ends)]`."""
-    if key.begin is not None and key.ends == (key.begin,):
+    if not key.begins and key.begin is not None and key.ends == (key.begin,):
         op_key = (key.begin, key.shape)
         return SpanVars(mv.starts[op_key], mv.durs[op_key], mv.ends[op_key], mv.ivs[op_key])
-    cached = mv.spans.get(key)
-    if cached is not None:
+    if active is None and (cached := mv.spans.get(key)) is not None:
         return cached
-    s_v = mv.starts[(key.begin, key.shape)] if key.begin is not None else model.new_constant(0)
+    s_v = span_start(model, key, mv, f"ss_{len(mv.spans)}_{key.shape}")
     if not key.ends:
         e_v = mv.periods[key.shape]
     elif len(key.ends) == 1:
@@ -117,13 +125,18 @@ def span_vars(model: cp_model.CpModel, key: SpanKey, mv: ModelVars) -> SpanVars:
     else:
         e_v = model.new_int_var(0, mv.horizons[key.shape], f"se_{len(mv.spans)}_{key.shape}")
         model.add_max_equality(e_v, [mv.ends[(k, key.shape)] for k in key.ends])
-    if key.begin is None:
+    if key.begin is None and not key.begins:
         d_v = e_v
     else:
-        d_v = model.new_int_var(0, mv.horizons[key.shape], f"sd_{len(mv.spans)}_{key.shape}")
-        model.add(d_v == e_v - s_v)
+        hor = mv.horizons[key.shape]
+        d_v = model.new_int_var(0, hor, f"sd_{len(mv.spans)}_{key.shape}")
+        if active is None:
+            model.add(d_v == e_v - s_v)
+        else:
+            add_eq_if(model, d_v, e_v - s_v, active, 2 * hor)
     created = SpanVars(s_v, d_v, e_v)
-    mv.spans[key] = created
+    if active is None:
+        mv.spans[key] = created
     return created
 
 
@@ -154,12 +167,9 @@ def choice_demand(
 
 
 def add_eq_if(
-    model: cp_model.CpModel,
-    lhs: cp_model.IntVar,
-    rhs: cp_model.LinearExpr | int,
-    flag: cp_model.IntVar,
-    big_m: int,
-) -> None:
+    model: cp_model.CpModel, lhs: cp_model.IntVar, rhs: cp_model.LinearExpr | int,
+    flag: cp_model.IntVar, big_m: int,
+) -> None:  # fmt: skip
     """Enforces `lhs == rhs` when `flag == 1` via native CP-SAT reification."""
     del big_m
     enforce_if(model.add(lhs == rhs), flag)

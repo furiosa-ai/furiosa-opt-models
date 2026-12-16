@@ -15,7 +15,7 @@ from .modulo import ModelVars, enforce_if
 if TYPE_CHECKING:
     from . import CspAllowed, CspPrecedence, CspSpec
 
-__all__ = ["ShiftBounds", "ShiftScope", "add_rules", "build_vars", "probe_warmstart", "seed_hints"]
+__all__ = ["ShiftBounds", "ShiftScope", "add_rules", "build_vars"]
 
 
 class ShiftScope(StrEnum):
@@ -23,6 +23,7 @@ class ShiftScope(StrEnum):
 
     BOTH = "both"
     PRODUCER = "producer"
+    CONSUMER = "consumer"
     NONE = "none"
 
 
@@ -128,15 +129,35 @@ def add_rules(model: cp_model.CpModel, spec: CspSpec, mv: ModelVars) -> None:
                 model.add(p_en - c_st <= rule.distance * per_s)
                 return
             case ShiftScope.PRODUCER:
-                c_zero = True
+                p_zero, c_zero = rule.producer in zero_shift, True
+                if (
+                    smax > 0
+                    and rule.producer in spec.inner_shift_ops
+                    and rule.consumer not in spec.inner_shift_ops
+                    and rule.consumer not in zero_shift
+                ):
+                    model.add(mv.shifts[rule.consumer] <= rule.distance)
+            case ShiftScope.CONSUMER:
+                p_zero, c_zero = True, rule.consumer in zero_shift
+                if smax > 0 and not c_zero:
+                    model.add(mv.shifts[rule.consumer] <= rule.distance)
             case ShiftScope.BOTH:
-                c_zero = rule.consumer in zero_shift
+                p_zero, c_zero = rule.producer in zero_shift, rule.consumer in zero_shift
                 if smax > 0 and not c_zero:
                     model.add(mv.shifts[rule.producer] >= mv.shifts[rule.consumer] - rule.distance)
-        if smax == 0 or (rule.producer in zero_shift and c_zero):
+        if (
+            rule.distance == 0
+            and rule.producer in spec.inner_shift_ops
+            and rule.shift_scope in (ShiftScope.PRODUCER, ShiftScope.BOTH)
+        ):
+            model.add(mv.starts[(rule.producer, rule.shape)] <= c_st)
+        if smax == 0 or (p_zero and c_zero):
             model.add(p_en - c_st <= rule.distance * per_s)
             return
         if smax == 1 and rule.distance == 0:
+            if p_zero:
+                model.add(p_en <= c_st)
+                return
             p_sh = mv.shifts[rule.producer]
             if c_zero:
                 enforce_if(model.add(p_en <= c_st), p_sh.negated())
@@ -151,8 +172,12 @@ def add_rules(model: cp_model.CpModel, spec: CspSpec, mv: ModelVars) -> None:
         model.add(
             ds
             == (
-                mv.shifts[rule.producer]
+                0
+                if (p_zero and c_zero)
+                else mv.shifts[rule.producer]
                 if c_zero
+                else -mv.shifts[rule.consumer]
+                if p_zero
                 else mv.shifts[rule.producer] - mv.shifts[rule.consumer]
             )
         )
@@ -173,75 +198,3 @@ def add_rules(model: cp_model.CpModel, spec: CspSpec, mv: ModelVars) -> None:
         add_precedence(prec, idx)
     for idx, cap in enumerate(spec.capacities):
         add_capacity(model, spec, cap, idx, mv)
-
-
-def probe_warmstart(
-    model: cp_model.CpModel,
-    mv: ModelVars,
-    spec: CspSpec,
-    scheds: list[tuple[list[int], list[int], int]],
-    shifts: list[int],
-) -> cp_model.CpSolver | None:
-    """Completes a full-model CP-SAT warm-start hint via a fast pinned-choice probe."""
-    n = spec.num_ops
-
-    def attempt(
-        cand_shifts: list[int] | None, pin_times: bool, limit_s: float
-    ) -> cp_model.CpSolver | None:
-        probe = cp_model.CpModel()
-        probe.proto.copy_from(model.proto)
-        for i in range(n):
-            probe.add(mv.choices[i] == spec.hint_choices[i])
-            if cand_shifts is not None:
-                probe.add(mv.shifts[i] == cand_shifts[i])
-        if pin_times:
-            for s, (st_s, en_s, per_v) in enumerate(scheds):
-                for i in range(n):
-                    probe.add(mv.starts[(i, s)] == st_s[i])
-                    probe.add(mv.ends[(i, s)] == en_s[i])
-                probe.add(mv.periods[s] == per_v)
-        ps = cp_model.CpSolver()
-        ps.parameters.max_time_in_seconds = limit_s
-        ps.parameters.num_workers = 1
-        ps.parameters.cp_model_probing_level = 0
-        if ps.solve(probe) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-            return None
-        for v_idx in range(100_000):
-            try:
-                var = model.get_int_var_from_proto_index(v_idx)
-            except (IndexError, ValueError):
-                return ps
-            model.add_hint(var, ps.value(probe.get_int_var_from_proto_index(v_idx)))
-        return ps
-
-    pin_t = min(0.35, max(0.10, spec.budget_seconds * 0.20))
-    if (solved := attempt(shifts, True, pin_t)) is not None:
-        return solved
-    if spec.budget_seconds >= 0.6:
-        return attempt(None, False, min(0.35, spec.budget_seconds * 0.20))
-    return None
-
-
-def seed_hints(
-    model: cp_model.CpModel,
-    mv: ModelVars,
-    spec: CspSpec,
-    scheds: list[tuple[list[int], list[int], int]],
-    z_floors: tuple[cp_model.IntVar, tuple[int, ...], list[int]],
-) -> None:
-    """Seeds CP-SAT model hints when pinned-choice probe warmstart did not complete."""
-    z, floors, shifts = z_floors
-    for i, picked in enumerate(spec.hint_choices):
-        model.add_hint(mv.choices[i], picked)
-        model.add_hint(mv.shifts[i], shifts[i])
-        for cid in range(len(spec.choice_shift_max[i])):
-            model.add_hint(mv.choice_lits[(i, cid)], int(cid == picked))
-    z_hint = 0
-    for s, (st_s, en_s, per_v) in enumerate(scheds):
-        for i in range(spec.num_ops):
-            model.add_hint(mv.starts[(i, s)], st_s[i])
-            model.add_hint(mv.durs[(i, s)], en_s[i] - st_s[i])
-            model.add_hint(mv.ends[(i, s)], en_s[i])
-        model.add_hint(mv.periods[s], per_v)
-        z_hint = max(z_hint, (per_v * spec.scale + floors[s] - 1) // floors[s])
-    model.add_hint(z, z_hint)

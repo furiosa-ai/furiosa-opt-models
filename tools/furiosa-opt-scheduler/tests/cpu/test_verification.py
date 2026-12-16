@@ -86,12 +86,17 @@ PAR, RED = IteratorKind.PARALLEL, IteratorKind.REDUCTION
 
 
 def dm(name: str, elems: int, scalar: Scalar = Scalar.BF16, axis: str | None = None) -> DmTensor:
-    el = (
-        Pair(left=Symbol(symbol=axis, size=1), right=Broadcast(size=elems))
-        if axis
-        else Broadcast(size=elems)
+    cl, sl, rem = (
+        (Broadcast(size=2), Broadcast(size=256), elems // 512)
+        if elems >= 262_144 and elems % 512 == 0
+        else (ONE, ONE, elems)
     )
-    return DmTensor(name=name, scalar=scalar, chip=ONE, cluster=ONE, slice=ONE, element=el)
+    el = (
+        Pair(left=Symbol(symbol=axis, size=1), right=Broadcast(size=rem))
+        if axis
+        else Broadcast(size=rem)
+    )
+    return DmTensor(name=name, scalar=scalar, chip=ONE, cluster=cl, slice=sl, element=el)
 
 
 def trf(name: str, elems: int, scalar: Scalar = Scalar.F8E4M3) -> TrfTensor:
@@ -367,7 +372,7 @@ def test_relative_regret() -> None:
 def test_diff_conservation() -> None:
     """`refine.diff` flags extra HBM spills, barriers, transfer downgrades, and PE overflow."""
     m = Machine()
-    lim = m.chip.cluster.pe.code
+    lim = m.chip.cluster.pe.slices * m.chip.cluster.pe.sram.dm
     upper = VisaIr(
         "step",
         1,
@@ -437,7 +442,7 @@ def test_cegis_partition() -> None:
     m = Machine()
     run = Run(bind="w", op="Load", named="lw", position=(), operands=(), output="w")
     sched = ScheduleIr(family="unit", chips=1, counts=(), tensors=(), body=(run,))
-    v = VisaIr("step", 1, work.Graph((work.Hbm("lw", 140_000_000, 256, READ, Engine.TDMA),), ()))
+    v = VisaIr("step", 1, work.Graph((work.Hbm("lw", 124_000_000, 256, READ, Engine.TDMA),), ()))
     cert = Certificate((), 1.0, 1.0, True, ())
     opt, bnd = Optimal(sched, 1.0, cert), Bounded(sched, RegretBound(1.0, 1.5), cert)
     cases = (
@@ -772,7 +777,7 @@ def test_sota_inclusion() -> None:
     pos0 = (At(step=0),)
     r_br = (
         Run(bind="a", op="A", named="a", position=pos0, operands=(), output="ta"),
-        Run(bind="b", op="B", named="b", position=pos0, operands=(), output="tb"),
+        Run(bind="b", op="B", named="b", position=pos0, operands=(), output="tb", tu=Tu.SUB),
     )
     s_br = ScheduleIr(
         family="br",
@@ -788,7 +793,7 @@ def test_sota_inclusion() -> None:
             (
                 work.Dpe("a", 10**10, Scalar.F8E4M3, work.ComputeUnit.MAIN),
                 work.Hbm("a", 65536, 256, READ, Engine.TDMA),
-                work.Dpe("b", 10**10, Scalar.F8E4M3, work.ComputeUnit.SUB),
+                work.Ve("b", 10**8, 1, work.ComputeUnit.SUB),
                 work.Hbm("b", 65536, 256, WRITE, Engine.PDMA),
             ),
             (),

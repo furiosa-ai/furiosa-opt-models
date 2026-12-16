@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NewType
 
-from ...ir.schedule.layout import Tensor, TrfTensor, VrfTensor
+from ...ir.schedule import OpRole, Run, is_dma_method
+from ...ir.schedule.layout import DmTensor, HbmTensor, Tensor, TrfTensor, VrfTensor
 from ...ir.work import ComputeUnit, MemorySpace
 from ...machine import Duration, Interval, MemoryContention
+from . import law
 from .law import ResourceId
 
 if TYPE_CHECKING:
+    from .model import Program
     from .spacetime.tensor_space import TensorRealization
 
 __all__ = [
@@ -22,6 +25,10 @@ __all__ = [
     "ShapeCost",
     "ShapeTiming",
     "TensorChoice",
+    "dm_feasible",
+    "dm_usage",
+    "is_load",
+    "is_store",
     "modulo_bounds",
 ]
 
@@ -44,7 +51,10 @@ class ShapeCost:
     switch: int = 0
     out_ppn: int = 0
     scratch_ppn: int = 0
-    slice_dm: int = 0
+    ve: int = 0
+    dpe: int = 0
+    out_slice_dm: int = 0
+    scratch_slice_dm: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +69,6 @@ class Choice:
     hoisted: bool = False
     shift_max: int = 0
     costs: tuple[ShapeCost, ...] = ()
-    code: int = 0
     fixed_engine: ResourceId | None = None
     trf_live_to_consumers: bool = False
     vrf_live_to_consumers: bool = False
@@ -67,19 +76,23 @@ class Choice:
     mapping: TensorRealization | None = None
 
     def __post_init__(self) -> None:
-        if self.tile < 1 or self.shift_max < 0 or self.group_rows < 0 or self.code < 0:
+        if self.tile < 1 or self.shift_max < 0 or self.group_rows < 0:
             raise ValueError(
                 f"invalid Choice bounds: tile={self.tile}, shift_max={self.shift_max}, "
-                f"group_rows={self.group_rows}, code={self.code}"
+                f"group_rows={self.group_rows}"
             )
         if self.fixed_engine is not None and self.fixed_engine not in FIXED_ENGINES:
             raise ValueError(f"invalid Choice fixed_engine: {self.fixed_engine!r}")
-        if self.trf_live_to_consumers and self.vrf_live_to_consumers:
-            raise ValueError("Choice cannot be live in both TRF and VRF")
         if self.trf_live_to_consumers and self.memory is not MemorySpace.TRF:
             raise ValueError(f"TRF-live Choice requires MemorySpace.TRF, got {self.memory}")
-        if self.vrf_live_to_consumers and self.memory is not MemorySpace.VRF:
-            raise ValueError(f"VRF-live Choice requires MemorySpace.VRF, got {self.memory}")
+        if (
+            self.vrf_live_to_consumers
+            and self.memory is not MemorySpace.VRF
+            and not (self.trf_live_to_consumers and self.memory is MemorySpace.TRF)
+        ):
+            raise ValueError(
+                f"VRF-live Choice requires MemorySpace.VRF or Scaled TRF, got {self.memory}"
+            )
         if self.mapping is not None:
             out = self.mapping.output
             if isinstance(out, TrfTensor) and self.memory is not MemorySpace.TRF:
@@ -146,3 +159,58 @@ def modulo_bounds(
     prologue = max(0, max_sh * period - t_min)
     epilogue = max(0, max(en - sh * period for sh, en in zip(shifts, ends, strict=True)))
     return (prologue, epilogue)
+
+
+def is_load(run: Run, layouts: Mapping[str, Tensor]) -> bool:
+    """Returns `True` if `run` is an `Hbm -> Dm` activation transfer."""
+    return run.role == OpRole.LOAD or (
+        run.role == OpRole.COMPUTE and is_dma_method(run.method)
+        and len(run.operands) == 1 and isinstance(layouts.get(run.operands[0].name), HbmTensor)
+        and isinstance(layouts.get(run.output), DmTensor)
+    )  # fmt: skip
+
+
+def is_store(run: Run, layouts: Mapping[str, Tensor]) -> bool:
+    """Returns `True` if `run` is a `Dm -> Hbm` activation transfer."""
+    return run.role == OpRole.STORE or (
+        run.role == OpRole.COMPUTE and is_dma_method(run.method)
+        and bool(run.operands) and isinstance(layouts.get(run.operands[0].name), DmTensor)
+        and isinstance(layouts.get(run.output), HbmTensor)
+    )  # fmt: skip
+
+
+def dm_usage(prog: Program, mems: tuple[MemorySpace, ...]) -> tuple[int, int]:
+    """Returns `(worst_dm, limit)` for static non-hoisted DM checks."""
+    chs, worst_use, lim = prog.parameters.choices, 0, 1
+    for entry in prog.laws:
+        if isinstance(entry, law.Capacity) and entry.resource == ResourceId.DM:
+            lim, by_op = entry.limit, dict[int, int]()
+            for d in entry.demands:
+                if (
+                    (o := d.owner) is not None and o < len(mems) and mems[o] is MemorySpace.DM
+                    and d.choice is not None and chs[o][d.choice].memory is MemorySpace.DM
+                    and not chs[o][d.choice].hoisted
+                ):  # fmt: skip
+                    by_op[o] = max(by_op.get(o, 0), d.amount)
+            worst_use = max(worst_use, sum(by_op.values()))
+    return worst_use, lim
+
+
+def dm_feasible(prog: Program, mems: tuple[MemorySpace, ...]) -> bool:
+    """Returns `True` iff non-hoisted DM and per-op SRAM demands fit within hardware limits."""
+    used, lim = dm_usage(prog, mems)
+    if used > lim:
+        return False
+    chs, sram_ids = prog.parameters.choices, (ResourceId.SLICE_DM, ResourceId.VRF, ResourceId.TRF)
+    for entry in prog.laws:
+        if isinstance(entry, law.Capacity) and entry.resource in sram_ids:
+            by_op: dict[int, int] = {}
+            for d in entry.demands:
+                if (
+                    (o := d.owner) is not None and o < len(mems) and d.choice is not None
+                    and chs[o][d.choice].memory is mems[o] and not chs[o][d.choice].hoisted
+                ):  # fmt: skip
+                    by_op[o] = min(by_op[o], d.amount) if o in by_op else d.amount
+            if any(v > entry.limit for v in by_op.values()):
+                return False
+    return True

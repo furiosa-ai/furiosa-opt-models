@@ -11,7 +11,7 @@ from pydantic import Field
 from ..mapping import Mapping, Scalar
 from ..schema import InputModel
 from .broadcast import RawBroadcastSpec as BcastSpec
-from .broadcast import RawVeArgs, RawVeSignature
+from .broadcast import RawContractionArgs, RawTransposeArgs, RawVeArgs, RawVeSignature
 from .span import RawStatementMeta
 from .ve import (
     RawAlias,
@@ -20,25 +20,23 @@ from .ve import (
     RawRedistSource,
     RawResultRef,
     RawReturn,
-    RawScalarExpr,
     RawScalarFromTensor,
     RawWriteView,
 )
 
 __all__ = [
     "IN_SLICE_AXES", "SLICE_AXES", "RawAlias", "RawBranch", "RawContractionArgs", "RawDecl",
-    "RawFetchArgs", "RawFor", "RawLaunchConfig", "RawOpArgs", "RawOutputSpec", "RawPhi",
-    "RawResultRef", "RawReturn", "RawScalarFromTensor", "RawStatement", "RawStatementKind",
-    "RawTensorOp", "RawTransposeArgs", "RawVeArgs", "RawVeSignature", "RawVisaDocument",
-    "RawVisaFunction", "RawVisaShape", "RawWriteView", "VisaAxisLevel", "VisaBroadcast",
-    "VisaOpKind", "VisaRegion",
+    "RawFetchArgs", "RawFor", "RawForBound", "RawIntConst", "RawLaunchConfig", "RawOpArgs",
+    "RawOutputSpec", "RawPhi", "RawRedistSource", "RawResultRef", "RawReturn",
+    "RawScalarFromTensor", "RawStatement", "RawStatementKind", "RawTensorOp", "RawTransposeArgs",
+    "RawVeArgs", "RawVeSignature", "RawVisaDocument", "RawVisaFunction", "RawVisaShape",
+    "RawWriteView", "VisaAxisLevel", "VisaBroadcast", "VisaOpKind", "VisaRegion",
 ]  # fmt: skip
 
 
 class VisaOpKind(StrEnum):
-    DMA, DMA_GATHER, DMA_SCATTER = "Dma", "DmaGather", "DmaScatter"
-    STO_TRF, STO_VRF, TU = "StoTrf", "StoVrf", "Tu"
-    PCIE_DMA, ALL_REDUCE = "PcieDma", "AllReduce"
+    DMA, DMA_GATHER, DMA_SCATTER, STO_TRF = "Dma", "DmaGather", "DmaScatter", "StoTrf"
+    STO_VRF, TU, PCIE_DMA, ALL_REDUCE = "StoVrf", "Tu", "PcieDma", "AllReduce"
     COLLECTIVE, LOW_LEVEL_RESHAPE = "Collective", "LowLevelReshape"
     TENSOR_DMA_SRAM_REDISTRIBUTE = "TensorDmaSramRedistribute"
 
@@ -57,10 +55,8 @@ class VisaAxisLevel(StrEnum):
     PARTITIONING, SLICE = "Partitioning", "Slice"
 
 
-IN_SLICE_AXES = frozenset({
-    VisaAxisLevel.IN_SLICE, VisaAxisLevel.ELEMENT, VisaAxisLevel.PACKET,
-    VisaAxisLevel.TIME, VisaAxisLevel.LANE, VisaAxisLevel.TRF_MAC_ROWS,
-})  # fmt: skip
+IN_SLICE_AXES = frozenset({VisaAxisLevel.IN_SLICE, VisaAxisLevel.ELEMENT, VisaAxisLevel.PACKET,
+    VisaAxisLevel.TIME, VisaAxisLevel.LANE, VisaAxisLevel.TRF_MAC_ROWS})  # fmt: skip
 SLICE_AXES = frozenset({VisaAxisLevel.CLUSTER, VisaAxisLevel.PARTITIONING, VisaAxisLevel.SLICE})
 VisaOpField = Annotated[VisaOpKind | str, Field(union_mode="left_to_right")]
 VisaRegionField = Annotated[VisaRegion | str, Field(union_mode="left_to_right")]
@@ -73,35 +69,25 @@ class RawVisaShape(InputModel):
     mappings: dict[VisaAxisField, Mapping] = Field(default_factory=dict)
 
     def elements(self) -> tuple[int, int]:
-        if not self.mappings:
-            return (0, 0)
-        axes = [(a, max(m.active_size(), 1)) for a, m in self.mappings.items() if a != "Chip"]
-        if not axes:
-            return (1, 1)
-        return (math.prod(s for _, s in axes), math.prod(s for a, s in axes if a in IN_SLICE_AXES))
+        ax = [(a, max(m.active_size(), 1)) for a, m in self.mappings.items() if a != "Chip"]
+        tot = math.prod(s for _, s in ax) if ax else 0
+        return (tot, math.prod(s for a, s in ax if a in IN_SLICE_AXES) if ax else 0)
 
     def byte_size(self, elem_type: Scalar | str | None) -> tuple[int, int]:
-        scalar = elem_type if isinstance(elem_type, Scalar) else Scalar.parse(elem_type or "i8")
-        total, in_slice = self.elements()
-        return (scalar.byte_size(total), scalar.byte_size(in_slice))
+        sc = elem_type if isinstance(elem_type, Scalar) else Scalar.parse(elem_type or "i8")
+        tot, sl = self.elements()
+        return (sc.byte_size(tot), sc.byte_size(sl))
+
+    def padded_byte_size(self, elem_type: Scalar | str | None) -> tuple[int, int]:
+        sc = elem_type if isinstance(elem_type, Scalar) else Scalar.parse(elem_type or "i8")
+        ax = [(a, max(m.allocated(), 1)) for a, m in self.mappings.items() if a != "Chip"]
+        tot = math.prod(s for _, s in ax) if ax else 0
+        sl = math.prod(s for a, s in ax if a in IN_SLICE_AXES) if ax else 0
+        return (sc.byte_size(tot), sc.byte_size(sl))
 
     def slice_counts(self) -> tuple[int, int]:
         sl = tuple(m for ax, m in self.mappings.items() if ax in SLICE_AXES)
         return (math.prod(m.active_size() for m in sl), math.prod(m.allocated() for m in sl))
-
-
-class RawContractionArgs(InputModel):
-    input_shape: RawVisaShape | None = None
-    computation_shape: RawVisaShape | None = None
-    trf_shape: RawVisaShape | None = None
-    output_shape: RawVisaShape | None = None
-    input_element_type: str = "Int8"
-
-
-class RawTransposeArgs(InputModel):
-    input_shape: RawVisaShape | None = None
-    te_input_shape: RawVisaShape | None = None
-    element_type: str = ""
 
 
 class RawFetchArgs(InputModel):
@@ -122,6 +108,8 @@ class RawOpArgs(InputModel):
     sram_input_element_type: str = ""
     trf_shape: RawVisaShape | None = None
     trf_element_type: str = ""
+    vrf_shape: RawVisaShape | None = None
+    vrf_element_type: str = ""
     values_shape: RawVisaShape | None = None
     updates_shape: RawVisaShape | None = None
     indices_shape: RawVisaShape | None = None
@@ -129,6 +117,7 @@ class RawOpArgs(InputModel):
     broadcast_kind: VisaBroadcastField = VisaBroadcast.DIRECT
     is_main_context: bool | None = None
     fetch: RawFetchArgs | None = None
+    fetch_args: RawFetchArgs | None = None
     contraction_args: RawContractionArgs | None = None
     ve_args: RawVeArgs | None = None
     transpose_args: RawTransposeArgs | None = None
@@ -142,9 +131,8 @@ class RawOutputSpec(InputModel):
     def output_var(self) -> int | None:
         if isinstance(self.fresh, int):
             return self.fresh
-        if self.fresh is not None:
-            return self.fresh.result
-        return self.write_view.result if self.write_view else None
+        v = self.write_view
+        return self.fresh.result if self.fresh is not None else (v.result if v else None)
 
     def write_view_target(self) -> int | None:
         return self.write_view.target if self.write_view is not None else None
@@ -174,13 +162,13 @@ class RawTensorOp(InputModel):
         return out.write_view_target() if isinstance(out, RawOutputSpec) else None
 
     def input_vars(self) -> tuple[int, ...]:
-        extra = tuple(self.inputs.values()) if isinstance(self.inputs, dict) else self.inputs or ()
-        vals = (
+        ex = tuple(self.inputs.values()) if isinstance(self.inputs, dict) else self.inputs or ()
+        vs = (
             self.input, self.updates, self.indices, self.table,
-            self.valid_length, *extra, self.write_view_target(),
+            self.valid_length, *ex, self.write_view_target(),
         )  # fmt: skip
         return tuple(
-            x for v in vals for x in (v if isinstance(v, tuple) else (v,)) if isinstance(x, int)
+            x for v in vs for x in (v if isinstance(v, tuple) else (v,)) if isinstance(x, int)
         )
 
 
@@ -190,23 +178,22 @@ class RawDecl(InputModel):
     element_type: str | None = None
 
 
+class RawIntConst(InputModel):
+    int_val: dict[str, int] | None = Field(default=None, alias="Int")
+
+
+class RawForBound(InputModel):
+    const: RawIntConst | int | None = Field(default=None, alias="Const")
+
+
 class RawFor(InputModel):
+    begin: RawForBound | int | None = None
+    end: RawForBound | int | None = None
+    extent: RawForBound | int | None = None
+    count: int | None = None
+    iterations: int | None = None
     phi_functions: tuple[RawPhi, ...] = ()
     inner: tuple[RawStatement, ...] = ()
-    begin: RawScalarExpr | int | None = None
-    end: RawScalarExpr | int | None = None
-    extent: RawScalarExpr | int | None = None
-    trip_count: int | None = None
-
-    def static_trips(self) -> int:
-        if self.trip_count is not None:
-            return max(1, self.trip_count)
-        if self.extent is not None:
-            ext = self.extent if isinstance(self.extent, int) else self.extent.const_int()
-            return max(1, ext) if ext is not None else 1
-        b = self.begin if isinstance(self.begin, int) else (self.begin and self.begin.const_int())
-        e = self.end if isinstance(self.end, int) else (self.end and self.end.const_int())
-        return (e - b) if (b is not None and e is not None and e > b) else 1
 
 
 class RawBranch(InputModel):
@@ -242,7 +229,6 @@ class RawVisaDocument(InputModel):
     pinned_outer_ppns: int = Field(default=0, ge=0)
 
 
-for model in (RawVeSignature, RawVeArgs):
+for model in (RawContractionArgs, RawTransposeArgs, RawVeSignature, RawVeArgs, RawFor, RawBranch,
+    RawStatementKind, RawStatement):  # fmt: skip
     model.model_rebuild(_types_namespace={"RawVisaShape": RawVisaShape})
-for model in (RawFor, RawBranch, RawStatementKind, RawStatement):
-    model.model_rebuild()

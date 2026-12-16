@@ -54,6 +54,11 @@ class CspDemand:
     wrap: bool = False
     operation: int | None = None
     distance: int = 0
+    begins: tuple[int, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.choice is not None and self.owner is None:
+            raise ValueError("choice-conditioned demand requires an owner")
 
     @property
     def owner(self) -> int | None:
@@ -61,17 +66,13 @@ class CspDemand:
 
     @property
     def is_static(self) -> bool:
-        return self.begin is None and not self.ends
+        return self.begin is None and not self.begins and not self.ends
 
     @property
     def wrap_consumers(self) -> tuple[int, ...]:
         owner = self.owner
-        if (
-            self.begin is not None
-            and self.ends
-            and self.ends[0] == self.begin
-            and len(self.ends) > 1
-        ):
+        lead = self.begin is not None and self.ends and self.ends[0] == self.begin
+        if lead and len(self.ends) > 1:
             return self.ends[1:]
         return tuple(k for k in self.ends if k != owner)
 
@@ -84,6 +85,7 @@ class CspCapacity:
     shape: int
     limit: int
     demands: tuple[CspDemand, ...]
+    enforce_zero_duration: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,12 +133,10 @@ class CspSpec:
     @property
     def cut_ops(self) -> tuple[int, ...]:
         return tuple(
-            i
-            for i in range(self.num_ops)
-            if i not in self.deferred_ops
-            and i not in self.inner_shift_ops
+            i for i in range(self.num_ops)
+            if i not in self.deferred_ops and i not in self.inner_shift_ops
             and max(self.choice_shift_max[i], default=0) > 0
-        )
+        )  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +202,10 @@ def solve_csp(spec: CspSpec) -> CspOutcome:
     if spec.scale <= 0 or spec.layers <= 0 or spec.num_ops < 0 or spec.num_shapes < 0:
         return CspModelInvalid("spec parameters must be valid positive bounds")
     if spec.num_ops == 0:
+        for cap in spec.capacities:
+            static_load = sum(d.amount for d in cap.demands if d.amount > 0 and d.choice is None)
+            if static_load > cap.limit:
+                return CspProvenInfeasible(constraints=(cap.name,))
         empty_shapes = tuple(CspShapeResult(s, 0, (), ()) for s in range(spec.num_shapes))
         return CspOptimal((), (), empty_shapes, 1.0, 1.0, spec.scale)
 
@@ -212,7 +216,7 @@ def solve_csp(spec: CspSpec) -> CspOutcome:
     floors = [max(1, spec.shape_floors[s]) for s in range(spec.num_shapes)]
     target = add_objective(model, spec, mv, floors)
     warm: cp_model.CpSolver | None = None
-    if spec.num_ops > 6 and len(spec.hint_choices) == spec.num_ops:
+    if (spec.num_ops > 6 or spec.shift_max > 0) and len(spec.hint_choices) == spec.num_ops:
         warm = add_warmstart_hint(model, spec, mv, target.regret, floors)
 
     compact_s = min(0.4, spec.budget_seconds * 0.15) if spec.budget_seconds >= 0.5 else 0.0
@@ -221,12 +225,11 @@ def solve_csp(spec: CspSpec) -> CspOutcome:
     if status == cp_model.MODEL_INVALID:
         return CspModelInvalid(reason=model.validate() or "invalid CP-SAT model")
     if status == cp_model.INFEASIBLE:
-        constraints = (
-            *(c.name for c in spec.capacities),
-            *(p.name for p in spec.precedences),
+        cons = (
+            *(c.name for c in spec.capacities), *(p.name for p in spec.precedences),
             *(a.name for a in spec.allowed),
-        )
-        return CspProvenInfeasible(constraints=constraints or ("infeasible",))
+        )  # fmt: skip
+        return CspProvenInfeasible(constraints=cons or ("infeasible",))
     if status == cp_model.UNKNOWN:
         lb = target.lower_regret(float(solver.best_objective_bound), spec.scale)
         if warm is not None:

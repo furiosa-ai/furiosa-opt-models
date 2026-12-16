@@ -12,14 +12,9 @@ from ...program import loops
 from .order import PlanMap, lookup_plan
 
 __all__ = [
-    "LoopShift",
-    "collect_uses",
-    "hoisted_carry",
-    "make_loop_shift",
-    "project_run",
-    "sub_packed",
-    "unpack_names",
-]
+    "LoopShift", "collect_uses", "hoisted_carry", "make_loop_shift",
+    "project_run", "sub_packed", "unpack_names",
+]  # fmt: skip
 
 SKIP_TOKS = frozenset(
     {"_", "Default::default", "Default::default()", "Carry::zero", "Carry::zero()"}
@@ -94,71 +89,76 @@ class LoopShift:
 
 
 def make_loop_shift(
-    each: Each,
-    body: tuple[Step, ...],
-    plans: PlanMap,
-    carry_res: tuple[str | None, str | None],
-    is_outer: bool,
-) -> LoopShift | None:
-    """Builds a producer-closed `LoopShift` map for runs and nested `Each` blocks."""
-    cands: list[tuple[frozenset[str], frozenset[str]]] = []
-    body_defs, aliases = set[str](), dict[str, str]()
-    carry_toks = frozenset(unpack_names(carry_res[0]))
+    each: Each, body: tuple[Step, ...], plans: PlanMap,
+    carry_res: tuple[str | None, str | None], is_outer: bool,
+) -> LoopShift | None:  # fmt: skip
+    """Builds a `LoopShift` map for runs and nested `Each` blocks shifted along `each.var`."""
+    names: dict[str, str] = {}
 
-    def step_runs(steps: tuple[Step, ...]) -> list[Run]:
-        return [
-            r
-            for s in steps
-            for r in (
-                (s,) if isinstance(s, Run) else step_runs(s.body) if isinstance(s, Each)
-                else (*step_runs(s.then_body), *step_runs(s.else_body))
-            )
-        ]  # fmt: skip
+    def nested_shifted(step: Each) -> bool:
+        runs: list[Run] = []
 
-    def free_uses(step: Each) -> frozenset[str]:
-        loc = set(unpack_names(step.carry)) | {
-            nm for r in step_runs(step.body) for nm in (r.bind, *r.all_outputs())
-        }
-        return frozenset(
-            u for u in (*unpack_names(step.init), *collect_uses(step.body)) if u not in loc
-        )
+        def collect(inner: tuple[Step, ...]) -> None:
+            for s in inner:
+                if isinstance(s, Run):
+                    runs.append(s)
+                elif isinstance(s, Each):
+                    collect(s.body)
+                else:
+                    collect(s.then_body)
+                    collect(s.else_body)
 
-    def walk(steps: tuple[Step, ...]) -> None:
+        collect(step.body)
+        outer_p = [
+            p for r in runs if (p := lookup_plan(plans, r)) is not None and not p.inner_shift
+        ]
+        return bool(outer_p) and all(p.shift > 0 for p in outer_p)
+
+    def walk(steps: tuple[Step, ...], nested: bool = False) -> None:
         for step in steps:
             if isinstance(step, Run):
-                defs = frozenset((step.bind, step.output, *step.outputs))
-                body_defs.update(defs)
                 plan = lookup_plan(plans, step)
-                if plan is not None and plan.shift > 0 and (plan.inner_shift != is_outer):
-                    cands.append((defs, frozenset(o.name for o in step.operands)))
+                if plan is None or plan.shift <= 0:
+                    continue
+                if not plan.inner_shift if nested else (is_outer or plan.inner_shift):
+                    for nm in (step.bind, step.output, *step.outputs):
+                        names[nm] = f"{nm}_next"
             elif isinstance(step, Each):
-                if step.bind:
-                    body_defs.update(unpack_names(step.bind))
-                    if step.result and step.bind != step.result:
-                        aliases[step.bind] = step.result
-                runs = step_runs(step.body)
-                body_defs.update(nm for r in runs for nm in (r.bind, *r.all_outputs()))
-                outer_p = [p for r in runs if (p := lookup_plan(plans, r)) and not p.inner_shift]
-                if (
-                    is_outer and step.bind and step.tile is None and outer_p
-                    and all(p.shift > 0 for p in outer_p)
-                ):  # fmt: skip
-                    cands.append((frozenset(unpack_names(step.bind)), free_uses(step)))
-                elif is_outer and each.tile is None and step.tile is not None:
-                    walk(step.body)
+                if is_outer and step.bind and step.tile is None and nested_shifted(step):
+                    for tok in unpack_names(step.bind):
+                        names[tok] = f"{tok}_next"
+                elif each.tile is None and step.tile is not None:
+                    walk(step.body, nested=True)
 
     walk(body)
-    body_defs -= carry_toks
-    while cands:
-        shifted = {nm for ds, _ in cands for nm in ds}
-        for ab, ar in aliases.items():
-            if ar in shifted:
-                shifted.add(ab)
-        nxt = [c for c in cands if not any(u in body_defs and u not in shifted for u in c[1])]
-        if len(nxt) == len(cands):
-            break
-        cands = nxt
-    names = {nm: f"{nm}_next" for ds, _ in cands for nm in ds}
+    if not names:
+        return None
+    carry_toks = frozenset(unpack_names(carry_res[0]))
+    step_nodes: list[tuple[tuple[str, ...], frozenset[str]]] = []
+
+    def gather_nodes(steps: tuple[Step, ...]) -> None:
+        for step in steps:
+            if isinstance(step, Run):
+                defs = tuple(dict.fromkeys((step.bind, *step.all_outputs())))
+                step_nodes.append((defs, frozenset(o.name for o in step.operands)))
+            elif isinstance(step, Each):
+                if each.tile is None and step.tile is not None:
+                    gather_nodes(step.body)
+                elif step.bind:
+                    step_nodes.append((unpack_names(step.bind), collect_uses((step,))))
+
+    gather_nodes(body)
+    local_defs = frozenset(d for defs, _ in step_nodes for d in defs) - carry_toks
+    changed = True
+    while changed:
+        changed = False
+        for defs, uses in step_nodes:
+            if any(d in names for d in defs) and any(
+                u in local_defs and u not in names for u in uses
+            ):
+                for d in defs:
+                    if names.pop(d, None) is not None:
+                        changed = True
     if not names:
         return None
     return LoopShift(each.var, each.axis, each.tile is not None, carry_res[0], carry_res[1], names)
@@ -176,8 +176,7 @@ def hoisted_carry(
         if loops.is_load(step, layouts) and len(ops) == 1 and ops[0].name == each.carry:
             cin = step
         elif (
-            loops.is_store(step, layouts)
-            and step.bind == each.result
+            loops.is_store(step, layouts) and step.bind == each.result
             and len(ops) == 2 and ops[1].name == each.carry
         ):  # fmt: skip
             cout = step
@@ -195,21 +194,18 @@ def project_run(
     if (plan := lookup_plan(plans, run)) is None:
         return run
     outer_var, cur_var = loop_vars
-    shift_var = cur_var if plan.inner_shift else outer_var
+    own_out = (
+        lshift.loop_var if lshift is not None and run.bind in lshift.shifted_names else outer_var
+    )
+    shift_var = cur_var if plan.inner_shift else own_out
     if drop_var is not None and shift_var == drop_var:
         shift_var = None
-    can_shift = (
-        plan.shift > 0
-        and shift_var is not None
-        and (
-            plan.inner_shift
-            or (
-                lshift is not None
-                and shift_var == lshift.loop_var
-                and run.bind in lshift.shifted_names
-            )
-        )
+    in_lshift = (
+        lshift is not None and shift_var == lshift.loop_var and run.bind in lshift.shifted_names
     )
+    can_shift = plan.shift > 0 and shift_var is not None and (
+        in_lshift or (plan.inner_shift and (lshift is None or shift_var != lshift.loop_var))
+    )  # fmt: skip
     pos, shifted = list[Position](), False
     indexed = run.call is not None and run.call.endswith("_at")
     for coord in run.position:

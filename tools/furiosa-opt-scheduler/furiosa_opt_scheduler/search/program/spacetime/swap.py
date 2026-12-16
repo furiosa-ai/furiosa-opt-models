@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
-from ....ir.schedule import Branch, Each, Index, IteratorKind, Run, Step
+from ....ir.schedule import (
+    Branch,
+    CountDecl,
+    CountLe,
+    Each,
+    Index,
+    IndexEq,
+    IteratorKind,
+    Run,
+    SlotReason,
+    Step,
+)
 from ..model import AxisSwap
 
 __all__ = [
     "can_swap",
+    "canonical_slot_pairs",
     "fresh_loop_var",
     "map_runs",
     "swap_once",
@@ -111,8 +123,14 @@ def swap_pair(outer: Each, inner: Each) -> Each:
             pos[ix[outer.var]], pos[ix[inner.var]] = pos[ix[inner.var]], pos[ix[outer.var]]
         return run.model_copy(update={"position": tuple(pos)})
 
-    outer_upd = {"axis": outer.axis, "tile": outer.tile, "count": outer.count, "var": outer.var}
-    inner_upd = {"axis": inner.axis, "tile": inner.tile, "count": inner.count, "var": inner.var}
+    outer_upd = {
+        "axis": outer.axis, "tile": outer.tile, "count": outer.count,
+        "var": outer.var, "trip_offset": outer.trip_offset,
+    }  # fmt: skip
+    inner_upd = {
+        "axis": inner.axis, "tile": inner.tile, "count": inner.count,
+        "var": inner.var, "trip_offset": inner.trip_offset,
+    }  # fmt: skip
     new_inner = inner.model_copy(update={**outer_upd, "body": map_runs(inner.body, (), swap_pos)})
     return outer.model_copy(update={**inner_upd, "body": (new_inner,)})
 
@@ -139,3 +157,92 @@ def fresh_loop_var(axis: str, used: frozenset[str]) -> str:
     while (cand := f"{axis.lower()}_{idx}") in used:
         idx += 1
     return cand
+
+
+def canonical_slot_pairs(
+    steps: tuple[Step, ...],
+    counts: Sequence[CountDecl] = (),
+) -> tuple[dict[int, frozenset[int]], frozenset[int]]:
+    """Matches in-loop `IndexEq` slot branches to immediate post-loop `CountLe` fallbacks."""
+    axis_counts: dict[str, set[str]] = {}
+    for axis, name, _ in counts:
+        axis_counts.setdefault(axis, set()).add(name)
+
+    def strip_var(body: tuple[Step, ...], var: str) -> tuple[Step, ...]:
+        out: list[Step] = []
+        for s in body:
+            match s:
+                case Run():
+                    pos = tuple(
+                        p for p in s.position if not (isinstance(p, Index) and p.var == var)
+                    )
+                    out.append(s.model_copy(update={"position": pos}))
+                case Each():
+                    out.append(s.model_copy(update={"body": strip_var(s.body, var)}))
+                case Branch():
+                    tb, eb = strip_var(s.then_body, var), strip_var(s.else_body, var)
+                    out.append(s.model_copy(update={"then_body": tb, "else_body": eb}))
+        return tuple(out)
+
+    def has_run(body: tuple[Step, ...]) -> bool:
+        return any(
+            isinstance(s, Run)
+            or (isinstance(s, Each) and has_run(s.body))
+            or (isinstance(s, Branch) and (has_run(s.then_body) or has_run(s.else_body)))
+            for s in body
+        )
+
+    collapsed: dict[int, frozenset[int]] = {}
+    fallbacks: set[int] = set()
+    for idx, step in enumerate(steps):
+        if not isinstance(step, Each):
+            continue
+        cands = [
+            (si, sub.effective_guard.slot, sub)
+            for si, sub in enumerate(step.body)
+            if isinstance(sub, Branch)
+            and isinstance(sub.reason, SlotReason)
+            and not sub.else_body
+            and isinstance(sub.effective_guard, IndexEq)
+            and sub.effective_guard.var == step.var
+            and sub.effective_guard.slot == sub.reason.slot
+        ]
+        cand_idx = {si for si, _, _ in cands}
+        if not cands or not any(
+            has_run((sub,)) for si, sub in enumerate(step.body) if si not in cand_idx
+        ):
+            continue
+        used_sub: set[int] = set()
+        j = idx + 1
+        while j < len(steps) and isinstance(fb := steps[j], Branch):
+            if not (
+                isinstance(fb.reason, SlotReason)
+                and not fb.else_body
+                and isinstance(g := fb.effective_guard, CountLe)
+                and (g.axis, g.threshold, g.tile, g.trip_offset)
+                == (step.axis, fb.reason.slot, step.tile, step.trip_offset)
+                and (
+                    g.count == step.count
+                    or (g.count is None and axis_counts.get(step.axis) == {step.count})
+                )
+            ):
+                break
+            fb_norm = strip_var(fb.then_body, step.var)
+            hit = next(
+                (
+                    si
+                    for si, slot, sub in cands
+                    if si not in used_sub
+                    and slot == fb.reason.slot
+                    and strip_var(sub.then_body, step.var) == fb_norm
+                ),
+                None,
+            )
+            if hit is None:
+                break
+            used_sub.add(hit)
+            fallbacks.add(j)
+            j += 1
+        if used_sub:
+            collapsed[idx] = frozenset(used_sub)
+    return collapsed, frozenset(fallbacks)

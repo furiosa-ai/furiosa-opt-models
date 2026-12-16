@@ -10,15 +10,12 @@ from ..schema import InputModel
 
 __all__ = [
     "RawAlias",
-    "RawConstInt",
-    "RawConstVal",
     "RawLaunchConfig",
     "RawPhi",
     "RawRedistPlacement",
     "RawRedistSource",
     "RawResultRef",
     "RawReturn",
-    "RawScalarExpr",
     "RawScalarFromTensor",
     "RawVauArgs",
     "RawVauAxisMeta",
@@ -31,6 +28,7 @@ __all__ = [
     "RawWriteView",
     "SFU_OPS",
     "is_cross_chip_redist",
+    "is_cross_cluster_redist",
 ]
 
 SFU_OPS = frozenset({
@@ -60,6 +58,19 @@ def is_cross_chip_redist(sources: tuple[RawRedistSource, ...], chips: int) -> bo
     per_chip = max(1, len(sources) // chips)
     return any(
         src.placement is not None and src.placement.chip != idx // per_chip
+        for idx, src in enumerate(sources)
+    )
+
+
+def is_cross_cluster_redist(sources: tuple[RawRedistSource, ...], chips: int) -> bool:
+    """Returns `True` iff any redistribution source crosses cluster boundaries within a chip."""
+    if len(sources) < 2:
+        return False
+    per_chip = max(1, len(sources) // max(1, chips))
+    if per_chip <= 1:
+        return False
+    return any(
+        src.placement is not None and src.placement.cluster != idx % per_chip
         for idx, src in enumerate(sources)
     )
 
@@ -188,33 +199,6 @@ class RawPhi(InputModel):
 
 class RawLaunchConfig(InputModel):
     chip: int = 1
-
-
-class RawConstInt(InputModel):
-    u64: int | None = Field(default=None, alias="U64")
-    usize: int | None = Field(default=None, alias="Usize")
-    i64: int | None = Field(default=None, alias="I64")
-    i32: int | None = Field(default=None, alias="I32")
-    u32: int | None = Field(default=None, alias="U32")
-
-    def value(self) -> int | None:
-        return next(
-            (v for v in (self.u64, self.usize, self.i64, self.i32, self.u32) if v is not None), None
-        )
-
-
-class RawConstVal(InputModel):
-    int_val: RawConstInt | int | None = Field(default=None, alias="Int")
-
-
-class RawScalarExpr(InputModel):
-    const: RawConstVal | int | None = Field(default=None, alias="Const")
-
-    def const_int(self) -> int | None:
-        if isinstance(self.const, int) or self.const is None:
-            return self.const
-        val = self.const.int_val
-        return val if isinstance(val, int) or val is None else val.value()
 
 
 for model in (RawVauSubShape, RawVauPackWrap, RawVauNode, RawVauShape):

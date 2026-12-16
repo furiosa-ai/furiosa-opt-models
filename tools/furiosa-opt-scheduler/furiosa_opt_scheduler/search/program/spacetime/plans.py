@@ -20,7 +20,7 @@ from ....machine import Machine
 from ..model import AxisSplit, Envelope
 from .split import split_axis
 
-__all__ = ["apply_splits", "split_plans", "split_scales"]
+__all__ = ["apply_splits", "split_plans", "split_scales", "symbol_extents"]
 
 
 def symbol_extents(tensors: Sequence[Tensor]) -> dict[str, int]:
@@ -111,7 +111,7 @@ def split_plans(
                 )
                 peak = max(
                     (
-                        layouts[r.output].chip_size(env_ext)
+                        layouts[r.output].per_chip_size(env_ext)
                         for r in grp
                         if isinstance(layouts.get(r.output), DmTensor)
                     ),

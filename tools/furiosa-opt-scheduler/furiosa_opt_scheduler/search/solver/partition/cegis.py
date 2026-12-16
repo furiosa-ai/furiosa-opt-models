@@ -48,7 +48,7 @@ def refine_interior(
     """Runs up to `MAX_CEGIS_ROUNDS` of interior counterexample discovery and re-partitioning."""
 
     def regime_base(reg: Regime) -> ScheduleIr:
-        eff = base
+        eff = pg.loops.prune_branches(base, reg.envelope)
         if reg.splits:
             eff = pg.spacetime.apply_splits(eff, reg.splits) or eff
         if reg.interchange:
@@ -60,10 +60,11 @@ def refine_interior(
     narrow = query.target.machine.chip.cluster.pe.tu.te.narrow_rows
 
     def interior_scan_points(lo: int, hi: int, tiles: tuple[int, ...]) -> tuple[int, ...]:
+        tile_cuts = tuple(x for t in tiles for x in (t, t + 1) if lo < x < hi)
         extra = (
-            ((lo + hi) // 2, narrow, narrow + 1)
-            if lo <= narrow < hi and any(t > narrow for t in tiles)
-            else ((lo + hi) // 2,)
+            *tile_cuts,
+            *((narrow, narrow + 1) if lo <= narrow < hi and any(t > narrow for t in tiles) else ()),
+            (lo + hi) // 2,
         )
         raw = collect_breakpoints(lo, hi, tiles, extra=extra)
         mids = tuple((a + b) // 2 for a, b in zip(raw, raw[1:], strict=False))
@@ -71,28 +72,39 @@ def refine_interior(
         if len(pts) <= 24:
             return pts
         step = max(1, len(pts) // 24)
-        must = {
-            pts[0], pts[-1], (lo + hi) // 2,
-            *(x for t in tiles for x in (t, t + 1) if lo < x < hi),
-        }  # fmt: skip
+        must = {pts[0], pts[-1], (lo + hi) // 2, *tile_cuts}
         return tuple(sorted(must | set(pts[::step])))
+
+    ax_cnts: dict[str, set[str]] = {}
+    for a, n, _ in base.counts:
+        ax_cnts.setdefault(a, set()).add(n)
 
     def worst_interior(
         active: tuple[Regime, ...], tested: set[tuple[int, int, int]]
     ) -> InteriorHit | None:
         best: InteriorHit | None = None
+        best_key: tuple[int, float, float] | None = None
         for r_idx, reg in enumerate(active):
-            var_axes = [(i, e) for i, e in enumerate(reg.envelope.axes) if len(e.span) >= 3]
+            var_axes = [
+                (i, e) for i, e in enumerate(reg.envelope.axes)
+                if len(e.span) >= 3 and len(ax_cnts.get(e.axis, ())) <= 1
+            ]  # fmt: skip
             if not var_axes:
                 continue
             candidate = regime_base(reg)
-            opts = pg.BuildOptions(None if candidate is base else base, reg.corner_targets)
+            opts = pg.BuildOptions(base, reg.corner_targets)
             prog = pg.build(candidate, visa, reg.envelope, query.target, opts)
             sig = sw.choice_sig(prog, reg.assignment)
             tiles = sw.collect_tiles(prog, prog)
             for ax_idx, entry in var_axes:
                 lo, hi = entry.span.start, entry.span.stop - 1
-                ctx = sw.SweepContext(base, visa, reg.envelope, query.target, ax_idx)
+                ctx = sw.SweepContext(
+                    base, visa, reg.envelope, query.target, ax_idx,
+                    floor_schedule=query.floor_schedule,
+                )  # fmt: skip
+                tile_set = {t for t in tiles if lo < t < hi} | (
+                    {narrow} if lo < narrow < hi and any(t > narrow for t in tiles) else set[int]()
+                )
                 for x in interior_scan_points(lo, hi, tiles):
                     if (r_idx, ax_idx, x) in tested:
                         continue
@@ -102,10 +114,10 @@ def refine_interior(
                     floor_cost = fl.duration.microseconds
                     cand_cost = sw.eval_point(ctx, candidate, sig, x, check_dm=True)
                     ratio = cand_cost / floor_cost if floor_cost > 0.0 else 1.0
-                    if best is None or (round(ratio, 6), cand_cost) > (
-                        round(best.headroom, 6),
-                        best.cost,
-                    ):
+                    is_t = int(x in tile_set and ratio > 1.0 + query.tolerance + 1e-6)
+                    key = (is_t, round(ratio, 6), cand_cost)
+                    if best_key is None or key > best_key:
+                        best_key = key
                         best = InteriorHit(r_idx, ax_idx, x, ratio, cand_cost)
         return best
 
@@ -120,7 +132,7 @@ def refine_interior(
         x_mid, mid_solved = midpoint
         current_schedule, current_sig = current
         mid_sig = sw.choice_sig(mid_solved.program, mid_solved.solution.assignment)
-        reg_opts = pg.BuildOptions(None if current_schedule is base else base, reg.corner_targets)
+        reg_opts = pg.BuildOptions(base, reg.corner_targets)
         reg_prog = pg.build(current_schedule, visa, reg.envelope, query.target, reg_opts)
         tiles = sw.collect_tiles(reg_prog, mid_solved.program)
         tol = ctx.tolerance
@@ -177,10 +189,12 @@ def refine_interior(
             return active
         reg = active[hit.reg_idx]
         candidate = regime_base(reg)
-        opts = pg.BuildOptions(None if candidate is base else base, reg.corner_targets)
+        opts = pg.BuildOptions(base, reg.corner_targets)
         reg_prog = pg.build(candidate, visa, reg.envelope, query.target, opts)
         current_sig = sw.choice_sig(reg_prog, reg.assignment)
-        ctx = sw.SweepContext(base, visa, reg.envelope, query.target, hit.axis_idx, tol)
+        ctx = sw.SweepContext(
+            base, visa, reg.envelope, query.target, hit.axis_idx, tol, query.floor_schedule
+        )
         mid_env = sw.slice_envelope(reg.envelope, hit.axis_idx, hit.point)
         mid_res = solve_fn(query.slice_query(mid_env, 0.35))
         if isinstance(mid_res, ModelInvalid):

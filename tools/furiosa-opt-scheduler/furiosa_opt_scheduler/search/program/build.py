@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from itertools import chain
 
 from ...cost import floor
 from ...ir import work
-from ...ir.schedule import Branch, Each, Index, Run, ScheduleIr, Step, Tu
+from ...ir.schedule import Branch, Each, ScheduleIr, Step
+from ...ir.schedule import layout as ly
 from ...ir.schedule import method as sm
 from ...ir.visa import VisaIr
 from ...machine import Machine
+from . import branch, emit, loops, tiling
 from . import choices as ch_mod
-from . import emit, loops
 from .law import RESOURCE_LABELS
 from .model import (
     Axis,
@@ -29,6 +31,7 @@ from .model import (
     Variables,
     resolve_target,
 )
+from .precedence import InnerShiftGraph, inner_shift_ops
 
 __all__ = ["build"]
 
@@ -77,19 +80,20 @@ def build(
                 tids[out_name] = TensorId(len(names))
                 names.append(out_name)
             producers[out_name] = i
-    loop_alias: dict[str, str] = {}
+    bind_out = {site.run.bind: site.run.output for site in sites}
+    all_loops: list[Each] = []
 
-    def collect_aliases(steps: tuple[Step, ...]) -> None:
+    def collect_loops(steps: tuple[Step, ...]) -> None:
         for step in steps:
             if isinstance(step, Each):
-                if step.bind and step.result and step.bind != step.result:
-                    loop_alias[step.bind] = step.result
-                collect_aliases(step.body)
+                all_loops.append(step)
+                collect_loops(step.body)
             elif isinstance(step, Branch):
-                collect_aliases(step.then_body)
-                collect_aliases(step.else_body)
+                collect_loops(step.then_body)
+                collect_loops(step.else_body)
 
-    collect_aliases(schedule.body)
+    collect_loops(schedule.body)
+    loop_alias = {k: v[0] for k, v in branch.each_aliases(all_loops).items() if v}
 
     def resolve_operand(name: str) -> str:
         if name in producers:
@@ -98,7 +102,10 @@ def build(
         while cur in loop_alias and cur not in seen_nm:
             seen_nm.add(cur)
             cur = loop_alias[cur]
-        return cur if cur in producers else name
+        if cur in producers:
+            return cur
+        mapped = bind_out.get(cur)
+        return mapped if mapped is not None and mapped in producers else name
 
     for site in sites:
         for operand in site.run.operands:
@@ -115,14 +122,15 @@ def build(
         inputs = tuple(TensorUse(tids[resolve_operand(o.name)], o.access) for o in run.operands)
         for use in inputs:
             consumers[int(use.tensor)].append(OperationId(i))
-        has_comp = any(isinstance(item, work.Dpe | work.Ve) for item in items)
-        match run.method:
-            case sm.DirectMethod(tu=tu) | sm.SwitchMethod(tu=tu):
-                units: tuple[Tu, ...] = (Tu.MAIN, Tu.SUB) if has_comp else (tu,)
-            case (
-                sm.TdmaMethod() | sm.PdmaMethod() | sm.HbmMulticastMethod() | sm.ClusterSwapMethod()
-            ):
-                units = (Tu.MAIN,)
+        out_t = layouts.get(run.output)
+        out_scaled = any(f"{nm}_scales" in layouts for nm in run.all_outputs())
+        in_scaled = any(
+            f"{o.name}_scales" in layouts or f"{resolve_operand(o.name)}_scales" in layouts
+            for o in run.operands
+        )
+        dual_ok = not out_scaled and not in_scaled and isinstance(out_t, ly.DmTensor | ly.TrfTensor)
+        has_dpe = any(isinstance(item, work.Dpe) for item in items)
+        units = sm.legal_op_units(run.op, run.method, has_dpe=has_dpe, allow_dual_transfer=dual_ok)
         op_list.append(
             Operation(
                 OperationId(i),
@@ -136,61 +144,14 @@ def build(
             )  # fmt: skip
         )
     c_bounds = {k: max(1, b) for ax, nm, b in schedule.counts if b is not None for k in (ax, nm)}
-
-    def loop_locals(each: Each) -> frozenset[str]:
-        def walk(body: tuple[Step, ...]) -> set[str]:
-            found: set[str] = set()
-            for step in body:
-                if isinstance(step, Run):
-                    found.add(step.bind)
-                    found.update(step.all_outputs())
-                elif isinstance(step, Each):
-                    if step.bind:
-                        found.add(step.bind)
-                    found.update(walk(step.body))
-                else:
-                    found.update(walk(step.then_body))
-                    found.update(walk(step.else_body))
-            return found
-
-        toks = each.carry.replace("(", " ").replace(")", " ").replace(",", " ").split()
-        return frozenset(walk(each.body) | {t for t in toks if t and t != "_"})
-
-    def is_inner_shift(op_idx: int) -> bool:
-        site = sites[op_idx]
-        run, enc = site.run, site.enclosing
-        if not enc:
-            return False
-        inner = enc[-1]
-        if len(enc) >= 2 and site.hoist_kind == loops.HoistKind.INVARIANT:
-            return False
-        if len(enc) < 2 and not run.operands and inner.tile is None:
-            return False
-        if run not in inner.body or run.bind == inner.result or run.output == inner.result:
-            return False
-        if not any(isinstance(c, Index) and c.var == inner.var for c in run.position):
-            return False
-        if any(o.name in loop_locals(inner) for o in run.operands):
-            return False
-        out_cons = [int(c) for out in run.all_outputs() for c in consumers[int(tids[out])]]
-        if not out_cons or not all(inner in sites[c].enclosing for c in out_cons):
-            return False
-        if inner.tile is not None and inner.tile > 0:
-            return loops.max_extent(inner, envelope, len(tiled), c_bounds) > inner.tile
-        return c_bounds.get(inner.count, c_bounds.get(inner.axis, 2)) >= 2
-
+    in_shifts = inner_shift_ops(
+        sites,
+        InnerShiftGraph(
+            producers, consumers, tids, resolve_operand, envelope, len(tiled), c_bounds
+        ),
+    )
     operations = tuple(
-        Operation(
-            op.id,
-            op.named,
-            op.op,
-            op.axes,
-            op.inputs,
-            op.output,
-            op.legal_units,
-            op.role,
-            is_inner_shift(i),
-        )  # fmt: skip
+        replace(op, inner_shift=(i in in_shifts), tiled_id=sites[i].tiled_id)
         for i, op in enumerate(op_list)
     )
     tensors = tuple(
@@ -210,17 +171,24 @@ def build(
 
     raw_shapes = envelope.corners()
     floor_sched = opts.floor_schedule or schedule
-    ps = loops.period_shape
     shapes = tuple(
-        (sh, floor(floor_sched, visa, ps(floor_sched, sh), resolved.machine)) for sh in raw_shapes
+        (sh, floor(floor_sched, visa, sh, resolved.machine, single_period=True))
+        for sh in raw_shapes
     )
     axes = tuple(
         Axis(name=entry.axis, capacity=max(1, entry.span.stop - 1)) for entry in envelope.axes
     )
     tile_env = opts.tile_envelope or envelope
-    narrow = resolved.machine.chip.cluster.pe.tu.te.narrow_rows
+    pe = resolved.machine.chip.cluster.pe
+    narrow = pe.tu.te.narrow_rows
+    t_lim = tiling.TileLimits(
+        pe.sram.vrf_usable, resolved.compiler.slice_dm_limit(resolved.machine), pe.tu.te.reduce_rows
+    )
     tile_opts = tuple(
-        loops.tile_candidates(e, tile_env, len(tiled), narrow, layouts) for e in tiled
+        tiling.prune_vrf_tiles(
+            e, loops.tile_candidates(e, tile_env, len(tiled), narrow, layouts), visa, t_lim, layouts
+        )
+        for e in tiled
     )
     domain = ch_mod.ChoiceDomain(
         tiled, tile_opts, raw_shapes, envelope, resolved.machine, has_loop,
@@ -228,8 +196,9 @@ def build(
     )  # fmt: skip
     op_choices = ch_mod.build_choices(sites, operations, visa, layouts, domain)
     params = Parameters(
-        operations, tensors, axes, RESOURCE_LABELS, op_choices, shapes, resolved.machine
-    )
+        operations, tensors, axes, RESOURCE_LABELS, op_choices, shapes,
+        resolved.machine, resolved.compiler,
+    )  # fmt: skip
     laws = tuple(
         chain(
             emit.allowed_laws(sites, op_choices, tile_opts),

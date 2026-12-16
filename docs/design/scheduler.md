@@ -13,12 +13,16 @@ Every iteration answers three questions:
 
 ## 1. Two loops
 
-The scheduler runs counterexample-guided inductive synthesis (**CEGIS**) [[Solar-Lezama 2006](#references)] across two nested loops.
+The scheduler runs counterexample-guided inductive synthesis (**CEGIS**) [[Solar-Lezama 2006](#references)] across two nested loops over one symmetric pipeline:
 
-![Dual-loop CEGIS architecture: the automatic inner loop runs Quote, solve + verify, and forward<S>; Eval compiles through VisaIr and RlIr to RNGD Device; refine collects all three stages, feeds automatic parameter fits back to solve + verify, and routes unresolved gaps through Structural fix back into the outer loop.](../assets/scheduler-loop-light.svg#only-light)
-![Dual-loop CEGIS architecture: the automatic inner loop runs Quote, solve + verify, and forward<S>; Eval compiles through VisaIr and RlIr to RNGD Device; refine collects all three stages, feeds automatic parameter fits back to solve + verify, and routes unresolved gaps through Structural fix back into the outer loop.](../assets/scheduler-loop-dark.svg#only-dark)
+```text
+Quote -> Schedule -> Certify -> Unquote -> Eval
+```
 
-- **Inner loop (automatic):** `solve` searches legal schedules, `verify` checks the witness, `render` writes Rust `forward<S>`, and `fit` keeps `Machine` rates calibrated within physical ceilings.
+![Dual-loop CEGIS architecture: the automatic inner loop runs Quote, Schedule, Certify, and Unquote to forward<S>; Eval compiles through VisaIr and RlIr to RNGD Device; refine collects all three stages, feeds automatic parameter fits back to Schedule + Certify, and routes unresolved gaps through Structural fix back into the outer loop.](../assets/scheduler-loop-light.svg#only-light)
+![Dual-loop CEGIS architecture: the automatic inner loop runs Quote, Schedule, Certify, and Unquote to forward<S>; Eval compiles through VisaIr and RlIr to RNGD Device; refine collects all three stages, feeds automatic parameter fits back to Schedule + Certify, and routes unresolved gaps through Structural fix back into the outer loop.](../assets/scheduler-loop-dark.svg#only-dark)
+
+- **Inner loop (automatic):** `Quote` extracts `ScheduleIr`, `Schedule` (`solve`) searches legal schedules, `Certify` (`certify`) checks the witness and issues `Certified`, `Unquote` (`unquote(certified)`) emits verbatim Rust `forward<S>`, and `fit` keeps `Machine` rates calibrated within physical ceilings.
 - **Outer loop (structural):** when fitting and re-searching still leave a gap against measured device time, `analyze` and `refine` isolate one owner — a missing hardware law, compiler debt, an expanded leaf op, or a missing schedule axis — or return `Ambiguous` with a discriminating experiment.
 
 ## 2. Four stages and error bounds
@@ -51,18 +55,25 @@ The sample diagnostic ranks per-stage residuals so calibration targets the large
 
 ## 3. Editable Rust schedules
 
-Following tagless-final embedding [[Carette et al. 2009](#references)] and algorithm-schedule separation [[Ragan-Kelley et al. 2013](#references), [Ikarashi et al. 2022](#references)], schedules remain ordinary Rust (`forward<S: Sequencer>` under `crates/furiosa-opt-models/src/schedule/`).
+Following tagless-final embedding [[Carette et al. 2009](#references)] and algorithm-schedule separation [[Ragan-Kelley et al. 2013](#references), [Ikarashi et al. 2022](#references)], schedules remain ordinary Rust (`forward<S: Sequencer>` under `crates/furiosa-opt-models/src/generated/`), referencing opaque `modules/` weight trees through `Resolve` and calling generic `src/ops/` leaves directly with zero model-specific `*_ops.rs` adapters.
 Engineers and tools inspect, diff, and edit schedules in git rather than decoding opaque compiler state.
 
 | Boundary | Role | Contract |
 | --- | --- | --- |
-| `Eval` | Device compilation | Compiles and runs `forward<S>` directly on RNGD through `furiosa-opt-std` |
 | `Quote` | Schedule extraction | Evaluates `forward<S>` in under 1 ms via `--bin quote` to emit `ScheduleIr` JSON |
+| `Schedule` | Global search | Solves `Program` over `Envelope` and returns an `Optimal` or `Bounded` `Outcome` with a `Certificate` |
+| `Certify` | Independent proof check | Checks all `Law`s and realization equivalence on the `Outcome` and issues a `Certified` schedule |
+| `Unquote` | Verbatim Rust emission | `unquote(certified)` emits `forward<S>` Rust directly from `Certified` (dual of `Quote`) |
+| `Eval` | Device compilation | Compiles and runs `forward<S>` directly on RNGD through `furiosa-opt-std` |
 | `VisaIr` | Leaf work source | `--dump-visa` supplies lowered leaf commands by `origin`; Stage 2 diffs catch expansion drift |
 
-During Stage 1 search, each discrete `Choice` projects duration and data-memory footprint analytically from the dumped `VisaIr` leaf commands; after recompilation, Stage 2 validates the realized `VisaIr` against those projections.
-Rendering round-trips `ScheduleIr` through canonical Rust without semantic loss (`quote(render(ir)) == ir`; comments and formatting outside the IR are not preserved).
-Each producer owns its schema (`furiosa-opt-models` owns `ScheduleIr`, the `furiosa-opt` compiler owns `VisaIr` and `RlIr`), and the scheduler parses all JSON strictly with unknown fields refused.
+`ScheduleIr` and the Rust `Sequencer` DSL form a 1:1 dual over three primitives — `Run`, `Each`, and `Branch`:
+
+- Each logical `Scaled<Codes, Scales, Format>` value is one logical SSA handle carrying two physical allocations (`codes` and `scales`) in `tensors`, so pipelining and contractions never drop scales.
+- `Branch` carries a typed guard supporting both runtime extent splits (`count <= threshold`) and rolled-loop slot guards (`index == k`, `count <= k`) lowered from mixed `At(k)` coordinates on dynamic axes.
+- `unquote(certified)` emits direct `src/ops/` calls on `S: Sequencer` (zero `*_ops.rs`), eliding degenerate `Branch` nodes whose `then_body == else_body`; `Run`, `Each`, and `CountLe` regime branches satisfy `quote(unquote(certified)) == certified.schedule` and `cargo furiosa-opt check` on the `furiosa-opt-models` side, while `IndexEq` `branch_slot` is a design target for the Rust `Sequencer` trait.
+- During Stage 1 search, each discrete `Choice` projects duration and per-chip on-chip memory footprint analytically from dumped `VisaIr` leaf commands; after recompilation, Stage 2 validates the realized `VisaIr` against those projections.
+- Each producer owns its schema (`furiosa-opt-models` owns `ScheduleIr`, the `furiosa-opt` compiler owns `VisaIr` and `RlIr`): `ScheduleIr` is parsed strictly via `StrictModel` (`extra="forbid"`), while external compiler dumps (`VisaIr` and `RlIr`) use forward-compatible `InputModel` (`extra="allow"`).
 
 ## 4. Hardware physics and compiler debt
 
@@ -71,13 +82,18 @@ The cost model separates immutable RNGD hardware physics (`Machine`) from snapsh
 ![RNGD physical machine hierarchy: Machine holds N Chips and Interconnect; each Chip holds Hbm, Dma, and two Clusters; each Cluster holds Switch and four Pes; each Pe holds Sram and TensorUnit with Dpe, Ve, and Te.](../assets/machine-hierarchy-light.svg#only-light)
 ![RNGD physical machine hierarchy: Machine holds N Chips and Interconnect; each Chip holds Hbm, Dma, and two Clusters; each Cluster holds Switch and four Pes; each Pe holds Sram and TensorUnit with Dpe, Ve, and Te.](../assets/machine-hierarchy-dark.svg#only-dark)
 
-- **Hardware physics vs. compiler debt:** `Machine` carries fixed silicon parameters (`512 KiB` DM, `64 KiB` TRF, `16 KiB` VRF per slice; `256 MiB` chip DM; `4`-deep DMA FIFO). Snapshot debt (`rev`, `sram_reserve`, `extra_sync`) lives exclusively on `Compiler`, with `Compiler.ideal()` ($\alpha = 0$) as the target. `Compiler.dm_limit(machine)` caps usable DM for a pinned snapshot without mutating hardware physics.
-- **Physics-only realized floor (`FloorScope`):** `cost.floor(schedule, visa, shape, machine)` computes the **realized VISA floor** (`FloorScope.REALIZED`) over lowered `VisaIr` work items (distinct from a logical workload floor `FloorScope.LOGICAL` independent of lowered layout/expansion) and propagates `FloorScope` onto `Certified`, `FloorHierarchy`, and CLI outputs. It combines Roofline compute ceilings [[Williams et al. 2009](#references)] (modeling dual-context `Main`/`Sub` compute per execution over single-execution duration $t_i$ and execution multiplicity $n_i$ as $\max(\max_i t_i,\; \tfrac{1}{2}\sum_i n_i t_i)$), red-blue pebble SRAM I/O bounds [[Hong & Kung 1981](#references), [Ballard et al. 2011](#references)], and collective link bounds [[Irony et al. 2004](#references)] using physical peaks only. The floor never accepts `Compiler` ($\alpha = 0$ by construction), so compiler regressions never masquerade as hardware limits.
-- **Timeline estimator:** `cost.events.expand` builds a coordinate-indexed `EventGraph` (with exact dataflow and cross-scope broadcast/join edges), one duration formula prices every hardware block as an interval, and the chronological five-engine discrete-event timeline [[Baccelli et al. 1992](#references)] evaluates bounded fixed-point contention with explicit `Convergence` (`CONVERGED`, `OSCILLATING`, `BUDGET_EXHAUSTED`) while reporting hardware time and `compiler_gap` separately. Here `compiler_gap` measures modeled compiler-parameter sensitivity (`extra_sync` and `sram_reserve` spill) on the given graph, distinct from Stage-2 explicit lowering debt.
+- **Silicon ground truth (`Machine`):** verified against `npu-virtual-platform` (`Parameter.hpp`), `npu-tools` (`renegade-8pe.yml`), and silicon characterization; every hardware rate, clock, capacity, sector/alignment quantum, and overhead parameter lives on `Machine` or `Compiler`:
+  - **Clock domains:** `core_clock = 2.0 GHz` (PE ARM core), `tcp_clock = 1.0 GHz` (Tensor Unit DPE/VE/TE, SRAM, DMN).
+  - **On-chip SRAM (per slice, 512 slices = 2 clusters × 4 PEs × 64 slices):** `dm = 512 KiB` (`256 MiB/chip`, `16` physical pages of `32 KiB/slice` = `16 MiB/chip`, `16` banks × `8 B/bank`, `128 B/cy` per DMN = `2 TB/s/chip`, 64-consecutive same-bank access limit), `trf = 64 KiB`, `vrf = 8 KiB` with `vrf_cache = 1 KiB` (`7 KiB` live operand budget).
+  - **Compute & shared engines:** one shared physical `Dpe` (`ResourceId.DPE`, `mac_rows = 8`, `fp8_cols = 64` → `512 TFLOP/s` FP8, `bf16_cols = 32` → `256 TFLOP/s` BF16 at `1.0 GHz`), `Te` (`8 B/cy` at `1.0 GHz`), and one shared physical `VectorEngine` (`ResourceId.VE`, `ways = 8`, `fp_ways = 4`) contested by both `Main` and `Sub` contexts. A `Main` register-file store (`.to_trf()` / `.to_vrf()`) occupies both `Main` and `Sub` contexts.
+  - **Off-chip HBM3 & DMA:** `2` stacks × `16` channels = `32` channels (`256 B` bus) at `5.2 GHz` (`1.3312 TB/s` raw pin peak; `~5%` refresh → `~1.26 TB/s` usable ceiling; `6.0 GHz` corresponds to `1.536 TB/s`), `256 B` alignment/sector (unaligned read `2×`, unaligned write `~50×` RMW), `4`-deep DMA FIFO (`ResourceId.DMA_FIFO`), and PCIe Gen5 x16 interconnect (`64 GB/s` peak).
+- **Compiler/runtime debt (`Compiler`):** snapshot `rev`, `sram_reserve`, `extra_sync`, DM page-packing policy (`dm_ppn_subunits = 2` half-PPNs, `enforce_ppn` opt-in on `Compiler()` and enabled by `Compiler.rngd()`), and lowering-specific overheads (such as `Main` `TransposedDim1Broadcast` serialization and `Sub` `to_trf` fill scaling `sub_trf_scale`), with `Compiler.ideal()` ($\alpha = 0$, `enforce_ppn = False`) as the target. `Compiler.dm_limit(machine)` caps usable per-chip DM (allowing `0` when reserve leaves zero bytes), and `Compiler.ppn_bytes(machine)` / `Compiler.ppn_limit(machine)` derive chip-wide page bytes directly from `machine.chip` (`slices * cluster.pe.sram.page`).
+- **Physics-only realized floor (`FloorScope`):** `cost.floor(schedule, visa, shape, machine)` computes the **realized VISA floor** (`FloorScope.REALIZED`) over lowered `VisaIr` work items (distinct from a logical workload floor `FloorScope.LOGICAL` independent of lowered layout/expansion) and propagates `FloorScope` onto `Certified`, `FloorHierarchy`, and CLI outputs. It combines Roofline compute ceilings [[Williams et al. 2009](#references)] (modeling RNGD's single shared physical DPE and single shared physical VE per slice over execution duration $t_i$ and multiplicity $n_i$ as $\sum_i n_i t_i$), red-blue pebble SRAM I/O bounds [[Hong & Kung 1981](#references), [Ballard et al. 2011](#references)], and collective link bounds [[Irony et al. 2004](#references)] using physical peaks only. The floor never accepts `Compiler` ($\alpha = 0$ by construction), so compiler regressions never masquerade as hardware limits.
+- **Timeline estimator:** `cost.events.expand` builds a coordinate-indexed `EventGraph` (with exact dataflow and cross-scope broadcast/join edges), one duration formula prices every hardware block as an interval, and the chronological five-engine discrete-event timeline [[Baccelli et al. 1992](#references)] evaluates bounded fixed-point contention with explicit `Convergence` (`CONVERGED`, `OSCILLATING`, `BUDGET_EXHAUSTED`) while reporting hardware time and `compiler_gap` separately. Here `compiler_gap` measures modeled compiler-parameter sensitivity (`extra_sync`, `sram_reserve` spill, `branch_dispatch`, and lowering rate scales) on the given graph, distinct from Stage-2 explicit lowering debt.
 
 ## 5. Global search
 
-Search separates problem formulation (`program`), CP-SAT solving (`solver`), bottleneck diagnosis (`analyze`), and independent proof checking (`verify`).
+Search separates problem formulation (`program`), CP-SAT solving (`solver`), bottleneck diagnosis (`analyze`), and independent proof checking (`certify`).
 Prose, equations, and code share seven canonical terms, one `Demand`, and four `Law` variants.
 
 ### Canonical vocabulary
@@ -85,27 +101,30 @@ Prose, equations, and code share seven canonical terms, one `Demand`, and four `
 | Term | Role |
 | --- | --- |
 | `Operation` | One schedulable leaf `Run` |
-| `Choice` | One legal realization (unit, bus, memory, tile, hoisting, shift cap) |
-| `ResourceId` | One bounded hardware pool (`Main`, `Sub`, `Tdma`, `Pdma`, `Pcie`, `HbmBus`, `Dm`, `Code`, `DmaFifo`, `Trf`, `Vrf`) |
+| `Choice` | One legal realization (unit, bus, memory, tile, slice-factoring, hoisting, shift cap) |
+| `ResourceId` | One bounded hardware pool (`Main`, `Sub`, `Dpe`, `Ve`, `Tdma`, `Pdma`, `Pcie`, `HbmBus`, `Dm`, `DmPpn`, `DmPort`, `Switch`, `DmaFifo`, `Trf`, `Vrf`) |
 | `Shape` | One runtime extent point $s$ inside an `Envelope` |
 | `Demand` | Resource occupation over $[\mathrm{begin}, \max \mathrm{ends})$ |
 | `Law` | Four-variant constraint union: `Duration`, `Precedence`, `Capacity`, `Allowed` |
 | `Assignment` | Witness mapping each operation to $(\mathrm{choice}, \mathrm{shift})$ and each shape to timing and modulo bounds |
 
-### Sequence Mapping, Tensor Mapping, and Method
+### Operational semantics, 5-axis rewrite calculus, and invariants
 
 External schedules keep readable `Each`, `Branch`, and `Run` blocks.
-Internally, every operation lifts losslessly into one 3-axis model built on a single `Mapping` algebra (`Symbol`, `Stride`, `Modulo`, `Pair`, `Broadcast`, `At`, `Shift`):
+Every transformation preserves the operational semantics of the `ScheduleIr` DAG — exact value-producing dependencies, reduction order, and carried state across all valid runtime extents — by factoring schedule rewrites along five orthogonal axes built over one `Mapping` algebra (`Symbol`, `Stride`, `Modulo`, `Pair`, `Broadcast`, `At`, `Shift`):
 
-- **Sequence Mapping (`SequenceMapping`):** represents each operation's exact execution coordinate as a `Mapping` — `Each` loops as `Symbol` / `Stride` (`Row / 64`), modulo pipeline offsets as `Shift(axis, offset)` (`Layer + Shift(1)`), and interleaved phase, branch-arm, and statement order as `At(index)` (`At(0)`, `At(1)`). Shared outer `At(k)` fuses operations into one loop; distinct `At(k)` fissions them or inserts an untiled middle phase.
-- **Tensor Mapping (`TensorMapping`):** assigns each tensor's 5-level device residency (`HbmTensor`, `DmTensor`, `TrfTensor`, `VrfTensor` over `Chip`, `Cluster`, `Slice`, `[Lane,] Element`) using the same `Mapping` algebra. `ScheduleMapping(sequence, tensor)` pairs both coordinates with a 1:1 lossless round-trip to `ScheduleIr`.
-- **Method (`Transfer` and compute realization):** algebraic `TensorMapping` deltas (`(src, dst)`) derive the required transfer method, `SwitchConfig`, and `work` items directly — `Direct` (`0` cost on identity; `8 B/cy/slice` `work.Sram` on per-slice `DM -> TRF/VRF`), `DmaCopy` (`HBM <-> DM`), intra-cluster `Switch` (`Broadcast1`, `TransposedBroadcast1`, `InterTranspose`, or `HbmMulticast` fallback when switch constraints fail), and `ClusterSwap` across clusters. For contractions, CP-SAT evaluates `(Cluster = Cols | Reduce, TrfOperand = Act | Weight)` realizations priced by these derived deltas.
+| Axis | Domain | Soundness invariant |
+| --- | --- | --- |
+| **1. Iteration** | `SequenceMapping` (`Each`, axis split, loop interchange, loop fission, `At(k)` slot placement) | Preserves loop-carried reductions and SSA def-before-use across all iterations; `Parallel` loops commute, `Reduction` loops never swap |
+| **2. Space** | `TensorMapping` (5-level per-chip residency `HbmTensor`/`DmTensor`/`TrfTensor`/`VrfTensor`, `tile`, `cluster_mode`, `trf_operand`, power-of-2 `slice_factor`, `reduce_pass`) | Per-chip DM, per-slice DM, `TRF <= 64 KiB`, `VRF <= 7 KiB`, `256 B` HBM alignment, and per-slice reduction row cap (`te.reduce_rows`) hold on every shape |
+| **3. Movement** | Algebraic `(SrcMapping, DstMapping)` delta deriving `Direct`, `DmaCopy`, `Switch`, `HbmMulticast`, or `ClusterSwap` | Exact byte conservation and fabric legality from mapping deltas without ad-hoc adapters |
+| **4. Temporal** | Modulo software pipelining (`Shift(axis, offset)`), invariant hoisting, carry hoisting, and topological statement ordering (`order_bundles`) | Precedence $\mathrm{end}_{p,s} \le \mathrm{start}_{c,s} + (\sigma_p - \sigma_c + \delta_{p,c}) P_s$, exact $(q, r)$ periodic wrap occupancy, and `1+n+1` prologue/epilogue drain |
+| **5. Piecewise** | Parametric `Branch` regime partitioning over `Envelope` (`CountLe` / `IndexEq`) | Disjoint complete cover of `Envelope` split at legal `tile_domains` and capacity thresholds, collapsing degenerate `then_body == else_body` arms |
 
-Three structural transforms operate on `ScheduleMapping` while preserving `quote(render(ir)) == ir`:
+Two strict representation invariants bind the Rust/Python boundary across these five axes:
 
-- **Axis split:** turns a spatial axis into a tiled temporal `Each` loop, adding carry accumulation on `Reduction` axes.
-- **Loop interchange:** permutes adjacent `Parallel` nested loops (such as row groups and output tiles) while rejecting `Reduction` swaps.
-- **Loop fission:** splits independent phases across separate `At(k)` loops when combined pressure exceeds SRAM or register limits.
+1. **Unique `SwitchConfig` derivation:** `SwitchConfig` is uniquely derived from `(SrcMapping, DstMapping)` with zero kernel generic widening. Rust `route.rs` derives the fabric route fail-closed at compile time and is parity-tested against Python `search/space/switch.py`, so illegal switch configurations never enter `Unquote` or `Eval`.
+2. **Make Illegal States Unrepresentable:** Execution methods use typed ADTs (`ir/schedule/method.py`) rather than unconstrained flags. `Contract` leaves (`Dpe`) accept only `ContractMethod` (`ContractDirect | ContractSwitch`, statically pinned to `ComputeUnit.MAIN`), making `Contract<..., Sub>` unrepresentable at both type-check and parse time; non-`Transfer` leaves never carry mutable `(Main, Sub)` unit choices.
 
 Disjunctive topology search evaluates candidate loop nests soundly.
 Only `ProvenInfeasible` topologies are excluded; any `Unknown` topology contributes its dual bound to $L_{\mathrm{global}}$ and demotes the outcome from `Optimal` to `Bounded`:
@@ -145,11 +164,10 @@ Every hardware pool uses the same `Capacity` and `Demand` primitive:
 
 | Pool class | Resources | Limit and span |
 | --- | --- | --- |
-| Engines | `Main`, `Sub`, `Tdma`, `Pdma`, `Pcie` | `limit = 1` over each operation's execution interval |
-| DMA queue | `DmaFifo` | `limit = fifo_depth` over each active DMA operation |
-| Register files | `Trf`, `Vrf` | Per-slice `64 KiB` and `16 KiB` over active tensor lifetimes |
-| Data memory | `Dm` | `compiler.dm_limit(machine)` over SSA lifetimes, hoisted spans, and scratchpad |
-| Code SRAM | `Code` | Per-PE code capacity over the full period $[0, P_s)$ |
+| Engines | `Main`, `Sub`, `Dpe`, `Ve`, `Tdma`, `Pdma`, `Pcie`, `Switch` | `limit = 1` over each operation's execution interval (`Dpe`, `Ve` shared across `Main`/`Sub`) |
+| DMA queue | `DmaFifo` | `limit = fifo_depth` over each active DMA operation with FIFO start-order consistency |
+| Register files | `Trf`, `Vrf` | Per-slice `64 KiB` and `7 KiB` live (`8 KiB` physical minus `1 KiB` `vrf_cache`) over active tensor lifetimes |
+| Data memory | `Dm`, `DmPpn`, `DmPort` | Per-chip `compiler.dm_limit(machine)`, page-aligned `ppn_limit(machine)` (per-allocation rounding), and `3`-port DM contention |
 
 For every demand $d \in D_r$ on resource $r$ (with `begin = None` starting at $0$ and empty `ends` extending to $P_s$), active occupation never exceeds pool capacity $C_r$:
 
@@ -207,6 +225,17 @@ Across a continuous 1D or 2D `Envelope`, parametric partitioning [[Acevedo & Pis
 - Split proposal stays separate from cover validation, which checks every candidate by choice-pinned solving against all program laws.
 - Up to two interior CEGIS rounds scan interior breakpoints and midpoints for excess floor headroom, solve at the worst interior point, and re-partition around any strictly faster schedule.
 
+### Single-scheduler lowering
+
+CP-SAT is the sole scheduler across discrete choices, modulo pipelining, and statement ordering (zero post-CP-SAT scheduling heuristics or ad-hoc start-weight magic constants):
+
+1. **Four-Law constraints + FIFO consistency:** CP-SAT enforces `Duration`, `Precedence`, `Capacity` (exact GCD scaling, `limit = 0` soundness, shared `Ve`, per-chip `Dm`/`DmPpn`, and FIFO start-order consistency for queued async transfers), and `Allowed`.
+2. **Lexicographic tuple objective `(z, sum(shifts), sum(start))`:**
+   - Primary: minimize minimax regret $z$ (or finite-execution latency).
+   - Secondary (with optimal $z$ and per-shape periods $P_s$ pinned as hard upper bounds so makespan never regresses by even one tick): minimize unnecessary modulo shifts (`sum(shifts)`).
+   - Tertiary (with optimal $z$, $P_s$, and shift sum pinned): minimize unweighted `sum(start)` (pure ASAP slack compaction without magic engine weights).
+3. **Pure fail-closed topological lowering (`order_bundles`):** Synthesis lowers CP-SAT's solved `start` ticks into an SSA-valid Rust statement order via Kahn's topological sort keyed strictly by `(start_tick, kind_tie_break, index)` (`Pdma < Tdma < Compute < Each` breaking exact `start_tick` ties only, never overriding solved `start` ticks). Cyclic bundle dependencies raise `ValueError` fail-closed.
+
 ### Floor hierarchy and counterfactuals
 
 Reusing the exact same `Law` set and region solver, `search.analyze` progressively enables constraints to build a monotone ladder $F_0 \le F_1 \le F_2 \le F_3 \le F_4 \le U$:
@@ -225,13 +254,15 @@ Counterfactual relaxation scales a pool (`dm_scale >= 1.0`) or drops a law class
 
 ### Trusted computing base and guarantee boundaries
 
-`search/verify.py` (with `search/cover.py` and `search/realize.py`) is the sole trusted computing base (**TCB**) [[Pnueli et al. 1998](#references), [McConnell et al. 2011](#references)] and never imports `ortools` or `optimization.csp`.
-It verifies modeled assignment legality (all four `Law`s, exact $(q, r)$ periodic wrap occupancy, unconditional modulo bounds, and disjoint `Envelope` covers) together with `SequenceMapping`-based realization equivalence (`check_realization`: exact per-regime ops, compute units, bidirectional tiled `Each` axes, and pipeline `Shift` offsets).
+`search/certify.py` (with `search/cover.py` and `search/realize/`) is the sole trusted computing base (**TCB**) [[Pnueli et al. 1998](#references), [McConnell et al. 2011](#references)] and never imports `ortools` or `optimization.csp`.
+It checks modeled assignment legality (all four `Law`s, exact $(q, r)$ periodic wrap occupancy, unconditional modulo bounds, and disjoint `Envelope` covers) together with realization equivalence (`check_realization`: exact per-regime ops, compute units, bidirectional tiled `Each` axes, and pipeline `Shift` offsets) and issues a `Certified` witness consumed by `unquote(certified)`.
 
-| Guarantee | Owner | Verified by | Boundary |
+**Forward proof-carrying `Certify` target:** The TCB currently reconstructs realization obligations by inspecting the synthesized `ScheduleIr` AST in `search/realize/*.py`. The architecture target replaces that reverse-engineering pass with forward proof replay: `Schedule` emits `Certificate = (rewrites, timing)` recording an explicit sequence of typed 5-axis rewrites alongside CP-SAT timing witnesses, and `Certify` replays `rewrites` forward from the quoted source `ScheduleIr` — checking each rewrite's local side-condition and the resulting `Law`s — to derive the `Certified` schedule directly before `Unquote`.
+
+| Guarantee | Owner | Certified by | Boundary |
 | --- | --- | --- | --- |
-| Modeled assignment legality & realization equivalence | `verify`, `cover`, `realize` | Independent TCB | All four `Law`s, $(q, r)$ wrap, modulo bounds, loop transforms, disjoint `Envelope` cover, and `SequenceMapping` realization equivalence (`check_realization`); compiler lowering correctness beyond the modeled IR stays with Stage 2–4 diffs |
-| Floor consistency | `verify`, `analyze` | Independent TCB | $\mathrm{floor}(s) \le P_s$ on every corner and $L_k \le U_k + 1\text{ ns}$ without clamping |
+| Modeled assignment legality & realization equivalence | `certify`, `cover`, `realize` | Independent TCB | All four `Law`s, $(q, r)$ wrap, modulo bounds, 5-axis transforms, disjoint `Envelope` cover, and realization equivalence (`check_realization`); compiler lowering correctness beyond the modeled IR stays with Stage 2–4 diffs |
+| Floor consistency | `certify`, `analyze` | Independent TCB | $\mathrm{floor}(s) \le P_s$ on every corner and $L_k \le U_k + 1\text{ ns}$ without clamping |
 | Floor soundness | `floor` | Physics derivation | Realized VISA floor (`FloorScope.REALIZED`) with item-level dual-context bound and $\alpha = 0$; sound iff modeled peaks bound silicon |
 | Solver optimality | `csp`, `partition` | Solver dual check | Dual bounds come from CP-SAT; any `Unknown` topology demotes `Optimal` to `Bounded` |
 | Device performance | `timeline`, `refine` | Silicon profiler | Interval estimates subject to Stage 2–4 residuals; ranking holds on calibrated `lost_hits == 0` runs |
@@ -245,21 +276,18 @@ Every solve returns one of five explicit outcomes: `Optimal`, `Bounded`, `Proven
 - **Conservation diff:** matches work graphs by `origin` across adjacent IR stages to flag extra HBM bytes, extra barriers, transfer downgrades, and PE code overflows.
 - **Bounded calibration and classification:** `fit` adjusts `Machine` rates strictly under physical ceilings (`rate <= peak`). When a manual edit outperforms the solver, `classify` labels the cause as `WithinNoise`, `MachineError`, `CoverageGap`, `SolverGap`, or `Ambiguous` — attaching competing hypotheses and a discriminating experiment whenever noise fringes or cancelling window errors prevent a definitive call.
 
-## 7. Verification
+## 7. Certification and proof axioms
 
-Soundness ("every emitted schedule is legal and satisfies $\mathrm{floor}(s) \le P_s$") and completeness ("no faster legal schedule is excluded") run as a four-file host suite under `tests/cpu/`:
+Soundness and completeness are enforced as **six proof axioms** across the host test suite under `tests/cpu/` (`test_architecture.py`, `test_formal.py`, `test_contracts.py`, `test_completeness.py`, `test_verification.py`, `test_soundness_gates.py`, `test_capacity_gates.py`):
 
-| File | Scope |
-| --- | --- |
-| `test_architecture.py` | Layer DAG, TCB isolation (zero `ortools` in `search/`), and module hygiene gates |
-| `test_formal.py` | Exhaustive small-graph oracles, CP-SAT/verifier equivalence, and Hypothesis fuzzing |
-| `test_contracts.py` | Boundary parsers, `ScheduleMapping`/`ScheduleIr` round-trips, `TensorMapping` deltas, `cost/`, `refine/`, and CLI contracts |
-| `test_verification.py` | End-to-end verification across the four axes below |
+1. **Solver–Oracle–Certifier Equivalence:** On randomized small DAGs (including `0`-op, `0`-tick, `limit = 0`, `limit = 1`, and simultaneous same-span demands), CP-SAT matches an exhaustive oracle on feasibility and optimum, and every solution passes independent TCB `certify()`.
+2. **Resource Monotonicity:** Tightening any capacity pool (`Dm`, `DmPpn`, `Trf`, `Vrf`, `DmaFifo`, down to `0`) never expands the feasible set or lowers the optimum.
+3. **Floor Ladder Soundness:** Across single- and multi-block `Envelope`s (including `Block = 1`, `Branch`, and hoisted carries), $F_0 \le F_1 \le F_2 \le F_3 \le F_4 \le L \le U$ holds on every corner without clamping.
+4. **Per-Allocation Rounding Conservative Bound:** Modeled `DmPpn` never underestimates per-allocation page rounding under scaling, multi-output `Scaled` handles, or disjoint scratch/output lifetimes.
+5. **Bijection & Realization Equivalence:** Host tests check lossless `ScheduleMapping` round-trips, `verify_cover` guard/regime dispatch, `check_realization` (ops, units, tiles, shifts, loop domains, and guard/arm context), `ScopeChecker`, fail-closed `order_bundles` start-order lowering, `SwitchConfig` parity against Rust `route.rs`, and strict `ContractMethod` typestate; cross-repo Rust checks on `furiosa-opt-models` enforce `quote(unquote(certified)) == certified.schedule` and `cargo furiosa-opt check` (zero `*_ops.rs`) for `Run`/`Each`/`CountLe` schedules (with `IndexEq` `branch_slot` as the target `Sequencer` extension).
+6. **Physics / Compiler Separation Invariance:** `cost/` contains zero unowned physical/debt constants outside `Machine`/`Compiler`, and `cost.floor` is bit-exact invariant to any `Compiler` mutation.
 
-1. **SOTA inclusion:** concrete assignments for all six canonical schedules — Weight-in-TRF via loop interchange, Act-in-TRF, `shift = 1` cross-layer prefetch, multi-phase loop fission, DM-resident layer carry, and decode/prefill `Branch` with `HbmBus` contention — pass `verify()`.
-2. **CEGIS completeness and ambiguity:** disabling a search axis triggers `CoverageGap`, and `classify` separates all five verdicts including `Ambiguous` with competing hypotheses and a discriminating experiment. Decision fidelity is pinned directly by `ranking_accuracy` and `delta_error`.
-3. **Physics floor and compiler debt:** $\mathrm{floor}(s) \le P_s$ holds across all corners, and the floor ladder satisfies $F_0 \le F_1 \le F_2 \le F_3 \le F_4 \le U$. Relaxing DM produces a non-zero gain witness when DM binds, and adding `Compiler` reserve exposes `compiler_gap` without altering the physics floor.
-4. **Disjunctive optimality and general modulo:** `ScheduleMapping` round-trips loops, `At` phases, and `Shift` offsets losslessly, `solve` selects the faster interchanged loop order and contraction `TensorMapping`, and relative minimax regret avoids floor-ratio distortion. Breakpoint sweeps split non-monotonic sawtooth curves, and generalized $(q, r)$ wraps and finite-layer latency match across solver and verifier.
+In addition, end-to-end checks cover SOTA inclusion (all canonical schedules including Weight-in-TRF, Act-in-TRF, `shift = 1` prefetch, fission, DM carry, and decode/prefill `Branch`), CEGIS completeness and ambiguity (`CoverageGap`, `Ambiguous`, `ranking_accuracy`, `delta_error`), and disjunctive topology optimality.
 
 ## 8. Rejected alternatives
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 
+from ...cost import Shape
 from ...cost import floor as cost_floor
 from ...ir.schedule import ScheduleIr
 from ...ir.visa import VisaIr
@@ -32,16 +33,15 @@ def fast_floor(cand: Topology, base: ScheduleIr, visa: VisaIr, query: RegionQuer
     if not corners:
         return 0.0
     m, targets = query.target.machine, dict(query.corner_targets)
-    fl_sched = base if cand.splits else cand.schedule
-    ps = pg.loops.period_shape
-    return max(
-        (
-            math.floor(cost_floor(fl_sched, visa, ps(fl_sched, s), m).duration.nanoseconds)
-            / max(1, (targets.get(s) or cost_floor(base, visa, ps(base, s), m).duration).to_ticks())
-            for s in corners
-        ),
-        default=0.0,
-    )
+    fl_base = query.floor_schedule or base
+    fl_sched = fl_base if cand.splits else cand.schedule
+
+    def ratio(s: Shape) -> float:
+        num = math.floor(cost_floor(fl_sched, visa, s, m, single_period=True).duration.nanoseconds)
+        tgt = targets.get(s) or cost_floor(fl_base, visa, s, m, single_period=True).duration
+        return num / max(1, tgt.to_ticks())
+
+    return max((ratio(s) for s in corners), default=0.0)
 
 
 def program_floor(prog: pg.Program) -> float:
@@ -137,7 +137,8 @@ def floor(
     """Computes a sound topology-aware `max(F0, F1)` dimensionless lower bound."""
     f0 = fast_floor(cand, base, visa, query)
     if prog is None:
-        opts = pg.BuildOptions(None if cand.schedule is base else base, query.corner_targets)
+        fl_sched = query.floor_schedule or (None if cand.schedule is base else base)
+        opts = pg.BuildOptions(fl_sched, query.corner_targets)
         prog = pg.build(cand.schedule, visa, query.envelope, query.target, opts)
     return max(f0, program_floor(prog))
 
@@ -156,9 +157,8 @@ def solve_space(
     def get_program(cand: Topology) -> pg.Program:
         key = topology.canonical(cand)
         if key not in programs:
-            opts = pg.BuildOptions(
-                None if cand.schedule is schedule else schedule, query.corner_targets
-            )
+            fl_sched = query.floor_schedule or (None if cand.schedule is schedule else schedule)
+            opts = pg.BuildOptions(fl_sched, query.corner_targets)
             programs[key] = pg.build(cand.schedule, visa, query.envelope, query.target, opts)
         return programs[key]
 
@@ -173,7 +173,7 @@ def solve_space(
         if key in lb_cache:
             return lb_cache[key]
         f0 = f0_cache.setdefault(key, fast_floor(cand, schedule, visa, query))
-        if query.expired(0.2) and key not in programs:
+        if query.expired(0.0) and key not in programs:
             return f0
         lb_cache[key] = max(f0, program_floor(get_program(cand)))
         return lb_cache[key]
@@ -197,12 +197,12 @@ def solve_space(
         state[0] = idx + 1
         rem_b, left = query.remaining().microseconds, max(1, total - idx)
         if idx == 0:
-            base_share = rem_b if not has_alt else max(rem_b * 0.55, rem_b / left)
-            floor_b = min(query.budget.microseconds, 500_000.0)
+            base_share = rem_b if not has_alt else max(rem_b * 0.48, rem_b / left)
+            floor_b = min(query.budget.microseconds, 350_000.0)
             sub_b = Duration(max(floor_b, min(rem_b, base_share)))
         else:
-            floor_us = min(rem_b, 400_000.0 if cand.fission else 200_000.0)
-            sub_b = Duration(max(50_000.0, min(rem_b, max(floor_us, rem_b / left))))
+            floor_us = 0.0 if query.expired(0.0) else (580_000.0 if cand.fission else 250_000.0)
+            sub_b = Duration(max(50_000.0, min(max(floor_us, rem_b / left), max(floor_us, rem_b))))
         program = get_program(cand)
         match solver(program, sub_b):
             case RegionSolution() as res:
@@ -221,8 +221,9 @@ def solve_space(
                 return Invalid(reason)
 
     folded = ops.solve(
-        space, run_step, bound=bound_of, stop=lambda _: state[0] > 0 and query.expired(0.2)
-    )
+        space, run_step, bound=bound_of,
+        stop=lambda c: query.expired(0.0) or (not c.fission and query.expired(0.2)),
+    )  # fmt: skip
     if folded.invalid is not None:
         return ModelInvalid(folded.invalid), folded.funnel
     if folded.winner is None:

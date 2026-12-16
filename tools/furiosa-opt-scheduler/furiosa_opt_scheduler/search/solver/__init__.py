@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple
 
 from ...cost import Shape
-from ...ir.schedule import Branch, BranchReason, CountDecl, CrossoverReason, ScheduleIr, Step
-from ...ir.schedule.layout import Tensor
+from ...ir.schedule import (
+    Branch,
+    BranchReason,
+    CountDecl,
+    CountLe,
+    CrossoverReason,
+    ScheduleIr,
+    Step,
+)
 from ...ir.visa import VisaIr
 from ...machine import Duration, Machine
 from ..program import Assignment, AxisSplit, AxisSwap, Envelope, Target, resolve_target
@@ -22,29 +29,14 @@ from .adapt import (
     solve_region,
 )
 from .synthesize import apply_assignment
+from .synthesize.tensors import merge_regime_tensors
 
 __all__ = [
-    "Bounded",
-    "Certificate",
-    "Envelope",
-    "ModelInvalid",
-    "Optimal",
-    "Outcome",
-    "ProvenInfeasible",
-    "PrunedCandidate",
-    "RegimeProof",
-    "RegionOutcome",
-    "RegionSolution",
-    "RegretBound",
-    "Unknown",
-    "adapt",
-    "apply_assignment",
-    "compose_regimes",
-    "partition",
-    "solve",
-    "solve_region",
-    "synthesize",
-]
+    "Bounded", "Certificate", "Envelope", "ModelInvalid", "Optimal", "Outcome",
+    "ProvenInfeasible", "PrunedCandidate", "RegimeProof", "RegionOutcome", "RegionSolution",
+    "RegretBound", "Unknown", "adapt", "apply_assignment", "compose_regimes", "partition",
+    "solve", "solve_region", "synthesize",
+]  # fmt: skip
 
 
 def compose_regimes(regimes: tuple[partition.Regime, ...]) -> tuple[Step, ...]:
@@ -71,15 +63,18 @@ def compose_regimes(regimes: tuple[partition.Regime, ...]) -> tuple[Step, ...]:
             return group[0].schedule.body
         cands: list[
             tuple[
-                str, int, BranchReason, tuple[partition.Regime, ...], tuple[partition.Regime, ...]
+                str, int, BranchReason, str | None,
+                tuple[partition.Regime, ...], tuple[partition.Regime, ...],
             ]
-        ] = []
+        ] = []  # fmt: skip
         seen_cuts: set[tuple[str, int]] = set()
         for reg in group:
-            for axis, th, reason in reg.boundaries:
-                if (axis, th) not in seen_cuts and (found := try_split(group, axis, th)):
-                    seen_cuts.add((axis, th))
-                    cands.append((axis, th, reason, found[0], found[1]))
+            for mk in reg.boundaries:
+                ax, th, rsn = mk[0], mk[1], mk[2]
+                cnt = mk[3] if len(mk) == 4 else None
+                if (ax, th) not in seen_cuts and (found := try_split(group, ax, th)):
+                    seen_cuts.add((ax, th))
+                    cands.append((ax, th, rsn, cnt, found[0], found[1]))
             for entry in reg.envelope.axes:
                 th = entry.span.stop - 1
                 if (entry.axis, th) not in seen_cuts and (
@@ -89,21 +84,19 @@ def compose_regimes(regimes: tuple[partition.Regime, ...]) -> tuple[Step, ...]:
                     reason = reg.boundary or CrossoverReason(
                         low_label=f"{entry.axis}<={th}", high_label=f"{entry.axis}>{th}"
                     )
-                    cands.append((entry.axis, th, reason, found[0], found[1]))
+                    cands.append((entry.axis, th, reason, None, found[0], found[1]))
         if not cands:
             raise ValueError("regimes do not form a valid binary guillotine partition")
-        axis, threshold, reason, left, right = min(
-            cands, key=lambda c: (abs(len(c[3]) - len(c[4])), max(len(c[3]), len(c[4])))
+        axis, threshold, reason, count, left, right = min(
+            cands, key=lambda c: (abs(len(c[4]) - len(c[5])), max(len(c[4]), len(c[5])))
         )
+        guard = CountLe(axis=axis, threshold=threshold, count=count) if count is not None else None
         return (
             Branch(
-                axis=axis,
-                threshold=threshold,
-                reason=reason,
-                then_body=build_tree(left),
-                else_body=build_tree(right),
+                axis=axis, threshold=threshold, reason=reason, guard=guard,
+                then_body=build_tree(left), else_body=build_tree(right),
             ),
-        )
+        )  # fmt: skip
 
     return build_tree(regimes)
 
@@ -128,16 +121,12 @@ def solve(
     if len(regimes) == 1:
         out_schedule = regimes[0].schedule
     else:
-        body = compose_regimes(regimes)
-        seen = {t.name for t in schedule.tensors}
-        extra: list[Tensor] = []
+        merged_t, patched_s = merge_regime_tensors(schedule, tuple(r.schedule for r in regimes))
+        patched_r = tuple(replace(r, schedule=s) for r, s in zip(regimes, patched_s, strict=True))
+        body = compose_regimes(patched_r)
         seen_c = {(c.axis, c.name) for c in schedule.counts}
         extra_c: list[CountDecl] = []
         for reg in regimes:
-            for tensor in reg.schedule.tensors:
-                if tensor.name not in seen:
-                    seen.add(tensor.name)
-                    extra.append(tensor)
             for decl in reg.schedule.counts:
                 if (decl.axis, decl.name) not in seen_c:
                     seen_c.add((decl.axis, decl.name))
@@ -145,7 +134,7 @@ def solve(
         out_schedule = schedule.model_copy(
             update={
                 "counts": (*schedule.counts, *extra_c),
-                "tensors": (*schedule.tensors, *extra),
+                "tensors": merged_t,
                 "body": body,
             }
         )

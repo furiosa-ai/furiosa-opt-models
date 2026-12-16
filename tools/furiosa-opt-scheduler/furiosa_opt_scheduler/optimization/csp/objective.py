@@ -15,14 +15,9 @@ if TYPE_CHECKING:
     from . import CspCapacity, CspShapeResult, CspSpec
 
 __all__ = [
-    "ObjectiveTarget",
-    "ScaledCap",
-    "SolveBounds",
-    "add_objective",
-    "compact_asap",
-    "extract_shapes",
-    "peak_over",
-]
+    "ObjectiveTarget", "ScaledCap", "SolveBounds",
+    "add_objective", "compact_asap", "extract_shapes", "peak_over",
+]  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,40 +27,37 @@ class ScaledCap:
     limit: int
     static_load: int
     local_demands: dict[int, int]
-    span_demands: tuple[tuple[int | None, tuple[int, ...], int], ...]
+    span_demands: tuple[tuple[int | None, tuple[int, ...], tuple[int, ...], int], ...]
     by_begin: dict[int, tuple[tuple[tuple[int, ...], int], ...]]
 
-    @classmethod
-    def from_rule(cls, rule: CspCapacity, picks: Sequence[int]) -> ScaledCap:
-        """Pre-scales one `limit > 1` capacity constraint using `capacity.py` GCD rounding."""
+    @staticmethod
+    def from_rule(rule: CspCapacity, picks: Sequence[int]) -> ScaledCap:
+        """Pre-scales one `limit > 1` capacity constraint using exact `math.gcd` scaling."""
         g = math.gcd(rule.limit, *(d.amount for d in rule.demands if d.amount > 0)) or 1
-        g = (rule.limit + 65535) // 65536 if rule.limit // g > 65536 else g
         static_load, local_map = 0, dict[int, int]()
-        span_map: dict[tuple[int | None, tuple[int, ...]], int] = {}
+        span_map: dict[tuple[int | None, tuple[int, ...], tuple[int, ...]], int] = {}
         for d in rule.demands:
             if d.amount <= 0 or (
                 d.choice is not None and d.owner is not None and d.choice != picks[d.owner]
             ):
                 continue
-            amt = (d.amount + g - 1) // g
+            amt = d.amount // g
             if d.is_static:
                 static_load += amt
-            elif d.begin is not None and d.ends == (d.begin,):
+            elif not d.begins and d.begin is not None and d.ends == (d.begin,):
                 local_map[d.begin] = local_map.get(d.begin, 0) + amt
             else:
-                span_map[(d.begin, d.ends)] = span_map.get((d.begin, d.ends), 0) + amt
-        spans = tuple((b, es, a) for (b, es), a in span_map.items())
+                key = (d.begin, d.begins, d.ends)
+                span_map[key] = span_map.get(key, 0) + amt
+        spans = tuple((b, bs, es, a) for (b, bs, es), a in span_map.items())
         grouped: dict[int, list[tuple[tuple[int, ...], int]]] = {}
-        for beg, es, amt in spans:
-            if beg is not None:
+        for beg, bs, es, amt in spans:
+            if beg is not None and not bs:
                 grouped.setdefault(beg, []).append((es, amt))
-        return cls(
-            rule.limit // g,
-            static_load,
-            local_map,
-            spans,
+        return ScaledCap(
+            rule.limit // g, static_load, local_map, spans,
             {k: tuple(v) for k, v in grouped.items()},
-        )
+        )  # fmt: skip
 
 
 def peak_over(intervals: Sequence[tuple[int, int, int]]) -> int:
@@ -104,14 +96,9 @@ class ObjectiveTarget:
 
 
 def add_objective(
-    model: cp_model.CpModel,
-    spec: CspSpec,
-    mv: ModelVars,
-    floors: Sequence[int],
-) -> ObjectiveTarget:
-    """Adds minimax regret `z` with a sub-tick tie-breaker against unnecessary compute cuts."""
-    cut_ops = spec.cut_ops
-    tie_scale = sum(max(spec.choice_shift_max[i], default=0) for i in cut_ops) + 1
+    model: cp_model.CpModel, spec: CspSpec, mv: ModelVars, floors: Sequence[int],
+) -> ObjectiveTarget:  # fmt: skip
+    """Adds primary minimax regret `z` (steady-state period or finite-execution latency)."""
     outer_smax = max(
         (
             max(spec.choice_shift_max[i], default=0)
@@ -134,7 +121,6 @@ def add_objective(
         any_shift = model.new_bool_var("any_shift")
         model.add(sum(outer_shifts) >= any_shift)
         model.add(sum(outer_shifts) <= len(outer_shifts) * outer_smax * any_shift)
-
         shift_lits: dict[tuple[int, int], cp_model.IntVar] = {}
         for i in range(spec.num_ops):
             op_smax = 0 if i in spec.inner_shift_ops else max(spec.choice_shift_max[i], default=0)
@@ -144,7 +130,6 @@ def add_objective(
                 model.add(mv.shifts[i] == sum(k * lit for k, lit in enumerate(row)))
                 for k, lit in enumerate(row):
                     shift_lits[(i, k)] = lit
-
         z_max = max(
             spec.scale,
             *(
@@ -154,8 +139,7 @@ def add_objective(
         )
         z = model.new_int_var(0, z_max, "Z")
         for s in range(spec.num_shapes):
-            hor = mv.horizons[s]
-            per_s = mv.periods[s]
+            hor, per_s = mv.horizons[s], mv.periods[s]
             pro = model.new_int_var(0, outer_smax * hor, f"pro_{s}")
             epi = model.new_int_var(0, hor, f"epi_{s}")
             model.add(pro <= outer_smax * hor * any_shift)
@@ -173,70 +157,90 @@ def add_objective(
                         add_eq_if(model, sp, k * per_s, shift_lits[(i, k)], op_smax * hor)
                     model.add(pro >= sp - mv.starts[(i, s)])
                     model.add(epi >= mv.ends[(i, s)] - sp)
-            total_s = pro + (layers - 1) * per_s + epi
-            model.add(total_s * spec.scale <= z * (layers * floors[s]))
-    if tie_scale > 1:
-        model.minimize(z * tie_scale + sum(mv.shifts[i] for i in cut_ops))
-    else:
-        model.minimize(z)
-    return ObjectiveTarget(z, tie_scale)
+            model.add((pro + (layers - 1) * per_s + epi) * spec.scale <= z * (layers * floors[s]))
+    if spec.cut_ops:
+        any_cut, cut_sum = model.new_bool_var("any_cut"), sum(mv.shifts[i] for i in spec.cut_ops)
+        max_c = sum(max(spec.choice_shift_max[i], default=0) for i in spec.cut_ops)
+        model.add(cut_sum >= any_cut)
+        model.add(cut_sum <= max_c * any_cut)
+        model.minimize(z * 2 + any_cut)
+        return ObjectiveTarget(z, 2)
+    model.minimize(z)
+    return ObjectiveTarget(z, 1)
 
 
 def compact_asap(
-    model: cp_model.CpModel,
-    spec: CspSpec,
-    mv: ModelVars,
-    z: cp_model.IntVar,
-    first: cp_model.CpSolver,
-) -> cp_model.CpSolver:
-    """Pins optimal regret and per-shape periods, then minimizes shifts, durations, and starts."""
-    p_vals = [int(first.value(mv.periods[s])) for s in range(spec.num_shapes)]
-    model.add(z <= int(first.value(z)))
-    if spec.metric is ObjectiveMetric.STEADY_STATE_PERIOD:
-        for s, val in enumerate(p_vals):
-            model.add(mv.periods[s] <= val)
-    cut_ops = spec.cut_ops
-    if cut_ops:
-        cap = sum(int(first.value(mv.shifts[i])) for i in cut_ops)
-        model.add(sum(mv.shifts[i] for i in cut_ops) <= cap)
-    for i in range(spec.num_ops):
-        model.add_hint(mv.choices[i], int(first.value(mv.choices[i])))
-        model.add_hint(mv.shifts[i], int(first.value(mv.shifts[i])))
+    model: cp_model.CpModel, spec: CspSpec, mv: ModelVars,
+    z: cp_model.IntVar, first: cp_model.CpSolver,
+) -> cp_model.CpSolver:  # fmt: skip
+    """Runs lexicographic `sum(shifts)`, `sum(start | shift==0)`, and `sum(start)` at `z <= z*`."""
+
+    def seed_hints(solver: cp_model.CpSolver) -> None:
+        model.clear_hints()
+        for i in range(spec.num_ops):
+            model.add_hint(mv.choices[i], int(solver.value(mv.choices[i])))
+            model.add_hint(mv.shifts[i], int(solver.value(mv.shifts[i])))
+            for s in range(spec.num_shapes):
+                model.add_hint(mv.starts[(i, s)], int(solver.value(mv.starts[(i, s)])))
+
+    cur = first
+    model.add(z <= int(cur.value(z)))
+    step_budget = min(1.0, max(0.1, spec.budget_seconds * 0.1))
+    if spec.shift_max > 0:
+        seed_hints(cur)
+        wts = [1 if i in spec.deferred_ops else spec.num_ops + 1 for i in range(spec.num_ops)]
+        sh_obj = sum(wts[i] * mv.shifts[i] for i in range(spec.num_ops))
+        model.minimize(sh_obj)
+        s2 = configure_solver(spec.num_ops, step_budget)
+        if s2.solve(model) in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            cur = s2
         for s in range(spec.num_shapes):
-            model.add_hint(mv.starts[(i, s)], int(first.value(mv.starts[(i, s)])))
-    shift_w = sum(p_vals) * (6 * spec.num_ops + 1) + 1
-    tie: cp_model.LinearExprT = (
-        sum(mv.shifts[i] for i in cut_ops) * shift_w
-        + sum(mv.shifts) * shift_w
-        + sum(mv.periods)
-        + sum(mv.durs[(i, s)] * 4 for i in range(spec.num_ops) for s in range(spec.num_shapes))
-        + sum(
-            mv.starts[(i, s)] + mv.ends[(i, s)]
-            for i in range(spec.num_ops)
-            for s in range(spec.num_shapes)
-        )
-    )
-    model.minimize(tie)
-    sec = configure_solver(spec.num_ops, min(0.4, max(0.08, spec.budget_seconds * 0.15)))
-    return sec if sec.solve(model) in (cp_model.OPTIMAL, cp_model.FEASIBLE) else first
+            model.add(mv.periods[s] <= int(cur.value(mv.periods[s])))
+        opt_shifts = sum(int(cur.value(sh)) for sh in mv.shifts)
+        model.add(sh_obj <= sum(wts[i] * int(cur.value(mv.shifts[i])) for i in range(spec.num_ops)))
+        if opt_shifts > 0:
+            seed_hints(cur)
+            zero_terms: list[cp_model.IntVar] = []
+            for i in range(spec.num_ops):
+                op_smax = max(spec.choice_shift_max[i], default=0)
+                if op_smax == 0:
+                    zero_terms.extend(mv.starts[(i, s)] for s in range(spec.num_shapes))
+                    continue
+                sh_val, pos = int(cur.value(mv.shifts[i])), model.new_bool_var(f"sh_pos_{i}")
+                model.add(mv.shifts[i] >= pos)
+                model.add(mv.shifts[i] <= op_smax * pos)
+                model.add_hint(pos, int(sh_val > 0))
+                for s in range(spec.num_shapes):
+                    zs = model.new_int_var(0, mv.horizons[s], f"zs_{i}_{s}")
+                    model.add(zs >= mv.starts[(i, s)] - mv.horizons[s] * pos)
+                    model.add_hint(zs, 0 if sh_val > 0 else int(cur.value(mv.starts[(i, s)])))
+                    zero_terms.append(zs)
+            model.minimize(sum(zero_terms))
+            s2b = configure_solver(spec.num_ops, step_budget)
+            if s2b.solve(model) in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                cur = s2b
+                model.add(sum(zero_terms) <= sum(int(cur.value(t)) for t in zero_terms))
+    else:
+        for s in range(spec.num_shapes):
+            model.add(mv.periods[s] <= int(cur.value(mv.periods[s])))
+    seed_hints(cur)
+    model.minimize(sum(mv.starts.values()))
+    s3 = configure_solver(spec.num_ops, step_budget)
+    return s3 if s3.solve(model) in (cp_model.OPTIMAL, cp_model.FEASIBLE) else cur
 
 
 def extract_shapes(
-    spec: CspSpec,
-    mv: ModelVars,
-    solver: cp_model.CpSolver,
-    shape_cls: type[CspShapeResult],
-) -> tuple[tuple[int, ...], tuple[int, ...], tuple[CspShapeResult, ...]]:
+    spec: CspSpec, mv: ModelVars, solver: cp_model.CpSolver, shape_cls: type[CspShapeResult],
+) -> tuple[tuple[int, ...], tuple[int, ...], tuple[CspShapeResult, ...]]:  # fmt: skip
     """Reads solved `(choices, shifts, shapes)` tuples from a solved CP-SAT instance."""
     choices = tuple(int(solver.value(mv.choices[i])) for i in range(spec.num_ops))
     shifts = tuple(int(solver.value(mv.shifts[i])) for i in range(spec.num_ops))
     shapes = tuple(
         shape_cls(
-            shape=s,
-            period=int(solver.value(mv.periods[s])),
-            starts=tuple(int(solver.value(mv.starts[(i, s)])) for i in range(spec.num_ops)),
-            ends=tuple(int(solver.value(mv.ends[(i, s)])) for i in range(spec.num_ops)),
+            s, int(solver.value(mv.periods[s])),
+            tuple(int(solver.value(mv.starts[(i, s)])) for i in range(spec.num_ops)),
+            tuple(int(solver.value(mv.ends[(i, s)])) for i in range(spec.num_ops)),
         )
         for s in range(spec.num_shapes)
-    )
+    )  # fmt: skip
     return choices, shifts, shapes

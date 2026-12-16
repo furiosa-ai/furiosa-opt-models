@@ -142,6 +142,7 @@ class Parameters:
     choices: tuple[tuple[Choice, ...], ...]
     shapes: tuple[tuple[Shape, Floor], ...]
     machine: Machine
+    compiler: Compiler = field(default_factory=Compiler)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,6 +158,7 @@ class Operation:
     legal_units: tuple[ComputeUnit, ...]
     role: OpRole = OpRole.COMPUTE
     inner_shift: bool = False
+    tiled_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

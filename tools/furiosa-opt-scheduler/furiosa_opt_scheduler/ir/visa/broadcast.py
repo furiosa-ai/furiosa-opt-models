@@ -15,23 +15,26 @@ if TYPE_CHECKING:
     from .schema import RawVisaShape
 
 __all__ = [
-    "ParsedBroadcast",
-    "Placement",
-    "RawBroadcastBody",
-    "RawBroadcastSpec",
-    "RawVeArgs",
-    "RawVeSignature",
-    "RawVruArgs",
-    "RawVruNode",
-    "RawVruOperand",
-    "RemapLayout",
-    "parse_broadcast",
-]
+    "ParsedBroadcast", "Placement", "RawBroadcastBody", "RawBroadcastSpec",
+    "RawContractionArgs", "RawTransposeArgs", "RawVeArgs", "RawVeSignature",
+    "RawVruArgs", "RawVruNode", "RawVruOperand", "RemapLayout", "parse_broadcast",
+]  # fmt: skip
 
 SLICES_PER_PE = 64
 SLICES_PER_CLUSTER = 256
 PES_PER_CLUSTER = 4
 CHIP_CLUSTERS = 2
+BROADCAST_LABELS: dict[str, tuple[str, bool]] = {
+    "Broadcast1": ("Broadcast1", True),
+    "Dim1Broadcast": ("Broadcast1", True),
+    "TransposedBroadcast1": ("TransposedBroadcast1", True),
+    "TransposedDim1Broadcast": ("TransposedBroadcast1", True),
+    "Broadcast01": ("Broadcast01", True),
+    "Dim0Broadcast": ("Broadcast01", True),
+    "Transpose": ("Transpose", False),
+    "InterTranspose": ("InterTranspose", True),
+    "CustomBroadcast": ("CustomBroadcast", False),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,14 +97,16 @@ class RawBroadcastSpec(InputModel):
             ("Broadcast01", self.broadcast01, True),
             ("Broadcast01", self.dim0, True),
             ("Transpose", self.transpose, False),
-            ("InterTranspose", self.inter_transpose, False),
+            ("InterTranspose", self.inter_transpose, True),
             ("CustomBroadcast", self.custom, False),
         )
         for label, body, use_s0 in tagged:
             if body is not None:
                 return body.resolve(label, use_slice0=use_s0)
-        label = self.kind or "Switch"
-        use_s0 = "Broadcast" in label and "Custom" not in label
+        raw_kind = self.kind or "Switch"
+        label, use_s0 = BROADCAST_LABELS.get(
+            raw_kind, (raw_kind, "Broadcast" in raw_kind and "Custom" not in raw_kind)
+        )
         flat = RawBroadcastBody(
             slice0=self.slice0, slice1=self.slice1, ring_size=self.ring_size,
             dim0_volume=self.dim0_volume, dim1_volume=self.dim1_volume,
@@ -110,10 +115,12 @@ class RawBroadcastSpec(InputModel):
 
 
 def parse_broadcast(raw: str | RawBroadcastSpec) -> ParsedBroadcast:
-    """Parses string or structured `broadcast_kind` into `ParsedBroadcast`."""
-    return (
-        raw.resolve() if isinstance(raw, RawBroadcastSpec) else ParsedBroadcast(str(raw), 1, None)
-    )
+    """Parses string or structured `broadcast_kind` into canonical `ParsedBroadcast`."""
+    if isinstance(raw, RawBroadcastSpec):
+        return raw.resolve()
+    text = str(raw)
+    label, _ = BROADCAST_LABELS.get(text, (text, False))
+    return ParsedBroadcast(label, 1, None)
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +215,19 @@ class RawVruArgs(InputModel):
         return any(
             ob.rhs == "AdjacentSlice" for node in self.nodes for ob in node.operands_per_branch
         )
+
+
+class RawContractionArgs(InputModel):
+    input_shape: RawVisaShape | None = None
+    computation_shape: RawVisaShape | None = None
+    output_shape: RawVisaShape | None = None
+    input_element_type: str = "Int8"
+
+
+class RawTransposeArgs(InputModel):
+    input_shape: RawVisaShape | None = None
+    te_input_shape: RawVisaShape | None = None
+    element_type: str = ""
 
 
 class RawVeSignature(InputModel):

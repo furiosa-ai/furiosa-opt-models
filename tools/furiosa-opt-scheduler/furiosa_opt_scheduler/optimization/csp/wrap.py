@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from ortools.sat.python import cp_model
 
-from .modulo import ModelVars, WrapKey, choice_demand, enforce_if
+from .modulo import ModelVars, WrapKey, choice_demand, enforce_if, span_start
 
 __all__ = ["WrapSpec", "add_exact_wrap"]
 
@@ -31,7 +31,7 @@ def add_exact_wrap(
     key = wrap.key
     s = key.shape
     per_s, hor = mv.periods[s], mv.horizons[s]
-    a_var = mv.starts[(key.begin, s)] if key.begin is not None else model.new_constant(0)
+    a_var = span_start(model, key, mv, f"wa_{tag}")
     max_m = max(0, wrap.producer_shift_max + key.distance)
 
     if (

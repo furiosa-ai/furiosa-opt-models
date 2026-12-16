@@ -180,7 +180,9 @@ def diff(
         for origin in sorted(upper_engines.keys() & lower_engines.keys())
         if upper_engines[origin] != lower_engines[origin]
     )
-    limit = compiler.code_budget(machine) if compiler is not None else machine.chip.cluster.pe.code
+    _ = compiler
+    pe = machine.chip.cluster.pe
+    limit = pe.slices * pe.sram.dm
     overflow_pes = (
         tuple(
             CodeOverflow(pe_idx, text_size, limit)

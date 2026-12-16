@@ -12,10 +12,10 @@ from pydantic import ValidationError
 from ...result import Err, Ok, Result
 from ...structures import break_cycles
 from ..schema import ParseError
-from ..work import Allocation, Dpe, Edge, Graph, Item, MemorySpace, Ve
+from ..work import Allocation, Edge, Graph, Item, MemorySpace
 from .liveness import DmLive
 from .schema import RawVisaDocument
-from .span import CallerSpan, OriginKey, lookup_origin, pick_callsite, resolve_source_origins
+from .span import CallerSpan, OriginKey, lookup_origin, match_run_origins, pick_callsite
 from .walk import WalkState
 
 if TYPE_CHECKING:
@@ -51,19 +51,18 @@ class VisaIr:
     dm_lives: tuple[DmLive, ...] = ()
     origin_peak_ppns: dict[str, int] = field(default_factory=dict)
     pinned_outer_ppns: int = 0
+    item_outer_trips: tuple[int, ...] = ()
+    origin_tiles: dict[str, int] = field(default_factory=dict)
+    origin_peak_trf: dict[str, int] = field(default_factory=dict)
+    origin_peak_vrf: dict[str, int] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.pinned_outer_ppns < 0:
-            raise ValueError(f"pinned_outer_ppns must be non-negative: {self.pinned_outer_ppns!r}")
-        if any(val < 0 for val in self.origin_peak_ppns.values()):
-            raise ValueError("origin_peak_ppns values must be non-negative")
+        if self.pinned_outer_ppns < 0 or any(v < 0 for v in self.origin_peak_ppns.values()):
+            raise ValueError("PPN counts must be non-negative")
 
     @classmethod
     def load(
-        cls,
-        path: Path,
-        *,
-        origin_map: Mapping[OriginKey, str] | None = None,
+        cls, path: Path, *, origin_map: Mapping[OriginKey, str] | None = None
     ) -> Result[VisaIr, ParseError]:
         """Loads `--dump-visa` JSON, optionally mapping `(caller_file, line)` onto `Run.named`."""
         return load(path, origin_map=origin_map)
@@ -71,6 +70,30 @@ class VisaIr:
     def by_origin(self, origin: str) -> tuple[Item, ...]:
         """Returns lowered items for `origin`."""
         return tuple(item for item in self.graph.items if item.origin == origin)
+
+    def outer_trips_of(self, index: int) -> int:
+        """Returns single-origin top-level `For` trip scale for `graph.items[index]`."""
+        return self.item_outer_trips[index] if index < len(self.item_outer_trips) else 1
+
+    def tile_of(self, origin: str) -> int | None:
+        """Returns dumped tile width for `origin` from VISA `Tile<N>` shape symbols."""
+        if (found := self.origin_tiles.get(origin)) is not None:
+            return found
+        return next(
+            (
+                int(ax[4:]) for a in self.graph.allocations if a.origin == origin
+                for ax in a.axes if ax.startswith("Tile") and ax[4:].isdigit() and int(ax[4:]) > 0
+            ), None,
+        )  # fmt: skip
+
+    def items_for(self, origin: str, *, normalize_outer: bool = False) -> tuple[Item, ...]:
+        """Returns lowered items for `origin`, optionally normalizing single-origin outer `For`s."""
+        return tuple(
+            item.scale(1.0 / div) if (div := self.outer_trips_of(idx) if normalize_outer else 1) > 1
+            else item
+            for idx, item in enumerate(self.graph.items)
+            if item.origin == origin
+        )  # fmt: skip
 
     def group_allocs(
         self, region: MemorySpace = MemorySpace.DM
@@ -94,38 +117,46 @@ class VisaIr:
             or ((orig := CallerSpan.parse(item.origin)) is not None and orig.matches(file, line))
         )
 
-    def rebind(self, origin_map: Mapping[OriginKey, str]) -> VisaIr:
+    def rebind(
+        self,
+        origin_map: Mapping[OriginKey, str],
+        *,
+        drop_origins: frozenset[str] = frozenset(),
+    ) -> VisaIr:
         """Rebinds items, edges, allocations, and SSA DM liveness via `origin_map`."""
-        targets = tuple(
-            (
-                item,
-                lookup_origin(
-                    item.origin,
-                    self.caller_spans[idx] if idx < len(self.caller_spans) else (),
-                    origin_map,
-                )
-                or item.origin,
-            )
-            for idx, item in enumerate(self.graph.items)
-        )
         old_to_new: dict[str, str] = {}
-        for item, target in targets:
+        new_items, new_spans, new_trips = (
+            list[Item](), list[tuple[CallerSpan, ...]](), list[int](),
+        )  # fmt: skip
+        for idx, item in enumerate(self.graph.items):
+            spans = self.caller_spans[idx] if idx < len(self.caller_spans) else ()
+            target = lookup_origin(item.origin, spans, origin_map) or item.origin
             old_to_new.setdefault(item.origin, target)
-        new_items = tuple(replace(item, origin=target) for item, target in targets)
-        new_edges = acyclic_edges(
-            tuple(
-                Edge(
-                    old_to_new.get(e.source, e.source), old_to_new.get(e.target, e.target), e.reason
-                )
-                for e in self.graph.edges
-            )
-        )
+            if item.origin in drop_origins:
+                continue
+            new_items.append(replace(item, origin=target))
+            if self.caller_spans:
+                new_spans.append(spans)
+            if self.item_outer_trips:
+                new_trips.append(self.outer_trips_of(idx))
+        new_edges = acyclic_edges(tuple(
+            Edge(old_to_new.get(e.source, e.source), old_to_new.get(e.target, e.target), e.reason)
+            for e in self.graph.edges
+        ))  # fmt: skip
 
         def map_orig(orig: str) -> str:
             return old_to_new.get(orig) or lookup_origin(orig, (), origin_map) or orig
 
-        new_allocs = tuple(replace(a, origin=map_orig(a.origin)) for a in self.graph.allocations)
-        new_lives = DmLive.rebind_all(self.dm_lives, old_to_new, origin_map, self.function)
+        new_allocs = tuple(
+            replace(a, origin=map_orig(a.origin))
+            for a in self.graph.allocations
+            if a.origin not in drop_origins
+        )
+        kept_lives = (
+            tuple(lv for lv in self.dm_lives if lv.origin not in drop_origins)
+            if drop_origins else self.dm_lives
+        )  # fmt: skip
+        new_lives = DmLive.rebind_all(kept_lives, old_to_new, origin_map, self.function)
 
         def remap_dm(table: Mapping[str, int]) -> dict[str, int]:
             remapped: dict[str, int] = {}
@@ -134,15 +165,16 @@ class VisaIr:
                 remapped[tgt] = max(remapped.get(tgt, 0), val)
             return remapped
 
-        if new_lives:
-            new_peak, new_out = DmLive.origin_dm(new_lives, self.function)
-        else:
-            new_peak = remap_dm(self.origin_peak_dm)
-            new_out = remap_dm(self.origin_output_dm)
+        new_peak, new_out = (
+            DmLive.origin_dm(new_lives, self.function)
+            if new_lives
+            else (remap_dm(self.origin_peak_dm), remap_dm(self.origin_output_dm))
+        )
         return VisaIr(
-            self.function, self.chips, Graph(new_items, new_edges, new_allocs),
-            self.caller_spans, new_peak, new_out, new_lives,
-            remap_dm(self.origin_peak_ppns), self.pinned_outer_ppns,
+            self.function, self.chips, Graph(tuple(new_items), new_edges, new_allocs),
+            tuple(new_spans), new_peak, new_out, new_lives, remap_dm(self.origin_peak_ppns),
+            self.pinned_outer_ppns, tuple(new_trips), remap_dm(self.origin_tiles),
+            remap_dm(self.origin_peak_trf), remap_dm(self.origin_peak_vrf),
         )  # fmt: skip
 
     def join(
@@ -150,70 +182,38 @@ class VisaIr:
         runs: Sequence[Run],
         *,
         origin_map: Mapping[OriginKey, str] | None = None,
+        allow_positional: bool = True,
     ) -> VisaIr:
-        """Joins commands onto `runs` by explicit `origin`, `origin_map`, or ordered spans."""
+        """Joins commands onto `runs` by stripped name/source binding, or ordered fallback."""
         base = self.rebind(origin_map) if origin_map else self
-        known = {r.named for r in runs} | {r.bind for r in runs}
-        if not runs or any(item.origin in known for item in base.graph.items):
+        if not runs:
             return base
-        has_span = bool(self.caller_spans and any(self.caller_spans))
+        uniq: dict[str, tuple[CallerSpan, ...]] = {}
+        for idx, item in enumerate(base.graph.items):
+            if item.origin not in uniq:
+                uniq[item.origin] = base.caller_spans[idx] if idx < len(base.caller_spans) else ()
+        matched, dropped = match_run_origins(
+            tuple(uniq.items()), tuple((r.named, r.bind) for r in runs)
+        )
+        if matched:
+            if not dropped and all(matched[k] == k for k in matched):
+                return base
+            return base.rebind(matched, drop_origins=dropped)
+        if not allow_positional:
+            return base
+        has_span = any(base.caller_spans)
         seq_seen = tuple(
-            dict.fromkeys(
-                item.origin
-                for idx, item in enumerate(base.graph.items)
-                if (
-                    picked := pick_callsite(
-                        self.caller_spans[idx] if idx < len(self.caller_spans) else ()
-                    )
-                )
-                is not None
-                and picked.via_sequencer
-            )
-        )
-        all_seen = tuple(
-            dict.fromkeys(
-                item.origin for item in base.graph.items if has_span or ":" in item.origin
-            )
-        )
-        seen = seq_seen or all_seen
+            orig for orig, sp in uniq.items()
+            if (picked := pick_callsite(sp)) is not None and picked.via_sequencer
+        )  # fmt: skip
+        seen = seq_seen or tuple(o for o in uniq if has_span or ":" in o)
         if not seen:
             return base
-        if src_map := resolve_source_origins(seen, runs):
-            live_o = frozenset(lv.origin for lv in base.dm_lives)
-            wins: dict[str, tuple[str, tuple[int, int, int]]] = {}
-            for orig, tgt in src_map.items():
-                its = base.by_origin(orig)
-                wt = sum(
-                    it.macs if isinstance(it, Dpe) else it.ops if isinstance(it, Ve)
-                    else it.bytes_count for it in its
-                )  # fmt: skip
-                rk = (int(orig in live_o), wt, len(its))
-                if tgt not in wins or rk > wins[tgt][1]:
-                    wins[tgt] = (orig, rk)
-            keep = frozenset(o for o, _ in wins.values())
-            dropped = frozenset(orig for orig in src_map if orig not in keep)
-            if dropped:
-                kp = tuple(
-                    (it, base.caller_spans[i] if i < len(base.caller_spans) else ())
-                    for i, it in enumerate(base.graph.items) if it.origin not in dropped
-                )  # fmt: skip
-                k_sp = tuple(p[1] for p in kp) if base.caller_spans else ()
-                k_al = tuple(a for a in base.graph.allocations if a.origin not in dropped)
-                base = replace(
-                    base, graph=Graph(tuple(p[0] for p in kp), base.graph.edges, k_al),
-                    caller_spans=k_sp,
-                )  # fmt: skip
-            return base.rebind({o: t for o, t in src_map.items() if o in keep})
-        auto_map: dict[OriginKey, str] = {
-            orig: runs[min(i, len(runs) - 1)].named for i, orig in enumerate(seen)
-        }
-        return base.rebind(auto_map)
+        return base.rebind({orig: runs[min(i, len(runs) - 1)].named for i, orig in enumerate(seen)})
 
 
 def load(
-    path: Path,
-    *,
-    origin_map: Mapping[OriginKey, str] | None = None,
+    path: Path, *, origin_map: Mapping[OriginKey, str] | None = None
 ) -> Result[VisaIr, ParseError]:
     """Loads compiler `--dump-visa` JSON and projects it onto `ir.work.Graph` and SSA DM peaks."""
     try:
@@ -234,6 +234,8 @@ def load(
         return Err(ParseError(path, str(exc)))
     dm_lives = st.live.finalize()
     peak_dm, output_dm = DmLive.origin_dm(dm_lives, fn_name)
+    peak_trf = DmLive.origin_dm(tuple(lv.as_slice() for lv in st.trf_live.finalize()), fn_name)[0]
+    peak_vrf = DmLive.origin_dm(tuple(lv.as_slice() for lv in st.vrf_live.finalize()), fn_name)[0]
     peak_ppns = (
         {lookup_origin(k, (), origin_map) or k: v for k, v in doc.origin_peak_ppns.items()}
         if origin_map
@@ -241,6 +243,7 @@ def load(
     )
     graph = Graph(tuple(st.items), acyclic_edges(st.edges), tuple(st.allocs))
     return Ok(VisaIr(
-        fn_name, chips, graph, tuple(st.spans), peak_dm, output_dm,
-        dm_lives, peak_ppns, doc.pinned_outer_ppns,
+        fn_name, chips, graph, tuple(st.spans), peak_dm, output_dm, dm_lives,
+        peak_ppns, doc.pinned_outer_ppns, tuple(st.item_outer_trips), st.origin_tiles,
+        peak_trf, peak_vrf,
     ))  # fmt: skip

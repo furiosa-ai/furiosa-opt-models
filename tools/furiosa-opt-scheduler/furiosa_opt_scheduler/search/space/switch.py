@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping as PyMapping
 from dataclasses import dataclass
 
-from ...ir.mapping import Broadcast, Mapping, Pair
+from ...ir.mapping import Broadcast, Mapping, Padding, Pair
 from ...ir.schedule import layout as ly
 from ...machine import Machine
 
@@ -40,50 +40,66 @@ def configs(
     dst_slice_sz = max(1, target_slice.allocated(sizes))
     src_out_sz, src_in_sz = max(1, src_out.allocated(sizes)), max(1, src_in.allocated(sizes))
     dst_out_sz, dst_in_sz = max(1, dst_out.allocated(sizes)), max(1, dst_in.allocated(sizes))
+    src_elem_sz, dst_elem_sz = (
+        max(1, source_elem.allocated(sizes)),
+        max(1, target_elem.allocated(sizes)),
+    )
+    dst_elem_axes = target_elem.axes()
     fits = dst_slice_sz <= cluster_slices
     found: list[tuple[ly.SwitchConfig, int]] = []
+
+    def real_axis(m: Mapping) -> bool:
+        return (
+            not isinstance(m, Padding | Broadcast)
+            and bool(m.axes())
+            and (not isinstance(m, Pair) or (real_axis(m.left) and real_axis(m.right)))
+        )
+
+    def expands_time(moved: Mapping, ratio: int) -> bool:
+        return (
+            ratio > 1
+            and dst_elem_sz == ratio * src_elem_sz
+            and real_axis(moved)
+            and moved.axes() <= dst_elem_axes
+        )
 
     if dst_out == src_out and dst_in == src_in and src_slice_sz == dst_slice_sz and fits:
         found.append((ly.Forwarding(), 1))
 
     if (
         isinstance(dst_out, Broadcast)
-        and dst_out.size > 1
         and dst_in == src_in
         and src_out_sz <= dst_out.size
         and dst_out.size * dst_in_sz <= cluster_slices
+        and expands_time(src_out, dst_out.size)
     ):
         found.append(
             (ly.Broadcast1(slice1=dst_out.size, slice0=dst_in_sz), min(pes, max(2, dst_out.size)))
         )
-    elif (
-        isinstance(target_slice, Broadcast)
-        and 1 < target_slice.size <= pe_slices
-        and source_slice == Broadcast(size=1)
-    ):
-        found.append(
-            (ly.Broadcast1(slice1=target_slice.size, slice0=1), min(pes, max(2, target_slice.size)))
-        )
 
-    b01_ok = (dst_out == src_out and src_in_sz <= dst_in_sz) or (
+    b01_inner = (
+        dst_out == src_out and src_in_sz <= dst_in_sz and expands_time(src_in, dst_in.size)
+        if isinstance(dst_in, Broadcast)
+        else False
+    )
+    b01_full = (
         isinstance(dst_out, Broadcast)
+        and isinstance(dst_in, Broadcast)
         and (
-            src_slice_sz == 1
-            or (
-                src_out_sz <= dst_out.size
-                and src_in_sz <= dst_in_sz
-                and source_slice.axes() <= target_elem.axes()
-            )
+            (src_out_sz <= dst_out.size and src_in_sz <= dst_in_sz)
+            if isinstance(source_slice, Pair)
+            else src_slice_sz <= dst_out.size * dst_in.size
         )
+        and expands_time(source_slice, dst_out.size * dst_in.size)
     )
     if (
         isinstance(target_slice, Pair)
         and isinstance(dst_in, Broadcast)
         and dst_in.size > 1
         and fits
-        and b01_ok
+        and (b01_inner or b01_full)
     ):
-        t0 = max(1, target_elem.allocated(sizes) // max(1, dst_in.size))
+        t0 = max(1, dst_elem_sz // max(1, dst_in.size))
         cfg = ly.Broadcast01(slice1=dst_out_sz, slice0=dst_in.size, time0=t0)
         found.append((cfg, min(pes, max(2, dst_out_sz))))
 
@@ -92,6 +108,7 @@ def configs(
         and isinstance(target_slice, Pair)
         and dst_out == src_in
         and dst_in == src_out
+        and src_elem_sz == dst_elem_sz
         and fits
     ):
         found.append(
@@ -100,11 +117,11 @@ def configs(
 
     if (
         isinstance(dst_out, Broadcast)
-        and dst_out.size > 1
         and isinstance(source_slice, Pair)
         and dst_in == src_out
         and src_in_sz <= dst_out.size
         and dst_out.size * dst_in_sz <= cluster_slices
+        and expands_time(src_in, dst_out.size)
     ):
         cfg_tb = ly.TransposedBroadcast1(slice1=dst_out.size, slice0=dst_in_sz)
         found.append((cfg_tb, min(pes, max(2, dst_out.size))))

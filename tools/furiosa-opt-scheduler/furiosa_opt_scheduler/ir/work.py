@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from typing import ClassVar, Literal
 
@@ -36,8 +36,10 @@ class MemorySpace(StrEnum):
 
     @classmethod
     def parse(cls, text: str) -> MemorySpace:
-        if (space := MEMORY_SPACE_ALIASES.get(text.strip().lower())) is not None:
-            return space
+        k = text.strip().lower()
+        alt = {"sram": cls.DM, "dram": cls.HBM}
+        if hit := alt.get(k) or next((m for m in cls if m.value.lower() == k), None):
+            return hit
         raise ValueError(f"unknown memory space: {text!r}")
 
 
@@ -59,17 +61,26 @@ class HbmDirection(StrEnum):
 
     @classmethod
     def parse(cls, text: str) -> HbmDirection:
-        if (direction := HBM_DIRECTION_ALIASES.get(text.strip().lower())) is not None:
-            return direction
+        k = text.strip().lower()
+        alt = {"load": cls.READ, "store": cls.WRITE, "scatter": cls.WRITE, "rmw": cls.RW}
+        rw = cls.RW if k in ("readwrite", "read_write") else None
+        if hit := alt.get(k) or rw or next((m for m in cls if m.value.lower() == k), None):
+            return hit
         raise ValueError(f"unknown HBM direction: {text!r}")
 
 
 def scale_count(value: int, factor: float) -> int:
     """Scales an integer work volume by `factor`, preserving exact integer multiplication."""
-    if factor in (1, 1.0) or value <= 0:
-        return max(0, value)
-    is_int = isinstance(factor, int) or (factor >= 1.0 and factor.is_integer())
-    return value * int(factor) if is_int else max(1, math.ceil(value * factor))
+    if value <= 0 or factor <= 0.0:
+        return 0
+    if isinstance(factor, int) or (factor >= 1.0 and factor.is_integer()):
+        return value * int(factor)
+    raw, near = value * factor, round(value * factor)
+    return max(1, near if abs(raw - near) <= 1e-9 * max(1.0, abs(raw)) else math.ceil(raw))
+
+
+def scale_opt(value: int | None, factor: float) -> int | None:
+    return None if value is None else scale_count(value, factor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,16 +91,15 @@ class Dpe:
     unit: ComputeUnit
     rows: int | None = None
     active_slices: int | None = None
+    axes: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def engine(self) -> Engine:
         return self.unit.engine
 
     def scale(self, factor: float) -> Dpe:
-        if factor == 1:
-            return self
-        r = None if self.rows is None else scale_count(self.rows, factor)
-        return replace(self, macs=scale_count(self.macs, factor), rows=r)
+        m, r = scale_count(self.macs, factor), scale_opt(self.rows, factor)
+        return self if factor == 1 else replace(self, macs=m, rows=r)
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,20 +109,20 @@ class Ve:
     vrf_slots: int
     unit: ComputeUnit
     inter_slice: bool = False
+    dtype: Scalar = Scalar.BF16
     slice_ops: int | None = None
     sfu_ops: int = 0
     reduce_stages: int = 0
     linear_stages: int = 1
+    axes: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def engine(self) -> Engine:
         return self.unit.engine
 
     def scale(self, factor: float) -> Ve:
-        if factor == 1:
-            return self
-        so = None if self.slice_ops is None else scale_count(self.slice_ops, factor)
-        return replace(self, ops=scale_count(self.ops, factor), slice_ops=so)
+        o, so = scale_count(self.ops, factor), scale_opt(self.slice_ops, factor)
+        return self if factor == 1 else replace(self, ops=o, slice_ops=so)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,11 +132,12 @@ class Te:
     in_rows: int
     dtype: Scalar
     slice_bytes: int | None = None
+    axes: tuple[str, ...] = field(default=(), compare=False)
     engine: ClassVar[Engine] = Engine.MAIN
 
     def scale(self, factor: float) -> Te:
         b, r = scale_count(self.bytes_count, factor), scale_count(self.in_rows, factor)
-        sb = None if self.slice_bytes is None else scale_count(self.slice_bytes, factor)
+        sb = scale_opt(self.slice_bytes, factor)
         return self if factor == 1 else replace(self, bytes_count=b, in_rows=r, slice_bytes=sb)
 
 
@@ -143,6 +154,7 @@ class Hbm:
     replicas: int = 1
     stride: int | None = None
     requests: int | None = None
+    axes: tuple[str, ...] = field(default=(), compare=False)
 
     def __post_init__(self) -> None:
         if self.channel not in (Engine.TDMA, Engine.PDMA) or self.burst < 1 or self.replicas < 1:
@@ -153,10 +165,8 @@ class Hbm:
         return self.channel
 
     def scale(self, factor: float) -> Hbm:
-        if factor == 1:
-            return self
-        r = None if self.requests is None else scale_count(self.requests, factor)
-        return replace(self, bytes_count=scale_count(self.bytes_count, factor), requests=r)
+        b, r = scale_count(self.bytes_count, factor), scale_opt(self.requests, factor)
+        return self if factor == 1 else replace(self, bytes_count=b, requests=r)
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,16 +179,16 @@ class Sram:
     burst: int = 256
     slice_bytes: int | None = None
     cross_pe: bool = False
+    unit: ComputeUnit | None = None
+    axes: tuple[str, ...] = field(default=(), compare=False)
 
     @property
     def engine(self) -> Engine:
         return Engine.SUB if self.slice_bytes and self.active_slices is None else Engine.TDMA
 
     def scale(self, factor: float) -> Sram:
-        if factor == 1:
-            return self
-        s = None if self.slice_bytes is None else scale_count(self.slice_bytes, factor)
-        return replace(self, bytes_count=scale_count(self.bytes_count, factor), slice_bytes=s)
+        b, s = scale_count(self.bytes_count, factor), scale_opt(self.slice_bytes, factor)
+        return self if factor == 1 else replace(self, bytes_count=b, slice_bytes=s)
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,6 +199,8 @@ class Switch:
     config: str
     slice0: int | None = None
     slice_bytes: int | None = None
+    unit: ComputeUnit | None = None
+    axes: tuple[str, ...] = field(default=(), compare=False)
     engine: ClassVar[Engine] = Engine.TDMA
 
     def __post_init__(self) -> None:
@@ -196,10 +208,8 @@ class Switch:
             raise ValueError(f"invalid Switch ring_size={self.ring_size}")
 
     def scale(self, factor: float) -> Switch:
-        if factor == 1:
-            return self
-        s = None if self.slice_bytes is None else scale_count(self.slice_bytes, factor)
-        return replace(self, bytes_count=scale_count(self.bytes_count, factor), slice_bytes=s)
+        b, s = scale_count(self.bytes_count, factor), scale_opt(self.slice_bytes, factor)
+        return self if factor == 1 else replace(self, bytes_count=b, slice_bytes=s)
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,6 +218,7 @@ class Link:
     bytes_count: int
     chips: int
     kind: LinkKind
+    axes: tuple[str, ...] = field(default=(), compare=False)
     engine: ClassVar[Engine] = Engine.PCIE
 
     def __post_init__(self) -> None:
@@ -236,15 +247,4 @@ class Allocation:
     allocated: int
     live: int
     axes: tuple[str, ...] = ()
-
-
-MEMORY_SPACE_ALIASES = {
-    "dm": MemorySpace.DM, "sram": MemorySpace.DM, "trf": MemorySpace.TRF, "vrf": MemorySpace.VRF,
-    "hbm": MemorySpace.HBM, "dram": MemorySpace.HBM, "spm": MemorySpace.SPM,
-}  # fmt: skip
-HBM_DIRECTION_ALIASES = {
-    "read": HbmDirection.READ, "load": HbmDirection.READ, "gather": HbmDirection.GATHER,
-    "write": HbmDirection.WRITE, "store": HbmDirection.WRITE, "scatter": HbmDirection.WRITE,
-    "rw": HbmDirection.RW, "rmw": HbmDirection.RW, "readwrite": HbmDirection.RW,
-    "read_write": HbmDirection.RW,
-}  # fmt: skip
+    slice_allocated: int = 0

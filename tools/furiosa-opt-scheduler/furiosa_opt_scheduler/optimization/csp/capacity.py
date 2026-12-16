@@ -9,15 +9,7 @@ from typing import TYPE_CHECKING
 
 from ortools.sat.python import cp_model
 
-from .modulo import (
-    ModelVars,
-    SpanKey,
-    SpanVars,
-    WrapKey,
-    choice_demand,
-    demand_table,
-    span_vars,
-)
+from .modulo import ModelVars, SpanKey, WrapKey, choice_demand, demand_table, span_vars
 from .wrap import WrapSpec, add_exact_wrap
 
 if TYPE_CHECKING:
@@ -28,26 +20,26 @@ __all__ = ["CapacityRow", "DemandGroupKey", "add_capacity"]
 
 @dataclass(frozen=True, slots=True)
 class DemandGroupKey:
-    """Key grouping capacity demands sharing `(begin, ends, owner)`."""
+    """Key grouping capacity demands sharing `(begin, ends, owner, begins)`."""
 
     begin: int | None
     ends: tuple[int, ...]
     owner: int | None
+    begins: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class CapacityRow:
-    """One grouped interval span and its constant or per-choice demand table."""
+    """One grouped interval span key and its constant or per-choice demand table."""
 
-    owner: int | None
-    span: SpanVars
+    key: DemandGroupKey
     demand: tuple[int, ...] | int
 
 
 def add_capacity(
     model: cp_model.CpModel, spec: CspSpec, rule: CspCapacity, idx: int, mv: ModelVars
 ) -> None:
-    """Translates one capacity constraint into static sum, `NoOverlap`, or scaled `Cumulative`."""
+    """Translates a capacity constraint into static sum, `NoOverlap`, or exact-GCD `Cumulative`."""
     if all(d.is_static for d in rule.demands):
         total: cp_model.LinearExprT = 0
         for d in rule.demands:
@@ -59,36 +51,80 @@ def add_capacity(
         model.add(total <= rule.limit)
         return
 
+    def forbid_over_limit(owner: int | None, demand: tuple[int, ...] | int, cap: int) -> None:
+        if isinstance(demand, int):
+            if demand > cap:
+                model.add_bool_or([])
+        elif owner is not None:
+            for cid, amt in enumerate(demand):
+                if amt > cap:
+                    model.add(mv.choice_lits[(owner, cid)] == 0)
+
+    def can_use_no_overlap() -> bool:
+        if rule.limit != 1 or rule.enforce_zero_duration:
+            return False
+        totals: dict[tuple[DemandGroupKey, int | None], int] = {}
+        for d in rule.demands:
+            if d.amount <= 0:
+                continue
+            if d.is_static or d.wrap or d.amount > 1:
+                return False
+            key = DemandGroupKey(d.begin, d.ends, d.owner, d.begins)
+            totals[(key, d.choice)] = totals.get((key, d.choice), 0) + d.amount
+            if totals[(key, d.choice)] > 1:
+                return False
+            if d.choice is not None and totals.get((key, None), 0) > 0:
+                return False
+            if d.choice is None and any(k == key and c is not None for k, c in totals):
+                return False
+        return True
+
+    def opt_interval(
+        skey: SpanKey, owner: int, cids: tuple[int, ...], tag: str
+    ) -> cp_model.IntervalVar:
+        if len(cids) == 1:
+            lit = mv.choice_lits[(owner, cids[0])]
+        else:
+            lit = model.new_bool_var(f"gl_{tag}")
+            model.add(lit == sum(mv.choice_lits[(owner, c)] for c in cids))
+        sv = span_vars(model, skey, mv, active=lit)
+        return model.new_optional_interval_var(sv.start, sv.duration, sv.end, lit, f"oi_{tag}")
+
     def add_cumulative() -> None:
         g = math.gcd(rule.limit, *(d.amount for d in rule.demands if d.amount > 0)) or 1
-        if rule.limit // g > 65536:
-            g = (rule.limit + 65535) // 65536
         by_span: dict[DemandGroupKey, list[tuple[int | None, int]]] = {}
         by_wrap: dict[WrapKey, list[tuple[int | None, int]]] = {}
         static_rows: list[tuple[int | None, int | None, int]] = []
         for d in rule.demands:
             if d.amount <= 0:
                 continue
-            amt = (d.amount + g - 1) // g
+            amt = d.amount // g
             owner = d.owner
-            p_sm = max(spec.choice_shift_max[owner], default=0) if owner is not None else 0
+            d_sm = (
+                spec.choice_shift_max[owner][d.choice]
+                if owner is not None and d.choice is not None
+                else max(spec.choice_shift_max[owner], default=0)
+                if owner is not None
+                else 0
+            )
             w_cons = d.wrap_consumers
             if d.is_static:
                 static_rows.append((owner, d.choice, amt))
-            elif d.wrap and w_cons and (p_sm + d.distance > 0):
-                wkey = WrapKey(d.begin, d.ends, owner, w_cons, d.distance, rule.shape)
+            elif d.wrap and w_cons and (d_sm + d.distance > 0):
+                wkey = WrapKey(d.begin, d.ends, owner, w_cons, d.distance, rule.shape, d.begins)
                 by_wrap.setdefault(wkey, []).append((d.choice, amt))
             else:
-                key = DemandGroupKey(d.begin, d.ends, owner)
+                key = DemandGroupKey(d.begin, d.ends, owner, d.begins)
                 by_span.setdefault(key, []).append((d.choice, amt))
         wrap_by_span = {
-            DemandGroupKey(wk.begin, wk.ends, wk.owner): wk for wk in by_wrap if wk.distance == 0
-        }
+            DemandGroupKey(wk.begin, wk.ends, wk.owner, wk.begins): wk
+            for wk in by_wrap if wk.distance == 0
+        }  # fmt: skip
         for key in list(by_span):
             if (wk := wrap_by_span.get(key)) is not None:
                 by_wrap[wk].extend(by_span.pop(key))
 
-        max_sum = 0
+        scaled_lim, max_sum = rule.limit // g, 0
         static_exprs: list[int | cp_model.IntVar] = []
         for owner, cid, amt in static_rows:
             max_sum += amt
@@ -101,7 +137,6 @@ def add_capacity(
 
         rows: list[CapacityRow] = []
         for key, pairs in by_span.items():
-            sv = span_vars(model, SpanKey(key.begin, key.ends, rule.shape), mv)
             demand: tuple[int, ...] | int = (
                 sum(map(itemgetter(1), pairs))
                 if key.owner is None
@@ -109,8 +144,10 @@ def add_capacity(
             )
             peak = demand if isinstance(demand, int) else max(demand, default=0)
             if peak > 0:
+                if rule.enforce_zero_duration or scaled_lim == 0:
+                    forbid_over_limit(key.owner, demand, scaled_lim)
                 max_sum += peak
-                rows.append(CapacityRow(key.owner, sv, demand))
+                rows.append(CapacityRow(key, demand))
 
         ordered_pairs = frozenset(
             (p.producer, p.consumer)
@@ -132,6 +169,8 @@ def add_capacity(
             )
             peak = max(tbl, default=0)
             if peak > 0:
+                if rule.enforce_zero_duration or scaled_lim == 0:
+                    forbid_over_limit(owner, tbl if owner is not None else peak, scaled_lim)
                 max_sum += peak * (p_sm + wkey.distance + 1)
                 ord_c = owner is not None and all(
                     c_sm == 0 or (owner, c) in ordered_pairs
@@ -139,23 +178,37 @@ def add_capacity(
                 )
                 wrap_specs.append(WrapSpec(wkey, tbl, p_sm, c_sms, ord_c))
 
-        scaled_lim = rule.limit // g
         if (not rows and not wrap_specs and not static_exprs) or max_sum <= scaled_lim:
             return
         ivs: list[cp_model.IntervalVar] = []
         dems: list[int | cp_model.IntVar] = []
         for r_idx, row in enumerate(rows):
-            ivs.append(
-                row.span.interval
-                or model.new_interval_var(
-                    row.span.start, row.span.duration, row.span.end, f"ci_{idx}_{r_idx}"
+            rk, dem = row.key, row.demand
+            skey = SpanKey(rk.begin, rk.ends, rule.shape, rk.begins)
+            act_c = (
+                tuple(c for c, a in enumerate(dem) if a > 0)
+                if rk.owner is not None and isinstance(dem, tuple)
+                else ()
+            )
+            if rk.owner is not None and isinstance(dem, tuple) and 0 < len(act_c) < len(dem):
+                ivs.append(opt_interval(skey, rk.owner, act_c, f"{idx}_{r_idx}"))
+                act_vals = {dem[c] for c in act_c}
+                dems.append(
+                    next(iter(act_vals))
+                    if len(act_vals) == 1
+                    else choice_demand(model, rk.owner, dem, mv, f"{idx}_{r_idx}")
                 )
-            )
-            dems.append(
-                row.demand
-                if isinstance(row.demand, int)
-                else choice_demand(model, row.owner or 0, row.demand, mv, f"{idx}_{r_idx}")
-            )
+            else:
+                sv = span_vars(model, skey, mv)
+                ivs.append(
+                    sv.interval
+                    or model.new_interval_var(sv.start, sv.duration, sv.end, f"ci_{idx}_{r_idx}")
+                )
+                dems.append(
+                    dem
+                    if isinstance(dem, int)
+                    else choice_demand(model, rk.owner or 0, dem, mv, f"{idx}_{r_idx}")
+                )
         full_dems: list[int | cp_model.IntVar] = [*static_exprs]
         for wi, ws in enumerate(wrap_specs):
             full_d, rem_ivs, rem_d = add_exact_wrap(model, ws, mv, f"{idx}_w{wi}")
@@ -171,40 +224,27 @@ def add_capacity(
         elif ivs:
             model.add_cumulative(ivs, dems, scaled_lim)
 
-    if rule.limit > 1:
+    if not can_use_no_overlap():
         add_cumulative()
         return
 
     grouped: dict[DemandGroupKey, list[int | None]] = {}
     for d in rule.demands:
         if d.amount > 0:
-            grouped.setdefault(DemandGroupKey(d.begin, d.ends, d.owner), []).append(d.choice)
+            k = DemandGroupKey(d.begin, d.ends, d.owner, d.begins)
+            grouped.setdefault(k, []).append(d.choice)
     cap_ivs: list[cp_model.IntervalVar] = []
     for g_idx, (key, choices) in enumerate(grouped.items()):
-        sv = span_vars(model, SpanKey(key.begin, key.ends, rule.shape), mv)
+        skey = SpanKey(key.begin, key.ends, rule.shape, key.begins)
         all_ch = key.owner is None or len(choices) == len(spec.choice_shift_max[key.owner])
+        tag = f"{idx}_{g_idx}"
         if None in choices or all_ch:
-            iv = sv.interval or model.new_interval_var(
-                sv.start, sv.duration, sv.end, f"ci_{idx}_{g_idx}"
-            )
-        elif len(choices) == 1 and choices[0] is not None:
-            assert key.owner is not None
-            iv = model.new_optional_interval_var(
-                sv.start,
-                sv.duration,
-                sv.end,
-                mv.choice_lits[(key.owner, choices[0])],
-                f"oi_{idx}_{g_idx}",
-            )
+            sv = span_vars(model, skey, mv)
+            iv = sv.interval or model.new_interval_var(sv.start, sv.duration, sv.end, f"ci_{tag}")
         else:
             assert key.owner is not None
-            lit = model.new_bool_var(f"gl_{idx}_{g_idx}")
-            model.add(
-                lit == sum(mv.choice_lits[(key.owner, ch)] for ch in choices if ch is not None)
-            )
-            iv = model.new_optional_interval_var(
-                sv.start, sv.duration, sv.end, lit, f"oi_{idx}_{g_idx}"
-            )
+            cids = tuple(c for c in choices if c is not None)
+            iv = opt_interval(skey, key.owner, cids, tag)
         cap_ivs.append(iv)
     if cap_ivs:
         model.add_no_overlap(cap_ivs)

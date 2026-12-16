@@ -46,9 +46,10 @@ def split_axis(
     if tile < 1:
         raise ValueError(f"tile must be >= 1, got {tile}")
     spec = SplitSpec(axis, tile, count_name, fresh_loop_var(axis, used_loop_vars(schedule.body)))
+    layouts = {t.name: t for t in schedule.tensors}
     hbm = next((t.name for t in schedule.tensors if isinstance(t, HbmTensor)), UNIT_CARRY)
 
-    def tile_group(group: Sequence[Run], carry_name: str) -> Each:
+    def tile_group(group: Sequence[Run], carry_name: str) -> Each | None:
         red_idx = next(
             (
                 idx
@@ -62,6 +63,9 @@ def split_axis(
             carry, init, result, bind = f"{red.bind}_acc", "Default::default()", red.bind, red.bind
         else:
             last = group[-1]
+            c_lay, r_lay = layouts.get(carry_name), layouts.get(last.output)
+            if c_lay is not None and r_lay is not None and type(c_lay) is not type(r_lay):
+                return None
             carry, init, result, bind = carry_name, carry_name, last.bind, last.bind
         body: list[Step] = []
         for idx, run in enumerate(group):
@@ -88,10 +92,14 @@ def split_axis(
                 out.extend(buf)
             else:
                 lo, hi = hits[0], hits[-1]
-                out.extend(buf[:lo])
-                out.append(tile_group(buf[lo : hi + 1], carry_name))
-                out.extend(buf[hi + 1 :])
-                changed = True
+                tiled = tile_group(buf[lo : hi + 1], carry_name)
+                if tiled is None:
+                    out.extend(buf)
+                else:
+                    out.extend(buf[:lo])
+                    out.append(tiled)
+                    out.extend(buf[hi + 1 :])
+                    changed = True
             buf.clear()
 
         for step in steps:

@@ -6,116 +6,89 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from ...cost import Shape
-from ...ir.schedule import Branch, Each, Index, Run, ScheduleIr, Step
+from ...ir import work
+from ...ir.schedule import Each, Index, Run, Step
 from ...ir.schedule import layout as ly
+from ...ir.visa import VisaIr
+from ...machine.chip import Chip
+from .branch import branch_count_error, max_extent, period_shape, prune_branches, resolve_extent
+from .footprint import (
+    TileStep,
+    invariant_axes,
+    reg_bytes,
+    scaled_dm,
+    scaled_slice_dm,
+    scaled_vrf,
+)
 from .model import Envelope
 
 __all__ = [
-    "TileStep",
-    "max_extent",
-    "outer_trips",
-    "period_shape",
-    "prune_branches",
-    "reg_bytes",
-    "resolve_extent",
-    "scaled_dm",
-    "tile_candidates",
-    "tile_scale",
-    "trips_for",
-]
+    "TileLimits", "TileStep", "branch_count_error", "dependent_runs", "invariant_axes",
+    "is_axis_invariant", "max_extent", "outer_trips", "period_shape", "prune_branches",
+    "prune_vrf_tiles", "reg_bytes", "resolve_extent", "scaled_dm", "scaled_slice_dm",
+    "scaled_vrf", "tile_candidates", "tile_scale", "trips_for", "work_base_tile",
+]  # fmt: skip
 
 
 @dataclass(frozen=True, slots=True)
-class TileStep:
-    """Axis and `(base, tile)` widths for `TensorMapping`-driven footprint rescaling."""
+class TileLimits:
+    """Per-slice VRF byte, DM byte, and VE/TE reduction-row bounds for upward tile pruning."""
 
-    axis: str
-    base: int
-    tile: int
+    vrf_usable: int = 7 * 1024
+    slice_dm: int = 0
+    reduce_rows: int = 64
 
-    def keeps_weight(self, layout: ly.Tensor | None) -> bool:
-        """Returns `True` iff a symbolic `layout` does not depend on this tiled axis."""
-        return (
-            layout is not None
-            and bool(layout.axes())
-            and self.axis not in layout.axes()
-            and layout.rescale(self.axis, self.base, self.tile) is layout
+
+def is_axis_invariant(run: Run, each: Each | None, layout: ly.Tensor | None) -> bool:
+    """Returns `True` iff `run` is a zero-operand load invariant to `each.axis`."""
+    if each is None or run.operands or each.axis in {ax for ax, _ in run.axes}:
+        return False
+    return layout is None or each.axis not in layout.axes()
+
+
+def work_base_tile(
+    base_tile: int, dump_tile: int | None, layout: ly.Tensor | None, sub_trips: int = 1
+) -> int:  # fmt: skip
+    """Returns effective VISA dump tile width, guarding nested sub-tiled inner loops."""
+    if dump_tile is None or dump_tile <= 0 or dump_tile == base_tile:
+        return base_tile
+    lay_t = (
+        next(
+            (int(a[4:]) for a in layout.axes() if a.startswith("Tile") and a[4:].isdigit()), None
         )
-
-    def slice_bytes(self, layout: ly.Tensor | None, ext: Mapping[str, int]) -> int:
-        """Evaluates rescaled per-slice byte footprint for `layout` at `ext`."""
-        if layout is None:
-            return 0
-        cur = layout.rescale(self.axis, self.base, self.tile) if self.tile != self.base else layout
-        return cur.slice_size(ext)
+        if layout is not None else None
+    )  # fmt: skip
+    if dump_tile == lay_t or (sub_trips > 1 and base_tile == dump_tile * sub_trips):
+        return base_tile
+    return dump_tile
 
 
-def reg_bytes(layout: ly.Tensor | None, ext: Mapping[str, int], step: TileStep | None) -> int:
-    """Evaluates per-slice register-file byte footprint under optional `TileStep` rescaling."""
-    if step is not None:
-        return step.slice_bytes(layout, ext)
-    return layout.slice_size(ext) if layout is not None else 0
+def dependent_runs(each: Each) -> list[Run]:
+    """Collects body `Run`s of `each` whose work or indexing depends on `each.axis`/`each.var`."""
 
+    def walk(steps: tuple[Step, ...]) -> list[Run]:
+        return [
+            r for s in steps for r in (
+                (s,) if isinstance(s, Run) else walk(s.body) if isinstance(s, Each)
+                else (*walk(s.then_body), *walk(s.else_body))
+            )
+        ]  # fmt: skip
 
-def resolve_extent(
-    each: Each,
-    ext: Mapping[str, int],
-    tiled_count: int,
-    bounds: Mapping[str, int] | None = None,
-) -> int:
-    """Resolves runtime extent for `each` from shape extents, bounds, or single-axis fallback."""
-    if each.count in ext or each.axis in ext:
-        return ext.get(each.count, ext.get(each.axis, 1))
-    if bounds and (each.count in bounds or each.axis in bounds):
-        return bounds.get(each.count, bounds.get(each.axis, 1))
-    if each.tile is not None and tiled_count > 0 and len(ext) == 1:
-        return next(iter(ext.values()))
-    return each.tile if each.tile and each.tile > 0 else 1
-
-
-def max_extent(
-    each: Each,
-    envelope: Envelope,
-    tiled_count: int,
-    bounds: Mapping[str, int] | None = None,
-) -> int:
-    """Returns the largest runtime extent for `each` across `envelope` or declared counts."""
-    if envelope.axes:
-        hi = {entry.axis: max(1, entry.span.stop - 1) for entry in envelope.axes}
-        if (
-            each.count in hi
-            or each.axis in hi
-            or (each.tile is not None and tiled_count > 0 and len(hi) == 1)
-        ):
-            return max(1, resolve_extent(each, hi, tiled_count, bounds))
-    if bounds and (each.count in bounds or each.axis in bounds):
-        return max(1, bounds.get(each.count, bounds.get(each.axis, 1)))
-    return each.tile if each.tile and each.tile > 0 else 1
+    return [
+        r for r in walk(each.body)
+        if each.axis in {ax for ax, _ in r.axes}
+        or (r.operands and any(isinstance(p, Index) and p.var == each.var for p in r.position))
+    ]  # fmt: skip
 
 
 def tile_candidates(
-    each: Each,
-    envelope: Envelope,
-    tiled_count: int,
-    min_tile: int = 8,
+    each: Each, envelope: Envelope, tiled_count: int, min_tile: int = 8,
     layouts: Mapping[str, ly.Tensor] | None = None,
-) -> tuple[int, ...]:
+) -> tuple[int, ...]:  # fmt: skip
     """Derives downward and upward power-of-two tiles when all body ops rescale cleanly."""
     if each.tile is None or each.tile <= 0:
         return (1,)
     base = each.tile
-
-    def runs_in(steps: tuple[Step, ...]) -> list[Run]:
-        return [
-            r
-            for s in steps
-            for r in (
-                (s,) if isinstance(s, Run)
-                else runs_in(s.body) if isinstance(s, Each)
-                else (*runs_in(s.then_body), *runs_in(s.else_body))
-            )
-        ]  # fmt: skip
 
     def can_rescale(run: Run) -> bool:
         if "{tile}" in run.op or any("{tile}" in a for a in run.type_args):
@@ -124,39 +97,121 @@ def tile_candidates(
             ly.rewrite_tile(a, base + 1, base) != a for a in run.type_args
         ):
             return True
-        if layouts and isinstance(
-            t := layouts.get(run.output), ly.DmTensor | ly.TrfTensor | ly.VrfTensor | ly.SpmTensor
-        ):
-            txt = ly.render(t.element)
-            return ly.rewrite_tile(txt, base + 1, base) != txt
+        t = layouts.get(run.output) if layouts else None
+        if isinstance(t, ly.DmTensor | ly.TrfTensor | ly.VrfTensor | ly.SpmTensor):
+            return ly.rewrite_tile(txt := ly.render(t.element), base + 1, base) != txt
         return False
 
-    def depends_on(run: Run) -> bool:
-        if each.axis in {ax for ax, _ in run.axes}:
-            return True
-        return bool(run.operands) and any(
-            isinstance(p, Index) and p.var == each.var for p in run.position
-        )
-
-    dep = [r for r in runs_in(each.body) if depends_on(r)]
+    dep = dependent_runs(each)
     if not dep or not all(can_rescale(r) for r in dep):
         return (base,)
     floor_t, down, cur = max(1, min_tile), list[int](), base // 2
     while cur >= floor_t and base % cur == 0:
         down.append(cur)
         cur //= 2
-    hi = max_extent(each, envelope, tiled_count)
-    up = [base * k for k in (2, 4, 8) if base * (k // 2) < hi and base * k <= 512]
+    hi, chip = max_extent(each, envelope, tiled_count), Chip()
+    sram = chip.cluster.pe.sram
+
+    def fits_hw(cand: int) -> bool:
+        ext = {each.axis: cand}
+        for run in dep if layouts else ():
+            if (t := layouts.get(run.output) if layouts else None) is None:
+                continue
+            rt = t.rescale(each.axis, base, cand)
+            if (
+                (isinstance(rt, ly.TrfTensor) and rt.slice_size(ext) > sram.trf)
+                or (isinstance(rt, ly.VrfTensor) and rt.slice_size(ext) > sram.vrf_usable)
+                or (
+                    isinstance(rt, ly.DmTensor)
+                    and (rt.slice_size(ext) > sram.dm or rt.per_chip_size(ext) > chip.dm)
+                )
+            ):
+                return False
+        return True
+
+    up, nxt = list[int](), base * 2
+    while nxt // 2 < hi and nxt <= 4096 and fits_hw(nxt):
+        up.append(nxt)
+        nxt *= 2
     return (*reversed(down), base, *up)
+
+
+def prune_vrf_tiles(
+    each: Each, cands: tuple[int, ...], visa: VisaIr | None,
+    limits: TileLimits | int = 7 * 1024, layouts: Mapping[str, ly.Tensor] | None = None,
+) -> tuple[int, ...]:  # fmt: skip
+    """Prunes upward tiles whose scaled VRF, per-slice DM, or row-reduction cap exceeds limits."""
+    if visa is None or each.tile is None or each.tile <= 0 or len(cands) <= 1:
+        return cands
+    lim = limits if isinstance(limits, TileLimits) else TileLimits(vrf_usable=limits)
+    base, dep, vrf_al = each.tile, dependent_runs(each), visa.group_allocs(work.MemorySpace.VRF)
+    ax_k, tags = (
+        frozenset({each.axis.lower(), each.count.lower()}),
+        frozenset({each.axis, f"Tile{base}"}),
+    )
+
+    def axis_slices(node: ly.Mapping) -> int:
+        if isinstance(node, ly.Pair):
+            return axis_slices(node.left) * axis_slices(node.right)
+        if isinstance(node, ly.Padding):
+            return axis_slices(node.inner)
+        return node.active_size() if (node.axes() & tags) else 1
+
+    reqs, red_sl = list[tuple[tuple[work.Allocation, ...], int, int]](), list[int]()
+    inv_ax = invariant_axes(layouts, ax_k)
+    for r in dep:
+        if not (al := vrf_al.get(r.named) or vrf_al.get(r.bind)):
+            continue
+        vb = max(
+            visa.origin_peak_vrf.get(r.named, 0),
+            visa.origin_peak_vrf.get(r.bind, 0),
+            max((a.slice_allocated or a.live for a in al), default=0),
+        )
+        if vb > 0:
+            reqs.append((al, vb, visa.tile_of(r.named) or visa.tile_of(r.bind) or base))
+        out = layouts.get(r.output) if layouts else None
+        scales_tile = any(
+            ax.lower() in ax_k or (ax.startswith("Tile") and ax[4:].isdigit())
+            for a in al
+            for ax in a.axes
+        )
+        if (
+            lim.reduce_rows > 0 and scales_tile
+            and isinstance(out, ly.DmTensor) and (out.element.axes() & tags)
+            and any(
+                isinstance(it, work.Ve) and (it.reduce_stages > 0 or it.inter_slice)
+                for it in (visa.by_origin(r.named) or visa.by_origin(r.bind))
+            )
+        ):  # fmt: skip
+            red_sl.append(max(1, axis_slices(out.slice)))
+    dm_scr = [
+        (lv.as_slice(), visa.tile_of(r.named) or visa.tile_of(r.bind) or base)
+        for r in dep if lim.slice_dm > 0 for lv in visa.dm_lives
+        if lv.slice_allocated > 0 and lv.origin in (r.named, r.bind)
+        and all(u in (r.named, r.bind, visa.function) for u in lv.use_origins)
+    ]  # fmt: skip
+    if not reqs and not dm_scr and not red_sl:
+        return cands
+    kept = tuple(
+        c for c in cands if c <= base or (
+            all(
+                scaled_vrf(al, vb, c / dt, ax_k, inv_ax) <= lim.vrf_usable
+                for al, vb, dt in reqs if dt > 0
+            )
+            and all(lv.scaled_size(c / dt, ax_k, c) <= lim.slice_dm for lv, dt in dm_scr if dt)
+            and all((c + rs - 1) // rs <= lim.reduce_rows for rs in red_sl)
+        )
+    )  # fmt: skip
+    return kept or (base,)
 
 
 def trips_for(
     each: Each, ext: Mapping[str, int], tile: int, tiled_count: int,
     bounds: Mapping[str, int] | None = None,
 ) -> int:  # fmt: skip
-    """Computes ceil-divided trip count for `each` at `ext` with tile width `tile`."""
-    width = max(1, tile)
-    return max(1, (resolve_extent(each, ext, tiled_count, bounds) + width - 1) // width)
+    """Computes offset-adjusted ceil-divided trip count for `each` at `ext` with width `tile`."""
+    w = max(1, tile)
+    return max(0, (resolve_extent(each, ext, tiled_count, bounds) + w - 1) // w + each.trip_offset)
 
 
 def tile_scale(base_tile: int, tile: int, hoistable: bool, min_rows: int = 1) -> float:
@@ -166,32 +221,10 @@ def tile_scale(base_tile: int, tile: int, hoistable: bool, min_rows: int = 1) ->
     return max(tile, min(base_tile, max(1, min_rows))) / base_tile
 
 
-def scaled_dm(
-    layout: ly.Tensor | None,
-    ext: Mapping[str, int],
-    scale: float,
-    fallback: int,
-    step: TileStep | None = None,
-) -> int:
-    """Computes per-chip DM footprint from rescaled `TensorMapping`, keeping weights `1x`."""
-    if layout is not None and step is not None and step.tile != step.base and layout.axes():
-        rescaled = layout.rescale(step.axis, step.base, step.tile)
-        if step.axis in layout.axes():
-            return rescaled.chip_size({**ext, step.axis: step.tile})
-        if rescaled is not layout:
-            return rescaled.chip_size(ext)
-        return layout.chip_size(ext)
-    base = layout.chip_size(ext) if layout is not None else fallback
-    return base if scale == 1.0 else (max(1, math.ceil(base * scale)) if base > 0 else 0)
-
-
 def outer_trips(
-    enclosing: tuple[Each, ...],
-    each: Each | None,
-    ext_list: Sequence[Mapping[str, int]],
-    n_tiled: int,
-    bounds: Mapping[str, int],
-) -> tuple[int, ...]:
+    enclosing: tuple[Each, ...], each: Each | None, ext_list: Sequence[Mapping[str, int]],
+    n_tiled: int, bounds: Mapping[str, int],
+) -> tuple[int, ...]:  # fmt: skip
     """Computes product of enclosing non-`each` loop trips per corner shape."""
 
     def one(idx: int, e: Each, ext: Mapping[str, int]) -> int:
@@ -200,49 +233,7 @@ def outer_trips(
         if e.tile is not None and e.tile > 0:
             return trips_for(e, ext, e.tile, n_tiled, bounds)
         b = bounds.get(e.count, bounds.get(e.axis, 1))
-        return max(1, ext.get(e.count, ext.get(e.axis, b))) if idx > 0 else 1
+        raw = max(0, ext.get(e.count, ext.get(e.axis, b)) + e.trip_offset)
+        return raw if idx > 0 else (1 if raw > 0 else 0)
 
     return tuple(math.prod(one(i, e, ext) for i, e in enumerate(enclosing)) for ext in ext_list)
-
-
-def period_shape(schedule: ScheduleIr, shape: Shape) -> Shape:
-    """Clamps outermost sequential non-tiled `Each` axes to 1 period to match modulo `period`."""
-    outer: set[str] = set()
-
-    def walk(steps: tuple[Step, ...]) -> None:
-        for step in steps:
-            if isinstance(step, Each):
-                if step.tile is None:
-                    outer.update((step.axis, step.count))
-            elif isinstance(step, Branch):
-                walk(step.then_body)
-                walk(step.else_body)
-
-    walk(schedule.body)
-    if not outer or not any(ax in outer and val != 1 for ax, val in shape.axes):
-        return shape
-    return Shape(tuple((ax, 1 if ax in outer else val) for ax, val in shape.axes))
-
-
-def prune_branches(schedule: ScheduleIr, envelope: Envelope) -> ScheduleIr:
-    """Folds dead `Branch` nodes whose threshold lies outside `envelope` bounds."""
-    spans = {entry.axis: entry.span for entry in envelope.axes}
-
-    def walk(steps: tuple[Step, ...]) -> tuple[Step, ...]:
-        out: list[Step] = []
-        for s in steps:
-            if isinstance(s, Run):
-                out.append(s)
-            elif isinstance(s, Each):
-                out.append(s.model_copy(update={"body": walk(s.body)}))
-            elif (sp := spans.get(s.axis)) is not None and sp.stop - 1 <= s.threshold:
-                out.extend(walk(s.then_body))
-            elif sp is not None and sp.start > s.threshold:
-                out.extend(walk(s.else_body))
-            else:
-                upd = {"then_body": walk(s.then_body), "else_body": walk(s.else_body)}
-                out.append(s.model_copy(update=upd))
-        return tuple(out)
-
-    new_body = walk(schedule.body)
-    return schedule if new_body == schedule.body else schedule.model_copy(update={"body": new_body})

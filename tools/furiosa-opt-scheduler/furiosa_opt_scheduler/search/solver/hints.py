@@ -54,7 +54,12 @@ def choose_hints(program: pg.Program) -> tuple[int, ...]:
     preds: dict[int, set[int]] = {i: set() for i in range(n)}
     succs: dict[int, set[int]] = {i: set() for i in range(n)}
     for entry in program.laws:
-        if isinstance(entry, pg.law.Precedence) and entry.shape == 0 and entry.distance == 0:
+        if (
+            isinstance(entry, pg.law.Precedence)
+            and entry.shape == 0
+            and entry.distance == 0
+            and entry.producer != entry.consumer
+        ):
             preds[entry.consumer].add(entry.producer)
             succs[entry.producer].add(entry.consumer)
     is_load = {i for i in range(n) if not params.operations[i].inputs and succs[i]}
@@ -98,7 +103,14 @@ def choose_hints(program: pg.Program) -> tuple[int, ...]:
         entry
         for entry in program.laws
         if isinstance(entry, pg.law.Capacity)
-        and entry.resource in (pg.ResourceId.DM, pg.ResourceId.DM_PPN)
+        and entry.resource
+        in (
+            pg.ResourceId.DM,
+            pg.ResourceId.DM_PPN,
+            pg.ResourceId.SLICE_DM,
+            pg.ResourceId.TRF,
+            pg.ResourceId.VRF,
+        )
     ]
 
     def cap_margin(picks: Sequence[int]) -> int:
@@ -110,10 +122,14 @@ def choose_hints(program: pg.Program) -> tuple[int, ...]:
                 ow = d.owner
                 if d.choice is not None and ow is not None and picks[ow] != d.choice:
                     continue
-                if d.begin is None and not d.ends:
+                if d.begin is None and not d.begins and not d.ends:
                     stat += d.amount
                     continue
-                b = 0 if d.begin is None else pos[d.begin]
+                b = (
+                    min(pos[k] for k in d.begins)
+                    if d.begins
+                    else (0 if d.begin is None else pos[d.begin])
+                )
                 e = n if not d.ends else max(pos[k] for k in d.ends) + 1
                 if e > b and d.amount > 0:
                     spans.append(DemandSpan(b, e, d.amount))
@@ -125,12 +141,8 @@ def choose_hints(program: pg.Program) -> tuple[int, ...]:
         return worst
 
     axis_cap = {axis.name: axis.capacity for axis in params.axes}
-    dom_ext = {
-        frozenset(dom): axis_cap.get(
-            ax, next(iter(axis_cap.values()), 1) if len(axis_cap) == 1 else 1
-        )
-        for ax, dom in program.variables.tile_domains
-    }
+    solo = next(iter(axis_cap.values()), 1) if len(axis_cap) == 1 else 1
+    dom_ext = {frozenset(d): axis_cap.get(ax, solo) for ax, d in program.variables.tile_domains}
     groups: dict[int, list[int]] = defaultdict(list)
     for i in range(n):
         groups[find(i)].append(i)
@@ -148,7 +160,6 @@ def choose_hints(program: pg.Program) -> tuple[int, ...]:
         chosen = min(sc, key=lambda c: c.costs[-1].duration.upper.nanoseconds if c.costs else 0.0)
         return int(chosen.id)
 
-    # Step 1: start each tiled loop at largest tile <= cap_t, step down until DM/PPN feasible.
     grp_tiles: dict[int, list[int]] = {}
     grp_idx: dict[int, int] = {}
     grp_ext: dict[int, int] = {}
@@ -173,7 +184,6 @@ def choose_hints(program: pg.Program) -> tuple[int, ...]:
         shrinkable = [r for r, ts in grp_tiles.items() if grp_idx[r] + 1 < len(ts)]
         if not shrinkable:
             break
-        # Prefer stepping down whichever group removes the worst DM excess (largest tile first).
         best_r = max(
             shrinkable,
             key=lambda r: (
@@ -194,13 +204,10 @@ def choose_hints(program: pg.Program) -> tuple[int, ...]:
         for i in groups[best_r]:
             picks[i] = best_choice(i, nt, False)
 
-    # Step 2: hoist carry groups when 1-trip fits, then greedily hoist independent weight loads.
     for root, ops_set in carry_groups.items():
-        if root not in grp_tiles:
+        if root not in grp_tiles or grp_ext[root] > grp_tiles[root][grp_idx[root]]:
             continue
         cur_t = grp_tiles[root][grp_idx[root]]
-        if grp_ext[root] > cur_t:
-            continue
         trial = list(picks)
         for i in ops_set:
             trial[i] = best_choice(i, cur_t, True)

@@ -91,9 +91,14 @@ class Transfer:
                     el = Pair(left=t.time, right=Pair(left=t.lane, right=t.packet))
                     return MemorySpace.DM, t.cluster, t.slice, el
 
+        def chip_bytes(t: ly.Tensor) -> int:
+            if isinstance(t, ly.TrfTensor | ly.VrfTensor):
+                return t.cluster.logical(sizes) * t.slice.logical(sizes) * t.slice_size(sizes)
+            return t.per_chip_size(sizes)
+
         if src.chip != dst.chip:
             chips = max(2, src.chip.allocated(sizes), dst.chip.allocated(sizes))
-            item = work.Link(origin, max(1, dst.total_size(sizes)), chips, work.LinkKind.PCIE)
+            item = work.Link(origin, max(1, chip_bytes(dst)), chips, work.LinkKind.PCIE)
             return ops.of((TransferPlan(TransferKind.INTER_CHIP, None, (item,)),))
 
         s_sp, s_cl, s_sl, s_el = coords(src)
@@ -110,14 +115,14 @@ class Transfer:
         if same_layout and self.storage is Storage.REUSE:
             return ops.of((TransferPlan(TransferKind.DIRECT, None, ()),))
         if s_sp is MemorySpace.HBM and d_sp is MemorySpace.HBM:
-            total, burst = max(1, dst.total_size(sizes)), min(256, max(1, dst.slice_size(sizes)))
+            total, burst = max(1, chip_bytes(dst)), min(256, max(1, dst.slice_size(sizes)))
             hbm = work.Hbm(origin, total, burst, work.HbmDirection.RW, Engine.TDMA)
             return ops.of((TransferPlan(TransferKind.DMA_COPY, None, (hbm,)),))
         if same_layout:
             assert s_cl is not None and s_sl is not None
             act_sl = max(1, s_cl.allocated(sizes)) * max(1, s_sl.allocated(sizes))
             act_pe = max(1, (act_sl + pe_slices - 1) // pe_slices)
-            cp = work.Sram(origin, max(1, dst.total_size(sizes)), act_pe, False, act_sl)
+            cp = work.Sram(origin, max(1, chip_bytes(dst)), act_pe, False, act_sl)
             return ops.of((TransferPlan(TransferKind.DMA_COPY, None, (cp,)),))
 
         if s_sp is MemorySpace.HBM or d_sp is MemorySpace.HBM:
@@ -127,7 +132,7 @@ class Transfer:
             act_sl = act_cl * (max(1, on_sl.allocated(sizes)) if on_sl is not None else 1)
             act_pe = max(1, (act_sl + pe_slices - 1) // pe_slices)
             if s_sp is MemorySpace.HBM:
-                src_b, dst_b = max(1, src.total_size(sizes)), max(1, dst.total_size(sizes))
+                src_b, dst_b = max(1, chip_bytes(src)), max(1, chip_bytes(dst))
                 reps = max(1, dst_b // src_b) if dst_b > src_b else 1
                 burst = min(256, max(1, dst.slice_size(sizes)))
                 hbm = work.Hbm(
@@ -135,10 +140,7 @@ class Transfer:
                     act_cl, act_pe, act_sl, reps,
                 )  # fmt: skip
             else:
-                dst_b, burst = (
-                    max(1, dst.total_size(sizes)),
-                    min(256, max(1, src.slice_size(sizes))),
-                )
+                dst_b, burst = max(1, chip_bytes(dst)), min(256, max(1, src.slice_size(sizes)))
                 hbm = work.Hbm(
                     origin, dst_b, burst, work.HbmDirection.WRITE, Engine.TDMA,
                     act_cl, act_pe, act_sl,
@@ -150,24 +152,20 @@ class Transfer:
         s_sl_sz, d_sl_sz = max(1, s_sl.allocated(sizes)), max(1, d_sl.allocated(sizes))
         act_cl, act_sl = max(s_cl_sz, d_cl_sz), max(s_cl_sz * s_sl_sz, d_cl_sz * d_sl_sz)
         act_pe = max(1, (act_sl + pe_slices - 1) // pe_slices)
-        total_b = max(1, src.total_size(sizes), dst.total_size(sizes))
-        slice_b = max(1, dst.slice_size(sizes))
+        total_b, slice_b = max(1, chip_bytes(src), chip_bytes(dst)), max(1, dst.slice_size(sizes))
         reg_fill: tuple[work.Item, ...] = (
             (work.Sram(origin, total_b, act_pe, False, act_sl, slice_bytes=slice_b),)
-            if d_sp in (MemorySpace.TRF, MemorySpace.VRF)
-            else ()
-        )
+            if d_sp in (MemorySpace.TRF, MemorySpace.VRF) else ()
+        )  # fmt: skip
 
         def hbm_mc() -> TransferPlan:
-            src_b = max(1, src.total_size(sizes))
+            src_b = max(1, chip_bytes(src))
             reps = max(
                 2,
                 act_cl if s_sl == d_sl else (d_sl_sz // s_sl_sz if d_sl_sz > s_sl_sz else d_sl_sz),
             )
-            w_b, r_b = (
-                min(256, max(1, src.slice_size(sizes))),
-                min(256, max(1, dst.slice_size(sizes))),
-            )
+            w_b = min(256, max(1, src.slice_size(sizes)))
+            r_b = min(256, max(1, dst.slice_size(sizes)))
             w_it = work.Hbm(
                 origin, src_b, w_b, work.HbmDirection.WRITE, Engine.TDMA, act_cl, act_pe, act_sl
             )
