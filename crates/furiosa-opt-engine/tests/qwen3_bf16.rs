@@ -16,7 +16,7 @@ use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError,
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
 use furiosa_opt_models::models::decoder::{form, launch};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Symbol, Topology, bf16, m};
+use furiosa_opt_std::prelude::{Device, HostBufferSlice, Symbol, Topology, bf16, f8e4m3, m};
 use safetensors::Dtype;
 
 /// "Instruct: Given a web search query, retrieve relevant passages that answer the query
@@ -525,7 +525,7 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
         cache_dtype: Option<Dtype>,
         panel_boundaries: &[usize],
         observed_decode_steps: &[usize],
-    ) -> (Vec<Vec<f32>>, Option<Vec<u8>>) {
+    ) -> (Vec<Vec<f32>>, Vec<u8>) {
         let checkpoint = checkpoint((QWEN3_8B.repo, QWEN3_8B.revision));
         let mut device = device();
         let mut options = LoadOptions::new().architecture("Qwen3Model").unwrap();
@@ -596,34 +596,58 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
                 }
                 cached = next;
             }
-            let written_cache = if cache_dtype.is_some() {
-                let pool = &cache_spec.pools[0];
-                let complete_blocks = token_count / pool.block;
-                let partial_rows = token_count % pool.block;
-                let bytes = complete_blocks * pool.bytes + partial_rows * pool.format.strides[0];
-                let mut page = vec![0; bytes];
-                cache.layers()[0]
-                    .slice(.., 0..bytes)
-                    .unwrap()
-                    .to_host(&mut device.pdma)
-                    .output(&mut page[..])
-                    .await
-                    .unwrap();
-                Some(page)
-            } else {
-                None
-            };
-            (observations, written_cache)
+            let pool = &cache_spec.pools[0];
+            let complete_blocks = token_count / pool.block;
+            let partial_rows = token_count % pool.block;
+            let bytes = complete_blocks * pool.bytes + partial_rows * pool.format.strides[0];
+            let mut page = vec![0; bytes];
+            cache.layers()[0]
+                .slice(.., 0..bytes)
+                .unwrap()
+                .to_host(&mut device.pdma)
+                .output(&mut page[..])
+                .await
+                .unwrap();
+            (observations, page)
         })
     }
 
-    let (bf16, _) = outputs(None, panel_boundaries, observed_decode_steps);
+    let (bf16, written_bf16_cache) = outputs(None, panel_boundaries, observed_decode_steps);
     let (fp8, written_fp8_cache) = outputs(
         Some(Dtype::F8_E4M3),
         panel_boundaries,
         observed_decode_steps,
     );
-    let written_fp8_cache = written_fp8_cache.expect("FP8 output returns its written cache");
+    assert_eq!(written_bf16_cache.len(), written_fp8_cache.len() * 2);
+    let expected_fp8_values = written_bf16_cache
+        .chunks_exact(2)
+        .map(|bytes| {
+            let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
+            f8e4m3::from_f32(bf16::from_bits(bits).to_f32())
+        })
+        .collect::<Vec<_>>();
+    let expected_fp8_cache = f8e4m3::to_buf(&expected_fp8_values);
+    let mut cache_mismatches = [0usize; 2];
+    let mut mismatch_examples = Vec::new();
+    for (index, (&expected, &actual)) in expected_fp8_cache
+        .iter()
+        .zip(&written_fp8_cache)
+        .enumerate()
+    {
+        if expected != actual {
+            cache_mismatches[(index / (8 * 128)) % 2] += 1;
+            if mismatch_examples.len() < 8 {
+                let byte = &written_bf16_cache[index * 2..index * 2 + 2];
+                let value = bf16::from_bits(u16::from_le_bytes([byte[0], byte[1]])).to_f32();
+                mismatch_examples.push((index, value, expected, actual));
+            }
+        }
+    }
+    assert_eq!(
+        cache_mismatches,
+        [0, 0],
+        "first-layer FP8 cache bytes do not equal host-rounded BF16-to-E4M3 values; first mismatches: {mismatch_examples:?}"
+    );
     // E4M3 uses 0x7f and 0xff for NaN; the unit-scale cache should not store either code.
     let cache_nan_codes = written_fp8_cache
         .iter()
