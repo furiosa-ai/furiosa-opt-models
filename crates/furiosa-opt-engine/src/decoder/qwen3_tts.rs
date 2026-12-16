@@ -20,7 +20,6 @@ use furiosa_opt_models::ops::index::{
 };
 use furiosa_opt_models::ops::linear::Unrounded;
 use furiosa_opt_models::ops::linear::affine::Affine;
-use furiosa_opt_models::ops::pointwise::add::Add;
 use furiosa_opt_models::specialize::attention::Decode;
 use furiosa_opt_models::tensor::axis::{self, Sixteen};
 use furiosa_opt_models::tensor::cache::{Block, Blocks};

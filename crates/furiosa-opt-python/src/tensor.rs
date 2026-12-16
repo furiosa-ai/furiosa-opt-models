@@ -877,6 +877,7 @@ impl HbmTensor {
             shape,
             dtype: self.dtype,
             context: self.context.clone(),
+            opaque: self.opaque.clone(),
         })
     }
 }
