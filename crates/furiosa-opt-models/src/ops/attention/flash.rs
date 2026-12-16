@@ -24,6 +24,7 @@ use core::marker::PhantomData;
 use std::io;
 
 mod single_pass;
+pub(crate) mod span;
 
 axes![
     Rows = 4096,
@@ -2371,20 +2372,20 @@ mod tests {
         const SIZE: usize = 2 * Pairs::SIZE;
     }
 
-    axes![Three = 3, Twenty = 20, Seven = 7];
+    axes![Two = 2, Three = 3, Four = 4, Twenty = 20, Seven = 7];
 
     /// The score multiplier of 128-wide heads, `1 / sqrt(128)`.
     const INVERSE_ROOT: usize = (FRAC_1_SQRT_2 / 8.0).to_bits() as usize;
 
     #[device(chip = 1)]
-    fn attend_heads<Spans: AxisName, Pairs: AxisName>(
+    fn attend_heads<R: AxisName, Spans: AxisName, Pairs: AxisName>(
         device: &mut Device,
-        query: &Queries<Rows, Pairs>,
+        query: &Queries<R, Pairs>,
         key: &Tokens<Spans, Pairs>,
         value: &Tokens<Spans, Pairs>,
         visible: &Visible<Spans>,
         keys: &KeyCount<Spans>,
-        output: &mut Queries<Rows, Pairs>,
+        output: &mut Queries<R, Pairs>,
         single_pass: &Value,
     ) {
         // Through the catalog leaf, as a model calls it.
@@ -2742,7 +2743,7 @@ mod tests {
     }
 
     /// Runs the kernel on token-major `q`, `k`, `v` over the first `live` keys; returns its output.
-    async fn run<Spans: AxisName, Pairs: AxisName>(
+    async fn run<R: AxisName, Spans: AxisName, Pairs: AxisName>(
         (q, k, v): (&[bf16], &[bf16], &[bf16]),
         live: usize,
         single_pass: bool,
@@ -2751,8 +2752,8 @@ mod tests {
         let keys = Spans::SIZE * Span::SIZE;
         let _lease = DEVICE.lock().await;
         let mut device = crate::tests::open(attend_heads.topology());
-        let query: Queries<Rows, Pairs> =
-            HostTensor::<bf16, m![Rows, Pairs, Duo, Head]>::from_vec(q.to_vec())
+        let query: Queries<R, Pairs> =
+            HostTensor::<bf16, m![R, Pairs, Duo, Head]>::from_vec(q.to_vec())
                 .to_hbm(&mut device.pdma)
                 .await
                 .unwrap();
@@ -2779,11 +2780,10 @@ mod tests {
             .await
             .unwrap();
         let count = KeyCount::upload(&mut device, live).await.unwrap();
-        let mut output: Queries<Rows, Pairs> =
-            HostTensor::<bf16, m![Rows, Pairs, Duo, Head]>::zero()
-                .to_hbm(&mut device.pdma)
-                .await
-                .unwrap();
+        let mut output: Queries<R, Pairs> = HostTensor::<bf16, m![R, Pairs, Duo, Head]>::zero()
+            .to_hbm(&mut device.pdma)
+            .await
+            .unwrap();
         launch(
             attend_heads,
             (
@@ -2800,19 +2800,19 @@ mod tests {
         .await
         .unwrap();
         output
-            .to_host::<m![Rows, Pairs, Duo, Head]>(&mut device.pdma)
+            .to_host::<m![R, Pairs, Duo, Head]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec()
     }
 
-    /// A 4,096-row tile over the first `live` keys, the absent ones four times larger so a leak
+    /// Query rows over the first `live` keys, the absent ones four times larger so a leak
     /// shows, against an FP64 softmax with BF16-rounded scores on every `stride`-th row.
-    async fn check<Spans: AxisName, Pairs: AxisName>(live: usize, stride: usize) {
+    async fn check<R: AxisName, Spans: AxisName, Pairs: AxisName>(live: usize, stride: usize) {
         let keys = Spans::SIZE * Span::SIZE;
         let heads = Pairs::SIZE * Duo::SIZE;
         // Scaled queries make the softmax peaked.
-        let q: Vec<bf16> = random(Rows::SIZE * heads * Head::SIZE, 0x9e37_79b9_7f4a_7c15)
+        let q: Vec<bf16> = random(R::SIZE * heads * Head::SIZE, 0x9e37_79b9_7f4a_7c15)
             .into_iter()
             .map(|x| bf16::from_f32(x.to_f32() * 8.0))
             .collect();
@@ -2833,10 +2833,10 @@ mod tests {
             })
             .collect();
         for single_pass in [false, true] {
-            let got = run::<Spans, Pairs>((&q, &k, &v), live, single_pass).await;
+            let got = run::<R, Spans, Pairs>((&q, &k, &v), live, single_pass).await;
             let scale = f32::from_bits(INVERSE_ROOT as u32) as f64;
             let (mut error, mut norm, mut worst) = (0.0f64, 0.0f64, 0.0f64);
-            for row in (0..Rows::SIZE).step_by(stride) {
+            for row in (0..R::SIZE).step_by(stride) {
                 for head in 0..heads {
                     let at = |t: &[bf16], r: usize, d: usize| {
                         t[(r * heads + head) * Head::SIZE + d].to_f32() as f64
@@ -2894,13 +2894,24 @@ mod tests {
     /// Two heads over three spans, the third's last 300 keys absent.
     #[tokio::test(flavor = "current_thread")]
     async fn matches_reference_softmax() {
-        check::<Three, Single>(3 * Span::SIZE - 300, 29).await;
+        check::<Rows, Three, Single>(3 * Span::SIZE - 300, 29).await;
+    }
+
+    /// Equal query and key capacities with four or three live spans. The last
+    /// span extends past its midpoint for both the one- and two-pair schedules.
+    #[tokio::test(flavor = "current_thread")]
+    async fn aligned_queries_respect_the_live_key_count() {
+        type Capacity = crate::tensor::axis::Rows<8192>;
+        for live in [Capacity::SIZE, 5800] {
+            check::<Capacity, Four, Single>(live, Rows::SIZE - 1).await;
+            check::<Capacity, Four, Two>(live, Rows::SIZE - 1).await;
+        }
     }
 
     /// Fourteen heads over 37,787 live keys of twenty spans, the last span's 923 live keys within
     /// its first half, which it attends alone.
     #[tokio::test(flavor = "current_thread")]
     async fn attends_a_long_sequence() {
-        check::<Twenty, Seven>(37_787, 1365).await;
+        check::<Rows, Twenty, Seven>(37_787, 1365).await;
     }
 }

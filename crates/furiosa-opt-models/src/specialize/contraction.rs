@@ -979,7 +979,15 @@ pub(crate) struct RowConfig {
 /// slab and slice geometry so a tile that cannot hold fails to compile.
 impl RowConfig {
     pub(crate) const fn new(input: usize, output: usize, rows: usize) -> Self {
-        let (parts, kept, passes) = row_tile(input, output, half(rows));
+        // Only the measured long projections use these larger slabs. Short row
+        // tiles can hold two matrices at once (e.g. fused gate and up). Keep
+        // their smaller slabs and the same K groups used to pack the weights.
+        let (parts, kept, passes) = match (input, output, rows) {
+            (5120, 5120, 1280 | 8192) => (64, 320, 1),
+            (5120, 13824, 1280 | 8192) => (64, 432, 2),
+            (13824, 5120, 1280 | 8192) => (128, 160, 2),
+            _ => row_tile(input, output, half(rows)),
+        };
         let tiling = RowConfig {
             parts,
             kept,
@@ -999,6 +1007,12 @@ impl RowConfig {
     pub(crate) const fn outputs(self, rows: usize) -> usize {
         self.parts / (half(rows) / 8) * self.kept
     }
+}
+
+/// The part of the second packed slab that fits beside the first, in output columns per slice.
+pub(crate) struct Prefetch {
+    pub(crate) columns: usize,
+    pub(crate) transfer: usize,
 }
 
 /// The row tile of the fewest weight passes, then the fewest K groups, whose slab fits
@@ -1026,4 +1040,42 @@ const fn derived(input: usize, output: usize, half: usize) -> (usize, usize, usi
         passes += 1;
     }
     panic!("no row tile fits this projection")
+}
+
+/// Fit the largest equal part of the next slab beside the current pass and its
+/// output buffers. Split early transfers into at most four loads of whole groups.
+pub(crate) const fn grouped_prefetch(input: usize, output: usize, rows: usize) -> Option<Prefetch> {
+    let tile = RowConfig::new(input, output, rows);
+    let columns = tile.outputs(rows);
+    let result = LANES * tile.kept * BF16;
+    let scratch = match (input, output, rows) {
+        // Three FP32 temporaries and the BF16 result of tanh GELU.
+        (5120, 13824, 8192) => 7 * result,
+        // One row of the pass staged for a contiguous output write.
+        (13824, 5120, 8192) => output / tile.passes * BF16,
+        _ => return None,
+    };
+    let k = input / tile.parts;
+    let bias = columns * size_of::<f32>();
+    let used = (columns + 2 * half(rows)) * k * BF16 + 2 * result + bias + scratch;
+    assert!(tile.passes == 2 && bias <= super::VRF);
+    // Both the staged prefix and each remaining transfer must divide the slice stride.
+    let mut parts = 2;
+    while parts * 32 <= columns {
+        if columns.is_multiple_of(parts * 32) {
+            let prefix = columns / parts;
+            if used + prefix * k * BF16 <= 15 * PAGE {
+                let mut loads = 4;
+                while !prefix.is_multiple_of(loads * 32) {
+                    loads -= 1;
+                }
+                return Some(Prefetch {
+                    columns: prefix,
+                    transfer: prefix / loads,
+                });
+            }
+        }
+        parts += 1;
+    }
+    None
 }

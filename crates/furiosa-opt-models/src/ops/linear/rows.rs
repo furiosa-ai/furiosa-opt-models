@@ -15,7 +15,7 @@ use core::marker::PhantomData;
 use super::Matrix;
 use super::kernel::{Contraction, Rounded, Tiling, Unrounded};
 use crate::Op;
-use crate::specialize::contraction;
+use crate::specialize::contraction::{self, RowConfig as Config};
 use furiosa_opt_std::prelude::*;
 
 pub(crate) use live::Projection as LiveProjection;
@@ -46,41 +46,72 @@ impl<'a, I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias, Out>
     }
 }
 
-/// BF16 elements one register fill holds a slice: one bank, so the next fill takes the other.
-const REGISTER: usize = 16_384;
-
-#[derive(Clone, Copy)]
-struct Config {
-    /// K groups: the slices whose partials one inter-slice reduction sums.
-    parts: usize,
-    /// Outputs one slice holds after the reduction, for each of its rows.
-    kept: usize,
-    passes: usize,
-}
-
-/// The row tile of `(input, output)` at a cluster's rows of `rows`, checked against the register,
-/// slab and slice geometry so a tile that cannot hold fails to compile.
-impl Config {
-    const fn new(input: usize, output: usize, rows: usize) -> Self {
-        let (parts, kept, passes) = contraction::row_tile(input, output, contraction::half(rows));
-        let tiling = Config {
-            parts,
-            kept,
-            passes,
-        };
-        let chunk = input / parts;
-        let outputs = tiling.outputs(rows);
-        assert!(input.is_multiple_of(parts) && chunk.is_multiple_of(4));
-        assert!(contraction::half(rows) * chunk <= REGISTER);
-        assert!(kept.is_multiple_of(8) && outputs * chunk * 2 <= contraction::SLAB);
-        assert!(256 / parts * outputs * passes == output);
-        tiling
-    }
-
-    /// Outputs a slice computes in a pass: the reduction spreads them over its K groups, kept a
-    /// slice.
-    const fn outputs(self, rows: usize) -> usize {
-        self.parts / (contraction::half(rows) / 8) * self.kept
+impl<I: AxisName, O: AxisName, R: AxisName, Chips: M, Bias: Offset<I, O, R, Chips>>
+    Projection<'_, I, O, R, Chips, Bias>
+{
+    /// Write only the first half of a single-pass projection, grouping rows into whole HBM writes.
+    pub(crate) fn compact<W: AxisName>(
+        &self,
+        device: &mut Device,
+        input: &HbmTensor<bf16, Chips, m![R, I]>,
+    ) -> HbmTensor<bf16, Chips, m![R, W]> {
+        const {
+            assert!(O::SIZE == 2 * W::SIZE);
+            assert!(Passes::<I, O, R>::SIZE == 1);
+            assert!((2 * W::SIZE * size_of::<bf16>()).is_multiple_of(256));
+        }
+        let mut output: HbmTensor<bf16, Chips, m![R, W]> = HbmTensor::new();
+        Pass::<_, bf16, Rows<I, O, R>>(self, PhantomData).forward(
+            device,
+            (
+                0,
+                input,
+                |device: &mut Device, kept: &Result<bf16, I, O, R, Chips, Rows<I, O, R>>, block| {
+                    type Slices<R> = m![{ B<R> } % ({ Hr<R> }) / 2 # 256];
+                    let mut gathered: DmTensor<
+                        bf16,
+                        Chips,
+                        Cluster<R>,
+                        Slices<R>,
+                        m![{ B<R> } % 2, O],
+                    > = DmTensor::new();
+                    kept.view()
+                        .to_dm_view(&mut device.tdma, gathered.view_mut());
+                    let mut compact: DmTensor<
+                        bf16,
+                        Chips,
+                        Cluster<R>,
+                        Slices<R>,
+                        m![{ B<R> } % 2, W],
+                    > = DmTensor::new();
+                    // SAFETY: the two consecutive output halves partition each projected row.
+                    let halves = unsafe {
+                        gathered.view().reshape::<Chips, Cluster<R>, Slices<R>, m![
+                            { B<R> } % 2, O / W, O % W
+                        ]>()
+                    };
+                    let prefix = halves.tile::<m![O / W], 1, m![
+                        { B<R> } % 2, O / W = 1 # (O / W), O % W
+                    ]>(0);
+                    // SAFETY: rename the contiguous 64-value half and retain the padded row stride.
+                    let prefix = unsafe {
+                        prefix.reshape::<Chips, Cluster<R>, Slices<R>, m![
+                            { B<R> } % 2, O / W = 1 # (O / W), W
+                        ]>()
+                    };
+                    prefix.to_dm_view(&mut device.tdma, compact.view_mut());
+                    // SAFETY: the blocks split the compact tensor's rows in order.
+                    let blocked = unsafe { output.view_mut().reshape::<Chips, Blocked<R, W>>() };
+                    compact.view().to_hbm_view(
+                        &mut device.tdma,
+                        blocked.tile::<m![{ Bs<R> }], 1, m![
+                            { Bs<R> } = 1 #{!} ({ Bs<R> }), { B<R> }, W
+                        ]>(block),
+                    );
+                },
+            ),
+        );
+        output
     }
 }
 
