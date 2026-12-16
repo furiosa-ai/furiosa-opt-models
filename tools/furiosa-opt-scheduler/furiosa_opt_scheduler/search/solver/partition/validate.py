@@ -9,11 +9,12 @@ from enum import StrEnum
 
 from ....cost import Shape
 from ....ir.schedule import Branch, BranchReason, CountLe, ScheduleIr
+from ....ir.schedule.rewrite import Rewrite
 from ....machine import Duration
 from ....optimization import covers_within
 from ... import program as pg
 from ..adapt import ModelInvalid, ProvenInfeasible, RegionSolution, Unknown, solve_region
-from ..synthesize import apply_assignment
+from ..derivation import lower_derivation
 from . import sweep as sw
 
 __all__ = [
@@ -70,6 +71,7 @@ class Regime:
     corner_targets: CornerTargets = ()
     boundaries: tuple[SplitMark, ...] = ()
     splits: tuple[pg.AxisSplit, ...] = ()
+    derivation: tuple[Rewrite, ...] = ()
 
     @classmethod
     def from_solved(
@@ -81,11 +83,11 @@ class Regime:
     ) -> Regime:
         """Synthesizes a concrete `Regime` from a winning `SolvedRegion`."""
         sol = solved.solution
-        sched = apply_assignment(solved.schedule, solved.program, sol.assignment)
+        sched, deriv = lower_derivation(solved.schedule, solved.program, sol.assignment)
         return cls(
             env, sched, sol.assignment, boundary, sol.dual_lower, sol.primal_upper,
             sol.optimal, solved.fission, solved.interchange, solved.corner_targets,
-            boundaries, solved.splits,
+            boundaries, solved.splits, deriv,
         )  # fmt: skip
 
 

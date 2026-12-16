@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from collections.abc import Mapping as PyMapping
 
 from ...machine import Machine
 from ...result import Err, Ok, Result, fold
+from . import layout as ly
 from . import rules as rw
 from . import space_rules as sp
 from . import temporal as tp
@@ -32,7 +34,7 @@ from .rules import (
     Tile,
     Violation,
 )
-from .terms import At, Index, IteratorKind
+from .terms import Index, IteratorKind
 from .tile import rewrite_tile_steps
 from .tree import Each, Run, ScheduleIr, Step
 
@@ -45,7 +47,10 @@ __all__ = [
 
 
 def apply(
-    ir: ScheduleIr, rule: Rewrite, target: Machine | None = None
+    ir: ScheduleIr,
+    rule: Rewrite,
+    target: Machine | None = None,
+    bounds: PyMapping[str, int] | None = None,
 ) -> Result[ScheduleIr, Violation]:
     """Pure Kleisli step applying one 5-axis `Rewrite` rule to `ir` under `target` invariants."""
 
@@ -74,14 +79,24 @@ def apply(
         return Ok(ir.model_copy(update={"body": body})) if done else Err(Violation(rname, miss))
 
     match rule:
-        case Tile(axis=ax, factor=fac):
+        case Tile(axis=ax, factor=fac, index=idx):
             if fac < 1:
                 return Err(Violation("Tile", f"non-positive tile factor {fac}"))
-            body, hit = rewrite_tile_steps(ir.body, ax, fac, {t.name: t for t in ir.tensors})
+            body, hit = rewrite_tile_steps(ir.body, ax, fac, {t.name: t for t in ir.tensors}, idx)
             if hit is None:
                 return Err(Violation("Tile", f"no tiled Each for axis {ax!r}"))
-            tensors = tuple(t.rescale(hit[1], hit[0], fac) for t in ir.tensors)
-            bad = next((v for t in tensors if (v := rw.check_capacity(t, "Tile", target))), None)
+            tensors = tuple(
+                t if isinstance(t, ly.HbmTensor) else t.rescale(hit[1], hit[0], fac)
+                for t in ir.tensors
+            )
+            bad = next(
+                (
+                    v
+                    for orig_t, nt in zip(ir.tensors, tensors, strict=True)
+                    if nt != orig_t and (v := rw.check_capacity(nt, "Tile", target, bounds))
+                ),
+                None,
+            )
             return Err(bad) if bad else Ok(ir.model_copy(update={"tensors": tensors, "body": body}))
 
         case Fission(axis=ax, cut=cut):
@@ -175,47 +190,16 @@ def apply(
             return finish(
                 sp.map_blocks(ir.body, on_swap), done[0], err, "Interchange", f"no ({o_ax},{i_ax})"
             )
-        case Elide(axis=ax):
-            bmap = {k: c.bound for c in ir.counts if c.bound is not None for k in (c.name, c.axis)}
-            err, done = list[Violation](), [False]
-
-            def drop_var(r: Run, var: str, sub: dict[str, str]) -> Run:
-                pos = tuple(
-                    At(step=0) if isinstance(p, Index) and p.var == var else p for p in r.position
-                )
-                ops = tuple(
-                    o.model_copy(update={"name": sub.get(o.name, o.name)}) for o in r.operands
-                )
-                return r.model_copy(update={"position": pos, "operands": ops})
-
-            def on_elide(seq: tuple[Step, ...]) -> tuple[Step, ...] | None:
-                for i, s in enumerate(seq):
-                    if not done[0] and isinstance(s, Each) and s.axis == ax:
-                        b, t = bmap.get(s.count, bmap.get(s.axis)), s.tile
-                        tr = (
-                            ((b + t - 1) // t if t and t > 0 else b) + s.trip_offset
-                            if b is not None else -1
-                        )  # fmt: skip
-                        if tr != 1:
-                            err.append(Violation("Elide", f"axis {ax!r} trips={tr} != 1"))
-                            return seq
-                        sub, sv = ({s.carry: s.init} if s.carry and s.init else {}), s.var
-                        nb = map_runs(s.body, lambda r, sv=sv, sub=sub: drop_var(r, sv, sub))
-                        done[0] = True
-                        return (*seq[:i], *nb, *seq[i + 1 :])
-                return None
-
-            return finish(
-                sp.map_blocks(ir.body, on_elide), done[0], err, "Elide", f"no Each {ax!r}"
-            )
+        case Elide():
+            return sp.elide_each(ir, rule, bounds)
         case SplitAxis():
             return sp.split_axis(ir, rule)
         case SubTile():
             return sp.sub_tile(ir, rule)
         case Residency():
-            return rw.residency(ir, rule, target)
+            return rw.residency(ir, rule, target, bounds)
         case SliceFactor():
-            return sp.slice_factor(ir, rule, target)
+            return sp.slice_factor(ir, rule, target, bounds)
         case HbmLayout():
             return sp.hbm_layout(ir, rule)
         case Route():
@@ -231,13 +215,16 @@ def apply(
         case ModuloShift():
             return tp.modulo_shift(ir, rule)
         case PingPong():
-            return tp.ping_pong(ir, rule, target)
+            return tp.ping_pong(ir, rule, target, bounds)
         case CaseSplit():
             return sp.case_split(ir, rule)
 
 
 def replay(
-    source: ScheduleIr, steps: Sequence[Rewrite], target: Machine | None = None
+    source: ScheduleIr,
+    steps: Sequence[Rewrite],
+    target: Machine | None = None,
+    bounds: PyMapping[str, int] | None = None,
 ) -> Result[ScheduleIr, Violation]:
     """Replays a sequence of 5-axis `Rewrite`s forward from `source` via `result.fold`."""
-    return fold(source, steps, lambda cur, rule: apply(cur, rule, target))
+    return fold(source, steps, lambda cur, rule: apply(cur, rule, target, bounds))

@@ -19,6 +19,7 @@ from furiosa_opt_scheduler.ir import mapping, visa
 from furiosa_opt_scheduler.ir import schedule as sc
 from furiosa_opt_scheduler.ir import work as wk
 from furiosa_opt_scheduler.ir.schedule import layout as ly
+from furiosa_opt_scheduler.ir.schedule import lower as lw
 from furiosa_opt_scheduler.ir.schedule import method as sm
 from furiosa_opt_scheduler.ir.schedule import rewrite as rw
 from furiosa_opt_scheduler.ir.visa.arms import write_burst
@@ -36,8 +37,8 @@ from furiosa_opt_scheduler.search import program as pg
 from furiosa_opt_scheduler.search.certify import check_assignment, check_realization, check_scope
 from furiosa_opt_scheduler.search.program import pricing as pr
 from furiosa_opt_scheduler.search.program import spacetime
+from furiosa_opt_scheduler.search.solver import derivation as dv
 from furiosa_opt_scheduler.search.solver import partition as part
-from furiosa_opt_scheduler.search.solver import synthesize as sy
 from furiosa_opt_scheduler.search.solver.adapt import ModelInvalid
 from furiosa_opt_scheduler.search.solver.partition import sweep as part_sweep
 from furiosa_opt_scheduler.search.space import layout_space, switch
@@ -198,10 +199,9 @@ def test_axiom3_period_floor_hoisted_carry_and_multichip_inner_weight() -> None:
 def test_axiom5_order_pipeline_render_broadcast_and_shift_closure(tmp_path: Path) -> None:
     """Axiom 5: Pure topo fail-closed, multi-out pipeline, `Each.result`, broadcast, B5 closure."""
     ch = pg.Choice(pg.ChoiceId(0), MAIN, MemoryContention.UNCONTENDED, wk.MemorySpace.DM)
-    rp = sy.order.RunPlan
-    plans = {
-        ("e", "e"): rp(ch, 0, 5, False), ("p", "p"): rp(ch, 0, 10, False),
-        ("t", "t"): rp(ch, 0, 10, False), ("c", "c"): rp(ch, 0, 10, False),
+    sm_m = lw.StepMeta
+    meta = {
+        ("e", "e"): sm_m(5), ("p", "p"): sm_m(10), ("t", "t"): sm_m(10), ("c", "c"): sm_m(10),
     }  # fmt: skip
     bs = (
         (mk_run("c", "c", exec_method=sm.DirectMethod(tu=sc.Tu.MAIN)),),
@@ -209,37 +209,36 @@ def test_axiom5_order_pipeline_render_broadcast_and_shift_closure(tmp_path: Path
         (mk_run("p", "p", exec_method=sm.PdmaMethod()),),
         (mk_run("e", "e", exec_method=sm.DirectMethod(tu=sc.Tu.MAIN)),),
     )
-    assert [r.bind for r in sy.order.order_bundles(bs, plans) if isinstance(r, sc.Run)] == [
+    assert [r.bind for r in lw.order_steps(bs, meta) if isinstance(r, sc.Run)] == [
         "e", "p", "t", "c"
     ]  # fmt: skip
     cyc = ((mk_run("a", "a", ("c",)),), (mk_run("b", "b", ("a",)),), (mk_run("c", "c", ("b",)),))
     with pytest.raises(ValueError, match="cyclic"):
-        sy.order.order_bundles(cyc, {})
+        lw.order_steps(cyc, {})
     lp = mk_run(
-        "v_next", "lp", (), position=(sc.Index(var="ot", shift=1),),
-        outputs=("v_next", "scale_next"), tu=sc.Tu.SUB,
+        "v", "lp", (), position=(sc.Index(var="ot"),), outputs=("v", "scale"), tu=sc.Tu.SUB,
     )  # fmt: skip
     up = mk_run("part", "up", ("v", "scale", "acc"), position=(sc.Index(var="ot"),), tu=sc.Tu.MAIN)
     loop = mk_each(
         "OutTile", "tiles", "ot", (lp, up),
         carry="acc", init="Carry::zero()", bind="o", result="part",
     )  # fmt: skip
-    sr = sy.pipeline.ShiftedRun
-    upd, pros, epis, _ = sy.pipeline.pipeline_each(loop, (sr(lp, 1, in_trf=True),), True)
+    upd, pros, epis, _ = lw.peel_shift(loop, (("v", 1),))
     assert upd.tile is None and not epis and isinstance(pros[0], sc.Run)
     assert pros[0].outputs == ("v_init", "scale_init")
     pp_s = sc.ScheduleIr(
         family="u::pp", chips=1, counts=(("OutTile", "tiles", 4),), tensors=(), body=(*pros, upd)
     )
     assert not check_scope(pp_s).items
-    dep = mk_run("d_next", "d", ("acc",), position=(sc.Index(var="ot", shift=2),), tu=sc.Tu.MAIN)
+    dep = mk_run("d", "d", ("acc",), position=(sc.Index(var="ot"),), tu=sc.Tu.MAIN)
     with pytest.raises(ValueError, match="loop-local operand"):
-        sy.pipeline.pipeline_each(loop.model_copy(update={"body": (dep, up)}), (sr(dep, 2),))
+        lw.peel_shift(loop.model_copy(update={"body": (dep, up)}), (("d", 2),))
     r_p = mk_run("ld", "ld", ("x",), position=(sc.Index(var="l"),), dma=sc.Dma.TENSOR)
     r_c = mk_run("mm", "mm", ("ld",), position=(sc.Index(var="l"),), tu=sc.Tu.MAIN)
     b5 = mk_each("Layer", "layers", "l", (r_p, r_c), carry="x", init="x", bind="o", result="mm")
+    rp = dv.RunPlan
     b5_p = {("ld", "ld"): rp(ch, 0, 0, False), ("mm", "mm"): rp(ch, 1, 1, False)}
-    assert sy.project.make_loop_shift(b5, b5.body, b5_p, ("x", "mm"), True) is None
+    assert not dv.loop_shifts(b5, b5_p, True)
     res_e = mk_each(
         "Layer", "layers", "l", (), carry="a", init="Carry::zero()", bind="o", result="ext"
     )
@@ -368,8 +367,7 @@ def test_chained_shift_inner_to_outer_and_nested_each_init_rewrite() -> None:
     inner = mk_each(
         "Group", "groups", "g", (inner_run,), carry="acc", init="acc", bind="g_out", result="acc"
     )
-    ls = sy.project.LoopShift("l", "Layer", False, "h", "h_out", {"acc": "acc_next"})
-    shifted_inner, _ = sy.shift.shift_nested_each(inner, ls)
+    shifted_inner = lw.shift_nested_each(inner, "l", {"acc": "acc_next", "h": "h_out"})
     assert shifted_inner.init == "acc_next" and shifted_inner.carry == "acc"
 
 
@@ -1810,11 +1808,11 @@ def test_canonical_at_slot_solve_and_rejects_dropped_fallback() -> None:
     prog2 = pg.build(slotted, vir, env, m)
     regs = part.single_regime(slotted, vir, part.RegionQuery(env, pg.Target(m), BUDGET))
     assert isinstance(regs, tuple) and len(regs) == 1
-    emitted, assign = regs[0].schedule, regs[0].assignment
+    emitted, assign, drv = regs[0].schedule, regs[0].assignment, regs[0].derivation
     assert len(emitted.body) == 2
-    assert check_realization(prog2, assign, emitted, source=slotted).items == ()
+    assert check_realization(prog2, assign, emitted, source=slotted, derivation=drv).items == ()
     bad = emitted.model_copy(update={"body": emitted.body[:1]})
-    viols = check_realization(prog2, assign, bad, source=slotted)
+    viols = check_realization(prog2, assign, bad, source=slotted, derivation=drv)
     assert any(v.site.startswith("realization.") for v in viols.items)
 
 
@@ -2192,7 +2190,7 @@ def test_multi_count_slot_none_guard_nested_roundtrip_and_scale_fold() -> None:
     prog = pg.build(lowered, vir, env, m)
     regs = part.single_regime(lowered, vir, part.RegionQuery(env, pg.Target(m), BUDGET))
     assert isinstance(regs, tuple) and len(regs) == 1
-    emitted, assign = regs[0].schedule, regs[0].assignment
+    emitted, assign, drv = regs[0].schedule, regs[0].assignment, regs[0].derivation
     em_fb = emitted.body[1]
     assert isinstance(em_fb, sc.Branch)
     bad_em = emitted.model_copy(
@@ -2204,8 +2202,8 @@ def test_multi_count_slot_none_guard_nested_roundtrip_and_scale_fold() -> None:
             )
         }
     )
-    assert check_realization(prog, assign, emitted, source=lowered).items == ()
-    viols = check_realization(prog, assign, bad_em, source=lowered)
+    assert check_realization(prog, assign, emitted, source=lowered, derivation=drv).items == ()
+    viols = check_realization(prog, assign, bad_em, source=lowered, derivation=drv)
     assert any(v.site.startswith("realization.") for v in viols.items)
 
     r_nest = mk_run("y2", "op2", position=(sc.Index(var="i"), sc.Index(var="j")), tu=MAIN)
@@ -2857,8 +2855,9 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
     dropped_pro_res = search.certify(replace(out, schedule=dropped_pro_sched), sched, vir, env, m)
     assert isinstance(dropped_pro_res, Err)
     prog_panel = pg.build(sched, vir, env, m)
+    reg_panel = out.certificate.regimes[0]
     pro_realize = check_realization(
-        prog_panel, out.certificate.regimes[0].assignment, dropped_pro_sched, sched
+        prog_panel, reg_panel.assignment, dropped_pro_sched, sched, reg_panel.derivation
     )
     assert any(v.site.startswith("realization.") for v in pro_realize.items)
 
@@ -2886,7 +2885,7 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
     pro_op_res = search.certify(replace(out, schedule=pro_op_sched), sched, vir, env, m)
     assert isinstance(pro_op_res, Err)
     pro_op_real = check_realization(
-        prog_panel, out.certificate.regimes[0].assignment, pro_op_sched, sched
+        prog_panel, reg_panel.assignment, pro_op_sched, sched, reg_panel.derivation
     )
     assert any(v.site.startswith("realization.") for v in pro_op_real.items)
 
@@ -2911,7 +2910,7 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
     assert isinstance(p99_res, Err)
     assert check_scope(p99_sched, sched).items
     p99_real = check_realization(
-        prog_panel, out.certificate.regimes[0].assignment, p99_sched, sched
+        prog_panel, reg_panel.assignment, p99_sched, sched, reg_panel.derivation
     )
     assert any(v.site.startswith("realization.") for v in p99_real.items)
 
@@ -2931,7 +2930,7 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
     swapped_res = search.certify(replace(out, schedule=swapped_sched), sched, vir, env, m)
     assert isinstance(swapped_res, Err) and swapped_res.error.site.startswith("realization.")
     swapped_real = check_realization(
-        prog_panel, out.certificate.regimes[0].assignment, swapped_sched, sched
+        prog_panel, reg_panel.assignment, swapped_sched, sched, reg_panel.derivation
     )
     assert any(v.site.startswith("realization.") for v in swapped_real.items)
 
@@ -2942,7 +2941,7 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
     none_res = search.certify(replace(out, schedule=none_res_sched), sched, vir, env, m)
     assert isinstance(none_res, Err) and none_res.error.site.startswith("realization.")
     none_real = check_realization(
-        prog_panel, out.certificate.regimes[0].assignment, none_res_sched, sched
+        prog_panel, reg_panel.assignment, none_res_sched, sched, reg_panel.derivation
     )
     assert any(v.site.startswith("realization.") for v in none_real.items)
 
@@ -2953,7 +2952,7 @@ def test_realize_rejects_zeroed_drain_extra_pos_call_method_and_reversed_operand
     forged_n_res = search.certify(replace(out, schedule=forged_n_sched), sched, vir, env, m)
     assert isinstance(forged_n_res, Err) and forged_n_res.error.site == "scope.init.Row"
     forged_n_real = check_realization(
-        prog_panel, out.certificate.regimes[0].assignment, forged_n_sched, sched
+        prog_panel, reg_panel.assignment, forged_n_sched, sched, reg_panel.derivation
     )
     assert any(v.site.startswith("realization.") for v in forged_n_real.items)
 
@@ -3283,8 +3282,7 @@ def test_verify_rejects_unjustified_output_suffix_in_loop_free_schedule() -> Non
 
 
 def test_dag_preserves_write_at_hazards_across_sibling_each_and_dma() -> None:
-    """`order_bundles` preserves RAW/WAR hazards on `write_at(&mut buffer)` with sibling DMA."""
-    ch = pg.Choice(pg.ChoiceId(0), MAIN, MemoryContention.UNCONTENDED, wk.MemorySpace.DM)
+    """`order_steps` preserves RAW/WAR hazards on `write_at(&mut buffer)` with sibling DMA."""
     r_write = sc.Run(
         bind="w_res", op="WriteBuf", named="wr", position=(sc.Index(var="k"),),
         operands=(sc.Operand(name="buffer"),), output="w_res", call="write_at", tu=MAIN,
@@ -3298,15 +3296,15 @@ def test_dag_preserves_write_at_hazards_across_sibling_each_and_dma() -> None:
         bind="rd", op="ReadBuf", named="rd", position=(sc.At(step=0),),
         operands=(sc.Operand(name="buffer"),), output="rd", dma=sc.Dma.TENSOR,
     )  # fmt: skip
-    plans = {
-        ("wr", "w_res"): sy.order.RunPlan(ch, 0, 0, False, end=1),
-        ("cp", "c_res"): sy.order.RunPlan(ch, 0, 1, False, end=10),
-        ("rd", "rd"): sy.order.RunPlan(ch, 0, 2, False, end=3),
+    meta = {
+        ("wr", "w_res"): lw.StepMeta(0, 1),
+        ("cp", "c_res"): lw.StepMeta(1, 10),
+        ("rd", "rd"): lw.StepMeta(2, 3),
     }
-    raw_order = sy.order.order_bundles(((loop,), (r_dma,)), plans)
+    raw_order = lw.order_steps(((loop,), (r_dma,)), meta)
     assert raw_order == (loop, r_dma)
 
-    war_order = sy.order.order_bundles(((r_dma,), (loop,)), plans)
+    war_order = lw.order_steps(((r_dma,), (loop,)), meta)
     assert war_order == (r_dma, loop)
 
 
@@ -5431,32 +5429,31 @@ def test_tile_scales_uses_active_each_tile_over_stale_tensor_metadata() -> None:
 
 def test_rngd_pdma_forward_barrier_orders_overlapping_compute_before_pdma() -> None:
     """Under `Compiler.rngd()`, overlapping independent `Compute` orders before `Pdma`."""
-    ch = pg.Choice(pg.ChoiceId(0), MAIN, MemoryContention.UNCONTENDED, wk.MemorySpace.DM)
-    rp = sy.order.RunPlan
+    sm_m = lw.StepMeta
     r_p = mk_run("p", "p", exec_method=sm.PdmaMethod())
     r_c1 = mk_run("c1", "c1", exec_method=sm.DirectMethod(tu=MAIN))
     r_c2 = mk_run("c2", "c2", ("c1",), exec_method=sm.DirectMethod(tu=MAIN))
     r_dep = mk_run("dep", "dep", ("p",), exec_method=sm.DirectMethod(tu=MAIN))
-    plans = {
-        ("p", "p"): rp(ch, 0, 10, False, end=60),
-        ("c1", "c1"): rp(ch, 0, 10, False, end=30),
-        ("c2", "c2"): rp(ch, 0, 30, False, end=50),
-        ("dep", "dep"): rp(ch, 0, 60, False, end=80),
+    meta = {
+        ("p", "p"): sm_m(10, 60),
+        ("c1", "c1"): sm_m(10, 30),
+        ("c2", "c2"): sm_m(30, 50),
+        ("dep", "dep"): sm_m(60, 80),
     }
     bundles = ((r_p,), (r_c1,), (r_c2,), (r_dep,))
     ordered = [
         r.bind
-        for r in sy.order.order_bundles(bundles, plans, pdma_forward_barrier=True)
+        for r in lw.order_steps(bundles, meta, pdma_forward_barrier=True)
         if isinstance(r, sc.Run)
     ]
     assert ordered.index("c1") < ordered.index("p")
     assert ordered.index("c2") < ordered.index("p")
     assert ordered.index("p") < ordered.index("dep")
 
-    stagger = {**plans, ("c1", "c1"): rp(ch, 0, 15, False, end=35)}
+    stagger = {**meta, ("c1", "c1"): sm_m(15, 35)}
     ordered_s = [
         r.bind
-        for r in sy.order.order_bundles(bundles, stagger, pdma_forward_barrier=True)
+        for r in lw.order_steps(bundles, stagger, pdma_forward_barrier=True)
         if isinstance(r, sc.Run)
     ]
     assert ordered_s.index("c1") < ordered_s.index("p")
@@ -6025,7 +6022,7 @@ def test_step2_join_o1_fold_pair_parens_broadcast_local_pdma_barrier_det_and_ssa
         output="p",
         exec_method=sm.PdmaMethod(),
     )
-    dag = sy.order.build_dag(((r_sw,), (r_post,), (r_pd,)), {}, pdma_forward_barrier=True)
+    dag = lw.build_step_dag(((r_sw,), (r_post,), (r_pd,)), {}, pdma_forward_barrier=True)
     assert 2 not in dag.adj[0] and 2 not in dag.adj[1]
 
     solver = configure_solver(12, 1.0)

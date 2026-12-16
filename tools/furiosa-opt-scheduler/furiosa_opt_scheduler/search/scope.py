@@ -8,11 +8,11 @@ from functools import reduce
 
 from ..ir.schedule import Branch, Each, Index, IndexEq, Run, ScheduleIr, Step
 from ..ir.schedule import layout as ly
+from ..ir.schedule.lower import SKIP_TOKS, unpack_names
 from ..ir.work import MemorySpace
 from .cover import Violations, check_realization
 from .program.model import AxisSplit
 from .proof import check_counts
-from .solver.synthesize.project import SKIP_TOKS, unpack_names
 
 __all__ = ["Violations", "check_counts", "check_realization", "check_scope"]
 

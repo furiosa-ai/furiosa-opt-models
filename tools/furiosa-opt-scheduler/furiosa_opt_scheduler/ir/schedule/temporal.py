@@ -1,27 +1,48 @@
-"""Movement and temporal rewrite lowering (`Route`, `Reorder`, `Hoist`, `Shift`, `PingPong`)."""
+"""Movement and temporal rewrite lowering (`Route`, `ModuloShift`, `PingPong`)."""
 
 from __future__ import annotations
+
+from collections.abc import Mapping as PyMapping
 
 from ...machine import Machine
 from ...result import Err, Ok, Result
 from . import layout as ly
-from .method import to_contract_method
-from .rules import Hoist, ModuloShift, PingPong, Reorder, Route, Violation
-from .space_rules import map_blocks
-from .terms import Index, OpKind
-from .tree import Branch, Each, Run, ScheduleIr, Step
+from .hoist import hoist, reorder
+from .lower import (
+    elide_steps,
+    expand_multicast,
+    peel_shift,
+    sub_packed,
+    unroll_pingpong,
+    zip_tuple_map,
+)
+from .method import HbmMulticastMethod, method_tu, to_contract_method
+from .rules import ModuloShift, PingPong, Route, Violation
+from .terms import OpKind
+from .tree import Branch, Each, Run, ScheduleIr, Step, Tu
 
 __all__ = ["hoist", "modulo_shift", "ping_pong", "reorder", "route"]
 
 
 def route(ir: ScheduleIr, rule: Route) -> Result[ScheduleIr, Violation]:
-    """Assigns a legal `ExecMethod` onto `Run(bind=rule.bind)`."""
-    err, done = list[Violation](), [False]
+    """Assigns a legal `ExecMethod` onto `Run(bind)`, expanding `HbmMulticast` when selected."""
+    err, done, extra = list[Violation](), [False], list[ly.Tensor]()
+    layouts = {t.name: t for t in ir.tensors}
 
     def walk(steps: tuple[Step, ...]) -> tuple[Step, ...]:
         res: list[Step] = []
         for s in steps:
             if not done[0] and isinstance(s, Run) and s.bind == rule.bind:
+                if isinstance(rule.method, HbmMulticastMethod):
+                    expanded = expand_multicast(s, layouts, method_tu(s.method) or Tu.MAIN)
+                    if expanded is None:
+                        err.append(Violation("Route", f"illegal HbmMulticast on {rule.bind!r}"))
+                        res.append(s)
+                        continue
+                    done[0] = True
+                    res.extend(expanded[0])
+                    extra.extend(expanded[1])
+                    continue
                 if s.op_kind is OpKind.CONTRACT:
                     try:
                         to_contract_method(rule.method)
@@ -30,19 +51,15 @@ def route(ir: ScheduleIr, rule: Route) -> Result[ScheduleIr, Violation]:
                         res.append(s)
                         continue
                 done[0] = True
-                res.append(
-                    s.model_copy(
-                        update={"tu": None, "dma": None, "switch": None, "exec_method": rule.method}
-                    )
-                )
+                res.append(s.model_copy(
+                    update={"tu": None, "dma": None, "switch": None, "exec_method": rule.method}
+                ))  # fmt: skip
             elif isinstance(s, Each):
                 res.append(s.model_copy(update={"body": walk(s.body)}))
             elif isinstance(s, Branch):
-                res.append(
-                    s.model_copy(
-                        update={"then_body": walk(s.then_body), "else_body": walk(s.else_body)}
-                    )
-                )
+                res.append(s.model_copy(
+                    update={"then_body": walk(s.then_body), "else_body": walk(s.else_body)}
+                ))  # fmt: skip
             else:
                 res.append(s)
         return tuple(res)
@@ -52,149 +69,122 @@ def route(ir: ScheduleIr, rule: Route) -> Result[ScheduleIr, Violation]:
         return Err(err[0])
     if not done[0]:
         return Err(Violation("Route", f"unknown bind {rule.bind!r}"))
-    return Ok(ir.model_copy(update={"body": body}))
-
-
-def reorder(ir: ScheduleIr, rule: Reorder) -> Result[ScheduleIr, Violation]:
-    """Permutes sibling `Run`s in `scope`, rejecting any SSA dependency inversion."""
-    err, done = list[Violation](), [False]
-
-    def permute(seq: tuple[Step, ...]) -> tuple[Step, ...] | None:
-        by_b = {s.bind: s for s in seq if isinstance(s, Run)}
-        if set(rule.order) != set(by_b) or len(rule.order) != len(by_b):
-            err.append(Violation("Reorder", f"order {rule.order!r} is not a permutation"))
-            return seq
-        ordered = tuple(by_b[b] for b in rule.order)
-        rank = {k: i for i, r in enumerate(ordered) for k in (r.bind, *r.all_outputs())}
-        for i, r in enumerate(ordered):
-            for opnd in r.operands:
-                if (p := rank.get(opnd.name)) is not None and p >= i:
-                    err.append(Violation("Reorder", f"{r.bind!r} reads {opnd.name!r} before def"))
-                    return seq
-        it = iter(ordered)
-        done[0] = True
-        return tuple(next(it) if isinstance(s, Run) else s for s in seq)
-
-    if not rule.scope:
-        body = permute(ir.body) or ir.body
-    else:
-
-        def on_seq(seq: tuple[Step, ...]) -> tuple[Step, ...] | None:
-            for i, s in enumerate(seq):
-                if not done[0] and isinstance(s, Each) and s.axis == rule.scope:
-                    nb = permute(s.body)
-                    return (*seq[:i], s.model_copy(update={"body": nb or s.body}), *seq[i + 1 :])
-            return None
-
-        body = map_blocks(ir.body, on_seq)
-    if err:
-        return Err(err[0])
-    if not done[0]:
-        return Err(Violation("Reorder", f"scope {rule.scope!r} not found"))
-    return Ok(ir.model_copy(update={"body": body}))
-
-
-def hoist(ir: ScheduleIr, rule: Hoist) -> Result[ScheduleIr, Violation]:
-    """Hoists a loop-invariant `Run(bind)` immediately before `Each(axis)`."""
-    err, done = list[Violation](), [False]
-
-    def on_seq(seq: tuple[Step, ...]) -> tuple[Step, ...] | None:
-        for i, s in enumerate(seq):
-            if not done[0] and isinstance(s, Each) and s.axis == rule.axis:
-                idx = next(
-                    (k for k, x in enumerate(s.body) if isinstance(x, Run) and x.bind == rule.bind),
-                    None,
-                )
-                if idx is None:
-                    continue
-                target = s.body[idx]
-                assert isinstance(target, Run)
-                body_defs = {
-                    nm for x in s.body if isinstance(x, Run) for nm in (x.bind, *x.all_outputs())
-                }
-                if (
-                    rule.axis in {ax for ax, _ in target.axes}
-                    or any(isinstance(p, Index) and p.var == s.var for p in target.position)
-                    or any(o.name in body_defs for o in target.operands)
-                ):
-                    err.append(Violation("Hoist", f"{rule.bind!r} depends on loop {rule.axis!r}"))
-                    return seq
-                rest = (*s.body[:idx], *s.body[idx + 1 :])
-                done[0] = True
-                return (*seq[:i], target, s.model_copy(update={"body": rest}), *seq[i + 1 :])
-        return None
-
-    body = map_blocks(ir.body, on_seq)
-    if err:
-        return Err(err[0])
-    if not done[0]:
-        return Err(Violation("Hoist", f"bind {rule.bind!r} not in Each {rule.axis!r}"))
-    return Ok(ir.model_copy(update={"body": body}))
+    if not extra:
+        return Ok(ir.model_copy(update={"body": body}))
+    seen = {t.name for t in ir.tensors}
+    tensors = (*ir.tensors, *(t for t in extra if t.name not in seen and not seen.add(t.name)))
+    return Ok(ir.model_copy(update={"tensors": tensors, "body": body}))
 
 
 def modulo_shift(ir: ScheduleIr, rule: ModuloShift) -> Result[ScheduleIr, Violation]:
-    """Sets non-negative modulo pipeline shift `offset` on `Run(bind)` inside its enclosing loop."""
-    if rule.offset < 0:
-        return Err(Violation("ModuloShift", f"negative shift {rule.offset}"))
-    done = [False]
+    """Peels `1+n+1` prologues, carry tuples, and epilogues for shifted steps inside one `Each`."""
+    specs = rule.shifts or ((rule.bind, rule.offset),)
+    if any(off < 0 for _, off in specs):
+        return Err(Violation("ModuloShift", f"negative shift in {specs!r}"))
+    target_binds = frozenset(b for b, off in specs if off > 0)
+    if not target_binds:
+        return Ok(ir)
+    err, done = list[Violation](), [False]
 
-    def walk(steps: tuple[Step, ...], loop_var: str | None) -> tuple[Step, ...]:
-        res: list[Step] = []
-        for s in steps:
-            if (
-                not done[0]
-                and isinstance(s, Run)
-                and s.bind == rule.bind
-                and loop_var is not None
-                and any(isinstance(p, Index) and p.var == loop_var for p in s.position)
-            ):
-                pos = tuple(
-                    p.model_copy(update={"shift": rule.offset})
-                    if isinstance(p, Index) and p.var == loop_var
-                    else p
-                    for p in s.position
-                )
-                done[0] = True
-                res.append(s.model_copy(update={"position": pos}))
-                continue
+    def walk(seq: tuple[Step, ...]) -> tuple[tuple[Step, ...], dict[str, str]]:
+        out, ren = list[Step](), dict[str, str]()
+        for s in seq:
+            if ren:
+                s = elide_steps((s,), "", 0, ren)[0]
+            if not done[0] and isinstance(s, Each) and (not rule.axis or s.axis == rule.axis):
+                body_binds = {x.bind for x in s.body if isinstance(x, Run | Each) and x.bind}
+                if target_binds <= body_binds:
+                    try:
+                        upd, pros, epis, final_b = peel_shift(
+                            s, specs, require_exit=rule.require_exit
+                        )
+                    except ValueError as exc:
+                        err.append(Violation("ModuloShift", str(exc)))
+                        out.append(s)
+                        continue
+                    done[0] = True
+                    out.extend((*pros, upd, *epis))
+                    if s.bind and final_b and s.bind != final_b:
+                        ren.update(zip_tuple_map(s.bind, final_b))
+                    continue
             if isinstance(s, Each):
-                res.append(s.model_copy(update={"body": walk(s.body, s.var)}))
+                nb, cren = walk(s.body)
+                out.append(s.model_copy(update={
+                    "body": nb, "result": sub_packed(s.result, cren) if cren else s.result,
+                }))  # fmt: skip
             elif isinstance(s, Branch):
-                res.append(
-                    s.model_copy(
-                        update={
-                            "then_body": walk(s.then_body, loop_var),
-                            "else_body": walk(s.else_body, loop_var),
-                        }
-                    )
-                )
+                tb, _ = walk(s.then_body)
+                eb, _ = walk(s.else_body)
+                out.append(s.model_copy(update={"then_body": tb, "else_body": eb}))
             else:
-                res.append(s)
-        return tuple(res)
+                out.append(s)
+        return tuple(out), ren
 
-    body = walk(ir.body, None)
+    body, _ = walk(ir.body)
+    if err:
+        return Err(err[0])
     if not done[0]:
-        return Err(Violation("ModuloShift", f"no loop-indexed Run {rule.bind!r}"))
+        return Err(
+            Violation("ModuloShift", f"no Each containing shifted binds {sorted(target_binds)}")
+        )
     return Ok(ir.model_copy(update={"body": body}))
 
 
 def ping_pong(
-    ir: ScheduleIr, rule: PingPong, target: Machine | None
+    ir: ScheduleIr,
+    rule: PingPong,
+    target: Machine | None,
+    bounds: PyMapping[str, int] | None = None,
 ) -> Result[ScheduleIr, Violation]:
-    """Validates `slots`-buffered on-chip capacity for `rule.bind` on `target`."""
+    """Validates `slots`-buffered capacity and optionally unrolls `Each` into 2-slot ping-pong."""
     if rule.slots < 2:
         return Err(Violation("PingPong", f"slots {rule.slots} < 2"))
-    t = next((x for x in ir.tensors if x.name == rule.bind), None)
-    if t is None or not isinstance(t, ly.DmTensor | ly.TrfTensor | ly.VrfTensor):
-        return Err(Violation("PingPong", f"{rule.bind!r} is not an on-chip tensor"))
-    if target is not None:
-        sram = target.chip.cluster.pe.sram
-        if isinstance(t, ly.TrfTensor) and t.slice_size() * rule.slots > sram.trf:
-            return Err(Violation("PingPong", f"{t.name} {rule.slots}x TRF exceeds {sram.trf}"))
-        if isinstance(t, ly.VrfTensor) and t.slice_size() * rule.slots > sram.vrf_usable:
-            return Err(Violation("PingPong", f"{t.name} {rule.slots}x VRF exceeds cap"))
-        if isinstance(t, ly.DmTensor) and (
-            t.slice_size() * rule.slots > sram.dm or t.per_chip_size() * rule.slots > target.chip.dm
-        ):
-            return Err(Violation("PingPong", f"{t.name} {rule.slots}x DM exceeds cap"))
-    return Ok(ir)
+    binds = rule.binds or (rule.bind,)
+    tmap = {t.name: t for t in ir.tensors}
+    for b in binds:
+        t = tmap.get(b)
+        if t is None or not isinstance(t, ly.DmTensor | ly.TrfTensor | ly.VrfTensor):
+            return Err(Violation("PingPong", f"{b!r} is not an on-chip tensor"))
+        if target is not None:
+            sram = target.chip.cluster.pe.sram
+            if isinstance(t, ly.TrfTensor) and t.slice_size(bounds) * rule.slots > sram.trf:
+                return Err(Violation("PingPong", f"{t.name} {rule.slots}x TRF exceeds {sram.trf}"))
+            if isinstance(t, ly.VrfTensor) and t.slice_size(bounds) * rule.slots > sram.vrf_usable:
+                return Err(Violation("PingPong", f"{t.name} {rule.slots}x VRF exceeds cap"))
+            if isinstance(t, ly.DmTensor) and (
+                t.slice_size(bounds) * rule.slots > sram.dm
+                or t.per_chip_size(bounds) * rule.slots > target.chip.dm
+            ):
+                return Err(Violation("PingPong", f"{t.name} {rule.slots}x DM exceeds cap"))
+    if not rule.axis:
+        return Ok(ir)
+    done, bset = [False], frozenset(binds)
+
+    def walk(seq: tuple[Step, ...]) -> tuple[Step, ...]:
+        out: list[Step] = []
+        for s in seq:
+            if (
+                not done[0]
+                and isinstance(s, Each)
+                and s.axis == rule.axis
+                and s.tile is None
+                and bset <= {x.bind for x in s.body if isinstance(x, Run)}
+            ):
+                upd, pros = unroll_pingpong(s, binds)
+                done[0] = True
+                out.extend((*pros, upd))
+                continue
+            if isinstance(s, Each):
+                out.append(s.model_copy(update={"body": walk(s.body)}))
+            elif isinstance(s, Branch):
+                out.append(s.model_copy(
+                    update={"then_body": walk(s.then_body), "else_body": walk(s.else_body)}
+                ))  # fmt: skip
+            else:
+                out.append(s)
+        return tuple(out)
+
+    body = walk(ir.body)
+    if not done[0]:
+        return Err(Violation("PingPong", f"no untiled Each {rule.axis!r} containing {binds!r}"))
+    return Ok(ir.model_copy(update={"body": body}))

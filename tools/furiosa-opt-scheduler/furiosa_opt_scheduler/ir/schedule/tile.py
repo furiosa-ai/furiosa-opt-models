@@ -26,19 +26,24 @@ def rewrite_tile_steps(
     ax: str,
     fac: int,
     layouts: PyMapping[str, Tensor],
+    index: int | None = None,
 ) -> tuple[tuple[Step, ...], tuple[int, str] | None]:
     """Rewrites `Each(axis=ax)` tile width and inner `Run` type args to `fac`."""
     from .tree import Branch, Run
     from .tree import Each as EachNode
 
-    found: list[tuple[int, str]] = []
+    found, seen = list[tuple[int, str]](), [0]
 
     def walk(seq: tuple[Step, ...], base: int | None, t_ax: str | None) -> tuple[Step, ...]:
         def one(s: Step) -> Step:
             if isinstance(s, EachNode) and s.axis == ax and s.tile is not None:
-                sym = resolve_tile_axis(s, layouts)
-                found.append((s.tile, sym))
-                return s.model_copy(update={"tile": fac, "body": walk(s.body, s.tile, sym)})
+                cur_idx = seen[0]
+                seen[0] += 1
+                if index is None or cur_idx == index:
+                    sym = resolve_tile_axis(s, layouts)
+                    found.append((s.tile, sym))
+                    return s.model_copy(update={"tile": fac, "body": walk(s.body, s.tile, sym)})
+                return s.model_copy(update={"body": walk(s.body, base, t_ax)})
             if isinstance(s, EachNode):
                 return s.model_copy(update={"body": walk(s.body, base, t_ax)})
             if isinstance(s, Run) and base is not None:

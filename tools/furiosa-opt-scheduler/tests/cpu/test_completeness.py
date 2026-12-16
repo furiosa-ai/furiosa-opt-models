@@ -31,6 +31,7 @@ from furiosa_opt_scheduler.ir.schedule import (
     Tu,
 )
 from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor, TrfTensor
+from furiosa_opt_scheduler.ir.schedule.lower import peel_shift
 from furiosa_opt_scheduler.ir.visa.span import CallerSpan, pick_callsite
 from furiosa_opt_scheduler.machine import Compiler, Duration, Machine, MemoryContention
 from furiosa_opt_scheduler.refine import fit, measure
@@ -67,10 +68,11 @@ from furiosa_opt_scheduler.search.program.assignment import (
     modulo_bounds,
 )
 from furiosa_opt_scheduler.search.program.loops import tile_candidates, tile_scale
-from furiosa_opt_scheduler.search.solver.synthesize import apply_assignment
-from furiosa_opt_scheduler.search.solver.synthesize.order import RunPlan
-from furiosa_opt_scheduler.search.solver.synthesize.pipeline import ShiftedRun, pipeline_each
-from furiosa_opt_scheduler.search.solver.synthesize.shift import collect_shifted, is_shifted_each
+from furiosa_opt_scheduler.search.solver.derivation import (
+    RunPlan,
+    apply_assignment,
+    is_shifted_each,
+)
 
 ONE = Broadcast(size=1)
 READ = work.HbmDirection.READ
@@ -225,16 +227,13 @@ def test_shift_no_unbound_vars() -> None:
     if "Shift::<1>" in src:
         assert "w_init" in src and "(out, _)" in src
 
-    w_next = r_w.model_copy(
-        update={"bind": "w_next", "output": "w_next", "position": (Index(var="l", shift=2),)}
-    )
-    bad_loop = loop.model_copy(update={"body": (w_next, r_act, r_mm)})
-    _, _, bad_epi, _ = pipeline_each(bad_loop, (ShiftedRun(w_next, 2),))
+    bad_loop = loop.model_copy(update={"body": (r_w, r_act, r_mm)})
+    _, _, bad_epi, _ = peel_shift(bad_loop, (("w", 2),))
     assert not bad_epi
 
     r_mm_pure = r_mm.model_copy(update={"operands": (Operand(name="acc"), Operand(name="w"))})
-    good_loop = loop.model_copy(update={"body": (w_next, r_mm_pure)})
-    _, pro, good_epi, final_b = pipeline_each(good_loop, (ShiftedRun(w_next, 2),))
+    good_loop = loop.model_copy(update={"body": (r_w, r_mm_pure)})
+    _, pro, good_epi, final_b = peel_shift(good_loop, (("w", 2),))
     assert len(pro) == 2 and len(good_epi) == 2 and final_b == "y_last_1"
 
     reg = out.certificate.regimes[0]
@@ -3287,14 +3286,14 @@ def test_nested_hybrid_each_shift_and_hoisted_weight_scope() -> None:
 
 
 def test_branch_else_body_preserved_in_loops_and_shift() -> None:
-    """`loops.collect_sites`, `collect_shifted`, and `is_shifted_each` traverse `else_body`."""
+    """`loops.collect_sites` and `is_shifted_each` traverse `else_body`."""
     run_then = Run(
-        bind="a_next", op="OpA", named="op_a", position=(Index(var="l", shift=1),),
-        operands=(), output="a_next", dma=Dma.TENSOR,
+        bind="a", op="OpA", named="op_a", position=(Index(var="l"),),
+        operands=(), output="a", dma=Dma.TENSOR,
     )  # fmt: skip
     run_else = Run(
-        bind="b_next", op="OpB", named="op_b", position=(Index(var="l", shift=1),),
-        operands=(), output="b_next", dma=Dma.TENSOR,
+        bind="b", op="OpB", named="op_b", position=(Index(var="l"),),
+        operands=(), output="b", dma=Dma.TENSOR,
     )  # fmt: skip
     branch = Branch(
         axis="Row",
@@ -3305,9 +3304,6 @@ def test_branch_else_body_preserved_in_loops_and_shift() -> None:
     )
     sites, _, _ = loops.collect_sites((branch,))
     assert {site.run.named for site in sites} == {"op_a", "op_b"}
-
-    shifted = collect_shifted((branch,), {}, "l")
-    assert {item.run.bind for item in shifted} == {"a_next", "b_next"}
 
     inner = Each(
         axis="Sub", tile=None, count="subs", var="s", carry="()",

@@ -7,9 +7,9 @@ from collections.abc import Mapping, Sequence
 from itertools import product
 
 from ..ir.schedule import Branch, CountLe, ScheduleIr, Step
+from .certificate import RegimeProof
 from .program import AxisRange, Envelope
 from .proof import Violation, Violations, check_realization
-from .solver import RegimeProof
 
 __all__ = [
     "Violation", "Violations", "check_realization", "regime_bodies", "regime_narrowed",

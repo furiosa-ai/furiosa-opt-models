@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
 
 from ... import optimization as opt
 from ...ir import work
 from ...machine import Duration
 from .. import program as pg
+from ..certificate import ModelInvalid, ProvenInfeasible, RegionOutcome, RegionSolution, Unknown
 from ..program.assignment import modulo_bounds
 from ..space.transfer import TransferKind
 from .hints import choose_hints
@@ -17,40 +17,6 @@ __all__ = [
     "ModelInvalid", "ProvenInfeasible", "RegionOutcome",
     "RegionSolution", "Unknown", "solve_region",
 ]  # fmt: skip
-
-
-@dataclass(frozen=True, slots=True)
-class RegionSolution:
-    """Solved primal assignment and solver bounds for one single-regime `Program`."""
-
-    assignment: pg.Assignment
-    dual_lower: float
-    primal_upper: float
-    optimal: bool
-
-
-@dataclass(frozen=True, slots=True)
-class ProvenInfeasible:
-    """Proven-unsatisfiable program outcome carrying participating constraint names."""
-
-    constraints: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class Unknown:
-    """Time-budget-exhausted outcome preserving the solver's dual lower bound."""
-
-    lower_bound: float
-
-
-@dataclass(frozen=True, slots=True)
-class ModelInvalid:
-    """Malformed scheduling program rejected before search."""
-
-    reason: str
-
-
-RegionOutcome = RegionSolution | ProvenInfeasible | Unknown | ModelInvalid
 
 
 def solve_region(program: pg.Program, budget: Duration) -> RegionOutcome:

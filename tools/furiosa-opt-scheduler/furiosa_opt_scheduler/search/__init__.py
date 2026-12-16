@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from . import analyze, cover, program, solver, space
+from . import analyze, certificate, cover, program, solver, space
 from .analyze import (
     Counterfactual,
     FloorHierarchy,
@@ -14,6 +14,20 @@ from .analyze import (
     ViolationKind,
     hierarchy,
     relax,
+)
+from .certificate import (
+    Bounded,
+    Certificate,
+    ModelInvalid,
+    Optimal,
+    Outcome,
+    ProvenInfeasible,
+    PrunedCandidate,
+    RegimeProof,
+    RegionOutcome,
+    RegionSolution,
+    RegretBound,
+    Unknown,
 )
 from .certify import Certified, Violation, certify
 from .program import (
@@ -27,22 +41,7 @@ from .program import (
     Target,
     TensorUse,
 )
-from .solver import (
-    Bounded,
-    Certificate,
-    ModelInvalid,
-    Optimal,
-    Outcome,
-    ProvenInfeasible,
-    PrunedCandidate,
-    RegimeProof,
-    RegionOutcome,
-    RegionSolution,
-    RegretBound,
-    Unknown,
-    solve,
-    solve_region,
-)
+from .solver import solve, solve_region
 
 __all__ = [
     "AxisRange",
@@ -77,6 +76,7 @@ __all__ = [
     "Violation",
     "ViolationKind",
     "analyze",
+    "certificate",
     "certify",
     "cover",
     "hierarchy",

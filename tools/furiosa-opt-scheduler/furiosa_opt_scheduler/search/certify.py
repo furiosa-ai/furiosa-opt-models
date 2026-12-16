@@ -13,10 +13,10 @@ from ..result import Err, Ok, Result, collect
 from ..structures.interval import DemandSpan, peak_load
 from . import cover
 from . import program as pg
+from .certificate import Bounded, Optimal, RegimeProof, RegretBound
 from .cover import Violation, Violations, check_realization
 from .program.assignment import modulo_bounds
 from .scope import check_counts, check_scope
-from .solver import Bounded, Optimal, RegimeProof, RegretBound
 
 __all__ = [
     "Certified", "Violation", "Violations", "certify", "check_assignment",
@@ -81,9 +81,9 @@ def certify(
         eff: ScheduleIr | None = pg.loops.prune_branches(schedule, regime.envelope, narrowed)
         if regime.splits and (eff := pg.spacetime.apply_splits(eff, regime.splits)) is None:
             return fail(f"illegal axis split {regime.splits}", "regime.splits")
-        if regime.interchange and (
+        if regime.interchange and not (
             eff := pg.spacetime.apply_interchange(eff, regime.interchange)
-        ) is None:  # fmt: skip
+        ):
             return fail(f"illegal interchange {regime.interchange}", "regime.interchange")
         if regime.fission and (eff := pg.fission.apply_fission(eff, regime.fission)) is None:
             return fail(f"illegal fission cut {regime.fission}", "regime.fission")
@@ -95,11 +95,12 @@ def certify(
             outcome.schedule if len(bodies) == 1
             else outcome.schedule.model_copy(update={"body": body})
         )  # fmt: skip
-        if (violations := check_realization(program, regime.assignment, emitted, eff)).items:
-            return Err(violations)
-        regime_floor = 1.0
+        rv = check_realization(program, regime.assignment, emitted, eff, regime.derivation)
+        if rv.items:
+            return Err(rv)
+        regime_floor, lo_s = 1.0, FloorScope.LOGICAL
         scopes = {bf.scope for _, bf in program.objective.shape_floors}
-        regime_scope = FloorScope.LOGICAL if scopes == {FloorScope.LOGICAL} else FloorScope.REALIZED
+        regime_scope = lo_s if scopes == {lo_s} else FloorScope.REALIZED
         for idx, timing in enumerate(regime.assignment.shapes):
             bound_dur = program.objective.shape_floors[idx][1].duration
             floor_min, period = math.floor(bound_dur.nanoseconds), timing.period.to_ticks()
@@ -140,9 +141,8 @@ def certify(
         return Err(Violation("primal_upper below realized regret", "certificate.primal_upper"))
     if cert.dual_lower > worst_primal + 1e-3:
         return Err(Violation("dual_lower above realized regret", "certificate.dual_lower"))
-    opt = isinstance(outcome, Optimal)
     bd = RegretBound(min(cert.dual_lower, cert.primal_upper), cert.primal_upper)
-    return Ok(Certified(outcome.schedule, bd, worst_floor, opt, f_sc))
+    return Ok(Certified(outcome.schedule, bd, worst_floor, isinstance(outcome, Optimal), f_sc))
 
 
 def check_assignment(prog: pg.Program, assign: pg.Assignment) -> Violation | None:

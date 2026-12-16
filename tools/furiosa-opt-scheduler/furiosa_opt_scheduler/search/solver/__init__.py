@@ -2,11 +2,8 @@
 
 from __future__ import annotations
 
-import math
-from dataclasses import dataclass, replace
-from typing import NamedTuple
+from dataclasses import replace
 
-from ...cost import Shape
 from ...ir.schedule import (
     Branch,
     BranchReason,
@@ -16,26 +13,33 @@ from ...ir.schedule import (
     ScheduleIr,
     Step,
 )
+from ...ir.schedule.lower import merge_regime_tensors
 from ...ir.visa import VisaIr
 from ...machine import Duration, Machine
-from ..program import Assignment, AxisSplit, AxisSwap, Envelope, Target, resolve_target
-from . import adapt, partition, synthesize
-from .adapt import (
+from ..certificate import (
+    Bounded,
+    Certificate,
     ModelInvalid,
+    Optimal,
+    Outcome,
     ProvenInfeasible,
+    PrunedCandidate,
+    RegimeProof,
     RegionOutcome,
     RegionSolution,
+    RegretBound,
     Unknown,
-    solve_region,
 )
-from .synthesize import apply_assignment
-from .synthesize.tensors import merge_regime_tensors
+from ..program import Envelope, Target, resolve_target
+from . import adapt, derivation, partition
+from .adapt import solve_region
+from .derivation import apply_assignment, lower_derivation
 
 __all__ = [
     "Bounded", "Certificate", "Envelope", "ModelInvalid", "Optimal", "Outcome",
     "ProvenInfeasible", "PrunedCandidate", "RegimeProof", "RegionOutcome", "RegionSolution",
-    "RegretBound", "Unknown", "adapt", "apply_assignment", "compose_regimes", "partition",
-    "solve", "solve_region", "synthesize",
+    "RegretBound", "Unknown", "adapt", "apply_assignment", "compose_regimes", "derivation",
+    "lower_derivation", "partition", "solve", "solve_region",
 ]  # fmt: skip
 
 
@@ -145,7 +149,13 @@ def solve(
     cert = Certificate(
         regimes=tuple(
             RegimeProof(
-                r.envelope, r.assignment, r.fission, r.interchange, r.corner_targets, r.splits
+                r.envelope,
+                r.assignment,
+                r.fission,
+                r.interchange,
+                r.corner_targets,
+                r.splits,
+                r.derivation,
             )
             for r in regimes
         ),
@@ -161,72 +171,3 @@ def solve(
         objective=RegretBound(min(dual_lower, primal_upper), primal_upper),
         certificate=cert,
     )
-
-
-class PrunedCandidate(NamedTuple):
-    """Record of one candidate pruned during search along with its witness."""
-
-    name: str
-    reason: str
-    witness: str
-
-
-@dataclass(frozen=True, slots=True)
-class RegretBound:
-    """Dimensionless minimax regret interval `[lower, upper]` (`0 <= lower <= upper`)."""
-
-    lower: float
-    upper: float
-
-    def __post_init__(self) -> None:
-        if (
-            not math.isfinite(self.lower)
-            or not math.isfinite(self.upper)
-            or self.lower < 0.0
-            or self.lower > self.upper
-        ):
-            raise ValueError(f"invalid regret bound: [{self.lower!r}, {self.upper!r}]")
-
-
-@dataclass(frozen=True, slots=True)
-class RegimeProof:
-    """One regime's sub-envelope paired with its solved `Assignment`, fission, splits, swaps."""
-
-    envelope: Envelope
-    assignment: Assignment
-    fission: tuple[str, ...] = ()
-    interchange: tuple[AxisSwap, ...] = ()
-    corner_targets: tuple[tuple[Shape, Duration], ...] = ()
-    splits: tuple[AxisSplit, ...] = ()
-
-
-@dataclass(frozen=True, slots=True)
-class Optimal:
-    """Solver proved `lower == upper` inside the modeled search space."""
-
-    schedule: ScheduleIr
-    objective: float
-    certificate: Certificate
-
-
-@dataclass(frozen=True, slots=True)
-class Bounded:
-    """Time budget exhausted with a legal schedule and guaranteed `[lower, upper]` bound."""
-
-    schedule: ScheduleIr
-    objective: RegretBound
-    certificate: Certificate
-
-
-Outcome = Optimal | Bounded | ProvenInfeasible | Unknown | ModelInvalid
-
-
-@dataclass(frozen=True, slots=True)
-class Certificate:
-    """Unverified solver proof: per-regime assignments, dual bound, cover, and pruned reasons."""
-
-    regimes: tuple[RegimeProof, ...]
-    dual_lower: float
-    primal_upper: float
-    cover_complete: bool
-    pruned: tuple[PrunedCandidate, ...] = ()

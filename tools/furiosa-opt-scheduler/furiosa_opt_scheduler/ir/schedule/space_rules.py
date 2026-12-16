@@ -1,15 +1,18 @@
-"""Iteration-split, space-layout, and piecewise rewrite lowering helpers."""
+"""Iteration-split, elision, space-layout, and piecewise rewrite lowering helpers."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from collections.abc import Mapping as PyMapping
 
 from ...machine import Machine
 from ...result import Err, Ok, Result
 from ..mapping import Broadcast, Stride
 from . import layout as ly
+from .lower import elide_steps, sub_packed, zip_tuple_map
 from .rules import (
     CaseSplit,
+    Elide,
     HbmLayout,
     SliceFactor,
     SplitAxis,
@@ -18,10 +21,12 @@ from .rules import (
     check_capacity,
 )
 from .terms import CountDecl, CountLe
+from .tile import resolve_tile_axis
 from .tree import Branch, Each, ScheduleIr, Step
 
 __all__ = [
     "case_split",
+    "elide_each",
     "hbm_layout",
     "map_blocks",
     "slice_factor",
@@ -49,6 +54,67 @@ def map_blocks(
         else s
         for s in steps
     )
+
+
+def elide_each(
+    ir: ScheduleIr, rule: Elide, bounds: PyMapping[str, int] | None = None
+) -> Result[ScheduleIr, Violation]:
+    """Elides a 1-trip `Each(axis)` with elementwise multi-tuple carry and exit substitution."""
+    bmap = {k: c.bound for c in ir.counts if c.bound is not None for k in (c.name, c.axis)}
+    layouts = {t.name: t for t in ir.tensors}
+    err, done, seen, dropped = list[Violation](), [False], [0], set[str]()
+
+    def walk(seq: tuple[Step, ...]) -> tuple[tuple[Step, ...], dict[str, str]]:
+        out, ren = list[Step](), dict[str, str]()
+        for s in seq:
+            if ren:
+                s = elide_steps((s,), "", 0, ren)[0]
+            if not done[0] and isinstance(s, Each) and s.axis == rule.axis:
+                cur_idx = seen[0]
+                seen[0] += 1
+                if rule.index is None or cur_idx == rule.index:
+                    b = (
+                        bounds.get(s.axis)
+                        if bounds and s.axis in bounds
+                        else bmap.get(s.count, bmap.get(s.axis))
+                    )
+                    t = s.tile
+                    tr = (
+                        ((b + t - 1) // t if t and t > 0 else b) + s.trip_offset
+                        if b is not None else -1
+                    )  # fmt: skip
+                    if tr != 1:
+                        err.append(Violation("Elide", f"axis {rule.axis!r} trips={tr} != 1"))
+                        out.append(s)
+                        continue
+                    eff_init = s.init if s.init is not None else s.carry
+                    subs = zip_tuple_map(s.carry, eff_init) if s.has_carry else {}
+                    t_spec = (t, resolve_tile_axis(s, layouts)) if t else None
+                    out.extend(elide_steps(s.body, s.var, t or 0, subs, t_spec))
+                    if exit_ren := zip_tuple_map(s.bind, s.result):
+                        ren.update(exit_ren)
+                        dropped.update(exit_ren)
+                    done[0] = True
+                    continue
+            if isinstance(s, Each):
+                nb, child_ren = walk(s.body)
+                new_res = sub_packed(s.result, child_ren) if child_ren else s.result
+                out.append(s.model_copy(update={"body": nb, "result": new_res}))
+            elif isinstance(s, Branch):
+                tb, _ = walk(s.then_body)
+                eb, _ = walk(s.else_body)
+                out.append(s.model_copy(update={"then_body": tb, "else_body": eb}))
+            else:
+                out.append(s)
+        return tuple(out), ren
+
+    body, _ = walk(ir.body)
+    if err:
+        return Err(err[0])
+    if not done[0]:
+        return Err(Violation("Elide", f"no Each {rule.axis!r}"))
+    tensors = tuple(t for t in ir.tensors if t.name not in dropped) if dropped else ir.tensors
+    return Ok(ir.model_copy(update={"tensors": tensors, "body": body}))
 
 
 def split_axis(ir: ScheduleIr, rule: SplitAxis) -> Result[ScheduleIr, Violation]:
@@ -89,15 +155,9 @@ def sub_tile(ir: ScheduleIr, rule: SubTile) -> Result[ScheduleIr, Violation]:
                     err.append(Violation("SubTile", f"{rule.factor} does not divide {s.tile}"))
                     return seq
                 inner = Each(
-                    axis=f"{s.axis}Sub",
-                    tile=rule.factor,
-                    count=f"{s.count}_sub",
-                    var=f"{s.var}_sub",
-                    carry=s.carry,
-                    init=s.carry,
-                    result=s.result,
-                    body=s.body,
-                )
+                    axis=f"{s.axis}Sub", tile=rule.factor, count=f"{s.count}_sub",
+                    var=f"{s.var}_sub", carry=s.carry, init=s.carry, result=s.result, body=s.body,
+                )  # fmt: skip
                 done[0] = True
                 return (*seq[:i], s.model_copy(update={"body": (inner,)}), *seq[i + 1 :])
         return None
@@ -111,7 +171,10 @@ def sub_tile(ir: ScheduleIr, rule: SubTile) -> Result[ScheduleIr, Violation]:
 
 
 def slice_factor(
-    ir: ScheduleIr, rule: SliceFactor, target: Machine | None
+    ir: ScheduleIr,
+    rule: SliceFactor,
+    target: Machine | None,
+    bounds: PyMapping[str, int] | None = None,
 ) -> Result[ScheduleIr, Violation]:
     """Updates slice partitioning factor of one on-chip tensor, checking hardware limits."""
     if rule.factor < 1 or (rule.factor & (rule.factor - 1)) != 0:
@@ -125,7 +188,7 @@ def slice_factor(
             return Err(Violation("SliceFactor", f"{rule.tensor!r} has no slice mapping"))
         found = True
         nt = t.model_copy(update={"slice": Broadcast(size=rule.factor)})
-        if (bad := check_capacity(nt, "SliceFactor", target)) is not None:
+        if (bad := check_capacity(nt, "SliceFactor", target, bounds)) is not None:
             return Err(bad)
         out.append(nt)
     if not found:
@@ -157,12 +220,9 @@ def case_split(ir: ScheduleIr, rule: CaseSplit) -> Result[ScheduleIr, Violation]
         return Err(Violation("CaseSplit", f"negative threshold {rule.threshold}"))
     if not any(c.axis == rule.axis for c in ir.counts):
         return Err(Violation("CaseSplit", f"unknown count axis {rule.axis!r}"))
+    gd = CountLe(axis=rule.axis, threshold=rule.threshold)
     br = Branch(
-        axis=rule.axis,
-        threshold=rule.threshold,
-        reason=rule.reason,
-        then_body=ir.body,
-        else_body=ir.body,
-        guard=CountLe(axis=rule.axis, threshold=rule.threshold),
-    )
+        axis=rule.axis, threshold=rule.threshold, reason=rule.reason,
+        then_body=ir.body, else_body=ir.body, guard=gd,
+    )  # fmt: skip
     return Ok(ir.model_copy(update={"body": (br,)}))

@@ -378,8 +378,11 @@ def test_zero_tile_prefix_or_compat_shims() -> None:
 
 
 def test_design_lock_invariants() -> None:
-    """Enforces locked 5-layer architecture: zero realize/, exhaustive Rewrite, style & ratchets."""
+    """Enforces locked 5-layer architecture: zero realize/synthesize, solver-free Certify."""
     assert not (PKG_DIR / "search/realize").exists(), "legacy search/realize/ must stay deleted"
+    assert not (PKG_DIR / "search/solver/synthesize").exists(), (
+        "legacy search/solver/synthesize/ must stay deleted"
+    )
     rewrite_tree = parse_ast(PKG_DIR / "ir/schedule/rewrite.py")
     wildcards = [
         node.lineno
@@ -387,6 +390,23 @@ def test_design_lock_invariants() -> None:
         if isinstance(node, ast.MatchAs) and node.name is None and node.pattern is None
     ]
     assert not wildcards, f"rewrite.py must match all Rewrite variants exhaustively: {wildcards}"
+
+    for rel_cert in ("search/certify.py", "search/proof.py", "search/cover.py"):
+        cert_tree = parse_ast(PKG_DIR / rel_cert)
+        for node in ast.walk(cert_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("furiosa_opt_scheduler.search.solver"), (
+                        f"{rel_cert}: forbidden solver import {alias.name!r}"
+                    )
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if (
+                    mod.startswith("furiosa_opt_scheduler.search.solver")
+                    or (node.level == 1 and (mod == "solver" or mod.startswith("solver.")))
+                    or (node.level == 1 and not mod and any(a.name == "solver" for a in node.names))
+                ):
+                    raise AssertionError(f"{rel_cert}: forbidden solver import from {mod!r}")
 
     banned_defs = frozenset(
         {
@@ -414,12 +434,6 @@ def test_design_lock_invariants() -> None:
             "ir/schedule/tile.py",
             "ir/schedule/unquote.py",
             "search/scope.py",
-            "search/solver/synthesize/dag.py",
-            "search/solver/synthesize/epilogue.py",
-            "search/solver/synthesize/pingpong.py",
-            "search/solver/synthesize/pipeline.py",
-            "search/solver/synthesize/project.py",
-            "search/solver/synthesize/shift.py",
         }
     )
     offenders: list[tuple[str, str]] = []

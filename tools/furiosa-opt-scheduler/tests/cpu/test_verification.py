@@ -25,6 +25,7 @@ from furiosa_opt_scheduler.ir.schedule import (
     Tu,
 )
 from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor, TrfTensor
+from furiosa_opt_scheduler.ir.schedule.lower import merge_regime_tensors
 from furiosa_opt_scheduler.machine import (
     Chip,
     Cluster,
@@ -78,8 +79,7 @@ from furiosa_opt_scheduler.search.program import (
     spacetime,
 )
 from furiosa_opt_scheduler.search.program.assignment import modulo_bounds
-from furiosa_opt_scheduler.search.solver import apply_assignment
-from furiosa_opt_scheduler.search.solver.synthesize.tensors import merge_regime_tensors
+from furiosa_opt_scheduler.search.solver import lower_derivation
 
 ONE, MIB = Broadcast(size=1), 1024 * 1024
 READ, WRITE = work.HbmDirection.READ, work.HbmDirection.WRITE
@@ -519,9 +519,15 @@ def test_sota_inclusion() -> None:
         lambda op: 1 if op.named == "lw" else 0,
     )
     a_pipe, r_p = make_witness(p_pipe, picks_p, ("lw", "mm"), (("lw", "mm"),))
-    emitted_pipe = apply_assignment(s_pipe, p_pipe, a_pipe)
+    emitted_pipe, deriv_pipe = lower_derivation(s_pipe, p_pipe, a_pipe)
     assert_admitted(
-        emitted_pipe, s_pipe, v_pipe, Envelope(()), m, (RegimeProof(Envelope(()), a_pipe),), r_p
+        emitted_pipe,
+        s_pipe,
+        v_pipe,
+        Envelope(()),
+        m,
+        (RegimeProof(Envelope(()), a_pipe, derivation=deriv_pipe),),
+        r_p,
     )
 
     # 3. Hoisted (DM-resident layer carry) & 4. Fissioned (single-tensor cut)
@@ -655,13 +661,14 @@ def test_sota_inclusion() -> None:
         ),
     )
     a_h, r_h = make_witness(p_h, picks_h, ("lx", "lw1", "p1", "lw2", "p2", "sy"))
+    em_h, drv_h = lower_derivation(s_base, p_h, a_h)
     assert_admitted(
-        apply_assignment(s_base, p_h, a_h),
+        em_h,
         s_base,
         v_base,
         env_h,
         m,
-        (RegimeProof(env_h, a_h),),
+        (RegimeProof(env_h, a_h, derivation=drv_h),),
         r_h,
     )
 
@@ -671,13 +678,14 @@ def test_sota_inclusion() -> None:
     p_fiss = build(s_fiss, v_base, env_f, m, BuildOptions(floor_schedule=s_base))
     sol_f = solve_region(p_fiss, Duration.parse("3s"))
     assert isinstance(sol_f, RegionSolution)
+    em_f, drv_f = lower_derivation(s_fiss, p_fiss, sol_f.assignment)
     assert_admitted(
-        apply_assignment(s_fiss, p_fiss, sol_f.assignment),
+        em_f,
         s_base,
         v_base,
         env_f,
         m,
-        (RegimeProof(env_f, sol_f.assignment, fission=("mid",)),),
+        (RegimeProof(env_f, sol_f.assignment, fission=("mid",), derivation=drv_f),),
         sol_f.primal_upper,
     )
 
@@ -769,13 +777,14 @@ def test_sota_inclusion() -> None:
         ),
     )
     a_ic, r_ic_v = make_witness(p_ic, picks_ic, ("lw", "lx", "mm"))
+    em_ic, drv_ic = lower_derivation(swapped, p_ic, a_ic)
     assert_admitted(
-        apply_assignment(swapped, p_ic, a_ic),
+        em_ic,
         s_ic,
         v_ic,
         env_ic,
         m,
-        (RegimeProof(env_ic, a_ic, interchange=(AxisSwap("Row", "Out"),)),),
+        (RegimeProof(env_ic, a_ic, interchange=(AxisSwap("Row", "Out"),), derivation=drv_ic),),
         r_ic_v,
     )
 
@@ -833,8 +842,8 @@ def test_sota_inclusion() -> None:
         ("a", "b"),
         (("a", "b"),),
     )
-    s_lo = apply_assignment(s_br, p_lo, a_lo)
-    s_hi = apply_assignment(s_br, p_hi, a_hi)
+    s_lo, d_lo = lower_derivation(s_br, p_lo, a_lo)
+    s_hi, d_hi = lower_derivation(s_br, p_hi, a_hi)
     merged_t, (s_lo_m, s_hi_m) = merge_regime_tensors(s_br, (s_lo, s_hi))
     br = Branch(
         axis="Row",
@@ -849,6 +858,6 @@ def test_sota_inclusion() -> None:
         v_br,
         env_all,
         sm,
-        (RegimeProof(env_lo, a_lo), RegimeProof(env_hi, a_hi)),
+        (RegimeProof(env_lo, a_lo, derivation=d_lo), RegimeProof(env_hi, a_hi, derivation=d_hi)),
         max(r_lo, r_hi),
     )
