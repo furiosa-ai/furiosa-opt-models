@@ -523,7 +523,6 @@ fn qwen3_model_returns_the_body_rows() {
 
 /// Compare FP8 and BF16 hidden rows at selected history-panel boundaries.
 fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[usize]) {
-    let capture_after_first_layer = option_env!("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some();
     let observation_labels: Vec<_> = panel_boundaries
         .iter()
         .flat_map(|&boundary| {
@@ -623,12 +622,7 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
             let partial_rows = token_count % pool.block;
             let bytes = complete_blocks * pool.bytes + partial_rows * pool.format.strides[0];
             let mut pages = Vec::with_capacity(cache.layers().len());
-            let capture_after_first_layer =
-                option_env!("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some();
-            for (index, layer) in cache.layers().iter().enumerate() {
-                if capture_after_first_layer && index > 0 {
-                    break;
-                }
+            for layer in cache.layers() {
                 let mut page = vec![0; bytes];
                 layer
                     .slice(.., 0..bytes)
@@ -775,21 +769,6 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
             "FP8/BF16 hidden comparison: boundary={boundary}, decode_step={decode_step}, token={}, cosine={cosine}, relative_l2={relative_l2}",
             boundary + decode_step - 1
         );
-        if capture_after_first_layer {
-            let first_differences = actual
-                .iter()
-                .zip(reference)
-                .enumerate()
-                .filter_map(|(index, (&actual, &reference))| {
-                    (actual != reference).then_some((index, actual, reference))
-                })
-                .take(8)
-                .collect::<Vec<_>>();
-            eprintln!(
-                "layer-0 output capture: token={}, first differing (index, FP8, BF16) values={first_differences:?}",
-                boundary + decode_step - 1
-            );
-        }
         assert!(
             cosine.is_finite() && relative_l2.is_finite() && cosine >= 0.999 && relative_l2 <= 0.05,
             "token {}, panel boundary {boundary}, decode step {decode_step}: cosine {cosine}, relative L2 {relative_l2}, FP8 sample {:?}, BF16 sample {:?}",
@@ -806,15 +785,16 @@ fn qwen3_8b_fp8_kv_matches_bf16_kv() {
     compare_fp8_and_bf16_kv(&[1], &[1]);
 }
 
-/// Compare token 15 before cache reuse, token 16 at first cache reuse, and two later panel edges.
+/// Compare the two decoded rows at the original 128- and 256-token history panels.
 #[test]
-#[ignore = "opens a device"]
 fn qwen3_8b_fp8_kv_matches_bf16_at_panel_boundaries() {
-    if option_env!("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some() {
-        compare_fp8_and_bf16_kv(&[16], &[0, 1]);
-    } else {
-        compare_fp8_and_bf16_kv(&[16, 128, 256], &[0, 1, 2]);
-    }
+    compare_fp8_and_bf16_kv(&[128, 256], &[1, 2]);
+}
+
+/// Compare token 15 before cache reuse and token 16 at the first cache read.
+#[test]
+fn qwen3_8b_fp8_kv_matches_bf16_at_first_cache_reuse() {
+    compare_fp8_and_bf16_kv(&[16], &[0, 1]);
 }
 
 /// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict

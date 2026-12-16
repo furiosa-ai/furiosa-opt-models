@@ -286,7 +286,7 @@ pub(crate) mod tests {
         Single = 1,
         Eights = 8,
         Sixteens = 16,
-        LookupRows = 32,
+        LookupRows = 512,
         Head = 128,
         Layers = 16
     ];
@@ -296,26 +296,16 @@ pub(crate) mod tests {
         device: &mut Device,
         codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
     ) -> HbmTensor<bf16, Chip, m![LookupRows, Head]> {
-        let codes = codes
-            .to_dm::<m![LookupRows / 16], m![LookupRows % 16, Head / 8], m![Head % 8]>(
-                &mut device.tdma,
-            );
+        let codes =
+            codes.to_dm::<m![LookupRows / 256], m![LookupRows % 256], m![Head]>(&mut device.tdma);
         let fetched = device
             .main
             .begin(codes.view())
-            .fetch::<m![LookupRows, Head / 8], m![Head % 8]>();
-        <f8e4m3 as CacheFetch>::collect_bf16::<
-            m![LookupRows, Head / 8],
-            m![Head % 8],
-            _,
-            _,
-            _,
-            _,
-            _,
-        >(fetched)
-        .commit_trim::<m![Head % 8]>()
-        .commit::<m![Head % 8]>()
-        .to_hbm(&mut device.tdma)
+            .fetch::<m![Head / 16], m![Head % 16]>();
+        <f8e4m3 as CacheFetch>::collect_bf16::<m![Head / 16], m![Head % 16], _, _, _, _, _>(fetched)
+            .commit_trim::<m![Head % 16]>()
+            .commit::<m![Head]>()
+            .to_hbm(&mut device.tdma)
     }
 
     #[device(chip = 1)]
@@ -323,18 +313,16 @@ pub(crate) mod tests {
         device: &mut Device,
         codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
     ) -> HbmTensor<f32, Chip, m![LookupRows, Head]> {
-        let codes = codes
-            .to_dm::<m![LookupRows / 16], m![LookupRows % 16, Head / 8], m![Head % 8]>(
-                &mut device.tdma,
-            );
+        let codes =
+            codes.to_dm::<m![LookupRows / 256], m![LookupRows % 256], m![Head]>(&mut device.tdma);
         device
             .main
             .begin(codes.view())
-            .fetch::<m![LookupRows, Head / 8], m![Head % 8]>()
+            .fetch::<m![Head / 8], m![Head % 8]>()
             .fetch_cast::<f32>()
-            .collect::<m![LookupRows, Head / 8], m![Head % 8]>()
+            .collect::<m![Head / 8], m![Head % 8]>()
             .commit_trim::<m![Head % 8]>()
-            .commit::<m![Head % 8]>()
+            .commit::<m![Head]>()
             .to_hbm(&mut device.tdma)
     }
 
