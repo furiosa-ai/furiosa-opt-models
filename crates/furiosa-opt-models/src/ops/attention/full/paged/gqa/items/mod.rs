@@ -296,24 +296,24 @@ pub(crate) mod tests {
         device: &mut Device,
         codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
     ) -> HbmTensor<bf16, Chip, m![LookupRows, Head]> {
-        let codes = codes.to_dm::<m![LookupRows / 4], m![LookupRows % 4, Head / 2], m![Head % 2]>(
+        let codes = codes.to_dm::<m![LookupRows / 4], m![LookupRows % 4, Head / 8], m![Head % 8]>(
             &mut device.tdma,
         );
         let fetched = device
             .main
             .begin(codes.view())
-            .fetch::<m![LookupRows, Head / 2], m![Head % 2]>();
+            .fetch::<m![LookupRows, Head / 8], m![Head % 8]>();
         <f8e4m3 as CacheFetch>::collect_bf16::<
-            m![LookupRows, Head / 2],
-            m![Head % 2],
+            m![LookupRows, Head / 8],
+            m![Head % 8],
             _,
             _,
             _,
             _,
             _,
         >(fetched)
-        .commit_trim::<m![Head % 2]>()
-        .commit::<m![Head % 2]>()
+        .commit_trim::<m![Head % 8]>()
+        .commit::<m![Head % 8]>()
         .to_hbm(&mut device.tdma)
     }
 
@@ -322,17 +322,17 @@ pub(crate) mod tests {
         device: &mut Device,
         codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
     ) -> HbmTensor<f32, Chip, m![LookupRows, Head]> {
-        let codes = codes.to_dm::<m![LookupRows / 4], m![LookupRows % 4, Head / 2], m![Head % 2]>(
+        let codes = codes.to_dm::<m![LookupRows / 4], m![LookupRows % 4, Head / 8], m![Head % 8]>(
             &mut device.tdma,
         );
         device
             .main
             .begin(codes.view())
-            .fetch::<m![LookupRows, Head / 2], m![Head % 2]>()
+            .fetch::<m![LookupRows, Head / 8], m![Head % 8]>()
             .fetch_cast::<f32>()
-            .collect::<m![LookupRows, Head / 2], m![Head % 2]>()
-            .commit_trim::<m![Head % 2]>()
-            .commit::<m![Head % 2]>()
+            .collect::<m![LookupRows, Head / 8], m![Head % 8]>()
+            .commit_trim::<m![Head % 8]>()
+            .commit::<m![Head % 8]>()
             .to_hbm(&mut device.tdma)
     }
 
@@ -346,8 +346,8 @@ pub(crate) mod tests {
             f8e4m3,
             Chip,
             m![KvHeads / 4],
-            m![Block, KeyValue, KvHeads % 4, Head % 2],
-            m![Head / 2],
+            m![Block, KeyValue, KvHeads % 4, Head / 8],
+            m![Head % 8],
         >;
         let codes: Codes = Op::forward(
             &Gather,
