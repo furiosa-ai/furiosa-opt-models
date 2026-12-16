@@ -310,6 +310,49 @@ where
     }
 }
 
+/// Native checkpoint projections joined in output-row order without folding their block scales.
+impl<'a, In: AxisName, Out: AxisName, Chips: M + 'static, W, T, const N: usize>
+    Load<Projections<'a, N>>
+    for BlockScaled<In, Out, f8e4m3, f32, fp8::Scales<In, Out>, fp8::Block, Chips, W, T>
+where
+    W: Load<HostTensor<f8e4m3, m![{ Chips }, { m![Out, In] }]>>,
+    T: Load<HostTensor<f32, m![{ Chips }, { fp8::Scales<In, Out> }]>>,
+{
+    fn load(context: &mut Context<'_>, projections: Projections<'a, N>) -> Result<Self, LoadError> {
+        const { assert!(Part::<Out, N>::SIZE.is_multiple_of(fp8::GROUP)) };
+        let parts = projections.read(context, |from, cx| {
+            let codes = cx.field("weight", "weight", |cx| {
+                from.host::<f8e4m3, m![{ Symbol<Part<Out, N>> }, In], m![{ Chips }, { Symbol<Part<Out, N>> }, In]>(cx)
+            })?;
+            let scales = cx.field("weight_scale", "", |cx| {
+                fp8::scales::<In, Part<Out, N>, Chips>(from, cx)
+            })?;
+            Ok((codes, scales))
+        })?;
+        fn joined<D: Copy>(parts: &[Vec<D>], chips: usize, share: usize) -> Vec<D> {
+            (0..chips)
+                .flat_map(|chip| parts.iter().map(move |part| &part[chip * share..][..share]))
+                .flatten()
+                .copied()
+                .collect()
+        }
+        let (codes, scales): (Vec<_>, Vec<_>) = parts
+            .into_iter()
+            .map(|(codes, scales)| (codes.into_vec(), scales.into_vec()))
+            .unzip();
+        let codes =
+            HostTensor::from_vec(joined(&codes, Chips::SIZE, Part::<Out, N>::SIZE * In::SIZE));
+        let scales = HostTensor::from_vec(joined(
+            &scales,
+            Chips::SIZE,
+            <fp8::Scales<In, Part<Out, N>> as M>::SIZE,
+        ));
+        let weight = context.field("weight", "weight", |cx| W::load(cx, codes))?;
+        let scales = context.field("weight_scale", "", |cx| T::load(cx, scales))?;
+        Ok(Self::new(weight, scales, fp8::Block))
+    }
+}
+
 /// The codes written in place, and the block scales laid out again: two rules of an update.
 impl<'t, 's, In: AxisName, Out: AxisName, Chips: M + 'static, W, T>
     Load<(

@@ -733,9 +733,9 @@ where
     Out: AxisName,
     Rows: AxisName,
     Window: AxisName,
-    S: Stored<Rows = Rows>,
-    O: Stored<Rows = Window>,
-    W: Matrix<In = In, Out = Out>,
+    S: super::project::Rows<Rows = Rows, Width = In>,
+    O: super::project::Rows<Rows = Window, Width = Out>,
+    W: super::Project<In = In, Out = Out>,
 {
     type Output = ();
 
@@ -744,21 +744,7 @@ where
         device: &mut Device,
         (live, input, output): (Live<(), Rows>, &'i S, &'o mut O),
     ) {
-        let (first, bands) = live.groups::<Band<Rows>>();
-        for band in 0..bands {
-            let rows = live.subrange(band * BAND, BAND).rows();
-            let projected = self.forward(
-                &mut *device,
-                (
-                    Live::<(), Line>::all().subrange(0, rows).with(PhantomData),
-                    input.band(first + band),
-                    |at| input.group(first + band, at),
-                ),
-            );
-            projected
-                .view()
-                .to_hbm_view(&mut device.tdma, output.band_mut(band));
-        }
+        self.weight.project(device, live, input, output);
     }
 }
 
@@ -1429,6 +1415,37 @@ impl<In: AxisName, Out: AxisName> Contraction<In, Out> {
             .contract_packet::<Packet>()
             .contract_time::<m![{ Rows }, { Time }]>()
             .contract_lane::<Folded, Lane>(LaneMode::Interleaved)
+    }
+}
+
+/// The existing matrix contraction, retained for dense and row-scaled projection forms.
+pub(crate) fn project_matrix<W, R, Window, S, O>(
+    affine: &Affine<W, ()>,
+    device: &mut Device,
+    live: Live<(), R>,
+    input: &S,
+    output: &mut O,
+) where
+    W: Matrix,
+    R: AxisName,
+    Window: AxisName,
+    S: Stored<Rows = R>,
+    O: Stored<Rows = Window>,
+{
+    let (first, bands) = live.groups::<Band<R>>();
+    for band in 0..bands {
+        let rows = live.subrange(band * BAND, BAND).rows();
+        let projected = affine.forward(
+            &mut *device,
+            (
+                Live::<(), Line>::all().subrange(0, rows).with(PhantomData),
+                input.band(first + band),
+                |at| input.group(first + band, at),
+            ),
+        );
+        projected
+            .view()
+            .to_hbm_view(&mut device.tdma, output.band_mut(band));
     }
 }
 

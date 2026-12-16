@@ -87,6 +87,18 @@ impl<const N: usize> View<N> for fp8::Cancelled {
     fn stack(_: [Self; N], _: &mut Context<'_>) {}
 }
 
+/// Native FP8's activation-group contract carries no per-layer parameter.
+impl<const N: usize> View<N> for fp8::Block {
+    type Storage = ();
+    type Layer = Self;
+
+    fn view(_: &(), _: usize) -> Self {
+        Self
+    }
+
+    fn stack(_: [Self; N], _: &mut Context<'_>) {}
+}
+
 /// A part with no parameters, such as a key projection's absent head scales.
 impl<const N: usize> View<N> for () {
     type Storage = ();
