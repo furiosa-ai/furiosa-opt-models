@@ -16,7 +16,7 @@ __all__ = [
 ]  # fmt: skip
 
 Coord = tuple[tuple[str, int], ...]
-FOLD_THRESHOLD = 16
+FOLD_THRESHOLD = 6
 
 
 @dataclass(frozen=True, slots=True)

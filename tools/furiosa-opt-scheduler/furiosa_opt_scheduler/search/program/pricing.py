@@ -197,7 +197,9 @@ def price_shape(
     live_out_ppn = DmLive.sweep_peak(
         out_lives, scale=eff_scale, scale_axes=ctx.ax_keys, transform=to_ppn, target=tgt
     )
-    single_ppn = max(layout_out_ppn, live_out_ppn) if mem is MemorySpace.DM else 0
+    slice_page = ctx.machine.chip.cluster.pe.sram.page
+    slice_out_ppn = ppn_subunits(sl_dm, slice_page, ppn_units) if sl_dm > 0 else 0
+    single_ppn = max(layout_out_ppn, live_out_ppn, slice_out_ppn) if mem is MemorySpace.DM else 0
     has_obs = ctx.origin_key in ctx.visa.origin_peak_ppns
     obs_peak = (
         scale_count(
@@ -220,6 +222,8 @@ def price_shape(
         scratch_ppn = max(0, obs_peak - single_ppn)
     else:
         scratch_ppn = ppn_subunits(scratch, ppn_bytes, ppn_units)
+    if sl_scr > 0:
+        scratch_ppn = max(scratch_ppn, ppn_subunits(sl_scr, slice_page, ppn_units))
     return ShapeCost(
         total * trips_eff,
         (dm_b * buf) if mem is MemorySpace.DM else 0,

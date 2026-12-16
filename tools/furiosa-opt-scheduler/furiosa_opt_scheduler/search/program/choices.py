@@ -13,7 +13,7 @@ from ...ir.schedule import method as sm
 from ...ir.visa import VisaIr
 from ...machine import MemoryContention
 from ..space import dominance, ops
-from . import loops, tiling
+from . import footprint, loops, tiling
 from .assignment import Choice, ChoiceId
 from .law import ResourceId
 from .model import Operation
@@ -39,6 +39,7 @@ def build_choices(
     )
     ga, ms = visa.group_allocs, work.MemorySpace
     dm_allocs, trf_allocs, vrf_allocs = ga(ms.DM), ga(ms.TRF), ga(ms.VRF)
+    known_origs = footprint.known_origins(visa)
     ext_list, cb = tuple(dict(sh.axes) for sh in domain.shapes), domain.count_bounds
     n_tiled, n_sh, pe = len(domain.tiled), len(domain.shapes), domain.machine.chip.cluster.pe
     sram, narrow, comp = pe.sram, pe.tu.te.narrow_rows, domain.compiler
@@ -60,17 +61,9 @@ def build_choices(
             ResourceId.PCIE if isinstance(run.method, sm.PdmaMethod)
             else ResourceId.TDMA if sm.is_dma_method(run.method) else None
         )  # fmt: skip
-        is_dma = fb_eng is not None or any(
-            isinstance(x, work.Hbm | work.Switch | work.Link)
-            or (isinstance(x, work.Sram) and x.slice_bytes is None) for x in items
-        )  # fmt: skip
+        is_dma = fb_eng is not None or any(footprint.is_dma_item(x) for x in items)
         pure_io = bool(items) and all(isinstance(it, work.Hbm | work.Link) for it in items)
-        has_orig = (
-            op.named in visa.origin_peak_dm or op.named in visa.origin_output_dm
-            or op.named in visa.origin_peak_ppns or op.named in visa.origin_peak_trf
-            or op.named in visa.origin_peak_vrf or any(v.origin == op.named for v in visa.dm_lives)
-        )  # fmt: skip
-        origin_key = op.named if has_orig else run.bind
+        origin_key = op.named if op.named in known_origs else run.bind
         out_dm = visa.origin_output_dm.get(origin_key, 0)
         io_mem = ms.DM if not is_indirect and out_dm > 0 else ms.HBM
         mems = (

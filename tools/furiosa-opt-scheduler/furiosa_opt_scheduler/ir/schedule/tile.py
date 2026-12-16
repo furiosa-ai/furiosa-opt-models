@@ -151,19 +151,20 @@ def resolve_tile_axis(each: Each, layouts: PyMapping[str, Tensor] | None) -> str
         if not is_dep and not r.operands and each.axis not in t.axes():
             inv_syms.update(t.axes())
         elif is_dep:
+            chip_axes = t.chip.axes()
             for sym, sz in t.axis_sizes().items():
-                dep_syms[sym] = max(dep_syms.get(sym, 0), sz)
+                if sym not in chip_axes:
+                    dep_syms[sym] = max(dep_syms.get(sym, 0), sz)
     if each.axis in dep_syms:
         return each.axis
     cand = sorted(sym for sym, sz in dep_syms.items() if sz == each.tile and sym not in inv_syms)
     if not cand:
-        cand = sorted(sym for sym in dep_syms if sym not in inv_syms)
+        rem = [sym for sym in dep_syms if sym not in inv_syms]
+        return rem[0] if len(rem) == 1 else each.axis
     if len(cand) == 1:
         return cand[0]
-    if cand:
-        low = each.axis.lower()
-        return next((c for c in cand if low in c.lower()), cand[0])
-    return each.axis
+    low = each.axis.lower()
+    return next((c for c in cand if low in c.lower()), cand[0])
 
 
 def tile_axis_keys(each: Each, layouts: PyMapping[str, Tensor] | None = None) -> frozenset[str]:

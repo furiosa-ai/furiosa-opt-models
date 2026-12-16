@@ -7,11 +7,16 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from ...ir import work
+from ...ir.schedule import OpKind, Run
 from ...ir.schedule import layout as ly
+from ...ir.visa import VisaIr
 
 __all__ = [
     "TileStep",
+    "can_rescale",
     "invariant_axes",
+    "is_dma_item",
+    "known_origins",
     "reg_bytes",
     "scaled_dm",
     "scaled_slice_dm",
@@ -74,9 +79,10 @@ def scaled_slice_dm(
     step: TileStep | None = None,
 ) -> int:
     """Computes per-slice DM footprint directly from rescaled `TensorMapping`."""
-    if layout is not None and step is not None and step.tile != step.base and layout.axes():
+    if layout is not None and step is not None and layout.axes():
         t_ext = {**ext, step.axis: step.tile} if step.axis in layout.axes() else ext
-        return layout.rescale(step.axis, step.base, step.tile).slice_size(t_ext)
+        cur = layout.rescale(step.axis, step.base, step.tile) if step.tile != step.base else layout
+        return cur.slice_size(t_ext)
     base = layout.slice_size(ext) if layout is not None else fallback
     return base if scale == 1.0 else (max(1, math.ceil(base * scale)) if base > 0 else 0)
 
@@ -120,3 +126,58 @@ def scaled_vrf(
     if var_b == 0:
         return peak
     return inv_b + math.ceil(max(var_b, max(0, peak - inv_b)) * scale)
+
+
+def can_rescale(
+    run: Run, base: int, tile_ax: str, each_axis: str, layouts: Mapping[str, ly.Tensor] | None
+) -> bool:
+    """Returns `True` iff `run` rescales cleanly when `each_axis` changes width from `base`."""
+    if "{tile}" in run.op or any("{tile}" in a for a in run.type_args):
+        return True
+    if ly.rewrite_tile(run.op, base + 1, base, tile_ax) != run.op or any(
+        ly.rewrite_tile(a, base + 1, base, tile_ax) != a for a in run.type_args
+    ):
+        return True
+    t = layouts.get(run.output) if layouts else None
+    if not isinstance(t, ly.HbmTensor | ly.DmTensor | ly.TrfTensor | ly.VrfTensor | ly.SpmTensor):
+        return False
+    sizes = t.axis_sizes()
+    if sizes.get(tile_ax) == base or sizes.get(each_axis) == base:
+        return True
+    tags = frozenset({tile_ax, each_axis})
+    if run.op_kind is OpKind.CONTRACT:
+        return bool(t.axes() & tags)
+    if run.op_kind is not OpKind.TRANSFER:
+        return False
+    if t.axes() & tags:
+        return True
+    op_ts = [layouts[o.name] for o in run.operands if layouts and o.name in layouts]
+    if isinstance(t, ly.HbmTensor):
+        return any(
+            (sz := ot.axis_sizes()).get(tile_ax) == base or sz.get(each_axis) == base
+            for ot in op_ts
+        )
+    return bool(op_ts) and all(not (ot.axes() & tags) for ot in op_ts)
+
+
+def is_dma_item(item: work.Item) -> bool:
+    """Returns `True` iff `item` consumes the DMA engine / FIFO rather than a compute unit."""
+    return (
+        isinstance(item, work.Hbm | work.Link)
+        or (isinstance(item, work.Switch) and item.unit is None)
+        or (isinstance(item, work.Sram) and item.slice_bytes is None)
+    )
+
+
+def known_origins(visa: VisaIr) -> frozenset[str]:
+    """Collects all VISA origin keys carrying DM/register peak, output, or liveness metadata."""
+    return frozenset(
+        (
+            *(v.origin for v in visa.dm_lives),
+            *visa.origin_peak_dm,
+            *visa.origin_output_dm,
+            *visa.origin_peak_ppns,
+            *visa.origin_peak_trf,
+            *visa.origin_peak_vrf,
+        )
+    )

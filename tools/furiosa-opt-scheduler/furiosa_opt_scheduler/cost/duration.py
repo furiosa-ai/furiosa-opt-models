@@ -29,8 +29,7 @@ class Pricing:
         return ((capacity + half) / capacity) * active / (active + half)
 
     def occupancy(self, item: work.Hbm) -> float:
-        chip = self.machine.chip
-        pe = chip.cluster.pe
+        chip, pe = self.machine.chip, self.machine.chip.cluster.pe
         clusters = min(chip.clusters, max(1, item.active_clusters or chip.clusters))
         all_pes = chip.clusters * chip.cluster.pes
         pes_per_cluster = min(chip.cluster.pes, max(1.0, (item.active_pes or all_pes) / clusters))
@@ -58,8 +57,7 @@ class Pricing:
         return 1.0 + chip.hbm.read_write.nominal / (2.0 * chip.cluster.switch.rate.nominal)
 
     def dpe(self, item: work.Dpe) -> Interval:
-        chip = self.machine.chip
-        dpe = chip.cluster.pe.tu.dpe
+        chip, dpe = self.machine.chip, self.machine.chip.cluster.pe.tu.dpe
         is_fp8 = item.dtype.dpe_precision == DpePrecision.FP8
         rate = (dpe.fp8 if is_fp8 else dpe.bf16).capped(dpe.peak_fp8 if is_fp8 else dpe.peak_bf16)
         if item.active_slices is not None and 0 < item.active_slices < chip.slices:
@@ -109,7 +107,6 @@ class Pricing:
         amplification = self.pad(burst, sector)
         unaligned_stride = item.stride is not None and item.stride % pe.sram.page != 0
         unaligned_burst = burst % hbm.write_sector != 0
-        seq_cap = min(hbm.peak, hbm.sequential.nominal)
         raw_rate = (
             hbm.read_write
             if self.contention == MemoryContention.CONTENDED
@@ -117,13 +114,13 @@ class Pricing:
             if (item.direction is work.HbmDirection.GATHER or unaligned_burst or unaligned_stride)
             else hbm.sequential
         )
-        cap_lim = hbm.peak if raw_rate is hbm.sequential else seq_cap
+        cap_lim = hbm.peak if raw_rate is hbm.sequential else min(hbm.peak, hbm.sequential.nominal)
         channel_rate = Rate(min(raw_rate.nominal, cap_lim), raw_rate.tolerance, hbm.peak)
         occ = self.occupancy(item)
         if (
             not item.direction.is_write
             and unaligned_burst
-            and (read_quantum < burst < 2 * hbm.read_sector)
+            and read_quantum < burst < 2 * hbm.read_sector
         ):
             cap = min(channel_rate.nominal, hbm.sub256_read_rate.nominal)
             channel_rate = Rate(cap, channel_rate.tolerance, hbm.peak)
@@ -140,11 +137,13 @@ class Pricing:
             reqs_per_cl = item.requests / clusters
             gather_floor = dma.gather_base.interval + dma.gather_per_req * reqs_per_cl
             base = base.max(gather_floor)
-        bursts = (item.bytes_count + burst - 1) // burst
-        wave = chip.slices * dma.fifo_depth
+        bursts, wave = (item.bytes_count + burst - 1) // burst, chip.slices * dma.fifo_depth
+        beat = max(1, hbm.bus_width // 8)
         if item.direction.is_write and unaligned_burst:
             pen = hbm.partial_burst_penalty * ((bursts / wave) * (amplification**0.5))
-            return (transfer.max(pen) + issue) if burst < hbm.write_sector else (base + pen)
+            if burst < beat:
+                return transfer.max(pen) + issue
+            return base if burst < hbm.write_sector else (base + pen)
         penalty = (
             dma.launch * min(max(0, bursts - 1), read_quantum / burst - 1.0)
             if burst < read_quantum
@@ -162,7 +161,7 @@ class Pricing:
         )
         if item.slice_bytes is not None and not single_fanout:
             # Local DM->TRF/VRF fills stream per slice in parallel at `te.bytes_per_cycle`.
-            comp = self.compiler if self.compiler is not None else Compiler()
+            comp = self.compiler or Compiler()
             scale = comp.sub_trf_scale if item.unit is work.ComputeUnit.SUB else 1.0
             slice_rate = (pe.tu.te.bytes_per_cycle / scale) * chip.tcp_clock
             transfer = item.slice_bytes / Rate(slice_rate, chip.clock_tolerance, slice_rate)
@@ -179,42 +178,41 @@ class Pricing:
             return (
                 volume / switch.single_slice_fanout_rate + chip.dma.launch.interval + sync
             ) * self.fabric()
-        if item.cross_pe and not item.cross_cluster:
-            base_rate, fabric_scale = switch.cross_pe_remap_rate, 1.0
-        else:
-            base_rate = switch.rate
-            fabric_scale = min(source_slices / chip.slices, 0.5 if item.cross_cluster else 1.0)
-        base = volume / (base_rate * fabric_scale) + chip.dma.launch.interval + sync
-        return base * self.fabric()
+        cross_pe = item.cross_pe and not item.cross_cluster
+        base_rate = switch.cross_pe_remap_rate if cross_pe else switch.rate
+        s_lim = 0.5 if item.cross_cluster else 1.0
+        fabric_scale = 1.0 if cross_pe else min(source_slices / chip.slices, s_lim)
+        return (
+            volume / (base_rate * fabric_scale) + chip.dma.launch.interval + sync
+        ) * self.fabric()
 
     def switch(self, item: work.Switch) -> Interval:
-        chip = self.machine.chip
-        switch = chip.cluster.switch
+        chip, switch = self.machine.chip, self.machine.chip.cluster.switch
         if item.slice0 is not None:
-            pkt_bytes = switch.packet_bytes
-            per_slice = (
+            pkt_b = switch.packet_bytes
+            per_sl = (
                 item.slice_bytes
                 if item.slice_bytes is not None
-                else max(pkt_bytes, item.bytes_count // max(1, chip.slices))
+                else max(pkt_b, item.bytes_count // max(1, chip.slices))
             )
-            pkts = max(1, (per_slice + pkt_bytes - 1) // pkt_bytes)
+            pkts = max(1, (per_sl + pkt_b - 1) // pkt_b)
             pkt_rate = chip.tcp_clock / (2 * item.slice0 + 3)
             base = pkts / Rate(pkt_rate, chip.clock_tolerance, pkt_rate) + chip.dma.launch.interval
         else:
             hops = max(0, item.ring_size - 1)
-            lanes = 2 * chip.clusters * chip.cluster.pes
-            ring_scale = 1.0 + min(hops, lanes)
+            bcast = item.config != "Transpose" and (
+                item.unit is None or item.config == "CustomBroadcast"
+            )
+            ring_scale = 1.0 + min(hops, 2 * chip.clusters * chip.cluster.pes) if bcast else 1.0
             base = (
                 (item.bytes_count * ring_scale) / switch.rate
                 + switch.hop_latency * hops
                 + chip.dma.sync.interval
             )
-        comp = self.compiler if self.compiler is not None else Compiler()
+        comp = self.compiler or Compiler()
         if item.config == "TransposedBroadcast1" and item.unit is work.ComputeUnit.MAIN:
             return base * comp.main_transposed_bcast_scale
-        if item.unit is work.ComputeUnit.SUB and comp.sub_switch_scale != 1.0:
-            return base * comp.sub_switch_scale
-        return base
+        return base * comp.sub_switch_scale if item.unit is work.ComputeUnit.SUB else base
 
     def link(self, item: work.Link) -> Interval:
         link = self.machine.interconnect

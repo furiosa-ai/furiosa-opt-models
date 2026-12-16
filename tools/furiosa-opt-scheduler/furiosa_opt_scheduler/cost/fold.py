@@ -82,6 +82,13 @@ def interval_delta(after: Interval, before: Interval) -> Interval:
     return Interval(Duration(lo), Duration(max(lo, hi)))
 
 
+def clamp_delta(delta: Interval, cap: Interval) -> Interval:
+    """Clamps a per-engine iteration delta component-wise to `<= cap`."""
+    lo = min(delta.lower.microseconds, cap.lower.microseconds)
+    hi = min(delta.upper.microseconds, cap.upper.microseconds)
+    return Interval(Duration(lo), Duration(max(lo, hi)))
+
+
 @dataclass(slots=True)
 class FoldRuntime:
     """Applies inner-to-outer `LoopFold` projections in O(1) without unrolling high trips."""
@@ -171,22 +178,22 @@ class FoldRuntime:
             d_max = interval_delta(slot.max2, slot.max1)
             shifted_eng: dict[Engine, Interval] = {}
             for eng, e2 in slot.eng2.items():
-                d_e = interval_delta(e2, slot.eng1.get(eng, slot.max1))
+                d_e = clamp_delta(interval_delta(e2, slot.eng1.get(eng, slot.max1)), d_max)
                 adv = e2 + (d_e if d_e.upper.microseconds > 0.0 else d_max) * slot.extra
                 shifted_eng[eng] = adv
                 cursors.engine_end[eng] = cursors.engine_end[eng].max(adv)
             s_sw = (
-                slot.sw2 + interval_delta(slot.sw2, slot.sw1) * slot.extra
+                slot.sw2 + clamp_delta(interval_delta(slot.sw2, slot.sw1), d_max) * slot.extra
                 if slot.sw2.upper.microseconds > 0.0
                 else Interval.ZERO
             )
             s_ve = (
-                slot.ve2 + interval_delta(slot.ve2, slot.ve1) * slot.extra
+                slot.ve2 + clamp_delta(interval_delta(slot.ve2, slot.ve1), d_max) * slot.extra
                 if slot.ve2.upper.microseconds > 0.0
                 else Interval.ZERO
             )
             s_dpe = (
-                slot.dpe2 + interval_delta(slot.dpe2, slot.dpe1) * slot.extra
+                slot.dpe2 + clamp_delta(interval_delta(slot.dpe2, slot.dpe1), d_max) * slot.extra
                 if slot.dpe2.upper.microseconds > 0.0
                 else Interval.ZERO
             )

@@ -44,7 +44,9 @@ def allocated(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> in
             return ax.allocated(sizes)
         case At():
             return 1
-        case Modulo(modulo=n) | Resize(resize=n) | Padding(padding=n) | Broadcast(size=n):
+        case Padding(inner=inner, padding=n):
+            return max(n, inner.allocated(sizes))
+        case Modulo(modulo=n) | Resize(resize=n) | Broadcast(size=n):
             return n
         case _:
             return 1
@@ -143,9 +145,8 @@ def rescale(node: MappingNode, axis: str, old: int, new: int) -> Mapping:
             return node if r is inner else Resize(inner=r, resize=new if n == old else n)
         case Padding(inner=inner, padding=n, padding_kind=pk):
             r = inner.rescale(axis, old, new)
-            if r is inner:
-                return node
-            return Padding(inner=r, padding=new if n == old else n, padding_kind=pk)
+            pad = new if n == old else max(n, r.allocated())
+            return node if r is inner else Padding(inner=r, padding=pad, padding_kind=pk)
         case Pair(left=left, right=right):
             rl, rr = left.rescale(axis, old, new), right.rescale(axis, old, new)
             return node if rl is left and rr is right else Pair(left=rl, right=rr)

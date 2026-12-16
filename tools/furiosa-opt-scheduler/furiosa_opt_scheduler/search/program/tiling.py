@@ -7,13 +7,14 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from ...ir import work
-from ...ir.schedule import Each, Index, OpKind, Run, Step, resolve_tile_axis, tile_axis_keys
+from ...ir.schedule import Each, Index, Run, Step, resolve_tile_axis, tile_axis_keys
 from ...ir.schedule import layout as ly
 from ...ir.visa import VisaIr
 from ...machine.chip import Chip
 from .branch import branch_count_error, max_extent, period_shape, prune_branches, resolve_extent
 from .footprint import (
     TileStep,
+    can_rescale,
     invariant_axes,
     reg_bytes,
     scaled_dm,
@@ -88,22 +89,8 @@ def tile_candidates(
     base = each.tile
     tile_ax = resolve_tile_axis(each, layouts)
 
-    def can_rescale(run: Run) -> bool:
-        if "{tile}" in run.op or any("{tile}" in a for a in run.type_args):
-            return True
-        if ly.rewrite_tile(run.op, base + 1, base, tile_ax) != run.op or any(
-            ly.rewrite_tile(a, base + 1, base, tile_ax) != a for a in run.type_args
-        ):
-            return True
-        t = layouts.get(run.output) if layouts else None
-        if run.op_kind in (OpKind.TRANSFER, OpKind.CONTRACT) and isinstance(
-            t, ly.DmTensor | ly.TrfTensor | ly.VrfTensor | ly.SpmTensor
-        ):
-            return tile_ax in t.axes() or each.axis in t.axes()
-        return False
-
     dep = dependent_runs(each)
-    if not dep or not all(can_rescale(r) for r in dep):
+    if not dep or not all(can_rescale(r, base, tile_ax, each.axis, layouts) for r in dep):
         return (base,)
     floor_t, down, cur = max(1, min_tile), list[int](), base // 2
     while cur >= floor_t and base % cur == 0:
