@@ -37,20 +37,6 @@ use furiosa_opt_std::prelude::*;
 use safetensors::Dtype;
 use std::marker::PhantomData;
 
-/// An axis of its own name: two axes of one name in a kernel cannot be told apart.
-macro_rules! axis {
-    ($(#[$doc:meta])* $axis:ident = $size:expr) => {
-        $(#[$doc])*
-        #[derive(Clone, Debug)]
-        pub struct $axis;
-
-        impl AxisName for $axis {
-            const NAME: Ident = Ident::new(concat!("Flux", stringify!($axis)));
-            const SIZE: usize = $size;
-        }
-    };
-}
-
 axis!(
     /// Hidden features: `num_attention_heads * attention_head_dim`.
     Hidden = 3072

@@ -9,6 +9,7 @@ pub use normalize::Normalize;
 pub use rms_norm::{EPSILON, InDm, Learned, Rms, RmsNorm, Scaled, UnitRmsNorm};
 pub(crate) use rms_norm::{Lanes, Root, Scale, Squares};
 pub use rows::PerRow;
+pub use softmax::Softmax;
 
 use crate::specialize;
 use core::marker::PhantomData;
@@ -22,6 +23,7 @@ mod normalize;
 pub mod panels;
 mod rms_norm;
 mod rows;
+mod softmax;
 pub(crate) mod span;
 
 /// Feature slices retain every row in both clusters for the projections that consume them.

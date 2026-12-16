@@ -30,6 +30,21 @@ pub use super::dit::Width;
 use crate::{Each, Layers, Unrolled};
 
 pub mod pipeline;
+/// An axis of its own name: two axes of one name in a kernel cannot be told apart.
+macro_rules! axis {
+    ($(#[$doc:meta])* $axis:ident = $size:expr) => {
+        $(#[$doc])*
+        #[derive(Clone, Debug)]
+        pub struct $axis;
+
+        impl AxisName for $axis {
+            const NAME: Ident = Ident::new(concat!("Flux", stringify!($axis)));
+            const SIZE: usize = $size;
+        }
+    };
+}
+
+pub mod text;
 pub mod transformer;
 
 /// Latent velocity predictor with learned-guidance embedding `G`, or `()` without one.
