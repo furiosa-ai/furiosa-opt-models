@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from ....ir.schedule import At, Each, Operand, Run, ScheduleIr, Step
+from ....ir.schedule import At, Each, Operand, Run, ScheduleIr, Step, resolve_tile_axis
 from ...program import Assignment, Program
 from . import epilogue, materialize, order, pipeline, project
 from .epilogue import elide_loop_steps
@@ -105,28 +105,24 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
                 )
                 post_steps.extend(order_runs(post_hoisted, plans, pdma_forward_barrier=pbar))
                 eff_res = body_ren.get(raw_res, raw_res) if raw_res else raw_res
+                t_spec = (each.tile, resolve_tile_axis(each, layouts)) if each.tile else None
                 if will_elide and not collect_shifted(new_body, plans, each.var):
                     same_c = not each.has_carry or eff_carry == eff_init
                     subs = {} if same_c else {eff_carry: eff_init}
-                    e_body = elide_loop_steps(new_body, each.var, chosen_tile, subs, each.tile)
+                    e_body = elide_loop_steps(new_body, each.var, chosen_tile, subs, t_spec)
                     diff_b = bool(each.bind and eff_res and each.bind != eff_res)
                     ren = (each.bind, eff_res) if diff_b and each.bind and eff_res else None
                     if ren is not None:
                         elided_binds.add(ren[0])
                     return e_body, (cin, cout), ren
                 if chosen_tile != each.tile:
-                    new_body = elide_loop_steps(new_body, "", chosen_tile, {}, each.tile)
+                    new_body = elide_loop_steps(new_body, "", chosen_tile, {}, t_spec)
                 upd = (
                     {
-                        "tile": chosen_tile,
-                        "body": new_body,
-                        "init": eff_init,
-                        "carry": eff_carry,
-                        "result": eff_res,
-                    }  # fmt: skip
-                    if has_hc
-                    else {"tile": chosen_tile, "body": new_body, "result": eff_res}
-                )
+                        "tile": chosen_tile, "body": new_body, "init": eff_init,
+                        "carry": eff_carry, "result": eff_res,
+                    } if has_hc else {"tile": chosen_tile, "body": new_body, "result": eff_res}
+                )  # fmt: skip
                 updated, final_b = each.model_copy(update=upd), None
                 if shifted := collect_shifted(new_body, plans, each.var):
                     updated, prologues, epilogues, final_b = pipeline_each(

@@ -6,7 +6,6 @@ from collections.abc import Callable, Sequence
 
 from ...machine import Machine
 from ...result import Err, Ok, Result, fold
-from . import layout as ly
 from . import rules as rw
 from .rules import (
     CaseSplit,
@@ -29,6 +28,7 @@ from .rules import (
     Violation,
 )
 from .terms import At, Index, IteratorKind
+from .tile import rewrite_tile_steps
 from .tree import Branch, Each, Run, ScheduleIr, Step
 
 __all__ = [
@@ -76,42 +76,22 @@ def apply(
     def finish(
         body: tuple[Step, ...], done: bool, err: list[Violation], rname: str, miss: str
     ) -> Result[ScheduleIr, Violation]:
-        if err:
-            return Err(err[0])
-        return Ok(ir.model_copy(update={"body": body})) if done else Err(Violation(rname, miss))
+        return (
+            Err(err[0])
+            if err
+            else Ok(ir.model_copy(update={"body": body}))
+            if done
+            else Err(Violation(rname, miss))
+        )
 
     match rule:
         case Tile(axis=ax, factor=fac):
             if fac < 1:
                 return Err(Violation("Tile", f"non-positive tile factor {fac}"))
-            old_t: list[int] = []
-
-            def rw_tile(steps: tuple[Step, ...], base: int | None) -> tuple[Step, ...]:
-                res: list[Step] = []
-                for s in steps:
-                    if isinstance(s, Each) and s.axis == ax and s.tile is not None:
-                        old_t.append(s.tile)
-                        upd = {"tile": fac, "body": rw_tile(s.body, s.tile)}
-                        res.append(s.model_copy(update=upd))
-                    elif isinstance(s, Each):
-                        res.append(s.model_copy(update={"body": rw_tile(s.body, base)}))
-                    elif isinstance(s, Run) and base is not None:
-                        op = ly.rewrite_tile(s.op, fac, base)
-                        ta = tuple(ly.rewrite_tile(a, fac, base) for a in s.type_args)
-                        res.append(s.model_copy(update={"op": op, "type_args": ta}))
-                    elif isinstance(s, Branch):
-                        res.append(s.model_copy(update={
-                            "then_body": rw_tile(s.then_body, base),
-                            "else_body": rw_tile(s.else_body, base),
-                        }))  # fmt: skip
-                    else:
-                        res.append(s)
-                return tuple(res)
-
-            body = rw_tile(ir.body, None)
-            if not old_t:
+            body, hit = rewrite_tile_steps(ir.body, ax, fac, {t.name: t for t in ir.tensors})
+            if hit is None:
                 return Err(Violation("Tile", f"no tiled Each for axis {ax!r}"))
-            tensors = tuple(t.rescale(ax, old_t[0], fac) for t in ir.tensors)
+            tensors = tuple(t.rescale(hit[1], hit[0], fac) for t in ir.tensors)
             bad = next((v for t in tensors if (v := rw.check_capacity(t, "Tile", target))), None)
             return Err(bad) if bad else Ok(ir.model_copy(update={"tensors": tensors, "body": body}))
 

@@ -130,7 +130,9 @@ def build(
         )
         dual_ok = not out_scaled and not in_scaled and isinstance(out_t, ly.DmTensor | ly.TrfTensor)
         has_dpe = any(isinstance(item, work.Dpe) for item in items)
-        units = sm.legal_op_units(run.op, run.method, has_dpe=has_dpe, allow_dual_transfer=dual_ok)
+        units = sm.legal_op_units(
+            run.op_kind, run.method, has_dpe=has_dpe, allow_dual_transfer=dual_ok
+        )
         op_list.append(
             Operation(
                 OperationId(i),

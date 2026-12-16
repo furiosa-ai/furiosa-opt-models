@@ -26,12 +26,16 @@ MAX_JOIN_PATHS = 32
 
 
 def axis_scale(
-    axes: tuple[str, ...], scale: float, scale_axes: frozenset[str], cand_tile: int = 0
+    axes: tuple[str, ...],
+    scale: float,
+    scale_axes: frozenset[str],
+    cand_tile: int = 0,
+    axis_sizes: Mapping[str, int] | None = None,
 ) -> float:
-    """Resolves scaling factor for `axes` from concrete `Tile<N>` or symbolic `scale_axes`."""
-    if cand_tile > 0:
+    """Resolves scaling factor for `axes` from structured `axis_sizes` or `scale_axes`."""
+    if cand_tile > 0 and axis_sizes:
         for ax in axes:
-            if ax.startswith("Tile") and ax[4:].isdigit() and (src := int(ax[4:])) > 0:
+            if ax.lower() in scale_axes and (src := axis_sizes.get(ax, 0)) > 0:
                 return cand_tile / src
     return scale if (scale != 1.0 and any(ax.lower() in scale_axes for ax in axes)) else 1.0
 

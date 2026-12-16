@@ -90,9 +90,7 @@ def invariant_axes(
     return frozenset(
         ax
         for t in layouts.values()
-        if not any(
-            a.lower() in ax_keys or (a.startswith("Tile") and a[4:].isdigit()) for a in t.axes()
-        )
+        if not any(a.lower() in ax_keys for a in t.axes())
         for ax in t.axes()
     )
 
@@ -111,10 +109,7 @@ def scaled_vrf(
     def is_inv(a: work.Allocation) -> bool:
         return (
             bool(a.axes)
-            and not any(
-                ax.lower() in ax_keys or (ax.startswith("Tile") and ax[4:].isdigit())
-                for ax in a.axes
-            )
+            and not any(ax.lower() in ax_keys for ax in a.axes)
             and frozenset(a.axes) <= inv_axes
         )
 

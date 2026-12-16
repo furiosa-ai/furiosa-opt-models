@@ -48,8 +48,9 @@ from furiosa_opt_scheduler.search import (
     relax,
     solve,
     solve_region,
-    verify,
 )
+from furiosa_opt_scheduler.search import certify as verify
+from furiosa_opt_scheduler.search.certify import check_assignment, check_scope
 from furiosa_opt_scheduler.search.program import (
     BuildOptions,
     Choice,
@@ -70,7 +71,6 @@ from furiosa_opt_scheduler.search.solver.synthesize import apply_assignment
 from furiosa_opt_scheduler.search.solver.synthesize.order import RunPlan
 from furiosa_opt_scheduler.search.solver.synthesize.pipeline import ShiftedRun, pipeline_each
 from furiosa_opt_scheduler.search.solver.synthesize.shift import collect_shifted, is_shifted_each
-from furiosa_opt_scheduler.search.verify import check_assignment, check_scope
 
 ONE = Broadcast(size=1)
 READ = work.HbmDirection.READ
@@ -131,7 +131,7 @@ def test_multi_output_render() -> None:
         tensors=tuple(dm_tensor(nm, 1024) for nm in names),
         body=runs,
     )
-    src = schedule.render(sched)
+    src = schedule.unquote(sched)
     assert "let (first_out, second_out) = scope.run::<SplitPair, _, _>((First,), ());" in src
 
     v_ir = VisaIr(
@@ -220,7 +220,7 @@ def test_shift_no_unbound_vars() -> None:
     out = solve(sched, v_ir, Envelope(()), Machine(), Duration.parse("3s"))
     assert isinstance(out, Optimal | Bounded)
     assert isinstance(verify(out, sched, v_ir, Envelope(()), Machine()), Ok)
-    src = schedule.render(out.schedule)
+    src = schedule.unquote(out.schedule)
     assert "_last" not in src
     if "Shift::<1>" in src:
         assert "w_init" in src and "(out, _)" in src
@@ -239,7 +239,7 @@ def test_shift_no_unbound_vars() -> None:
 
     reg = out.certificate.regimes[0]
     syn = apply_assignment(sched, build(sched, v_ir, Envelope(()), Machine()), reg.assignment)
-    assert "_last" not in schedule.render(syn)
+    assert "_last" not in schedule.unquote(syn)
 
 
 def test_fit_scales_rolled_loop(tmp_path: Path) -> None:
@@ -898,7 +898,7 @@ def test_multitrip_forbids_carry_hoist() -> None:
                 assert not any(c.hoisted for c in prog.parameters.choices[int(op.id)])
     out = solve(sched, v_ir, Envelope(()), Machine(), Duration.parse("2s"))
     assert isinstance(out, Optimal | Bounded)
-    assert "(First,)" not in schedule.render(out.schedule)
+    assert "(First,)" not in schedule.unquote(out.schedule)
     prog_one = build(sched, v_ir, Envelope((AxisRange("Row", range(1, 65)),)), Machine())
     for op in prog_one.parameters.operations:
         if op.named in ("lx", "sy"):
@@ -996,13 +996,13 @@ def test_render_carry_zero_and_bound() -> None:
         ),
         body=(inner,),
     )
-    src_hbm = schedule.render(with_hbm)
+    src_hbm = schedule.unquote(with_hbm)
     assert "Carry::zero()" in src_hbm
     assert "Default::default()" not in src_hbm
     assert "pub fn forward<S: Sequencer>(" in src_hbm
 
     no_hbm = with_hbm.model_copy(update={"tensors": (dm_tensor("part", 1024),)})
-    src_plain = schedule.render(no_hbm)
+    src_plain = schedule.unquote(no_hbm)
     assert "Carry::zero()" in src_plain
     assert "pub fn forward<S: Sequencer>(" in src_plain
 
@@ -1081,7 +1081,7 @@ def test_fixed_width_tile_never_widens() -> None:
     out = solve(sched, v_ir, env, Machine(), Duration.parse("3s"))
     assert isinstance(out, Optimal | Bounded)
     assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
-    src = schedule.render(out.schedule)
+    src = schedule.unquote(out.schedule)
     assert "Tile<Row, 64>" in src
     assert "Tile<Row, 128>" not in src
     assert "Tile<Row, 256>" not in src
@@ -1180,7 +1180,7 @@ def test_weight_load_hoists_across_sibling_each() -> None:
     out = solve(sched, v_ir, env, Machine(), Duration.parse("3s"))
     assert isinstance(out, Optimal | Bounded)
     assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
-    src = schedule.render(out.schedule)
+    src = schedule.unquote(out.schedule)
     assert src.index("LoadW1") < src.index("each::<OutTile")
 
 
@@ -1470,7 +1470,7 @@ def test_elides_single_trip_tiled_each() -> None:
     out_small = solve(sched, v_ir, env_small, Machine(), Duration.parse("3s"))
     assert isinstance(out_small, Optimal | Bounded)
     assert isinstance(verify(out_small, sched, v_ir, env_small, Machine()), Ok)
-    src_small = schedule.render(out_small.schedule)
+    src_small = schedule.unquote(out_small.schedule)
     assert "Tile<Row, 64>" not in src_small
     assert "{tile}" not in src_small
     assert "Tile64" in src_small
@@ -1579,7 +1579,7 @@ def test_layer_shift_emits_before_downstream_compute() -> None:
     out = solve(sched, v_ir, env, Machine(), Duration.parse("5s"))
     assert isinstance(out, Optimal | Bounded)
     assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
-    src = schedule.render(out.schedule)
+    src = schedule.unquote(out.schedule)
     assert "let w1_next =" in src
     assert src.index("let y1 =") < src.index("let w1_next =")
     assert src.index("let w1_next =") < src.index("let y2 =")
@@ -1685,7 +1685,7 @@ def test_fission_handles_nested_each_inside_tiled_loop() -> None:
     assert isinstance(out, Optimal | Bounded)
     assert out.certificate.regimes[0].fission == ("mid",)
     assert isinstance(verify(out, sched, v_ir, env, Machine()), Ok)
-    src = schedule.render(out.schedule)
+    src = schedule.unquote(out.schedule)
     assert src.count("Tile<Row, 64>") == 2
     assert "mid_p2" in src and "mid_hbm" in src
 
@@ -1756,7 +1756,7 @@ def test_single_group_crossover_branch() -> None:
     assert isinstance(verify(out64, sched, v_ir, env64, m), Ok)
     spans64 = [reg.envelope.axes[0].span for reg in out64.certificate.regimes]
     assert spans64 == [range(1, narrow + 1), range(narrow + 1, 65)]
-    src64 = schedule.render(out64.schedule)
+    src64 = schedule.unquote(out64.schedule)
     assert f'low_label: "Row<={narrow}", high_label: "Row>{narrow}"' in src64
     assert "Tile<Row, 64>" not in src64
 
@@ -1766,7 +1766,7 @@ def test_single_group_crossover_branch() -> None:
     assert isinstance(verify(out256, sched, v_ir, env256, m), Ok)
     spans256 = [reg.envelope.axes[0].span for reg in out256.certificate.regimes]
     assert spans256 == [range(1, narrow + 1), range(narrow + 1, 65), range(65, 257)]
-    src256 = schedule.render(out256.schedule)
+    src256 = schedule.unquote(out256.schedule)
     assert f'low_label: "Row<={narrow}", high_label: "Row>{narrow}"' in src256
     assert 'low_label: "Row<=64", high_label: "Row>64"' in src256
     assert src256.count("Tile<Row, 64>") == 1
@@ -2126,7 +2126,7 @@ def test_solve_discovers_parallel_and_reduction_axis_splits() -> None:
     assert out_par.certificate.primal_upper < unsplit.primal_upper
     assert isinstance(verify(out_par, sched_par, v_par, env, m), Ok)
     assert ScheduleIr.model_validate_json(out_par.schedule.model_dump_json()) == out_par.schedule
-    src_par = schedule.render(out_par.schedule)
+    src_par = schedule.unquote(out_par.schedule)
     assert "Tile<Cols," in src_par and "Shift::<1>" in src_par
 
     w_red = DmTensor(
@@ -2173,7 +2173,7 @@ def test_solve_discovers_parallel_and_reduction_axis_splits() -> None:
     assert out_red.certificate.regimes[0].splits
     assert isinstance(verify(out_red, sched_red, v_red, env, m), Ok)
     assert ScheduleIr.model_validate_json(out_red.schedule.model_dump_json()) == out_red.schedule
-    src_red = schedule.render(out_red.schedule)
+    src_red = schedule.unquote(out_red.schedule)
     assert "Tile<K," in src_red and "Carry::zero()" in src_red and "&y_acc" in src_red
 
 
@@ -2282,7 +2282,7 @@ def test_multiphase_and_untiled_barrier_fission() -> None:
     assert len(out3.certificate.regimes[0].fission) == 2
     assert isinstance(verify(out3, sched3, v3, env, m), Ok)
     assert ScheduleIr.model_validate_json(out3.schedule.model_dump_json()) == out3.schedule
-    src3 = schedule.render(out3.schedule)
+    src3 = schedule.unquote(out3.schedule)
     assert src3.count("Tile<Row, 64>") == 3
     assert "row_out_p1" in src3 and "row_out_p2" in src3
 
@@ -2372,6 +2372,7 @@ def test_bidirectional_tile_candidates_scaling_and_render() -> None:
     row_loop = Each(
         axis="Row", tile=64, count="rows", var="t",
         carry="inp", bind="row_out", init="inp", result="out", body=(r_ld, r_mm, r_st),
+        tile_axis="Tile64",
     )  # fmt: skip
     sched = ScheduleIr(
         family="unit::bidir_tile",
@@ -2408,8 +2409,8 @@ def test_bidirectional_tile_candidates_scaling_and_render() -> None:
     assert tile_scale(64, 128, False, 8) == pytest.approx(2.0)
     assert tile_scale(64, 8, True, 8) == pytest.approx(1.0)
 
-    assert r_mm.format_op(32, 64) == "Linear<Tile32, Tile640>"
-    assert r_ld.format_op(8, 64) == "Load<Spread<Tile8>>"
+    assert r_mm.format_op(32, 64, "Tile64") == "Linear<Tile32, Tile640>"
+    assert r_ld.format_op(8, 64, "Tile64") == "Load<Spread<Tile8>>"
 
     m = Machine()
     prog = build(sched, v_ir, Envelope((AxisRange("Row", range(64, 65)),)), m)
@@ -2440,7 +2441,7 @@ def test_bidirectional_tile_candidates_scaling_and_render() -> None:
         assert isinstance(out, Optimal | Bounded)
         assert isinstance(verify(out, sched, v_ir, pt_env, m), Ok)
         assert dict(out.certificate.regimes[0].assignment.tiles)["Row"] == exp_tile
-        src = schedule.render(out.schedule)
+        src = schedule.unquote(out.schedule)
         assert f"Tile{exp_tile}" in src
         assert "Tile640" in src
         assert ScheduleIr.model_validate_json(out.schedule.model_dump_json()) == out.schedule
@@ -2458,6 +2459,7 @@ def test_bidirectional_tile_partition_discovers_subtiles_and_widened_tiles() -> 
     loop = Each(
         axis="Row", tile=64, count="rows", var="t",
         carry="inp", bind="out", init="inp", result="x", body=(r_ld,),
+        tile_axis="Tile64",
     )  # fmt: skip
     sched = ScheduleIr(
         family="unit::bidir_part",
@@ -2477,7 +2479,7 @@ def test_bidirectional_tile_partition_discovers_subtiles_and_widened_tiles() -> 
     tiles = {dict(reg.assignment.tiles)["Row"] for reg in out.certificate.regimes}
     assert any(t < 64 for t in tiles) and 8 in tiles
     assert any(t > 64 for t in tiles)
-    src = schedule.render(out.schedule)
+    src = schedule.unquote(out.schedule)
     assert "Load<Tile8>" in src
     assert any(f"Load<Tile{t}>" in src for t in (128, 256))
 
@@ -2651,7 +2653,7 @@ def test_attention_to_attention_shift_cut_verify_solve_and_codegen() -> None:
     assert err is not None and "shift" in err.reason
 
     a2a_sched = apply_assignment(sched, prog, a2a_sol.assignment)
-    src = schedule.render(a2a_sched)
+    src = schedule.unquote(a2a_sched)
     assert "let xn_init = scope.run::<RmsNorm, _, _>((First,), &h);" in src
     assert "let qkv_init = scope.run::<QkvProj, _, _>((First,), (&xn_init, &wq_init));" in src
     assert "let q_init = scope.run::<Rotary, _, _>((First,), &qkv_init);" in src
@@ -2750,7 +2752,7 @@ def test_tiled_panel_shift_with_operands_pipelines_and_verifies() -> None:
     }
     assert shifts["lx"] == 1 and shifts["sy"] == 0
 
-    src = schedule.render(out.schedule)
+    src = schedule.unquote(out.schedule)
     assert "let x_init = scope.run::<LoadPanel, _, _>((First,), &inp);" in src
     assert "t + Shift::<1>" in src
     last_r = (
@@ -2942,6 +2944,7 @@ def test_tiling_excludes_axis_independent_runs_and_unlocks_512() -> None:
         init="x",
         result="mm_out",
         body=(ot_loop,),
+        tile_axis="Tile64",
     )
     env_512 = Envelope((AxisRange("Row", range(1, 513)),))
     assert tile_candidates(row_loop, env_512, 1) == (8, 16, 32, 64, 128, 256, 512)
@@ -3063,7 +3066,7 @@ def test_nested_each_len3_outer_shift_attention_cut() -> None:
     assert (
         shifts["lw_q"] == 1 and shifts["q_mm"] == 1 and shifts["attn"] == 0 and shifts["mlp"] == 0
     )
-    src = schedule.render(out.schedule)
+    src = schedule.unquote(out.schedule)
     assert "q_out_init" in src and "q_out_next" in src and "l + Shift::<1>" in src
     assert "ao_last" in src and "ho_last" in src
     assert ScheduleIr.model_validate_json(out.schedule.model_dump_json()) == out.schedule
@@ -3193,7 +3196,7 @@ def test_nested_hybrid_each_shift_and_hoisted_weight_scope() -> None:
     assert isinstance(out, Optimal | Bounded)
     ver = verify(out, sched, v_ir, env, tgt)
     assert isinstance(ver, Ok), f"verify failed: {ver}"
-    src = schedule.render(out.schedule)
+    src = schedule.unquote(out.schedule)
     assert src.count("(") == src.count(")")
     assert "(First, g)" not in src
     assert "rt + Shift" not in src
@@ -3382,7 +3385,7 @@ def test_pipelined_each_count_decrement_and_tie_breaker() -> None:
         for d in out.certificate.regimes[0].assignment.operations
     }
     assert shifts["m0"] == 0 and shifts["m1"] == 0
-    src = schedule.render(out.schedule)
+    src = schedule.unquote(out.schedule)
     assert "(Last,)" not in src
     assert "scope.each::<Layer, _, _>(layers," in src
     assert "saturating_sub" not in src
@@ -3400,7 +3403,7 @@ def test_pipelined_each_count_decrement_and_tie_breaker() -> None:
         tensors=(dm_tensor("h", 4096), dm_tensor("w0", 4096), dm_tensor("a0", 4096)),
         body=(tiled_cut,),
     )
-    tiled_src = schedule.render(tiled_sched)
+    tiled_src = schedule.unquote(tiled_sched)
     assert (
         "ValidCount::new({ let n = rows.get().div_ceil(1); "
         "if n > 16 { n - 16 } else { 0 } }, rows.name())" in tiled_src
@@ -3470,7 +3473,7 @@ def test_render_shift_carry_scaled_and_sequencer_calls() -> None:
         ),
         body=(w_init, loop),
     )
-    src = schedule.render(sched)
+    src = schedule.unquote(sched)
     sig = src.split("-> S::Handle<mapping::OutputHbm>", 1)[0]
     assert "pub fn forward<S: Sequencer<Model = Model>>(" in sig
     assert "use super::layout::*;" in src

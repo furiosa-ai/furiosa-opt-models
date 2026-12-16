@@ -27,6 +27,7 @@ __all__ = [
     "Index",
     "IndexEq",
     "IteratorKind",
+    "OpKind",
     "OpRole",
     "Operand",
     "Position",
@@ -70,6 +71,21 @@ AxisEntry = Annotated[AxisBinding | tuple[str, IteratorKind], AfterValidator(Axi
 
 class OpRole(StrEnum):
     COMPUTE, LOAD, STORE, STAGE = "Compute", "Load", "Store", "Stage"
+
+
+class OpKind(StrEnum):
+    """Typed dispatch kind parsed once from the schedule op head."""
+
+    CONTRACT, TRANSFER, OTHER = "Contract", "Transfer", "Other"
+
+    @classmethod
+    def parse(cls, op: str) -> OpKind:
+        head = op.split("<", 1)[0]
+        if head == cls.CONTRACT.value:
+            return cls.CONTRACT
+        if head == cls.TRANSFER.value:
+            return cls.TRANSFER
+        return cls.OTHER
 
 
 class Access(StrEnum):

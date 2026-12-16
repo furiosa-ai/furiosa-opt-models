@@ -94,9 +94,12 @@ def build_choices(
         dm_al = dm_allocs.get(op.named) or dm_allocs.get(run.bind) or ()
         trf_al = trf_allocs.get(op.named) or trf_allocs.get(run.bind) or ()
         vrf_al = vrf_allocs.get(op.named) or vrf_allocs.get(run.bind) or ()
-        fb_dm = max((a.live for a in dm_al), default=0)
-        fb_sl = max((a.slice_allocated for a in dm_al), default=0)
-        ax_keys = frozenset({each.axis.lower(), each.count.lower()}) if each else frozenset[str]()
+        fb_dm, fb_sl = (
+            max((a.live for a in dm_al), default=0),
+            max((a.slice_allocated for a in dm_al), default=0),
+        )
+        tile_ax = tiling.resolve_tile_axis(each, layouts) if each is not None else None
+        ax_keys = tiling.tile_axis_keys(each, layouts) if each else frozenset[str]()
         uses_dma_eng = (
             fb_eng is not None or (run.tu is None and run.exec_method is None)
             or any(isinstance(it, work.Hbm | work.Link) for it in items)
@@ -118,25 +121,22 @@ def build_choices(
         s_vrf = max((a.slice_allocated or a.live for a in vrf_al), default=0)
         trf_max = max(visa.origin_peak_trf.get(origin_key, 0), s_trf)
         vrf_max = max(visa.origin_peak_vrf.get(origin_key, 0), s_vrf)
+        enc = site.enclosing
         sub_t = (
-            math.prod(
-                cb.get(e.count, cb.get(e.axis, 1))
-                for e in site.enclosing[site.enclosing.index(each) + 1 :]
-            )
-            if each is not None and each in site.enclosing else 1
+            math.prod(cb.get(e.count, cb.get(e.axis, 1)) for e in enc[enc.index(each) + 1 :])
+            if each is not None and each in enc else 1
         )  # fmt: skip
-        dump_t = (visa.tile_of(op.named) or visa.tile_of(run.bind)) if each is not None else None
-        work_base = tiling.work_base_tile(base_tile, dump_t, layout, sub_t)
-        outer_by_s = tiling.outer_trips(site.enclosing, each, ext_list, n_tiled, cb)
-        oe = site.enclosing[0] if site.enclosing and site.enclosing[0].tile is None else None
+        dt = visa.tile_of(op.named, tile_ax) or visa.tile_of(run.bind, tile_ax) if each else None
+        work_base = tiling.work_base_tile(base_tile, dt, layout, sub_t, tile_ax)
+        outer_by_s = tiling.outer_trips(enc, each, ext_list, n_tiled, cb)
+        oe = enc[0] if enc and enc[0].tile is None else None
         layers_by_s = tuple(
             max(1, e.get(oe.axis, e.get(oe.count, site.outer_layers))) if oe else site.outer_layers
             for e in ext_list
         )
-        lifted = domain.lifted_origins.get(run.named) if site.tiled_id is None else None
+        lf = domain.lifted_origins.get(run.named) if site.tiled_id is None else None
         lift_by_s = tuple(
-            loops.trips_for(lifted[0], e, lifted[0].tile or 1, lifted[1], cb) if lifted else 1
-            for e in ext_list
+            loops.trips_for(lf[0], e, lf[0].tile or 1, lf[1], cb) if lf else 1 for e in ext_list
         )
         real_opts = op_realizations(run, layouts, ext_list, domain.machine, items)
         ctx = OpContext(
@@ -150,7 +150,7 @@ def build_choices(
         built: list[Choice] = []
         inv_ax = tiling.invariant_axes(layouts, ax_keys)
         for tile in tiles:
-            step = tiling.TileStep(each.axis, base_tile, tile) if each is not None else None
+            step = tiling.TileStep(tile_ax or each.axis, base_tile, tile) if each else None
             rb = tiling.reg_bytes
             v_sc = 1.0 if (scale_inv or work_base <= 0) else tile / work_base
             vrf_scr = tiling.scaled_vrf(vrf_al, vrf_max, v_sc, ax_keys, inv_ax)

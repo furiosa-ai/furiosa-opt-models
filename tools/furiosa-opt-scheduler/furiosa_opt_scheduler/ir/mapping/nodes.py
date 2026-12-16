@@ -39,6 +39,10 @@ class MappingNode(StrictModel):
     def axes(self) -> frozenset[str]:
         return frozenset()
 
+    def axis_sizes(self) -> dict[str, int]:
+        """Collects `{symbol: size}` for every sized `Symbol` node in this mapping."""
+        return algebra.axis_sizes(self)
+
     def allocated(self, sizes: PyMapping[str, int] | None = None) -> int:
         """Evaluates padded physical allocation extent."""
         return algebra.allocated(self, sizes)
@@ -52,7 +56,7 @@ class MappingNode(StrictModel):
         return algebra.trips(self, sizes)
 
     def rescale(self, axis: str, old: int, new: int) -> Mapping:
-        """Rewrites references to `axis` or `Tile{old}` to extent `new`, preserving other axes."""
+        """Rewrites references to `axis` to extent `new`, preserving other axes."""
         return algebra.rescale(self, axis, old, new)
 
     @staticmethod

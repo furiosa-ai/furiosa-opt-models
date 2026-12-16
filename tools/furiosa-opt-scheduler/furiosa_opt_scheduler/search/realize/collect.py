@@ -25,6 +25,7 @@ class LoopFrame:
     drain: int
     var: str = ""
     tree_path: tuple[int, ...] = ()
+    tile_axis: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +113,7 @@ class RealizedRun:
                         dr = drains.get(cur_tree, 0) if drains is not None else 0
                         frame = LoopFrame(
                             step.axis, step.count, step.tile, step.trip_offset, dr, step.var,
-                            cur_tree,
+                            cur_tree, sc.resolve_tile_axis(step, layouts) if step.tile else "",
                         )  # fmt: skip
                         nxt = (*loops, frame)
                         subs = collapsed.get(idx, frozenset())

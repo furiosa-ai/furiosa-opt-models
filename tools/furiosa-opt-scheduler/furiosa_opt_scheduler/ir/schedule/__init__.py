@@ -20,7 +20,6 @@ from .method import (
     method_tu,
     to_contract_method,
 )
-from .render import render
 from .terms import (
     Access,
     At,
@@ -35,10 +34,12 @@ from .terms import (
     IndexEq,
     IteratorKind,
     Operand,
+    OpKind,
     OpRole,
     Position,
     SlotReason,
 )
+from .tile import resolve_tile_axis, tile_axis_keys
 from .tree import Branch, Each, Run, ScheduleIr, Step, Tu
 from .unquote import unquote
 
@@ -65,6 +66,7 @@ __all__ = [
     "Index",
     "IndexEq",
     "IteratorKind",
+    "OpKind",
     "OpRole",
     "Operand",
     "PdmaMethod",
@@ -84,9 +86,10 @@ __all__ = [
     "legal_op_units",
     "method",
     "method_tu",
-    "render",
     "render_tensor_type",
+    "resolve_tile_axis",
     "rewrite",
+    "tile_axis_keys",
     "to_contract_method",
     "unquote",
 ]

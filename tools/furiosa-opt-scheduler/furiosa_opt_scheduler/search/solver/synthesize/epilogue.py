@@ -167,9 +167,10 @@ def elide_loop_steps(
     loop_var: str,
     tile: int,
     subs: Mapping[str, str],
-    base_tile: int | None = None,
+    base_tile: int | tuple[int, str] | None = None,
 ) -> tuple[Step, ...]:
     """Drops `loop_var` coords, substitutes `{tile}` args, and renames bindings across `steps`."""
+    bt, t_ax = base_tile if isinstance(base_tile, tuple) else (base_tile, None)
 
     def walk(body: tuple[Step, ...], mapping: Mapping[str, str]) -> tuple[Step, ...]:
         rewritten: list[Step] = []
@@ -187,9 +188,9 @@ def elide_loop_steps(
                     pos: tuple[Position, ...] = kept if kept else (At(step=0),)
                 else:
                     pos = step.position
-                op_str = rewrite_tile(step.op, tile, base_tile) if tile > 0 else step.op
+                op_str = rewrite_tile(step.op, tile, bt, t_ax) if tile > 0 else step.op
                 targs = (
-                    tuple(rewrite_tile(a, tile, base_tile) for a in step.type_args)
+                    tuple(rewrite_tile(a, tile, bt, t_ax) for a in step.type_args)
                     if tile > 0 and step.type_args
                     else step.type_args
                 )

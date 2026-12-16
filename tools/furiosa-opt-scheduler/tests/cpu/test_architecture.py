@@ -342,3 +342,36 @@ def test_cpu_test_hygiene() -> None:
             if tok.type == tokenize.COMMENT and type_ignore in tok.string:
                 offenders.append((rel, f"line {tok.start[0]}: {type_ignore}"))
     assert not offenders, f"tests/cpu hygiene violations: {offenders}"
+
+
+def test_zero_tile_prefix_or_compat_shims() -> None:
+    """Bans hardcoded `Tile<N>` prefix parsing, scattered `op.split('<')`, and compat shims."""
+    for dead in ("ir/schedule/render.py", "search/verify.py"):
+        assert not (PKG_DIR / dead).exists(), f"legacy compat shim must not exist: {dead}"
+    offenders: list[tuple[str, str]] = []
+    split_ok = frozenset({"ir/schedule/terms.py", "ir/schedule/tile.py"})
+    for path in package_files():
+        rel = str(path.relative_to(PKG_DIR))
+        tree = parse_ast(path)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if (
+                    node.func.attr == "startswith"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "Tile"
+                ):
+                    offenders.append((rel, f"line {node.lineno}: startswith('Tile')"))
+                if (
+                    rel not in split_ok
+                    and node.func.attr == "split"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and node.args[0].value == "<"
+                ):
+                    offenders.append((rel, f"line {node.lineno}: split('<')"))
+            elif isinstance(node, ast.JoinedStr):
+                for val in node.values:
+                    if isinstance(val, ast.Constant) and val.value == "Tile":
+                        offenders.append((rel, f"line {node.lineno}: f'Tile{{...}}'"))
+    assert not offenders, f"stringly-typed tile/op-dispatch violations: {offenders}"

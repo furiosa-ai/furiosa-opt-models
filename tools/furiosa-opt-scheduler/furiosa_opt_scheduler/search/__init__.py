@@ -43,7 +43,6 @@ from .solver import (
     solve,
     solve_region,
 )
-from .verify import verify
 
 __all__ = [
     "AxisRange",
@@ -87,5 +86,4 @@ __all__ = [
     "solve_region",
     "solver",
     "space",
-    "verify",
 ]

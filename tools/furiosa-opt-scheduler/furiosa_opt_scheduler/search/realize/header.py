@@ -59,13 +59,15 @@ def op_matches(
     if got_op == src_op:
         return True
     tiled = tuple(
-        (sf.tile, exp_tiles.get(sf.axis, frozenset())) for sf in src_loops if sf.tile is not None
+        (sf.tile, sf.tile_axis, exp_tiles.get(sf.axis, frozenset()))
+        for sf in src_loops
+        if sf.tile is not None
     )
     if not tiled:
         return False
     cur = {src_op}
-    for base, choices in tiled:
-        cur = cur | {rewrite_tile(text, tile, base) for text in cur for tile in choices}
+    for base, t_ax, choices in tiled:
+        cur = cur | {rewrite_tile(text, tile, base, t_ax) for text in cur for tile in choices}
     return got_op in cur
 
 
@@ -164,7 +166,7 @@ def check_op_header(
     """Verifies op, call, leaf, type_args, method, outputs, and ordered operands against `src`."""
     named, gr, sr = op_exp.named, entry.run, src.run
     op_ok = op_matches(gr.op, sr.op, src.loops, ctx.exp_tiles) or (
-        op_exp.hbm_multicast and gr.op == "Transfer"
+        op_exp.hbm_multicast and gr.op_kind is sc.OpKind.TRANSFER
     )
     if not op_ok:
         msg = f"op mismatch for {named!r}: {gr.op!r} != {sr.op!r}"

@@ -5,7 +5,17 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ..ir import work
-from ..ir.schedule import Branch, CountLe, Each, IndexEq, Run, ScheduleIr, Step
+from ..ir.schedule import (
+    Branch,
+    CountLe,
+    Each,
+    IndexEq,
+    Run,
+    ScheduleIr,
+    Step,
+    resolve_tile_axis,
+    tile_axis_keys,
+)
 from ..ir.visa import VisaIr
 
 __all__ = [
@@ -42,8 +52,6 @@ def depends_on_tile(axes: tuple[str, ...], ax_keys: frozenset[str]) -> bool:
     if not axes or not ax_keys:
         return True
     for ax in axes:
-        if ax.startswith("Tile") and ax[4:].isdigit():
-            return True
         low = ax.lower()
         if low in ax_keys or any(k in low for k in ax_keys if len(k) >= 3):
             return True
@@ -81,19 +89,22 @@ def tile_scales(
     """Computes per-run `TileScale` (`dump -> target`), guarding nested sub-tiled loops."""
     ax_cnt = {ax: nm for ax, nm, _ in schedule.counts}
     cb = {k: max(1, b) for ax, nm, b in schedule.counts if b is not None for k in (ax, nm)}
+    layouts = {t.name: t for t in schedule.tensors}
     out: dict[str, TileScale] = {}
 
     def resolve_ext(ax: str, cnt: str | None, default: int) -> int:
         return next((extents[k] for k in (cnt, ax, ax_cnt.get(ax)) if k and k in extents), default)
 
-    def walk(steps: tuple[Step, ...], active: tuple[str, str, int, int] | None) -> None:
+    def walk(
+        steps: tuple[Step, ...], active: tuple[str, str, int, int, frozenset[str]] | None
+    ) -> None:
         for step in steps:
             match step:
                 case Run():
                     if active is not None:
-                        t_ax, t_cnt, t_w, sub = active
+                        t_ax, t_sym, t_w, sub, ax_k = active
                         is_inv = not step.operands and t_ax not in {ax for ax, _ in step.axes}
-                        dt = visa.tile_of(step.named) or visa.tile_of(step.bind)
+                        dt = visa.tile_of(step.named, t_sym) or visa.tile_of(step.bind, t_sym)
                         if (
                             not is_inv
                             and dt
@@ -101,21 +112,22 @@ def tile_scales(
                             and t_w != dt
                             and not (sub > 1 and t_w == dt * sub)
                         ):
-                            ts = TileScale(
-                                float(t_w) / dt,
-                                dt,
-                                t_w,
-                                frozenset({t_ax.lower(), t_cnt.lower()}),
-                            )
+                            ts = TileScale(float(t_w) / dt, dt, t_w, ax_k)
                             out[step.named] = out[step.bind] = ts
                 case Each():
                     fb = cb.get(step.count, cb.get(step.axis, 1))
                     ext, t = resolve_ext(step.axis, step.count, fb), step.tile
                     trips = max(0, ((ext + t - 1) // t if t and t > 0 else ext) + step.trip_offset)
                     nxt = (
-                        (step.axis, step.count, t, 1)
+                        (
+                            step.axis,
+                            resolve_tile_axis(step, layouts),
+                            t,
+                            1,
+                            tile_axis_keys(step, layouts),
+                        )
                         if t and t > 0
-                        else (active[0], active[1], active[2], active[3] * max(1, trips))
+                        else (active[0], active[1], active[2], active[3] * max(1, trips), active[4])
                         if active is not None
                         else None
                     )

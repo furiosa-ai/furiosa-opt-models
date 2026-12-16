@@ -31,7 +31,7 @@ class LoweredOp:
     items: tuple[wk.Item, ...]
     alloc: wk.Allocation | None = None
     defined: DefinedAlloc | None = None
-    tile: int | None = None
+    axes: dict[str, int] = dc.field(default_factory=dict)
     scratch: wk.Allocation | None = None
 
 
@@ -196,14 +196,12 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
         and (ca_sl := ca.output_shape.slice_counts())[0] > args.output_shape.slice_counts()[0]
     ):
         scratch = sram_alloc(origin, args.output_shape, "Float32", allocated_slices=ca_sl[1])
-    tile_sz = next(
-        (
-            int(ax[4:])
-            for sh in (args.input_shape, args.output_shape, args.sram_input_shape, args.vrf_shape)
-            if sh is not None for m in sh.mappings.values() for ax in m.axes()
-            if ax.startswith("Tile") and ax[4:].isdigit() and int(ax[4:]) > 0
-        ), None,
-    )  # fmt: skip
+    ax_sizes: dict[str, int] = {}
+    for sh in (args.input_shape, args.output_shape, args.sram_input_shape, args.vrf_shape):
+        if sh is not None:
+            for m in sh.mappings.values():
+                for sym, sz in m.axis_sizes().items():
+                    ax_sizes[sym] = max(ax_sizes.get(sym, 0), sz)
     writes_existing = op.write_view_target() is not None
     out_shape = args.output_shape or args.trf_shape or args.vrf_shape or args.values_shape
     out_dtype = (
@@ -219,8 +217,8 @@ def lower_op(tag: VisaOpKind | str, op: RawTensorOp, origin: str, chips: int) ->
     ):
         out_v = op.output_var()
         defined = DefinedAlloc(out_v, alloc) if out_v is not None else None
-        return LoweredOp(items, alloc, defined, tile_sz, scratch)
-    return LoweredOp(items, tile=tile_sz, scratch=scratch)
+        return LoweredOp(items, alloc, defined, ax_sizes, scratch)
+    return LoweredOp(items, axes=ax_sizes, scratch=scratch)
 
 
 def sram_alloc(

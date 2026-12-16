@@ -46,9 +46,10 @@ from furiosa_opt_scheduler.search import (
     hierarchy,
     relax,
     solve,
-    verify,
 )
+from furiosa_opt_scheduler.search import certify as verify
 from furiosa_opt_scheduler.search.analyze import check_hierarchy, counterfactual_gain
+from furiosa_opt_scheduler.search.certify import check_assignment
 from furiosa_opt_scheduler.search.program import (
     Assignment,
     Axis,
@@ -69,7 +70,6 @@ from furiosa_opt_scheduler.search.program import (
 )
 from furiosa_opt_scheduler.search.program.assignment import modulo_bounds
 from furiosa_opt_scheduler.search.solver import RegionOutcome, RegionSolution, partition
-from furiosa_opt_scheduler.search.verify import check_assignment
 
 ONE = Broadcast(size=1)
 READ = work.HbmDirection.READ

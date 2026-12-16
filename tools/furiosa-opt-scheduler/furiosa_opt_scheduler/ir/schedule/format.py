@@ -16,6 +16,8 @@ from .layout import (
     VrfTensor,
     rewrite_tile,
 )
+from .terms import OpKind
+from .tile import resolve_tile_axis
 from .tree import Branch, Each, Run, Step
 
 __all__ = [
@@ -24,7 +26,7 @@ __all__ = [
     "synthesized_keys", "tensor_alias",
 ]  # fmt: skip
 
-TYPED_METHOD_OPS = frozenset({"Transfer", "Contract"})
+TYPED_METHOD_KINDS = frozenset({OpKind.TRANSFER, OpKind.CONTRACT})
 PIPELINE_TAGS = frozenset({"next", "init", "last", "a", "b"})
 
 
@@ -64,19 +66,12 @@ def collect_tiles(steps: tuple[Step, ...]) -> tuple[int, ...]:
     return tuple(dict.fromkeys(found))
 
 
-def rescale_for_tile(tensor: Tensor, tile: int | None) -> Tensor:
-    """Rewrites `Tile<old>` symbols in `tensor` to `Tile<tile>` via structured `Mapping.rescale`."""
-    if tile is None or tile <= 0:
+def rescale_for_tile(tensor: Tensor, tile: int | None, tile_axis: str | None = None) -> Tensor:
+    """Rewrites `tile_axis` in `tensor` to `tile` via structured `Mapping.rescale`."""
+    if tile is None or tile <= 0 or not tile_axis:
         return tensor
-    old = next(
-        (
-            int(ax[4:])
-            for ax in sorted(tensor.axes())
-            if ax.startswith("Tile") and ax[4:].isdigit() and int(ax[4:]) != tile
-        ),
-        0,
-    )
-    return tensor.rescale("", old, tile) if old > 0 else tensor
+    old = tensor.axis_sizes().get(tile_axis, 0)
+    return tensor.rescale(tile_axis, old, tile) if old > 0 and old != tile else tensor
 
 
 def render_tensor_type(
@@ -85,11 +80,12 @@ def render_tensor_type(
     tile: int | None = None,
     *,
     chip_alias: bool = False,
+    tile_axis: str | None = None,
 ) -> str:
     """Renders a structured `Tensor` (and optional companion scales) to Rust type syntax."""
 
     def format_one(t: Tensor) -> str:
-        cur = rescale_for_tile(t, tile)
+        cur = rescale_for_tile(t, tile, tile_axis)
         sc = cur.scalar.value
         is_one = isinstance(cur.chip, Broadcast) and cur.chip.size == 1
         ch = "Chip" if chip_alias and is_one else render_mapping(cur.chip)
@@ -148,7 +144,7 @@ def collect_synthesized(
     aliases: dict[str, str] = {}
     used = set(reserved.values())
 
-    def walk(body: tuple[Step, ...], tile: int | None) -> None:
+    def walk(body: tuple[Step, ...], tile: int | None, tile_axis: str | None) -> None:
         for s in body:
             if isinstance(s, Run):
                 if not s.synthesized_dst:
@@ -165,14 +161,19 @@ def collect_synthesized(
                     al = f"{al}Alt"
                 used.add(al)
                 aliases[t.name] = al
-                decls.append((al, t, tensors.get(f"{t.name}_scales"), tile))
+                sc_t = tensors.get(f"{t.name}_scales")
+                rt = rescale_for_tile(t, tile, tile_axis)
+                rs = rescale_for_tile(sc_t, tile, tile_axis) if sc_t is not None else None
+                decls.append((al, rt, rs, tile))
             elif isinstance(s, Each):
-                walk(s.body, s.tile if s.tile else tile)
+                nt = s.tile if s.tile else tile
+                na = resolve_tile_axis(s, tensors) if s.tile else tile_axis
+                walk(s.body, nt, na)
             else:
-                walk(s.then_body, tile)
-                walk(s.else_body, tile)
+                walk(s.then_body, tile, tile_axis)
+                walk(s.else_body, tile, tile_axis)
 
-    walk(steps, None)
+    walk(steps, None, None)
     return tuple(decls), aliases
 
 
@@ -195,8 +196,7 @@ def format_typed_ctor(
     step: Run, tile: int | None, synth_aliases: PyMapping[str, str], tensors: PyMapping[str, Tensor]
 ) -> str:
     """Formats `Op::<Dst, Method>::new()`, honoring scheduler-rewritten layout and `ExecMethod`."""
-    base_op = step.op.split("<", 1)[0]
-    if base_op not in TYPED_METHOD_OPS:
+    if step.op_kind not in TYPED_METHOD_KINDS:
         return step.format_ctor(tile)
     key = step.dst_tensor or step.output
     base = strip_pipeline_suffix(key)
@@ -228,15 +228,14 @@ def format_typed_ctor(
     meth_s = (
         step.method.format_rust() if (has_meth or len(step.type_args) < 2) else step.type_args[1]
     )
-    return f"{base_op}::<{dst_s}, {meth_s}>::new()"
+    return f"{step.op_kind.value}::<{dst_s}, {meth_s}>::new()"
 
 
 def format_typed_op(
     step: Run, tile: int | None, synth_aliases: PyMapping[str, str], tensors: PyMapping[str, Tensor]
 ) -> str:
     """Formats `Op<Dst, Method>` for `call=None` runs, honoring rewritten layout and method."""
-    base_op = step.op.split("<", 1)[0]
-    if base_op not in TYPED_METHOD_OPS:
+    if step.op_kind not in TYPED_METHOD_KINDS:
         return step.format_op(tile)
     ctor = format_typed_ctor(step, tile, synth_aliases, tensors)
     if ctor.endswith("::new()") and "::<" in ctor:

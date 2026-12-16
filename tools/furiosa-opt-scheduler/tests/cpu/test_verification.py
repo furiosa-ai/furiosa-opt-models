@@ -55,8 +55,8 @@ from furiosa_opt_scheduler.search import (
     relax,
     solve,
     solve_region,
-    verify,
 )
+from furiosa_opt_scheduler.search import certify as verify
 from furiosa_opt_scheduler.search.program import (
     Assignment,
     Axis,

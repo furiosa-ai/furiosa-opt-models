@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from ...ir import work
-from ...ir.schedule import Each, Index, Run, Step
+from ...ir.schedule import Each, Index, OpKind, Run, Step, resolve_tile_axis, tile_axis_keys
 from ...ir.schedule import layout as ly
 from ...ir.visa import VisaIr
 from ...machine.chip import Chip
@@ -25,8 +25,9 @@ from .model import Envelope
 __all__ = [
     "TileLimits", "TileStep", "branch_count_error", "dependent_runs", "invariant_axes",
     "is_axis_invariant", "max_extent", "outer_trips", "period_shape", "prune_branches",
-    "prune_vrf_tiles", "reg_bytes", "resolve_extent", "scaled_dm", "scaled_slice_dm",
-    "scaled_vrf", "tile_candidates", "tile_scale", "trips_for", "work_base_tile",
+    "prune_vrf_tiles", "reg_bytes", "resolve_extent", "resolve_tile_axis", "scaled_dm",
+    "scaled_slice_dm", "scaled_vrf", "tile_axis_keys", "tile_candidates", "tile_scale",
+    "trips_for", "work_base_tile",
 ]  # fmt: skip
 
 
@@ -47,17 +48,13 @@ def is_axis_invariant(run: Run, each: Each | None, layout: ly.Tensor | None) -> 
 
 
 def work_base_tile(
-    base_tile: int, dump_tile: int | None, layout: ly.Tensor | None, sub_trips: int = 1
+    base_tile: int, dump_tile: int | None, layout: ly.Tensor | None,
+    sub_trips: int = 1, tile_axis: str | None = None,
 ) -> int:  # fmt: skip
     """Returns effective VISA dump tile width, guarding nested sub-tiled inner loops."""
     if dump_tile is None or dump_tile <= 0 or dump_tile == base_tile:
         return base_tile
-    lay_t = (
-        next(
-            (int(a[4:]) for a in layout.axes() if a.startswith("Tile") and a[4:].isdigit()), None
-        )
-        if layout is not None else None
-    )  # fmt: skip
+    lay_t = layout.axis_sizes().get(tile_axis) if (layout is not None and tile_axis) else None
     if dump_tile == lay_t or (sub_trips > 1 and base_tile == dump_tile * sub_trips):
         return base_tile
     return dump_tile
@@ -89,17 +86,20 @@ def tile_candidates(
     if each.tile is None or each.tile <= 0:
         return (1,)
     base = each.tile
+    tile_ax = resolve_tile_axis(each, layouts)
 
     def can_rescale(run: Run) -> bool:
         if "{tile}" in run.op or any("{tile}" in a for a in run.type_args):
             return True
-        if ly.rewrite_tile(run.op, base + 1, base) != run.op or any(
-            ly.rewrite_tile(a, base + 1, base) != a for a in run.type_args
+        if ly.rewrite_tile(run.op, base + 1, base, tile_ax) != run.op or any(
+            ly.rewrite_tile(a, base + 1, base, tile_ax) != a for a in run.type_args
         ):
             return True
         t = layouts.get(run.output) if layouts else None
-        if isinstance(t, ly.DmTensor | ly.TrfTensor | ly.VrfTensor | ly.SpmTensor):
-            return ly.rewrite_tile(txt := ly.render(t.element), base + 1, base) != txt
+        if run.op_kind in (OpKind.TRANSFER, OpKind.CONTRACT) and isinstance(
+            t, ly.DmTensor | ly.TrfTensor | ly.VrfTensor | ly.SpmTensor
+        ):
+            return tile_ax in t.axes() or each.axis in t.axes()
         return False
 
     dep = dependent_runs(each)
@@ -113,11 +113,11 @@ def tile_candidates(
     sram = chip.cluster.pe.sram
 
     def fits_hw(cand: int) -> bool:
-        ext = {each.axis: cand}
+        ext = {each.axis: cand, tile_ax: cand}
         for run in dep if layouts else ():
             if (t := layouts.get(run.output) if layouts else None) is None:
                 continue
-            rt = t.rescale(each.axis, base, cand)
+            rt = t.rescale(tile_ax, base, cand)
             if (
                 (isinstance(rt, ly.TrfTensor) and rt.slice_size(ext) > sram.trf)
                 or (isinstance(rt, ly.VrfTensor) and rt.slice_size(ext) > sram.vrf_usable)
@@ -145,10 +145,14 @@ def prune_vrf_tiles(
         return cands
     lim = limits if isinstance(limits, TileLimits) else TileLimits(vrf_usable=limits)
     base, dep, vrf_al = each.tile, dependent_runs(each), visa.group_allocs(work.MemorySpace.VRF)
-    ax_k, tags = (
-        frozenset({each.axis.lower(), each.count.lower()}),
-        frozenset({each.axis, f"Tile{base}"}),
-    )
+    tile_ax = resolve_tile_axis(each, layouts)
+    ax_k, tags = tile_axis_keys(each, layouts), frozenset({each.axis, tile_ax})
+    stem = tile_ax.lower().rstrip("0123456789")
+    has_stem = bool(stem) and stem != tile_ax.lower()
+
+    def matches_tile(ax: str) -> bool:
+        low = ax.lower()
+        return low in ax_k or (has_stem and low.startswith(stem) and low[len(stem) :].isdigit())
 
     def axis_slices(node: ly.Mapping) -> int:
         if isinstance(node, ly.Pair):
@@ -168,13 +172,11 @@ def prune_vrf_tiles(
             max((a.slice_allocated or a.live for a in al), default=0),
         )
         if vb > 0:
-            reqs.append((al, vb, visa.tile_of(r.named) or visa.tile_of(r.bind) or base))
+            reqs.append(
+                (al, vb, visa.tile_of(r.named, tile_ax) or visa.tile_of(r.bind, tile_ax) or base)
+            )
         out = layouts.get(r.output) if layouts else None
-        scales_tile = any(
-            ax.lower() in ax_k or (ax.startswith("Tile") and ax[4:].isdigit())
-            for a in al
-            for ax in a.axes
-        )
+        scales_tile = any(matches_tile(ax) for a in al for ax in a.axes)
         if (
             lim.reduce_rows > 0 and scales_tile
             and isinstance(out, ly.DmTensor) and (out.element.axes() & tags)
@@ -185,7 +187,7 @@ def prune_vrf_tiles(
         ):  # fmt: skip
             red_sl.append(max(1, axis_slices(out.slice)))
     dm_scr = [
-        (lv.as_slice(), visa.tile_of(r.named) or visa.tile_of(r.bind) or base)
+        (lv.as_slice(), visa.tile_of(r.named, tile_ax) or visa.tile_of(r.bind, tile_ax) or base)
         for r in dep if lim.slice_dm > 0 for lv in visa.dm_lives
         if lv.slice_allocated > 0 and lv.origin in (r.named, r.bind)
         and all(u in (r.named, r.bind, visa.function) for u in lv.use_origins)

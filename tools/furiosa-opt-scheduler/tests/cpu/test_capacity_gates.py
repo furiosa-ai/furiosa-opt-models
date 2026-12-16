@@ -18,8 +18,8 @@ from furiosa_opt_scheduler.ir.schedule.layout import DmTensor, HbmTensor, TrfTen
 from furiosa_opt_scheduler.machine import Compiler, Duration, Machine, MemoryContention
 from furiosa_opt_scheduler.result import Ok
 from furiosa_opt_scheduler.search import program as pg
+from furiosa_opt_scheduler.search.certify import check_assignment
 from furiosa_opt_scheduler.search.program.assignment import OperationChoice, ShapeTiming
-from furiosa_opt_scheduler.search.verify import check_assignment
 
 ONE = mapping.Broadcast(size=1)
 BUDGET = Duration.parse("5s")
@@ -209,7 +209,7 @@ def test_single_scheduler_lexicographic_pdma_critical_chain() -> None:
     v_ir = visa.VisaIr("p1_8_hol", 4, work.Graph(items, ()))
     out = search.solve(sched, v_ir, pg.Envelope(()), machine, BUDGET)
     assert isinstance(out, search.Optimal)
-    assert isinstance(search.verify(out, sched, v_ir, pg.Envelope(()), machine), Ok)
+    assert isinstance(search.certify(out, sched, v_ir, pg.Envelope(()), machine), Ok)
     assert [s.bind for s in out.schedule.body if isinstance(s, schedule.Run)] == [
         "a",
         "q",
@@ -409,7 +409,7 @@ def test_regfile_outer_shift_wrap_and_scaled_vrf_gates() -> None:
     assert any(c.shift_max == 1 for c in prog.parameters.choices[idx["w_dm"]])
     out = search.solve(sched, v_ir, env, m, BUDGET)
     assert isinstance(out, search.Optimal | search.Bounded)
-    assert isinstance(search.verify(out, sched, v_ir, env, m), Ok)
+    assert isinstance(search.certify(out, sched, v_ir, env, m), Ok)
     assert out.certificate.regimes[0].assignment.operations[idx["w_trf"]].shift == 0
     patched_choices = tuple(
         tuple(replace(c, shift_max=1) for c in row) if i == idx["w_trf"] else row
@@ -744,7 +744,7 @@ def test_per_slice_dm_capacity_serializes_nonuniform_tensors_below_chip_cap() ->
     )
     out = search.solve(sched, v_ir, env, pg.Target(m, comp), BUDGET)
     assert isinstance(out, search.Optimal | search.Bounded)
-    assert isinstance(search.verify(out, sched, v_ir, env, pg.Target(m, comp)), Ok)
+    assert isinstance(search.certify(out, sched, v_ir, env, pg.Target(m, comp)), Ok)
     idx = {op.named: i for i, op in enumerate(prog.parameters.operations)}
     sh = out.certificate.regimes[0].assignment.shapes[0]
     a_span = (sh.starts[idx["ld_a"]].to_ticks(), sh.ends[idx["use_a"]].to_ticks())

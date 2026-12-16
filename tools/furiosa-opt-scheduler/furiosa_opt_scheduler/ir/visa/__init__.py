@@ -16,7 +16,7 @@ from ..work import Allocation, Edge, Graph, Item, MemorySpace
 from .liveness import DmLive
 from .schema import RawVisaDocument
 from .span import CallerSpan, OriginKey, lookup_origin, match_run_origins, pick_callsite
-from .walk import WalkState
+from .walk import WalkState, lookup_axis_size
 
 if TYPE_CHECKING:
     from ..schedule.tree import Run
@@ -52,7 +52,7 @@ class VisaIr:
     origin_peak_ppns: dict[str, int] = field(default_factory=dict)
     pinned_outer_ppns: int = 0
     item_outer_trips: tuple[int, ...] = ()
-    origin_tiles: dict[str, int] = field(default_factory=dict)
+    origin_axes: dict[str, dict[str, int]] = field(default_factory=dict)
     origin_peak_trf: dict[str, int] = field(default_factory=dict)
     origin_peak_vrf: dict[str, int] = field(default_factory=dict)
 
@@ -75,16 +75,9 @@ class VisaIr:
         """Returns single-origin top-level `For` trip scale for `graph.items[index]`."""
         return self.item_outer_trips[index] if index < len(self.item_outer_trips) else 1
 
-    def tile_of(self, origin: str) -> int | None:
-        """Returns dumped tile width for `origin` from VISA `Tile<N>` shape symbols."""
-        if (found := self.origin_tiles.get(origin)) is not None:
-            return found
-        return next(
-            (
-                int(ax[4:]) for a in self.graph.allocations if a.origin == origin
-                for ax in a.axes if ax.startswith("Tile") and ax[4:].isdigit() and int(ax[4:]) > 0
-            ), None,
-        )  # fmt: skip
+    def tile_of(self, origin: str, tile_axis: str | None = None) -> int | None:
+        """Returns dumped extent of `tile_axis` for `origin` from structured VISA shape symbols."""
+        return lookup_axis_size(self.origin_axes.get(origin), tile_axis)
 
     def items_for(self, origin: str, *, normalize_outer: bool = False) -> tuple[Item, ...]:
         """Returns lowered items for `origin`, optionally normalizing single-origin outer `For`s."""
@@ -165,25 +158,27 @@ class VisaIr:
                 remapped[tgt] = max(remapped.get(tgt, 0), val)
             return remapped
 
+        new_axes: dict[str, dict[str, int]] = {}
+        for orig, ax_m in self.origin_axes.items():
+            if orig not in drop_origins:
+                cur = new_axes.setdefault(old_to_new.get(orig, orig), {})
+                for sym, sz in ax_m.items():
+                    cur[sym] = max(cur.get(sym, 0), sz)
         new_peak, new_out = (
-            DmLive.origin_dm(new_lives, self.function)
-            if new_lives
+            DmLive.origin_dm(new_lives, self.function) if new_lives
             else (remap_dm(self.origin_peak_dm), remap_dm(self.origin_output_dm))
-        )
+        )  # fmt: skip
         return VisaIr(
             self.function, self.chips, Graph(tuple(new_items), new_edges, new_allocs),
             tuple(new_spans), new_peak, new_out, new_lives, remap_dm(self.origin_peak_ppns),
-            self.pinned_outer_ppns, tuple(new_trips), remap_dm(self.origin_tiles),
+            self.pinned_outer_ppns, tuple(new_trips), new_axes,
             remap_dm(self.origin_peak_trf), remap_dm(self.origin_peak_vrf),
         )  # fmt: skip
 
     def join(
-        self,
-        runs: Sequence[Run],
-        *,
-        origin_map: Mapping[OriginKey, str] | None = None,
+        self, runs: Sequence[Run], *, origin_map: Mapping[OriginKey, str] | None = None,
         allow_positional: bool = True,
-    ) -> VisaIr:
+    ) -> VisaIr:  # fmt: skip
         """Joins commands onto `runs` by stripped name/source binding, or ordered fallback."""
         base = self.rebind(origin_map) if origin_map else self
         if not runs:
@@ -244,6 +239,6 @@ def load(
     graph = Graph(tuple(st.items), acyclic_edges(st.edges), tuple(st.allocs))
     return Ok(VisaIr(
         fn_name, chips, graph, tuple(st.spans), peak_dm, output_dm, dm_lives,
-        peak_ppns, doc.pinned_outer_ppns, tuple(st.item_outer_trips), st.origin_tiles,
+        peak_ppns, doc.pinned_outer_ppns, tuple(st.item_outer_trips), st.origin_axes,
         peak_trf, peak_vrf,
     ))  # fmt: skip

@@ -45,15 +45,16 @@ class DmScale:
         has_live = bool(lives) and (
             not per_slice or any(lv.allocated > 0 or lv.join_arms is not None for lv in lives)
         )
+        ax_sz = visa.origin_axes.get(origin_key)
+        tgt = (self.cand_tile, ax_sz) if (self.cand_tile > 0 and ax_sz) else None
         if has_live:
-            peak = DmLive.sweep_peak(
-                lives, scale=self.scale, scale_axes=self.ax_keys, cand_tile=self.cand_tile
+            peak = DmLive.sweep_peak(lives, scale=self.scale, scale_axes=self.ax_keys, target=tgt)
+            esc = tuple(
+                lv
+                for lv in lives
+                if any(u not in (origin_key, visa.function) for u in lv.use_origins)
             )
-            skip = (origin_key, visa.function)
-            esc = tuple(lv for lv in lives if any(u not in skip for u in lv.use_origins))
-            ssa_out = DmLive.sweep_peak(
-                esc, scale=self.scale, scale_axes=self.ax_keys, cand_tile=self.cand_tile
-            )
+            ssa_out = DmLive.sweep_peak(esc, scale=self.scale, scale_axes=self.ax_keys, target=tgt)
         elif not per_slice and (
             origin_key in visa.origin_peak_dm or origin_key in visa.origin_output_dm
         ):
@@ -66,7 +67,7 @@ class DmScale:
                 scale_dm_alloc(
                     a.slice_allocated if per_slice else a.allocated,
                     a.slice_allocated if per_slice else a.live,
-                    axis_scale(a.axes, sc, axk, ct),
+                    axis_scale(a.axes, sc, axk, ct, ax_sz),
                 )
                 for a in allocs
                 if not per_slice or a.slice_allocated > 0
@@ -126,14 +127,20 @@ class DmLive:
             self.use_origins, head.axes, tail, ja, self.root, head.slice_allocated,
         )  # fmt: skip
 
-    def scaled_size(self, scale: float, scale_axes: frozenset[str], cand_tile: int = 0) -> int:
+    def scaled_size(
+        self,
+        scale: float,
+        scale_axes: frozenset[str],
+        cand_tile: int = 0,
+        axis_sizes: Mapping[str, int] | None = None,
+    ) -> int:
         """Returns arm-order-invariant max scaled DM size across primary and `alt_origins`."""
         opts = (
             (self.allocated, self.live, self.axes),
             *((a.allocated, a.live, a.axes) for a in self.alt_origins),
         )
         return max(
-            scale_dm_alloc(al, lv, axis_scale(ax, scale, scale_axes, cand_tile))
+            scale_dm_alloc(al, lv, axis_scale(ax, scale, scale_axes, cand_tile, axis_sizes))
             for al, lv, ax in opts
         )
 
@@ -141,16 +148,18 @@ class DmLive:
     def sweep_peak(
         cls, lives: Sequence[DmLive], *, scale: float = 1.0,
         scale_axes: frozenset[str] = frozenset(),
-        transform: Callable[[int], int] | None = None, cand_tile: int = 0,
+        transform: Callable[[int], int] | None = None,
+        target: tuple[int, Mapping[str, int]] | None = None,
     ) -> int:  # fmt: skip
         """Computes exact peak simultaneous DM load with per-arm dedup across joined phis."""
         fn: Callable[[int], int] = transform if transform is not None else int
+        cand_tile, ax_sz = target if target is not None else (0, None)
         if not any(lv.join_arms is not None for lv in lives):
             return peak_load(
                 DemandSpan(
                     lv.def_stmt,
                     lv.last_use_stmt + 1,
-                    fn(lv.scaled_size(scale, scale_axes, cand_tile)),
+                    fn(lv.scaled_size(scale, scale_axes, cand_tile, ax_sz)),
                 )
                 for lv in lives
             )
@@ -163,7 +172,7 @@ class DmLive:
                 if not (lv.def_stmt <= pt <= lv.last_use_stmt):
                     continue
                 if lv.join_arms is None:
-                    sz = lv.scaled_size(scale, scale_axes, cand_tile)
+                    sz = lv.scaled_size(scale, scale_axes, cand_tile, ax_sz)
                     if lv.root is None:
                         plain_anon += fn(sz)
                     elif sz > plain_roots.get(lv.root, 0):
@@ -195,22 +204,17 @@ class DmLive:
         pk = {o: cls.sweep_peak(g, scale=scale, scale_axes=scale_axes) for o, g in groups.items()}
         out = {
             o: cls.sweep_peak(
-                tuple(lv for lv in g if any(u != o and u != fn_name for u in lv.use_origins)),
-                scale=scale,
-                scale_axes=scale_axes,
-            )
-            for o, g in groups.items()
-        }
+                tuple(lv for lv in g if any(u not in (o, fn_name) for u in lv.use_origins)),
+                scale=scale, scale_axes=scale_axes,
+            ) for o, g in groups.items()
+        }  # fmt: skip
         return pk, out
 
     @classmethod
     def rebind_all(
-        cls,
-        lives: Sequence[DmLive],
-        old_to_new: Mapping[str, str],
-        origin_map: Mapping[OriginKey, str],
-        fn_name: str,
-    ) -> tuple[DmLive, ...]:
+        cls, lives: Sequence[DmLive], old_to_new: Mapping[str, str],
+        origin_map: Mapping[OriginKey, str], fn_name: str,
+    ) -> tuple[DmLive, ...]:  # fmt: skip
         """Rebinds primary, alt, join-arm, and consumer origins keeping `(origin, axes)`."""
 
         def remap(orig: str) -> str:

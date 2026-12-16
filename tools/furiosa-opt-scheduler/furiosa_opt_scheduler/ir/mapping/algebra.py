@@ -8,7 +8,25 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .nodes import Mapping, MappingNode
 
-__all__ = ["allocated", "coalesced_run", "contiguous_run", "logical", "rescale", "trips"]
+__all__ = [
+    "allocated", "axis_sizes", "coalesced_run", "contiguous_run", "logical", "rescale", "trips",
+]  # fmt: skip
+
+
+def axis_sizes(node: MappingNode) -> dict[str, int]:
+    """Collects `{symbol: max_size}` from all sized `Symbol` leaves in `node`."""
+    from .nodes import Pair, Shift, Symbol, UnaryMapping
+
+    out, stack = dict[str, int](), [node]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Symbol) and cur.size > 0:
+            out[cur.symbol] = max(out.get(cur.symbol, 0), cur.size)
+        elif isinstance(cur, Pair):
+            stack.extend((cur.right, cur.left))
+        elif isinstance(cur, UnaryMapping | Shift):
+            stack.append(cur.inner if isinstance(cur, UnaryMapping) else cur.axis)
+    return out
 
 
 def allocated(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:
@@ -103,16 +121,17 @@ def trips(node: MappingNode, sizes: PyMapping[str, int] | None = None) -> int:
 
 
 def rescale(node: MappingNode, axis: str, old: int, new: int) -> Mapping:
-    """Rewrites references to `axis` or `Tile{old}` to extent `new`, preserving other axes."""
+    """Rewrites references to `axis` to extent `new`, preserving all other axes."""
     from .nodes import At, Broadcast, Modulo, Padding, Pair, Resize, Shift, Stride, Symbol
 
     match node:
         case Symbol(symbol=sym):
-            if sym == axis:
-                return Symbol(symbol=sym, size=new)
-            if old > 0 and sym == f"Tile{old}":
-                return Symbol(symbol=f"Tile{new}", size=new)
-            return node
+            if sym != axis:
+                return node
+            suf = str(old)
+            if old > 0 and old != new and sym.endswith(suf) and len(sym) > len(suf):
+                return Symbol(symbol=f"{sym[: -len(suf)]}{new}", size=new)
+            return Symbol(symbol=sym, size=new)
         case Stride(inner=inner, stride=n):
             r = inner.rescale(axis, old, new)
             return node if r is inner else Stride(inner=r, stride=n)
@@ -196,9 +215,7 @@ def contiguous_run(src: Mapping, dst: Mapping | None = None) -> int:
             if isinstance(fac, Modulo):
                 break
         return run
-
-    dst_f = normalize(dst)
-    run = 1
+    dst_f, run = normalize(dst), 1
     for idx, (fac, sr) in enumerate(reversed(src_f)):
         if idx >= len(dst_f):
             break
@@ -210,10 +227,9 @@ def contiguous_run(src: Mapping, dst: Mapping | None = None) -> int:
             if sr[0] == dr[0] and sr[1] == dr[1]:
                 run *= min(sr[2], dr[2])
             break
-        if fac == dfac:
-            run *= fac.active_size()
-            continue
-        break
+        if fac != dfac:
+            break
+        run *= fac.active_size()
     return run
 
 

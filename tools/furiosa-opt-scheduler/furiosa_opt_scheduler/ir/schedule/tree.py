@@ -13,8 +13,9 @@ from ..schema import StrictModel
 from ..work import ComputeUnit
 from . import method as sm
 from . import terms as tm
-from .layout import SwitchConfig, Tensor, rewrite_tile
+from .layout import SwitchConfig, Tensor
 from .method import DirectMethod, Dma, ExecMethod, TdmaMethod  # fmt: skip
+from .tile import format_op_str, run_lhs_args
 
 __all__ = ["UNIT_CARRY", "Branch", "Each", "Run", "ScheduleIr", "Step", "Tu"]
 
@@ -98,19 +99,21 @@ class ScheduleIr(StrictModel):
                                         f1, r1 = (factor, 0) if pin == slot else (0, factor)
                                     elif 0 <= slot < tr and slot not in exc:
                                         f1 = factor // max(1, tr - len(exc))
-                                        r1 = factor - f1
-                                        td = {**dom, var: (tr, slot, exc)}
+                                        r1, td = factor - f1, {**dom, var: (tr, slot, exc)}
                                         ed = {**dom, var: (tr, None, exc | {slot})}
                                 if f1:
                                     walk(step.then_body, f1, enc, td, flags)
                                 if r1 and step.else_body:
                                     walk(step.else_body, r1, enc, ed, flags)
                             case tm.CountLe(axis=ax, count=cnt):
-                                arm = (
-                                    step.then_body if guard.holds(resolve_ext(ax, cnt, 0))
-                                    else step.else_body
-                                )  # fmt: skip
-                                walk(arm, factor, enc, dom, flags)
+                                ok = guard.holds(resolve_ext(ax, cnt, 0))
+                                walk(
+                                    step.then_body if ok else step.else_body,
+                                    factor,
+                                    enc,
+                                    dom,
+                                    flags,
+                                )
 
         walk(self.body, 1, (), {}, (False, False))
         return dict(out_c), dict(in_c)
@@ -151,56 +154,46 @@ class Run(StrictModel):
         derived = sm.resolve_method(self.tu, self.dma, self.switch)
         if self.exec_method is not None and derived is not None and derived != self.exec_method:
             raise ValueError(f"conflicting Run exec_method {self.exec_method} vs wire fields")
-        if (eff := self.exec_method or derived) and self.op.split("<", 1)[0] == "Contract":
+        if (eff := self.exec_method or derived) and self.op_kind is tm.OpKind.CONTRACT:
             sm.to_contract_method(eff)
         return self
+
+    @property
+    def op_kind(self) -> tm.OpKind:
+        return tm.OpKind.parse(self.op)
 
     @property
     def method(self) -> ExecMethod:
         if eff := self.exec_method or sm.resolve_method(self.tu, self.dma, self.switch):
             return eff
-        io = self.role in (tm.OpRole.LOAD, tm.OpRole.STORE)
-        return TdmaMethod() if io else DirectMethod(tu=Tu.MAIN)
+        return (
+            TdmaMethod()
+            if self.role in (tm.OpRole.LOAD, tm.OpRole.STORE)
+            else DirectMethod(tu=Tu.MAIN)
+        )
 
     def all_outputs(self) -> tuple[str, ...]:
         return tuple(dict.fromkeys((self.output, *self.outputs)))
 
-    def format_op(self, tile: int | None, base_tile: int | None = None) -> str:
-        op = rewrite_tile(self.op, tile, base_tile) if tile else self.op
-        if "<" in op or not self.type_args:
-            return op
-        args = (rewrite_tile(a, tile, base_tile) if tile else a for a in self.type_args)
-        return f"{op}<{', '.join(args)}>"
+    def format_op(
+        self, tile: int | None, base_tile: int | None = None, tile_axis: str | None = None
+    ) -> str:
+        return format_op_str(self.op, self.type_args, tile, base_tile, tile_axis)[0]
 
-    def format_ctor(self, tile: int | None, base_tile: int | None = None) -> str:
-        op = rewrite_tile(self.op, tile, base_tile) if tile else self.op
-        if "<" in op:
-            return f"{op.split('<', 1)[0]}::<{op.split('<', 1)[1]}::new()"
-        args = [rewrite_tile(a, tile, base_tile) if tile else a for a in self.type_args]
-        return f"{op}::<{', '.join(args)}>::new()" if args else f"{op}::new()"
+    def format_ctor(
+        self, tile: int | None, base_tile: int | None = None, tile_axis: str | None = None
+    ) -> str:
+        return format_op_str(self.op, self.type_args, tile, base_tile, tile_axis)[1]
 
     def lhs_names(self) -> tuple[str, ...]:
-        if self.call in ("write_at", "write2_at") and self.operands:
-            return ()
-        outs = self.outputs
-        if len(outs) <= 1:
-            return (nm,) if (nm := outs[0] if outs else self.bind) else ()
-        o0, o1 = outs[0], outs[1]
-        is_sc = len(outs) == 2 and any(
-            o0.endswith(x) and o1 == f"{o0.removesuffix(x)}_scales{x}"
-            for x in ("", "_init", "_next", "_last")
-        )
-        return (o0,) if is_sc else outs
+        return run_lhs_args(self)[0]
 
     def format_lhs(self) -> str:
         lhs = self.lhs_names()
         return lhs[0] if len(lhs) == 1 else f"({', '.join(lhs)})"
 
     def format_args(self) -> str:
-        mv = frozenset(self.move_operands)
-        ops = tuple(o.name if o.name in mv else f"&{o.name}" for o in self.operands)
-        ps = (*ops, f'Leaf::<"{self.leaf}">') if self.leaf is not None else ops
-        return "()" if not ps else ps[0] if len(ps) == 1 else f"({', '.join(ps)})"
+        return run_lhs_args(self)[1]
 
 
 class Each(StrictModel):
@@ -217,6 +210,7 @@ class Each(StrictModel):
     init: str | None = None
     result: str | None = None
     trip_offset: Annotated[int, Field(le=0)] = 0
+    tile_axis: str | None = None
 
     @property
     def has_carry(self) -> bool:

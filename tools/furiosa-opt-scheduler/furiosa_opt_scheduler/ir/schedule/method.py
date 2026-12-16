@@ -9,6 +9,7 @@ from pydantic import Field
 
 from ..schema import StrictModel
 from ..work import ComputeUnit
+from .terms import OpKind
 
 __all__ = [
     "Broadcast01", "Broadcast1", "ClusterSwapMethod", "ContractDirect", "ContractMethod",
@@ -175,16 +176,16 @@ def to_contract_method(method: ExecMethod) -> ContractMethod:
 
 
 def legal_op_units(
-    op: str, method: ExecMethod, *, has_dpe: bool, allow_dual_transfer: bool
+    op: OpKind | str, method: ExecMethod, *, has_dpe: bool, allow_dual_transfer: bool
 ) -> tuple[ComputeUnit, ...]:
     """Computes legal tensor units for `op`, pinning `Contract` to `Main` and gating `Sub`."""
-    head = op.split("<", 1)[0]
-    if head == "Contract":
+    kind = op if isinstance(op, OpKind) else OpKind.parse(op)
+    if kind is OpKind.CONTRACT:
         to_contract_method(method)
         return (ComputeUnit.MAIN,)
     match method:
         case SwitchMethod(tu=tu):
-            if head == "Transfer" and allow_dual_transfer and not has_dpe:
+            if kind is OpKind.TRANSFER and allow_dual_transfer and not has_dpe:
                 return (ComputeUnit.MAIN, ComputeUnit.SUB)
             return (tu,)
         case DirectMethod(tu=tu):

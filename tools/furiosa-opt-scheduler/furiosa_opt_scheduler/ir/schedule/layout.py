@@ -36,6 +36,7 @@ from .method import (
     Transpose,
     TransposedBroadcast1,
 )
+from .tile import rewrite_tile
 
 __all__ = [
     "STRICT", "BaseTensor", "Broadcast", "Broadcast01", "Broadcast1", "CustomBroadcast",
@@ -86,8 +87,16 @@ class BaseTensor(StrictModel):
         """Returns all symbolic axis names referenced anywhere in this tensor's mappings."""
         return frozenset(ax for _, m in self.fields() for ax in m.axes())
 
+    def axis_sizes(self) -> dict[str, int]:
+        """Returns `{symbol: max_size}` across all mappings owned by this tensor."""
+        out: dict[str, int] = {}
+        for _, m in self.fields():
+            for sym, sz in m.axis_sizes().items():
+                out[sym] = max(out.get(sym, 0), sz)
+        return out
+
     def rescale(self, axis: str, old: int, new: int) -> Tensor:
-        """Rescales mappings referencing `axis` or `Tile{old}` to `new`, preserving others."""
+        """Rescales mappings referencing `axis` to `new`, preserving all other axes."""
         if not isinstance(
             self, HbmTensor | DmTensor | SpmTensor | TrfTensor | VrfTensor | DpeTensor
         ):
@@ -218,22 +227,6 @@ class DpeTensor(BaseTensor):
 
 
 Tensor = HbmTensor | DmTensor | SpmTensor | TrfTensor | VrfTensor | DpeTensor
-
-
-def rewrite_tile(text: str, tile: int, base_tile: int | None = None) -> str:
-    """Rewrites `{tile}` and whole-token `Tile{base_tile}` occurrences to `tile`."""
-    out = text.replace("{tile}", str(tile))
-    if not base_tile or base_tile == tile:
-        return out
-    needle, repl, parts, pos = f"Tile{base_tile}", f"Tile{tile}", list[str](), 0
-    while (hit := out.find(needle, pos)) >= 0:
-        end = hit + len(needle)
-        ok_l = hit == 0 or not (out[hit - 1].isalnum() or out[hit - 1] == "_")
-        ok_r = end == len(out) or not (out[end].isalnum() or out[end] == "_")
-        parts.append(out[pos:hit] + repl if ok_l and ok_r else out[pos:end])
-        pos = end
-    return "".join((*parts, out[pos:]))
-
 
 for model in (HbmTensor, DmTensor, SpmTensor, TrfTensor, VrfTensor, DpeTensor):
     model.model_rebuild()

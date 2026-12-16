@@ -13,7 +13,31 @@ from .schema import RawBranch, RawFor, RawStatement, RawTensorOp, VisaOpKind
 from .span import CallerSpan, OriginKey, extract_origin
 from .tracker import LiveTracker
 
-__all__ = ["WalkState"]
+__all__ = ["WalkState", "lookup_axis_size"]
+
+
+def lookup_axis_size(ax_map: Mapping[str, int] | None, tile_axis: str | None) -> int | None:
+    """Resolves dumped extent of `tile_axis` (exact, case-insensitive, or numeric-suffix stem)."""
+    if not tile_axis or not ax_map:
+        return None
+    if (exact := ax_map.get(tile_axis)) is not None and exact > 0:
+        return exact
+    low = tile_axis.lower()
+    if (
+        ci := next((sz for k, sz in ax_map.items() if k.lower() == low and sz > 0), None)
+    ) is not None:
+        return ci
+    stem = low.rstrip("0123456789")
+    if stem and stem != low:
+        return next(
+            (
+                sz
+                for k, sz in ax_map.items()
+                if sz > 0 and k.lower().startswith(stem) and k[len(stem) :].isdigit()
+            ),
+            None,
+        )
+    return None
 
 
 @dataclass(slots=True)
@@ -34,7 +58,7 @@ class WalkState:
     stmt_idx: int = 0
     for_depth: int = 0
     item_outer_trips: list[int] = field(default_factory=list)
-    origin_tiles: dict[str, int] = field(default_factory=dict)
+    origin_axes: dict[str, dict[str, int]] = field(default_factory=dict)
 
     @property
     def trackers(self) -> tuple[LiveTracker, LiveTracker, LiveTracker]:
@@ -90,8 +114,10 @@ class WalkState:
             if (src_origin := self.producers.get(var)) is not None:
                 self.edges.append(Edge(src_origin, origin, "data"))
         lowered = lower_op(op_tag, op, origin, self.chips)
-        if lowered.tile is not None:
-            self.origin_tiles[origin] = max(self.origin_tiles.get(origin, 0), lowered.tile)
+        if lowered.axes:
+            cur = self.origin_axes.setdefault(origin, {})
+            for sym, sz in lowered.axes.items():
+                cur[sym] = max(cur.get(sym, 0), sz)
         self.items.extend(lowered.items)
         self.spans.extend((spans,) * len(lowered.items))
         self.item_outer_trips.extend((1,) * len(lowered.items))
@@ -190,8 +216,10 @@ class WalkState:
             ta, ea = t_a.get(orig, []), e_a.get(orig, [])
             sa, se = sum(a.allocated for a in ta), sum(a.allocated for a in ea)
             self.allocs.extend(ta if sa >= se else ea)
-        for orig, t_sz in (*then_st.origin_tiles.items(), *else_st.origin_tiles.items()):
-            self.origin_tiles[orig] = max(self.origin_tiles.get(orig, 0), t_sz)
+        for orig, ax_m in (*then_st.origin_axes.items(), *else_st.origin_axes.items()):
+            cur = self.origin_axes.setdefault(orig, {})
+            for sym, sz in ax_m.items():
+                cur[sym] = max(cur.get(sym, 0), sz)
         self.edges.extend(dict.fromkeys((*then_st.edges, *else_st.edges)))
         self.producers.update(else_st.producers | then_st.producers)
         bounds = (start_idx, then_st.stmt_idx, self.stmt_idx)

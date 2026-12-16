@@ -192,8 +192,10 @@ def price_shape(
         if tm.out_sizes
         else ppn_subunits(dm_b, ppn_bytes, ppn_units)
     )
+    ax_sz = ctx.visa.origin_axes.get(ctx.origin_key)
+    tgt = (tm.tile, ax_sz) if (tm.tile > 0 and ax_sz) else None
     live_out_ppn = DmLive.sweep_peak(
-        out_lives, scale=eff_scale, scale_axes=ctx.ax_keys, transform=to_ppn, cand_tile=tm.tile
+        out_lives, scale=eff_scale, scale_axes=ctx.ax_keys, transform=to_ppn, target=tgt
     )
     single_ppn = max(layout_out_ppn, live_out_ppn) if mem is MemorySpace.DM else 0
     has_obs = ctx.origin_key in ctx.visa.origin_peak_ppns
@@ -207,10 +209,10 @@ def price_shape(
     )
     if lives:
         peak_all = DmLive.sweep_peak(
-            lives, scale=eff_scale, scale_axes=ctx.ax_keys, transform=to_ppn, cand_tile=tm.tile
+            lives, scale=eff_scale, scale_axes=ctx.ax_keys, transform=to_ppn, target=tgt
         )
         peak_scr = DmLive.sweep_peak(
-            scr_lives, scale=eff_scale, scale_axes=ctx.ax_keys, transform=to_ppn, cand_tile=tm.tile
+            scr_lives, scale=eff_scale, scale_axes=ctx.ax_keys, transform=to_ppn, target=tgt
         )
         live_scr = max(peak_scr, peak_all - single_ppn) if mem is MemorySpace.DM else peak_all
         scratch_ppn = max(live_scr, max(0, obs_peak - single_ppn)) if has_obs else live_scr
