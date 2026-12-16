@@ -95,8 +95,8 @@ def precedence_laws(
             src = int(t.producer)
             if src >= 0 and (src != dst or t.recurrent):
                 add("dep", src, dst, int(t.recurrent))
-    for src, dst in carry_edges(sites, by_bind):
-        add("carry", src, dst, 1)
+    for src, dst, dist in carry_edges(sites, by_bind):
+        add("carry" if dist else "init", src, dst, dist)
     for i, op in enumerate(ops):
         if not op.inner_shift:
             continue

@@ -211,8 +211,9 @@ def solve_csp(spec: CspSpec) -> CspOutcome:
 
     floors = [max(1, spec.shape_floors[s]) for s in range(spec.num_shapes)]
     target = add_objective(model, spec, mv, floors)
+    warm: cp_model.CpSolver | None = None
     if spec.num_ops > 6 and len(spec.hint_choices) == spec.num_ops:
-        add_warmstart_hint(model, spec, mv, target.regret, floors)
+        warm = add_warmstart_hint(model, spec, mv, target.regret, floors)
 
     compact_s = min(0.4, spec.budget_seconds * 0.15) if spec.budget_seconds >= 0.5 else 0.0
     solver = configure_solver(spec.num_ops, max(0.05, spec.budget_seconds - compact_s))
@@ -228,6 +229,10 @@ def solve_csp(spec: CspSpec) -> CspOutcome:
         return CspProvenInfeasible(constraints=constraints or ("infeasible",))
     if status == cp_model.UNKNOWN:
         lb = target.lower_regret(float(solver.best_objective_bound), spec.scale)
+        if warm is not None:
+            primal = float(warm.value(target.regret)) / spec.scale
+            choices, shifts, shapes = extract_shapes(spec, mv, warm, CspShapeResult)
+            return CspFeasible(choices, shifts, shapes, min(lb, primal), primal, spec.scale)
         return CspUnknown(lower_bound=lb)
 
     primal = float(solver.value(target.regret)) / spec.scale

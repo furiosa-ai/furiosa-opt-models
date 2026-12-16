@@ -54,26 +54,22 @@ def apply_assignment(schedule: ScheduleIr, program: Program, assignment: Assignm
                 chosen_tile = each.tile
                 cin, cout = hoisted_carry(each, plans, layouts)
                 has_hc = cin is not None and cout is not None
-                eff_init = (
-                    cin.bind
-                    if has_hc and cin is not None
-                    else (each.init if each.init is not None else each.carry)
-                )
+                eff_init = cin.bind if has_hc and cin is not None else (each.init or each.carry)
                 has_in_shift = False
-                for child in each.body:
+                scan = list(each.body)
+                while scan:
+                    child = scan.pop()
                     if isinstance(child, Run) and (plan := lookup_plan(plans, child)) is not None:
                         chosen_tile = plan.choice.tile if plan.choice.tile > 1 else chosen_tile
                         has_in_shift = has_in_shift or (plan.shift > 0 and plan.inner_shift)
+                    elif isinstance(child, Each) and child.tile is None:
+                        scan.extend(child.body)
                 cap = axis_cap.get(each.axis)
+                zero_init = eff_init in ("Default::default()", "", "Carry::zero()")
                 will_elide = (
-                    cap is not None
-                    and cap <= chosen_tile
-                    and not has_in_shift
-                    and (
-                        not each.has_carry
-                        or eff_init not in ("Default::default()", "", "Carry::zero()")
-                    )
-                )
+                    cap is not None and cap <= chosen_tile and not has_in_shift
+                    and (not each.has_carry or not zero_init)
+                )  # fmt: skip
                 kept, post_hoisted = list[Step](), list[Run]()
                 for child in each.body:
                     if isinstance(child, Run) and (plan := lookup_plan(plans, child)) is not None:

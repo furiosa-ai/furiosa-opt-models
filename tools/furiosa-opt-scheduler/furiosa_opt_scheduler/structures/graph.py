@@ -7,9 +7,51 @@ from collections import deque
 from collections.abc import Callable, Hashable, Iterable, Sequence
 from typing import TypeVar
 
-__all__ = ["longest_path", "reachable", "toposort"]
+__all__ = ["break_cycles", "longest_path", "reachable", "toposort"]
 
 T = TypeVar("T", bound=Hashable)
+
+
+def break_cycles(edges: Sequence[tuple[T, T]]) -> tuple[tuple[T, T], ...]:
+    """Drops self-loops and DFS back-edges deterministically in input order to form a DAG."""
+    adj: dict[T, list[T]] = {}
+    order: list[T] = []
+    seen_n: set[T] = set()
+    dedup: list[tuple[T, T]] = []
+    seen_e: set[tuple[T, T]] = set()
+    for src, dst in edges:
+        if src == dst or (src, dst) in seen_e:
+            continue
+        seen_e.add((src, dst))
+        dedup.append((src, dst))
+        adj.setdefault(src, []).append(dst)
+        for node in (src, dst):
+            if node not in seen_n:
+                seen_n.add(node)
+                order.append(node)
+    state: dict[T, int] = {}
+    bad: set[tuple[T, T]] = set()
+    for root in order:
+        if root in state:
+            continue
+        stack: list[tuple[T, int]] = [(root, 0)]
+        state[root] = 1
+        while stack:
+            node, idx = stack[-1]
+            nbrs = adj.get(node, ())
+            if idx < len(nbrs):
+                stack[-1] = (node, idx + 1)
+                nxt = nbrs[idx]
+                st = state.get(nxt, 0)
+                if st == 0:
+                    state[nxt] = 1
+                    stack.append((nxt, 0))
+                elif st == 1:
+                    bad.add((node, nxt))
+            else:
+                state[node] = 2
+                stack.pop()
+    return tuple(e for e in dedup if e not in bad)
 
 
 def toposort(nodes: Sequence[T], edges: Iterable[tuple[T, T]]) -> tuple[T, ...]:

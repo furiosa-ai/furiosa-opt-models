@@ -77,17 +77,14 @@ def collect_sites(
     def classify_hoist(
         step: Run, inner: Each | None, enc: tuple[Each, ...], pair: tuple[str, str] | None
     ) -> HoistKind:
-        if pair is not None and step.bind == pair[0]:
-            return HoistKind.CARRY_IN
-        if pair is not None and step.bind == pair[1]:
-            return HoistKind.CARRY_OUT
+        if pair is not None and step.bind in pair:
+            return HoistKind.CARRY_IN if step.bind == pair[0] else HoistKind.CARRY_OUT
         if inner is None or step.operands or inner.axis in {ax for ax, _ in step.axes}:
             return HoistKind.NONE
-        inner_pos = enc.index(inner) if inner in enc else len(enc)
-        deeper_vars = {e.var for e in enc[inner_pos + 1 :]}
+        deeper = {e.var for e in enc[enc.index(inner) + 1 :]} if inner in enc else set[str]()
         if inner.tile == 1:
-            deeper_vars.add(inner.var)
-        if any(isinstance(c, Index) and c.var in deeper_vars for c in step.position):
+            deeper.add(inner.var)
+        if any(isinstance(c, Index) and c.var in deeper for c in step.position):
             return HoistKind.NONE
         return HoistKind.INVARIANT
 
@@ -118,50 +115,47 @@ def collect_sites(
         nonlocal has_loop
         last_end = fr.prev_end
         for step in body:
-            match step:
-                case Run():
-                    inner = tiled[fr.tiled_id] if fr.tiled_id is not None else None
-                    hk = classify_hoist(step, inner, fr.enclosing, fr.carry_pair)
-                    sites.append(
-                        RunSite(
-                            step, fr.enclosing, fr.tiled_id, hk, fr.end_bind,
-                            fr.outer_layers, last_end, fr.start_bind,
-                        )
+            if isinstance(step, Run):
+                inner = tiled[fr.tiled_id] if fr.tiled_id is not None else None
+                hk = classify_hoist(step, inner, fr.enclosing, fr.carry_pair)
+                sites.append(
+                    RunSite(
+                        step, fr.enclosing, fr.tiled_id, hk, fr.end_bind,
+                        fr.outer_layers, last_end, fr.start_bind,
+                    )
+                )  # fmt: skip
+                if fr.tiled_id is None and last_end is not None:
+                    last_end = step.bind
+            elif isinstance(step, Each):
+                has_loop = True
+                if step.tile is not None and step.tile > 0:
+                    tiled.append(step)
+                    nxt_end = step.result or edge_run_bind(step.body, last=True)
+                    nxt_start = edge_run_bind(step.body, last=False) if last_end else None
+                    enc = fr.enclosing
+                    outer = enc[0] if len(enc) == 1 and enc[0].tile is None else None
+                    nxt_pair = (
+                        direct_carry_pair(step)
+                        if outer is not None and (step.init or step.carry) == outer.carry
+                        and outer.result == step.bind else None
                     )  # fmt: skip
-                    if fr.tiled_id is None and last_end is not None:
-                        last_end = step.bind
-                case Each():
-                    has_loop = True
-                    if step.tile is not None and step.tile > 0:
-                        tiled.append(step)
-                        nxt_end = step.result or edge_run_bind(step.body, last=True)
-                        nxt_start = edge_run_bind(step.body, last=False) if last_end else None
-                        enc = fr.enclosing
-                        outer = enc[0] if len(enc) == 1 and enc[0].tile is None else None
-                        nxt_pair = (
-                            direct_carry_pair(step)
-                            if outer is not None
-                            and (step.init or step.carry) == outer.carry
-                            and outer.result == step.bind
-                            else None
-                        )
-                        nxt_fr = WalkFrame(
-                            (*fr.enclosing, step), len(tiled) - 1, nxt_end,
-                            fr.outer_layers, nxt_pair, last_end, nxt_start,
-                        )  # fmt: skip
-                        last_end = nxt_end
-                    else:
-                        nxt_layers = c_bounds.get(step.count, c_bounds.get(step.axis, 2))
-                        nxt_pair = direct_carry_pair(step)
-                        end_b = step.result or edge_run_bind(step.body, last=True)
-                        nxt_fr = WalkFrame(
-                            (*fr.enclosing, step), fr.tiled_id, end_b if nxt_pair else fr.end_bind,
-                            nxt_layers, nxt_pair or fr.carry_pair, fr.prev_end, fr.start_bind,
-                        )  # fmt: skip
-                    walk(step.body, nxt_fr)
-                case _:
-                    walk(step.then_body, fr)
-                    walk(step.else_body, fr)
+                    nxt_fr = WalkFrame(
+                        (*fr.enclosing, step), len(tiled) - 1, nxt_end,
+                        fr.outer_layers, nxt_pair, last_end, nxt_start,
+                    )  # fmt: skip
+                    last_end = nxt_end
+                else:
+                    nxt_layers = c_bounds.get(step.count, c_bounds.get(step.axis, 2))
+                    nxt_pair = direct_carry_pair(step)
+                    end_b = step.result or edge_run_bind(step.body, last=True)
+                    nxt_fr = WalkFrame(
+                        (*fr.enclosing, step), fr.tiled_id, end_b if nxt_pair else fr.end_bind,
+                        nxt_layers, nxt_pair or fr.carry_pair, fr.prev_end, fr.start_bind,
+                    )  # fmt: skip
+                walk(step.body, nxt_fr)
+            else:
+                walk(step.then_body, fr)
+                walk(step.else_body, fr)
 
     walk(steps, WalkFrame())
     return sites, has_loop, tuple(tiled)
@@ -185,39 +179,47 @@ def is_store(run: Run, layouts: Mapping[str, ly.Tensor]) -> bool:
     )  # fmt: skip
 
 
-def carry_edges(sites: Sequence[RunSite], by_bind: Mapping[str, int]) -> list[tuple[int, int]]:
-    """Collects loop-carried `(result_op, carry_reader_op)` pairs with recurrence distance 1."""
+def carry_edges(sites: Sequence[RunSite], by_bind: Mapping[str, int]) -> list[tuple[int, int, int]]:
+    """Collects loop-carried `(src, dst, 1)` and `Each.init -> body` `(src, dst, 0)` edges."""
     aliases = {
-        e.bind: e.result
-        for st in sites
-        for e in st.enclosing
+        e.bind: e.result for st in sites for e in st.enclosing
         if e.bind and e.result and e.bind != e.result
-    }
-    loops_by_id: dict[int, Each] = {id(e): e for st in sites for e in st.enclosing}
-    edges: list[tuple[int, int]] = []
-    for each in loops_by_id.values():
-        if not each.has_carry or not each.result:
-            continue
-        cur, seen_a = each.result, set[str]()
+    }  # fmt: skip
+    skip = {"_", "Default::default", "Default::default()", "Carry::zero", "Carry::zero()"}
+
+    def toks(text: str | None) -> frozenset[str]:
+        raw = (text or "").replace("(", " ").replace(")", " ").replace(",", " ")
+        return frozenset(t for t in raw.split() if t and t not in skip)
+
+    def resolve(name: str) -> int | None:
+        cur, seen_a = name, set[str]()
         while cur not in by_bind and cur in aliases and cur not in seen_a:
             seen_a.add(cur)
             cur = aliases[cur]
-        src = by_bind.get(cur)
-        if src is None:
-            continue
-        carry_toks = frozenset(
-            tok
-            for tok in each.carry.replace("(", " ").replace(")", " ").replace(",", " ").split()
-            if tok and tok != "_"
-        )
+        return by_bind.get(cur)
+
+    edges: list[tuple[int, int, int]] = []
+    for each in {id(e): e for st in sites for e in st.enclosing}.values():
+        ctoks = toks(each.carry)
+        inits = [
+            s for t in (toks(each.init) if each.tile is None else ())
+            if (s := resolve(t)) is not None and each not in sites[s].enclosing
+        ]  # fmt: skip
+        res_src = resolve(each.result) if (each.has_carry and each.result) else None
         for dst, st in enumerate(sites):
-            if dst == src or each not in st.enclosing:
+            if each not in st.enclosing:
                 continue
-            if not any(o.name in carry_toks for o in st.run.operands):
-                continue
-            if each.tile is not None and (each.axis, IteratorKind.PARALLEL) in st.run.axes:
-                continue
-            edges.append((src, dst))
+            uses_c = any(o.name in ctoks for o in st.run.operands)
+            if inits and st.hoist_kind != HoistKind.INVARIANT and (
+                uses_c or not any(
+                    (p := by_bind.get(o.name)) is not None and each in sites[p].enclosing
+                    for o in st.run.operands
+                )
+            ):  # fmt: skip
+                edges.extend((s, dst, 0) for s in inits if s != dst)
+            par_t = each.tile is not None and (each.axis, IteratorKind.PARALLEL) in st.run.axes
+            if res_src is not None and dst != res_src and uses_c and not par_t:
+                edges.append((res_src, dst, 1))
     return edges
 
 
@@ -235,13 +237,13 @@ def can_outer_shift(site: RunSite, one_trip: bool, hoisted: bool, inner_shift: b
     outer = enc[0]
     multi = site.outer_layers >= 2 if outer.tile is None else not one_trip
     elided_mid = len(enc) == 2 and outer.tile is None and enc[1].tile is not None and one_trip
-    atomic_sub = (len(enc) == 2 and outer.tile is None and enc[1].tile is None) or (
-        len(enc) == 3 and outer.tile is None and enc[1].tile is not None and one_trip
+    atomic_sub = outer.tile is None and (
+        (len(enc) == 2 and enc[1].tile is None)
+        or (len(enc) == 3 and enc[1].tile is not None and one_trip)
     )
     end_res = len(enc) == 3 and outer.result == enc[1].bind and enc[2].bind == site.loop_end_bind
     is_res = outer.result is not None and (
-        run.bind == outer.result
-        or run.output == outer.result
+        outer.result in (run.bind, run.output)
         or (elided_mid and outer.result == enc[-1].bind and run.bind == site.loop_end_bind)
         or (atomic_sub and (enc[-1].bind == outer.result or end_res))
     )

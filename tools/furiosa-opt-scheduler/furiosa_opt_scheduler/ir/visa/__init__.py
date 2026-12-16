@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from pydantic import ValidationError
 
 from ...result import Err, Ok, Result
+from ...structures import break_cycles
 from ..schema import ParseError
 from ..work import Allocation, Dpe, Edge, Graph, Item, MemorySpace, Ve
 from .liveness import DmLive
@@ -20,7 +21,21 @@ from .walk import WalkState
 if TYPE_CHECKING:
     from ..schedule.tree import Run
 
-__all__ = ["VisaIr", "load"]
+__all__ = ["VisaIr", "acyclic_edges", "load"]
+
+
+def acyclic_edges(edges: Sequence[Edge]) -> tuple[Edge, ...]:
+    """Deduplicates `edges` and removes self-loops and cycles in program order."""
+    kept, seen, out = (
+        set(break_cycles([(e.source, e.target) for e in edges])),
+        set[tuple[str, str]](),
+        list[Edge](),
+    )
+    for e in edges:
+        if (pair := (e.source, e.target)) in kept and pair not in seen:
+            seen.add(pair)
+            out.append(e)
+    return tuple(out)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,23 +112,19 @@ class VisaIr:
         for item, target in targets:
             old_to_new.setdefault(item.origin, target)
         new_items = tuple(replace(item, origin=target) for item, target in targets)
-        new_edges = tuple(
-            Edge(
-                old_to_new.get(e.source, e.source),
-                old_to_new.get(e.target, e.target),
-                e.reason,
+        new_edges = acyclic_edges(
+            tuple(
+                Edge(
+                    old_to_new.get(e.source, e.source), old_to_new.get(e.target, e.target), e.reason
+                )
+                for e in self.graph.edges
             )
-            for e in self.graph.edges
         )
-        new_allocs = tuple(
-            replace(
-                a,
-                origin=old_to_new.get(a.origin)
-                or lookup_origin(a.origin, (), origin_map)
-                or a.origin,
-            )
-            for a in self.graph.allocations
-        )
+
+        def map_orig(orig: str) -> str:
+            return old_to_new.get(orig) or lookup_origin(orig, (), origin_map) or orig
+
+        new_allocs = tuple(replace(a, origin=map_orig(a.origin)) for a in self.graph.allocations)
         new_lives = DmLive.rebind_all(self.dm_lives, old_to_new, origin_map, self.function)
 
         def remap_dm(table: Mapping[str, int]) -> dict[str, int]:
@@ -228,7 +239,7 @@ def load(
         if origin_map
         else dict(doc.origin_peak_ppns)
     )
-    graph = Graph(tuple(st.items), tuple(st.edges), tuple(st.allocs))
+    graph = Graph(tuple(st.items), acyclic_edges(st.edges), tuple(st.allocs))
     return Ok(VisaIr(
         fn_name, chips, graph, tuple(st.spans), peak_dm, output_dm,
         dm_lives, peak_ppns, doc.pinned_outer_ppns,

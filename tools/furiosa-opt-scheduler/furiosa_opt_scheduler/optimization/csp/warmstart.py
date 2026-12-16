@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING
 
 from ortools.sat.python import cp_model
 
 from .modulo import ModelVars
 from .objective import ScaledCap, peak_over
-from .rules import probe_warmstart
+from .rules import probe_warmstart, seed_hints
 
 if TYPE_CHECKING:
     from . import CspSpec
@@ -23,7 +23,7 @@ def add_warmstart_hint(
     mv: ModelVars,
     z: cp_model.IntVar,
     floors: Sequence[int],
-) -> None:
+) -> cp_model.CpSolver | None:
     """Seeds CP-SAT with a DM-feasible overlapped schedule hoisting independent loads."""
     n = spec.num_ops
     preds: dict[int, set[int]] = {op: set() for op in range(n)}
@@ -68,10 +68,26 @@ def add_warmstart_hint(
     ready_l = {i for i in range(n) if i not in deferred and i in is_load and not rem[i]}
     main_order, serial_order, done = list[int](), list[int](), set[int]()
 
-    def emit_def(x: int) -> None:
-        if x not in done:
-            for p in sorted(preds[x] & deferred):
-                emit_def(p)
+    def postorder(root: int, skip: Callable[[int], bool]) -> list[int]:
+        out, stack, active = list[int](), [(root, False)], set[int]()
+        while stack:
+            cur, exp = stack.pop()
+            if skip(cur):
+                continue
+            if exp:
+                active.discard(cur)
+                out.append(cur)
+            elif cur not in active:
+                active.add(cur)
+                stack.append((cur, True))
+                stack.extend(
+                    (p, False) for p in sorted(preds[cur] & deferred, reverse=True)
+                    if not skip(p) and p not in active
+                )  # fmt: skip
+        return out
+
+    def emit_def(root: int) -> None:
+        for x in postorder(root, done.__contains__):
             done.add(x)
             serial_order.append(x)
 
@@ -110,7 +126,7 @@ def add_warmstart_hint(
     main_order.extend(rest)
     serial_order.extend(rest)
     if len(serial_order) != n:
-        return
+        return None
 
     def schedule_shape(s: int) -> tuple[list[int], list[int], int]:
         d_s = [durs.get((i, s), 0) for i in range(n)]
@@ -167,12 +183,10 @@ def add_warmstart_hint(
             for u_idx in op_units[op]:
                 busy[u_idx].append((t, t + d_s[op]))
 
-        def place_def(dep: int, horizon: int) -> None:
-            if starts[dep] >= 0:
-                return
-            for sub in sorted(preds[dep] & deferred):
-                place_def(sub, horizon)
-            place(dep, max((ends[pr] for pr in preds[dep] if ends[pr] >= 0), default=0), horizon)
+        def place_def(root: int, horizon: int) -> None:
+            for dep in postorder(root, lambda k: starts[k] >= 0):
+                est_d = max((ends[pr] for pr in preds[dep] if ends[pr] >= 0), default=0)
+                place(dep, est_d, horizon)
 
         def root_deps(op: int) -> list[int]:
             out, stack, seen_d = list[int](), list(preds[op] & deferred), set[int]()
@@ -229,19 +243,7 @@ def add_warmstart_hint(
         spec.choice_shift_max[i][spec.hint_choices[i]] if i in spec.inner_shift_ops else 0
         for i in range(n)
     ]
-    if probe_warmstart(model, mv, spec, scheds, shifts):
-        return
-    for i, picked in enumerate(spec.hint_choices):
-        model.add_hint(mv.choices[i], picked)
-        model.add_hint(mv.shifts[i], shifts[i])
-        for cid in range(len(spec.choice_shift_max[i])):
-            model.add_hint(mv.choice_lits[(i, cid)], int(cid == picked))
-    z_hint = 0
-    for s, (st_s, en_s, per_v) in enumerate(scheds):
-        for i in range(n):
-            model.add_hint(mv.starts[(i, s)], st_s[i])
-            model.add_hint(mv.durs[(i, s)], en_s[i] - st_s[i])
-            model.add_hint(mv.ends[(i, s)], en_s[i])
-        model.add_hint(mv.periods[s], per_v)
-        z_hint = max(z_hint, (per_v * spec.scale + floors[s] - 1) // floors[s])
-    model.add_hint(z, z_hint)
+    if (solved := probe_warmstart(model, mv, spec, scheds, shifts)) is not None:
+        return solved
+    seed_hints(model, mv, spec, scheds, (z, tuple(floors), shifts))
+    return None

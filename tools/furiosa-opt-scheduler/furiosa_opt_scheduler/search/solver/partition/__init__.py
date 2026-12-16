@@ -145,6 +145,7 @@ def partition_region(
         for shape, dur in (*lower_targets, *upper_targets):
             if shape not in best_targets or dur < best_targets[shape]:
                 best_targets[shape] = dur
+    full_solved: SolvedRegion | None = None
     if (
         not query.expired(0.5)
         and all(not ev.is_cap and not ev.has_fission for ev, _, _ in scored)
@@ -155,13 +156,14 @@ def partition_region(
         if isinstance(full, ModelInvalid):
             return full
         evs = tuple(ev for ev, _, _ in scored)
-        if isinstance(full, SolvedRegion) and (
-            not forcing or full_covers_all(full, evs, query.tolerance, query.deadline)
-        ):
-            return (Regime.from_solved(full, env),)
+        if isinstance(full, SolvedRegion):
+            full_solved = full
+            if not forcing or full_covers_all(full, evs, query.tolerance, query.deadline):
+                return (Regime.from_solved(full, env),)
 
+    fallback = (Regime.from_solved(full_solved, env),) if full_solved is not None else None
     if not forcing:
-        return single_regime(
+        return fallback or single_regime(
             schedule, visa, replace(query, corner_targets=tuple(best_targets.items()))
         )
 
@@ -195,7 +197,7 @@ def partition_region(
             if isinstance(res, ModelInvalid):
                 return res
         if not isinstance(r_lo, SolvedRegion) or not isinstance(r_hi, SolvedRegion):
-            return single_regime(schedule, visa, query)
+            return fallback if fallback is not None else single_regime(schedule, visa, query)
         lo_reg = Regime.from_solved(r_lo, sub_lo, reason, ((win.axis, th, reason),))
         return (lo_reg, Regime.from_solved(r_hi, sub_hi))
 
@@ -208,7 +210,7 @@ def partition_region(
     if isinstance(right, ModelInvalid):
         return right
     if not isinstance(left, tuple) or not isinstance(right, tuple):
-        return single_regime(schedule, visa, query)
+        return fallback if fallback is not None else single_regime(schedule, visa, query)
     head = replace(
         left[0], boundary=left[0].boundary or reason,
         boundaries=((win.axis, th, reason), *left[0].boundaries),

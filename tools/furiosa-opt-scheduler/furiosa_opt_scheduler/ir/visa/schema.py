@@ -20,6 +20,7 @@ from .ve import (
     RawRedistSource,
     RawResultRef,
     RawReturn,
+    RawScalarExpr,
     RawScalarFromTensor,
     RawWriteView,
 )
@@ -192,6 +193,20 @@ class RawDecl(InputModel):
 class RawFor(InputModel):
     phi_functions: tuple[RawPhi, ...] = ()
     inner: tuple[RawStatement, ...] = ()
+    begin: RawScalarExpr | int | None = None
+    end: RawScalarExpr | int | None = None
+    extent: RawScalarExpr | int | None = None
+    trip_count: int | None = None
+
+    def static_trips(self) -> int:
+        if self.trip_count is not None:
+            return max(1, self.trip_count)
+        if self.extent is not None:
+            ext = self.extent if isinstance(self.extent, int) else self.extent.const_int()
+            return max(1, ext) if ext is not None else 1
+        b = self.begin if isinstance(self.begin, int) else (self.begin and self.begin.const_int())
+        e = self.end if isinstance(self.end, int) else (self.end and self.end.const_int())
+        return (e - b) if (b is not None and e is not None and e > b) else 1
 
 
 class RawBranch(InputModel):

@@ -14,12 +14,11 @@ from .modulo import (
     SpanKey,
     SpanVars,
     WrapKey,
-    WrapSpec,
-    add_exact_wrap,
     choice_demand,
     demand_table,
     span_vars,
 )
+from .wrap import WrapSpec, add_exact_wrap
 
 if TYPE_CHECKING:
     from . import CspCapacity, CspSpec
@@ -82,6 +81,12 @@ def add_capacity(
             else:
                 key = DemandGroupKey(d.begin, d.ends, owner)
                 by_span.setdefault(key, []).append((d.choice, amt))
+        wrap_by_span = {
+            DemandGroupKey(wk.begin, wk.ends, wk.owner): wk for wk in by_wrap if wk.distance == 0
+        }
+        for key in list(by_span):
+            if (wk := wrap_by_span.get(key)) is not None:
+                by_wrap[wk].extend(by_span.pop(key))
 
         max_sum = 0
         static_exprs: list[int | cp_model.IntVar] = []
@@ -107,6 +112,11 @@ def add_capacity(
                 max_sum += peak
                 rows.append(CapacityRow(key.owner, sv, demand))
 
+        ordered_pairs = frozenset(
+            (p.producer, p.consumer)
+            for p in spec.precedences
+            if p.shape == rule.shape and p.distance == 0 and str(p.shift_scope) == "both"
+        )
         wrap_specs: list[WrapSpec] = []
         for wkey, pairs in by_wrap.items():
             owner = wkey.owner
@@ -123,7 +133,11 @@ def add_capacity(
             peak = max(tbl, default=0)
             if peak > 0:
                 max_sum += peak * (p_sm + wkey.distance + 1)
-                wrap_specs.append(WrapSpec(wkey, tbl, p_sm, c_sms))
+                ord_c = owner is not None and all(
+                    c_sm == 0 or (owner, c) in ordered_pairs
+                    for c, c_sm in zip(wkey.consumers, c_sms, strict=True)
+                )
+                wrap_specs.append(WrapSpec(wkey, tbl, p_sm, c_sms, ord_c))
 
         scaled_lim = rule.limit // g
         if (not rows and not wrap_specs and not static_exprs) or max_sum <= scaled_lim:

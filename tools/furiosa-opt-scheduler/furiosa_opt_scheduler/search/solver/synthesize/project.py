@@ -100,45 +100,65 @@ def make_loop_shift(
     carry_res: tuple[str | None, str | None],
     is_outer: bool,
 ) -> LoopShift | None:
-    """Builds a `LoopShift` map for runs and nested `Each` blocks shifted along `each.var`."""
-    names: dict[str, str] = {}
+    """Builds a producer-closed `LoopShift` map for runs and nested `Each` blocks."""
+    cands: list[tuple[frozenset[str], frozenset[str]]] = []
+    body_defs, aliases = set[str](), dict[str, str]()
+    carry_toks = frozenset(unpack_names(carry_res[0]))
 
-    def nested_shifted(step: Each) -> bool:
-        runs: list[Run] = []
+    def step_runs(steps: tuple[Step, ...]) -> list[Run]:
+        return [
+            r
+            for s in steps
+            for r in (
+                (s,) if isinstance(s, Run) else step_runs(s.body) if isinstance(s, Each)
+                else (*step_runs(s.then_body), *step_runs(s.else_body))
+            )
+        ]  # fmt: skip
 
-        def collect(inner: tuple[Step, ...]) -> None:
-            for s in inner:
-                if isinstance(s, Run):
-                    runs.append(s)
-                elif isinstance(s, Each):
-                    collect(s.body)
-                else:
-                    collect(s.then_body)
-                    collect(s.else_body)
-
-        collect(step.body)
-        outer_p = [
-            p for r in runs if (p := lookup_plan(plans, r)) is not None and not p.inner_shift
-        ]
-        return bool(outer_p) and all(p.shift > 0 for p in outer_p)
+    def free_uses(step: Each) -> frozenset[str]:
+        loc = set(unpack_names(step.carry)) | {
+            nm for r in step_runs(step.body) for nm in (r.bind, *r.all_outputs())
+        }
+        return frozenset(
+            u for u in (*unpack_names(step.init), *collect_uses(step.body)) if u not in loc
+        )
 
     def walk(steps: tuple[Step, ...]) -> None:
         for step in steps:
             if isinstance(step, Run):
+                defs = frozenset((step.bind, step.output, *step.outputs))
+                body_defs.update(defs)
                 plan = lookup_plan(plans, step)
                 if plan is not None and plan.shift > 0 and (plan.inner_shift != is_outer):
-                    names[step.bind] = f"{step.bind}_next"
-                    names[step.output] = f"{step.output}_next"
-                    for out_nm in step.outputs:
-                        names[out_nm] = f"{out_nm}_next"
+                    cands.append((defs, frozenset(o.name for o in step.operands)))
             elif isinstance(step, Each):
-                if is_outer and step.bind and step.tile is None and nested_shifted(step):
-                    for tok in unpack_names(step.bind):
-                        names[tok] = f"{tok}_next"
+                if step.bind:
+                    body_defs.update(unpack_names(step.bind))
+                    if step.result and step.bind != step.result:
+                        aliases[step.bind] = step.result
+                runs = step_runs(step.body)
+                body_defs.update(nm for r in runs for nm in (r.bind, *r.all_outputs()))
+                outer_p = [p for r in runs if (p := lookup_plan(plans, r)) and not p.inner_shift]
+                if (
+                    is_outer and step.bind and step.tile is None and outer_p
+                    and all(p.shift > 0 for p in outer_p)
+                ):  # fmt: skip
+                    cands.append((frozenset(unpack_names(step.bind)), free_uses(step)))
                 elif is_outer and each.tile is None and step.tile is not None:
                     walk(step.body)
 
     walk(body)
+    body_defs -= carry_toks
+    while cands:
+        shifted = {nm for ds, _ in cands for nm in ds}
+        for ab, ar in aliases.items():
+            if ar in shifted:
+                shifted.add(ab)
+        nxt = [c for c in cands if not any(u in body_defs and u not in shifted for u in c[1])]
+        if len(nxt) == len(cands):
+            break
+        cands = nxt
+    names = {nm: f"{nm}_next" for ds, _ in cands for nm in ds}
     if not names:
         return None
     return LoopShift(each.var, each.axis, each.tile is not None, carry_res[0], carry_res[1], names)

@@ -126,9 +126,10 @@ def shift_nested_each(
             local_defs.update((s.bind, *s.all_outputs()))
         elif isinstance(s, Each) and s.bind:
             local_defs.update(unpack_names(s.bind))
-    subs = {k: v for k, v in lshift.shifted_names.items() if k not in local_defs}
-    if lshift.carry and lshift.result and not lshift.tiled and lshift.carry not in local_defs:
-        subs[lshift.carry] = lshift.result
+    outer_subs = dict(lshift.shifted_names)
+    if lshift.carry and lshift.result and not lshift.tiled:
+        outer_subs[lshift.carry] = lshift.result
+    subs = {k: v for k, v in outer_subs.items() if k not in local_defs}
 
     def patch_run(s: Run, ren: Mapping[str, str], suffix: bool) -> Run:
         pos = tuple(
@@ -153,13 +154,13 @@ def shift_nested_each(
         return s.model_copy(update={"position": pos, "operands": ops, "move_operands": moves})
 
     new_pre: list[Step] = []
-    pre_subs = dict(subs)
+    pre_subs, init_subs = dict(subs), dict(outer_subs)
     for st in pre_steps:
         if isinstance(st, Run):
             patched = patch_run(st, pre_subs, suffix=True)
             new_pre.append(patched)
-            pre_subs[st.bind] = patched.bind
-            pre_subs[st.output] = patched.output
+            pre_subs[st.bind], pre_subs[st.output] = patched.bind, patched.output
+            init_subs[st.bind], init_subs[st.output] = patched.bind, patched.output
         else:
             new_pre.append(st)
 
@@ -169,7 +170,11 @@ def shift_nested_each(
             if isinstance(s, Run):
                 out.append(patch_run(s, pre_subs, suffix=False))
             elif isinstance(s, Each):
-                out.append(s.model_copy(update={"body": patch_body(s.body)}))
+                out.append(
+                    s.model_copy(
+                        update={"init": sub_packed(s.init, pre_subs), "body": patch_body(s.body)}
+                    )
+                )
             else:
                 tb, eb = patch_body(s.then_body), patch_body(s.else_body)
                 out.append(s.model_copy(update={"then_body": tb, "else_body": eb}))
@@ -183,7 +188,7 @@ def shift_nested_each(
     upd_each = each.model_copy(
         update={
             "bind": new_bind,
-            "init": sub_packed(each.init, pre_subs),
+            "init": sub_packed(each.init, init_subs),
             "result": res,
             "body": patch_body(each.body),
         }

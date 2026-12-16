@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from furiosa_opt_scheduler import cli, cost, search
+from furiosa_opt_scheduler import cli, cost, optimization, search
 from furiosa_opt_scheduler.cost.floor import WorkTotals
 from furiosa_opt_scheduler.ir import mapping, rl, schedule, visa, work
 from furiosa_opt_scheduler.ir.mapping import (
@@ -75,13 +75,15 @@ from furiosa_opt_scheduler.search.program import (
     Choice,
     ChoiceId,
     Envelope,
+    OperationChoice,
     ResourceId,
     Target,
     build,
     ppn_subunits,
     spacetime,
 )
-from furiosa_opt_scheduler.search.solver import compose_regimes
+from furiosa_opt_scheduler.search.scope import check_scope
+from furiosa_opt_scheduler.search.solver import apply_assignment, compose_regimes, solve_region
 from furiosa_opt_scheduler.search.solver.partition.validate import Regime, RegionQuery, SolvedRegion
 from furiosa_opt_scheduler.search.space import (
     Bounded as SpaceBounded,
@@ -3923,3 +3925,449 @@ def test_dm_tensor_chip_size_counts_active_padded_slices() -> None:
     )
     assert weight.chip_size() == 2 * (4 * 34) * (1280 * 128)
     assert weight.chip_size() == 44_564_480
+
+
+def test_inner_group_weight_load_keeps_full_scale_at_narrow_tile() -> None:
+    """Group-indexed weight load (`HoistKind.NONE`, no `Row`) keeps 1x DM/work at `Row=8`."""
+    ch, cl, sl = Symbol(symbol="ChipAxis", size=1), Broadcast(size=2), Broadcast(size=64)
+    x_t = HbmTensor(
+        name="x",
+        scalar=Scalar.BF16,
+        chip=ch,
+        element=Pair(left=Symbol(symbol="Row", size=512), right=Broadcast(size=256)),
+    )
+    w_t = DmTensor(
+        name="w_grp",
+        scalar=Scalar.F8E4M3,
+        chip=ch,
+        cluster=cl,
+        slice=sl,
+        element=Pair(left=Symbol(symbol="Hidden", size=64), right=Symbol(symbol="Inter", size=64)),
+    )
+    act_t = DmTensor(
+        name="act",
+        scalar=Scalar.BF16,
+        chip=ch,
+        cluster=cl,
+        slice=sl,
+        element=Pair(left=Symbol(symbol="Tile64", size=64), right=Broadcast(size=64)),
+    )
+    ar = (("Row", IteratorKind.PARALLEL),)
+    r_ld = Run(
+        bind="w_grp",
+        op="LoadW",
+        named="w_grp",
+        position=(Index(var="g"),),
+        operands=(),
+        output="w_grp",
+        dma=Dma.TENSOR,
+    )
+    r_mm = Run(
+        bind="act",
+        op="Proj::<Tile64>",
+        named="proj",
+        position=(Index(var="t"), Index(var="g")),
+        operands=(Operand(name="x"), Operand(name="w_grp")),
+        output="act",
+        axes=ar,
+        tu=Tu.MAIN,
+    )
+    grp_loop = Each(
+        axis="Group",
+        tile=None,
+        count="groups",
+        var="g",
+        carry="x",
+        result="act",
+        bind="g_out",
+        init="x",
+        body=(r_ld, r_mm),
+    )
+    row_loop = Each(
+        axis="Row",
+        tile=64,
+        count="rows",
+        var="t",
+        carry="x",
+        result="g_out",
+        bind="t_out",
+        init="x",
+        body=(grp_loop,),
+    )
+    sched = ScheduleIr(
+        family="unit::inner_group_weight",
+        chips=1,
+        counts=(("Row", "rows", 512), ("Group", "groups", 4)),
+        tensors=(x_t, w_t, act_t),
+        body=(row_loop,),
+    )
+    v_ir = visa.VisaIr(
+        "inner_grp",
+        1,
+        work.Graph(
+            (
+                work.Hbm("w_grp", 4 * 1024 * 1024, 256, work.HbmDirection.READ, work.Engine.TDMA),
+                work.Dpe("proj", 10**7, Scalar.F8E4M3, work.ComputeUnit.MAIN),
+            ),
+            (),
+        ),
+    )
+    m = Machine(chips=1)
+    env8 = Envelope((AxisRange("Row", range(8, 9)),))
+    env64 = Envelope((AxisRange("Row", range(64, 65)),))
+    p8 = build(sched, v_ir, env8, m)
+    p64 = build(sched, v_ir, env64, m)
+    w_idx = next(i for i, op in enumerate(p8.parameters.operations) if op.named == "w_grp")
+    c8 = next(c for c in p8.parameters.choices[w_idx] if c.tile == 8)
+    c64 = next(c for c in p64.parameters.choices[w_idx] if c.tile == 64)
+    assert c8.costs[0].out_dm == c64.costs[0].out_dm
+    assert c8.costs[0].duration.lower.microseconds == pytest.approx(
+        c64.costs[0].duration.lower.microseconds
+    )
+    hier = search.hierarchy(sched, v_ir, cost.Shape((("Row", 8),)), m, Duration.parse("3s"))
+    assert isinstance(hier, Ok)
+    env_full = Envelope((AxisRange("Row", range(1, 513)),))
+    out = search.solve(sched, v_ir, env_full, m, Duration.parse("5s"))
+    assert isinstance(out, search.Optimal | search.Bounded)
+    assert isinstance(search.verify(out, sched, v_ir, env_full, m), Ok)
+
+
+def test_outer_shift_rewrites_nested_each_init_when_carry_equals_init() -> None:
+    """Outer `shift=1` rewrites nested `Each.init` before stripping `Each.carry`."""
+    r_prep = Run(
+        bind="prep",
+        op="Prep",
+        named="prep",
+        position=(Index(var="l"),),
+        operands=(Operand(name="x"),),
+        output="prep",
+        tu=Tu.MAIN,
+    )
+    r_body = Run(
+        bind="acc",
+        op="Accum",
+        named="accum",
+        position=(Index(var="l"), Index(var="g")),
+        operands=(Operand(name="prep"),),
+        output="acc",
+        tu=Tu.MAIN,
+    )
+    inner = Each(
+        axis="Group",
+        tile=None,
+        count="groups",
+        var="g",
+        carry="prep",
+        result="acc",
+        bind="g_out",
+        init="prep",
+        body=(r_body,),
+    )
+    r_tail = Run(
+        bind="tail",
+        op="Tail",
+        named="tail",
+        position=(Index(var="l"),),
+        operands=(Operand(name="g_out"),),
+        output="tail",
+        tu=Tu.MAIN,
+    )
+    outer = Each(
+        axis="Layer",
+        tile=None,
+        count="layers",
+        var="l",
+        carry="x",
+        result="tail",
+        bind="l_out",
+        init="x",
+        body=(r_prep, inner, r_tail),
+    )
+    sched = ScheduleIr(
+        family="unit::nested_init_carry",
+        chips=1,
+        counts=(("Layer", "layers", 4), ("Group", "groups", 2)),
+        tensors=(),
+        body=(outer,),
+    )
+    v_ir = visa.VisaIr("nested_init", 1, work.Graph((), ()))
+    env = Envelope((AxisRange("Layer", range(4, 5)),))
+    m = Machine(chips=1)
+    prog = build(sched, v_ir, env, m)
+    sol = solve_region(prog, Duration.parse("2s"))
+    assert isinstance(sol, search.RegionSolution)
+    by_n = {op.named: i for i, op in enumerate(prog.parameters.operations)}
+    forced = tuple(
+        OperationChoice(dec.operation, dec.choice, 1)
+        if dec.operation in (by_n["prep"], by_n["accum"])
+        else dec
+        for dec in sol.assignment.operations
+    )
+    synthesized = apply_assignment(sched, prog, replace(sol.assignment, operations=forced))
+    assert check_scope(synthesized).items == ()
+    rendered = schedule.render(synthesized)
+    assert "prep_next" in rendered and "prep_init" in rendered
+
+
+def test_outer_shift_closes_non_invariant_producer_dependencies() -> None:
+    """Shifting a consumer without shifting its non-invariant producer never emits unbound init."""
+    r_p = Run(
+        bind="p",
+        op="Prod",
+        named="prod",
+        position=(Index(var="l"),),
+        operands=(Operand(name="x"),),
+        output="p",
+        tu=Tu.MAIN,
+    )
+    r_c = Run(
+        bind="c",
+        op="Cons",
+        named="cons",
+        position=(Index(var="l"),),
+        operands=(Operand(name="p"),),
+        output="c",
+        tu=Tu.MAIN,
+    )
+    r_e = Run(
+        bind="e",
+        op="End",
+        named="end",
+        position=(Index(var="l"),),
+        operands=(Operand(name="c"),),
+        output="e",
+        tu=Tu.MAIN,
+    )
+    outer = Each(
+        axis="Layer",
+        tile=None,
+        count="layers",
+        var="l",
+        carry="x",
+        result="e",
+        bind="l_out",
+        init="x",
+        body=(r_p, r_c, r_e),
+    )
+    sched = ScheduleIr(
+        family="unit::shift_closure",
+        chips=1,
+        counts=(("Layer", "layers", 4),),
+        tensors=(),
+        body=(outer,),
+    )
+    v_ir = visa.VisaIr("shift_closure", 1, work.Graph((), ()))
+    env = Envelope((AxisRange("Layer", range(4, 5)),))
+    prog = build(sched, v_ir, env, Machine(chips=1))
+    sol = solve_region(prog, Duration.parse("2s"))
+    assert isinstance(sol, search.RegionSolution)
+    by_n = {op.named: i for i, op in enumerate(prog.parameters.operations)}
+    unclosed = tuple(
+        OperationChoice(dec.operation, dec.choice, 1 if dec.operation == by_n["cons"] else 0)
+        for dec in sol.assignment.operations
+    )
+    synthesized = apply_assignment(sched, prog, replace(sol.assignment, operations=unclosed))
+    assert check_scope(synthesized).items == ()
+
+
+def test_wrap_cumulative_scales_on_hundred_op_cyclic_pipeline() -> None:
+    """100-op cyclic pipeline with `wrap=True` DM cumulative capacity solves within 5 seconds."""
+    n = 100
+    durs = tuple(optimization.CspDuration(f"d{i}", i, 0, ((0, 10),)) for i in range(n))
+    precs = tuple(
+        optimization.CspPrecedence(f"p{i}", i, i + 1, 0, distance=0) for i in range(n - 1)
+    )
+    dems = tuple(
+        optimization.CspDemand(i, (i, i + 1), 8, wrap=True, operation=i) for i in range(n - 1)
+    )
+    spec = optimization.CspSpec(
+        num_ops=n,
+        num_shapes=1,
+        choice_shift_max=tuple((1,) if i < n - 1 else (0,) for i in range(n)),
+        shape_floors=(1000,),
+        durations=durs,
+        precedences=precs,
+        capacities=(optimization.CspCapacity("dm", 0, 64, dems),),
+        budget_seconds=5.0,
+        hint_choices=(0,) * n,
+    )
+    outcome = optimization.solve_csp(spec)
+    assert isinstance(outcome, optimization.CspOptimal | optimization.CspFeasible)
+
+
+def test_cyclic_visa_edges_and_warmstart_terminate_without_recursion_error(
+    tmp_path: Path,
+) -> None:
+    """Cyclic VISA edges sanitize to a DAG and cyclic warmstart inputs never hit RecursionError."""
+    dm_sh = {"region": "Dm", "mappings": {"Element": {"Broadcast": {"size": 256}}}}
+    doc = {
+        "functions": {
+            "cyc": {
+                "body": [
+                    {
+                        "metadata": {"origin": "leaf.rs:10"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Dram",
+                                        "output_buffer_type": "Dm",
+                                        "input_shape": dm_sh,
+                                        "output_shape": dm_sh,
+                                        "input_element_type": "Int8",
+                                    },
+                                    "output": {"Fresh": 1},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "leaf.rs:20"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Dm",
+                                        "output_buffer_type": "Dm",
+                                        "input_shape": dm_sh,
+                                        "output_shape": dm_sh,
+                                        "input_element_type": "Int8",
+                                    },
+                                    "input": 1,
+                                    "output": {"Fresh": 2},
+                                }
+                            }
+                        },
+                    },
+                    {
+                        "metadata": {"origin": "leaf.rs:10"},
+                        "kind": {
+                            "TensorOp": {
+                                "Dma": {
+                                    "args": {
+                                        "input_buffer_type": "Dm",
+                                        "output_buffer_type": "Dram",
+                                        "input_shape": dm_sh,
+                                        "output_shape": dm_sh,
+                                        "input_element_type": "Int8",
+                                    },
+                                    "input": 2,
+                                    "output": {"Fresh": 3},
+                                }
+                            }
+                        },
+                    },
+                ]
+            }
+        }
+    }
+    path = tmp_path / "cyclic.visa.json"
+    path.write_text(json.dumps(doc), encoding="utf-8")
+    loaded = visa.load(path)
+    assert isinstance(loaded, Ok)
+    edges = loaded.value.graph.edges
+    assert all(e.source != e.target for e in edges)
+    assert not (
+        any(e.source == "leaf.rs:10" and e.target == "leaf.rs:20" for e in edges)
+        and any(e.source == "leaf.rs:20" and e.target == "leaf.rs:10" for e in edges)
+    )
+    cyc_spec = optimization.CspSpec(
+        num_ops=8,
+        num_shapes=1,
+        choice_shift_max=tuple((0,) for _ in range(8)),
+        shape_floors=(10,),
+        durations=tuple(optimization.CspDuration(f"d{i}", i, 0, ((0, 1),)) for i in range(8)),
+        precedences=(
+            optimization.CspPrecedence("c01", 0, 1, 0),
+            optimization.CspPrecedence("c10", 1, 0, 0),
+            optimization.CspPrecedence("c12", 1, 2, 0),
+        ),
+        budget_seconds=1.0,
+        hint_choices=(0,) * 8,
+        deferred_ops=frozenset({0, 1}),
+    )
+    outcome = optimization.solve_csp(cyc_spec)
+    assert isinstance(
+        outcome,
+        optimization.CspOptimal | optimization.CspFeasible | optimization.CspProvenInfeasible,
+    )
+
+
+def test_visa_for_loop_scales_static_trip_count_work(tmp_path: Path) -> None:
+    """VISA `For` loop with static trip count `T=8` scales lowered work 8x vs 1x."""
+    sh = {"region": "Dm", "mappings": {"Element": {"Broadcast": {"size": 1024}}}}
+    dpe_sh = {"region": "Dm", "mappings": {"Element": {"Broadcast": {"size": 2048}}}}
+    trf_sh = {"region": "Trf", "mappings": {"TrfMacRows": {"Broadcast": {"size": 16}}}}
+    inner_body = [
+        {
+            "metadata": {"origin": "op.rs:1"},
+            "kind": {
+                "TensorOp": {
+                    "Dma": {
+                        "args": {
+                            "input_buffer_type": "Dram",
+                            "output_buffer_type": "Dm",
+                            "input_shape": sh,
+                            "output_shape": sh,
+                            "input_element_type": "Int8",
+                        },
+                        "output": {"Fresh": 1},
+                    }
+                }
+            },
+        },
+        {
+            "metadata": {"origin": "op.rs:1"},
+            "kind": {
+                "TensorOp": {
+                    "Tu": {
+                        "args": {
+                            "contraction_args": {
+                                "computation_shape": dpe_sh,
+                                "trf_shape": trf_sh,
+                                "input_element_type": "Int8",
+                            },
+                            "output_shape": sh,
+                            "output_element_type": "Bfloat16",
+                        },
+                        "input": 1,
+                        "output": {"Fresh": 2},
+                    }
+                }
+            },
+        },
+    ]
+
+    def load_with_trips(trips: int) -> visa.VisaIr:
+        doc = {
+            "functions": {
+                "f": {
+                    "body": [
+                        {
+                            "kind": {
+                                "For": {
+                                    "begin": {"Const": {"Int": {"U64": 0}}},
+                                    "end": {"Const": {"Int": {"U64": trips}}},
+                                    "extent": None,
+                                    "inner": inner_body,
+                                }
+                            }
+                        }
+                    ]
+                }
+            }
+        }
+        p = tmp_path / f"for_{trips}.visa.json"
+        p.write_text(json.dumps(doc), encoding="utf-8")
+        res = visa.load(p)
+        assert isinstance(res, Ok)
+        return res.value
+
+    v1, v8 = load_with_trips(1), load_with_trips(8)
+    hbm1 = sum(it.bytes_count for it in v1.graph.items if isinstance(it, work.Hbm))
+    hbm8 = sum(it.bytes_count for it in v8.graph.items if isinstance(it, work.Hbm))
+    dpe1 = next(it for it in v1.graph.items if isinstance(it, work.Dpe))
+    dpe8 = next(it for it in v8.graph.items if isinstance(it, work.Dpe))
+    assert hbm8 == 8 * hbm1
+    assert dpe8.macs == 8 * dpe1.macs
+    assert dpe8.rows == dpe1.rows == 16

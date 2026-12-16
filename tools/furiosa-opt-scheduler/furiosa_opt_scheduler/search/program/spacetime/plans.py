@@ -111,7 +111,7 @@ def split_plans(
                 )
                 peak = max(
                     (
-                        layouts[r.output].total_size(env_ext)
+                        layouts[r.output].chip_size(env_ext)
                         for r in grp
                         if isinstance(layouts.get(r.output), DmTensor)
                     ),

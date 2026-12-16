@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
-from ..work import Allocation, Dpe, Edge, Hbm, Item, Link, Sram, Switch, Te, Ve
+from ..work import Allocation, Dpe, Edge, Hbm, Item, Link, Sram, Switch, Te, Ve, scale_count
 from .liveness import RETURN_ORIGIN, DmLive, LiveTracker
 from .lower import lower_op, sram_alloc
 from .schema import RawBranch, RawFor, RawStatement, RawTensorOp, VisaOpKind
@@ -100,14 +100,27 @@ class WalkState:
             self.producers[out_v] = origin
 
     def walk_for(self, loop: RawFor, si: int) -> None:
-        """Walks a VISA `For` loop, tracking phi aliases and extending loop-carried lives."""
+        """Walks a VISA `For` loop, scaling static inner-loop work by trip count."""
         for phi in loop.phi_functions:
             if phi.rhs1 is not None:
                 self.live.use(phi.rhs1, si, self.fn_name)
                 if phi.lhs is not None:
                     self.live.alias(phi.lhs, phi.rhs1)
         start_inner = self.stmt_idx
+        item_start = len(self.items)
         self.walk(loop.inner)
+        trips = loop.static_trips()
+        if trips > 1 and item_start < len(self.items):
+            body_items = self.items[item_start:]
+            body_spans = self.spans[item_start:]
+            if not (any(body_spans) and len({it.origin for it in body_items}) > 1):
+                fac = float(trips)
+                self.items[item_start:] = [
+                    replace(it, macs=scale_count(it.macs, fac))
+                    if isinstance(it, Dpe)
+                    else it.scale(fac)
+                    for it in body_items
+                ]
         end_inner = max(start_inner, self.stmt_idx - 1)
         handed_off: set[int] = set()
         for phi in loop.phi_functions:

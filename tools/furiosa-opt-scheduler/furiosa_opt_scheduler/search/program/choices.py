@@ -176,13 +176,14 @@ def build_choices(
                 loops.max_extent(e, domain.envelope, n_tiled, cb) <= (tile if e is each else e.tile)
                 for e in site.enclosing if e.tile is not None and e.tile > 0
             )  # fmt: skip
-            hoist_opts = (
-                (False, True)
-                if ((is_inv and max_ext > tile) or (is_carry and carry_ok))
-                else (False,)
-            )
-            scale = loops.tile_scale(base_tile, tile, is_inv, narrow)
-            dm_scale = 1.0 if (step is not None and step.keeps_weight(layout)) else scale
+            can_h = (is_inv and max_ext > tile) or (is_carry and carry_ok)
+            hoist_opts = (False, True) if can_h else (False,)
+            keeps_w = step is not None and step.keeps_weight(layout)
+            tile_inv = is_inv or (
+                not run.operands and not axis_dep and (keeps_w or not layout or not layout.axes())
+            )  # fmt: skip
+            scale = loops.tile_scale(base_tile, tile, tile_inv, narrow)
+            dm_scale = 1.0 if keeps_w else scale
             tmap = {each.axis: tile} if each is not None else {}
             sp_by_s = tuple(
                 split_scales(run, site.enclosing, domain.split_axes, tmap, {**cb, **ext})
