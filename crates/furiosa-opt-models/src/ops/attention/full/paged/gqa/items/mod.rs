@@ -295,7 +295,8 @@ pub(crate) mod tests {
         device: &mut Device,
         codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
     ) -> HbmTensor<bf16, Chip, m![LookupRows, Head]> {
-        let codes = codes.to_dm(&mut device.tdma);
+        let codes =
+            codes.to_dm::<m![1], m![LookupRows, Head / 16], m![Head % 16]>(&mut device.tdma);
         let fetched = device
             .main
             .begin(codes.view())
