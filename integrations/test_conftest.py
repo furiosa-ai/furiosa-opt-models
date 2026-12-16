@@ -9,6 +9,7 @@ import threading
 import time
 from pathlib import Path
 from textwrap import dedent
+from types import SimpleNamespace
 from typing import NamedTuple, cast
 
 import pytest
@@ -747,8 +748,6 @@ def test_test_checkpoints_are_pinned_and_resolved_on_demand(
     monkeypatch: pytest.MonkeyPatch, checkpoint: str
 ) -> None:
     """Feature-only checkpoints share inventory pins without joining global model downloads."""
-    import huggingface_hub
-
     entry = INVENTORY.test_checkpoint(checkpoint)
     assert entry["revision"] == INVENTORY.revisions[checkpoint]
     assert checkpoint not in {row["id"] for row in INVENTORY.models}
@@ -760,7 +759,11 @@ def test_test_checkpoints_are_pinned_and_resolved_on_demand(
         calls.append({"args": args, **kwargs})
         return "/cache/pinned-qwen3-asr"
 
-    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    monkeypatch.setitem(
+        sys.modules,
+        "huggingface_hub",
+        SimpleNamespace(snapshot_download=snapshot_download),
+    )
     assert INVENTORY.snapshot(checkpoint) == "/cache/pinned-qwen3-asr"
     assert calls == [
         {
