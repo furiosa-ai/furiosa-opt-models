@@ -16,22 +16,19 @@ import torch
 from typing_extensions import override
 from vllm.sampling_params import SamplingType
 from vllm.v1.outputs import AsyncModelRunnerOutput, LogprobsTensors, ModelRunnerOutput
-from vllm.v1.sample.logits_processor import BUILTIN_LOGITS_PROCESSORS
-from vllm.v1.sample.sampler import Sampler
-from vllm.v1.structured_output.utils import apply_grammar_bitmask
+from vllm.v1.worker.cpu.logprob import compute_topk_scores
 
 from furiosa_opt_vllm.device import read
-from furiosa_opt_vllm.replay import Replay
 from furiosa_opt_vllm.runner import Argmax, Logits, Runner, Tokens
 from furiosa_opt_vllm.selection import Sampling, Speculation
 
 if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
-    from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
+    from vllm.v1.core.sched.output import GrammarOutput
     from vllm.v1.outputs import KVConnectorOutput, LogprobsLists, SamplingMaskLists
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
     import furiosa_opt_engine as engine
+    from furiosa_opt_vllm.states import CachedRequestState
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +63,10 @@ class Collected(AsyncModelRunnerOutput):
         # The KV connector's report of the step's transfers.
         self.transferred = transferred
         self.output: ModelRunnerOutput | None = None
+
+    @override
+    def get_kv_connector_output(self) -> KVConnectorOutput | None:
+        return self.transferred
 
     @override
     def get_output(self) -> ModelRunnerOutput:
@@ -107,7 +108,6 @@ def report(
             token_scores[req_id] = asked.values
     return ModelRunnerOutput(
         req_ids=list(sampled),
-        req_id_to_index={req_id: index for index, req_id in enumerate(sampled)},
         sampled_token_ids=list(sampled.values()),
         logprobs=logprobs,
         prompt_logprobs_dict=prompt_logprobs,
@@ -170,7 +170,7 @@ def sample(
                 case _:
                     assert_never(runner.selection)
         case Logits(values=values):
-            drawn, logprobs, masks = draw(runner, values, scheduler, grammar_output)
+            drawn, logprobs, masks = draw(runner, values, grammar_output)
         case _:
             assert_never(outputs)
     sampled = {req_id: drawn.get(req_id, []) for req_id in ids}
@@ -185,7 +185,6 @@ def sample(
 def draw(
     runner: Runner,
     values: Mapping[str, list[torch.Tensor]],
-    scheduler: SchedulerOutput,
     grammar_output: GrammarOutput | None,
 ) -> tuple[dict[str, list[int]], LogprobsLists | None, SamplingMaskLists | None]:
     """The tokens vLLM's sampler, or its rejection, draws from the scores `values` of each
@@ -198,34 +197,21 @@ def draw(
     # The sampler draws for every batch row: a request without sampled rows takes a zero row,
     # made only for it.
     scores = [values.get(req_id) or [torch.zeros(vocab)] for req_id in ids]
+    row_counts = [len(rows) for rows in scores]
     logits = torch.stack([row for rows in scores for row in rows])
     if grammar_output is not None:
-        apply_grammar_bitmask(scheduler, grammar_output, runner.input_batch, logits)
-    # Preserve each seeded request's random stream when the sampler draws for idle rows.
-    saved = {i: generator.get_state() for i, generator in runner.input_batch.generators.items()}
-    for i, state in saved.items():
-        if ids[i] in values:
-            position = len(runner.requests[ids[i]].output_token_ids)
-            runner.draws.setdefault(ids[i], {})[position] = state
+        runner.input_batch.apply_grammar(logits, row_counts, grammar_output)
     match runner.selection:
         case Sampling() as sampling:
-            replay = Replay.of(
-                [runner.requests[req_id] for req_id in ids],
-                {row for row, req_id in enumerate(ids) if req_id in values},
-                runner.vllm_config.model_config.return_sampling_mask,
+            drawn, logprobs, masks = sampling.sample(
+                logits, runner.input_batch, [int(req_id in values) for req_id in ids]
             )
-            drawn, logprobs, masks = sampling.sample(logits, runner.input_batch, replay)
         case Speculation() as speculation:
-            # vLLM serves neither trace replay nor sampling masks with speculative decoding.
-            drawn, logprobs = speculation.sample(
-                logits, [len(rows) for rows in scores], runner.input_batch
-            )
+            # Admission refuses sampling masks and trace replay with speculative decoding.
+            drawn, logprobs = speculation.sample(logits, row_counts, runner.input_batch)
             masks = None
         case _:
             assert_never(runner.selection)
-    for i, state in saved.items():
-        if ids[i] not in values:
-            _ = runner.input_batch.generators[i].set_state(state)
     return (
         {req_id: tokens for req_id, tokens in zip(ids, drawn, strict=True) if req_id in values},
         logprobs,
@@ -251,19 +237,21 @@ def record(
     # Prompt rows skip the sampler's processing, so a processed mode reports a raw one's scores.
     match mode:
         case "raw_logits" | "processed_logits":
-            values = scores.float()
+            logits_mode = True
         case "raw_logprobs" | "processed_logprobs":
-            values = Sampler.compute_logprobs(scores)
+            logits_mode = False
         case _:
             assert_never(mode)
     if (prompt := request.in_progress_prompt_logprobs_cpu) is not None:
         target = torch.tensor([request.get_token_id(position + 1)], dtype=torch.long)
-        part = Sampler.gather_logprobs(values, prompt.logprobs.shape[1] - 1, target)
+        part = compute_topk_scores(
+            scores, prompt.logprobs.shape[1] - 1, target, logits_mode=logits_mode
+        )
         _ = prompt.logprob_token_ids[position : position + 1].copy_(part.logprob_token_ids)
         _ = prompt.logprobs[position : position + 1].copy_(part.logprobs)
         _ = prompt.selected_token_ranks[position : position + 1].copy_(part.selected_token_ranks)
     if (asked := runner.prompt_scores.get(request.req_id)) is not None:
-        asked.record(position, values[0])
+        asked.record(position, scores, logits_mode=logits_mode)
 
 
 def device_argmax(
@@ -271,9 +259,7 @@ def device_argmax(
 ) -> engine.Decoder | None:
     """`model` when its tokens may replace vLLM's sampler and greedy rejection: no pooling and an
     unmodified distribution."""
-    unmodified = all(
-        type(proc) in BUILTIN_LOGITS_PROCESSORS for proc in runner.input_batch.logitsprocs.all
-    ) and all(
+    unmodified = not runner.input_batch.custom_logitsprocs and all(
         params is not None and greedy(params)
         for params in (runner.requests[req_id].sampling_params for req_id in scheduled)
     )

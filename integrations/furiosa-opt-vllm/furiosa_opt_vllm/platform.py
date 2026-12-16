@@ -111,10 +111,13 @@ class FuriosaPlatform(Platform):
         # Host-side sampling runs torch CPU kernels on OpenMP, whose thread pool does not survive
         # fork: an engine core forked after the parent ran one crashes in its first parallel region.
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
-        # vLLM's ngram proposer runs numba, whose OpenMP layer resizes that pool to numba's thread
-        # count, every CPU by default, on which each later sampling kernel waits for busy cores.
-        os.environ.setdefault("NUMBA_NUM_THREADS", str(torch.get_num_threads()))
+        if not vllm_config.cache_config.user_specified_block_size:
+            # Compiled paged attention caches use 16-token blocks.
+            vllm_config.cache_config.block_size = 16
         if model_config:
+            if model_config.multimodal_config is not None:
+                # Host preprocessing rescales and normalizes pixels before encoder upload.
+                model_config.multimodal_config.mm_device_do_normalize = False
             recurrent_state(model_config, vllm_config.cache_config)
             verify_checkpoint(model_config, vllm_config.load_config, "model", options(vllm_config))
             adapters(vllm_config)

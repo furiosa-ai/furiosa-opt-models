@@ -17,7 +17,6 @@ from itertools import islice
 from time import monotonic
 from typing import TYPE_CHECKING, Protocol, final
 
-from typing_extensions import override
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingWorkerMetadata,
     TransferJob,
@@ -25,7 +24,6 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
 from vllm.v1.kv_offload.base import (
     GPULoadStoreSpec,
     LoadStoreSpec,
-    OffloadingWorker,
     TransferResult,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
@@ -49,8 +47,8 @@ class Worker:
     def __init__(self, host: Host) -> None:
         self.host = host
         self.deferred: list[tuple[int, TransferJob]] = []
-        # job_id -> the request whose blocks the load fills.
-        self.loads: dict[int, str] = {}
+        # job_id -> request for async loads, or None for sync loads waited on before forward.
+        self.loads: dict[int, str | None] = {}
         self.completed = OffloadingWorkerMetadata()
 
     def flush(self, metadata: OffloadingConnectorMetadata) -> None:
@@ -68,10 +66,15 @@ class Worker:
     def start(self, metadata: OffloadingConnectorMetadata) -> None:
         """Submit the deferred stores, then the loads of `metadata`."""
         self.submit()
+        sync_jobs: set[int] = set()
         for job_id, job in metadata.load_jobs.items():
             assert isinstance(job.dst_spec, GPULoadStoreSpec)
-            self.loads[job_id] = job.req_id
+            self.loads[job_id] = None if job.sync else job.req_id
             _ = self.host.submit_load(job_id, job.src_spec, job.dst_spec)
+            if job.sync:
+                sync_jobs.add(job_id)
+        if sync_jobs:
+            self.host.wait(sync_jobs)
 
     def defer(self, metadata: OffloadingConnectorMetadata) -> None:
         """Keep the stores of `metadata` for the next step."""
@@ -88,10 +91,11 @@ class Worker:
         `report`."""
         received: set[str] = set()
         for result in self.host.get_finished():
+            is_load = result.job_id in self.loads
             request = self.loads.pop(result.job_id, None)
             stats = self.completed.transfer_stats
             assert result.transfer_size is not None and result.transfer_time is not None
-            (stats.store if request is None else stats.load).record(
+            (stats.load if is_load else stats.store).record(
                 result.transfer_size, result.transfer_time
             )
             self.completed.mark_completed(result.job_id)
@@ -113,7 +117,7 @@ class Worker:
 
 
 @final
-class Host(OffloadingWorker):
+class Host:
     """The host tier of `cache`, whose layers span `chips` chips: `chunks` chunks of `blocks` rows
     of every layer, and the jobs that copy blocks between them."""
 
@@ -126,7 +130,6 @@ class Host(OffloadingWorker):
         self.rows = [engine.HostBuffer(chunks * blocks * size * chips) for size in self.sizes]
         self.jobs = Jobs()
 
-    @override
     def submit_store(
         self, job_id: int, src_spec: GPULoadStoreSpec, dst_spec: LoadStoreSpec
     ) -> bool:
@@ -135,22 +138,18 @@ class Host(OffloadingWorker):
         self.jobs.submit(job_id, transfers, sum(len(row) for _, row in pieces))
         return True
 
-    @override
     def submit_load(self, job_id: int, src_spec: LoadStoreSpec, dst_spec: GPULoadStoreSpec) -> bool:
         pieces = self.pieces(dst_spec, src_spec)
         transfers = (row.to_hbm(block) for block, row in pieces)
         self.jobs.submit(job_id, transfers, sum(len(row) for _, row in pieces))
         return True
 
-    @override
     def get_finished(self) -> list[TransferResult]:
         return self.jobs.finished()
 
-    @override
     def wait(self, job_ids: set[int]) -> None:
         self.jobs.wait(job_ids)
 
-    @override
     def shutdown(self) -> None:
         self.jobs.shutdown()
 

@@ -213,6 +213,7 @@ class Runner(DiffusionModelRunner):
         memory_pool_context_fn: Callable[..., AbstractContextManager[object]] | None = None,
         load_format: str = "default",
         custom_pipeline_name: str | None = None,
+        initialize_lora: Callable[[], None] | None = None,
     ) -> None:
         if load_format != "default" or custom_pipeline_name is not None:
             raise ValueError(
@@ -220,7 +221,10 @@ class Runner(DiffusionModelRunner):
             )
         # The loader calls a custom pipeline with `od_config` alone, so `build` loads the engine.
         super().load_model(
-            memory_pool_context_fn, "custom_pipeline", f"{build.__module__}.{build.__qualname__}"
+            memory_pool_context_fn,
+            "custom_pipeline",
+            f"{build.__module__}.{build.__qualname__}",
+            initialize_lora=initialize_lora,
         )
         if self.od_config.cache_backend == "tea_cache":
             from .teacache import adopt

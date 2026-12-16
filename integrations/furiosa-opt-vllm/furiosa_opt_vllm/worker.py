@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, assert_never, final
+from typing import TYPE_CHECKING, assert_never, cast, final
 
 from typing_extensions import override
 from vllm.distributed import (
@@ -35,12 +35,13 @@ from furiosa_opt_vllm.multimodal import Media
 from furiosa_opt_vllm.selection import Sampling, Speculation
 
 if TYPE_CHECKING:
+    from torch import nn
     from vllm.config import VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorHandshakeMetadata
     from vllm.lora.request import LoRARequest
     from vllm.tasks import SupportedTask
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, KVCacheSpec
     from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOutput
 
     from furiosa_opt_vllm.lora import Adapters
@@ -75,12 +76,15 @@ class FuriosaWorker(WorkerBase):
         if (chips := self.parallel_config.assigned_physical_gpu_ids) is not None:
             set_assigned_physical_gpu_ids(chips)
         set_random_seed(self.model_config.seed)
-        if self.vllm_config.kv_transfer_config is not None:
-            # A KV connector reads its rank from vLLM's process groups: this process is rank 0
-            # of 1, holding every chip's cache.
+        if (
+            self.vllm_config.kv_transfer_config is not None
+            or self.vllm_config.ec_transfer_config is not None
+        ):
+            # Connectors read their rank from vLLM's process groups: this process is rank 0 of 1.
             init_distributed_environment(1, 0, self.distributed_init_method, 0, backend="gloo")
             ensure_model_parallel_initialized(1, 1)
         self.runner = FuriosaModelRunner(self.vllm_config)
+        self.model_runner = cast("nn.Module", cast("object", self.runner))
         # The worker half of an encoder cache connector, when the config names one.
         ensure_ec_transfer_initialized(self.vllm_config)
 
@@ -92,6 +96,7 @@ class FuriosaWorker(WorkerBase):
         finally:
             ensure_ec_transfer_shutdown()
             self.runner = None
+            self.model_runner = None
 
     def get_kv_connector_handshake_metadata(
         self,
@@ -116,11 +121,15 @@ class FuriosaWorker(WorkerBase):
         if runner.pooler is not None:
             return tuple(sorted(runner.pooler.get_supported_tasks()))
         config = runner.vllm_config.model_config
-        if ModelRegistry.is_transcription_only_model(config.architectures, config):
+        info, _ = ModelRegistry.inspect_model_cls(config.architectures, config)
+        if info.supports_transcription_only:
             return ("transcription",)
         return ("generate",)
 
     @override
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        return self._runner().get_kv_cache_layer_configs()
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         return self._runner().get_kv_cache_spec()
 
@@ -138,6 +147,7 @@ class FuriosaWorker(WorkerBase):
             case Media():
                 model.features.clear()
                 model.transfers.clear()
+                model.connector.reset()
             case None | Decoder():
                 pass
             case _:
@@ -206,7 +216,6 @@ class FuriosaWorker(WorkerBase):
             self.failure = error
             raise
 
-    @override
     def get_cache_block_size_bytes(self) -> int:
         return sum(spec.page_size_bytes for spec in self.get_kv_cache_spec().values())
 

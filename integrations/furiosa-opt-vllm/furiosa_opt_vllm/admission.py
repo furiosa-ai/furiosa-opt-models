@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
@@ -190,7 +191,7 @@ CONTRACTS: Final = (
         "data_parallel_size",
         lambda c: (
             c.parallel_config.data_parallel_size == 1
-            or c.model_config is None
+            or not c.model_config
             or not c.model_config.is_moe
         ),
         "requires data_parallel_size=1 for a mixture-of-experts model",
@@ -369,22 +370,12 @@ CONTRACTS: Final = (
         lambda c: not c.cache_config.kv_cache_dtype_skip_layers,
         "does not support --kv-cache-dtype-skip-layers",
     ),
-    # Under Model Runner V2 vLLM admits only V2's processors, which read per-request buffers that
-    # vLLM allocates on a torch device; the runner's batch holds V1's on the host.
-    Contract(
-        "logits_processors",
-        lambda c: (
-            not c.model_config or not c.model_config.logits_processors or not c.use_v2_model_runner
-        ),
-        "serves custom logits processors only under VLLM_USE_V2_MODEL_RUNNER=0",
-    ),
     # A hybrid prefix hit at a match unit finer than the block asks the runner to copy the block;
     # the block size is aligned only after this check, so every explicit unit is refused.
     Contract(
         "prefix_match_unit",
         lambda c: (
             c.cache_config.prefix_match_unit is None
-            or c.cache_config.mamba_cache_mode != "align"
             or not c.model_config
             or not c.model_config.is_hybrid
         ),
@@ -492,11 +483,6 @@ class Draft:
             raise Refused(
                 "speculative_config.draft_sample_method",
                 "speculative_config.draft_sample_method requires greedy drafting",
-            )
-        if settings.use_heterogeneous_vocab:
-            raise Refused(
-                "speculative_config.use_heterogeneous_vocab",
-                "takes no use_heterogeneous_vocab; a draft model needs the target vocabulary",
             )
         # vLLM's model loader imports the platform, which imports this module.
         from vllm.model_executor.model_loader.utils import get_draft_load_config
@@ -636,6 +622,11 @@ def speculative(config: VllmConfig, section: Section) -> Speculative | None:
             "speculative_config.rejection_sample_method",
             "requires speculative_config.rejection_sample_method=standard",
         )
+    if settings.enable_adaptive_verification:
+        raise Refused(
+            "speculative_config.enable_adaptive_verification",
+            "requires speculative_config.enable_adaptive_verification=false",
+        )
     model = config.model_config
     if model and (
         model.is_hybrid or model.hf_text_config.model_type in ("mamba", "mamba2", "bamba")
@@ -643,15 +634,31 @@ def speculative(config: VllmConfig, section: Section) -> Speculative | None:
         raise Refused(
             "speculative_config", "cannot roll back recurrent state for speculative decoding"
         )
+    if model and model.return_sampling_mask:
+        raise Refused(
+            "return_sampling_mask",
+            "does not support return_sampling_mask with speculative decoding",
+        )
+    if model and model.enable_trace_replay:
+        raise Refused(
+            "enable_trace_replay",
+            "does not support enable_trace_replay with speculative decoding",
+        )
     match method:
         case Method.NGRAM:
             return method
         case Method.SUFFIX:
-            # vLLM's suffix proposer drafts its configured count, which the schedule would shrink.
-            if settings.uses_dynamic_speculative_decoding():
+            if importlib.util.find_spec("arctic_inference") is None:
+                raise ImportError(
+                    "suffix decoding requires arctic-inference (install furiosa-opt-vllm[suffix])"
+                )
+            if (
+                settings.suffix_decoding_corpus_tokens
+                != type(settings).suffix_decoding_corpus_tokens
+            ):
                 raise Refused(
-                    "speculative_config.num_speculative_tokens_per_batch_size",
-                    "takes no num_speculative_tokens_per_batch_size for suffix decoding",
+                    "speculative_config.suffix_decoding_corpus_tokens",
+                    "takes no suffix_decoding_corpus_tokens",
                 )
             return method
         case Method.MODEL:

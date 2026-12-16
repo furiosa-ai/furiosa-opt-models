@@ -6,8 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, TypeAlias, assert_never
 
-import torch
-from vllm.v1.worker.gpu.kv_connector import NO_OP_KV_CONNECTOR
+from vllm.v1.worker.cpu.kv_connector import NO_OP_KV_CONNECTOR
 
 import furiosa_opt_engine as engine
 from furiosa_opt_vllm.additional import Section
@@ -18,17 +17,18 @@ from furiosa_opt_vllm.multimodal import Media
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    import torch
     from vllm.config import VllmConfig
     from vllm.model_executor.layers.pooler.abstract import Pooler
     from vllm.v1.core.sched.output import SchedulerOutput
-    from vllm.v1.worker.gpu.kv_connector import KVConnector
-    from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
+    from vllm.v1.worker.cpu.kv_connector import KVConnector
 
     from furiosa_opt_vllm import lora
     from furiosa_opt_vllm.admission import Speculative
     from furiosa_opt_vllm.generation import Collected
     from furiosa_opt_vllm.request import TokenScores
     from furiosa_opt_vllm.selection import Sampling, Speculation
+    from furiosa_opt_vllm.states import CachedRequestState, InputBatch
 
     # The memory vLLM's sleep mode releases, by the tag vLLM names it with.
     Tag: TypeAlias = Literal["weights", "kv_cache"]
@@ -101,7 +101,6 @@ class Runner:
         self.requests: dict[str, CachedRequestState] = {}
         # req_id -> the logprobs of fixed token IDs the request asks for at its prompt rows.
         self.prompt_scores: dict[str, TokenScores] = {}
-        self.draws: dict[str, dict[int, torch.Tensor]] = {}
         self.pending: tuple[SchedulerOutput, Argmax | Logits] | None = None
         # Greedy steps whose output vLLM has not collected, oldest first.
         self.issued: list[Collected] = []
@@ -121,18 +120,6 @@ class Runner:
             self.input_batch.token_ids_cpu[index, start : start + len(tokens)] = tokens
             self.input_batch.num_tokens_no_spec[index] = start + len(tokens)
         request.output_token_ids.extend(tokens)
-
-    def acknowledge(self, request: CachedRequestState, count: int) -> None:
-        """Restore dropped draws and forget states before the scheduler's confirmed output."""
-        states = self.draws.get(request.req_id, {})
-        if count < len(request.output_token_ids) and request.generator is not None:
-            if (state := states.get(count)) is not None:
-                _ = request.generator.set_state(state)
-        remaining = {position: state for position, state in states.items() if position >= count}
-        if remaining:
-            self.draws[request.req_id] = remaining
-        else:
-            self.draws.pop(request.req_id, None)
 
     @property
     def state(self) -> Decoder:

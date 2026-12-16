@@ -3,8 +3,9 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import TYPE_CHECKING, assert_never, final
 
+import torch
 from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_group
-from vllm.v1.worker.gpu.kv_connector import get_kv_connector
+from vllm.v1.worker.cpu.kv_connector import get_kv_connector
 
 from furiosa_opt_vllm import embedding, generation, load, multimodal, paging, request
 from furiosa_opt_vllm.decoder import Decoder
@@ -16,21 +17,35 @@ from furiosa_opt_vllm.runner import Runner
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
-    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig, KVCacheSpec
     from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 
 @final
 class FuriosaModelRunner(Runner):
+    device: torch.device = torch.device("cpu")
+
     def __init__(self, vllm_config: VllmConfig) -> None:
         super().__init__(vllm_config)
         embedding.configure(self)
 
+    @property
+    def supports_mm_inputs(self) -> bool:
+        return isinstance(self.model, Media)
+
+    def get_model(self) -> Media:
+        if not isinstance(self.model, Media):
+            raise RuntimeError("no media encoder is loaded")
+        return self.model
+
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         load.bind(self, load_dummy_weights=load_dummy_weights)
 
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
         return paging.describe(self)
+
+    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+        return {name: layer.spec for name, layer in paging.describe(self).items()}
 
     def available_memory(self) -> int:
         return paging.available(self)

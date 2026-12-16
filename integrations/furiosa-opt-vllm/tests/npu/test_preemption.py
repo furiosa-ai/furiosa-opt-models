@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from contextlib import AbstractContextManager
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Final
 
 import pytest
 from conftest import leased_llm
@@ -26,8 +26,6 @@ TOPICS: Final = ("the ocean", "volcanoes", "the history of Rome", "how compilers
 # Each prompt and its answer span most of a context.
 ANSWER: Final = 160
 PREEMPTED: Final = "vllm:num_preemptions"
-# vLLM selects V1 for ngram and suffix decoding and on a host without Triton, V2 otherwise.
-RUNNERS: Final = pytest.mark.parametrize("runner", ["0", "1"], ids=["v1", "v2"])
 TOP: Final = 5
 
 
@@ -142,13 +140,9 @@ def test_rejects_errors(late: bool) -> None:
         assert_greedy([2, 2] if late else [2], [near, wrong] if late else [wrong])
 
 
-@RUNNERS
 @pytest.mark.feature("Sampling, logprobs and logit controls")
-def test_keeps_preempted(
-    runner: Literal["0", "1"], prompts: list[list[int]], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_keeps_preempted(prompts: list[list[int]]) -> None:
     """Requests preempted for cache blocks resume with their tokens and keep their greedy answer."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", runner)
     with start() as llm:
         expected = generate(llm, prompts)
         block = llm.llm_engine.vllm_config.cache_config.block_size
@@ -160,13 +154,9 @@ def test_keeps_preempted(
         assert_close(llm, prompts, resumed, expected)
 
 
-@RUNNERS
 @pytest.mark.feature("Sampling, logprobs and logit controls")
-def test_keeps_reset(
-    runner: Literal["0", "1"], prompts: list[list[int]], monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_keeps_reset(prompts: list[list[int]]) -> None:
     """Prefix-cache reset resumes in-flight requests with tokens satisfying the top-five check."""
-    monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", runner)
     # A step holds every request's whole context, so the resumed requests recompute in one.
     with start(budget=CONTEXT * len(TOPICS)) as llm:
         expected = generate(llm, prompts)
