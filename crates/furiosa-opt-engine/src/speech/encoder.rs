@@ -11,9 +11,9 @@ use super::qwen3_tts::{Signal, add, combine, linear, masked, norm_blocks, window
 use crate::{AsyncModule, Function, forward};
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::Biased;
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
-    Attending, Code, Down1, Down2, Down3, Down4, Encoder, Entries, FRAMES, FramePair, GROUPS,
-    Heads, Hidden, HiddenOut, Input, LEAD, Layer, Long, SAMPLES,
-    SAMPLES_A_FRAME as ENCODER_SAMPLES_A_FRAME, Short, Span, Stage, Wide1,
+    Attending, CHANNELS, Code, Down1, Down2, Down3, Down4, Encoder, Entries, FRAMES, FramePair,
+    GROUPS, Heads, Hidden, HiddenOut, Input, LEAD, Layer, Long, SAMPLES,
+    SAMPLES_A_FRAME as ENCODER_SAMPLES_A_FRAME, STRIDES, Short, Span, Stage, Wide1,
 };
 use furiosa_opt_models::modules::language::{DenseGreedy, Greedy};
 use furiosa_opt_models::ops::index::copy;
@@ -124,6 +124,10 @@ async fn spanned<S: Span>(
 ) -> io::Result<Encoded> {
     let live = samples.len().div_ceil(SAMPLES_A_FRAME);
     let live_frames = samples.len().div_ceil(ENCODER_SAMPLES_A_FRAME);
+    let mut lengths = [samples.len(); 4];
+    for index in 1..lengths.len() {
+        lengths[index] = lengths[index - 1].div_ceil(STRIDES[index - 1]);
+    }
     // The first convolution's rows: 16 samples a row, zeros to 64 inputs, after the lead rows.
     let (phases, inputs) = (16, Input::SIZE);
     let mut rows = vec![0u8; (LEAD + S::Rows1::SIZE) * inputs * 2];
@@ -144,28 +148,48 @@ async fn spanned<S: Span>(
     let (rounded0, first) = kept(first)?;
     let mut layers = vec![(0, copy0)];
     let mut rounded_layers = vec![(0, rounded0)];
-    let output: StageOutput<S::Rows1, Down1> =
-        stage(device, &encoder.stage1, wide1, first)
-            .await
-            .map_err(|error| step_failure("SEANet stage 1", error))?;
+    let output: StageOutput<S::Rows1, Down1> = stage(
+        device,
+        &encoder.stage1,
+        wide1,
+        first,
+        (lengths[0], CHANNELS[0]),
+    )
+    .await
+    .map_err(|error| step_failure("SEANet stage 1", error))?;
     layers.extend([(1, output.unit_raw), (3, output.down_raw)]);
     rounded_layers.extend([(1, output.unit_rounded), (3, output.down_rounded)]);
-    let output: StageOutput<S::Rows2, Down2> =
-        stage(device, &encoder.stage2, wide2, rewide(output.down)?)
-            .await
-            .map_err(|error| step_failure("SEANet stage 2", error))?;
+    let output: StageOutput<S::Rows2, Down2> = stage(
+        device,
+        &encoder.stage2,
+        wide2,
+        rewide(output.down)?,
+        (lengths[1], CHANNELS[1]),
+    )
+    .await
+    .map_err(|error| step_failure("SEANet stage 2", error))?;
     layers.extend([(4, output.unit_raw), (6, output.down_raw)]);
     rounded_layers.extend([(4, output.unit_rounded), (6, output.down_rounded)]);
-    let output: StageOutput<S::Rows3, Down3> =
-        stage(device, &encoder.stage3, wide3, rewide(output.down)?)
-            .await
-            .map_err(|error| step_failure("SEANet stage 3", error))?;
+    let output: StageOutput<S::Rows3, Down3> = stage(
+        device,
+        &encoder.stage3,
+        wide3,
+        rewide(output.down)?,
+        (lengths[2], CHANNELS[2]),
+    )
+    .await
+    .map_err(|error| step_failure("SEANet stage 3", error))?;
     layers.extend([(7, output.unit_raw), (9, output.down_raw)]);
     rounded_layers.extend([(7, output.unit_rounded), (9, output.down_rounded)]);
-    let output: StageOutput<S::Frames, Down4> =
-        stage(device, &encoder.stage4, wide4, rewide(output.down)?)
-            .await
-            .map_err(|error| step_failure("SEANet stage 4", error))?;
+    let output: StageOutput<S::Frames, Down4> = stage(
+        device,
+        &encoder.stage4,
+        wide4,
+        rewide(output.down)?,
+        (lengths[3], CHANNELS[3]),
+    )
+    .await
+    .map_err(|error| step_failure("SEANet stage 4", error))?;
     layers.extend([(10, output.unit_raw), (12, output.down_raw)]);
     rounded_layers.extend([(10, output.unit_rounded), (12, output.down_rounded)]);
     let x = output.down;
@@ -219,6 +243,7 @@ async fn stage<R, W, H, D>(
     stage: &Stage<W, H, D>,
     framed: &HbmBuffer,
     x: Wide<R, W>,
+    (length, channels): (usize, usize),
 ) -> io::Result<StageOutput<R, D>>
 where
     R: AxisName + Send + Sync,
@@ -237,6 +262,19 @@ where
     let unit = round_wide(device, &unit_f32).await?;
     let (unit_rounded, unit) = kept(unit)?;
     activate_framed(device, &unit, (framed, LEAD)).await?;
+    // Mimi pads the activated signal with zeros for its last partial stride. The launch's
+    // extra samples contain biases and causal tails, which must not enter the last live frame.
+    let phases = W::SIZE / channels;
+    let padding = length.next_multiple_of(phases) - length;
+    if padding != 0 {
+        let bytes = padding * channels * size_of::<bf16>();
+        let zeros = upload(device, &vec![0u8; bytes]).await?;
+        let start = (LEAD * W::SIZE + length * channels) * size_of::<bf16>();
+        let mut tail = framed
+            .alias(start..start + bytes)
+            .map_err(io::Error::other)?;
+        copy(device, [(&zeros, &mut tail)])?;
+    }
     let (down, down_rounded): (Wide<R, D>, Wide<R, D>) =
         convolve_wide(device, framed, &stage.down, [LEAD - 1, LEAD]).await?;
     let (down_raw, _) = kept(down)?;
