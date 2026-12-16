@@ -819,7 +819,7 @@ pub trait LogitsPlace: DeviceSend {
     const SUPPORTED: bool = false;
 
     /// Allocate the dynamic score buffer before the cache-writing launch.
-    fn allocate(_: &mut Device, _: usize) -> io::Result<Self>
+    fn allocate(_: &mut Device, _: usize) -> io::Result<(Self, HbmBuffer)>
     where
         Self: Sized,
     {
@@ -827,7 +827,7 @@ pub trait LogitsPlace: DeviceSend {
     }
 
     /// Finish a score buffer after its launch was accepted.
-    fn into_logits(self) -> io::Result<HbmTensor>
+    fn into_logits(self, _: HbmBuffer) -> io::Result<HbmTensor>
     where
         Self: Sized,
     {
@@ -852,7 +852,7 @@ impl<P: Place> LogitsPlace for P {}
 impl<Capacity: AxisName, Vocabulary: AxisName> LogitsPlace for LogitsOutput<Capacity, Vocabulary> {
     const SUPPORTED: bool = true;
 
-    fn allocate(device: &mut Device, rows: usize) -> io::Result<Self> {
+    fn allocate(device: &mut Device, rows: usize) -> io::Result<(Self, HbmBuffer)> {
         let capacity = LogitsOutput::<Capacity, Vocabulary>::capacity_rows(rows)?;
         let bytes = capacity
             .checked_mul(Vocabulary::SIZE)
@@ -862,8 +862,8 @@ impl<Capacity: AxisName, Vocabulary: AxisName> LogitsPlace for LogitsOutput<Capa
         LogitsOutput::new(buffer, rows)
     }
 
-    fn into_logits(self) -> io::Result<HbmTensor> {
-        let (buffer, rows) = self.finish_after_launch()?;
+    fn into_logits(self, buffer: HbmBuffer) -> io::Result<HbmTensor> {
+        let (buffer, rows) = self.finish_after_launch(buffer)?;
         Ok(HbmTensor {
             buffer,
             shape: vec![rows, Vocabulary::SIZE],
@@ -1133,7 +1133,7 @@ where
             let tokens: launch::Ids<R::Size> = alias(&staged.tokens, ..)?;
             let mut input: launch::Input<'_, R::Size> = Input::new(tokens, staged.count, &operands);
             let kept = batch.kept().len();
-            let place = R::LogitsPlace::allocate(device, kept)?;
+            let (place, buffer) = R::LogitsPlace::allocate(device, kept)?;
             let place = match batch.adapters() {
                 None => {
                     let slots = (0..<R::Size as Geometry>::LAYERS)
@@ -1163,7 +1163,7 @@ where
                     submit_and_wait(device, root, &mut input, (layers, slots), place)?
                 }
             };
-            place.into_logits()
+            place.into_logits(buffer)
         }
     }
 }

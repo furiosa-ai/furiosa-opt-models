@@ -25,8 +25,8 @@ type ScoreBlocks<V> = Slice<HbmTensor<bf16, Chip, m![ScoreBlockRows, V]>>;
 
 /// A compact BF16 score buffer validated for the selected projection tiles before launch.
 pub struct LogitsOutput<Capacity: AxisName, Vocabulary: AxisName> {
-    buffer: HbmBuffer,
     blocks: ScoreBlocks<Vocabulary>,
+    origin: usize,
     rows: usize,
     capacity_rows: usize,
     _shape: PhantomData<fn() -> (Capacity, Vocabulary)>,
@@ -50,8 +50,9 @@ impl<Capacity: AxisName, Vocabulary: AxisName> DeviceSend for LogitsOutput<Capac
 }
 
 impl<Capacity: AxisName, Vocabulary: AxisName> LogitsOutput<Capacity, Vocabulary> {
-    /// Bind a dynamic score buffer to its host-known live rows and padded projection capacity.
-    pub fn new(buffer: HbmBuffer, rows: usize) -> io::Result<Self> {
+    /// Bind the padded score blocks and return their host allocation owner separately. Only
+    /// the typed blocks belong in a device launch's positional memory arguments.
+    pub fn new(buffer: HbmBuffer, rows: usize) -> io::Result<(Self, HbmBuffer)> {
         if rows == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -85,13 +86,17 @@ impl<Capacity: AxisName, Vocabulary: AxisName> LogitsOutput<Capacity, Vocabulary
             .collect::<Result<Vec<_>, furiosa_opt_std::Error>>()
             .map_err(io::Error::other)?
             .into();
-        Ok(Self {
+        let origin = buffer.addr();
+        Ok((
+            Self {
+                blocks,
+                origin,
+                rows,
+                capacity_rows,
+                _shape: PhantomData,
+            },
             buffer,
-            blocks,
-            rows,
-            capacity_rows,
-            _shape: PhantomData,
-        })
+        ))
     }
 
     /// The padded score-row capacity required by the selected-row projection schedule.
@@ -115,8 +120,8 @@ impl<Capacity: AxisName, Vocabulary: AxisName> LogitsOutput<Capacity, Vocabulary
         Ok(capacity)
     }
 
-    /// Return only live scores after the launch containing this buffer was accepted.
-    pub fn finish_after_launch(self) -> io::Result<(HbmBuffer, usize)> {
+    /// Return live scores from the allocation owner returned by `new`, after the launch ends.
+    pub fn finish_after_launch(self, buffer: HbmBuffer) -> io::Result<(HbmBuffer, usize)> {
         let row_bytes = Vocabulary::SIZE
             .checked_mul(std::mem::size_of::<bf16>())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "logits size overflows"))?;
@@ -128,16 +133,19 @@ impl<Capacity: AxisName, Vocabulary: AxisName> LogitsOutput<Capacity, Vocabulary
             .capacity_rows
             .checked_mul(row_bytes)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "logits size overflows"))?;
+        if buffer.addr() != self.origin || buffer.size() < reserved {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "logits allocation owner does not match the prepared score blocks",
+            ));
+        }
         if bytes > reserved {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "live logits exceed padded capacity",
             ));
         }
-        Ok((
-            self.buffer.alias(..bytes).map_err(io::Error::other)?,
-            self.rows,
-        ))
+        Ok((buffer.alias(..bytes).map_err(io::Error::other)?, self.rows))
     }
 }
 
@@ -335,24 +343,6 @@ impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<W
     }
 }
 
-/// Publish a completed projection through typed blocks, preserving the compact allocation and
-/// row-major selection order. Every projection tile and its origin are multiples of eight rows.
-fn store_score_tile<R: AxisName, V: AxisName>(
-    device: &mut Device,
-    scores: &HbmTensor<bf16, Chip, m![R, V]>,
-    output: &mut ScoreBlocks<V>,
-    row: usize,
-) {
-    const { assert!(R::SIZE.is_multiple_of(8)) };
-    #[unroll]
-    for block in 0..R::SIZE / 8 {
-        let source = scores.view().tile::<m![R], 8, m![R = 8 # R, V]>(block * 8);
-        // SAFETY: this row-major tile contains exactly eight consecutive rows of V scores.
-        let source = unsafe { source.reshape::<Chip, m![ScoreBlockRows, V]>() };
-        source.to_hbm_view(&mut device.tdma, output[row / 8 + block].view_mut());
-    }
-}
-
 impl<Width, V, Capacity, W, B, I, P> ReadoutInto<Width, V, Capacity, LogitsOutput<Capacity, V>, P>
     for Tree<Width, V, W, B, I>
 where
@@ -457,6 +447,24 @@ impl<'a, Capacity: AxisName, R: AxisName>
     }
 }
 
+/// Publish a completed projection through typed blocks, preserving the compact allocation and
+/// row-major selection order. Every projection tile and its origin are multiples of eight rows.
+fn store_score_tile<R: AxisName, V: AxisName>(
+    device: &mut Device,
+    scores: &HbmTensor<bf16, Chip, m![R, V]>,
+    output: &mut ScoreBlocks<V>,
+    row: usize,
+) {
+    const { assert!(R::SIZE.is_multiple_of(8)) };
+    #[unroll]
+    for block in 0..R::SIZE / 8 {
+        let source = scores.view().tile::<m![R], 8, m![R = 8 # R, V]>(block * 8);
+        // Preserve the source's base map: the transfer copies this eight-row window without
+        // changing the original tensor's InSlice extent.
+        source.to_hbm_view(&mut device.tdma, output[row / 8 + block].view_mut());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::Greedy;
@@ -544,7 +552,7 @@ mod tests {
         .await
         .unwrap()
         .into_buffer();
-        let mut output = ScoreTestOutput::new(initial, 41).unwrap();
+        let (mut output, buffer) = ScoreTestOutput::new(initial, 41).unwrap();
         assert_eq!(ScoreTestOutput::capacity_rows(41).unwrap(), 48);
         assert_eq!(output.blocks.len(), 6, "only padded score rows are bound");
 
@@ -573,7 +581,7 @@ mod tests {
         .await
         .unwrap();
 
-        let (buffer, live_rows) = output.finish_after_launch().unwrap();
+        let (buffer, live_rows) = output.finish_after_launch(buffer).unwrap();
         assert_eq!(live_rows, 41);
         let scores = HbmTensor::<bf16, Chip, m![ScoreTestLiveRows, Padded]>::try_from(buffer)
             .unwrap()
@@ -807,7 +815,7 @@ mod tests {
                 .await
                 .unwrap()
                 .into_buffer();
-                let mut output = Scores::new(buffer, selection.len()).unwrap();
+                let (mut output, buffer) = Scores::new(buffer, selection.len()).unwrap();
                 macro_rules! read_tile {
                     ($rows:ty) => {
                         launch(
@@ -832,9 +840,8 @@ mod tests {
                     _ => unreachable!(),
                 }
                 assert_eq!(output.blocks.len(), capacity_rows / 8);
-                let mut reserved = vec![0; output.buffer.size()];
-                output
-                    .buffer
+                let mut reserved = vec![0; buffer.size()];
+                buffer
                     .to_host(&mut device.pdma)
                     .output(&mut reserved[..])
                     .await
@@ -848,7 +855,7 @@ mod tests {
                         ),
                     "score tiles preserve storage outside their padded capacity"
                 );
-                let (buffer, live_rows) = output.finish_after_launch().unwrap();
+                let (buffer, live_rows) = output.finish_after_launch(buffer).unwrap();
                 assert_eq!(live_rows, selection.len());
                 let mut first_read = vec![0; buffer.size()];
                 buffer
@@ -997,7 +1004,7 @@ mod tests {
         .await
         .unwrap()
         .into_buffer();
-        let mut output = Scores::new(buffer, 1).unwrap();
+        let (mut output, buffer) = Scores::new(buffer, 1).unwrap();
         for _ in 0..2 {
             launch(
                 read_selected_score_tile,
@@ -1013,7 +1020,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let (buffer, live_rows) = output.finish_after_launch().unwrap();
+        let (buffer, live_rows) = output.finish_after_launch(buffer).unwrap();
         assert_eq!(live_rows, 1);
         let scores = HbmTensor::<bf16, Chip, m![LiveScoreRows, Padded]>::try_from(buffer)
             .unwrap()
