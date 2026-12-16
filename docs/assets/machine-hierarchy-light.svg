@@ -1,65 +1,67 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 680 320" width="680" height="320" role="img" aria-labelledby="mt md">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 440" width="780" height="440" role="img" aria-labelledby="mt md">
   <title id="mt">RNGD physical machine hierarchy</title>
-  <desc id="md">Nested block diagram of Machine containing Chip and Interconnect; Chip containing Hbm, Dma, and two Clusters; each Cluster containing Switch and four Pes; each Pe containing Sram and TensorUnit with Dpe, Ve, and Te.</desc>
+  <desc id="md">Nested block diagram. Machine holds N chips and an Interconnect (PCIe Gen5 x16, 64 GB/s, sync). Each Chip (2.0 GHz core, 1.0 GHz TCP, 512 slices, 256 MiB DM) holds HBM3 (1.33 TB/s peak, 256 B sector), DMA (TDMA, PDMA, FIFO = 4), and two Clusters. Each Cluster holds a ring Switch and four PEs of 64 slices. Each PE holds per-slice SRAM (512 KiB DM, 64 KiB TRF, 7 KiB VRF) and a shared Main / Sub TensorUnit with DPE (1), VE (1), and TE.</desc>
   <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#48566b"/>
+    </marker>
+    <marker id="arr-soft" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6b7a90"/>
+    </marker>
     <style>
-      .sec { font: 600 11.5px 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #48566b; letter-spacing: 0.01em; }
-      .ttl { font: 600 13.5px 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0b0b0b; }
-      .pill-ttl { font: 600 12px 'Geist', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0b0b0b; }
-      .sub { font: 400 11px 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace; fill: #48566b; }
-      .sub-inv { font: 500 11px 'Geist Mono', ui-monospace, SFMono-Regular, Menlo, monospace; fill: #e2e8f0; }
+      .sec { font: 600 12px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #48566b; }
+      .ttl { font: 600 14px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0b0b0b; }
+      .code { font: 600 13px 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace; fill: #0b0b0b; }
+      .sub { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #566378; }
+      .ttl-inv { font: 600 14px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #ffffff; }
+      .sub-inv { font: 400 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #cbd5e1; }
+      .pill { font: 600 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0b0b0b; }
+      .chip { font: 500 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #0b0b0b; }
+      .edge { font: 500 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #48566b; }
+      .edge-soft { font: 500 11.5px Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; fill: #5b687c; }
     </style>
   </defs>
 
-  <!-- Machine outer container -->
-  <rect x="0.5" y="0.5" width="679" height="319" rx="5" fill="#f7f9fc" stroke="#c4ccd9"/>
-  <text x="16" y="23" class="sec">Machine · chips = N</text>
+  <!-- Machine -->
+  <rect x="2" y="2" width="776" height="436" rx="8" fill="#f7f9fc" stroke="#d4dbe6" stroke-width="1.25"/>
+  <text x="22" y="28" class="sec">Machine · N chips</text>
 
-  <!-- Left main: Chip -->
-  <rect x="16.5" y="36.5" width="504" height="267" rx="4" fill="#f0f3f8" stroke="#d4dbe6"/>
-  <text x="30" y="57" class="sec">Chip · 2.0 GHz · 512 slices · 256 MiB DM</text>
+  <!-- Chip -->
+  <rect x="22" y="42" width="736" height="308" rx="8" fill="#eef2f8" stroke="#d4dbe6" stroke-width="1.25"/>
+  <text x="38" y="66" class="sec">Chip · 2.0 GHz core · 1.0 GHz TCP · 512 slices · 256 MiB DM</text>
+  <rect x="38" y="80" width="344" height="56" rx="6" fill="#ffffff" stroke="#bcc6d4" stroke-width="1.25"/>
+  <text x="210.0" y="106" text-anchor="middle" class="ttl">HBM3</text>
+  <text x="210.0" y="124" text-anchor="middle" class="sub">1.33 TB/s peak · 256 B sector</text>
+  <rect x="398" y="80" width="344" height="56" rx="6" fill="#ffffff" stroke="#bcc6d4" stroke-width="1.25"/>
+  <text x="570.0" y="106" text-anchor="middle" class="ttl">DMA</text>
+  <text x="570.0" y="124" text-anchor="middle" class="sub">TDMA · PDMA · FIFO = 4</text>
 
-  <!-- Chip top row: Hbm + Dma -->
-  <rect x="30.5" y="69.5" width="296" height="50" rx="3" fill="#ffffff" stroke="#d4dbe6"/>
-  <text x="178.5" y="90" text-anchor="middle" class="ttl">Hbm</text>
-  <text x="178.5" y="108" text-anchor="middle" class="sub">peak · stream · gather · mixed_rw</text>
+  <!-- Cluster -->
+  <rect x="38" y="152" width="704" height="182" rx="8" fill="#f7f9fc" stroke="#d4dbe6" stroke-width="1.25"/>
+  <text x="54" y="176" class="sec">Cluster × 2</text>
+  <rect x="610" y="160" width="116" height="24" rx="4" fill="#eef2f8" stroke="#cbd3e0" stroke-width="1"/>
+  <text x="668.0" y="176.0" text-anchor="middle" class="chip">Switch · ring</text>
 
-  <rect x="338.5" y="69.5" width="168" height="50" rx="3" fill="#ffffff" stroke="#d4dbe6"/>
-  <text x="422.5" y="90" text-anchor="middle" class="ttl">Dma</text>
-  <text x="422.5" y="108" text-anchor="middle" class="sub">tdma · pdma · fifo = 4</text>
+  <!-- PE -->
+  <rect x="54" y="190" width="672" height="128" rx="8" fill="#eef2f8" stroke="#d4dbe6" stroke-width="1.25"/>
+  <text x="70" y="214" class="sec">PE × 4 / cluster · 64 slices</text>
+  <rect x="70" y="228" width="280" height="74" rx="6" fill="#ffffff" stroke="#bcc6d4" stroke-width="1.25"/>
+  <text x="210" y="260" text-anchor="middle" class="ttl">SRAM (per slice)</text>
+  <text x="210" y="279" text-anchor="middle" class="sub">512 KiB DM · 64 KiB TRF · 7 KiB VRF</text>
+  <rect x="366" y="228" width="344" height="74" rx="6" fill="#1e232b" stroke="#1e232b" stroke-width="1.25"/>
+  <text x="382" y="250" class="sub-inv">TensorUnit · Main / Sub (shared)</text>
+  <rect x="380" y="262" width="98" height="26" rx="4" fill="#ffffff"/>
+  <text x="429.0" y="279.0" text-anchor="middle" class="pill">DPE (1)</text>
+  <rect x="489" y="262" width="98" height="26" rx="4" fill="#ffffff"/>
+  <text x="538.0" y="279.0" text-anchor="middle" class="pill">VE (1)</text>
+  <rect x="598" y="262" width="98" height="26" rx="4" fill="#ffffff"/>
+  <text x="647.0" y="279.0" text-anchor="middle" class="pill">TE</text>
 
-  <!-- Cluster inside Chip -->
-  <rect x="30.5" y="131.5" width="476" height="158" rx="4" fill="#f7f9fc" stroke="#c4ccd9"/>
-  <text x="44" y="155" class="sec">Cluster × 2</text>
-
-  <!-- Switch inside Cluster -->
-  <rect x="366.5" y="139.5" width="126" height="24" rx="3" fill="#ffffff" stroke="#d4dbe6"/>
-  <text x="429.5" y="155.5" text-anchor="middle" class="sub">Switch · ring</text>
-
-  <!-- Pe inside Cluster -->
-  <rect x="44.5" y="173.5" width="448" height="102" rx="3" fill="#ffffff" stroke="#d4dbe6"/>
-  <text x="58" y="193" class="sec">Pe × 4 / cluster · 64 slices · 34 MiB code</text>
-
-  <!-- Sram (left) + TensorUnit (right) inside Pe -->
-  <rect x="58.5" y="204.5" width="156" height="58" rx="3" fill="#f0f3f8" stroke="#d4dbe6"/>
-  <text x="136.5" y="229" text-anchor="middle" class="ttl">Sram</text>
-  <text x="136.5" y="247" text-anchor="middle" class="sub">dm · trf · vrf</text>
-
-  <rect x="226.5" y="204.5" width="252" height="58" rx="3" fill="#1e232b" stroke="#1e232b"/>
-  <text x="238.5" y="221.5" class="sub-inv">TensorUnit · Main / Sub</text>
-
-  <rect x="238.5" y="230.5" width="70" height="23" rx="2.5" fill="#ffffff"/>
-  <text x="273.5" y="246" text-anchor="middle" class="pill-ttl">Dpe</text>
-
-  <rect x="317.5" y="230.5" width="70" height="23" rx="2.5" fill="#ffffff"/>
-  <text x="352.5" y="246" text-anchor="middle" class="pill-ttl">Ve</text>
-
-  <rect x="396.5" y="230.5" width="70" height="23" rx="2.5" fill="#ffffff"/>
-  <text x="431.5" y="246" text-anchor="middle" class="pill-ttl">Te</text>
-
-  <!-- Right side: Interconnect -->
-  <rect x="532.5" y="36.5" width="131" height="267" rx="4" fill="#ffffff" stroke="#c4ccd9"/>
-  <text x="598" y="156" text-anchor="middle" class="ttl">Interconnect</text>
-  <text x="598" y="176" text-anchor="middle" class="sub">PCIe link</text>
-  <text x="598" y="193" text-anchor="middle" class="sub">rate · sync</text>
+  <!-- Interconnect -->
+  <rect x="22" y="366" width="736" height="52" rx="6" fill="#ffffff" stroke="#bcc6d4" stroke-width="1.25"/>
+  <text x="42" y="397" class="ttl">Interconnect</text>
+  <rect x="528" y="380" width="108" height="24" rx="4" fill="#eef2f8" stroke="#cbd3e0" stroke-width="1"/>
+  <text x="582.0" y="396.0" text-anchor="middle" class="chip">PCIe Gen5 ×16</text>
+  <rect x="646" y="380" width="96" height="24" rx="4" fill="#eef2f8" stroke="#cbd3e0" stroke-width="1"/>
+  <text x="694.0" y="396.0" text-anchor="middle" class="chip">64 GB/s · sync</text>
 </svg>
