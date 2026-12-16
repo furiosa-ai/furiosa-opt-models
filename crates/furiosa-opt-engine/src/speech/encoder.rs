@@ -17,15 +17,14 @@ use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
 };
 use furiosa_opt_models::modules::language::Greedy;
 use furiosa_opt_models::ops::index::copy;
-use furiosa_opt_models::ops::index::gather::{Gather, RowStorage, Rows};
+use furiosa_opt_models::ops::index::gather::Gather;
 use furiosa_opt_models::ops::linear::{Affine, Linear, Unrounded};
 use furiosa_opt_models::ops::pointwise::activation::{Exp, ExpBelow, Gelu, Relu};
 use furiosa_opt_models::ops::pointwise::cast::Cast;
 use furiosa_opt_models::ops::pointwise::multiply::{Divide, Multiply, Subtract};
 use furiosa_opt_models::ops::reduction::Argmax;
-use furiosa_opt_models::tensor::axis;
 use furiosa_opt_models::tensor::form::Weight;
-use furiosa_opt_models::tensor::memory::{alias, blocks};
+use furiosa_opt_models::tensor::memory::alias;
 use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -34,9 +33,6 @@ use std::ops::Range;
 
 /// FP32 rows of `W` channels.
 type Wide<R, W> = HbmTensor<f32, Chip, m![R, W]>;
-
-/// Eight contiguous codec rows match the streamed projection's row packet geometry.
-type CodeRows = axis::Rows<8>;
 
 #[derive(Debug)]
 struct StepFailure {
@@ -604,37 +600,19 @@ async fn pick<S: Span>(
     rows: Signal<S::Coded, Code>,
     ranks: &HbmTensor<i32, Chip, m![Entries]>,
 ) -> io::Result<Vec<i32>> {
-    const {
-        assert!(S::Coded::SIZE.is_multiple_of(CodeRows::SIZE));
-    }
-    let rows = blocks::<Signal<CodeRows, Code>>(
-        rows.into_buffer(),
-        CodeRows::SIZE * Code::SIZE * size_of::<bf16>(),
-    )?;
+    let input: Spread<Code, Symbol<S::Coded>> = rows.to_dm(&mut device.tdma);
     let head = Greedy::new(
         Affine::new(&codebook.weight, &codebook.bias),
         Argmax::<Entries, Chip, _>::new(ranks),
     );
-    let mut selected = Vec::with_capacity(S::Coded::SIZE);
-    for rows in rows {
-        let buffer = rows.into_buffer();
-        let bytes_per_row = Code::SIZE * size_of::<bf16>();
-        let storage: RowStorage<Code, bf16> = (0..CodeRows::SIZE)
-            .map(|row| alias(&buffer, row * bytes_per_row..(row + 1) * bytes_per_row))
-            .collect::<io::Result<_>>()?;
-        let mut input = Rows::<bf16, Code, CodeRows>::new(device, &storage).await?;
-        let indices = Function::new(&head, forward)
-            .forward(device, (), &mut (), &mut input)
-            .await?;
-        selected.extend(
-            indices
-                .to_host::<m![CodeRows]>(&mut device.pdma)
-                .await
-                .map_err(io::Error::other)?
-                .into_vec(),
-        );
-    }
-    Ok(selected)
+    let selected = Function::new(&head, forward)
+        .forward(device, (), &mut (), &input)
+        .await?;
+    selected
+        .to_host::<m![{ Symbol<S::Coded> }]>(&mut device.pdma)
+        .await
+        .map(|indices| indices.into_vec())
+        .map_err(io::Error::other)
 }
 
 async fn upload(device: &mut Device, bytes: &[u8]) -> io::Result<HbmBuffer> {
