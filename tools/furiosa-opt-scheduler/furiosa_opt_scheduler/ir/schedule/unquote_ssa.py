@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from . import ssa
 from .format import render_tensor_type, tensor_alias
 from .ssa import SsaSchedule, SsaStep, SsaTensor, ValId
+from .ssa_types import InputTyping, fold_moves, op_type_args, pack_items
 
 __all__ = ["SsaPrinter", "unquote_ssa"]
 
@@ -23,6 +24,7 @@ class SsaPrinter:
     val_name: PyMapping[ValId, str]
     val_alias: PyMapping[ValId, str]
     produced: frozenset[ValId]
+    typing: InputTyping
 
     @staticmethod
     def indent(lines: Iterable[str]) -> tuple[str, ...]:
@@ -89,13 +91,12 @@ class SsaPrinter:
                 al = f"{al}{vid}"
             used_aliases.add(al)
             val_alias[vid] = al
-        return cls(schedule, tuple(axes), axis_range, val_name, val_alias, frozenset(produced))
-
-    def pack(self, items: tuple[str, ...]) -> str:
-        return "()" if not items else items[0] if len(items) == 1 else f"({', '.join(items)})"
+        prod = frozenset(produced)
+        typing = InputTyping.of(schedule, val_alias, prod)
+        return cls(schedule, tuple(axes), axis_range, val_name, val_alias, prod, typing)
 
     def pack_vals(self, vals: tuple[ValId, ...]) -> str:
-        return self.pack(tuple(self.val_name[v] for v in vals))
+        return pack_items(tuple(self.val_name[v] for v in vals))
 
     def format_index(self, idx: ssa.LoopIndex) -> str:
         match idx:
@@ -116,41 +117,12 @@ class SsaPrinter:
             return self.axis_range[step.axis]
         return f"{self.format_index(step.start)}..{self.format_index(step.end)}"
 
-    def init_expr(self, vid: ValId) -> str:
-        return (
-            self.val_name[vid] if vid in self.produced
-            else f"s.empty::<mapping::{self.val_alias[vid]}>()"
-        )  # fmt: skip
-
-    @staticmethod
-    def val_uses(steps: tuple[SsaStep, ...]) -> dict[ValId, int]:
-        counts: dict[ValId, int] = {}
-        for st in steps:
-            match st:
-                case ssa.OpStep():
-                    for a in st.args:
-                        if isinstance(a, ssa.TensorRef):
-                            counts[a.val] = counts.get(a.val, 0) + 1
-                case ssa.FoldStep():
-                    for c in st.carries:
-                        counts[c.init] = counts.get(c.init, 0) + 1
-                    for k, v in SsaPrinter.val_uses(st.body).items():
-                        counts[k] = counts.get(k, 0) + v
-                case ssa.BranchStep():
-                    for v in st.inputs:
-                        counts[v] = counts.get(v, 0) + 1
-                    for k, v in SsaPrinter.val_uses((*st.then_body, *st.else_body)).items():
-                        counts[k] = counts.get(k, 0) + v
-        return counts
-
     def emit_op(self, step: ssa.OpStep, move_map: PyMapping[ValId, ValId]) -> str:
         if step.op == "Empty" and len(step.outs) == 1:
             vid = step.outs[0]
             return f"let {self.val_name[vid]} = s.empty::<mapping::{self.val_alias[vid]}>();"
-        const_vals = tuple(v for _, v in step.const_args)
-        dst_vals = tuple(f"mapping::{self.val_alias[v]}" for v in step.outs)
-        dst_ty = () if not dst_vals else (self.pack(dst_vals),)
-        ctor = f"{step.op}::<{', '.join((*const_vals, *dst_ty, step.method.format_rust()))}>::new()"
+        targs = op_type_args(step, self.typing.val_type)
+        ctor = f"{step.op}::<{', '.join(targs)}>::new()" if targs else f"{step.op}::new()"
         args = tuple(
             self.format_index(a.index) if isinstance(a, ssa.IndexRef)
             else (
@@ -160,7 +132,7 @@ class SsaPrinter:
             )
             for a in step.args
         )  # fmt: skip
-        call = f"s.op({ctor}, {self.pack(args)});"
+        call = f"s.op({ctor}, {pack_items(args)});"
         return f"let {self.pack_vals(step.outs)} = {call}" if step.outs else call
 
     def emit_steps(
@@ -175,14 +147,20 @@ class SsaPrinter:
                 case ssa.FoldStep():
                     ax_ty = f"Tile<{st.axis}, {st.tile}>" if st.tile is not None else st.axis
                     rng, cs = self.format_range(st), st.carries
-                    init_s = self.pack(tuple(self.init_expr(c.init) for c in cs))
+                    for c in cs:
+                        if c.init not in self.produced:
+                            al = self.val_alias[c.init]
+                            lines.append(
+                                f"let {self.val_name[c.init]} = s.empty::<mapping::{al}>();"
+                            )
+                    init_s = self.pack_vals(tuple(c.init for c in cs))
                     param_s = self.pack_vals(tuple(c.param for c in cs)) if cs else "_"
                     prefix = f"let {self.pack_vals(tuple(c.out for c in cs))} = " if cs else ""
-                    uses = self.val_uses(st.body)
-                    inner_moves = {c.param: c.result for c in cs if uses.get(c.param, 0) == 1}
-                    body = self.emit_steps(st.body, inner_moves)
+                    body = self.emit_steps(st.body, fold_moves(st))
                     tail = (self.pack_vals(tuple(c.result for c in cs)),) if cs else ()
-                    hd = f"{prefix}s.fold::<{ax_ty}>({rng}, {init_s}, |s, {st.var}, {param_s}| {{"
+                    hd = (
+                        f"{prefix}s.fold::<{ax_ty}, _>({rng}, {init_s}, |s, {st.var}, {param_s}| {{"
+                    )
                     lines.extend((hd, *self.indent((*body, *tail)), "});"))
                 case ssa.BranchStep():
                     rng, inp_s, ms = self.axis_range[st.axis], self.pack_vals(st.inputs), st.merges
@@ -192,7 +170,7 @@ class SsaPrinter:
                     else_b = self.emit_steps(st.else_body, moves)
                     then_t = (self.pack_vals(tuple(m.then_val for m in ms)),) if ms else ()
                     else_t = (self.pack_vals(tuple(m.else_val for m in ms)),) if ms else ()
-                    lines.append(f"{prefix}s.branch::<{st.axis}>(")
+                    lines.append(f"{prefix}s.branch::<{st.axis}, _>(")
                     lines.extend(self.indent((
                         f"{rng},", f"{st.threshold},", f"{inp_s},",
                         f"|s, {arm_p}| {{", *self.indent((*then_b, *then_t)), "},",
@@ -203,32 +181,46 @@ class SsaPrinter:
 
     def emit(self) -> str:
         """Unquotes `self.schedule` into standalone 4-method `Sequencer` Rust source."""
+        leaf = self.schedule.family.rsplit("::", 1)[-1]
+        allow = (
+            "#![allow(unused_imports, unused_variables, "
+            "clippy::too_many_arguments, clippy::type_complexity)]"
+        )
+        hdr = (
+            "// @generated by furiosa-opt-scheduler",
+            allow,
+            "",
+            f"use crate::models::{leaf}::*;",
+            "use crate::ops::prelude::*;",
+            "use crate::schedule::prelude::*;",
+            "use furiosa_opt_std::prelude::*;",
+            "use crate::ops::prelude::ClusterSwap;",
+            "",
+        )
         decls = tuple(
             f"pub type {self.val_alias[v]} = {self.render_ssa_tensor(t)};"
             for v, t in sorted(self.schedule.tensors.items())
         )
-        m_body = self.indent(("use furiosa_opt_std::prelude::*;", *decls))
+        m_body = self.indent(("use super::*;", *decls))
         mod_lines = ("pub mod mapping {", *m_body, "}", "") if decls else ()
+        generics = ", ".join(("S: Sequencer", *self.typing.type_params))
         in_p = tuple(
-            f"{self.val_name[v]}: Handle<S, mapping::{self.val_alias[v]}>"
+            f"{self.val_name[v]}: Handle<S, {self.typing.val_type[v]}>"
             for v in self.schedule.inputs
         )
         params = ("s: &mut S", *(f"{self.axis_range[a]}: Range<{a}>" for a in self.axes), *in_p)
-        out_tys = tuple(f"Handle<S, mapping::{self.val_alias[v]}>" for v in self.schedule.outputs)
-        ret = f" -> {self.pack(out_tys)}" if out_tys else ""
-        p_l = self.indent(f"{p}," for p in params)
-        sig = (
-            (f"pub fn forward<S: Sequencer>({', '.join(params)}){ret} {{",)
-            if len(params) <= 2
-            else ("pub fn forward<S: Sequencer>(", *p_l, f"){ret} {{")
-        )
+        out_tys = tuple(f"Handle<S, {self.typing.val_type[v]}>" for v in self.schedule.outputs)
+        ret = f" -> {pack_items(out_tys)}" if out_tys else ""
+        bounds = (*self.typing.param_bounds, *self.typing.op_bounds)
+        where_l = ("where", *self.indent(f"{b}," for b in bounds), "{") if bounds else ("{",)
+        if len(params) <= 2 and not bounds:
+            sig = (f"pub fn forward<{generics}>({', '.join(params)}){ret} {{",)
+        else:
+            p_l = self.indent(f"{p}," for p in params)
+            sig = (f"pub fn forward<{generics}>(", *p_l, f"){ret}", *where_l)
         body = self.emit_steps(self.schedule.body)
         tail = (self.pack_vals(self.schedule.outputs),) if self.schedule.outputs else ()
-        lines = (
-            "// @generated by furiosa-opt-scheduler", "", *mod_lines, *sig,
-            *self.indent((*body, *tail)), "}",
-        )  # fmt: skip
-        return "\n".join(lines) + "\n"
+        return "\n".join((*hdr, *mod_lines, *sig, *self.indent((*body, *tail)), "}")) + "\n"
 
 
 def unquote_ssa(schedule: SsaSchedule) -> str:

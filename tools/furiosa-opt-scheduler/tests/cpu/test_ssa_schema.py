@@ -661,15 +661,15 @@ def test_to_ssa_round_trips_interleaved_args_scaled_layouts_and_rewrites() -> No
             OpStep(
                 id=StepId(0),
                 op="TileLoad",
-                const_args=(("Cap", "RowCap"), ("Tile", "RowTile")),
+                const_args=(("Tile", "HbmTile<RowCap, RowTile, m![Hidden]>"),),
                 method=TdmaMethod(),
                 args=(TensorRef(val=ValId(0)), IndexRef(index=Loop(var="t", off=0))),
                 outs=(ValId(4),),
             ),
             OpStep(
                 id=StepId(1),
-                op="Normalize",
-                const_args=(("K", "Hidden"),),
+                op="Transfer",
+                const_args=(),
                 method=DirectMethod(tu=Tu.MAIN),
                 args=(TensorRef(val=ValId(4)), TensorRef(val=ValId(1))),
                 outs=(ValId(5),),
@@ -677,7 +677,7 @@ def test_to_ssa_round_trips_interleaved_args_scaled_layouts_and_rewrites() -> No
             OpStep(
                 id=StepId(2),
                 op="TileStore",
-                const_args=(("Cap", "RowCap"), ("Tile", "RowTile")),
+                const_args=(("Tile", "HbmTile<RowCap, RowTile, m![Hidden]>"), ("View", "()")),
                 method=TdmaMethod(),
                 args=(
                     TensorRef(val=ValId(3)),
@@ -706,7 +706,10 @@ def test_to_ssa_round_trips_interleaved_args_scaled_layouts_and_rewrites() -> No
     assert isinstance(rt_fold, FoldStep)
     store_op = rt_fold.body[2]
     assert isinstance(store_op, OpStep)
-    assert store_op.const_args == (("Cap", "RowCap"), ("Tile", "RowTile"))
+    assert store_op.const_args == (
+        ("Tile", "HbmTile<RowCap, RowTile, m![Hidden]>"),
+        ("View", "()"),
+    )
     assert [type(a) for a in store_op.args] == [TensorRef, IndexRef, TensorRef]
 
     shifted = rw.apply(legacy, rw.ModuloShift(bind="x_dm", offset=1, axis="Row", require_exit=True))
@@ -732,9 +735,12 @@ def test_to_ssa_round_trips_interleaved_args_scaled_layouts_and_rewrites() -> No
     assert isinstance(out_ssa.tensors[ValId(5)], HbmTensor)
 
     rs = unquote_ssa(out_ssa)
-    assert "pub fn forward<S: Sequencer>(" in rs
+    assert "pub fn forward<S: Sequencer, I0, I1>(" in rs
     assert "s.empty::<mapping::" in rs
-    assert "s.fold::<Tile<Row, 128>>(rows.start..rows.end - 1," in rs
+    assert "TileLoad::<HbmTile<RowCap, RowTile, m![Hidden]>, mapping::" in rs
+    assert "Transfer::<mapping::" in rs
+    assert "TileStore::<HbmTile<RowCap, RowTile, m![Hidden]>, (), Tdma>::new()" in rs
+    assert "s.fold::<Tile<Row, 128>, _>(rows.start..rows.end - 1," in rs
     assert "rows.start" in rs and "t + 1" in rs and "rows.end - 1" in rs
     assert "(&x_dm, &w_fp8)" in rs
     assert "Direct<Sub>" in rs
@@ -753,4 +759,4 @@ def test_to_ssa_round_trips_interleaved_args_scaled_layouts_and_rewrites() -> No
     assert isinstance(branch_ssa.body[0], BranchStep)
     assert len(branch_ssa.body[0].merges) == 1
     assert branch_ssa.outputs == (branch_ssa.body[0].merges[0].out,)
-    assert "s.branch::<Row>(" in unquote_ssa(branch_ssa)
+    assert "s.branch::<Row, _>(" in unquote_ssa(branch_ssa)

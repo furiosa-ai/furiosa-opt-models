@@ -370,13 +370,19 @@ def test_unquote_ssa_emits_clean_four_method_sequencer_rust() -> None:
         body=(tiled_branch,),
     )
     src = unquote_ssa(ssa)
-    assert "pub fn forward<S: Sequencer>(" in src
-    assert "Handle<S, mapping::" in src
+    assert "use crate::models::block::*;" in src
+    assert "use crate::ops::prelude::*;" in src
+    assert "use crate::schedule::prelude::*;" in src
+    assert "pub fn forward<S: Sequencer, I0, I1>(" in src
+    assert "Handle<S, I0>" in src and "Handle<S, mapping::" in src
+    assert "I0: TensorDesc," in src and "I1: TensorDesc," in src
     assert "Range<Row>" in src and "Range<Layer>" in src
     assert "s.empty::<mapping::" in src
-    assert "s.op(" in src
-    assert "s.fold::<Layer>(layers.start..layers.end - 1," in src
-    assert "s.branch::<Row>(" in src
+    assert "s.op(Load::<16>::new()," in src
+    assert "s.op(Linear::<128>::new()," in src
+    assert "s.op(FastLinear::new()," in src
+    assert "s.fold::<Layer, _>(layers.start..layers.end - 1," in src
+    assert "s.branch::<Row, _>(" in src
     assert "(&x_hbm, l)" in src
     assert "l + 1" in src
     assert "rows.start" in src

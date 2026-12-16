@@ -76,7 +76,13 @@ class OpRole(StrEnum):
 class OpKind(StrEnum):
     """Typed dispatch kind parsed once from the schedule op head."""
 
-    CONTRACT, TRANSFER, OTHER = "Contract", "Transfer", "Other"
+    CONTRACT, TRANSFER, TILE_LOAD, TILE_STORE, OTHER = (
+        "Contract",
+        "Transfer",
+        "TileLoad",
+        "TileStore",
+        "Other",
+    )
 
     @classmethod
     def parse(cls, op: str) -> OpKind:
@@ -85,6 +91,10 @@ class OpKind(StrEnum):
             return cls.CONTRACT
         if head == cls.TRANSFER.value:
             return cls.TRANSFER
+        if head == cls.TILE_LOAD.value:
+            return cls.TILE_LOAD
+        if head == cls.TILE_STORE.value:
+            return cls.TILE_STORE
         return cls.OTHER
 
 
