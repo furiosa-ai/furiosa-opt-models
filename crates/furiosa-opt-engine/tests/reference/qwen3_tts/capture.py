@@ -146,7 +146,9 @@ def capture_encoder(model: Any, audio: np.ndarray, destination: Path) -> torch.T
                 hook.remove()
         return {name: values[0] for name, values in seen.items()}, encoded
 
-    f32, encoded = run()
+    # The independent FP32 run supplies the codebook-disagreement oracle. Its intermediate
+    # activations are not assertion inputs, so retain only the BF16 stage expectations below.
+    _, encoded = run()
     tokenizer.model.to(dtype=torch.bfloat16)
     try:
         bf16, encoded_bf16 = run()
@@ -154,8 +156,6 @@ def capture_encoder(model: Any, audio: np.ndarray, destination: Path) -> torch.T
         tokenizer.model.to(dtype=torch.float32)
 
     stages = {"audio": torch.from_numpy(audio)}
-    for name, value in f32.items():
-        stages[name] = value.squeeze(0).float() if name == "transformer" else rows(value).float()
     for name, value in bf16.items():
         stages[f"{name}_bf16"] = (
             value.squeeze(0).to(torch.bfloat16)
