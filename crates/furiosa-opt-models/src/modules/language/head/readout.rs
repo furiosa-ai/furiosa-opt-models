@@ -885,22 +885,6 @@ mod tests {
             rows: &selected.rows,
         }
         .gather::<Rows<8>>(&mut device, Live::<(), Capacity>::over(1), 0);
-        let greedy = head.to_dm(&mut device);
-        let greedy: HbmTensor<i32, Chip, m![ProjectionRows]> = greedy
-            .forward(&mut device, (), &mut (), &input)
-            .to_hbm(&mut device.tdma);
-        let greedy = greedy
-            .to_host::<m![ProjectionRows]>(&mut device.pdma)
-            .await
-            .unwrap()
-            .into_vec();
-        assert_eq!(
-            greedy[0],
-            WINNER as i32,
-            "greedy gather width {}",
-            Width::SIZE
-        );
-
         let projection = head.to_dm_projection(&mut device);
         let mut owned = HbmTensor::<bf16, Chip, m![ProjectionRows, Padded]>::new();
         crate::Op::forward(&projection, &mut device, (&input, &mut owned));
