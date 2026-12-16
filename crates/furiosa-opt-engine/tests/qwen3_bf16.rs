@@ -523,6 +523,8 @@ fn qwen3_model_returns_the_body_rows() {
 
 /// Compare FP8 and BF16 hidden rows at selected history-panel boundaries.
 fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[usize]) {
+    let capture_after_first_layer =
+        std::env::var_os("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some();
     let observation_labels: Vec<_> = panel_boundaries
         .iter()
         .flat_map(|&boundary| {
@@ -622,7 +624,12 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
             let partial_rows = token_count % pool.block;
             let bytes = complete_blocks * pool.bytes + partial_rows * pool.format.strides[0];
             let mut pages = Vec::with_capacity(cache.layers().len());
-            for layer in cache.layers() {
+            let capture_after_first_layer =
+                std::env::var_os("FURIOSA_OPT_CAPTURE_AFTER_FIRST_LAYER").is_some();
+            for (index, layer) in cache.layers().enumerate() {
+                if capture_after_first_layer && index > 0 {
+                    break;
+                }
                 let mut page = vec![0; bytes];
                 layer
                     .slice(.., 0..bytes)
@@ -769,6 +776,21 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
             "FP8/BF16 hidden comparison: boundary={boundary}, decode_step={decode_step}, token={}, cosine={cosine}, relative_l2={relative_l2}",
             boundary + decode_step - 1
         );
+        if capture_after_first_layer {
+            let first_differences = actual
+                .iter()
+                .zip(reference)
+                .enumerate()
+                .filter_map(|(index, (&actual, &reference))| {
+                    (actual != reference).then_some((index, actual, reference))
+                })
+                .take(8)
+                .collect::<Vec<_>>();
+            eprintln!(
+                "layer-0 output capture: token={}, first differing (index, FP8, BF16) values={first_differences:?}",
+                boundary + decode_step - 1
+            );
+        }
         assert!(
             cosine.is_finite() && relative_l2.is_finite() && cosine >= 0.999 && relative_l2 <= 0.05,
             "token {}, panel boundary {boundary}, decode step {decode_step}: cosine {cosine}, relative L2 {relative_l2}, FP8 sample {:?}, BF16 sample {:?}",
