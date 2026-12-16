@@ -69,8 +69,8 @@ fn main() -> pyo3_stub_gen::Result<()> {
                 // not discover exceptions created by `pyo3::create_exception!`.
                 text = patch(
                     text,
-                    "\n__all__ = [",
-                    "\n__all__ = [\n    \"NoMediaEncoderError\",",
+                    "\n    \"LoadOptions\",",
+                    "\n    \"LoadOptions\",\n    \"NoMediaEncoderError\",",
                 );
                 text = patch(
                     text,
