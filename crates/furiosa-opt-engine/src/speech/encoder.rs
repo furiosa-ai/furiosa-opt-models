@@ -24,8 +24,9 @@ use furiosa_opt_models::ops::pointwise::activation::{Exp, ExpBelow, Gelu, Relu};
 use furiosa_opt_models::ops::pointwise::cast::Cast;
 use furiosa_opt_models::ops::pointwise::multiply::{Divide, Multiply, Subtract};
 use furiosa_opt_models::ops::reduction::Argmax;
+use furiosa_opt_models::tensor::axis;
 use furiosa_opt_models::tensor::form::Weight;
-use furiosa_opt_models::tensor::memory::alias;
+use furiosa_opt_models::tensor::memory::{alias, blocks};
 use furiosa_opt_models::tensor::parallel::Chip;
 use furiosa_opt_std::prelude::*;
 use std::io;
@@ -35,25 +36,8 @@ use std::ops::Range;
 /// FP32 rows of `W` channels.
 type Wide<R, W> = HbmTensor<f32, Chip, m![R, W]>;
 
-/// A span's dynamically selected codec rows, named as a row axis for dense projection.
-struct CodedRows<S>(PhantomData<S>);
-
-impl<S> Clone for CodedRows<S> {
-    fn clone(&self) -> Self {
-        Self(PhantomData)
-    }
-}
-
-impl<S> std::fmt::Debug for CodedRows<S> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("CodedRows")
-    }
-}
-
-impl<S: Span> AxisName for CodedRows<S> {
-    const NAME: Ident = Ident::new("CodedRows");
-    const SIZE: usize = S::Coded::SIZE;
-}
+/// Eight contiguous codec rows match the streamed projection's row packet geometry.
+type CodeRows = axis::Rows<8>;
 
 #[derive(Debug)]
 struct StepFailure {
@@ -574,7 +558,7 @@ async fn quantize<S: Span>(
     let mut codes = vec![[0i32; GROUPS]; live];
     let [semantic, acoustic] = &encoder.projections;
     let projected: Signal<S::Coded, Code> = linear(device, semantic, latents).await?;
-    let picks = pick::<S>(device, &encoder.codebooks[0], &projected, ranks).await?;
+    let picks = pick::<S>(device, &encoder.codebooks[0], projected, ranks).await?;
     for (frame, &code) in codes.iter_mut().zip(&picks) {
         frame[0] = code;
     }
@@ -586,7 +570,7 @@ async fn quantize<S: Span>(
         let rows: Signal<S::Coded, Code> = Function::new(&Cast::<bf16>::default(), forward)
             .forward(device, (), &mut (), &residual)
             .await?;
-        let picks = pick::<S>(device, &encoder.codebooks[group], &rows, ranks).await?;
+        let picks = pick::<S>(device, &encoder.codebooks[group], rows, ranks).await?;
         for (frame, &code) in codes.iter_mut().zip(&picks) {
             frame[group] = code;
         }
@@ -618,23 +602,36 @@ async fn quantize<S: Span>(
 async fn pick<S: Span>(
     device: &mut Device,
     codebook: &Biased<Code, Entries>,
-    rows: &Signal<S::Coded, Code>,
+    rows: Signal<S::Coded, Code>,
     ranks: &HbmTensor<i32, Chip, m![Entries]>,
 ) -> io::Result<Vec<i32>> {
-    let input: Spread<Code, CodedRows<S>> =
-        rows.to_dm::<Cluster, FeatureSlices<Code>, Element<Code, CodedRows<S>>>(&mut device.tdma);
+    const {
+        assert!(S::Coded::SIZE.is_multiple_of(CodeRows::SIZE));
+    }
+    let rows = blocks::<Signal<CodeRows, Code>>(
+        rows.into_buffer(),
+        CodeRows::SIZE * Code::SIZE * size_of::<bf16>(),
+    )?;
     let head = DenseGreedy::new(Greedy::new(
         Affine::new(&codebook.weight, &codebook.bias),
         Argmax::<Entries, Chip, _>::new(ranks),
     ));
-    let selected = Function::new(&head, forward)
-        .forward(device, (), &mut (), &input)
-        .await?;
-    selected
-        .to_host::<m![{ Symbol<S::Coded> }]>(&mut device.pdma)
-        .await
-        .map(|indices| indices.into_vec())
-        .map_err(io::Error::other)
+    let mut selected = Vec::with_capacity(S::Coded::SIZE);
+    for rows in rows {
+        let input: Spread<Code, CodeRows> =
+            rows.to_dm::<Cluster, FeatureSlices<Code>, Element<Code, CodeRows>>(&mut device.tdma);
+        let indices = Function::new(&head, forward)
+            .forward(device, (), &mut (), &input)
+            .await?;
+        selected.extend(
+            indices
+                .to_host::<m![CodeRows]>(&mut device.pdma)
+                .await
+                .map_err(io::Error::other)?
+                .into_vec(),
+        );
+    }
+    Ok(selected)
 }
 
 async fn upload(device: &mut Device, bytes: &[u8]) -> io::Result<HbmBuffer> {
