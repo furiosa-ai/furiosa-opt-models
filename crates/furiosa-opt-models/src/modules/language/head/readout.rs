@@ -237,6 +237,36 @@ where
             );
         }
     }
+
+    /// Project the selected rows whose live count is already available to the host scheduler.
+    fn read_scores_with_live<Capacity: AxisName, P: Prepare<Width> + Copy>(
+        &self,
+        context: &mut Device,
+        hidden: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
+        selected: &Selected<Capacity>,
+        output: &mut LogitsOutput<Capacity, V>,
+        prepare: P,
+        chosen: Live<(), Capacity>,
+    ) {
+        let selection = Selection {
+            hidden,
+            rows: &selected.rows,
+        };
+        let head = self.to_dm_projection(context);
+        for span in 0..chosen.count::<Span>() {
+            let tile = chosen.tile::<Span>(span);
+            tile.tiles::<_, Rows<32>, Rows<16>, Rows<8>>(
+                &mut *context,
+                &mut ScoreRows {
+                    selection: &selection,
+                    prepare: &prepare,
+                    head: &head,
+                    output: &mut output.buffer,
+                    tile,
+                },
+            );
+        }
+    }
 }
 
 const LARGE: usize = 32;
@@ -315,24 +345,7 @@ where
         prepare: P,
     ) {
         let chosen = Live::<(), Capacity>::read(&selected.live);
-        let selection = Selection {
-            hidden,
-            rows: &selected.rows,
-        };
-        let head = self.to_dm_projection(context);
-        for span in 0..chosen.count::<Span>() {
-            let tile = chosen.tile::<Span>(span);
-            tile.tiles::<_, Rows<32>, Rows<16>, Rows<8>>(
-                &mut *context,
-                &mut ScoreRows {
-                    selection: &selection,
-                    prepare: &prepare,
-                    head: &head,
-                    output: &mut output.buffer,
-                    tile,
-                },
-            );
-        }
+        self.read_scores_with_live(context, hidden, selected, output, prepare, chosen);
     }
 }
 
@@ -447,39 +460,6 @@ mod tests {
         Affine<&'w HbmTensor<bf16, Chip, m![Padded, Hidden]>, &'w HbmTensor<f32, Chip, m![Padded]>>,
         Argmax<Padded, Chip, &'w HbmTensor<i32, Chip, m![Padded]>>,
     >;
-
-    #[derive(DeviceSend)]
-    struct ReadScores;
-
-    impl<'h, 'w, 's>
-        Module<
-            (
-                &'h Head<'w>,
-                &'h Selected<Capacity>,
-                &'h Place,
-                &'s mut Scores,
-            ),
-            (),
-            &mut (),
-        > for ReadScores
-    {
-        type Output = ();
-
-        fn forward(
-            &self,
-            device: &mut Device,
-            (): (),
-            _: &mut (),
-            (head, selected, input, output): (
-                &'h Head<'w>,
-                &'h Selected<Capacity>,
-                &'h Place,
-                &'s mut Scores,
-            ),
-        ) {
-            head.read_into(device, input, selected, output, ());
-        }
-    }
 
     /// The checkpoint's tokens; the compiled vocabulary pads them.
     const LIVE: usize = 151_936 - 256;
@@ -752,21 +732,16 @@ mod tests {
                 .unwrap()
                 .into_buffer();
                 let mut output = Scores::new(buffer, selection.len()).unwrap();
-                // `read_into` consumes the selected-row count inside the decoder's launch
-                // context, so exercise it through the same module boundary as the decoder.
-                let module = ReadScores;
-                launch(
-                    crate::tests::forward,
-                    (
-                        &mut device,
-                        &module,
-                        (),
-                        &mut (),
-                        (&head, &selected, &input_rows, &mut output),
-                    ),
-                )
-                .await
-                .unwrap();
+                // Use the test's host-known row count to exercise the same streamed readout core
+                // without wrapping its multiple NPU tasks in a single `#[device]` image.
+                head.read_scores_with_live(
+                    &mut device,
+                    &input_rows,
+                    &selected,
+                    &mut output,
+                    (),
+                    Live::<(), Capacity>::over(selection.len()),
+                );
                 let (buffer, live_rows) = output.finish_after_launch().unwrap();
                 assert_eq!(live_rows, selection.len());
                 let mut first_read = vec![0; buffer.size()];
