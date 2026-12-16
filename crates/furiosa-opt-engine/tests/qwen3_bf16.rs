@@ -16,7 +16,9 @@ use furiosa_opt_engine::{AsyncModule, Checkpoint, Decoder, Hbm, Load, LoadError,
 use furiosa_opt_models::load::Context;
 use furiosa_opt_models::models::decoder::attention::{Geometry, qwen3};
 use furiosa_opt_models::models::decoder::{form, launch};
-use furiosa_opt_std::prelude::{Device, HostBufferSlice, Symbol, Topology, bf16, f8e4m3, m};
+use furiosa_opt_std::prelude::{
+    Device, HostBufferSlice, Scalar, Symbol, Topology, bf16, f8e4m3, m,
+};
 use safetensors::Dtype;
 
 /// "Instruct: Given a web search query, retrieve relevant passages that answer the query
