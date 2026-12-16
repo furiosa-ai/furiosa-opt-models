@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import io
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
 import soundfile as sf
@@ -13,6 +13,46 @@ from pydantic import BaseModel, Field
 from sglang.srt.managers.io_struct import GenerateReqInput
 
 from furiosa_opt_sglang.request import TTS
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from sglang.srt.managers.tokenizer_manager import TokenizerManager
+
+
+def initialize_speech_tokenizer(
+    original: Callable[[TokenizerManager], None], manager: TokenizerManager
+) -> None:
+    """Initialize TTS scheduling tokens while its speech worker processes the reference voice."""
+    if "Qwen3TTSForConditionalGeneration" not in (
+        manager.model_config.hf_config.architectures or []
+    ):
+        original(manager)
+        return
+    from sglang.srt.managers import tokenizer_manager as module
+
+    serving, model = module.get_serving(), module.get_model()
+    manager.mm_processor = manager.processor = None
+    manager.tokenizer = (
+        None
+        if serving.skip_tokenizer_init
+        else module.get_tokenizer(
+            serving.tokenizer_path,
+            tokenizer_mode=serving.tokenizer_mode,
+            trust_remote_code=model.trust_remote_code,
+            revision=model.revision,
+            tokenizer_backend=serving.tokenizer_backend,
+        )
+    )
+    manager.async_dynamic_batch_tokenizer = (
+        module.AsyncDynamicbatchTokenizer(
+            manager.tokenizer,
+            max_batch_size=serving.dynamic_batch_tokenizer_batch_size,
+            batch_wait_timeout_s=serving.dynamic_batch_tokenizer_batch_timeout,
+        )
+        if serving.enable_dynamic_batch_tokenizer and not serving.skip_tokenizer_init
+        else None
+    )
 
 
 class SpeechRequest(BaseModel):

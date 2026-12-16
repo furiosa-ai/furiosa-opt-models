@@ -399,8 +399,6 @@ def _speech_defaults(server_args: ServerArgs) -> None:
     # Speech builds voice-specific rows; every request needs its own complete prompt.
     server_args.disable_radix_cache = True
     server_args.chunked_prefill_size = -1
-    # The speech worker decodes reference audio. TokenizerManager schedules only placeholder IDs.
-    server_args.language_model_only = True
     # Generic image/text warmup requests carry no Base voice reference.
     server_args.skip_server_warmup = True
 

@@ -37,7 +37,7 @@ def register() -> None:
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
     from furiosa_opt_sglang.request import render, validate_request
     from furiosa_opt_sglang.residency import Adapter
-    from furiosa_opt_sglang.serving import speech
+    from furiosa_opt_sglang.serving import initialize_speech_tokenizer, speech
     from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
 
@@ -141,6 +141,12 @@ def register() -> None:
             "sglang.srt.managers.tokenizer_manager.TokenizerManager._validate_one_request",
             HookType.BEFORE,
             validate_request,
+        ),
+        # TTS reference audio is prepared by the speech worker; scheduling uses its tokenizer.
+        (
+            "sglang.srt.managers.tokenizer_manager.TokenizerManager.init_tokenizer_and_processor",
+            HookType.AROUND,
+            initialize_speech_tokenizer,
         ),
         # A rerank query and document render through the checkpoint's chat template.
         (
