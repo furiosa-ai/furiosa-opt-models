@@ -345,7 +345,10 @@ class Reference:
             return
         value = read(key)
         if value.dtype == torch.float8_e4m3fn:
-            scale = read(f"{prefix}.weight_scale")
+            scale_name = f"{prefix}.weight_scale"
+            if scale_name not in sources:
+                scale_name = f"{prefix}.weight_scale_inv"
+            scale = read(scale_name)
             if prefix + ".input_scale" in sources:
                 input_scale = read(f"{prefix}.input_scale")
                 module = name.removesuffix(".weight")

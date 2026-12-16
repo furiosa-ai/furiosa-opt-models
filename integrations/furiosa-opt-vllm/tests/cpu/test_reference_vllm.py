@@ -10,6 +10,33 @@ import torch
 from integrations.reference import GreedyCache, Reference
 
 
+@pytest.mark.parametrize("scale_name", ["weight_scale", "weight_scale_inv"])
+def test_loads_block_fp8_dequantization_scales(scale_name: str) -> None:
+    """Checkpoint block coefficients multiply FP8 codes under either supported tensor name."""
+    from transformers import PretrainedConfig, PreTrainedModel
+
+    class Source(NamedTuple):
+        value: torch.Tensor
+
+        def get_tensor(self, name: str) -> torch.Tensor:
+            return self.value
+
+    codes = torch.arange(1, 17, dtype=torch.float32).reshape(4, 4).to(torch.float8_e4m3fn)
+    scales = torch.tensor([[0.5, 1.0], [2.0, 4.0]])
+    sources = {
+        "linear.weight": Source(codes),
+        f"linear.{scale_name}": Source(scales),
+    }
+    state: dict[str, torch.Tensor] = {}
+    Reference.load_parameter(
+        PreTrainedModel(PretrainedConfig()), state, sources, "linear.weight", "linear.weight"
+    )
+    expected = codes.float() * torch.tensor(
+        [[0.5, 0.5, 1.0, 1.0], [0.5, 0.5, 1.0, 1.0], [2.0, 2.0, 4.0, 4.0], [2.0, 2.0, 4.0, 4.0]]
+    )
+    assert torch.equal(state["linear.weight"], expected.to(torch.bfloat16))
+
+
 def test_quantize_nvfp4_matches_vllm() -> None:
     """Shared NVFP4 quantization matches vLLM's reference quantizer bit-for-bit."""
     from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import ref_nvfp4_quant
