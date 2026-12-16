@@ -311,7 +311,7 @@ pub(crate) mod tests {
             _,
         >(fetched)
         .commit_trim::<m![Head % 16]>()
-        .commit()
+        .commit::<m![Head % 16]>()
         .to_hbm(&mut device.tdma)
     }
 
