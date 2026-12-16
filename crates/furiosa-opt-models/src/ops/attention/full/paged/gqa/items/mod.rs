@@ -333,6 +333,31 @@ pub(crate) mod tests {
             .to_hbm(&mut device.tdma)
     }
 
+    #[device(chip = 1)]
+    fn gather_cache_codes(
+        device: &mut Device,
+        blocks: &Blocks<KvHeads, Head, f8e4m3>,
+        indices: &HbmTensor<i32, Chip, m![1]>,
+    ) -> HbmTensor<f8e4m3, Chip, m![Block, KeyValue, KvHeads, Head]> {
+        type Codes = DmTensor<
+            f8e4m3,
+            Chip,
+            m![KvHeads / 4],
+            m![Block, KeyValue, KvHeads % 4, Head % 2],
+            m![Head / 2],
+        >;
+        let codes: Codes = Op::forward(
+            &Gather,
+            device,
+            crate::ops::index::gather::Read {
+                pool: crate::tensor::cache::Layer { blocks, entry: 0 },
+                indices,
+                output: PhantomData,
+            },
+        );
+        codes.to_hbm(&mut device.tdma)
+    }
+
     /// The attended rows: the decode rows, rows past them, and the columns' sinks last.
     type Reach = Rows<1280>;
     type Layout<H, G> = m![{ Symbol<Tiled<Reach, G>> }, H, { Symbol<GroupTile<G>> }, Head];
@@ -619,6 +644,43 @@ pub(crate) mod tests {
             .unwrap()
             .into_vec();
         assert_eq!(actual, expected);
+    }
+
+    /// Gathering one cache block preserves each key/value E4M3 byte at its logical position.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fp8_cache_gather_preserves_block_bytes() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(gather_cache_codes.topology());
+        let codes: Vec<f8e4m3> = (0..Block::SIZE * KeyValue::SIZE * KvHeads::SIZE * Head::SIZE)
+            .map(|index| {
+                let code = (index % 254) as u8;
+                let code = if code >= 127 { code + 1 } else { code };
+                <f8e4m3 as ScalarBytes>::from_le_bytes(&[code])
+            })
+            .collect();
+        let mut buffer = HbmBuffer::alloc(
+            &device,
+            Blocks::<KvHeads, Head, f8e4m3>::BLOCK_STRIDE as usize,
+        )
+        .unwrap();
+        HostTensor::<f8e4m3, m![Block, KeyValue, KvHeads, Head]>::from_vec(codes.clone())
+            .to_hbm(&mut device.pdma)
+            .output(&mut buffer)
+            .await
+            .unwrap();
+        let blocks = Blocks::<KvHeads, Head, f8e4m3>::from_buffers([buffer]).unwrap();
+        let indices = HostTensor::<i32, m![1]>::from_vec([0])
+            .to_hbm::<m![1], m![1]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let actual = launch(gather_cache_codes, (&mut device, &blocks, &indices))
+            .await
+            .unwrap()
+            .to_host::<m![Block, KeyValue, KvHeads, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(actual, codes);
     }
 
     /// Any number of live rows of eight or four KV heads and one to sixteen query groups a head,
