@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import io
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -21,6 +22,8 @@ if TYPE_CHECKING:
 
 
 PAD = 2148
+MEL_HOP = 256
+MAX_MEL_FRAMES = 2048
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +110,9 @@ class Speech:
 
     def build(self, info: dict[str, Any], token_count: int) -> Prompt:
         """Build a Base x-vector voice-clone prompt for one request."""
+        ref_text = info.get("ref_text")
+        if ref_text is not None:
+            raise ValueError("SGLang Qwen3-TTS supports Base x-vector cloning without ref_text")
         text = info.get("text")
         if not isinstance(text, str) or not text.strip():
             raise ValueError("Qwen3-TTS requires nonempty text")
@@ -115,9 +121,6 @@ class Speech:
         body = encoded[3:-5]
         reference_wave = _reference_wave(info.get("ref_audio"), self.rate)
         voice = self._voice(reference_wave)
-        ref_text = info.get("ref_text")
-        if ref_text:
-            raise ValueError("SGLang Qwen3-TTS supports Base x-vector cloning without ref_text")
         language = info.get("language", "Auto")
         language_id = (
             self.talker.codec_language_id.get(language.lower())
@@ -213,9 +216,9 @@ class Speech:
             max_frames,
         )
 
-    def first(self, scores: engine.HbmTensor, state: RequestState) -> int:
-        """Draw the frame's first code from this request's sampling parameters and history."""
-        row = torch.from_numpy(scores.to_host().numpy()[0]).to(torch.float64)
+    def first_row(self, scores: np.ndarray, state: RequestState) -> int:
+        """Draw one frame's first code from this request's parameters and history."""
+        row = torch.from_numpy(np.asarray(scores)).to(torch.float64)
         if len(state.frames) < 2:
             row[self.eos] = float("-inf")
         if state.repetition_penalty != 1 and state.firsts:
@@ -238,20 +241,13 @@ class Speech:
             probabilities[order[ordered.cumsum(0) - ordered >= state.top_p]] = 0
         return int(torch.multinomial(probabilities, 1, generator=state.generator))
 
-    def frame(self, scores: engine.HbmTensor, state: RequestState) -> list[int] | None:
-        first = self.first(scores, state)
-        if first == self.eos and len(state.frames) >= 2:
-            state.finished = True
-            return None
-        seed = int(torch.randint(0, 2**63 - 1, (), generator=state.generator))
-        frame = self.speaker.frames(
-            scores,
-            [first],
-            [seed],
-            temperature=self.subtalker_temperature,
-            top_k=self.subtalker_top_k,
-            top_p=self.subtalker_top_p,
-        )[0].tolist()
+    @staticmethod
+    def seed(state: RequestState) -> int:
+        """Draw a deterministic predictor seed from this request's independent generator."""
+        return int(torch.randint(0, 2**63 - 1, (), generator=state.generator))
+
+    def accept_frame(self, state: RequestState, first: int, frame: list[int]) -> None:
+        """Record a sampled frame and prepare its next talker input when generation continues."""
         state.firsts.append(first)
         state.frames.append(frame)
         state.finished = len(state.frames) >= state.max_frames
@@ -260,7 +256,6 @@ class Speech:
             state.next_row = next_row[:1]
             if state.texts:
                 state.texts.pop(0)
-        return frame
 
 
 def _assistant_text(text: str) -> str:
@@ -272,7 +267,21 @@ def _reference_wave(value: object, rate: int) -> np.ndarray:
         raise ValueError("Qwen3-TTS Base requires ref_audio as a base64 WAV data URI")
     encoded = value.partition(",")[2] if value.startswith("data:") else value
     try:
-        wave, source_rate = sf.read(io.BytesIO(base64.b64decode(encoded)), dtype="float32")
+        payload = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise ValueError("ref_audio must contain valid base64 WAV data") from error
+    try:
+        metadata = sf.info(io.BytesIO(payload))
+    except Exception as error:
+        raise ValueError("ref_audio must contain a readable base64 WAV clip") from error
+    if metadata.frames <= 0 or metadata.samplerate <= 0:
+        raise ValueError("ref_audio must contain audio frames at a positive sample rate")
+    resampled = (metadata.frames * rate + metadata.samplerate - 1) // metadata.samplerate
+    mel_frames = resampled // MEL_HOP
+    if not 5 <= mel_frames <= MAX_MEL_FRAMES:
+        raise ValueError("ref_audio must contain 5 to 2048 mel frames after resampling")
+    try:
+        wave, source_rate = sf.read(io.BytesIO(payload), dtype="float32")
     except Exception as error:
         raise ValueError("ref_audio must contain a readable base64 WAV clip") from error
     wave = np.asarray(wave, dtype=np.float32)

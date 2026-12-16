@@ -4,18 +4,18 @@ Tests run on the checkpoints in the inventory, so a new row is tested without ed
 a test.
 """
 
-import json
 import base64
 import io
+import json
 import math
 import os
-from array import array
 import subprocess
 import sys
 import textwrap
 import time
 import uuid
 import wave
+from array import array
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPResponse
@@ -25,6 +25,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 from integrations.conftest import INVENTORY, Device, Session
+from integrations.speech_test_assets import assert_transcript, qwen3_asr_clip
 from pydantic import BaseModel, ConfigDict, TypeAdapter, with_config
 
 # Pydantic parses only this module's TypedDict before Python 3.12.
@@ -427,13 +428,14 @@ def _multipart_audio(clip: bytes, model: str) -> tuple[bytes, str]:
 def test_qwen3_asr_transcribes_audio(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips
 ) -> None:
-    """The OpenAI transcription route accepts WAV audio and returns the decoder's transcript."""
+    """The OpenAI transcription route returns the pinned clip's expected transcript."""
     row = _local_test_checkpoint(QWEN3_ASR)
-    body, content_type = _multipart_audio(_tone_wav(16_000), row["id"])
+    clip, expected = qwen3_asr_clip()
+    body, content_type = _multipart_audio(clip, row["id"])
     with chips.serve(tmp_path_factory, row) as send:
         with send("/v1/audio/transcriptions", body, 300, content_type) as response:
             result = json.load(response)
-    assert isinstance(result.get("text"), str)
+    assert_transcript(result.get("text", ""), expected)
 
 
 @pytest.mark.feature("Qwen3-TTS speech generation")

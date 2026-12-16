@@ -13,6 +13,7 @@ import wave
 import pytest
 from conftest import serve
 from integrations.conftest import INVENTORY, REPO_ROOT
+from integrations.speech_test_assets import assert_transcript, qwen3_asr_clip
 
 ASR = "Qwen/Qwen3-ASR-1.7B-hf"
 TTS = "Qwen/Qwen3-TTS-12Hz-1.7B-Base"
@@ -69,9 +70,10 @@ def _multipart_transcription(clip: bytes, model: str) -> tuple[bytes, str]:
 
 @pytest.mark.feature("Qwen3-ASR transcription")
 def test_qwen3_asr_transcribes_wav_over_vllm() -> None:
-    """The OpenAI transcription route accepts audio and returns a transcript object."""
+    """The OpenAI transcription route returns the pinned clip's expected transcript."""
     directory = INVENTORY.test_snapshot(ASR)
-    body, content_type = _multipart_transcription(_tone_wav(16_000), ASR)
+    clip, expected = qwen3_asr_clip()
+    body, content_type = _multipart_transcription(clip, ASR)
     with serve(
         [
             directory,
@@ -92,7 +94,7 @@ def test_qwen3_asr_transcribes_wav_over_vllm() -> None:
         )
         with response:
             result = json.load(response)
-    assert isinstance(result.get("text"), str)
+    assert_transcript(result.get("text", ""), expected)
 
 
 @pytest.mark.feature("Qwen3-TTS speech generation")

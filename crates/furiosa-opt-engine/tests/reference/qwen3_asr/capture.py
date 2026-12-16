@@ -17,12 +17,23 @@ from huggingface_hub import hf_hub_download
 from safetensors.torch import save_file
 from transformers import AutoProcessor, Qwen3ASRForConditionalGeneration
 
-REPOSITORY = "Qwen/Qwen3-ASR-1.7B-hf"
-REVISION = "bcd2b5b7f32b480ab5790554cfa8347f246a14f3"
-AUDIO_REPOSITORY = "bezzam/audio_samples"
-AUDIO_REVISION = "6f4e095fb1a346c4b4f58a5b2d331ebee8ce4d46"
-AUDIO_FILE = "librispeech_mr_quilter.wav"
-AUDIO_SHA256 = "799f78ed4beb4de7ceae3a809262d4ce242394342ccd1d58cef7d49dbc2def46"
+ROOT = Path(__file__).resolve().parents[5]
+INVENTORY = json.loads((ROOT / "docs/models/inventory.json").read_text())
+
+
+def test_checkpoint(repository: str) -> dict[str, Any]:
+    return next(entry for entry in INVENTORY["test_checkpoints"] if entry["id"] == repository)
+
+
+MODEL = test_checkpoint("Qwen/Qwen3-ASR-1.7B-hf")
+AUDIO = test_checkpoint("bezzam/audio_samples")
+REPOSITORY = MODEL["id"]
+REVISION = MODEL["revision"]
+AUDIO_REPOSITORY = AUDIO["id"]
+AUDIO_REVISION = AUDIO["revision"]
+AUDIO_FILE = AUDIO["download"][0]
+AUDIO_SHA256 = AUDIO["sha256"]
+EXPECTED_TRANSCRIPT = AUDIO["expected_text"]
 SAMPLE_RATE = 16_000
 LAUNCH_FRAMES = 800
 FRAME_CHUNK = 100
@@ -173,6 +184,7 @@ def capture(cache_dir: Path, output: Path) -> None:
             "sha256": AUDIO_SHA256,
             "valid_mel_frames": valid_frames,
             "transcript": processor.decode(continuation.to(torch.long))[0],
+            "expected_text": EXPECTED_TRANSCRIPT,
         },
         "settings": {
             "torch_dtype": "float32",

@@ -15,12 +15,15 @@ use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
     Heads, Hidden, HiddenOut, Input, LEAD, Layer, Long, SAMPLES,
     SAMPLES_A_FRAME as ENCODER_SAMPLES_A_FRAME, Short, Span, Stage, Wide1,
 };
+use furiosa_opt_models::modules::language::Greedy;
 use furiosa_opt_models::ops::index::copy;
 use furiosa_opt_models::ops::index::gather::Gather;
+use furiosa_opt_models::ops::index::gather::{self, RowStorage};
 use furiosa_opt_models::ops::linear::{Affine, Linear, Unrounded};
 use furiosa_opt_models::ops::pointwise::activation::{Exp, ExpBelow, Gelu, Relu};
 use furiosa_opt_models::ops::pointwise::cast::Cast;
 use furiosa_opt_models::ops::pointwise::multiply::{Divide, Multiply, Subtract};
+use furiosa_opt_models::ops::reduction::Argmax;
 use furiosa_opt_models::tensor::form::Weight;
 use furiosa_opt_models::tensor::memory::alias;
 use furiosa_opt_models::tensor::parallel::Chip;
@@ -184,7 +187,15 @@ async fn spanned<S: Span>(
     let latents = downsample::<S>(device, encoder, alias(&transformed, ..)?, live_frames, live)
         .await
         .map_err(|error| step_failure("downsample codec frames", error))?;
-    let codes = quantize::<S>(device, encoder, &latents, live)
+    let ranks = HostTensor::<i32, m![Entries]>::from_vec(
+        (0..Entries::SIZE)
+            .map(|index| (Entries::SIZE - 1 - index) as i32)
+            .collect(),
+    )
+    .to_hbm(&mut device.pdma)
+    .await
+    .map_err(io::Error::other)?;
+    let codes = quantize::<S>(device, encoder, &latents, live, &ranks)
         .await
         .map_err(|error| step_failure("quantize codec frames", error))?;
     Ok(Encoded {
@@ -538,11 +549,12 @@ async fn quantize<S: Span>(
     encoder: &Encoder,
     latents: &Signal<S::Coded, HiddenOut>,
     live: usize,
+    ranks: &HbmTensor<i32, Chip, m![Entries]>,
 ) -> io::Result<Vec<[i32; GROUPS]>> {
     let mut codes = vec![[0i32; GROUPS]; live];
     let [semantic, acoustic] = &encoder.projections;
     let projected: Signal<S::Coded, Code> = linear(device, semantic, latents).await?;
-    let picks = pick::<S>(device, &encoder.codebooks[0], &projected).await?;
+    let picks = pick::<S>(device, &encoder.codebooks[0], &projected, ranks).await?;
     for (frame, &code) in codes.iter_mut().zip(&picks) {
         frame[0] = code;
     }
@@ -554,7 +566,7 @@ async fn quantize<S: Span>(
         let rows: Signal<S::Coded, Code> = Function::new(&Cast::<bf16>::default(), forward)
             .forward(device, (), &mut (), &residual)
             .await?;
-        let picks = pick::<S>(device, &encoder.codebooks[group], &rows).await?;
+        let picks = pick::<S>(device, &encoder.codebooks[group], &rows, ranks).await?;
         for (frame, &code) in codes.iter_mut().zip(&picks) {
             frame[group] = code;
         }
@@ -587,24 +599,33 @@ async fn pick<S: Span>(
     device: &mut Device,
     codebook: &Biased<Code, Entries>,
     rows: &Signal<S::Coded, Code>,
+    ranks: &HbmTensor<i32, Chip, m![Entries]>,
 ) -> io::Result<Vec<i32>> {
-    let projection = Unrounded::<Code, Entries, Chip, _, _>(
-        Affine::new(&codebook.weight, &codebook.bias),
-        PhantomData,
-    );
-    let scores: Wide<S::Coded, Entries> = Function::new(&projection, forward)
-        .forward(device, (), &mut (), rows)
-        .await?;
-    let host = scores
-        .to_host::<m![{ Symbol<S::Coded> }, Entries]>(&mut device.pdma)
-        .await
-        .map_err(io::Error::other)?
-        .into_vec();
-    Ok((host.chunks(Entries::SIZE))
+    let row_bytes = Code::SIZE * size_of::<bf16>();
+    let source: RowStorage<Code, bf16> = (0..S::Coded::SIZE)
         .map(|row| {
-            (0..row.len()).fold(0, |best, at| if row[at] > row[best] { at } else { best }) as i32
+            let buffer = rows
+                .buffer()
+                .alias(row * row_bytes..(row + 1) * row_bytes)
+                .map_err(io::Error::other)?;
+            let values: HbmTensor<bf16, Chip, m![Code]> = alias(&buffer, ..)?;
+            Ok(values)
         })
-        .collect())
+        .collect::<io::Result<Vec<_>>>()?
+        .into();
+    let mut input = gather::Rows::<bf16, Code, Symbol<S::Coded>>::new(device, &source).await?;
+    let head = Greedy::new(
+        Affine::new(&codebook.weight, &codebook.bias),
+        Argmax::<Entries, Chip, _>::new(ranks),
+    );
+    let selected = Function::new(&head, forward)
+        .forward(device, (), &mut (), &mut input)
+        .await?;
+    selected
+        .to_host::<m![{ Symbol<S::Coded> }]>(&mut device.pdma)
+        .await
+        .map(|indices| indices.into_vec())
+        .map_err(io::Error::other)
 }
 
 async fn upload(device: &mut Device, bytes: &[u8]) -> io::Result<HbmBuffer> {

@@ -740,6 +740,7 @@ def test_inventory_refuses_unknown_fixture_type_and_missing_snapshot(tmp_path: P
     [
         "Qwen/Qwen3-ASR-1.7B-hf",
         "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "bezzam/audio_samples",
     ],
 )
 def test_test_checkpoints_are_pinned_and_resolved_on_demand(
@@ -764,9 +765,9 @@ def test_test_checkpoints_are_pinned_and_resolved_on_demand(
     assert calls == [
         {
             "args": (checkpoint,),
-            "repo_type": "model",
+            "repo_type": entry.get("type", "model"),
             "revision": entry["revision"],
-            "allow_patterns": None,
+            "allow_patterns": entry.get("download"),
         }
     ]
 
@@ -776,6 +777,7 @@ def test_test_checkpoints_are_pinned_and_resolved_on_demand(
     [
         "Qwen/Qwen3-ASR-1.7B-hf",
         "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+        "bezzam/audio_samples",
     ],
 )
 def test_test_snapshot_reuses_cache_and_scopes_online_fetch(
@@ -799,11 +801,14 @@ def test_test_snapshot_reuses_cache_and_scopes_online_fetch(
     assert INVENTORY.test_snapshot(checkpoint) == str(snapshot)
     command, kwargs = calls[0]
     assert command[2:] == [
-        "import sys; from huggingface_hub import snapshot_download; "
-        "print(snapshot_download(sys.argv[1], revision=sys.argv[2], repo_type=sys.argv[3]))",
+        "import json, sys; from huggingface_hub import snapshot_download; "
+        "patterns = json.loads(sys.argv[4]); "
+        "print(snapshot_download(sys.argv[1], revision=sys.argv[2], repo_type=sys.argv[3], "
+        "allow_patterns=patterns or None))",
         checkpoint,
         entry["revision"],
         entry.get("type", "model"),
+        json.dumps(entry.get("download", [])),
     ]
     environment = kwargs["env"]
     assert isinstance(environment, dict)

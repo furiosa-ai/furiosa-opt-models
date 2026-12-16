@@ -77,7 +77,7 @@ pub struct Argmax<V: AxisName, Chips: M = Chip, Indices = HbmTensor<i32, Chips, 
 }
 
 impl<V: AxisName, Chips: M, Indices> Argmax<V, Chips, Indices> {
-    const fn new(indices: Indices) -> Self {
+    pub const fn new(indices: Indices) -> Self {
         Self {
             indices,
             vocabulary: PhantomData,

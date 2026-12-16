@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -13,8 +14,9 @@ from furiosa_opt_sglang.generation import Schedule
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+
     from furiosa_opt_sglang.runner import Runner
-    from furiosa_opt_sglang.tts import Speech
+    from furiosa_opt_sglang.tts import RequestState, Speech
 
 
 def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
@@ -27,11 +29,14 @@ def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
     speaker = speech.speaker
     storage = model.cache.storage
     decoder = model.core
+    if decoder.model is None or decoder.pool is None:
+        raise RuntimeError("Qwen3-TTS decoder cache was released")
     schedule = Schedule.parse(batch)
     slots = cast("list[int]", batch.req_pool_indices.tolist())
     token_ids = [0] * len(batch.reqs)
     audio: list[dict[str, object] | None] = [None] * len(batch.reqs)
 
+    pending: list[_Pending] = []
     for index, (request, slot, tokens, cached) in enumerate(
         zip(batch.reqs, slots, schedule.inputs.tokens, schedule.inputs.cached, strict=True)
     ):
@@ -64,48 +69,86 @@ def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
             stop = cached + len(tokens)
             if stop > state.rows.shape[0]:
                 raise ValueError("SGLang scheduled rows beyond the Qwen3-TTS prompt")
-            final = stop == state.rows.shape[0]
-            for position in range(cached, stop, decoder.rows):
-                chunk_stop = min(position + decoder.rows, stop)
-                rows = state.rows[position:chunk_stop]
-                last = final and chunk_stop == stop
-                scores = _forward(
-                    runner,
-                    speaker,
-                    storage,
-                    slot,
-                    position,
-                    chunk_stop - position,
-                    rows,
-                    speech,
-                    keep=engine.decoder.Keep.LAST if last else engine.decoder.Keep.NONE,
-                )
-            state.computed = stop
-            if not final:
-                continue
+            pending.append(_Pending(index, slot, state, cached, stop, False))
         else:
             if state.computed != state.rows.shape[0] or state.next_row is None:
                 raise ValueError("Qwen3-TTS decode started before its prompt completed")
             if len(tokens) != 1:
                 raise ValueError("Qwen3-TTS decode requires one scheduled row")
-            scores = _forward(
-                runner,
-                speaker,
-                storage,
-                slot,
-                cached,
-                1,
-                state.next_row,
-                speech,
-                keep=engine.decoder.Keep.LAST,
-            )
+            pending.append(_Pending(index, slot, state, cached, cached + 1, True))
 
-        frame = speech.frame(scores, state)
-        if state.finished:
-            token_ids[index] = _stop_token(speech)
-            audio[index] = {"samples": speech.audio(state.frames), "rate": speech.rate}
-        else:
-            token_ids[index] = 0 if frame is not None else _stop_token(speech)
+    # A call has one chunk per request, in request order. Revisit longer prompt extensions in
+    # later calls so their own previous chunks are already in KV cache; compatible requests share
+    # each call instead of launching one speaker forward apiece.
+    while pending:
+        selected = _select_round(pending, decoder.rows)
+        requests: list[engine.decoder.Request] = []
+        completed: list[tuple[_Pending, int, bool]] = []
+        for work, count in selected:
+            rows = (
+                work.state.next_row
+                if work.decode
+                else work.state.rows[work.position : work.position + count]
+            )
+            if rows is None:
+                raise RuntimeError("Qwen3-TTS decode row was released before execution")
+            position = work.position
+            table = (
+                pool.req_to_token[work.slot, : position + count : decoder.pool.block]
+                // decoder.pool.block
+            )
+            blocks = cast("list[int]", table.tolist())
+            last = work.decode or work.position + count == work.state.rows.shape[0]
+            requests.append(
+                engine.decoder.Request(
+                    [blocks],
+                    position,
+                    speech.pads(count),
+                    engine.decoder.Keep.LAST if last else engine.decoder.Keep.NONE,
+                    overrides=[(0, rows)],
+                )
+            )
+            completed.append((work, count, last))
+
+        scores = speaker.forward(requests, storage)
+        completing = [work for work, _, last in completed if last]
+        for work, count, _ in completed:
+            work.position += count
+            if not work.decode:
+                work.state.computed = work.position
+        pending = [work for work in pending if work.position < work.stop]
+        if not completing:
+            continue
+
+        host_scores = scores.to_host().numpy()
+        firsts = [
+            speech.first_row(host_scores[at], work.state) for at, work in enumerate(completing)
+        ]
+        engine_firsts = [
+            0 if first == speech.eos and len(work.state.frames) >= 2 else first
+            for work, first in zip(completing, firsts, strict=True)
+        ]
+        seeds = [speech.seed(work.state) for work in completing]
+        frames = speaker.frames(
+            scores,
+            engine_firsts,
+            seeds,
+            temperature=speech.subtalker_temperature,
+            top_k=speech.subtalker_top_k,
+            top_p=speech.subtalker_top_p,
+        ).tolist()
+        for work, first, frame in zip(completing, firsts, frames, strict=True):
+            if first == speech.eos and len(work.state.frames) >= 2:
+                work.state.finished = True
+                token_ids[work.index] = _stop_token(speech)
+            else:
+                speech.accept_frame(work.state, first, frame)
+                token_ids[work.index] = _next_token(speech, work.state)
+            if work.state.finished:
+                audio[work.index] = {
+                    "samples": speech.audio(work.state.frames),
+                    "rate": speech.rate,
+                }
 
     return GenerationBatchResult(
         logits_output=LogitsProcessorOutput(
@@ -117,33 +160,36 @@ def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
     )
 
 
-def _forward(
-    runner: Runner,
-    speaker: engine.qwen3_tts.Speaker,
-    cache: engine.decoder.Cache,
-    slot: int,
-    position: int,
-    count: int,
-    rows: engine.HbmTensor,
-    speech: Speech,
-    *,
-    keep: engine.decoder.Keep,
-) -> engine.HbmTensor:
-    pool = runner.req_to_token_pool
-    decoder = runner.model.loaded.core
-    if pool is None or decoder.model is None:
-        raise RuntimeError("Qwen3-TTS cache or speaker was released")
-    block = decoder.pool.block
-    table = pool.req_to_token[slot, : position + count : block] // block
-    request = engine.decoder.Request(
-        [cast("list[int]", table.tolist())],
-        position,
-        speech.pads(count),
-        keep,
-        overrides=[(0, rows)],
-    )
-    result = speaker.forward([request], cache)
-    return result
+@dataclass(slots=True)
+class _Pending:
+    index: int
+    slot: int
+    state: RequestState
+    position: int
+    stop: int
+    decode: bool
+
+
+def _select_round(pending: list[_Pending], capacity: int) -> list[tuple[_Pending, int]]:
+    """Take one sequential chunk per slot, sharing the compiled row budget fairly."""
+    active = [work for work in pending if work.position < work.stop]
+    if len({work.slot for work in active}) != len(active):
+        raise ValueError("SGLang scheduled a Qwen3-TTS slot more than once")
+    selected: list[tuple[_Pending, int]] = []
+    for at, work in enumerate(active):
+        if capacity == 0:
+            break
+        count = min(work.stop - work.position, max(1, capacity // (len(active) - at)))
+        selected.append((work, count))
+        capacity -= count
+    if active and not selected:
+        raise RuntimeError("Qwen3-TTS could not schedule a pending request")
+    return selected
+
+
+def _next_token(speech: Speech, state: RequestState) -> int:
+    """Return the framework's stop token after completion, including a max-frame boundary."""
+    return _stop_token(speech) if state.finished else 0
 
 
 def _stop_token(speech: Speech) -> int:

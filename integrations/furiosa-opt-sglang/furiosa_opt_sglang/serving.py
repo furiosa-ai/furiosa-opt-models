@@ -39,6 +39,12 @@ async def speech(request: SpeechRequest, raw_request: Request) -> Response:
     config = (
         raw_request.app.state.openai_serving_completion.tokenizer_manager.model_config.hf_config
     )
+    architectures = getattr(config, "architectures", None) or []
+    if "Qwen3TTSForConditionalGeneration" not in architectures:
+        raise HTTPException(
+            status_code=400,
+            detail="/v1/audio/speech requires Qwen3TTSForConditionalGeneration",
+        )
     languages = cast("dict[str, int]", config.talker_config.codec_language_id)
     language = request.language.lower()
     control_rows = 4 if language in languages else 3

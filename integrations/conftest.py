@@ -156,6 +156,8 @@ class Fixture(TypedDict):
     revision: str
     type: NotRequired[Literal["model", "dataset"]]
     download: NotRequired[list[str]]
+    sha256: NotRequired[str]
+    expected_text: NotRequired[str]
 
 
 @dataclass(frozen=True)
@@ -250,11 +252,14 @@ class Inventory:
                 [
                     sys.executable,
                     "-c",
-                    "import sys; from huggingface_hub import snapshot_download; "
-                    "print(snapshot_download(sys.argv[1], revision=sys.argv[2], repo_type=sys.argv[3]))",
+                    "import json, sys; from huggingface_hub import snapshot_download; "
+                    "patterns = json.loads(sys.argv[4]); "
+                    "print(snapshot_download(sys.argv[1], revision=sys.argv[2], "
+                    "repo_type=sys.argv[3], allow_patterns=patterns or None))",
                     entry["id"],
                     entry["revision"],
                     entry.get("type", "model"),
+                    json.dumps(entry.get("download", [])),
                 ],
                 capture_output=True,
                 check=True,
