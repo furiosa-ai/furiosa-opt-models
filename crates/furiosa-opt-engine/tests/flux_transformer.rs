@@ -7,7 +7,8 @@
 //! are ignored: `cargo furiosa-opt test -p furiosa-opt-engine --release --test flux_transformer
 //! -- --ignored --test-threads 1`.
 
-#![feature(adt_const_params, unsized_const_params)]
+#![feature(adt_const_params, unsized_const_params, register_tool)]
+#![register_tool(furiosa_opt)]
 
 use std::path::PathBuf;
 
@@ -149,6 +150,7 @@ fn device() -> Device {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "needs FURIOSA_FLUX_CHECKPOINT and FURIOSA_FLUX_REFERENCES"]
 async fn paired_block_matches_diffusers() {
+    let _trace = std::env::var_os("FURIOSA_FLUX_TRACE").map(|path| trace(&path));
     let mut device = device();
     let block: flux::Paired = part("transformer_blocks.0.").load(&mut device).unwrap();
     let step = Operands::upload(&mut device, &positions(), THETA)
@@ -196,6 +198,7 @@ async fn paired_block_matches_diffusers() {
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "needs FURIOSA_FLUX_CHECKPOINT and FURIOSA_FLUX_REFERENCES"]
 async fn joint_block_matches_diffusers() {
+    let _trace = std::env::var_os("FURIOSA_FLUX_TRACE").map(|path| trace(&path));
     let mut device = device();
     let block: flux::Joint = part("single_transformer_blocks.0.")
         .load(&mut device)
@@ -234,6 +237,22 @@ async fn joint_block_matches_diffusers() {
         text.0 < 0.02 && image.0 < 0.02,
         "text {text:?}, image {image:?}"
     );
+}
+
+/// A Chrome trace of the device's kernels written to `path` while the guard lives.
+fn trace(
+    path: &std::ffi::OsStr,
+) -> (
+    tracing::subscriber::DefaultGuard,
+    tracing_chrometrace::Trace<std::fs::File>,
+) {
+    use tracing_subscriber::prelude::*;
+    let (layer, trace) =
+        tracing_chrometrace::ChromeLayer::with_writer(std::fs::File::create(path).unwrap());
+    (
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(layer)),
+        trace,
+    )
 }
 
 /// The sinusoids of the step's timestep and guidance scale, each times 1,000 as diffusers scales them.
@@ -365,45 +384,63 @@ async fn transformer_matches_diffusers() {
     let guidance: Rows<Batch, Frequencies> = batch(&mut device, &guidance).await;
     let pooled: Rows<Batch, flux::Pooled> =
         batch(&mut device, &recorded("outputs.safetensors", "clip_pooled")).await;
-    let started = std::time::Instant::now();
-    let (mut text, mut image, conditioning) = launch(
-        forward,
-        (
-            &mut device,
-            &embeddings,
-            (),
-            &mut (),
-            (&latents, &encoded, &timestep, &guidance, &pooled),
-        ),
-    )
-    .await
-    .unwrap();
-    for block in &paired {
-        (text, image) = launch(
+    // The first step loads every kernel; the later ones are the steady state.
+    let _trace = std::env::var_os("FURIOSA_FLUX_TRACE").map(|path| trace(&path));
+    let mut times = Vec::new();
+    let mut last = None;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let (mut text, mut image, conditioning) = launch(
             forward,
             (
                 &mut device,
-                block,
-                (&step, &conditioning),
+                &embeddings,
+                (),
                 &mut (),
-                (&text, &image),
+                (&latents, &encoded, &timestep, &guidance, &pooled),
             ),
         )
         .await
         .unwrap();
-    }
-    let mut sequence = launch(
-        forward,
-        (&mut device, &flux::Join, (), &mut (), (&text, &image)),
-    )
-    .await
-    .unwrap();
-    for block in &joint {
-        sequence = launch(
+        for block in &paired {
+            (text, image) = launch(
+                forward,
+                (
+                    &mut device,
+                    block,
+                    (&step, &conditioning),
+                    &mut (),
+                    (&text, &image),
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let mut sequence = launch(
+            forward,
+            (&mut device, &flux::Join, (), &mut (), (&text, &image)),
+        )
+        .await
+        .unwrap();
+        for block in &joint {
+            sequence = launch(
+                forward,
+                (
+                    &mut device,
+                    block,
+                    (&step, &conditioning),
+                    &mut (),
+                    &sequence,
+                ),
+            )
+            .await
+            .unwrap();
+        }
+        let velocity = launch(
             forward,
             (
                 &mut device,
-                block,
+                &output,
                 (&step, &conditioning),
                 &mut (),
                 &sequence,
@@ -411,20 +448,13 @@ async fn transformer_matches_diffusers() {
         )
         .await
         .unwrap();
+        device.synchronize().await.unwrap();
+        times.push(started.elapsed());
+        last = Some(velocity);
     }
-    let velocity = launch(
-        forward,
-        (
-            &mut device,
-            &output,
-            (&step, &conditioning),
-            &mut (),
-            &sequence,
-        ),
-    )
-    .await
-    .unwrap();
-    let elapsed = started.elapsed();
+    let velocity = last.unwrap();
+    let elapsed = times[1..].iter().min().unwrap();
+    eprintln!("transformer steps: {times:?}");
     let velocity = host(&mut device, velocity).await;
     let velocity = relative_rows(
         &velocity,
@@ -433,4 +463,108 @@ async fn transformer_matches_diffusers() {
     );
     eprintln!("transformer: velocity {velocity:?} in {elapsed:?}");
     assert!(velocity.0 < 0.05, "velocity {velocity:?}");
+}
+
+mod timing {
+    use super::*;
+    use furiosa_opt_models::Op;
+    use furiosa_opt_models::models::diffusion::flux::transformer::{
+        Dense, Expanded, Fused, Projected,
+    };
+    use furiosa_opt_models::ops::linear::Affine;
+
+    axes![Joined = 9216, Wide = 21504];
+
+    const REPEATS: usize = 8;
+
+    #[device(chip = 1)]
+    fn project<I: AxisName, O: AxisName>(
+        device: &mut Device,
+        dense: &Affine<HbmTensor<bf16, m![1], m![O, I]>, HbmTensor<f32, m![1], m![O]>>,
+        rows: &Rows<Sequence, I>,
+    ) -> Rows<Sequence, O> {
+        dense.forward(device, rows)
+    }
+
+    async fn time<I: AxisName, O: AxisName>(device: &mut Device) {
+        let weight = vec![bf16::from_f32(0.01); O::SIZE * I::SIZE];
+        let dense: Dense<I, O> = Affine::new(
+            HostTensor::<bf16, m![O, I]>::from_vec(weight)
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+            HostTensor::<f32, m![O]>::from_vec(vec![0.0; O::SIZE])
+                .to_hbm(&mut device.pdma)
+                .await
+                .unwrap(),
+        );
+        let rows: Rows<Sequence, I> =
+            super::rows(device, &vec![0.5; Sequence::SIZE * I::SIZE]).await;
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let mut outs = Vec::new();
+            for _ in 0..REPEATS {
+                outs.push(
+                    launch(project, (&mut *device, &dense, &rows))
+                        .await
+                        .unwrap(),
+                );
+            }
+            device.synchronize().await.unwrap();
+            best = best.min(started.elapsed());
+            drop(outs);
+        }
+        let each = best / REPEATS as u32;
+        let flops = 2.0 * (Sequence::SIZE * I::SIZE * O::SIZE) as f64;
+        eprintln!(
+            "{} -> {}: {each:?} each, {:.0} TFLOPS",
+            I::SIZE,
+            O::SIZE,
+            flops / each.as_secs_f64() / 1e12
+        );
+    }
+
+    #[device(chip = 1)]
+    fn gelu(device: &mut Device, rows: &Rows<Sequence, Expanded>) -> Rows<Sequence, Expanded> {
+        furiosa_opt_models::ops::pointwise::activation::NewGelu.forward(device, rows)
+    }
+
+    /// The feed-forward GELU over the joint rows, timed alone.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "timing only"]
+    async fn activation() {
+        let mut device = device();
+        let rows: Rows<Sequence, Expanded> =
+            super::rows(&mut device, &vec![0.5; Sequence::SIZE * Expanded::SIZE]).await;
+        let mut best = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            let mut outs = Vec::new();
+            for _ in 0..REPEATS {
+                outs.push(launch(gelu, (&mut device, &rows)).await.unwrap());
+            }
+            device.synchronize().await.unwrap();
+            best = best.min(started.elapsed());
+        }
+        eprintln!(
+            "gelu over {} x {}: {:?} each",
+            Sequence::SIZE,
+            Expanded::SIZE,
+            best / REPEATS as u32
+        );
+    }
+
+    /// Each projection shape of a block over the joint rows, timed alone.
+    #[tokio::test(flavor = "current_thread")]
+    #[ignore = "timing only"]
+    async fn projections() {
+        let mut device = device();
+        time::<Hidden, Projected>(&mut device).await;
+        time::<Hidden, Joined>(&mut device).await;
+        time::<Hidden, Expanded>(&mut device).await;
+        time::<Hidden, Wide>(&mut device).await;
+        time::<Expanded, Hidden>(&mut device).await;
+        time::<Fused, Hidden>(&mut device).await;
+    }
 }

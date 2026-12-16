@@ -22,7 +22,7 @@ use crate::ops::attention::geometry;
 use crate::ops::attention::{Attention, flash};
 use crate::ops::index::packed::{self, Span};
 use crate::ops::index::sequence::Sum;
-use crate::ops::linear::Affine;
+use crate::ops::linear::{Affine, rows};
 use crate::ops::normalization::LayerNorm;
 use crate::ops::normalization::adaptive::blocks::Block;
 use crate::ops::pointwise::activation::{NewGelu, Silu};
@@ -67,6 +67,15 @@ axis!(
     /// Outputs of a projection from the hidden width back to it: a projection's input and output
     /// axes must differ, so its outputs are renamed hidden features only once projected.
     Projected = 3072
+);
+axis!(
+    /// Query rows attention reads: the joint rows, then rows of no query up to a 4,096-row tile and
+    /// a 1,024-row tail, which the kernel attends without repeating rows of the tile before.
+    Queried = 5120
+);
+axis!(
+    /// A stream's query, key and value features, projected at once.
+    Triple = 9216
 );
 axis!(
     /// Features of a packed latent row: 16 channels of a 2 by 2 patch.
@@ -138,11 +147,6 @@ pub struct FeedForward<X: Memory = Hbm> {
     pub down: Dense<Expanded, Hidden, X>,
 }
 
-/// A query or key projection, each head's features reordered even ones first.
-#[derive(DeviceSend, Load)]
-#[load(tree)]
-pub struct Rotated<X: Memory = Hbm>(pub Square<X>);
-
 /// A query or key head norm's gain, reordered as its projection, with FLUX's epsilon.
 #[derive(DeviceSend, Load)]
 #[load(tree)]
@@ -156,36 +160,20 @@ pub struct Norm<X: Memory = Hbm>(
     >,
 );
 
-/// A stream's projections into its query, key and value rows and their head norms, under the
-/// image stream's names.
-#[derive(DeviceSend, Load)]
-pub struct Projections<X: Memory = Hbm> {
-    #[load(rename = "to_q")]
-    pub query: Rotated<X>,
-    #[load(rename = "to_k")]
-    pub key: Rotated<X>,
-    #[load(rename = "to_v")]
-    pub value: Square<X>,
-    #[load(rename = "norm_q")]
+/// A stream's query, key and value projections as one, the query's and key's head features
+/// reordered even ones first, and the query and key head norms: under the image stream's names,
+/// or the added (text) ones when `ADDED`.
+#[derive(DeviceSend)]
+pub struct Stream<X: Memory = Hbm, const ADDED: bool = false> {
+    pub qkv: Dense<Hidden, Triple, X>,
     pub query_norm: Norm<X>,
-    #[load(rename = "norm_k")]
     pub key_norm: Norm<X>,
 }
 
-/// The text stream's projections of a paired block, under their added names.
-#[derive(DeviceSend, Load)]
-pub struct Added<X: Memory = Hbm> {
-    #[load(rename = "add_q_proj")]
-    pub query: Rotated<X>,
-    #[load(rename = "add_k_proj")]
-    pub key: Rotated<X>,
-    #[load(rename = "add_v_proj")]
-    pub value: Square<X>,
-    #[load(rename = "norm_added_q")]
-    pub query_norm: Norm<X>,
-    #[load(rename = "norm_added_k")]
-    pub key_norm: Norm<X>,
-}
+/// The image stream's projections, and a joint block's.
+pub type Projections<X = Hbm> = Stream<X, false>;
+/// The text stream's projections of a paired block.
+pub type Added<X = Hbm> = Stream<X, true>;
 
 /// Joint attention of a paired block: each stream's projections and output projection.
 #[derive(DeviceSend, Load)]
@@ -456,20 +444,22 @@ fn take<const N: usize, R: AxisName, W: AxisName>(
 }
 
 /// The query, key and value rows of one stream: projected, the query and key head-normed.
-fn project<R: AxisName>(
+fn project<R: AxisName, const ADDED: bool>(
     device: &mut Device,
-    (query, key, value, query_norm, key_norm): (&Rotated, &Rotated, &Square, &Norm, &Norm),
+    stream: &Stream<Hbm, ADDED>,
     rows: &Rows<R>,
 ) -> (Rows<R>, Rows<R>, Rows<R>) {
-    let q = square(&mut *device, &query.0, rows);
-    let k = square(&mut *device, &key.0, rows);
-    let v = square(&mut *device, value, rows);
+    let (mut q, mut k, mut v) = (HbmTensor::new(), HbmTensor::new(), HbmTensor::new());
+    // One pass of the three projections, each part of a row's outputs leaving for its own rows.
+    rows::Projection::<Hidden, Triple, R, m![1], _>::new(&stream.qkv.weight, &stream.qkv.bias)
+        .forward(&mut *device, (rows, &mut (&mut q, &mut k, &mut v)));
     let all = Live::<(), R>::all();
-    let q = query_norm
+    let q = stream
+        .query_norm
         .0
         .forward(&mut *device, all.with(&q))
         .into_value();
-    let k = key_norm.0.forward(device, all.with(&k)).into_value();
+    let k = stream.key_norm.0.forward(device, all.with(&k)).into_value();
     (q, k, v)
 }
 
@@ -487,9 +477,21 @@ fn attend(
     let pack = PackKeys::<KeySpans>::default();
     let keys: Keys<KeySpans> = pack.forward(&mut *device, (all.with(&key), &plan));
     let values: Keys<KeySpans> = pack.forward(&mut *device, (all.with(value), &plan));
+    let mut padded: Rows<Queried> = HbmTensor::new();
+    {
+        let target = padded.view_mut().tile::<
+            m![Queried],
+            { Sequence::SIZE },
+            m![Queried = ({ Symbol<Sequence> }) #{!} Queried, Hidden],
+        >(0);
+        // SAFETY: the tile's rows are the padded rows' first rows in order.
+        let target =
+            unsafe { target.reshape::<m![1], m![{ Symbol<Sequence> } #{!} Queried, Hidden]>() };
+        query.view().to_hbm_view(&mut device.tdma, target);
+    }
     // SAFETY: a row's features are its head pairs, each two heads, in order.
-    let query: flash::Queries<Sequence, flash::HeadPairs<Hidden>, m![1]> =
-        unsafe { query.reshape() };
+    let query: flash::Queries<Queried, flash::HeadPairs<Hidden>, m![1]> =
+        unsafe { padded.reshape() };
     let attended = Attend::default().forward(
         device,
         (
@@ -500,7 +502,17 @@ fn attend(
         ),
     );
     // SAFETY: the inverse of the query view.
-    unsafe { attended.reshape() }
+    let attended: Rows<Queried> = unsafe { attended.reshape() };
+    let source = attended.view().tile::<
+        m![Queried],
+        { Sequence::SIZE },
+        m![Queried = ({ Symbol<Sequence> }) # Queried, Hidden],
+    >(0);
+    // SAFETY: the tile's rows are the joint rows in order; only the row axis is renamed.
+    let source = unsafe { source.reshape::<m![1], m![{ Symbol<Sequence> } # Queried, Hidden]>() };
+    let mut joint: Rows<Sequence> = HbmTensor::new();
+    source.to_hbm_view(&mut device.tdma, joint.view_mut());
+    joint
 }
 
 /// `up`, the tanh-approximated GELU, then `down`.
@@ -526,28 +538,8 @@ impl Paired {
         let image_normed = modulate(&mut *device, step, (&image_table, 0, 1), image);
         let text_normed = modulate(&mut *device, step, (&text_table, 0, 1), text);
         let a = &self.attn;
-        let (iq, ik, iv) = project(
-            &mut *device,
-            (
-                &a.image.query,
-                &a.image.key,
-                &a.image.value,
-                &a.image.query_norm,
-                &a.image.key_norm,
-            ),
-            &image_normed,
-        );
-        let (tq, tk, tv) = project(
-            &mut *device,
-            (
-                &a.text.query,
-                &a.text.key,
-                &a.text.value,
-                &a.text.query_norm,
-                &a.text.key_norm,
-            ),
-            &text_normed,
-        );
+        let (iq, ik, iv) = project(&mut *device, &a.image, &image_normed);
+        let (tq, tk, tv) = project(&mut *device, &a.text, &text_normed);
         let joined = |device: &mut Device, text: &Rows<Text>, image: &Rows<Image>| {
             let mut sequence: Rows<Sequence> = HbmTensor::new();
             place(&mut *device, text, &mut sequence, 0);
@@ -586,11 +578,7 @@ impl Joint {
         let table = self.norm.forward(&mut *device, conditioning);
         let normed = modulate(&mut *device, step, (&table, 0, 1), rows);
         let a = &self.attention;
-        let (query, key, value) = project(
-            &mut *device,
-            (&a.query, &a.key, &a.value, &a.query_norm, &a.key_norm),
-            &normed,
-        );
+        let (query, key, value) = project(&mut *device, a, &normed);
         let attended = attend(&mut *device, step, (&query, &key, &value));
         let expanded: Rows<Sequence, Expanded> = self.proj_mlp.forward(&mut *device, &normed);
         let activated = NewGelu.forward(&mut *device, &expanded);
@@ -872,27 +860,53 @@ fn read(
         .collect())
 }
 
-impl<'a> Load<&'a Checkpoint> for Rotated<Hbm> {
+impl<'a, const ADDED: bool> Load<&'a Checkpoint> for Stream<Hbm, ADDED> {
     fn load(context: &mut Context<'_>, from: &'a Checkpoint) -> Result<Self, LoadError> {
+        let names = if ADDED {
+            [
+                "add_q_proj",
+                "add_k_proj",
+                "add_v_proj",
+                "norm_added_q",
+                "norm_added_k",
+            ]
+        } else {
+            ["to_q", "to_k", "to_v", "norm_q", "norm_k"]
+        };
         context.checkpoint(from, |cx| {
             let width = Hidden::SIZE;
-            let weight = cx.field("weight", "weight", |cx| read(from, cx, &[width, width]))?;
-            let bias = cx.field("bias", "bias", |cx| read(from, cx, &[width]))?;
-            let weight: Vec<bf16> = reordered(&weight, width)
-                .into_iter()
-                .map(bf16::from_f32)
-                .collect();
-            let bias = reordered(&bias, 1);
-            let weight = cx.field("weight", "", |cx| {
-                Load::load(
-                    cx,
-                    HostTensor::<bf16, m![Projected, Hidden]>::from_vec(weight),
-                )
+            let (mut weight, mut bias) = (Vec::new(), Vec::new());
+            for (part, name) in names[..3].iter().enumerate() {
+                let (w, b) = cx.field(name, name, |cx| {
+                    let w = cx.field("weight", "weight", |cx| read(from, cx, &[width, width]))?;
+                    let b = cx.field("bias", "bias", |cx| read(from, cx, &[width]))?;
+                    Ok::<_, LoadError>((w, b))
+                })?;
+                // The query's and key's head features split into halves, as the rotation pairs them.
+                let (w, b) = if part < 2 {
+                    (reordered(&w, width), reordered(&b, 1))
+                } else {
+                    (w, b)
+                };
+                weight.extend(w.into_iter().map(bf16::from_f32));
+                bias.extend(b);
+            }
+            let qkv = cx.field("qkv", "", |cx| {
+                let weight = cx.field("weight", "", |cx| {
+                    Load::load(cx, HostTensor::<bf16, m![Triple, Hidden]>::from_vec(weight))
+                })?;
+                let bias = cx.field("bias", "", |cx| {
+                    Load::load(cx, HostTensor::<f32, m![Triple]>::from_vec(bias))
+                })?;
+                Ok::<_, LoadError>(Affine::new(weight, bias))
             })?;
-            let bias = cx.field("bias", "", |cx| {
-                Load::load(cx, HostTensor::<f32, m![Projected]>::from_vec(bias))
-            })?;
-            Ok(Self(Affine::new(weight, bias)))
+            let query_norm = cx.field("query_norm", names[3], |cx| Load::load(cx, from))?;
+            let key_norm = cx.field("key_norm", names[4], |cx| Load::load(cx, from))?;
+            Ok(Self {
+                qkv,
+                query_norm,
+                key_norm,
+            })
         })
     }
 }
