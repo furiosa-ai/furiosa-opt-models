@@ -295,23 +295,24 @@ pub(crate) mod tests {
         device: &mut Device,
         codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
     ) -> HbmTensor<bf16, Chip, m![LookupRows, Head]> {
-        let codes =
-            codes.to_dm::<m![2], m![LookupRows, Head / 32], m![Head % 16]>(&mut device.tdma);
+        let codes = codes.to_dm::<m![LookupRows / 4], m![LookupRows % 4, Head / 2], m![Head % 2]>(
+            &mut device.tdma,
+        );
         let fetched = device
             .main
             .begin(codes.view())
-            .fetch::<m![LookupRows, Head / 16], m![Head % 16]>();
+            .fetch::<m![LookupRows, Head / 2], m![Head % 2]>();
         <f8e4m3 as CacheFetch>::collect_bf16::<
-            m![LookupRows, Head / 16],
-            m![Head % 16],
+            m![LookupRows, Head / 2],
+            m![Head % 2],
             _,
             _,
             _,
             _,
             _,
         >(fetched)
-        .commit_trim::<m![Head % 16]>()
-        .commit::<m![Head % 16]>()
+        .commit_trim::<m![Head % 2]>()
+        .commit::<m![Head % 2]>()
         .to_hbm(&mut device.tdma)
     }
 
