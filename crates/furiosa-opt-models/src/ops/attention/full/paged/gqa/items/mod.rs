@@ -285,9 +285,59 @@ pub(crate) mod tests {
         Single = 1,
         Eights = 8,
         Sixteens = 16,
+        LookupRows = 8,
         Head = 128,
         Layers = 16
     ];
+
+    #[device(chip = 1)]
+    fn decode_cache_codes(
+        device: &mut Device,
+        codes: &HbmTensor<f8e4m3, Chip, m![LookupRows, Head]>,
+    ) -> HbmTensor<bf16, Chip, m![LookupRows, Head]> {
+        let codes = codes.to_dm(&mut device.tdma);
+        device
+            .main
+            .begin(codes.view())
+            .fetch::<m![LookupRows, Head / 16], m![Head % 16]>()
+            .fetch_table_lookup::<bf16>()
+            .collect::<m![LookupRows, Head / 16], m![Head % 16]>()
+            .commit_trim::<m![Head % 16]>()
+            .commit()
+            .to_hbm(&mut device.tdma)
+    }
+
+    /// The E4M3 lookup used by paged attention decodes every finite cache byte exactly to BF16.
+    #[tokio::test(flavor = "current_thread")]
+    async fn fp8_cache_lookup_matches_scalar_bf16_decode() {
+        let _lease = DEVICE.lock().await;
+        let mut device = crate::tests::open(decode_cache_codes.topology());
+        let codes: Vec<f8e4m3> = (0..LookupRows::SIZE * Head::SIZE)
+            .map(|index| {
+                let mut code = (index % 254) as u8;
+                if code >= 0x7f {
+                    code += 1;
+                }
+                <f8e4m3 as ScalarBytes>::from_le_bytes(&[code])
+            })
+            .collect();
+        let expected: Vec<bf16> = codes
+            .iter()
+            .map(|value| bf16::from_f32(value.to_f32()))
+            .collect();
+        let input = HostTensor::<f8e4m3, m![LookupRows, Head]>::from_vec(codes)
+            .to_hbm::<m![1], m![LookupRows, Head]>(&mut device.pdma)
+            .await
+            .unwrap();
+        let actual = launch(decode_cache_codes, (&mut device, &input))
+            .await
+            .unwrap()
+            .to_host::<m![LookupRows, Head]>(&mut device.pdma)
+            .await
+            .unwrap()
+            .into_vec();
+        assert_eq!(actual, expected);
+    }
 
     /// The attended rows: the decode rows, rows past them, and the columns' sinks last.
     type Reach = Rows<1280>;

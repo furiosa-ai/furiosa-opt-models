@@ -523,6 +523,15 @@ fn qwen3_model_returns_the_body_rows() {
 
 /// Compare FP8 and BF16 hidden rows at selected history-panel boundaries.
 fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[usize]) {
+    let observation_labels: Vec<_> = panel_boundaries
+        .iter()
+        .flat_map(|&boundary| {
+            observed_decode_steps
+                .iter()
+                .map(move |&decode_step| (boundary, decode_step))
+        })
+        .collect();
+
     fn outputs(
         cache_dtype: Option<Dtype>,
         panel_boundaries: &[usize],
@@ -702,7 +711,12 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
     );
     assert_eq!(fp8.len(), bf16.len());
     for (step, (actual, reference)) in fp8.iter().zip(&bf16).enumerate() {
-        assert_eq!(actual.len(), reference.len(), "hidden row {step} width");
+        let (boundary, decode_step) = observation_labels[step];
+        assert_eq!(
+            actual.len(),
+            reference.len(),
+            "hidden row after panel boundary {boundary}, decode step {decode_step} width"
+        );
         let non_finite = |values: &[f32]| {
             values
                 .iter()
@@ -715,7 +729,7 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
         let reference_non_finite = non_finite(reference);
         assert!(
             actual_non_finite.is_empty() && reference_non_finite.is_empty(),
-            "hidden row {step}: non-finite FP8 values {actual_non_finite:?}, BF16 values {reference_non_finite:?}; written FP8 cache has {cache_nan_count} NaN codes, first occurrences {cache_nan_codes:?}"
+            "panel boundary {boundary}, decode step {decode_step}: non-finite FP8 values {actual_non_finite:?}, BF16 values {reference_non_finite:?}; written FP8 cache has {cache_nan_count} NaN codes, first occurrences {cache_nan_codes:?}"
         );
         let dot = |left: &[f32], right: &[f32]| -> f64 {
             left.iter()
@@ -727,11 +741,11 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
         let reference_norm_squared = dot(reference, reference);
         assert!(
             actual_norm_squared.is_finite() && actual_norm_squared > 0.0,
-            "hidden row {step}: FP8 output has invalid squared norm {actual_norm_squared}"
+            "panel boundary {boundary}, decode step {decode_step}: FP8 output has invalid squared norm {actual_norm_squared}"
         );
         assert!(
             reference_norm_squared.is_finite() && reference_norm_squared > 0.0,
-            "hidden row {step}: BF16 output has invalid squared norm {reference_norm_squared}"
+            "panel boundary {boundary}, decode step {decode_step}: BF16 output has invalid squared norm {reference_norm_squared}"
         );
         let error = actual
             .iter()
@@ -742,7 +756,7 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
         let relative_l2 = (error / reference_norm_squared).sqrt();
         assert!(
             cosine.is_finite() && relative_l2.is_finite() && cosine >= 0.999 && relative_l2 <= 0.05,
-            "hidden row {step}: cosine {cosine}, relative L2 {relative_l2}, FP8 sample {:?}, BF16 sample {:?}",
+            "panel boundary {boundary}, decode step {decode_step}: cosine {cosine}, relative L2 {relative_l2}, FP8 sample {:?}, BF16 sample {:?}",
             &actual[..actual.len().min(8)],
             &reference[..reference.len().min(8)]
         );
@@ -759,7 +773,7 @@ fn qwen3_8b_fp8_kv_matches_bf16_kv() {
 #[test]
 #[ignore = "opens a device"]
 fn qwen3_8b_fp8_kv_matches_bf16_at_panel_boundaries() {
-    compare_fp8_and_bf16_kv(&[128, 256], &[1, 2]);
+    compare_fp8_and_bf16_kv(&[128, 256], &[0, 1, 2]);
 }
 
 /// A layer loads alone from the checkpoint under its own names, as a streamed layer does: strict
