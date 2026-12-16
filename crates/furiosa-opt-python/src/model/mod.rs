@@ -29,6 +29,7 @@ mod llama;
 pub(super) mod minimax_h3;
 mod mistral;
 mod qwen3;
+pub(super) mod wan;
 
 /// The submodule of each model type that loads, by family: its name, the function that adds its
 /// classes to it, and its decoder classes by name.
@@ -48,10 +49,13 @@ type Family = (
 type Constructor = fn(Decoder, Python<'_>) -> PyResult<Py<Decoder>>;
 
 /// A pipeline's class and its family's typed preparation and placement constructor.
-const PIPELINES: &[(Class, PipelineConstructor)] = &[(
-    engine::diffusion::minimax_h3::Pipeline::CLASS,
-    minimax_h3::load,
-)];
+const PIPELINES: &[(Class, PipelineConstructor)] = &[
+    (
+        engine::diffusion::minimax_h3::Pipeline::CLASS,
+        minimax_h3::load,
+    ),
+    (engine::diffusion::wan::Pipeline::CLASS, wan::load),
+];
 
 type PipelineConstructor =
     fn(Python<'_>, &engine::LoadOptions, &engine::Checkpoint, &Device) -> Result<Py<PyAny>, Error>;
@@ -201,16 +205,17 @@ impl LoadOptions {
         Ok(())
     }
 
-    /// Load the model `checkpoint` selects strictly into HBM of `device`: a decoder, as an object of
-    /// its model type's class such as `qwen3.ForCausalLM`, or an `Encoder` for a load of the media
-    /// encoder alone. Dropping the object frees its device memory, and a new load of the same
-    /// model serves the caches the dropped one did.
+    /// Load the selected checkpoint on `device`. A decoder or a diffusion pipeline has its
+    /// model type's class, such as `qwen3.ForCausalLM` or `wan.Pipeline`. Loading only the
+    /// media encoder returns an `Encoder`. Dropping the last owner frees its device memory.
     ///
     /// Raises:
     ///     ValueError: As `parse` does, or a tensor is missing, unexpected or malformed.
     ///     NotImplementedError: As `parse` does, or no class holds the model yet.
     ///     RuntimeError: The device fails.
-    #[gen_stub(override_return_type(type_repr = "Decoder | Encoder | minimax_h3.Pipeline"))]
+    #[gen_stub(override_return_type(
+        type_repr = "Decoder | Encoder | minimax_h3.Pipeline | wan.Pipeline"
+    ))]
     fn load(
         &self,
         py: Python<'_>,

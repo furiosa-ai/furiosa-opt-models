@@ -175,9 +175,9 @@ impl LoadOptions {
         })
     }
 
-    /// Prepare the selected pipeline's strict host weights after checking its exact registered
+    /// Prepare the selected pipeline after checking its exact registered
     /// type and placement, before reading component documents or weights. Its family places the
-    /// concrete prepared tree on the caller's retained device outside its context lock.
+    /// concrete prepared tree on the caller's retained device.
     pub fn prepare_pipeline<P: Pipeline>(
         &self,
         checkpoint: &Checkpoint,

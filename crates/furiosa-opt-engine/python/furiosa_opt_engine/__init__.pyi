@@ -11,7 +11,7 @@ import numpy
 import numpy.typing
 import typing_extensions
 
-from . import decoder, llama, minimax_h3, mistral, qwen3, vision_language
+from . import decoder, llama, minimax_h3, mistral, qwen3, vision_language, wan
 
 __all__ = [
     "Checkpoint",
@@ -31,6 +31,7 @@ __all__ = [
     "mistral",
     "qwen3",
     "vision_language",
+    "wan",
 ]
 
 @typing.final
@@ -480,12 +481,11 @@ class LoadOptions:
         """
     def load(
         self, checkpoint: Checkpoint, device: Device
-    ) -> Decoder | Encoder | minimax_h3.Pipeline:
+    ) -> Decoder | Encoder | minimax_h3.Pipeline | wan.Pipeline:
         r"""
-        Load the model `checkpoint` selects strictly into HBM of `device`: a decoder, as an object of
-        its model type's class such as `qwen3.ForCausalLM`, or an `Encoder` for a load of the media
-        encoder alone. Dropping the object frees its device memory, and a new load of the same
-        model serves the caches the dropped one did.
+        Load the selected checkpoint on `device`. A decoder or a diffusion pipeline has its
+        model type's class, such as `qwen3.ForCausalLM` or `wan.Pipeline`. Loading only the
+        media encoder returns an `Encoder`. Dropping the last owner frees its device memory.
 
         Raises:
             ValueError: As `parse` does, or a tensor is missing, unexpected or malformed.

@@ -8,9 +8,12 @@ use furiosa_opt_std::prelude::*;
 use serde::Deserialize;
 use std::io;
 
+pub use inputs::{Inputs, Weights};
+
 pub mod attention;
 pub mod block;
 mod ffn;
+mod inputs;
 mod modulation;
 mod normalization;
 pub mod positions;

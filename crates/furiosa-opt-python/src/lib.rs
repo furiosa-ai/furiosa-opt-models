@@ -61,6 +61,7 @@ fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         submodule(module, name, register)?;
     }
     submodule(module, "minimax_h3", model::minimax_h3::register)?;
+    submodule(module, "wan", model::wan::register)?;
     Ok(())
 }
 
