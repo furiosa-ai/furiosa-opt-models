@@ -954,10 +954,7 @@ impl<D: Implements + for<'a> Load<&'a Checkpoint> + Decoder + 'static> Listed fo
     fn reads(part: Part) -> Result<(), LoadError> {
         match part {
             Part::Whole => Ok(()),
-            Part::Encoder => Err(LoadError::Unsupported {
-                name: "encoder".into(),
-                reason: "a decoder holds no media encoder that loads alone".into(),
-            }),
+            Part::Encoder => Err(LoadError::NoMediaEncoder),
         }
     }
 
@@ -1044,10 +1041,7 @@ impl Listed for qwen3_asr::ForConditionalGeneration<qwen3::Size<"1.7B">, form::A
     fn reads(part: Part) -> Result<(), LoadError> {
         match part {
             Part::Whole => Ok(()),
-            Part::Encoder => Err(LoadError::Unsupported {
-                name: "encoder".into(),
-                reason: "a decoder holds no media encoder that loads alone".into(),
-            }),
+            Part::Encoder => Err(LoadError::NoMediaEncoder),
         }
     }
 
@@ -1081,10 +1075,7 @@ impl Listed for qwen3_tts::ForConditionalGeneration<qwen3_tts::Talker<"1.7B">, f
     fn reads(part: Part) -> Result<(), LoadError> {
         match part {
             Part::Whole => Ok(()),
-            Part::Encoder => Err(LoadError::Unsupported {
-                name: "encoder".into(),
-                reason: "a decoder holds no media encoder that loads alone".into(),
-            }),
+            Part::Encoder => Err(LoadError::NoMediaEncoder),
         }
     }
 
@@ -1246,6 +1237,12 @@ impl Implementation {
         let joined = |parts: Vec<String>| parts.join("; ");
         match served.as_slice() {
             [implementation] => Ok(implementation),
+            [] if refused
+                .iter()
+                .all(|refusal| matches!(refusal, LoadError::NoMediaEncoder)) =>
+            {
+                Err(LoadError::NoMediaEncoder)
+            }
             [] if refused.len() == 1 => Err(refused.remove(0)),
             [] => Err(invalid(format!(
                 "no implementation serves the checkpoint: {}",
@@ -1468,7 +1465,7 @@ mod tests {
             Implementation::choose("Causal", &SIZES[..1], &small.encoder()),
         ] {
             assert!(
-                matches!(&refused, Err(LoadError::Unsupported { name, .. }) if name == "encoder"),
+                matches!(&refused, Err(LoadError::NoMediaEncoder)),
                 "{refused:?}"
             );
         }

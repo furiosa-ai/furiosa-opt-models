@@ -1,0 +1,321 @@
+"""Build Qwen3-TTS Base prompts and hold the device stages used by SGLang speech requests."""
+
+from __future__ import annotations
+
+import base64
+import io
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import soundfile as sf
+import torch
+import torchaudio.functional
+from transformers import AutoTokenizer
+
+import furiosa_opt_engine as engine
+
+if TYPE_CHECKING:
+    from transformers import PretrainedConfig
+
+
+PAD = 2148
+
+
+@dataclass(frozen=True, slots=True)
+class Prompt:
+    rows: engine.HbmTensor
+    texts: list[engine.HbmTensor]
+
+
+@dataclass(slots=True)
+class RequestState:
+    rows: engine.HbmTensor
+    texts: list[engine.HbmTensor]
+    generator: torch.Generator
+    temperature: float
+    top_k: int
+    top_p: float
+    repetition_penalty: float
+    max_frames: int
+    computed: int = 0
+    frames: list[list[int]] = field(default_factory=list)
+    firsts: list[int] = field(default_factory=list)
+    next_row: engine.HbmTensor | None = None
+    finished: bool = False
+
+
+class Speech:
+    """The Qwen3-TTS speaker, speech encoders and vocoder owned by one SGLang runner."""
+
+    def __init__(
+        self,
+        speaker: engine.qwen3_tts.Speaker,
+        vocoder: engine.Vocoder,
+        speaker_encoder: engine.qwen3_tts.SpeakerEncoder,
+        config: PretrainedConfig,
+        directory: str,
+        device: engine.Device,
+    ) -> None:
+        self.speaker = speaker
+        self.vocoder = vocoder
+        self.speaker_encoder = speaker_encoder
+        self.config = config
+        self.talker = config.talker_config
+        self.device = device
+        self.tokenizer = AutoTokenizer.from_pretrained(
+            directory, trust_remote_code=True, use_fast=True
+        )
+        self.tokenizer.padding_side = "left"
+        projected = speaker.text(
+            [
+                int(config.tts_bos_token_id),
+                int(config.tts_eos_token_id),
+                int(config.tts_pad_token_id),
+            ]
+        )
+        self.bos, self.text_eos, self.pad = (projected[index : index + 1] for index in range(3))
+        self.eos = int(self.talker.codec_eos_token_id)
+        subtalker = getattr(config, "subtalker_sampling_params", None) or {}
+        self.subtalker_temperature = float(subtalker.get("temperature", 0.9))
+        self.subtalker_top_k = int(subtalker.get("top_k", 50))
+        self.subtalker_top_p = float(subtalker.get("top_p", 1.0))
+        if not isinstance(self.tokenizer.eos_token_id, int):
+            raise ValueError("Qwen3-TTS tokenizer must define an EOS token")
+        self.rate = int(getattr(config.speaker_encoder_config, "sample_rate", 24000))
+
+    @classmethod
+    def load(cls, decoder: Any, config: PretrainedConfig) -> Speech:
+        """Load the checkpoint's speaker-adjacent TTS stages onto the decoder's device."""
+        speaker = decoder.model
+        if not isinstance(speaker, engine.qwen3_tts.Speaker):
+            raise TypeError(f"Qwen3-TTS loads {type(speaker).__name__}, not a speaker")
+        checkpoint = decoder.checkpoint.mapped()
+        options = engine.LoadOptions().chips(speaker.chips)
+        vocoder = options.architecture("Qwen3TTSCode2Wav").load(checkpoint, decoder.device)
+        if not isinstance(vocoder, engine.Vocoder):
+            raise TypeError(f"Qwen3-TTS loads {type(vocoder).__name__}, not a vocoder")
+        return cls(
+            speaker,
+            vocoder,
+            engine.qwen3_tts.SpeakerEncoder(checkpoint, decoder.device),
+            config,
+            decoder.checkpoint.directory,
+            decoder.device,
+        )
+
+    def build(self, info: dict[str, Any], token_count: int) -> Prompt:
+        """Build a Base x-vector voice-clone prompt for one request."""
+        text = info.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("Qwen3-TTS requires nonempty text")
+        encoded = self.tokenizer(_assistant_text(text))["input_ids"]
+        # The boundary tokens and body layout follow the Qwen3-TTS Base prompt contract.
+        body = encoded[3:-5]
+        reference_wave = _reference_wave(info.get("ref_audio"), self.rate)
+        voice = self._voice(reference_wave)
+        ref_text = info.get("ref_text")
+        if ref_text:
+            raise ValueError("SGLang Qwen3-TTS supports Base x-vector cloning without ref_text")
+        language = info.get("language", "Auto")
+        language_id = (
+            self.talker.codec_language_id.get(language.lower())
+            if isinstance(language, str) and language.lower() != "auto"
+            else None
+        )
+        prefill = (
+            [
+                int(self.talker.codec_nothink_id),
+                int(self.talker.codec_think_bos_id),
+                int(self.talker.codec_think_eos_id),
+            ]
+            if language_id is None
+            else [
+                int(self.talker.codec_think_id),
+                int(self.talker.codec_think_bos_id),
+                int(language_id),
+                int(self.talker.codec_think_eos_id),
+            ]
+        )
+        role_ids = [int(token) for token in encoded[:3]]
+        projected = self.speaker.text([*role_ids, *body])
+        role_rows = projected[: len(role_ids)]
+        codec_prefill = self.speaker.codec([*prefill, PAD, int(self.talker.codec_bos_id)])
+        codec_pad = codec_prefill[len(prefill) : len(prefill) + 1]
+        codec_bos = codec_prefill[len(prefill) + 1 : len(prefill) + 2]
+        pairs: list[tuple[engine.HbmTensor | None, engine.HbmTensor | None]] = [
+            (role_rows[index : index + 1], None) for index in range(role_rows.shape[0])
+        ]
+        pairs.extend((self.pad, codec_prefill[index : index + 1]) for index in range(len(prefill)))
+        pairs.extend(((self.pad, voice), (self.bos, codec_pad)))
+        text_start = len(role_ids)
+        text_count = len(body)
+        texts = [
+            projected[text_start + index : text_start + index + 1] for index in range(text_count)
+        ]
+        texts.append(self.text_eos)
+        if not texts:
+            raise ValueError("Qwen3-TTS text must produce at least one tokenizer row")
+        pairs.append((texts.pop(0), codec_bos))
+        rows = self.speaker.add(pairs)
+        if rows.shape[0] > token_count:
+            raise ValueError(
+                f"Qwen3-TTS prompt has {rows.shape[0]} rows for {token_count} scheduled tokens"
+            )
+        if rows.shape[0] < token_count:
+            padding = self.speaker.add(
+                [(rows[index : index + 1], None) for index in range(rows.shape[0])]
+                + [(self.pad, None)] * (token_count - rows.shape[0])
+            )
+            rows = padding
+        return Prompt(rows, texts)
+
+    def next_rows(self, frames: list[list[int]], texts: list[engine.HbmTensor]) -> engine.HbmTensor:
+        """The talker inputs after each frame, with the next text row or text padding."""
+        selected = [
+            texts[index] if index < len(texts) else self.pad for index in range(len(frames))
+        ]
+        return self.speaker.frame_rows(frames, selected)
+
+    def audio(self, frames: list[list[int]]) -> np.ndarray:
+        """Decode generated codec frames into the response waveform."""
+        return self.vocoder.decode(frames) if frames else np.zeros(0, dtype=np.float32)
+
+    def _voice(self, wave: np.ndarray) -> engine.HbmTensor:
+        audio = torch.from_numpy(wave).unsqueeze(0)
+        mels = _mel_spectrogram(audio, self.rate).transpose(1, 2)[0].contiguous().numpy()
+        return self.speaker_encoder.embed(mels)
+
+    def state(
+        self,
+        info: dict[str, Any],
+        token_count: int,
+        *,
+        temperature: float,
+        top_k: int,
+        top_p: float,
+        repetition_penalty: float,
+        max_frames: int,
+        seed: int | None,
+    ) -> RequestState:
+        prompt = self.build(info, token_count)
+        generator = torch.Generator(device="cpu")
+        generator.manual_seed(seed if seed is not None else torch.seed())
+        return RequestState(
+            prompt.rows,
+            prompt.texts,
+            generator,
+            temperature,
+            top_k,
+            top_p,
+            repetition_penalty,
+            max_frames,
+        )
+
+    def first(self, scores: engine.HbmTensor, state: RequestState) -> int:
+        """Draw the frame's first code from this request's sampling parameters and history."""
+        row = torch.from_numpy(scores.to_host().numpy()[0]).to(torch.float64)
+        if len(state.frames) < 2:
+            row[self.eos] = float("-inf")
+        if state.repetition_penalty != 1 and state.firsts:
+            seen = torch.tensor(sorted(set(state.firsts)), dtype=torch.long)
+            values = row[seen]
+            row[seen] = torch.where(
+                values > 0,
+                values / state.repetition_penalty,
+                values * state.repetition_penalty,
+            )
+        if state.temperature <= 0:
+            return int(torch.argmax(row))
+        row /= state.temperature
+        if 0 < state.top_k < row.numel():
+            threshold = torch.topk(row, state.top_k).values[-1]
+            row.masked_fill_(row < threshold, float("-inf"))
+        probabilities = torch.softmax(row, dim=-1)
+        if state.top_p < 1:
+            ordered, order = torch.sort(probabilities, descending=True)
+            probabilities[order[ordered.cumsum(0) - ordered >= state.top_p]] = 0
+        return int(torch.multinomial(probabilities, 1, generator=state.generator))
+
+    def frame(self, scores: engine.HbmTensor, state: RequestState) -> list[int] | None:
+        first = self.first(scores, state)
+        if first == self.eos and len(state.frames) >= 2:
+            state.finished = True
+            return None
+        seed = int(torch.randint(0, 2**63 - 1, (), generator=state.generator))
+        frame = self.speaker.frames(
+            scores,
+            [first],
+            [seed],
+            temperature=self.subtalker_temperature,
+            top_k=self.subtalker_top_k,
+            top_p=self.subtalker_top_p,
+        )[0].tolist()
+        state.firsts.append(first)
+        state.frames.append(frame)
+        state.finished = len(state.frames) >= state.max_frames
+        if not state.finished:
+            next_row = self.next_rows([frame], state.texts)
+            state.next_row = next_row[:1]
+            if state.texts:
+                state.texts.pop(0)
+        return frame
+
+
+def _assistant_text(text: str) -> str:
+    return f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
+
+
+def _reference_wave(value: object, rate: int) -> np.ndarray:
+    if not isinstance(value, str) or not value:
+        raise ValueError("Qwen3-TTS Base requires ref_audio as a base64 WAV data URI")
+    encoded = value.partition(",")[2] if value.startswith("data:") else value
+    try:
+        wave, source_rate = sf.read(io.BytesIO(base64.b64decode(encoded)), dtype="float32")
+    except Exception as error:
+        raise ValueError("ref_audio must contain a readable base64 WAV clip") from error
+    wave = np.asarray(wave, dtype=np.float32)
+    if wave.ndim == 2:
+        wave = wave.mean(axis=1)
+    if wave.ndim != 1 or not wave.size:
+        raise ValueError("ref_audio must contain mono audio samples")
+    if source_rate != rate:
+        samples = torchaudio.functional.resample(torch.from_numpy(wave), source_rate, rate)
+        wave = samples.numpy()
+    return np.ascontiguousarray(wave, dtype=np.float32)
+
+
+@lru_cache(maxsize=4)
+def _mel_basis(rate: int) -> torch.Tensor:
+    from torchaudio.functional import melscale_fbanks
+
+    return melscale_fbanks(
+        n_freqs=513,
+        f_min=0.0,
+        f_max=rate / 2,
+        n_mels=128,
+        sample_rate=rate,
+        norm="slaney",
+        mel_scale="slaney",
+    ).T.contiguous()
+
+
+def _mel_spectrogram(wave: torch.Tensor, rate: int) -> torch.Tensor:
+    n_fft, hop, window = 1024, 256, 1024
+    padding = (n_fft - hop) // 2
+    wave = torch.nn.functional.pad(wave.unsqueeze(1), (padding, padding), mode="reflect").squeeze(1)
+    spectrum = torch.stft(
+        wave,
+        n_fft,
+        hop_length=hop,
+        win_length=window,
+        window=torch.hann_window(window),
+        center=False,
+        pad_mode="reflect",
+        normalized=False,
+        onesided=True,
+        return_complex=True,
+    )
+    magnitude = torch.sqrt(torch.view_as_real(spectrum).pow(2).sum(-1) + 1e-9)
+    return torch.log(torch.clamp(_mel_basis(rate) @ magnitude, min=1e-5))

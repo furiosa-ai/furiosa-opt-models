@@ -1,7 +1,7 @@
 # vLLM options
 
 This page lists the vLLM options the plugin overrides or checks; other options keep vLLM's behavior.
-For the vLLM-Omni [Qwen3-TTS speech profile](qwen3-speech.md) or H3's `--omni`, eager-mode requirements and option refusals, see their model guides.
+For Qwen3-ASR and Qwen3-TTS routes, see the [Qwen3 speech guide](qwen3-speech.md); for H3's `--omni`, eager-mode requirements and option refusals, see its model guide.
 [Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
 
 ## Options

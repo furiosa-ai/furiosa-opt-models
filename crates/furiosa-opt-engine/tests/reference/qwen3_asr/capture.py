@@ -127,7 +127,8 @@ def capture(cache_dir: Path, output: Path) -> None:
         generated = model.generate(**inputs, do_sample=False, max_new_tokens=128)
     continuation = generated[:, prompt.shape[1] :].cpu().to(torch.int32)
     audio_rows = encoded.cpu().to(torch.bfloat16)
-    embedded = frontend_rows(model.model.audio_tower, valid_features).to(torch.bfloat16)
+    embedded_f32 = frontend_rows(model.model.audio_tower, valid_features).float()
+    embedded = embedded_f32.to(torch.bfloat16)
 
     output.mkdir(parents=True, exist_ok=True)
     save(
@@ -144,7 +145,7 @@ def capture(cache_dir: Path, output: Path) -> None:
             "audio_rows": audio_rows.contiguous(),
         },
     )
-    save(output / "encoder.safetensors", {"embedded": embedded})
+    save(output / "encoder.safetensors", {"embedded": embedded, "embedded_f32": embedded_f32})
     (output / "capture.py").write_bytes(Path(__file__).read_bytes())
     (output / "freeze.txt").write_text(
         "\n".join(

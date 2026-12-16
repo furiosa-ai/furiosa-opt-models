@@ -733,3 +733,95 @@ def test_inventory_refuses_unknown_fixture_type_and_missing_snapshot(tmp_path: P
         _ = conftest.Inventory.load(bad)
     with pytest.raises(KeyError, match="org/missing"):
         _ = INVENTORY.snapshot("org/missing")
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        "Qwen/Qwen3-ASR-1.7B-hf",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    ],
+)
+def test_test_checkpoints_are_pinned_and_resolved_on_demand(
+    monkeypatch: pytest.MonkeyPatch, checkpoint: str
+) -> None:
+    """Feature-only checkpoints share inventory pins without joining global model downloads."""
+    import huggingface_hub
+
+    entry = INVENTORY.test_checkpoint(checkpoint)
+    assert entry["revision"] == INVENTORY.revisions[checkpoint]
+    assert checkpoint not in {row["id"] for row in INVENTORY.models}
+    assert checkpoint not in {fixture["id"] for fixture in INVENTORY.fixtures}
+
+    calls: list[dict[str, object]] = []
+
+    def snapshot_download(*args: object, **kwargs: object) -> str:
+        calls.append({"args": args, **kwargs})
+        return "/cache/pinned-qwen3-asr"
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    assert INVENTORY.snapshot(checkpoint) == "/cache/pinned-qwen3-asr"
+    assert calls == [
+        {
+            "args": (checkpoint,),
+            "repo_type": "model",
+            "revision": entry["revision"],
+            "allow_patterns": None,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        "Qwen/Qwen3-ASR-1.7B-hf",
+        "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+    ],
+)
+def test_test_snapshot_reuses_cache_and_scopes_online_fetch(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, checkpoint: str
+) -> None:
+    """A feature test fetches only its inventory pin and does not change the parent environment."""
+    entry = INVENTORY.test_checkpoint(checkpoint)
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((command, kwargs))
+        return subprocess.CompletedProcess(command, 0, stdout=f"{snapshot}\n", stderr="")
+
+    monkeypatch.setattr(conftest.subprocess, "run", run)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf"))
+
+    assert INVENTORY.test_snapshot(checkpoint) == str(snapshot)
+    command, kwargs = calls[0]
+    assert command[2:] == [
+        "import sys; from huggingface_hub import snapshot_download; "
+        "print(snapshot_download(sys.argv[1], revision=sys.argv[2], repo_type=sys.argv[3]))",
+        checkpoint,
+        entry["revision"],
+        entry.get("type", "model"),
+    ]
+    environment = kwargs["env"]
+    assert isinstance(environment, dict)
+    assert environment["HF_HOME"] == str(tmp_path / "hf")
+    assert "HF_HUB_OFFLINE" not in environment
+    assert "TRANSFORMERS_OFFLINE" not in environment
+    assert os.environ["HF_HUB_OFFLINE"] == "1"
+    assert os.environ["TRANSFORMERS_OFFLINE"] == "1"
+
+
+def test_test_snapshot_does_not_hide_download_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unavailable feature-only pin fails the test instead of being silently skipped."""
+    failure = subprocess.CalledProcessError(1, ["hf"], stderr="network unavailable")
+
+    def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise failure
+
+    monkeypatch.setattr(conftest.subprocess, "run", run)
+
+    with pytest.raises(RuntimeError, match="network unavailable"):
+        INVENTORY.test_snapshot("Qwen/Qwen3-ASR-1.7B-hf")

@@ -4,31 +4,73 @@ hide: [toc]
 
 # Qwen3 speech
 
-This page separates the lower-level Qwen3-ASR engine path from the Qwen3-TTS vLLM-Omni server.
-The generic [vLLM and SGLang serving table](index.md#feature-support) covers decoder and pooling
-features; these speech paths do not add audio serving to SGLang.
+This page covers Qwen3-ASR transcription and Qwen3-TTS Base speech generation through the engine,
+vLLM and SGLang. The [serving overview](index.md#feature-support) describes generic decoder and
+pooling inputs separately; these model-specific endpoints carry audio.
 
-## Qwen3-ASR through the engine
+## Qwen3-ASR transcription
 
-The engine loads the pinned `Qwen/Qwen3-ASR-1.7B-hf` audio tower and text decoder. A caller supplies
-the processor's mel features and prompt, embeds the audio with the engine's encoder, and replaces
-the prompt's `<|audio_pad|>` rows before greedy text decoding. The engine API provides these model
-parts; the vLLM and SGLang plugins do not expose a turnkey `/v1/audio/transcriptions` endpoint for
-this checkpoint.
+The `Qwen/Qwen3-ASR-1.7B-hf` checkpoint accepts audio and returns a transcript through
+`/v1/audio/transcriptions` in both serving plugins. SGLang's multimodal processor extracts the
+audio features; the Furiosa worker runs the checkpoint's audio tower on RNGD and replaces the
+scheduled audio-placeholder rows before greedy decoding. The plugin maps SGLang's near-greedy
+ASR setting to top-1 decoding because engine calls return token IDs rather than scores.
 
-The Rust integration test `crates/furiosa-opt-engine/tests/qwen3_asr.rs` shows the full sequence.
-Its pinned audio, checkpoint revision and reference-generation command are in
-`crates/furiosa-opt-engine/tests/reference/qwen3_asr/README.md`.
+Install the [SGLang plugin](../getting-started/installation.md#sglang), then start the server:
 
-## Qwen3-TTS through vLLM-Omni
+```bash
+python -m sglang.launch_server --model-path Qwen/Qwen3-ASR-1.7B-hf --trust-remote-code
+```
 
-The validated `Qwen/Qwen3-TTS-12Hz-1.7B-Base` profile uses two vLLM-Omni stages: the talker
-generates codec frames, and the code2wav stage turns those frames into audio. The stages use two
-RNGD chips and pass the complete frame payload through shared memory.
+Send an audio file with the OpenAI-compatible transcription endpoint:
 
-Install the vLLM plugin with its `omni` extra as described in
-[Installation](../getting-started/installation.md). From the repository root, start the profile
-with two free chips:
+```bash
+curl http://127.0.0.1:30000/v1/audio/transcriptions \
+  -F file=@speech.wav -F model=Qwen/Qwen3-ASR-1.7B-hf -F response_format=json
+```
+
+The vLLM plugin exposes the same transcription route. Start its server:
+
+```bash
+vllm serve Qwen/Qwen3-ASR-1.7B-hf --trust-remote-code
+```
+
+Then send the same multipart request to `http://127.0.0.1:8000/v1/audio/transcriptions`.
+The engine-level contract and pinned reference capture are documented in
+[`tests/reference/qwen3_asr/README.md`](../../crates/furiosa-opt-engine/tests/reference/qwen3_asr/README.md).
+
+## Qwen3-TTS Base voice cloning
+
+The `Qwen/Qwen3-TTS-12Hz-1.7B-Base` checkpoint turns text and a reference clip into speech.
+The `/v1/audio/speech` endpoint accepts a Base voice clone with a base64 WAV `ref_audio` data URI,
+then returns WAV audio. SGLang schedules one talker frame at a time; the plugin uses the engine's
+Speaker and Vocoder and sends the final waveform as request metadata to its HTTP route. This SGLang
+path uses x-vector cloning and automatic language selection; it does not accept `ref_text`.
+
+Install the [SGLang plugin](../getting-started/installation.md#sglang) and start the server:
+
+```bash
+python -m sglang.launch_server \
+  --model-path Qwen/Qwen3-TTS-12Hz-1.7B-Base --trust-remote-code
+```
+
+Create `reference.wav` with mono 24 kHz audio and call the speech endpoint:
+
+```bash
+ref_audio="data:audio/wav;base64,$(base64 -w0 reference.wav)"
+curl http://127.0.0.1:30000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"Qwen/Qwen3-TTS-12Hz-1.7B-Base\",\"input\":\"Hello there.\",\"voice\":\"Base\",\"ref_audio\":\"$ref_audio\",\"response_format\":\"wav\"}" \
+  --output speech.wav
+```
+
+SGLang disables prefix reuse and prefill chunking for these requests because prompt rows depend on
+the reference voice. Its generated audio is returned only when the request completes. The vLLM-Omni
+profile below also supports in-context reference-text cloning.
+
+### Qwen3-TTS on vLLM-Omni
+
+The vLLM-Omni profile uses separate talker and code2wav stages on two RNGD chips:
 
 ```bash
 FURIOSA_VISIBLE_CHIPS=0,1 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base \
@@ -36,11 +78,17 @@ FURIOSA_VISIBLE_CHIPS=0,1 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base \
   --deploy-config integrations/furiosa-opt-vllm/furiosa_opt_vllm/omni/qwen3_tts.yaml
 ```
 
-The deploy file sets `devices: "0"` and `devices: "1"` for the two stages; these are indices in
-`FURIOSA_VISIBLE_CHIPS`. It also disables asynchronous chunking and sets the talker and decoder
-sampling defaults. The plugin's `omni/talker.py` and `omni/code2wav.py` workers call the engine for
-speech encoding, speaker embedding, talker decoding and waveform synthesis.
+The deploy file selects the two visible chips, disables asynchronous chunking and sets the talker
+and decoder sampling defaults. Its request path supports reference-text codec context in addition
+to the speaker embedding. The [reference README](../../crates/furiosa-opt-engine/tests/reference/qwen3_tts/README.md)
+documents the pinned checkpoint and Rust device-test assets.
 
-This Qwen3-TTS profile is specific to vLLM-Omni. The generic vLLM option page covers ordinary
-decoder and pooling servers; [SGLang speculative decoding](sglang.md#speculative-decoding) applies to
-text draft models and does not serve Qwen3 speech.
+For example, supply reference audio and its transcript as a data URI:
+
+```bash
+ref_audio="data:audio/wav;base64,$(base64 -w0 reference.wav)"
+curl http://127.0.0.1:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\":\"Qwen/Qwen3-TTS-12Hz-1.7B-Base\",\"input\":\"Hello there.\",\"task_type\":\"Base\",\"ref_audio\":\"$ref_audio\",\"ref_text\":\"Reference transcript.\",\"response_format\":\"wav\"}" \
+  --output speech.wav
+```

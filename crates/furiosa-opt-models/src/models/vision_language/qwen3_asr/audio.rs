@@ -269,7 +269,12 @@ impl<L: Launch> Offsets<L> {
         );
         let width = Width::SIZE * size_of::<bf16>();
         let mut conv1 = Vec::new();
-        for tap in frames(L::CHUNKS, L::First::SIZE, L::CHUNKS * FRAMES, mel) {
+        for tap in frames(L::CHUNKS, L::First::SIZE, L::CHUNKS * FRAMES, mel).map_err(|error| {
+            LoadError::InvalidData {
+                name: "conv2d1 offsets".to_owned(),
+                reason: error.to_string(),
+            }
+        })? {
             let tap = HostTensor::<i32, m![{ Symbol<L::First> }]>::from_vec(tap);
             conv1.push(HbmTensor::load(cx, tap)?);
         }
@@ -562,19 +567,26 @@ pub type Major =
 /// The byte offsets of the mel frames each of `conv2d1`'s three time taps reads, for the output
 /// rows of a launch of `chunks` chunks, one an output time: tap `kt` of time `y` of chunk `c` reads frame `2y + kt - 1` of
 /// the chunk, or the zero frame `zero` outside it and past the launch's rows.
-pub fn frames(chunks: usize, rows: usize, zero: usize, bytes: usize) -> [Vec<i32>; 3] {
-    std::array::from_fn(|tap| {
-        (0..rows)
-            .map(|row| {
-                let (chunk, time) = (row / TIMES[0], row % TIMES[0]);
-                let at = match (2 * time + tap).checked_sub(1) {
-                    Some(frame) if chunk < chunks && frame < FRAMES => chunk * FRAMES + frame,
-                    _ => zero,
-                };
-                (at * bytes) as i32
-            })
-            .collect()
-    })
+pub fn frames(chunks: usize, rows: usize, zero: usize, bytes: usize) -> io::Result<[Vec<i32>; 3]> {
+    let mut result = Vec::with_capacity(3);
+    for tap in 0..3 {
+        let mut offsets = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let (chunk, time) = (row / TIMES[0], row % TIMES[0]);
+            let at = match (2 * time + tap).checked_sub(1) {
+                Some(frame) if chunk < chunks && frame < FRAMES => chunk
+                    .checked_mul(FRAMES)
+                    .and_then(|base| base.checked_add(frame))
+                    .ok_or_else(|| invalid_offset("ASR frame index overflows usize"))?,
+                _ => zero,
+            };
+            offsets.push(byte_offset(at, bytes)?);
+        }
+        result.push(offsets);
+    }
+    Ok(result
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("three convolution taps")))
 }
 
 /// The byte offsets of the rows each tap of a convolution reads, for a launch's output rows:
@@ -599,30 +611,52 @@ pub fn offsets(
         (TIMES[stage - 1], FREQUENCIES[stage - 1]),
         (TIMES[stage], FREQUENCIES[stage]),
     );
-    Ok(std::array::from_fn(|tap| {
+    let mut result = Vec::with_capacity(9);
+    for tap in 0..9 {
         let (kf, kt) = (tap / 3, tap % 3);
-        (0..rows)
-            .map(|row| {
-                let chunk = row / (outputs.0 * outputs.1);
-                let (time, frequency) = (row / outputs.1 % outputs.0, row % outputs.1);
-                let input = (2 * time + kt)
-                    .checked_sub(1)
-                    .zip((2 * frequency + kf).checked_sub(1));
-                let at = match input {
-                    Some((t, f)) if chunk < chunks && t < inputs.0 && f < inputs.1 => {
-                        (chunk * inputs.0 + t) * inputs.1 + f
-                    }
-                    _ => zero,
-                };
-                (at * bytes) as i32
-            })
-            .collect()
-    }))
+        let rows_per_chunk = outputs
+            .0
+            .checked_mul(outputs.1)
+            .ok_or_else(|| invalid_offset("ASR output dimensions overflow usize"))?;
+        let mut offsets = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let chunk = row / rows_per_chunk;
+            let (time, frequency) = (row / outputs.1 % outputs.0, row % outputs.1);
+            let input = (2 * time + kt)
+                .checked_sub(1)
+                .zip((2 * frequency + kf).checked_sub(1));
+            let at = match input {
+                Some((t, f)) if chunk < chunks && t < inputs.0 && f < inputs.1 => chunk
+                    .checked_mul(inputs.0)
+                    .and_then(|base| base.checked_add(t))
+                    .and_then(|base| base.checked_mul(inputs.1))
+                    .and_then(|base| base.checked_add(f))
+                    .ok_or_else(|| invalid_offset("ASR convolution index overflows usize"))?,
+                _ => zero,
+            };
+            offsets.push(byte_offset(at, bytes)?);
+        }
+        result.push(offsets);
+    }
+    Ok(result
+        .try_into()
+        .unwrap_or_else(|_| unreachable!("nine convolution taps")))
+}
+
+fn byte_offset(row: usize, bytes: usize) -> io::Result<i32> {
+    let offset = row
+        .checked_mul(bytes)
+        .ok_or_else(|| invalid_offset("ASR byte offset overflows usize"))?;
+    i32::try_from(offset).map_err(|_| invalid_offset("ASR byte offset exceeds i32"))
+}
+
+fn invalid_offset(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, reason)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::offsets;
+    use super::{frames, offsets};
     use std::io;
 
     #[test]
@@ -632,6 +666,24 @@ mod tests {
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
             assert_eq!(error.to_string(), "ASR convolution stage must be 1 or 2");
         }
+    }
+
+    #[test]
+    fn offsets_reject_unrepresentable_zero_row_byte_offsets() {
+        let error = offsets(1, 1, 1, i32::MAX as usize + 1, 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "ASR byte offset exceeds i32");
+
+        let error = offsets(1, 1, 1, usize::MAX, 2).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "ASR byte offset overflows usize");
+    }
+
+    #[test]
+    fn frames_reject_unrepresentable_zero_row_byte_offsets() {
+        let error = frames(1, 1, i32::MAX as usize + 1, 1).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), "ASR byte offset exceeds i32");
     }
 }
 

@@ -62,6 +62,8 @@ pub trait Load<From>: Sized {
 /// config value); the device kinds name the tree path of the leaf that failed.
 #[derive(Debug)]
 pub enum LoadError {
+    /// The checkpoint has no media encoder component for the requested encoder load.
+    NoMediaEncoder,
     /// Every name the tree reads that the checkpoint lacks.
     Missing(Vec<String>),
     /// Every name the checkpoint holds that no rule read and no `ignore` prefix covers.
@@ -97,6 +99,7 @@ impl LoadError {
 impl fmt::Display for LoadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NoMediaEncoder => write!(formatter, "the checkpoint has no media encoder"),
             Self::Missing(names) => write!(
                 formatter,
                 "missing from the checkpoint: {}",
@@ -119,7 +122,8 @@ impl Error for LoadError {
             Self::Missing(_)
             | Self::Unexpected(_)
             | Self::InvalidData { .. }
-            | Self::Unsupported { .. } => None,
+            | Self::Unsupported { .. }
+            | Self::NoMediaEncoder => None,
         }
     }
 }

@@ -9,6 +9,7 @@ import furiosa_opt_engine as engine
 from furiosa_opt_sglang.batch import Batch, Call, Row, operand
 from furiosa_opt_sglang.decoder import RELEASED, Decoder
 from furiosa_opt_sglang.generation.model import Model
+from furiosa_opt_sglang import multimodal
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -40,10 +41,11 @@ def forward(
     pool = runner.req_to_token_pool
     if pool is None:
         raise RuntimeError("cache initialization must precede scheduled generation")
-    yield from paged(model, model.core, pool, batch, snapshot, every=every, feed=feed)
+    yield from paged(runner, model, model.core, pool, batch, snapshot, every=every, feed=feed)
 
 
 def paged(
+    runner: Runner,
     model: Model,
     decoder: Decoder,
     pool: ReqToTokenPool,
@@ -63,6 +65,8 @@ def paged(
     if storage is None or loaded is None:
         raise RuntimeError(RELEASED)
     block = decoder.pool.block
+    for request in batch.reqs:
+        multimodal.prepare(runner, request)
     queries = [(i, offset) for i, length in enumerate(lengths) for offset in range(length)]
     for start in range(0, len(queries), decoder.rows):
         rows = queries[start : start + decoder.rows]
@@ -100,6 +104,9 @@ def paged(
                     request.cached,
                     tokens,
                     engine.decoder.Keep.ALL if every else last,
+                    overrides=multimodal.overrides(
+                        runner, request, batch.reqs[i].kv.req_pool_idx, len(run)
+                    ),
                 )
             )
         output = loaded.forward(requests, storage)

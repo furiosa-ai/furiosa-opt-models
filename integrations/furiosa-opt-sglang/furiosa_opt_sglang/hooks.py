@@ -6,11 +6,11 @@ or precedes, beside the reason."""
 def register() -> None:
     """Register extensions before SGLang starts its workers."""
     from collections.abc import Callable
-    from contextvars import ContextVar
     from typing import cast
 
     import torch
     from fastapi.encoders import ENCODERS_BY_TYPE
+    from fastapi.responses import Response
     from sglang.srt.configs.linear_attn_model_registry import (
         LinearAttnModelSpec,
         register_linear_attn_model,
@@ -25,6 +25,7 @@ def register() -> None:
         add_deterministic_attention_backend_choices,
         add_radix_supported_deterministic_attention_backend_choices,
     )
+    from sglang.srt.models.registry import ModelRegistry
     from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
     from transformers import AutoConfig
 
@@ -35,10 +36,9 @@ def register() -> None:
     from furiosa_opt_sglang.recurrent import BambaConfig, Config, Mamba2Config
     from furiosa_opt_sglang.request import render, validate_request
     from furiosa_opt_sglang.residency import Adapter
+    from furiosa_opt_sglang.serving import speech
     from furiosa_opt_sglang.weights import Controls
     from furiosa_opt_sglang.worker import Worker
-
-    draft_revision: ContextVar[str | None] = ContextVar("furiosa_draft_revision", default=None)
 
     def unbound(*, device: str) -> None:
         _ = device
@@ -58,24 +58,6 @@ def register() -> None:
     def speculation(_algorithm: object, _server_args: ServerArgs) -> type[speculative.Worker]:
         return speculative.Worker
 
-    def resolve_speculative_revision(
-        original: Callable[..., object], server_args: ServerArgs
-    ) -> object:
-        token = draft_revision.set(server_args.speculative_draft_model_revision)
-        try:
-            return original(server_args)
-        finally:
-            draft_revision.reset(token)
-
-    def pin_speculative_draft_config(
-        *args: object, **kwargs: object
-    ) -> tuple[tuple[object, ...], dict[str, object]]:
-        revision = draft_revision.get()
-        config_kwargs = kwargs.get("kwargs")
-        if revision is not None and isinstance(config_kwargs, dict):
-            config_kwargs.setdefault("revision", revision)
-        return args, kwargs
-
     def collect(_scheduler: object, _batch: object, result: object) -> None:
         if isinstance(result, Sampled):
             result.collect()
@@ -92,6 +74,21 @@ def register() -> None:
     # Transformers and SGLang leave their registries' entry parameters untyped.
     configure = cast("Callable[..., None]", AutoConfig.register)
     install = cast("Callable[..., None]", HookRegistry.register)
+
+    # ModelConfig needs a registry entry, while the replacement worker loads this architecture
+    # directly with the engine and never instantiates SGLang's marker module.
+    ModelRegistry.register("furiosa_opt_sglang.models")
+    # SGLang has no speech-generation route; its TokenizerManager remains the request transport.
+    from sglang.srt.entrypoints import http_server
+
+    if not any(route.path == "/v1/audio/speech" for route in http_server.app.routes):
+        http_server.app.add_api_route(
+            "/v1/audio/speech",
+            speech,
+            methods=["POST"],
+            response_class=Response,
+            name="openai_v1_audio_speech",
+        )
 
     # SGLang schedules a recurrent model's cache only for configurations it knows as linear
     # attention.
@@ -158,18 +155,6 @@ def register() -> None:
             saver,
         ),
         (manager, HookType.REPLACE, Controls),
-        # SGLang resolves speculative aliases from the draft config before loading it, but omits
-        # the configured draft revision in that lookup. Keep it pinned to the cached checkpoint.
-        (
-            "sglang.srt.arg_groups.speculative_hook.handle_speculative_decoding",
-            HookType.AROUND,
-            resolve_speculative_revision,
-        ),
-        (
-            "sglang.srt.arg_groups.speculative_hook._resolve_speculative_algorithm_alias",
-            HookType.BEFORE,
-            pin_speculative_draft_config,
-        ),
         # Watermarking keeps every other check SGLang makes of its options.
         (
             "sglang.srt.arg_groups.validation_hook.check_watermark_server_args",

@@ -84,6 +84,9 @@ class Sampler:
     min_tokens: int
     eos: int
     generator: torch.Generator
+    seen_tokens: list[int] = field(default_factory=list)
+    seen_ids: set[int] = field(default_factory=set)
+    seen_rows: torch.Tensor = field(default_factory=lambda: torch.empty(ROWS, dtype=torch.long))
 
     @classmethod
     def of(cls, params: SamplingParams | None, eos: int) -> Sampler:
@@ -109,8 +112,8 @@ class Sampler:
         scores = scores[:ROWS].double()
         if len(history) < self.min_tokens:
             scores[self.eos] = float("-inf")
-        if self.repetition_penalty != 1.0 and history:
-            seen = torch.tensor(sorted(set(history)), dtype=torch.long)
+        if self.repetition_penalty != 1.0 and self.seen_tokens:
+            seen = self.seen_rows[: len(self.seen_tokens)]
             picked = scores[seen]
             scores[seen] = torch.where(
                 picked > 0, picked / self.repetition_penalty, picked * self.repetition_penalty
@@ -127,6 +130,15 @@ class Sampler:
             outside = ordered.cumsum(0) - ordered >= self.top_p
             probabilities[order[outside]] = 0
         return int(torch.multinomial(probabilities, 1, generator=self.generator))
+
+    def observe(self, token: int) -> None:
+        """Remember a first entry once, without rebuilding/sorting the full request history."""
+        if token not in self.seen_ids:
+            if not 0 <= token < ROWS:
+                raise ValueError(f"talker token {token} lies outside its {ROWS} rows")
+            self.seen_ids.add(token)
+            self.seen_tokens.append(token)
+            self.seen_rows[len(self.seen_tokens) - 1] = token
 
     def seed(self) -> int:
         """A seed of the code predictor's draws of a frame."""
@@ -258,8 +270,8 @@ class Runner(OmniConnectorModelRunnerMixin):
             for req_id in req_ids
             for position in self._positions(req_id, scheduled[req_id])
         ]
-        while work:
-            call, work = work[: speaker.rows], work[speaker.rows :]
+        for start in range(0, len(work), speaker.rows):
+            call = work[start : start + speaker.rows]
             requests, completing = [], []
             for req_id in dict.fromkeys(req_id for req_id, _ in call):
                 state = self.requests[req_id]
@@ -288,6 +300,7 @@ class Runner(OmniConnectorModelRunnerMixin):
                 for state, row in zip(states, host, strict=True)
             ]
             drawn = speaker.frames(
+                scores,
                 firsts,
                 [state.sampler.seed() for state in states],
                 **self._subtalker(),
@@ -305,6 +318,7 @@ class Runner(OmniConnectorModelRunnerMixin):
                 outputs.append(None)
                 continue
             state.output_token_ids.append(frame[0])
+            state.sampler.observe(frame[0])
             rows = {"codes.audio": torch.tensor([frame], dtype=torch.long)}
             if state.reference is not None:
                 # The reference's frames lead the payload, which code2wav decodes as context.

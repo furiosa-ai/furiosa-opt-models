@@ -10,7 +10,7 @@
 use super::{Checkpoint, Constructor, Decoder};
 use crate::tensor::{Device, HbmTensor};
 use crate::{Context, Error, Shared};
-use furiosa_opt_engine::decoder::{self, Served, Speaking};
+use furiosa_opt_engine::decoder::{self, PreparedFrames, Served, Speaking};
 use furiosa_opt_engine::speech::encoder as encoding;
 use furiosa_opt_engine::speech::speaker as speaking;
 use furiosa_opt_models::models::decoder::attention::qwen3_tts::speaker;
@@ -62,22 +62,23 @@ pub(super) struct Speaker;
 #[gen_stub_pymethods]
 #[pymethods]
 impl Speaker {
-    /// The frames of the last call's kept rows whose first entries are `firsts`, one each in kept
-    /// order: `[rows, 16]` I32 on the host, the other fifteen entries drawn from the code
+    /// The frames belonging to `scores` whose first entries are `firsts`, one each in kept order:
+    /// `[rows, 16]` I32 on the host, the other fifteen entries drawn from the code
     /// predictor's FP32 scores, the predictor fed the row's hidden values and the entries before.
     /// A draw is the first highest at `temperature` 0, else from the softmax over `temperature`
     /// of the `top_k` highest (all at 0) and of those the fewest whose mass reaches `top_p`; each
     /// row draws from its seed of `seeds`. A call's frames are given once.
     ///
     /// Raises:
-    ///     ValueError: No call precedes, or `firsts` or `seeds` holds another count than its kept
-    ///         rows.
+    ///     ValueError: `scores` is not a score tensor from this speaker, its frame state was
+    ///         already consumed, or `firsts` or `seeds` has another count than its kept rows.
     ///     RuntimeError: The device fails.
-    #[pyo3(signature = (firsts, seeds, temperature = 0.0, top_k = 0, top_p = 1.0))]
+    #[pyo3(signature = (scores, firsts, seeds, temperature = 0.0, top_k = 0, top_p = 1.0))]
     #[gen_stub(override_return_type(type_repr = "numpy.typing.NDArray[numpy.int32]", imports = ("numpy", "numpy.typing")))]
     fn frames(
         slf: &Bound<'_, Self>,
         py: Python<'_>,
+        scores: PyRef<'_, HbmTensor>,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
         firsts: Vec<i32>,
         #[gen_stub(override_type(type_repr = "collections.abc.Sequence[int]", imports = ("collections.abc",)))]
@@ -88,6 +89,14 @@ impl Speaker {
     ) -> Result<Py<PyAny>, Error> {
         let decoder = slf.as_super().get();
         let speaking = speaking(&*decoder.served)?;
+        if !Arc::ptr_eq(&scores.context, &decoder.context) {
+            return Err(PyValueError::new_err("scores lie on another device").into());
+        }
+        let prepared: Arc<PreparedFrames> = scores
+            .opaque
+            .as_ref()
+            .and_then(|state| state.clone().downcast().ok())
+            .ok_or_else(|| PyValueError::new_err("scores have no talker frame state"))?;
         let sampling = decoder::Sampling::new(temperature, top_k, top_p)?;
         let frames = py.detach(|| {
             let mut shared = decoder
@@ -95,7 +104,7 @@ impl Speaker {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let Context { device, runtime } = &mut *shared;
-            runtime.block_on(speaking.frames(device, &firsts, sampling, &seeds))
+            runtime.block_on(speaking.frames(device, &prepared, &firsts, sampling, &seeds))
         })?;
         let rows = frames.len();
         let flat: Vec<i32> = frames.into_iter().flatten().collect();
@@ -244,6 +253,7 @@ fn run(
         shape: rows.shape,
         dtype: rows.dtype,
         context: context.clone(),
+        opaque: rows.opaque,
     })
 }
 
@@ -309,6 +319,7 @@ impl SpeakerEncoder {
             shape: vec![1, speaker::Embedding::SIZE],
             dtype: Dtype::BF16,
             context: self.context.clone(),
+            opaque: None,
         })
     }
 }

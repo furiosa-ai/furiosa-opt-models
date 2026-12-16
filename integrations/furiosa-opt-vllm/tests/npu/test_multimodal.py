@@ -48,7 +48,6 @@ class Medium(NamedTuple):
 @pytest.fixture(scope="module")
 def media() -> dict[str, Medium]:
     """vLLM's test assets by name: two images, a video of 32 frames and a clip of audio."""
-    from huggingface_hub import hf_hub_download
     from vllm.assets.audio import AudioAsset
     from vllm.assets.image import ImageAsset, ImageAssetName
     from vllm.assets.video import video_get_metadata, video_to_ndarrays
@@ -57,12 +56,8 @@ def media() -> dict[str, Medium]:
         image = ImageAsset(name).pil_image.convert("RGB")
         return Medium("image", image, {"type": "image", "image": image}, {})
 
-    video_path = hf_hub_download(
-        repo_id="raushan-testing-hf/videos-test",
-        filename="sample_demo_1.mp4",
-        repo_type="dataset",
-        revision=INVENTORY.revisions["raushan-testing-hf/videos-test"],
-        local_files_only=True,
+    video_path = str(
+        Path(INVENTORY.snapshot("raushan-testing-hf/videos-test")) / "sample_demo_1.mp4"
     )
     frames = video_to_ndarrays(video_path, 32)
     metadata = video_get_metadata(video_path, 32)
@@ -90,7 +85,7 @@ def prompt(medium: Medium) -> list[dict[str, object]]:
     return [{"role": "user", "content": [medium.item, question]}]
 
 
-@pytest.mark.feature("Encoder-only media", when="always")
+@pytest.mark.feature("Multimodal inputs (images, video, audio)", when="always")
 @pytest.mark.parametrize(("model", "revision"), ENCODERS)
 def test_encoder_embeds_each_item_as_transformers_does(
     model: str, revision: str, media: dict[str, Medium]

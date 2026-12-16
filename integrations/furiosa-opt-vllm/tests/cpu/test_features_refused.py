@@ -35,10 +35,7 @@ class _EncoderOptions:
 
 
 def test_decoder_without_a_media_encoder_returns_none() -> None:
-    reason = "encoder: unsupported, a decoder holds no media encoder that loads alone"
-    error = ValueError(
-        f"Qwen3ForCausalLM: no implementation serves the checkpoint: {reason}; {reason}"
-    )
+    error = engine.NoMediaEncoderError("the checkpoint has no media encoder")
 
     assert (
         encoder(
@@ -58,6 +55,19 @@ def test_invalid_encoder_configuration_value_error_propagates() -> None:
     )
 
     with pytest.raises(ValueError) as raised:
+        encoder(
+            cast(engine.LoadOptions, _EncoderOptions(error)),
+            cast(engine.Checkpoint, object()),
+            cast(engine.Device, object()),
+        )
+
+    assert raised.value is error
+
+
+def test_other_unsupported_encoder_value_error_propagates() -> None:
+    error = NotImplementedError("the encoder configuration is unsupported")
+
+    with pytest.raises(NotImplementedError) as raised:
         encoder(
             cast(engine.LoadOptions, _EncoderOptions(error)),
             cast(engine.Checkpoint, object()),

@@ -1,0 +1,100 @@
+"""OpenAI-compatible speech routes backed by SGLang's scheduled model worker."""
+
+from __future__ import annotations
+
+import io
+from typing import Any, Literal, cast
+
+import numpy as np
+import soundfile as sf
+from fastapi import HTTPException, Request
+from fastapi.responses import Response
+from pydantic import BaseModel, Field
+from sglang.srt.managers.io_struct import GenerateReqInput
+
+from furiosa_opt_sglang.request import TTS
+
+
+class SpeechRequest(BaseModel):
+    """A Qwen3-TTS Base x-vector clone; reference audio is a base64 WAV data URI."""
+
+    model: str = "default"
+    input: str
+    voice: Literal["Base"] = "Base"
+    ref_audio: str
+    ref_text: None = None
+    language: str = "Auto"
+    response_format: Literal["wav"] = "wav"
+    temperature: float = 0.0
+    top_p: float = 1.0
+    top_k: int = 0
+    repetition_penalty: float = 1.0
+    max_new_tokens: int = Field(default=512, ge=2, le=2048)
+    seed: int | None = None
+
+
+async def speech(request: SpeechRequest, raw_request: Request) -> Response:
+    """Submit a TTS-tagged request through TokenizerManager and return its decoded waveform."""
+    manager = raw_request.app.state.openai_serving_completion.tokenizer_manager
+    config = (
+        raw_request.app.state.openai_serving_completion.tokenizer_manager.model_config.hf_config
+    )
+    languages = cast("dict[str, int]", config.talker_config.codec_language_id)
+    language = request.language.lower()
+    control_rows = 4 if language in languages else 3
+    placeholder_count = 3 + control_rows + 2 + 1
+    params: dict[str, Any] = {
+        "temperature": request.temperature,
+        "top_p": request.top_p,
+        "top_k": request.top_k,
+        "repetition_penalty": request.repetition_penalty,
+        # The worker enforces the TTS two-frame minimum before it accepts codec EOS.
+        "min_new_tokens": 0,
+        "max_new_tokens": request.max_new_tokens,
+        "stop_token_ids": _eos_ids(config.eos_token_id),
+        "custom_params": {
+            TTS: {
+                "text": request.input,
+                "ref_audio": request.ref_audio,
+                "ref_text": None,
+                "language": request.language,
+            }
+        },
+    }
+    if request.seed is not None:
+        params["sampling_seed"] = request.seed
+    generated = GenerateReqInput(
+        input_ids=[0] * placeholder_count,
+        sampling_params=params,
+        stream=False,
+    )
+    encoded: Any = None
+    async for result in manager.generate_request(generated, raw_request):
+        metadata = result.get("meta_info", {})
+        if TTS_AUDIO := metadata.get("furiosa_audio"):
+            encoded = _last_audio(TTS_AUDIO)
+    if encoded is None:
+        raise HTTPException(status_code=500, detail="Qwen3-TTS returned no waveform")
+    samples, rate = encoded
+    output = io.BytesIO()
+    sf.write(output, samples, rate, format="WAV", subtype="PCM_16")
+    return Response(output.getvalue(), media_type="audio/wav")
+
+
+def _last_audio(value: Any) -> tuple[np.ndarray, int] | None:
+    if isinstance(value, dict) and "samples" in value and "rate" in value:
+        return np.asarray(value["samples"], dtype=np.float32), int(value["rate"])
+    if isinstance(value, (list, tuple)):
+        for item in reversed(value):
+            found = _last_audio(item)
+            if found is not None:
+                return found
+    return None
+
+
+def _eos_ids(value: object) -> list[int]:
+    if isinstance(value, int):
+        return [value]
+    if isinstance(value, list) and value and all(isinstance(token, int) for token in value):
+        return value
+    raise ValueError("Qwen3-TTS config must define at least one text EOS token")

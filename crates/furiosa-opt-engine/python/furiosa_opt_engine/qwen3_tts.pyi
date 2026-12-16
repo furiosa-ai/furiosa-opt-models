@@ -37,6 +37,7 @@ class Speaker(engine.Decoder):
     """
     def frames(
         self,
+        scores: engine.HbmTensor,
         firsts: collections.abc.Sequence[int],
         seeds: collections.abc.Sequence[int],
         temperature: builtins.float = 0.0,
@@ -44,7 +45,7 @@ class Speaker(engine.Decoder):
         top_p: builtins.float = 1.0,
     ) -> numpy.typing.NDArray[numpy.int32]:
         r"""
-        The frames of the last call's kept rows whose first entries are `firsts`, one each in kept
+        The frames belonging to `scores` whose first entries are `firsts`, one each in kept
         order: `[rows, 16]` I32 on the host, the other fifteen entries drawn from the code
         predictor's FP32 scores, the predictor fed the row's hidden values and the entries before.
         A draw is the first highest at `temperature` 0, else from the softmax over `temperature`
@@ -52,8 +53,8 @@ class Speaker(engine.Decoder):
         row draws from its seed of `seeds`. A call's frames are given once.
 
         Raises:
-            ValueError: No call precedes, or `firsts` or `seeds` holds another count than its kept
-                rows.
+            ValueError: `scores` is not a score tensor from this speaker, its frame state was
+                already consumed, or `firsts` or `seeds` has another count than its kept rows.
             RuntimeError: The device fails.
         """
     def frame_rows(

@@ -239,6 +239,28 @@ fn values(bytes: &[u8]) -> Vec<f32> {
         .collect()
 }
 
+/// FP32 values from the independent full-precision reference.
+fn f32_values(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&value| f32::from_le_bytes(value))
+        .collect()
+}
+
+/// RMS error relative to the reference norm, so cosine-equivalent amplitude scaling still fails.
+fn relative_rms(got: &[f32], want: &[f32]) -> f64 {
+    let (error, norm) = got
+        .iter()
+        .zip(want)
+        .fold((0.0, 0.0), |(error, norm), (a, b)| {
+            let (a, b) = (f64::from(*a), f64::from(*b));
+            (error + (a - b).powi(2), norm + b.powi(2))
+        });
+    (error / norm.max(f64::MIN_POSITIVE)).sqrt()
+}
+
 /// The tower's convolutions, flattening and positions on a device turn the clip's mel frames into
 /// the rows Transformers' do, each within a cosine of 0.999.
 #[test]
@@ -259,10 +281,12 @@ fn embeds_the_clip_as_transformers() {
         .field("", "model.audio_tower", |cx| Load::load(cx, &checkpoint))
         .unwrap();
     let want = encoder.tensor("embedded").unwrap();
+    let want_f32 = f32_values(encoder.tensor("embedded_f32").unwrap().data());
     let &[count, width] = want.shape() else {
         panic!("embedded audio rows are a matrix");
     };
     let want = values(want.data());
+    assert_eq!(want_f32.len(), want.len());
     runtime().block_on(async {
         let frames: Frames<Eight> = upload(&mut device, &rows).await.try_into().unwrap();
         let offsets = &frontend.offsets.2;
@@ -275,6 +299,12 @@ fn embeds_the_clip_as_transformers() {
             .unwrap()
             .into_vec();
         let got: Vec<f32> = got.iter().map(|value| value.to_f32()).collect();
+        let device_error = relative_rms(&got, &want);
+        let reference_rounding = relative_rms(&want_f32, &want);
+        assert!(
+            device_error <= 2.0 * reference_rounding,
+            "BF16 device output relative RMS {device_error} exceeds twice the captured FP32-to-BF16 rounding error {reference_rounding}"
+        );
         for row in 0..count {
             let (got, want) = (&got[row * width..][..width], &want[row * width..][..width]);
             let agreement = cosine(got, want);

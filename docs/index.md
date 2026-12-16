@@ -44,7 +44,7 @@ With `cargo-furiosa-opt` on your `PATH` ([Installation](getting-started/installa
 
     ---
 
-    Run a framework API for text generation, embeddings or Qwen3-TTS speech generation.
+    Run a framework API for text generation, embeddings, Qwen3-ASR transcription or Qwen3-TTS speech generation.
 
     [Serving :octicons-arrow-right-24:](serving/index.md)
 

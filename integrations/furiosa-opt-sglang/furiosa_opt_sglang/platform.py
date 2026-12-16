@@ -340,13 +340,28 @@ class Platform(SRTPlatform):
                 tensor,
                 resolved.kv_cache_dtype,
                 deterministic=resolved.enable_deterministic_inference,
-                speculative=speculative,
             ).parse(configured(server_args.model_path, server_args.revision, overrides))
         except (NotImplementedError, ValueError) as error:
             raise Refused("model_path", str(error)) from None
         # SGLang leaves the checkpoint's Transformers config untyped.
         hf_config = cast("PretrainedConfig", model_config.hf_config)
         model_type = hf_config.model_type
+        speech_generation = "Qwen3TTSForConditionalGeneration" in (hf_config.architectures or [])
+        if speech_generation and speculative:
+            raise Refused(
+                "speculative_algorithm",
+                "Qwen3-TTS speech generation does not use speculative decoding",
+            )
+        if speech_generation and resolved.enable_memory_saver:
+            raise Refused(
+                "enable_memory_saver",
+                "requires memory saver disabled for Qwen3-TTS's speaker and vocoder stages",
+            )
+        if speech_generation:
+            # TTS overrides fixed placeholder IDs with voice-specific prompt rows; those rows may
+            # never share a radix prefix or be split across independently scheduled prefills.
+            server_args.disable_radix_cache = True
+            server_args.chunked_prefill_size = -1
         quantization_config = getattr(hf_config, "quantization_config", None) or {}
         if (
             model_type == "llama"
@@ -370,11 +385,12 @@ class Platform(SRTPlatform):
             or speculative
             or state
             or not model_config.is_generation
+            or speech_generation
         )
         # Prompt chunks share a step with decode rows, so long prompts neither stall them nor wait
         # for a prefill wave; a speculative step verifies decode rows only.
         server_args.enable_mixed_chunk = (
-            model_config.is_generation and not state and not speculative
+            model_config.is_generation and not state and not speculative and not speech_generation
         )
         server_args.disable_cuda_graph = True
         server_args.disable_piecewise_cuda_graph = True

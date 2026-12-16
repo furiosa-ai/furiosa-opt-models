@@ -95,10 +95,9 @@ def test_native_llama_fp8_requires_separate_prefixes(shared: bool, tmp_path: Pat
         pytest.param(
             ["--encoder-only"],
             "encoder_only",
-            marks=[
-                pytest.mark.feature("Encoder-only media", when="unsupported"),
-                pytest.mark.feature("Disaggregated encoder and encoder caches", when="unsupported"),
-            ],
+            marks=pytest.mark.feature(
+                "Disaggregated encoder and encoder caches", when="unsupported"
+            ),
         ),
         (["--language-only"], "language_only"),
         pytest.param(

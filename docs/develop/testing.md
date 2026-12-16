@@ -2,7 +2,7 @@
 {%- set served = inventory.models | selectattr("task", "equalto", "text") | first -%}
 # Testing and benchmarking
 
-Test a model and run the framework tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md).
+Test a model and run the framework tests. You need an RNGD device, `uv` (fixtures download checkpoints with it) and `cargo-furiosa-opt` on your `PATH`; see [Installation](../getting-started/installation.md). Speech integration cases fetch their pinned `test_checkpoints` on demand through Hugging Face Hub, reusing `$HF_HOME`; a missing checkpoint fails the test instead of being skipped.
 
 ## Test a model
 
@@ -93,6 +93,10 @@ The capture scripts, dependencies, and fixture commands are documented in
 `crates/furiosa-opt-engine/tests/reference/qwen3_tts/README.md`.
 The Pod helper uses the persistent `/workspace/.cache/furiosa-opt-models` cache by default; set
 `FURIOSA_OPT_REFERENCES` to override its cache root.
+
+The SGLang NPU server suite also exercises the pinned Qwen3-ASR transcription endpoint and
+Qwen3-TTS speech endpoint in `integrations/furiosa-opt-sglang/tests/npu/test_server.py`. These are
+not ignored; they run with the standard SGLang NPU suite when the pinned checkpoints are staged.
 
 ## Reference outputs
 

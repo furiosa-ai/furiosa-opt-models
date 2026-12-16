@@ -8,9 +8,11 @@ mod common;
 
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use furiosa_opt_engine::decoder::{
-    Cache, HbmTensor, Instance, Keep, Output, Request, Rows, Sampling, Served, Speaking,
+    Cache, HbmTensor, Instance, Keep, Output, PreparedFrames, Request, Rows, Sampling, Served,
+    Speaking,
 };
 use furiosa_opt_engine::registry::{Listed, Model};
 use furiosa_opt_engine::{Checkpoint, LoadOptions, Tiling};
@@ -143,10 +145,19 @@ fn samples_as_transformers() {
 #[test]
 fn refuses_invalid_sampling_parameters_and_empty_scores() {
     for (temperature, top_p) in [(-1.0, 1.0), (f32::NAN, 1.0), (0.5, 0.0), (0.5, 1.1)] {
-        assert!(Sampling::new(temperature, 0, top_p).is_err());
+        assert_eq!(
+            Sampling::new(temperature, 0, top_p).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
     }
-    assert!(Sampling::GREEDY.pick(&[], 0.0).is_err());
-    assert!(Sampling::GREEDY.pick(&[1.0], 1.0).is_err());
+    assert_eq!(
+        Sampling::GREEDY.pick(&[], 0.0).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        Sampling::GREEDY.pick(&[1.0], 1.0).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }
 
 /// The talker reads its body and codec head under `talker` and ignores its text table and
@@ -662,6 +673,13 @@ fn speaks_each_frame_as_transformers() {
                 .forward(&mut device, &cache, std::slice::from_ref(&request), &[])
                 .await
                 .unwrap();
+            let prepared: Arc<PreparedFrames> = scores
+                .opaque
+                .as_ref()
+                .unwrap()
+                .clone()
+                .downcast()
+                .unwrap();
             assert_eq!(scores.shape, vec![1, qwen3_tts::Codec::SIZE]);
             if position + 1 >= prefill {
                 let host = download(&mut device, &scores.buffer, qwen3_tts::Codec::SIZE * 4).await;
@@ -689,6 +707,12 @@ fn speaks_each_frame_as_transformers() {
                         decode_fp32(fp32_first_scores.data()),
                         decode_bf16(first_scores.data()),
                     );
+                    let reference_rounding = relative_rms(&fp32_reference, &bf16_reference);
+                    let device_error = relative_rms(&scores, &bf16_reference);
+                    assert!(
+                        device_error <= 2.0 * reference_rounding,
+                        "talker score row relative RMS {device_error} exceeds twice the captured FP32-to-BF16 rounding error {reference_rounding}"
+                    );
                     let best_error = |expected: &[f32]| {
                         scores
                             .iter()
@@ -711,7 +735,7 @@ fn speaks_each_frame_as_transformers() {
                     "picked the suppressed row {first}"
                 );
                 let frames = speaking
-                    .frames(&mut device, &[first as i32], Sampling::GREEDY, &[0])
+                    .frames(&mut device, &prepared, &[first as i32], Sampling::GREEDY, &[0])
                     .await
                     .unwrap();
                 assert_eq!(frames.len(), 1);
@@ -1041,20 +1065,28 @@ fn encodes_the_reference_as_transformers() {
         assert_eq!(encoded.codes.len(), want.len());
         let mut bf16_matches = [0usize; 16];
         let mut f32_matches = [0usize; 16];
+        let mut oracle_disagreements = [0usize; 16];
         for (got, (want_bf16, want_f32)) in encoded.codes.iter().zip(want.iter().zip(&want_f32)) {
             for group in 0..16 {
                 bf16_matches[group] += usize::from(got[group] == want_bf16[group]);
                 f32_matches[group] += usize::from(got[group] == want_f32[group]);
+                oracle_disagreements[group] += usize::from(want_bf16[group] != want_f32[group]);
             }
         }
         eprintln!(
             "codes matching BF16 / FP32 by codebook of {}: {bf16_matches:?} / {f32_matches:?}",
             want.len()
         );
-        assert!(
-            bf16_matches[0] * 10 >= want.len() * 9,
-            "first codebook against BF16 oracle: {bf16_matches:?}"
-        );
+        for group in 0..16 {
+            let device_disagreements = want.len() - bf16_matches[group];
+            assert!(
+                device_disagreements <= oracle_disagreements[group],
+                "codebook {group}: device differs from the BF16 oracle in {device_disagreements}/{} frames, beyond the independent FP32/BF16 oracle disagreement of {}/{} frames",
+                want.len(),
+                oracle_disagreements[group],
+                want.len(),
+            );
+        }
     });
 }
 
@@ -1371,7 +1403,8 @@ fn cosine(got: &[f32], want: &[f32]) -> f64 {
 }
 
 /// The live rows of `got`, `width` channels a row, against the stage `name`: its rows and its
-/// channels, the first of each of `got`'s rows. Returns the cosine of the whole stage.
+/// channels, the first of each of `got`'s rows. Requires its BF16 error to stay within twice the
+/// independently captured FP32-to-BF16 rounding error, then returns the whole-stage cosine.
 fn compare(codec: &SafeTensors<'_>, name: &str, got: &[bf16], width: usize) -> f64 {
     let (want, shape) = stage(codec, name);
     let (rows, channels) = (shape[0], shape[1]);
@@ -1379,12 +1412,35 @@ fn compare(codec: &SafeTensors<'_>, name: &str, got: &[bf16], width: usize) -> f
         .map(|at| got[at / channels * width + at % channels].to_f32())
         .collect();
     let agreement = cosine(&got, &want);
+    let full_precision_name = name.strip_suffix("_bf16").unwrap_or(name);
+    let (full_precision, full_shape) = stage(codec, full_precision_name);
+    assert_eq!(full_shape, shape, "{name} FP32/BF16 reference shape");
+    let reference_rounding = relative_rms(&full_precision, &want);
+    let device_error = relative_rms(&got, &want);
+    assert!(
+        device_error <= 2.0 * reference_rounding,
+        "{name}: device relative RMS {device_error} exceeds twice the captured FP32-to-BF16 rounding error {reference_rounding}"
+    );
     let worst = (got.iter().zip(&want))
         .map(|(g, w)| (g - w).abs())
         .fold(0f32, f32::max);
     let scale = want.iter().map(|w| w.abs()).fold(0f32, f32::max);
-    eprintln!("{name}: {rows} x {channels}, cosine {agreement:.6}, max error {worst} of {scale}");
+    eprintln!(
+        "{name}: {rows} x {channels}, cosine {agreement:.6}, relative RMS {device_error:.6} (reference rounding {reference_rounding:.6}), max error {worst} of {scale}"
+    );
     agreement
+}
+
+/// RMS error relative to the reference norm, so cosine-equivalent amplitude scaling still fails.
+fn relative_rms(got: &[f32], want: &[f32]) -> f64 {
+    let (error, norm) = got
+        .iter()
+        .zip(want)
+        .fold((0.0, 0.0), |(error, norm), (a, b)| {
+            let (a, b) = (f64::from(*a), f64::from(*b));
+            (error + (a - b).powi(2), norm + b.powi(2))
+        });
+    (error / norm.max(f64::MIN_POSITIVE)).sqrt()
 }
 
 /// The reference is almost silent, so cosine magnifies harmless BF16 accumulation error. Keep a

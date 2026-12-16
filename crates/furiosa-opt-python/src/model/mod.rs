@@ -531,6 +531,7 @@ impl Encoder {
                 shape: rows.shape,
                 dtype: rows.dtype,
                 context: self.context.clone(),
+                opaque: rows.opaque,
             })
             .collect()
     }

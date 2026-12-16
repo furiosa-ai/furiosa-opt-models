@@ -5,12 +5,17 @@ a test.
 """
 
 import json
+import base64
+import io
+import math
 import os
+from array import array
 import subprocess
 import sys
 import textwrap
 import time
 import uuid
+import wave
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from http.client import HTTPResponse
@@ -44,6 +49,20 @@ WATERMARKED = DEFAULT | {
         "--context-length",
         "1024",
     ]
+}
+QWEN3_ASR = {
+    **INVENTORY.test_checkpoint("Qwen/Qwen3-ASR-1.7B-hf"),
+    "task": "speech",
+    "full_model": True,
+    "test_checkpoint": True,
+    "flags": ["--trust-remote-code", "--context-length", "1024"],
+}
+QWEN3_TTS = {
+    **INVENTORY.test_checkpoint("Qwen/Qwen3-TTS-12Hz-1.7B-Base"),
+    "task": "speech",
+    "full_model": True,
+    "test_checkpoint": True,
+    "flags": ["--trust-remote-code"],
 }
 PROCESSING = DEFAULT | {"flags": ["--enable-custom-logit-processor"]}
 # Parsers split a chat answer into tool calls and reasoning; a chat with tools exceeds 128 tokens.
@@ -191,13 +210,17 @@ class Chips:
         process, url, stack = self.start(row, tmp_path_factory.mktemp("sglang"))
 
         def send(
-            path: str, body: dict[str, object] | None = None, timeout: float = 60
+            path: str,
+            body: dict[str, object] | bytes | None = None,
+            timeout: float = 60,
+            content_type: str = "application/json",
         ) -> HTTPResponse:
+            data = json.dumps(body).encode() if isinstance(body, dict) else body
             return urlopen(
                 Request(
                     url + path,
-                    data=json.dumps(body).encode() if body is not None else None,
-                    headers={"Content-Type": "application/json"},
+                    data=data,
+                    headers={"Content-Type": content_type},
                 ),
                 timeout=timeout,
             )
@@ -265,9 +288,17 @@ class Chips:
                         # SGLang serves `dimensions` only for Matryoshka embeddings, and its
                         # `--language-model-only` refuses most multimodal architectures, so a
                         # checkpoint serves its text model through the config.
-                        "--json-model-override-args",
-                        json.dumps(
-                            {"is_matryoshka": True} if embedding else {"language_model_only": True}
+                        *(
+                            ["--json-model-override-args", json.dumps({"is_matryoshka": True})]
+                            if embedding
+                            else (
+                                []
+                                if row.get("full_model")
+                                else [
+                                    "--json-model-override-args",
+                                    json.dumps({"language_model_only": True}),
+                                ]
+                            )
                         ),
                         *shared(row.get("serve", [])),
                         *(["--disable-radix-cache"] if row.get("disable_radix_cache") else []),
@@ -330,13 +361,116 @@ class Server:
     def __init__(
         self,
         row: Mapping[str, object],
-        send: Callable[[str, dict[str, object] | None], HTTPResponse],
+        send: Callable[..., HTTPResponse],
     ) -> None:
         self.row: Mapping[str, object] = row
         self._send = send
 
     def __call__(self, path: str, body: Mapping[str, object] | None = None) -> HTTPResponse:
         return self._send(path, dict(body) if body is not None else None)
+
+    def upload(self, path: str, body: bytes, content_type: str) -> HTTPResponse:
+        """Send a multipart or audio request body without JSON encoding."""
+        return self._send(path, body, 60, content_type)
+
+
+def _tone_wav(rate: int, seconds: float = 1.2) -> bytes:
+    """A deterministic harmonic reference clip, encoded as mono PCM16 WAV."""
+    count = round(rate * seconds)
+    samples = array(
+        "h",
+        (
+            round(
+                32767
+                * (
+                    0.12 * math.sin(2 * math.pi * 180 * index / rate)
+                    + 0.025 * math.sin(2 * math.pi * 360 * index / rate)
+                )
+            )
+            for index in range(count)
+        ),
+    )
+    output = io.BytesIO()
+    with wave.open(output, "wb") as clip:
+        clip.setnchannels(1)
+        clip.setsampwidth(2)
+        clip.setframerate(rate)
+        clip.writeframes(samples.tobytes())
+    return output.getvalue()
+
+
+def _multipart_audio(clip: bytes, model: str) -> tuple[bytes, str]:
+    boundary = f"furiosa-{uuid.uuid4().hex}"
+    body = b"\r\n".join(
+        [
+            f"--{boundary}".encode(),
+            b'Content-Disposition: form-data; name="file"; filename="speech.wav"',
+            b"Content-Type: audio/wav",
+            b"",
+            clip,
+            f"--{boundary}".encode(),
+            b'Content-Disposition: form-data; name="model"',
+            b"",
+            model.encode(),
+            f"--{boundary}".encode(),
+            b'Content-Disposition: form-data; name="response_format"',
+            b"",
+            b"json",
+            f"--{boundary}--".encode(),
+            b"",
+        ]
+    )
+    return body, f"multipart/form-data; boundary={boundary}"
+
+
+@pytest.mark.feature("Qwen3-ASR transcription")
+def test_qwen3_asr_transcribes_audio(
+    tmp_path_factory: pytest.TempPathFactory, chips: Chips
+) -> None:
+    """The OpenAI transcription route accepts WAV audio and returns the decoder's transcript."""
+    row = _local_test_checkpoint(QWEN3_ASR)
+    body, content_type = _multipart_audio(_tone_wav(16_000), row["id"])
+    with chips.serve(tmp_path_factory, row) as send:
+        with send("/v1/audio/transcriptions", body, 300, content_type) as response:
+            result = json.load(response)
+    assert isinstance(result.get("text"), str)
+
+
+@pytest.mark.feature("Qwen3-TTS speech generation")
+def test_qwen3_tts_returns_audio(tmp_path_factory: pytest.TempPathFactory, chips: Chips) -> None:
+    """The OpenAI speech route returns a non-silent waveform for a Base voice-clone request."""
+    row = _local_test_checkpoint(QWEN3_TTS)
+    reference = "data:audio/wav;base64," + base64.b64encode(_tone_wav(24_000)).decode("ascii")
+    body = {
+        "model": row["id"],
+        "input": "A short test sentence.",
+        "voice": "Base",
+        "ref_audio": reference,
+        "language": "Auto",
+        "response_format": "wav",
+        "temperature": 0,
+        "max_new_tokens": 24,
+        "seed": 17,
+    }
+    with chips.serve(tmp_path_factory, row) as send:
+        with send("/v1/audio/speech", body, 300) as response:
+            payload = response.read()
+    with wave.open(io.BytesIO(payload), "rb") as output:
+        assert output.getframerate() == 24_000
+        assert output.getnframes() > 0
+        samples = array("h")
+        samples.frombytes(output.readframes(output.getnframes()))
+    assert max(abs(sample) for sample in samples) > 32
+
+
+def _local_test_checkpoint(row: dict[str, Any]) -> dict[str, Any]:
+    """Resolve one test-only pin before acquiring chips, reusing the ordinary Hugging Face cache."""
+    snapshot = INVENTORY.test_snapshot(row["id"])
+    checkpoint = dict(row)
+    checkpoint["id"] = snapshot
+    checkpoint.pop("revision", None)
+    checkpoint.pop("test_checkpoint", None)
+    return checkpoint
 
 
 @pytest.fixture(scope="module")
@@ -412,13 +546,8 @@ SPEC_LONG: Final = "Explain briefly. " * 24 + "The capital of France is"
 def speculative_baseline(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips
 ) -> tuple[list[tuple[list[str], int]], list[list[list[int]]]]:
-    """Batch-invariant greedy answers for the speculative parity requests, once per module.
-
-    Speculative loads use batch-invariant tiling; the baseline must use the same tiling so this
-    test compares decoding behavior without differences from adaptive attention math.
-    """
-    baseline = DEFAULT | {"flags": ["--enable-deterministic-inference"]}
-    with chips.serve(tmp_path_factory, baseline) as send:
+    """Ordinary greedy answers for the speculative parity requests, computed once per module."""
+    with chips.serve(tmp_path_factory, DEFAULT) as send:
         with send("/v1/tokenize", {"prompt": SPEC_LONG}) as response:
             length = len(json.load(response)["tokens"])
         # The context holds 128 tokens; the last request's final chains run out of room.

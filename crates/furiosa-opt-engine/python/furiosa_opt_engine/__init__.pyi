@@ -23,6 +23,7 @@ __all__ = [
     "HostBuffer",
     "HostTensor",
     "LoadOptions",
+    "NoMediaEncoderError",
     "Placement",
     "Transfer",
     "Vocoder",
@@ -35,6 +36,9 @@ __all__ = [
     "qwen3_tts",
     "vision_language",
 ]
+
+class NoMediaEncoderError(NotImplementedError):
+    """The checkpoint has no component that can load as a media encoder."""
 
 @typing.final
 class Checkpoint:

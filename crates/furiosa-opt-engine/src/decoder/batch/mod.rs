@@ -19,6 +19,21 @@ use furiosa_opt_models::ops::index::{copy, table::FIELDS};
 use furiosa_opt_std::prelude::*;
 use std::{collections::HashSet, io, marker::PhantomData, ops::Range};
 
+/// A row index in a decoder's token table.
+#[derive(Clone, Copy, Debug)]
+pub struct TableRow(pub usize);
+
+/// The byte width of one row in a decoder's token table.
+#[derive(Clone, Copy, Debug)]
+pub struct RowBytes(pub usize);
+
+/// The first unused table row and the byte width of each row a call overrides.
+#[derive(Clone, Copy, Debug)]
+pub struct TablePlacement {
+    pub first: TableRow,
+    pub row_bytes: RowBytes,
+}
+
 /// Rotary positions are F32 values, exact below this.
 const POSITIONS: usize = 1 << 24;
 
@@ -281,8 +296,12 @@ impl<'a, A> Batch<'a, A> {
         mut self,
         device: &mut Device,
         table: &HbmBuffer,
-        (first, bytes): (usize, usize),
+        placement: TablePlacement,
     ) -> io::Result<Self> {
+        let TablePlacement {
+            first: TableRow(first),
+            row_bytes: RowBytes(bytes),
+        } = placement;
         let other = io::Error::other;
         let word = Rows::<i32, m![1]>::bytes();
         let mut requests: Vec<usize> = self.overrides.iter().map(|(at, ..)| *at).collect();

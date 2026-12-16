@@ -175,5 +175,15 @@
       "revision": "4cba700bd771f44d72b549253da025c32e944d42",
       "download": ["sample_demo_1.mp4"]
     }
+  ],
+  "test_checkpoints": [
+    {
+      "id": "Qwen/Qwen3-ASR-1.7B-hf",
+      "revision": "bcd2b5b7f32b480ab5790554cfa8347f246a14f3"
+    },
+    {
+      "id": "Qwen/Qwen3-TTS-12Hz-1.7B-Base",
+      "revision": "fd4b254389122332181a7c3db7f27e918eec64e3"
+    }
   ]
 }

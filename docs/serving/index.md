@@ -3,7 +3,7 @@
 # Serving
 
 The vLLM and SGLang plugins serve decoder and pooling models through each framework's Python and HTTP APIs, with model computation on RNGD.
-vLLM-Omni also serves the validated [Qwen3-TTS speech profile](qwen3-speech.md) and [MiniMax H3 video profile](minimax-h3.md).
+Both plugins serve the model-specific [Qwen3-ASR transcription and Qwen3-TTS speech routes](qwen3-speech.md); vLLM-Omni also serves the [MiniMax H3 video profile](minimax-h3.md).
 This page covers the generic decoder and pooling options shared by vLLM and SGLang; the tabs switch together.
 Install a plugin first ([Installation](../getting-started/installation.md)); [Quickstart](../getting-started/quickstart.md) shows text generation.
 
@@ -11,7 +11,7 @@ Install a plugin first ([Installation](../getting-started/installation.md)); [Qu
 
 This table describes decoder and pooling servers.
 The multimodal row covers images, video or audio passed into those decoder and pooling models; the separate encoder-only media path is described below.
-For model-specific vLLM-Omni profiles, see [Qwen3-TTS](qwen3-speech.md) and [MiniMax H3](minimax-h3.md).
+For model-specific speech routes, see [Qwen3-ASR and Qwen3-TTS](qwen3-speech.md); for the H3 vLLM-Omni profile, see [MiniMax H3](minimax-h3.md).
 
 | Feature | vLLM | SGLang | Details |
 | --- | --- | --- | --- |
@@ -20,7 +20,9 @@ For model-specific vLLM-Omni profiles, see [Qwen3-TTS](qwen3-speech.md) and [Min
 | Embeddings | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Serve embeddings](#serve-embeddings) |
 | Reranking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Classification and rewards from a score head | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
-| Multimodal decoder inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
+| Generic multimodal decoder inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | Qwen3 speech inputs are model-specific; see [Qwen3-ASR and Qwen3-TTS](qwen3-speech.md) |
+| Qwen3-ASR transcription | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Transcribe speech](qwen3-speech.md#qwen3-asr-transcription) |
+| Qwen3-TTS speech generation | <span class="support support-yes">Supported</span> (vLLM-Omni) | <span class="support support-yes">Supported</span> | [Generate speech](qwen3-speech.md#qwen3-tts-base-voice-cloning) |
 | Encoder-only media | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Embed media on an encoder-only instance](#embed-media-on-an-encoder-only-instance) |
 | Structured outputs | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Tool calling and reasoning outputs | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> (`tool_choice` `auto`) | [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |

@@ -26,10 +26,10 @@ mod cache;
 mod qwen3_tts;
 
 pub use adapters::{Adapter, Binding, Loader, SLOTS};
-pub use batch::{Batch, Rows, Staged, Table};
+pub use batch::{Batch, RowBytes, Rows, Staged, Table, TablePlacement, TableRow};
 pub use cache::{Cache, CacheSpec, Group, Kind, Pool};
 pub(crate) use qwen3_tts::SpeakerModel;
-pub use qwen3_tts::{Sampling, Speaking};
+pub use qwen3_tts::{PreparedFrames, Sampling, Speaking};
 
 use crate::{AsyncModule, Checkpoint, Load, LoadError, forward};
 use furiosa_opt_models::Module;
@@ -55,6 +55,7 @@ use std::convert::Infallible;
 use std::io;
 use std::marker::PhantomData;
 use std::pin::Pin;
+use std::sync::Arc;
 
 /// One sequence chunk: `tokens` appended after the `cached` positions already in the cache.
 pub struct Request {
@@ -148,6 +149,8 @@ pub struct HbmTensor {
     pub buffer: HbmBuffer,
     pub shape: Vec<usize>,
     pub dtype: Dtype,
+    /// Optional per-call state whose lifetime follows the returned tensor.
+    pub opaque: Option<Arc<dyn std::any::Any + Send + Sync>>,
 }
 
 /// Rows of `T` elements as a tensor of `T`'s dtype; refuses a scalar no dtype stores.
@@ -163,6 +166,7 @@ impl<T: Scalar, Row: M> TryFrom<Rows<T, Row>> for HbmTensor {
             buffer: rows.into_buffer(),
             shape,
             dtype: dtype::<T>()?,
+            opaque: None,
         })
     }
 }
@@ -269,7 +273,14 @@ impl<D: Decoder> Decoder for Overriding<D> {
         let (first, width) = (self.first, self.width);
         async move {
             let batch = batch
-                .place(device, table, (first, Rows::<bf16, m![1]>::bytes() * width))
+                .place(
+                    device,
+                    table,
+                    TablePlacement {
+                        first: TableRow(first),
+                        row_bytes: RowBytes(Rows::<bf16, m![1]>::bytes() * width),
+                    },
+                )
                 .await?;
             decoder.call(device, layers, batch, tiling).await
         }

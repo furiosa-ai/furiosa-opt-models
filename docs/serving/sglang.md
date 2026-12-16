@@ -1,7 +1,8 @@
 # SGLang options
 
-This page lists the SGLang options the plugin overrides or checks; other options keep SGLang's behavior.
-[Serving](index.md) shows each serving task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
+This page lists the generic SGLang options the plugin overrides or checks; model-specific Qwen3
+speech APIs are documented in [Qwen3-ASR and Qwen3-TTS](qwen3-speech.md).
+[Serving](index.md) shows each task, and [Integrating frameworks](../engine/frameworks.md#return-the-rows-the-framework-needs) explains which steps take their tokens from the device.
 
 ## Options
 
@@ -63,7 +64,6 @@ python -m sglang.launch_server --model-path Qwen/Qwen3-1.7B \
 ```
 
 A STANDALONE draft model loads on the target's chips and shares their memory; it must share the target's token-to-id mapping, vocabulary and cache block size, and its window must hold the context.
-Pass `--speculative-draft-model-revision <commit>` to pin the draft tokenizer, config and weights to one Hugging Face revision. This flag applies to text draft models; it does not add audio or speech serving to SGLang.
 
 ## Requests
 
