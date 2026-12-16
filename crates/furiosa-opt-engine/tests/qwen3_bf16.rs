@@ -527,7 +527,7 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
         cache_dtype: Option<Dtype>,
         panel_boundaries: &[usize],
         observed_decode_steps: &[usize],
-    ) -> (Vec<Vec<f32>>, Vec<u8>) {
+    ) -> (Vec<Vec<f32>>, Vec<Vec<u8>>) {
         let checkpoint = checkpoint((QWEN3_8B.repo, QWEN3_8B.revision));
         let mut device = device();
         let mut options = LoadOptions::new().architecture("Qwen3Model").unwrap();
@@ -602,65 +602,99 @@ fn compare_fp8_and_bf16_kv(panel_boundaries: &[usize], observed_decode_steps: &[
             let complete_blocks = token_count / pool.block;
             let partial_rows = token_count % pool.block;
             let bytes = complete_blocks * pool.bytes + partial_rows * pool.format.strides[0];
-            let mut page = vec![0; bytes];
-            cache.layers()[0]
-                .slice(.., 0..bytes)
-                .unwrap()
-                .to_host(&mut device.pdma)
-                .output(&mut page[..])
-                .await
-                .unwrap();
-            (observations, page)
+            let mut pages = Vec::with_capacity(cache.layers().len());
+            for layer in cache.layers() {
+                let mut page = vec![0; bytes];
+                layer
+                    .slice(.., 0..bytes)
+                    .unwrap()
+                    .to_host(&mut device.pdma)
+                    .output(&mut page[..])
+                    .await
+                    .unwrap();
+                pages.push(page);
+            }
+            (observations, pages)
         })
     }
 
-    let (bf16, written_bf16_cache) = outputs(None, panel_boundaries, observed_decode_steps);
-    let (fp8, written_fp8_cache) = outputs(
+    let (bf16, written_bf16_caches) = outputs(None, panel_boundaries, observed_decode_steps);
+    let (fp8, written_fp8_caches) = outputs(
         Some(Dtype::F8_E4M3),
         panel_boundaries,
         observed_decode_steps,
     );
-    assert_eq!(written_bf16_cache.len(), written_fp8_cache.len() * 2);
-    let expected_fp8_values = written_bf16_cache
-        .chunks_exact(2)
-        .map(|bytes| {
-            let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
-            f8e4m3::from_f32(bf16::from_bits(bits).to_f32())
-        })
-        .collect::<Vec<_>>();
-    let expected_fp8_cache = f8e4m3::to_buf(&expected_fp8_values);
-    let mut cache_mismatches = [0usize; 2];
+    assert_eq!(written_bf16_caches.len(), written_fp8_caches.len());
+    let mut mismatches_by_layer = Vec::with_capacity(written_bf16_caches.len());
     let mut mismatch_examples = Vec::new();
-    for (index, (&expected, &actual)) in expected_fp8_cache
+    let mut cache_samples = Vec::new();
+    let mut cache_nan_codes = Vec::new();
+    let mut cache_nan_count = 0;
+    for (layer, (written_bf16_cache, written_fp8_cache)) in written_bf16_caches
         .iter()
-        .zip(&written_fp8_cache)
+        .zip(&written_fp8_caches)
         .enumerate()
     {
-        if expected != actual {
-            cache_mismatches[(index / (8 * 128)) % 2] += 1;
-            if mismatch_examples.len() < 8 {
-                let byte = &written_bf16_cache[index * 2..index * 2 + 2];
-                let value = bf16::from_bits(u16::from_le_bytes([byte[0], byte[1]])).to_f32();
-                mismatch_examples.push((index, value, expected, actual));
+        assert_eq!(written_bf16_cache.len(), written_fp8_cache.len() * 2);
+        let expected_fp8_values = written_bf16_cache
+            .chunks_exact(2)
+            .map(|bytes| {
+                let bits = u16::from_le_bytes([bytes[0], bytes[1]]);
+                f8e4m3::from_f32(bf16::from_bits(bits).to_f32())
+            })
+            .collect::<Vec<_>>();
+        let expected_fp8_cache = f8e4m3::to_buf(&expected_fp8_values);
+        let mut cache_mismatches = [0usize; 2];
+        for (index, (&expected, &actual)) in
+            expected_fp8_cache.iter().zip(written_fp8_cache).enumerate()
+        {
+            if expected != actual {
+                cache_mismatches[(index / (8 * 128)) % 2] += 1;
+                if mismatch_examples.len() < 8 {
+                    let byte = &written_bf16_cache[index * 2..index * 2 + 2];
+                    let value = bf16::from_bits(u16::from_le_bytes([byte[0], byte[1]])).to_f32();
+                    mismatch_examples.push((layer, index, value, expected, actual));
+                }
             }
         }
+        mismatches_by_layer.push(cache_mismatches);
+        // E4M3 uses 0x7f and 0xff for NaN; the unit-scale cache should not store either code.
+        for (index, &code) in written_fp8_cache.iter().enumerate() {
+            if (code & 0x7f) == 0x7f {
+                cache_nan_count += 1;
+                if cache_nan_codes.len() < 8 {
+                    cache_nan_codes.push((layer, index, code));
+                }
+            }
+        }
+        if layer == 0 {
+            let sample_indices = [0, 1, 7, 8 * 128 - 1, 8 * 128, 8 * 128 + 1, 2 * 8 * 128 - 1];
+            cache_samples = sample_indices
+                .into_iter()
+                .filter(|&index| index < written_fp8_cache.len())
+                .map(|index| {
+                    let byte = &written_bf16_cache[index * 2..index * 2 + 2];
+                    let bits = u16::from_le_bytes([byte[0], byte[1]]);
+                    (
+                        index,
+                        bits,
+                        expected_fp8_cache[index],
+                        written_fp8_cache[index],
+                    )
+                })
+                .collect();
+        }
     }
+    eprintln!(
+        "FP8 cache readback per layer: K/V mismatch counts={mismatches_by_layer:?}, first mismatches (layer, element, BF16 value, expected E4M3, stored E4M3)={mismatch_examples:?}, layer-0 bytes BF16={} FP8={}, layer-0 samples (element, BF16 bits, expected E4M3, stored E4M3)={cache_samples:?}, stored NaN codes across layers={cache_nan_count} {cache_nan_codes:?}",
+        written_bf16_caches[0].len(),
+        written_fp8_caches[0].len(),
+    );
     assert_eq!(
-        cache_mismatches,
+        mismatches_by_layer[0],
         [0, 0],
         "first-layer FP8 cache bytes do not equal host-rounded BF16-to-E4M3 values; first mismatches: {mismatch_examples:?}"
     );
-    // E4M3 uses 0x7f and 0xff for NaN; the unit-scale cache should not store either code.
-    let cache_nan_codes = written_fp8_cache
-        .iter()
-        .enumerate()
-        .filter_map(|(index, &code)| ((code & 0x7f) == 0x7f).then_some((index, code)))
-        .take(8)
-        .collect::<Vec<_>>();
-    let cache_nan_count = written_fp8_cache
-        .iter()
-        .filter(|&&code| (code & 0x7f) == 0x7f)
-        .count();
     assert_eq!(
         bf16.len(),
         panel_boundaries.len() * observed_decode_steps.len(),
