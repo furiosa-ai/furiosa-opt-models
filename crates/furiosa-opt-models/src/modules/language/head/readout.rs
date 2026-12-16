@@ -3,7 +3,6 @@
 use super::{InDm, InDmProjection, Tree, lowest_padded_score};
 use crate::Module;
 use crate::ops::index::scatter::Store;
-use crate::ops::linear::stream::{ScoreDestination, ScoreTile};
 use crate::ops::normalization::span::{Selection, Span};
 use crate::ops::normalization::{Blocked, RmsNorm, Spread};
 use crate::ops::reduction;
@@ -20,9 +19,13 @@ pub struct Selected<Capacity: AxisName> {
     pub rows: HbmTensor<i32, Chip, m![Capacity]>,
 }
 
+/// Typed eight-row score blocks backed by one compact host allocation.
+type ScoreBlocks<V> = Slice<HbmTensor<bf16, Chip, m![Rows<8>, V]>>;
+
 /// A compact BF16 score buffer validated for the selected projection tiles before launch.
 pub struct LogitsOutput<Capacity: AxisName, Vocabulary: AxisName> {
     buffer: HbmBuffer,
+    blocks: ScoreBlocks<Vocabulary>,
     rows: usize,
     capacity_rows: usize,
     _shape: PhantomData<fn() -> (Capacity, Vocabulary)>,
@@ -33,7 +36,7 @@ impl<Capacity: AxisName, Vocabulary: AxisName> DeviceSend for LogitsOutput<Capac
         &self,
         device: &<CurrentBackend as furiosa_opt_std::backend::Runtime>::Device,
     ) -> Result<(), furiosa_opt_std::Error> {
-        DeviceSend::prepare(&self.buffer, device)
+        DeviceSend::prepare(&self.blocks, device)
     }
 
     fn arguments<'a>(
@@ -41,7 +44,7 @@ impl<Capacity: AxisName, Vocabulary: AxisName> DeviceSend for LogitsOutput<Capac
         access: Access,
         bind: &mut Bind<'a, '_>,
     ) -> Result<(), furiosa_opt_std::Error> {
-        DeviceSend::arguments(&self.buffer, access, bind)
+        DeviceSend::arguments(&self.blocks, access, bind)
     }
 }
 
@@ -70,8 +73,20 @@ impl<Capacity: AxisName, Vocabulary: AxisName> LogitsOutput<Capacity, Vocabulary
                 ),
             ));
         }
+        // Bind typed eight-row blocks through Slice's address-table ABI. The raw allocation
+        // stays on the host; device score writes never reconstruct a typed view from its table.
+        let block_bytes = 8 * row_bytes;
+        let blocks = (0..capacity_rows / 8)
+            .map(|index| {
+                let bytes = index * block_bytes..(index + 1) * block_bytes;
+                HbmTensor::try_from(buffer.alias(bytes)?)
+            })
+            .collect::<Result<Vec<_>, furiosa_opt_std::Error>>()
+            .map_err(io::Error::other)?
+            .into();
         Ok(Self {
             buffer,
+            blocks,
             rows,
             capacity_rows,
             _shape: PhantomData,
@@ -261,7 +276,7 @@ where
                     selection: &selection,
                     prepare: &prepare,
                     head: &head,
-                    output: &mut output.buffer,
+                    output: &mut output.blocks,
                     tile,
                 },
             );
@@ -302,7 +317,7 @@ struct ScoreRows<'a, Width: AxisName, V: AxisName, Capacity: AxisName, P> {
     selection: &'a Selection<'a, Width, Capacity>,
     prepare: &'a P,
     head: &'a InDmProjection<'a, Width, V>,
-    output: &'a mut HbmBuffer,
+    output: &'a mut ScoreBlocks<V>,
     tile: Live<(), Capacity>,
 }
 
@@ -312,16 +327,28 @@ impl<R: AxisName, Width: AxisName, V: AxisName, Capacity: AxisName, P: Prepare<W
     fn run(&mut self, device: &mut Device, index: usize) {
         let rows: Spread<Width, R> = self.selection.gather(&mut *device, self.tile, index);
         let rows = self.prepare.apply(device, rows);
-        let row_bytes = V::SIZE * std::mem::size_of::<bf16>();
-        let offset = (self.tile.start() + index * R::SIZE) * row_bytes;
-        // Publish the completed projection from owned HBM storage. Writing each streamed
-        // vocabulary pass directly through the caller's dynamic buffer leaves its bytes intact.
+        let row = self.tile.start() + index * R::SIZE;
         let mut tile_scores = HbmTensor::<bf16, Chip, m![R, V]>::new();
         crate::Op::forward(self.head, device, (&rows, &mut tile_scores));
-        let mut scores = ScoreTile::<R, V>::new(&mut *self.output, offset);
-        tile_scores
-            .view()
-            .to_hbm_view(&mut device.tdma, scores.view_mut());
+        store_score_tile(device, &tile_scores, self.output, row);
+    }
+}
+
+/// Publish a completed projection through typed blocks, preserving the compact allocation and
+/// row-major selection order. Every projection tile and its origin are multiples of eight rows.
+fn store_score_tile<R: AxisName, V: AxisName>(
+    device: &mut Device,
+    scores: &HbmTensor<bf16, Chip, m![R, V]>,
+    output: &mut ScoreBlocks<V>,
+    row: usize,
+) {
+    const { assert!(R::SIZE.is_multiple_of(8)) };
+    #[unroll]
+    for block in 0..R::SIZE / 8 {
+        let source = scores.view().tile::<m![R], 8, m![R = 8 # R, V]>(block * 8);
+        // SAFETY: this row-major tile contains exactly eight consecutive rows of V scores.
+        let source = unsafe { source.reshape::<Chip, m![Rows<8>, V]>() };
+        source.to_hbm_view(&mut device.tdma, output[row / 8 + block].view_mut());
     }
 }
 
@@ -518,6 +545,7 @@ mod tests {
         .into_buffer();
         let mut output = ScoreTestOutput::new(initial, 41).unwrap();
         assert_eq!(ScoreTestOutput::capacity_rows(41).unwrap(), 48);
+        assert_eq!(output.blocks.len(), 6, "only padded score rows are bound");
 
         let first = HostTensor::<bf16, m![ScoreTestRows32, Padded]>::from_vec(vec![
             bf16::from_f32(1.0);
@@ -584,6 +612,7 @@ mod tests {
         selected: &Selected<Capacity>,
         input: &HbmTensor<bf16, Chip, Blocked<Width, Capacity>>,
         output: &mut Scores,
+        _: PhantomData<R>,
     ) {
         let selection = Selection {
             hidden: input,
@@ -594,7 +623,7 @@ mod tests {
             selection: &selection,
             prepare: &(),
             head: &head,
-            output: &mut output.buffer,
+            output: &mut output.blocks,
             tile: Live::<(), Capacity>::read(&selected.live),
         };
         <ScoreRows<'_, Width, Padded, Capacity, ()> as OnTile<Device, R>>::run(
@@ -627,10 +656,7 @@ mod tests {
         source: &HbmTensor<bf16, Chip, m![ScoreTestRows32, Padded]>,
         output: &mut ScoreTestOutput,
     ) {
-        let mut scores = ScoreTile::<Rows<32>, Padded>::new(&mut output.buffer, 0);
-        source
-            .view()
-            .to_hbm_view(&mut device.tdma, scores.view_mut());
+        store_score_tile(device, source, &mut output.blocks, 0);
     }
 
     /// Copies the next score tile at the 32-row boundary through the same output wrapper.
@@ -640,11 +666,7 @@ mod tests {
         source: &HbmTensor<bf16, Chip, m![ScoreTestRows16, Padded]>,
         output: &mut ScoreTestOutput,
     ) {
-        let offset = 32 * Padded::SIZE * std::mem::size_of::<bf16>();
-        let mut scores = ScoreTile::<Rows<16>, Padded>::new(&mut output.buffer, offset);
-        source
-            .view()
-            .to_hbm_view(&mut device.tdma, scores.view_mut());
+        store_score_tile(device, source, &mut output.blocks, 32);
     }
 
     /// Row `row`'s feature values: a feature of its own, the first two, the third, or the second.
@@ -788,8 +810,15 @@ mod tests {
                 macro_rules! read_tile {
                     ($rows:ty) => {
                         launch(
-                            read_selected_score_tile::<Hidden, $rows>,
-                            (&mut device, &head, &selected, &input_rows, &mut output),
+                            read_selected_score_tile,
+                            (
+                                &mut device,
+                                &head,
+                                &selected,
+                                &input_rows,
+                                &mut output,
+                                PhantomData::<$rows>,
+                            ),
                         )
                         .await
                         .unwrap()
@@ -801,6 +830,23 @@ mod tests {
                     17 => read_tile!(ScoreTestRows32),
                     _ => unreachable!(),
                 }
+                assert_eq!(output.blocks.len(), capacity_rows / 8);
+                let mut reserved = vec![0; output.buffer.size()];
+                output
+                    .buffer
+                    .to_host(&mut device.pdma)
+                    .output(&mut reserved[..])
+                    .await
+                    .unwrap();
+                assert!(
+                    reserved[capacity_rows * Padded::SIZE * 2..]
+                        .chunks_exact(2)
+                        .all(
+                            |bytes| bf16::from_bits(u16::from_le_bytes([bytes[0], bytes[1]]))
+                                == sentinel
+                        ),
+                    "score tiles preserve storage outside their padded capacity"
+                );
                 let (buffer, live_rows) = output.finish_after_launch().unwrap();
                 assert_eq!(live_rows, selection.len());
                 let mut first_read = vec![0; buffer.size()];
@@ -932,7 +978,7 @@ mod tests {
         };
 
         let owned = launch(
-            project_selected_scores::<Width>,
+            project_selected_scores,
             (&mut device, &head, &selected, &hidden),
         )
         .await
@@ -953,8 +999,15 @@ mod tests {
         let mut output = Scores::new(buffer, 1).unwrap();
         for _ in 0..2 {
             launch(
-                read_selected_score_tile::<Width, ProjectionRows>,
-                (&mut device, &head, &selected, &hidden, &mut output),
+                read_selected_score_tile,
+                (
+                    &mut device,
+                    &head,
+                    &selected,
+                    &hidden,
+                    &mut output,
+                    PhantomData::<ProjectionRows>,
+                ),
             )
             .await
             .unwrap();
