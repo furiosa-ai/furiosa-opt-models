@@ -720,7 +720,7 @@ mod tests {
                     let expected = bf16::from_f32(
                         coefficient(first) + 2.0 * coefficient(second) + bias[token],
                     );
-                    let index = row * Vocabulary::SIZE + token;
+                    let index = row * V::SIZE + token;
                     assert_eq!(
                         owned[index],
                         expected,
