@@ -7,23 +7,9 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from sglang.srt.managers.schedule_batch import Modality
 
 from furiosa_opt_sglang.encoder import EncoderModel
 from furiosa_opt_sglang.encoder_adapters.positioned_encoder import PositionedEncoderAdapter
-
-
-def test_gemma4_audio_token_counts_follow_valid_frames() -> None:
-    """SGLang's generic convolution estimate must not shorten Gemma 4's raw audio frames."""
-    result = SimpleNamespace(
-        mm_inputs={
-            "feature_attention_mask": torch.tensor([[True, True, False], [True, False, False]])
-        },
-        grid_thw=torch.tensor([3, 3]),
-        token_counts=[1, 1],
-    )
-    PositionedEncoderAdapter().update_token_counts(result, Modality.AUDIO)
-    assert result.token_counts == [2, 1]
 
 
 def test_encoder_load_uses_decoder_checkpoint_location(
@@ -39,8 +25,11 @@ def test_encoder_load_uses_decoder_checkpoint_location(
     model_dir.mkdir()
     (model_dir / "config.json").write_text('{"model_type": "test"}')
     settings = SimpleNamespace(model_path="model-id", revision="revision")
-    model_config = SimpleNamespace(model_override_args={"override": True})
-    adapter = object()
+    model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(architectures=["Gemma4UnifiedForConditionalGeneration"]),
+        model_override_args={"override": True},
+    )
+    device_config = SimpleNamespace(gpu_id=3)
     loaded_encoder = object()
     calls: dict[str, object] = {}
 
@@ -66,6 +55,7 @@ def test_encoder_load_uses_decoder_checkpoint_location(
             calls["load"] = (checkpoint_value, device)
             return loaded_encoder
 
+    monkeypatch.setattr(runtime_context, "get_disagg", lambda: SimpleNamespace(encoder_only=True))
     monkeypatch.setattr(runtime_context, "get_model", lambda: settings)
     monkeypatch.setattr(checkpoint, "checkout", lambda *_args: str(model_dir))
     monkeypatch.setattr(decoder, "Location", Location)
@@ -73,28 +63,26 @@ def test_encoder_load_uses_decoder_checkpoint_location(
     monkeypatch.setattr(engine, "Device", Device)
     monkeypatch.setattr(engine, "EncoderLoadOptions", LoadOptions)
 
-    loaded = encoder._load_encoder_model(model_config, 3, adapter)
+    loaded = encoder.load_encoder_model(
+        lambda **_kwargs: pytest.fail("should not delegate"),
+        model_config=model_config,
+        load_config=object(),
+        device_config=device_config,
+    )
 
     assert calls["location"] == (str(model_dir), {"model_type": "test", "override": True})
     device = calls["device"]
     assert isinstance(device, Device)
     assert device.placement == ([3], decoder.PES)
     assert calls["load"] == ("mapped-checkpoint", calls["device"])
+    assert isinstance(loaded, EncoderModel)
     assert loaded.encoder is loaded_encoder
-    assert loaded.adapter is adapter
+    assert isinstance(loaded.adapter, PositionedEncoderAdapter)
 
 
-def test_encoder_model_preserves_adapter_item_order_without_device(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_encoder_model_preserves_adapter_item_order_without_device() -> None:
     """The wrapper preserves one rowwise engine input per SGLang item, in order."""
     import furiosa_opt_engine as engine
-
-    class HostBuffer(bytearray):
-        def slice(self, offset: int, size: int) -> memoryview:
-            return memoryview(self)[offset : offset + size]
-
-    monkeypatch.setattr(engine, "HostBuffer", HostBuffer)
 
     class Transfer:
         def wait(self) -> None:
@@ -107,7 +95,7 @@ def test_encoder_model_preserves_adapter_item_order_without_device(
         def __len__(self) -> int:
             return len(self.raw)
 
-        def to_host(self, host: bytearray) -> Transfer:
+        def to_host(self, host: engine.HostBuffer) -> Transfer:
             memoryview(host)[:] = self.raw
             return Transfer()
 
@@ -153,7 +141,7 @@ def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
     """The hook skips SGLang's allowlist refusal without swallowing unrelated errors."""
     from sglang.srt.arg_groups import pd_disaggregation_hook
 
-    from furiosa_opt_sglang.encoder import allow_registered_encoder_disaggregation
+    from furiosa_opt_sglang.encoder import allow_encoder_disaggregation
 
     server_args = object()
     monkeypatch.setattr(
@@ -175,10 +163,10 @@ def test_encoder_disaggregation_allowlist_bypasses_only_registered_architecture(
             "for encoder disaggregation. Supported architectures: Qwen3VL, Qwen3.5."
         )
 
-    assert allow_registered_encoder_disaggregation(rejected_by_architecture, server_args) is None
+    assert allow_encoder_disaggregation(rejected_by_architecture, server_args) is None
 
     def rejected_for_another_reason(_arguments: object) -> None:
         raise ValueError("encoder transfer backend is unsupported")
 
     with pytest.raises(ValueError, match="encoder transfer backend is unsupported"):
-        allow_registered_encoder_disaggregation(rejected_for_another_reason, server_args)
+        allow_encoder_disaggregation(rejected_for_another_reason, server_args)

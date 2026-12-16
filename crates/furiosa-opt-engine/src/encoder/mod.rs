@@ -118,7 +118,15 @@ pub trait Encoder: sealed::Sealed + Send + Sync {
 
 /// The first `count` rows of `buffer`, refused unless the buffer holds exactly them.
 fn rows<Row: M>(buffer: &HbmBuffer, count: usize) -> io::Result<Rows<bf16, Row>> {
-    if buffer.size() != count * Rows::<bf16, Row>::bytes() {
+    let bytes = count
+        .checked_mul(Rows::<bf16, Row>::bytes())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "media input size overflows usize",
+            )
+        })?;
+    if buffer.size() != bytes {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(

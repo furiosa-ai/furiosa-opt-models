@@ -50,15 +50,13 @@ class Adapter(Protocol):
 
 
 class PreprocessorAdapter(Protocol):
-    """Optional model-specific preprocessing and token-count rules."""
+    """Optional model-specific encoder preprocessing rules."""
 
     model_types: ClassVar[tuple[str, ...]]
 
     async def preprocess_encoder_items(
         self, preprocessor: EncoderPreprocessor, items: Sequence[object], modality: Modality
     ) -> PreprocessResult | None: ...
-
-    def update_token_counts(self, result: PreprocessResult, modality: Modality) -> None: ...
 
 
 @runtime_checkable
@@ -115,7 +113,7 @@ def require_adapter(architectures: Sequence[str]) -> Adapter:
     return adapter
 
 
-def adapter_for_model_type(model_type: str) -> PreprocessorAdapter | None:
+def find_preprocessor(model_type: str) -> PreprocessorAdapter | None:
     """Find an adapter whose preprocessing rules use this Transformers model type."""
     adapter_type = _BY_MODEL_TYPE.get(model_type)
     return adapter_type() if adapter_type is not None else None

@@ -11,47 +11,45 @@ import pytest
 def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     import torch
 
+    import furiosa_opt_engine as engine
     from furiosa_opt_vllm import encoder as encoder_module
 
-    monkeypatch.setattr(encoder_module.engine, "HostBuffer", bytearray)
+    events: list[tuple[str, int]] = []
 
     class Transfer:
+        def __init__(self, value: int) -> None:
+            self.value: int = value
+
         def wait(self) -> None:
-            pass
+            events.append(("wait", self.value))
 
     class Buffer:
-        def __init__(self, value: int, fail_transfer: bool = False) -> None:
-            self.value = value
-            self.fail_transfer = fail_transfer
+        def __init__(self, value: int) -> None:
+            self.value: int = value
 
         def __len__(self) -> int:
             return 4
 
-        def to_host(self, host: bytearray) -> Transfer:
-            if self.fail_transfer:
-                raise RuntimeError("host transfer failed")
+        def to_host(self, host: engine.HostBuffer) -> Transfer:
+            events.append(("submit", self.value))
             raw = torch.tensor([[self.value, self.value + 1]], dtype=torch.bfloat16)
             memoryview(host)[:] = raw.view(torch.uint8).numpy().tobytes()
-            return Transfer()
+            return Transfer(self.value)
 
     class Rows:
         shape = (1, 2)
 
         def __init__(self, value: int) -> None:
-            self.value = value
             self.buffer = Buffer(value)
 
     class Encoder:
-        vision_input_width = 2
-        audio_input_width = 2
-
         def __init__(self) -> None:
             self.vision_inputs: list[list[object]] = []
             self.audio_inputs: list[list[object]] = []
 
         def vision(self, items: list[object]) -> list[Rows]:
             self.vision_inputs.append(items)
-            values = {"evicted": 1, "fresh": 2, "other": 3}
+            values = {"fresh": 2, "other": 3}
             return [Rows(values[item]) for item in items]
 
         def audio(self, items: list[object]) -> list[Rows]:
@@ -61,14 +59,10 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
     class Adapter:
         def __init__(self) -> None:
             self.prepared: list[str] = []
-            self.model: encoder_module.Encoder | None = None
 
         def prepare_vision(self, feature: object, _device: object) -> str:
             identifier = feature.identifier
             self.prepared.append(identifier)
-            if identifier == "evicted":
-                assert self.model is not None
-                assert identifier not in self.model.transfers
             return identifier
 
         def prepare_audio(self, feature: object, _device: object) -> str:
@@ -89,21 +83,17 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
     encoder = Encoder()
     adapter = Adapter()
     model = encoder_module.Encoder(encoder, object(), adapter)
-    adapter.model = model
     model.transfers.update(
         kept=torch.tensor([[90, 91]], dtype=torch.bfloat16),
         evicted=torch.tensor([[91, 92]], dtype=torch.bfloat16),
     )
     scheduler = SimpleNamespace(
         free_encoder_mm_hashes=["evicted"],
-        scheduled_encoder_inputs={"request": [2, 4, 5, 6, 7]},
+        scheduled_encoder_inputs={"request": [0, 1, 2, 3, 4]},
     )
     requests = {
         "request": SimpleNamespace(
             mm_features=[
-                feature("kept"),
-                feature("evicted"),
-                feature("fresh"),
                 feature("fresh"),
                 feature("other"),
                 feature("audio-one", "audio"),
@@ -143,6 +133,16 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
     assert adapter.prepared == ["fresh", "other", "audio-one", "audio-two"]
     assert encoder.vision_inputs == [["fresh", "other"]]
     assert encoder.audio_inputs == [["audio-one", "audio-two"]]
+    assert events == [
+        ("submit", 2),
+        ("submit", 3),
+        ("wait", 2),
+        ("wait", 3),
+        ("submit", 4),
+        ("submit", 5),
+        ("wait", 4),
+        ("wait", 5),
+    ]
     assert saved == ["fresh", "other", "audio-one", "audio-two"]
     assert set(model.transfers) == {
         "kept",
@@ -151,6 +151,7 @@ def test_step_reuses_and_evicts_encoder_cache(monkeypatch: pytest.MonkeyPatch) -
         "audio-one",
         "audio-two",
     }
+    assert torch.equal(model.transfers["kept"], torch.tensor([[90, 91]], dtype=torch.bfloat16))
     assert torch.equal(model.transfers["fresh"], torch.tensor([[2, 3]], dtype=torch.bfloat16))
 
 
@@ -159,9 +160,8 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
 ) -> None:
     import torch
 
+    import furiosa_opt_engine as engine
     from furiosa_opt_vllm import encoder as encoder_module
-
-    monkeypatch.setattr(encoder_module.engine, "HostBuffer", bytearray)
 
     class Transfer:
         def wait(self) -> None:
@@ -174,7 +174,7 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
         def __len__(self) -> int:
             return 4
 
-        def to_host(self, host: bytearray) -> Transfer:
+        def to_host(self, host: engine.HostBuffer) -> Transfer:
             if self.fail_transfer:
                 raise RuntimeError("host transfer failed")
             raw = torch.tensor([[1, 2]], dtype=torch.bfloat16)
@@ -188,8 +188,6 @@ def test_step_does_not_cache_rows_until_host_transfer_succeeds(
             self.buffer = Buffer(fail_transfer)
 
     class Encoder:
-        vision_input_width = 2
-
         fail_transfer = True
         calls = 0
 

@@ -12,13 +12,18 @@ use std::io;
 use std::marker::PhantomData;
 use std::ops::Range;
 
-/// One output allocation per item split across launches; a single launch's rows can be returned
-/// directly without copying.
+pub(super) enum OutputSlot {
+    Single(Option<HbmBuffer>),
+    Split(HbmBuffer),
+}
+
+/// One output slot per item: a zero-byte buffer for empty items, an unfilled single-launch slot,
+/// or a dedicated allocation for items split across launches.
 pub(super) fn output_buffers<Text: M>(
     device: &mut Device,
     counts: &[usize],
     launches: &[PackedLaunch],
-) -> io::Result<Vec<Option<HbmBuffer>>> {
+) -> io::Result<Vec<OutputSlot>> {
     let mut pieces = vec![0; counts.len()];
     for item in launches.iter().flat_map(|launch| &launch.items) {
         pieces[item.item] += 1;
@@ -27,25 +32,24 @@ pub(super) fn output_buffers<Text: M>(
     counts
         .iter()
         .zip(pieces)
-        .map(|(&count, pieces)| {
-            if pieces == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "an encoder item has no launch rows",
-                ));
+        .map(|(&count, pieces)| match (count, pieces) {
+            (0, 0) => HbmBuffer::alloc(device, 0usize)
+                .map(|buffer| OutputSlot::Single(Some(buffer)))
+                .map_err(io::Error::other),
+            (0, _) => panic!("zero-row encoder item must not have launch rows"),
+            (_, 0) => panic!("non-empty encoder item has no launch rows"),
+            (_, 1) => Ok(OutputSlot::Single(None)),
+            (_, _) => {
+                let size = count.checked_mul(bytes).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "media output size overflows usize",
+                    )
+                })?;
+                HbmBuffer::alloc(device, size)
+                    .map(OutputSlot::Split)
+                    .map_err(io::Error::other)
             }
-            if pieces == 1 {
-                return Ok(None);
-            }
-            let size = count.checked_mul(bytes).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "media output size overflows usize",
-                )
-            })?;
-            HbmBuffer::alloc(device, size)
-                .map(Some)
-                .map_err(io::Error::other)
         })
         .collect()
 }
@@ -56,21 +60,33 @@ pub(super) fn keep_rows<Text: M>(
     device: &mut Device,
     launch: &PackedLaunch,
     rows: Vec<Rows<bf16, Text>>,
-    output: &mut [Option<HbmBuffer>],
+    output: &mut [OutputSlot],
 ) -> io::Result<()> {
+    assert_eq!(
+        launch.items.len(),
+        rows.len(),
+        "launch output count must match planned items"
+    );
     let row_bytes = Rows::<bf16, Text>::bytes();
     let mut sources = Vec::new();
     let mut targets = Vec::new();
     for (item, rows) in launch.items.iter().zip(rows) {
-        let Some(buffer) = output[item.item].as_ref() else {
-            output[item.item] = Some(rows.into_buffer());
-            continue;
-        };
-        // Split-item output allocation checked count * row_bytes; launch ranges fit that count.
-        let start = item.rows.start * row_bytes;
-        let end = item.rows.end * row_bytes;
-        targets.push(buffer.alias(start..end).map_err(io::Error::other)?);
-        sources.push(rows.into_buffer());
+        match &mut output[item.item] {
+            OutputSlot::Single(slot) => {
+                assert!(
+                    slot.is_none(),
+                    "single-piece encoder item received more than one output"
+                );
+                *slot = Some(rows.into_buffer());
+            }
+            OutputSlot::Split(buffer) => {
+                // Split-item output allocation checked count * row_bytes; launch ranges fit that count.
+                let start = item.rows.start * row_bytes;
+                let end = item.rows.end * row_bytes;
+                targets.push(buffer.alias(start..end).map_err(io::Error::other)?);
+                sources.push(rows.into_buffer());
+            }
+        }
     }
     if !sources.is_empty() {
         copy(&mut *device, sources.iter().zip(&mut targets))?;
@@ -80,19 +96,22 @@ pub(super) fn keep_rows<Text: M>(
 
 /// One output tensor per input item, in item order.
 pub(super) fn output_tensors<Text: M>(
-    buffers: Vec<Option<HbmBuffer>>,
+    slots: Vec<OutputSlot>,
     counts: &[usize],
 ) -> io::Result<Vec<HbmTensor>> {
-    buffers
+    assert_eq!(
+        slots.len(),
+        counts.len(),
+        "output slot count must match item count"
+    );
+    slots
         .into_iter()
         .zip(counts)
-        .map(|(buffer, &count)| {
-            let buffer = buffer.ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "an encoder item has no output rows",
-                )
-            })?;
+        .map(|(slot, &count)| {
+            let buffer = match slot {
+                OutputSlot::Single(buffer) => buffer.expect("an encoder item has no output rows"),
+                OutputSlot::Split(buffer) => buffer,
+            };
             let rows = Rows::<bf16, Text>::new(&buffer, 0..count)?;
             Ok(HbmTensor {
                 buffer: rows.into_buffer(),
@@ -225,4 +244,55 @@ where
         )
         .await?;
     launch.rows()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::planner::launches;
+    use super::{keep_rows, output_buffers, output_tensors};
+    use crate::decoder::Rows;
+    use furiosa_opt_models::tensor::memory::Dtype;
+    use furiosa_opt_std::prelude::*;
+    use std::io;
+
+    #[test]
+    fn skips_launch_for_zero_rows() -> io::Result<()> {
+        let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
+        let counts = [0];
+        let packed = launches(counts, 16);
+        assert!(packed.is_empty());
+
+        let slots = output_buffers::<m![4]>(&mut device, &counts, &packed)?;
+        let tensors = output_tensors::<m![4]>(slots, &counts)?;
+
+        assert_eq!(tensors.len(), 1);
+        assert_eq!(tensors[0].shape, [0, 4]);
+        assert_eq!(tensors[0].dtype, Dtype::BF16);
+        assert_eq!(tensors[0].buffer.size(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn keeps_zero_row_beside_launch() -> io::Result<()> {
+        let mut device = furiosa_opt_models::tests::open(Topology { chips: 1, pes: 8 });
+        let counts = [0, 5];
+        let packed = launches(counts, 16);
+        assert_eq!(packed.len(), 1);
+
+        let mut slots = output_buffers::<m![4]>(&mut device, &counts, &packed)?;
+        let output = HbmBuffer::alloc(&device, 5 * Rows::<bf16, m![4]>::bytes())
+            .map_err(io::Error::other)?;
+        let produced = vec![Rows::<bf16, m![4]>::new(&output, 0..5)?];
+        keep_rows(&mut device, &packed[0], produced, &mut slots)?;
+        let tensors = output_tensors::<m![4]>(slots, &counts)?;
+
+        assert_eq!(tensors.len(), 2);
+        assert_eq!(tensors[0].shape, [0, 4]);
+        assert_eq!(tensors[0].dtype, Dtype::BF16);
+        assert_eq!(tensors[0].buffer.size(), 0);
+        assert_eq!(tensors[1].shape, [5, 4]);
+        assert_eq!(tensors[1].dtype, Dtype::BF16);
+        assert_eq!(tensors[1].buffer.size(), 5 * Rows::<bf16, m![4]>::bytes());
+        Ok(())
+    }
 }

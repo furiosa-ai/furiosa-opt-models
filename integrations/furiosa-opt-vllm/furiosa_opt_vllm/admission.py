@@ -226,6 +226,11 @@ CONTRACTS: Final = (
         lambda c: not c.parallel_config.enable_expert_parallel,
         "serves no expert parallelism",
     ),
+    Contract(
+        "enable_lora",
+        lambda c: not c.is_mm_encoder_only or c.lora_config is None,
+        "applies LoRA only to a decoder, which an encoder-only instance does not run",
+    ),
     *(
         Contract(
             option,
@@ -340,6 +345,17 @@ CONTRACTS: Final = (
         "serves an encoder cache connector only as an encoder-only ECExampleConnector producer",
     ),
     Contract(
+        "VLLM_BATCH_INVARIANT",
+        lambda c: not c.is_mm_encoder_only or not envs.VLLM_BATCH_INVARIANT,
+        "serves VLLM_BATCH_INVARIANT=1 only for a decoder, which an encoder-only instance does not "
+        + "run",
+    ),
+    Contract(
+        "speculative_config",
+        lambda c: not c.is_mm_encoder_only or c.speculative_config is None,
+        "runs speculative decoding only for a decoder, which an encoder-only instance does not run",
+    ),
+    Contract(
         "cpu_offload_gb",
         lambda c: c.offload_config.uva.cpu_offload_gb == 0,
         "keeps every weight on the device, so it takes no --cpu-offload-gb",
@@ -358,6 +374,11 @@ CONTRACTS: Final = (
         "dtype",
         lambda c: not c.model_config or c.model_config.dtype == torch.bfloat16,
         "uses bfloat16 activations",
+    ),
+    Contract(
+        "cache_dtype",
+        lambda c: not c.is_mm_encoder_only or c.cache_config.cache_dtype == "auto",
+        "takes --kv-cache-dtype only for a decoder, which an encoder-only instance does not run",
     ),
     Contract(
         "cache_dtype",

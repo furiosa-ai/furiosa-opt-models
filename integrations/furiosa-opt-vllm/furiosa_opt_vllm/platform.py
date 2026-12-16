@@ -120,7 +120,10 @@ class FuriosaPlatform(Platform):
             recurrent_state(model_config, vllm_config.cache_config)
             if vllm_config.is_mm_encoder_only:
                 # Fail before checkpoint verification may access or download weights.
-                adapter_for(model_config.architectures)
+                try:
+                    _ = adapter_for(model_config.architectures)
+                except NotImplementedError as error:
+                    raise Refused("model", str(error)) from None
             loads = (
                 encoder_options(vllm_config)
                 if vllm_config.is_mm_encoder_only

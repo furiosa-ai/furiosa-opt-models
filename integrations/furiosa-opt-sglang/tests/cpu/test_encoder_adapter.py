@@ -10,7 +10,7 @@ import torch
 from sglang.srt.managers.schedule_batch import Modality
 from sglang.srt.multimodal.encoder_preprocessing import get_encoder_preprocessed_items
 
-from furiosa_opt_sglang.encoder import update_media_token_counts
+from furiosa_opt_sglang.encoder import preprocess_media
 from furiosa_opt_sglang.encoder_adapter import PreprocessResult
 from furiosa_opt_sglang.encoder_adapters.positioned_encoder import _audio_rows, _vision_rows
 
@@ -80,7 +80,7 @@ def preprocess(processor: Processor, modality: Modality) -> object:
     async def unused_original(*_args: object) -> PreprocessResult:
         raise AssertionError("Gemma 4 uses its registered host preprocessor")
 
-    return asyncio.run(update_media_token_counts(unused_original, processor, [], modality))
+    return asyncio.run(preprocess_media(unused_original, processor, [], modality))
 
 
 def test_image_processor_batches_become_one_rowwise_item_per_image(processor: Processor) -> None:
@@ -228,7 +228,7 @@ def test_encoder_adapter_preprocesses_video_with_sglang_gemma_sampling(
     ("modality", "position_key", "position_shape"),
     [
         (Modality.IMAGE, "image_position_ids", (2, 4, 4)),
-        (Modality.VIDEO, "video_position_ids", (3, 2, 4)),
+        (Modality.VIDEO, "video_position_ids", (2, 2, 2, 4)),
     ],
 )
 def test_visual_processor_rejects_positions_without_xy_pairs(

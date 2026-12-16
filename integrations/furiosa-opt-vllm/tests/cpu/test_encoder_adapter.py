@@ -26,23 +26,41 @@ def test_video_adapter_uses_processor_position_field(monkeypatch: pytest.MonkeyP
     )
     captured: dict[str, object] = {}
     device = object()
+    uploaded = object()
+    built = object()
+    real_host_tensor = engine.HostTensor
 
-    def image_from_dlpack(rows: torch.Tensor, positions: list[list[int]], actual_device: object):
-        captured["rows"] = rows
+    class HostTensor:
+        def __init__(self, tensor: engine.HostTensor) -> None:
+            self.tensor: engine.HostTensor = tensor
+
+        @classmethod
+        def from_dlpack(cls, rows: object) -> HostTensor:
+            return cls(real_host_tensor.from_dlpack(rows))
+
+        def to_hbm(self, actual_device: object) -> object:
+            captured["tensor"] = self.tensor
+            captured["device"] = actual_device
+            return uploaded
+
+    def image(patches: object, positions: list[list[int]]) -> object:
+        captured["patches"] = patches
         captured["positions"] = positions
-        captured["device"] = actual_device
-        return object()
+        return built
 
-    monkeypatch.setattr(engine.encoder, "image_from_dlpack", image_from_dlpack)
+    monkeypatch.setattr(engine, "HostTensor", HostTensor)
+    monkeypatch.setattr(engine.encoder, "Image", image)
 
-    PositionedEncoderAdapter().prepare_vision(feature, device)
+    result = PositionedEncoderAdapter().prepare_vision(feature, device)
 
-    rows = captured["rows"]
-    assert isinstance(rows, torch.Tensor)
-    assert rows.dtype == torch.bfloat16
-    assert rows.tolist() == [[1, 10], [2, 20], [3, 30]]
-    assert captured["positions"] == [[0, 0], [0, 1], [1, 0]]
+    tensor = captured["tensor"]
+    assert isinstance(tensor, real_host_tensor)
+    assert tensor.dtype == "bfloat16"
+    assert tensor.numpy().tolist() == [[1.0, 10.0], [2.0, 20.0], [3.0, 30.0]]
     assert captured["device"] is device
+    assert captured["patches"] is uploaded
+    assert captured["positions"] == [[0, 0], [0, 1], [1, 0]]
+    assert result is built
 
 
 def test_audio_adapter_filters_padded_frames(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -62,18 +80,36 @@ def test_audio_adapter_filters_padded_frames(monkeypatch: pytest.MonkeyPatch) ->
     )
     captured: dict[str, object] = {}
     device = object()
+    uploaded = object()
+    built = object()
+    real_host_tensor = engine.HostTensor
 
-    def audio_from_dlpack(rows: torch.Tensor, actual_device: object):
-        captured["rows"] = rows
-        captured["device"] = actual_device
-        return object()
+    class HostTensor:
+        def __init__(self, tensor: engine.HostTensor) -> None:
+            self.tensor: engine.HostTensor = tensor
 
-    monkeypatch.setattr(engine.encoder, "audio_from_dlpack", audio_from_dlpack)
+        @classmethod
+        def from_dlpack(cls, rows: object) -> HostTensor:
+            return cls(real_host_tensor.from_dlpack(rows))
 
-    PositionedEncoderAdapter().prepare_audio(feature, device)
+        def to_hbm(self, actual_device: object) -> object:
+            captured["tensor"] = self.tensor
+            captured["device"] = actual_device
+            return uploaded
 
-    rows = captured["rows"]
-    assert isinstance(rows, torch.Tensor)
-    assert rows.dtype == torch.bfloat16
-    assert rows.tolist() == [[1, 10], [3, 30]]
+    def audio(frames: object) -> object:
+        captured["frames"] = frames
+        return built
+
+    monkeypatch.setattr(engine, "HostTensor", HostTensor)
+    monkeypatch.setattr(engine.encoder, "Audio", audio)
+
+    result = PositionedEncoderAdapter().prepare_audio(feature, device)
+
+    tensor = captured["tensor"]
+    assert isinstance(tensor, real_host_tensor)
+    assert tensor.dtype == "bfloat16"
+    assert tensor.numpy().tolist() == [[1.0, 10.0], [3.0, 30.0]]
     assert captured["device"] is device
+    assert captured["frames"] is uploaded
+    assert result is built

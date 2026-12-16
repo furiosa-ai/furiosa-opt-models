@@ -319,10 +319,23 @@ class Platform(SRTPlatform):
         # the engine reads the operator's degree, which SGLang's ranks would each load whole.
         # Each data-parallel replica's first chip then lies that many chips past the last one's.
         tensor = cast("int", raw.get("tp_size") or 1)
-        if resolved.encoder_only and tensor != 1:
-            raise Refused(
-                "tp_size", "loads the encoder-only model on one chip, which requires tp_size=1"
-            )
+        if resolved.encoder_only:
+            if tensor != 1:
+                raise Refused(
+                    "tp_size", "loads the encoder-only model on one chip, which requires tp_size=1"
+                )
+            if resolved.kv_cache_dtype != "auto":
+                raise Refused("kv_cache_dtype", "uses no KV cache in --encoder-only mode")
+            if resolved.enable_deterministic_inference:
+                raise Refused("enable_deterministic_inference", "applies to decoder attention only")
+            if resolved.enable_hierarchical_cache:
+                raise Refused(
+                    "enable_hierarchical_cache", "uses no KV cache in --encoder-only mode"
+                )
+            if speculative:
+                raise Refused(
+                    "speculative_algorithm", "serves no speculative decoding in --encoder-only mode"
+                )
         server_args.gpu_id_step = tensor
         server_args.tp_size = 1
         # The engine allocates each chip's cache whole, so a model split over chips needs the

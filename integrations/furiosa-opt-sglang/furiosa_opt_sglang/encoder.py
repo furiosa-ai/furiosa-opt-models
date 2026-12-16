@@ -15,8 +15,8 @@ from furiosa_opt_sglang.encoder_adapter import (
     EncoderPreprocessor,
     PreprocessResult,
     VisionAdapter,
-    adapter_for_model_type,
     find_adapter,
+    find_preprocessor,
     require_adapter,
 )
 
@@ -49,14 +49,20 @@ class EncoderModel:
         return self._vision_feature(items, "video")
 
     def get_audio_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        return self._audio_feature(items)
+        input_width = self.encoder.audio_input_width
+        if input_width is None:
+            raise NotImplementedError("the loaded encoder has no audio capability")
+        if not isinstance(self.adapter, AudioAdapter):
+            raise NotImplementedError("the SGLang adapter cannot prepare audio inputs")
+        clips = [self.adapter.prepare_audio(item, input_width, self.device) for item in items]
+        rows = self.encoder.audio(clips)
+        return _host_rows(rows, self.encoder.output_width)
 
     def _vision_feature(
         self,
         items: list[MultimodalDataItem],
         modality: Literal["image", "video"],
     ) -> torch.Tensor:
-        # The adapter needs input width to normalize rows before constructing typed engine inputs.
         input_width = self.encoder.vision_input_width
         if input_width is None:
             raise NotImplementedError("the loaded encoder has no vision capability")
@@ -70,17 +76,6 @@ class EncoderModel:
         # the flattened row count against preprocessing token_counts.
         return _host_rows(rows, self.encoder.output_width)
 
-    def _audio_feature(self, items: list[MultimodalDataItem]) -> torch.Tensor:
-        # The adapter needs input width to normalize rows before constructing typed engine inputs.
-        input_width = self.encoder.audio_input_width
-        if input_width is None:
-            raise NotImplementedError("the loaded encoder has no audio capability")
-        if not isinstance(self.adapter, AudioAdapter):
-            raise NotImplementedError("the SGLang adapter cannot prepare audio inputs")
-        clips = [self.adapter.prepare_audio(item, input_width, self.device) for item in items]
-        rows = self.encoder.audio(clips)
-        return _host_rows(rows, self.encoder.output_width)
-
 
 def load_encoder_model(
     original: Callable[..., object],
@@ -90,7 +85,7 @@ def load_encoder_model(
     device_config: object,
 ) -> object:
     """Replace the framework model on encoder-only workers with a registered encoder adapter."""
-    from sglang.srt.runtime_context import get_disagg
+    from sglang.srt.runtime_context import get_disagg, get_model
 
     if not get_disagg().encoder_only:
         return original(
@@ -99,14 +94,23 @@ def load_encoder_model(
             device_config=device_config,
         )
 
+    import furiosa_opt_engine as engine
+    from furiosa_opt_sglang.checkpoint import checkout
+    from furiosa_opt_sglang.decoder import PES, Location
+
     architectures = getattr(model_config.hf_config, "architectures", ()) or ()
     adapter = require_adapter(architectures)
-    return _load_encoder_model(model_config, int(device_config.gpu_id), adapter)
+    settings = get_model()
+    directory = checkout(settings.model_path, settings.revision)
+    config = json.loads((Path(directory) / "config.json").read_bytes())
+    config.update(model_config.model_override_args or {})
+    checkpoint = Location(directory, config).mapped()
+    device = engine.Device(engine.Placement.visible([int(device_config.gpu_id)], PES))
+    encoder = engine.EncoderLoadOptions().load(checkpoint, device)
+    return EncoderModel(encoder, device, adapter)
 
 
-def allow_registered_encoder_disaggregation(
-    original: Callable[..., object], server_args: object
-) -> object:
+def allow_encoder_disaggregation(original: Callable[..., object], server_args: object) -> object:
     """Admit registered engine encoder adapters through SGLang's EPD architecture allowlist."""
     from sglang.srt.arg_groups.pd_disaggregation_hook import model_config_of, resolving_view
 
@@ -122,61 +126,32 @@ def allow_registered_encoder_disaggregation(
     try:
         return original(server_args)
     except ValueError as error:
-        # SGLang 0.5.22 exposes its architecture allowlist as this ValueError;
-        # no structured allowlist hook exists, so suppress only this exact refusal.
-        refused_architectures = (
-            f"Model type {architecture} is not supported for encoder disaggregation."
-            for architecture in adapter.architectures
-        )
+        # SGLang 0.5.22 raises this ValueError last in handle_encoder_disaggregation, after all
+        # flag and transfer checks, and exposes no allowlist hook.
         if any(
-            str(error).startswith(f"{message} Supported architectures: ")
-            for message in refused_architectures
+            str(error).startswith(
+                f"Model type {arch} is not supported for encoder disaggregation. "
+                + "Supported architectures: "
+            )
+            for arch in adapter.architectures
         ):
-            # All other transfer/backend checks ran before SGLang's architecture allowlist.
             return None
         raise
 
 
-async def update_media_token_counts(
+async def preprocess_media(
     original: Callable[..., Awaitable[PreprocessResult]],
     preprocessor: EncoderPreprocessor,
     items: Sequence[object],
     modality: Modality,
 ) -> PreprocessResult:
-    """Use model-declared preprocessing when needed, then set exact placeholder counts."""
-    adapter = adapter_for_model_type(preprocessor.model_type)
+    """Use registered adapter preprocessing before SGLang's generic path."""
+    adapter = find_preprocessor(preprocessor.model_type)
     if adapter is not None:
         result = await adapter.preprocess_encoder_items(preprocessor, items, modality)
         if result is not None:
             return result
-
-    result = await original(preprocessor, items, modality)
-    if adapter is not None:
-        adapter.update_token_counts(result, modality)
-    return result
-
-
-# The hook delegates normal workers; this helper constructs the engine-backed producer.
-def _load_encoder_model(
-    model_config: ModelConfig,
-    first_chip: int,
-    adapter: Adapter,
-) -> EncoderModel:
-    from sglang.srt.runtime_context import get_model
-
-    import furiosa_opt_engine as engine
-    from furiosa_opt_sglang.checkpoint import checkout
-    from furiosa_opt_sglang.decoder import PES, Location
-
-    settings = get_model()
-    directory = checkout(settings.model_path, settings.revision)
-    config_path = Path(directory) / "config.json"
-    config = json.loads(config_path.read_bytes())
-    config.update(model_config.model_override_args or {})
-    checkpoint = Location(directory, config).mapped()
-    device = engine.Device(engine.Placement.visible([first_chip], PES))
-    encoder = engine.EncoderLoadOptions().load(checkpoint, device)
-    return EncoderModel(encoder, device, adapter)
+    return await original(preprocessor, items, modality)
 
 
 def _host_rows(rows: Sequence[engine.HbmTensor], width: int) -> torch.Tensor:

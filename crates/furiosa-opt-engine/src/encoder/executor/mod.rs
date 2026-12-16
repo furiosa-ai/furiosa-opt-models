@@ -13,7 +13,7 @@ mod execution;
 mod planner;
 
 use self::execution::{embed_frames, embed_patches, keep_rows, output_buffers, output_tensors};
-use self::planner::{fits_small, launches, validate_positions};
+use self::planner::{PackedLaunch, launches, validate_positions};
 
 /// `R` rows of `W` BF16 features on one chip: a launch's input or its output.
 type Tensor<R, W> = furiosa_opt_std::prelude::HbmTensor<bf16, Chip, m![R, W]>;
@@ -188,11 +188,17 @@ where
         for<'a> E::View<'a>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
             + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
     {
-        assert_launch_rows(
-            "vision",
-            <E as encoder_model::Vision>::SmallRows::SIZE,
-            <E as encoder_model::Vision>::LargeRows::SIZE,
-        );
+        const {
+            assert!(
+                <E as encoder_model::Vision>::SmallRows::SIZE > 0,
+                "vision small launch row count must be positive"
+            );
+            assert!(
+                <E as encoder_model::Vision>::SmallRows::SIZE
+                    <= <E as encoder_model::Vision>::LargeRows::SIZE,
+                "vision small launch row count must not exceed large launch row count"
+            );
+        }
         self.vision = Some(Box::new(VisionExecutor(Arc::clone(&self.model))));
         self
     }
@@ -203,11 +209,17 @@ where
         for<'a> E::View<'a>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
             + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
     {
-        assert_launch_rows(
-            "audio",
-            <E as encoder_model::Audio>::SmallRows::SIZE,
-            <E as encoder_model::Audio>::LargeRows::SIZE,
-        );
+        const {
+            assert!(
+                <E as encoder_model::Audio>::SmallRows::SIZE > 0,
+                "audio small launch row count must be positive"
+            );
+            assert!(
+                <E as encoder_model::Audio>::SmallRows::SIZE
+                    <= <E as encoder_model::Audio>::LargeRows::SIZE,
+                "audio small launch row count must not exceed large launch row count"
+            );
+        }
         self.audio = Some(Box::new(AudioExecutor(Arc::clone(&self.model))));
         self
     }
@@ -223,18 +235,6 @@ where
             audio: self.audio,
         })
     }
-}
-
-/// Assert a valid compiled launch shape while registering the model path.
-fn assert_launch_rows(modality: &str, small_rows: usize, large_rows: usize) {
-    assert!(
-        small_rows > 0,
-        "{modality} small launch row count must be positive"
-    );
-    assert!(
-        small_rows <= large_rows,
-        "{modality} small launch row count must not exceed large launch row count"
-    );
 }
 
 struct EncoderAdapter {
@@ -292,6 +292,119 @@ fn unsupported<'a>(
     })
 }
 
+trait Modality: Sync {
+    type Input: M;
+    type Text: M;
+
+    const LARGE_ROWS: usize;
+
+    fn run(
+        &self,
+        device: &mut Device,
+        launch: &PackedLaunch,
+        chunks: &[Rows<bf16, Self::Input>],
+    ) -> impl Future<Output = io::Result<Vec<Rows<bf16, Self::Text>>>> + Send;
+}
+
+async fn embed_rows<T: Modality>(
+    modality: &T,
+    device: &mut Device,
+    inputs: &[Rows<bf16, T::Input>],
+) -> io::Result<Vec<HbmTensor>> {
+    let counts: Vec<_> = inputs.iter().map(Rows::len).collect();
+    let packed = launches(counts.iter().copied(), T::LARGE_ROWS);
+    let mut output = output_buffers::<T::Text>(device, &counts, &packed)?;
+    for launch in &packed {
+        let chunks: Vec<_> = launch
+            .items
+            .iter()
+            .map(|item| Rows::<bf16, T::Input>::new(inputs[item.item].buffer(), item.rows.clone()))
+            .collect::<io::Result<_>>()?;
+        let rows = modality.run(device, launch, &chunks).await?;
+        keep_rows(device, launch, rows, &mut output)?;
+    }
+    output_tensors::<T::Text>(output, &counts)
+}
+
+struct VisionCall<'a, E> {
+    encoder: &'a E,
+    images: &'a [Image],
+}
+
+impl<E> Modality for VisionCall<'_, E>
+where
+    E: encoder_model::Encoder + encoder_model::Vision + Sync,
+    for<'a> E::View<'a>: EmbedsVision<E, <E as encoder_model::Vision>::SmallRows>
+        + EmbedsVision<E, <E as encoder_model::Vision>::LargeRows>,
+{
+    type Input = Symbol<<E as encoder_model::Vision>::Patch>;
+    type Text = Symbol<<E as encoder_model::Encoder>::Text>;
+
+    const LARGE_ROWS: usize = <E as encoder_model::Vision>::LargeRows::SIZE;
+
+    async fn run(
+        &self,
+        device: &mut Device,
+        launch: &PackedLaunch,
+        chunks: &[Rows<bf16, Self::Input>],
+    ) -> io::Result<Vec<Rows<bf16, Self::Text>>> {
+        let items: Vec<_> = launch
+            .items
+            .iter()
+            .zip(chunks)
+            .map(|(item, patches)| {
+                (
+                    patches,
+                    &self.images[item.item].positions[item.rows.clone()],
+                )
+            })
+            .collect();
+        if launch.rows <= <E as encoder_model::Vision>::SmallRows::SIZE {
+            embed_patches::<E, <E as encoder_model::Vision>::SmallRows>(
+                self.encoder,
+                device,
+                &items,
+            )
+            .await
+        } else {
+            embed_patches::<E, <E as encoder_model::Vision>::LargeRows>(
+                self.encoder,
+                device,
+                &items,
+            )
+            .await
+        }
+    }
+}
+
+struct AudioCall<'a, E>(&'a E);
+
+impl<E> Modality for AudioCall<'_, E>
+where
+    E: encoder_model::Encoder + encoder_model::Audio + Sync,
+    for<'a> E::View<'a>: EmbedsAudio<E, <E as encoder_model::Audio>::SmallRows>
+        + EmbedsAudio<E, <E as encoder_model::Audio>::LargeRows>,
+{
+    type Input = Symbol<<E as encoder_model::Audio>::Samples>;
+    type Text = Symbol<<E as encoder_model::Encoder>::Text>;
+
+    const LARGE_ROWS: usize = <E as encoder_model::Audio>::LargeRows::SIZE;
+
+    async fn run(
+        &self,
+        device: &mut Device,
+        launch: &PackedLaunch,
+        chunks: &[Rows<bf16, Self::Input>],
+    ) -> io::Result<Vec<Rows<bf16, Self::Text>>> {
+        let items: Vec<_> = chunks.iter().collect();
+        if launch.rows <= <E as encoder_model::Audio>::SmallRows::SIZE {
+            embed_frames::<E, <E as encoder_model::Audio>::SmallRows>(self.0, device, &items).await
+        } else {
+            embed_frames::<E, <E as encoder_model::Audio>::LargeRows>(self.0, device, &items).await
+        }
+    }
+}
+
 /// Execute a model's vision capability with its own compiled row shapes.
 async fn embed_vision<E>(
     encoder: &E,
@@ -310,42 +423,7 @@ where
     let patches = (images.iter())
         .map(Image::patches::<Symbol<<E as encoder_model::Vision>::Patch>>)
         .collect::<io::Result<Vec<_>>>()?;
-    let counts: Vec<_> = patches.iter().map(Rows::len).collect();
-    let small_rows = <E as encoder_model::Vision>::SmallRows::SIZE;
-    let large_rows = <E as encoder_model::Vision>::LargeRows::SIZE;
-    let launches = launches(counts.iter().copied(), large_rows);
-    let mut output =
-        output_buffers::<Symbol<<E as encoder_model::Encoder>::Text>>(device, &counts, &launches)?;
-    for launch in &launches {
-        let chunks: Vec<_> = launch
-            .items
-            .iter()
-            .map(|item| {
-                Rows::<bf16, Symbol<<E as encoder_model::Vision>::Patch>>::new(
-                    patches[item.item].buffer(),
-                    item.rows.clone(),
-                )
-            })
-            .collect::<io::Result<_>>()?;
-        let items: Vec<_> = launch
-            .items
-            .iter()
-            .zip(&chunks)
-            .map(|(item, patches)| (patches, &images[item.item].positions[item.rows.clone()]))
-            .collect();
-        let rows = match fits_small(launch.rows, small_rows) {
-            true => {
-                embed_patches::<E, <E as encoder_model::Vision>::SmallRows>(encoder, device, &items)
-                    .await?
-            }
-            false => {
-                embed_patches::<E, <E as encoder_model::Vision>::LargeRows>(encoder, device, &items)
-                    .await?
-            }
-        };
-        keep_rows(device, launch, rows, &mut output)?;
-    }
-    output_tensors::<Symbol<<E as encoder_model::Encoder>::Text>>(output, &counts)
+    embed_rows(&VisionCall { encoder, images }, device, &patches).await
 }
 
 /// Execute a model's audio capability with its own compiled row shapes.
@@ -362,35 +440,5 @@ where
     let frames = (clips.iter())
         .map(Audio::frames::<Symbol<<E as encoder_model::Audio>::Samples>>)
         .collect::<io::Result<Vec<_>>>()?;
-    let counts: Vec<_> = frames.iter().map(Rows::len).collect();
-    let small_rows = <E as encoder_model::Audio>::SmallRows::SIZE;
-    let large_rows = <E as encoder_model::Audio>::LargeRows::SIZE;
-    let launches = launches(counts.iter().copied(), large_rows);
-    let mut output =
-        output_buffers::<Symbol<<E as encoder_model::Encoder>::Text>>(device, &counts, &launches)?;
-    for launch in &launches {
-        let chunks: Vec<_> = launch
-            .items
-            .iter()
-            .map(|item| {
-                Rows::<bf16, Symbol<<E as encoder_model::Audio>::Samples>>::new(
-                    frames[item.item].buffer(),
-                    item.rows.clone(),
-                )
-            })
-            .collect::<io::Result<_>>()?;
-        let items: Vec<_> = chunks.iter().collect();
-        let rows = match fits_small(launch.rows, small_rows) {
-            true => {
-                embed_frames::<E, <E as encoder_model::Audio>::SmallRows>(encoder, device, &items)
-                    .await?
-            }
-            false => {
-                embed_frames::<E, <E as encoder_model::Audio>::LargeRows>(encoder, device, &items)
-                    .await?
-            }
-        };
-        keep_rows(device, launch, rows, &mut output)?;
-    }
-    output_tensors::<Symbol<<E as encoder_model::Encoder>::Text>>(output, &counts)
+    embed_rows(&AudioCall(encoder), device, &frames).await
 }

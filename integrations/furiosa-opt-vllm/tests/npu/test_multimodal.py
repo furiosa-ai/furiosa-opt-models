@@ -47,7 +47,8 @@ class Medium(NamedTuple):
 
 @pytest.fixture(scope="module")
 def media() -> dict[str, Medium]:
-    """vLLM's test assets by name: two images, a video of 32 frames and two audio clips."""
+    """vLLM's test assets by name: two images, a video of 32 frames and three audio clips."""
+    import numpy as np
     from vllm.assets.audio import AudioAsset
     from vllm.assets.image import ImageAsset, ImageAssetName
     from vllm.assets.video import video_get_metadata, video_to_ndarrays
@@ -70,6 +71,9 @@ def media() -> dict[str, Medium]:
     }
     samples, rate = AudioAsset("mary_had_lamb").audio_and_sample_rate
     shorter_samples = samples[: max(1, len(samples) // 2)]
+    # Exceed 2,304 audio frames (640 samples each) with distinct phase rolls to verify reassembly.
+    repeats = (2305 * 640) // len(samples) + 1
+    longer_samples = np.concatenate([np.roll(samples, i * 997) for i in range(repeats)])
     return {
         "stop_sign": image("stop_sign"),
         "cherry_blossom": image("cherry_blossom"),
@@ -81,6 +85,12 @@ def media() -> dict[str, Medium]:
             "audio",
             (shorter_samples, rate),
             {"type": "audio", "audio": shorter_samples},
+            {},
+        ),
+        "mary_had_lamb_long": Medium(
+            "audio",
+            (longer_samples, rate),
+            {"type": "audio", "audio": longer_samples},
             {},
         ),
     }
@@ -99,7 +109,8 @@ def test_encoder_embeds_each_item_as_transformers_does(
 ) -> None:
     """The media encoder, loaded alone, returns for each item of a call the rows Transformers'
     embedders give it: in one call two images, which share a launch, and a video's frames, which
-    take another; then two clips of audio in one call."""
+    take another; then three audio clips, including one above 2,304 rows that splits across
+    launches."""
     import torch
     from huggingface_hub import snapshot_download
     from transformers import AutoProcessor
@@ -126,13 +137,18 @@ def test_encoder_embeds_each_item_as_transformers_does(
 
             vision = encoder.vision(
                 [
-                    engine.encoder.image_from_dlpack(p.to(torch.bfloat16), xy.tolist(), device)
+                    engine.encoder.Image(
+                        engine.HostTensor.from_dlpack(p.to(torch.bfloat16)).to_hbm(device),
+                        xy.tolist(),
+                    )
                     for p, xy in images
                 ]
             )
             audio = encoder.audio(
                 [
-                    engine.encoder.audio_from_dlpack(frames.to(torch.bfloat16), device)
+                    engine.encoder.Audio(
+                        engine.HostTensor.from_dlpack(frames.to(torch.bfloat16)).to_hbm(device)
+                    )
                     for frames in clips
                 ]
             )
@@ -169,9 +185,10 @@ def test_encoder_embeds_each_item_as_transformers_does(
         patches(cherry_blossom["pixel_values"][0], cherry_blossom["image_position_ids"][0]),
         patches(video["pixel_values_videos"][0], video["video_position_ids"][0]),
     ]
-    clip_names = ["mary_had_lamb", "mary_had_lamb_short"]
+    clip_names = ["mary_had_lamb", "mary_had_lamb_short", "mary_had_lamb_long"]
     clip_inputs = [inputs[name] for name in clip_names]
     clips = [audio["input_features"][0][audio["input_features_mask"][0]] for audio in clip_inputs]
+    assert clips[-1].shape[0] > 2304
     image_rows, clip_rows = embedded(images, clips)
     assert (len(image_rows), len(clip_rows)) == (len(images), len(clips))
     for name, rows in zip(names, image_rows, strict=True):

@@ -47,10 +47,6 @@ Each decoder's `forward` returns its device outputs once the device accepted the
 
 ::: furiosa_opt_engine.encoder.Audio
 
-::: furiosa_opt_engine.encoder.image_from_dlpack
-
-::: furiosa_opt_engine.encoder.audio_from_dlpack
-
 ## Diffusion pipelines
 
 A MiniMax H3 load returns one four-chip `Pipeline` whose component views retain the same pipeline and device.

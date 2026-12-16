@@ -171,6 +171,49 @@ STANDALONE = (
 )
 
 
+@pytest.mark.parametrize(
+    ("flags", "option", "requirement"),
+    [
+        (
+            ("--kv-cache-dtype", "bf16"),
+            "kv_cache_dtype",
+            "uses no KV cache in --encoder-only mode",
+        ),
+        (
+            ("--enable-deterministic-inference",),
+            "enable_deterministic_inference",
+            "applies to decoder attention only",
+        ),
+        (
+            ("--enable-hierarchical-cache",),
+            "enable_hierarchical_cache",
+            "uses no KV cache in --encoder-only mode",
+        ),
+        (
+            NGRAM,
+            "speculative_algorithm",
+            "serves no speculative decoding in --encoder-only mode",
+        ),
+    ],
+    ids=["kv-cache-dtype", "deterministic", "hierarchical-cache", "speculative"],
+)
+def test_refuses_encoder_options(flags: tuple[str, ...], option: str, requirement: str) -> None:
+    """Encoder-only mode refuses decoder-only cache, attention and speculation options."""
+    arguments = prepare_server_args(
+        [
+            "--model-path",
+            "Qwen/Qwen3-1.7B",
+            "--revision",
+            INVENTORY.revisions["Qwen/Qwen3-1.7B"],
+            "--encoder-only",
+            *flags,
+        ]
+    )
+    with pytest.raises(Refused) as error:
+        arguments.resolve_once()
+    assert (error.value.option, error.value.requirement) == (option, requirement)
+
+
 def test_accepts_embedding_offload_options_without_the_offload() -> None:
     """The per-layer embedding offload's storage options take no effect while it is off."""
     flags = ["--ple-offload-backend", "file", "--ple-offload-dir", "/tmp/ple"]

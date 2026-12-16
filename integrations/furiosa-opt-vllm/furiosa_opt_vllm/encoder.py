@@ -74,11 +74,11 @@ def step(
         for features in (vision_features, audio_features):
             if not features:
                 continue
-            host_rows = [_host_rows(rows) for rows in _embed(model, features)]
+            host_rows = _host_rows(_embed(model, features))
             # vLLM's helper requires torch tensors, so run it after the required host transfer.
             sanity_check_mm_encoder_outputs(host_rows, expected_num_items=len(features))
             # The upstream check above establishes one 2D output per feature.
-            for feature, rows in zip(features, host_rows):  # noqa: B905
+            for feature, rows in zip(features, host_rows, strict=True):
                 model.transfers[feature.identifier] = rows
                 ECConnectorModelRunnerMixin.maybe_save_ec_to_connector(
                     model.transfers, feature.identifier
@@ -106,20 +106,31 @@ def _embed(model: Encoder, features: Sequence[MultiModalFeatureSpec]) -> list[en
         case modality:
             raise NotImplementedError(f"the media encoder embeds no {modality}")
     # vLLM's helper checks item count and rank; it does not compare rows with each PlaceholderRange.
-    for feature, item_rows in zip(features, rows):  # noqa: B905
+    for feature, item_rows in zip(features, rows, strict=True):
         if (count := item_rows.shape[0]) != (positions := feature.mm_position.get_num_embeds()):
             raise ValueError(f"{feature.modality} has {count} rows for {positions} placeholders")
     return rows
 
 
-def _host_rows(rows: engine.HbmTensor) -> torch.Tensor:
-    """Expose BF16 host rows without widening through NumPy or copying back into PyTorch."""
-    shape = tuple(rows.shape)
-    buffer = rows.buffer
-    size = len(buffer)
-    if size == 0:
-        return torch.empty(shape, dtype=torch.bfloat16)
-    host = engine.HostBuffer(size)
-    buffer.to_host(host).wait()
-    # PyTorch retains this buffer owner while the encoder cache connector consumes the tensor.
-    return torch.frombuffer(memoryview(host), dtype=torch.bfloat16).reshape(shape)
+def _host_rows(items: Sequence[engine.HbmTensor]) -> list[torch.Tensor]:
+    """Expose BF16 host rows without widening through NumPy, overlapping multi-item transfers."""
+    buffers: list[tuple[tuple[int, ...], engine.HostBuffer | None]] = []
+    transfers: list[engine.Transfer] = []
+    for rows in items:
+        shape = tuple(rows.shape)
+        buffer = rows.buffer
+        if (size := len(buffer)) == 0:
+            buffers.append((shape, None))
+            continue
+        host = engine.HostBuffer(size)
+        buffers.append((shape, host))
+        transfers.append(buffer.to_host(host))
+    for transfer in transfers:
+        transfer.wait()
+    # PyTorch retains each buffer owner while the encoder cache connector consumes the tensor.
+    return [
+        torch.empty(shape, dtype=torch.bfloat16)
+        if host is None
+        else torch.frombuffer(memoryview(host), dtype=torch.bfloat16).reshape(shape)
+        for shape, host in buffers
+    ]

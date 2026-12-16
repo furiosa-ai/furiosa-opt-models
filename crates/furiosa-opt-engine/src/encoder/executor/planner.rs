@@ -32,23 +32,16 @@ pub(super) fn validate_positions<'a>(
     Ok(())
 }
 
-/// The launches of a call of items of `rows` rows each, in order: consecutive rows packed into
-/// launches of at most `large_rows`, keeping items that fit and splitting oversized items.
+/// Launches of items of `rows` rows each, packed into at most `large_rows` rows in order;
+/// oversized items split and zero-row items need no launch.
 pub(super) fn launches(
     rows: impl IntoIterator<Item = usize>,
     large_rows: usize,
 ) -> Vec<PackedLaunch> {
-    // Builder validates these compile-time row counts once when registering the modality.
+    // Builder enforces positive, ordered launch row counts at compile time.
     let mut launches = Vec::<PackedLaunch>::new();
     for (item, count) in rows.into_iter().enumerate() {
         if count == 0 {
-            match launches.last_mut() {
-                Some(launch) => launch.items.push(ItemRows { item, rows: 0..0 }),
-                None => launches.push(PackedLaunch {
-                    items: vec![ItemRows { item, rows: 0..0 }],
-                    rows: 0,
-                }),
-            }
             continue;
         }
 
@@ -88,14 +81,9 @@ pub(super) fn launches(
     launches
 }
 
-/// Whether a packed launch fits the encoder's small row count.
-pub(super) fn fits_small(rows: usize, small_rows: usize) -> bool {
-    rows <= small_rows
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{ItemRows, PackedLaunch, fits_small, launches, validate_positions};
+    use super::{ItemRows, PackedLaunch, launches, validate_positions};
     use std::io;
 
     #[test]
@@ -128,8 +116,6 @@ mod tests {
                 }
             ]
         );
-        assert!(fits_small(packed[0].rows, 512));
-        assert!(!fits_small(packed[1].rows, 512));
     }
 
     #[test]
@@ -161,8 +147,6 @@ mod tests {
                 }
             ]
         );
-        assert!(!fits_small(packed[0].rows, 512));
-        assert!(fits_small(packed[1].rows, 512));
     }
 
     #[test]
@@ -197,22 +181,19 @@ mod tests {
     }
 
     #[test]
-    fn preserves_zero_row_items_in_launch_order() {
+    fn skips_zero_row_items() {
+        assert!(launches([0], 16).is_empty());
+        assert!(launches([0, 0], 16).is_empty());
+
         let packed = launches([0, 5], 16);
 
         assert_eq!(
             packed,
             [PackedLaunch {
-                items: vec![
-                    ItemRows {
-                        item: 0,
-                        rows: 0..0,
-                    },
-                    ItemRows {
-                        item: 1,
-                        rows: 0..5,
-                    },
-                ],
+                items: vec![ItemRows {
+                    item: 1,
+                    rows: 0..5,
+                }],
                 rows: 5,
             }]
         );
@@ -222,16 +203,10 @@ mod tests {
         assert_eq!(
             packed,
             [PackedLaunch {
-                items: vec![
-                    ItemRows {
-                        item: 0,
-                        rows: 0..16,
-                    },
-                    ItemRows {
-                        item: 1,
-                        rows: 0..0,
-                    },
-                ],
+                items: vec![ItemRows {
+                    item: 0,
+                    rows: 0..16,
+                }],
                 rows: 16,
             }]
         );

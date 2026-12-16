@@ -29,9 +29,9 @@ def register() -> None:
 
     from furiosa_opt_sglang import speculative
     from furiosa_opt_sglang.encoder import (
-        allow_registered_encoder_disaggregation,
+        allow_encoder_disaggregation,
         load_encoder_model,
-        update_media_token_counts,
+        preprocess_media,
     )
     from furiosa_opt_sglang.generation import Sampled
     from furiosa_opt_sglang.offload import Strategy
@@ -120,14 +120,14 @@ def register() -> None:
         (
             "sglang.srt.arg_groups.pd_disaggregation_hook.handle_encoder_disaggregation",
             HookType.AROUND,
-            allow_registered_encoder_disaggregation,
+            allow_encoder_disaggregation,
         ),
-        # A model adapter can replace SGLang's generic modality token count when its processor
-        # defines a different output-row contract.
+        # A model adapter can replace SGLang's generic media preprocessing when its processor
+        # defines a different input or output-row contract.
         (
             "sglang.srt.disaggregation.encoder.preprocessor.EncoderPreprocessor.process_mm_items",
             HookType.AROUND,
-            update_media_token_counts,
+            preprocess_media,
         ),
         # SGLang's speculative workers run torch draft models; the engine drafts and verifies.
         (
