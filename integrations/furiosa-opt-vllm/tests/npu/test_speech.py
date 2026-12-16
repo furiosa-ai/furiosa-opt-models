@@ -111,7 +111,8 @@ def test_qwen3_tts_returns_wav_over_vllm_omni() -> None:
             "ref_text": "A short reference sentence.",
             "language": "English",
             "response_format": "wav",
-            "max_new_tokens": 24,
+            # The 12 Hz codec needs room to finish the sentence and emit codec EOS.
+            "max_new_tokens": 512,
             "seed": 17,
         }
     ).encode()

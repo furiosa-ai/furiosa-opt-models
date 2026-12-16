@@ -486,6 +486,11 @@ async fn layer<S: Span>(
     let masses = linear(device, &attending.masses, &weights).await?;
     let attended = combine(device, &Divide, &sums, &masses).await?;
     let projected = linear(device, &layer.o_proj, &attended).await?;
+    let scale: Signal<S::Frames, Hidden> = alias(
+        &layer.attention_scale,
+        ..S::Frames::SIZE * Hidden::SIZE * size_of::<bf16>(),
+    )?;
+    let projected = combine(device, &Multiply, &projected, &scale).await?;
     let x = add(device, &x, &projected).await?;
     let normed: Signal<S::Frames, Hidden> = Function::new(&layer.post_attention_layernorm, forward)
         .forward(device, (), &mut (), &x)
@@ -495,6 +500,11 @@ async fn layer<S: Span>(
         .forward(device, (), &mut (), &inner)
         .await?;
     let down = linear(device, &layer.fc2, &inner).await?;
+    let scale: Signal<S::Frames, Hidden> = alias(
+        &layer.mlp_scale,
+        ..S::Frames::SIZE * Hidden::SIZE * size_of::<bf16>(),
+    )?;
+    let down = combine(device, &Multiply, &down, &scale).await?;
     add(device, &x, &down).await
 }
 

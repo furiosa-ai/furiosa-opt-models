@@ -80,7 +80,7 @@ def register() -> None:
 
     # ModelConfig needs a registry entry, while the replacement worker loads this architecture
     # directly with the engine and never instantiates SGLang's marker module.
-    ModelRegistry.register("furiosa_opt_sglang.models")
+    ModelRegistry.register("furiosa_opt_sglang.models", overwrite=True)
     # SGLang has no speech-generation route; its TokenizerManager remains the request transport.
     from sglang.srt.entrypoints import http_server
 

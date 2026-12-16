@@ -166,12 +166,14 @@ pub struct Layer {
     pub k: [Linear<Hidden, Heads, Chip>; 2],
     /// `v_proj`'s rows, which a call projects by its normed rows into the values' transpose.
     pub v: HbmTensor<bf16, Chip, m![Heads, Hidden]>,
-    /// Times `self_attn_layer_scale`.
     pub o_proj: Linear<Heads, Hidden, Chip>,
+    /// BF16 `self_attn_layer_scale`, repeated for the longest span's rows.
+    pub attention_scale: HbmBuffer,
     pub post_attention_layernorm: Norm,
     pub fc1: Linear<Hidden, Inner, Chip>,
-    /// Times `mlp_layer_scale`.
     pub fc2: Linear<Inner, Hidden, Chip>,
+    /// BF16 `mlp_layer_scale`, applied after the BF16 projection boundary.
+    pub mlp_scale: HbmBuffer,
 }
 
 /// A codebook as a greedy head: each entry's coefficients and minus half its squared norm.
@@ -582,38 +584,48 @@ impl Layer {
                     .collect::<Vec<_>>(),
             ),
         )?;
-        let scale = floats(
-            cx,
-            from,
-            &format!("{at}.self_attn_layer_scale.scale"),
-            &[hidden],
-        )?;
+        let attention_scale = layer_scale(cx, from, &format!("{at}.self_attn_layer_scale.scale"))?;
         let weight = floats(
             cx,
             from,
             &format!("{at}.self_attn.o_proj.weight"),
             &[hidden, heads],
         )?;
-        let o_proj =
-            linear::<Heads, Hidden>(cx, |out, input| scale[out] * weight[out * heads + input])?;
+        let o_proj = linear::<Heads, Hidden>(cx, |out, input| weight[out * heads + input])?;
         let post_attention_layernorm = norm(cx, from, &format!("{at}.post_attention_layernorm"))?;
         let weight = floats(cx, from, &format!("{at}.mlp.fc1.weight"), &[inner, hidden])?;
         let fc1 = linear::<Hidden, Inner>(cx, |out, input| weight[out * hidden + input])?;
-        let scale = floats(cx, from, &format!("{at}.mlp_layer_scale.scale"), &[hidden])?;
+        let mlp_scale = layer_scale(cx, from, &format!("{at}.mlp_layer_scale.scale"))?;
         let weight = floats(cx, from, &format!("{at}.mlp.fc2.weight"), &[hidden, inner])?;
-        let fc2 =
-            linear::<Inner, Hidden>(cx, |out, input| scale[out] * weight[out * inner + input])?;
+        let fc2 = linear::<Inner, Hidden>(cx, |out, input| weight[out * inner + input])?;
         Ok(Self {
             input_layernorm,
             q,
             k,
             v,
             o_proj,
+            attention_scale,
             post_attention_layernorm,
             fc1,
             fc2,
+            mlp_scale,
         })
     }
+}
+
+/// Each frame's learned scale, rounded independently of the projection weights as Mimi does.
+fn layer_scale(
+    cx: &mut Context<'_>,
+    from: &Checkpoint,
+    path: &str,
+) -> Result<HbmBuffer, LoadError> {
+    let scale = floats(cx, from, path, &[Hidden::SIZE])?;
+    let rows = (0..FRAMES)
+        .flat_map(|_| scale.iter().map(|&value| bf16::from_f32(value)))
+        .collect();
+    let tensor: HbmTensor<bf16, Chip, m![Frames, Hidden]> =
+        HbmTensor::load(cx, HostTensor::<bf16, m![Frames, Hidden]>::from_vec(rows))?;
+    Ok(tensor.into_buffer())
 }
 
 /// The speech-tokenizer encoder runs in BF16, so its convolution biases round with their weights.

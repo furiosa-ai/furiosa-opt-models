@@ -451,7 +451,8 @@ def test_qwen3_tts_returns_audio(tmp_path_factory: pytest.TempPathFactory, chips
         "language": "Auto",
         "response_format": "wav",
         "temperature": 0,
-        "max_new_tokens": 24,
+        # Match the speech route's budget so this sentence can finish with codec EOS.
+        "max_new_tokens": 512,
         "seed": 17,
     }
     with chips.serve(tmp_path_factory, row) as send:
@@ -549,7 +550,10 @@ def speculative_baseline(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips
 ) -> tuple[list[tuple[list[str], int]], list[list[list[int]]]]:
     """Ordinary greedy answers for the speculative parity requests, computed once per module."""
-    with chips.serve(tmp_path_factory, DEFAULT) as send:
+    # Bitwise greedy parity across verification batch shapes needs deterministic inference.
+    with chips.serve(
+        tmp_path_factory, DEFAULT | {"flags": ["--enable-deterministic-inference"]}
+    ) as send:
         with send("/v1/tokenize", {"prompt": SPEC_LONG}) as response:
             length = len(json.load(response)["tokens"])
         # The context holds 128 tokens; the last request's final chains run out of room.
@@ -582,7 +586,10 @@ def test_speculative_parity(
         if algorithm == "ngram"
         else [*STANDALONE, INVENTORY.snapshot("Qwen/Qwen3-0.6B")]
     )
-    with chips.serve(tmp_path_factory, DEFAULT | {"flags": flags}) as send:
+    with chips.serve(
+        tmp_path_factory,
+        DEFAULT | {"flags": [*flags, "--enable-deterministic-inference"]},
+    ) as send:
         answers = []
         for texts, tokens in requests:
             body = {"text": texts, "sampling_params": {"temperature": 0, "max_new_tokens": tokens}}

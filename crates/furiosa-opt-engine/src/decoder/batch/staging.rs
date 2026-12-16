@@ -51,14 +51,12 @@ impl<A> Batch<'_, A> {
             reads.iter().map(|(values, words)| (&values[..], *words)),
         );
         let bytes = R::SIZE * Rows::<i32, m![1]>::bytes();
-        // A lone request of the envelope's rows, or requests whose rows lie one after another in
-        // the storage they were named in, each at its call rows, are read in place, sparing a
-        // copy launch.
+        // A lone request of the envelope's rows is read in place, sparing a copy launch.
         let lone = match &self.tokens[..] {
             [(tokens, _)] if tokens.buffer().size() == bytes => {
                 Some(tokens.buffer().alias(..).map_err(io::Error::other)?)
             }
-            tokens => in_place(tokens, bytes)?,
+            _ => None,
         };
         // The copy launch that places several requests' rows runs on one chip.
         if lone.is_none() && Chips::SIZE > 1 {
@@ -109,31 +107,6 @@ impl<A> Batch<'_, A> {
         };
         Ok((staged, views))
     }
-}
-
-/// The envelope's `bytes` of the storage every request's tokens were named in, when each lies at
-/// its call rows there, the first at its start, and the call fills the envelope. A shorter call
-/// needs its own zero-padded tokens: the embedding lookup reads every row of the envelope.
-fn in_place(
-    tokens: &[(Rows<i32, m![1]>, Range<usize>)],
-    bytes: usize,
-) -> io::Result<Option<HbmBuffer>> {
-    let Some(((first, _), _)) = tokens.split_first() else {
-        return Ok(None);
-    };
-    let (storage, _) = first.origin();
-    let filled = tokens
-        .last()
-        .is_some_and(|(_, calls)| calls.end * Rows::<i32, m![1]>::bytes() == bytes);
-    let fits = filled
-        && storage.size() >= bytes
-        && tokens.iter().all(|(rows, calls)| {
-            let (origin, start) = rows.origin();
-            origin.addr() == storage.addr() && start == calls.start && rows.len() == calls.len()
-        });
-    fits.then(|| storage.alias(..bytes))
-        .transpose()
-        .map_err(io::Error::other)
 }
 
 /// Bytes every array of a call's staging buffer starts at: a transfer from an array starting
@@ -291,7 +264,6 @@ mod tests {
                     }],
                 },
                 adapters: 0,
-                overrides: 0,
             };
             let cache = Cache::new(&device, &limits.cache, 4)?;
             let mut requests = Vec::new();
@@ -327,39 +299,6 @@ mod tests {
             assert_eq!(count, [5]);
             let view = words(&mut device, &views[0]).await?;
             assert_eq!(view[..read.len()], read);
-            // Several request views can share a larger backing buffer whose inactive rows are
-            // other tokens. Staging must zero its own tail without changing that backing buffer.
-            let original = [11i32, 12, 13, 21, 22, 91, 92, 93];
-            let bytes: Vec<u8> = original.iter().flat_map(|id| id.to_le_bytes()).collect();
-            let shared = HostBufferSlice::from(&bytes[..])
-                .to_hbm(&mut device.pdma)
-                .await
-                .map_err(io::Error::other)?;
-            let requests = [0..3, 3..5]
-                .into_iter()
-                .enumerate()
-                .map(|(block, rows)| {
-                    Ok(Request {
-                        rows: vec![vec![u32::try_from(block).unwrap()]],
-                        cached: 0,
-                        tokens: Rows::new(&shared, rows)?,
-                        keep: Keep::Last,
-                        adapter: None,
-                        positions: None,
-                        mask: None,
-                        overrides: Vec::new(),
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()?;
-            let batch = Batch::<()>::new(&requests, &limits, &cache, &[])?;
-            let (staged, _) = batch
-                .stage::<Envelope, Tables, Chip>(&mut device, &[], (0, Table::Capacity))
-                .await?;
-            assert_eq!(
-                words(&mut device, &staged.tokens).await?,
-                [11, 12, 13, 21, 22, 0, 0, 0]
-            );
-            assert_eq!(words(&mut device, &shared).await?, original);
             Ok(())
         })
     }

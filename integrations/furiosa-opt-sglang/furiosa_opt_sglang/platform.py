@@ -352,7 +352,7 @@ class Platform(SRTPlatform):
                 "speculative_algorithm",
                 "Qwen3-TTS speech generation does not use speculative decoding",
             )
-        if speech_generation and resolved.enable_memory_saver:
+        if speech_generation and server_args.enable_memory_saver:
             raise Refused(
                 "enable_memory_saver",
                 "requires memory saver disabled for Qwen3-TTS's speaker and vocoder stages",
