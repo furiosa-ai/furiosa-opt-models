@@ -19,6 +19,7 @@ mod residual;
 pub mod sampling;
 pub mod stages;
 pub mod text;
+pub mod video;
 
 /// The complete 14B transformer, including each block's learned modulation.
 ///
