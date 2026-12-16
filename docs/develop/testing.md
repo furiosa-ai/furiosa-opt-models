@@ -79,20 +79,20 @@ Keep reference files and test logs in private storage.
 
 ### Qwen3-ASR and Qwen3-TTS reference tests
 
-The Qwen3-ASR and Qwen3-TTS Rust device tests are marked ignored and are not included by the NPU
-workflow's default `cargo nextest run`. Their pinned-checkpoint references are not part of the
-global checkpoint inventory, so run them explicitly after staging their reference bundles:
+The Qwen3-ASR and Qwen3-TTS Rust device tests are marked ignored because they open an RNGD device;
+the NPU workflow's normal `cargo nextest run` therefore excludes them. To include these two test
+binaries in a device run, select the ignored cases explicitly:
 
 ```bash
 cargo nextest run --profile ci -p furiosa-opt-engine \
   --test qwen3_asr --test qwen3_tts --run-ignored all --test-threads 1
 ```
 
-The capture scripts, dependencies, and fixture commands are documented in
+The Rust tests fetch each model's pinned checkpoint from Hugging Face on demand, reusing the hub
+cache. They additionally need the generated reference bundles described in
 `crates/furiosa-opt-engine/tests/reference/qwen3_asr/README.md` and
-`crates/furiosa-opt-engine/tests/reference/qwen3_tts/README.md`.
-The Pod helper uses the persistent `/workspace/.cache/furiosa-opt-models` cache by default; set
-`FURIOSA_OPT_REFERENCES` to override its cache root.
+`crates/furiosa-opt-engine/tests/reference/qwen3_tts/README.md`. The serving tests fetch the pinned
+models and audio in `test_checkpoints` on demand and reuse the same hub cache.
 
 The SGLang NPU server suite also exercises the pinned Qwen3-ASR transcription endpoint and
 Qwen3-TTS speech endpoint in `integrations/furiosa-opt-sglang/tests/npu/test_server.py`. These are

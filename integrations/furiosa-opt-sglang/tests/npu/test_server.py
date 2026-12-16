@@ -424,7 +424,7 @@ def _multipart_audio(clip: bytes, model: str) -> tuple[bytes, str]:
     return body, f"multipart/form-data; boundary={boundary}"
 
 
-@pytest.mark.feature("Qwen3-ASR transcription")
+@pytest.mark.feature("Speech transcription")
 def test_qwen3_asr_transcribes_audio(
     tmp_path_factory: pytest.TempPathFactory, chips: Chips
 ) -> None:
@@ -438,7 +438,7 @@ def test_qwen3_asr_transcribes_audio(
     assert_transcript(result.get("text", ""), expected)
 
 
-@pytest.mark.feature("Qwen3-TTS speech generation")
+@pytest.mark.feature("Speech generation")
 def test_qwen3_tts_returns_audio(tmp_path_factory: pytest.TempPathFactory, chips: Chips) -> None:
     """The OpenAI speech route returns a non-silent waveform for a Base voice-clone request."""
     row = _local_test_checkpoint(QWEN3_TTS)

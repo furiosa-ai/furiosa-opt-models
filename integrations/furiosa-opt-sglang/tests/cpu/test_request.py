@@ -91,7 +91,7 @@ def test_refuses_token_ids_outside_the_vocabulary(
         validate_request(manager, request, ids)
 
 
-@pytest.mark.feature("Image and video decoder inputs", when="unsupported")
+@pytest.mark.feature("Generic multimodal decoder inputs (images, video, audio)", when="unsupported")
 @pytest.mark.parametrize(
     ("request_input", "option"),
     [
@@ -111,7 +111,7 @@ def test_refuses_multimodal(
     assert error.value.option == option
 
 
-@pytest.mark.feature("Qwen3-ASR transcription")
+@pytest.mark.feature("Speech transcription")
 def test_admits_qwen3_asr_audio_request(manager: TokenizerManager) -> None:
     """SGLang's transcription route may admit audio only for the loaded Qwen3-ASR model."""
     manager.model_config.hf_config.architectures = ["Qwen3ASRForConditionalGeneration"]
@@ -120,7 +120,7 @@ def test_admits_qwen3_asr_audio_request(manager: TokenizerManager) -> None:
     validate_request(manager, request, None)
 
 
-@pytest.mark.feature("Qwen3-ASR transcription")
+@pytest.mark.feature("Speech transcription")
 def test_refuses_audio_for_other_architectures(manager: TokenizerManager) -> None:
     """The plugin must not pass SGLang audio features to a model without the Qwen3-ASR tower."""
     request = GenerateReqInput(audio_data=b"clip", sampling_params=GREEDY)
@@ -129,7 +129,7 @@ def test_refuses_audio_for_other_architectures(manager: TokenizerManager) -> Non
         validate_request(manager, request, None)
 
 
-@pytest.mark.feature("Qwen3-TTS speech generation")
+@pytest.mark.feature("Speech generation")
 def test_admits_qwen3_tts_base_request(manager: TokenizerManager) -> None:
     """The speech route admits Base voice cloning only for the Qwen3-TTS architecture."""
     manager.model_config.hf_config.architectures = ["Qwen3TTSForConditionalGeneration"]
@@ -152,7 +152,7 @@ def test_admits_qwen3_tts_base_request(manager: TokenizerManager) -> None:
     validate_request(manager, request, [0] * 9)
 
 
-@pytest.mark.feature("Qwen3-TTS speech generation")
+@pytest.mark.feature("Speech generation")
 def test_refuses_qwen3_tts_outside_base_x_vector_contract(manager: TokenizerManager) -> None:
     """The TTS worker refuses in-context reference text until variable prompts are supported."""
     manager.model_config.hf_config.architectures = ["Qwen3TTSForConditionalGeneration"]

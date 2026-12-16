@@ -21,8 +21,8 @@ For model-specific speech routes, see [Qwen3-ASR and Qwen3-TTS](qwen3-speech.md)
 | Reranking | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Classification and rewards from a score head | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Generic multimodal decoder inputs (images, video, audio) | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | Qwen3 speech inputs are model-specific; see [Qwen3-ASR and Qwen3-TTS](qwen3-speech.md) |
-| Qwen3-ASR transcription | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | [Transcribe speech](qwen3-speech.md#qwen3-asr-transcription) |
-| Qwen3-TTS speech generation | <span class="support support-yes">Supported</span> (vLLM-Omni) | <span class="support support-yes">Supported</span> | [Generate speech](qwen3-speech.md#qwen3-tts-base-voice-cloning) |
+| Speech transcription | <span class="support support-yes">Supported</span> | <span class="support support-yes">Supported</span> | Qwen3-ASR: [transcribe speech](qwen3-speech.md#qwen3-asr-transcription) |
+| Speech generation | <span class="support support-yes">Supported</span> (vLLM-Omni) | <span class="support support-yes">Supported</span> | Qwen3-TTS: [generate speech](qwen3-speech.md#qwen3-tts-base-voice-cloning) |
 | Encoder-only media | <span class="support support-yes">Supported</span> | <span class="support support-no">Not yet</span> | [Embed media on an encoder-only instance](#embed-media-on-an-encoder-only-instance) |
 | Structured outputs | <span class="support support-no">Not yet</span> | <span class="support support-no">Not yet</span> | [Not supported yet](#features-not-supported-yet) |
 | Tool calling and reasoning outputs | <span class="support support-no">Not yet</span> | <span class="support support-yes">Supported</span> (`tool_choice` `auto`) | [Call tools and separate reasoning](#call-tools-and-separate-reasoning) |

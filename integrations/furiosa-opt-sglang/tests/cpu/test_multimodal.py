@@ -5,7 +5,7 @@ from furiosa_opt_sglang.multimodal import intersections
 pytestmark = pytest.mark.cpu
 
 
-@pytest.mark.feature("Qwen3-ASR transcription")
+@pytest.mark.feature("Speech transcription")
 @pytest.mark.parametrize(
     ("interval", "expected"),
     [
@@ -23,7 +23,7 @@ def test_audio_overrides_follow_scheduled_chunk(
     assert intersections([(2, 3), (6, 7)], *interval) == expected
 
 
-@pytest.mark.feature("Qwen3-ASR transcription")
+@pytest.mark.feature("Speech transcription")
 @pytest.mark.parametrize(
     "spans",
     [[(-1, 2)], [(3, 2)], [(0, 1), (1, 2)]],

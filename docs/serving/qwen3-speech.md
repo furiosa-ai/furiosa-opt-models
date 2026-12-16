@@ -4,9 +4,11 @@ hide: [toc]
 
 # Qwen3 speech
 
-This page covers Qwen3-ASR transcription and Qwen3-TTS Base speech generation through the engine,
-vLLM and SGLang. The [serving overview](index.md#feature-support) describes generic decoder and
-pooling inputs separately; these model-specific endpoints carry audio.
+This guide contains the model-specific serving profiles for Qwen3-ASR transcription and Qwen3-TTS
+Base speech generation through the engine, vLLM and SGLang. Like the [MiniMax H3 profile](minimax-h3.md),
+it documents model routes and constraints that do not fit the generic decoder and pooling API
+matrix. The [serving overview](index.md#feature-support) lists speech as a capability and links here
+for the Qwen3 models that provide it.
 
 ## Qwen3-ASR transcription
 
@@ -37,7 +39,7 @@ vllm serve Qwen/Qwen3-ASR-1.7B-hf --trust-remote-code
 
 Then send the same multipart request to `http://127.0.0.1:8000/v1/audio/transcriptions`.
 The engine-level contract and pinned reference capture are documented in
-[`tests/reference/qwen3_asr/README.md`](../../crates/furiosa-opt-engine/tests/reference/qwen3_asr/README.md).
+`crates/furiosa-opt-engine/tests/reference/qwen3_asr/README.md`.
 
 ## Qwen3-TTS Base voice cloning
 
@@ -80,8 +82,8 @@ FURIOSA_VISIBLE_CHIPS=0,1 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-Base \
 
 The deploy file selects the two visible chips, disables asynchronous chunking and sets the talker
 and decoder sampling defaults. Its request path supports reference-text codec context in addition
-to the speaker embedding. The [reference README](../../crates/furiosa-opt-engine/tests/reference/qwen3_tts/README.md)
-documents the pinned checkpoint and Rust device-test assets.
+to the speaker embedding. `crates/furiosa-opt-engine/tests/reference/qwen3_tts/README.md` documents
+the pinned checkpoint and Rust device-test assets.
 
 For example, supply reference audio and its transcript as a data URI:
 

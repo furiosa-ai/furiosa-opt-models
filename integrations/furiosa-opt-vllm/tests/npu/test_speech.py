@@ -68,7 +68,7 @@ def _multipart_transcription(clip: bytes, model: str) -> tuple[bytes, str]:
     return body, f"multipart/form-data; boundary={boundary}"
 
 
-@pytest.mark.feature("Qwen3-ASR transcription")
+@pytest.mark.feature("Speech transcription")
 def test_qwen3_asr_transcribes_wav_over_vllm() -> None:
     """The OpenAI transcription route returns the pinned clip's expected transcript."""
     directory = INVENTORY.test_snapshot(ASR)
@@ -97,7 +97,7 @@ def test_qwen3_asr_transcribes_wav_over_vllm() -> None:
     assert_transcript(result.get("text", ""), expected)
 
 
-@pytest.mark.feature("Qwen3-TTS speech generation")
+@pytest.mark.feature("Speech generation")
 def test_qwen3_tts_returns_wav_over_vllm_omni() -> None:
     """The two-stage vLLM-Omni speech route returns a non-silent WAV voice clone."""
     directory = INVENTORY.test_snapshot(TTS)

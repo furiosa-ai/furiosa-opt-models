@@ -17,7 +17,7 @@ from furiosa_opt_sglang.tts import Speech, _reference_wave
 pytestmark = pytest.mark.cpu
 
 
-@pytest.mark.feature("Qwen3-TTS speech generation")
+@pytest.mark.feature("Speech generation")
 def test_speech_route_refuses_non_tts_model_before_config_access() -> None:
     """A speech request on ASR gets a client error instead of a talker-config server error."""
     config = SimpleNamespace(architectures=["Qwen3ASRForConditionalGeneration"])
@@ -38,7 +38,7 @@ def test_speech_route_refuses_non_tts_model_before_config_access() -> None:
     assert raised.value.detail == "/v1/audio/speech requires Qwen3TTSForConditionalGeneration"
 
 
-@pytest.mark.feature("Qwen3-TTS speech generation")
+@pytest.mark.feature("Speech generation")
 def test_refuses_reference_text_before_tokenization_or_audio_decode() -> None:
     """Unsupported reference-text cloning fails before expensive request preparation."""
     model = object.__new__(Speech)
@@ -50,13 +50,13 @@ def test_refuses_reference_text_before_tokenization_or_audio_decode() -> None:
         )
 
 
-@pytest.mark.feature("Qwen3-TTS speech generation")
+@pytest.mark.feature("Speech generation")
 def test_refuses_malformed_reference_base64() -> None:
     with pytest.raises(ValueError, match="valid base64"):
         _reference_wave("data:audio/wav;base64,%%%", 24_000)
 
 
-@pytest.mark.feature("Qwen3-TTS speech generation")
+@pytest.mark.feature("Speech generation")
 def test_refuses_oversized_reference_before_wave_decode(monkeypatch: pytest.MonkeyPatch) -> None:
     """The 2048-frame speaker limit is checked from WAV metadata before decoding samples."""
     output = io.BytesIO()
