@@ -6,8 +6,10 @@ from types import SimpleNamespace
 from typing import cast
 
 import pytest
+import torch
 
 from furiosa_opt_sglang.generation.speech import (
+    _block_tables,
     _first_codes,
     _next_token,
     _Pending,
@@ -52,6 +54,18 @@ def test_speech_round_robin_advances_later_slots_when_batch_exceeds_capacity() -
 
     second, _ = _select_round(pending, 2, cursor)
     assert [work.slot for work, _ in second] == [2, 3]
+
+
+def test_block_tables_batch_select_slots_and_trim_each_context() -> None:
+    works = [
+        _Pending(2, 2, cast("RequestState", object()), 5, 7, True),
+        _Pending(0, 0, cast("RequestState", object()), 0, 3, False),
+    ]
+    req_to_token = torch.arange(3 * 8).reshape(3, 8)
+
+    tables = _block_tables(req_to_token, [(works[0], 2), (works[1], 3)], block=4)
+
+    assert tables == [[4, 5], [0]]
 
 
 def test_max_frames_returns_terminal_token() -> None:

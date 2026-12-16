@@ -18,8 +18,8 @@ use furiosa_opt_models::models::decoder::attention::qwen3_tts::codec::encoder::{
 use furiosa_opt_models::modules::language::Greedy;
 use furiosa_opt_models::ops::index::copy;
 use furiosa_opt_models::ops::index::gather::Gather;
-use furiosa_opt_models::ops::index::gather::{self, RowStorage};
 use furiosa_opt_models::ops::linear::{Affine, Linear, Unrounded};
+use furiosa_opt_models::ops::normalization::Spread;
 use furiosa_opt_models::ops::pointwise::activation::{Exp, ExpBelow, Gelu, Relu};
 use furiosa_opt_models::ops::pointwise::cast::Cast;
 use furiosa_opt_models::ops::pointwise::multiply::{Divide, Multiply, Subtract};
@@ -601,25 +601,13 @@ async fn pick<S: Span>(
     rows: &Signal<S::Coded, Code>,
     ranks: &HbmTensor<i32, Chip, m![Entries]>,
 ) -> io::Result<Vec<i32>> {
-    let row_bytes = Code::SIZE * size_of::<bf16>();
-    let source: RowStorage<Code, bf16> = (0..S::Coded::SIZE)
-        .map(|row| {
-            let buffer = rows
-                .buffer()
-                .alias(row * row_bytes..(row + 1) * row_bytes)
-                .map_err(io::Error::other)?;
-            let values: HbmTensor<bf16, Chip, m![Code]> = alias(&buffer, ..)?;
-            Ok(values)
-        })
-        .collect::<io::Result<Vec<_>>>()?
-        .into();
-    let mut input = gather::Rows::<bf16, Code, Symbol<S::Coded>>::new(device, &source).await?;
+    let input: Spread<Code, Symbol<S::Coded>> = rows.to_dm(&mut device.tdma);
     let head = Greedy::new(
         Affine::new(&codebook.weight, &codebook.bias),
         Argmax::<Entries, Chip, _>::new(ranks),
     );
     let selected = Function::new(&head, forward)
-        .forward(device, (), &mut (), &mut input)
+        .forward(device, (), &mut (), &input)
         .await?;
     selected
         .to_host::<m![{ Symbol<S::Coded> }]>(&mut device.pdma)

@@ -450,6 +450,29 @@ where
     }
 }
 
+/// Project contiguous HBM rows directly, without staging them through per-row storage.
+impl<H: AxisName, V: AxisName, R: AxisName, W, B, I, Env: Copy> Module<&Spread<H, R>, Env, &mut ()>
+    for Tree<H, V, W, B, I>
+where
+    W: Borrow<HbmTensor<bf16, Chip, m![V, H]>>,
+    B: Borrow<HbmTensor<f32, Chip, m![V]>>,
+    I: Borrow<HbmTensor<i32, Chip, m![V]>>,
+{
+    type Output = HbmTensor<i32, Chip, m![R]>;
+
+    fn forward(
+        &self,
+        device: &mut Device,
+        env: Env,
+        _: &mut (),
+        input: &Spread<H, R>,
+    ) -> Self::Output {
+        self.to_dm(&mut *device)
+            .forward(&mut *device, env, &mut (), input)
+            .to_hbm(&mut device.tdma)
+    }
+}
+
 /// A sequence classifier's score head: one FP32 row of `H` coefficients a label, at most
 /// [`COLUMNS`] labels, whose scores of a row are its dot products with them.
 #[derive(DeviceSend)]

@@ -83,9 +83,10 @@ def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
     cursor: int | None = None
     while pending:
         selected, cursor = _select_round(pending, decoder.rows, cursor)
+        block_tables = _block_tables(pool.req_to_token, selected, decoder.pool.block)
         requests: list[engine.decoder.Request] = []
         completed: list[tuple[_Pending, int, bool]] = []
-        for work, count in selected:
+        for (work, count), blocks in zip(selected, block_tables, strict=True):
             rows = (
                 work.state.next_row
                 if work.decode
@@ -94,11 +95,6 @@ def issue(runner: Runner, batch: ScheduleBatch) -> GenerationBatchResult:
             if rows is None:
                 raise RuntimeError("Qwen3-TTS decode row was released before execution")
             position = work.position
-            table = (
-                pool.req_to_token[work.slot, : position + count : decoder.pool.block]
-                // decoder.pool.block
-            )
-            blocks = cast("list[int]", table.tolist())
             last = work.decode or work.position + count == work.state.rows.shape[0]
             requests.append(
                 engine.decoder.Request(
@@ -192,6 +188,20 @@ def _first_codes(speech: Speech, works: list[_Pending], rows: Any) -> list[int]:
     if len(rows) != len(works):
         raise RuntimeError("Qwen3-TTS score rows do not match their kept requests")
     return [speech.first_row(rows[at], work.state) for at, work in enumerate(works)]
+
+
+def _block_tables(
+    req_to_token: torch.Tensor, selected: list[tuple[_Pending, int]], block: int
+) -> list[list[int]]:
+    """Read one round's paged block tables with one host transfer, preserving row lengths."""
+    if not selected:
+        return []
+    if block < 1:
+        raise ValueError("Qwen3-TTS cache block size must be positive")
+    ends = [work.position + count for work, count in selected]
+    slots = [work.slot for work, _ in selected]
+    tables = (req_to_token[slots, : max(ends) : block] // block).tolist()
+    return [table[: (end + block - 1) // block] for table, end in zip(tables, ends, strict=True)]
 
 
 def _publish_frames(
