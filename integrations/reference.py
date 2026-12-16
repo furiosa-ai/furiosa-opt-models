@@ -151,6 +151,8 @@ class Reference:
                 )
                 cls.load_parameter(model, state, sources, name, key)
         model.load_state_dict(state, strict=True, assign=True)
+        if language.model_type == "qwen3":
+            cls.qwen3_norms(model)
         return model.eval()
 
     @staticmethod
@@ -263,6 +265,34 @@ class Reference:
                 return result.to(value.dtype)
 
         return Linear()
+
+    @staticmethod
+    def rms_norm(weight: torch.Tensor, epsilon: float) -> torch.nn.Module:
+        """RMS normalization with FP32 statistics and gain, rounded once as vLLM's fused kernel."""
+        import torch
+        from typing_extensions import override
+
+        class RmsNorm(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.register_buffer("weight", weight)
+
+            @override
+            def forward(self, value: torch.Tensor) -> torch.Tensor:
+                wide = value.float()
+                inverse = torch.rsqrt(wide.square().mean(-1, keepdim=True) + epsilon)
+                return (wide * inverse * self.get_buffer("weight").float()).to(value.dtype)
+
+        return RmsNorm()
+
+    @classmethod
+    def qwen3_norms(cls, model: PreTrainedModel) -> None:
+        """Use the served Qwen3 norm contract instead of Torch's extra BF16 round before gain."""
+        from transformers.models.qwen3.modeling_qwen3 import Qwen3RMSNorm
+
+        for name, module in list(model.named_modules()):
+            if isinstance(module, Qwen3RMSNorm):
+                model.set_submodule(name, cls.rms_norm(module.weight, module.variance_epsilon))
 
     @classmethod
     def nvfp4_linear(

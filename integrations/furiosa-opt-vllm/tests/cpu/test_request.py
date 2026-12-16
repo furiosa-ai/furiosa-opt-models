@@ -123,6 +123,37 @@ def test_keeps_tokens(runner: Runner) -> None:
     assert rows == {"a": [1, 2, 3, 6, 8, 10], "b": [4, 5, 7, 11]}
 
 
+def test_restores_resumed_scheduler_tokens(runner: Runner) -> None:
+    """V1 restores the scheduler's confirmed tokens after stale draws were dropped."""
+    update(runner, schedule(runner, {"a": [1, 2]}, {}, {}))
+    runner.extend(runner.requests["a"], [7, 9])
+    step = schedule(runner, {}, {"a": 1}, {})
+    cached = replace(
+        step.scheduled_cached_reqs,
+        resumed_req_ids={"a"},
+        all_token_ids={"a": [1, 2, 8]},
+        new_block_ids=[([1],)],
+        num_computed_tokens=[0],
+    )
+    update(
+        runner,
+        replace(
+            step,
+            scheduled_cached_reqs=cached,
+            num_scheduled_tokens={"a": 3},
+            total_num_scheduled_tokens=3,
+        ),
+    )
+
+    request = runner.requests["a"]
+    assert request.output_token_ids == [8]
+    assert request.num_computed_tokens == 0
+    assert request.block_ids == ([1],)
+    index = runner.input_batch.req_id_to_index["a"]
+    known = runner.input_batch.token_ids_cpu[index, : runner.input_batch.num_tokens_no_spec[index]]
+    assert list(map(int, known)) == [1, 2, 8]
+
+
 def resent(
     requests: Mapping[str, tuple[list[int], list[int]]], params: SamplingParams
 ) -> SchedulerOutput:

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Final
 import pytest
 from conftest import leased_llm
 from integrations.conftest import INVENTORY
+from integrations.reference import Reference
 from transformers import PreTrainedTokenizerBase
 from vllm import LLM, SamplingParams
 
@@ -79,6 +80,7 @@ def reference(checkpoint: str) -> PreTrainedModel:
                 amax = torch.stack([weight_amax(part.weight) for part in parts]).max().reshape(1)
                 for part in parts:
                     part.weight.copy_(quantized(part.weight, amax))
+    Reference.qwen3_norms(model)
     return model
 
 
@@ -149,6 +151,7 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
                 scale = torch.where(magnitude == 0, 1.0, magnitude / 448.0)
                 codes = (weight.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
                 weight.copy_((codes.float() * scale).to(weight.dtype))
+    Reference.qwen3_norms(reference)
 
     chip = int(os.environ.get("FURIOSA_VISIBLE_CHIPS", "0").split(",")[0])
     device = engine.Device(engine.Placement([chip], range(8)))
@@ -168,13 +171,23 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
         engine.decoder.Keep.ALL,
     )
     logits = decoder.logits([request], cache)
-    assert logits.shape[0] == 33
-    assert logits.dtype == "bfloat16"
+    shape, dtype = logits.shape, logits.dtype
     host_logits = logits.to_host().numpy()
+    # A failed CPU comparison must release the chip before pytest retains its traceback frame.
+    del logits, request, cache, decoder, device
+    assert shape[0] == 33
+    assert dtype == "bfloat16"
     assert str(host_logits.dtype) == "float32"
     actual = torch.from_numpy(host_logits)
     with torch.inference_mode():
         expected = reference(tokens).logits[0].float()
+    # The engine transports the compiled vocabulary, whose unused token rows are masked.
+    # vLLM reads only the checkpoint's vocabulary from those rows.
+    assert actual.shape == (33, 152064)
+    vocabulary = expected.shape[1]
+    assert vocabulary == reference.config.vocab_size
+    assert (actual[:, vocabulary:] == torch.finfo(torch.bfloat16).min).all()
+    actual = actual[:, :vocabulary]
     assert actual.shape == expected.shape
     total_variation = (actual.softmax(-1) - expected.softmax(-1)).abs().sum(-1).max() / 2
     assert total_variation < 0.02

@@ -10,6 +10,45 @@ import torch
 from integrations.reference import GreedyCache, Reference
 
 
+def test_rms_norm_rounds_after_the_gain() -> None:
+    """A non-unit gain preserves the FP32 result across the BF16 normalized-value midpoint."""
+    values = torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.bfloat16)
+    gain = torch.full((4,), 1.0234375, dtype=torch.bfloat16)
+    norm = Reference.rms_norm(gain, 1e-6)
+
+    actual = norm(values)
+
+    expected = torch.tensor([[0.373046875, 0.74609375, 1.125, 1.4921875]], dtype=torch.bfloat16)
+    assert torch.equal(actual, expected)
+    assert actual.dtype == values.dtype
+    assert torch.equal(norm(torch.zeros_like(values)), torch.zeros_like(values))
+
+
+def test_qwen3_reference_keeps_the_gain_in_fp32() -> None:
+    """The real Transformers norm's extra BF16 round is removed from the Qwen3 reference."""
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    model = Qwen3ForCausalLM(
+        Qwen3Config(
+            hidden_size=4,
+            intermediate_size=8,
+            num_hidden_layers=1,
+            num_attention_heads=1,
+            num_key_value_heads=1,
+            head_dim=4,
+            vocab_size=16,
+        )
+    ).to(torch.bfloat16)
+    with torch.inference_mode():
+        model.model.norm.weight.fill_(1.0234375)
+        values = torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.bfloat16)
+        assert model.model.norm(values)[0, 2].item() == 1.1171875
+
+        Reference.qwen3_norms(model)
+
+        assert model.model.norm(values)[0, 2].item() == 1.125
+
+
 @pytest.mark.parametrize("scale_name", ["weight_scale", "weight_scale_inv"])
 def test_loads_block_fp8_dequantization_scales(scale_name: str) -> None:
     """Checkpoint block coefficients multiply FP8 codes under either supported tensor name."""
