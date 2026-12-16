@@ -14,7 +14,6 @@ from vllm import LLM, SamplingParams
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-    import torch
     from transformers import PreTrainedModel
 
 QUESTIONS: Final = (
@@ -49,18 +48,6 @@ def llm(checkpoint: str) -> Generator[LLM]:
             yield llm
 
 
-def quantized(weight: torch.Tensor, amax: torch.Tensor) -> torch.Tensor:
-    """`weight` restored from its E4M3 codes under the tensor scale of `amax`, as vLLM's per-tensor
-    online method makes them: the scale `amax / 448` in FP32, each code its value times the scale's
-    reciprocal, saturated; the projection restores each code times the scale in BF16."""
-    import torch
-
-    largest = torch.tensor(torch.finfo(torch.float8_e4m3fn).max, dtype=torch.float32)
-    scale = amax.to(torch.float32) / largest
-    codes = (weight.float() * (1.0 / scale)).clamp(-largest, largest).to(torch.float8_e4m3fn)
-    return (codes.float() * scale).to(torch.bfloat16)
-
-
 @pytest.fixture(scope="module")
 def reference(checkpoint: str) -> PreTrainedModel:
     """Transformers' `checkpoint` with every projection vLLM quantizes restored from its codes: one
@@ -82,7 +69,7 @@ def reference(checkpoint: str) -> PreTrainedModel:
                 parts = [modules[name] for name in group]
                 amax = torch.stack([weight_amax(part.weight) for part in parts]).max().reshape(1)
                 for part in parts:
-                    part.weight.copy_(quantized(part.weight, amax))
+                    part.weight.copy_(Reference.fp8_weight(part.weight, amax))
     Reference.qwen3_norms(model)
     return model
 
@@ -152,9 +139,7 @@ def test_channel_scaled_logits_match_transformers_reference() -> None:
                     continue
                 weight = module.weight
                 magnitude = weight.float().abs().amax(dim=1, keepdim=True)
-                scale = torch.where(magnitude == 0, 1.0, magnitude / 448.0)
-                codes = (weight.float() / scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
-                weight.copy_((codes.float() * scale).to(weight.dtype))
+                weight.copy_(Reference.fp8_weight(weight, magnitude))
     Reference.qwen3_norms(reference)
 
     chip = int(os.environ.get("FURIOSA_VISIBLE_CHIPS", "0").split(",")[0])

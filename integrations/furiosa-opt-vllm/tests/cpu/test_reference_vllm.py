@@ -24,6 +24,18 @@ def test_rms_norm_rounds_after_the_gain() -> None:
     assert torch.equal(norm(torch.zeros_like(values)), torch.zeros_like(values))
 
 
+def test_fp8_weight_uses_the_scalar_reciprocal_at_a_midpoint() -> None:
+    """The FP32 reciprocal places the E4M3 midpoint at code 88, and zero rows stay finite."""
+    weight = torch.tensor([[1.625, 0.3046875], [0.0, 0.0]], dtype=torch.bfloat16)
+    maximum = weight.float().abs().amax(1, keepdim=True)
+
+    actual = Reference.fp8_weight(weight, maximum)
+
+    expected = torch.tensor([[1.625, 0.318359375], [0.0, 0.0]], dtype=torch.bfloat16)
+    assert torch.equal(actual, expected)
+    assert torch.isfinite(actual).all()
+
+
 def test_qwen3_reference_keeps_the_gain_in_fp32() -> None:
     """The real Transformers norm's extra BF16 round is removed from the Qwen3 reference."""
     from transformers import Qwen3Config, Qwen3ForCausalLM
