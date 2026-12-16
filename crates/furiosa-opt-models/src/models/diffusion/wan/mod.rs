@@ -18,6 +18,7 @@ mod readout;
 mod residual;
 pub mod sampling;
 pub mod stages;
+pub mod text;
 
 /// The complete 14B transformer, including each block's learned modulation.
 ///
@@ -130,4 +131,13 @@ fn reordered<D: MaterializableScalar, S: M, E: M, R: M>(
         name: cx.name(),
         reason: error.to_string(),
     })
+}
+
+fn located(name: &str, error: io::Error) -> LoadError {
+    let name = name.into();
+    let reason = error.to_string();
+    match error.kind() {
+        io::ErrorKind::Unsupported => LoadError::Unsupported { name, reason },
+        _ => LoadError::InvalidData { name, reason },
+    }
 }
