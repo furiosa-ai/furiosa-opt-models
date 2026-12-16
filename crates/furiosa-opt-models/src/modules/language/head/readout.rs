@@ -453,6 +453,8 @@ mod tests {
     type ScoreTestRows16 = Rows<16>;
     type ScoreTestRows8 = Rows<8>;
     type ScoreTestLiveRows = Rows<41>;
+    type ProjectionRows = Rows<8>;
+    type LiveScoreRows = Rows<1>;
     /// A greedy head over borrowed forms of its projection and its ranks.
     type Head<'w> = Greedy<
         Hidden,
@@ -884,11 +886,11 @@ mod tests {
         }
         .gather::<Rows<8>>(&mut device, Live::<(), Capacity>::over(1), 0);
         let greedy = head.to_dm(&mut device);
-        let greedy: HbmTensor<i32, Chip, m![Rows<8>]> = greedy
+        let greedy: HbmTensor<i32, Chip, m![ProjectionRows]> = greedy
             .forward(&mut device, (), &mut (), &input)
             .to_hbm(&mut device.tdma);
         let greedy = greedy
-            .to_host::<m![Rows<8>]>(&mut device.pdma)
+            .to_host::<m![ProjectionRows]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
@@ -900,19 +902,19 @@ mod tests {
         );
 
         let projection = head.to_dm_projection(&mut device);
-        let mut owned = HbmTensor::<bf16, Chip, m![Rows<8>, Padded]>::new();
+        let mut owned = HbmTensor::<bf16, Chip, m![ProjectionRows, Padded]>::new();
         crate::Op::forward(&projection, &mut device, (&input, &mut owned));
         let owned = owned
-            .to_host::<m![Rows<8>, Padded]>(&mut device.pdma)
+            .to_host::<m![ProjectionRows, Padded]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
 
-        let buffer = HostTensor::<bf16, m![Rows<8>, Padded]>::from_vec(vec![
+        let buffer = HostTensor::<bf16, m![ProjectionRows, Padded]>::from_vec(vec![
             bf16::from_f32(-1000.0);
-            Rows<8>::SIZE * Padded::SIZE
+            ProjectionRows::SIZE * Padded::SIZE
         ])
-        .to_hbm::<Chip, m![Rows<8>, Padded]>(&mut device.pdma)
+        .to_hbm::<Chip, m![ProjectionRows, Padded]>(&mut device.pdma)
         .await
         .unwrap()
         .into_buffer();
@@ -929,9 +931,9 @@ mod tests {
         }
         let (buffer, live_rows) = output.finish_after_launch().unwrap();
         assert_eq!(live_rows, 1);
-        let scores = HbmTensor::<bf16, Chip, m![Rows<1>, Padded]>::try_from(buffer)
+        let scores = HbmTensor::<bf16, Chip, m![LiveScoreRows, Padded]>::try_from(buffer)
             .unwrap()
-            .to_host::<m![Rows<1>, Padded]>(&mut device.pdma)
+            .to_host::<m![LiveScoreRows, Padded]>(&mut device.pdma)
             .await
             .unwrap()
             .into_vec();
