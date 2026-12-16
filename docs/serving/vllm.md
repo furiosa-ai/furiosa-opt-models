@@ -102,13 +102,15 @@ vLLM can cascade each stored chunk to multiple configured secondary tiers. Enabl
 
 These storage tiers support causal full-attention and sliding-window `Paged` groups under the [offloading constraints](#cache-groups-and-parallelism). Custom memory pools, `load_async=false`, and cross-TP Store layouts remain unsupported. See the [Mooncake setup](index.md#share-kv-pages-with-mooncake-store) for the shared model and cache compatibility requirements.
 
-The object tier uses vLLM's NIXL OBJ backend and requires its optional NIXL OBJ support. Configure the native `store_config` with an S3-compatible bucket and endpoint; credentials may use the AWS SDK default provider chain or the native credential fields:
+The `obj` secondary-tier entry selects vLLM's NIXL OBJ transport and requires its optional NIXL OBJ support. This adapter uses a Furiosa-specific object schema, however, and is not interoperable with the stock vLLM `ObjectStoreSecondaryTierManager`. Configure the native `store_config` with an S3-compatible bucket and endpoint; credentials may use the AWS SDK default provider chain or the native credential fields:
 
 ```json
 {"type":"obj","store_config":{"bucket":"kv-cache","endpoint_override":"https://s3.example.com","scheme":"https"},"prefix":"model-revision","io_threads":4}
 ```
 
-It writes page fragments under generation-specific keys and publishes a manifest only after all fragments finish, so incomplete stores are not visible to readers. Interrupted stores can leave unreferenced generation fragments; configure object-store lifecycle cleanup for the selected prefix. NIXL OBJ controls its own object-store I/O policy.
+Engine host KV pages are separate allocations, so the adapter stores each page as a fragment under a unique generation key instead of assuming one contiguous object transfer. It publishes the generation manifest only after all fragment transfers finish. A lookup with no manifest is a cache miss; if a published manifest refers to a missing or expired fragment, the load transfer fails and the lookup is marked as a miss for recomputation.
+
+Each successful overwrite leaves the previous generation's fragments unreferenced. An interrupted store can also leave fragments for an unpublished generation. Object-store lifecycle expiry is operator-managed over the configured prefix: it can remove orphaned generations, but it is not selective orphan collection and can also expire live manifests or fragments. NIXL OBJ controls its own object-store I/O policy.
 
 The plugin supports vLLM's built-in `fs` and `obj` secondary tiers plus its own out-of-tree Mooncake tier. It refuses the built-in `example` tier because it records key presence and reports successful loads without storing KV payloads. The pinned P2P handshake requires one contiguous primary span, while engine host pages are separate allocations. The pinned KVCR manager requires one contiguous `FrameworkDramInput` and a descriptor per key, and its optional package API is not pinned by this plugin. Although vLLM's factory accepts arbitrary `module_path` tiers, this Furiosa spec does not pass those through: only its mapped tiers are accepted, and its primary-view argument exposes stride metadata rather than the engine's page views.
 
