@@ -50,3 +50,34 @@ jobs:
     with:
       target: docs
       current-summary: true
+
+  notify:
+    needs: [build, test, bench, record, release]
+    if: ${{ failure() && github.event_name == 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Notify Slack on failure
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SHA: ${{ github.sha }}
+          BUILD: ${{ needs.build.result }}
+          TEST: ${{ needs.test.result }}
+          BENCH: ${{ needs.bench.result }}
+          RECORD: ${{ needs.record.result }}
+          RELEASE: ${{ needs.release.result }}
+        run: |
+          [[ -n $SLACK_WEBHOOK_URL ]] || { echo "::notice::SLACK_WEBHOOK_URL is unset; skipping notification."; exit 0; }
+          failed=()
+          for stage in "build:$BUILD" "test:$TEST" "bench:$BENCH" "record:$RECORD" "release:$RELEASE"; do
+            IFS=: read -r name result <<< "$stage"
+            [[ $result == failure ]] && failed+=("$name")
+          done
+          payload=$(jq -nc \
+            --arg sha "${SHA:0:7}" \
+            --arg failed "${failed[*]:-unknown}" \
+            --arg url "$RUN_URL" \
+            '{text: ":x: Nightly CI failed on `\($sha)` (failed: \($failed)) — <\($url)|View run>"}')
+          curl --fail-with-body -sS -X POST -H 'Content-Type: application/json' --data "$payload" "$SLACK_WEBHOOK_URL"
