@@ -78,7 +78,7 @@ impl Module<&HbmTensor<bf16, Chip, m![Picks, Spoken]>, (), &mut ()> for SumCodeb
             let rows = source.tile::<FeatureTiles, 1, m![
                 Block,
                 Sixteen,
-                Spoken / FeatureTile = 1 #{!} (Spoken / FeatureTile),
+                Spoken / FeatureTile = 1 # (Spoken / FeatureTile),
                 Spoken % FeatureTile
             ]>(tile);
             let rows = rows
